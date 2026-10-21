@@ -103,6 +103,11 @@ struct NativeArguments final {
   // --weights original|auto: whether the target's 16-bit projections load as
   // Q8_0 or as their files store them (RuntimeResourcesConfig::weights).
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // --control-vector PATH, with --control-vector-scale SCALE,
+  // --control-vector-layer-range FIRST-LAST and --control-vector-mode
+  // add|project: the control vector the target runs (model/ControlVector.hpp);
+  // no file for none.
+  model::ControlVectorOptions controlVector;
 };
 
 // Reads `serve-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto
