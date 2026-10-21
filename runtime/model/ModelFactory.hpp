@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/Vision.hpp"
+#include "ControlVector.hpp"
 #include "DFlashDraft.hpp"
 #include "ExpertChunkLayout.hpp"
 #include "GgufImage.hpp"
@@ -45,6 +46,9 @@ enum class VerifyRows : uint8_t {
 
 // How a model loads: a zero streamedTableBytes or expertMemoryBytes loads that part into memory; the expert store is
 // lent expertLentBytes besides, and always keeps expertFloorShare of the slots expertMemoryBytes hold.
+// With controlVector, a target that steers its residual by one
+// (model/ControlVector.hpp, --control-vector: Qwen3.8-Flash-Next) loads it
+// with its weights; another refuses it.
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
   TableFileCache tableFileCache = TableFileCache::Auto;
@@ -56,6 +60,7 @@ struct ModelLoadOptions final {
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
   VerifyRows verifyRows = VerifyRows::Auto;
   uint32_t lanes = ExecutionLimits::defaultLanes;
+  ControlVectorOptions controlVector;
 };
 
 struct LoadedModel final {
@@ -105,6 +110,17 @@ struct LoadedModel final {
   // Null unless a table streams.
   [[nodiscard]] SparseRowStore *streamedTable() const noexcept {
     return std::visit([](const auto &weights) -> SparseRowStore * { return weights.streamedTable.get(); }, target);
+  }
+  // The control vector the target runs, or null.
+  [[nodiscard]] const ControlVector *controlVector() const noexcept {
+    return std::visit(
+        [](const auto &weights) -> const ControlVector * {
+          if constexpr (requires { weights.controlVector; })
+            return weights.controlVector ? &*weights.controlVector : nullptr;
+          else
+            return nullptr;
+        },
+        target);
   }
   [[nodiscard]] std::span<const WeightFileRecord> targetFiles() const noexcept {
     return std::visit([](const auto &weights) ->

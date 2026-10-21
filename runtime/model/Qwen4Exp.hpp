@@ -5,6 +5,7 @@
 
 #include "LayerLoop.hpp"
 #include "Qwen4Loop.hpp"
+#include "ControlVector.hpp"
 #include "QwenHybridLayout.hpp"
 #include "QwenTarget.hpp"
 #include "QwenTargetFiles.hpp"
@@ -258,6 +259,9 @@ struct Qwen4ExpWeights final : QwenTargetWeightsBase {
   uint32_t pleFormat = 0;
   Qwen4PleHash pleHash;
   std::optional<Qwen4LoopWeights> loop;
+  // The control vector on its hyper-connection streams (--control-vector), if
+  // any.
+  std::optional<ControlVector> controlVector;
 };
 
 [[nodiscard]] Qwen4ExpWeights loadTargetWeights(metal::MetalBackend &backend, Qwen4ExpLayout layout,

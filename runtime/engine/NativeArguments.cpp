@@ -81,6 +81,19 @@ StreamedSetting parseStreamedSetting(std::string_view option, std::string_view v
   return result;
 }
 
+// FIRST-LAST, two layers, the first no later than the last.
+void parseLayerRange(std::string_view value, model::ControlVectorOptions &result) {
+  const size_t dash = value.find('-');
+  const auto layer = [](std::string_view text, uint32_t &layer) {
+    const char *end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, layer);
+    return !text.empty() && parsed.ec == std::errc{} && parsed.ptr == end;
+  };
+  if (dash == std::string_view::npos || !layer(value.substr(0, dash), result.firstLayer) ||
+      !layer(value.substr(dash + 1), result.lastLayer) || result.firstLayer > result.lastLayer)
+    throw UsageError("--control-vector-layer-range requires FIRST-LAST, two layers in order");
+}
+
 std::filesystem::path requireModelRoot(std::string_view argument) {
   std::error_code error;
   const std::filesystem::path root =
@@ -115,6 +128,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
+  // Whether a control vector's scale, range or mode was given.
+  bool steeringOptions = false;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -209,6 +224,25 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (!parsePositive(value, resources.lanes) || resources.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +
                          std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
+    } else if (option == "--control-vector") {
+      if (value.empty())
+        throw UsageError("--control-vector requires a file");
+      resources.controlVector.path = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--control-vector-scale") {
+      double scale = 0.0;
+      if (!parseFinite(value, scale) || std::fabs(scale) > std::numeric_limits<float>::max())
+        throw UsageError("--control-vector-scale requires a finite number");
+      resources.controlVector.scale = static_cast<float>(scale);
+      steeringOptions = true;
+    } else if (option == "--control-vector-layer-range") {
+      parseLayerRange(value, resources.controlVector);
+      steeringOptions = true;
+    } else if (option == "--control-vector-mode") {
+      if (value != "add" && value != "project")
+        throw UsageError("--control-vector-mode requires add or project");
+      resources.controlVector.mode =
+          value == "project" ? model::ControlVectorMode::Project : model::ControlVectorMode::Add;
+      steeringOptions = true;
     } else if (option == "--relaunch-context") {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {
@@ -226,6 +260,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!resources.cacheRoot.empty() && !resources.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
+  if (steeringOptions && !resources.controlVector)
+    throw UsageError("--control-vector-scale, --control-vector-layer-range and --control-vector-mode require "
+                     "--control-vector");
   resources.modelRoot = requireModelRoot(argv[2]);
   model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);

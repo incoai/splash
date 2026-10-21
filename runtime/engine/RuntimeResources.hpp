@@ -63,6 +63,10 @@ struct RuntimeCacheIdentity {
   // How every cached page and state was computed.
   std::string_view cachedStates = "int8";
   ops::Int8Activations activations = ops::Int8Activations::On;
+  // What the target's control vector does (model::ControlVector::sha256),
+  // which every state and KV page it computed went through; empty without
+  // one.
+  std::string controlVectorSha256;
 };
 
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
@@ -137,6 +141,9 @@ struct RuntimeResourcesConfig {
   std::optional<ops::Int8Activations> int8Activations;
   // Whether 16-bit projections load as Q8_0. It changes the weights' manifest, and so the persistent cache's directory.
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // --control-vector: the control vector the target runs, which names the
+  // persistent caches it computes; no file for none.
+  model::ControlVectorOptions controlVector;
   // A benchmark reuses the first round's split, so that rounds repeat one another.
   AneFfnSetting aneFfn;
   // The context the server's first engine served, which a relaunched engine should serve again; zero for a first start.
