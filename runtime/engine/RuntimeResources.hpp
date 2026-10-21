@@ -65,6 +65,10 @@ struct RuntimeCacheIdentity {
   // every cached page and state was computed at.
   std::string_view cachedStates = "int8";
   ops::Int8Activations activations = ops::Int8Activations::On;
+  // What the target's control vector does (model::ControlVector::sha256),
+  // which every state and KV page it computed went through; empty without
+  // one.
+  std::string controlVectorSha256;
 };
 
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
@@ -187,6 +191,9 @@ struct RuntimeResourcesConfig {
   // the planned geometry and the load all take, and so the weights' manifest
   // and the persistent cache's namespace.
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // --control-vector: the control vector the target runs, which names the
+  // persistent caches it computes; no file for none.
+  model::ControlVectorOptions controlVector;
   // The prefill FFN's Neural Engine split (startAneFfn): off with
   // --disable-ane, and a benchmark round runs the split of the first so that
   // rounds repeat one another.

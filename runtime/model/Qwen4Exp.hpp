@@ -21,6 +21,7 @@
 
 #include "LayerLoop.hpp"
 #include "Qwen4Loop.hpp"
+#include "ControlVector.hpp"
 #include "QwenHybridLayout.hpp"
 #include "QwenTarget.hpp"
 #include "QwenTargetFiles.hpp"
@@ -331,6 +332,9 @@ struct Qwen4ExpWeights final : QwenTargetWeightsBase {
   Qwen4PleHash pleHash;
   // A looped layout's adapter (model/Qwen4Loop.hpp).
   std::optional<Qwen4LoopWeights> loop;
+  // The control vector on its hyper-connection streams (--control-vector), if
+  // any.
+  std::optional<ControlVector> controlVector;
 };
 
 // With a looped layout, its adapter's weights too, from `adapter`.

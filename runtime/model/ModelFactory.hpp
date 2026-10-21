@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/Vision.hpp"
+#include "ControlVector.hpp"
 #include "DFlashDraft.hpp"
 #include "ExpertChunkLayout.hpp"
 #include "GgufImage.hpp"
@@ -50,6 +51,9 @@ using TargetWeights =
 // says (gguf::float16Planes, --weights). A streamed table reads its rows as
 // tableFileCache asks of its format on this Mac (tableFileCacheOf,
 // SparseRowStoreOptions::fileCache, --ple-file-cache).
+// With controlVector, a target that steers its residual by one
+// (model/ControlVector.hpp, --control-vector: Qwen3.8-Flash-Next) loads it
+// with its weights; another refuses it.
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
   TableFileCache tableFileCache = TableFileCache::Auto;
@@ -58,6 +62,7 @@ struct ModelLoadOptions final {
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  ControlVectorOptions controlVector;
 };
 
 struct LoadedModel final {
@@ -103,6 +108,17 @@ struct LoadedModel final {
   // The store a streamed table is read through, or null.
   [[nodiscard]] SparseRowStore *streamedTable() const noexcept {
     return std::visit([](const auto &weights) -> SparseRowStore * { return weights.streamedTable.get(); }, target);
+  }
+  // The control vector the target runs, or null.
+  [[nodiscard]] const ControlVector *controlVector() const noexcept {
+    return std::visit(
+        [](const auto &weights) -> const ControlVector * {
+          if constexpr (requires { weights.controlVector; })
+            return weights.controlVector ? &*weights.controlVector : nullptr;
+          else
+            return nullptr;
+        },
+        target);
   }
   [[nodiscard]] std::span<const WeightFileRecord> targetFiles() const noexcept {
     return std::visit([](const auto &weights) ->
