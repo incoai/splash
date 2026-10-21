@@ -155,7 +155,8 @@ void printUsage(std::string_view executable) {
       " [--ple-memory BYTES|auto|off]"
       " [--expert-memory BYTES|auto|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
-      " [--max-concurrent-requests REQUESTS]");
+      " [--max-concurrent-requests REQUESTS] [--control-vector FILE] [--control-vector-scale SCALE]"
+      " [--control-vector-layer-range FIRST-LAST] [--control-vector-mode add|project]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT");
@@ -244,6 +245,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.lanes = arguments.lanes;
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;
+  config.resources.controlVector = arguments.controlVector;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.decodeShare = arguments.decodeShare;
   return config;
