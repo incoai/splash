@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ControlVector.hpp"
 #include "Model.hpp"
 #include "QwenHybridLayout.hpp"
 #include "RopeScaling.hpp"
@@ -70,6 +71,12 @@ struct QwenTargetWeightsBase {
   std::string manifestFingerprintSha256;
   std::shared_ptr<ExpertStore> experts;
   std::shared_ptr<SparseRowStore> streamedTable;
+  // The control vector on the target's residual after each steered layer's
+  // FFN (--control-vector, model/ControlVector.hpp), if any; a target whose
+  // GGUF inputs a Prism rotation rotated cannot run one, its residual not
+  // the vector's space.
+  std::optional<ControlVector> controlVector;
+  bool inputsRotated = false;
 };
 
 template <class Layout, class Layer> struct QwenTargetWeights final : QwenTargetWeightsBase {
@@ -402,7 +409,8 @@ template <class Weights>
 }
 
 // The target the runtime drives. It holds the blocks that every Qwen target shares; each family composes them into
-// its layers and residual, and keeps any scratch and inputs of its own.
+// its layers and residual, and keeps any scratch and inputs of its own. A control vector's steer of a residual
+// (addResidualSteer) is one of these blocks.
 class QwenTarget {
 public:
   QwenTarget(const QwenTarget &) = delete;
@@ -663,6 +671,13 @@ protected:
   void addReadRows(const PrefillStep &step, const metal::MetalBuffer &compact, const metal::MetalBuffer &output) const;
   // `rows` are what the family's drafts read of layer `id`: its output, its input or the next layer's mix.
   void addDraftCapture(const PrefillStep &step, uint32_t id, metal::MetalBuffer rows) const;
+  // The target's control vector (QwenTargetWeightsBase::controlVector) after
+  // layer `index`, where it steers it: on `rows` rows of `residual`, the
+  // layer's output of one row of hiddenSize values its FFN has just written,
+  // before the draft's capture, so the DFlash2 draft reads the outputs the
+  // target runs on. Nothing without a vector or for a layer it leaves alone.
+  void addResidualSteer(metal::CommandGraph &graph, metal::MetalBuffer residual, uint32_t index,
+                        uint32_t rows) const;
   // Calls capture(slot, source row, destination row, rows).
   template <class Capture> void forEachPrefillCapture(const PrefillStep &step, uint32_t index, Capture capture) const {
     if (const auto slot = geometry_.captureSlot(index))

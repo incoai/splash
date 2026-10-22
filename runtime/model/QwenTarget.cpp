@@ -9,6 +9,7 @@
 #include "ops/LogitFinish.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
+#include "ops/ResidualSteer.hpp"
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
@@ -522,6 +523,15 @@ void QwenTarget::addDraftCapture(const PrefillStep &step, uint32_t id, metal::Me
   });
 }
 
+void QwenTarget::addResidualSteer(metal::CommandGraph &graph, metal::MetalBuffer residual, uint32_t index,
+                                  uint32_t rows) const {
+  const std::optional<ControlVector> &vector = weightsBase_.controlVector;
+  if (!vector || !vector->steers(index)) return;
+  ops::addResidualSteer(graph, std::move(residual), vector->directions,
+                        {index, vector->mode == ControlVectorMode::Project, vector->scale}, geometry_.hiddenSize,
+                        rows);
+}
+
 namespace {
 
 // Where a mixer's output projection writes the sum of its output and the layer's input rows.
@@ -590,6 +600,7 @@ private:
   void addPrefillLayerEnd(PrefillStep &step, uint32_t index) const {
     const QwenTargetPrefillBuffers &b = step.buffers;
     addReadRows(step, b.hidden[index & 1], b.hidden[(index & 1) ^ 1]);
+    addResidualSteer(step.graph, b.hidden[(index & 1) ^ 1], index, step.rows);
     addDraftCapture(step, index, b.hidden[(index & 1) ^ 1]);
   }
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const {
