@@ -505,7 +505,11 @@ event, `predicted_ms` the first token event to the match, and the wall time
 and `ttft_ms` start at submission; it carries no `draft_n`, `draft_n_accepted`
 or `metrics.speculation`, and `metrics.cache.deduplicated_tokens` is 0. The
 request log and native queue timing ([status, readiness and
-metrics](#status-readiness-and-metrics)) take the engine's figures for it.
+metrics](#status-readiness-and-metrics)) take the engine's figures for it. Its
+`--queue-size` slot stays held until the engine has stopped the request, up to
+one decode step after the response, so the slots count what the engine still
+runs: while every slot is held, a request arriving in that time gets the 503
+`frontend_overloaded` of a full queue before its body is read; retry it.
 
 ## Tool calls
 

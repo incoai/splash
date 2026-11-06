@@ -1784,6 +1784,36 @@ class NativeBackendRetryTests(unittest.TestCase):
             ],
         )
 
+    def test_a_held_slot_frees_as_the_engine_fails_under_a_stopped_call(self):
+        job = make_job(stop_sequences=("7",))
+        call = self.stopped_before_its_engine_fails(job)
+        released = []
+        self.assertTrue(
+            self.transport.release_after_drain(job, lambda: released.append(job))
+        )
+        self.native.fail()
+        call.complete(error=runtime.EngineUnhealthy("native protocol reached EOF"))
+        self.wait_until(lambda: released)
+        self.relaunch()
+        self.assertEqual((released, len(self.native.calls)), ([job], 1))
+
+    def test_a_reruns_held_slot_frees_once_the_rerun_drains(self):
+        job = make_job(stop_sequences=("8",))
+        self.failed_before_its_first_token(job)
+        self.relaunch()
+        call = self.native.calls[1]
+        call.emit(wire.StartEvent(call.request_id, 0, 0))
+        call.emit(wire.TokensEvent(call.request_id, 0, (7, 8, 9)))
+        self.assertEqual(self.events_to_terminal(job)[-1][0], "done")
+        released = []
+        self.assertTrue(
+            self.transport.release_after_drain(job, lambda: released.append(job))
+        )
+        held_before_completion = list(released)
+        call.complete(result=success_result(call, tokens=(7, 8, 9)))
+        self.wait_until(lambda: released)
+        self.assertEqual((held_before_completion, released), ([], [job]))
+
 
 class ScriptedStreamer:
     """A CallbackStreamer stand-in whose stops follow `script`: a stop
@@ -1903,6 +1933,46 @@ class NativeBackendEarlyDoneTests(unittest.TestCase):
         self.assertEqual(record["metrics"]["speculation"]["drafted_tokens"], 3)
         self.assertEqual(record["metrics"]["request_latency"]["wall_ms"], 4.0)
 
+    def test_release_after_drain_runs_once_the_stopped_call_ends(self):
+        transport, runtime, _records = self.make_transport()
+        job, call = self.start_stopped_job(transport, runtime)
+        released = []
+
+        self.terminal(job)
+        held = transport.release_after_drain(job, lambda: released.append(job))
+        held_before_completion = list(released)
+        call.complete(result=success_result(call, tokens=(7, 8, 9)))
+        self.drain_finalizer(transport)
+
+        self.assertTrue(held)
+        self.assertEqual(held_before_completion, [])
+        self.assertEqual(released, [job])
+        # Once the call has ended, the caller releases.
+        self.assertFalse(transport.release_after_drain(job, released.clear))
+
+    def test_release_after_drain_leaves_a_request_without_early_done(self):
+        transport, runtime, _records = self.make_transport()
+        job = make_job()
+        transport.submit(job)
+        call = runtime.calls[0]
+        call.emit(wire.StartEvent(call.request_id, 2, 2))
+
+        self.assertFalse(transport.release_after_drain(job, lambda: None))
+
+    def test_close_runs_a_held_release(self):
+        runtime = DrivenRuntime(complete_on_close=False)
+        transport, runtime, _records = self.make_transport(runtime)
+        job, _call = self.start_stopped_job(transport, runtime)
+        released = []
+
+        self.terminal(job)
+        self.assertTrue(
+            transport.release_after_drain(job, lambda: released.append(job))
+        )
+        transport.close()
+
+        self.assertEqual(released, [job])
+
     def test_constrained_stop_match_waits_for_native_completion(self):
         constraint = FakeConstraint()
         transport, runtime, _records = self.make_transport()
@@ -1931,6 +2001,31 @@ class NativeBackendEarlyDoneTests(unittest.TestCase):
         self.assertEqual(self.queued_terminals(job), [])
         (record,) = self.final_records(records)
         self.assertEqual(record["outcome"], "error")
+
+    def test_a_drain_waits_for_a_stopped_call_and_runs_its_held_release(self):
+        # An early done's request has started, so a drain lets its call end
+        # rather than cancelling it; the drain ends, and the held slot frees,
+        # once the call has drained.
+        transport, runtime, _records = self.make_transport()
+        job, call = self.start_stopped_job(transport, runtime)
+        released = []
+        self.assertEqual(self.terminal(job)[0], "done")
+        self.assertTrue(
+            transport.release_after_drain(job, lambda: released.append(job))
+        )
+        left = []
+        drainer = threading.Thread(target=lambda: left.append(transport.drain(2.0)))
+        drainer.start()
+        drainer.join(0.05)
+
+        self.assertTrue(drainer.is_alive())
+        self.assertEqual((runtime.cancel_count, released), (0, []))
+        call.complete(result=success_result(call, tokens=(7, 8, 9)))
+        drainer.join(1.0)
+        self.drain_finalizer(transport)
+
+        self.assertEqual((left, released), ([0], [job]))
+        self.assertEqual(self.queued_terminals(job), [])
 
     def test_close_after_early_done_sends_no_second_terminal(self):
         runtime = DrivenRuntime(complete_on_close=False)
