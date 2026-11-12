@@ -26,7 +26,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import assembly, families, gguf, hub, models
+from . import assembly, families, gguf, hub, models, video
 
 # The tokenizer files an MLX target may supply, linked when present, from
 # its root or, where only it holds a tokenizer.json, from TOKENIZER_COMPAT.
@@ -943,12 +943,19 @@ def prepare(selection):
         installation=selection.link,
         installed=installed_commit,
     )
-    if installed_commit is None:
+    # MiniMax-H3's :VARIANT names a recipe, and video.prepare words what a
+    # cached source lacks.
+    if installed_commit is None and not video.is_source(target.files):
         target = _cached_holding(selection, target)
     if installed is None and "manifest.json" in target.files:
         with hub.as_model_errors(f"cannot install {selection.model}"):
             manifest = models.read_json(target.file("manifest.json"))
         models.refuse_package(selection.model, manifest)
+    if (
+        video.is_source(target.files)
+        or (installed or {}).get("target_format") == families.H3.target_format
+    ):
+        return video.prepare(selection, target, installed)
     if installed is not None and target.revision == installed_commit:
         return _start_installed(selection, target, installed)
     return _install_commit(selection, target, installed)
@@ -1470,14 +1477,16 @@ def bring_records_current(models_root, first=None):
                 assembly.collect_garbage(models_root)
 
 
-def publish(models_root, link, record, files, *, keep_tower=False):
+def publish(models_root, link, record, files, derive=None, *, keep_tower=False):
     """Publish the assembly of record and files (assembly path -> source
     file) at link, a selection link under models_root, and return it, or
     with keep_tower the assembly link names where that has the commit's
     tower. A file the assembly it replaces records, unchanged since, is not
     read again for its digest (assembly.file_record); any other is read
     before the installation lock is taken, which other installations and
-    starting servers wait for, and its record is taken again under the lock."""
+    starting servers wait for, and its record is taken again under the lock.
+    derive() gives, under the lock, more such files: a derived entry's,
+    which it publishes (assembly.converted)."""
     models_root.mkdir(parents=True, exist_ok=True)
     # One record per linked file, however many assembly paths link it.
     records = _file_records(assembly.recorded(link), set(files.values()))
@@ -1504,6 +1513,9 @@ def publish(models_root, link, record, files, *, keep_tower=False):
             )
             files = files | derived
             records |= _file_records(previous, derived.values())
+        if derived_files := derive and derive():
+            files = files | derived_files
+            records |= _file_records(previous, derived_files.values())
         record["quantizable_weights"] = _weights_auto_changes(
             record["target_format"], files
         )
