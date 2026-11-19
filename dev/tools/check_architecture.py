@@ -390,8 +390,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # that creates the decode pipelines of the lane counts memory kept from their
 # warmup, with no step run, so that such a count's first cycle compiles
 # nothing while its requests wait (Bootstrap.mm, RuntimeModel::
-# prepareDecodeBatch).
-ENGINE_LINE_BUDGET = 35_122
+# prepareDecodeBatch). 35,135 adds 13 for an engine whose weights are
+# released, which gives back its cache as well: each control pass is then the
+# host's pass for the whole cache, certain reuse too
+# (MemoryGovernor::setReleased).
+ENGINE_LINE_BUDGET = 35_135
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
