@@ -674,6 +674,7 @@ class LauncherTests(unittest.TestCase):
             "--draft-model",
             "--draft-revision",
             "--mmproj",
+            "--lora",
             "--chat-template-file",
             "--reasoning-effort",
             "--ple-file-cache",
