@@ -362,7 +362,10 @@ When the idle release passes without a request, the memory control between
 commands has the engine release the images' memory (`Engine::releaseIdleWeights`,
 `WeightResidency`, `WeightImages::release`): their buffers are freed, the
 weights' views stay the same handles, and a command that binds released memory
-fails (`MetalBackend::releaseMemory`). The next request waits while the same
+fails (`MetalBackend::releaseMemory`). While it then holds no request, the
+engine gives back its prefix cache as well, written to the SSD cache first
+where that cache takes the writes ([memory rules](#memory-rules)). The next
+request waits while the same
 writers write the images again (`WeightImages::restore`), the engine taking back
 an image per tick and writing it on a thread of its own, so that the loop keeps
 answering status and cancellations however long an image takes: Flash-Next's
@@ -408,7 +411,7 @@ between commands, releases the weights when it holds no request and no restore
 is under way, then answers with its status document
 (`NativeRuntime::handleRelease`). Nothing else changes: the next request
 restores the weights as after the idle release (`Weights restored in N s`), the
-prefix cache and the other caches stay as they are, and `--idle-release off`
+cache is given back as after it (who takes what, below), and `--idle-release off`
 does not stop it, so a host that shares the Mac with other memory-heavy work can
 take the weights' memory back on demand instead of on a timer. The server
 answers `200` when the document says the weights are released and not being
@@ -2121,10 +2124,10 @@ Qwen3.8-Flash-Next decode cycle (about 49 command buffers) took 10%, 37%, 2.7x
 and 5.8x longer (M5 Max with 36 GB, macOS 27), while resident models, one
 command buffer a cycle, paid nothing. A command makes resident only the memory
 it uses, on the encoders that use it. `--idle-release off` keeps every buffer
-wired, and the weight images allocated unless an
+wired, and the weight images and the prefix cache allocated unless an
 [explicit release](#explicit-weights-release) gives them back, while the engine
-runs; KV extents return only through the reclaims below, memory pressure among
-them. Memory returns to macOS when the engine releases it, never because macOS
+runs; KV extents return only through the reclaims below, memory pressure and a
+released engine's control passes among them. Memory returns to macOS when the engine releases it, never because macOS
 compressed or dropped an idle buffer. macOS page cache, driver allocations and
 other applications still affect memory pressure and swap.
 
@@ -2177,7 +2180,8 @@ allocates the runway, the extents of the first 64 pages, which startup warmup
 holds and runs on; nothing but the pool allocates or releases an extent. An
 extent whose last page is free stays allocated until a reclaim releases it, at
 once and only between commands: memory pressure, an admission the budget denies,
-the publication of a replay point in use or a junction, or startup cleanup.
+a released engine's control pass, the publication of a replay point in use or a
+junction, or startup cleanup.
 Kernels reach a page through the GPU address in its request's page table, so no
 command binds KV; each table names the extents of its pages, which the encoders
 that bind it make resident (`PageStorage::writeEntries`). The host reaches the same memory
@@ -2388,6 +2392,7 @@ every source of units reads (`MemoryLedger::Order`, `Cache::walkFor`):
 | `Optional` of the engine's own, of no request | no | no | no | no | no | no | no | no | no | no |
 | `Growth` | yes | no | no | no | no | no | no | no | no | no |
 | `Host` with a deficit | yes | yes | yes | no | every lane's under warning pressure; none at normal | no | while a start it refused waits | while a start it refused waits | no | no |
+| `Host` of a released engine | yes | yes | yes | no | none: no lane runs | no | yes | yes | no | no |
 | `Host` under critical pressure | yes | no | yes | no | every lane's | yes | yes | yes | yes | first |
 | A need the host refused | in place | no | yes | no | its own, in place | no | as its class | as its class | no | no |
 
@@ -2416,7 +2421,13 @@ and the host's pass, queued chains made sessions arriving together take turns
 (#758). The host's own pass takes certain reuse only while a start it refused
 waits, or at critical pressure: a pass for its margin alone, which other
 applications' growth asks for, keeps it with the SSD cache or without, so an
-idle conversation's next turn finds it in RAM. Every state a reclaim takes
+idle conversation's next turn finds it in RAM. An engine whose weights are
+released, by the idle release or `POST /v1/memory/release`, keeps nothing for
+that turn, which waits longer for its weights than a restore from the SSD cache
+takes (8.5 s for Qwen3.8-27B at Q8_0): while it holds no request, each control
+pass is the host's pass for the whole cache, certain reuse too
+(`MemoryGovernor::setReleased`), repeated as its writes land, so an idle engine
+gives back its cache as well as its weights. Every state a reclaim takes
 from RAM, but a reply's opportunistic state
 (below), is written to the SSD cache first while the tier takes the write, with
 the KV it restores through, so a resume point or a queued chain that goes keeps
