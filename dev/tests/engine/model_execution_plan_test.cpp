@@ -571,6 +571,10 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // Inkling-2-Mini and none on the 27B than at 64 rows. Flash-Next's decode
 // arena, whose context reaches sharded block selection (past 128K tokens),
 // holds its selection scratch: 131,104 B a row, 8.4 MB at four lanes' 64 rows.
+// holds 32 grouped rows more past the routes than the 32-row tiles' (160 KiB). The decode figure is this tree's: the 256-thread vocabulary bracket
+// (ExecutionGeometry.h, Apple8's pipeline width) leaves its sampling rows 96 KiB
+// under the 1,024-thread one's, on every family; an upstream tree pins the
+// larger figures.
 void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loaded, std::array<uint64_t, 2> decode,
                                std::array<uint64_t, 3> prefill) {
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
@@ -1088,14 +1092,16 @@ int main() {
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     // Decode arenas: a layer's transient tensors share one region by phase (TargetArena), and the draft
     // selector's partial ids and values are sized for its most shards (32), two buffers of four lanes' 28 positions.
-    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {443'400'192, 424'673'280},
+    // This tree reads 98,304 bytes under upstream's decode figures on every family: its 256-thread
+    // vocabulary bracket (ExecutionGeometry.h, Apple8's pipeline width) leaves the sampling rows 96 KiB lower.
+    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {443'301'888, 424'574'976},
                               {517'390'336, 498'663'424, 498'663'424});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {270'172'160, 263'553'024},
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {270'073'856, 263'454'720},
                               {320'421'888, 307'544'064, 307'380'224});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {404'946'944, 397'017'088}, {815'464'448, 799'080'448, 799'080'448});
+                              {404'848'640, 396'918'784}, {815'464'448, 799'080'448, 799'080'448});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {183'156'736, 179'830'784}, {598'278'144, 590'446'592, 590'233'600});
+                              {183'058'432, 179'732'480}, {598'278'144, 590'446'592, 590'233'600});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());

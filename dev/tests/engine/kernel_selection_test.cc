@@ -39,6 +39,7 @@
 #include "ops/LaneRows.hpp"
 #include "ops/MessageGate.hpp"
 #include "ops/RelativeAttention.hpp"
+#include "ops/RoPE.hpp"
 
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
@@ -57,6 +58,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -1144,7 +1146,7 @@ Int8Paths int8ActivationsOff(const std::string &name, const ExecutionPlans &on, 
 
 // Every device's plans with int8 activations off (int8ActivationsOff): with
 // them on every Apple10 and Apple11 device runs all three int8-activation
-// paths and no Apple9 device any.
+// paths, and no Apple9 device any.
 void int8ActivationsOff() {
   for (const auto [family, cores] : kDevices) {
     const std::string name = std::to_string(family) + "," + std::to_string(cores);
@@ -1152,7 +1154,8 @@ void int8ActivationsOff() {
         off(device(family, cores), Int8Activations::Off);
     const Int8Paths paths = int8ActivationsOff(name, on, off);
     const bool int8 = family >= 10;
-    if ((paths.prefillTile > 0) != int8 || (paths.decode > 0) != int8 || (paths.queries > 0) != int8)
+    if ((paths.prefillTile > 0) != int8 || (paths.decode > 0) != int8 ||
+        (paths.queries > 0) != int8)
       throw std::runtime_error(name + ": with int8 activations on, " + std::to_string(paths.prefillTile) +
                                " prefill, " + std::to_string(paths.decode) + " decode and " +
                                std::to_string(paths.queries) + " attention plans run int8 activations");
@@ -1521,6 +1524,25 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
 
 // ---- Golden file ----------------------------------------------------------
 
+void ropeSelections() {
+  for (const auto [family, cores] : kDevices) {
+    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    const bool precise = plans.calibration().preciseRope;
+    const std::string suffix = family < 9 ? "_precise" : "";
+    const auto check = [&](std::string_view selected, const char *upstream) {
+      test::require(selected == upstream + suffix,
+                    "Apple" + std::to_string(family) + " selected " + std::string(selected) + " for " + upstream);
+    };
+    check(RoPE::tablePipeline(SPLASH_TARGET_ROPE_PAIRS, false, precise), "rope_build_tables");
+    check(RoPE::tablePipeline(64, false, precise), "rope_build_tables_p64");
+    check(RoPE::tablePipeline(SPLASH_TARGET_ROPE_PAIRS, true, precise), "rope_build_tree_tables");
+    check(RoPE::tablePipeline(64, true, precise), "rope_build_tree_tables_p64");
+    check(RoPE::draftRangePipeline(precise), "rope_build_draft_range_tables");
+    check(BlockIndexer::poolPipeline(false, precise), "block_indexer_pool");
+    check(BlockIndexer::poolPipeline(true, precise), "block_indexer_pool_tree");
+  }
+}
+
 Golden selections(bool dump, Pipelines *library) {
   Golden golden(dump);
   for (const auto [family, cores] : kDevices) {
@@ -1628,6 +1650,8 @@ int main(int argc, char **argv) {
       throw std::runtime_error(std::to_string(differ.size()) + " of " + std::to_string(computed.groups().size()) +
                                " selection groups differ from the golden");
     }
+    ropeSelections();
+    std::cout << "PASS kernel selection: only Apple7/8 select the precise RoPE pipelines\n";
     int8ActivationsOff();
     std::cout << "PASS kernel selection: " << computed.groups().size() << " groups of " << std::size(kDevices)
               << " devices match the golden; with int8 activations off every plan is its plan in bf16 activations\n";

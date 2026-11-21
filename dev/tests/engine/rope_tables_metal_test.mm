@@ -11,6 +11,7 @@
 #include "metal/MetalBackend.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/RopeScaling.hpp"
+#include "ops/KernelCalibration.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/RoPE.hpp"
 
@@ -117,6 +118,7 @@ constexpr uint32_t kCanary = 0xa5a5a5a5U;
 // rope_build_tables over every row's position, bit for bit, and leave the
 // canaries.
 void checkTreeTables(metal::MetalBackend &backend, const RotaryLayout &rotary) {
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).preciseRope;
   constexpr uint32_t kCap = SPLASH_TARGET_VERIFY_ROWS, kSteps = 160;
   std::mt19937 random(rotary.pairs * 977 + static_cast<uint32_t>(rotary.scaling.factor * 10));
   std::uniform_int_distribution<uint32_t> anchors(0, 131071 - kCap);
@@ -168,7 +170,8 @@ void checkTreeTables(metal::MetalBackend &backend, const RotaryLayout &rotary) {
     held.push_back(upload<SplashTreeRow>(backend, step.tree));
     ops::RoPE::addTreeTables(graph, held[held.size() - 2], held.back(), step.anchors, inverse,
                              backend.view(cosine, row * rowBytes, bound * rowBytes),
-                             backend.view(sine, row * rowBytes, bound * rowBytes), step.rows, scale, rotary.pairs);
+                             backend.view(sine, row * rowBytes, bound * rowBytes), step.rows, scale, precise,
+                             rotary.pairs);
     row += bound;
   }
   // The reference: rope_build_tables over every row's position, its three
@@ -181,7 +184,17 @@ void checkTreeTables(metal::MetalBackend &backend, const RotaryLayout &rotary) {
                            referenceSine = test::sharedBuffer(backend, uint64_t{rows} * rowBytes);
   const metal::MetalBuffer draft = test::sharedBuffer(backend, 4);
   ops::RoPE::addTables(graph, targetPositions, draft, inverse, draft, referenceCosine, referenceSine, draft, draft,
-                       {.target_rows = rows, .draft_rows = 0, .target_scale = scale}, rows, rotary.pairs);
+                       {.target_rows = rows, .draft_rows = 0, .target_scale = scale}, rows, precise, rotary.pairs);
+  std::string treePipeline = rotary.pairs == 64 ? "rope_build_tree_tables_p64" : "rope_build_tree_tables";
+  std::string listedPipeline = rotary.pairs == 64 ? "rope_build_tables_p64" : "rope_build_tables";
+  if (precise) {
+    treePipeline += "_precise";
+    listedPipeline += "_precise";
+  }
+  require(graph.dispatches().size() == steps.size() + 1, "the RoPE table builders emitted extra dispatches");
+  for (size_t index = 0; index < steps.size(); ++index)
+    require(graph.dispatches()[index].pipelineName == treePipeline, "unexpected tree RoPE pipeline");
+  require(graph.dispatches().back().pipelineName == listedPipeline, "unexpected listed RoPE pipeline");
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
 
   const auto *treeCosine = static_cast<const uint32_t *>(cosine.contents());
@@ -222,6 +235,7 @@ void checkTreeTables(metal::MetalBackend &backend, const RotaryLayout &rotary) {
 // other lanes' rows are their positions' as ever.
 void checkLayoutPastRows(metal::MetalBackend &backend) {
   constexpr uint32_t kPairs = SPLASH_TARGET_ROPE_PAIRS;
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).preciseRope;
   Step step = stepOf({{100, chain(4)}, {200, branching(6)}}, 8);
   step.layout[1].rows = 7;
   std::vector<float> frequencies(kPairs);
@@ -233,7 +247,7 @@ void checkLayoutPastRows(metal::MetalBackend &backend) {
   std::memset(sine.contents(), 0xa5, tableBytes);
   metal::CommandGraph graph;
   ops::RoPE::addTreeTables(graph, upload<ops::LaneRows>(backend, step.layout), upload<SplashTreeRow>(backend, step.tree),
-                           step.anchors, inverse, cosine, sine, step.rows, 1.0F);
+                           step.anchors, inverse, cosine, sine, step.rows, 1.0F, precise);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   const auto *values = static_cast<const uint32_t *>(cosine.contents());
   for (uint32_t row = 0; row < 16; ++row)
@@ -248,6 +262,7 @@ void checkLayoutPastRows(metal::MetalBackend &backend) {
 // target buffer, the draft's rows as a build of both kinds holds them.
 void checkDraftOnly(metal::MetalBackend &backend) {
   constexpr uint32_t kRows = 64;
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).preciseRope;
   std::vector<float> draftFrequencies(SPLASH_DRAFT_ROPE_PAIRS), targetFrequencies(SPLASH_TARGET_ROPE_PAIRS);
   for (uint32_t pair = 0; pair < SPLASH_DRAFT_ROPE_PAIRS; ++pair)
     draftFrequencies[pair] = std::pow(1.0e6F, -float(pair) / SPLASH_DRAFT_ROPE_PAIRS);
@@ -268,9 +283,11 @@ void checkDraftOnly(metal::MetalBackend &backend) {
     for (metal::MetalBuffer &table : *tables) table = test::sharedBuffer(backend, std::max(draftBytes, targetBytes));
   metal::CommandGraph graph;
   ops::RoPE::addTables(graph, target, draft, targetInverse, draftInverse, both[0], both[1], both[2], both[3],
-                       {.target_rows = kRows, .draft_rows = kRows, .target_scale = 1.0F}, kRows);
+                       {.target_rows = kRows, .draft_rows = kRows, .target_scale = 1.0F}, kRows, precise);
   ops::RoPE::addTables(graph, {}, draft, {}, draftInverse, {}, {}, alone[2], alone[3],
-                       {.target_rows = 0, .draft_rows = kRows, .target_scale = 1.0F}, kRows);
+                       {.target_rows = 0, .draft_rows = kRows, .target_scale = 1.0F}, kRows, precise, 0);
+  require(graph.dispatches().size() == 2 && graph.dispatches()[0].pipelineName == graph.dispatches()[1].pipelineName,
+          "draft-only RoPE must use the default table width");
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   for (uint32_t table : {2U, 3U})
     require(std::memcmp(both[table].contents(), alone[table].contents(), draftBytes) == 0,
@@ -278,7 +295,7 @@ void checkDraftOnly(metal::MetalBackend &backend) {
   metal::CommandGraph refused;
   rejects([&] {
     ops::RoPE::addTables(refused, {}, draft, {}, draftInverse, {}, {}, alone[2], alone[3],
-                         {.target_rows = 0, .draft_rows = 0, .target_scale = 1.0F}, kRows);
+                         {.target_rows = 0, .draft_rows = 0, .target_scale = 1.0F}, kRows, precise);
   }, "invalid RoPE table row count", "a RoPE table build of no rows was accepted");
   require(refused.empty(), "a RoPE table build of no rows encoded a dispatch");
   std::cout << "RoPE draft rows alone PASS\n";
@@ -289,6 +306,7 @@ void checkDraftOnly(metal::MetalBackend &backend) {
 void checkTreeTableBounds(metal::MetalBackend &backend) {
   constexpr ops::StepRows kStep{3, 29, 16};
   constexpr std::array<uint32_t, 3> kAnchors{0, 5, 9};
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).preciseRope;
   for (const uint32_t pairs : {SPLASH_TARGET_ROPE_PAIRS, 64U}) {
     const uint64_t table = uint64_t{kStep.rows} * pairs * 4;
     test::requireExtents(backend,
@@ -300,13 +318,13 @@ void checkTreeTableBounds(metal::MetalBackend &backend) {
                              {4, table, 4, "target RoPE sine"}},
                          [&](metal::CommandGraph &graph, const std::vector<metal::MetalBuffer> &b) {
                            ops::RoPE::addTreeTables(graph, b[0], b[1], kAnchors, b[2], b[3], b[4], kStep, 1.0F,
-                                                    pairs);
+                                                    precise, pairs);
                          });
   }
   const metal::MetalBuffer any = test::sharedBuffer(backend, 1 << 16);
   metal::CommandGraph refused;
   const auto add = [&](std::span<const uint32_t> anchors, ops::StepRows step, float scale, uint32_t pairs) {
-    ops::RoPE::addTreeTables(refused, any, any, anchors, any, any, any, step, scale, pairs);
+    ops::RoPE::addTreeTables(refused, any, any, anchors, any, any, any, step, scale, precise, pairs);
   };
   rejects([&] { add(std::span(kAnchors).first(2), kStep, 1.0F, 32); }, "an anchor a lane",
           "a step's tree tables took fewer anchors than lanes");

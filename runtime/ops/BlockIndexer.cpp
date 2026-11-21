@@ -96,7 +96,7 @@ void BlockIndexer::addProjectKeys(metal::CommandGraph &graph, metal::MetalBuffer
 
 void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBlocks &blocks,
                            const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
-                           const IndexerSequence &sequence) {
+                           const IndexerSequence &sequence, bool precise) {
   BlockIndexerSequenceParams params = sequenceParams(sequence);
   if (!(ropeScale > 0.0F)) throw std::invalid_argument("invalid indexer RoPE scale");
   // A sequence's rows complete at most the blocks its last row ends, the
@@ -110,7 +110,7 @@ void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBloc
   requireBytes(blocks.keys, uint64_t{sequence.rows} * kKeyBytes, "indexer keys");
   params.blocks = blocks.count;
   params.rope_scale = ropeScale;
-  graph.add("block_indexer_pool",
+  graph.add(poolPipeline(false, precise),
             {blocks.records, blocks.keys, blocks.pending, keyNorm.buffer, std::move(inverseFrequencies),
              sequence.indexTable},
             params, {blocks.count, 1, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
@@ -145,7 +145,7 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
 
 void BlockIndexer::addTreePool(metal::CommandGraph &graph, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
                                const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
-                               const IndexerTreeRows &rows) {
+                               const IndexerTreeRows &rows, bool precise) {
   BlockIndexerTreeParams params = treeParams(rows);
   if (blocks.counts.size() != params.lanes || blocks.pending.size() != params.lanes || !blocks.laneRecords)
     throw std::invalid_argument("invalid indexer blocks");
@@ -166,7 +166,7 @@ void BlockIndexer::addTreePool(metal::CommandGraph &graph, const IndexerBlocks &
   requireBytes(blocks.keys, uint64_t{rows.rows} * kKeyBytes, "indexer keys");
   requireBytes(blockKeys, uint64_t{rows.rows} * kKeyBytes, "indexer block keys");
   const auto pending = laneBindings(blocks.pending);
-  graph.add("block_indexer_pool_tree",
+  graph.add(poolPipeline(true, precise),
             {blocks.records, blocks.keys, rows.tree, rows.laneRows, pending[0], pending[1], pending[2], pending[3],
              pending[4], pending[5], pending[6], pending[7], keyNorm.buffer, std::move(inverseFrequencies),
              std::move(blockKeys)},
