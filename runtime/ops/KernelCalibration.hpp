@@ -588,6 +588,10 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
 // 2.46-2.58; the old 4 of 16 rows took 3.07), four lanes over 8K tokens 7-8%
 // faster at 8 splits each than at 2 (8 rows 1.81 ms against 1.95, 16 rows
 // 2.47 against 2.64; 10-core M4).
+// its matrix operations sharing the FP32 pipe, and on an 80-core M3 Ultra
+// 10-13% longer at every history from 2K to 250K tokens (an external
+// measurement of this row, 27B and 35B, prefill and verify). Apple9's larger
+// GPUs share that pipe.
 inline constexpr AttentionCalibration kApple9Attention = [] {
   AttentionCalibration row = kApple10Attention;
   row.int8QueriesFromPages = kNever;
@@ -597,6 +601,18 @@ inline constexpr AttentionCalibration kApple9Attention = [] {
   row.decodeWideThreadgroupsPerFourCores = kNever;
   return row;
 }();
+
+// Apple8 (M2) scores INT8 queries faster than BF16 ones: measured on a
+// 38-core M2 Max, one 27B attention layer, 8 verify rows: 9.30 -> 6.58 ms at
+// 131,072 tokens and 18.41 -> 11.98 at 249,935 (repeat 5, fused graphs), and
+// 1.57x on a 2,048-row prefill chunk at 16,384 tokens (310.7 -> 198.2 ms).
+// Its history reads a split every 128 pages: 6.45 ms against 9.05 for 32 on
+// the same case (29% less), 16 rows 13.18 against 13.70, a 512-row prefill
+// command at 131,072 390.5 against 415.4 (6% less); at 32K a 2,048-row
+// prefill command costs 7% more (422 against 393) and verify stays within
+// noise. INT8 queries stay from 8 pages: 4, 16 and 32 measured within 4% of
+// it at 131,072.
+inline constexpr AttentionCalibration kApple8Attention{.pagesPerSplit = 128, .int8QueriesFromPages = 8};
 
 // On a 10-core M4 one split per 64 pages leaves every case within the A/A
 // spread (0.7%), where one per 32 takes 1.8% more on the 35B's 512-row chunk
@@ -719,8 +735,10 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
   const uint32_t cores = device.plannedGpuCores();
   const GpuClass gpu = device.gpuClass();
   AttentionCalibration attention =
-      gpu != GpuClass::Apple9 ? kApple10Attention
-                              : cores <= kApple9SmallGpuCores ? kApple9SmallAttention : kApple9Attention;
+      gpu == GpuClass::Apple8         ? kApple8Attention
+      : gpu != GpuClass::Apple9       ? kApple10Attention
+      : cores <= kApple9SmallGpuCores ? kApple9SmallAttention
+                                      : kApple9Attention;
   attention.cores = cores;
   attention.memoryBytesPerSecond = device.memoryBytesPerSecond;
   const bool pro = gpu == GpuClass::Apple10 && cores >= kApple10ProGpuCores && cores < kApple10LargeGpuCores;
@@ -729,7 +747,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                                          : kApple10ProMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
-  if (gpu != GpuClass::Apple9)
+  if (gpu == GpuClass::Apple10 || gpu == GpuClass::Apple11)
     return {cores,
             gpu == GpuClass::Apple11            ? kApple11Projection
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection

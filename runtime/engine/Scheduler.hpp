@@ -33,6 +33,10 @@ enum class Phase : uint8_t {
 struct SchedulerConfig final {
   double decodeShare = 0.5;
   double decodeGapMilliseconds = 500.0;
+  // The longest a lone lane's prefill command may take, in milliseconds: macOS
+  // aborts one that holds the display and the engine restarts. Infinite leaves
+  // whole chunks. Finite and positive.
+  double isolatedPrefillMilliseconds = std::numeric_limits<double>::infinity();
   model::CommandLimits limits;
 };
 
@@ -350,7 +354,7 @@ private:
   // max(kFloorRows, CommandLimits::minimumUnitRows), to a chunk; the floor
   // before any command ran; to the leader's prompt's end where the rest
   // would fall below the floor. The pair bound may leave the leader fewer.
-  [[nodiscard]] uint32_t cutRows(const Lane &leader) const;
+  [[nodiscard]] uint32_t cutRows(const Lane &leader, double milliseconds, uint32_t floorRows) const;
   // The resident prefill lanes a plan may serve: those it is not made
   // without and that did not end.
   [[nodiscard]] std::vector<Lane> readyLanes(const PlanInputs &in) const;
