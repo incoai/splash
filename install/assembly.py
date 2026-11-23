@@ -55,6 +55,7 @@ TARGET_FORMATS = {
     "mlx-affine": (set(), {"target", "draft"}),
     "gguf": ({"metadata"}, {"target", "draft"}),
     "h3-video": ({"video"}, {"target", "encoder"}),
+    "h3-image": ({"image"}, {"target", "encoder"}),
 }
 VISION_FORMATS = ("none", "safetensors", "gguf")
 # The entries derived from sources, under the models root: a GGUF's metadata,

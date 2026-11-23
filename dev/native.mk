@@ -60,6 +60,8 @@ TEST_PROTOCOL_ASAN := $(ENGINE_SANITIZER_BUILD)/protocol-asan-ubsan
 TEST_PROTOCOL_TSAN := $(ENGINE_SANITIZER_BUILD)/protocol-tsan
 TEST_VIDEO_PROTOCOL_ASAN := $(ENGINE_SANITIZER_BUILD)/video-protocol-asan-ubsan
 TEST_VIDEO_PROTOCOL_TSAN := $(ENGINE_SANITIZER_BUILD)/video-protocol-tsan
+TEST_IMAGE_PROTOCOL_ASAN := $(ENGINE_SANITIZER_BUILD)/image-protocol-asan-ubsan
+TEST_IMAGE_PROTOCOL_TSAN := $(ENGINE_SANITIZER_BUILD)/image-protocol-tsan
 TEST_ENGINE_ASAN := $(ENGINE_SANITIZER_BUILD)/engine-asan-ubsan
 TEST_ENGINE_TSAN := $(ENGINE_SANITIZER_BUILD)/engine-tsan
 TEST_RAGGED_SCHEDULER_ASAN := $(ENGINE_SANITIZER_BUILD)/ragged-scheduler-asan-ubsan
@@ -145,6 +147,8 @@ TEST_ELASTIC_KV_TEST := $(ENGINE_TEST_BUILD)/elastic-kv-pool
 TEST_PROTOCOL_TEST := $(ENGINE_TEST_BUILD)/protocol
 # The video engine's stream (runtime/video/protocol), on the CPU.
 TEST_VIDEO_PROTOCOL_TEST := $(ENGINE_TEST_BUILD)/video-protocol
+# The image engine's stream (runtime/video/protocol/ImageProtocol), on the CPU.
+TEST_IMAGE_PROTOCOL_TEST := $(ENGINE_TEST_BUILD)/image-protocol
 TEST_NATIVE_LOOP_TEST := $(ENGINE_TEST_BUILD)/native-engine-loop
 TEST_ENGINE_SIM := $(ENGINE_TEST_BUILD)/engine-sim
 TEST_PRESSURE_SERVING := $(ENGINE_TEST_BUILD)/pressure-serving
@@ -193,6 +197,8 @@ TEST_TEXT_ENCODER_TEST := $(ENGINE_TEST_BUILD)/text-encoder
 TEST_VIDEO_SYNTHETIC_TEST := $(ENGINE_TEST_BUILD)/video-synthetic
 # The canvas tiers a request is admitted or refused on, on the CPU (video_canvas_test.mm).
 TEST_VIDEO_CANVAS := $(ENGINE_TEST_BUILD)/video-canvas
+# MiniMax-H3-Image request preparation against the CPU reference's fixture, on the CPU (image_request_test.mm).
+TEST_IMAGE_REQUEST := $(ENGINE_TEST_BUILD)/image-request
 # The production kernels and the synthetic weights' fill (video_synthetic.metal)
 # in one library, which the synthetic forward runs on.
 TEST_VIDEO_SYNTHETIC_AIR := $(ENGINE_TEST_BUILD)/video-synthetic.air
@@ -267,7 +273,7 @@ TEST_DISK_SPACE := $(ENGINE_TEST_BUILD)/disk-space
 TEST_PERSISTENT_CACHE := $(ENGINE_TEST_BUILD)/persistent-cache
 
 TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
-	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VIDEO_CANVAS) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
+	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VIDEO_CANVAS) $(TEST_IMAGE_REQUEST) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
 	$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_LEGACY_WEIGHT_CACHE) $(TEST_VISION_PREPARATION) $(TEST_SAFETENSORS_CHECKPOINT) $(TEST_WEIGHT_SOURCE) $(TEST_OPERATOR_WORKSPACE) \
 	$(TEST_MODEL_CONFIGURATION) $(TEST_FAMILY_VALUES) \
 	$(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) \
@@ -296,6 +302,7 @@ TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READER
 	$(TEST_ELASTIC_KV_TEST) \
 	$(TEST_PROTOCOL_TEST) \
 	$(TEST_VIDEO_PROTOCOL_TEST) \
+	$(TEST_IMAGE_PROTOCOL_TEST) \
 	$(TEST_NATIVE_LOOP_TEST) \
 	$(TEST_ENGINE_SIM) \
 	$(TEST_FD_TRANSPORT_TEST) \
@@ -383,6 +390,7 @@ SANITIZER_CONFIG_TARGETS := $(TEST_SLOT_FILE_ASAN) $(TEST_SLOT_FILE_TSAN) \
 	$(TEST_CACHE_PROPERTY_ASAN) $(TEST_CACHE_PROPERTY_TSAN) \
 	$(TEST_PROTOCOL_ASAN) $(TEST_PROTOCOL_TSAN) \
 	$(TEST_VIDEO_PROTOCOL_ASAN) $(TEST_VIDEO_PROTOCOL_TSAN) \
+	$(TEST_IMAGE_PROTOCOL_ASAN) $(TEST_IMAGE_PROTOCOL_TSAN) \
 	$(TEST_ENGINE_ASAN) $(TEST_ENGINE_TSAN) \
 	$(TEST_RAGGED_SCHEDULER_ASAN) $(TEST_RAGGED_SCHEDULER_TSAN) \
 	$(TEST_MODEL_BOUNDARY_ASAN) $(TEST_MODEL_BOUNDARY_TSAN) \
@@ -451,7 +459,7 @@ $(TEST_WEIGHT_SOURCE) $(TEST_GGUF_FILE) $(TEST_MEMORY_TEST) $(TEST_KV_PAGE_CACHE
 		$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
 		$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) \
 		$(TEST_LEGACY_WEIGHT_CACHE) $(TEST_PERSISTENT_CACHE) $(TEST_ENGINE_CACHE_TEST) $(TEST_CACHE_PROPERTY) \
-		$(TEST_PROTOCOL_TEST) $(TEST_VIDEO_PROTOCOL_TEST) \
+		$(TEST_PROTOCOL_TEST) $(TEST_VIDEO_PROTOCOL_TEST) $(TEST_IMAGE_PROTOCOL_TEST) \
 		$(TEST_FAKE_MEMORY) $(TEST_TIMING_PROFILE) \
 		$(TEST_ENGINE_TEST) $(TEST_FD_TRANSPORT_TEST) $(TEST_ANE_FFN_CALIBRATION) $(TEST_ANE_FFN_BREAKER): | \
 		$(ENGINE_TEST_BUILD)
@@ -658,7 +666,8 @@ $(TEST_VIDEO_SYNTHETIC_TEST): dev/tests/engine/video_synthetic_metal_test.mm \
 		dev/tests/engine/VideoSynthetic.mm dev/tests/engine/VideoSynthetic.hpp \
 		dev/tests/engine/VideoSyntheticABI.h
 $(TEST_VIDEO_CANVAS): dev/tests/engine/video_canvas_test.mm
-$(TEST_VIDEO_SYNTHETIC_TEST) $(TEST_VIDEO_CANVAS): $(VIDEO_LIBRARY) $(ENGINE_LIBRARY) | $(ENGINE_TEST_BUILD)
+$(TEST_IMAGE_REQUEST): dev/tests/engine/image_request_test.mm
+$(TEST_VIDEO_SYNTHETIC_TEST) $(TEST_VIDEO_CANVAS) $(TEST_IMAGE_REQUEST): $(VIDEO_LIBRARY) $(ENGINE_LIBRARY) | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -ffp-contract=off -fobjc-arc $(filter %.mm %.cpp,$^) \
 		$(VIDEO_LIBRARY) $(ENGINE_LIBRARY) $(ENGINE_LINKFLAGS) $(VIDEO_LINKFLAGS) -o $@
 
@@ -767,6 +776,8 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	$(ENGINE_CPU_STEP) $(TEST_SLOT_RECYCLER)
 	$(ENGINE_CPU_STEP) $(TEST_EXPERT_CHUNK_LAYOUT)
 	$(ENGINE_CPU_STEP) $(TEST_VIDEO_CANVAS)
+	$(ENGINE_CPU_STEP) $(TEST_IMAGE_REQUEST) dev/tests/fixtures/h3_image/request.txt
+	$(ENGINE_CPU_STEP) $(TEST_IMAGE_ENGINE_CPU)
 	$(ENGINE_CPU_STEP) $(TEST_VERIFY_BUDGET)
 	$(ENGINE_CPU_STEP) $(TEST_LOOKUP_PROPOSALS) dev/tests/engine/lookup_replay_fixture.txt
 	$(ENGINE_CPU_STEP) $(TEST_CACHE_DIRECTORY)
@@ -808,6 +819,7 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	$(ENGINE_CPU_STEP) $(TEST_ELASTIC_KV_TEST)
 	$(ENGINE_CPU_STEP) $(TEST_PROTOCOL_TEST) dev/tests/engine/protocol_golden.txt
 	$(ENGINE_CPU_STEP) $(TEST_VIDEO_PROTOCOL_TEST) dev/tests/engine/video_protocol_golden.txt
+	$(ENGINE_CPU_STEP) $(TEST_IMAGE_PROTOCOL_TEST) dev/tests/engine/image_protocol_golden.txt dev/tests/engine/video_protocol_golden.txt
 	$(ENGINE_CPU_STEP) $(TEST_NATIVE_LOOP_TEST)
 	$(ENGINE_CPU_STEP) $(TEST_FD_TRANSPORT_TEST)
 	$(ENGINE_CPU_STEP) $(TEST_BOOTSTRAP_TEST)
@@ -1023,6 +1035,9 @@ $(TEST_PROTOCOL_TEST) $(TEST_PROTOCOL_ASAN) $(TEST_PROTOCOL_TSAN): \
 $(TEST_VIDEO_PROTOCOL_TEST) $(TEST_VIDEO_PROTOCOL_ASAN) $(TEST_VIDEO_PROTOCOL_TSAN): \
 		runtime/engine/Protocol.cpp runtime/video/protocol/VideoProtocol.cpp \
 		dev/tests/engine/video_protocol_test.cpp
+$(TEST_IMAGE_PROTOCOL_TEST) $(TEST_IMAGE_PROTOCOL_ASAN) $(TEST_IMAGE_PROTOCOL_TSAN): \
+		runtime/engine/Protocol.cpp runtime/video/protocol/VideoProtocol.cpp \
+		runtime/video/protocol/ImageProtocol.cpp dev/tests/engine/image_protocol_test.cpp
 $(TEST_ENGINE_TEST) $(TEST_ENGINE_ASAN) $(TEST_ENGINE_TSAN): \
 		$(BACKEND_CONTROL_SOURCES) \
 		runtime/engine/MemoryGovernor.cpp \
@@ -1132,6 +1147,7 @@ test-sanitizers-asan: $(filter %-asan-ubsan,$(SANITIZER_CONFIG_TARGETS)) \
 	$(ASAN_TEST_ENV) $(TEST_ENGINE_CACHE_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_PROTOCOL_ASAN) dev/tests/engine/protocol_golden.txt
 	$(ASAN_TEST_ENV) $(TEST_VIDEO_PROTOCOL_ASAN) dev/tests/engine/video_protocol_golden.txt
+	$(ASAN_TEST_ENV) $(TEST_IMAGE_PROTOCOL_ASAN) dev/tests/engine/image_protocol_golden.txt dev/tests/engine/video_protocol_golden.txt
 	$(ASAN_TEST_ENV) $(TEST_ENGINE_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_RAGGED_SCHEDULER_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_MODEL_BOUNDARY_ASAN)
@@ -1161,6 +1177,7 @@ test-sanitizers-tsan: $(filter-out $(SANITIZER_TSAN_ALONE),$(filter %-tsan,$(SAN
 	$(TSAN_TEST_ENV) $(TEST_ENGINE_CACHE_TSAN)
 	$(TSAN_TEST_ENV) $(TEST_PROTOCOL_TSAN) dev/tests/engine/protocol_golden.txt
 	$(TSAN_TEST_ENV) $(TEST_VIDEO_PROTOCOL_TSAN) dev/tests/engine/video_protocol_golden.txt
+	$(TSAN_TEST_ENV) $(TEST_IMAGE_PROTOCOL_TSAN) dev/tests/engine/image_protocol_golden.txt dev/tests/engine/video_protocol_golden.txt
 	$(TSAN_TEST_ENV) $(TEST_ENGINE_TSAN)
 	$(TSAN_TEST_ENV) $(TEST_RAGGED_SCHEDULER_TSAN)
 	$(TSAN_TEST_ENV) $(TEST_MODEL_BOUNDARY_TSAN)
@@ -1221,3 +1238,30 @@ test-sanitizers-metal:
 		$(METAL_TSAN_BUILD)/engine-tests/metal-backend.metallib
 	$(METAL_TSAN_TEST_ENV) $(METAL_TSAN_BUILD)/engine-tests/metal-backend \
 		$(METAL_TSAN_BUILD)/engine-tests/metal-backend.metallib --filter behaviour/
+
+# ---- MiniMax-H3-Image, the DiT side (runtime/video/image: ImageProfile, ImageHeads, ImagePrep, ImageDit) ----------
+# The per-family profiles, on the CPU (image_engine_cpu_test.mm).
+TEST_IMAGE_ENGINE_CPU := $(ENGINE_TEST_BUILD)/image-engine-cpu
+TEST_CONFIG_TARGETS += $(TEST_IMAGE_ENGINE_CPU)
+
+$(TEST_IMAGE_ENGINE_CPU): dev/tests/engine/image_engine_cpu_test.mm $(ENGINE_TEST_HEADERS) $(VIDEO_LIBRARY) \
+		$(ENGINE_LIBRARY) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -ffp-contract=off -fobjc-arc $(filter %.mm %.cpp,$^) \
+		$(VIDEO_LIBRARY) $(ENGINE_LIBRARY) $(ENGINE_LINKFLAGS) $(VIDEO_LINKFLAGS) -o $@
+test-engine-cpu: $(TEST_IMAGE_ENGINE_CPU)
+
+# ---- MiniMax-H3-Image, the runtime (runtime/video/image: ImageRuntime, ImageServer) ----------------------------------
+# The serve loop on a fake client with stub stages, on the CPU (image_server_test.mm): no GPU, no weights.
+TEST_IMAGE_SERVER := $(ENGINE_TEST_BUILD)/image-server
+TEST_CONFIG_TARGETS += $(TEST_IMAGE_SERVER)
+
+$(TEST_IMAGE_SERVER): dev/tests/engine/image_server_test.mm $(ENGINE_TEST_HEADERS) $(VIDEO_LIBRARY) $(ENGINE_LIBRARY) \
+		| $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -ffp-contract=off -fobjc-arc $(filter %.mm %.cpp,$^) \
+		$(VIDEO_LIBRARY) $(ENGINE_LIBRARY) $(ENGINE_LINKFLAGS) $(VIDEO_LINKFLAGS) -o $@
+
+.PHONY: test-image-server
+test-image-server: $(TEST_IMAGE_SERVER)
+	$(TEST_IMAGE_SERVER)
+# The serve loop's test runs with the other CPU tests too.
+test-engine-cpu: test-image-server

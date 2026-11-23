@@ -423,6 +423,144 @@ def pyav_missing(python):
     )
 
 
+@dataclass(frozen=True)
+class ImageVariant:
+    """A DiT an image model ID's variant installs: its denoising steps, its
+    images' directory, dit-<dit>, and the blocks whose Q and K the engine
+    computes in fp16 (the entry manifest's qkfix.blocks), which the pinned
+    DiT loader requires to be non-empty."""
+
+    steps: int
+    dit: str
+    qkfix: tuple
+
+
+@dataclass(frozen=True)
+class ImageFamily:
+    # The family's name, and the target format of its assemblies
+    # (assembly.TARGET_FORMATS and the engine name it too).
+    name: str
+    target_format: str
+    # The release Splash installs it from, and the file that marks a
+    # repository as the release.
+    release: str
+    release_index: str
+    # The variants a model ID names, and the one a model ID without one
+    # installs.
+    variants: dict
+    default_variant: str
+    # The text encoder's checkpoint, the decoder layers of it the engine
+    # reads, and its package's name: the video family's, so both share one
+    # converted package.
+    encoder: str
+    encoder_layers: int
+    encoder_package: str
+    # The commit an installation reads each source at, by its repository.
+    revisions: dict
+    # In a DiT's directory: its manifest, its adaLN tables and its per-step
+    # output heads.
+    dit_manifest: str
+    adaln: str
+    heads: str
+    # Printed at installation and by `splash generate`; the release's
+    # license files an assembly links; the NOTICE text an assembly writes,
+    # which the release does not ship as a file.
+    license: str
+    license_files: tuple
+    notice: str
+    # OpenAI's `size`, WIDTHxHEIGHT: the canvas's sides are multiples of
+    # canvas_step; the default output size.
+    canvas_step: int
+    default_size: str
+    # The smallest area a request is generated at, in pixels: the lowest and
+    # highest a request may name, and the default (a smaller output is
+    # generated on a canvas scaled up to it and resized after decoding).
+    min_generation_area: tuple
+    # The canvases Splash serves: at most max_canvas_pixels, each side at
+    # most max_canvas_side, and the output's width over height within
+    # aspect_range.
+    max_canvas_pixels: int
+    max_canvas_side: int
+    aspect_range: tuple
+    # The schedule's sigmas, one more than the steps, and the timestep of
+    # reference rows (editing).
+    sigmas: tuple
+    reference_timestep: float
+    # The prompt's text tokens a request takes at most (longer prompts are
+    # refused), and the text encoder's vision tokens.
+    max_text_tokens: int
+    vision_start: int
+    vision_end: int
+    image_pad: int
+
+
+H3_IMAGE_REVISION = "5f90473023975e6271b0ed1dd84c4e88e4bbc6d3"
+
+H3_IMAGE = ImageFamily(
+    name="MiniMax-H3-Image",
+    target_format="h3-image",
+    # MiniMax's release, of bf16 weights. Only it has the per-step heads;
+    # its transformer/model.safetensors.index.json marks it too.
+    release="MiniMaxAI/MiniMax-H3-Image",
+    release_index="pdd_fused_heads.safetensors",
+    variants={
+        # Six steps, each with its own output head (pdd_fused_heads). The
+        # fp16 Q/K blocks are image_recipe.qkfix_blocks of the release's QK
+        # gains: 2178, 89.8 and 24.1 (block 48's is 19.995, the next 12.9).
+        "int8-6": ImageVariant(6, "image-int8-6", (36, 45, 49)),
+    },
+    default_variant="int8-6",
+    encoder=H3.encoder,
+    encoder_layers=H3.encoder_layers,
+    encoder_package=H3.encoder_package,
+    revisions={
+        "MiniMaxAI/MiniMax-H3-Image": H3_IMAGE_REVISION,
+        H3.encoder: H3.revisions[H3.encoder],
+    },
+    dit_manifest="manifest.json",
+    adaln="adaln.safetensors",
+    heads="heads.safetensors",
+    license=(
+        "MiniMax-H3-Image weights are under the MiniMax-H3-Image Community "
+        "License (not licensed for use in the EU, UK, Republic of Korea or "
+        "the USA; over 1M USD annual revenue or a hosted service needs "
+        "MiniMax's written authorisation): "
+        "https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/"
+        f"{H3_IMAGE_REVISION}/LICENSE"
+    ),
+    license_files=("LICENSE",),
+    # The notice of the license's section III.4.
+    notice=(
+        "MiniMax-H3-Image is licensed under the MiniMax-H3-Image Community "
+        "License Agreement, Copyright © 2026 MiniMax. All Rights Reserved."
+    ),
+    # The VAE's 16 times the patch's 2 (diffusers' canvas_multiple).
+    canvas_step=32,
+    # The official default, 4 MP.
+    default_size="2048x2048",
+    min_generation_area=(1024, 4096 * 4096, 2048 * 2048),
+    # The model card's working range ends at 20 MP; diffusers has no cap.
+    max_canvas_pixels=20_000_000,
+    max_canvas_side=8192,
+    aspect_range=(1 / 3, 3.0),
+    # pdd_config.json's.
+    sigmas=(
+        1.0,
+        0.9675236940383911,
+        0.8875485062599182,
+        0.75,
+        0.5327739119529724,
+        0.23200887441635132,
+        0.0,
+    ),
+    reference_timestep=0.999,
+    max_text_tokens=4096,
+    vision_start=H3.vision_start,
+    vision_end=H3.vision_end,
+    image_pad=H3.image_pad,
+)
+
+
 # The fact a model's family must have for an option of the launcher's own,
 # beside the shared ones (serve_options.SERVE_OPTIONS), to act on it, as
 # ServeOption.needs names one: --language-only leaves out a vision tower.

@@ -26,7 +26,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import assembly, families, gguf, hub, models, video
+from . import assembly, families, gguf, hub, image, models, video
 
 # The tokenizer files an MLX target may supply, linked when present, from
 # its root or, where only it holds a tokenizer.json, from TOKENIZER_COMPAT.
@@ -943,9 +943,14 @@ def prepare(selection):
         installation=selection.link,
         installed=installed_commit,
     )
-    # MiniMax-H3's :VARIANT names a recipe, and video.prepare words what a
-    # cached source lacks.
-    if installed_commit is None and not video.is_source(target.files):
+    # MiniMax-H3's and MiniMax-H3-Image's :VARIANT names a recipe, and
+    # video.prepare and image.prepare word what an offline first
+    # installation lacks.
+    if (
+        installed_commit is None
+        and not video.is_source(target.files)
+        and not image.is_source(target.files)
+    ):
         target = _cached_holding(selection, target)
     if installed is None and "manifest.json" in target.files:
         with hub.as_model_errors(f"cannot install {selection.model}"):
@@ -956,6 +961,11 @@ def prepare(selection):
         or (installed or {}).get("target_format") == families.H3.target_format
     ):
         return video.prepare(selection, target, installed)
+    if (
+        image.is_source(target.files)
+        or (installed or {}).get("target_format") == families.H3_IMAGE.target_format
+    ):
+        return image.prepare(selection, target, installed)
     if installed is not None and target.revision == installed_commit:
         return _start_installed(selection, target, installed)
     return _install_commit(selection, target, installed)
