@@ -11,6 +11,7 @@
 // Each has a _lora_post variant (dit_qkv_lora_post, dit_gated_residual_lora_post, dit_fc1_swiglu_lora_post): the
 // runtime LoRA's up-projection T B^T (common/lora.h), computed after the K loop, element i of its destination added to
 // element i of the GEMM's dequantized output before the epilogue; the plain kernels are the same templates without it.
+#include "metal/abi/video/ImageDitABI.h"
 #include "metal/abi/video/LinearABI.h"
 #include "metal/kernels/video/common/lora.h"
 #include "metal/kernels/video/common/quant.h"
@@ -523,3 +524,158 @@ template [[host_name("dit_fc1_swiglu_lora_post_32x128x4_gm0")]] [[kernel]] void
 dit_fc1_swiglu_lora_post<H3_FC1_LORA32_TM, H3_LINEAR_TN, H3_FC1_LORA32_NSG, 0>(
     device int8_t *, device int8_t *, device const float *, device const float *, device bfloat *,
     constant SwiGluParams &, device const half *, device const bfloat *, constant LoraUpParams &, uint2, uint2);
+
+// ---------------------------------------------------------------------------------------------------- image DiT
+// The image DiT's own instances (metal/abi/video/ImageDitABI.h), dispatched only by the image DiT when its profile row
+// names them (runtime/video/image/ImageProfile.hpp, ImageDit.mm); no video operator dispatches them, and the
+// templates and instances above are unchanged.
+//   image_dit_fc2_kloop         fc2: dit_gated_residual's GEMM in K blocks of BK (multiply_accumulate into the one
+//                               int32 destination, exact integer sums), a threadgroup barrier before each block so the
+//                               simdgroups stay together along K, then gated_residual_epi unchanged
+//   image_dit_fc1_swiglu_kloop  fc1 + SwiGLU the same way (the gate and value products per block), then swiglu_epi,
+//                               swiglu_tile's epilogue
+// BK divides K (ImageDit.mm checks it at compile time). AM / BN: TM / TN for a full tile, dynamic_extent for a partial one
+// (bounds-checked, as the plain kernels' dynamic slices).
+template <int TM, int TN, int NSG, int BK, size_t AM, size_t BN>
+inline void gated_residual_tile_kloop(dmat<int8_t> tA, dmat<int8_t> tW, int m0, int n0, device const float *sa,
+                                      device const float *sw, device bfloat *Y, device const uchar *mod,
+                                      device const bfloat *ada, constant GatedResidualParams &p) {
+  constexpr auto desc =
+      matmul2d_descriptor(TM, TN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<NSG>> op;
+  auto a0 = tA.template slice<BK, AM>(0, m0);
+  auto b0 = tW.template slice<BK, BN>(0, n0);
+  auto c = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int>();
+#pragma unroll
+  for (ushort i = 0; i < c.get_capacity(); ++i)
+    if (c.is_valid_element(i)) c[i] = 0;
+  for (int k0 = 0; k0 < p.K; k0 += BK) {
+    threadgroup_barrier(mem_flags::mem_none);
+    auto a = tA.template slice<BK, AM>(k0, m0);
+    auto b = tW.template slice<BK, BN>(k0, n0);
+    op.run(a, b, c);
+  }
+  int none = 0;
+  gated_residual_epi<false, TM, TN>(c, m0, n0, sa, sw, Y, mod, ada, p, none);
+}
+
+template <int TM, int TN, int NSG, int BK>
+kernel void dit_gated_residual_kloop(device int8_t *A [[buffer(0)]], device int8_t *W [[buffer(1)]],
+                                     device const float *sa [[buffer(2)]], device const float *sw [[buffer(3)]],
+                                     device bfloat *Y [[buffer(4)]], device const uchar *mod [[buffer(5)]],
+                                     device const bfloat *ada [[buffer(6)]],
+                                     constant GatedResidualParams &p [[buffer(7)]],
+                                     uint2 tg0 [[threadgroup_position_in_grid]], uint2 ng [[threadgroups_per_grid]]) {
+  const uint2 tg = swz(tg0, ng, p.swizzle);
+  auto tA = mk<int8_t>(A, p.K, p.M);
+  auto tW = mk<int8_t>(W, p.K, p.N);
+  const int m0 = tg.y * TM, n0 = tg.x * TN;
+  if (m0 + TM <= p.M && n0 + TN <= p.N)
+    gated_residual_tile_kloop<TM, TN, NSG, BK, TM, TN>(tA, tW, m0, n0, sa, sw, Y, mod, ada, p);
+  else
+    gated_residual_tile_kloop<TM, TN, NSG, BK, dynamic_extent, dynamic_extent>(tA, tW, m0, n0, sa, sw, Y, mod, ada,
+                                                                                p);
+}
+template [[host_name("image_dit_fc2_kloop")]] [[kernel]] void
+dit_gated_residual_kloop<H3_IMAGE_FC2_TM, H3_IMAGE_FC2_TN, H3_IMAGE_FC2_NSG, H3_IMAGE_FC2_BK>(
+    device int8_t *, device int8_t *, device const float *, device const float *, device bfloat *,
+    device const uchar *, device const bfloat *, constant GatedResidualParams &, uint2, uint2);
+
+// swiglu_tile's epilogue (above) on the two destinations of a finished K loop.
+template <bool LORA, class C, class CL>
+inline void swiglu_epi(thread C &cg, thread C &cv, int m0, int n0, device const float *sa, device const float *sw,
+                       device bfloat *Hb, constant SwiGluParams &p, thread CL &clg, thread CL &clv) {
+  auto scalar = [&](ushort i) {
+    if (!cg.is_valid_element(i)) return;
+    auto idx = cg.get_multidimensional_index(i);
+    int r = idx[1];
+    int row = m0 + r, col = n0 + idx[0];
+    float h = 0.0f;
+    if (row < p.M && col < p.F) {
+      float g = float(cg[i]), v = float(cv[i]);
+      float s = sa[row];
+      g *= s * sw[col];
+      v *= s * sw[p.F + col];
+      if constexpr (LORA) {
+        g += float(clg[i]);
+        v += float(clv[i]);
+      }
+      h = silu_mul(g, v);
+      bfloat hb = bfloat(h);
+      Hb[ulong(row) * p.F + col] = hb;
+    }
+  };
+  const ushort cap = cg.get_capacity();
+#pragma unroll
+  for (ushort i0 = 0; i0 < cap; i0 += 4) {
+    bool run4 = (cap % 4 == 0) && cg.is_valid_element(i0) && cg.is_valid_element(i0 + 3);
+    int row = 0, col = 0;
+    if (run4) {
+      auto a0 = cg.get_multidimensional_index(i0);
+      auto a3 = cg.get_multidimensional_index(i0 + 3);
+      row = m0 + a0[1];
+      col = n0 + a0[0];
+      run4 = a3[1] == a0[1] && a3[0] == a0[0] + 3 && row < p.M && col + 3 < p.F && (col & 3) == 0 && (p.F & 3) == 0;
+    }
+    if (!run4) {
+      for (ushort i = i0; i < i0 + 4 && i < cap; ++i) scalar(i);
+      continue;
+    }
+    float4 g = float4(float(cg[i0]), float(cg[i0 + 1]), float(cg[i0 + 2]), float(cg[i0 + 3]));
+    float4 v = float4(float(cv[i0]), float(cv[i0 + 1]), float(cv[i0 + 2]), float(cv[i0 + 3]));
+    float s = sa[row];
+    g *= s * *(device const float4 *)(sw + col);
+    v *= s * *(device const float4 *)(sw + p.F + col);
+    if constexpr (LORA) {
+      g += float4(clg[i0], clg[i0 + 1], clg[i0 + 2], clg[i0 + 3]);
+      v += float4(clv[i0], clv[i0 + 1], clv[i0 + 2], clv[i0 + 3]);
+    }
+    float4 h = g * v / (1.0f + precise::exp(-g));
+    vec<bfloat, 4> hb = vec<bfloat, 4>(h);
+    *(device vec<bfloat, 4> *)(Hb + ulong(row) * p.F + col) = hb;
+  }
+}
+
+template <int TM, int TNH, int NSG, int BK, size_t AM>
+inline void swiglu_tile_kloop(dmat<int8_t> tA, dmat<int8_t> tW, int m0, int n0, device const float *sa,
+                              device const float *sw, device bfloat *Hb, constant SwiGluParams &p) {
+  constexpr auto desc =
+      matmul2d_descriptor(TM, TNH, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<NSG>> op;
+  auto a0 = tA.template slice<BK, AM>(0, m0);
+  auto b0 = tW.template slice<BK, TNH>(0, n0);
+  auto cg = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int>();
+  auto cv = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int>();
+#pragma unroll
+  for (ushort i = 0; i < cg.get_capacity(); ++i)
+    if (cg.is_valid_element(i)) { cg[i] = 0; cv[i] = 0; }
+  for (int k0 = 0; k0 < p.K; k0 += BK) {
+    threadgroup_barrier(mem_flags::mem_none);
+    auto a = tA.template slice<BK, AM>(k0, m0);
+    auto bg = tW.template slice<BK, TNH>(k0, n0);
+    auto bv = tW.template slice<BK, TNH>(k0, p.F + n0);
+    op.run(a, bg, cg);
+    op.run(a, bv, cv);
+  }
+  int none = 0;
+  swiglu_epi<false>(cg, cv, m0, n0, sa, sw, Hb, p, none, none);
+}
+
+template <int TM, int TNH, int NSG, int GM, int BK>
+kernel void dit_fc1_swiglu_kloop(device int8_t *A [[buffer(0)]], device int8_t *W [[buffer(1)]],
+                                 device const float *sa [[buffer(2)]], device const float *sw [[buffer(3)]],
+                                 device bfloat *Hb [[buffer(4)]], constant SwiGluParams &p [[buffer(5)]],
+                                 uint2 tg0 [[threadgroup_position_in_grid]], uint2 ng [[threadgroups_per_grid]]) {
+  const uint2 tg = swz(tg0, ng, GM);
+  auto tA = mk<int8_t>(A, p.K, p.M);
+  auto tW = mk<int8_t>(W, p.K, 2 * p.F);
+  const int m0 = tg.y * TM, n0 = tg.x * TNH;
+  if (m0 + TM <= p.M)
+    swiglu_tile_kloop<TM, TNH, NSG, BK, TM>(tA, tW, m0, n0, sa, sw, Hb, p);
+  else
+    swiglu_tile_kloop<TM, TNH, NSG, BK, dynamic_extent>(tA, tW, m0, n0, sa, sw, Hb, p);
+}
+template [[host_name("image_dit_fc1_swiglu_kloop")]] [[kernel]] void
+dit_fc1_swiglu_kloop<H3_IMAGE_FC1_TM, H3_IMAGE_FC1_TN, H3_IMAGE_FC1_NSG, H3_IMAGE_FC1_GM, H3_IMAGE_FC1_BK>(
+    device int8_t *, device int8_t *, device const float *, device const float *, device bfloat *,
+    constant SwiGluParams &, uint2, uint2);
