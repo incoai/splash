@@ -8,6 +8,7 @@
 #include "engine/NativeArguments.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "video/VideoRuntime.hpp"
+#include "video/image/ImageRuntime.hpp"
 
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
@@ -158,6 +159,7 @@ void printUsage(std::string_view executable) {
       " [--kv-spill always] [--verify-rows auto|all]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " serve-native VIDEO_MODEL_DIRECTORY");
+  writeStderrLine("       " + command + " serve-native IMAGE_MODEL_DIRECTORY");
   writeStderrLine("       " + command + " video-adaln WEIGHTS NAME TRANSFORMER [STEPS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
@@ -516,6 +518,8 @@ int main(int argc, char **argv) {
         return splash::video::tabulateAdaLn(splash::executablePath().parent_path() / "splash.metallib", argc, argv);
       if (command == "serve-native" && argc > 2 && splash::video::servesVideo(argv[2]))
         return splash::video::serve(splash::executablePath().parent_path() / "splash.metallib", argc, argv);
+      if (command == "serve-native" && argc > 2 && splash::video::image::servesImage(argv[2]))
+        return splash::video::image::serve(splash::executablePath().parent_path() / "splash.metallib", argc, argv);
       if (command == "serve-native")
         return splash::serveNative(argc, argv);
       throw splash::engine::UsageError(command.empty() ? std::string("expected a command")
