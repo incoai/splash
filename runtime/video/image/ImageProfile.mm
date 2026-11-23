@@ -27,6 +27,28 @@ bool untunedFamily(const DeviceCapabilities &caps) {
 device::Profile ditProfile(const ImageProfile &profile, const device::Profile &shared) {
   device::Profile p = shared;
   if (profile.qkvSwizzle) p.qkvSwizzle = *profile.qkvSwizzle;
+  if (profile.qkfixQkv) {
+    p.qkfixQkv = profile.qkfixQkv;
+    p.qkFixTileRows = profile.qkfixTileRows;
+  }
+  return p;
+}
+
+device::Profile fc2Profile(const ImageProfile &profile, const device::Profile &shared) {
+  device::Profile p = ditProfile(profile, shared);
+  if (profile.fc2) {
+    p.residual = profile.fc2;
+    p.linearTile = profile.fc2Tile;
+  }
+  return p;
+}
+
+device::Profile fc1Profile(const ImageProfile &profile, const device::Profile &shared, int32_t rows) {
+  device::Profile p = ditProfile(profile, shared);
+  if (profile.fc1Loop && rows <= profile.fc1LoopMaxRows) {
+    p.fc1 = profile.fc1Loop;
+    p.linearTile = profile.fc1LoopTile;
+  }
   return p;
 }
 
