@@ -17,6 +17,9 @@ namespace splash::video::image {
 namespace {
 
 constexpr int32_t D = H3_DIT_HIDDEN, F = H3_DIT_FFN, C = H3_DIT_INNER;
+// The image's own instances loop over K in blocks of BK and tile N exactly (metal/abi/video/ImageDitABI.h).
+static_assert(F % H3_IMAGE_FC2_BK == 0 && D % H3_IMAGE_FC2_TN == 0, "fc2's K blocks or N tiles do not divide it");
+static_assert(D % H3_IMAGE_FC1_BK == 0 && F % H3_IMAGE_FC1_TN == 0, "fc1's K blocks or N tiles do not divide it");
 
 using model::Tensor;
 using ops::AdaRow;
@@ -63,7 +66,8 @@ ImageDit::ImageDit(metal::MetalBackend &backend, const ops::VideoGeometry &clip,
     : backend_(backend), layout_(sequenceOf(clip, inputs.textRows)), weights_(std::move(weights)),
       vsa_(uploadedVsaTable(backend, layout_, spec)), stream_(startedStream(backend, weights_.get())),
       plan_(backend, layout_, 0, vsa_.get()), heads_(&heads), profile_(&profile),
-      dit_(ditProfile(profile, shared)) {
+      dit_(ditProfile(profile, shared)), fc2_(fc2Profile(profile, shared)),
+      fc1_(fc1Profile(profile, shared, layout_.rows())) {
   if (!weights_->fastH3()) throw std::invalid_argument("image DiT: the weights are not of FastH3's block layout");
   const int32_t M = layout_.rows();
   // the blocks see tile order; the final layer reads the packed slots
@@ -188,9 +192,9 @@ void ImageDit::encodeBlock(int block, const BlockBinding &bind, Encoder &e) cons
 
   // ---- MLP half: norm2 -> fc1 + SwiGLU -> fc2
   ops::normQuantize(e, x, M, w.norm2, ada, AdaRow::Shift2, AdaRow::Scale2, tags, signsHidden, linearIn);
-  ops::fc1SwiGlu(e, dit_, linearIn, M, bind.fc1, w.fc1Scale, hidden);
+  ops::fc1SwiGlu(e, fc1_, linearIn, M, bind.fc1, w.fc1Scale, hidden);
   ops::hiddenQuantize(e, hidden, M, signsFfn, linearIn);
-  ops::gatedResidual(e, dit_, linearIn, M, F, bind.fc2, w.fc2Scale, x, tags, ada, AdaRow::Gate2);
+  ops::gatedResidual(e, fc2_, linearIn, M, F, bind.fc2, w.fc2Scale, x, tags, ada, AdaRow::Gate2);
 }
 
 void ImageDit::forward(int32_t step, const uint16_t *adaBlocks, const uint16_t *adaFinal, const float *in,

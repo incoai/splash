@@ -8,6 +8,7 @@
 //                               before the epilogue (each element by its own index)
 //   dit_qkfix_window_attention  dit_window_attention with fp16 QK^T (fp32 accumulation) plus the exact fp32 dot of
 //                               the split dims: s = a (Q16.K16) + (a QS).KS; partials merged by dit_window_combine
+#include "metal/abi/video/ImageDitABI.h"
 #include "metal/abi/video/QkFixABI.h"
 #include "metal/kernels/video/common/lora.h"
 #include "metal/kernels/video/common/window.h"
@@ -168,6 +169,12 @@ kernel void dit_qkfix_qkv(device half *A [[buffer(0)]], device half *W [[buffer(
   }
 }
 template [[host_name("dit_qkfix_qkv")]] [[kernel]] void dit_qkfix_qkv<H3_QKFIX_TM, 128, 4>(
+    device half *, device half *, device const bfloat *, device const bfloat *, device const bfloat *, device half *,
+    device half *, device half *, device half *, device float *, device float *, device const int *,
+    constant QkFixQkvParams &, device half *, uint2, uint2, ushort, ushort);
+// The image DiT's instance at 64 tile rows (metal/abi/video/ImageDitABI.h), dispatched only by the image DiT when
+// its profile row names it; the instance above keeps H3_QKFIX_TM.
+template [[host_name("image_dit_qkfix_qkv_tm64")]] [[kernel]] void dit_qkfix_qkv<H3_IMAGE_QKFIX_TM, 128, 4>(
     device half *, device half *, device const bfloat *, device const bfloat *, device const bfloat *, device half *,
     device half *, device half *, device half *, device float *, device float *, device const int *,
     constant QkFixQkvParams &, device half *, uint2, uint2, ushort, ushort);

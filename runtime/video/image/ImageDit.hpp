@@ -7,7 +7,9 @@
 //   the constructor   the Dit's without the window table, the linear branch and runtime adapters; the tile map,
 //                     the weight stream and the activation plan as the Dit builds them for FastH3
 //   the blocks        the dense part of the Dit's FastH3 block (video/stages/FastH3Block.mm) on the same operators,
-//                     with the shared row and the image's values over it (ditProfile, ImageProfile.hpp)
+//                     with the shared row and the image's values over it (ditProfile, ImageProfile.hpp); fc2
+//                     and fc1 + SwiGLU on that row with their own kernel and tile where the image row names one
+//                     (fc2Profile, fc1Profile)
 //   the forward       the Dit's for FastH3 rows without audio: embedding in packed order, the 50 blocks in tile
 //                     order (block b + 1 encoded while block b runs), then the final layer with output head `step`
 //                     in place of the DiT's video_out (ImageHeads)
@@ -109,6 +111,8 @@ private:
   const ImageHeads *heads_;
   const ImageProfile *profile_;
   device::Profile dit_;  // ditProfile(*profile_, shared): what the blocks' operators read
+  device::Profile fc2_;  // fc2Profile(*profile_, shared): the fc2 gated residual's
+  device::Profile fc1_;  // fc1Profile(*profile_, shared, rows): fc1 + SwiGLU's
   int blocks_ = H3_DIT_BLOCKS;
 };
 
