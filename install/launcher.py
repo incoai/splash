@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Serve in the foreground, generate one video, or connect an installed agent
-to the local server."""
+"""Serve in the foreground, generate one video or image, or connect an
+installed agent to the local server."""
 
 import argparse
+import base64
 import contextlib
 import errno
 import fcntl
 import http.client
 import json
+import math
 import mimetypes
 import os
 import re
@@ -16,6 +18,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -59,6 +62,11 @@ SILENCE_SECONDS = 30.0
 PORT_ATTEMPTS = 3
 STOP_SECONDS = 60.0
 
+# The signal an image's progress poll interrupts its request with when the
+# poll fails; ignored by default, so one that comes after the request ends
+# nothing.
+PROGRESS_SIGNAL = signal.SIGURG
+
 
 class LauncherError(RuntimeError):
     """A refusal of the launcher's, of a serve_record kind. said: whether the
@@ -93,6 +101,11 @@ class _Parser(argparse.ArgumentParser):
             super().error(message)
         except SystemExit:
             raise ArgumentRefusal(message) from None
+
+
+class _ProgressFailed(Exception):
+    """The LauncherError of an image's progress poll, raised where the
+    request waits."""
 
 
 def _run_held(command, *, relay=None, **options):
@@ -640,7 +653,10 @@ def _served_model(port, model=None):
         # A language model still starting leaves --model the local path (owner
         # is empty unless its record names a model).
         started = json.loads(record)["model"] if owner else families.H3.release
-        if model is not None and started.partition(":")[0] != families.H3.release:
+        # A media model's server is a server generate posts to, a video or
+        # an image model's alike.
+        media = (families.H3.release, families.H3_IMAGE.release)
+        if model is not None and started.partition(":")[0] not in media:
             return None
         raise LauncherError(
             f"Splash is starting on port {port}{_words(owner)}; run generate once it is Ready"
@@ -785,6 +801,87 @@ def _generate_on_server(args, served, request, port=None):
     return 0
 
 
+def _generate_image_on_server(args, served, request):
+    """Run the image as a request of the image model's server on args.port
+    (POST /v1/images/generations, server/image_generation.py), its progress
+    from /status, and write its PNG as the image's program does. A stop
+    closes the connection, which cancels the request; so does a refusal of
+    the progress poll, which is then the command's error."""
+    port, model = args.port, served.get("id")
+    running = f"Splash serves {model} on port {port}"
+    if (
+        args.model is not None
+        and args.model.partition(":")[0] != str(model).partition(":")[0]
+    ):
+        raise LauncherError(f"{running}, not {args.model}")
+    if not args.out.parent.is_dir():
+        raise LauncherError(f"{args.out.parent} is not a directory")
+    _status(f"Image · {running}")
+    started, done = time.monotonic(), threading.Event()
+    # The poll's failure; the lock that keeps it from interrupting a request
+    # that ended; the thread the request waits in.
+    failed, ending, waiting = [], threading.Lock(), threading.get_ident()
+
+    def progress():
+        shown = None
+        while not done.wait(POLL_SECONDS):
+            try:
+                status = _request_json("/status", port=port)
+            except LauncherError as error:
+                # Interrupt the request, which closes its connection and so
+                # cancels it, as a stop does.
+                with ending:
+                    if not done.is_set():
+                        failed.append(error)
+                        signal.pthread_kill(waiting, PROGRESS_SIGNAL)
+                return
+            images = status.get("images") if isinstance(status, dict) else None
+            current = images.get("running") if isinstance(images, dict) else None
+            if isinstance(current, dict) and current.get("phase"):
+                step = current["phase"], current.get("step"), current.get("steps")
+                if step != shown:
+                    shown = step
+                    elapsed = time.monotonic() - started
+                    _status(
+                        f"Image · {step[0]} · step {step[1]}/{step[2]} · {elapsed:.0f} s"
+                    )
+
+    def interrupted(_number, _frame):
+        if failed and not done.is_set():
+            raise _ProgressFailed
+
+    previous = signal.signal(PROGRESS_SIGNAL, interrupted)
+    reporter = threading.Thread(target=progress, name="splash-progress", daemon=True)
+    reporter.start()
+    try:
+        body = json.dumps(request).encode()
+        # The request holds the connection until the image is done; no
+        # timeout.
+        answer = json.loads(
+            _call(
+                port, "/v1/images/generations", body, "application/json", timeout=None
+            )
+        )
+        data = base64.b64decode(answer["data"][0]["b64_json"], validate=True)
+    except model_artifacts.Stopped:
+        _status("Image · cancelling at the next step")
+        raise
+    except _ProgressFailed:
+        raise LauncherError(f"{running}: {failed[0]}") from None
+    except LauncherError as error:
+        raise LauncherError(f"{running}: {error}") from None
+    except (ValueError, LookupError, TypeError) as error:
+        raise LauncherError(f"{running}: its answer is not an image: {error}") from None
+    finally:
+        with ending:
+            done.set()
+        signal.signal(PROGRESS_SIGNAL, previous)
+    _write_whole(args.out, data)
+    wall = answer["phases"]["total"]["seconds"]
+    _status(f"Image · {args.out} · {answer['size']} · {wall:.1f} s")
+    return 0
+
+
 def _reference_variant():
     """The H3 variant whose requests take references (the Ref2VA base)."""
     return next(
@@ -801,6 +898,15 @@ def _check_generate(parser, args):
     of MiniMax-H3 named in --model that the request's references do not
     fit."""
     H3 = families.H3
+    repo, _, variant = (args.model or "").partition(":")
+    image = repo == families.H3_IMAGE.release
+    if image:
+        # An image model takes none of the clip's inputs: its family's
+        # refusal comes first.
+        _check_out(parser, args, image)
+        if refusal := _family_refusal(args, image):
+            parser.error(refusal)
+        return
     if args.last_frame is not None and args.first_frame is None:
         parser.error(
             "--last-frame needs --first-frame: the clip runs from one to the other"
@@ -821,14 +927,20 @@ def _check_generate(parser, args):
             f"--reference: at most {H3.max_references} files ({H3.max_images} images, "
             f"{H3.max_videos} videos and {H3.max_audio} audio clips)"
         )
-    if args.out.is_dir():
-        example = args.out / "clip.mp4"
-        parser.error(
-            f"--out {args.out} is a directory: name the mp4, such as {example}"
+    if args.model is None and args.out.is_dir():
+        # Without --model, the refusal names the file of the server's model
+        # (generate), and a clip's when no server answers.
+        try:
+            served = _served_model(args.port)
+        except (LauncherError, OSError, ValueError, LookupError, TypeError):
+            served = None
+        image = served is not None and "image" in (
+            served.get("output_modalities") or ()
         )
-    if not args.out.parent.is_dir():
-        parser.error(f"--out {args.out}: {args.out.parent} is not a directory")
-    repo, _, variant = (args.model or "").partition(":")
+    _check_out(parser, args, image)
+    # The family --model names; without it, the server's (generate).
+    if args.model is not None and (refusal := _family_refusal(args, image)):
+        parser.error(refusal)
     if repo != H3.release or variant not in H3.variants:
         return
     reference = _reference_variant()
@@ -869,6 +981,10 @@ def _refuse_before_install(args, selection):
     video or audio reference where the server's Python has no PyAV.
     Another model passes, to be refused once installed."""
     H3 = families.H3
+    if selection.repo_id == families.H3_IMAGE.release:
+        if message := _image_size_refusal(args.size, args.min_generation_area):
+            raise LauncherError(message)
+        return
     if selection.repo_id != H3.release:
         return
     if not args.prompt.strip():
@@ -1048,6 +1164,143 @@ def _own_server(model, model_dir, held):
             _stop_server(server)
 
 
+def _check_out(parser, args, image):
+    """Refuse an --out that is a directory or in none, naming the PNG of an
+    image model (image) or the mp4 of a clip."""
+    if args.out.is_dir():
+        kind, example = ("png", "image.png") if image else ("mp4", "clip.mp4")
+        parser.error(
+            f"--out {args.out} is a directory: name the {kind}, such as "
+            f"{args.out / example}"
+        )
+    if not args.out.parent.is_dir():
+        parser.error(f"--out {args.out}: {args.out.parent} is not a directory")
+
+
+def _family_refusal(args, image):
+    """Why the command line does not fit the model's family, an image
+    model's (image) or another's, or None: the flags of the other family,
+    and an image model's --out that is not a .png."""
+    if image:
+        flags = (
+            (
+                getattr(args, "seconds_flag", None) or "--seconds",
+                args.seconds is not None,
+            ),
+            ("--first-frame", args.first_frame is not None),
+            ("--last-frame", args.last_frame is not None),
+            ("--reference", bool(args.reference)),
+            ("--preview", args.preview),
+            ("--no-audio", args.no_audio),
+        )
+        if given := [flag for flag, present in flags if present]:
+            return (
+                f"{given[0]} takes a video model; {families.H3_IMAGE.release} "
+                "makes an image from the prompt"
+            )
+        if args.out.suffix.lower() != ".png":
+            return (
+                f"--out {args.out}: an image model writes a PNG; name it such as "
+                f"{args.out.with_suffix('.png')}"
+            )
+        return None
+    if getattr(args, "min_generation_area", None) is not None:
+        return (
+            "--min-generation-area takes an image model, such as "
+            f"{families.H3_IMAGE.release}"
+        )
+    return None
+
+
+def _image_canvas(height, width, area, multiple):
+    """The canvas (height, width) a height x width image is generated on, as
+    server/image_generation.py's canvas_size (the official
+    get_image_canvas_size)."""
+    scale = max(1.0, math.sqrt(area / (width * height)))
+    return (
+        max(multiple, round(height * scale / multiple) * multiple),
+        max(multiple, round(width * scale / multiple) * multiple),
+    )
+
+
+def _image_size_refusal(size, area):
+    """Why server/image_generation.py would refuse --size and
+    --min-generation-area (parse_request: output_size, the area's range and
+    the canvas's bounds), in the words of its refusals, or None."""
+    family = families.H3_IMAGE
+    size = family.default_size if size in (None, "auto") else size
+    match = _SIZE.fullmatch(size)
+    if match is None:
+        return f"--size {size}: size must be WIDTHxHEIGHT in pixels, such as {family.default_size}"
+    width, height = map(int, match.groups())
+    least, side = family.canvas_step, family.max_canvas_side
+    if not (least <= width <= side and least <= height <= side):
+        return f"--size {size}: each side must be from {least} to {side}"
+    low, high = family.aspect_range
+    if not low <= width / height <= high:
+        return (
+            f"--size {size}: the aspect must be from 1:{round(1 / low)} to "
+            f"{round(high)}:1"
+        )
+    smallest, largest, default = family.min_generation_area
+    if area is None:
+        area = default
+    elif area.isdigit() and smallest <= int(area) <= largest:
+        area = int(area)
+    else:
+        return (
+            f"--min-generation-area {area}: min_generation_area must be an integer "
+            f"in [{smallest}, {largest}]"
+        )
+    canvas_height, canvas_width = _image_canvas(height, width, area, least)
+    pixels = family.max_canvas_pixels
+    if max(canvas_width, canvas_height) > side or canvas_width * canvas_height > pixels:
+        square = min(side, math.isqrt(pixels) // least * least)
+        return (
+            f"--size {size}: at min_generation_area {area} it is generated on a "
+            f"{canvas_width}x{canvas_height} canvas; a canvas holds at most "
+            f"{pixels:,} pixels, each side at most {side}; the largest square size "
+            f"that fits is {square}x{square}"
+        )
+    return None
+
+
+def _image_request(args):
+    """The flags as a POST /v1/images/generations body; an absent flag takes
+    the route's default."""
+    fields = {
+        "prompt": args.prompt,
+        "size": args.size,
+        "seed": args.seed,
+        "min_generation_area": args.min_generation_area,
+    }
+    return {name: value for name, value in fields.items() if value is not None}
+
+
+def _generate_image(args, selection):
+    """Install the image model as serve does, then execute one image of it
+    on its engine (server/image_generation.py, _program), keeping the
+    installation's lock open across the exec."""
+    with (RUNTIME_DIR / "serve.lock").open("a+") as installation:
+        _share_installation(installation)
+        _ensure_installed(selection)
+        arguments = [
+            "--out",
+            str(args.out),
+            "--request",
+            json.dumps(_image_request(args)),
+        ]
+        command, environment = _program(
+            "server.image_generation", selection.link, args.model, arguments, {}
+        )
+        os.set_inheritable(installation.fileno(), True)
+        _flush_console()
+        # The exec resets the handlers; the program unblocks the signals once
+        # its own are in place, past its imports.
+        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        os.execve(command[0], command, environment)
+
+
 def generate(args):
     """Send one clip to the video model's splash serve on --port, as a job of
     its /v1/videos, when one runs there. Else install the model as serve
@@ -1072,7 +1325,15 @@ def generate(args):
     # A language model may run beside the video model: --model starts a
     # server of the video model then.
     video = served is not None and "video" in (served.get("output_modalities") or ())
-    if served is not None and (video or args.model is None):
+    image = served is not None and "image" in (served.get("output_modalities") or ())
+    if served is not None and (image or video or args.model is None):
+        # Without --model, the server's model is the family the flags must
+        # fit (--model's was checked with the command line).
+        if args.model is None and (refusal := _family_refusal(args, image)):
+            diagnostics.print_line(f"error: {refusal}", error=True)
+            return 2
+        if image:
+            return _generate_image_on_server(args, served, _image_request(args))
         return _generate_on_server(args, served, request)
     if args.model is None:
         # The status argparse gives a missing required argument.
@@ -1084,6 +1345,8 @@ def generate(args):
     H3 = families.H3
     selection = model_artifacts.Selection.of(paths.MODELS, args.model)
     _refuse_before_install(args, selection)
+    if selection.repo_id == families.H3_IMAGE.release:
+        return _generate_image(args, selection)
     with (RUNTIME_DIR / "serve.lock").open("a+") as installation:
         _share_installation(installation)
         _ensure_installed(selection)
@@ -1333,11 +1596,14 @@ def parse_args(argv=None):
     reference = _reference_variant()
     generator = commands.add_parser(
         "generate",
-        help="generate one video clip with a video model",
+        help="generate one video clip with a video model, or one image with an "
+        "image model",
         description="Write one clip of a prompt as an mp4, as a job of a splash\n"
         "serve of a video model on --port. With none there, install the video\n"
         "model as serve does, start a server of it on a free loopback port for\n"
-        "the clip, and stop it once the clip ends. Ctrl+C cancels the clip.",
+        "the clip, and stop it once the clip ends. Ctrl+C cancels the clip.\n"
+        "An image model writes one PNG: as a job of its server on --port, else\n"
+        "on its own engine, without a server.",
         epilog="Examples:\n"
         f"  # From the prompt alone: {H3.default_seconds} s at {H3.size}\n"
         f"  splash generate --model {H3.release} --out clip.mp4 \\\n"
@@ -1352,6 +1618,9 @@ def parse_args(argv=None):
         "    --prompt '<Picture 1> walks into the scene of <Video 1>.'\n\n"
         "A server serves every installed variant of its model, and --model\n"
         f"picks the clip's: references need {H3.release}:{reference} installed.\n\n"
+        "  # An image from the prompt: 4 MP by default\n"
+        f"  splash generate --model {families.H3_IMAGE.release} --out cat.png \\\n"
+        "    --size 1536x2688 --seed 7 --prompt 'A cat on a windowsill.'\n\n"
         "The mp4 at --out, and the preview beside it, replace files of those\n"
         "names. Progress goes to stderr. Exit status: 0 once the mp4 is written,\n"
         "1 when the clip is refused or fails, 2 for a wrong command line, 130 or\n"
@@ -1365,7 +1634,8 @@ def parse_args(argv=None):
         help=f"upstream Hugging Face video model, such as {H3.release} (its "
         f"variant {H3.default_variant}, or the one installed), "
         f"{H3.release}:vdn-8 (8 steps) or {H3.release}:{reference} (for "
-        "--reference); with a server on --port, its model by default",
+        f"--reference), or an image model, {families.H3_IMAGE.release}; "
+        "with a server on --port, its model by default",
     )
     generator.add_argument(
         "--port",
@@ -1380,7 +1650,8 @@ def parse_args(argv=None):
         type=Path,
         required=True,
         metavar="PATH",
-        help="the mp4 to write, replaced if it exists, in a directory that exists",
+        help="the mp4 (an image model's png) to write, replaced if it exists, in a "
+        "directory that exists",
     )
     generator.add_argument(
         "--seconds",
@@ -1396,12 +1667,21 @@ def parse_args(argv=None):
         metavar="WIDTHxHEIGHT",
         help="canvas: 480p 832x480 (the default), 864x480 or 480x832, 768p "
         "1344x768 or 768x1344, or another of either tier (both sides multiples "
-        "of 32, the long at most twice the short)",
+        "of 32, the long at most twice the short); an image model's WIDTHxHEIGHT "
+        f"in pixels, or auto, {families.H3_IMAGE.default_size} by default",
     )
     generator.add_argument(
         "--seed",
         metavar="SEED",
         help="noise seed, a whole number from 0 to 4294967295 (default 0)",
+    )
+    generator.add_argument(
+        "--min-generation-area",
+        metavar="PIXELS",
+        help="an image model's smallest canvas: a smaller --size is generated "
+        f"on a canvas scaled up to this area, then resized ("
+        f"{families.H3_IMAGE.min_generation_area[2]:,} by default, from "
+        f"{families.H3_IMAGE.min_generation_area[0]})",
     )
     generator.add_argument(
         "--preview",

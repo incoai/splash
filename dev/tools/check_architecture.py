@@ -139,12 +139,16 @@ CONCRETE_MODEL_HEADERS = (
 # and its Metal encoding, each on the layers of runtime/ its namesake may use;
 # its wire protocol (runtime/video/protocol) is its own stream on the engine
 # protocol's codec, and the stage interface speaks its phases and outputs.
+# The image model's pieces (runtime/video/image) sit beside the video model,
+# on its model, operators and Metal encoding.
+# The image model's runtime (its serve loop and stages), which startup runs
+# for an image model, sits above them, on the image stream's codec.
 LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("frontend", ("server/", "splash", "install/", "app/"), ()),
     (
         "startup",
         ("runtime/main.mm",),
-        ("engine assembly", "engine", "video", "shared"),
+        ("engine assembly", "engine", "video", "video image runtime", "shared"),
     ),
     (
         "engine assembly",
@@ -186,6 +190,41 @@ LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         ("video model", "video ops", "video protocol"),
     ),
     ("video protocol", ("runtime/video/protocol/",), ("engine", "shared")),
+    (
+        "video image runtime",
+        (
+            "runtime/video/image/ImageRuntime.hpp",
+            "runtime/video/image/ImageRuntime.mm",
+            "runtime/video/image/ImageServer.mm",
+        ),
+        (
+            "video image",
+            "video protocol",
+            "video model",
+            "video ops",
+            "video metal",
+            "engine assembly",
+            "engine",
+            "metal",
+            "kernels",
+            "shared",
+        ),
+    ),
+    (
+        "video image",
+        ("runtime/video/image/",),
+        (
+            "video model",
+            "video ops",
+            "video metal",
+            "model interface",
+            "model",
+            "ops",
+            "metal",
+            "kernels",
+            "shared",
+        ),
+    ),
     (
         "video model",
         ("runtime/video/model/",),

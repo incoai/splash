@@ -11,6 +11,8 @@ These documents run from using Splash to working on it:
   templates, local model files and Splash packages.
 - [Video](video.md): the video model, MiniMax-H3: its API, canvases,
   installation, engine, runtime adapters, reference rows and tests.
+- [Image](image.md): the image model, MiniMax-H3-Image: its API, sizes and
+  the chips it was run on.
 - [Internals](internals.md): the code's boundaries, installation, weight
   loading, kernels, sparse attention, Neural Engine prefill, host steps,
   residency, admission and eviction, sliding windows, the disk tier, the native

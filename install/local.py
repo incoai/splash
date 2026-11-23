@@ -37,7 +37,7 @@ import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from . import hub, models, paths, upstream, video
+from . import hub, image, models, paths, upstream, video
 from .models import ModelError
 
 __all__ = ["ModelError", "prepare_local_model"]
@@ -112,6 +112,13 @@ def _prepare(target, draft, mmproj, language_only, models_root):
             models_root, target, draft, mmproj, language_only
         )
         return video.prepare_local(
+            target, models_root, link, draft, mmproj, language_only
+        )
+    if image.is_local(target):
+        link = models.local_selection_link(
+            models_root, target, draft, mmproj, language_only
+        )
+        return image.prepare_local(
             target, models_root, link, draft, mmproj, language_only
         )
     if mmproj and language_only:

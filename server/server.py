@@ -27,7 +27,15 @@ from urllib.parse import unquote
 from install import assembly
 from install.models import ModelError
 
-from . import dialects, json_codec, serve_options, serve_record, unix_socket, videos
+from . import (
+    dialects,
+    image_generation,
+    json_codec,
+    serve_options,
+    serve_record,
+    unix_socket,
+    videos,
+)
 from . import runtime as engine_runtime
 from .backend import (
     NativeBackend,
@@ -1413,6 +1421,7 @@ def main():
     runtime = None
     backend = None
     video = None
+    image = None
     # Why the backend stopped restarting the engine, once it has.
     stopped = None
     # Why the start failed, which the record says once the engine has stopped
@@ -1496,6 +1505,24 @@ def main():
             serve_record.ready(args.serve_record)
             address = f"http://{args.host}:{server.server_port}"
             print_status(f"Ready · {args.model} · video · {address}")
+            server.serve_forever()
+            return
+        elif image_generation.serves(Path(args.model_root)):
+            # An image model's server serves /v1/images/generations alone
+            # (image_generation.py), as a video model's serves its routes.
+            model_root, held = assembly.hold(Path(args.model_root))
+            image = server.app = image_generation.ImageApp.start(
+                args.model,
+                args.served_model_name,
+                model_root,
+                args.binary,
+                image_generation.START_SECONDS,
+            )
+            server.RequestHandlerClass = image_generation.handler(FrontendHandler)
+            server.server_activate()
+            serve_record.ready(args.serve_record)
+            address = f"http://{args.host}:{server.server_port}"
+            print_status(f"Ready · {args.model} · image · {address}")
             server.serve_forever()
             return
         # Nothing reads `held`: it keeps the assembly held until the server
@@ -1668,7 +1695,11 @@ def main():
             if stopped is not None or not args.shutdown_timeout:
                 raise
             _drain(server, backend, args.shutdown_timeout)
-    except (engine_runtime.EngineStartFailed, videos.VideoStartFailed) as error:
+    except (
+        engine_runtime.EngineStartFailed,
+        videos.VideoStartFailed,
+        image_generation.ImageStartFailed,
+    ) as error:
         failure = serve_record.engine_failure(error.event, str(error))
         _start_failed(error)
     except ListenError as error:
@@ -1688,6 +1719,7 @@ def main():
     except (
         engine_runtime.EngineRuntimeError,
         videos.VideoFailed,
+        image_generation.ImageFailed,
         ThinkingKeyError,
         OSError,
     ) as error:
@@ -1728,6 +1760,9 @@ def main():
             if video is not None:
                 print_status("Stopping · releasing engine resources")
                 video.close()
+            if image is not None:
+                print_status("Stopping · releasing engine resources")
+                image.close()
             if backend is not None:
                 print_status("Stopping · releasing engine resources")
                 backend.close()

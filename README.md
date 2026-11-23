@@ -146,6 +146,8 @@ With a `splash serve` of a video model running on its `--port` (default 8000), `
 
 [Video details](docs/video.md)
 
+`splash serve --model MiniMaxAI/MiniMax-H3-Image` serves the image model at `/v1/images/generations`, and `splash generate --model MiniMaxAI/MiniMax-H3-Image --prompt "..." --out image.png` writes one PNG. [Image details](docs/image.md)
+
 ## Settings
 
 Memory and context are sized automatically, up to the model's native context

@@ -36,6 +36,8 @@ INSTALL_FILES = (
     "conversion.py",
     "h3.py",
     "fasth3.py",
+    "image.py",
+    "image_recipe.py",
     "requirements.txt",
     "suggested-models.tsv",
 )
@@ -81,6 +83,8 @@ SERVER_FILES = (
     "serve_record.py",
     "videos.py",
     "video_protocol.py",
+    "image_protocol.py",
+    "image_generation.py",
     "references.py",
     "chat.html",
     "video.html",
