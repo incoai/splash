@@ -256,10 +256,11 @@ def laid_out(name, chat_format, special, tags, splits, *, nfc, vision):
 
 @functools.cache
 def installations():
-    """The tokenizer and template of each model installed in this checkout,
-    served as its family is; and, apart, each installation that does not
-    verify, as one whose Hub cache was cleaned since, which the tests leave
-    out and name (test_installations_are_whole)."""
+    """The tokenizer and template of each model installed in this checkout
+    that assembly.family names a family for, served as its family is; and,
+    apart, each installation that does not verify, as one whose Hub cache was
+    cleaned since, which the tests leave out and name
+    (test_installations_are_whole)."""
     served, broken = [], []
     for root in sorted((paths.MODELS / ".resolved").glob("*/tokenizer")):
         try:
@@ -268,6 +269,8 @@ def installations():
             broken.append(f"{root.parent.name} ({error})")
             continue
         family = assembly.family(root.parent)
+        if family is None:
+            continue
         served.append(
             Served(
                 f"installed {record['model']}",
