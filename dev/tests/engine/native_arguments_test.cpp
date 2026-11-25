@@ -156,6 +156,7 @@ void testServerCommandLines(const char *path) {
       {"disable_ane", [](NativeArguments &read) { read.neuralEngine = false; }},
       {"recalibrate_ane", [](NativeArguments &read) { read.recalibrateAne = true; }},
       {"activations_bf16", [](NativeArguments &read) { read.int8Activations = ops::Int8Activations::Off; }},
+      {"suppress_tokens", [](NativeArguments &read) { read.suppressTokensFile = "/srv/mask.json"; }},
       {"verify_rows_all", [](NativeArguments &read) { read.verifyRows = model::VerifyRows::All; }},
       // The defaults the server leaves out are the engine's: each meaning
       // names the value, so a change of the engine's default fails it.
@@ -224,7 +225,8 @@ void testServerCommandLines(const char *path) {
            read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
            read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
-           read.weights == meant.weights && read.lanes == meant.lanes;
+           read.weights == meant.weights && read.lanes == meant.lanes &&
+           read.suppressTokensFile == meant.suppressTokensFile;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -316,6 +318,8 @@ void testRefusals() {
     refuses({"auto", "auto", "--activations", value}, "--activations requires auto or bf16");
   for (const char *value : {"q8", "published", "16", "AUTO", "bf16", ""})
     refuses({"auto", "auto", "--weights", value}, "--weights requires original or auto");
+  refuses({"auto", "auto", "--suppress-tokens", ""}, "--suppress-tokens requires a JSON file");
+  refuses({"auto", "auto", "--suppress-tokens"}, "--suppress-tokens requires a JSON file");
   for (const char *requests : {"0", "9", "-1", "eight", ""})
     refuses({"auto", "auto", "--max-concurrent-requests", requests},
             "--max-concurrent-requests requires an integer in [1, 8]");

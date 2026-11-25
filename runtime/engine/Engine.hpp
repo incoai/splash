@@ -84,6 +84,8 @@ struct EngineConfig final {
   // vision memory and prompt cannot fit together (Engine::imagesFit); none
   // checks nothing.
   std::function<uint64_t(uint64_t)> residentTokensBeside;
+  // Output exclusions sorted by Engine and checked against forced thinking ends.
+  std::vector<uint32_t> suppressedTokens;
 };
 
 // What a request fails with once it has waited the resource wait limit for

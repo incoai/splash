@@ -184,6 +184,23 @@ void testUnusableThinkingBudgetIsRefused() {
   EngineRequest usable = request(3, std::vector<uint32_t>(8, 7));
   usable.thinkingBudget = ThinkingBudget{4, {12, 11}, 9};
   engine.submit(std::move(usable));
+
+  test::EngineHarness masked({.pages = 16,
+                              .engine = {.suppressedTokens = {13, 11, 13}},
+                              .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  EngineRequest suppressedEnd = request(4, std::vector<uint32_t>(8, 7));
+  suppressedEnd.thinkingBudget = ThinkingBudget{4, {12, 11}, 9};
+  rejects([&] { masked.engine.submit(std::move(suppressedEnd)); },
+          "thinking end token is suppressed by --suppress-tokens",
+          "a thinking budget forcing a suppressed end token was accepted");
+  EngineRequest suppressedOtherEnd = request(5, std::vector<uint32_t>(8, 7));
+  suppressedOtherEnd.thinkingBudget = ThinkingBudget{4, {12, 13}, 9};
+  rejects([&] { masked.engine.submit(std::move(suppressedOtherEnd)); },
+          "thinking end token is suppressed by --suppress-tokens",
+          "a thinking budget forcing another suppressed end token was accepted");
+  EngineRequest suppressedAlsoEnds = request(6, std::vector<uint32_t>(8, 7));
+  suppressedAlsoEnds.thinkingBudget = ThinkingBudget{4, {12, 14}, 13};
+  masked.engine.submit(std::move(suppressedAlsoEnds));
 }
 
 void testSharedPrefillRebuildsTheMissingJunctionOnce() {

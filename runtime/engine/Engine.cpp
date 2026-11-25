@@ -65,7 +65,7 @@ std::string resourceTimeoutMessage(metal::AllocationFailure failure) {
 
 Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
                EngineEventSink &events)
-    : config_(config), cache_(cache), writeBehind_(cache), model_(model), events_(events),
+    : config_(std::move(config)), cache_(cache), writeBehind_(cache), model_(model), events_(events),
       scheduler_({.decodeShare = config_.decodeShare,
                   .decodeGapMilliseconds = config_.decodeGapMilliseconds,
                   .limits = model.commandLimits()},
@@ -80,6 +80,9 @@ Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
   if (config_.spill.capable &&
       (!config_.spill.geometry.fullPageBytes || !config_.spill.geometry.slotBytes))
     throw std::invalid_argument("a target that can spill needs its page and slot sizes");
+  std::ranges::sort(config_.suppressedTokens);
+  const auto duplicates = std::ranges::unique(config_.suppressedTokens);
+  config_.suppressedTokens.erase(duplicates.begin(), duplicates.end());
   if (config_.weights)
     weights_.emplace(*config_.weights);
   // What the engine holds is the ledger's to take, cache before the
@@ -122,6 +125,10 @@ void Engine::submit(EngineRequest value) {
                     value.thinkingBudget->end.end(), outOfVocabulary) ||
         outOfVocabulary(value.thinkingBudget->alsoEnds))
       throw std::invalid_argument("thinking end token is out of vocabulary");
+    if (std::ranges::any_of(value.thinkingBudget->end, [&](uint32_t token) {
+          return std::ranges::binary_search(config_.suppressedTokens, token);
+        }))
+      throw std::invalid_argument("thinking end token is suppressed by --suppress-tokens");
   }
   if (!value.images.empty() && !config_.maxImagePatches) {
     throw std::invalid_argument("this model is serving without vision");

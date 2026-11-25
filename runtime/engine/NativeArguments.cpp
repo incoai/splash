@@ -201,6 +201,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "auto" && value != "original")
         throw UsageError("--weights requires original or auto");
       result.weights = value == "auto" ? model::gguf::Float16Weights::Q8_0 : model::gguf::Float16Weights::Published;
+    } else if (option == "--suppress-tokens") {
+      if (value.empty())
+        throw UsageError("--suppress-tokens requires a JSON file");
+      result.suppressTokensFile = std::filesystem::path(value);
     } else if (option == "--verify-rows") {
       if (value != "auto" && value != "all")
         throw UsageError("--verify-rows requires auto or all");
