@@ -182,8 +182,16 @@ struct RuntimeResourcesConfig {
   // their files store them (model::gguf::float16Planes), which the sizing,
   // the planned geometry and the load all take, and so the weights' manifest
   // and the persistent cache's namespace.
-  model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
-  // The prefill FFN's Neural Engine split (startAneFfn): off with
+  model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;  // --activations: whether the plans may round activations to int8
+  // where an int8-activation path takes them, or keep every activation bf16
+  // (ops::Int8Activations), for the life of the engine (ops::ExecutionPlans).
+  // --steer-path: a GLP control vector (model/GlpVector.hpp) applied at every
+  // layer's post-layer residual stream, h <- h - alpha (h . d) d; empty for
+  // none. A target whose residual is hyper-connection streams refuses it at
+  // start rather than apply it at another site.
+  std::filesystem::path steerPath;
+  // --steer-alpha: the projection strength, over the file's glp.alpha_default.
+  std::optional<float> steerAlpha;  // The prefill FFN's Neural Engine split (startAneFfn): off with
   // --disable-ane, and a benchmark round runs the split of the first so that
   // rounds repeat one another.
   AneFfnSetting aneFfn;
@@ -439,6 +447,9 @@ private:
   bool spillAlways_ = false;
   // --verify-rows, which modelContext() passes on.
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
+  // --steer-path's vector, read and validated against the model as it loaded;
+  // modelContext() passes it on.
+  std::shared_ptr<const model::GlpVector> steering_;
   // Ends a probation once it has lasted, unless the process stops first.
   std::thread probation_;
   std::mutex probationMutex_;

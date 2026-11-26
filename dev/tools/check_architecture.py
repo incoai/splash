@@ -405,7 +405,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # starts' followers back by each start's own priority, and the priority a
 # request is scheduled at in its snapshot, which engine-sim's release guard
 # reads.
-ENGINE_LINE_BUDGET = 35_175
+# GLP steering: the start's vector, its validation against the model as it
+# loaded, and the two flags that name it (--steer-path, --steer-alpha), a
+# second --steer-path refused. 35,236, raised 61 over 35,175 for it.
+ENGINE_LINE_BUDGET = 35_236
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
