@@ -338,7 +338,10 @@ void ggufMoePlans() {
     DeviceCapabilities capabilities = device(family);
     capabilities.gpuCoreCount = cores;
     const ExecutionPlans plans(capabilities, Int8Activations::On);
-    const bool pro = family == 10 && cores >= 16 && cores < 32, sixtyFour = pro && cores >= 20;
+    // The 40-core M5 Max, measured, takes the 20-core M5 Pro's 64 routes; no
+    // other Apple10 GPU of 32 cores or more does.
+    const bool pro = family == 10 && cores >= 16 && cores < 32, max40 = family == 10 && cores == 40,
+               sixtyFour = (pro && cores >= 20) || max40;
     for (const uint32_t rows : {33U, 1024U, 2047U, 2048U})
       for (const auto &[block, wide] : {std::pair{shape, sixtyFour && rows == 2048},
                                         {eightOf128, (sixtyFour && rows >= 1024) || (pro && rows == 2048)}})

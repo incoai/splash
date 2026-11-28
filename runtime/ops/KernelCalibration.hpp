@@ -637,10 +637,14 @@ inline constexpr AttentionCalibration kApple9SmallAttention = [] {
 // keeps 32-row tiles: there 64-row ones took 3-6% more on the 35B's formats at
 // 1024 to 2048 rows, though 9-15% less at Inkling's NVFP4 shape at 768 to 2048
 // (unmeasured end to end). So does Apple9, where they gained nothing on a
-// 10-core M4, and so do the 10-core M5 and the M5 Max, unmeasured.
+// 10-core M4, and so do the 10-core M5 and the 32-core M5 Max, unmeasured. The
+// 40-core M5 Max runs the 20-core M5 Pro's tiles: Inkling's 16K tokens took
+// 2.4% less GPU time on them (decode-profile, 4623 ms against 4729-4742 over
+// two runs each); the 35B's and the 122B's are unmeasured there.
 inline constexpr uint32_t kApple10ProGpuCores = 16;
 // From as many cores an M5 Pro runs 64-row tiles from 64 routes an expert.
 inline constexpr uint32_t kApple10ProMoeFromCores = 20;
+inline constexpr uint32_t kApple10Max40GpuCores = 40;
 inline constexpr MoeCalibration kApple10ProMoe{.wideTileRoutes = 64};
 inline constexpr MoeCalibration kApple10SixteenCoreMoe{.wideTileRoutes = 128};
 inline constexpr MoeCalibration kThirtyTwoRowMoe{.wideTileRoutes = kNever};
@@ -724,7 +728,9 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
   attention.cores = cores;
   attention.memoryBytesPerSecond = device.memoryBytesPerSecond;
   const bool pro = gpu == GpuClass::Apple10 && cores >= kApple10ProGpuCores && cores < kApple10LargeGpuCores;
-  MoeCalibration moe = !pro                              ? kThirtyTwoRowMoe
+  const bool max40 = gpu == GpuClass::Apple10 && cores == kApple10Max40GpuCores;
+  MoeCalibration moe = max40                             ? kApple10ProMoe
+                       : !pro                            ? kThirtyTwoRowMoe
                        : cores < kApple10ProMoeFromCores ? kApple10SixteenCoreMoe
                                                          : kApple10ProMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
