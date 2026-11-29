@@ -287,13 +287,64 @@ GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUS
   kernel void gguf_prefill_##f##_a(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                            \
                                    device bfloat *output [[buffer(10)]],                                          \
                                    constant GgufPrefillSegmentsParams &p [[buffer(11)]], GGUF_PREFILL_THREAD) {    \
-    GGUF_PREFILL_TABLES(F);                                                                                        \
     GGUF_SEGMENT_OF(group.y, p.cols, GGUF_TILE_COLUMNS);                                                           \
     const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0;                    \
-    gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP>(input + ulong(first) * p.input_size, w0, w1, meta,                        \
-                                         output + ulong(first) * p.out_stride, p.input_size,                       \
-                                         local * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane, simd_group,        \
-                                         p.out_stride, p.offset[s]);                                               \
+    if constexpr (F::Id == GGUF_FMT_Q80) {                                                                         \
+      /* Single-buffered 8 KiB stage halves TG SRAM (16 -> 8 KiB) for higher occupancy on Apple10. */              \
+      threadgroup half stage[GGUF_TILE_COLUMNS * GGUF_PREFILL_STEP];                                               \
+      constexpr ushort R = GGUF_PREFILL_SIMDGROUP_ROWS, Cols = GGUF_TILE_COLUMNS, KS = GGUF_PREFILL_STEP;          \
+      const bool owns_rows = simd_group * R < rows;                                                                \
+      device bfloat *rows_input = input + ulong(first + simd_group * R) * p.input_size;                            \
+      auto a = tensor(rows_input, dextents<int, 2>{int(p.input_size), R}, array<int, 2>{1, int(p.input_size)});    \
+      constexpr auto desc = matmul2d_descriptor(R, Cols, KS, false, true, false,                                   \
+                                                matmul2d_descriptor::mode::multiply_accumulate);                   \
+      matmul2d<desc, execution_simdgroups<1>> op;                                                                  \
+      tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt(stage, dextents<int, 2>{KS, Cols},              \
+                                                                   array<int, 2>{1, KS});                          \
+      auto b0 = bt.slice<KS, Cols>(0, 0);                                                                          \
+      auto a0 = a.template slice<KS, R>(0, 0);                                                                     \
+      auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();              \
+      gguf_zero(acc);                                                                                              \
+      const uint tid = simd_group * 32 + simd_lane;                                                                \
+      const uint col = tid % Cols, gi = tid / Cols;                                                                \
+      const uint groups = p.input_size / 32;                                                                       \
+      const uint output_origin = local * GGUF_TILE_COLUMNS;                                                        \
+      const uint plane_tile = output_origin / QUANT_TILE_ROWS, plane_row = output_origin % QUANT_TILE_ROWS;        \
+      device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row + col) * FmtQ80::P0;      \
+      device uchar *tmeta = meta + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row + col) * FmtQ80::MetaBytes; \
+      const uint steps = p.input_size / KS;                                                                        \
+      FmtQ80::Payload packed{};                                                                                    \
+      FmtQ80::Meta hdr = 0;                                                                                        \
+      if (steps) {                                                                                                 \
+        packed = FmtQ80::load(tw0 + ulong(gi) * QUANT_TILE_ROWS * FmtQ80::P0, nullptr);                            \
+        hdr = FmtQ80::loadMeta(tmeta + ulong(gi) * QUANT_TILE_ROWS * FmtQ80::MetaBytes);                           \
+      }                \
+      for (uint step = 0; step < steps; ++step) {                                                                  \
+        dequant32<FmtQ80>(packed, hdr, 0, nullptr, stage + col * KS + gi * 32);                                    \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                                           \
+        if (step + 1 < steps) {                                                                                    \
+          const ulong g = ulong(step + 1) * 2 + gi;                                                                \
+          packed = FmtQ80::load(tw0 + g * QUANT_TILE_ROWS * FmtQ80::P0, nullptr);                                  \
+          hdr = FmtQ80::loadMeta(tmeta + g * QUANT_TILE_ROWS * FmtQ80::MetaBytes);                                 \
+        }                                                                                                          \
+        if (owns_rows) {                                                                                           \
+          auto a_slice = a.template slice<KS, R>(step * KS, 0);                                                    \
+          op.run(a_slice, b0, acc);                                                                                \
+        }                                                                                                          \
+        if (step + 1 < steps) threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+      }                                                                                                            \
+      if (!owns_rows) return;                                                                                      \
+      device bfloat *out = output + ulong(first + simd_group * R) * p.out_stride + p.offset[s] + output_origin;    \
+      gguf_elements(acc, [&](uint row, uint c, float v) {                                                          \
+        out[ulong(row) * p.out_stride + c] = bfloat(v);                                                            \
+      });                                                                                                          \
+    } else {                                                                                                       \
+      GGUF_PREFILL_TABLES(F);                                                                                      \
+      gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP>(input + ulong(first) * p.input_size, w0, w1, meta,                        \
+                                           output + ulong(first) * p.out_stride, p.input_size,                       \
+                                           local * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane, simd_group,        \
+                                           p.out_stride, p.offset[s]);                                               \
+    }                                                                                                              \
   }
 #define GGUF_PREFILL_EPILOGUE(F, f, ep, Ep)                                                                        \
   kernel void gguf_prefill_##f##_##ep(GGUF_PREFILL_BUFFERS, device bfloat *aux [[buffer(5)]],                    \
