@@ -125,18 +125,26 @@ void BlockResidualMix::addMix(metal::CommandGraph &graph, std::span<const BlockR
   // normalized outputs' the outputs where it writes none.
   BlockResidualMixesParams p{{}, static_cast<uint32_t>(mixes.size()), normalized ? 1u : 0u};
   metal::BufferList bindings;
-  uint32_t queries = 0;
+  uint32_t queries = 0, maxQueries = 0;
   for (uint32_t m = 0; m < BLOCK_RESIDUAL_MIX_MAXIMUM_MIXES; ++m) {
     const BlockResidualMixInput &mix = mixes[m < mixes.size() ? m : 0];
     p.mix[m] = mixParams(mix.states, mix.shape, rows);
-    if (m < mixes.size()) queries += mix.shape.queries;
+    if (m < mixes.size()) {
+      queries += mix.shape.queries;
+      maxQueries = std::max(maxQueries, mix.shape.queries);
+    }
     bindings.insert(bindings.end(), {stackBinding(mix.states, mix.shape), mix.states.current, mix.queries, mix.output,
                                      normalized ? mix.normalized : mix.output});
   }
   // A threadgroup a row and query of each mix, or of the _rows kernels a row
-  // of each mix.
+  // of each mix (narrower MaxQueries variants reduce register pressure).
   MixLaunch mix = launch(first.shape, rows);
-  mix.groups.y = BlockResidualMix::rowKernels(rows) ? p.mixes : queries;
+  if (BlockResidualMix::rowKernels(rows)) {
+    mix.groups.y = p.mixes;
+    if (maxQueries <= 1) mix.suffix = "_rows_q1";
+  } else {
+    mix.groups.y = queries;
+  }
   graph.add(instance("block_residual_mix", mix, first.states), std::move(bindings), p, mix.groups, mix.threads);
 }
 
@@ -170,7 +178,8 @@ PreparedInput BlockResidualMix::addMixNorm(metal::CommandGraph &graph, const Blo
     return {};
   }
   const BlockResidualMixParams mix = mixParams(states, shape, rows);
-  const MixLaunch norm = launch(shape, rows);
+  MixLaunch norm = launch(shape, rows);
+  if (BlockResidualMix::rowKernels(rows) && shape.queries <= 1) norm.suffix = "_rows_q1";
   graph.add(instance("block_residual_mix_norm", norm, states), std::move(bindings),
             BlockResidualMixesParams{{mix, mix}, 1, 0}, norm.groups, norm.threads);
   return {};

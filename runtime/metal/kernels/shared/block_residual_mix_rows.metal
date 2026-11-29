@@ -68,14 +68,14 @@ inline void mix_row_reduce(float sum, threadgroup float *partials, threadgroup f
 // barrier the score of a normalized state is the dot times the state's
 // inverse RMS. Then, by thread 0, the softmax of each query's scaled scores.
 // Norms and scores apart took a pass and two barriers a state and a score.
-template <class Current>
+template <class Current, uint MaxQueries = kRowQueries>
 __attribute__((noinline)) void mix_row_weights(BlockResidualMixRow<Current> mix, device const float *queries,
                                                constant BlockResidualMixParams &p, uint tid, uint lane, uint sg,
                                                threadgroup MixRowShared &shared) {
   const uint states = mix.states();
   // Each state's squares, then query q's dot with state s at
-  // kRowStates + q kRowStates + s.
-  constexpr uint kSums = kRowStates + kRowQueries * kRowStates;
+  // kRowStates + q * kRowStates + s.
+  constexpr uint kSums = kRowStates + MaxQueries * kRowStates;
   static_assert(kSums <= kRowThreads, "a thread a sum");
   float sums[kSums];
   for (uint i = 0; i < kSums; ++i) sums[i] = 0.0f;
@@ -84,14 +84,14 @@ __attribute__((noinline)) void mix_row_weights(BlockResidualMixRow<Current> mix,
   if ((hidden & 3u) == 0) {
     const uint quads = hidden / 4;
     for (uint d4 = tid; d4 < quads; d4 += kRowThreads) {
-      float4 weights[kRowQueries];
-      for (uint q = 0; q < kRowQueries; ++q)
+      float4 weights[MaxQueries];
+      for (uint q = 0; q < MaxQueries; ++q)
         weights[q] = q < queries_n ? reinterpret_cast<device const float4 *>(queries + ulong(q) * hidden)[d4] : float4(0.0f);
       for (uint s = 0; s < kRowStates; ++s)
         if (s < states) {
           const float4 x = mix.state4(s, d4);
           sums[s] += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
-          for (uint q = 0; q < kRowQueries; ++q)
+          for (uint q = 0; q < MaxQueries; ++q)
             if (q < queries_n) {
               const float4 p4 = weights[q] * x;
               sums[kRowStates + q * kRowStates + s] += p4.x + p4.y + p4.z + p4.w;
@@ -100,33 +100,56 @@ __attribute__((noinline)) void mix_row_weights(BlockResidualMixRow<Current> mix,
     }
   } else {
     for (uint d = tid; d < hidden; d += kRowThreads) {
-      float weights[kRowQueries];
-      for (uint q = 0; q < kRowQueries; ++q) weights[q] = q < queries_n ? queries[ulong(q) * hidden + d] : 0.0f;
+      float weights[MaxQueries];
+      for (uint q = 0; q < MaxQueries; ++q) weights[q] = q < queries_n ? queries[ulong(q) * hidden + d] : 0.0f;
       for (uint s = 0; s < kRowStates; ++s)
         if (s < states) {
           const float x = mix.state(s, d);
           sums[s] += x * x;
-          for (uint q = 0; q < kRowQueries; ++q) sums[kRowStates + q * kRowStates + s] += weights[q] * x;
+          for (uint q = 0; q < MaxQueries; ++q)
+            if (q < queries_n) sums[kRowStates + q * kRowStates + s] += weights[q] * x;
         }
     }
   }
-  for (uint i = 0; i < kSums; ++i) {
-    const float sum = simd_sum(sums[i]);
-    if (lane == 0) shared.partials[i * kRowSimdgroups + sg] = sum;
-  }
+  for (uint s = 0; s < kRowStates; ++s)
+    if (s < states) {
+      const float sum = simd_sum(sums[s]);
+      if (lane == 0) shared.partials[s * kRowSimdgroups + sg] = sum;
+    }
+  for (uint q = 0; q < MaxQueries; ++q)
+    if (q < queries_n)
+      for (uint s = 0; s < kRowStates; ++s)
+        if (s < states) {
+          const uint i = kRowStates + q * kRowStates + s;
+          const float sum = simd_sum(sums[i]);
+          if (lane == 0) shared.partials[i * kRowSimdgroups + sg] = sum;
+        }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float total = 0.0f;
-  if (tid < kSums)
+  if (tid < states) {
+    float total = 0.0f;
     for (uint g = 0; g < kRowSimdgroups; ++g) total += shared.partials[tid * kRowSimdgroups + g];
-  if (tid < states) shared.inverse[tid] = rsqrt(total / p.hidden + kRmsEpsilon);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid >= kRowStates && tid < kSums) {
-    const uint s = (tid - kRowStates) % kRowStates;
-    if ((tid - kRowStates) / kRowStates < p.queries && s < states)
-      shared.weights[tid - kRowStates] = total * shared.inverse[s];
+    shared.inverse[tid] = rsqrt(total / p.hidden + kRmsEpsilon);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0) block_residual_mix_softmax(shared.weights, p.queries, kRowStates, states, p);
+  if (tid < queries_n) {
+    const uint q = tid;
+    float w[kRowStates];
+    float maximum = -INFINITY;
+    for (uint s = 0; s < states; ++s) {
+      const uint i = kRowStates + q * kRowStates + s;
+      float total = 0.0f;
+      for (uint g = 0; g < kRowSimdgroups; ++g) total += shared.partials[i * kRowSimdgroups + g];
+      const float score = total * shared.inverse[s];
+      w[s] = score;
+      maximum = max(maximum, score * p.scale);
+    }
+    float total = 0.0f;
+    for (uint s = 0; s < states; ++s) {
+      w[s] = exp(w[s] * p.scale - maximum);
+      total += w[s];
+    }
+    for (uint s = 0; s < states; ++s) shared.weights[q * kRowStates + s] = w[s] / total;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
@@ -134,7 +157,7 @@ __attribute__((noinline)) void mix_row_weights(BlockResidualMixRow<Current> mix,
 // reading every state once per column for all queries, and with `normalized`
 // fusing message_gate_normalize in the exact quad order without re-reading
 // device output or a device barrier.
-template <class Current>
+template <class Current, uint MaxQueries = kRowQueries>
 __attribute__((noinline)) void mix_row_outputs(BlockResidualMixRow<Current> mix, device float *output,
                                                device bfloat *normalized, constant BlockResidualMixParams &p,
                                                bool write_normalized, uint row, uint tid, uint lane, uint sg,
@@ -144,17 +167,17 @@ __attribute__((noinline)) void mix_row_outputs(BlockResidualMixRow<Current> mix,
   const uint hidden = p.hidden;
   const uint quads = hidden / 4;
   if (write_normalized && (hidden & 3u) == 0) {
-    float squares[kRowQueries];
-    for (uint q = 0; q < kRowQueries; ++q) squares[q] = 0.0f;
+    float squares[MaxQueries];
+    for (uint q = 0; q < MaxQueries; ++q) squares[q] = 0.0f;
     for (uint d4 = tid; d4 < quads; d4 += kRowThreads) {
-      float4 o[kRowQueries];
-      for (uint q = 0; q < kRowQueries; ++q) o[q] = float4(0.0f);
+      float4 o[MaxQueries];
+      for (uint q = 0; q < MaxQueries; ++q) o[q] = float4(0.0f);
       for (uint s = 0; s < states; ++s) {
         const float4 x = mix.state4(s, d4) * shared.inverse[s];
-        for (uint q = 0; q < kRowQueries; ++q)
+        for (uint q = 0; q < MaxQueries; ++q)
           if (q < queries) o[q] += shared.weights[q * kRowStates + s] * x;
       }
-      for (uint q = 0; q < kRowQueries; ++q) {
+      for (uint q = 0; q < MaxQueries; ++q) {
         if (q >= queries) break;
         const float4 v = o[q];
         reinterpret_cast<device float4 *>(output + (ulong(row) * queries + q) * hidden)[d4] = v;
@@ -178,7 +201,7 @@ __attribute__((noinline)) void mix_row_outputs(BlockResidualMixRow<Current> mix,
     // Each thread re-reads only the exact quads it wrote above (program-order
     // coherent in L1 without a device barrier or an 84-register spill array).
     for (uint d4 = tid; d4 < quads; d4 += kRowThreads) {
-      for (uint q = 0; q < kRowQueries; ++q) {
+      for (uint q = 0; q < MaxQueries; ++q) {
         if (q >= queries) break;
         const ulong base = (ulong(row) * queries + q) * hidden;
         const float4 v = reinterpret_cast<device const float4 *>(output + base)[d4];
@@ -189,7 +212,7 @@ __attribute__((noinline)) void mix_row_outputs(BlockResidualMixRow<Current> mix,
   }
   if (!write_normalized && (hidden & 3u) == 0) {
     for (uint d4 = tid; d4 < quads; d4 += kRowThreads) {
-      float4 o[kRowQueries];
+      float4 o[MaxQueries];
       for (uint q = 0; q < queries; ++q) o[q] = float4(0.0f);
       for (uint s = 0; s < states; ++s) {
         const float4 x = mix.state4(s, d4) * shared.inverse[s];
@@ -201,14 +224,14 @@ __attribute__((noinline)) void mix_row_outputs(BlockResidualMixRow<Current> mix,
     return;
   }
   for (uint d = tid; d < hidden; d += kRowThreads) {
-    float o[kRowQueries];
-    for (uint q = 0; q < kRowQueries; ++q) o[q] = 0.0f;
+    float o[MaxQueries];
+    for (uint q = 0; q < MaxQueries; ++q) o[q] = 0.0f;
     for (uint s = 0; s < states; ++s) {
       const float x = mix.state(s, d) * shared.inverse[s];
-      for (uint q = 0; q < kRowQueries; ++q)
+      for (uint q = 0; q < MaxQueries; ++q)
         if (q < queries) o[q] += shared.weights[q * kRowStates + s] * x;
     }
-    for (uint q = 0; q < kRowQueries; ++q)
+    for (uint q = 0; q < MaxQueries; ++q)
       if (q < queries) output[(ulong(row) * queries + q) * hidden + d] = o[q];
   }
   if (write_normalized) {
@@ -224,7 +247,7 @@ __attribute__((noinline)) void mix_row_outputs(BlockResidualMixRow<Current> mix,
 // RMS, then its normalized and weighted bf16 rows, reading every state once
 // per column for all queries (and keeping outputs in registers when hidden
 // fits in kMaxColIters * kRowThreads).
-template <class Current>
+template <class Current, uint MaxQueries = kRowNorms>
 __attribute__((noinline)) void mix_row_norm_outputs(BlockResidualMixRow<Current> mix, device const float *norm0,
                                                     device const float *norm1, device const float *norm2,
                                                     device bfloat *output0, device bfloat *output1,
@@ -238,21 +261,21 @@ __attribute__((noinline)) void mix_row_norm_outputs(BlockResidualMixRow<Current>
   device bfloat *outputs[kRowNorms] = {output0, output1, output2};
   constexpr uint kMaxQuadIters = 3;   // 3 * 4 * 256 = 3072 >= 2304
   const uint quads = hidden / 4;
-  float squares[kRowNorms];
-  for (uint q = 0; q < kRowNorms; ++q) squares[q] = 0.0f;
+  float squares[MaxQueries];
+  for (uint q = 0; q < MaxQueries; ++q) squares[q] = 0.0f;
   if ((hidden & 3u) == 0 && quads <= kMaxQuadIters * kRowThreads) {
-    float4 cached[kRowNorms][kMaxQuadIters];
+    float4 cached[MaxQueries][kMaxQuadIters];
     for (uint it = 0; it < kMaxQuadIters; ++it) {
       const uint d4 = tid + it * kRowThreads;
       if (d4 >= quads) break;
-      float4 o[kRowNorms];
-      for (uint q = 0; q < kRowNorms; ++q) o[q] = float4(0.0f);
+      float4 o[MaxQueries];
+      for (uint q = 0; q < MaxQueries; ++q) o[q] = float4(0.0f);
       for (uint s = 0; s < states; ++s) {
         const float4 x = mix.state4(s, d4) * shared.inverse[s];
-        for (uint q = 0; q < kRowNorms; ++q)
+        for (uint q = 0; q < MaxQueries; ++q)
           if (q < queries) o[q] += shared.weights[q * kRowStates + s] * x;
       }
-      for (uint q = 0; q < kRowNorms; ++q) {
+      for (uint q = 0; q < MaxQueries; ++q) {
         if (q >= queries) break;
         const float4 v = o[q];
         cached[q][it] = v;
@@ -274,7 +297,7 @@ __attribute__((noinline)) void mix_row_norm_outputs(BlockResidualMixRow<Current>
     for (uint it = 0; it < kMaxQuadIters; ++it) {
       const uint d4 = tid + it * kRowThreads;
       if (d4 >= quads) break;
-      for (uint q = 0; q < kRowNorms; ++q) {
+      for (uint q = 0; q < MaxQueries; ++q) {
         if (q >= queries) break;
         const float4 n4 = reinterpret_cast<device const float4 *>(norms[q])[d4];
         reinterpret_cast<device bfloat4 *>(outputs[q] + ulong(row) * hidden)[d4] =
@@ -284,14 +307,14 @@ __attribute__((noinline)) void mix_row_norm_outputs(BlockResidualMixRow<Current>
     return;
   }
   for (uint d = tid; d < hidden; d += kRowThreads) {
-    float o[kRowNorms];
-    for (uint q = 0; q < kRowNorms; ++q) o[q] = 0.0f;
+    float o[MaxQueries];
+    for (uint q = 0; q < MaxQueries; ++q) o[q] = 0.0f;
     for (uint s = 0; s < states; ++s) {
       const float x = mix.state(s, d) * shared.inverse[s];
-      for (uint q = 0; q < kRowNorms; ++q)
+      for (uint q = 0; q < MaxQueries; ++q)
         if (q < queries) o[q] += shared.weights[q * kRowStates + s] * x;
     }
-    for (uint q = 0; q < kRowNorms; ++q)
+    for (uint q = 0; q < MaxQueries; ++q)
       if (q < queries) squares[q] += o[q] * o[q];
   }
   for (uint q = 0; q < queries; ++q) {
@@ -307,14 +330,14 @@ __attribute__((noinline)) void mix_row_norm_outputs(BlockResidualMixRow<Current>
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint d = tid; d < hidden; d += kRowThreads) {
-    float o[kRowNorms];
-    for (uint q = 0; q < kRowNorms; ++q) o[q] = 0.0f;
+    float o[MaxQueries];
+    for (uint q = 0; q < MaxQueries; ++q) o[q] = 0.0f;
     for (uint s = 0; s < states; ++s) {
       const float x = mix.state(s, d) * shared.inverse[s];
-      for (uint q = 0; q < kRowNorms; ++q)
+      for (uint q = 0; q < MaxQueries; ++q)
         if (q < queries) o[q] += shared.weights[q * kRowStates + s] * x;
     }
-    for (uint q = 0; q < kRowNorms; ++q)
+    for (uint q = 0; q < MaxQueries; ++q)
       if (q < queries)
         outputs[q][ulong(row) * hidden + d] = bfloat((o[q] * shared.output_inverse[q]) * norms[q][d]);
   }
@@ -326,7 +349,7 @@ __attribute__((noinline)) void mix_row_norm_outputs(BlockResidualMixRow<Current>
 // message gates' inputs and the loop's messages. Grid: (rows, mixes).
 // Without a second mix its slots bind the first's, and without normalized
 // outputs those slots the outputs.
-template <class Current>
+template <class Current, uint MaxQueries = kRowQueries>
 kernel void block_residual_mix_rows(device const bfloat *stack0 [[buffer(0)]],
                                     device const Current *current0 [[buffer(1)]],
                                     device const float *queries0 [[buffer(2)]], device float *output0 [[buffer(3)]],
@@ -345,9 +368,9 @@ kernel void block_residual_mix_rows(device const bfloat *stack0 [[buffer(0)]],
   if (row >= p.rows) return;
   const BlockResidualMixRow<Current> mix{(m ? stack1 : stack0) + ulong(row) * p.hidden,
                                          (m ? current1 : current0) + ulong(row) * p.hidden, p.stack, p.stack_plane};
-  mix_row_weights(mix, m ? queries1 : queries0, p, tid, lane, sg, shared);
-  mix_row_outputs(mix, m ? output1 : output0, m ? normalized1 : normalized0, p, mixes.normalized != 0, row, tid, lane,
-                  sg, shared);
+  mix_row_weights<Current, MaxQueries>(mix, m ? queries1 : queries0, p, tid, lane, sg, shared);
+  mix_row_outputs<Current, MaxQueries>(mix, m ? output1 : output0, m ? normalized1 : normalized0, p,
+                                       mixes.normalized != 0, row, tid, lane, sg, shared);
 }
 
 // Each query's output through its weighted RMS norm (F32 weights, as a GGUF
@@ -355,7 +378,7 @@ kernel void block_residual_mix_rows(device const bfloat *stack0 [[buffer(0)]],
 // after the mix, which prepare their own tables, as after the
 // hyper-connection mix (shared/hyper_connection.metal). Unused norm and
 // output slots bind the first. Grid: rows.
-template <class Current>
+template <class Current, uint MaxQueries = kRowNorms>
 kernel void block_residual_mix_norm_rows(device const bfloat *stack [[buffer(0)]],
                                          device const Current *current [[buffer(1)]],
                                          device const float *queries [[buffer(2)]],
@@ -374,8 +397,9 @@ kernel void block_residual_mix_norm_rows(device const bfloat *stack [[buffer(0)]
   if (row >= p.rows) return;
   const BlockResidualMixRow<Current> mix{stack + ulong(row) * p.hidden, current + ulong(row) * p.hidden, p.stack,
                                   p.stack_plane};
-  mix_row_weights(mix, queries, p, tid, lane, sg, shared);
-  mix_row_norm_outputs(mix, norm0, norm1, norm2, output0, output1, output2, p, row, tid, lane, sg, shared);
+  mix_row_weights<Current, MaxQueries>(mix, queries, p, tid, lane, sg, shared);
+  mix_row_norm_outputs<Current, MaxQueries>(mix, norm0, norm1, norm2, output0, output1, output2, p, row, tid, lane, sg,
+                                            shared);
 }
 
 // The instances: bf16 current rows (a layer's input), and fp32 (_f32, the
@@ -390,9 +414,13 @@ kernel void block_residual_mix_norm_rows(device const bfloat *stack [[buffer(0)]
            device const float *, device const float *, device bfloat *, device bfloat *, device bfloat *,      \
            constant BlockResidualMixesParams &, uint, uint, uint, uint);                                       \
   template [[host_name("block_residual_mix_rows" suffix)]] kernel MixRowKernel##Current                        \
-      block_residual_mix_rows<Current>;                                                                         \
+      block_residual_mix_rows<Current, kRowQueries>;                                                            \
+  template [[host_name("block_residual_mix_rows_q1" suffix)]] kernel MixRowKernel##Current                     \
+      block_residual_mix_rows<Current, 1>;                                                                      \
   template [[host_name("block_residual_mix_norm_rows" suffix)]] kernel MixNormRowKernel##Current               \
-      block_residual_mix_norm_rows<Current>;
+      block_residual_mix_norm_rows<Current, kRowNorms>;                                                         \
+  template [[host_name("block_residual_mix_norm_rows_q1" suffix)]] kernel MixNormRowKernel##Current            \
+      block_residual_mix_norm_rows<Current, 1>;
 BLOCK_RESIDUAL_MIX_ROW_INSTANCES(bfloat, "")
 BLOCK_RESIDUAL_MIX_ROW_INSTANCES(float, "_f32")
 #undef BLOCK_RESIDUAL_MIX_ROW_INSTANCES
