@@ -207,11 +207,12 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
   // an expert that select them (selectMoe).
   if (config.expertTile == MoeExpertTile::M64 && shape.sharedSlices == 2)
     throw std::invalid_argument("invalid MoE expert tiles: no 64-row passes for two shared slices");
-  // The 8- and 16-row passes are compiled for two K partitions (moe_gguf.metal).
+  // The 8-, 16-, and 32-row passes are compiled for two K partitions (moe_gguf.metal).
   for (const uint8_t partitions : {config.gateUpPartitions, config.downPartitions})
     if (partitions != 1 &&
-        (partitions != 2 || (config.expertTile != MoeExpertTile::M8 && config.expertTile != MoeExpertTile::M16)))
-      throw std::invalid_argument("invalid MoE K partitions: 1, or 2 on 8- or 16-row expert tiles");
+        (partitions != 2 || (config.expertTile != MoeExpertTile::M8 && config.expertTile != MoeExpertTile::M16 &&
+                             config.expertTile != MoeExpertTile::M32)))
+      throw std::invalid_argument("invalid MoE K partitions: 1, or 2 on 8-, 16-, or 32-row expert tiles");
   // A narrow step's in-place matmul is compiled for MOE_NARROW_ROWS rows.
   if (config.narrowRows > MOE_NARROW_ROWS)
     throw std::invalid_argument("invalid MoE narrow rows: past the in-place matmul's");

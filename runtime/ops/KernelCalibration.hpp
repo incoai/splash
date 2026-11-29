@@ -749,7 +749,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                                          : kApple10ProMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
-  if (max40) moe.partitions.maxTileRows = 16;
+  if (max40) moe.partitions.maxTileRows = 32;
   if (gpu != GpuClass::Apple9)
     return {cores,
             gpu == GpuClass::Apple11            ? kApple11Projection
