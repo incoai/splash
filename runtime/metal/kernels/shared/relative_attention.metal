@@ -150,14 +150,14 @@ inline void relative_attention_split_phase(
     threadgroup float row_max[M];                                                                             \
     threadgroup float row_sum[M];                                                                             \
     threadgroup float previous_scale[M];                                                                      \
-    threadgroup atomic_uint rescale;                                                                          \
+    threadgroup atomic_uint rescale[2];                                                                       \
     const uint s = splash_attention_sequence_of_tile(params, group.y);                                        \
     relative_attention_split_phase<Heads, Group, HeadDim, Window, CacheElement, Int8Queries>(                 \
         queries, partials, statistics,                                                                        \
         SPLASH_LANE_BINDING(s, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5,  \
                             page_table6, page_table7),                                                        \
         tree, layout, relative_states, relative_bias, params, scores, probabilities, row_max, row_sum,        \
-        previous_scale, &rescale, group, thread_index, s);                                                    \
+        previous_scale, rescale, group, thread_index, s);                                                     \
   }
 // Over the whole history (the full layers) and over a window of the 1023
 // keys before each row (the sliding layers' 1024 keys, the row's own
@@ -386,14 +386,14 @@ inline void relative_attention_direct_phase(
     threadgroup float row_max[M];                                                                             \
     threadgroup float row_sum[M];                                                                             \
     threadgroup float previous_scale[M];                                                                      \
-    threadgroup atomic_uint rescale;                                                                          \
+    threadgroup atomic_uint rescale[2];                                                                       \
     const uint s = splash_attention_sequence_of_tile(params, group.y);                                        \
     relative_attention_direct_phase<8, 3, Rows, 128, Window, CacheElement, Int8Queries>(                      \
         queries, partials,                                                                                    \
         SPLASH_LANE_BINDING(s, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5,  \
                             page_table6, page_table7),                                                        \
         tree, layout, relative_states, relative_bias, projection, hidden, table, sums, sinks, params, scores,  \
-        probabilities, row_max, row_sum, previous_scale, &rescale, group, thread_index, lane, simd_group, s);   \
+        probabilities, row_max, row_sum, previous_scale, rescale, group, thread_index, lane, simd_group, s);   \
   }
 #define RELATIVE_ATTENTION_DIRECTS(Suffix, Rows, Window)                                                      \
   RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_q8_direct##Suffix, Rows, Window, int8_t, false)         \
@@ -579,7 +579,7 @@ inline void relative_attention_decode_phase(
     threadgroup float row_max[M];                                                                             \
     threadgroup float row_sum[M];                                                                             \
     threadgroup float previous_scale[M];                                                                      \
-    threadgroup atomic_uint rescale;                                                                          \
+    threadgroup atomic_uint rescale[2];                                                                       \
     threadgroup uint arrival;                                                                                 \
     relative_attention_decode_phase<8, 3, RowsPerTile, 128, Window, PositionScaled, CacheElement, Int8Queries,  \
                                     Table, BoundedRescale>(                                                   \
@@ -587,7 +587,7 @@ inline void relative_attention_decode_phase(
         hidden, table, sums,                                                                                  \
         SPLASH_LANE_BINDING(group.y, page_table0, page_table1, page_table2, page_table3, page_table4,          \
                             page_table5, page_table6, page_table7),                                           \
-        tree, layout, params, scores, probabilities, row_max, row_sum, previous_scale, &rescale, &arrival,     \
+        tree, layout, params, scores, probabilities, row_max, row_sum, previous_scale, rescale, &arrival,      \
         group, thread_index, lane, simd_group);                                                               \
   }
 #define RELATIVE_ATTENTION_DECODE_OUTPUTS(Name, RowsPerTile, Window, PositionScaled, CacheElement, Int8Queries,   \
