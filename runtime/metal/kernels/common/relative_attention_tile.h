@@ -289,7 +289,7 @@ constexpr uint relative_attention_matmul_rows(uint fused) { return (fused + 7) /
 // row's path, the count of its path's rows before j (metal/abi/VerifyTree.h:
 // a path's rows ascend), so its distance is the row's depth less that count.
 // `block` is a tree's anchor slot, and past every slot for any other tile.
-struct RelativeAttentionLane {
+template <bool PinState> struct RelativeAttentionLane {
   device const float4 *table;
   float4 state[SPLASH_RELATIVE_ATTENTION_STATES / 4];
   uint position;
@@ -298,8 +298,19 @@ struct RelativeAttentionLane {
   uint depth;
 };
 
-inline void relative_attention_add_bias(thread float *score, uint first_key, RelativeAttentionLane lane) {
+template <> struct RelativeAttentionLane<false> {
+  device const float4 *table;
+  device const float4 *state;
+  uint position;
+  uint block;
+  uint ancestors;
+  uint depth;
+};
+
+template <bool PinState>
+inline void relative_attention_add_bias(thread float *score, uint first_key, RelativeAttentionLane<PinState> lane) {
   static_assert(SPLASH_RELATIVE_ATTENTION_STATES == 16, "four float4 states a row");
+  const float4 s0 = lane.state[0], s1 = lane.state[1], s2 = lane.state[2], s3 = lane.state[3];
 #pragma unroll
   for (uint j = 0; j < 8; ++j) {
     const uint key = first_key + j;
@@ -308,8 +319,7 @@ inline void relative_attention_add_bias(thread float *score, uint first_key, Rel
                           : lane.position - key;
     if (distance < SPLASH_RELATIVE_ATTENTION_EXTENT) {
       device const float4 *bias = lane.table + ulong(distance) * 4;
-      score[j] += dot(lane.state[0], bias[0]) + dot(lane.state[1], bias[1]) + dot(lane.state[2], bias[2]) +
-                  dot(lane.state[3], bias[3]);
+      score[j] += dot(s0, bias[0]) + dot(s1, bias[1]) + dot(s2, bias[2]) + dot(s3, bias[3]);
     }
   }
 }
@@ -319,7 +329,7 @@ inline void relative_attention_add_bias(thread float *score, uint first_key, Rel
 // scaled scores (after an INT8 page's key scales and the query codes' scale);
 // a page below every row's extent takes none.
 template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Window, bool Quantized, bool Masked, bool Biased,
-          typename Score>
+          bool PinState, typename Score>
 inline void relative_attention_page_softmax(
     threadgroup const Score *scores, float score_scale, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
@@ -328,7 +338,7 @@ inline void relative_attention_page_softmax(
     uint token_start,
     uint visible_tokens, uint committed_tokens, uint active_rows,
     bool tree, uint anchor, uint ancestors, uint depth,
-    RelativeAttentionLane relative, uint thread_index) {
+    RelativeAttentionLane<PinState> relative, uint thread_index) {
   constexpr uint N = SplashKvPageTokens;
   constexpr uint FusedRows = RowsPerTile * QueryHeadsPerKVHead;
   constexpr uint TokensPerLane = 8;
@@ -431,21 +441,22 @@ inline void relative_attention_page_softmax(
 
 // The page-softmax call of one page: Masked unless every row of the tile
 // sees it wholly, Biased from the tile's first biased page on.
-template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Window, bool Quantized, bool Biased, typename Score>
+template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Window, bool Quantized, bool Biased, bool PinState,
+          typename Score>
 inline void relative_attention_page(
     bool masked, threadgroup const Score *scores, float score_scale, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum, threadgroup float *previous_scale,
     threadgroup atomic_uint *rescale, device const float *key_scales, device const float *value_scales,
     uint token_start, uint visible_tokens, uint committed_tokens, uint active_rows, bool tree, uint anchor,
-    uint ancestors, uint depth, RelativeAttentionLane relative, uint thread_index) {
+    uint ancestors, uint depth, RelativeAttentionLane<PinState> relative, uint thread_index) {
   if (masked)
-    relative_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true, Biased>(
+    relative_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true, Biased, PinState>(
         scores, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
         reinterpret_cast<device const float4 *>(key_scales), reinterpret_cast<device const float4 *>(value_scales),
         token_start, visible_tokens, committed_tokens, active_rows, tree, anchor, ancestors, depth, relative,
         thread_index);
   else
-    relative_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false, Biased>(
+    relative_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false, Biased, PinState>(
         scores, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
         reinterpret_cast<device const float4 *>(key_scales), reinterpret_cast<device const float4 *>(value_scales),
         token_start, visible_tokens, committed_tokens, active_rows, tree, anchor, ancestors, depth, relative,
@@ -536,16 +547,23 @@ inline void relative_attention_page_loop(
     depth = place.depth;
   }
   // The lane's fused row's states and position, a row past the tile's active
-  // rows its last's, as its depth.
-  RelativeAttentionLane lane{};
+  // rows its last's, as its depth. Wide tiles (RowsPerTile > 8, TG-memory
+  // capped at 2 TGs/core) pin the 16 state floats in registers; narrow decode
+  // tiles keep a pointer so freeing 14 live registers unlocks higher occupancy.
+  constexpr bool PinState = RowsPerTile > 8;
+  RelativeAttentionLane<PinState> lane{};
   if (thread_index < SplashAttentionLanesPerRow * M) {
     const uint fused_row = thread_index / SplashAttentionLanesPerRow;
     const uint row = min(fused_row / QueryHeadsPerKVHead, active_rows - 1);
     device const float4 *row_states = reinterpret_cast<device const float4 *>(
         states + (row * QueryHeadsPerKVHead + fused_row % QueryHeadsPerKVHead) * States);
+    if constexpr (PinState) {
 #pragma unroll
-    for (uint i = 0; i < States / 4; ++i)
-      lane.state[i] = row_states[i];
+      for (uint i = 0; i < States / 4; ++i)
+        lane.state[i] = row_states[i];
+    } else {
+      lane.state = row_states;
+    }
     lane.table = reinterpret_cast<device const float4 *>(table);
     lane.position = in_tree ? tree.anchor + depth : committed_tokens + row;
     lane.block = in_tree ? tree.anchor : 0xffffffffu;
@@ -614,12 +632,12 @@ inline void relative_attention_page_loop(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool masked = !(page >= whole.begin && page < whole.end);
     if (page >= biased_page)
-      relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true>(
+      relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true, PinState>(
           masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
           tensors.key_scales, tensors.value_scales, token_start, visible_tokens, committed_tokens, active_rows,
           in_tree, tree.anchor, ancestors, depth, lane, thread_index);
     else
-      relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false>(
+      relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false, PinState>(
           masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
           tensors.key_scales, tensors.value_scales, token_start, visible_tokens, committed_tokens, active_rows,
           in_tree, tree.anchor, ancestors, depth, lane, thread_index);
