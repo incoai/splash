@@ -656,6 +656,7 @@ inline void relative_attention_page_loop(
   const SplashAttentionWholePages whole =
       splash_attention_whole_pages<Window>(committed_tokens, active_rows, in_tree, tree.anchor);
   for (uint page = run.begin; page < run.end; ++page) {
+    threadgroup atomic_uint *page_rescale = rescale + (page & 1u);
     const SplashKvPageTensors<CacheElement> tensors =
         addressing.page(page_table[page]);
     uint token_start = page * N;
@@ -674,6 +675,11 @@ inline void relative_attention_page_loop(
     uint bias_min = 0, bias_span = 0;
     if constexpr (StageBias) {
       if (!in_tree && (AlwaysBiased || page >= biased_page)) {
+        // Ensure prior page's pv.run finished reading probabilities before
+        // staging this page's bias slice into it (qk.run + scores store already
+        // overlapped with prior pv.run).
+        if (page > run.begin)
+          threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint max_pos = committed_tokens + active_rows - 1;
         if (max_pos >= token_start) {
           bias_min = committed_tokens > token_start + (N - 1) ? committed_tokens - (token_start + (N - 1)) : 0u;
@@ -689,22 +695,22 @@ inline void relative_attention_page_loop(
       }
     }
     if (thread_index == 0)
-      atomic_store_explicit(rescale, 0u, memory_order_relaxed);
+      atomic_store_explicit(page_rescale, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool masked = !(page >= whole.begin && page < whole.end);
     if constexpr (AlwaysBiased) {
       relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true, PinState, StageBias>(
-          masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
+          masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, page_rescale,
           tensors.key_scales, tensors.value_scales, token_start, visible_tokens, committed_tokens, active_rows,
           in_tree, tree.anchor, ancestors, depth, lane, bias_min, bias_span, thread_index);
     } else if (page >= biased_page) {
       relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true, PinState, StageBias>(
-          masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
+          masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, page_rescale,
           tensors.key_scales, tensors.value_scales, token_start, visible_tokens, committed_tokens, active_rows,
           in_tree, tree.anchor, ancestors, depth, lane, bias_min, bias_span, thread_index);
     } else {
       relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false, PinState, StageBias>(
-          masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
+          masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, page_rescale,
           tensors.key_scales, tensors.value_scales, token_start, visible_tokens, committed_tokens, active_rows,
           in_tree, tree.anchor, ancestors, depth, lane, 0, 0, thread_index);
     }
@@ -717,7 +723,7 @@ inline void relative_attention_page_loop(
     // whole matmul rows meets, or none (a pad row's scale is 1). Unrolled in
     // full the bounded loop took the split's tiles of 24 rows 8-14% less time
     // again (20-core M5 Pro; 2-12% on a 10-core M4).
-    if (atomic_load_explicit(rescale, memory_order_relaxed)) {
+    if (atomic_load_explicit(page_rescale, memory_order_relaxed)) {
 #pragma clang loop unroll(full)
       for (ushort index = 0; index < running.get_capacity(); ++index) {
         if (!running_full && !running.is_valid_element(index))
@@ -729,8 +735,8 @@ inline void relative_attention_page_loop(
     }
     auto vs = vt.template slice<N, D>(0, 0);
     pv.run(p0, vs, running);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   store(running, running_full);
 }
 
