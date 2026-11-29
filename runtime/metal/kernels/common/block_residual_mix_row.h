@@ -19,6 +19,11 @@ template <class Current> struct BlockResidualMixRow {
   float state(uint s, uint d) const {
     return s < stack_states ? float(stack[ulong(s) * plane + d]) : float(current[d]);
   }
+  float4 state4(uint s, uint d4) const {
+    if (s < stack_states)
+      return float4(reinterpret_cast<device const bfloat4 *>(stack + ulong(s) * plane)[d4]);
+    return float4(reinterpret_cast<device const vec<Current, 4> *>(current)[d4]);
+  }
   uint states() const { return stack_states + 1; }
 };
 
