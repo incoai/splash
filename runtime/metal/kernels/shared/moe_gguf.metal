@@ -237,12 +237,14 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
       static_assert(R * GGUF_STAGED_COLUMNS * (sizeof(float) + sizeof(bfloat)) <= kStagedSimdgroupStage * sizeof(half),
                     "a partition's sums and the gate fit a stage");
       finish(tile.rows, parked, at);
-    } else if (up) {
-      // Each simdgroup parked bf16 of its sums times its scale in its stage: the gate's is `gate`.
-      threadgroup bfloat *park = reinterpret_cast<threadgroup bfloat *>(my);
-      for (uint row = 0; row < tile.rows; ++row)
+    } else {
+      // Both simdgroups parked bf16 of their sums times scale in their stages
+      // (gate at stage[0], up at stage[kStagedSimdgroupStage]); split the
+      // activation + store pass across both simdgroups for 2x throughput.
+      threadgroup bfloat *up_park = reinterpret_cast<threadgroup bfloat *>(stage + kStagedSimdgroupStage);
+      for (uint row = simd_group; row < tile.rows; row += 2)
         output[out + ulong(row) * N + origin + simd_lane] = bfloat(Activation::value(
-            float(park[at(row) * GGUF_STAGED_COLUMNS + simd_lane]),
+            float(up_park[at(row) * GGUF_STAGED_COLUMNS + simd_lane]),
             float(gate[at(row) * GGUF_STAGED_COLUMNS + simd_lane])));
     }
   };
