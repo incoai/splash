@@ -82,10 +82,9 @@ inline void moe_gguf_expert_tile(device bfloat *input, device const MoeTileDescr
     if constexpr (Partitions > 1) {
       for (uint row = 0; row < tile.rows; ++row) parked[row * GGUF_STAGED_COLUMNS + simd_lane] = sums[row];
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (partition == 0)
-        for (uint row = 0; row < tile.rows; ++row)
-          store(out + ulong(row) * p.output_size + origin + simd_lane,
-                moe_partition_total<Partitions>(stage, half_index, row, simd_lane) * scale);
+      for (uint row = partition; row < tile.rows; row += Partitions)
+        store(out + ulong(row) * p.output_size + origin + simd_lane,
+              moe_partition_total<Partitions>(stage, half_index, row, simd_lane) * scale);
       return;
     }
     for (uint row = 0; row < tile.rows; ++row)
@@ -104,10 +103,9 @@ inline void moe_gguf_expert_tile(device bfloat *input, device const MoeTileDescr
                     "a partition's sums fit its stage");
       gguf_elements(acc, [&](uint row, uint column, float v) { parked[row * GGUF_STAGED_COLUMNS + column] = v; });
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (partition == 0)
-        for (uint row = 0; row < tile.rows; ++row)
-          store(out + ulong(row) * p.output_size + origin + simd_lane,
-                moe_partition_total<Partitions>(stage, half_index, row, simd_lane) * scale);
+      for (uint row = partition; row < tile.rows; row += Partitions)
+        store(out + ulong(row) * p.output_size + origin + simd_lane,
+              moe_partition_total<Partitions>(stage, half_index, row, simd_lane) * scale);
       return;
     }
     // A tile of R live rows stores its sums as they are. A partial tile parks

@@ -190,8 +190,20 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
   threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
   threadgroup bfloat *gate =
       reinterpret_cast<threadgroup bfloat *>(stage + (Partitions > 1 ? kStagedSimdgroupStage / 2 : 0));
-  // The tile's live rows, live row `row` at sum row at(row): the gate's sums times its scale parked as bf16, then
-  // the up's activation written.
+  // The tile's live rows, live row `row` at sum row at(row): for Partitions > 1
+  // every simdgroup reads both gate and up partition totals directly from stage
+  // (no secondary gate park buffer or extra barrier) and splits activation +
+  // store across all 2 * Partitions simdgroups.
+  const auto finish_partitions = [&](uint rows, auto at) {
+    const float g_scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 0);
+    const float u_scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 1);
+    for (uint row = simd_group; row < rows; row += 2 * Partitions) {
+      const uint r = at(row);
+      const float g = float(bfloat(moe_partition_total<Partitions>(stage, 0, r, simd_lane) * g_scale));
+      const float u = float(bfloat(moe_partition_total<Partitions>(stage, 1, r, simd_lane) * u_scale));
+      output[out + ulong(row) * N + origin + simd_lane] = bfloat(Activation::value(u, g));
+    }
+  };
   const auto finish = [&](uint rows, auto sum, auto at) {
     if (partition == 0 && !up)
       for (uint row = 0; row < rows; ++row)
@@ -202,7 +214,6 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
         output[out + ulong(row) * N + origin + simd_lane] = bfloat(Activation::value(
             float(bfloat(sum(at(row)) * scale)), float(gate[at(row) * GGUF_STAGED_COLUMNS + simd_lane])));
   };
-  const auto parked = [&](uint row) { return moe_partition_total<Partitions>(stage, up ? 1 : 0, row, simd_lane); };
   if (kMoeColumnTiles && moe_column_tile(tiles, t)) {
     MoeColumnRows x;
     for (uint row = 0; row < GGUF_COLUMN_ROWS; ++row)
@@ -213,7 +224,7 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
       for (uint row = 0; row < tile.rows; ++row)
         reinterpret_cast<threadgroup float *>(my)[row * GGUF_STAGED_COLUMNS + simd_lane] = sums[row];
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      finish(tile.rows, parked, [](uint row) { return row; });
+      finish_partitions(tile.rows, [](uint row) { return row; });
     } else {
       finish(tile.rows, [&](uint row) { return sums[row]; }, [](uint row) { return row; });
     }
@@ -234,9 +245,9 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
     });
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if constexpr (Partitions > 1) {
-      static_assert(R * GGUF_STAGED_COLUMNS * (sizeof(float) + sizeof(bfloat)) <= kStagedSimdgroupStage * sizeof(half),
-                    "a partition's sums and the gate fit a stage");
-      finish(tile.rows, parked, at);
+      static_assert(R * GGUF_STAGED_COLUMNS * sizeof(float) <= kStagedSimdgroupStage * sizeof(half),
+                    "a partition's sums fit a stage");
+      finish_partitions(tile.rows, at);
     } else {
       // Both simdgroups parked bf16 of their sums times scale in their stages
       // (gate at stage[0], up at stage[kStagedSimdgroupStage]); split the
