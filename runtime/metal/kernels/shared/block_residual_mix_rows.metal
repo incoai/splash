@@ -143,14 +143,10 @@ __attribute__((noinline)) void mix_row_outputs(BlockResidualMixRow<Current> mix,
   const uint queries = p.queries;
   const uint hidden = p.hidden;
   const uint quads = hidden / 4;
-  constexpr uint kMaxQuadIters = 3;   // 3 * 4 * 256 = 3072 >= 2304
-  if (write_normalized && (hidden & 3u) == 0 && quads <= kMaxQuadIters * kRowThreads) {
-    float4 cached[kRowQueries][kMaxQuadIters];
+  if (write_normalized && (hidden & 3u) == 0) {
     float squares[kRowQueries];
     for (uint q = 0; q < kRowQueries; ++q) squares[q] = 0.0f;
-    for (uint it = 0; it < kMaxQuadIters; ++it) {
-      const uint d4 = tid + it * kRowThreads;
-      if (d4 >= quads) break;
+    for (uint d4 = tid; d4 < quads; d4 += kRowThreads) {
       float4 o[kRowQueries];
       for (uint q = 0; q < kRowQueries; ++q) o[q] = float4(0.0f);
       for (uint s = 0; s < states; ++s) {
@@ -161,7 +157,6 @@ __attribute__((noinline)) void mix_row_outputs(BlockResidualMixRow<Current> mix,
       for (uint q = 0; q < kRowQueries; ++q) {
         if (q >= queries) break;
         const float4 v = o[q];
-        cached[q][it] = v;
         reinterpret_cast<device float4 *>(output + (ulong(row) * queries + q) * hidden)[d4] = v;
         squares[q] += v.x * v.x;
         squares[q] += v.y * v.y;
@@ -180,13 +175,14 @@ __attribute__((noinline)) void mix_row_outputs(BlockResidualMixRow<Current> mix,
       shared.inverse[tid] = rsqrt(total / hidden + kRmsEpsilon);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint it = 0; it < kMaxQuadIters; ++it) {
-      const uint d4 = tid + it * kRowThreads;
-      if (d4 >= quads) break;
+    // Each thread re-reads only the exact quads it wrote above (program-order
+    // coherent in L1 without a device barrier or an 84-register spill array).
+    for (uint d4 = tid; d4 < quads; d4 += kRowThreads) {
       for (uint q = 0; q < kRowQueries; ++q) {
         if (q >= queries) break;
-        reinterpret_cast<device bfloat4 *>(normalized + (ulong(row) * queries + q) * hidden)[d4] =
-            bfloat4(cached[q][it] * shared.inverse[q]);
+        const ulong base = (ulong(row) * queries + q) * hidden;
+        const float4 v = reinterpret_cast<device const float4 *>(output + base)[d4];
+        reinterpret_cast<device bfloat4 *>(normalized + base)[d4] = bfloat4(v * shared.inverse[q]);
       }
     }
     return;
