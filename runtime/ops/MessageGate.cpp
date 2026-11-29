@@ -101,6 +101,28 @@ PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuff
     // The MPP tile is BF16 gates' of the rank its matmul2d takes, where
     // measured (MessageGateCalibration::mppRows).
     const bool mpp = calibration.mppRows && format == GGUF_FMT_BF16 && rank == MESSAGE_GATE_MAXIMUM_RANK;
+    const bool mppNorm = mpp && buffers.normalizedX && buffers.normalizedMessage;
+    if (mppNorm) {
+      for (uint32_t index = 0; index < count; ++index) {
+        const MessageGateInput &gate = gates[index];
+        requireBytes(buffers.normalizedX,
+                     rowBytes(rows, buffers.xStride, uint64_t{gate.xColumn} + hidden, sizeof(uint16_t)),
+                     "message gate normalized row");
+        requireBytes(buffers.normalizedMessage,
+                     rowBytes(rows, buffers.messageStride, uint64_t{gate.messageColumn} + hidden, sizeof(uint16_t)),
+                     "message gate normalized message");
+      }
+      graph.add("message_gate_rows_bf16_mpp_norm",
+                {buffers.x, buffers.message, slot(0).weights.down.plane0, slot(1).weights.down.plane0,
+                 slot(2).weights.down.plane0, slot(0).weights.forget.plane0, slot(1).weights.forget.plane0,
+                 slot(2).weights.forget.plane0, slot(0).weights.gain.plane0, slot(1).weights.gain.plane0,
+                 slot(2).weights.gain.plane0, slot(0).norm.buffer, slot(1).norm.buffer, slot(2).norm.buffer,
+                 scratch(0), scratch(1), scratch(2), slot(0).output, slot(1).output, slot(2).output,
+                 buffers.normalizedX, buffers.normalizedMessage},
+                p, {(rows + MESSAGE_GATE_TILE_ROWS - 1) / MESSAGE_GATE_TILE_ROWS, 1, count},
+                {MESSAGE_GATE_TILE_THREADS, 1, 1});
+      return {};
+    }
     graph.add("message_gate_rows" + suffix + (mpp ? "_mpp" : ""),
               {buffers.x, buffers.message, slot(0).weights.down.plane0, slot(1).weights.down.plane0,
                slot(2).weights.down.plane0, slot(0).weights.forget.plane0, slot(1).weights.forget.plane0,

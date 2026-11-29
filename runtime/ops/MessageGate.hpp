@@ -102,9 +102,12 @@ struct MessageGate final {
     return group;
   }
   // Whether a call of `rows` rows reads x's and the messages' rows
-  // normalized (MessageGateBuffers::normalizedX, normalizedMessage): one the
-  // decode step's kernels run, which a decode step's every call is.
-  [[nodiscard]] static constexpr bool readsNormalized(uint32_t rows) noexcept { return rows <= kFusedRows; }
+  // normalized (MessageGateBuffers::normalizedX, normalizedMessage): decode
+  // steps always do, and tiled MPP calls do when calibration.mppRows is set.
+  [[nodiscard]] static constexpr bool readsNormalized(uint32_t rows,
+                                                      MessageGateCalibration calibration = {}) noexcept {
+    return rows <= kFusedRows || calibration.mppRows;
+  }
   // The partial sums of the fused gates of `gates` gates of `rows` rows of
   // `hidden` values (message_gate_apply).
   [[nodiscard]] static constexpr uint64_t partialSumsBytes(uint32_t gates, uint32_t hidden, uint32_t rows) noexcept {

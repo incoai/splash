@@ -84,11 +84,7 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
   append(cursor, &Inkling2LoopScratch::previous, bytesFor<uint16_t>(schedule.previousPlanes() * hidden), 0, true);
   append(cursor, &Inkling2LoopScratch::residual, bytesFor<float>(hidden), 0, true);
   append(cursor, &Inkling2LoopScratch::messages, bytesFor<float>(kMessages * hidden), 0, false);
-  if (decode)
-    append(cursor, &Inkling2LoopScratch::normalizedMessages, bytesFor<uint16_t>(kMessages * hidden), 0, false);
-  else
-    append(cursor, &Inkling2LoopScratch::normalizedMessages, 0,
-           bytesFor<uint16_t>(uint64_t{ops::MessageGate::kFusedRows} * kMessages * hidden), false);
+  append(cursor, &Inkling2LoopScratch::normalizedMessages, bytesFor<uint16_t>(kMessages * hidden), 0, false);
   append(cursor, &Inkling2LoopScratch::keyInput, bytesFor<uint16_t>(hidden), 0, false);
   append(cursor, &Inkling2LoopScratch::valueInput, bytesFor<uint16_t>(hidden), 0, false);
   append(cursor, &Inkling2LoopScratch::gateCounters, 0, ops::MessageGate::kCountersBytes, false);
@@ -109,19 +105,15 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
     append(gate, &Inkling2LoopScratch::gateLow, bytesFor<uint16_t>(kMixerQueries * shape.gateRank), 0, false);
   } else {
     append(gate, &Inkling2LoopScratch::gateGain, bytesFor<float>(hidden), 0, false);
-    // In prefill, gateConcat is read only past kFusedRows while
-    // normalizedMixed and gateLow are read only up to kFusedRows
-    // (ops::MessageGate::add / readsNormalized).
+    append(gate, &Inkling2LoopScratch::normalizedMixed, bytesFor<uint16_t>(kMixerQueries * hidden), 0, false);
+    // In prefill, gateConcat is read only past kFusedRows while gateLow is
+    // read only up to kFusedRows; normalizedMixed is kept disjoint because
+    // tiled MPP norm gates read it alongside gateConcat.
     const uint64_t concatBytes = add(&Inkling2LoopScratch::gateConcat, bytesFor<uint16_t>(2 * hidden), 0, false, gate);
-    const uint64_t normMixedBytes = add(
-        &Inkling2LoopScratch::normalizedMixed, 0,
-        bytesFor<uint16_t>(uint64_t{ops::MessageGate::kFusedRows} * kMixerQueries * hidden), false, gate);
     const uint64_t lowBytes = add(
         &Inkling2LoopScratch::gateLow, 0,
-        bytesFor<uint16_t>(kMixerQueries * shape.gateRank) * ops::MessageGate::kFusedRows, false,
-        checkedAdd(gate, normMixedBytes, "Inkling-2-Mini scratch"));
-    gate = checkedAdd(gate, std::max(concatBytes, checkedAdd(normMixedBytes, lowBytes, "Inkling-2-Mini scratch")),
-                      "Inkling-2-Mini scratch");
+        bytesFor<uint16_t>(kMixerQueries * shape.gateRank) * ops::MessageGate::kFusedRows, false, gate);
+    gate = checkedAdd(gate, std::max(concatBytes, lowBytes), "Inkling-2-Mini scratch");
   }
 
   uint64_t attention = transient;

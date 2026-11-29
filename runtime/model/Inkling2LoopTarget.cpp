@@ -217,7 +217,8 @@ void Inkling2LoopTarget::addPrefillLayer(PrefillStep &step, uint32_t application
         .queries = layer.ffnQuery,
         .shape = shape,
         .output = s.mixed,
-        .normalized = ops::MessageGate::readsNormalized(step.rows) ? s.normalizedMixed : metal::MetalBuffer{}};
+        .normalized = ops::MessageGate::readsNormalized(step.rows, operators_.calibration().messageGate) ? s.normalizedMixed
+                                                                                             : metal::MetalBuffer{}};
     ops::BlockResidualMix::addMix(step.graph, std::span(&mix, 1), step.rows);
     const Gate gate{.message = 3, .column = 0, .norm = layer.ffnNorm, .output = b.normalized};
     addGates(step, application, 1, std::span(&gate, 1));
@@ -267,7 +268,7 @@ std::array<metal::MetalBuffer, 3> Inkling2LoopTarget::addMixerInputs(PrefillStep
     // mix's current rows; the gates read both mixes' rows normalized where the
     // mixes write them.
     const uint32_t planes = schedule_.previousPlanes();
-    const bool normalize = ops::MessageGate::readsNormalized(step.rows);
+    const bool normalize = ops::MessageGate::readsNormalized(step.rows, operators_.calibration().messageGate);
     const std::array<ops::BlockResidualMixInput, 2> mixes{
         {{.states = {.stack = s.previous,
                      .planeRows = s.planeRows,
@@ -312,7 +313,7 @@ void Inkling2LoopTarget::addGates(const PrefillStep &step, uint32_t application,
                      .messageColumn = gate.message * hidden,
                      .output = gate.output};
   }
-  const bool normalized = ops::MessageGate::readsNormalized(step.rows);
+  const bool normalized = ops::MessageGate::readsNormalized(step.rows, operators_.calibration().messageGate);
   ops::MessageGate::add(step.graph,
                         {.x = s.mixed,
                          .xStride = queries * hidden,

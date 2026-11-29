@@ -780,5 +780,198 @@ template [[host_name("message_gate_rows_bf16_mpp")]] kernel void message_gate_ro
     device const bfloat *, device const bfloat *, device const float *, device const float *, device const float *,
     device float *, device float *, device float *, device bfloat *, device bfloat *, device bfloat *,
     constant MessageGateFusedParams &, uint3, uint, uint, uint);
+
+// Compact shared state for message_gate_rows_bf16_mpp_norm (~12.6 KiB <= 16 KiB
+// so Apple10 keeps 2 threadgroups/core resident instead of 1): reads
+// pre-normalized bfloat x & message straight into matmul2d (zero scales pass,
+// zero down staging barriers) and reuses one 8 KiB tile for forget then gain.
+struct MessageGateRowsNormShared {
+  bfloat lows[kTileRows * kTileStride];
+  float inverses[kTileRows];
+  float tile[2 * kTileRows * kTileStep];
+};
+
+__attribute__((noinline)) void message_gate_rows_down_mpp_norm(device const bfloat *normalized_x,
+                                                               device const bfloat *normalized_message,
+                                                               device const bfloat *down,
+                                                               constant MessageGateFusedParams &p, uint g, uint first,
+                                                               uint count, uint tid,
+                                                               threadgroup MessageGateRowsNormShared &shared) {
+  const uint steps = p.hidden / kTileStep;
+  constexpr auto desc = matmul2d_descriptor(kTileRows, kTileStep, kTileStep, false, true, false,
+                                            matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<kTileSimdgroups>> op;
+  auto bt = tensor(const_cast<device bfloat *>(down), dextents<int, 2>{int(2 * p.hidden), int(kTileStep)},
+                   array<int, 2>{1, int(2 * p.hidden)});
+  auto b0s = bt.template slice<kTileStep, kTileStep>(0, 0);
+
+  if (count == kTileRows) {
+    auto xt = tensor(const_cast<device bfloat *>(normalized_x + ulong(first) * p.x_stride + p.x_columns[g]),
+                     dextents<int, 2>{int(p.hidden), int(kTileRows)}, array<int, 2>{1, int(p.x_stride)});
+    auto mt = tensor(const_cast<device bfloat *>(normalized_message + ulong(first) * p.message_stride +
+                                                 p.message_columns[g]),
+                     dextents<int, 2>{int(p.hidden), int(kTileRows)}, array<int, 2>{1, int(p.message_stride)});
+    auto x0s = xt.template slice<kTileStep, kTileRows>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(x0s), decltype(b0s), float>();
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i)
+      if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    for (uint step = 0; step < steps; ++step) {
+      auto xs = xt.template slice<kTileStep, kTileRows>(int(step * kTileStep), 0);
+      auto bs = bt.template slice<kTileStep, kTileStep>(int(step * kTileStep), 0);
+      op.run(xs, bs, acc);
+    }
+    for (uint step = 0; step < steps; ++step) {
+      auto ms = mt.template slice<kTileStep, kTileRows>(int(step * kTileStep), 0);
+      auto bs = bt.template slice<kTileStep, kTileStep>(int((steps + step) * kTileStep), 0);
+      op.run(ms, bs, acc);
+    }
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+      if (!acc.is_valid_element(i)) continue;
+      const auto idx = acc.get_multidimensional_index(i);
+      shared.lows[uint(idx[1]) * kTileStride + uint(idx[0])] = bfloat(acc[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return;
+  }
+
+  // Partial last tile: stage clamped bfloat rows into shared.tile (8 KiB = 2 x 32x64 bfloat).
+  threadgroup bfloat *stg = reinterpret_cast<threadgroup bfloat *>(shared.tile);
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> a0(
+      stg, dextents<int, 2>{int(kTileStep), int(kTileRows)}, array<int, 2>{1, int(kTileStep)});
+  auto a0s = a0.slice<kTileStep, kTileRows>(0, 0);
+  auto acc = op.template get_destination_cooperative_tensor<decltype(a0s), decltype(b0s), float>();
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i)
+    if (acc.is_valid_element(i)) acc[i] = 0.0f;
+  const uint r = tid / 8, col_off = 8 * (tid % 8);
+  const ulong row = first + min(r, count - 1);
+  for (uint step = 0; step < 2 * steps; ++step) {
+    const bool own = step < steps;
+    const uint col = (own ? step : step - steps) * kTileStep + col_off;
+    device const bfloat4 *src = reinterpret_cast<device const bfloat4 *>(
+        (own ? normalized_x + row * p.x_stride + p.x_columns[g]
+             : normalized_message + row * p.message_stride + p.message_columns[g]) +
+        col);
+    threadgroup bfloat4 *dst = reinterpret_cast<threadgroup bfloat4 *>(stg + r * kTileStep + col_off);
+    dst[0] = src[0];
+    dst[1] = src[1];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto bs = bt.template slice<kTileStep, kTileStep>(int(step * kTileStep), 0);
+    op.run(a0s, bs, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) continue;
+    const auto idx = acc.get_multidimensional_index(i);
+    shared.lows[uint(idx[1]) * kTileStride + uint(idx[0])] = bfloat(acc[i]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+__attribute__((noinline)) void message_gate_rows_gated_mpp_norm(device const float *x, device const float *message,
+                                                                device const bfloat *forget, device const bfloat *gain,
+                                                                device float *gated, constant MessageGateFusedParams &p,
+                                                                uint g, uint first, uint count, uint tid,
+                                                                threadgroup MessageGateRowsNormShared &shared) {
+  const uint blocks = p.hidden / kTileStep;
+  constexpr auto desc = matmul2d_descriptor(kTileRows, kTileStep, kTileStep, false, true, false,
+                                            matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<kTileSimdgroups>> op;
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> lt(
+      shared.lows, dextents<int, 2>{int(kTileStep), int(kTileRows)}, array<int, 2>{1, int(kTileStride)});
+  auto ls = lt.slice<kTileStep, kTileRows>(0, 0);
+  tensor<threadgroup float, dextents<int, 2>, tensor_inline> t0(
+      shared.tile, dextents<int, 2>{int(kTileStep), int(kTileRows)}, array<int, 2>{1, int(kTileStep)});
+  tensor<threadgroup float, dextents<int, 2>, tensor_inline> t1(
+      shared.tile + kTileRows * kTileStep, dextents<int, 2>{int(kTileStep), int(kTileRows)},
+      array<int, 2>{1, int(kTileStep)});
+  auto t0s = t0.slice<kTileStep, kTileRows>(0, 0);
+  auto t1s = t1.slice<kTileStep, kTileRows>(0, 0);
+  auto ft = tensor(const_cast<device bfloat *>(forget), dextents<int, 2>{int(kTileStep), int(p.hidden)},
+                   array<int, 2>{1, int(kTileStep)});
+  auto gt = tensor(const_cast<device bfloat *>(gain), dextents<int, 2>{int(kTileStep), int(p.hidden)},
+                   array<int, 2>{1, int(kTileStep)});
+
+  const uint r = tid / 8, col_off = 8 * (tid % 8);
+  const ulong row = first + min(r, count - 1);
+  const uint tile_off = r * kTileStep + col_off;
+  float sq = 0.0f;
+
+  for (uint block = 0; block < blocks; ++block) {
+    auto fs = ft.template slice<kTileStep, kTileStep>(0, int(block * kTileStep));
+    auto gs = gt.template slice<kTileStep, kTileStep>(0, int(block * kTileStep));
+    auto fg = op.template get_destination_cooperative_tensor<decltype(ls), decltype(fs), float>();
+    auto gn = op.template get_destination_cooperative_tensor<decltype(ls), decltype(gs), float>();
+    op.run(ls, fs, fg);
+    fg.store(t0s);
+    op.run(ls, gs, gn);
+    gn.store(t1s);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (r < count) {
+      const uint col = block * kTileStep + col_off;
+      threadgroup const float4 *f4 = reinterpret_cast<threadgroup const float4 *>(shared.tile + tile_off);
+      threadgroup const float4 *g4 =
+          reinterpret_cast<threadgroup const float4 *>(shared.tile + kTileRows * kTileStep + tile_off);
+      const float4 fa = f4[0], fb = f4[1];
+      const float4 ga = g4[0], gb = g4[1];
+      device const float4 *x4 =
+          reinterpret_cast<device const float4 *>(x + row * p.x_stride + p.x_columns[g] + col);
+      device const float4 *m4 =
+          reinterpret_cast<device const float4 *>(message + row * p.message_stride + p.message_columns[g] + col);
+      device float4 *out4 = reinterpret_cast<device float4 *>(gated + row * p.hidden + col);
+      const float4 xa = x4[0], xb = x4[1];
+      const float4 ma = m4[0], mb = m4[1];
+      const float4 va = (1.0f - precise::tanh(fa)) * xa + precise::tanh(ga) * ma;
+      const float4 vb = (1.0f - precise::tanh(fb)) * xb + precise::tanh(gb) * mb;
+      out4[0] = va;
+      out4[1] = vb;
+      sq += dot(va, va) + dot(vb, vb);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  sq += simd_shuffle_xor(sq, 4);
+  sq += simd_shuffle_xor(sq, 2);
+  sq += simd_shuffle_xor(sq, 1);
+  if ((tid & 7) == 0 && r < count) shared.inverses[r] = rsqrt(sq / p.hidden + kRmsEpsilon);
+}
+
+kernel void message_gate_rows_bf16_mpp_norm(
+    device const float *x [[buffer(0)]], device const float *message [[buffer(1)]],
+    device const bfloat *down0 [[buffer(2)]], device const bfloat *down1 [[buffer(3)]],
+    device const bfloat *down2 [[buffer(4)]], device const bfloat *forget0 [[buffer(5)]],
+    device const bfloat *forget1 [[buffer(6)]], device const bfloat *forget2 [[buffer(7)]],
+    device const bfloat *gain0 [[buffer(8)]], device const bfloat *gain1 [[buffer(9)]],
+    device const bfloat *gain2 [[buffer(10)]], device const float *norm0 [[buffer(11)]],
+    device const float *norm1 [[buffer(12)]], device const float *norm2 [[buffer(13)]],
+    device float *gated0 [[buffer(14)]], device float *gated1 [[buffer(15)]],
+    device float *gated2 [[buffer(16)]], device bfloat *output0 [[buffer(17)]],
+    device bfloat *output1 [[buffer(18)]], device bfloat *output2 [[buffer(19)]],
+    device const bfloat *normalized_x [[buffer(20)]], device const bfloat *normalized_message [[buffer(21)]],
+    constant MessageGateFusedParams &p [[buffer(22)]], uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup MessageGateRowsNormShared shared;
+  const uint first = group.x * kTileRows, g = group.z;
+  if (first >= p.rows || g >= p.gates) return;
+  const uint count = min(kTileRows, p.rows - first);
+  device float *gated = message_gate_pick(g, gated0, gated1, gated2);
+  message_gate_rows_down_mpp_norm(normalized_x, normalized_message, message_gate_pick(g, down0, down1, down2), p, g,
+                                  first, count, tid, shared);
+  message_gate_rows_gated_mpp_norm(x, message, message_gate_pick(g, forget0, forget1, forget2),
+                                   message_gate_pick(g, gain0, gain1, gain2), gated, p, g, first, count, tid, shared);
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  device const float *norm = message_gate_pick(g, norm0, norm1, norm2);
+  device bfloat *output = message_gate_pick(g, output0, output1, output2);
+  const uint quads = p.hidden / 4;
+  device const float4 *rows = reinterpret_cast<device const float4 *>(gated + ulong(first) * p.hidden);
+  device bfloat4 *out = reinterpret_cast<device bfloat4 *>(output + ulong(first) * p.hidden);
+  for (uint q = tid; q < count * quads; q += MESSAGE_GATE_TILE_THREADS) {
+    const uint r = q / quads, e = 4 * (q % quads);
+    const float4 weights = float4(norm[e], norm[e + 1], norm[e + 2], norm[e + 3]);
+    out[q] = bfloat4((rows[q] * shared.inverses[r]) * weights);
+  }
+}
 #undef MESSAGE_GATE_INSTANCES
 #undef MESSAGE_GATE_GROUP_INSTANCES
