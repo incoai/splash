@@ -231,6 +231,10 @@ struct MoePartitionLaw final {
   StagedOccupancy occupancy;
   uint32_t fromWaves;
   uint32_t waves;
+  // Maximum expert tile height that splits K in two partitions (8 everywhere
+  // by default; 16 on the 40-core M5 Max, where m16k2 cuts pooled 16-row MoE
+  // passes by 6.2% NVFP4 / 7.7% MXFP8 and B2 decode cycles by 1.6%).
+  uint32_t maxTileRows = 8;
 };
 
 // Inkling-2-Mini's message gates (MessageGate::add).
@@ -745,6 +749,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                                          : kApple10ProMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
+  if (max40) moe.partitions.maxTileRows = 16;
   if (gpu != GpuClass::Apple9)
     return {cores,
             gpu == GpuClass::Apple11            ? kApple11Projection
