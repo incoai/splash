@@ -98,7 +98,7 @@ public:
   // changes it).
   [[nodiscard]] std::optional<double> nextWakeup() const;
   void queueIdleReplay(uint64_t block);
-  void armIdleReplay(double now);
+  void armIdleReplay(double now, const std::function<bool()> &atRisk);
   [[nodiscard]] bool copyIdleReplay(double now);
   [[nodiscard]] std::optional<double> idleReplayWakeup() const;
   [[nodiscard]] WriteBehindSnapshot snapshot() const noexcept;

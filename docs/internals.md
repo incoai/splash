@@ -3626,8 +3626,8 @@ that the request, not a copy started as that memory lands, takes the state
 write next. A demotion or write through started meanwhile waits on the KV
 file's worker behind at most the copies in flight, a quarter of the tier's
 writes, and a state a reclaim writes waits for the point's, the one state write
-in flight, as for any other. A temporary tier's copies serve reclaims alone, so
-they wait for the memory's demand (`WriteBehind::run`), while a recent claim reached cache that a copy would
+in flight, as for any other. A temporary tier's demand-driven copies
+(`WriteBehind::run`) wait until a recent claim reached cache that a copy would
 have let go at once, and a point is copied only while the cache's victims that
 go at once, waiting for no write to land (the state the idle staging buffer
 writes among them), with what the copies ahead in flight let go once they land,
@@ -3642,8 +3642,10 @@ without a copy while the tier takes writes or a state whose write waits for
 the one in flight (`MemoryLedger::copyDemand`), whether it wrote it, waited
 for it or passed over it; what leaves through a copy it has counts for
 nothing, nor does a state the idle staging buffer writes, which frees at
-once, so the copies stop once claims find what they take copied. Without
-that nothing is written ahead. A point that waits for demand keeps its turn
+once, so those copies stop once claims find what they take copied. Separately,
+a temporary tier can copy one replay point after two seconds of idle time
+when the engine had little room for a prefill burst as it entered idle.
+A point that waits for demand keeps its turn
 while it stays its conversation's newest: a publication meanwhile drops the
 queued points their conversations went on from or that are gone
 (`Cache::newestPoint`), so that demand, once it comes, finds no backlog of

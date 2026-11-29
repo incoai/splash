@@ -96,10 +96,10 @@ void WriteBehind::queueIdleReplay(uint64_t block) {
     idleReplay_ = IdleReplay{block};
 }
 
-void WriteBehind::armIdleReplay(double now) {
+void WriteBehind::armIdleReplay(double now, const std::function<bool()> &atRisk) {
   constexpr double kIdleQuietMilliseconds = 2'000.0;
   if (idleReplay_) {
-    idleReplay_->due = now + kIdleQuietMilliseconds;
+    idleReplay_->due = atRisk() ? now + kIdleQuietMilliseconds : kNever;
     idleReplay_->waiting = false;
   }
 }

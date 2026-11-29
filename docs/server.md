@@ -826,8 +826,10 @@ a step of a tool loop that goes on within that time costs no write. A point
 that falls due while memory is not short waits, and is copied once memory runs
 short if it is still its conversation's newest. When memory runs short again,
 that conversation leaves memory at once instead of waiting for its writes.
-Without memory pressure the cache writes nothing ahead, so a Mac whose memory
-never runs short spends no SSD writes on it. Nothing else is copied ahead: not
+When the engine enters idle with little prefill headroom, a temporary cache
+can copy one prompt restore point after two seconds, including its
+sliding-window KV. Temporary window copies use lossless compression when it
+saves whole pages. Normal reclaim applies to
 the KV a reply adds past the point, which no state resumes from, a shorter
 prompt, which is quicker to compute again, or a progress checkpoint, the state
 where a response's generation ended among them
@@ -962,23 +964,21 @@ reports why in `off_reason`, the words of its `SSD cache off` line; absent
 while it is on, or set Off. `written_last_hour_bytes` and
 `written_last_day_bytes` are the cache's write rate: what its writes took over
 the last hour and the last day the Mac was awake, counted as the write budget
-counts them, with a budget or without. The day's bytes are the number to set
-`--max-cache-disk-writes` from and to hold against the drive's rated
-endurance; 24 times the hour's projects them for the load of the moment. Each
-is exact to a minute, and a server that has run for less than an hour or a day
-has written all of its count. `written_by` splits what the cache wrote by
+counts them before compression, with a budget or without. Use the day's count
+or 24 times the hour's to size `--max-cache-disk-writes`. Each is exact to a
+minute. `written_by` splits what the cache wrote by
 class: states, each counted at its size as its write starts, failed ones too,
 and KV pages demoted and KV pages copied ahead, and of those pages the window
 parts of a model with a sliding window, each counted as its write lands at what
-its slots count. So its sum is close to but not `written_bytes`, which also has
-a spilling request's writes through and counts each write in host pages when it
-is submitted, failed ones too. `kv_rewrites` counts the KV pages written again
+its slots count. `written_bytes` counts actual bytes transferred to the files,
+including a spilling request's writes through. `kv_rewrites` counts the KV pages written again
 after a full cache gave their copy up while memory still held them. `/status`
 also counts the KV pages copied ahead (`kv_copies`), and under `write_behind`
 the restore points queued for their copies, the one being copied among them
 (`waiting`), copied (`durable`), gone on from first (`unneeded`) and not copied
 for want of room or a file that takes writes, or left at a clean stop while the
-write budget is spent (`refused`). An idle engine can report points queued. Without the persistent cache a point is copied only while a reclaim
+write budget is spent (`refused`). An idle engine can report points queued.
+Demand-driven copies in a temporary cache wait until a reclaim
 has reached cached KV or a state with no copy on the SSD within the last
 minute, 10 s after its publication once its request has ended; otherwise it
 waits for memory to run short, which may never happen, and is not work the

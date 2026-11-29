@@ -2367,7 +2367,16 @@ void Engine::sweepTerminal(double now) {
   if (swept && requests_.empty()) {
     if (weights_)
       weights_->idleFrom(now);
-    writeBehind_.armIdleReplay(now);
+    writeBehind_.armIdleReplay(now, [&] {
+      const MemoryGovernorSnapshot memory = governor().snapshot();
+      const uint64_t hostRoom = memory.systemPressure == MemoryPressure::Normal
+                                    ? memory.hostHeadroomBytes - std::min(memory.hostHeadroomBytes, kHostMarginBytes)
+                                    : 0;
+      const auto limits = model_.commandLimits();
+      const uint32_t rows = limits.lanes * limits.commandRows;
+      const uint32_t blocks = (rows + KvCache::pageTokens - 1) / KvCache::pageTokens;
+      return cache_.growthNeed(blocks).bytes + model_.startStateBytes() > std::min(memory.headroomBytes, hostRoom);
+    });
   }
 }
 
