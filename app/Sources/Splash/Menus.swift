@@ -80,7 +80,7 @@ struct MenuBarPanel: View {
                     // In the window's drawer, which comes forward; a folder is asked for first.
                     ForEach(Agent.allCases) { agent in
                         PanelRow(title: state.agentFolder == nil ? "\(agent.title)…" : agent.title, indent: true) {
-                            openWindow(id: "main")
+                            openMainWindow()
                             state.open(agent)
                         }
                     }
@@ -94,7 +94,9 @@ struct MenuBarPanel: View {
             if server.running || !state.installed.isEmpty {
                 Divider().padding(.horizontal, 8).padding(.vertical, 4)
             }
-            PanelRow(title: "Quit Splash", shortcut: "⌘Q") { NSApp.terminate(nil) }
+            // The way out of the app: ⌘Q and the red button only take the window away, and
+            // leave the app to the menu bar alone.
+            PanelRow(title: "Quit Splash") { NSApp.terminate(nil) }
         }
         .padding(6)
         .frame(width: 300)
@@ -125,6 +127,11 @@ struct MenuBarPanel: View {
 
     private func show(_ section: AppState.Section) {
         state.section = section
+        openMainWindow()
+    }
+
+    private func openMainWindow() {
+        AppDelegate.returnToWindow()
         openWindow(id: "main")
         NSApp.activate()
     }

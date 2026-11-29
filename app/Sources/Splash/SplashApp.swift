@@ -13,7 +13,7 @@ struct SplashApp: App {
                 .environment(state)
         }
         .defaultSize(width: 1120, height: 780)
-        .commands { SplashCommands(state: state, updates: updates) }
+        .commands { SplashCommands(state: state, updates: updates, delegate: delegate) }
 
         MenuBarExtra {
             MenuBarPanel()
@@ -27,10 +27,12 @@ struct SplashApp: App {
 }
 
 /// The menus' commands. Those of the window bring it forward, and open it where it is closed, as
-/// the app runs on without it: the sidebar and the drawer then show.
+/// the app runs on without it: the sidebar and the drawer then show. ⌘Q, in place of the app's
+/// Quit, takes the window away and leaves the app to the menu bar alone.
 struct SplashCommands: Commands {
     let state: AppState
     let updates: Updates
+    let delegate: AppDelegate
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
@@ -89,11 +91,19 @@ struct SplashCommands: Commands {
             Button("Show Server Log") { Self.open(state.server.log) }
             Button("Show Download Log") { Self.open(state.installer.log) }
         }
+        // ⌘Q, in place of the app's Quit: it takes the window away and leaves the app to the
+        // menu bar alone, as the red button does. The panel's Quit is the way out of the app.
+        CommandGroup(replacing: .appTermination) {
+            Button("Close Window") { delegate.hideWindowsToMenuBar() }
+                .keyboardShortcut("q")
+        }
     }
 
-    /// Does `change`, then brings the window forward, opening it where it is closed.
+    /// Does `change`, then brings the window forward, opening it where it is closed — and the
+    /// app with it, where only the menu bar holds it.
     private func inWindow(_ change: () -> Void) {
         change()
+        AppDelegate.returnToWindow()
         openWindow(id: "main")
     }
 
@@ -107,8 +117,9 @@ struct SplashCommands: Commands {
 }
 
 /// Owns the app's state and its updates, starts them on launch, and stops the model and the
-/// downloads before the app quits, for the Quit command, the system, `kill` and an update alike;
-/// a quit of the user's asks first where it would cut off work (`AppState.QuitCost`). The
+/// downloads before the app quits, for the panel's Quit, the system, `kill` and an update alike;
+/// a quit of the user's asks first where it would cut off work (`AppState.QuitCost`). ⌘Q, the
+/// red button and the Dock's Quit are no quits: they leave the app to the menu bar alone. The
 /// drawer's shells end as the app does, which hangs them up (`TerminalSession`).
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -172,12 +183,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0)
         }
         termination?.resume()
+        watchWindows()
         updates.start()
         Task { await state.launch() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    /// Takes the window away and leaves the app to the menu bar alone: what ⌘Q and the Dock's
+    /// Quit do instead of quitting; a row of the panel brings the window back.
+    func hideWindowsToMenuBar() {
+        for window in NSApp.windows where Self.isTheAppsWindow(window) && window.isVisible {
+            // `close`, not `performClose`: the latter answers to the window's delegate, which
+            // SwiftUI may refuse; `close` goes through, and gives the menu bar its notice too.
+            window.close()
+            if window.isVisible { window.orderOut(nil) }
+        }
+        // Where `close` was refused and only ordering out hid the window, its notice never
+        // comes to take the app to the menu bar alone: do it here.
+        if !showsAWindow { NSApp.setActivationPolicy(.accessory) }
+    }
+
+    /// Brings the app out of the menu bar alone before its window opens again: a window merely
+    /// ordered forward need not become main, which is what otherwise brings the app back.
+    static func returnToWindow() {
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+    }
+
+    /// Whether the app shows a window of its own, which it is to the Dock and the app switcher
+    /// for.
+    private var showsAWindow: Bool {
+        NSApp.windows.contains { Self.isTheAppsWindow($0) && $0.isVisible }
+    }
+
+    /// Keeps the Dock icon and the app's place in the app switcher with the window: one of the
+    /// app's own becoming main brings the app back; the last one closing takes it to the menu
+    /// bar alone.
+    private func watchWindows() {
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(aWindowBecameMain(_:)), name: NSWindow.didBecomeMainNotification, object: nil)
+        center.addObserver(self, selector: #selector(aWindowCloses(_:)), name: NSWindow.willCloseNotification, object: nil)
+    }
+
+    // AppKit says a window's notices on the main thread, which is where these main-actor
+    // answers belong; the selectors' untyped path crosses no actor boundary, and no window
+    // is held beyond the next turn of the run loop.
+
+    @objc private func aWindowBecameMain(_ note: Notification) {
+        guard let window = note.object as? NSWindow, Self.isTheAppsWindow(window) else { return }
+        Self.returnToWindow()
+    }
+
+    @objc private func aWindowCloses(_ note: Notification) {
+        guard let window = note.object as? NSWindow, Self.isTheAppsWindow(window) else { return }
+        // The window closing is still among those that show while this is said: ask again
+        // after the run loop has taken it away.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard !self.showsAWindow else { return }
+                NSApp.setActivationPolicy(.accessory)
+            }
+        }
+    }
+
+    /// Whether `window` is the app's own — to be in the Dock and the app switcher for — rather
+    /// than a question's alert, a panel or the updater's.
+    private static func isTheAppsWindow(_ window: NSWindow) -> Bool {
+        window.styleMask.contains(.titled) && !window.isExcludedFromWindowsMenu
     }
 
     /// The chats' files written before the app ends, a reply stopped as it quit among them, the
@@ -189,6 +264,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // The Dock's Quit hides the app to the menu bar, as ⌘Q does; every other quit that
+        // comes here — the panel's, the system's, the installer's, `kill`s — means what it says.
+        if !quitsAtOnce, Self.isDockQuit(NSAppleEventManager.shared().currentAppleEvent) {
+            hideWindowsToMenuBar()
+            return .terminateCancel
+        }
         let state = state
         if asksFirst, let message = state.quitCost.message {
             question.ask(message) { [weak self] in
@@ -216,11 +297,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         !quitsAtOnce && Self.isUserQuit(NSAppleEventManager.shared().currentAppleEvent)
     }
 
-    /// Whether a quit that came as `event` is the user's: one of the app's own menus and ⌘Q, which
-    /// come as no quit event, or the Dock's; not the quit event of a script, of the system as it
-    /// logs out, of an update's installer, or of a sender that cannot be told.
+    /// Whether a quit that came as `event` is the user's, to ask about first: the panel's Quit,
+    /// which comes as no quit event. The quit events — of a script, of the system as it logs
+    /// out, of an update's installer, or of a sender that cannot be told — ask nothing; the
+    /// Dock's Quit is answered before this (`isDockQuit`).
     static func isUserQuit(_ event: NSAppleEventDescriptor?) -> Bool {
-        guard let event else { return true }
+        event == nil
+    }
+
+    /// Whether a quit that came as `event` is the Dock's, which hides the app to the menu bar
+    /// rather than ending it (`applicationShouldTerminate`).
+    static func isDockQuit(_ event: NSAppleEventDescriptor?) -> Bool {
+        guard let event else { return false }
         return isDock(event.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr))?.int32Value)
     }
 

@@ -146,6 +146,21 @@ private final class FakeServer {
 }
 
 extension MainViewTests {
+    @Test func openingServerFromTheMenuBarRestoresForegroundMode() async {
+        let (state, folder) = AppState.forTests()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        state.section = .chat
+        _ = NSApplication.shared
+        let policy = NSApp.activationPolicy()
+        defer { NSApp.setActivationPolicy(policy) }
+        let window = await Snapshot.window(MenuBarPanel().environment(state), size: CGSize(width: 300, height: 400), appearance: .aqua)
+        defer { window.orderOut(nil) }
+        #expect(NSApp.activationPolicy() == .accessory)
+        ServerScreenTests.click(NSPoint(x: 150, y: window.contentLayoutRect.maxY - 64), in: window)
+        #expect(state.section == .server)
+        #expect(NSApp.activationPolicy() == .regular)
+    }
+
     /// The menu bar panel's Model rows come and go at once, as a menu's do: each frame drawn as they
     /// open, close and open again shows the panel as it was or as it is to be, its window's height
     /// with it; never rows fading where the rows under them slide, the check under a chevron.

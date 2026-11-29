@@ -21,8 +21,9 @@ struct QuitTests {
             == "27B is answering 2 requests.\n\n\(download)\n\nA terminal is running a program.")
     }
 
-    /// A quit of the app's own menus and ⌘Q, which comes as no quit event, is the user's, and so is
-    /// the Dock's; a quit event whose sender cannot be told, this app's or another process's is not.
+    /// A quit of the app's own panel, which comes as no quit event, is the user's, and asks;
+    /// a quit event whose sender cannot be told, this app's or another process's is not. The
+    /// Dock's Quit neither ends the app nor asks: it hides it to the menu bar, as ⌘Q does.
     @Test func onlyTheUsersQuitAsks() {
         #expect(AppDelegate.isUserQuit(nil))
         // One made here names no sender: the system names it on the way.
@@ -30,8 +31,11 @@ struct QuitTests {
             withEventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEQuitApplication), targetDescriptor: nil,
             returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
         #expect(!AppDelegate.isUserQuit(event))
+        #expect(!AppDelegate.isDockQuit(nil))
+        #expect(!AppDelegate.isDockQuit(event))
         #expect(!AppDelegate.isDock(getpid()))
-        // The Dock runs where a user is logged in.
+        // The Dock runs where a user is logged in: the sender of the Dock's Quit is what
+        // `isDockQuit` reads.
         if let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first {
             #expect(AppDelegate.isDock(dock.processIdentifier))
         }
