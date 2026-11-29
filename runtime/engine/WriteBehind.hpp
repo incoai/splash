@@ -97,6 +97,10 @@ public:
   // (its landings wake the engine) or the demand was covered (only a step
   // changes it).
   [[nodiscard]] std::optional<double> nextWakeup() const;
+  void queueIdleReplay(uint64_t block);
+  void armIdleReplay(double now);
+  [[nodiscard]] bool copyIdleReplay(double now);
+  [[nodiscard]] std::optional<double> idleReplayWakeup() const;
   [[nodiscard]] WriteBehindSnapshot snapshot() const noexcept;
 
 private:
@@ -132,6 +136,12 @@ private:
   Cache &cache_;
   std::deque<Point> waiting_;
   std::unordered_set<uint64_t> queued_;
+  struct IdleReplay final {
+    uint64_t block;
+    double due = kNever;
+    bool waiting = false;
+  };
+  std::optional<IdleReplay> idleReplay_;
   // Why the last step stopped before the points due: a claim waits, the
   // demand was covered, or the first point due and not in use waits for
   // writes or restores to land, its own or the tier's, or for the write

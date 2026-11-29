@@ -4486,6 +4486,14 @@ bool Cache::pollTierTransfers() {
 }
 
 PersistStatus Cache::persist(uint64_t block) {
+  return copyRestorePoint(block, RestorePointCopy::Regular);
+}
+
+PersistStatus Cache::persistIdleReplay(uint64_t block) {
+  return copyRestorePoint(block, RestorePointCopy::IdleReplay);
+}
+
+PersistStatus Cache::copyRestorePoint(uint64_t block, RestorePointCopy mode) {
   // A point's copies land over many calls: its chain is taken once, and
   // each call goes on from the first block whose copy has not landed, so
   // that a call costs what is left to copy rather than the chain's depth
@@ -4498,20 +4506,24 @@ PersistStatus Cache::persist(uint64_t block) {
     }
     return status;
   };
-  if (persistent_ ? !kv_.contains(block) || !states_.ordinary(block) : !newestPoint(block))
+  const bool idleReplay = mode == RestorePointCopy::IdleReplay;
+  const bool complete = persistent_ || idleReplay;
+  if (complete ? !kv_.contains(block) || !states_.ordinary(block) : !newestPoint(block))
     return settled(PersistStatus::Unneeded);
   if (!kvTierWritable())
     return settled(PersistStatus::Refused);
   // A spent write budget holds the whole point back until it refills.
   if (!takesCacheWrites())
     return settled(PersistStatus::Busy);
-  if (persisting_.block != block) {
+  if (persisting_.block != block || persisting_.idleCopyRemaining.has_value() != idleReplay) {
     if (persisting_.block && kv_.contains(persisting_.block))
       kv_.historyChanged(persisting_.block);
     kv_.historyChanged(block);
-    persisting_ = {block, kv_.chain(block).blocks, 0, 0};
+    constexpr uint64_t kIdleCopyLimit = 256ull << 20;
+    persisting_ = {block, kv_.chain(block).blocks, 0, 0,
+                   idleReplay ? std::optional<uint64_t>{kIdleCopyLimit} : std::nullopt};
     for (size_t index = 0; index < persisting_.blocks.size(); ++index)
-      persisting_.bytes += copyBytes(persisting_.blocks[index], pointParts(index, persisting_.blocks.size()));
+      persisting_.bytes += copyBytes(persisting_.blocks[index], pointParts(persisting_, index));
   }
   // Waiting for room would hold back the points after this one.
   if (!pointFits(persisting_))
@@ -4536,7 +4548,7 @@ PersistStatus Cache::persist(uint64_t block) {
       const uint64_t id = blocks[index];
       // A copy, of whatever K/V, that holds the parts the point needs of
       // what the block's pages hold.
-      const kv::Components want = pointParts(index, blocks.size()), needed = kv_.heldParts(id) & parts_ & want;
+      const kv::Components want = pointParts(persisting_, index), needed = kv_.heldParts(id) & parts_ & want;
       if (kv_.slot(id) && (kv_.slot(id)->parts() & needed) == needed) {
         if (kv_.transfer(id) != KvCache::Transfer::None)
           inFlight = true;
@@ -4558,6 +4570,9 @@ PersistStatus Cache::persist(uint64_t block) {
         continue;
       }
       const auto [parts, into] = copyParts(id, want);
+      const uint64_t bytes = tier_->slotBytes(parts);
+      if (persisting_.idleCopyRemaining && bytes > *persisting_.idleCopyRemaining)
+        return settled(PersistStatus::Refused);
       std::shared_ptr<KvDiskSlot> slot =
           persistent_ ? acquireDiskSlot(parts, model::DiskBudget::Draw::Cache, false, true, into)
                       : tier_->acquireSlot(parts, model::DiskBudget::Draw::Cache, into);
@@ -4565,12 +4580,21 @@ PersistStatus Cache::persist(uint64_t block) {
         return settled(PersistStatus::Refused);
       if (!startKvWrite(id, std::move(slot), parts, into != nullptr, WriteClass::Persist))
         return settled(inFlight ? PersistStatus::Started : PersistStatus::Busy);
+      if (persisting_.idleCopyRemaining)
+        *persisting_.idleCopyRemaining -= bytes;
       inFlight = true;
     }
     if (inFlight || !from)
       break;
   }
+  if (idleReplay && !tailLanded(block))
+    return settled(inFlight ? PersistStatus::Started : PersistStatus::Unneeded);
+  const uint64_t stateBytes = states_.onDisk(block) ? 0 : states_.bytes(block);
+  if (persisting_.idleCopyRemaining && stateBytes > *persisting_.idleCopyRemaining)
+    return settled(PersistStatus::Refused);
   const PersistStatus state = states_.persist(block, persistent_);
+  if (state == PersistStatus::Started && persisting_.idleCopyRemaining)
+    *persisting_.idleCopyRemaining -= stateBytes;
   if (state != PersistStatus::Durable && state != PersistStatus::Started)
     return settled(state);
   return settled(inFlight || state == PersistStatus::Started ? PersistStatus::Started : PersistStatus::Durable);
@@ -5066,29 +5090,31 @@ uint64_t Cache::copyBytes(uint64_t block, kv::Components want) const {
   return (into ? slot->bytes() : 0) + (parts ? tier_->slotBytes(parts) : 0);
 }
 
-kv::Components Cache::pointParts(size_t index, size_t blocks) const noexcept {
-  const bool tail = window_ && index + window_->windowPages >= blocks;
+kv::Components Cache::pointParts(const PersistCursor &point, size_t index) const noexcept {
+  const bool complete = persistent_ || point.idleCopyRemaining.has_value();
+  const bool tail = window_ && index + window_->windowPages >= point.blocks.size();
   return static_cast<kv::Components>(kv::componentBit(kv::Component::Base) |
-                                     (persistent_ && tail ? kv::componentBit(kv::Component::Window) : 0));
+                                     (complete && tail ? kv::componentBit(kv::Component::Window) : 0));
 }
 
 bool Cache::pointFits(const PersistCursor &point) const {
-  if (!diskBudget_)
+  if (!diskBudget_ && !point.idleCopyRemaining)
     return true;
-  const uint64_t limit = diskBudget_->limitBytes();
+  const uint64_t limit = diskBudget_ ? diskBudget_->limitBytes() : std::numeric_limits<uint64_t>::max();
   if (persistent_)
     return point.bytes + states_.bytes(point.block) <= limit;
   uint64_t lacking = states_.onDisk(point.block) ? 0 : states_.bytes(point.block);
   // The parts each block's copy lacks.
   for (size_t index = 0; index < point.blocks.size(); ++index) {
     const uint64_t id = point.blocks[index];
-    const kv::Components needed = kv_.heldParts(id) & parts_ & pointParts(index, point.blocks.size());
-    const CopyParts lacks = copyParts(id, pointParts(index, point.blocks.size()));
+    const kv::Components want = pointParts(point, index);
+    const kv::Components needed = kv_.heldParts(id) & parts_ & want;
+    const CopyParts lacks = copyParts(id, want);
     if (!kv_.slot(id) || (kv_.slot(id)->parts() & needed) != needed)
-      lacking += copyBytes(id, pointParts(index, point.blocks.size())) - (lacks.into ? kv_.slot(id)->bytes() : 0);
+      lacking += copyBytes(id, want) - (lacks.into ? kv_.slot(id)->bytes() : 0);
   }
-  const uint64_t taken = diskBudget_->usedBytes() + diskBudget_->committedBytes();
-  return taken <= limit && lacking <= limit - taken;
+  const uint64_t taken = diskBudget_ ? diskBudget_->usedBytes() + diskBudget_->committedBytes() : 0;
+  return lacking <= point.idleCopyRemaining.value_or(limit) && taken <= limit && lacking <= limit - taken;
 }
 
 CacheSnapshot Cache::snapshot() const {

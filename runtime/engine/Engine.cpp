@@ -280,7 +280,10 @@ bool Engine::tick(double now) {
   // The claims that wait for memory on its way back hold room for it; copies
   // ahead wait for them (WriteBehind::run).
   syncClaims(now);
-  progressed = writeBehind_.run(now, copyDemandBytes(), governor().claimWaiting()) || progressed;
+  const bool claimWaiting = governor().claimWaiting();
+  progressed = writeBehind_.run(now, copyDemandBytes(), claimWaiting) || progressed;
+  if (idle() && !claimWaiting)
+    progressed = writeBehind_.copyIdleReplay(now) || progressed;
   // The earliest submitted of the lanes with work in flight, and the
   // earliest admitted of them and, while a request waits for the SSD cache's
   // quota, of those that compete for it (competesForQuota).
@@ -625,6 +628,11 @@ std::optional<double> Engine::nextWakeupMilliseconds() const {
     // Copies ahead wait while a claim waits, which a step of the engine shows.
     if (const std::optional<double> persist = writeBehind_.nextWakeup(); persist && (!result || *persist < *result))
       result = persist;
+    if (idle() && !governor().claimWaiting()) {
+      const std::optional<double> persist = writeBehind_.idleReplayWakeup();
+      if (persist && (!result || *persist < *result))
+        result = persist;
+    }
     // A prefill unit that waits for a decoder whose memory lands runs once
     // that wait's time has passed, if the memory has not landed.
     if (unitWait_ && (!result || unitWait_->until < *result))
@@ -1600,6 +1608,8 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     cache_.noteHead(block);
   if (!checkpoint)
     writeBehind_.published(block, objective.tokens, now, objective.tokens == headBoundary(active));
+  if (replay && active.rendersReplies)
+    writeBehind_.queueIdleReplay(block);
   return true;
 }
 
@@ -2354,8 +2364,11 @@ void Engine::sweepTerminal(double now) {
       if (active.waitedForMemory)
         noteMemoryWait(active);
   }
-  if (weights_ && swept && requests_.empty())
-    weights_->idleFrom(now);
+  if (swept && requests_.empty()) {
+    if (weights_)
+      weights_->idleFrom(now);
+    writeBehind_.armIdleReplay(now);
+  }
 }
 
 bool Engine::releaseIdleWeights(double now) {

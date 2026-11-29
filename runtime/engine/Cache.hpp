@@ -459,6 +459,7 @@ public:
   // point is refused once a file stopped taking writes, and one larger than
   // the room it may take (pointFits) or given up to make room for itself.
   [[nodiscard]] PersistStatus persist(uint64_t block);
+  [[nodiscard]] PersistStatus persistIdleReplay(uint64_t block);
   // The deepest point above this block on its chain that a restart takes
   // back (adopt) once the writes in flight land: a state on the SSD each
   // block of whose chain has a copy, landed or in flight, or the point
@@ -1877,7 +1878,6 @@ private:
   // The parts a point's copy gives the block at `index` of its chain of
   // `blocks`: the base part, and on a persistent tier, whose restart needs
   // it, the window part of a block of its tail.
-  [[nodiscard]] kv::Components pointParts(size_t index, size_t blocks) const noexcept;
   // The point persist() copies: its chain, root first, how many of its
   // blocks from the root have a copy that landed, and what the chain's
   // copies take of the quota, those still to write by their pages' forms as
@@ -1888,7 +1888,11 @@ private:
     std::vector<uint64_t> blocks;
     size_t landed = 0;
     uint64_t bytes = 0;
+    std::optional<uint64_t> idleCopyRemaining;
   };
+  enum class RestorePointCopy { Regular, IdleReplay };
+  [[nodiscard]] PersistStatus copyRestorePoint(uint64_t block, RestorePointCopy mode);
+  [[nodiscard]] kv::Components pointParts(const PersistCursor &point, size_t index) const noexcept;
   // Whether the restore point persist() copies fits the room it may take.
   // A persistent tier gives up older points for it as a full quota does
   // (freeDiskSpace), so the whole point must fit the limit: more would give

@@ -90,6 +90,36 @@ bool WriteBehind::run(double now, uint64_t demandBytes, bool claimWaiting) {
   return step(now, claimWaiting, [&] { return cache_.persistent() || demanded(demandBytes); });
 }
 
+void WriteBehind::queueIdleReplay(uint64_t block) {
+  if (!cache_.persistent() && cache_.kvTierWritable() && cache_.stateDepth(block) >= kMinimumTokens &&
+      (!idleReplay_ || idleReplay_->block != block))
+    idleReplay_ = IdleReplay{block};
+}
+
+void WriteBehind::armIdleReplay(double now) {
+  constexpr double kIdleQuietMilliseconds = 2'000.0;
+  if (idleReplay_) {
+    idleReplay_->due = now + kIdleQuietMilliseconds;
+    idleReplay_->waiting = false;
+  }
+}
+
+bool WriteBehind::copyIdleReplay(double now) {
+  if (copying_ || !idleReplay_ || now < idleReplay_->due)
+    return false;
+  const uint64_t block = idleReplay_->block;
+  const PersistStatus status = cache_.persistIdleReplay(block);
+  idleReplay_->waiting = status == PersistStatus::Started || status == PersistStatus::Busy;
+  if (idleReplay_->waiting)
+    return false;
+  idleReplay_.reset();
+  if (status == PersistStatus::Durable) {
+    std::erase_if(waiting_, [block](const Point &point) { return point.block == block; });
+    return settle(block, status);
+  }
+  return true;
+}
+
 bool WriteBehind::step(double now, bool claimWaiting, const std::function<bool()> &copies) {
   stopped_ = Stop::None;
   if (!copying_)
@@ -144,6 +174,12 @@ bool WriteBehind::flush() {
     waiting_.pop_back();
   }
   return true;
+}
+
+std::optional<double> WriteBehind::idleReplayWakeup() const {
+  if (copying_ || !idleReplay_ || idleReplay_->due == kNever)
+    return std::nullopt;
+  return idleReplay_->waiting ? cache_.diskWritesAdmittedAt() : std::optional<double>{idleReplay_->due};
 }
 
 std::optional<double> WriteBehind::nextWakeup() const {
