@@ -134,6 +134,35 @@ __attribute__((noinline)) void block_residual_mix_outputs(BlockResidualMixRow<Cu
                                                           constant BlockResidualMixParams &p, uint tid, uint lane,
                                                           uint sg, threadgroup BlockResidualMixShared &shared) {
   float squares = 0.0f;
+  if (p.hidden <= 3 * kMixThreads) {
+    const uint d0 = tid, d1 = tid + kMixThreads, d2 = tid + 2 * kMixThreads;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f;
+    if (d0 < p.hidden) {
+      o0 = block_residual_mix_query_output(mix, d0, shared.weights, shared.inverse);
+      output[d0] = o0;
+      squares += o0 * o0;
+    }
+    if (d1 < p.hidden) {
+      o1 = block_residual_mix_query_output(mix, d1, shared.weights, shared.inverse);
+      output[d1] = o1;
+      squares += o1 * o1;
+    }
+    if (d2 < p.hidden) {
+      o2 = block_residual_mix_query_output(mix, d2, shared.weights, shared.inverse);
+      output[d2] = o2;
+      squares += o2 * o2;
+    }
+    if (!normalized) return;
+    threadgroup float *slot = shared.partials + 2 * kStates * kMixSimdgroups;
+    squares = simd_sum(squares);
+    if (lane == 0) slot[sg] = squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inverse = rsqrt(block_residual_mix_total(slot, lane) / p.hidden + kRmsEpsilon);
+    if (d0 < p.hidden) normalized[d0] = bfloat(o0 * inverse);
+    if (d1 < p.hidden) normalized[d1] = bfloat(o1 * inverse);
+    if (d2 < p.hidden) normalized[d2] = bfloat(o2 * inverse);
+    return;
+  }
   for (uint d = tid; d < p.hidden; d += kMixThreads) {
     const float o = block_residual_mix_query_output(mix, d, shared.weights, shared.inverse);
     output[d] = o;
@@ -158,6 +187,30 @@ __attribute__((noinline)) void block_residual_mix_norm_outputs(BlockResidualMixR
                                                                threadgroup BlockResidualMixShared &shared) {
   threadgroup float *slot = shared.partials + 2 * kStates * kMixSimdgroups;
   float squares = 0.0f;
+  if (p.hidden <= 3 * kMixThreads) {
+    const uint d0 = tid, d1 = tid + kMixThreads, d2 = tid + 2 * kMixThreads;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f;
+    if (d0 < p.hidden) {
+      o0 = block_residual_mix_query_output(mix, d0, shared.weights, shared.inverse);
+      squares += o0 * o0;
+    }
+    if (d1 < p.hidden) {
+      o1 = block_residual_mix_query_output(mix, d1, shared.weights, shared.inverse);
+      squares += o1 * o1;
+    }
+    if (d2 < p.hidden) {
+      o2 = block_residual_mix_query_output(mix, d2, shared.weights, shared.inverse);
+      squares += o2 * o2;
+    }
+    squares = simd_sum(squares);
+    if (lane == 0) slot[sg] = squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inverse = rsqrt(block_residual_mix_total(slot, lane) / p.hidden + kRmsEpsilon);
+    if (d0 < p.hidden) output[d0] = bfloat((o0 * inverse) * norm[d0]);
+    if (d1 < p.hidden) output[d1] = bfloat((o1 * inverse) * norm[d1]);
+    if (d2 < p.hidden) output[d2] = bfloat((o2 * inverse) * norm[d2]);
+    return;
+  }
   for (uint d = tid; d < p.hidden; d += kMixThreads) {
     const float o = block_residual_mix_query_output(mix, d, shared.weights, shared.inverse);
     squares += o * o;
