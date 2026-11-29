@@ -462,6 +462,7 @@ public:
     // holds, which the first read that matched the whole payload clears.
     uint64_t payloadBytes_ = 0;
     std::vector<uint32_t> checksums_;
+    std::vector<uint32_t> compressedChunks_;
     mutable std::atomic<bool> verify_{false};
     // Once a read found it failing its record's checksums, which the log
     // says once (reportDamage).
@@ -497,6 +498,9 @@ public:
   // error. Files sharing a budget compete for its bytes. A temporary file
   // goes to the temporary directory.
   SlotFile(uint64_t slotBytes, std::shared_ptr<DiskBudget> budget, const Options &options = {});
+  [[nodiscard]] static std::shared_ptr<SlotFile> compressedWindow(uint64_t slotBytes,
+                                                                 std::shared_ptr<DiskBudget> budget,
+                                                                 const Options &options);
   // A persistent file: opening it reads the records an earlier process left,
   // and it takes no slot of its own until finishAdoption().
   SlotFile(uint64_t slotBytes, std::shared_ptr<DiskBudget> budget,
@@ -602,6 +606,9 @@ private:
   struct Free {
     void operator()(std::byte *memory) const noexcept;
   };
+  enum class Storage { Raw, CompressedWindow };
+  SlotFile(uint64_t slotBytes, std::shared_ptr<DiskBudget> budget, const Options &options, Storage storage);
+  void prepareCompression();
   [[nodiscard]] std::shared_ptr<Operation> submit(Run run, std::function<void()> completion,
                                                   bool read = false);
   // The checks and the setup both constructors share before the file opens;

@@ -3,6 +3,7 @@
 #include "StderrLine.hpp"
 #include "model/Crc32c.hpp"
 
+#include <compression.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -38,6 +39,9 @@ struct SlotFile::Backing {
   // whole payload, whatever its size, is one.
   std::vector<uint64_t> segmentEnds;
   std::function<bool()> deferWrites;
+  compression_algorithm codec = COMPRESSION_LZFSE;
+  std::unique_ptr<std::byte, Free> packed;
+  std::vector<std::byte> codecScratch;
   // A persistent file's record file, the label each record holds, the size
   // of a record and a cleared one.
   bool persistent = false;
@@ -100,6 +104,8 @@ struct SlotFile::Backing {
   // Moves a chunk whole between memory and the slot file at `offset`
   // (moveChunk), counting what moved in the budget's totals.
   bool load(std::span<std::byte> chunk, off_t offset) const noexcept;
+  bool loadChunk(std::span<std::byte> chunk, off_t offset, uint32_t compressedBytes,
+                 std::byte *encoded, void *scratch) const noexcept;
   bool store(std::span<const std::byte> chunk, off_t offset) const noexcept;
 
   // Counts the blocks slot `index`'s range holds up to `bytes`, what a slot
@@ -537,6 +543,16 @@ bool SlotFile::Backing::store(std::span<const std::byte> chunk, off_t offset) co
   });
 }
 
+bool SlotFile::Backing::loadChunk(std::span<std::byte> chunk, off_t offset, uint32_t compressedBytes,
+                                 std::byte *encoded, void *scratch) const noexcept {
+  if (!compressedBytes)
+    return load(chunk, offset);
+  return load({encoded, SlotFile::slotBytesFor(compressedBytes)}, offset) &&
+         compression_decode_buffer(reinterpret_cast<uint8_t *>(chunk.data()), chunk.size(),
+                                   reinterpret_cast<const uint8_t *>(encoded), compressedBytes,
+                                   scratch, codec) == chunk.size();
+}
+
 bool SlotFile::Backing::returnBlocks(uint64_t offset, uint64_t bytes) noexcept {
   fpunchhole_t hole{0, 0, static_cast<off_t>(offset), static_cast<off_t>(bytes)};
   if (::fcntl(descriptor, F_PUNCHHOLE, &hole) == 0)
@@ -548,8 +564,18 @@ bool SlotFile::Backing::returnBlocks(uint64_t offset, uint64_t bytes) noexcept {
 }
 
 SlotFile::SlotFile(uint64_t slotBytes, std::shared_ptr<DiskBudget> budget, const Options &options)
+    : SlotFile(slotBytes, std::move(budget), options, Storage::Raw) {}
+
+std::shared_ptr<SlotFile> SlotFile::compressedWindow(uint64_t slotBytes, std::shared_ptr<DiskBudget> budget,
+                                                      const Options &options) {
+  return std::shared_ptr<SlotFile>(new SlotFile(slotBytes, std::move(budget), options, Storage::CompressedWindow));
+}
+
+SlotFile::SlotFile(uint64_t slotBytes, std::shared_ptr<DiskBudget> budget, const Options &options, Storage storage)
     : backing_(std::make_shared<Backing>()) {
   prepare(slotBytes, std::move(budget), options);
+  if (storage == Storage::CompressedWindow)
+    prepareCompression();
   std::string name = (std::filesystem::temp_directory_path() / "splash-cache-XXXXXX").string();
   backing_->descriptor = ::mkstemp(name.data());
   if (backing_->descriptor < 0)
@@ -607,6 +633,21 @@ void SlotFile::prepare(uint64_t slotBytes, std::shared_ptr<DiskBudget> budget, c
   if (::posix_memalign(&buffer, kHostPageBytes, kChunkBytes) != 0)
     throw std::bad_alloc();
   buffer_.reset(static_cast<std::byte *>(buffer));
+}
+
+void SlotFile::prepareCompression() {
+  if (!backing_->segmentEnds.empty())
+    throw std::invalid_argument("segmented slot files cannot use compression");
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+  if (__builtin_available(macOS 27.0, *))
+    backing_->codec = COMPRESSION_LZMESH;
+#endif
+  void *packed = nullptr;
+  if (::posix_memalign(&packed, kHostPageBytes, kChunkBytes) != 0)
+    throw std::bad_alloc();
+  backing_->packed.reset(static_cast<std::byte *>(packed));
+  backing_->codecScratch.resize(std::max(compression_encode_scratch_buffer_size(backing_->codec),
+                                        compression_decode_scratch_buffer_size(backing_->codec)));
 }
 
 void SlotFile::uncache() {
@@ -1024,9 +1065,11 @@ std::shared_ptr<SlotFile::Operation> SlotFile::write(
     if (backing.persistent)
       checksums.emplace(backing.segmentEnds);
     Pieces pieces(source);
+    slot->compressedChunks_.clear();
+    uint64_t stored = 0;
     for (uint64_t done = 0, end = slotBytesFor(payloadBytes); done < end;) {
       if (cancelled.load(std::memory_order_relaxed)) return false;
-      if (!done)
+      if (!done && !backing.packed)
         backing.back(slot->index_, slot->bytes_);
       std::span<const std::byte> chunk = pieces.directRun();
       if (!chunk.empty()) {
@@ -1035,8 +1078,8 @@ std::shared_ptr<SlotFile::Operation> SlotFile::write(
         if (checksums)
           checksums->add(chunk);
       } else {
-        const auto gathered = buffer.first(
-            pieces.gatherBytes(std::min<uint64_t>(buffer.size(), end - done)));
+        const size_t available = std::min<uint64_t>(buffer.size(), end - done);
+        const auto gathered = buffer.first(backing.packed ? available : pieces.gatherBytes(available));
         size_t filled = 0;
         for (auto piece = pieces.next(gathered.size()); !piece.empty();
              piece = pieces.next(gathered.size() - filled)) {
@@ -1048,8 +1091,24 @@ std::shared_ptr<SlotFile::Operation> SlotFile::write(
         std::memset(gathered.data() + filled, 0, gathered.size() - filled);
         chunk = gathered;
       }
+      std::span<const std::byte> output = chunk;
+      if (backing.packed) {
+        const size_t packed = compression_encode_buffer(
+            reinterpret_cast<uint8_t *>(backing.packed.get()), chunk.size(),
+            reinterpret_cast<const uint8_t *>(chunk.data()), chunk.size(), backing.codecScratch.data(),
+            backing.codec);
+        const size_t rounded = slotBytesFor(packed);
+        const bool compressed = packed && rounded < chunk.size();
+        slot->compressedChunks_.push_back(compressed ? static_cast<uint32_t>(packed) : 0);
+        if (compressed) {
+          std::memset(backing.packed.get() + packed, 0, rounded - packed);
+          output = {backing.packed.get(), rounded};
+        }
+        backing.back(slot->index_, backing.volumeReturnsBlocks.load(std::memory_order_relaxed)
+                                       ? stored + output.size() : slot->bytes_);
+      }
       defer();
-      if (!backing.store(chunk, start + static_cast<off_t>(done))) {
+      if (!backing.store(output, start + static_cast<off_t>(stored))) {
         // A full volume is the volume's, which the engine measures again
         // (DiskBudget::fullReported), and the file goes on. Any other error
         // stops it.
@@ -1059,7 +1118,8 @@ std::shared_ptr<SlotFile::Operation> SlotFile::write(
           reportWriteFailure(error);
         return false;
       }
-      backing.stored(static_cast<uint64_t>(start) + done, chunk.size());
+      backing.stored(static_cast<uint64_t>(start) + stored, output.size());
+      stored += output.size();
       done += chunk.size();
     }
     slot->payloadBytes_ = payloadBytes;
@@ -1093,6 +1153,26 @@ std::shared_ptr<SlotFile::Operation> SlotFile::read(
       checksums.emplace(backing.segmentEnds);
     const off_t start = slotOffset(slot->index_, backing.slotBytes);
     Pieces pieces(destination);
+    if (backing.packed) {
+      uint64_t read = 0;
+      uint64_t done = 0;
+      for (const uint32_t packed : slot->compressedChunks_) {
+        if (pieces.done()) return true;
+        if (cancelled.load(std::memory_order_relaxed)) return false;
+        const auto chunk = buffer.first(std::min<uint64_t>(kChunkBytes, stored - done));
+        const off_t offset = start + static_cast<off_t>(read);
+        if (!backing.loadChunk(chunk, offset, packed, backing.packed.get(), backing.codecScratch.data()))
+          return false;
+        read += packed ? slotBytesFor(packed) : chunk.size();
+        size_t used = 0;
+        for (auto piece = pieces.next(chunk.size()); !piece.empty(); piece = pieces.next(chunk.size() - used)) {
+          std::memcpy(piece.data(), chunk.data() + used, piece.size());
+          used += piece.size();
+        }
+        done += chunk.size();
+      }
+      return pieces.done();
+    }
     for (uint64_t done = 0; !pieces.done();) {
       if (cancelled.load(std::memory_order_relaxed)) return false;
       const off_t offset = start + static_cast<off_t>(done);
@@ -1142,6 +1222,44 @@ std::optional<std::span<const std::byte>> SlotFile::readAt(const Slot &slot, uin
     return std::nullopt;
   if (!bytes)
     return buffer.first(0);
+  if (backing.packed) {
+    constexpr uint64_t unit = kSlotReadAlignmentBytes;
+    if (reinterpret_cast<std::uintptr_t>(buffer.data()) % unit || buffer.size() < bytes)
+      return std::nullopt;
+    thread_local std::unique_ptr<std::byte, Free> encoded;
+    thread_local std::unique_ptr<std::byte, Free> partial;
+    const off_t start = slotOffset(slot.index_, backing.slotBytes);
+    const uint64_t stored = slotBytesFor(payloadBytes);
+    uint64_t fileOffset = 0;
+    uint64_t chunkStart = 0;
+    for (const uint32_t packed : slot.compressedChunks_) {
+      const size_t chunkBytes = std::min<uint64_t>(kChunkBytes, stored - chunkStart);
+      const uint64_t chunkEnd = chunkStart + chunkBytes;
+      if (chunkEnd > offset) {
+        const uint64_t begin = std::max(offset, chunkStart);
+        const uint64_t end = std::min(offset + bytes, chunkEnd);
+        auto output = buffer.subspan(begin - offset, end - begin);
+        const bool direct = output.size() == chunkBytes &&
+                            reinterpret_cast<std::uintptr_t>(output.data()) % unit == 0;
+        if (packed && !encoded)
+          encoded.reset(static_cast<std::byte *>(std::aligned_alloc(unit, kChunkBytes)));
+        if (!direct && !partial)
+          partial.reset(static_cast<std::byte *>(std::aligned_alloc(unit, kChunkBytes)));
+        if ((packed && !encoded) || (!direct && !partial))
+          return std::nullopt;
+        auto chunk = direct ? output : std::span<std::byte>{partial.get(), chunkBytes};
+        if (!backing.loadChunk(chunk, start + static_cast<off_t>(fileOffset), packed, encoded.get(), nullptr))
+          return std::nullopt;
+        if (!direct)
+          std::memcpy(output.data(), chunk.data() + begin - chunkStart, output.size());
+        if (end == offset + bytes)
+          return buffer.first(bytes);
+      }
+      chunkStart = chunkEnd;
+      fileOffset += packed ? slotBytesFor(packed) : chunkBytes;
+    }
+    return std::nullopt;
+  }
   // An adopted slot's bytes count once every segment they lie in matches.
   const bool verify = slot.verify_.load(std::memory_order_relaxed);
   const size_t first = verify ? backing.segmentAt(offset) : 0;

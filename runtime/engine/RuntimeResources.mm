@@ -272,8 +272,11 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
     return tier;
   tier.kv = tier.persistent.kv;
   try {
-    for (size_t part = tier.kv.size(); part < kvFiles.size(); ++part)
-      tier.kv.push_back(std::make_shared<model::SlotFile>(kvFiles[part].slotBytes, tier.budget, kvFiles[part].options));
+    for (size_t part = tier.kv.size(); part < kvFiles.size(); ++part) {
+      const KvFile &file = kvFiles[part];
+      tier.kv.push_back(part ? model::SlotFile::compressedWindow(file.slotBytes, tier.budget, file.options)
+                             : std::make_shared<model::SlotFile>(file.slotBytes, tier.budget, file.options));
+    }
   } catch (const std::exception &error) {
     // The persistent files are open by now; without the tier nothing would
     // keep or replace their copies.

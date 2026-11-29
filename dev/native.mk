@@ -386,6 +386,7 @@ SANITIZER_CONFIG_TARGETS := $(TEST_SLOT_FILE_ASAN) $(TEST_SLOT_FILE_TSAN) \
 ENGINE_TEST_HEADERS := $(filter %.h %.hpp,$(PRODUCTION_ENGINE_INPUTS)) \
 	$(wildcard dev/tests/engine/*.hpp)
 TEST_INPUTS = $(filter-out %.h %.hpp %.metallib,$(BUILD_INPUTS))
+TEST_SLOT_FILE_LIBS = $(if $(filter runtime/model/SlotFile.cpp,$(TEST_INPUTS)),-lcompression)
 $(filter-out %.air %.metallib,$(TEST_CONFIG_TARGETS)) $(PRODUCTION_FLAG_TOOLS) \
 	$(SANITIZER_CONFIG_TARGETS): $(ENGINE_TEST_HEADERS)
 
@@ -435,7 +436,7 @@ $(TEST_WEIGHT_SOURCE) $(TEST_GGUF_FILE) $(TEST_MEMORY_TEST) $(TEST_KV_PAGE_CACHE
 		$(TEST_FAKE_MEMORY) $(TEST_TIMING_PROFILE) \
 		$(TEST_ENGINE_TEST) $(TEST_FD_TRANSPORT_TEST) $(TEST_ANE_FFN_CALIBRATION) $(TEST_ANE_FFN_BREAKER): | \
 		$(ENGINE_TEST_BUILD)
-	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $(TEST_INPUTS) -o $@
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $(TEST_INPUTS) $(TEST_SLOT_FILE_LIBS) -o $@
 
 # C++ tests linked with the frameworks.
 $(TEST_SAFETENSORS_CHECKPOINT): dev/tests/engine/safetensors_checkpoint_test.cpp $(ENGINE_LIBRARY)
@@ -1037,7 +1038,7 @@ $(filter %-asan-ubsan,$(SANITIZER_CONFIG_TARGETS)): SANITIZERS := address,undefi
 $(filter %-tsan,$(SANITIZER_CONFIG_TARGETS)): SANITIZERS := thread
 $(SANITIZER_CONFIG_TARGETS): | $(ENGINE_SANITIZER_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_SANITIZER_CXXFLAGS) -fsanitize=$(SANITIZERS) \
-		$(TEST_INPUTS) -o $@
+		$(TEST_INPUTS) $(TEST_SLOT_FILE_LIBS) -o $@
 
 .PHONY: test-sanitizers
 ASAN_TEST_ENV := ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 \
