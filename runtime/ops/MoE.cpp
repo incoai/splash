@@ -305,10 +305,10 @@ void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const Moe
         *convolution);
     return;
   }
-  graph.add("moe_combine",
+  graph.add("moe_combine_vec",
             {scratch.expertOutput, scratch.routeRows, scratch.routingWeights,
              buffers.residual, buffers.output},
-            params, {plan.rows(), shape.hiddenSize / 256, 1});
+            params, {plan.rows(), shape.hiddenSize / 256, 1}, {32, 1, 1});
 }
 
 } // namespace

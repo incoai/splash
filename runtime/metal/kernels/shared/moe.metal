@@ -469,6 +469,38 @@ kernel void moe_combine(
       bfloat(moe_combine_value(expert_output, route_rows, routing_weights, residual, params, row, dimension));
 }
 
+// Vectorized combine: one simdgroup (32 threads) per (row, 256-column slice),
+// each lane combining 8 contiguous bf16 elements (16-byte uint4 loads/stores).
+kernel void moe_combine_vec(
+    device const bfloat *expert_output [[buffer(0)]],
+    device const uint *route_rows [[buffer(1)]],
+    device const float *routing_weights [[buffer(2)]],
+    device const bfloat *residual [[buffer(3)]],
+    device bfloat *output [[buffer(4)]],
+    constant MoeCombineParams &params [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+  const uint row = group.x;
+  const uint col = group.y * 256 + thread_index * 8;
+  if (row >= params.rows || col >= params.hidden_size)
+    return;
+  const uint4 res = *reinterpret_cast<device const uint4 *>(residual + ulong(row) * params.hidden_size + col);
+  float4 lo = float4(as_type<bfloat4>(res.xy));
+  float4 hi = float4(as_type<bfloat4>(res.zw));
+  const ulong route = ulong(row) * params.routes_per_row;
+  for (uint slot = 0; slot < params.routes_per_row; ++slot) {
+    const uint grouped = route_rows[route + slot];
+    if (grouped == ~0u)
+      continue;
+    const float w = routing_weights[route + slot];
+    const uint4 ev = *reinterpret_cast<device const uint4 *>(expert_output + ulong(grouped) * params.hidden_size + col);
+    lo += w * float4(as_type<bfloat4>(ev.xy));
+    hi += w * float4(as_type<bfloat4>(ev.zw));
+  }
+  const uint4 out_v = uint4(as_type<uint2>(bfloat4(lo)), as_type<uint2>(bfloat4(hi)));
+  *reinterpret_cast<device uint4 *>(output + ulong(row) * params.hidden_size + col) = out_v;
+}
+
 // A verify step's combine and the short convolution of its rows
 // (MoeCombineConvolutionParams, ops::MoeCombineConvolution), what moe_combine
 // and then short_convolution's ROUNDED_SUM of its rows write, in one
