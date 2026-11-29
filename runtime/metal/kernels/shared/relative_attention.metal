@@ -31,6 +31,10 @@ static_assert(SPLASH_ATTENTION_TILE_PARTS(3u) == 1, "a group of three runs whole
 // the command's tree rows (another buffer of the dispatch without), its
 // layout and the parameters. _scaled scales the queries and states by their
 // rows' log scales (the full layers').
+#define SPLASH_PREPARE_VAL_TILE_int8_t(HeadDim)                                                              \
+  alignas(4) threadgroup int8_t val_tile[(HeadDim) * (SplashKvPageTokens + 4)];
+#define SPLASH_PREPARE_VAL_TILE_bfloat(HeadDim) threadgroup int8_t *val_tile = nullptr;
+
 #define RELATIVE_ATTENTION_PREPARE(Name, QHeads, KHeads, HeadDim, PositionScaled, CacheElement)                 \
   kernel void Name(                                                                                          \
       device const bfloat *projection [[buffer(0)]],                                                         \
@@ -56,19 +60,20 @@ static_assert(SPLASH_ATTENTION_TILE_PARTS(3u) == 1, "a group of three runs whole
       uint thread_index [[thread_index_in_threadgroup]],                                                     \
       uint lane [[thread_index_in_simdgroup]],                                                               \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                                                  \
-    threadgroup float reductions[2 * (HeadDim / 32)];                                                        \
-    SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                              \
+    SPLASH_PREPARE_VAL_TILE_##CacheElement(HeadDim)                                                          \
     relative_attention_prepare_phase<QHeads, KHeads, HeadDim, PositionScaled, CacheElement>(                 \
         projection, keys, values, query_scale, relative_scale, queries, relative_states, sinks,              \
         SPLASH_LANE_BINDING(group.z, page_table0, page_table1, page_table2, page_table3, page_table4,        \
                             page_table5, page_table6, page_table7),                                          \
-        tree, layout, params, reductions, maxima, group, thread_index, lane, simd_group);                    \
+        tree, layout, params, val_tile, group, thread_index, lane, simd_group);                              \
   }
 RELATIVE_ATTENTION_PREPARE(relative_attention_q8_prepare, 24, 8, 128, false, int8_t)
 RELATIVE_ATTENTION_PREPARE(relative_attention_bf16_prepare, 24, 8, 128, false, bfloat)
 RELATIVE_ATTENTION_PREPARE(relative_attention_q8_prepare_scaled, 24, 8, 128, true, int8_t)
 RELATIVE_ATTENTION_PREPARE(relative_attention_bf16_prepare_scaled, 24, 8, 128, true, bfloat)
 #undef RELATIVE_ATTENTION_PREPARE
+#undef SPLASH_PREPARE_VAL_TILE_bfloat
+#undef SPLASH_PREPARE_VAL_TILE_int8_t
 
 // Split: KV heads vary first, then the dispatch's tiles, then history splits,
 // as splash_attention_split_phase's; a tile reads its fused rows' relative
