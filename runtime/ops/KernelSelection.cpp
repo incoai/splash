@@ -513,7 +513,9 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // 8-row tiles read them again for each further 8 routes (a block's rows
   // route alike).
   config.narrowRows = calibration.moe.narrowRows;
-  config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
+  config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) &&
+                              (rows <= config.narrowRows ||
+                               (calibration.moe.partitions.maxTileRows == 16 && rows <= 24))
                           ? MoeExpertTile::M16
                       : routes <= shape.experts ? MoeExpertTile::M8
                       : step == StepKind::Prefill && !config.int8Passes &&
