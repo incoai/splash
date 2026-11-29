@@ -1335,6 +1335,10 @@ struct GateCase {
 // or the reference path (message_gate_reference.h), whose kernels the
 // production-and-test library holds.
 enum class GatePath : uint8_t { Fused, Reference };
+// The gate checks run twice: on the staged tile, then on the 40-core M5 Max's
+// matrix-operation tile (MessageGateCalibration::mppRows), whose BF16 sums
+// round apart from the F32 weights', within the bf16 tolerance.
+bool gGateMpp = false;
 
 // The reference path's gates of `rows` rows: a gate at a time, its rows' and
 // messages' norms and concatenation (message_gate_test_prepare) into
@@ -1407,7 +1411,7 @@ void runGates(MetalBackend &backend, const GateCase &c, const MetalBuffer &x, co
     addNormalized(graph, buffers.message, buffers.normalizedMessage, 4, hidden, count);
   }
   if (path == GatePath::Reference) addReferenceGates(graph, buffers, gates, hidden, count);
-  else ops::MessageGate::add(graph, buffers, gates, hidden, count);
+  else ops::MessageGate::add(graph, buffers, gates, hidden, count, {.mppRows = gGateMpp});
   run(backend, graph);
 }
 
@@ -1465,7 +1469,15 @@ void gateTest(MetalBackend &backend, uint32_t rows, uint32_t gates, bool sharedX
   const std::string shape = hidden == GateCase::kHidden && rank == GateCase::kRank
                                 ? ""
                                 : ", hidden " + std::to_string(hidden) + " and rank " + std::to_string(rank);
-  check(ok && got[0] == got[1] && std::all_of(zeros.begin(), zeros.end(), [](uint32_t value) { return value == 0; }),
+  // The formats' rows alike: bit for bit but on the matrix-operation tile,
+  // which only BF16 gates of rank 64 take.
+  bool alike = got[0] == got[1];
+  if (!alike && gGateMpp && path == GatePath::Fused && rows > ops::MessageGate::kFusedRows && rank == 64) {
+    alike = true;
+    for (uint32_t g = 0; g < gates; ++g)
+      for (size_t i = 0; i < got[0][g].size(); ++i) alike &= closeBf16(f32(got[1][g][i]), f32(got[0][g][i]), 2e-3);
+  }
+  check(ok && alike && std::all_of(zeros.begin(), zeros.end(), [](uint32_t value) { return value == 0; }),
         "message gates, " + std::to_string(gates) + " a call" + kind + ", of " + std::to_string(rows) + " rows (" +
             gateKernels(rows, path) + shape +
             ") through their norms, x and the messages at columns of wider rows, F32 and BF16 weights alike");
@@ -1683,33 +1695,37 @@ int main(int argc, const char *argv[]) {
       convolvedMixTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
       mixConvPrecisionTest(backend);
       normEpilogueTest(backend);
-      // A decode step's groups of each power of two (1 and 2 rows, 3 in 4) and of 4 rows with a part of one
-      // (6, 13, 16 and the most rows), and a prompt chunk's tiles.
-      for (const uint32_t rows : {1u, 2u, 3u, 6u, 13u, 16u, ops::MessageGate::kFusedRows,
-                                  ops::MessageGate::kFusedRows + 1}) {
-        gateTest(backend, rows, 1, true);
-        gateTest(backend, rows, 3, false);
-      }
-      for (const uint32_t rows : {13u, ops::MessageGate::kFusedRows + 1}) gateTest(backend, rows, 3, true);
-      for (const uint32_t rows : {13u, ops::MessageGate::kFusedRows + 1})
-        gateTest(backend, rows, 3, false, GatePath::Reference);
-      // The tiled kernel at other shapes: three 64-value steps a half at its
-      // full rank and at ranks short of its 64 columns, its last tile of 1
-      // row and of 31; and Inkling-2-Mini's hidden at rank 24, of 129 rows (of
-      // 159, one value in 1,099,008 lands 1.15 times the tolerance from fp64
-      // on the float projections and this kernel alike, 2.3 bf16 steps of its
-      // row: a rounding the fp64 reference takes the other way, as one value
-      // of 200 rows at rank 64 does on either path).
-      for (const uint32_t rank : {64u, 8u, 24u, 56u})
-        for (const uint32_t rows : {ops::MessageGate::kFusedRows + 1, ops::MessageGate::kFusedRows + 31}) {
-          gateTest(backend, rows, 1, true, GatePath::Fused, 192, rank);
-          gateTest(backend, rows, 3, false, GatePath::Fused, 192, rank);
+      for (const bool gateMpp : {false, true}) {
+        gGateMpp = gateMpp;
+        // A decode step's groups of each power of two (1 and 2 rows, 3 in 4) and of 4 rows with a part of one
+        // (6, 13, 16 and the most rows), and a prompt chunk's tiles.
+        for (const uint32_t rows : {1u, 2u, 3u, 6u, 13u, 16u, ops::MessageGate::kFusedRows,
+                                    ops::MessageGate::kFusedRows + 1}) {
+          gateTest(backend, rows, 1, true);
+          gateTest(backend, rows, 3, false);
         }
-      gateTest(backend, ops::MessageGate::kFusedRows + 1, 1, true, GatePath::Fused, GateCase::kHidden,
-               24);
-      gateTest(backend, ops::MessageGate::kFusedRows + 1, 3, false, GatePath::Fused,
-               GateCase::kHidden, 24);
-      gatePathsTest(backend);
+        for (const uint32_t rows : {13u, ops::MessageGate::kFusedRows + 1}) gateTest(backend, rows, 3, true);
+        for (const uint32_t rows : {13u, ops::MessageGate::kFusedRows + 1})
+          gateTest(backend, rows, 3, false, GatePath::Reference);
+        // The tiled kernel at other shapes: three 64-value steps a half at its
+        // full rank and at ranks short of its 64 columns, its last tile of 1
+        // row and of 31; and Inkling-2-Mini's hidden at rank 24, of 129 rows (of
+        // 159, one value in 1,099,008 lands 1.15 times the tolerance from fp64
+        // on the float projections and this kernel alike, 2.3 bf16 steps of its
+        // row: a rounding the fp64 reference takes the other way, as one value
+        // of 200 rows at rank 64 does on either path).
+        for (const uint32_t rank : {64u, 8u, 24u, 56u})
+          for (const uint32_t rows : {ops::MessageGate::kFusedRows + 1, ops::MessageGate::kFusedRows + 31}) {
+            gateTest(backend, rows, 1, true, GatePath::Fused, 192, rank);
+            gateTest(backend, rows, 3, false, GatePath::Fused, 192, rank);
+          }
+        gateTest(backend, ops::MessageGate::kFusedRows + 1, 1, true, GatePath::Fused, GateCase::kHidden,
+                 24);
+        gateTest(backend, ops::MessageGate::kFusedRows + 1, 3, false, GatePath::Fused,
+                 GateCase::kHidden, 24);
+        gatePathsTest(backend);
+      }
+      gGateMpp = false;
       gateGroupBitsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
       gateRefusalTest(backend);
       logitFinishTest(backend);

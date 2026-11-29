@@ -118,7 +118,8 @@ struct MessageGate final {
   // own tables, so the scratch describes nothing. Throws for a call the fused
   // kernels do not take.
   static PreparedInput add(metal::CommandGraph &graph, const MessageGateBuffers &buffers,
-                           std::span<const MessageGateInput> gates, uint32_t hidden, uint32_t rows);
+                           std::span<const MessageGateInput> gates, uint32_t hidden, uint32_t rows,
+                           MessageGateCalibration calibration = {});
   // Throws, saying why, unless the fused kernels take a call of these gates'
   // weights of `hidden` values a row (a target checks its gates at load).
   static void requireWeights(std::span<const MessageGateWeights> gates, uint32_t hidden);

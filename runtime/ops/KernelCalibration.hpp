@@ -233,6 +233,15 @@ struct MoePartitionLaw final {
   uint32_t waves;
 };
 
+// Inkling-2-Mini's message gates (MessageGate::add).
+struct MessageGateCalibration final {
+  // A prompt chunk's BF16 gates of rank 64 run the matrix-operation tile
+  // (message_gate_rows_bf16_mpp), whose sums round apart from the staged
+  // tile's: Inkling-2-Mini's 16K-token prefill takes 0.9% less GPU time
+  // (40-core M5 Max, measured). Elsewhere, unmeasured, they stay staged.
+  bool mppRows = false;
+};
+
 // The MoE expert passes' tiles (selectMoe).
 struct MoeCalibration final {
   // The decode passes' K partitions, the device's law (KernelCalibration::of)
@@ -272,6 +281,7 @@ struct KernelCalibration final {
   // second, by GPU family and core count), which the laws take per core over `cores`; 0 for a device that reports
   // no core count.
   uint64_t memoryBytesPerSecond = 0;
+  MessageGateCalibration messageGate{};
 
   [[nodiscard]] static KernelCalibration of(const DeviceCapabilities &device) noexcept;
 };
@@ -740,7 +750,8 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
             gpu == GpuClass::Apple11            ? kApple11Projection
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
-            kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond};
+            kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond,
+            MessageGateCalibration{.mppRows = max40}};
   return {cores, kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft,
           device.memoryBytesPerSecond};
 }

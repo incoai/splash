@@ -48,7 +48,8 @@ void MessageGate::requireWeights(std::span<const MessageGateWeights> gates, uint
 }
 
 PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuffers &buffers,
-                               std::span<const MessageGateInput> gates, uint32_t hidden, uint32_t rows) {
+                               std::span<const MessageGateInput> gates, uint32_t hidden, uint32_t rows,
+                               MessageGateCalibration calibration) {
   if (gates.empty() || !hidden || !rows || !gates.front().weights.down.outputSize)
     throw std::invalid_argument("invalid message gates");
   if (gates.size() > kMaximumGates)
@@ -97,7 +98,10 @@ PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuff
     for (uint32_t index = 0; index < count; ++index)
       requireBytes(gated[index], uint64_t{rows} * hidden * sizeof(float), "message gate gated rows");
     const auto scratch = [&](uint32_t index) { return gated[index < count ? index : 0]; };
-    graph.add("message_gate_rows" + suffix,
+    // The MPP tile is BF16 gates' of the rank its matmul2d takes, where
+    // measured (MessageGateCalibration::mppRows).
+    const bool mpp = calibration.mppRows && format == GGUF_FMT_BF16 && rank == MESSAGE_GATE_MAXIMUM_RANK;
+    graph.add("message_gate_rows" + suffix + (mpp ? "_mpp" : ""),
               {buffers.x, buffers.message, slot(0).weights.down.plane0, slot(1).weights.down.plane0,
                slot(2).weights.down.plane0, slot(0).weights.forget.plane0, slot(1).weights.forget.plane0,
                slot(2).weights.forget.plane0, slot(0).weights.gain.plane0, slot(1).weights.gain.plane0,

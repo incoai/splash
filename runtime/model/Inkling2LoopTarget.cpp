@@ -325,7 +325,8 @@ void Inkling2LoopTarget::addGates(const PrefillStep &step, uint32_t application,
                          .forget = s.gateForget,
                          .gain = s.gateGain,
                          .counters = s.gateCounters},
-                        std::span(inputs).first(gates.size()), hidden, step.rows);
+                        std::span(inputs).first(gates.size()), hidden, step.rows,
+                        operators_.calibration().messageGate);
 }
 
 // A prompt sequence's history through the command's reads of spilled K/V
