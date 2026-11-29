@@ -25,12 +25,15 @@ inline void short_convolution_output(At at, device const float *taps, device con
                                      bfloat own) {
 #pragma clang fp reassociate(off)
   constexpr uint kTaps = SHORT_CONVOLUTION_TAPS;
+  static_assert(kTaps == 4, "short convolution uses four taps");
+  const float4 st = reinterpret_cast<device const float4 *>(taps)[c];
+  const float static_w[kTaps] = {st.w, st.z, st.y, st.x};
   float sum = 0.0f;
   // Lag k's static tap is column kTaps - 1 - k of the channel's (the stored
   // order), its dynamic tap the head's k.
   for (uint k = 0; k < kTaps; ++k) {
     const int back = depth - int(k);
-    const float weight = taps[ulong(c) * kTaps + (kTaps - 1 - k)] + (p.heads ? float(dynamic[k]) : 0.0f);
+    const float weight = static_w[k] + (p.heads ? float(dynamic[k]) : 0.0f);
     sum = fma(weight, float(at(back >= 0 && p.tree ? int(splash_path_row(path, uint(back))) : back)), sum);
   }
   const float y = float(bfloat((sum + float(own)) / p.divisor));
