@@ -6,6 +6,8 @@
 // block-sized slots ahead of the GPU, in an endless block sequence n = 0, 1, 2, ... (block n % 50 into slot n % K;
 // forwards run back to back, so the next forward's first blocks are read while the current one finishes). QKFIX
 // blocks' fp16 q / k / v weights (231 MB each, qkfix-blockNN.safetensors) use a second ring.
+// A fill reads only the rows some kernel of the block is given: not the int8 q / k / v rows of a QKFIX block, and not
+// the gate rows under dense attention (the constructor).
 // A slot's fill is a background batch of the readers, started once the command of the block that used the slot before
 // has completed (release); the encoder finishes it before it submits the block (waitRead).
 // Splash's model::ExpertStore streams routed experts into slots it picks by use; the DiT reads every block in order,
@@ -38,9 +40,10 @@ public:
   };
 
   // The tensors DitWeights left on disk (DitWeights::streamed), which must stay open while the stream runs; starts
-  // reading the first blocks of forwards of all 50 blocks, the QKFIX blocks among them.
+  // reading the first blocks of forwards of all 50 blocks, the QKFIX blocks among them. dense: the blocks attend
+  // densely (ops::VsaSpec::dense) and read no gate rows.
   WeightStream(metal::MetalBackend &backend, const std::vector<StreamedTensor> &tensors,
-               const std::set<int> &qkfixBlocks);
+               const std::set<int> &qkfixBlocks, bool dense);
   ~WeightStream();
   WeightStream(const WeightStream &) = delete;
   WeightStream &operator=(const WeightStream &) = delete;

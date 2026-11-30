@@ -17,11 +17,12 @@ using splash::AwakeClock;
 using splash::millisecondsSince;
 
 constexpr uint64_t kQkFixBytes = uint64_t(H3_DIT_QKV) * H3_DIT_HIDDEN * 2;
+constexpr uint64_t kQkvRowBytes = uint64_t(H3_DIT_QKV) * H3_DIT_HIDDEN;  // int8 q / k / v rows of the qkv + gates slot
 
 } // namespace
 
 WeightStream::WeightStream(metal::MetalBackend &backend, const std::vector<StreamedTensor> &tensors,
-                           const std::set<int> &qkfixBlocks)
+                           const std::set<int> &qkfixBlocks, bool dense)
     : readers_(splash::model::kSsdReaders) {
   // A slot tensor holds the largest of its block's streamed tensors (FastH3's qkv + gates are larger than VDN-H3's,
   // and it has no to_out_linear).
@@ -37,6 +38,13 @@ WeightStream::WeightStream(metal::MetalBackend &backend, const std::vector<Strea
         (t.slotTensor < 0 && end != kQkFixBytes))
       throw std::runtime_error("streamed tensor " + t.name + " of block " + std::to_string(t.block) +
                                " does not fit its stream slot");
+    // Only the rows a kernel is given, by the facts the blocks' dispatch branches on: a QKFIX block takes q / k / v
+    // from its fp16 weights (no kernel is given its int8 q / k / v rows), and dense attention computes no gate
+    // (ops::QkvRows::QkvOnly; a dense QKFIX block makes no int8 QKV call). Rows left unread hold what the slot's
+    // buffer held: its contents at allocation on the slot's first use, or rows an earlier block read into it (under
+    // dense, no block reads the gate rows). No kernel's weight tensor covers them; a kernel that reads other rows of
+    // the qkv + gates slot needs this condition changed with it.
+    if (t.slotTensor == Qkvg && (t.slotOffset < kQkvRowBytes ? qkfixBlocks.count(t.block) != 0 : dense)) continue;
     auto &pieces = t.slotTensor >= 0 ? pieces_[t.block] : qkfixPieces_[t.block];
     for (uint64_t at = 0; at < t.tensor->bytes; at += splash::model::kLoadStepBytes)
       pieces.push_back({t.tensor, at, std::min(splash::model::kLoadStepBytes, t.tensor->bytes - at), t.slotTensor,

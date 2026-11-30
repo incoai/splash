@@ -318,7 +318,9 @@ from an earlier standalone engine by the same author. The DiT's
 activations share slabs by lifetime within a block (`model/MemoryPlan`), and
 its int8 block weights stream from their files through a ring of 8 slots,
 each filled by a background batch of Splash's SSD readers ahead of the GPU
-(`model/WeightStream`). `VideoProgress` reports each phase's start and end
+(`model/WeightStream`), which reads only the rows a block's kernels are given
+(not a QKFIX block's int8 q / k / v, not the gate rows of dense attention).
+`VideoProgress` reports each phase's start and end
 and each denoising step, `VideoOutput` delivers the preview and then the
 clip; a `Cancel` stops the request at the next DiT block, VAE clip or phase.
 
