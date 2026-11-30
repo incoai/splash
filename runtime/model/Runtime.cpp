@@ -1764,10 +1764,14 @@ struct Runtime::Impl {
   void encodeInitialSelections(CommandGraph &graph,
                                std::span<const InitialSelection> lanes,
                                uint32_t width) {
+    // A score request's row runs the head split-free (QwenTarget::addHeadBatch).
+    const bool splitFree = std::ranges::any_of(lanes, [](const InitialSelection &lane) {
+      return lane.entry && !lane.entry->scoreTokens.empty();
+    });
     targetModel->addHeadBatch(graph, decodeArena->lanesRows(TargetTensor::Hidden0, decodeArena->lanes()),
                              decodeArena->all(DecodeTensor::FinalHidden),
                              decodeArena->all(DecodeTensor::Logits), width,
-                             decodeArena->linearScratch());
+                             decodeArena->linearScratch(), splitFree);
     if (std::ranges::none_of(lanes, &InitialSelection::select))
       return;
     std::array<ops::SamplingPolicy, kLaneCount> policies{};

@@ -127,6 +127,25 @@ std::array<uint32_t, Count> passFormats(std::array<uint32_t, Count> formats) {
   return formats;
 }
 
+// A pass's function constants: its formats (passFormats), and with staged
+// tiles (MoeConfig::stagedTiles) constant 4 defined 1 after constants 0-3,
+// which a pass of fewer formats fills with its last.
+template <size_t Count>
+std::vector<uint32_t> passConstants(std::array<uint32_t, Count> formats, bool stagedTiles) {
+  static_assert(Count <= 4, "an expert pass decodes at most four formats");
+  if (!stagedTiles) {
+    const std::array<uint32_t, Count> own = passFormats(formats);
+    return {own.begin(), own.end()};
+  }
+  std::array<uint32_t, 4> four{};
+  std::copy(formats.begin(), formats.end(), four.begin());
+  std::fill(four.begin() + Count, four.end(), formats.back());
+  const std::array<uint32_t, 4> sorted = passFormats(four);
+  std::vector<uint32_t> constants(sorted.begin(), sorted.end());
+  constants.push_back(1);
+  return constants;
+}
+
 // The expert passes over the grouped tiles `range` names (MOE_TILES_*), each
 // on the grid of those live tiles that the grouping wrote (MoeTileCount),
 // within the column tiles of `group` and maximumTiles(), the routed experts in
@@ -182,7 +201,8 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
                                 up.routed.formatId, up.shared.formatId, floorSlots, chunkSlots, range,
                                 plan.narrow() ? plan.rows() : 0, shape.routesPerToken()},
             {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
-  graph.specialize(passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
+  graph.specialize(passConstants<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId},
+                                    plan.configuration().stagedTiles));
   graph.addresses(weights.chunks.planes());
   // Down, projection 2 of the routed experts, which it reaches in the chunks.
   graph.add(kernel(downPartitions) + "_down" + slices,
@@ -191,7 +211,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
             MoeGgufExpertParams{intermediate, hidden, shape.experts, down.routed.formatId, down.shared.formatId,
                                 floorSlots, chunkSlots, range},
             {group.down_columns, tiles, 1}, downGrid, {GGUF_STAGED_THREADS * downPartitions, 1, 1});
-  graph.specialize(passFormats<2>({down.routed.formatId, down.shared.formatId}));
+  graph.specialize(passConstants<2>({down.routed.formatId, down.shared.formatId}, plan.configuration().stagedTiles));
   graph.addresses(weights.chunks.planes());
 }
 

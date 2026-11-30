@@ -38,7 +38,8 @@ public:
   void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request) override;
   // The hidden rows are the final mix, which the head reads as they are.
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
-                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
+                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                    bool splitFree) const override;
   // The GPU hashes the verify rows' PLE rows, and when the table streams a
   // host step of the command stages them, between the hash and the verify
   // that gathers them.

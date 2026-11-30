@@ -103,14 +103,19 @@ struct MessageGate final {
   }
   // Whether a call of `rows` rows reads x's and the messages' rows
   // normalized (MessageGateBuffers::normalizedX, normalizedMessage): one the
-  // decode step's kernels run, which a decode step's every call is.
-  [[nodiscard]] static constexpr bool readsNormalized(uint32_t rows) noexcept { return rows <= kFusedRows; }
+  // decode step's kernels run, which a decode step's every call is. A
+  // `splitFree` call (a score request's chunk) runs the tiled kernel at any
+  // rows, as the mixes' _rows kernels (BlockResidualMix::rowKernels).
+  [[nodiscard]] static constexpr bool readsNormalized(uint32_t rows, bool splitFree = false) noexcept {
+    return !splitFree && rows <= kFusedRows;
+  }
   // The gated rows of `rows` rows of `hidden` values, each gate's through its
   // norm into its output. The projections reading the outputs prepare their
   // own tables, so the scratch describes nothing. Throws for a call the fused
   // kernels do not take.
   static PreparedInput add(metal::CommandGraph &graph, const MessageGateBuffers &buffers,
-                           std::span<const MessageGateInput> gates, uint32_t hidden, uint32_t rows);
+                           std::span<const MessageGateInput> gates, uint32_t hidden, uint32_t rows,
+                           bool splitFree = false);
   // Throws, saying why, unless the fused kernels take a call of these gates'
   // weights of `hidden` values a row (a target checks its gates at load).
   static void requireWeights(std::span<const MessageGateWeights> gates, uint32_t hidden);

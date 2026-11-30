@@ -197,7 +197,7 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
   }
   if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
     step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, chunk.rows,
-                              chunk.decode ? ops::StepKind::Decode : ops::StepKind::Prefill);
+                              chunk.decode ? ops::StepKind::Decode : ops::StepKind::Prefill, chunk.buffers.splitFree);
   step.aneFfn = aneFfn;
   return step;
 }
@@ -205,11 +205,13 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
 void QwenTarget::planAttention(PrefillStep &step) const {
   const ops::AttentionWorkspace workspace{step.buffers.attentionPartials.sizeBytes(),
                                           step.buffers.attentionStatistics.sizeBytes()};
+  const bool splitFree = step.buffers.splitFree;
   step.attention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
-                                              geometry_.kvLayout, workspace));
+                                              geometry_.kvLayout, workspace, {}, splitFree));
   if (const uint32_t window = geometry_.kvLayout.windowTokens)
     step.windowedAttention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
-                                                        geometry_.kvLayout, workspace, {.windowTokens = window}));
+                                                        geometry_.kvLayout, workspace, {.windowTokens = window},
+                                                        splitFree));
 }
 
 void QwenTarget::addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
@@ -227,7 +229,8 @@ void QwenTarget::planOutputRows(PrefillStep &step, uint32_t index) const {
   for (const QwenTargetPrefillSequence &sequence : step.sequences)
     step.readRows.push_back(sequence.rowBegin + sequence.rows - 1);
   if (step.moe)
-    step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, step.outputRows(), ops::StepKind::Prefill);
+    step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, step.outputRows(),
+                              ops::StepKind::Prefill, step.buffers.splitFree);
 }
 
 void QwenTarget::addReadRows(const PrefillStep &step, const metal::MetalBuffer &compact,
@@ -523,9 +526,10 @@ public:
   }
 
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
-                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override {
-    addNormalizedHead(graph, operators_.linear(), weights_.finalNorm, std::move(hidden), std::move(finalHidden),
-                      std::move(logits), rows, scratch);
+                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                    bool splitFree) const override {
+    addNormalizedHead(graph, splitFree ? operators_.scoreLinear() : operators_.linear(), weights_.finalNorm,
+                      std::move(hidden), std::move(finalHidden), std::move(logits), rows, scratch);
   }
 
 private:

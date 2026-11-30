@@ -24,13 +24,13 @@ template <uint Count> struct moe_formats {
   }
 };
 
-// Function constant 4, which production never defines, so that kMoeColumnTiles folds to true and an expert's only
-// tile of at most GGUF_COLUMN_ROWS live rows runs the column tile. The instrumented backend defines it true
-// (metal/BackendInstrumentation.hpp: stageExpertTiles): every tile then runs the staged tile, whose 8-, 16-, 32- and
-// 64-row matmuls give a row the same bits (gguf-moe), so that a route's output depends on its own row alone, not on how
-// many rows its step routes to its expert (moe_expert_slab.h).
-constant bool kMoeStagedOnly [[function_constant(4)]];
-constant bool kMoeColumnTiles = !is_function_constant_defined(kMoeStagedOnly) || !kMoeStagedOnly;
+// Function constant 4: undefined (or 0), an expert's only tile of at most GGUF_COLUMN_ROWS live rows runs the column
+// tile. A score request's chunk defines it 1 past its four formats (MoeConfig::stagedTiles), as does the instrumented
+// backend (metal/BackendInstrumentation.hpp: stageExpertTiles): every tile then runs the staged tile, whose 8-, 16-,
+// 32- and 64-row matmuls give a row the same bits (gguf-moe), so that a route's output depends on its own row alone,
+// not on how many rows its step routes to its expert (moe_expert_slab.h).
+constant uint kMoeStagedOnly [[function_constant(4)]];
+constant bool kMoeColumnTiles = !is_function_constant_defined(kMoeStagedOnly) || kMoeStagedOnly == 0;
 
 // The down pass of the MoE experts (ops/MoE.cpp; kernels/shared/moe.metal groups the rows): projection 2 of the
 // tiles' experts over the intermediate, the routed ones in the chunks of the table at the index after the parameters

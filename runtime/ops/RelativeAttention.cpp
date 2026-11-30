@@ -135,7 +135,8 @@ AttentionWorkspace RelativeAttention::workspace(uint32_t slots, kv::Layout layou
 RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefillParams> sequences,
                                               kv::Layout layout, const AttentionCalibration &calibration,
                                               Int8Activations int8Activations, AttentionWorkspace capacity,
-                                              RelativeAttentionVariant variant, StepKind step, uint32_t laneRows) {
+                                              RelativeAttentionVariant variant, StepKind step, uint32_t laneRows,
+                                              bool splitFree) {
   requireLayout(layout);
   requireVariant(variant);
   static_cast<void>(commandRows(sequences, layout));
@@ -166,8 +167,9 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
     const uint64_t pages =
         readPages(uint64_t{chunk.committed_tokens} + chunk.chunk_tokens, variant.windowTokens);
     const uint32_t splits =
-        decode ? decodeSplits(pages, chunk.chunk_tokens, static_cast<uint32_t>(sequences.size()), calibration)
-               : attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
+        decode      ? decodeSplits(pages, chunk.chunk_tokens, static_cast<uint32_t>(sequences.size()), calibration)
+        : splitFree ? 1
+                    : attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
     splitReads = std::max(splitReads, (pages + splits - 1) / splits);
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
   }

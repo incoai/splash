@@ -552,10 +552,14 @@ public:
   // The head over `rows` rows of the last layer's output: one sweep of the
   // vocabulary projection, over the rows of the first tokens after prompts
   // (Runtime's initial selections), not a decode step's, whose forward ends
-  // in a head of its own (addPrefill with a decode chunk).
+  // in a head of its own (addPrefill with a decode chunk). `splitFree`, where
+  // a score request reads one of the rows, runs it on the split-free plans
+  // (ExecutionPlans::scoreLinear), so a row's logits do not depend on how
+  // many rows the batch holds: a label's logprob moved by up to 0.0006 on
+  // Qwen3.6-35B-A3B between a request alone and beside 3 others.
   virtual void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
                             metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
-                            uint32_t rows, ops::LinearScratch scratch) const = 0;
+                            uint32_t rows, ops::LinearScratch scratch, bool splitFree) const = 0;
   // The inputs the target makes itself of a step's verify input, which the
   // draft's selector writes and addEmbedding gathers: none, but a family's
   // that reads them itself.

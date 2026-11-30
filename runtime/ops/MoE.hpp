@@ -416,6 +416,14 @@ struct MoeConfig final {
   // each summing half of K (selectMoe).
   uint8_t gateUpPartitions = 1;
   uint8_t downPartitions = 1;
+  // A score request's chunk (split-free, ExecutionPlans::moe): every expert
+  // tile runs the staged tile (function constant 4, moe_gguf.metal), so a
+  // route's bits do not depend on how many rows its step routes to its
+  // expert: a prompt's cached tail of 11-121 rows and its cold 2,048-row
+  // chunk, or its rows beside other requests', route an expert 1-2 rows
+  // against many: with the other causes fixed, a label's logprob still moved
+  // by up to 0.68 cold against cached on Qwen3.6-35B-A3B.
+  bool stagedTiles = false;
   bool operator==(const MoeConfig &) const = default;
 };
 

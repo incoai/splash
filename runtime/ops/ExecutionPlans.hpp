@@ -108,10 +108,11 @@ public:
                                                        DecodeRowKernels kernels = {}, uint32_t lanes = 1) const;
 
   // The attention of a command's sequences (PagedAttention::plan) whose
-  // dispatches fit `capacity`, the workspace bound to it.
+  // dispatches fit `capacity`, the workspace bound to it; `splitFree`, a
+  // score request's chunk's, with one history split a sequence.
   [[nodiscard]] AttentionPlan attention(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                         kv::Layout layout, AttentionWorkspace capacity,
-                                        AttentionVariant variant = {}) const;
+                                        AttentionVariant variant = {}, bool splitFree = false) const;
   [[nodiscard]] DraftAttentionPlan draftAttention(
       DraftAttentionShape shape, uint32_t lanes) const;
   // The shards of each proposal row's top-16 in a draft step of `lanes`
@@ -119,8 +120,10 @@ public:
   [[nodiscard]] uint32_t draftSelectorShards(uint32_t lanes) const;
   // The plan of `rows` rows of `step`'s work through a MoE target's blocks,
   // whose routers are in `routerFormat` (moeRouterFormat).
+  // `splitFree`, a score request's chunk's: staged expert tiles and no int8
+  // passes (MoeConfig::stagedTiles), as its projections take no int8 tile.
   [[nodiscard]] MoePlan moe(MoeShape shape, uint32_t routerFormat, uint32_t rows,
-                            StepKind step) const;
+                            StepKind step, bool splitFree = false) const;
 
   // The attention workspace that holds any one sequence's partials, a
   // prompt chunk's; and a decode lane's, the most split slots a lane of up to
