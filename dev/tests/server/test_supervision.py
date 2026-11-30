@@ -98,6 +98,17 @@ class RestartPolicyTests(unittest.TestCase):
                 self.assertEqual(set(delays[5:]), {60.0})
                 self.assertIsNone(policy.after(failure))
 
+    def test_an_uncounted_failure_neither_counts_nor_clears(self):
+        """A failure whose engine served only re-runs, each re-run once,
+        cannot loop: it backs off as any but leaves the failures in a row."""
+        policy = supervision.RestartPolicy()
+        failure = supervision.EngineFailure("engine_unhealthy", "crashed", 1.0)
+        delays = [policy.after(failure) for _ in range(5)]
+        delays += [policy.after(failure, counted=False) for _ in range(3)]
+        self.assertEqual(delays, [0.0, 5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0])
+        self.assertEqual(policy.short_lived_failures, 5)
+        self.assertIsNone(policy.after(failure))
+
     def test_only_a_failure_a_relaunch_would_meet_again_stops_at_once(self):
         for kind in (
             wire.StartFailureKind.CONFIGURATION,

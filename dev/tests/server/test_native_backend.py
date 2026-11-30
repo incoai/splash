@@ -1,5 +1,7 @@
 import array
+import concurrent.futures
 import dataclasses
+import functools
 import itertools
 import math
 import queue
@@ -29,7 +31,7 @@ from dev.tests.server_fixtures import (
 )
 from server import backend as backend_api
 from server import constraints as generation_constraints
-from server import diagnostics, runtime
+from server import diagnostics, runtime, supervision
 from server import errors as api_errors
 from server import protocol as wire
 from server.chat_format import FLINT, QWEN, THINK_END, THINK_START, TOOL_CALL_OPEN
@@ -1320,6 +1322,326 @@ class NativeBackendContractTests(unittest.TestCase):
         ):
             with self.subTest(fake=type(fake).__name__):
                 self.assertEqual(interface_drift(fake, real), [])
+
+
+class RelaunchingRuntime(DrivenRuntime):
+    """A DrivenRuntime the test fails, whose relaunch waits for the test to
+    put its outcome: None for Ready, or the error the relaunch raises. In
+    raise_before_call mode its submit first marks the engine not ready, as an
+    engine that failed again between Ready and the submit would be."""
+
+    def __init__(self):
+        super().__init__()
+        self.outcomes = queue.Queue()
+        self.before_refusal = None
+
+    def fail(self, transport, served=1.0):
+        self.ready = False
+        transport._engine_failed(
+            runtime.EngineUnhealthy("native protocol reached EOF"),
+            served,
+            frozenset(),
+            None,
+        )
+
+    def wait_ready(self, timeout=None):
+        outcome = self.outcomes.get(timeout=3)
+        if outcome is not None:
+            raise outcome
+        self.ready = True
+        return True
+
+    def submit(self, request, *, on_event=None, on_complete=None):
+        if self.mode == "raise_before_call":
+            self.ready = False
+            if self.before_refusal is not None:
+                self.before_refusal()
+        return super().submit(request, on_event=on_event, on_complete=on_complete)
+
+    def close(self):
+        self.outcomes.put(runtime.RuntimeClosed("runtime is closed"))
+        super().close()
+
+
+class NativeBackendRetryTests(unittest.TestCase):
+    """A request whose engine fails before its first token is re-run once on
+    the restarted engine."""
+
+    def setUp(self):
+        patcher = mock.patch.object(backend_api, "print_status")
+        self.console = patcher.start()
+        self.addCleanup(patcher.stop)
+        # A second relaunch in a row backs off; keep it short.
+        backoff = mock.patch.object(supervision, "BACKOFF_BASE_SECONDS", 0.01)
+        backoff.start()
+        self.addCleanup(backoff.stop)
+        self.start_transport()
+
+    def start_transport(self):
+        self.native = RelaunchingRuntime()
+        self.records = []
+        self.transport = backend_api.NativeBackend(
+            self.native, DigitTokenizer(), self.records.append
+        )
+        self.addCleanup(self.transport.close)
+
+    @staticmethod
+    def wait_until(predicate, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            if time.monotonic() >= deadline:
+                raise AssertionError("test condition did not become true")
+            time.sleep(0.001)
+
+    @staticmethod
+    def events_to_terminal(job):
+        events = []
+        while not events or events[-1][0] not in ("done", "error"):
+            events.append(job.events.get(timeout=1))
+        return events
+
+    def fail_call(self, call, *, emitted=()):
+        """Fail the engine under `call` after it emitted `emitted`, in the
+        runtime's order: the listener, then the call's completion."""
+        call.emit(wire.StartEvent(call.request_id, 0, 0))
+        for event in emitted:
+            call.emit(event)
+        self.native.fail(self.transport)
+        call.complete(error=runtime.EngineUnhealthy("native protocol reached EOF"))
+
+    def parked(self, job):
+        """Submit `job` and fail its engine before its first token."""
+        self.transport.submit(job)
+        self.fail_call(self.native.calls[-1])
+        self.wait_until(lambda: job.request_id in self.transport.parked)
+
+    def relaunch(self):
+        self.native.outcomes.put(None)
+        self.wait_until(lambda: self.transport.recovery is None)
+
+    def assert_error(self, job, status, code):
+        kind, error = self.events_to_terminal(job)[-1]
+        self.assertEqual(kind, "error")
+        self.assertEqual((error.status, error.code), (status, code))
+
+    def test_request_without_output_is_rerun_once_and_completes(self):
+        job = make_job()
+        self.parked(job)
+        failed = self.native.calls[0]
+        self.assertEqual(len(self.native.calls), 1)
+        self.relaunch()
+        self.assertEqual(len(self.native.calls), 2)
+        first, second = self.native.requests
+        # Rebuilt from the job, not kept from the first submit.
+        self.assertIsNot(second, first)
+        self.assertEqual(second.frame, first.frame)
+        call = self.native.calls[1]
+        call.emit(wire.StartEvent(call.request_id, 0, 0))
+        call.emit(wire.TokensEvent(call.request_id, 0, (7,)))
+        call.complete(result=success_result(call, tokens=(7,)))
+        kinds = [kind for kind, _ in self.events_to_terminal(job)]
+        self.assertEqual(kinds.count("start"), 1)
+        self.assertEqual(kinds[-1], "done")
+        self.assertNotIn("error", kinds)
+        self.wait_until(lambda: not self.transport.active)
+        # Named by the engine's id of the failed run, as its Started line.
+        self.console.assert_any_call(
+            f"Retry · request {failed.request_id} · after the engine restart"
+        )
+        self.assertEqual(
+            [record["outcome"] for record in self.records],
+            ["started", "started", "stop"],
+        )
+
+    def test_failed_runs_late_tokens_never_reach_the_client(self):
+        # A failure found off the reader thread (a status timeout) can end the
+        # call while the reader still delivers the failed run's last events:
+        # they reach neither the parked request nor its re-run.
+        job = make_job()
+        self.parked(job)
+        failed = self.native.calls[0]
+        failed.emit(wire.TokensEvent(failed.request_id, 0, (7,)))
+        self.assertIn(job.request_id, self.transport.parked)
+        self.relaunch()
+        failed.emit(wire.TokensEvent(failed.request_id, 1, (9,)))
+        call = self.native.calls[1]
+        call.emit(wire.StartEvent(call.request_id, 0, 0))
+        call.emit(wire.TokensEvent(call.request_id, 0, (8,)))
+        call.complete(result=success_result(call, tokens=(8,)))
+        events = self.events_to_terminal(job)
+        text = "".join(payload for kind, payload in events if kind == "text")
+        self.assertEqual(text, "8")
+        self.assertEqual(events[-1][0], "done")
+        self.assertIs(self.transport.active.get(job.request_id), None)
+
+    def test_request_with_output_is_not_rerun(self):
+        job = make_job()
+        self.transport.submit(job)
+        call = self.native.calls[0]
+        self.fail_call(call, emitted=[wire.TokensEvent(call.request_id, 0, (7,))])
+        self.assert_error(job, 503, "runtime_unavailable")
+        self.relaunch()
+        self.assertEqual(len(self.native.calls), 1)
+        self.assertFalse(self.transport.active)
+
+    def test_request_that_carried_image_pixels_is_not_rerun(self):
+        job = make_job()
+        job.image_spans = (wire.ImageSpan(0, 1, 1, 1, 1, 2),)
+        job.image_pixels = bytes(job.image_spans[0].pixel_bytes)
+        self.transport.submit(job)
+        self.fail_call(self.native.calls[0])
+        self.assert_error(job, 503, "runtime_unavailable")
+        self.relaunch()
+        self.assertEqual(len(self.native.calls), 1)
+        self.assertFalse(self.transport.active)
+
+    def test_rerun_that_fails_again_is_not_rerun_twice(self):
+        job = make_job()
+        self.parked(job)
+        self.relaunch()
+        self.fail_call(self.native.calls[1])
+        self.assert_error(job, 503, "runtime_unavailable")
+        self.relaunch()
+        self.assertEqual(len(self.native.calls), 2)
+        self.assertFalse(self.transport.active)
+
+    def test_failure_under_only_reruns_is_not_counted(self):
+        job = make_job()
+        self.parked(job)
+        self.assertEqual(self.transport.policy.short_lived_failures, 1)
+        self.relaunch()
+        self.fail_call(self.native.calls[1])
+        self.assertEqual(self.transport.policy.short_lived_failures, 1)
+        self.assert_error(job, 503, "runtime_unavailable")
+
+    def test_failure_with_only_a_parked_request_is_counted(self):
+        job = make_job()
+        self.parked(job)
+        self.native.fail(self.transport)
+        self.assertEqual(self.transport.policy.short_lived_failures, 2)
+        self.assertIn(job.request_id, self.transport.parked)
+
+    def test_idle_engine_failure_is_counted(self):
+        self.native.fail(self.transport)
+        self.assertEqual(self.transport.policy.short_lived_failures, 1)
+
+    def test_rerun_progress_never_regresses(self):
+        job = make_job()
+        self.transport.submit(job)
+        call = self.native.calls[0]
+        self.fail_call(call, emitted=[wire.PromptProgressEvent(call.request_id, 3, 10)])
+        self.wait_until(lambda: job.request_id in self.transport.parked)
+        self.relaunch()
+        call = self.native.calls[1]
+        call.emit(wire.StartEvent(call.request_id, 0, 0))
+        for processed in (2, 3, 4):
+            call.emit(wire.PromptProgressEvent(call.request_id, processed, 10))
+        call.complete(result=success_result(call))
+        progress = [
+            payload["processed"]
+            for kind, payload in self.events_to_terminal(job)
+            if kind == "progress"
+        ]
+        self.assertEqual(progress, [3, 4])
+
+    def test_rerun_refused_at_admission_gets_the_submit_refusal(self):
+        # The engine failed again between Ready and the resubmit.
+        for fatal, expected in (
+            (None, (503, "engine_recovering")),
+            ("engine stopped", (500, "engine_failed")),
+        ):
+            with self.subTest(expected=expected):
+                self.start_transport()
+                job = make_job()
+                self.parked(job)
+                self.native.mode = "raise_before_call"
+                if fatal is not None:
+                    self.native.before_refusal = functools.partial(
+                        setattr, self.transport, "stop_reason", fatal
+                    )
+                self.native.outcomes.put(None)
+                self.assert_error(job, *expected)
+                self.assertEqual(self.native.submit_attempts, 2)
+                self.assertFalse(self.transport.active)
+                # A re-run was admitted once: its refusal is recorded.
+                self.assertEqual(self.records[-1]["error_code"], expected[1])
+
+    def test_parked_request_fails_when_restarts_stop(self):
+        job = make_job()
+        self.parked(job)
+        failed = self.native.calls[0]
+        self.transport.policy.short_lived_failures = supervision.CRASH_LOOP_FAILURES - 1
+        self.native.fail(self.transport)
+        self.assert_error(job, 500, "engine_failed")
+        self.assertFalse(self.transport.parked)
+        self.assertFalse(self.transport.active)
+        # Its record names the engine's id of its failed run.
+        self.assertEqual(
+            (self.records[-1]["request_id"], self.records[-1]["error_code"]),
+            (failed.request_id, "engine_failed"),
+        )
+
+    def test_parked_request_ends_with_server_shutdown_on_close(self):
+        job = make_job()
+        self.parked(job)
+        self.transport.close()
+        self.assert_error(job, 503, "server_shutdown")
+        self.assertEqual(len(self.native.calls), 1)
+        self.assertFalse(self.transport.active)
+
+    def test_cancelled_parked_request_is_not_rerun(self):
+        job = make_job()
+        self.parked(job)
+        self.transport.cancel(job)
+        self.assertFalse(self.transport.parked)
+        self.assert_error(job, 503, "runtime_unavailable")
+        self.relaunch()
+        self.assertEqual(len(self.native.calls), 1)
+        self.assertFalse(self.transport.active)
+
+    def test_drain_ends_a_parked_request_at_once(self):
+        job = make_job()
+        self.parked(job)
+        self.assertEqual(self.transport.drain(2.0), 0)
+        self.assert_error(job, 503, "server_shutdown")
+        self.relaunch()
+        self.assertEqual(len(self.native.calls), 1)
+
+    def test_failure_during_a_drain_parks_nothing(self):
+        job = make_job()
+        self.transport.submit(job)
+        with self.transport.lock:
+            self.transport.draining = True
+        self.fail_call(self.native.calls[0])
+        self.assert_error(job, 503, "runtime_unavailable")
+        self.assertFalse(self.transport.parked)
+        self.assertFalse(self.transport.active)
+
+    def test_rerun_refused_by_a_drain_leaves_no_request_active(self):
+        # A drain that began once the relaunch took the request: the re-run
+        # is refused at admission, and leaves `active`.
+        job = make_job()
+        self.parked(job)
+        with self.transport.lock:
+            self.transport.draining = True
+        self.relaunch()
+        self.assert_error(job, 503, "server_shutdown")
+        self.assertFalse(self.transport.active)
+        self.assertEqual(len(self.native.calls), 1)
+
+    def test_drain_ends_a_rerun_its_restarted_engine_has_not_started(self):
+        job = make_job()
+        self.parked(job)
+        self.relaunch()
+        call = self.native.calls[1]
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            draining = pool.submit(self.transport.drain, 2.0)
+            self.wait_until(lambda: call.end_requested)
+            call.complete(
+                result=success_result(call, reason=wire.FinishReason.CANCELLED)
+            )
+            self.assertEqual(draining.result(timeout=3), 0)
+        self.assert_error(job, 503, "server_shutdown")
 
 
 class ByteLevelTestTokenizer:
