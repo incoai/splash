@@ -15,6 +15,15 @@
 #include <thread>
 
 namespace splash::model {
+namespace {
+
+// The memory an image's buffer holds now: none while released.
+std::span<const uint8_t> heldMemory(const metal::MetalBuffer &buffer) noexcept {
+  const auto *bytes = static_cast<const uint8_t *>(buffer.contents());
+  return {bytes, bytes ? buffer.sizeBytes() : 0};
+}
+
+} // namespace
 
 WeightFile WeightImages::load(ImagePlan image) {
   // A restore's writer holds its image in place (restore()).
@@ -98,11 +107,22 @@ bool WeightImages::restore(const metal::AllocationAdmission &admit) {
 
 std::vector<WeightImages::Contents> WeightImages::contents() const {
   std::vector<Contents> result;
-  for (const Image &image : images_) {
-    const auto *bytes = static_cast<const uint8_t *>(image.buffer.contents());
-    result.push_back({image.component, {bytes, bytes ? image.buffer.sizeBytes() : 0}});
-  }
+  for (const Image &image : images_)
+    result.push_back({image.component, heldMemory(image.buffer)});
   return result;
+}
+
+metal::PageResidency WeightImages::residency() const noexcept {
+  uint64_t heldBytes = 0;
+  for (const Image &image : images_)
+    heldBytes += heldMemory(image.buffer).size();
+  metal::PageResidency held;
+  for (const Image &image : images_) {
+    const metal::PageResidency sample = metal::sampleResidency(heldMemory(image.buffer), heldBytes);
+    held.bytes += sample.bytes;
+    held.residentBytes += sample.residentBytes;
+  }
+  return held;
 }
 
 unsigned loadThreads() noexcept { return std::max(1u, std::thread::hardware_concurrency()); }

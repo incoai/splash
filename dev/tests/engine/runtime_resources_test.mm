@@ -1033,6 +1033,23 @@ void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
   require(status.find("\"memory_limited_steps\":[]") != std::string::npos &&
               status.find("\"memory_audit\":{\"scope\":\"startup_warmup\",\"valid\":true,") != std::string::npos,
           "the start did not warm every decode width, or its loop did not answer with its status: " + status);
+  // The status read samples the weights it holds: their bytes, which the
+  // start wrote, so some of them are resident and none past their bytes.
+  const auto weightsField = [&](std::string_view key) -> std::optional<uint64_t> {
+    const size_t weights = status.find("\"weights\":{\"idle_release_seconds\":");
+    if (weights == std::string::npos)
+      return std::nullopt;
+    const std::string field = "\"" + std::string(key) + "\":";
+    const size_t at = status.find(field, weights);
+    if (at == std::string::npos || at > status.find('}', weights))
+      return std::nullopt;
+    return std::stoull(status.substr(at + field.size()));
+  };
+  const std::optional<uint64_t> weightBytes = weightsField("bytes");
+  const std::optional<uint64_t> weightResidentBytes = weightsField("resident_bytes");
+  require(weightBytes && *weightBytes > 0 && weightResidentBytes && *weightResidentBytes > 0 &&
+              *weightResidentBytes <= *weightBytes,
+          "the status did not sample the weights it holds: " + status);
 }
 
 // A model served with YaRN starts and runs as any other, with YaRN all the

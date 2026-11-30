@@ -372,6 +372,23 @@ struct MetalMemoryStats {
 // enough to refuse an unsupported Mac before a model is downloaded.
 [[nodiscard]] DeviceCapabilities probeDeviceCapabilities();
 
+// The page queries one residency sample spends in all, shared among the
+// ranges it covers in proportion to their bytes.
+inline constexpr uint64_t kResidencySamplePages = 256;
+
+// How much of `range` is in physical memory, estimated from the disposition
+// (mach_vm_page_query) of evenly spaced pages, each standing for an equal
+// share of the range. `sampleBytes` is the bytes of every range one sample
+// covers: this range gets its part of kResidencySamplePages queries, at least
+// one and at most one per page. A page counts as resident when the kernel
+// reports it present (VM_PAGE_QUERY_PAGE_PRESENT); one compressed or paged
+// out (VM_PAGE_QUERY_PAGE_PAGED_OUT), one never touched and a failed query
+// count as not resident. It reads nothing of wiring, which macOS 26 does not
+// report. It allocates nothing; an empty range counts nothing. The range must
+// be mapped for the call.
+[[nodiscard]] PageResidency sampleResidency(std::span<const uint8_t> range,
+                                            uint64_t sampleBytes) noexcept;
+
 // How long a command may go without progress before the backend gives up on
 // it by default, in time the Mac is awake (AwakeClock): from its commit, and
 // then from each of its host steps as the GPU work before it ends and as it
