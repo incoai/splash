@@ -236,7 +236,7 @@ struct EngineSnapshot final {
   // Resident lanes suspended for a request of a strictly higher priority.
   uint64_t prioritySuspensions = 0;
   uint64_t resourceResumptions = 0;
-  // All prefill rows after preemption, including an unfinished prompt suffix.
+  // Prefill rows after preemption that recompute tokens processed before it, not the rest of a prompt.
   uint64_t resourceReplayTokens = 0;
   // The copies of the newest restore points ahead of need (WriteBehind).
   WriteBehindSnapshot writeBehind;
@@ -434,6 +434,7 @@ private:
     uint32_t promptTokens = 0;
     uint32_t reportedPromptTokens = 0;
     uint32_t replayTokens = 0;
+    uint32_t replayCountEnd = 0;  // the deepest completedTokens at any suspension; replay rows below it count
     // The blocks it restored or published in any residency end at this
     // token. A resume after a suspension counts the blocks it restores past
     // them as KV another request computed (completeAdmission). The blocks

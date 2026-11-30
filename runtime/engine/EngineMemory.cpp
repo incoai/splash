@@ -1337,6 +1337,7 @@ void Engine::suspendLane(Request &active, uint64_t workEnd, metal::AllocationFai
   if (scheduler_.phase(active.request.id) == Phase::Decode)
     active.suspendedWithAnchor =
         scheduler_.decodeStage(active.request.id) == DecodeStage::Regular;
+  active.replayCountEnd = std::max(active.replayCountEnd, static_cast<uint32_t>(completedTokens(active)));
   vacateLane(active, true);
   active.resumeKvTargetTokens = workEnd;
   active.replayTokens = static_cast<uint32_t>(active.exactTokens.size());
