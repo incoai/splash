@@ -172,7 +172,8 @@ class RestartPolicy:
     failure, nor at the CRASH_LOOP_FAILURES-th short-lived failure in a row.
     A start that failed for want of memory (MEMORY_START_FAILURES) backs off
     as any, and is relaunched for as long as it fails, but neither adds to
-    the failures in a row nor clears them."""
+    the failures in a row nor clears them, and nor does an uncounted failure
+    (one whose engine served only re-runs, which cannot loop)."""
 
     def __init__(self):
         self.thresholds = THRESHOLDS
@@ -183,14 +184,16 @@ class RestartPolicy:
         # cause.
         self.short_lived_failures = 0
 
-    def after(self, failure: EngineFailure) -> float | None:
+    def after(self, failure: EngineFailure, counted: bool = True) -> float | None:
         """Seconds until the relaunch `failure` owes; None for none."""
         if permanent(failure):
             return None
         if failure.served_seconds >= self.thresholds.short_lived:
             self.streak = 0
             self.short_lived_failures = 0
-        elif failure.start is None or failure.start.kind not in MEMORY_START_FAILURES:
+        elif counted and (
+            failure.start is None or failure.start.kind not in MEMORY_START_FAILURES
+        ):
             self.short_lived_failures += 1
             if self.short_lived_failures == CRASH_LOOP_FAILURES:
                 return None

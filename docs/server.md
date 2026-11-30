@@ -61,7 +61,14 @@ stopped. While the engine restarts, the [serve record](#serve-record) says
 503 `engine_recovering`, whose message names the last failure and whose
 `Retry-After` the time until the next bound on the restart's start: when it
 should be ready, as long after its spawn as the start before took, then up to
-30 s more while it waits for memory the Mac refused ([errors](api.md#errors)). An engine whose
+30 s more while it waits for memory the Mac refused ([errors](api.md#errors)).
+A request the failed engine was running that has no output yet, and carried no
+image, is re-run once on the restarted engine, its client seeing one start and
+no error; one with output, an image, or whose re-run fails too, gets 503
+`runtime_unavailable`, and one waiting for its re-run gets 500 `engine_failed`
+if restarts stop, or 503 `server_shutdown` if the server stops. A failure while
+the engine ran only re-run requests neither counts toward the six nor starts
+them anew. An engine whose
 loop leaves a status request unanswered for 30 seconds, while requests are
 pending or during a background status refresh, is failed and restarted by the
 same rules; so is one that leaves a frame unread for 30 seconds. A request the
@@ -69,8 +76,11 @@ engine had started at each of two engine failures in a row that a request may
 cause (an execution failure, broken output, or a crash by a fault signal; not
 a kill, nor a command short of GPU memory) is refused with 400
 `request_quarantined` for an hour the Mac is awake, or until the server
-restarts. A restarted engine is asked for the first engine's context, with
-`--max-context` as without, and serves what its plan holds of it
+restarts; a re-run counts, so a request whose first run and re-run both fail
+that way gets 503 `runtime_unavailable` once and is refused after, as is one
+re-run beside it that the second failure caught started. A restarted
+engine is asked for the first engine's context, with `--max-context` as
+without, and serves what its plan holds of it
 ([Neural Engine prefill](internals.md#neural-engine-prefill)): one whose plan
 holds less, as once the Mac's memory budget shrank, serves less, and the
 server serves that until a later restart regains it; `/status` reports it as
