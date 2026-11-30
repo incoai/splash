@@ -47,9 +47,10 @@ std::unique_ptr<ops::VsaTable> uploadedVsaTable(metal::MetalBackend &backend, co
   return table;
 }
 
-std::unique_ptr<model::WeightStream> startedStream(metal::MetalBackend &backend, const model::DitWeights *weights) {
+std::unique_ptr<model::WeightStream> startedStream(metal::MetalBackend &backend, const model::DitWeights *weights,
+                                                   const ops::VsaSpec &spec) {
   if (weights->streamed().empty()) return nullptr;
-  return std::make_unique<model::WeightStream>(backend, weights->streamed(), weights->qkfixBlocks());
+  return std::make_unique<model::WeightStream>(backend, weights->streamed(), weights->qkfixBlocks(), spec.dense);
 }
 
 } // namespace
@@ -64,7 +65,7 @@ ImageDit::ImageDit(metal::MetalBackend &backend, const ops::VideoGeometry &clip,
                    const ImageDitInputs &inputs, std::unique_ptr<model::DitWeights> weights, const ImageHeads &heads,
                    const ImageProfile &profile, const device::Profile &shared)
     : backend_(backend), layout_(sequenceOf(clip, inputs.textRows)), weights_(std::move(weights)),
-      vsa_(uploadedVsaTable(backend, layout_, spec)), stream_(startedStream(backend, weights_.get())),
+      vsa_(uploadedVsaTable(backend, layout_, spec)), stream_(startedStream(backend, weights_.get(), spec)),
       plan_(backend, layout_, 0, vsa_.get()), heads_(&heads), profile_(&profile),
       dit_(ditProfile(profile, shared)), fc2_(fc2Profile(profile, shared)),
       fc1_(fc1Profile(profile, shared, layout_.rows())) {
@@ -173,7 +174,10 @@ void ImageDit::encodeBlock(int block, const BlockBinding &bind, Encoder &e) cons
   const ops::QkFixTargets qkfixQkv{qkv, plan_.view(Tensor::QkFixQueryExact), plan_.view(Tensor::QkFixKeyExact)};
   const ops::VsaBuffers v = vsaBuffers();
 
-  // ---- attention half: a QKFIX block reads no int8 x (its q / k / v come from the fp16 GEMM, no gate rows)
+  // ---- attention half: a QKFIX block reads no int8 x (its q / k / v come from the fp16 GEMM, no gate rows). The
+  // weight stream reads only the qkv + gates rows qkvGate binds here (QkvOnly), by two facts: not a QKFIX block's int8
+  // q / k / v rows, not the gate rows when the spec is dense (kImageVsaSpec is). A kernel that reads other rows of that
+  // slot needs WeightStream's constructor changed with it.
   if (!qkfix) {
     ops::normQuantize(e, x, M, w.norm1, ada, AdaRow::Shift1, AdaRow::Scale1, tags, signsHidden, linearIn);
     ops::qkvGate(e, dit_, linearIn, M, bind.qkvg, w.qkvgScale, w.qNorm, w.kNorm, rope, qkv, BufferView(),
