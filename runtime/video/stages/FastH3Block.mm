@@ -54,7 +54,10 @@ void Dit::encodeVsaBlock(int block, const BlockBinding &bind, Encoder &e) const 
   const device::Profile &pr = *profile_;
 
   // ---- attention half (the LoRA of q / k / v: the int8 GEMM's, or the QKFIX blocks' fp16 GEMM's). Dense attention
-  // (pika-6's base): no gate rows, coarse stage or selection; the QKFIX blocks skip the int8 GEMM altogether.
+  // (pika-6's base): no gate rows, coarse stage or selection; the QKFIX blocks skip the int8 GEMM altogether. The
+  // weight stream reads only the qkv + gates rows qkvGate binds here, by the same two facts: not a QKFIX block's int8
+  // q / k / v rows, not the gate rows under dense. A kernel that reads other rows of that slot needs WeightStream's
+  // constructor changed with it.
   const bool dense = t.spec().dense;
   if (!(dense && qkfix))  // a dense QKFIX block reads no int8 x: its q / k / v come from the fp16 GEMM, no gate rows
     ops::normQuantize(e, x, M, w.norm1, ada, AdaRow::Shift1, AdaRow::Scale1, tags, signsHidden, linearIn);

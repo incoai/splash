@@ -80,9 +80,10 @@ std::unique_ptr<ops::VsaTable> uploadedVsaTable(metal::MetalBackend &backend, co
   return table;
 }
 
-std::unique_ptr<model::WeightStream> startedStream(metal::MetalBackend &backend, const model::DitWeights &weights) {
+std::unique_ptr<model::WeightStream> startedStream(metal::MetalBackend &backend, const model::DitWeights &weights,
+                                                   const std::optional<ops::VsaSpec> &vsa) {
   if (weights.streamed().empty()) return nullptr;
-  return std::make_unique<model::WeightStream>(backend, weights.streamed(), weights.qkfixBlocks());
+  return std::make_unique<model::WeightStream>(backend, weights.streamed(), weights.qkfixBlocks(), vsa && vsa->dense);
 }
 
 // Rectified-flow Euler step (eta 0), float32 op by op as the numpy reference:
@@ -129,7 +130,7 @@ Dit::Dit(metal::MetalBackend &backend, const device::Profile &profile, const ops
     : backend_(backend), profile_(&profile), layout_(layoutOf(geometry, inputs, vsa.has_value())),
       weights_(std::move(weights)), table_(uploadedTable(backend, layout_, profile)),
       vsa_(uploadedVsaTable(backend, layout_, vsa)),
-      stream_(startedStream(backend, *weights_)),
+      stream_(startedStream(backend, *weights_, vsa)),
       plan_(backend, layout_, vsa_ ? 0 : table_.partialSlots(), vsa_.get()), branch_(layout_, branchBuffers()),
       adapter_(std::move(adapter)) {
   if (weights_->fastH3() != static_cast<bool>(vsa_))
@@ -297,7 +298,11 @@ void Dit::encodeBlock(int block, const BlockBinding &bind, Encoder &e) const {
   const ops::LoraBinding none;
   const device::Profile &pr = *profile_;
 
-  // ---- attention half: norm1 -> QKV (+ raw q / k) -> branch gates and decays -> window attention -> out
+  // ---- attention half: norm1 -> QKV (+ raw q / k) -> branch gates and decays -> window attention -> out. The weight
+  // stream reads only the qkv + gates rows these calls bind, by two facts: a QKFIX block's int8 q / k / v rows are not
+  // read (no ops::qkv), and the gate rows are left out only under dense attention, which VDN-H3 never has (so
+  // LinearBranch::gates always finds them). A kernel that reads other rows of that slot needs WeightStream's
+  // constructor changed with it.
   ops::normQuantize(e, x, M, w.norm1, ada, AdaRow::Shift1, AdaRow::Scale1, tags, signsHidden, linearIn);
   if (!qkfix)
     ops::qkv(e, pr, linearIn, M, bind.qkvg, w.qkvgScale, w.qNorm, w.kNorm, rope, qkv, ab ? lora(ab->qkv) : none);
