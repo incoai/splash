@@ -897,6 +897,10 @@ uint32_t Engine::tailBoundary(const Request &active) noexcept {
   return replay > kTrimmedTailTokens ? replay - kTrimmedTailTokens : 0;
 }
 
+bool Engine::holdsTailCheckpoint(const Request &active) noexcept {
+  return active.latestCheckpoint && active.latestCheckpointTail;
+}
+
 uint32_t Engine::sharedPrefillBoundary(const Request &left,
                                        const Request &right) {
   // Requests of different cache salts share no block.
@@ -1170,6 +1174,7 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
     active.unprovenState = lookup.state->kvBlock();
     const uint64_t restored = lookup.state->kvBlock();
     active.latestCheckpoint = cache_.checkpointState(restored);
+    active.latestCheckpointTail = false;
     // The conversation's newest branch point on this chain: the restored
     // state's own, or the one it recorded.
     active.branchPoint = cache_.branchPointOf(restored);
@@ -1609,24 +1614,40 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     // head's state keep that checkpoint only beside buffers of their own;
     // refused them, each takes the checkpoint's unless a peer still holds
     // it. Then what the ledger frees for the state's claim (stateClaim).
+    // The tail checkpoint goes last: the ledger frees first, and only then
+    // does the replay point take its buffers. That costs one ledger pass,
+    // at the prompt's end, claimed as the tail's own: optional, not past the
+    // host's reserve.
     if (fromLane) {
+      const bool takesCheckpoint = keeps && resident && !checkpointShared(active);
+      const bool tailLast = takesCheckpoint && holdsTailCheckpoint(active);
       bool first = true;
       recycled = allocate(
                      [&] {
                        state = model_.snapshot(active.request.id);
-                       if (!state && std::exchange(first, false) && keeps && resident &&
-                           !checkpointShared(active) && retireCheckpoint(active))
+                       if (!state && std::exchange(first, false) && takesCheckpoint &&
+                           !tailLast && retireCheckpoint(active))
                          state = model_.snapshot(active.request.id);
                        return StateBuffers{.ok = state != nullptr};
                      },
                      stateClaim(active,
-                                checkpoint ? StateClass::Checkpoint
-                                : replay   ? StateClass::InUse
-                                           : StateClass::Ordinary,
+                                checkpoint || tailLast ? StateClass::Checkpoint
+                                : replay               ? StateClass::InUse
+                                                       : StateClass::Ordinary,
                                 false),
                      Refusal::Settled)
                      .freed &&
                  state;
+      // The ledger may have written the tail to the SSD for its RAM: it
+      // stays there, and only one still resident gives its buffers.
+      if (!state && tailLast && cache_.stateResident(active.latestCheckpoint.kvBlock) &&
+          !checkpointShared(active) && retireCheckpoint(active))
+        static_cast<void>(allocate(
+            [&] {
+              state = model_.snapshot(active.request.id);
+              return StateBuffers{.ok = state != nullptr};
+            },
+            stateClaim(active, StateClass::InUse, false), Refusal::SettledOnce));
     }
     if (state) {
       cache_.publishCompositeState(block, std::move(state), checkpoint, active.request.id);
@@ -1663,6 +1684,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     static_cast<void>(retireCheckpoint(active));
   active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
                                        : StateCheckpoint{};
+  active.latestCheckpointTail = tail;
   // The state records the conversation's branch point below it.
   if (active.branchPoint)
     cache_.recordBranchPoint(block, active.branchPoint);

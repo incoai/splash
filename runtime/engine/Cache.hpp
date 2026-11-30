@@ -510,6 +510,9 @@ public:
     return states_.branchPointOf(block);
   }
   void retireBranchPoint(uint64_t block) noexcept { states_.retireBranchPoint(block); }
+  // The one state write is in flight: a state published to disk now is
+  // refused.
+  [[nodiscard]] bool stateWriting() const noexcept { return states_.writing(); }
   // The block holds a restore point a conversation still resumes from: an
   // ordinary state nothing superseded. persist() copies only such a point.
   [[nodiscard]] bool newestPoint(uint64_t block) const;
