@@ -1950,8 +1950,8 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       const uint32_t promptProcessed =
           item.promptOffset + result.consumedPromptTokens;
       inputTokens += result.consumedPromptTokens;
-      if (active.replaying)
-        counters_.resourceReplayTokens += result.consumedPromptTokens;
+      if (active.replaying && item.promptOffset < active.replayCountEnd)
+        counters_.resourceReplayTokens += std::min(promptProcessed, active.replayCountEnd) - item.promptOffset;
       if (promptProcessed == active.replayTokens)
         active.replaying = false;
       // The model captured every state but one taken from the lane, last.
