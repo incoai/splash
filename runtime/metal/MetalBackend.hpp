@@ -254,6 +254,14 @@ struct MetalMemoryStats {
 // Loads no kernels and allocates nothing, so an unsupported Mac can be refused before a download.
 [[nodiscard]] DeviceCapabilities probeDeviceCapabilities();
 
+// The page queries a residency sample spends, shared among its ranges in proportion to their bytes.
+inline constexpr uint64_t kResidencySamplePages = 256;
+
+// Estimates how much of mapped memory is in physical memory from evenly spaced pages, each standing for an equal share
+// of `range`: at least one, at most every page. `sampleBytes` is the bytes of all ranges of the sample. A page counts
+// only when the kernel reports it present, not when compressed, paged out or never touched; none is read or faulted in.
+[[nodiscard]] PageResidency sampleResidency(std::span<const uint8_t> range, uint64_t sampleBytes) noexcept;
+
 // Without progress, in time the Mac is awake.
 inline constexpr double kCommandTimeoutSeconds =
     std::chrono::duration<double>(supervision::kCommandTimeout).count();

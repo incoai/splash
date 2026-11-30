@@ -3,11 +3,17 @@
 #include "TestRegistry.hpp"
 #include "engine/ReleasableMemory.hpp"
 #include "engine/WeightResidency.hpp"
+#include "metal/MetalBackend.hpp"
+
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <optional>
+#include <span>
 #include <vector>
 
 using namespace splash;
@@ -239,6 +245,35 @@ TEST(TheStepScratchComesBackBetweenTheImagesAndTheStore) {
                                                          Store::kFloorBytes} &&
               store.held && scratch.held,
           "the step scratch did not come back in one admission between the images and the store");
+}
+
+// Memory never touched is not resident, written pages are, one share a page,
+// and the sample itself brings none in. More pages than queries are estimated,
+// and a range gets its part of the queries but at least one. Nothing is said
+// of wiring, which macOS 26 does not report.
+TEST(AResidencySampleCountsThePagesInMemory) {
+  const uint64_t page = static_cast<uint64_t>(getpagesize());
+  const uint64_t few = metal::kResidencySamplePages / 4 * page, many = metal::kResidencySamplePages * 4 * page;
+  const auto sample = [](std::span<const uint8_t> range, uint64_t sampleBytes, uint64_t resident) {
+    const metal::PageResidency result = metal::sampleResidency(range, sampleBytes);
+    return result.bytes == range.size() && result.residentBytes == resident;
+  };
+  require(sample({}, 0, 0), "a sample of no memory counted bytes");
+  void *mapped = mmap(nullptr, many, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  require(mapped != MAP_FAILED, "no anonymous memory could be mapped");
+  const std::span<const uint8_t> memory(static_cast<const uint8_t *>(mapped), many);
+  const bool untouched = sample(memory, many, 0) && sample(memory, many, 0);
+  std::memset(mapped, 1, few / 2);
+  const bool halfOfFew = sample(memory.first(few), few, few / 2);
+  // One query, of the page in the middle, which is not written.
+  const bool oneQuery = sample(memory.first(few), many * metal::kResidencySamplePages, 0);
+  std::memset(mapped, 1, many / 2);
+  const bool halfOfMany = sample(memory, many, many / 2);
+  require(munmap(mapped, many) == 0, "the anonymous memory could not be unmapped");
+  require(untouched, "memory never touched read as resident");
+  require(halfOfFew, "the written half did not read as resident, page for page");
+  require(oneQuery, "a small range of a large sample was not estimated from its middle page");
+  require(halfOfMany, "the written half of more pages than queries did not read as resident");
 }
 
 } // namespace

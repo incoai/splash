@@ -19,6 +19,8 @@ struct WeightsSnapshot {
   uint64_t restores = 0;
   // Restores given up for want of memory, whose requests failed retryably.
   uint64_t restoreFailures = 0;
+  // Of the weight images; sampled by the status alone.
+  metal::PageResidency memory = {};
 };
 
 struct WeightResidencyConfig final {

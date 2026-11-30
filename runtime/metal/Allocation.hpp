@@ -49,6 +49,12 @@ inline AllocationResult admittedWithin(uint64_t, const std::function<void()> &al
   return {};
 }
 
+// Memory's bytes and the part of them in physical memory (sampleResidency).
+struct PageResidency final {
+  uint64_t bytes = 0;
+  uint64_t residentBytes = 0;
+};
+
 class MetalBackendError : public std::runtime_error {
 public:
   explicit MetalBackendError(const std::string &message, bool outOfMemory = false)

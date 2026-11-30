@@ -37,7 +37,9 @@ void writeWeights(json::Writer &w, const WeightsSnapshot &weights) {
         .field("released", weights.released)
         .field("restoring", weights.restoring)
         .field("restores", weights.restores)
-        .field("restore_failures", weights.restoreFailures);
+        .field("restore_failures", weights.restoreFailures)
+        .field("bytes", weights.memory.bytes)
+        .field("resident_bytes", weights.memory.residentBytes);
   });
 }
 

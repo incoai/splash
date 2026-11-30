@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1043,6 +1044,13 @@ void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
   require(status.find("\"memory_limited_steps\":[]") != std::string::npos &&
               status.find("\"memory_audit\":{\"scope\":\"startup_warmup\",\"valid\":true,") != std::string::npos,
           "the start did not warm every decode width, or its loop did not answer with its status: " + status);
+  const std::string_view field = ",\"bytes\":";
+  const size_t weightsAt = status.find(field, status.find("\"weights\":{\"idle_release_seconds\":"));
+  unsigned long long bytes = 0, resident = 0;
+  require(weightsAt != std::string::npos &&
+              std::sscanf(status.c_str() + weightsAt, ",\"bytes\":%llu,\"resident_bytes\":%llu}", &bytes, &resident) == 2 &&
+              bytes && resident && resident <= bytes,
+          "the status did not sample the weights it holds: " + status);
 }
 
 // The start names the factor and the context; arenas and RoPE tables take YaRN's frequencies and attention factor.
