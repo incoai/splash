@@ -1033,32 +1033,56 @@ def _text_rule(*tags):
 
 
 # What the grammars write reads back as written: a name neither starts nor
-# ends with the space reading strips and is no longer than reading takes, and
-# raw text does not run past its value's close.
-_NAME = _lark_regex(rf"[^<> \t\n\r]([^<>\n\r]{{0,{MAX_NAME_LENGTH - 2}}}[^<> \t\n\r])?")
+# ends with the space reading strips, is no longer than reading takes and
+# holds no character that starts its close (_name), and raw text does not
+# run past its value's close.
 _RAW_VALUE = "/(?s:.*)/"
+
+
+def _name(syntax):
+    """The lexeme of a parameter name a grammar writes freely in `syntax`:
+    without the tags' < and >, or the first character of its key_close
+    (Muse Glimmer's closes with a quote), where reading ends it."""
+    banned = re.escape("".join(sorted({"<", ">", syntax.key_close[0]})))
+    return _lark_regex(
+        rf"[^{banned} \t\n\r]([^{banned}\n\r]{{0,{MAX_NAME_LENGTH - 2}}}"
+        rf"[^{banned} \t\n\r])?"
+    )
 
 
 def _tags(syntax, *tags):
     """Tags of `syntax` in a row, as a grammar writes them: each as its token
     where the tags are tokens of the family's tokenizer (Flint's), which the
     grammar compiler takes apart from text, so text cannot spell them; else
-    their text as one string."""
+    their text as one string, but for the tokens of the family's tokenizer
+    it holds (syntax.tokens), each written as its token, as the model
+    writes it."""
     if syntax.tags_are_tokens:
         return " ".join(tag for tag in tags if tag)
-    return json.dumps("".join(tags))
+    text = "".join(tags)
+    tokens = [token for token in syntax.tokens if token in text]
+    if not tokens:
+        return json.dumps(text)
+    parts = re.split("(" + "|".join(map(re.escape, tokens)) + ")", text)
+    return " ".join(
+        part if part in tokens else json.dumps(part) for part in parts if part
+    )
 
 
 def _function_opening(syntax, name):
-    """What follows the call's tag in a grammar's call of tool `name`, up to
-    its arguments: the tags around the name, and the name as text."""
+    """What follows a call's open tag in a grammar's call of tool `name`, up
+    to its arguments: the tags around the name, and the name as text."""
     if syntax.tags_are_tokens:
         return " ".join(
             part
-            for part in (syntax.name_open, json.dumps(name), syntax.name_close)
+            for part in (
+                syntax.name_open,
+                json.dumps(name),
+                syntax.name_close.replace("{name}", name),
+            )
             if part
         )
-    return json.dumps(syntax.function_opening(name))
+    return _tags(syntax, syntax.function_opening(name))
 
 
 def _key_tags(syntax):
@@ -1111,7 +1135,7 @@ def _free_arguments(syntax):
         "start: parameter*",
         f"parameter: {key_open} NAME {key_close} value",
         *_raw_value(syntax, "value"),
-        f"NAME: {_NAME}",
+        f"NAME: {_name(syntax)}",
         *_value_terminals(syntax),
     ]
     return "\n".join(rules) + "\n"
@@ -1216,7 +1240,9 @@ def _argument_grammar(schema, syntax):
     if extra_rules is not None:
         # Other names are those the tool does not declare.
         declared = " | ".join(json.dumps(name) for name in properties)
-        rules.append(f"EXTRA_NAME: {_NAME}" + (f" & ~({declared})" if declared else ""))
+        rules.append(
+            f"EXTRA_NAME: {_name(syntax)}" + (f" & ~({declared})" if declared else "")
+        )
         rules.extend(extra_rules)
         sequence.append("extra*")
     rules.extend(_value_terminals(syntax))
@@ -1234,17 +1260,27 @@ def _reasoning(thinking, chat_format):
     of its start and the rule that item names: where the generation prompt
     opened a think block (thinking), its text up to the block's close; where
     the model opens one itself, an optional block from its opening to its
-    close; otherwise none. Each tag is its token, as the template writes it,
-    and the text between is TEXT, which cannot spell the close. The
+    close; otherwise none. Each tag is its token, as the template writes
+    it, or where the format's tags are text (Muse Glimmer's), written as the
+    call's tags are (_tags); the text between is TEXT, which cannot spell
+    the close. The
     whitespace that sets a constrained answer apart from the reasoning, as
     the template's blank line after the close does, is the rule's too: an
-    answer no reasoning comes before starts at its first token."""
+    answer no reasoning comes before starts at its first token. Where the
+    output's messages repeat a prefix (Muse Glimmer's), the next message's
+    is the rule's instead, so that every message after it opens alike."""
     close = f"<[{chat_format.think_end_id}]>"
+    after = _next_message(chat_format) or "WS"
     if thinking:
-        return "think ", f"think: TEXT {close} WS"
+        return "think ", f"think: TEXT {close} {after}"
     if chat_format.think_start_ids:
-        opening = " ".join(f"<[{token}]>" for token in chat_format.think_start_ids)
-        return "think? ", f"think: {opening} TEXT {close} WS"
+        if chat_format.call_syntax.tags_are_tokens:
+            opening = " ".join(f"<[{token}]>" for token in chat_format.think_start_ids)
+        else:
+            # Its opening's text, which may start as other text does (Muse
+            # Glimmer's " to=self" is text before its <|message|>).
+            opening = _tags(chat_format.call_syntax, chat_format.think_open)
+        return "think? ", f"think: {opening} TEXT {close} {after}"
     return "", None
 
 
@@ -1279,6 +1315,25 @@ def _answer_text(chat_format):
     return "texts", f"texts: ({opening} TEXT {close})*"
 
 
+def _next_message(chat_format):
+    """Where the output's messages repeat a prefix (Muse Glimmer's), the
+    prefix in a grammar, which opens each message after the first; None for
+    output that runs on without messages."""
+    if not chat_format.output_prefix:
+        return None
+    return _tags(chat_format.call_syntax, chat_format.output_prefix)
+
+
+def _answer_open(chat_format):
+    """The header of the answer in a grammar, after the prefix the output
+    repeats: Muse Glimmer's message to the user; "" for a format whose
+    answer has none."""
+    if not chat_format.answer_opens:
+        return ""
+    header = chat_format.answer_opens[0].removeprefix(chat_format.output_prefix)
+    return _tags(chat_format.call_syntax, header) + " "
+
+
 def json_grammar(schema, thinking, *, chat_format):
     """The output grammar of a request with a response schema and no tools:
     the reasoning chat_format lets come first (_reasoning), then the JSON,
@@ -1286,7 +1341,7 @@ def json_grammar(schema, thinking, *, chat_format):
     think, think_rule = _reasoning(thinking, chat_format)
     grammar = [
         "%llguidance {}",
-        f"start: {think}{_answer(schema, chat_format)}",
+        f"start: {think}{_answer_open(chat_format)}{_answer(schema, chat_format)}",
     ]
     if think_rule is not None:
         grammar.append(think_rule)
@@ -1468,6 +1523,22 @@ def normalize_tools(tools, tool_choice, parallel, namespaces=None, system_tools=
     return offered, policy
 
 
+def _messages(policy, call, response_schema, chat_format):
+    """The body of a grammar whose output is messages (_next_message), each
+    after the first opened by `next`: the calls `call` names, each a
+    message, one or, where the policy is parallel, more; under an auto
+    choice, a message to the user may come first, or be the whole answer.
+    A required choice starts with a call; beside a response schema, the
+    JSON answer (answer) may stand in for the calls. A message to the user
+    after the calls would end the turn without the calls' results."""
+    if call == "()":
+        return "message" if response_schema is None else "answer"
+    calls = f"{call} (next {call})*" if policy.parallel else call
+    if policy.required or response_schema is not None:
+        return calls if policy.required else f"(({calls}) | answer)"
+    return f"((message next)? {calls} | message)"
+
+
 def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
     """The output grammar of a request whose tool calls are constrained, or
     whose tools stand beside a response schema: after the reasoning
@@ -1478,8 +1549,11 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
     an auto choice text may come first. Parallel calls may be followed by
     text and further calls, and a single call by whitespace only. Beside an
     auto choice, a response schema admits its JSON answer instead of the
-    calls."""
+    calls. Where the output is messages (Muse Glimmer's), the text is a
+    message to the user before the calls, each call a message of its own
+    after it, and the answer the user's message (_messages)."""
     syntax = chat_format.call_syntax
+    following = _next_message(chat_format)
     if syntax.arguments == "json":
         strict_arguments = {
             name: _json_arguments(
@@ -1511,16 +1585,21 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
             side_grammars.append(
                 {"name": arguments, "lark_grammar": strict_arguments[name]}
             )
+        # Where messages repeat a prefix, the one before the call is the
+        # preceding message's.
+        tag = _tags(syntax, syntax.call_tag.removeprefix(chat_format.output_prefix))
         opening = _function_opening(syntax, name)
         if syntax.arguments == "json":
             opening += " " + json.dumps(syntax.json_prefix(name))
         calls.append(
-            f"call_{index}: {syntax.call_tag} {opening} "
-            f"@{arguments}{closing} {syntax.call_close}"
+            f"call_{index}: {tag} {opening} "
+            f"@{arguments}{closing} {_tags(syntax, syntax.call_close)}"
         )
     call = "(" + " | ".join(f"call_{index}" for index in range(len(calls))) + ")"
     text, text_rule = _answer_text(chat_format)
-    if not calls:
+    if following is not None:
+        body = _messages(policy, call, response_schema, chat_format)
+    elif not calls:
         # tool_choice "none": neither the text nor a JSON answer starts a call.
         body = text if response_schema is None else "answer"
     elif policy.required or response_schema is not None:
@@ -1532,8 +1611,12 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
         body = f"({text} {call})* {text}" if policy.parallel else f"{text} ({call} WS)?"
     think, think_rule = _reasoning(thinking, chat_format)
     main = ["%llguidance {}", f"start: {think}{body}"]
+    if following is not None:
+        main.append(f"message: {_answer_open(chat_format)}TEXT")
+        main.append(f"next: <[{chat_format.think_end_id}]> {following}")
     if response_schema is not None and not policy.required:
-        main.append(f"answer: {_answer(response_schema, chat_format)} WS")
+        answer = _answer(response_schema, chat_format)
+        main.append(f"answer: {_answer_open(chat_format)}{answer} WS")
     if think_rule is not None:
         main.append(think_rule)
     if text_rule is not None:
