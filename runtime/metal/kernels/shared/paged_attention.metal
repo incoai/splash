@@ -106,26 +106,27 @@ inline void splash_attention_reduce_phase(
         params, scores, probabilities, row_max, row_sum, previous_scale, &rescale, group, thread_index);      \
   }
 
-PAGED_ATTENTION_SPLIT(attention_q8_split, 4, 6, 256, 0, int8_t, false)
-PAGED_ATTENTION_SPLIT(attention_q8_split_kv2_g8, 2, 8, 256, 0, int8_t, false)
-PAGED_ATTENTION_SPLIT(attention_q8_split_kv2_g16, 2, 16, 256, 0, int8_t, false)
+// Every format's splits of each geometry (SPLASH_KV_FORMATS): BF16 shares
+// the page loop and reduction without quantization scales. The quantized
+// formats add INT8 query codes against their keys, where a split reads
+// enough pages (AttentionCalibration::int8QueriesFromPages).
+#define PAGED_ATTENTION_FORMAT_SPLIT(Format, CacheElement, Suffix, Heads, Group, HeadDim, Window)               \
+  PAGED_ATTENTION_SPLIT(attention_##Format##_split##Suffix, Heads, Group, HeadDim, Window, CacheElement, false)
+#define PAGED_ATTENTION_FORMAT_Q_SPLIT(Format, CacheElement, Suffix, Heads, Group, HeadDim, Window)             \
+  PAGED_ATTENTION_SPLIT(attention_##Format##q_split##Suffix, Heads, Group, HeadDim, Window, CacheElement, true)
+#define PAGED_ATTENTION_SPLITS(Suffix, Heads, Group, HeadDim, Window)                                           \
+  SPLASH_KV_FORMATS(PAGED_ATTENTION_FORMAT_SPLIT, Suffix, Heads, Group, HeadDim, Window)                        \
+  SPLASH_KV_QUANTIZED_FORMATS(PAGED_ATTENTION_FORMAT_Q_SPLIT, Suffix, Heads, Group, HeadDim, Window)
+PAGED_ATTENTION_SPLITS(, 4, 6, 256, 0)
+PAGED_ATTENTION_SPLITS(_kv2_g8, 2, 8, 256, 0)
+PAGED_ATTENTION_SPLITS(_kv2_g16, 2, 16, 256, 0)
 // Four KV heads of 128 dimensions over the whole history, and over a window
 // of the 512 keys before each row.
-PAGED_ATTENTION_SPLIT(attention_q8_split_kv4_g8_d128, 4, 8, 128, 0, int8_t, false)
-PAGED_ATTENTION_SPLIT(attention_q8_split_kv4_g8_d128_w512, 4, 8, 128, 512, int8_t, false)
-// INT8 query codes against the INT8 keys, where a split reads enough pages
-// (AttentionCalibration::int8QueriesFromPages).
-PAGED_ATTENTION_SPLIT(attention_q8q_split, 4, 6, 256, 0, int8_t, true)
-PAGED_ATTENTION_SPLIT(attention_q8q_split_kv2_g8, 2, 8, 256, 0, int8_t, true)
-PAGED_ATTENTION_SPLIT(attention_q8q_split_kv2_g16, 2, 16, 256, 0, int8_t, true)
-PAGED_ATTENTION_SPLIT(attention_q8q_split_kv4_g8_d128, 4, 8, 128, 0, int8_t, true)
-PAGED_ATTENTION_SPLIT(attention_q8q_split_kv4_g8_d128_w512, 4, 8, 128, 512, int8_t, true)
-// BF16 shares the page loop and reduction, without quantization scales.
-PAGED_ATTENTION_SPLIT(attention_bf16_split, 4, 6, 256, 0, bfloat, false)
-PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g8, 2, 8, 256, 0, bfloat, false)
-PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g16, 2, 16, 256, 0, bfloat, false)
-PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128, 4, 8, 128, 0, bfloat, false)
-PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128_w512, 4, 8, 128, 512, bfloat, false)
+PAGED_ATTENTION_SPLITS(_kv4_g8_d128, 4, 8, 128, 0)
+PAGED_ATTENTION_SPLITS(_kv4_g8_d128_w512, 4, 8, 128, 512)
+#undef PAGED_ATTENTION_SPLITS
+#undef PAGED_ATTENTION_FORMAT_Q_SPLIT
+#undef PAGED_ATTENTION_FORMAT_SPLIT
 #undef PAGED_ATTENTION_SPLIT
 
 // Bindings: the partials and statistics, the projection's packed rows (a

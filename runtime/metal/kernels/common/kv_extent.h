@@ -24,7 +24,8 @@ inline device uchar *splash_kv_extent(SplashKvPage page, uint index) {
 
 // One page's bytes of keys, of values and of each one's scales in one layer.
 template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvPageBytes {
-  static constexpr constant bool Quantized = is_same<CacheElement, int8_t>::value;
+  using Format = SplashKvFormat<CacheElement>;
+  static constexpr constant bool Quantized = Format::Quantized;
   static constexpr constant uint Keys =
       KVHeads * SplashKvPageTokens * HeadDim * sizeof(CacheElement);
   static constexpr constant uint Values = Keys;

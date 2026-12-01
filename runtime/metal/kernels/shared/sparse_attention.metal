@@ -217,15 +217,14 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
     SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, true, locations,    \
                       location_pages, places)                                  \
   }
-SPARSE_SPLIT(attention_q8_sparse_kv2_g12_vt, 2, 12, 256, int8_t)
-SPARSE_SPLIT(attention_bf16_sparse_kv2_g12_vt, 2, 12, 256, bfloat)
-SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g12_vt, 2, 12, 256, int8_t)
-SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g12_vt, 2, 12, 256, bfloat)
+// Every format (SPLASH_KV_FORMATS).
+#define SPARSE_FORMAT_SPLITS(Format, CacheElement, Suffix, Heads, Group, HeadDim)                \
+  SPARSE_SPLIT(attention_##Format##_sparse##Suffix, Heads, Group, HeadDim, CacheElement)         \
+  SPARSE_LOCATED_SPLIT(attention_##Format##_sparse_located##Suffix, Heads, Group, HeadDim, CacheElement)
+SPLASH_KV_FORMATS(SPARSE_FORMAT_SPLITS, _kv2_g12_vt, 2, 12, 256)
 // Qwen4-35B-A3B's group of eight over the same two KV heads (_kv2_g8_vt).
-SPARSE_SPLIT(attention_q8_sparse_kv2_g8_vt, 2, 8, 256, int8_t)
-SPARSE_SPLIT(attention_bf16_sparse_kv2_g8_vt, 2, 8, 256, bfloat)
-SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g8_vt, 2, 8, 256, int8_t)
-SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
+SPLASH_KV_FORMATS(SPARSE_FORMAT_SPLITS, _kv2_g8_vt, 2, 8, 256)
+#undef SPARSE_FORMAT_SPLITS
 #undef SPARSE_LOCATED_SPLIT
 #undef SPARSE_SPLIT
 #undef SPARSE_SPLIT_BODY

@@ -57,17 +57,18 @@ static_assert(SPLASH_ATTENTION_TILE_PARTS(3u) == 1, "a group of three runs whole
       uint lane [[thread_index_in_simdgroup]],                                                               \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                                                  \
     threadgroup float reductions[2 * (HeadDim / 32)];                                                        \
-    SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                              \
+    SPLASH_STORE_MAXIMA(CacheElement, HeadDim)                                                              \
     relative_attention_prepare_phase<QHeads, KHeads, HeadDim, PositionScaled, CacheElement>(                 \
         projection, keys, values, query_scale, relative_scale, queries, relative_states, sinks,              \
         SPLASH_LANE_BINDING(group.z, page_table0, page_table1, page_table2, page_table3, page_table4,        \
                             page_table5, page_table6, page_table7),                                          \
         tree, layout, params, reductions, maxima, group, thread_index, lane, simd_group);                    \
   }
-RELATIVE_ATTENTION_PREPARE(relative_attention_q8_prepare, 24, 8, 128, false, int8_t)
-RELATIVE_ATTENTION_PREPARE(relative_attention_bf16_prepare, 24, 8, 128, false, bfloat)
-RELATIVE_ATTENTION_PREPARE(relative_attention_q8_prepare_scaled, 24, 8, 128, true, int8_t)
-RELATIVE_ATTENTION_PREPARE(relative_attention_bf16_prepare_scaled, 24, 8, 128, true, bfloat)
+#define RELATIVE_ATTENTION_PREPARES(Format, CacheElement, ...)                                                \
+  RELATIVE_ATTENTION_PREPARE(relative_attention_##Format##_prepare, 24, 8, 128, false, CacheElement)            \
+  RELATIVE_ATTENTION_PREPARE(relative_attention_##Format##_prepare_scaled, 24, 8, 128, true, CacheElement)
+SPLASH_KV_FORMATS(RELATIVE_ATTENTION_PREPARES)
+#undef RELATIVE_ATTENTION_PREPARES
 #undef RELATIVE_ATTENTION_PREPARE
 
 // Split: KV heads vary first, then the dispatch's tiles, then history splits,
@@ -157,13 +158,15 @@ inline void relative_attention_split_phase(
 // Over the whole history (the full layers) and over a window of the 1023
 // keys before each row (the sliding layers' 1024 keys, the row's own
 // included); INT8 pages with bf16 or INT8 queries, and BF16 pages.
+#define RELATIVE_ATTENTION_FORMAT_SPLIT(Format, CacheElement, Suffix, Window)                               \
+  RELATIVE_ATTENTION_SPLIT(relative_attention_##Format##_split##Suffix, 8, 3, 128, Window, CacheElement, false)
 #define RELATIVE_ATTENTION_SPLITS(Suffix, Window)                                                             \
-  RELATIVE_ATTENTION_SPLIT(relative_attention_q8_split##Suffix, 8, 3, 128, Window, int8_t, false)             \
-  RELATIVE_ATTENTION_SPLIT(relative_attention_q8q_split##Suffix, 8, 3, 128, Window, int8_t, true)             \
-  RELATIVE_ATTENTION_SPLIT(relative_attention_bf16_split##Suffix, 8, 3, 128, Window, bfloat, false)
+  SPLASH_KV_FORMATS(RELATIVE_ATTENTION_FORMAT_SPLIT, Suffix, Window)                                          \
+  RELATIVE_ATTENTION_SPLIT(relative_attention_q8q_split##Suffix, 8, 3, 128, Window, int8_t, true)
 RELATIVE_ATTENTION_SPLITS(, 0)
 RELATIVE_ATTENTION_SPLITS(_w1023, 1023)
 #undef RELATIVE_ATTENTION_SPLITS
+#undef RELATIVE_ATTENTION_FORMAT_SPLIT
 #undef RELATIVE_ATTENTION_SPLIT
 
 // Reduce: a threadgroup of HeadDim threads per fused row of a tile, group.z
@@ -390,15 +393,17 @@ inline void relative_attention_direct_phase(
         tree, layout, relative_states, relative_bias, projection, hidden, table, sums, sinks, params, scores,  \
         probabilities, row_max, row_sum, previous_scale, &rescale, group, thread_index, lane, simd_group, s);   \
   }
+#define RELATIVE_ATTENTION_FORMAT_DIRECT(Format, CacheElement, Suffix, Rows, Window)                        \
+  RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_##Format##_direct##Suffix, Rows, Window, CacheElement, false)
 #define RELATIVE_ATTENTION_DIRECTS(Suffix, Rows, Window)                                                      \
-  RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_q8_direct##Suffix, Rows, Window, int8_t, false)         \
-  RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_q8q_direct##Suffix, Rows, Window, int8_t, true)         \
-  RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_bf16_direct##Suffix, Rows, Window, bfloat, false)
+  SPLASH_KV_FORMATS(RELATIVE_ATTENTION_FORMAT_DIRECT, Suffix, Rows, Window)                                   \
+  RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_q8q_direct##Suffix, Rows, Window, int8_t, true)
 RELATIVE_ATTENTION_DIRECTS(, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS, 0)
 RELATIVE_ATTENTION_DIRECTS(_w1023, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS, 1023)
 RELATIVE_ATTENTION_DIRECTS(_r16, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS_R16, 0)
 RELATIVE_ATTENTION_DIRECTS(_r16_w1023, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS_R16, 1023)
 #undef RELATIVE_ATTENTION_DIRECTS
+#undef RELATIVE_ATTENTION_FORMAT_DIRECT
 #undef RELATIVE_ATTENTION_DIRECT_KERNEL
 
 // Single pass (ops::RelativeAttention::addDecode): a decode step's prepare,
@@ -591,13 +596,15 @@ inline void relative_attention_decode_phase(
                                    BoundedRescale)                                                            \
   RELATIVE_ATTENTION_DECODE_KERNEL(Name##_table16, RowsPerTile, Window, PositionScaled, CacheElement, Int8Queries, \
                                    true, BoundedRescale)
+#define RELATIVE_ATTENTION_DECODE_FORMAT(Format, CacheElement, Suffix, RowsPerTile, Window, PositionScaled,   \
+                                         BoundedRescale)                                                      \
+  RELATIVE_ATTENTION_DECODE_OUTPUTS(relative_attention_##Format##_decode##Suffix, RowsPerTile, Window,          \
+                                    PositionScaled, CacheElement, false, BoundedRescale)
 #define RELATIVE_ATTENTION_DECODE_FORMATS(Suffix, RowsPerTile, Window, PositionScaled, BoundedRescale)         \
-  RELATIVE_ATTENTION_DECODE_OUTPUTS(relative_attention_q8_decode##Suffix, RowsPerTile, Window, PositionScaled,  \
-                                    int8_t, false, BoundedRescale)                                            \
+  SPLASH_KV_FORMATS(RELATIVE_ATTENTION_DECODE_FORMAT, Suffix, RowsPerTile, Window, PositionScaled,             \
+                    BoundedRescale)                                                                           \
   RELATIVE_ATTENTION_DECODE_OUTPUTS(relative_attention_q8q_decode##Suffix, RowsPerTile, Window, PositionScaled, \
-                                    int8_t, true, BoundedRescale)                                             \
-  RELATIVE_ATTENTION_DECODE_OUTPUTS(relative_attention_bf16_decode##Suffix, RowsPerTile, Window, PositionScaled, \
-                                    bfloat, false, BoundedRescale)
+                                    int8_t, true, BoundedRescale)
 #define RELATIVE_ATTENTION_DECODE_VARIANTS(Suffix, RowsPerTile, BoundedRescale)                                \
   RELATIVE_ATTENTION_DECODE_FORMATS(Suffix##_scaled, RowsPerTile, 0, true, BoundedRescale)                     \
   RELATIVE_ATTENTION_DECODE_FORMATS(Suffix##_w1023, RowsPerTile, 1023, false, BoundedRescale)
@@ -608,12 +615,15 @@ RELATIVE_ATTENTION_DECODE_VARIANTS(_r16, 16, true)
 RELATIVE_ATTENTION_DECODE_VARIANTS(_r16_unbounded, 16, false)
 #undef RELATIVE_ATTENTION_DECODE_VARIANTS
 #undef RELATIVE_ATTENTION_DECODE_FORMATS
+#undef RELATIVE_ATTENTION_DECODE_FORMAT
 #undef RELATIVE_ATTENTION_DECODE_OUTPUTS
 #undef RELATIVE_ATTENTION_DECODE_KERNEL
 
 // The path commit (kernels/common/kv_path_commit.h) of the pages relative
 // attention stores: 8 KV heads of 128 dimensions, values dimension-major
 // (ops::RelativeAttention::addPathCommit).
-PAGED_ATTENTION_PATH_COMMIT(relative_attention_q8_commit, 8, 128, int8_t, false)
-PAGED_ATTENTION_PATH_COMMIT(relative_attention_bf16_commit, 8, 128, bfloat, false)
+#define RELATIVE_ATTENTION_COMMIT(Format, CacheElement, ...)                                                  \
+  PAGED_ATTENTION_PATH_COMMIT(relative_attention_##Format##_commit, 8, 128, CacheElement, false)
+SPLASH_KV_FORMATS(RELATIVE_ATTENTION_COMMIT)
+#undef RELATIVE_ATTENTION_COMMIT
 #undef PAGED_ATTENTION_PATH_COMMIT

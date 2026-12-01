@@ -18,8 +18,11 @@ namespace splash::kv {
 // independent of the KV format; requests never change it while serving.
 enum class Format : uint32_t { Int8 = 1, BFloat16 = 2 };
 
+// Every format, as the kernels' list holds them (kv_paging.h SPLASH_KV_FORMATS).
+inline constexpr std::array kFormats{Format::Int8, Format::BFloat16};
+
 [[nodiscard]] constexpr bool validFormat(Format format) noexcept {
-  return format == Format::Int8 || format == Format::BFloat16;
+  return std::find(kFormats.begin(), kFormats.end(), format) != kFormats.end();
 }
 
 [[nodiscard]] constexpr std::string_view formatName(Format format) noexcept {

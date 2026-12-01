@@ -21,11 +21,16 @@ using namespace metal;
 // pages take the values' bits. Slots are addressed inside the head's slab of
 // the page: the page index functions at page zero and head zero.
 
-// The scratch of a row's scale reductions, by CacheElement: a maximum per
-// simdgroup of the HeadDim threads for the keys and then the values, for
-// INT8; BF16 has none.
-#define SPLASH_STORE_MAXIMA_int8_t(HeadDim) threadgroup float maxima[2 * ((HeadDim) / 32)];
-#define SPLASH_STORE_MAXIMA_bfloat(HeadDim) threadgroup float *maxima = nullptr;
+// The scratch of a row's scale reductions, by CacheElement's format: a
+// maximum per simdgroup of the HeadDim threads for the keys and then the
+// values, for a quantized format; BF16 has none.
+template <typename CacheElement, uint HeadDim> struct SplashStoreScratch {
+  static constexpr constant uint Floats = SplashKvFormat<CacheElement>::Quantized ? 2 * (HeadDim / 32) : 0;
+};
+#define SPLASH_STORE_MAXIMA(CacheElement, HeadDim)                                                          \
+  threadgroup float store_scratch[SplashStoreScratch<CacheElement, HeadDim>::Floats ?                       \
+                                  SplashStoreScratch<CacheElement, HeadDim>::Floats : 1];                   \
+  threadgroup float *maxima = SplashStoreScratch<CacheElement, HeadDim>::Floats ? store_scratch : nullptr;
 
 // The largest magnitude of each of the threadgroup's two values, keys' first
 // in `maxima`, values' after them: every thread's, through a maximum per

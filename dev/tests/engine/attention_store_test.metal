@@ -42,7 +42,7 @@ inline void splash_test_staged_store(device const SplashLaneRows *layout, device
                    uint thread_index [[thread_index_in_threadgroup]],                                            \
                    uint simd_lane [[thread_index_in_simdgroup]],                                                 \
                    uint simd_group [[simdgroup_index_in_threadgroup]]) {                                         \
-    SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                                  \
+    SPLASH_STORE_MAXIMA(CacheElement, HeadDim)                                                                  \
     splash_test_staged_store<Heads, HeadDim, CacheElement, ValuesTokenMajor>(                                    \
         layout, keys, values, SPLASH_LANE_BINDING(group.z, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7), \
         params, maxima, group, thread_index, simd_lane, simd_group);                                             \
