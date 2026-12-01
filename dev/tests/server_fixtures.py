@@ -13,6 +13,7 @@ import json
 import math
 import os
 import signal
+import ssl
 import subprocess
 import threading
 import time
@@ -976,6 +977,8 @@ def main_args(**overrides):
             "allowed_host": [],
             "allowed_origin": [],
             "api_key": None,
+            "tls_cert": None,
+            "tls_key": None,
             "allow_idle_sleep": False,
             "no_webui": False,
             "max_request_size": serve_options.DEFAULT_MAX_REQUEST_BYTES,
@@ -1105,6 +1108,7 @@ class Harness:
         host="127.0.0.1",
         allowed_hosts=(),
         allowed_origins=(),
+        tls_context=None,
         vision=True,
         thinking_end=None,
         **frontend_options,
@@ -1142,6 +1146,7 @@ class Harness:
             max_request_bytes=max_request_bytes,
             allowed_hosts=allowed_hosts,
             allowed_origins=map(parse_allowed_origin, allowed_origins),
+            tls_context=tls_context,
         )
         # The server reads HTTP_IO_TIMEOUT per connection. A harness given its
         # own holds it until close(); patching only once setup has succeeded
@@ -1152,9 +1157,25 @@ class Harness:
             self._io_timeout.start()
         self.thread = threading.Thread(target=self.server.serve_forever)
         self.thread.start()
+        # The test's client trusts the server's test certificate.
+        self.tls_context = tls_context
+        self.client_tls_context = None
+        if tls_context is not None:
+            self.client_tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            self.client_tls_context.check_hostname = False
+            self.client_tls_context.verify_mode = ssl.CERT_NONE
+
+    def _connection(self):
+        if self.tls_context is None:
+            return http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        return http.client.HTTPSConnection(
+            *self.server.server_address,
+            timeout=3,
+            context=self.client_tls_context,
+        )
 
     def request(self, method, path, body=None, headers=None):
-        connection = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        connection = self._connection()
         if headers is None:
             headers = {"Content-Type": "application/json"} if body is not None else {}
         data = json.dumps(body) if body is not None else None
@@ -1165,7 +1186,7 @@ class Harness:
         return response.status, response.getheader("Content-Type"), payload
 
     def raw_post(self, payload, length):
-        connection = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        connection = self._connection()
         connection.putrequest("POST", "/v1/chat/completions")
         connection.putheader("Content-Type", "application/json")
         connection.putheader("Content-Length", str(length))
@@ -1176,7 +1197,7 @@ class Harness:
         return response.status, body
 
     def open_stream(self, path, body):
-        connection = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        connection = self._connection()
         connection.request(
             "POST",
             path,

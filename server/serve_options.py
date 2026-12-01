@@ -232,6 +232,12 @@ def parse_chat_template_file(value):
     return Path(value).expanduser().absolute()
 
 
+def parse_pem_file(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must name a PEM file")
+    return Path(value).expanduser().absolute()
+
+
 def parse_request_size(value):
     try:
         size = parse_max_memory(value)
@@ -526,9 +532,9 @@ SERVE_OPTIONS = (
             type=parse_host,
             default="127.0.0.1",
             metavar="ADDRESS",
-            help="HTTP bind address (default: 127.0.0.1; 0.0.0.0 for all IPv4 "
-            "interfaces; unix:PATH for a UNIX socket); clients use an IP "
-            "address, localhost or a name given with --allowed-host",
+            help="HTTP or HTTPS bind address (default: 127.0.0.1; 0.0.0.0 for "
+            "all IPv4 interfaces; unix:PATH for a UNIX socket); clients use an "
+            "IP address, localhost or a name given with --allowed-host",
         ),
     ),
     ServeOption(
@@ -566,6 +572,28 @@ SERVE_OPTIONS = (
         ),
         environment="SPLASH_API_KEY",
         secret=True,
+    ),
+    ServeOption(
+        "--tls-cert",
+        "network",
+        dict(
+            type=parse_pem_file,
+            default=None,
+            metavar="FILE",
+            help="PEM file of the certificate chain served over HTTPS, the leaf "
+            "certificate first; needs --tls-key",
+        ),
+    ),
+    ServeOption(
+        "--tls-key",
+        "network",
+        dict(
+            type=parse_pem_file,
+            default=None,
+            metavar="FILE",
+            help="PEM file of the unencrypted private key for --tls-cert; needs "
+            "--tls-cert",
+        ),
     ),
     ServeOption(
         "--no-webui",
@@ -1079,6 +1107,8 @@ def check_serve_arguments(parser, args):
     """The checks of the shared options that involve more than one."""
     if args.announce_served_name and not args.served_model_name:
         parser.error("--announce-served-name needs --served-model-name")
+    if (args.tls_cert is None) != (args.tls_key is None):
+        parser.error("--tls-cert and --tls-key must be given together")
     if args.persistent_cache and args.max_cache_disk == 0:
         parser.error(
             "--persistent-cache needs the SSD cache --max-cache-disk 0 turns off"

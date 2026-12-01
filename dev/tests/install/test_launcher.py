@@ -675,6 +675,9 @@ class LauncherTests(unittest.TestCase):
             "--mmproj",
             "--chat-template-file",
             "--reasoning-effort",
+            # The app's own requests would speak HTTPS to a TLS listener it cannot yet trust.
+            "--tls-cert",
+            "--tls-key",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

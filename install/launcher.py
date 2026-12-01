@@ -749,7 +749,7 @@ def parse_args(argv=None):
     )
     _add_port(
         groups["network"],
-        f"HTTP port (default: SPLASH_PORT or {serve_options.DEFAULT_PORT})",
+        f"HTTP or HTTPS port (default: SPLASH_PORT or {serve_options.DEFAULT_PORT})",
     )
     serve_options.add_serve_arguments(server, groups)
     for name in clients.INSTALL_URLS:
