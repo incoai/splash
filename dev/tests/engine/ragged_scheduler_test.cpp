@@ -1876,6 +1876,48 @@ void testAnAbandonedCommandsRowsCountOnce() {
 // A higher priority's decode runs between a command's passes without abandoning
 // it; a higher priority's prompt supersedes the command, cannot commit beside
 // it, and runs once it is abandoned, the lanes rerunning from a first pass.
+// A command the display interrupted computed nothing: abandoning it gives
+// back the rows and the count, and the next plan runs the same lanes.
+void testAnInterruptedPrefillRunsAgain() {
+  DenseSim sim;
+  sim.lane(1, 0, 4096);
+  const BatchPlan first = sim.plan();
+  require(first.kind == WorkKind::Prefill, "expected a prefill command");
+  sim.scheduler.commit(first, sim.in());
+  const SchedulerSnapshot committed = sim.scheduler.snapshot();
+  sim.scheduler.abandonFailed(first);
+  const SchedulerSnapshot abandoned = sim.scheduler.snapshot();
+  require(abandoned.prefillBatches + 1 == committed.prefillBatches,
+          "an abandoned interrupted command kept its batch count");
+  require(abandoned.prefillRows + rowsOf(first) == committed.prefillRows,
+          "an abandoned interrupted command kept its rows");
+  require(abandoned.interruptedPrefills == 1,
+          "an abandoned interrupted command was not counted as interrupted");
+  const BatchPlan again = sim.plan();
+  require(again.items.size() == first.items.size() &&
+              again.items.front().promptOffset == first.items.front().promptOffset &&
+              again.items.front().tokenCount == first.items.front().tokenCount,
+          "an interrupted command's lanes did not plan again with their rows");
+  completePrefill(sim, again);
+  require(sim.scheduler.snapshot().prefillRows == rowsOf(again),
+          "a retried command did not count its rows once");
+}
+
+// The engine halves the rows a command may take after an interruption: the
+// next command takes at most half of what the interrupted one held.
+void testAnInterruptedCommandShrinksTheNextOne() {
+  DenseSim sim;
+  sim.lane(1, 0, 20000);
+  const BatchPlan wide = sim.plan();
+  sim.scheduler.commit(wide, sim.in());
+  sim.scheduler.abandonFailed(wide);
+  sim.scheduler.setPrefillRowCeiling(rowsOf(wide) / 2);
+  const BatchPlan narrow = sim.plan();
+  require(rowsOf(narrow) * 2 <= rowsOf(wide) + 1,
+          "a command after an interruption did not halve its rows with the ceiling");
+  require(rowsOf(narrow) > 0, "a halved ceiling planned no rows");
+}
+
 void testPassesYieldToAHigherPriority() {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.lane(3, 0, 100, RequestPriority::Foreground);
@@ -2014,6 +2056,8 @@ constexpr test::TestCase kTests[] = {
     {"testAnAbandonedCommandsRowsCountOnce", testAnAbandonedCommandsRowsCountOnce},
     {"testPassesYieldToAHigherPriority", testPassesYieldToAHigherPriority},
     {"testAPromotedCommandKeepsItsPriorityThroughItsPasses", testAPromotedCommandKeepsItsPriorityThroughItsPasses},
+    {"testAnInterruptedPrefillRunsAgain", testAnInterruptedPrefillRunsAgain},
+    {"testAnInterruptedCommandShrinksTheNextOne", testAnInterruptedCommandShrinksTheNextOne},
 };
 
 } // namespace

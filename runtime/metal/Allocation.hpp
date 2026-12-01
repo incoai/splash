@@ -61,14 +61,20 @@ inline AllocationResult admittedWithin(uint64_t, const std::function<void()> &al
 // (MetalAllocationError), carrying its cause.
 class MetalBackendError : public std::runtime_error {
 public:
-  explicit MetalBackendError(const std::string &message, bool outOfMemory = false)
-      : std::runtime_error(message), outOfMemory_(outOfMemory) {}
+  explicit MetalBackendError(const std::string &message, bool outOfMemory = false,
+                             bool abortedByDisplay = false)
+      : std::runtime_error(message), outOfMemory_(outOfMemory),
+        abortedByDisplay_(abortedByDisplay) {}
   // A command failed for want of GPU memory (commandOutOfMemory): another
   // process holds what it needs, or the command asked more than the GPU has.
   [[nodiscard]] bool outOfMemory() const noexcept { return outOfMemory_; }
+  // macOS aborted the command buffer for holding the display
+  // (ImpactingInteractivity): it computed nothing and a smaller one may run.
+  [[nodiscard]] bool abortedByDisplay() const noexcept { return abortedByDisplay_; }
 
 private:
   bool outOfMemory_ = false;
+  bool abortedByDisplay_ = false;
 };
 
 // A normal capacity failure. Callers may evict cache or return a retryable

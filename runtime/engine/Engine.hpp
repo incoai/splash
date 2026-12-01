@@ -596,6 +596,20 @@ private:
     bool recycled = false;
     bool fromLane = false;
   };
+  // Retries of an interrupted prefill, each half the rows of the one before,
+  // and the fewest rows a retried one takes.
+  static constexpr uint32_t kPrefillAbortRetries = 3;
+  static constexpr uint32_t kPrefillAbortFloorRows = 64;
+  // Four fifths of a prefill budget lifts the ceiling, and this many successes
+  // in a row grows it again, so alternating success and interruption holds it.
+  static constexpr uint32_t kPrefillCeilingResetRows = model::ExecutionLimits::prefillTokenBudget;
+  static constexpr uint32_t kPrefillCeilingSuccesses = 8;
+  // Interrupted prefills since one completed, and the rows the retries settled
+  // on (0 uncapped).
+  uint32_t prefillAborts_ = 0;
+  uint32_t prefillCeiling_ = 0;
+  uint32_t prefillSuccesses_ = 0;
+
   struct Pending final {
     BatchPlan plan;
     // Each plan item's captures, in the order of its stateCaptures, then the

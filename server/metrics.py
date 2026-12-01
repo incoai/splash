@@ -50,6 +50,10 @@ PROMETHEUS_SERIES = {
     "splash_scheduler_waiting_mask": ("scheduler", "waiting_mask"),
     "splash_scheduler_prefill_batches_total": ("scheduler", "prefill_batches"),
     "splash_scheduler_prefill_rows_total": ("scheduler", "prefill_rows"),
+    "splash_scheduler_interrupted_prefills_total": (
+        "scheduler",
+        "interrupted_prefills",
+    ),
     "splash_scheduler_decode_batches_total": ("scheduler", "decode_batches"),
     "splash_scheduler_decode_gap_target_milliseconds": (
         "scheduler",

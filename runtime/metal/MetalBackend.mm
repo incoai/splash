@@ -380,6 +380,15 @@ bool commandOutOfMemory(NSError *error) noexcept {
            error.code == MTLCommandBufferErrorOutOfMemory;
 }
 
+// macOS aborting a command buffer for holding the display: its description
+// carries kIOGPUCommandBufferCallbackErrorImpactingInteractivity.
+bool commandInterruptedByDisplay(NSError *error) noexcept {
+    if (!error || ![error.domain isEqualToString:MTLCommandBufferErrorDomain]) return false;
+    const std::string description = errorDescription(error);
+    return description.find("ImpactingInteractivity") != std::string::npos ||
+           description.find("Impacting Interactivity") != std::string::npos;
+}
+
 struct AllocationAccounting {
     std::atomic<uint64_t> allocatedBytes{0};
     std::atomic<uint64_t> peakAllocatedBytes{0};
@@ -930,6 +939,8 @@ struct CommandTicket::State {
     std::string error;
     // The failure was a command buffer's want of GPU memory.
     bool outOfMemory = false;
+    // The display interrupted the command; a smaller one may run.
+    bool interrupted = false;
     bool completed = false;
     bool released = false;
 
@@ -989,10 +1000,13 @@ struct CommandTicket::State {
             }
         }
 
-        finish(timing, std::move(error), host.empty() && failed && commandOutOfMemory(failed.error));
+        finish(timing, std::move(error),
+               host.empty() && failed && commandOutOfMemory(failed.error),
+               failed && commandInterruptedByDisplay(failed.error));
     }
 
-    void finish(CommandTiming result, std::string failure, bool failedOutOfMemory) {
+    void finish(CommandTiming result, std::string failure, bool failedOutOfMemory,
+                bool interruptedByDisplay) {
         CommandCompletion notify;
         {
             std::lock_guard lock(mutex);
@@ -1000,10 +1014,13 @@ struct CommandTicket::State {
             // this completion path; only the first result may publish or notify.
             if (completed) return;
             backend->completeSubmission(sequence);
-            if (!failure.empty()) backend->markUnhealthy(failure);
+            // A command the display interrupted computed nothing, and the
+            // backend stays healthy: the engine may retry it smaller.
+            if (!failure.empty() && !interruptedByDisplay) backend->markUnhealthy(failure);
             timing = result;
             error = std::move(failure);
             outOfMemory = failedOutOfMemory;
+            interrupted = interruptedByDisplay;
             completed = true;
             notify = completion;
         }
@@ -2402,14 +2419,16 @@ CommandTiming CommandTicket::wait() {
     CommandTiming timing;
     std::string error;
     bool outOfMemory = false;
+    bool interrupted = false;
     {
         std::lock_guard lock(state_->mutex);
         timing = state_->timing;
         error = state_->error;
         outOfMemory = state_->outOfMemory;
+        interrupted = state_->interrupted;
     }
     state_->release();
-    if (!error.empty()) throw MetalBackendError(error, outOfMemory);
+    if (!error.empty()) throw MetalBackendError(error, outOfMemory, interrupted);
     return timing;
 }
 
