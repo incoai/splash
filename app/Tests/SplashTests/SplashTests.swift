@@ -228,6 +228,25 @@ struct ServeSettingsTests {
         #expect(ContextLength.parse("5M") == nil && ContextLength.parse("1048577") == nil)
     }
 
+    /// The KV cache's default is the format the family's models keep without one (16-bit for
+    /// Hy4-flash), which its menu names, and the other format its one choice; a family not known
+    /// names the server's 8-bit.
+    @Test func theKVCacheMenuNamesTheFamilysOwnDefault() throws {
+        let kv = try #require(LaunchOption.all.first { $0.flag == "--kv-format" })
+        let hy4 = ModelFamily(kvFormat: "bf16")
+        #expect(kv.standard(for: hy4) == "16-bit" && kv.choices(for: hy4).map { $0.value } == ["int8"])
+        for family in [ModelFamily(kvFormat: "int8"), Self.moe, .unknown] {
+            #expect(kv.standard(for: family) == "8-bit" && kv.choices(for: family).map { $0.value } == ["bf16"])
+        }
+        #expect(kv.accepts("int8") && kv.accepts("bf16"))
+        let reported = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "kv_format": "bf16"}"#.utf8))
+        #expect(reported == hy4)
+        // No other option names another default.
+        #expect(LaunchOption.all.filter { $0.flag != "--kv-format" }.allSatisfy {
+            $0.standard(for: hy4) == $0.standard(for: .unknown) && $0.choices(for: hy4).count == $0.choices(for: .unknown).count
+        })
+    }
+
     /// The app takes the context lengths `splash serve` takes: its ceiling is the server's
     /// MAX_CONTEXT_TOKENS.
     @Test func theAppTakesTheContextLengthsSplashServeTakes() throws {
@@ -409,8 +428,8 @@ struct ServeSettingsTests {
             == "Sampling defaults: temperature must be a number in [0, 2]")
         #expect(problem(failure("configuration", message: "argument --sampling-default: top_k must be 0 or -1 (disabled) or a positive integer"))
             == "Sampling defaults: top_k must be 0 or -1 (disabled) or a positive integer")
-        #expect(problem(failure("configuration", message: "argument --max-context: must be 'auto' or a token count up to 1010000"))
-            == "Context length: must be 'auto' or a token count up to 1010000")
+        #expect(problem(failure("configuration", message: "argument --max-context: must be 'auto' or a token count up to 1048576"))
+            == "Context length: must be 'auto' or a token count up to 1048576")
         // One of no launch option stays in the launcher's words.
         #expect(problem(failure("configuration", message: "argument --no-such-option: x")) == "argument --no-such-option: x")
         // The rest in the engine's words, as its refusal of a MAX_CONTEXT past the model's.
