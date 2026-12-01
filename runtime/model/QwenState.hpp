@@ -253,11 +253,20 @@ private:
 class QwenStateStorage final {
 public:
   // The file, when given, holds one state per slot and shares the cache's
-  // disk budget.
+  // disk budget. `servedLanes`, the lanes the engine serves at once, and
+  // `memoryLimitBytes`, its limit where given, bound the lane starts the pool
+  // keeps (keptForStart).
   QwenStateStorage(metal::MetalBackend &backend,
                    metal::AllocationAdmission admitAllocation,
                    CompositeStateLayout layout,
-                   std::shared_ptr<SlotFile> file);
+                   std::shared_ptr<SlotFile> file, uint32_t servedLanes = 1,
+                   uint64_t memoryLimitBytes = 0);
+  // The pool keeps at least one lane start, and more only where all it keeps
+  // take the engine's limit over this or less together: kept starts hold no
+  // cached state, so they cost cached units, here at most 0.4% of the limit.
+  // A limit under 512 starts' bytes keeps one, as 1.7.4 did: for a 46 MB
+  // lane, any limit under 23 GB, so every 8 to 24 GB Mac.
+  static constexpr uint64_t kStartShare = 256;
 
   ~QwenStateStorage();
   QwenStateStorage(const QwenStateStorage &) = delete;
@@ -304,6 +313,9 @@ public:
   // reclaim step for a denied allocation releases. Zero when none is left to
   // give. Active lanes and cached states are never moved or reclaimed.
   [[nodiscard]] uint64_t releaseOneIdle(bool keepLane) noexcept;
+  // Keeps one lane start fewer (keptStarts_), down to one, and releases what
+  // releaseOneIdle(true) then gives: the bytes, zero once one is left.
+  [[nodiscard]] uint64_t releaseKeptStart() noexcept;
   [[nodiscard]] uint32_t idleCells() const noexcept;
   [[nodiscard]] uint32_t idleCachedCells() const noexcept;
   [[nodiscard]] uint32_t idleRings() const noexcept;
@@ -453,13 +465,13 @@ private:
   acquire(BufferCounts counts, std::string_view label, Buffers &buffers, uint64_t extraBytes = 0,
           const std::function<void()> &allocateExtra = {});
   [[nodiscard]] BufferCounts idle() const noexcept;
-  // The pooled buffers keepLane keeps for the next lane's start: a lane's
-  // two cells, draft rings and window while no lane holds its own, and none
-  // beside a lane that does (or one `afterStart` makes), whose own the next
-  // start takes once it ends. A lane's cells serve no cached state, which
-  // takes codes, so another lane's kept beside one in service stayed past
-  // every cached unit a KV admission evicted: after two concurrent chats at
-  // a 22 GB limit, 22 cached 4K-token chats where 24 fit before them.
+  // The pooled buffers keepLane keeps for the next lanes' starts: keptStarts_
+  // lanes' two cells, draft rings and window, less one lane's for each lane
+  // that holds its own (and one `afterStart` makes), which it returns once it
+  // ends. A host pass keeps them, so that a request arriving while others
+  // run starts without a fresh allocation the host's rule would refuse; an
+  // in-service KV claim takes them last (VictimKind::LaneStart), after every
+  // cached unit.
   [[nodiscard]] BufferCounts keptForStart(bool keepLane, bool afterStart) const noexcept;
   // The buffers of `count` beyond those of `taken`, each kind apart.
   [[nodiscard]] static BufferCounts beyond(BufferCounts count, BufferCounts taken) noexcept;
@@ -500,6 +512,12 @@ private:
   std::shared_ptr<StateStaging> staging_;
   // Every lane's and state's cell when cells have no bytes; null otherwise.
   std::shared_ptr<QwenGdnCell> emptyCell_;
+  // The lane starts keepLane keeps, those of the lanes in service less
+  // (keptForStart): one for each lane the engine serves at once where they
+  // take a kStartShare-th of its limit or less together, else as many as do,
+  // and at least one. A start whose last check of the host's reserve stays
+  // refused lowers it (releaseKeptStart).
+  uint32_t keptStarts_ = 1;
 };
 
 } // namespace splash::model
