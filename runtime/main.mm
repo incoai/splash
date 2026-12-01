@@ -228,7 +228,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   if (const std::filesystem::path caches = splashCaches();
       config.resources.cacheRoot.empty() && !caches.empty())
     config.resources.cacheRoot = caches / "prefix-cache";
-  config.resources.kvFormat = arguments.kvFormat;
+  config.resources.kvFormat = arguments.kvFormat.value_or(arguments.model.defaultKvFormat());
   config.resources.stateFormat = arguments.stateFormat;
   config.resources.exactCachedStates = arguments.exactCachedStates;
   config.resources.maximumImagePatches = arguments.maxImagePatches;

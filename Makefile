@@ -272,6 +272,10 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/MoE.cpp \
 	runtime/ops/Normalization.cpp \
 	runtime/ops/HyperConnection.cpp \
+	runtime/ops/ManifoldHyperConnection.cpp \
+	runtime/ops/LatentAttention.cpp \
+	runtime/ops/Hy4Forward.cpp \
+	runtime/ops/Engram.cpp \
 	runtime/ops/NgramEmbedding.cpp \
 	runtime/ops/ShortConvolution.cpp \
 	runtime/ops/BlockResidualMix.cpp \
@@ -316,6 +320,9 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/Status.cpp \
 	runtime/model/WeightStore.cpp \
 	runtime/model/GgufFile.cpp \
+	runtime/model/Hy4.cpp \
+	runtime/model/Hy4Draft.cpp \
+	runtime/model/Hy4Target.cpp \
 	runtime/model/GgufImage.cpp \
 	runtime/model/GgufTarget.cpp \
 	runtime/model/SafetensorsImage.cpp \
@@ -342,6 +349,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Inkling2LoopSafetensors.cpp \
 	runtime/model/Inkling2LoopSteps.cpp \
 	runtime/model/Inkling2LoopTarget.cpp \
+	runtime/model/Hy4Vision.cpp \
 	runtime/model/InklingVision.cpp \
 	runtime/model/QwenVision.cpp \
 	runtime/model/VisionPreparation.cpp \

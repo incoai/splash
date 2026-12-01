@@ -101,4 +101,44 @@ inline constexpr uint32_t kInt8PassRoutesPerExpert = 6;
                                   StepKind step, const MoeShape &shape, uint32_t routerFormat,
                                   uint32_t rows) noexcept;
 
+// Hy4-flash's alone, below: the per-head projections, the indexer's scores
+// and the latent attention, by the counts in KernelCalibration.hpp's
+// Hy4-flash section.
+//
+// A row tile amortizes each per-head weight load across eight activations.
+// A short decode instead splits output columns across SIMD dot products.
+enum class PerHeadProjectionTile { Dot, Mma };
+[[nodiscard]] PerHeadProjectionTile selectPerHeadProjection(const KernelCalibration &calibration,
+                                                            uint32_t rows) noexcept;
+
+enum class Hy4IndexScoreTile : uint8_t { Decode, Mma };
+// One row per lane uses the direct dot, while more rows share a key tile on
+// the matmul units of a device with neural accelerators; a device without
+// them takes the dot. A choice by the rows' shape alone, not measured.
+[[nodiscard]] constexpr Hy4IndexScoreTile selectHy4IndexScore(uint32_t maxRowsPerSequence,
+                                                              bool neuralAccelerator) noexcept {
+  return maxRowsPerSequence == 1 || !neuralAccelerator ? Hy4IndexScoreTile::Decode : Hy4IndexScoreTile::Mma;
+}
+
+struct LatentAttentionTile final {
+  bool matrix;
+  uint32_t splits;
+  // Whether the matmul units' passes pair the rows of a layer of at most 32
+  // heads, two a threadgroup.
+  bool pairRows;
+  // The parts the matmul units' values pass splits an unpaired row's keys
+  // into (LatentAttention::add sums them).
+  uint32_t matrixSplits = 1;
+  // The parts the matmul units' scores pass splits an unpaired row's 576-wide
+  // dot products into (LatentAttention::add, where the scores hold them).
+  uint32_t scoreSplits = 1;
+};
+// The most rows of a decode step, a verify block a lane: the matmul units'
+// passes pair rows past them.
+inline constexpr uint32_t kLatentUnpairedRows = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
+// `matmulUnits`: the matrix passes run on the matmul units
+// (LatentAttention::matmulUnits), which take them from fewer rows.
+[[nodiscard]] LatentAttentionTile selectLatentAttention(const KernelCalibration &calibration, uint32_t rows,
+                                                        bool matmulUnits) noexcept;
+
 } // namespace splash::ops

@@ -9,12 +9,14 @@
 
 #include "TestChecks.hpp"
 #include "TestDrafts.hpp"
+#include "TestFiles.hpp"
 #include "engine/RuntimeResources.hpp"
 #include "model/ModelDescriptor.hpp"
 
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -31,7 +33,8 @@ namespace {
 using splash::test::require;
 
 // The draft each family's values are taken with: the one
-// dev/tests/fixtures/model-configs describes for it (TestDrafts.hpp).
+// dev/tests/fixtures/model-configs describes for it (TestDrafts.hpp), none for
+// a family that decodes without one.
 model::DFlashDraftLayout draftOf(std::string_view family) {
   if (family == model::Qwen3_8Layout{}.family)
     return test::qwen3_8Draft();
@@ -47,6 +50,8 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::flintDraft();
   if (family == model::Inkling2LoopLayout{}.family)
     return test::inkling2Draft();
+  if (family == model::Hy4Layout{}.family)
+    return {};
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 
@@ -55,7 +60,7 @@ constexpr std::array<uint64_t, 22> kPoolPages{
     1, 31, 32, 63, 64, 127, 128, 129, 255, 256, 257, 511, 512, 1000, 4095, 4096, 10'000, 65'535, 65'536,
     100'000, 262'144, 1'000'000};
 
-std::string familyValues() {
+std::string familyValues(const std::filesystem::path &fixtures) {
   std::ostringstream out;
   const std::vector<model::FamilyFacts> facts = model::familyFacts();
   size_t index = 0;
@@ -65,10 +70,18 @@ std::string familyValues() {
     // fixture's first reserved token.
     auto target = family;
     if (target.draftChoosesMaskToken()) target.maskToken = target.firstDraftMaskToken;
-    const model::ModelDescriptor model =
-        model::makeModelDescriptor(std::string(family.family), target, draft,
-                                   ops::visionLayout(family.visionTower, draft.hiddenSize), model::TargetSource::Gguf,
-                                   model::VisionSource::None);
+    const model::ModelDescriptor model = [&] {
+      if (target.hy4.present()) {
+        const test::TemporaryDirectory root("splash-hy4-family-values");
+        std::filesystem::copy_file(fixtures / "hy4-flash" / "config.json", root.path() / "config.json");
+        test::writeFile(root.path() / "model.json",
+                        R"({"version":1,"model":"Hy4","target_format":"gguf","vision_format":"none"})");
+        return model::inspectModelRoot(root.path());
+      }
+      return model::makeModelDescriptor(std::string(family.family), target, draft,
+                                        ops::visionLayout(family.visionTower, draft.hiddenSize),
+                                        model::TargetSource::Gguf, model::VisionSource::None);
+    }();
     require(model.valid(), std::string(family.family) + "'s descriptor is not valid");
     const kv::Layout &kv = model.targetKvLayout;
     const model::FamilyFacts &own = facts.at(index++);
@@ -78,13 +91,13 @@ std::string familyValues() {
         << own.pleTable << " sparse-kv " << own.sparseKv << " dense-ffn " << own.denseFfn << " context "
         << own.contextTokens << ".." << own.maximumContextTokens << " activations " << own.activations << '\n'
         << "kv layers " << kv.attentionLayers << " heads " << kv.kvHeads << " dimension " << kv.headDimension
-        << " index " << kv.indexDimension << (kv.valuesTokenMajor ? " values-token-major" : "");
+        << " index " << kv.indexDimension << (kv.sharedKeyValue ? " keys-only" : kv.valuesTokenMajor ? " values-token-major" : "");
     if (kv.windowedLayers)
       out << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
     out << '\n';
+    // Each --kv-format's pages as the runtime stores them.
     for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
-      kv::Layout layout = kv;
-      layout.format = format;
+      const kv::Layout layout = model.kvLayout(format);
       out << "kv " << kv::formatName(format) << " page " << layout.bytesPerModelPage(kv::PageForm::Full)
           << " index-page " << layout.bytesPerModelPage(kv::PageForm::Index)
           << " alignment " << layout.extentAlignmentPages() << " extents " << layout.minimumExtentPages() << ".."
@@ -101,8 +114,7 @@ std::string familyValues() {
           << states.target.cellBytes() << " lane " << states.laneBytes() << " cached " << states.cachedBytes()
           << '\n';
       for (const kv::Format kvFormat : {kv::Format::Int8, kv::Format::BFloat16}) {
-        kv::Layout layout = kv;
-        layout.format = kvFormat;
+        const kv::Layout layout = model.kvLayout(kvFormat);
         const engine::RuntimeCacheIdentity identity = engine::makeRuntimeCacheIdentity(
             std::string(64, 'a'), std::string(64, 'b'), "build", layout, model.ropeScaling);
         out << "namespace " << kv::formatName(kvFormat) << ' '
@@ -140,7 +152,8 @@ int main(int argc, char **argv) {
     return 2;
   }
   try {
-    const std::string values = familyValues();
+    const auto fixtures = std::filesystem::path(argv[1]).parent_path().parent_path() / "fixtures" / "model-configs";
+    const std::string values = familyValues(fixtures);
     require(values == golden(argv[1]),
             std::string(argv[1]) + " does not hold the families' values, which are now:\n" + values);
     std::cout << "family values match " << argv[1] << '\n';

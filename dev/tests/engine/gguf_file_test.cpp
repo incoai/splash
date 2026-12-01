@@ -188,6 +188,36 @@ int main() {
       gguf::append<uint64_t>(nested, 1);
     }
     rejects("excessive nesting", array(nested), "nesting is too deep");
+    // Numeric arrays longer than vision metadata's are skipped, as tokenizer
+    // arrays are, but an Engram's token map (Hy4-flash's), an id per token.
+    {
+      const std::vector<int32_t> ids(129280, 7);
+      splash::test::writeFile(path, gguf::file({gguf::int32ArrayKey("hy_v4_flash.engram.token_map", ids),
+                                                gguf::int32ArrayKey("fixture.long", ids)},
+                                               {}));
+      splash::model::WeightSource arrays(path);
+      const splash::model::GgufFile file(arrays);
+      const auto map = file.numericArray("hy_v4_flash.engram.token_map");
+      require(map && map->size() == ids.size() && (*map)[129279] == 7 && !file.numericArray("fixture.long"),
+              "the Engram token map is kept whole and other long arrays are skipped");
+    }
+    // Hy4-flash's Engram table: F8_E4M3 (ggml 43), one byte per value, rows of
+    // 96 as Hy4-flash GGUFs store it, and its token map, kept by suffix.
+    {
+      using splash::model::ggml::kF8_E4M3;
+      static_assert(std::string_view(splash::model::ggmlTypeTraits(kF8_E4M3)->name) == "F8_E4M3");
+      const std::vector<int32_t> ids(120832, 3);
+      splash::test::writeFile(path, gguf::file({gguf::int32ArrayKey("hy_v4_flash.engram.token_map", ids)},
+                                               {{"per_layer_token_embd.weight", {96, 5}, kF8_E4M3,
+                                                 gguf::Bytes(96 * 5, 0x38)}}));
+      splash::model::WeightSource fp8(path);
+      const splash::model::GgufFile file(fp8);
+      const auto &table = file.require("per_layer_token_embd.weight");
+      const auto map = file.numericArray("hy_v4_flash.engram.token_map");
+      require(table.bytes == 96 * 5 && table.rows() == 5 && table.columns() == 96 &&
+                  splash::model::ggmlTypeName(table.type) == "F8_E4M3" && map && map->size() == ids.size(),
+              "an F8_E4M3 table parses at one byte per value");
+    }
     checkSplit(directory.path());
     checkMetadataPart(directory.path());
     std::cout << "GGUF parser bounds tests passed\n";

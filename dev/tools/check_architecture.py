@@ -107,6 +107,8 @@ ENGINE_MODEL_BOUNDARY = frozenset(
 # types they define (concrete_model_types).
 CONCRETE_MODEL_HEADERS = (
     "model/DFlashDraft.hpp",
+    "model/Hy4.hpp",
+    "model/Hy4Target.hpp",
     "model/Flint.hpp",
     "model/Inkling2Loop.hpp",
     "model/Inkling2LoopSteps.hpp",
@@ -406,8 +408,14 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # request is scheduled at in its snapshot, which engine-sim's release guard
 # reads. 35,196 adds 21, raised by the owner on 2026-12-03, for the hot block
 # cache's automatic target, which grows into the readers' memory the history
-# staging already sets aside (planParts' growHotTarget).
-ENGINE_LINE_BUDGET = 35_196
+# staging already sets aside (planParts' growHotTarget). 35,210 adds 14 for
+# Hy4-flash: a start without a draft (--draft-model none), the Engram table
+# that only streams (StreamedPart::streamsOnly), the model's own default KV
+# format, a pass's layers capped by its rows' tile budget
+# (ExecutionLimits::layersPerPass) and the newline token an image span counts
+# after each merged row, less a root's draft/ check, which the model's family
+# makes (model::inspectModelRoot).
+ENGINE_LINE_BUDGET = 35_210
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
@@ -653,14 +661,17 @@ def identifier_parts(identifier: str) -> list[str]:
 
 def family_names(path: Path) -> list[tuple[str, str]]:
     """The name and the draft's repository of each family the installer
-    serves (FAMILIES in install/families.py)."""
+    serves (FAMILIES in install/families.py), an empty name for a family no
+    draft is released for."""
     families = next(
         node.value
         for node in ast.parse(path.read_text()).body
         if isinstance(node, ast.Assign)
         and any(getattr(target, "id", None) == "FAMILIES" for target in node.targets)
     )
-    return [(family.args[0].value, family.args[1].value) for family in families.elts]
+    return [
+        (family.args[0].value, family.args[1].value or "") for family in families.elts
+    ]
 
 
 def family_words(

@@ -133,7 +133,8 @@ struct Fill {
 // |w| >= 2^24, which it may round once), or as the F32 values of BF16 or F32
 // rows transposed, the source's rows the columns written (a checkpoint's
 // matrix stored transposed of the one its image holds, as Inkling 2's
-// relative bias is), every row in one step.
+// relative bias is), every row in one step. Hy4's images also dequantize a
+// quantized tensor to BF16 rows and round F32 rows to BF16.
 enum class Conversion : uint8_t {
   None,
   NarrowToBfloat16,
@@ -141,7 +142,9 @@ enum class Conversion : uint8_t {
   Decay,
   DequantizeToFloat32,
   CenteredNorm,
-  TransposeToFloat32
+  TransposeToFloat32,
+  DequantizeToBfloat16,
+  RoundToBfloat16
 };
 // Rows written back to back, each value converted as `conversion` says.
 struct Copy {
@@ -452,6 +455,20 @@ struct Section final {
                                                   uint32_t layerImages, PlanOptions options,
                                                   const std::function<std::vector<Section>(uint32_t)> &layer,
                                                   const std::vector<Section> &head);
+
+// The Hy4 harness uses the target's representation of attention and the
+// leading dense FFN, omitting the weights of the other layer branches.
+// A standalone Hy4 draft block, followed by the target head and embedding.
+[[nodiscard]] std::vector<Image> planHy4MtpImages(const GgufFile &file, const QwenTargetDimensions &geometry,
+                                                  PlanOptions options = {});
+
+// The images of a Hy4 DFly2 draft's GGUF (architecture hy4-dfly,
+// dev/tools/hy4_dfly_gguf.py): each of its five layers', then its head's
+// (MTP fusion, hidden correction, final norm), then its confidence head's
+// in the embedding's place. It borrows
+// the target's token embedding and vocabulary head.
+[[nodiscard]] std::vector<Image> planHy4DflyImages(const GgufFile &file, const QwenTargetDimensions &geometry,
+                                                   PlanOptions options = {});
 
 // Where the GGUF holds the rows of the tensor `name`, a table of `columns`
 // values a row whose image copies its rows as stored (a family's

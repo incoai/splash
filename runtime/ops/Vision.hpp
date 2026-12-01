@@ -13,10 +13,15 @@ namespace splash::ops {
 
 // The vision towers whose kernels Splash holds, each behind its encoder
 // (ImageEncoder): Qwen3.5's (ops::Vision), a ViT over 16-pixel patches of two
-// frames whose merger has a LayerNorm of its own; and Inkling 2's
+// frames whose merger has a LayerNorm of its own; Inkling 2's
 // (ops::InklingVision), a ViT with a class token and LayerScale over
-// 20-pixel patches of one frame, merged into a projector without biases.
-enum class VisionTower : uint8_t { Qwen, Inkling };
+// 20-pixel patches of one frame, merged into a projector without biases; and
+// Hy4-flash's (ops::Vision too), Qwen3.5's blocks over 16-pixel patches of
+// one frame, a learned 128 x 128 grid resampled as llama.cpp's hunyuanvl
+// does, no RoPE, LayerNorm epsilon 1e-5, an RMSNorm before the merger (a 2x2
+// stride-2 conv and a 1x1 conv, the same matrices over the block-major patch
+// rows), and one learned newline embedding after each row of merged tokens.
+enum class VisionTower : uint8_t { Qwen, Inkling, Hy4 };
 
 // A vision tower's geometry. The defaults are Qwen3.5's 27 blocks;
 // outputHiddenSize, the width of the text model its merger projects into, is
@@ -61,10 +66,21 @@ inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling
                                                    .patchSize = 20,
                                                    .spatialMerge = 2};
 
+// Hy4-flash's tower (clip.vision.projector_type hy_v4_flash): Qwen3.5's
+// blocks over 16-pixel RGB patches of one frame (768 values) and a learned
+// 128x128 position grid, projecting into its 3072-wide text model.
+inline constexpr VisionLayout kHy4VisionLayout{.tower = VisionTower::Hy4,
+                                               .patchDimension = 768,
+                                               .paddedPatchDimension = 768,
+                                               .outputHiddenSize = 3072,
+                                               .positionGridSide = 128};
+
 // The layout of `tower` whose merger projects into a text model of
 // `outputHiddenSize`.
 [[nodiscard]] constexpr VisionLayout visionLayout(VisionTower tower, uint32_t outputHiddenSize) noexcept {
-  VisionLayout layout = tower == VisionTower::Inkling ? kInklingVisionLayout : VisionLayout{};
+  VisionLayout layout = tower == VisionTower::Inkling ? kInklingVisionLayout
+                        : tower == VisionTower::Hy4   ? kHy4VisionLayout
+                                                      : VisionLayout{};
   layout.outputHiddenSize = outputHiddenSize;
   return layout;
 }
@@ -93,11 +109,14 @@ struct VisionWeights final {
   DenseWeights patchEmbedding;
   metal::MetalBuffer positionTable;
   std::vector<VisionBlock> blocks;
+  // Hy4's merger norm is an RMSNorm, whose bias the image holds as zeros.
   LayerNormWeights mergerNorm;
   DenseWeights mergerUpProjection;
   DenseWeights mergerDownProjection;
   metal::MetalBuffer classToken{};
   LayerNormWeights inputNorm{};
+  // Hy4's: the embedding after each row of merged tokens (outputHiddenSize).
+  metal::MetalBuffer newline;
 };
 
 // Input geometry shared by the frontend and runtime: RGB pixels in square
@@ -135,15 +154,21 @@ struct ImageGrid final {
   [[nodiscard]] uint64_t pixelBytes(uint32_t patchPixels) const noexcept {
     return imagePixelBytes(height, width, patchPixels);
   }
+  // Its language rows: one a merged token, and where the tower ends each
+  // row of them with a newline embedding (Hy4's, rowNewlines), one more a
+  // merged row.
+  [[nodiscard]] uint32_t tokens(bool rowNewlines) const noexcept {
+    return mergedTokens() + (rowNewlines ? height / 2 : 0);
+  }
 };
 
 // A GPU vision encoder with one reusable scratch arena sized for
 // maximumPatches. encode() appends one image's dispatches, from its uint8 RGB
 // pixels in the tower's patches to bf16 language embeddings in the caller's
-// buffer, a row of layout.outputHiddenSize per merged token, so the arena can
-// be released after encoding while later chunks copy the image's rows into
-// their hidden rows (ops::RowCopy). The runtime holds whichever tower its
-// model has behind this interface.
+// buffer, a row of layout.outputHiddenSize per language row (embeddingRows),
+// so the arena can be released after encoding while later chunks copy the
+// image's rows into their hidden rows (ops::RowCopy). The runtime holds
+// whichever tower its model has behind this interface.
 class ImageEncoder {
 public:
   virtual ~ImageEncoder() = default;
@@ -155,6 +180,12 @@ public:
   // hold every weight of it.
   [[nodiscard]] static std::shared_ptr<ImageEncoder> make(metal::MetalBackend &backend, const VisionWeights &model,
                                                           uint32_t maximumPatches);
+  // The rows of layout.outputHiddenSize values encode() writes for an image:
+  // one a merged token, and in Hy4's tower a newline row after each merged
+  // row (ImageGrid::tokens).
+  [[nodiscard]] static uint32_t embeddingRows(const VisionLayout &layout, ImageGrid grid) noexcept {
+    return grid.tokens(layout.tower == VisionTower::Hy4);
+  }
 
   // Its scratch arena as Metal allocates it (MetalBuffer::allocatedBytes).
   [[nodiscard]] virtual uint64_t arenaBytes() const noexcept = 0;
@@ -164,9 +195,9 @@ public:
                       const metal::MetalBuffer &embeddings) const = 0;
 };
 
-// Qwen3.5's tower, from resized pixels. Its projections, LayerNorms and
-// attention are the shared dense operators (ops/DenseLinear.hpp,
-// ops/Normalization.hpp, ops/DenseAttention.hpp).
+// Qwen3.5's tower, from resized pixels, and Hy4's, which shares its blocks.
+// Their projections, LayerNorms and attention are the shared dense operators
+// (ops/DenseLinear.hpp, ops/Normalization.hpp, ops/DenseAttention.hpp).
 class Vision final : public ImageEncoder {
 public:
   // Scratch footprint before construction, so the caller can reserve it.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/KvExtent.h"
 #include "metal/abi/PagedAttention.h"
 #include "metal/Allocation.hpp"
 
@@ -26,6 +27,17 @@ enum class Format : uint32_t { Int8 = 1, BFloat16 = 2 };
   switch (format) {
   case Format::Int8: return "int8";
   case Format::BFloat16: return "bf16";
+  }
+  return "invalid";
+}
+
+// The storage of a layout whose row a token is both its key and its value
+// (Layout::sharedKeyValue): BF16 keys, or INT8 rows of the latent
+// (Layout::latentRows).
+[[nodiscard]] constexpr std::string_view sharedStorageFormatName(Format format) noexcept {
+  switch (format) {
+  case Format::Int8: return "q8s8_f32_scale_per_token_128_bf16_rope_k_token_major";
+  case Format::BFloat16: return "bf16_k_token_major";
   }
   return "invalid";
 }
@@ -165,7 +177,8 @@ enum class Reads : uint8_t { EveryPage, SelectedBlocks };
 // dimension-major values.
 [[nodiscard]] constexpr bool valuesTokenMajorFor(Reads reads) noexcept { return reads == Reads::SelectedBlocks; }
 
-// Physical KV geometry: Page32, either BF16 or per-(token, head) symmetric INT8.
+// Physical KV geometry: Page32, either BF16 or per-(token, head) symmetric INT8
+// (a shared key-value layout's INT8: latent rows, latentRows).
 // Layer and head counts vary by target.
 struct Layout final {
   uint32_t attentionLayers = 0;
@@ -190,18 +203,33 @@ struct Layout final {
   uint64_t windowedLayers = 0;
   // How an attention reads the pages.
   Reads reads = Reads::EveryPage;
+  // Whether one stored row a token is both its key and its value (absorbed
+  // latent attention, whose values are its keys' latent): such a layout
+  // holds BF16 keys, or INT8 rows of the latent with its RoPE part in BF16
+  // (latentRows), and no values.
+  bool sharedKeyValue = false;
 
-  // A block-selecting reader gathers token-major values, and only it reads
-  // a block index.
+  [[nodiscard]] constexpr std::string_view storageName() const noexcept {
+    return sharedKeyValue ? sharedStorageFormatName(format) : storageFormatName(format, valuesTokenMajor);
+  }
+  [[nodiscard]] constexpr std::string_view valueLayoutName() const noexcept {
+    return sharedKeyValue ? "key_prefix" : valuesTokenMajor ? "token_major" : "dimension_major";
+  }
+
+  // A block-selecting reader gathers token-major values, and only it, or
+  // keys-only MLA's own reader of every page, reads a block index.
   // A window bounds some layers but not all, and a block index lives in a
-  // block's one page, so a windowed layout has none.
+  // block's one page, so a windowed layout has none. A shared key-value
+  // layout's rows are read on every page, with no window: no reader selects
+  // their blocks, so they never spill a block alone (spillable).
   [[nodiscard]] constexpr bool valid() const noexcept {
     return attentionLayers && kvHeads && headDimension && validFormat(format) &&
-           !windowTokens == !windowedLayers &&
+           (!sharedKeyValue || format == Format::BFloat16 || latentRows()) && !windowTokens == !windowedLayers &&
+           (!sharedKeyValue || (reads == Reads::EveryPage && !windowedLayers)) &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
            (!windowedLayers || !indexDimension) && (reads != Reads::SelectedBlocks || valuesTokenMajor) &&
-           (!indexDimension || reads == Reads::SelectedBlocks);
+           (!indexDimension || reads == Reads::SelectedBlocks || sharedKeyValue);
   }
   [[nodiscard]] constexpr bool windowed(uint32_t layer) const noexcept {
     return layer < 64 && (windowedLayers >> layer & 1);
@@ -254,25 +282,39 @@ struct Layout final {
   [[nodiscard]] constexpr uint32_t windowPages() const noexcept {
     return (windowTokens + kPageTokens - 1) / kPageTokens;
   }
+  // Whether a page holds INT8 rows of a shared key-value latent
+  // (SPLASH_KV_LATENT_ROW_BYTES, kernels/common/kv_latent.h): the head's
+  // first headDimension - SPLASH_KV_LATENT_ROPE values in a width its store
+  // takes (SPLASH_KV_LATENT_FITS).
+  [[nodiscard]] constexpr bool latentRows() const noexcept {
+    const uint32_t latent = headDimension > SPLASH_KV_LATENT_ROPE ? headDimension - SPLASH_KV_LATENT_ROPE : 0;
+    return sharedKeyValue && format == Format::Int8 && SPLASH_KV_LATENT_FITS(latent);
+  }
   [[nodiscard]] constexpr uint32_t elementsPerScale() const noexcept {
-    return format == Format::Int8 ? headDimension : 0;
+    return format != Format::Int8 ? 0 : sharedKeyValue ? SPLASH_KV_LATENT_GROUP : headDimension;
   }
   [[nodiscard]] constexpr uint64_t elementsPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} * kvHeads * headDimension;
   }
+  // A latent row holds its scales (none apart).
   [[nodiscard]] constexpr uint64_t scalesPerTensorLayerPage() const noexcept {
-    return format == Format::Int8 ? uint64_t{kPageTokens} * kvHeads : 0;
+    return format == Format::Int8 && !sharedKeyValue ? uint64_t{kPageTokens} * kvHeads : 0;
   }
-  // Keys and values share one data and one scale geometry per layer page.
+  // Keys and values share one data and one scale geometry per layer page. A
+  // shared key-value layout's data are its keys alone, latent rows with their
+  // scales in INT8.
   [[nodiscard]] constexpr uint64_t dataBytesPerLayerPage() const noexcept {
+    if (latentRows())
+      return uint64_t{kPageTokens} * kvHeads * SPLASH_KV_LATENT_ROW_BYTES(uint64_t{headDimension}, 8u);
     return elementsPerLayerPage() * (format == Format::Int8 ? 1 : 2);
   }
   [[nodiscard]] constexpr uint64_t scaleBytesPerLayerPage() const noexcept {
     return scalesPerTensorLayerPage() * sizeof(float);
   }
-  // The K/V bytes of one layer's page; the index bytes are apart.
+  // The K/V bytes of one layer's page (a shared key-value layout's keys
+  // alone, splash_kv_shared_offset); the index bytes are apart.
   [[nodiscard]] constexpr uint64_t bytesPerLayerPage() const noexcept {
-    return 2 * (dataBytesPerLayerPage() + scaleBytesPerLayerPage());
+    return sharedKeyValue ? dataBytesPerLayerPage() : 2 * (dataBytesPerLayerPage() + scaleBytesPerLayerPage());
   }
   [[nodiscard]] constexpr uint64_t indexBytesPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} / SPLASH_ATTENTION_BLOCK_TOKENS * indexDimension * 2;
@@ -305,8 +347,9 @@ struct Layout final {
   // constraint: 4 heads require 128 pages and 2 heads require 256. BF16
   // needs only 1 or 2 pages, or 32 with a 128-wide index. This is
   // allocation geometry only; prefix matching remains Page32 in both cases.
+  // A shared key-value layout's keys are its one region of bytes.
   [[nodiscard]] constexpr uint32_t extentAlignmentPages() const noexcept {
-    uint64_t pages = format == Format::BFloat16
+    uint64_t pages = format == Format::BFloat16 || sharedKeyValue
                          ? detail::pagesForAlignedRegion(dataBytesPerLayerPage())
                          : detail::lcm(detail::pagesForAlignedRegion(dataBytesPerLayerPage()),
                                        detail::pagesForAlignedRegion(scaleBytesPerLayerPage()));

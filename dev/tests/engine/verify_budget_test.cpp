@@ -21,6 +21,7 @@
 // another table's points none.
 #include "TestChecks.hpp"
 #include "model/Model.hpp"
+#include "model/DraftKept.hpp"
 #include "model/StepCosts.hpp"
 #include "model/VerifyBudget.hpp"
 
@@ -286,6 +287,31 @@ void fitsTheLabels() {
   require(lowered.intercepts[0] < cold.intercepts[0] - 0.05F,
           "labels under their caps did not move the fit (intercept " + std::to_string(lowered.intercepts[0]) +
               " against " + std::to_string(cold.intercepts[0]) + ")");
+}
+
+// A draft's own prior (Hy4's MTP block's): both policies' models start from it, and
+// their refits are held to it, not to kPrior: a handful of labels stays near
+// it.
+void aDraftsOwnPrior() {
+  VerifyBudget budget(VerifyBudget::kMtpPrior);
+  require(budget.acceptance(false) == VerifyBudget::kMtpPrior &&
+              budget.acceptance(true) == VerifyBudget::kMtpPrior,
+          "the budget did not start from its prior");
+  VerifyBudget::Lane lane{false, {}};
+  for (uint32_t position = 0; position < 3; ++position)
+    lane.labels.push_back({position, 0.4F, position == 0});
+  for (uint32_t cycle = 0; cycle < VerifyBudget::kRefitCycles; ++cycle) budget.observe(std::array{lane});
+  const auto labels = budget.labels(false);
+  require(budget.acceptance(false) ==
+                  VerifyBudget::fit(labels, VerifyBudget::kMtpPrior, VerifyBudget::kMtpPrior) &&
+              budget.acceptance(false) != VerifyBudget::fit(labels, VerifyBudget::kMtpPrior),
+          "the refit was not held to the budget's prior");
+  require(budget.acceptance(true) == VerifyBudget::kMtpPrior, "a greedy refit moved the sampled lanes' model");
+  const std::vector<VerifyBudget::Label> few{{0, 2.0F, false}, {1, -1.0F, true}, {0, 0.5F, true}};
+  const VerifyBudget::Acceptance shrunk =
+      VerifyBudget::fit(few, VerifyBudget::kMtpPrior, VerifyBudget::kMtpPrior);
+  require(std::fabs(shrunk.intercepts[2] - VerifyBudget::kMtpPrior.intercepts[2]) < 0.05,
+          "a few labels moved an intercept they do not reach from the prior");
 }
 
 void invalidInputs() {
@@ -594,6 +620,14 @@ void choiceOverTheTable() {
   require(rose.step.rows == 5 && std::fabs(rose.milliseconds - 19.2) < 1e-9,
           "a thinking end's four certain rows over rising classes took " + std::to_string(rose.step.rows) +
               " rows at " + std::to_string(rose.milliseconds) + " ms");
+  // A draft that ran before its step was chosen is no saving of the anchor's
+  // step: a first draft of chance 0.05 loses to the anchor at 9 ms against
+  // 10, and is verified where the draft has taken 1 ms of the cycle already.
+  const std::vector<std::vector<float>> faintDraft{{0.05F}};
+  const StepCosts risingEnd = measuredTable(kClasses, 64, true, end);
+  require(risingEnd.choose(spansOf(faintDraft)).step.rows == 1 &&
+              risingEnd.choose(spansOf(faintDraft), {}, 1.0).step.rows == 2,
+          "a draft that had run was priced as a saving of the anchor's step");
   const StepCosts::Choice flatEnd = measuredTable(kClasses, 64, false, [](uint32_t lanes, const StepCosts::Point &p) {
     return lanes > 1 ? 10.0 + p.last : std::map<uint32_t, double>{{2, 10.0}, {8, 30.0}, {16, 45.0}}.at(p.last);
   }).choose(spansOf(forcedEnd));
@@ -1167,6 +1201,91 @@ void invalidSteps() {
   }
 }
 
+// A padded table (a Hy4 target's, StepCosts::choose) weighs the steps past
+// the rows the lanes' chances fill, each at all of their expected tokens:
+// Hy4-flash nace Q3_K_M's one lane, whose 9 rows at the wide cap measured
+// below its 8 at the narrow, takes 9 for DFly2's 7 drafts where an unpadded
+// table takes 8; a table whose 9 rows cost more (AngelSlim's), or chances
+// that fill a cheaper step (3 drafts), keep the chances' step; and two lanes
+// of 7 drafts each, whose padded steps cost more, keep the unpadded table's
+// step (15 rows at the narrow cap).
+void paddedSteps() {
+  constexpr uint32_t kHy4Classes[] = {1, 2, 3, 9, 16, 17, 25, 33, 49};
+  // A padded table also measures its lanes' anchors alone, `anchors` ms.
+  const auto measured = [&](bool padded, uint32_t lanes, std::vector<double> costs, double anchors = 0.0) {
+    StepCosts table(kHy4Classes, 64, true, padded);
+    if (padded) costs.insert(costs.begin(), anchors);
+    require(table.points(lanes).size() == costs.size(), "the Hy4 classes give other points");
+    table.measure(lanes, std::vector<std::vector<double>>(StepCosts::kReplays, costs));
+    return table;
+  };
+  const std::vector<double> nace{24.18, 29.10, 46.73, 43.88, 45.48, 45.81},
+      angel{23.33, 29.42, 34.59, 37.50, 41.60, 42.30};
+  const std::vector<float> seven(7, 0.95F), three(3, 0.95F);
+  const auto step = [&](const StepCosts &table, std::vector<std::span<const float>> chances) {
+    return table.choose(chances).step;
+  };
+  const auto is = [](const splash::ops::StepRows &step, uint32_t rows, uint32_t cap) {
+    return step.rows == rows && step.laneCap == cap;
+  };
+  require(is(step(measured(true, 1, nace, 18.02), {seven}), 9, 16),
+          "a padded table kept the dearer class of the drafts");
+  require(is(step(measured(false, 1, nace), {seven}), 8, 8), "an unpadded table ran rows past the drafts");
+  require(is(step(measured(true, 1, angel, 20.2), {seven}), 8, 8), "a padded table took a dearer step past the drafts");
+  require(is(step(measured(true, 1, nace, 18.02), {three}), 4, 8), "a padded table left a cheaper step of the drafts");
+  const std::vector<double> two{29.66, 42.53, 48.91, 51.75, 56.48, 53.34, 61.81, 63.91, 66.90, 71.23};
+  const splash::ops::StepRows unpadded = step(measured(false, 2, two), {seven, seven});
+  require(is(step(measured(true, 2, two, 21.0), {seven, seven}), unpadded.rows, unpadded.laneCap) &&
+              unpadded.rows == 15,
+          "two lanes took a dearer padded step");
+  // A padded table measures its lanes' anchors alone, and a step of them is
+  // the choice where a draft's chance does not pay its row: two lanes whose
+  // first drafts the target keeps one time in five take their two anchors
+  // (2 tokens in 21 ms against 2.2 in 29.66), and three times in four their
+  // drafts; an unpadded table prices the anchors as the next class and
+  // drafts either way.
+  const std::vector<float> rare{0.2F}, likely{0.75F};
+  require(is(step(measured(true, 2, two, 21.0), {rare, rare}), 2, 8), "two lanes drafted at a chance of a fifth");
+  require(step(measured(true, 2, two, 21.0), {likely, likely}).rows > 2, "two lanes of likely drafts kept their anchors");
+  require(step(measured(false, 2, two), {rare, rare}).rows > 2, "an unpadded table measured the anchors alone");
+}
+
+// A DFly lane's own kept drafts (DraftKept): before a cycle, the prior's
+// chance; its cycles' counts move a position's chance toward what the target
+// kept there, only where the step verified the draft under kept ones; and a
+// position no step reaches fades back to the prior's.
+void draftKept() {
+  using splash::model::DraftKept;
+  DraftKept kept;
+  for (uint32_t position = 0; position < 9; ++position)
+    require(kept.chance(position, 0.7F) == 0.7F, "a lane without cycles left the prior");
+  // Thinking text: of three verified drafts the target keeps the first in
+  // half the cycles and none past it.
+  for (uint32_t cycle = 0; cycle < 96; ++cycle)
+    kept.observe(3, cycle % 2);
+  require(std::abs(kept.chance(0, 0.7F) - 0.5F) < 0.06F, "a lane's first draft did not follow its cycles");
+  require(kept.chance(1, 0.7F) < 0.25F, "a draft the target never kept after a kept one kept its prior");
+  // The third draft is verified only under two kept ones, which no cycle
+  // had: it and the drafts past the step's rows keep the prior.
+  require(kept.chance(2, 0.7F) == 0.7F && kept.chance(3, 0.7F) == 0.7F, "an unverified draft moved its chance");
+  // Code: every draft kept; the chances rise within a window of cycles.
+  for (uint32_t cycle = 0; cycle < 24; ++cycle)
+    kept.observe(3, 3);
+  require(kept.chance(0, 0.7F) > 0.75F && kept.chance(1, 0.7F) > 0.7F && kept.chance(2, 0.7F) > 0.8F,
+          "a lane's chances did not rise with its kept drafts");
+  // Steps of the anchor alone: every position fades back to the prior.
+  for (uint32_t cycle = 0; cycle < 400; ++cycle)
+    kept.observe(0, 0);
+  for (uint32_t position = 0; position < 7; ++position)
+    require(std::abs(kept.chance(position, 0.4F) - 0.4F) < 1e-3F, "an unreached position kept its old chance");
+  // A chance stays a probability whatever the prior.
+  DraftKept all;
+  for (uint32_t cycle = 0; cycle < 200; ++cycle)
+    all.observe(7, 7);
+  for (uint32_t position = 0; position < 7; ++position)
+    require(all.chance(position, 1.0F) <= 1.0F && all.chance(position, 0.0F) > 0.8F, "a chance left its range");
+}
+
 } // namespace
 
 int main() {
@@ -1175,6 +1294,7 @@ int main() {
     treeLabelsOfAWalk();
     policiesFitApart();
     fitsTheLabels();
+    aDraftsOwnPrior();
     invalidInputs();
     replaysMedian();
     risingPoints();
@@ -1186,6 +1306,8 @@ int main() {
     costLineFitsTheSamples();
     costLineChoosesItsSteps();
     stepsOfNoCost();
+    paddedSteps();
+    draftKept();
     invalidSteps();
   } catch (const std::exception &error) {
     std::cerr << "verify_budget_test: FAIL: " << error.what() << '\n';

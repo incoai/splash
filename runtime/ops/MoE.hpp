@@ -35,7 +35,9 @@ enum class MoeRouter : uint8_t { Softmax, SigmoidNormalized };
 // grouping and the expert passes, which read the slices alone. A biased
 // selection (MoeShape::selectionBias) and a softcapped activation
 // (MoeShape::gateSoftcap, upSoftcap; 0 for SiLU) are a routing's too, the
-// activation's suffix the gate/up pass's.
+// activation's suffix the gate/up pass's. So is a SwiGLU clamp
+// (MoeShape::swigluLimit; 0 for none), whose activation has its own suffix,
+// and Hy4's floored router (MoeShape::flooredRouting).
 struct CompiledMoeRouting final {
   MoeRouter router;
   uint32_t sharedSlices;
@@ -47,6 +49,8 @@ struct CompiledMoeRouting final {
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
   std::string_view activationSuffix = "";
+  uint32_t swigluLimit = 0;
+  bool floored = false;
 };
 inline constexpr std::array kCompiledMoeRoutings{
     CompiledMoeRouting{MoeRouter::Softmax, 1, true, SPLASH_MOE_WIDE_EXPERT_SLOTS, "", ""},
@@ -57,6 +61,11 @@ inline constexpr std::array kCompiledMoeRoutings{
     // expert, and SwiGLU softcapped at 4 (gate) and 25 (up).
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_EXPERT_SLOTS, "_sigmoid_biased_s0", "_s0",
                        true, 4, 25, "_softcap4_25"},
+    // Hy4's: the biased sigmoid router over its 512 experts, floored
+    // (MoeShape::flooredRouting), no shared expert (its shared expert runs
+    // beside the routed ones), and SwiGLU clamped at 10.
+    CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_WIDE_EXPERT_SLOTS, "_sigmoid_biased_s0",
+                       "_s0", true, 0, 0, "_clamp10", 10, true},
 };
 
 // A biased selection is the sigmoid router's, of a block without a shared
@@ -97,13 +106,32 @@ struct MoeShape final {
   // (kernels/common/softcapped_swiglu.h); 0 for silu(gate) * up.
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
+  // The SwiGLU clamp of the routed experts: up to [-limit, limit] and gate to
+  // at most limit before silu(gate) * up (Hy4's 10); 0 for none.
+  uint32_t swigluLimit = 0;
+  // The router's input width where it reads other rows than the experts'
+  // (MoeBuffers::routerInput: Hy4's full-width rows beside its latent
+  // experts); 0 for the experts' hiddenSize.
+  uint32_t routerInputSize = 0;
+  // Hy4-flash's router alone: its biased selection's weights divide by
+  // max(sum, 2^-14) (the _e512 select kernels floor), and a one-row step
+  // selects and groups in one threadgroup (moe_route_group_*).
+  bool flooredRouting = false;
 
+  [[nodiscard]] constexpr uint32_t routerInputWidth() const noexcept {
+    return routerInputSize ? routerInputSize : hiddenSize;
+  }
+  // The routed experts' dimensions alone, which a store reserves apart from
+  // the kernels that select and combine them.
+  [[nodiscard]] constexpr bool validExpertDimensions() const noexcept {
+    return hiddenSize && hiddenSize % 256 == 0 && experts && expertsPerToken && expertsPerToken <= experts &&
+           expertIntermediateSize && expertIntermediateSize % 64 == 0;
+  }
   [[nodiscard]] constexpr bool valid() const noexcept {
     // Experts of an intermediate width that fills 64-column tiles, and a
     // routing compiled for the router, shared slices, gate and experts.
-    return hiddenSize && hiddenSize % 256 == 0 && experts && expertsPerToken && expertsPerToken <= experts &&
-           expertIntermediateSize && expertIntermediateSize % 64 == 0 && compiledRouting() &&
-           (selectionBias || routedScale == 1.0f);
+    return validExpertDimensions() && compiledRouting() && (selectionBias || routedScale == 1.0f) &&
+           (!sharedGate || routerInputWidth() == hiddenSize);
   }
   // The compiled routing of the router, the shared slices and the experts,
   // or none.
@@ -111,7 +139,8 @@ struct MoeShape final {
     for (const CompiledMoeRouting &compiled : kCompiledMoeRoutings)
       if (compiled.router == router && compiled.sharedSlices == sharedSlices && compiled.sharedGate == sharedGate &&
           compiled.selectionBias == selectionBias && compiled.gateSoftcap == gateSoftcap &&
-          compiled.upSoftcap == upSoftcap && experts <= compiled.maximumExperts)
+          compiled.upSoftcap == upSoftcap && compiled.swigluLimit == swigluLimit &&
+          compiled.floored == flooredRouting && experts <= compiled.maximumExperts)
         return &compiled;
     return nullptr;
   }
@@ -476,6 +505,9 @@ struct MoeBuffers final {
   // prompt chunk has no lanes: every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
+  // The router's rows where they are not `input` (MoeShape::routerInputSize:
+  // Hy4's full-width normalized rows beside its latent experts' input).
+  metal::MetalBuffer routerInput{};
 };
 
 // What a MoE block's combine reads (kernels/shared/moe.metal moe_combine):

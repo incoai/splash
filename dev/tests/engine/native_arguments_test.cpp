@@ -33,7 +33,18 @@ std::filesystem::path modelConfigs;
 // the assembly's record and configurations of an MLX Qwen3.8-27B.
 class ModelDirectory final {
 public:
-  ModelDirectory() {
+  // A Hy4-flash root whose GGUF holds its MTP block, with DFly2 beside it in
+  // draft/.
+  explicit ModelDirectory(bool) {
+    for (const char *directory : {"target", "draft"})
+      std::filesystem::create_directory(path() / directory);
+    test::writeFile(path() / "model.json",
+                    R"({"version":1,"model":"hy4-flash","target_format":"gguf","vision_format":"none"})");
+    std::filesystem::copy_file(modelConfigs / "hy4-flash" / "config.json", path() / "config.json");
+    test::writeFile(path() / "draft" / "hy4-dfly.gguf", "");
+  }
+  explicit ModelDirectory(const char *family = "qwen3.8-27b", const char *model = "mlx-community/Qwen3.8-27B-4bit",
+                          const char *config = "config.json") {
     for (const char *directory : {"target", "draft"})
       std::filesystem::create_directory(path() / directory);
     test::writeFile(path() / "model.json",
@@ -404,6 +415,14 @@ void testRefusals() {
                  "MODEL_DIRECTORY must name an existing directory");
   const test::TemporaryDirectory empty("splash-native-arguments-empty");
   commandRefused({"serve-native", empty.path().string(), "auto", "auto"},
+                 "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
+  // A Hy4-flash root installed without a drafter holds no draft/; any other
+  // family's root holds its DFlash2 draft's.
+  const ModelDirectory hy4(true), qwen;
+  std::filesystem::remove_all(hy4.path() / "draft");
+  std::filesystem::remove_all(qwen.path() / "draft");
+  require(!parse(hy4, {"auto", "auto"}).model.draft.present(), "a Hy4-flash root without draft/ drafts");
+  commandRefused({"serve-native", qwen.path().string(), "auto", "auto"},
                  "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
 }
 

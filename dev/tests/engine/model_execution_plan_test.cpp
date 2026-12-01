@@ -810,8 +810,12 @@ void checkGdnWidths() {
   rejects([&] { sizeArenas(withoutGates); }, "invalid model runtime geometry",
           "packed GDN rows without the gates reached arena sizing");
   // Every family's layout, the 122B's among them, passes its architecture's
-  // layout check.
-  model::forEachFamily([](const auto &family) { requireLayout(family); });
+  // layout check; Hy4 acquires its layer geometry from its config
+  // (model_configuration_test).
+  model::forEachFamily([](const auto &family) {
+    if constexpr (!std::is_same_v<std::decay_t<decltype(family)>, model::Hy4Layout>)
+      requireLayout(family);
+  });
   // A layout without GDN layers sets none of the GDN dimensions.
   auto strayGdn = model::FlintLayout{};
   strayGdn.gdnKeyHeads = 16;

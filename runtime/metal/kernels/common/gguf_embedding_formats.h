@@ -380,6 +380,17 @@ struct GgufEmbedF16 {
     return float(gguf_half(block, 0));
   }
 };
+struct GgufEmbedE4M3 {
+  enum : uint { Weights = 1, Bytes = 1 };
+  static float decode(device const uchar *block, uint) {
+    const uint code = block[0], exponent = (code >> 3) & 15, mantissa = code & 7;
+    if ((code & 127) == 127) return as_type<float>((code & 128) << 24 | 0x7fc00000u);
+    const float value = exponent ? ldexp(float(8 + mantissa), int(exponent) - 10)
+                                 : float(mantissa) * 0x1p-9f;
+    return as_type<float>(as_type<uint>(value) | (code & 128) << 24);
+  }
+};
+#define GGUF_STORED_ONLY_EMBEDDING_FORMATS(X) X(e4m3, GgufEmbedE4M3)
 #define GGUF_EMBED_AFFINE(B)                                                                                       \
   typedef GgufEmbedAffine<B, 32> GgufEmbedAF##B##G32; typedef GgufEmbedAffine<B, 64> GgufEmbedAF##B##G64;        \
   typedef GgufEmbedAffine<B, 128> GgufEmbedAF##B##G128;
