@@ -151,6 +151,9 @@ class NativeResult:
     # The engine ended the response at a bound of its own, short of
     # max_new_tokens: what the SSD cache or memory holds of its context.
     bounded: bool = False
+    # The engine's per-request timing record; all zero for a request that
+    # never reached the engine.
+    engine_timing: wire.EngineTiming = field(default_factory=wire.EngineTiming)
 
     @functools.cached_property
     def metrics(self):
@@ -1469,6 +1472,7 @@ class NativeBackend:
                 accepted_draft_tokens=done.accepted_draft_tokens,
                 draft_cycles=done.draft_cycles,
                 bounded=done.bounded,
+                engine_timing=done.timing,
             )
             if job.latency is not None:
                 latency = result.metrics["request_latency"]

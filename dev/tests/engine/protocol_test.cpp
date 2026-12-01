@@ -274,7 +274,15 @@ const std::vector<std::pair<std::string, EngineEvent>> &engineEvents() {
       // A verify block's tree: the anchor, and two rows that follow it.
       {"mask_request_verify", MaskRequestEvent{91, 7, 4, {101, 102, 103}, {kNoMaskParent, 0, 0}}},
       {"done", DoneEvent{91, EngineFinishReason::Stop, 4096, 512, 1000, 2000,
-                         3500, {}, 64, {350, 280, 50}}},
+                         3500, {}, 64, {350, 280, 50}, false,
+                         {.prefillStartTokens = 1024,
+                          .prefilledTokens = 3328,
+                          .prefillWallMicros = 900,
+                          .decodeWallMicros = 1800,
+                          .decodeSteps = 50,
+                          .suspensions = 2,
+                          .decodeSuspensions = 1,
+                          .replayTokens = 256}}},
       {"done_scored", DoneEvent{91, EngineFinishReason::Stop, 4096, 0, 1000, 0,
                                 3500, {1.5f, -2.25f, 0.5f}, 32}},
       {"done_bounded", DoneEvent{91, EngineFinishReason::Length, 4096, 63, 1000,
@@ -459,10 +467,24 @@ void testScoreRequestAndDoneLogits() {
   auto encodedDone = serializeEvent(scored, kLimits);
   CHECK(test, encodedDone);
   if (encodedDone) {
-    CHECK(test, encodedDone.value->size() == kFrameHeaderBytes + 62 + 12);
+    CHECK(test, encodedDone.value->size() == kFrameHeaderBytes + 102 + 12);
     CHECK(test, loadU32(*encodedDone.value, kFrameHeaderBytes + 42) == 96);
-    CHECK(test, loadU32(*encodedDone.value, kFrameHeaderBytes + 58) == 3);
+    CHECK(test, loadU32(*encodedDone.value, kFrameHeaderBytes + 98) == 3);
   }
+  // A scored Done carries prefill timing but no decode activity.
+  DoneEvent scoredTiming = scored;
+  scoredTiming.timing.prefilledTokens = 4096;
+  scoredTiming.timing.prefillWallMicros = 1000;
+  CHECK(test, roundTripEvent(scoredTiming) == scoredTiming);
+  DoneEvent scoredDecodeWall = scored;
+  scoredDecodeWall.timing.decodeWallMicros = 1;
+  expectEventIssue(test, scoredDecodeWall, IssueCode::InvalidCount);
+  DoneEvent scoredDecodeStep = scored;
+  scoredDecodeStep.timing.decodeSteps = 1;
+  expectEventIssue(test, scoredDecodeStep, IssueCode::InvalidCount);
+  DoneEvent scoredDecodeSuspension = scored;
+  scoredDecodeSuspension.timing.decodeSuspensions = 1;
+  expectEventIssue(test, scoredDecodeSuspension, IssueCode::InvalidCount);
 
   DoneEvent generation{91, EngineFinishReason::Length, 10, 4, 1, 2, 3, {}};
   CHECK(test, roundTripEvent(generation) == generation);

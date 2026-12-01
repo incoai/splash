@@ -203,7 +203,19 @@ def engine_events():
             91, 7, 4, (101, 102, 103), (p.NO_PARENT, 0, 0)
         ),
         "done": p.DoneEvent(
-            91, p.FinishReason.STOP, 4096, 512, 1000, 2000, 3500, (), 64, 350, 280, 50
+            91,
+            p.FinishReason.STOP,
+            4096,
+            512,
+            1000,
+            2000,
+            3500,
+            (),
+            64,
+            350,
+            280,
+            50,
+            timing=p.EngineTiming(1024, 3328, 900, 1800, 50, 2, 1, 256),
         ),
         "done_scored": p.DoneEvent(
             91, p.FinishReason.STOP, 4096, 0, 1000, 0, 3500, (1.5, -2.25, 0.5), 32
@@ -675,6 +687,39 @@ class ProtocolPythonTests(unittest.TestCase):
         short = mutate_u64(wire[: p.FRAME_HEADER_BYTES + size], 8, size)
         self.assertEqual(parser_issue(short).code, p.IssueCode.INVALID_PAYLOAD_LENGTH)
 
+    def test_done_timing_record_wire_layout_and_roundtrip(self):
+        timing = p.EngineTiming(
+            prefill_start_tokens=1024,
+            prefilled_tokens=3072,
+            prefill_wall_micros=0x0102030405060708,
+            decode_wall_micros=0x1112131415161718,
+            decode_steps=480,
+            suspensions=3,
+            decode_suspensions=2,
+            replay_tokens=640,
+        )
+        done = p.DoneEvent(
+            91, p.FinishReason.LENGTH, 4096, 512, 1000, 2000, 3500, (), timing=timing
+        )
+        wire = native_peer.serialize_event(done)
+
+        self.assertEqual(len(wire), p.FRAME_HEADER_BYTES + 102)
+        # The record follows the speculative counts, in EngineRequestTiming's
+        # order, and comes before the option logit count.
+        self.assertEqual(
+            struct.unpack_from("<IIQQIIII", wire, p.FRAME_HEADER_BYTES + 58),
+            astuple(timing),
+        )
+        self.assertEqual(
+            struct.unpack_from("<I", wire, p.FRAME_HEADER_BYTES + 98), (0,)
+        )
+        self.assertEqual(decode_event(wire), done)
+        # A request that never reached the engine reports an all-zero record.
+        self.assertEqual(
+            p.DoneEvent(91, p.FinishReason.STOP, 1, 0, 0, 0, 0, ()).timing,
+            p.EngineTiming(),
+        )
+
     def test_done_speculative_counts_round_trip_and_reject_inconsistent_totals(self):
         done = p.DoneEvent(
             91,
@@ -743,6 +788,23 @@ class ProtocolPythonTests(unittest.TestCase):
                         91, reason, 4096, 512, 1000, 2000, 3500, (), bounded=bounded
                     ),
                 )
+        # A scored Done may carry prefill timing, but no decode field of its
+        # timing record.
+        for field in ("decode_wall_micros", "decode_steps", "decode_suspensions"):
+            with self.subTest(field=field):
+                self.assert_fatal_event(
+                    p.IssueCode.INVALID_COUNT,
+                    p.DoneEvent(
+                        **base,
+                        option_logits=(1.0, 2.0),
+                        timing=p.EngineTiming(**{field: 1}),
+                    ),
+                )
+        prefill_only = p.EngineTiming(
+            prefilled_tokens=4, prefill_wall_micros=100, suspensions=1, replay_tokens=2
+        )
+        scored = p.DoneEvent(**base, option_logits=(1.0, 2.0), timing=prefill_only)
+        self.assertEqual(decode_event(native_peer.serialize_event(scored)), scored)
         # More logits than score options do not fit a Done frame.
         self.assert_fatal_event(
             p.IssueCode.FRAME_TOO_LARGE,

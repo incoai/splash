@@ -409,7 +409,9 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # restored, the rows it prefilled and of them those it replayed, the full wall
 # of every command it rode in, each pass of a command in passes included, its
 # decode commands, and its suspensions, those in decode counted apart.
-ENGINE_LINE_BUDGET = 35_228
+# 35,244 adds 16 for the Done event that carries the record to the server
+# (Protocol.hpp, encodeDone), a scored Done refused with decode work in it.
+ENGINE_LINE_BUDGET = 35_244
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
