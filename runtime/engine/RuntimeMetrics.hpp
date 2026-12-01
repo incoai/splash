@@ -53,6 +53,8 @@ public:
   // TTFT and ITL samples the percentiles cover.
   static constexpr uint32_t kLatencyWindow = 4096;
 
+  RuntimeMetrics() { percentileScratch_.reserve(kLatencyWindow); }
+
   void tokens(double submittedMilliseconds,
               std::optional<double> previousTokenMilliseconds,
               uint32_t count, double nowMilliseconds);
@@ -63,12 +65,25 @@ public:
 
   [[nodiscard]] RuntimeMetricsSnapshot snapshot() const;
 
+  // Tests: a poll never reallocates.
+  [[nodiscard]] size_t percentileScratchCapacity() const {
+    return percentileScratch_.capacity();
+  }
+
 private:
+  struct LatencyPercentiles {
+    double p50 = 0.0;
+    double p95 = 0.0;
+  };
+
   static void append(std::deque<double> &samples, double value);
-  static double percentile(const std::deque<double> &samples, double fraction);
+  [[nodiscard]] LatencyPercentiles
+  percentiles(const std::deque<double> &samples) const;
 
   std::deque<double> ttftMilliseconds_;
   std::deque<double> itlMilliseconds_;
+  // Reserved to the window, so that a poll never allocates. Mutable for snapshot(), which the owning loop alone calls.
+  mutable std::vector<double> percentileScratch_;
   model::LatencyHistogram decodeGaps_;
   std::array<model::LatencyHistogram, engine::kTtftParts> ttftParts_;
   // The lifetime counters alone; snapshot() adds the quantiles and rates.
@@ -125,11 +140,13 @@ inline void RuntimeMetrics::batchCompleted(const CompletedBatch &batch) {
 
 inline RuntimeMetricsSnapshot RuntimeMetrics::snapshot() const {
   RuntimeMetricsSnapshot result = counted_;
-  result.ttftP50Milliseconds = percentile(ttftMilliseconds_, 0.50);
-  result.ttftP95Milliseconds = percentile(ttftMilliseconds_, 0.95);
+  const LatencyPercentiles ttft = percentiles(ttftMilliseconds_);
+  result.ttftP50Milliseconds = ttft.p50;
+  result.ttftP95Milliseconds = ttft.p95;
   result.ttftSamples = static_cast<uint32_t>(ttftMilliseconds_.size());
-  result.itlP50Milliseconds = percentile(itlMilliseconds_, 0.50);
-  result.itlP95Milliseconds = percentile(itlMilliseconds_, 0.95);
+  const LatencyPercentiles itl = percentiles(itlMilliseconds_);
+  result.itlP50Milliseconds = itl.p50;
+  result.itlP95Milliseconds = itl.p95;
   result.itlSamples = static_cast<uint32_t>(itlMilliseconds_.size());
   result.decodeGap = decodeGaps_.snapshot();
   for (size_t part = 0; part < engine::kTtftParts; ++part)
@@ -149,13 +166,22 @@ inline void RuntimeMetrics::append(std::deque<double> &samples, double value) {
   samples.push_back(value);
 }
 
-inline double RuntimeMetrics::percentile(const std::deque<double> &samples,
-                                         double fraction) {
+// O(n): p95 first, so that p50 only needs selecting within the part below it.
+inline RuntimeMetrics::LatencyPercentiles
+RuntimeMetrics::percentiles(const std::deque<double> &samples) const {
   if (samples.empty())
-    return 0.0;
-  std::vector<double> sorted(samples.begin(), samples.end());
-  std::sort(sorted.begin(), sorted.end());
-  return sorted[static_cast<size_t>(std::ceil(fraction * sorted.size())) - 1];
+    return {};
+  percentileScratch_.assign(samples.begin(), samples.end());
+  // The nearest-rank index of a fraction in the sorted window.
+  const auto indexOf = [&](double fraction) {
+    return static_cast<ptrdiff_t>(std::ceil(fraction * double(samples.size()))) - 1;
+  };
+  const ptrdiff_t p50 = indexOf(0.50), p95 = indexOf(0.95);
+  const auto first = percentileScratch_.begin();
+  std::nth_element(first, first + p95, percentileScratch_.end());
+  if (p50 < p95)
+    std::nth_element(first, first + p50, first + p95);
+  return {first[p50], first[p95]};
 }
 
 } // namespace splash::engine
