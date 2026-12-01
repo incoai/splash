@@ -162,6 +162,7 @@ class RequestContractTests(HarnessTestCase):
             ({"seed": -(2**63) - 1}, "seed must be"),
             ({"priority": "urgent"}, "priority must be"),
             ({"n": 2}, "n is not currently supported"),
+            ({"top_logprobs": 3}, "top_logprobs requires logprobs to be true"),
         )
         # The valid request shows that the PDF otherwise reaches the renderer.
         for fields, message in (*invalid, ({}, rendering)):
