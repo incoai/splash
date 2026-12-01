@@ -59,22 +59,50 @@ readout.
    failing label gets a 400 with its token breakdown. `label_token_ids`
    bypasses the text check.
 4. **Batch invariance.** A prefill command that contains a score request runs
-   its projections split-free (`QwenTargetPrefillBuffers::splitFree`,
-   `ops::LinearWorkload::splitFree`). Chunks of up to 32 rows use the decode
-   tile with a single K pass, whose outputs equal the large prefill tile's bit
-   for bit. Without this, a K split reorders fp32 sums in small chunks. Small
-   chunks come from ragged prefills of several requests and from cache-resumed
-   suffixes, and in a MoE model a reordered sum can flip an expert choice.
-   Measured on 35B, the same request alone and in a ragged prefill with others
-   then differed by up to 0.63 in a label logit (0.09 in probability).
-   Split-free, its logits are bit-identical alone, with up to 24 concurrent
-   others, and cold or warm in the prefix cache. The command also runs on the
-   GPU alone: the Neural Engine's fp16 share of a dense FFN would make the
-   logits depend on its split. Prefill commands without a score request keep
-   their plans, so Chat's numerics do not change. Qwen3.8-Flash-Next's
-   quantized projections run split-free too, but its float projections
-   (router, QSA indexer), sparse attention and expert passes keep their
-   plans, so its scores are not guaranteed to be batch-invariant.
+   split-free (`QwenTargetPrefillBuffers::splitFree`), so a row's bits depend
+   neither on where its prompt is cut nor on the rows beside it. A cold
+   prompt's last chunk holds up to 2,048 rows, a cache-resumed tail a few
+   dozen, and a ragged prefill other requests' rows too; in a MoE model a
+   reordered sum can flip an expert choice. Split-free:
+   - Projections (`ops::LinearWorkload::splitFree`): chunks of up to 32 rows
+     use the decode tile with a single K pass, whose outputs equal the large
+     prefill tile's bit for bit, instead of a K split that reorders fp32 sums.
+   - MoE experts (`MoeConfig::stagedTiles`, function constant 4 of
+     `moe_gguf.metal`): every expert tile runs the staged tile, not the column
+     tile an expert's lone tile of one or two rows takes otherwise, and no
+     int8 passes run.
+   - Attention (`PagedAttention::plan`, `RelativeAttention::plan`): one
+     history split a sequence. `attentionSplits` otherwise picks by the tiles
+     a sequence holds in the command, so a cold prompt and its cached tail sum
+     the same keys in different orders.
+   - The first-token head (`addHeadBatch`) runs `scoreLinear()` where a score
+     request reads one of its rows.
+   - Inkling-2-Mini's attention projections, block residual mixes and message
+     gates take the same plans at any row count.
+
+   With int8 cached GDN states (`--cached-states int8`, the default), a
+   prefill continues past each capture from the capture's decoded codes, as a
+   request restored from it does. This applies to every prefill, Chat's too:
+   it changes Chat's bits with int8 states, not its speed (one small dispatch a
+   capture). The command also runs on the GPU alone: the Neural Engine's fp16
+   share of a dense FFN would make the logits depend on its split.
+
+   Measured on Qwen3.6-35B-A3B (M3 Ultra, 1.7.4), the same score cold and
+   cached differed by up to 1.05 in a label logprob before these plans, and 4
+   or 8 concurrent requests against the same one alone by up to 0.85. With
+   them, cold, cached, alone and concurrent are bit-identical on
+   Qwen3.6-35B-A3B, Qwen3.8-27B and Inkling-2-Mini (documents of 1K-12K
+   tokens; measured and fixed by Carlo Arpini). Limits:
+   - A prefix cached by a Chat request was computed on Chat's plans, so a
+     score that resumes from it can differ from the same score cold. A
+     `cache_salt` that only score requests send keeps them apart.
+   - A Chat request that shares a command with a score request runs
+     split-free too.
+   - The staged expert pipelines are not warmed at start: the first score
+     request after it compiles them (1-2 s).
+   - Qwen3.8-Flash-Next takes these plans where they apply, but its float
+     router and sparse attention keep theirs, and it has not been measured
+     with them, so its scores are not guaranteed to be invariant.
 5. **Scheduling.** A score job goes through the same scheduler as any prefill:
    priorities, ragged prefills and decode share. It never decodes and never
    drafts, so DFlash does not run. It releases its lane when its prefill
