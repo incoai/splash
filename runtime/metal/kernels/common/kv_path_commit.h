@@ -62,6 +62,7 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
     splash_path_commit_phase<Heads, HeadDim, CacheElement, ValuesTokenMajor>(                                    \
         SPLASH_LANE_BINDING(lane, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7), paths[lane],              \
         params.committed_tokens[lane],                                                                           \
-        splash_kv_layer(params.extent_pages, Bytes::Data, Bytes::Scale, group.x / Heads), group.x % Heads,       \
+        splash_kv_layer(params.extent_pages, Bytes::Keys, Bytes::Values, Bytes::Scale, group.x / Heads),            \
+        group.x % Heads,                                                                                         \
         thread_index);                                                                                           \
   }

@@ -22,11 +22,12 @@ inline device uchar *splash_kv_extent(SplashKvPage page, uint index) {
   return reinterpret_cast<device uchar *>(page - index);
 }
 
-// One page's bytes of keys (or values) and of their scales in one layer.
+// One page's bytes of keys, of values and of each one's scales in one layer.
 template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvPageBytes {
   static constexpr constant bool Quantized = is_same<CacheElement, int8_t>::value;
-  static constexpr constant uint Data =
+  static constexpr constant uint Keys =
       KVHeads * SplashKvPageTokens * HeadDim * sizeof(CacheElement);
+  static constexpr constant uint Values = Keys;
   static constexpr constant uint Scale =
       Quantized ? KVHeads * SplashKvPageTokens * sizeof(float) : 0;
 };
@@ -49,11 +50,11 @@ template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvAddr
 
   SplashKvAddressing(SplashKvLayer kv, uint kv_head)
       : layer_offset(kv.offset), head(kv_head),
-        key_scales_offset(splash_kv_offset(kv.extent_pages, Bytes::Data, Bytes::Scale,
+        key_scales_offset(splash_kv_offset(kv.extent_pages, Bytes::Keys, Bytes::Values, Bytes::Scale,
                                            0, SPLASH_KV_KEY_SCALES, 0)),
-        values_offset(splash_kv_offset(kv.extent_pages, Bytes::Data, Bytes::Scale,
+        values_offset(splash_kv_offset(kv.extent_pages, Bytes::Keys, Bytes::Values, Bytes::Scale,
                                        0, SPLASH_KV_VALUES, 0)),
-        value_scales_offset(splash_kv_offset(kv.extent_pages, Bytes::Data,
+        value_scales_offset(splash_kv_offset(kv.extent_pages, Bytes::Keys, Bytes::Values,
                                              Bytes::Scale, 0,
                                              SPLASH_KV_VALUE_SCALES, 0)) {}
 

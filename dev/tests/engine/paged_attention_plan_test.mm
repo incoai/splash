@@ -1610,7 +1610,8 @@ void stageEncoding(metal::MetalBackend &backend) {
     std::memcpy(&params, stage.bytes[0].data, sizeof(params));
     require(params.pool.extent_pages == pool.extent_pages && params.pool.offset == pool.offset &&
                 params.staged.extent_pages == staged.extent_pages && params.staged.offset == staged.offset &&
-                params.first_page == firstPage && params.data_bytes == layout.dataBytesPerLayerPage() &&
+                params.first_page == firstPage && params.key_bytes == layout.keyBytesPerLayerPage() &&
+                params.value_bytes == layout.valueBytesPerLayerPage() &&
                 params.scale_bytes == layout.scaleBytesPerLayerPage(),
             "a stage's parameters do not place its layers, its first page and its tensors' bytes");
     const uint64_t tableBytes = (firstPage + pages) * sizeof(SplashKvPage);

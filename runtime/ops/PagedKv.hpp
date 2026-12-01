@@ -30,6 +30,14 @@ enum class Format : uint32_t { Int8 = 1, BFloat16 = 2 };
   return "invalid";
 }
 
+// Every format but BF16 takes a scale per (head, token) for each tensor.
+[[nodiscard]] constexpr bool quantized(Format format) noexcept { return format != Format::BFloat16; }
+// The bits a format stores a key or a value in.
+[[nodiscard]] constexpr uint32_t keyBits(Format format) noexcept { return format == Format::BFloat16 ? 16 : 8; }
+[[nodiscard]] constexpr uint32_t valueBits(Format format) noexcept { return format == Format::BFloat16 ? 16 : 8; }
+// The bytes of `elements` values of a tensor stored in `bits`.
+[[nodiscard]] constexpr uint64_t tensorBytes(uint64_t elements, uint32_t bits) noexcept { return elements * bits / 8; }
+
 [[nodiscard]] constexpr std::string_view storageFormatName(Format format, bool valuesTokenMajor) noexcept {
   switch (format) {
   case Format::Int8:
@@ -255,24 +263,28 @@ struct Layout final {
     return (windowTokens + kPageTokens - 1) / kPageTokens;
   }
   [[nodiscard]] constexpr uint32_t elementsPerScale() const noexcept {
-    return format == Format::Int8 ? headDimension : 0;
+    return quantized(format) ? headDimension : 0;
   }
   [[nodiscard]] constexpr uint64_t elementsPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} * kvHeads * headDimension;
   }
   [[nodiscard]] constexpr uint64_t scalesPerTensorLayerPage() const noexcept {
-    return format == Format::Int8 ? uint64_t{kPageTokens} * kvHeads : 0;
+    return quantized(format) ? uint64_t{kPageTokens} * kvHeads : 0;
   }
-  // Keys and values share one data and one scale geometry per layer page.
-  [[nodiscard]] constexpr uint64_t dataBytesPerLayerPage() const noexcept {
-    return elementsPerLayerPage() * (format == Format::Int8 ? 1 : 2);
+  // Keys and values share one scale geometry per layer page; each tensor's
+  // bytes are its own, so that a format may store them at different widths.
+  [[nodiscard]] constexpr uint64_t keyBytesPerLayerPage() const noexcept {
+    return tensorBytes(elementsPerLayerPage(), keyBits(format));
+  }
+  [[nodiscard]] constexpr uint64_t valueBytesPerLayerPage() const noexcept {
+    return tensorBytes(elementsPerLayerPage(), valueBits(format));
   }
   [[nodiscard]] constexpr uint64_t scaleBytesPerLayerPage() const noexcept {
     return scalesPerTensorLayerPage() * sizeof(float);
   }
   // The K/V bytes of one layer's page; the index bytes are apart.
   [[nodiscard]] constexpr uint64_t bytesPerLayerPage() const noexcept {
-    return 2 * (dataBytesPerLayerPage() + scaleBytesPerLayerPage());
+    return keyBytesPerLayerPage() + valueBytesPerLayerPage() + 2 * scaleBytesPerLayerPage();
   }
   [[nodiscard]] constexpr uint64_t indexBytesPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} / SPLASH_ATTENTION_BLOCK_TOKENS * indexDimension * 2;
@@ -306,12 +318,10 @@ struct Layout final {
   // needs only 1 or 2 pages, or 32 with a 128-wide index. This is
   // allocation geometry only; prefix matching remains Page32 in both cases.
   [[nodiscard]] constexpr uint32_t extentAlignmentPages() const noexcept {
-    uint64_t pages = format == Format::BFloat16
-                         ? detail::pagesForAlignedRegion(dataBytesPerLayerPage())
-                         : detail::lcm(detail::pagesForAlignedRegion(dataBytesPerLayerPage()),
-                                       detail::pagesForAlignedRegion(scaleBytesPerLayerPage()));
-    if (indexDimension)
-      pages = detail::lcm(pages, detail::pagesForAlignedRegion(indexBytesPerLayerPage()));
+    uint64_t pages = 1;
+    for (const uint64_t bytes : {keyBytesPerLayerPage(), valueBytesPerLayerPage(), scaleBytesPerLayerPage(),
+                                 indexBytesPerLayerPage()})
+      if (bytes) pages = detail::lcm(pages, detail::pagesForAlignedRegion(bytes));
     return static_cast<uint32_t>(pages);
   }
 

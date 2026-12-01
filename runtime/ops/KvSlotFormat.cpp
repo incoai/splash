@@ -34,7 +34,9 @@ uint64_t pitchFor(uint64_t base, uint64_t record, uint32_t records) noexcept {
 // Whether `layer` holds the layout's tensors of one page.
 bool holdsLayer(const Layout &layout, const SlotFormat::LayerSpans &layer) noexcept {
   for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor)
-    if (layer[tensor].size() != (tensor % 2 ? layout.scaleBytesPerLayerPage() : layout.dataBytesPerLayerPage()))
+    if (layer[tensor].size() != splash_kv_page_bytes(static_cast<uint32_t>(layout.keyBytesPerLayerPage()),
+                                                     static_cast<uint32_t>(layout.valueBytesPerLayerPage()),
+                                                     static_cast<uint32_t>(layout.scaleBytesPerLayerPage()), tensor))
       return false;
   return true;
 }

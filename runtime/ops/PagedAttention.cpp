@@ -540,7 +540,8 @@ void PagedAttention::addStageLayer(metal::CommandGraph &graph, SplashKvLayer poo
   requireBytes(poolTable, tableBytes, "KV stage pool table");
   requireBytes(stagedTable, tableBytes, "KV stage staged table");
   const SplashKvStageParams params{poolLayer, stagedLayer, firstPage,
-                                   static_cast<uint32_t>(layout.dataBytesPerLayerPage()),
+                                   static_cast<uint32_t>(layout.keyBytesPerLayerPage()),
+                                   static_cast<uint32_t>(layout.valueBytesPerLayerPage()),
                                    static_cast<uint32_t>(layout.scaleBytesPerLayerPage())};
   graph.add("paged_kv_stage_layer", {std::move(poolTable), std::move(stagedTable)}, params, {pages, 1, 1});
 }
