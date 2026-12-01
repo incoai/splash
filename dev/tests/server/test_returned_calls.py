@@ -1,12 +1,14 @@
 """Which calls the model writes are returned as calls, in every dialect,
 streamed or not: a call is returned under the declared tool its name names,
-whatever its case; one whose name matches no declared tool, or several, is
-the text the model wrote, as is a held call whose arguments are not a JSON
-object, while one that streamed ends as it was sent. A call the output cuts,
-by the token limit or a stop sequence, is dropped where it was held and ends
-with the arguments it sent where it streamed, the text before it kept and
-the finish reason the true one; the server counts each call it does not
-return and says so in one line."""
+whatever its case; one whose name matches several declared tools, whose
+header does not use the template's layout, or whose arguments are not a
+JSON object is the text the model wrote, while one that streamed ends as it
+was sent. A call of a tool the request does not declare is still a call in
+the template's own tags, which the client answers as an unknown tool. A call
+the output cuts, by the token limit or a stop sequence, is dropped where it
+was held and ends with the arguments it sent where it streamed, the text
+before it kept and the finish reason the true one; the server counts each
+call it does not return and says so in one line."""
 
 import json
 import unittest
@@ -155,8 +157,10 @@ def _pieces(text, tags):
 
 
 class RejectedCallTests(unittest.TestCase):
-    def test_a_call_of_an_undeclared_tool_is_its_text_in_every_dialect(self):
-        # Qwen's tags: the request declares only weather.
+    def test_a_call_of_an_undeclared_tool_is_a_call_in_the_template_s_tags(self):
+        # Qwen's tags: the request declares only weather. The call reaches
+        # the client, which answers it as an unknown tool, rather than ending
+        # the turn as text.
         call = (
             "<tool_call>\n<function=search>\n<parameter=query>\nllamas\n"
             "</parameter>\n</function>\n</tool_call>"
@@ -169,11 +173,28 @@ class RejectedCallTests(unittest.TestCase):
                     )
                     self.assertEqual(status, 200, payload)
                     items, end = output(path, payload, stream)
-                    self.assertEqual(calls_of(items), [])
-                    self.assertEqual(text_of(items), "Look: " + call)
-                    self.assertIn(end, ("stop", "end_turn", "completed"))
+                    self.assertEqual(calls_of(items), ['{"query":"llamas"}'])
+                    self.assertEqual(called_names(path, payload, stream), ["search"])
+                    self.assertEqual(text_of(items), "Look: ")
+                    self.assertIn(end, ("tool_calls", "tool_use", "completed"))
 
-    def test_an_undeclared_call_beside_a_declared_one_leaves_it_whole(self):
+    def test_a_space_for_the_template_s_newline_returns_the_call(self):
+        # A model may write a space where the template sets the newline after
+        # <tool_call>; the call is read, and an undeclared name is returned.
+        call = "<tool_call> <function=timeline_list> </function> </tool_call>"
+        for path in PATHS:
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    status, payload = partial.respond(path, call, stream, False)
+                    self.assertEqual(status, 200, payload)
+                    items, end = output(path, payload, stream)
+                    self.assertEqual(calls_of(items), ["{}"])
+                    self.assertEqual(
+                        called_names(path, payload, stream), ["timeline_list"]
+                    )
+                    self.assertIn(end, ("tool_calls", "tool_use", "completed"))
+
+    def test_an_undeclared_call_beside_a_declared_one_returns_both(self):
         undeclared = "<tool_call>\n<function=search>\n</function>\n</tool_call>"
         for path in PATHS:
             for stream in (False, True):
@@ -183,8 +204,11 @@ class RejectedCallTests(unittest.TestCase):
                     )
                     self.assertEqual(status, 200, payload)
                     items, end = output(path, payload, stream)
-                    self.assertEqual(calls_of(items), ['{"city":"Paris"}'])
-                    self.assertEqual(text_of(items), undeclared)
+                    self.assertEqual(calls_of(items), ["{}", '{"city":"Paris"}'])
+                    self.assertEqual(
+                        called_names(path, payload, stream), ["search", "weather"]
+                    )
+                    self.assertEqual(text_of(items), "")
                     self.assertIn(end, ("tool_calls", "tool_use", "completed"))
 
     def test_inkling_s_call_of_an_undeclared_tool_is_text_not_a_500(self):
@@ -200,6 +224,23 @@ class RejectedCallTests(unittest.TestCase):
                     self.assertEqual(calls_of(items), [])
                     self.assertEqual(text_of(items), "Sure: " + THEN_CALL)
                     self.assertIn(end, ("stop", "end_turn", "completed"))
+
+    def test_inkling_s_call_of_an_undeclared_tool_with_its_header_is_a_call(self):
+        # A call that names its tool before the invoke tag is a call, though
+        # the request does not declare it.
+        call = MODEL + "search" + JSON_CALL
+        call += '{"name":"search","args":{"query":"llamas"}}' + END
+        for path in PATHS:
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    harness = InklingHarness(self, call)
+                    status, _, payload = harness.request(path, stream)
+                    self.assertEqual(status, 200, payload)
+                    items, end = output(path, payload, stream)
+                    self.assertEqual(calls_of(items), ['{"query":"llamas"}'])
+                    self.assertEqual(called_names(path, payload, stream), ["search"])
+                    self.assertEqual(text_of(items), "")
+                    self.assertIn(end, ("tool_calls", "tool_use", "completed"))
 
     def test_inkling_s_call_whose_arguments_are_not_an_object_is_text(self):
         # Arguments that do not begin as an object are text, streamed or not.
@@ -324,8 +365,9 @@ class RejectedCallTests(unittest.TestCase):
 
     def test_the_projector_returns_the_text_however_it_arrives(self):
         policy = tool_policy({"weather": partial.SCHEMA})
+        # A call that names no function is the text the model wrote.
         text = (
-            "A <tool_call>\n<function=search>\n<parameter=q>\nx\n</parameter>\n"
+            "A <tool_call>\n<function=>\n<parameter=q>\nx\n</parameter>\n"
             "</function>\n</tool_call> B"
         )
         for size in (None, 1, 3, 7):
@@ -336,22 +378,11 @@ class RejectedCallTests(unittest.TestCase):
                 self.assertNotIn("tool", [kind for kind, _ in events])
 
     def test_each_call_not_returned_is_counted_and_logged(self):
-        call = "<tool_call>\n<function=search>\n</function>\n</tool_call>"
-        tokenizer, token_ids = partial.character_tokenizer(call)
-        harness = fixtures.Harness(
-            fixtures.FakeRuntime(
-                fixtures.Plan([[token_ids[char]] for char in call + call])
-            ),
-            tokenizer=tokenizer,
-            max_context=8192,
-        )
-        self.addCleanup(harness.close)
+        # Inkling's text that reads as a call to a tool its header does not
+        # name: its message opener names another message, not a call.
+        harness = InklingHarness(self, THEN_CALL + THEN_CALL)
         with mock.patch.object(api, "print_status") as printed:
-            status, _, payload = harness.request(
-                "POST",
-                "/v1/chat/completions",
-                partial.weather_request("/v1/chat/completions", False, False),
-            )
+            status, _, payload = harness.request("/v1/chat/completions", False)
         self.assertEqual(status, 200, payload)
         lines = [args[0] for args, _ in printed.call_args_list]
         self.assertEqual(
@@ -359,10 +390,10 @@ class RejectedCallTests(unittest.TestCase):
             ["Tool calls · request 1 · 2 undeclared tool"],
         )
         self.assertEqual(
-            harness.app.status()["tool_calls"]["rejected"],
+            harness.harness.app.status()["tool_calls"]["rejected"],
             {"undeclared": 2, "invalid_arguments": 0, "cut": 0},
         )
-        status, _, metrics = harness.request("GET", "/metrics")
+        status, _, metrics = harness.harness.request("GET", "/metrics")
         self.assertEqual(status, 200)
         self.assertIn(
             'splash_tool_calls_rejected_total{reason="undeclared"} 2',

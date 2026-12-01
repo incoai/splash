@@ -109,6 +109,11 @@ class ToolPolicy:
         matches = self._names_by_case.get(name.casefold(), ())
         return matches[0] if len(matches) == 1 else None
 
+    def declared_matches(self, name):
+        """The declared tools `name` matches whatever its case: none, one, or
+        several, which declared_name reads as it does."""
+        return self._names_by_case.get(name.casefold(), ())
+
     @cached_property
     def argument_schemas(self):
         """The arguments of each strict tool, framed as its grammar generates

@@ -83,6 +83,38 @@ class ToolCallSyntax:
         """The text a call opens with, up to its function's name."""
         return self.call_tag + self.name_open
 
+    @property
+    def call_open_lead(self):
+        """The whitespace the template sets between call_tag and the rest of
+        a call's opening (name_open's leading whitespace), or "" where it
+        sets none."""
+        return self.name_open[: len(self.name_open) - len(self.name_open.lstrip())]
+
+    def call_opening(self, text, start=0):
+        """The length of the call's opening in `text` from `start`, where the
+        text begins one: call_tag, then the whitespace the template sets
+        after it (any run of whitespace, as a model may write a space for the
+        template's newline), then name_open's text. 0 where no call opens
+        there, and None where the text ends inside one that more may
+        complete."""
+        if not text.startswith(self.call_tag, start):
+            return 0
+        at = start + len(self.call_tag)
+        lead = self.call_open_lead
+        if lead:
+            if at >= len(text):
+                return None
+            if not text[at].isspace():
+                return 0
+            while at < len(text) and text[at].isspace():
+                at += 1
+        rest = self.name_open[len(lead) :]
+        if text.startswith(rest, at):
+            return at + len(rest) - start
+        if rest.startswith(text[at:]):
+            return None
+        return 0
+
     def function_opening(self, name):
         """What follows call_tag in a call of tool `name`, up to its
         arguments."""

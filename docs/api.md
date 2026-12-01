@@ -539,8 +539,14 @@ Which calls are returned, in every dialect:
 - a call is returned under the name of the tool in `tools` it names: that
   tool's, or that of the one declared tool its name matches whatever its case,
   as a model may write a name (Flint writes `Bash` as `bash`); a call whose
-  name matches no declared tool, or several, is the text the model wrote,
-  from its opening tag to its close, streamed or not;
+  name matches several declared tools is the text the model wrote, from its
+  opening tag to its close, streamed or not;
+- a call of a tool the request does not declare is returned as a call where
+  it opens in the template's own call tags (Qwen's and Flint's), under the
+  name the model wrote, so the client answers it as an unknown tool, as
+  OpenAI does; where a call's header is a message's opening too (Inkling's
+  `<|message_model|>`), one that skips the invoke tag is text, while one with
+  the tag that names no declared tool is still a call;
 - streaming, a call of a declared tool streams as the model writes it, as
   OpenAI and Anthropic stream one, once its arguments begin as an
   object: at once in Qwen's and Flint's tags, whose arguments the server
@@ -554,7 +560,7 @@ When a call does not end as a call:
 
 | case | Chat, streamed | Chat, complete | Messages, streamed | Messages, complete | Responses, streamed | Responses, complete |
 |---|---|---|---|---|---|---|
-| name of no declared tool or of several, or JSON arguments not beginning with `{` | text | text | text block | text block | message item | message item |
+| name of several declared tools, or JSON arguments not beginning with `{` | text | text | text block | text block | message item | message item |
 | cut by the token limit | call ends with the arguments it sent; `finish_reason` `length` | call left out; `length` | `tool_use` block closed with the input it sent; `stop_reason` `max_tokens` | block left out; `max_tokens` | `function_call` item `incomplete`; response `incomplete` | item left out; response `incomplete` |
 | cut by a stop sequence | as above; `stop` | call left out; `stop` | as above; `stop_sequence` | block left out; `stop_sequence` | `function_call` item `incomplete`; response `completed` | item left out; `completed` |
 | arguments not JSON at the close (model-written JSON) | call as sent; `tool_calls` | text; `stop` | `tool_use` as sent; `tool_use` | text block; `end_turn` | item as sent; `completed` | message item; `completed` |
@@ -562,11 +568,14 @@ When a call does not end as a call:
 Text before such a call, and calls closed before it, stay. Each such call is
 counted in `/status` `tool_calls.rejected` (`undeclared`, `invalid_arguments`,
 `cut`) and `splash_tool_calls_rejected_total{reason}`, and its request logs one
-line, `Tool calls · request N · ...`. No model output answers with a 500.
+line, `Tool calls · request N · ...`; a call of an undeclared tool returned in
+the template's own tags is not counted, as it is a call. No model output
+answers with a 500.
 
 The output is read as the chat template lays calls out, in the family's
 syntax ([chat formats](models.md#chat-formats)). In Qwen's XML a call opens at
-`<tool_call>` and the newline before `<function=`, and a value ends at
+`<tool_call>` followed by the whitespace before `<function=` (a model may
+write a space for the template's newline), and a value ends at
 `\n</parameter>\n` where the next parameter, `</function>` or `</tool_call>`
 follows; in Flint's GLM tags a call opens at `<tool_call>`, the function's name
 follows it up to the first tag, and a value ends at `</arg_value>` where the

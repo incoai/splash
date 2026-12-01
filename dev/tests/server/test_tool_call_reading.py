@@ -85,6 +85,23 @@ PARSES = {
         "</parameter>\n</function>\n</tool_call>",
         [("roll_cut", {"item": "s1"})],
     ),
+    "a space for the template's newline": (
+        "<tool_call> <function=roll_cut> </function> </tool_call>",
+        [("roll_cut", {})],
+    ),
+    "a space for the newline, an undeclared tool": (
+        "<tool_call> <function=search> </function> </tool_call>",
+        [("search", {})],
+    ),
+    "a run of whitespace after the call's tag": (
+        "<tool_call>\n \t\n<function=roll_cut>\n</function>\n</tool_call>",
+        [("roll_cut", {})],
+    ),
+    "a space after the tag, parameters in the template's layout": (
+        "<tool_call> <function=roll_cut>\n<parameter=item>\ns1\n</parameter>\n"
+        "</function>\n</tool_call>",
+        [("roll_cut", {"item": "s1"})],
+    ),
     "a parameter the tool does not declare": (
         call("roll_cut", ("item", "s1"), ("count", "2")),
         [("roll_cut", {"item": "s1", "count": "2"})],
@@ -243,10 +260,13 @@ class ToolCallReadingTests(unittest.TestCase):
         # A </think> in text is dropped.
         content, calls = self.read("Sure.</think> Here" + call("roll_cut"))
         self.assertEqual((content, calls), ("Sure. Here", [("roll_cut", {})]))
-        # A call of a tool the request does not declare is the text the
-        # model wrote.
+        # A call of a tool the request does not declare is still a call in
+        # the template's own tags, which the client answers as an unknown
+        # tool.
         text = call("search", ("limit", "5"), ("query", "a b"))
-        self.assertEqual(self.read(text), (text, []))
+        self.assertEqual(
+            self.read(text), ("", [("search", {"limit": "5", "query": "a b"})])
+        )
 
     def test_values_convert_by_their_declared_types(self):
         for schema, text, value in CONVERSIONS:

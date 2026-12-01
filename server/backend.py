@@ -399,20 +399,21 @@ class CallbackStreamer:
             if token == chat_format.think_end_id or (
                 calls_end
                 and token == chat_format.call_open_id
-                and self._opens_call(index, chat_format.call_syntax.call_open)
+                and self._opens_call(index, chat_format.call_syntax)
             ):
                 return index - start
         return len(self.token_ids) - start
 
-    def _opens_call(self, index, call_open):
-        """Whether the text from the call-open token at `index` on begins
-        call_open, decoded from as few tokens as decide it."""
-        text = ""
+    def _opens_call(self, index, syntax):
+        """Whether the text from the call-open token at `index` on begins a
+        call's opening (syntax.call_opening), decoded from as few tokens as
+        decide it."""
         for end in range(index + 1, len(self.token_ids) + 1):
             text = self.tokenizer.decode(self.token_ids[index:end])
-            if len(text) >= len(call_open) or not call_open.startswith(text):
-                break
-        return text.startswith(call_open)
+            opening = syntax.call_opening(text)
+            if opening is not None:
+                return opening > 0
+        return False
 
 
 @dataclass
