@@ -120,7 +120,18 @@ OPTIONS = {
         {"original": "original", "auto": "auto"},
         ("", "q8", "published", "16bit", "bf16"),
     ),
-    "--kv-format": values("--kv-format", {"int8": "int8", "bf16": "bf16"}, ("fp16",)),
+    "--kv-format": values(
+        "--kv-format",
+        {
+            "int8": "int8",
+            "bf16": "bf16",
+            "rot8": "rot8",
+            "rot-k8v4": "rot-k8v4",
+            "rot-k5v4": "rot-k5v4",
+            "rot4": "rot4",
+        },
+        ("fp16", "q4"),
+    ),
     "--state-format": values(
         "--state-format", {"fp32": "fp32", "bf16": "bf16"}, ("fp16", "int8")
     ),

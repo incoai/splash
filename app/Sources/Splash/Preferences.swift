@@ -463,8 +463,13 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Original", choices: [("auto", "Auto")], custom: nil)),
         LaunchOption(
             flag: "--kv-format", title: "KV cache",
-            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory.",
-            section: .memory, kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit")], custom: nil)),
+            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. The rotated forms turn each head before they store it: rotated 8/4-bit takes three quarters of 8-bit's memory, rotated 5/4-bit three fifths and rotated 4-bit about half, at more loss than 8-bit.",
+            section: .memory,
+            kind: .choice(standard: "8-bit",
+                          choices: [("bf16", "16-bit"), ("rot8", "Rotated 8-bit"),
+                                    ("rot-k8v4", "Rotated 8/4-bit"), ("rot-k5v4", "Rotated 5/4-bit"),
+                                    ("rot4", "Rotated 4-bit")],
+                          custom: nil)),
         LaunchOption(
             flag: "--state-format", title: "Recurrent state",
             help: "How a hybrid model such as Qwen3.6 keeps the state of the requests it is running. 16-bit takes half the memory. Cached conversations keep the form Cached state sets.",
