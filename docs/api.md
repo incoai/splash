@@ -27,6 +27,7 @@ Messages requires it.
 | `POST /v1/judgments`, `/v1/systemone` | Scores over fixed answers ([judgment contracts](#judgment-contracts)) |
 | `POST /v1/memory/release` | Gives the weights back now, as the idle release does, when no request is in service, and the prefix cache's memory as it writes the cache to the SSD cache (dropped where that cache takes no writes); the next request restores the weights and reads back, or prefills again, what it reuses ([explicit release](internals.md#explicit-weights-release)). It takes no body (or `{}`); `200` with `{"released": true, "weights": …}`, `409 engine_busy` while the engine serves a request or restores its weights, `503 engine_busy` when the engine does not answer within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, and `500 engine_failed` once the engine has stopped for good, before the server exits |
 | `GET /status`, `/metrics` | JSON status and Prometheus metrics ([status](#status-readiness-and-metrics)) |
+| `GET /requests` | The newest finished requests' timing records ([status](#status-readiness-and-metrics)) |
 | `GET /health` | 200 while the server answers; public |
 | `GET /ready` | 200 while the engine is ready and the server admits requests, else 503; public |
 | `GET /` | The chat page; public, and gone with `--no-webui` |
@@ -972,6 +973,30 @@ should tolerate missing native fields while the engine is unavailable, and
 counter resets after an engine restart. A proxy that displays per-request token
 counts must read them from the responses' usage
 ([request fields](#request-fields)).
+
+Every Chat Completions and text completions response's `metrics.engine` (in a
+stream, its usage chunk's), and every request log record's, is the engine's
+timing record for that request: `prefill_start_tokens` (the depth its first
+admission restored from the cache), `prefilled_tokens` (the prompt rows it ran,
+replayed rows included), `prefill_wall_ms` and `decode_wall_ms`, `decode_steps`
+(the decode commands it rode in), `suspensions` (for memory or a higher
+priority), `decode_suspensions` (those of them taken while it decoded) and
+`replay_tokens` (rows that recomputed tokens it had processed before a
+suspension). A wall is the full wall of every command the request rode in, each
+pass of a command in passes included, not a share of it, so concurrent
+requests' walls overlap. The Done line of the request log shows the two walls.
+`GET /requests` returns `{"requests": [...]}`, the newest 1024 finished
+requests oldest first, each with `id` (the bare public id a response prefixes
+with `chatcmpl-`, `cmpl-`, `resp_` or `msg_`), `finished_unix_ms`, `outcome`,
+`prompt_tokens`, `cached_tokens`, `prefill_tokens`, `completion_tokens`,
+`reasoning_tokens`, `output_tokens` (completion minus reasoning), `ttft_ms`,
+`prefill_ms` (start to first token), `decode_ms` (first token to done),
+`wall_ms`, `drafted_tokens`, `accepted_draft_tokens`, `draft_cycles` and
+`engine`. A request that ended in an error reports `outcome` `error`, zero
+output counts, null timings and an all-zero `engine`.
+`?since=<unix ms>` keeps only records finished after it; a malformed value is a
+400. The records are kept in memory only, are lost on restart, and need the API
+key when authentication is enabled.
 
 `/metrics` also exports fixed latency histograms in seconds, with a bounded
 set of stages in `/status.latency`. HTTP duration includes body upload and

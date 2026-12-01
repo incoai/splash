@@ -330,8 +330,11 @@ class Plan:
         matched_tokens=1,
         logits=None,
         start=None,
+        engine_timing=None,
     ):
         self.batches = list(batches)
+        # The engine timing record its Done carries; all zero by default.
+        self.engine_timing = engine_timing or wire.EngineTiming()
         self.reason = reason
         self.error = error
         self.exception = exception
@@ -579,6 +582,7 @@ class FakeRuntime:
             3_000,
             tuple(plan.logits) if plan.logits is not None else (),
             bounded=reason == wire.FinishReason.LENGTH and plan.reason == "bounded",
+            timing=plan.engine_timing,
         )
         call.complete(result=done)
 

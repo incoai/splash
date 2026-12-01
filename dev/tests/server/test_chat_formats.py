@@ -1048,6 +1048,12 @@ class FlintServingTests(fixtures.HarnessTestCase):
         self.assertEqual(
             response["usage"]["completion_tokens_details"]["reasoning_tokens"], 1
         )
+        # Its /requests record splits the completion the same way.
+        [record] = json.loads(harness.request("GET", "/requests")[2])["requests"]
+        self.assertEqual(
+            (record["reasoning_tokens"], record["output_tokens"]),
+            (1, response["usage"]["completion_tokens"] - 1),
+        )
         status, _, payload = harness.request(
             "POST", "/v1/chat/completions", self.body(stream=True)
         )
