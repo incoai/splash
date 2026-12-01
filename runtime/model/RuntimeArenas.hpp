@@ -318,16 +318,19 @@ struct TargetRows final {
   return false;
 }
 
-// Which phase of a layer uses a target step tensor: a group tensor
-// (targetGroupTensor) outlives a phase and keeps its own bytes; the others
-// live within one mutually exclusive phase — a GDN mixer, an attention mixer,
-// a dense FFN (whose GPU channels complete before AneFfn returns) or a MoE
-// block's routing scores and expert passes — so the phases share one
-// page-aligned transient region after the group tensors (saving 214.6 MiB of
-// prefill scratch on Qwen3.6-35B-A3B).
+// The phase of a layer whose dispatches use a target step tensor: a GDN or an
+// attention mixer, then a dense FFN (whose GPU channels complete before AneFfn
+// returns) or a MoE block (its routing scores and expert passes). The phases'
+// tensors share one page-aligned region past the carried ones, each phase's
+// from its start (214.6 MiB less prefill scratch on Qwen3.6-35B-A3B), so a
+// later phase writes over an earlier one's tensors. A tensor read after its
+// phase, by a later one or, in a prefill group, by its chunk's expert passes
+// once the other chunks' mixers ran, must not be overlaid: it is Carried, a
+// group tensor (targetGroupTensor). Each tensor names its phase, a MoE scratch
+// field by name, and a tensor that names none does not compile.
 enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Count };
 
-[[nodiscard]] constexpr TargetPhase targetTensorPhase(TargetTensor tensor) noexcept {
+[[nodiscard]] constexpr TargetPhase targetTensorPhase(TargetTensor tensor) {
   if (targetGroupTensor(tensor)) return TargetPhase::Carried;
   switch (tensor) {
   case TargetTensor::GdnPacked:
@@ -347,10 +350,35 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Co
     return TargetPhase::Attention;
   case TargetTensor::Intermediate:
     return TargetPhase::DenseFfn;
-  default:
-    return TargetPhase::MoeFfn;
+  // Carried above, or a MoE scratch field of the expert passes below.
+  case TargetTensor::Hidden0:
+  case TargetTensor::Hidden1:
+  case TargetTensor::Normalized:
+  case TargetTensor::GdnOutput:
+  case TargetTensor::AttentionOutput:
+  case TargetTensor::RopeCos:
+  case TargetTensor::RopeSin:
+  case TargetTensor::MoeScratch:
+  case TargetTensor::MoeScratchLast:
+  case TargetTensor::Count:
+    break;
   }
+  for (const auto pass : {&ops::MoeScratch::groupedInput, &ops::MoeScratch::expertIntermediate,
+                          &ops::MoeScratch::expertOutput, &ops::MoeScratch::inputCodes,
+                          &ops::MoeScratch::inputScales, &ops::MoeScratch::groupedCodes,
+                          &ops::MoeScratch::groupedScales})
+    for (size_t field = 0; field < ops::kMoeScratchFields.size(); ++field)
+      if (ops::kMoeScratchFields[field].buffer == pass && tensor == moeScratchTensor<TargetTensor>(field))
+        return TargetPhase::MoeFfn;
+  throw std::logic_error("a target tensor names no layer phase");
 }
+// Each tensor's phase as a constant: a tensor that names none throws, which
+// does not compile.
+static_assert([] {
+  for (uint32_t index = 0; index < targetTensorCount; ++index)
+    (void)targetTensorPhase(static_cast<TargetTensor>(index));
+  return true;
+}(), "every target tensor names its layer phase");
 
 // The bytes of each target tensor of commands of `shape`, a group tensor's
 // holding every chunk's rows, each chunk's aligned.

@@ -1015,10 +1015,10 @@ void testAStartMemoryCannotHoldBesideALowerLaneMakesItYield() {
           "it, or the two did not decode");
 }
 
-// A Background lane aged to Normal still yields to a Normal start memory cannot hold beside it: it is
-// suspended, goes back to Background, and stays suspended while the start prefills in full chunks, so the
-// start's first token comes before the lane's third. Both then decode in full.
-void testAnAgedLaneYieldsToANormalStartMemoryCannotHoldBesideIt() {
+// A Background lane yields to a Normal start memory cannot hold beside it: it is suspended and stays
+// suspended while the start prefills in full chunks, so the start's first token comes before the lane's
+// third. Both then decode in full.
+void testABackgroundLaneYieldsToANormalStartMemoryCannotHoldBesideIt() {
   ShortOfBoth both(1'200ULL << 20);
   Spilling &spill = both.spill;
   EngineRequest background = Spilling::prompt(1, 1, 1'000, 100);
@@ -1026,9 +1026,6 @@ void testAnAgedLaneYieldsToANormalStartMemoryCannotHoldBesideIt() {
   background.deadlineMilliseconds = 1e9;
   spill.engine.submit(std::move(background));
   spill.runUntil([&] { return spill.events.outputs.contains(1); }, "the Background lane did not decode");
-  spill.now += 11'000;
-  static_cast<void>(spill.engine.tick(spill.now++));
-  spill.tier.complete();
   EngineRequest normal = Spilling::prompt(2, 2, 2'046, 50);
   normal.priority = RequestPriority::Normal;
   normal.deadlineMilliseconds = 1e9;
@@ -1044,7 +1041,7 @@ void testAnAgedLaneYieldsToANormalStartMemoryCannotHoldBesideIt() {
   require(spill.engine.snapshot().prioritySuspensions == 1 && laneTokensBeforeStart <= 2 &&
               spill.events.completedCount == 2 && spill.events.failures.empty() &&
               spill.events.usage.at(2).second == 50 && spill.events.usage.at(1).second == 100,
-          "an aged Background lane did not yield to a Normal start memory could not hold beside it, or the two "
+          "a Background lane did not yield to a Normal start memory could not hold beside it, or the two "
           "did not decode");
 }
 
@@ -1291,11 +1288,14 @@ void testADeclinedQuotaRefusalKeepsItsScope() {
 
 // A Resident start submitted after a start refused the SSD cache's quota, holding none of the
 // quota, does not keep that start's wait open though admitted ahead of it: the wait expires at its
-// limit while the Resident start still works.
+// limit while the Resident start still works. The limit is 5 s here, inside the 10 s the quota's
+// holder waits behind the higher priority before it is promoted and works again
+// (Scheduler::promoteStarved), which would keep the wait open.
 void testAResidentStartDoesNotHoldAQuotaWaitOpen() {
   // As in testAQuotaWaitHoldsBackOnlyStartsCompetingForIt: the first
   // request commits the whole quota and the second waits for it.
-  Spilling spill(10, false, 0, KvCache::pageTokens, {4}, {}, {.limitBytes = 20 * 100});
+  constexpr double kLimit = 5'000.0;
+  Spilling spill(10, false, 0, KvCache::pageTokens, {4}, {}, {.limitBytes = 20 * 100}, false, {}, kLimit);
   const auto submit = [&](uint64_t id, uint32_t tokens, uint32_t output, RequestPriority priority) {
     EngineRequest value = request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
     value.maxNewTokens = output;
@@ -1313,7 +1313,7 @@ void testAResidentStartDoesNotHoldAQuotaWaitOpen() {
     require(done(), message);
   };
   // The quota's holder runs below the others' priority: it does not run
-  // while they do. It is Normal, as a Background one ages to Normal in 10 s.
+  // while they do.
   submit(1, 33, 4000, RequestPriority::Normal);
   run([&] { return spill.events.outputs.contains(1); }, "the first request did not decode");
   submit(2, 8, 4000, RequestPriority::Foreground);
@@ -1331,7 +1331,7 @@ void testAResidentStartDoesNotHoldAQuotaWaitOpen() {
               spill.events.failureDetails.back().first.find("SSD cache's room for active KV") != std::string::npos &&
               spill.events.failureDetails.back().second,
           "a wait for the quota outlived its limit while a Resident start admitted beside it worked");
-  require(spill.now <= startedAt + kResourceWaitTimeoutMilliseconds && !spill.events.usage.contains(3) &&
+  require(spill.now <= startedAt + kLimit && !spill.events.usage.contains(3) &&
               spill.events.outputs.at(1).size() == held,
           "the wait did not expire at its limit, or the quota's holder ran meanwhile");
   spill.engine.cancel(1, 0.0);
@@ -4728,8 +4728,8 @@ std::span<const test::TestCase> spillTests() {
       {"testAStartMemoryNeverHoldsIsDecidedOnceTheLaneEnds", testAStartMemoryNeverHoldsIsDecidedOnceTheLaneEnds},
       {"testAStartMemoryCannotHoldBesideALowerLaneMakesItYield",
        testAStartMemoryCannotHoldBesideALowerLaneMakesItYield},
-      {"testAnAgedLaneYieldsToANormalStartMemoryCannotHoldBesideIt",
-       testAnAgedLaneYieldsToANormalStartMemoryCannotHoldBesideIt},
+      {"testABackgroundLaneYieldsToANormalStartMemoryCannotHoldBesideIt",
+       testABackgroundLaneYieldsToANormalStartMemoryCannotHoldBesideIt},
       {"testALanesGrowthConvertsNoOtherLane", testALanesGrowthConvertsNoOtherLane},
       {"testAStartWaitingForALaneOfItsPriorityLeavesLowerLanesRunning",
        testAStartWaitingForALaneOfItsPriorityLeavesLowerLanesRunning},

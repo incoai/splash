@@ -902,8 +902,15 @@ public:
   // recomputes at most this many tokens; about one point in every 8 turns of
   // a conversation is written.
   static constexpr uint32_t kSparseHistoryTokens = 8192;
-  // Tests: sparse history's spacing in tokens, so that a test's chains of a
-  // few dozen pages reach it (cache-property runs it at 4 to 8 pages).
+  // The least spacing --cache-history-spacing takes. Closer, on a temporary
+  // tier nearly every history point a claim at the memory wall reaches waits
+  // for its write (the one staging buffer, its window parts), and the claim
+  // frees a fraction of its pages at thousands of visits a page
+  // (testATailSearchCostsItsWindow holds the floor to its bounds).
+  static constexpr uint32_t kSparseHistoryFloorTokens = 4096;
+  // Sparse history's spacing in tokens: --cache-history-spacing
+  // (RuntimeResourcesConfig), and tests whose chains of a few dozen pages
+  // reach it (cache-property runs it at 4 to 8 pages).
   void sparseHistory(uint32_t tokens) noexcept { sparseHistoryTokens_ = tokens; }
   [[nodiscard]] uint32_t sparseHistoryTokens() const noexcept { return sparseHistoryTokens_; }
 

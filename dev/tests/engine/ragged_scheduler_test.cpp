@@ -1,8 +1,9 @@
 // The scheduler (engine::Scheduler): its phases, decode commands and debt,
 // and the prefill rules: grouping, passes and cuts sized from the last
-// command's time, the per-layer pair bound, joins, order and aging, and a
-// higher priority abandoning a command between its passes. Prefill targets
-// are the fakes' fitted profiles (TimingProfile.cpp).
+// command's time, the per-layer pair bound, joins, order and aging, a
+// higher priority abandoning a command between its passes, and a starved
+// lane's promotion through its command's passes. Prefill targets are the
+// fakes' fitted profiles (TimingProfile.cpp).
 
 #include "TestChecks.hpp"
 #include "TestRegistry.hpp"
@@ -1911,6 +1912,42 @@ void testPassesYieldToAHigherPriority() {
           "an abandoned command's lanes did not run its rows again from a first pass");
 }
 
+// A lane that no command served for 10 s while a higher priority decoded is
+// scheduled at that priority (promoteStarved) until a command commits its
+// rows or a decode step for it. Its command in passes keeps that priority to
+// its last pass, so a prompt of that priority waits for its end. Back at its
+// own priority after its first pass, the command would be abandoned for that
+// prompt and run its passes again from the first at its next promotion.
+void testAPromotedCommandKeepsItsPriorityThroughItsPasses() {
+  Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+  sim.decoder(1, RequestPriority::Foreground);
+  sim.lane(2, 0, 4096);
+  // A tick: the promotions, then the next command.
+  const auto tick = [&] {
+    sim.scheduler.promoteStarved(sim.now);
+    return sim.step();
+  };
+  while (sim.now < 10'000.0) {
+    sim.scheduler.promoteStarved(sim.now);
+    require(sim.plan().kind == WorkKind::Decode, "the Normal lane ran before it had starved 10 s");
+    sim.step();
+  }
+  while (!sim.passes)
+    tick();
+  require(sim.passes->plan.items.front().requestId == 2 && sim.scheduler.priority(2) == RequestPriority::Foreground,
+          "the starved lane's command did not start in passes at the Foreground decoder's priority");
+  sim.lane(3, 0, 100, RequestPriority::Foreground);
+  while (sim.scheduler.promptProcessed(2) == 0) {
+    require(sim.scheduler.priority(2) == RequestPriority::Foreground,
+            "a pass before its command's last returned the lane to its own priority");
+    tick();
+  }
+  require(sim.scheduler.snapshot().abandonedPassCommands == 0 && sim.scheduler.phase(3) == Phase::Prefill &&
+              sim.scheduler.priority(2) == RequestPriority::Normal,
+          "a prompt of the priority the lane was promoted to abandoned its command, or the lane kept its "
+          "promotion past its rows");
+}
+
 constexpr test::TestCase kTests[] = {
     {"testRealDecodeWidths", testRealDecodeWidths},
     {"testRejectedCommitCountsNothing", testRejectedCommitCountsNothing},
@@ -1976,6 +2013,7 @@ constexpr test::TestCase kTests[] = {
     {"testCommandBetweenPassesHoldsItsLanes", testCommandBetweenPassesHoldsItsLanes},
     {"testAnAbandonedCommandsRowsCountOnce", testAnAbandonedCommandsRowsCountOnce},
     {"testPassesYieldToAHigherPriority", testPassesYieldToAHigherPriority},
+    {"testAPromotedCommandKeepsItsPriorityThroughItsPasses", testAPromotedCommandKeepsItsPriorityThroughItsPasses},
 };
 
 } // namespace

@@ -882,6 +882,38 @@ def send_success(process, call, *, lane=0, tokens=(10, 11, 12)):
     )
 
 
+@contextlib.contextmanager
+def starts_read_late(runtime, until):
+    """Within the block, `runtime`'s reader takes an engine's StartEvent only
+    once the event `until(generation)` gives for that engine is set and no
+    write holds the write lock, so that what a write meets as the engine dies
+    comes before the reader reads the engine's end; where `until` gives None,
+    it reads as it comes. Each wait has 2 s: one that runs out staged no race,
+    and the block then fails."""
+    dispatch = runtime._dispatch_message
+    missed = []
+
+    def read_late(generation, message):
+        held = until(generation) if isinstance(message, wire.StartEvent) else None
+        if held is not None:
+            if not held.wait(2):
+                missed.append(f"generation {generation}'s event")
+            elif runtime._write_lock.acquire(timeout=2):
+                runtime._write_lock.release()
+            else:
+                missed.append(f"the write lock after generation {generation}'s event")
+        dispatch(generation, message)
+
+    try:
+        with mock.patch.object(runtime, "_dispatch_message", side_effect=read_late):
+            yield
+    finally:
+        if missed:
+            raise AssertionError(
+                f"the reader was not held: waiting for {', '.join(missed)} timed out"
+            )
+
+
 class FakeConstraintFactory:
     def __init__(self):
         self.grammars = []
@@ -927,6 +959,7 @@ def main_args(**overrides):
             "idle_release": None,
             "max_cache_disk": None,
             "max_cache_disk_writes": 0,
+            "cache_history_spacing": serve_options.DEFAULT_CACHE_HISTORY_SPACING,
             "persistent_cache": False,
             "cache_dir": None,
             "decode_share": None,

@@ -8,9 +8,11 @@
 // its golden plan in bf16 activations (int8ActivationsOff). It also checks
 // that startup warmup's prefill chunks select every plan a prefill chunk
 // selects, with int8 activations on and off (warmupCovers), that a decode
-// step of any rows selects its class's plans (decodeClassesHold), and that a
-// rotated PQ2_0 unit's decode plans run int8 activations from 16 rows within
-// the decode arena's bound (rotatedDecodePlansHold).
+// step of any rows selects its class's plans (decodeClassesHold), that a
+// MoE step reads its rows in place up to the device's narrow rows
+// (narrowMoeSteps), and that a rotated PQ2_0 unit's decode plans run int8
+// activations from 16 rows within the decode arena's bound
+// (rotatedDecodePlansHold).
 // With --library, every pipeline those plans name on each device, with int8
 // activations on and off, must be a function of the metallib (Pipelines).
 //
@@ -634,6 +636,34 @@ void int8ExpertRoutings() {
                                                                (takes ? "miss" : "take") + " the int8 passes");
     }
   });
+}
+
+// A MoE step of at most the device's narrow rows reads its rows in place
+// (MoeCalibration::narrowRows): every family's decode step of 9 to 16 rows, a
+// verify block, does on 16-row tiles on Apple10 and Apple11, and on Apple9
+// gathers them onto 8-row tiles, 1.7.3's path, as its rows route at most once
+// per expert; a step of up to 8 rows reads them in place on every GPU, and a
+// prefill chunk of 9 to 16 rows runs 8-row tiles, in place where a decode
+// step of its rows is.
+void narrowMoeSteps() {
+  for (const auto [family, cores] : kDevices) {
+    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    model::forEachFamily([&](const auto &f) {
+      if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
+      const MoeShape shape = f.moeBlockShape();
+      for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
+        for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
+          const MoePlan plan = plans.moe(shape, QuantizedSegment::kFloat32, rows, step);
+          const bool inPlace = rows <= 8 || family >= 10;
+          const uint32_t tile = step == StepKind::Decode && rows > 8 && inPlace ? 16 : 8;
+          test::require(plan.narrow() == inPlace && plan.tileRows() == tile,
+                        std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + ": a " +
+                            (step == StepKind::Decode ? "decode step" : "prefill chunk") + " of " +
+                            std::to_string(rows) + " rows runs " + std::to_string(plan.tileRows()) + "-row tiles, " +
+                            (plan.narrow() ? "in place" : "gathered"));
+        }
+    });
+  }
 }
 
 std::string describe(const MoePlan &plan) {
@@ -1544,6 +1574,10 @@ int main(int argc, char **argv) {
     int8ExpertRoutings();
     std::cout << "PASS kernel selection: the int8 expert passes take af4g64 experts under the routings they compile "
                  "alone, Q8_0 ones under none\n";
+    narrowMoeSteps();
+    std::cout << "PASS kernel selection: a MoE decode step of 9 to 16 rows reads them in place on 16-row tiles on "
+                 "Apple10 and Apple11 and gathers them onto 8-row tiles on Apple9, on "
+              << std::size(kDevices) << " devices\n";
     std::vector<std::string> misses;
     for (const auto [family, cores] : kDevices)
       for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})

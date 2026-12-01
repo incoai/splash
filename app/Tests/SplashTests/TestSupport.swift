@@ -153,13 +153,23 @@ extension AppState.Folders {
     }
 }
 
+extension Runtime {
+    /// Keeps a test's runtime's models and locks in its own folder, as a source checkout keeps
+    /// them, whatever data folder the user's SPLASH_DATA_DIR names for theirs: the runtimes of the
+    /// tests' launchers write their serve records in their trees.
+    static func keepTestsData() {
+        unsetenv("SPLASH_DATA_DIR")
+    }
+}
+
 extension AppState {
     /// An app whose chats are in `folder`, its logs in its Logs and its defaults `defaults`, else
     /// there too, on `runtime`, else on an empty one in the folder; its API key in a Keychain
     /// service of its own (`Keychain.forTests`), and its terminals run `Shell.bare`. Apps made with
     /// one folder's defaults are launches of one app.
     static func forTests(in folder: URL, runtime: Runtime? = nil, defaults: UserDefaults? = nil) -> AppState {
-        AppState(runtime: runtime ?? Runtime(root: folder.appending(path: "Runtime")), folders: Folders(in: folder),
+        if runtime == nil { Runtime.keepTestsData() }
+        return AppState(runtime: runtime ?? Runtime(root: folder.appending(path: "Runtime")), folders: Folders(in: folder),
                  keychain: .forTests(), defaults: defaults ?? .kept(in: folder), shell: { .bare })
     }
 

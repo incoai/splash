@@ -1655,10 +1655,13 @@ def run_judgments(port: int, model: str, nonce: str) -> None:
 
 
 # What a persistent cache keeps under its --cache-dir, one directory per
-# namespace (runtime/engine/CacheDirectory.cpp): the tier's files, the lock,
-# and while a process serves or a start is on probation, a mark of that.
+# namespace (runtime/engine/CacheDirectory.cpp): the tier's files, and of a
+# model with sliding-window layers (Inkling-2-Mini, Flint) the KV pages'
+# window parts in a pair of their own, the lock, and while a process serves
+# or a start is on probation, a mark of that.
 CACHE_NAMESPACE = re.compile(r"[0-9a-f]{1,64}")
 CACHE_FILES = {"kv.slots", "kv.records", "state.slots", "state.records"}
+WINDOW_FILES = {"kv-window.slots", "kv-window.records"}
 
 
 @contextlib.contextmanager
@@ -1680,8 +1683,9 @@ def serving(arguments, **options):
 
 def require_closed_cache(root: Path) -> None:
     """The one cache under root is as a clean close leaves it: a 0700
-    namespace directory of the tier's files and a lock nobody holds, without
-    a mark of serving or probation."""
+    namespace directory of the tier's files, a windowed model's window pair
+    whole or not at all, and a lock nobody holds, without a mark of serving
+    or probation."""
     entries = sorted(root.iterdir())
     require(
         len(entries) == 1
@@ -1693,7 +1697,11 @@ def require_closed_cache(root: Path) -> None:
     mode = stat.S_IMODE(directory.stat().st_mode)
     require(mode == 0o700, f"the cache namespace has mode {mode:o}")
     names = {path.name for path in directory.iterdir()}
-    require(names == CACHE_FILES | {"lock"}, f"the closed cache holds {sorted(names)}")
+    require(
+        names - WINDOW_FILES == CACHE_FILES | {"lock"}
+        and names & WINDOW_FILES in (set(), WINDOW_FILES),
+        f"the closed cache holds {sorted(names)}",
+    )
     with (directory / "lock").open("rb") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

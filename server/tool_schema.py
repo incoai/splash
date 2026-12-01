@@ -83,8 +83,8 @@ class ToolPolicy:
     constrained: bool
     namespaces: dict = field(default_factory=dict)
     # The name of every tool the request declares, whatever its choice lets
-    # a call name: the output's calls of any other are its text. None for
-    # those of schemas.
+    # a call name, under which the output's calls of one are returned
+    # (declared_name). None for those of schemas.
     declared: frozenset | None = None
 
     @property
@@ -1355,18 +1355,21 @@ def _check_tool_schema(name, schema):
         ) from error
 
 
-def normalize_tools(tools, tool_choice, parallel, namespaces=None):
-    """The tools of a request and its ToolPolicy."""
+def normalize_tools(tools, tool_choice, parallel, namespaces=None, system_tools=()):
+    """The tools of a request and its ToolPolicy: its top-level `tools`, then
+    those its system messages declare, `system_tools`."""
     if parallel is None:
         parallel = True
     if not isinstance(parallel, bool):
         raise APIError(400, "parallel_tool_calls must be a boolean")
+    if tools is not None and not isinstance(tools, list):
+        raise APIError(400, "tools must be an array")
+    if system_tools:
+        tools = [*(tools or ()), *system_tools]
     if tools is None:
         if tool_choice not in (None, "none", "auto"):
             raise APIError(400, "tool_choice requires tools")
         return None, None
-    if not isinstance(tools, list):
-        raise APIError(400, "tools must be an array")
     schemas = {}
     marked = set()
     offered = []

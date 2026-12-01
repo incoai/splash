@@ -368,6 +368,13 @@ def print_request(record):
             parts.append(record["remedy"])
         print_status(" · ".join(parts), error=True)
         return
+    if outcome == "retry":
+        # The engine failed before the request's first token: the run ends,
+        # and the restarted engine runs the request again under another id.
+        print_status(
+            " · ".join(["Retry", *_request(record), "after the engine restart"])
+        )
+        return
     if outcome == "started":
         # The engine admitted the request: a long prompt's prefill runs
         # from here until its Done line.

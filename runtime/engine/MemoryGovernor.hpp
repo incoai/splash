@@ -342,8 +342,8 @@ private:
     bool constrained_ = true;
   };
   // The host claim's pass: up to `target` of what it may take at the
-  // host's pressure now, for memory it is owed when `owed` (ClaimSpec::owed).
-  [[nodiscard]] FreeResult hostPass(uint64_t target, bool owed);
+  // host's pressure now, certain reuse too when `takesReuse` (ClaimSpec::takesReuse).
+  [[nodiscard]] FreeResult hostPass(uint64_t target, bool takesReuse);
   // Room under the limit beside what is charged and being allocated.
   [[nodiscard]] uint64_t roomBytes() const noexcept;
   // HostRule::sample at a fresh sample of the host.

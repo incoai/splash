@@ -165,6 +165,20 @@ extension ServerScreenTests {
         rows = ServedRequest.taking(failed, at: .now, into: rows)
         #expect(rows.map(\.id) == [7] && rows.first?.end == failed)
     }
+
+    /// The server's Retry line for a run whose engine failed before its first token names the run
+    /// as its Started line did, and ends its row; the restarted engine's run of the request starts
+    /// a row of its own.
+    @Test func aRetryLineEndsTheFailedRunsRow() throws {
+        let started = try #require(RequestEntry("12:00:00 Started · request 7 · input 1,200 · cached 0"))
+        let retried = try #require(RequestEntry("12:00:03 Retry · request 7 · after the engine restart"))
+        let rerun = try #require(RequestEntry("12:00:09 Started · request 8 · input 1,200 · cached 0"))
+        #expect(retried.outcome == .retried && retried.request == 7)
+        var rows = ServedRequest.taking(started, at: .now, into: [])
+        rows = ServedRequest.taking(retried, at: .now, into: rows)
+        rows = ServedRequest.taking(rerun, at: .now, into: rows)
+        #expect(rows.map(\.id) == [7, 8] && rows.map(\.running) == [false, true] && rows.first?.end == retried)
+    }
 }
 
 extension ServerScreenTests {

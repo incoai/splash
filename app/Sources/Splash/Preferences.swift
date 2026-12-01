@@ -503,6 +503,18 @@ extension LaunchOption {
                           custom: size(example: "300G")),
             requires: [ssdCache]),
         LaunchOption(
+            flag: "--cache-history-spacing", title: "Earlier turns",
+            help: "How far apart the SSD cache keeps points in a conversation’s earlier turns. A turn regenerated or edited there reads again from the nearest one, so closer points read less again and write more to the SSD.",
+            section: .cache,
+            kind: .choice(standard: "Every \(ContextLength.figure(HistorySpacing.standard)) tokens",
+                          choices: [HistorySpacing.floor, 16 * 1024].map {
+                              (ContextLength.text($0), "Every \(ContextLength.figure($0)) tokens")
+                          },
+                          custom: Value(prompt: "12K",
+                                        message: "A token count from \(ContextLength.figure(HistorySpacing.floor)) up, such as 12K.",
+                                        parse: { ContextLength.parse($0).flatMap { $0 >= HistorySpacing.floor ? ContextLength.text($0) : nil } })),
+            requires: [ssdCache]),
+        LaunchOption(
             flag: "--persistent-cache", title: "Keep after stopping",
             help: "The next start of the model goes on from the prompts it kept.",
             section: .cache, kind: .toggle(on: true), requires: [ssdCache]),
@@ -762,6 +774,15 @@ enum Sampling {
         if setting.name == "top_k" { return value <= 0 ? "Off" : String(Int(value)) }
         return value == value.rounded() ? String(Int(value)) : String(value)
     }
+}
+
+/// How far apart, in tokens, the SSD cache writes a conversation's earlier turns
+/// (`--cache-history-spacing`): `splash serve`'s default and floor, serve_options.py's
+/// DEFAULT_CACHE_HISTORY_SPACING and MIN_CACHE_HISTORY_SPACING, which a test holds these to
+/// (ServeSettingsTests), and dev/tests/server/test_serve_options.py those to the engine's.
+enum HistorySpacing {
+    static let standard = 8192
+    static let floor = 4096
 }
 
 /// How long a model's context may grow, in tokens, as `--max-context` takes it; the server fits

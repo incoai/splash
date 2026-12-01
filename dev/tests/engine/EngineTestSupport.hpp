@@ -220,10 +220,12 @@ struct Spilling {
   struct Governed final {};
   using Pages = SpillPages;
   // `shape` sets what one of the model's prefill commands may hold
-  // (Executor::groupRows, passes), which the engine takes as it is built.
+  // (Executor::groupRows, passes), which the engine takes as it is built;
+  // `resourceWait` is the engine's resource wait limit.
   explicit Spilling(uint32_t slots, bool always = true, uint64_t residentKvBytes = 100'000,
                     uint32_t residentTokens = 0, Extent extent = {4}, const std::function<void(Executor &)> &shape = {},
-                    const GovernorLimits &limits = {}, bool governed = false, Pages pages = {})
+                    const GovernorLimits &limits = {}, bool governed = false, Pages pages = {},
+                    double resourceWait = engine::kResourceWaitTimeoutMilliseconds)
       : storage(pages.count, pages.fullBytes, extent.pages, pages.indexBytes),
         budget(std::make_shared<model::DiskBudget>(uint64_t{slots} * 100, [this] { return now; })),
         cache(pool, &tier, budget, engine::CacheSpillPolicy{1, 1, always}),
@@ -232,7 +234,7 @@ struct Spilling {
                 config(always,
                        residentTokens ? residentTokens
                                       : static_cast<uint32_t>(residentKvBytes / 100 * engine::KvCache::pageTokens),
-                       host, pages)),
+                       host, pages, resourceWait)),
                cache, model, events) {
     tier.budget = budget;
     tier.transferLimit = 1024;
@@ -256,8 +258,9 @@ struct Spilling {
       : Spilling(slots, always, 100'000, 0, extent, shape, {.limitBytes = kGovernedLimitBytes}, true) {}
   static constexpr uint64_t kGovernedLimitBytes = 1ULL << 20;
 
-  static engine::EngineConfig config(bool always, uint32_t residentTokens, GovernedHost &host, Pages pages = {}) {
-    engine::EngineConfig result = host.connect({});
+  static engine::EngineConfig config(bool always, uint32_t residentTokens, GovernedHost &host, Pages pages = {},
+                                     double resourceWait = engine::kResourceWaitTimeoutMilliseconds) {
+    engine::EngineConfig result = host.connect({.resourceWaitTimeoutMilliseconds = resourceWait});
     result.spill = {.capable = true,
                     .always = always,
                     .denseTokens = engine::KvCache::pageTokens,

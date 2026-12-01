@@ -2613,56 +2613,325 @@ void testTerminalAnchorWithoutKvIsNotCached() {
   }
 }
 
-// An unconstrained request's first token reaches the client when the prefill
-// selects it, before the first decode cycle that commits it; that cycle's
-// event leaves it out, and the usage counts what the client got, also when the
-// request is cancelled before that cycle.
-// A Background request behind attended work ages to Normal: beside a Normal
-// lane that decodes without end it waits, then starts once it has been in the
-// engine kBackgroundAgeMilliseconds (10 s). Strict priority held a run's step
-// for minutes. It still yields memory as Background: a Normal start refused
-// memory suspends it, not the Normal lane, and then runs.
-void testABackgroundRequestAgesToNormal() {
-  test::EngineHarness h({.pages = 512});
-  Executor &executor = h.model;
-  Events &events = h.events;
-  engine::Engine &engine = h.engine;
-  executor.decodeFinishes = false;
-  const auto submit = [&](uint64_t id, RequestPriority priority) {
+// A request that no command serves for 10 s while work of a higher priority
+// runs is scheduled one priority up, again after each 10 s more, until a
+// command commits its rows or a decode step for it (Scheduler::promoteStarved).
+// The engine below ticks every 100 ms and its commands end at the tick after
+// they start, so a request waits at most 10 s and a step: the tick that
+// promotes it, the command in flight then and its own, 400 ms here. Its
+// requests' 40-token prompts send their first token from their prefill, and
+// they decode without end, each decode step sending a token past those sent.
+constexpr double kStarvation = 10'000.0;
+constexpr double kStarvationStep = 400.0;
+
+struct Starving final {
+  // `lanes`: the lanes the engine runs.
+  explicit Starving(uint32_t lanes = model::ExecutionLimits::defaultLanes)
+      : h({.pages = 512, .shape = [lanes](Executor &shape) { shape.maximumLanes = shape.lanes = lanes; }}) {
+    h.model.decodeFinishes = false;
+    h.model.firstTokens = true;
+    h.model.decodeTokens = 2;
+  }
+  // A constrained request selects each token under a mask the test answers.
+  double submit(uint64_t id, RequestPriority priority, uint32_t output = 1'000'000, bool constrained = false) {
     auto value = request(id, std::vector<uint32_t>(40, static_cast<uint32_t>(id)));
     value.priority = priority;
-    value.maxNewTokens = 1'000'000;
+    value.maxNewTokens = output;
     value.deadlineMilliseconds = 1e9;
-    engine.submit(std::move(value));
-  };
-  // Ticks until done(), the clock 100 ms on after each.
-  const auto runFor = [&](double milliseconds, const std::function<bool()> &done) {
+    if (constrained)
+      value.constraint = ConstraintMode::TokenMask;
+    h.engine.submit(std::move(value));
+    return h.now();
+  }
+  // Ticks for `milliseconds` or until done(), the clock 100 ms on after each.
+  void runFor(double milliseconds, const std::function<bool()> &done = [] { return false; }) {
     for (const double end = h.now() + milliseconds; h.now() < end && !done();) {
       static_cast<void>(h.tick());
       h.advanceTo(h.now() + 100.0);
     }
-  };
-  submit(1, RequestPriority::Normal);
-  runFor(1'000.0, [&] { return events.outputs.contains(1); });
-  require(events.outputs.contains(1), "the Normal request did not decode");
-  submit(2, RequestPriority::Background);
-  const double submitted = h.now();
-  runFor(9'000.0, [&] { return events.outputs.contains(2); });
-  require(!events.outputs.contains(2), "the Background request ran beside the Normal lane before it aged");
-  runFor(2'000.0, [&] { return events.outputs.contains(2); });
-  require(events.outputs.contains(2) && h.now() - submitted >= 10'000.0,
-          "the Background request did not start once it had waited 10 s");
-  executor.beginGrowthBlocked = [&] { return executor.lastBeginId == 3 && executor.requests.at(2).resident; };
-  submit(3, RequestPriority::Normal);
-  runFor(1'000.0, [&] { return events.outputs.contains(3); });
-  require(events.outputs.contains(3) && engine.snapshot().prioritySuspensions == 1 &&
-              executor.resumedPrompts.size() == 1 && executor.resumedPrompts.front().front() == 2,
-          "a Normal start refused memory did not suspend the aged Background lane to run");
-  for (const uint64_t id : {1, 2, 3})
-    engine.cancel(id, 0.0);
-  h.runUntilIdle();
+  }
+  // When the request's tokens went out: its prefill's first one, then each
+  // decode step's.
+  [[nodiscard]] std::vector<double> &progress(uint64_t id) { return h.events.tokenTimes[id]; }
+  // The longest the request went without progress from `since` to now.
+  [[nodiscard]] double longestWait(uint64_t id, double since) {
+    double longest = 0.0;
+    for (const double at : progress(id))
+      if (at > since) {
+        longest = std::max(longest, at - since);
+        since = at;
+      }
+    return std::max(longest, h.now() - since);
+  }
+
+  test::EngineHarness h;
+};
+
+// A Normal request beside a Foreground lane that decodes without end, the
+// issue's steady attended traffic with lanes free: strict priority never
+// started it. It waits while it has not starved, then starts once it has
+// starved 10 s, and from then on makes progress at least every 10 s and a
+// step, a command a promotion, while the Foreground lane goes on decoding.
+void testNormalStarvationUnderForegroundIsBounded() {
+  Starving s;
+  s.submit(1, RequestPriority::Foreground);
+  s.runFor(1'000.0, [&] { return !s.progress(1).empty(); });
+  const double arrived = s.submit(2, RequestPriority::Normal);
+  s.runFor(45'000.0);
+  const std::vector<double> &progress = s.progress(2);
+  require(!progress.empty(), "the Normal request made no progress in 45 s beside a Foreground lane");
+  require(progress.front() - arrived >= kStarvation,
+          "the Normal request ran beside the Foreground lane after " +
+              std::to_string((progress.front() - arrived) / 1000.0) + " s, before it had starved 10 s");
+  const double longest = s.longestWait(2, arrived);
+  require(longest <= kStarvation + kStarvationStep && progress.size() >= 4,
+          "the Normal request went " + std::to_string(longest / 1000.0) + " s without progress beside a " +
+              "Foreground lane, past 10 s and a step, and made progress " + std::to_string(progress.size()) +
+              " times in 45 s");
+  require(s.h.longestDecodeGap(1) <= 2 * kStarvationStep,
+          "the Foreground lane waited " + std::to_string(s.h.longestDecodeGap(1)) + " ms for a starved request");
 }
 
+// A Background request that makes progress is not promoted: one that has
+// decoded for 12 s waits while a short Normal request runs, and a Background
+// request that arrives beside it starts at once. Promoted 10 s after its
+// arrival, as 1.7.2 to 1.7.4 did, it decoded beside the Normal request and
+// held the later Background request back for 10 s, as long background tasks
+// held each new one.
+void testAProgressingRequestIsNotPromoted() {
+  Starving s;
+  s.submit(1, RequestPriority::Background);
+  s.runFor(12'000.0);
+  require(s.progress(1).size() > 30, "the Background request did not decode alone");
+  s.submit(2, RequestPriority::Normal, 8);
+  s.runFor(5'000.0, [&] { return s.h.events.usage.contains(2); });
+  require(s.h.events.usage.contains(2), "the short Normal request did not end");
+  const double normalFrom = s.progress(2).front(), normalTo = s.progress(2).back();
+  require(std::ranges::none_of(s.progress(1), [&](double at) { return at > normalFrom && at <= normalTo; }),
+          "the Background request that made progress was promoted: it decoded beside the Normal request");
+  s.runFor(1'000.0);
+  const double arrived = s.submit(3, RequestPriority::Background);
+  s.runFor(5'000.0, [&] { return !s.progress(3).empty(); });
+  require(!s.progress(3).empty() && s.progress(3).front() - arrived <= kStarvationStep,
+          "a Background request waited " + std::to_string((s.h.now() - arrived) / 1000.0) +
+              " s to start beside a Background request that makes progress");
+  require(s.longestWait(1, normalTo) <= kStarvationStep,
+          "the Background requests did not decode together once the Normal request ended");
+}
+
+// A Background request beside a Foreground lane that decodes without end:
+// promoted once to Normal it still waits, so it is promoted again, to
+// Foreground, after 10 s more, and makes progress at least every 20 s and a
+// step. Promoted once, as 1.7.2 to 1.7.4 did, it never ran.
+void testAStarvedBackgroundRequestIsPromoted() {
+  Starving s;
+  s.submit(1, RequestPriority::Foreground);
+  s.runFor(1'000.0, [&] { return !s.progress(1).empty(); });
+  const double arrived = s.submit(2, RequestPriority::Background);
+  s.runFor(50'000.0);
+  const std::vector<double> &progress = s.progress(2);
+  require(!progress.empty(), "the Background request made no progress in 50 s beside a Foreground lane");
+  require(progress.front() - arrived >= 2 * kStarvation,
+          "the Background request ran beside the Foreground lane after " +
+              std::to_string((progress.front() - arrived) / 1000.0) + " s, before it had starved 20 s");
+  const double longest = s.longestWait(2, arrived);
+  require(longest <= 2 * kStarvation + kStarvationStep && progress.size() >= 2,
+          "the Background request went " + std::to_string(longest / 1000.0) + " s without progress beside a " +
+              "Foreground lane, past 20 s and a step, and made progress " + std::to_string(progress.size()) +
+              " times in 50 s");
+}
+
+// A Background request behind a Normal lane that decodes without end starts
+// once it has starved 10 s. Starved 10 s again it is scheduled as Normal, and
+// still yields its lane as Background: a Normal start refused memory then
+// suspends it, not the Normal lane, and runs.
+void testAStarvedRequestYieldsItsLaneAsItsOwnPriority() {
+  Starving s;
+  s.submit(1, RequestPriority::Normal);
+  s.runFor(1'000.0, [&] { return !s.progress(1).empty(); });
+  const double arrived = s.submit(2, RequestPriority::Background);
+  s.runFor(9'000.0, [&] { return !s.progress(2).empty(); });
+  require(s.progress(2).empty(), "the Background request ran beside the Normal lane before it starved 10 s");
+  s.runFor(2'000.0, [&] { return !s.progress(2).empty(); });
+  require(!s.progress(2).empty() && s.progress(2).front() - arrived <= kStarvation + kStarvationStep,
+          "the Background request did not start once it had starved 10 s");
+  const double served = s.progress(2).front();
+  s.runFor(served + kStarvation - s.h.now());
+  require(s.progress(2).size() == 1, "the Background request ran beside the Normal lane before it starved again");
+  Executor &executor = s.h.model;
+  executor.beginGrowthBlocked = [&] { return executor.lastBeginId == 3 && executor.requests.at(2).resident; };
+  s.submit(3, RequestPriority::Normal);
+  s.runFor(1'000.0, [&] { return !s.progress(3).empty() && !executor.resumedPrompts.empty(); });
+  require(!s.progress(3).empty() && s.h.engine.snapshot().prioritySuspensions == 1 &&
+              executor.resumedPrompts.size() == 1 && executor.resumedPrompts.front().front() == 2,
+          "a Normal start refused memory did not suspend the starved Background lane to run");
+  for (const uint64_t id : {1, 2, 3})
+    s.h.engine.cancel(id, 0.0);
+  s.h.runUntilIdle();
+}
+
+// A request starves only while work of a higher priority than the one it is
+// scheduled at runs: a Normal start refused memory for 12 s beside a Normal
+// lane waited among equals. Memory frees as a Foreground request arrives, and
+// the start waits behind the Foreground work until it has starved 10 s behind
+// it. Its clock ran from its first tick on rc/1.7.5, so the first tick of the
+// Foreground work promoted it and it started beside that work at once.
+void testAWaitAmongEqualsIsNotStarvation() {
+  Starving s;
+  Executor &executor = s.h.model;
+  bool refused = true;
+  executor.beginGrowthBlocked = [&] { return refused && executor.lastBeginId == 2; };
+  s.submit(1, RequestPriority::Normal);
+  s.runFor(1'000.0, [&] { return !s.progress(1).empty(); });
+  s.submit(2, RequestPriority::Normal);
+  s.runFor(12'000.0);
+  require(s.progress(2).empty() && s.h.engine.resourceWaitSnapshot(s.h.now()).memory == 1,
+          "the Normal start did not wait for memory beside the Normal lane");
+  refused = false;
+  const double arrived = s.submit(3, RequestPriority::Foreground);
+  s.runFor(kStarvation + 2 * kStarvationStep, [&] { return !s.progress(2).empty(); });
+  require(!s.progress(2).empty(), "the Normal start did not start once it had starved 10 s behind Foreground work");
+  require(s.progress(2).front() - arrived >= kStarvation,
+          "the Normal start that had waited 12 s among equals started " +
+              std::to_string((s.progress(2).front() - arrived) / 1000.0) +
+              " s after a Foreground request arrived, before it had starved 10 s behind its work");
+}
+
+// Work above a starved request is in service while it waits for its token
+// mask too: a Normal request waits for the one lane behind constrained
+// Foreground requests, each of which waits 1 s for the mask of its first
+// token, the next arriving as one ends. Counting those waits, and losing
+// nothing in the tick between two requests, it is promoted once it has
+// starved 10 s and starts as the request holding the lane ends. A count that
+// ran only while Foreground work prefilled or decoded, begun again at every
+// tick without it, never reached 10 s here, and the request never started.
+void testAStarvedRequestCountsTheMaskWaitsAboveIt() {
+  constexpr double kMaskWait = 1'000.0;
+  Starving s(1);
+  Events &events = s.h.events;
+  uint64_t next = 10;
+  s.submit(next, RequestPriority::Foreground, 2, true);
+  const double arrived = s.submit(1, RequestPriority::Normal);
+  // Each request's first mask is answered 1 s after it asks, its later ones
+  // at once.
+  const std::array<uint32_t, 1> mask{1};
+  std::vector<std::pair<double, uint64_t>> due;
+  size_t asked = 0;
+  double longest = 0.0, started = arrived;
+  for (const double end = arrived + 30'000.0; s.h.now() < end && s.progress(1).empty();) {
+    static_cast<void>(s.h.tick());
+    for (; asked < events.maskRequests.size(); ++asked)
+      due.emplace_back(s.h.now() + (events.maskRequests[asked].second.empty() ? kMaskWait : 0.0),
+                       events.maskRequests[asked].first);
+    std::erase_if(due, [&](const std::pair<double, uint64_t> &answer) {
+      if (answer.first > s.h.now())
+        return false;
+      s.h.engine.provideMask(answer.second, mask, {});
+      return true;
+    });
+    if (events.usage.contains(next)) {
+      longest = std::max(longest, s.h.now() - started);
+      started = s.submit(++next, RequestPriority::Foreground, 2, true);
+    }
+    s.h.advanceTo(s.h.now() + 100.0);
+  }
+  require(!s.progress(1).empty(), "the Normal request did not start in 30 s behind constrained Foreground requests");
+  // It starts within 10 s, the tick after each request that ended, the
+  // request holding the lane and its own start.
+  const double waited = s.progress(1).front() - arrived;
+  require(waited >= kStarvation && waited <= kStarvation + 100.0 * double(next - 10) + longest + kStarvationStep &&
+              next > 12,
+          "the Normal request behind constrained Foreground requests of up to " + std::to_string(longest) +
+              " ms started after " + std::to_string(waited / 1000.0) +
+              " s, not once it had starved 10 s and the request holding the lane ended");
+}
+
+// The tick between two requests above a starved one, which finds none of
+// them in service, costs it nothing: a Normal lane beside Foreground
+// requests of 4 s each, the next arriving as one ends, decodes again once it
+// has starved 10 s and a step. A count begun again at each such tick never
+// reached 10 s here, and the lane never decoded again.
+void testBackToBackRequestsAboveStillPromoteAStarvedOne() {
+  Starving s;
+  s.submit(1, RequestPriority::Normal);
+  s.runFor(1'000.0, [&] { return !s.progress(1).empty(); });
+  uint64_t next = 10;
+  const double from = s.submit(next, RequestPriority::Foreground, 40);
+  const size_t decoded = s.progress(1).size();
+  for (const double end = from + 30'000.0; s.h.now() < end && s.progress(1).size() == decoded;) {
+    static_cast<void>(s.h.tick());
+    if (s.h.events.usage.contains(next))
+      s.submit(++next, RequestPriority::Foreground, 40);
+    s.h.advanceTo(s.h.now() + 100.0);
+  }
+  require(s.progress(1).size() > decoded, "the Normal lane did not decode in 30 s beside back-to-back Foreground "
+                                          "requests");
+  // It decodes within 10 s, the tick after each request that ended and a
+  // step.
+  const double waited = s.progress(1)[decoded] - from;
+  require(waited >= kStarvation && waited <= kStarvation + 100.0 * double(next - 10) + kStarvationStep && next > 11,
+          "the Normal lane beside back-to-back Foreground requests decoded again after " +
+              std::to_string(waited / 1000.0) + " s, not once it had starved 10 s and a step");
+}
+
+// While every lane is resident, each start the scheduler wants that waits for
+// a lane takes one from a resident below its own priority if there is one,
+// whatever starts it orders before it. Beside a Foreground lane and three
+// Normal ones a Background start promoted to Foreground leads, with no lane
+// below its own priority to take, and a Foreground start behind it takes a
+// Normal lane in its first pass. On rc/1.7.5 only the first start that waited
+// for a lane sought one, and the Foreground start waited for a lane to end.
+void testAStartBehindAPromotedOneTakesALaneBelowIt() {
+  Starving s;
+  for (uint64_t id = 2; id <= 4; ++id)
+    s.submit(id, RequestPriority::Normal);
+  s.runFor(1'000.0, [&] { return !s.progress(2).empty() && !s.progress(3).empty() && !s.progress(4).empty(); });
+  s.submit(1, RequestPriority::Foreground);
+  s.runFor(1'000.0, [&] { return !s.progress(1).empty(); });
+  s.submit(5, RequestPriority::Background);
+  s.runFor(2 * kStarvation + kStarvationStep);
+  require(s.progress(5).empty() && s.h.engine.resourceWaitSnapshot(s.h.now()).concurrency == 1 &&
+              s.h.engine.snapshot().prioritySuspensions == 0,
+          "the Background start promoted to Foreground did not wait for a lane");
+  const double arrived = s.submit(6, RequestPriority::Foreground);
+  s.runFor(kStarvationStep, [&] { return !s.progress(6).empty(); });
+  const std::vector<uint64_t> &suspended = s.h.model.suspendedIds;
+  require(!s.progress(6).empty() && suspended.size() == 1 && suspended.front() != 1 && s.progress(5).empty(),
+          "a Foreground start behind a promoted Background start waiting for a lane did not take a Normal "
+          "lane at once: " +
+              (s.progress(6).empty() ? "no progress in " + std::to_string(s.h.now() - arrived) + " ms"
+                                     : std::to_string(suspended.size()) + " lanes suspended"));
+}
+
+// A start refused memory holds back only the starts after it whose own
+// priority is not above its own: a Background start promoted to Foreground
+// beside a Foreground lane and refused memory leaves a Foreground start behind
+// it to start at once. On rc/1.7.5 it held back every start after it, here for
+// as long as it stood refused, its wait's limit restarting while the
+// Foreground lane worked.
+void testARefusedPromotedStartHoldsBackNoStartAboveIt() {
+  Starving s;
+  Executor &executor = s.h.model;
+  executor.beginGrowthBlocked = [&] { return executor.lastBeginId == 2; };
+  s.submit(1, RequestPriority::Foreground);
+  s.runFor(1'000.0, [&] { return !s.progress(1).empty(); });
+  s.submit(2, RequestPriority::Background);
+  s.runFor(2 * kStarvation + kStarvationStep);
+  require(s.progress(2).empty() && s.h.engine.resourceWaitSnapshot(s.h.now()).memory == 1,
+          "the Background start promoted to Foreground was not refused memory");
+  const double arrived = s.submit(3, RequestPriority::Foreground);
+  s.runFor(1'000.0, [&] { return !s.progress(3).empty(); });
+  require(!s.progress(3).empty() && s.progress(3).front() - arrived <= kStarvationStep && s.progress(2).empty(),
+          "a Foreground start waited behind a promoted Background start refused memory: " +
+              (s.progress(3).empty() ? std::string("no progress in 1 s")
+                                     : "its first token after " + std::to_string(s.progress(3).front() - arrived) +
+                                           " ms"));
+}
+
+// An unconstrained request's first token reaches the client when the prefill
+// selects it, before the first decode cycle that commits it; that cycle's
+// event leaves it out, and the usage counts what the client got, also when the
+// request is cancelled before that cycle.
 void testFirstTokenIsSentAtPrefill() {
   for (const bool cancel : {false, true}) {
     test::EngineHarness h({.pages = 8, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
@@ -3252,7 +3521,15 @@ std::span<const test::TestCase> requestsTests() {
       {"testTerminalAnchorWithoutKvIsNotCached", testTerminalAnchorWithoutKvIsNotCached},
       {"testPrefillCanCompleteTheRequest", testPrefillCanCompleteTheRequest},
       {"testFirstTokenIsSentAtPrefill", testFirstTokenIsSentAtPrefill},
-      {"testABackgroundRequestAgesToNormal", testABackgroundRequestAgesToNormal},
+      {"testNormalStarvationUnderForegroundIsBounded", testNormalStarvationUnderForegroundIsBounded},
+      {"testAProgressingRequestIsNotPromoted", testAProgressingRequestIsNotPromoted},
+      {"testAStarvedBackgroundRequestIsPromoted", testAStarvedBackgroundRequestIsPromoted},
+      {"testAStarvedRequestYieldsItsLaneAsItsOwnPriority", testAStarvedRequestYieldsItsLaneAsItsOwnPriority},
+      {"testAWaitAmongEqualsIsNotStarvation", testAWaitAmongEqualsIsNotStarvation},
+      {"testAStarvedRequestCountsTheMaskWaitsAboveIt", testAStarvedRequestCountsTheMaskWaitsAboveIt},
+      {"testBackToBackRequestsAboveStillPromoteAStarvedOne", testBackToBackRequestsAboveStillPromoteAStarvedOne},
+      {"testAStartBehindAPromotedOneTakesALaneBelowIt", testAStartBehindAPromotedOneTakesALaneBelowIt},
+      {"testARefusedPromotedStartHoldsBackNoStartAboveIt", testARefusedPromotedStartHoldsBackNoStartAboveIt},
       {"testFirstTokenSentBeforeASuspensionIsNotSentAgain", testFirstTokenSentBeforeASuspensionIsNotSentAgain},
       {"testResumedLaneClearsThePagesPastItsRestoredChain", testResumedLaneClearsThePagesPastItsRestoredChain},
       {"testReplayFindsItsOwnBlocks", testReplayFindsItsOwnBlocks},

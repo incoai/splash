@@ -352,6 +352,15 @@ def canonical_input(items):
 CUSTOM_TOOL = None
 CUSTOM_INPUT = "input"
 
+# The tools OpenAI's servers run for a response, by type, dated versions too
+# (web_search_preview_2025_03_11). A request offering one is refused as any
+# tool but a function or a custom one is, and the refusal says why: Splash
+# runs no tool itself, and the client can offer a function it runs instead.
+HOSTED_TOOL = re.compile(
+    r"(web_search(_preview)?|file_search|code_interpreter|image_generation|mcp)"
+    r"(_\d{4}_\d{2}_\d{2})?"
+)
+
 
 def _namespace_alias(namespace, name):
     """The name a namespace's function goes by in the prompt and its calls,
@@ -446,9 +455,14 @@ def to_chat_tools(tools):
             continue
         if not isinstance(tool, dict) or tool.get("type") != "function":
             kind = tool.get("type") if isinstance(tool, dict) else type(tool).__name__
-            raise APIError(
-                400, f"only function and custom tools are supported, not {kind!r}"
-            )
+            refusal = f"only function and custom tools are supported, not {kind!r}"
+            if isinstance(kind, str) and HOSTED_TOOL.fullmatch(kind):
+                refusal += (
+                    f": OpenAI's servers run {kind!r} tools, and Splash runs no "
+                    "tool itself; offer it as a function tool your client "
+                    "runs, or leave it out"
+                )
+            raise APIError(400, refusal)
         output.append(_response_function(tool))
     return output or None, namespaces
 

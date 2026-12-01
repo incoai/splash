@@ -122,6 +122,9 @@ struct RuntimeResourcesConfig {
   // (--max-cache-disk-writes, model::DiskBudget::setWriteBudget); zero for
   // none, when every write passes.
   uint64_t cacheDiskWritesPerDay = 0;
+  // How far apart sparse history writes a conversation's earlier turns
+  // (--cache-history-spacing, Cache::sparseHistory).
+  uint32_t cacheHistorySpacingTokens = Cache::kSparseHistoryTokens;
   // Where persistent caches live, one directory per persistentCacheNamespace():
   // every start removes those nobody used for two weeks. Empty for none.
   std::filesystem::path cacheRoot;

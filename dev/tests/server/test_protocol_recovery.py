@@ -43,7 +43,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
             with self.subTest(
                 display=display, thinking_type=thinking_type, stream=stream
             ):
-                harness = self.harness(FakeRuntime(Plan([[1], [2], [3]])))
+                harness = self.harness(FakeRuntime(Plan([[1], [26], [27]])))
                 status, _, payload = harness.request(
                     "POST",
                     "/v1/messages",
@@ -115,7 +115,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
     def test_null_thinking_display_keeps_default_reasoning(self):
         for thinking_type, stream in product(("enabled", "adaptive"), (False, True)):
             with self.subTest(thinking_type=thinking_type, stream=stream):
-                harness = self.harness(FakeRuntime(Plan([[1], [2], [3]])))
+                harness = self.harness(FakeRuntime(Plan([[1], [26], [27]])))
                 status, _, payload = harness.request(
                     "POST",
                     "/v1/messages",
@@ -130,7 +130,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
 
     def test_chat_body_cannot_set_thinking_display(self):
         # Only Messages hides reasoning, through its thinking.display.
-        harness = self.harness(FakeRuntime(Plan([[1], [2], [3]])))
+        harness = self.harness(FakeRuntime(Plan([[1], [26], [27]])))
         body = request_body(thinking_display="omitted")
         status, _, payload = harness.request("POST", "/v1/chat/completions", body)
         self.assertEqual(status, 200, payload)

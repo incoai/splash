@@ -505,12 +505,15 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
   config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
                       rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
-  // A decode step of more rows than an 8-row tile holds, up to a verify block
-  // (MOE_NARROW_ROWS), runs 16-row tiles: an expert takes at most one route a
-  // row, so each expert's routes are one tile and its weights are read once,
-  // where 8-row tiles read them again for each further 8 routes (a block's
-  // rows route alike).
-  config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= MOE_NARROW_ROWS
+  // A step of at most the device's narrow rows reads its rows in place
+  // (MoeCalibration::narrowRows, MoePlan::narrow), and a decode step of more
+  // rows than an 8-row tile holds, up to them (a verify block on Apple10 and
+  // Apple11), runs 16-row tiles: an expert takes at most one route a row, so
+  // each expert's routes are one tile and its weights are read once, where
+  // 8-row tiles read them again for each further 8 routes (a block's rows
+  // route alike).
+  config.narrowRows = calibration.moe.narrowRows;
+  config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
                       : routes <= shape.experts ? MoeExpertTile::M8
                       : step == StepKind::Prefill && !config.int8Passes &&
