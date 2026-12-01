@@ -1322,10 +1322,14 @@ void Engine::suspendLane(Request &active, uint64_t workEnd, metal::AllocationFai
   }
   // A decoding lane holds an anchor unless its first mask has yet to select
   // one; a lane in prefill holds what it held when its replay began.
-  if (scheduler_.phase(active.request.id) == Phase::Decode)
+  const Phase phase = scheduler_.phase(active.request.id);
+  if (phase == Phase::Decode)
     active.suspendedWithAnchor =
         scheduler_.decodeStage(active.request.id) == DecodeStage::Regular;
   active.replayCountEnd = std::max(active.replayCountEnd, static_cast<uint32_t>(completedTokens(active)));
+  ++active.timing.suspensions;
+  if (phase != Phase::Prefill)
+    ++active.timing.decodeSuspensions;
   vacateLane(active, true);
   active.resumeKvTargetTokens = workEnd;
   active.replayTokens = static_cast<uint32_t>(active.exactTokens.size());

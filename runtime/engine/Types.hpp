@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace splash::engine {
@@ -98,6 +99,32 @@ struct EngineRequest final {
             flags,        thinkingBudget ? &*thinkingBudget : nullptr};
   }
 };
+
+// One request's engine work, accumulated while it runs and handed to
+// EngineEventSink::completed. Fixed size and trivially copyable: the engine
+// adds into it per command without allocating. Drafted and accepted tokens are
+// the request's SpeculativeCounts.
+struct EngineRequestTiming final {
+  // Cached depth the first admission restored; 0 for a cold request.
+  uint32_t prefillStartTokens = 0;
+  // Prefill rows computed for this request, replayed rows included.
+  uint32_t prefilledTokens = 0;
+  // The full wall of every prefill / decode command the lane rode in, each
+  // pass of a command in passes included, not a per-lane share of it.
+  uint64_t prefillWallMicros = 0;
+  uint64_t decodeWallMicros = 0;
+  // Decode commands the lane rode in.
+  uint32_t decodeSteps = 0;
+  // Suspensions, for memory or a higher priority, and those taken in the
+  // Decode or WaitingMask phase.
+  uint32_t suspensions = 0;
+  uint32_t decodeSuspensions = 0;
+  // Prefill rows that recomputed tokens processed before a suspension.
+  uint32_t replayTokens = 0;
+
+  bool operator==(const EngineRequestTiming &) const = default;
+};
+static_assert(std::is_trivially_copyable_v<EngineRequestTiming>);
 
 // How a request ends other than by its own output: decided by the engine,
 // reported by the protocol adapter from this one table. Cancelled and Stopped
@@ -250,7 +277,8 @@ public:
                          uint32_t promptTokens, uint32_t completionTokens,
                          uint32_t deduplicatedTokens,
                          std::span<const float> optionLogits,
-                         const SpeculativeCounts &speculation) = 0;
+                         const SpeculativeCounts &speculation,
+                         const EngineRequestTiming &timing) = 0;
   // retryAfterSeconds: for a retryable outcome, when a retry may succeed;
   // 0 for at once. capacity: for a request that cannot fit even alone, what
   // it lacked and what fits.

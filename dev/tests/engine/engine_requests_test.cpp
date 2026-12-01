@@ -3423,6 +3423,67 @@ void testStopInFlightFinishesAfterTheCommand() {
           "an in-flight stop did not finish as Stop after its command");
 }
 
+// Every command reports this wall, so a request's timing record can be
+// checked against the commands it rode in.
+constexpr double kTimingWallMilliseconds = 2.5;
+constexpr uint64_t kTimingWallMicros = 2500;
+
+void reportTimingWall(test::EngineHarness &h) {
+  h.model.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
+    return test::CommandTimes{.wallMilliseconds = kTimingWallMilliseconds};
+  };
+}
+
+// The commands of `kind` that ran request `id`.
+uint64_t commandsOf(const test::EngineHarness &h, WorkKind kind, uint64_t id) {
+  return static_cast<uint64_t>(std::ranges::count_if(h.commands(), [&](const test::EngineHarness::Command &command) {
+    return command.kind == kind && std::ranges::find(command.lanes, id) != command.lanes.end();
+  }));
+}
+
+// A cold request's Done carries what its lane did: a prefill of its whole
+// prompt from depth 0, no suspension or replay, and the full wall of every
+// prefill and decode command it rode in.
+void testRequestTimingRecordsItsWork() {
+  test::EngineHarness h;
+  reportTimingWall(h);
+  h.model.decodeFinishes = false;
+  EngineRequest cold = h.request(1, std::vector<uint32_t>(100, 9));
+  cold.maxNewTokens = 4;
+  h.engine.submit(cold);
+  h.runUntilIdle(1000);
+
+  const EngineRequestTiming &timing = h.events.timings.at(1);
+  require(timing.prefillStartTokens == 0 && timing.prefilledTokens == 100 && timing.suspensions == 0 &&
+              timing.decodeSuspensions == 0 && timing.replayTokens == 0,
+          "a cold request's timing record does not match its work");
+  const uint64_t decodes = commandsOf(h, WorkKind::Decode, 1);
+  require(decodes > 0 && timing.decodeSteps == decodes && timing.decodeWallMicros == decodes * kTimingWallMicros,
+          "a cold request's record did not charge each decode command's full wall");
+  const uint64_t prefills = commandsOf(h, WorkKind::Prefill, 1);
+  require(prefills > 0 && timing.prefillWallMicros == prefills * kTimingWallMicros,
+          "a cold request's record did not charge each prefill command's full wall");
+}
+
+// A request that restores a cached prefix records the depth its admission
+// restored and prefills only the rest of its prompt.
+void testCacheHitRequestRecordsItsStartDepth() {
+  test::EngineHarness h;
+  std::vector<uint32_t> prompt(300, 9);
+  h.engine.submit(h.request(1, prompt));
+  h.runUntilIdle(1000);
+  prompt.insert(prompt.end(), 20, 10);
+  h.engine.submit(h.request(2, prompt));
+  h.runUntilIdle(1000);
+
+  const uint32_t restored = h.events.starts.back();
+  const EngineRequestTiming &timing = h.events.timings.at(2);
+  require(restored > 0 && h.events.timings.at(1).prefillStartTokens == 0,
+          "the resend did not restore the first request's prefix");
+  require(timing.prefillStartTokens == restored && timing.prefilledTokens == prompt.size() - restored,
+          "a cache hit's record miscounted its start depth or prefill rows");
+}
+
 } // namespace
 
 std::span<const test::TestCase> requestsTests() {
@@ -3541,6 +3602,8 @@ std::span<const test::TestCase> requestsTests() {
       {"testNonFiniteStepAfterCancellationInvalidatesTheState", testNonFiniteStepAfterCancellationInvalidatesTheState},
       {"testStopFinishesARequestAsStopped", testStopFinishesARequestAsStopped},
       {"testStopInFlightFinishesAfterTheCommand", testStopInFlightFinishesAfterTheCommand},
+      {"testRequestTimingRecordsItsWork", testRequestTimingRecordsItsWork},
+      {"testCacheHitRequestRecordsItsStartDepth", testCacheHitRequestRecordsItsStartDepth},
   };
   return kTests;
 }

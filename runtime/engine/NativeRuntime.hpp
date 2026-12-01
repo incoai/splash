@@ -173,7 +173,8 @@ private:
                  uint32_t promptTokens, uint32_t completionTokens,
                  uint32_t deduplicatedTokens,
                  std::span<const float> optionLogits,
-                 const SpeculativeCounts &speculation) override;
+                 const SpeculativeCounts &speculation,
+                 const EngineRequestTiming &timing) override;
   void failed(uint64_t requestId, LaneOutcome outcome,
               std::string message, uint32_t retryAfterSeconds,
               CapacityShortfall capacity) override;
