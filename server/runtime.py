@@ -1159,10 +1159,14 @@ class MultiplexedRuntime:
                 with self._state_lock:
                     current = generation == self._generation
                     terminal = self._terminal_error if current else None
+                    process = self._process if current else None
+                    # The engine is gone: its pipe broke or its process exited.
+                    gone = process is not None and (
+                        isinstance(error, BrokenPipeError) or process.poll() is not None
+                    )
                     if (
-                        current
+                        gone
                         and terminal is None
-                        and isinstance(error, BrokenPipeError)
                         and threading.current_thread() is not self._reader_thread
                     ):
                         reader_fails = self._generation_failed
@@ -1184,16 +1188,20 @@ class MultiplexedRuntime:
             # wrote before: the requests it started. That reader fails the
             # generation at the end of the output with all of them
             # (supervision.Quarantine), so this write waits for it, unfenced:
-            # a broken pipe takes no other writer's frame. Its event callbacks
-            # may write, so never under the write lock.
-            reader_fails.wait(self._thresholds.stop_grace)
+            # a gone engine takes no other writer's frame. Its event callbacks
+            # may write, so never under the write lock. A caller whose deadline
+            # comes first raises what the write met and leaves the generation
+            # to the reader; a write that waited the whole stop grace fails it.
+            grace = time.monotonic() + self._thresholds.stop_grace
+            until = grace if deadline is None else min(deadline, grace)
+            reader_fails.wait(max(0.0, until - time.monotonic()))
             with self._state_lock:
                 terminal = (
                     self._terminal_error if generation == self._generation else None
                 )
             if terminal is not None:
                 failure = terminal.restate()
-            else:
+            elif until == grace:
                 finish_failure = self._begin_generation_failure(generation, failure)
         if finish_failure:
             finish_failure()

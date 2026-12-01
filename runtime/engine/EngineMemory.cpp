@@ -179,8 +179,8 @@ Engine::LaneDemand Engine::laneDemand() const {
 std::optional<RequestPriority> Engine::highestLanePriority() const {
   std::optional<RequestPriority> highest;
   for (const auto &[_, active] : requests_)
-    if (active.lane && !active.finalized && (!highest || yieldsAs(active) < *highest))
-      highest = yieldsAs(active);
+    if (active.lane && !active.finalized && (!highest || active.request.priority < *highest))
+      highest = active.request.priority;
   return highest;
 }
 
@@ -443,7 +443,7 @@ void Engine::waitForResources(Request &active, double now, const Denial &denial)
   const std::optional<RequestPriority> highest = highestLanePriority();
   if (!scheduler_.suspended(active.request.id) && !denial.pending && !denial.diskQuota &&
       (!denial.projection || (highest && *highest > active.request.priority)))
-    static_cast<void>(preemptBelow(yieldsAs(active), now));
+    static_cast<void>(preemptBelow(active.request.priority, now));
 }
 
 bool Engine::competesForQuota(const Request &active) const {
@@ -898,16 +898,12 @@ void Engine::ClaimHandle::reset() noexcept {
   id = {};
 }
 
-RequestPriority Engine::yieldsAs(const Request &active) noexcept {
-  return active.backgroundSince ? RequestPriority::Background : active.request.priority;
-}
-
 ClaimRank Engine::rankOf(const Request &active) const {
   const Phase phase = scheduler_.phase(active.request.id);
   const uint64_t order = scheduler_.submissionOrder(active.request.id);
   const uint64_t earliness = std::numeric_limits<uint64_t>::max() - order;
   return {.priority = static_cast<uint8_t>(static_cast<uint8_t>(RequestPriority::Background) -
-                                           static_cast<uint8_t>(yieldsAs(active))),
+                                           static_cast<uint8_t>(active.request.priority)),
           // Once a request has waited for memory, it and those submitted
           // before it are served in arrival order, and none of them yields to
           // one submitted later: a request yields only to work ahead of it,
@@ -964,7 +960,7 @@ uint64_t Engine::kvCapacity(uint64_t requestId) const {
 bool Engine::preemptBelow(RequestPriority priority, double now) {
   // The lane that yields first has the lowest priority of all residents.
   Request *const victim = laneToYield();
-  if (!victim || yieldsAs(*victim) <= priority)
+  if (!victim || victim->request.priority <= priority)
     return false;
   if (yieldsEndedLanes(*victim))
     return true;
@@ -973,14 +969,6 @@ bool Engine::preemptBelow(RequestPriority priority, double now) {
   // would (Scheduler::yieldsTo).
   suspendLane(*victim, kvCapacity(victim->request.id), metal::AllocationFailure::None,
               StateFailure::ConcurrencyLimit, now);
-  // An aged Background lane runs as Normal, so once suspended it would be
-  // admitted again at once and decode beside the start it gave way to. It
-  // goes back to Background and ages from now (age).
-  if (victim->backgroundSince && victim->request.priority != RequestPriority::Background) {
-    victim->request.priority = RequestPriority::Background;
-    victim->backgroundSince = now;
-    scheduler_.setPriority(victim->request.id, RequestPriority::Background);
-  }
   // What the lane held is free: an earlier failure may fit now.
   allocationFailed_ = false;
   ++counters_.prioritySuspensions;

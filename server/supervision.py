@@ -172,8 +172,7 @@ class RestartPolicy:
     failure, nor at the CRASH_LOOP_FAILURES-th short-lived failure in a row.
     A start that failed for want of memory (MEMORY_START_FAILURES) backs off
     as any, and is relaunched for as long as it fails, but neither adds to
-    the failures in a row nor clears them, and nor does an uncounted failure
-    (one whose engine served only re-runs, which cannot loop)."""
+    the failures in a row nor clears them."""
 
     def __init__(self):
         self.thresholds = THRESHOLDS
@@ -184,16 +183,14 @@ class RestartPolicy:
         # cause.
         self.short_lived_failures = 0
 
-    def after(self, failure: EngineFailure, counted: bool = True) -> float | None:
+    def after(self, failure: EngineFailure) -> float | None:
         """Seconds until the relaunch `failure` owes; None for none."""
         if permanent(failure):
             return None
         if failure.served_seconds >= self.thresholds.short_lived:
             self.streak = 0
             self.short_lived_failures = 0
-        elif counted and (
-            failure.start is None or failure.start.kind not in MEMORY_START_FAILURES
-        ):
+        elif failure.start is None or failure.start.kind not in MEMORY_START_FAILURES:
             self.short_lived_failures += 1
             if self.short_lived_failures == CRASH_LOOP_FAILURES:
                 return None
@@ -213,8 +210,9 @@ class RestartPolicy:
 # one that caused them, so with several lanes a refusal can fall on a request
 # that did nothing, whose retries (the same request but for what its
 # fingerprint leaves out) would fail until the server restarts. Let back, a
-# request that does fail the engine costs at most two failures an hour: one
-# while still a suspect, two once a later failure has replaced the suspects.
+# request that does fail the engine costs at most three failures an hour: one
+# while still a suspect, three once a later failure has replaced the suspects
+# (its run, its re-run, whose failure is not counted, and its client's next).
 QUARANTINE_SECONDS = 3600.0
 
 

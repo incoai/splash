@@ -154,7 +154,8 @@ struct ServeSettingsTests {
         let off = ServeSettings(values: ["--max-cache-disk": "0", "--language-only": "true", "--disable-ane": "true"])
         let ssd = "Needs the SSD cache (SSD Cache Size not Off)."
         #expect(LaunchOption.all.filter { !$0.applies(off) }.map { [$0.flag, $0.lacks(off)] } == [
-            ["--sparse-kv-memory", ssd], ["--max-cache-disk-writes", ssd], ["--persistent-cache", ssd],
+            ["--sparse-kv-memory", ssd], ["--max-cache-disk-writes", ssd], ["--cache-history-spacing", ssd],
+            ["--persistent-cache", ssd],
             ["--cache-dir", "Needs Keep after stopping on. \(ssd)"],
             ["--announce-served-name", "Needs a served model name."],
             ["--max-image-pixels", "Needs the model’s vision (Text only off)."],
@@ -233,6 +234,17 @@ struct ServeSettingsTests {
         let source = try String(contentsOf: options, encoding: .utf8)
         let bound = try #require(source.firstMatch(of: /(?m)^MAX_YARN_CONTEXT_TOKENS = ([\d_]+)$/))
         #expect(Int(bound.1.replacing("_", with: "")) == ContextLength.ceiling)
+    }
+
+    /// The app's Earlier turns starts at, and takes no spacing below, those of `splash serve`:
+    /// DEFAULT_CACHE_HISTORY_SPACING and MIN_CACHE_HISTORY_SPACING.
+    @Test func theAppTakesTheHistorySpacingSplashServeTakes() throws {
+        let options = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../server/serve_options.py")
+        let source = try String(contentsOf: options, encoding: .utf8)
+        let standard = try #require(source.firstMatch(of: /(?m)^DEFAULT_CACHE_HISTORY_SPACING = (\d+)$/))
+        let floor = try #require(source.firstMatch(of: /(?m)^MIN_CACHE_HISTORY_SPACING = (\d+)$/))
+        #expect(Int(standard.1) == HistorySpacing.standard)
+        #expect(Int(floor.1) == HistorySpacing.floor)
     }
 
     /// Restore Defaults acts on the options the card shows the model picked; the values kept for
@@ -958,7 +970,7 @@ struct ServerTests {
     @Test func readsTheRequestLinesTheServerWrites() throws {
         let golden = try String(contentsOf: ServerTests.goldens.appending(path: "server/log_lines_golden.txt"), encoding: .utf8)
         let lines = golden.split(separator: "\n").map(String.init).filter { !$0.hasPrefix("#") }
-        try #require(lines.count == 5)
+        try #require(lines.count == 6)
         let started = try #require(RequestEntry(lines[0]))
         #expect(started.outcome == .started && started.request == 7 && (started.input, started.cached) == (4096, 1024))
         let done = try #require(RequestEntry(lines[1]))
@@ -970,6 +982,8 @@ struct ServerTests {
         #expect(failed.outcome == .error && failed.request == 9 && failed.message == "runtime_unavailable")
         let refused = try #require(RequestEntry(lines[4]))
         #expect(refused.outcome == .error && refused.request == nil && refused.message == "invalid_request_error")
+        let retried = try #require(RequestEntry(lines[5]))
+        #expect(retried.outcome == .retried && retried.request == 10)
     }
 
     /// The goldens the server's tests write, as the app reads them.
@@ -1910,6 +1924,22 @@ struct ChatTests {
         #expect(state.blocker != nil)
         state.chats.flush()
         #expect(try String(contentsOf: file, encoding: .utf8) == old)
+    }
+
+    /// A data folder the runtime refuses, a relative SPLASH_DATA_DIR, which moves with each
+    /// program's working directory, stops the launch and says so, as every program of the runtime
+    /// would refuse to start; the chats stay as they are.
+    @MainActor @Test func aDataFolderTheRuntimeRefusesBlocksTheLaunch() async throws {
+        let fake = try FakeRuntime("splash-data-folder", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        defer { unsetenv("SPLASH_DATA_DIR") }
+        setenv("SPLASH_DATA_DIR", "splash-data", 1)
+        let state = fake.state()
+        defer { state.quit() }
+        await state.launch()
+        #expect(state.blocker?.title == "Splash Can’t Use Its Data Folder")
+        #expect(state.blocker?.message.hasPrefix("SPLASH_DATA_DIR must be an absolute path, not “splash-data”.") == true)
+        #expect(state.installed.isEmpty && !state.server.running)
     }
 
     @MainActor @Test func keepsConversationsInTheirFolder() async throws {

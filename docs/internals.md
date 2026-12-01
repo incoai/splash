@@ -805,7 +805,8 @@ The rules:
    from `minimumRows` rows and a grid of its tiles of at least half the class's
    half tiles per core for BF16 values, F32 values or a quantized format's rows.
 4. *MoE.* Every GPU runs the experts on the staged tile: a decode step of
-   9 to 16 rows (a verify block) on 16-row tiles, where an expert takes at
+   9 rows to `ops::MoeCalibration::narrowRows` (16 on Apple10 and Apple11, a
+   verify block; 8 on Apple9, so none) on 16-row tiles, where an expert takes at
    most one route a row, so its routes are one tile and its weights are read
    once (8-row tiles read them again past each 8 routes, and a block's rows
    route alike); otherwise on 8-row tiles while a step's routes average at
@@ -1161,15 +1162,18 @@ unsuffixed instances. The grouping packs the tiles' rows, a grouped row per rout
 the tile before it's (`MoeTileDescriptor::first_row`): a tile's 8-, 16-, 32- or 64-row matmul reads past
 its live rows into the next tile's, or past the last tile into the `tileRows - 1` rows the scratch
 holds past the routes', and stores its live rows alone. The gather copies each grouped row's input
-there for the gate/up pass, but a narrow step's, of at most `MOE_NARROW_ROWS` (16) rows, a verify
-block (`ops::MoePlan::narrow`): its gate/up pass reads the step's rows in place, a column tile each
-route's row through the grouped routes, a staged tile all of the step's rows in one 8- or 16-row
-matmul (`MoePlan::inputRows`), whose routes' rows it stores; a row's sums are the same bits on every
-tile's matmul, so a narrow step runs no gather: one dependent dispatch and the copy of its routed
-rows fewer an application (on the 32-core M5 Max, Inkling-2-Mini's one-lane cycle of 16 rows takes
-1.2% less GPU time, 0.3% at one row). Merging the selection into the grouping's dispatch instead did
-not pay there: a dependent dispatch costs about 1.4 µs in a command, less than the merged kernel's
-added work.
+there for the gate/up pass, but a narrow step's, of at most `MoeCalibration::narrowRows` rows
+(`ops::MoePlan::narrow`; a verify block's 16, `MOE_NARROW_ROWS`, on Apple10 and Apple11, whose
+neural accelerators multiply beside the dequantization; 8 on Apple9, which multiplies on the FP32
+pipe that dequantizes: Qwen3.6-35B-A3B UD-Q4_K_M's 16-row step gathered onto 8-row tiles took 19.18
+ms against 20.10 in place on an 80-core M3 Ultra): its gate/up pass reads the step's rows in place,
+a column tile each route's row through the grouped routes, a staged tile all of the step's rows in
+one 8- or 16-row matmul (`MoePlan::inputRows`), whose routes' rows it stores; a row's sums are the
+same bits on every tile's matmul, so a narrow step runs no gather: one dependent dispatch and the
+copy of its routed rows fewer an application (on the 32-core M5 Max, Inkling-2-Mini's one-lane cycle
+of 16 rows takes 1.2% less GPU time, 0.3% at one row). Merging the selection into the grouping's
+dispatch instead did not pay there: a dependent dispatch costs about 1.4 µs in a command, less than
+the merged kernel's added work.
 The expert passes launch the live tiles alone: the grouping kernel writes each
 pass's grid with the tile count, and the pass reads it as an indirect dispatch
 (`ComputeDispatch::indirectThreadgroups`). They find a routed expert through the block's slot table
@@ -2109,6 +2113,19 @@ that the spin sees the CPU end it; without the library, or if it does not,
 the steps run without the spin, with a warning. A completed command reports
 each step's round trip (`HostStepTiming`).
 
+What a step's handoff costs bounds what moving its round trip can save. On a
+20-core M5 Pro (macOS 27), a buffer that waits for a shared event the buffer
+before it signals starts 164 to 170 us (median) after that buffer ends, with no
+CPU in the loop, and a buffer committed while the GPU waits for it starts 106
+to 151 us after the commit; the same work in one chain of buffers starts 0.4 us
+after the work before. Every round trip through the CPU pays at least one such
+handoff, so committing a step's next buffer ahead, behind an event the CPU
+signals ([#895](https://github.com/incoai/splash/issues/895)), trades one
+handoff for another and saves 5 to 49 us of a step's 160 to 460 us gap: not
+worth building. Removing the round trip needs the work after a step not to
+depend on the CPU within the cycle. (Measured with a one-off benchmark,
+`host_step_wake`, in commit 267427f9, since removed.)
+
 ## Residency and KV extents
 
 Every buffer the backend allocates belongs to one residency set
@@ -2762,8 +2779,9 @@ or below until it ends, its prefill alone taking many minutes: in service, its
 KV grows into the host's spare memory, which pauses other growth; a start beside
 it takes only what the engine already holds, such as a lane's state buffers that
 a finished request left in the pool or an idle cache the model rebuilds on use;
-and the first start refused holds back the starts it leads, its wait's limit
-restarting while the long request works (below).
+and the first start refused holds back the starts it leads that are not of a
+higher priority of their own, its wait's limit restarting while the long
+request works (below).
 `/status` shows it: `admission.held_behind_refusal` counts the wanted starts
 held back untried (above), `memory_governor.growth_allowed` and
 `host_headroom_bytes` show whether
@@ -2787,17 +2805,50 @@ that remain, and a command between its passes that the suspension gave up runs
 again only after it (on a 32-core M5 Max a Foreground prompt under four
 Background decodes starts 63 ms sooner at the 27B's command times, 25 ms at
 the 35B's). A new request below the priority of a running lane neither
-starts nor takes a lane until no lane of that priority runs, since it could not
-run before.
+starts nor takes a lane until no lane of that priority runs or it is promoted
+to it (below), since it could not run before.
 
-A Background request still in the engine 10 s after its first tick runs as
-Normal (`Engine::age`): in admission, prefill and decode order and in what its
-claims may take, as work that outlasts a title or a summary is a run the user
-asked for, which strict priority starved behind attended work for minutes. It
-still yields memory and its lane as Background (`Engine::yieldsAs`): it ranks
-below attended work, a Normal start refused memory suspends it, and suspended it
-holds no new Normal start back; once suspended it goes back to Background and
-ages again from then, so it does not decode beside the start it gave way to.
+At each tick a request gains the time since the last one where the tick finds
+a lane of a higher priority than the one it is scheduled at in service:
+prefilling, decoding or waiting for its token mask, as each constrained
+prompt does for its first. One that has gained 10 s since a command last
+served it, a decode step, a prefill command or a pass of one, is scheduled
+one priority up (`Scheduler::promoteStarved`), and one more after each
+further 10 s, until a command commits its prompt rows or a decode step for
+it. Strict priority starved Normal and Background requests behind steady
+Foreground traffic for minutes with lanes free; beside it a Normal request now
+takes a step at least every 10 s and the command under way, a Background one
+every 20 s and that command. A tick that finds no such lane adds nothing and
+takes nothing away. A wait among its equals, for a lane, memory, a mask or a
+prefix, is no starvation: counted, it would promote a request that had waited
+so the moment work above it arrived, to run beside that work at once. The tick
+between two requests above it costs it nothing either: a count begun again
+there, or at each constrained request's wait for its first mask, would let
+back-to-back Foreground requests starve it for good. A request that
+progresses is never promoted, so long Background runs leave a new Background
+request its turn. A command in passes keeps the priority it started at to its
+last pass: back at its own priority after a pass, a prompt of the priority it
+was promoted to would abandon it, and it would run its passes again from the
+first at every promotion. A promotion orders admission, prefill and decode;
+memory, lanes and waits for a shared prefix go by the request's own priority:
+its claims take and rank as it, a start of a higher one refused memory or a
+lane suspends it, suspended or refused it holds back no start above it, a
+start above it that waits for a lane takes one from a resident below its own
+priority though admission orders it after the promoted one, and it waits for
+a producer of its own priority or above rather than prefill their prefix
+twice. Each promotion buys one command of the work above, the time it takes:
+a lane more in its decode, a prefill unit cut to G or the 512-row floor, or a
+command in passes whole. Beside a Foreground lane that decodes without end
+and a Foreground prompt every 8 s, a starved Normal and Background request
+cost the Foreground lane 0.4% of its decode on Flint, 6% on the Studio's
+Flash-Next, 10% on the M6's 27B and 16% on the M6's Flash-Next, whose
+commands in passes take seconds (engine-sim). Where memory does not hold the
+requests together, a promoted lane, or a lane of its priority or lower that it
+ranks above, is the one that yields as it runs short (`Engine::laneToYield`):
+over 16 of engine-sim's random schedules at a 17G limit, lanes yielded 61
+times outside critical pressure, 59 of them promoted lanes and 2 Normal lanes
+a promoted Normal lane ranked above, and their replays took 348K prefill rows,
+against 2.7K at twice the limit.
 
 ### Expert store and regrowth
 
@@ -2870,8 +2921,11 @@ Sparse history decides which history is written (`Cache::historyWritten`): a
 superseded point no request uses, leaving memory without a complete copy, is
 written where no point of its chain within the spacing below it has a copy
 that stays. So a chain's first point is written and then one point per 8,192
-tokens (`Cache::kSparseHistoryTokens`, the default of `Cache::sparseHistory`),
-and a go-back recomputes at most about 8K tokens while the SSD cache takes
+tokens (`Cache::kSparseHistoryTokens`, the default of `Cache::sparseHistory`;
+`--cache-history-spacing` sets it, from 4,096, `Cache::kSparseHistoryFloorTokens`,
+below which a claim at the memory wall on a temporary tier finds nearly every
+history point waiting for its write and frees a fraction of its pages),
+and a go-back recomputes at most about the spacing while the SSD cache takes
 writes (`Cache::takesCacheWrites`) and has room for history: a history write
 takes room only from what the quota holds at rank 0 and from rank-1 copies
 used before it, or is refused (below), so a full cache keeps what was used
@@ -2881,9 +2935,8 @@ RAM with no SSD copy of its own (a reply checkpoint, `markReply`) within the
 spacing above a point written by use whose window parts still wait to be
 written counts as the point the history above it spaces from, so that history
 leaves unwritten, and once the state leaves without a copy a go-back
-recomputes from the next copy below, which can lie more than 8K tokens back.
-It only costs recompute; 1.7.5's classification rule removes
-the case. The rest of history leaves unwritten, early (3 above). On a windowed
+recomputes from the next copy below, which can lie more than the spacing back.
+It only costs recompute. The rest of history leaves unwritten, early (3 above). On a windowed
 layout a kept point's tail's window parts are written as transfers are polled
 (`Cache::writeWindowsAhead`), not left to a walk that writes (5 above): its
 release queues them, and on the SSD alone it holds its units only while they

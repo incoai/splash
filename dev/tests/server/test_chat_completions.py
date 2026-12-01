@@ -41,7 +41,7 @@ class ChatCompletionTests(HarnessTestCase):
         )
 
     def test_nonstream_reasoning_usage_metrics_and_seed(self):
-        runtime = FakeRuntime(Plan([[1], [2], [3]]))
+        runtime = FakeRuntime(Plan([[1], [26], [27]]))
         harness = self.harness(runtime)
         status, _, payload = harness.request(
             "POST", "/v1/chat/completions", chat_body(seed=7)
@@ -136,7 +136,7 @@ class ChatCompletionTests(HarnessTestCase):
         self.assertEqual(status, 400, payload)
 
     def test_streaming_sse_and_usage(self):
-        harness = self.harness(FakeRuntime(Plan([[1], [2], [3]], reason="length")))
+        harness = self.harness(FakeRuntime(Plan([[1], [26], [27]], reason="length")))
         status, content_type, payload = harness.request(
             "POST",
             "/v1/chat/completions",

@@ -77,8 +77,12 @@ def _generation_prompt(probed, rendered, tokens, chat_format):
 @dataclass
 class Prompt:
     messages: list
+    # Every tool the request offers: the top-level ones, which those of the
+    # leading system messages join, then those each later system message
+    # declares, which its declaration holds (_declarations).
     tools: list | None
     tool_policy: ToolPolicy | None
+    # How many of them are declared at the top level.
     head_tool_count: int
     reasoning_effort: str | None
     response_schema: dict | bool | None = None
@@ -95,6 +99,29 @@ class Prompt:
     # renders over the others; None where they set none Splash names, or the
     # template reads none (ChatTemplate.reads_effort).
     template_effort: str | None = None
+
+
+def _declarations(messages):
+    """Normalized messages without the declarations among their leading
+    system messages, the tools the system messages declare, and the later
+    declarations. A leading system message's tools are declared with the
+    top-level tools, as its text leads as one system message: the top-level
+    tools come first (normalize_tools), then those, then each later
+    declaration's in order. A later declaration keeps its place among the
+    messages (_render_prompt)."""
+    start = next(
+        index for index, message in enumerate(messages) if message["role"] != "system"
+    )
+    leading = [
+        tool for message in messages[:start] for tool in message.get("tools", ())
+    ]
+    later = [message for message in messages[start:] if "tools" in message]
+    messages = [
+        message
+        for index, message in enumerate(messages)
+        if index >= start or "tools" not in message
+    ]
+    return messages, [*leading, *(t for m in later for t in m["tools"])], later
 
 
 def _head_tokens(messages, tools, tokens, openings):
@@ -683,25 +710,21 @@ class Frontend:
             reasoning_effort, enable_thinking = self.reasoning_effort, None
             template_kwargs.pop("reasoning_effort", None)
         template_effort = template_kwargs.get("reasoning_effort")
-        messages = normalize_messages(body.get("messages"), vision=self.vision)
-        head_tools = body.get("tools")
-        if head_tools is not None and not isinstance(head_tools, list):
-            raise APIError(400, "tools must be an array")
-        head_count = len(head_tools or [])
-        declarations = [message for message in messages if "tools" in message]
-        offered = head_tools
-        if declarations:
-            offered = list(head_tools or [])
-            for message in declarations:
-                offered.extend(message["tools"])
+        messages, system_tools, later = _declarations(
+            normalize_messages(body.get("messages"), vision=self.vision)
+        )
+        # Every declaration's tools share one name space, tool_choice and
+        # grammar with the top-level ones.
         tools, tool_policy = normalize_tools(
-            offered,
+            body.get("tools"),
             body.get("tool_choice"),
             body.get("parallel_tool_calls", True),
             tool_namespaces,
+            system_tools=system_tools,
         )
+        head_count = len(tools or ()) - sum(len(message["tools"]) for message in later)
         offset = head_count
-        for message in declarations:
+        for message in later:
             end = offset + len(message["tools"])
             message["tools"] = tools[offset:end]
             offset = end
@@ -727,7 +750,7 @@ class Frontend:
             body.get("reasoning_effort"),
             template_effort
             if template_effort in REASONING_EFFORTS
-            and self.chat_templates.select(head_tools).reads_effort
+            and self.chat_templates.select(tools).reads_effort
             else None,
         )
 
@@ -756,25 +779,28 @@ class Frontend:
     def _render_prompt(
         self, prompt, deadline, *, check_context=True, add_generation_prompt=True
     ):
-        has_declarations = prompt.tools and prompt.head_tool_count < len(prompt.tools)
-        head_tools = (
-            prompt.tools[: prompt.head_tool_count] if has_declarations else prompt.tools
-        )
-        chat_template = self.chat_templates.select(head_tools)
-        source = chat_template.source
-        if has_declarations:
-            source = chat_template.message_tools_source
-            if source is None:
-                raise APIError(
-                    400, "this chat template does not support system message tools"
-                )
-        if not chat_template.accepts(prompt.messages):
+        chat_template = self.chat_templates.select(prompt.tools)
+        messages, tools, source = prompt.messages, prompt.tools, chat_template.source
+        # A later declaration is no system message the template must accept.
+        without_declarations = [
+            message for message in messages if "tools" not in message
+        ]
+        if not chat_template.accepts(without_declarations):
             raise APIError(400, LATER_SYSTEM_UNSUPPORTED)
+        if len(without_declarations) < len(messages):
+            # Its tools render where it occurs where the template can declare
+            # them there, which keeps the earlier turns' tokens; else with the
+            # top-level tools, which changes the prompt from those on.
+            if chat_template.declaring_source is None:
+                messages = without_declarations
+            else:
+                tools = tools[: prompt.head_tool_count]
+                source = chat_template.declaring_source
         options = {
             **template_options(
                 reasoning_effort=prompt.reasoning_effort,
                 preserve_thinking=prompt.preserve_thinking,
-                tools=head_tools,
+                tools=tools,
                 add_generation_prompt=add_generation_prompt,
                 enable_thinking=prompt.enable_thinking,
             ),
@@ -782,11 +808,11 @@ class Frontend:
         }
         with self.latencies.measure("images"):
             images = self._prepare_images(
-                prompt.messages, deadline, check_context=check_context
+                messages, deadline, check_context=check_context
             )
         remaining_request_time(deadline)
         try:
-            rendered = self._apply_chat_template(prompt.messages, source, options)
+            rendered = self._apply_chat_template(messages, source, options)
             with self.latencies.measure("tokenization"):
                 tokens = self.prompt_tokenizer.encode(rendered)
         except APIError:
@@ -833,9 +859,7 @@ class Frontend:
                 tokens,
                 self.chat_format,
             )
-        head_tokens = _head_tokens(
-            prompt.messages, head_tools, tokens, self.turn_openings
-        )
+        head_tokens = _head_tokens(messages, tools, tokens, self.turn_openings)
         return RenderedPrompt(
             rendered,
             tokens,

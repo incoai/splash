@@ -1869,13 +1869,16 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
     }
     return digests;
   };
-  std::vector<std::string> release, converted;
+  // The release's and its GGUF's images as published, which the checks after
+  // the two passes compare with: the Q8_0 pass writes other images.
+  std::vector<std::string> publishedRelease, publishedGguf;
   const std::array<const char *, kNamings> namings{"its release's", "oMLX's", "mlx-vlm's", "mlx-lm's"};
   const auto path = directory / "inkling2.gguf";
   splash::test::writeFile(path, test_gguf::file(inkling2Metadata(g), gguf));
   using model::gguf::Float16Weights;
   for (const Float16Weights weights : {Float16Weights::Published, Float16Weights::Q8_0}) {
     const std::string mode = weights == Float16Weights::Q8_0 ? " under q8" : " as published";
+    std::vector<std::string> release;
     for (int naming = 0; naming < kNamings; ++naming) {
       const auto root = directory / ("inkling2-" + std::to_string(naming));
       splash::test::writeSyntheticShard(root / "target" / "model.safetensors", shards[naming]);
@@ -1919,12 +1922,17 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
                 mode);
     }
     model::WeightSource source(path);
-    converted = written(model::ggufTargetPlan(g).images(model::GgufFile(source), {.weights = weights}));
+    const std::vector<std::string> converted =
+        written(model::ggufTargetPlan(g).images(model::GgufFile(source), {.weights = weights}));
     bool same = converted.size() == release.size();
     for (size_t image = 0; same && image < converted.size(); ++image)
       same = converted[image] == release[image] ||
              (image < g.weightLayers && image + g.blockResidualPeriod >= g.weightLayers);
     check(same, "Inkling-2-Mini's release writes its GGUF's images, but its MXFP8 experts'" + mode);
+    if (weights == Float16Weights::Published) {
+      publishedRelease = release;
+      publishedGguf = converted;
+    }
   }
 
   // The release's own format, BF16 gates in every call: kept as stored, so
@@ -1949,7 +1957,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
   model::WeightSource bfloatSource(bfloatPath);
   const std::vector<std::string> keptConverted =
       written(model::ggufTargetPlan(g).images(model::GgufFile(bfloatSource), {}));
-  bool keeps = kept != release && keptConverted.size() == kept.size();
+  bool keeps = kept != publishedRelease && keptConverted.size() == kept.size();
   for (size_t image = 0; keeps && image < kept.size(); ++image)
     keeps = keptConverted[image] == kept[image] ||
             (image < g.weightLayers && image + g.blockResidualPeriod >= g.weightLayers);
@@ -1967,7 +1975,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
   const auto mixedPath = directory / "inkling2-mixed-gates.gguf";
   splash::test::writeFile(mixedPath, test_gguf::file(inkling2Metadata(g), mixedGguf));
   model::WeightSource mixedSource(mixedPath);
-  check(written(model::ggufTargetPlan(g).images(model::GgufFile(mixedSource), {})) == converted,
+  check(written(model::ggufTargetPlan(g).images(model::GgufFile(mixedSource), {})) == publishedGguf,
         "an Inkling-2-Mini GGUF whose gates mix BF16 and F32 widens them to its F32 GGUF's images");
 
   // The fixture's F32 gates hold BF16's values, as a GGUF's and

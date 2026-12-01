@@ -1161,32 +1161,40 @@ int main(int argc, char **argv) {
           printCensus(backend, title, captured, routing, replayed, attribute ? cycles : 0, median.gpuSeconds);
         }
       };
-      // The streamed experts the B1 cycles read (--expert-memory): per
-      // cycle, the routed experts, those not resident, the bytes read, and
-      // the loads' host steps (work: reading and staging them), which tell
-      // what a cycle waits for the SSD.
+      // The streamed experts each width's cycles read (--expert-memory): per
+      // cycle, the routed experts, those not resident and of them those read
+      // ahead whole (prefetched), the experts read ahead whole, the bytes
+      // read, and the loads' host steps (pickup: the GPU's work before a step
+      // to the runner taking it up; work: reading and staging; resume: its
+      // end to the GPU's work after it), which tell what a cycle waits for
+      // the SSD and for the round trips, and what of its read-ahead no load
+      // took.
       const model::ExpertStore *experts = model.expertStore();
-      const model::ExpertStoreStats expertsBefore = experts ? experts->stats() : model::ExpertStoreStats{};
-      profileWidth("B1 decode cycle", std::span<Lane>(&lanes[0], 1));
-      if (experts) {
+      const auto profileExperts = [&](const std::string &width, std::span<Lane> active) {
+        const model::ExpertStoreStats before = experts ? experts->stats() : model::ExpertStoreStats{};
+        profileWidth((width + " decode cycle").c_str(), active);
+        if (!experts) return;
         const model::ExpertStoreStats after = experts->stats();
-        const model::ExpertStoreStats::Use &u = after.uses[1], &b = expertsBefore.uses[1];
+        const model::ExpertStoreStats::Use &u = after.uses[1], &b = before.uses[1];
         const double perCycle = 1.0 / cycles;
-        std::printf("experts B1: %llu of %llu resident in %llu MiB; per cycle %.1f block loads, %.1f routed, %.1f "
-                    "not resident, %.1f read ahead, %.2f MiB read; host step work mean %.3f p50 %.3f p95 %.3f ms "
-                    "over the run\n",
-                    (unsigned long long)after.resident, (unsigned long long)after.experts,
+        const auto mean = [](const model::LatencyStats &stats) {
+          return stats.count ? stats.totalMilliseconds / stats.count : 0.0;
+        };
+        std::printf("experts %s: %llu of %llu resident in %llu MiB; per cycle %.1f block loads, %.1f routed, %.1f "
+                    "not resident, %.1f prefetched, %.1f read ahead, %.2f MiB read; host step work mean %.3f p50 "
+                    "%.3f p95 %.3f ms, pickup mean %.3f ms, resume mean %.3f ms over the run\n",
+                    width.c_str(), (unsigned long long)after.resident, (unsigned long long)after.experts,
                     (unsigned long long)(after.capBytes >> 20), (u.loads - b.loads) * perCycle,
                     (u.routed - b.routed) * perCycle, (u.read - b.read) * perCycle,
-                    (u.readAhead - b.readAhead) * perCycle, (u.readBytes - b.readBytes) * perCycle / (1 << 20),
-                    u.work.count ? u.work.totalMilliseconds / u.work.count : 0.0, u.work.p50Milliseconds,
-                    u.work.p95Milliseconds);
-      }
+                    (u.prefetched - b.prefetched) * perCycle, (u.readAhead - b.readAhead) * perCycle,
+                    (u.readBytes - b.readBytes) * perCycle / (1 << 20), mean(u.work), u.work.p50Milliseconds,
+                    u.work.p95Milliseconds, mean(u.pickup), mean(u.resume));
+      };
+      profileExperts("B1", std::span<Lane>(&lanes[0], 1));
       // Add one lane at a time so M16 and M24 paths are measured too.
       for (uint32_t index = 1; index < widths; ++index) {
         prefill(executor, lanes[index], promptOf(index), answer);
-        const std::string title = "B" + std::to_string(index + 1) + " decode cycle";
-        profileWidth(title.c_str(), std::span<Lane>(lanes.data(), index + 1));
+        profileExperts("B" + std::to_string(index + 1), std::span<Lane>(lanes.data(), index + 1));
       }
 
       // A streamed table's stages and reads over the whole run (--ple-memory),

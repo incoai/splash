@@ -114,6 +114,7 @@ void testServerCommandLines(const char *path) {
       {"disk_off", [](NativeArguments &read) { read.maxCacheDisk = {}; }},
       {"disk", [](NativeArguments &read) { read.maxCacheDisk = {.bytes = 5 * kGiB}; }},
       {"disk_writes", [](NativeArguments &read) { read.maxCacheDiskWritesBytes = 200 * kGiB; }},
+      {"history_spacing", [](NativeArguments &read) { read.cacheHistorySpacingTokens = 16384; }},
       {"persistent_auto", [](NativeArguments &read) { read.persistentCache = true; }},
       {"persistent",
        [](NativeArguments &read) {
@@ -210,6 +211,7 @@ void testServerCommandLines(const char *path) {
            read.maxCacheDisk.automatic == meant.maxCacheDisk.automatic &&
            read.maxCacheDisk.bytes == meant.maxCacheDisk.bytes &&
            read.maxCacheDiskWritesBytes == meant.maxCacheDiskWritesBytes &&
+           read.cacheHistorySpacingTokens == meant.cacheHistorySpacingTokens &&
            read.persistentCache == meant.persistentCache && read.cacheRoot == meant.cacheRoot &&
            read.kvFormat == meant.kvFormat && read.stateFormat == meant.stateFormat &&
            read.exactCachedStates == meant.exactCachedStates &&
@@ -347,6 +349,13 @@ void testRefusals() {
   require(parse(model, {"auto", "auto", "5368709120", "--max-cache-disk-writes", "0"})
                   .maxCacheDiskWritesBytes == 0,
           "--max-cache-disk-writes 0 set a write budget");
+  for (const char *spacing : {"4095", "0", "16K", "-1", ""})
+    refuses({"auto", "auto", "--cache-history-spacing", spacing},
+            "--cache-history-spacing requires a token count of at least 4096");
+  refuses({"auto", "auto", "0", "--cache-history-spacing", "16384"},
+          "--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
+  require(parse(model, {"auto", "auto", "--cache-history-spacing", "4096"}).cacheHistorySpacingTokens == 4096,
+          "--cache-history-spacing did not take its floor");
   refuses({"auto", "auto", "--max-memory", "32G"},
           "unexpected argument --max-memory");
   for (const char *memory : {"0", "32G", "-1"})

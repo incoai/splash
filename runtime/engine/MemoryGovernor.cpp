@@ -439,8 +439,8 @@ bool MemoryGovernor::claimWaiting() const noexcept { return ledger_.claimWaiting
 // idle state buffers) first either way. A pass that freed nothing now or
 // later waits (Pending) while memory lands if its rights wait for writes,
 // else is Short: it found nothing to take.
-FreeResult MemoryGovernor::hostPass(uint64_t target, bool owed) {
-  const ClaimSpec spec{.cls = ClaimClass::Host, .owed = owed};
+FreeResult MemoryGovernor::hostPass(uint64_t target, bool takesReuse) {
+  const ClaimSpec spec{.cls = ClaimClass::Host, .takesReuse = takesReuse};
   const Need need{.bytes = target};
   const MemoryPressure pressure = hostRule_.level();
   const uint64_t found = ledger_.available(spec, need, 0, pressure);

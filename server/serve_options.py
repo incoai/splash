@@ -27,6 +27,11 @@ from .protocol import MAX_THINKING_END_TOKENS, SAMPLING_FIELDS
 MAX_YARN_CONTEXT_TOKENS = 1010000
 # The suffixes of a --max-context: K, 1024 tokens, and M, a million.
 _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
+# The spacing --cache-history-spacing takes, in tokens: sparse history's by
+# default (Cache::kSparseHistoryTokens), and from its floor
+# (Cache::kSparseHistoryFloorTokens), as the engine reads it.
+DEFAULT_CACHE_HISTORY_SPACING = 8192
+MIN_CACHE_HISTORY_SPACING = 4096
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 DEFAULT_QUEUE_SIZE = 32
 # The requests the engine decodes at once unless --max-concurrent-requests
@@ -101,19 +106,37 @@ def parse_max_context(value):
     normalized = value.strip().upper()
     if normalized == "AUTO":
         return None
-    number, multiplier = normalized, 1
-    if normalized[-1:] in _CONTEXT_UNITS:
-        number, multiplier = normalized[:-1], _CONTEXT_UNITS[normalized[-1]]
-    try:
-        tokens = int(number) * multiplier
-    except ValueError:
-        tokens = 0
+    tokens = _token_count(normalized)
     if not 1 <= tokens <= MAX_YARN_CONTEXT_TOKENS:
         raise argparse.ArgumentTypeError(
             "must be 'auto' or a token count up to 1010000, such as 100K or 1M "
             "(K = 1024 tokens, M = 1000000 tokens)"
         )
     return tokens
+
+
+def parse_cache_history_spacing(value):
+    """A token count with an optional _CONTEXT_UNITS suffix, from
+    MIN_CACHE_HISTORY_SPACING up to MAX_YARN_CONTEXT_TOKENS."""
+    tokens = _token_count(value.strip().upper())
+    if not MIN_CACHE_HISTORY_SPACING <= tokens <= MAX_YARN_CONTEXT_TOKENS:
+        raise argparse.ArgumentTypeError(
+            "must be a token count from 4K up to 1010000, such as 8K or 16K "
+            "(K = 1024 tokens)"
+        )
+    return tokens
+
+
+def _token_count(text):
+    """An uppercase token count with an optional _CONTEXT_UNITS suffix; 0 for
+    text that is none."""
+    number, multiplier = text, 1
+    if text[-1:] in _CONTEXT_UNITS:
+        number, multiplier = text[:-1], _CONTEXT_UNITS[text[-1]]
+    try:
+        return int(number) * multiplier
+    except ValueError:
+        return 0
 
 
 def parse_max_memory(value):
@@ -720,6 +743,20 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--max-cache-disk-writes"),
     ),
     ServeOption(
+        "--cache-history-spacing",
+        "cache",
+        dict(
+            type=parse_cache_history_spacing,
+            default=DEFAULT_CACHE_HISTORY_SPACING,
+            metavar="TOKENS",
+            help="how far apart the SSD cache writes the points of a "
+            "conversation's earlier turns once it goes on, from 4K: a turn "
+            "regenerated or edited there recomputes from the nearest one, so a "
+            "smaller spacing recomputes less and writes more (default: 8K)",
+        ),
+        engine=EngineArgument("--cache-history-spacing"),
+    ),
+    ServeOption(
         "--persistent-cache",
         "cache",
         dict(
@@ -1045,6 +1082,13 @@ def check_serve_arguments(parser, args):
     if args.max_cache_disk_writes and args.max_cache_disk == 0:
         parser.error(
             "--max-cache-disk-writes needs the SSD cache --max-cache-disk 0 turns off"
+        )
+    if (
+        args.cache_history_spacing != DEFAULT_CACHE_HISTORY_SPACING
+        and args.max_cache_disk == 0
+    ):
+        parser.error(
+            "--cache-history-spacing needs the SSD cache --max-cache-disk 0 turns off"
         )
     if args.cache_dir is not None and not args.persistent_cache:
         parser.error("--cache-dir needs --persistent-cache")

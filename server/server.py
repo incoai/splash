@@ -70,6 +70,7 @@ from .output import (
     ReasoningSplitter,
     StreamingToolCallProjector,
     rejected_calls_line,
+    unmark,
     validate_response_content,
 )
 from .protocol import MAX_IMAGE_SPANS
@@ -813,6 +814,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         content, tool_calls, events = projector.finish(
             result.reason == "length" or cut_in_call
         )
+        content, tool_calls = unmark(content), unmark(tool_calls)
         if ended and not tool_calls:
             validate_response_content(content, job.response_validator)
         return content, tool_calls, events
@@ -852,19 +854,22 @@ class FrontendHandler(BaseHTTPRequestHandler):
         )
         reasoning, content, result = [], [], None
 
+        # The text the splitter and the projector read keeps the marks of the
+        # tags the model spelled (CallbackStreamer), and nothing they return
+        # does (unmark).
         def publish(events):
             if on_text is None:
                 return
             for kind, value in events:
                 if kind == "tool":
-                    on_tool_delta(value)
-                else:
-                    on_text(kind, value)
+                    on_tool_delta(unmark(value))
+                elif text := unmark(value):
+                    on_text(kind, text)
 
         def append(field, text):
             if field == "content" and projector is not None:
                 publish(projector.put(text))
-            else:
+            elif text := unmark(text):
                 (reasoning if field == "reasoning_content" else content).append(text)
                 publish([(field, text)])
 
