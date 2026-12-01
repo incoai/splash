@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 if __name__ == "__main__" and not __package__:
@@ -52,6 +52,10 @@ MAX_JSON_BYTES = 64 * 1024 * 1024
 # What installation_kind finds at a selection link: an assembly, or a Splash
 # package an earlier release installed.
 ASSEMBLY, PACKAGE = "assembly", "package"
+# The --draft-model of an installation without a draft, whose cycles verify
+# the host's chains alone (docs/models.md, Drafts): only a family that starts
+# without one takes it (families.ModelFamily.gguf_drafts, Hy4-flash).
+NO_DRAFT = "none"
 # Splash packages, the prebuilt format that predated upstream loading, are no
 # longer loaded: each package format names the MLX model of its family.
 PACKAGE_REPLACEMENTS = {
@@ -180,17 +184,72 @@ def split_model_id(value: str) -> tuple[str, str | None]:
 
 
 def parse_draft_model(value: str) -> str:
-    # A local draft directory is recorded as an absolute path, so the
-    # installation it selects does not depend on the working directory.
+    # NO_DRAFT installs the target without a draft. A local draft directory,
+    # or a GGUF (Hy4-flash's DFly2 draft, or the Hy4-flash GGUF it borrows an
+    # MTP block from), is recorded as an absolute path, so the installation
+    # it selects does not depend on the working directory.
+    if value == NO_DRAFT:
+        return value
     if value and (local := Path(value).expanduser()).is_dir():
         return str(local.resolve())
+    # A GGUF keeps its name, which a Hub cache's link to its blob holds.
+    if value and is_gguf_file(local):
+        return os.path.abspath(local)
     try:
         return validate_repo_id(value)
     except ModelError:
         raise argparse.ArgumentTypeError(
-            "must be a local DFlash2 draft directory or a Hugging Face "
-            "repository ID (owner/repo)"
+            "must be a local DFlash2 draft directory, a local DFly2 GGUF or "
+            "Hy4-flash GGUF holding an MTP block, a Hugging Face repository ID "
+            f"(owner/repo), or {NO_DRAFT} for no draft (Hy4-flash)"
         ) from None
+
+
+def is_gguf_file(path) -> bool:
+    """Whether path is a file named *.gguf, as the installer finds every GGUF
+    by name (upstream.root_ggufs): a Hy4-flash --draft-model GGUF, its DFly2
+    draft or the GGUF it borrows an MTP block from."""
+    path = Path(path)
+    return path.name.endswith(".gguf") and path.is_file()
+
+
+def draft_selection(values):
+    """What a selection keeps of the --draft-model values given, each as
+    parse_draft_model returns it: None for none, the one, or a Hy4-flash
+    model's two in name order, a tuple: its DFly2 draft and the Hy4-flash
+    GGUF whose MTP block it borrows, which the installer tells apart by
+    their content (upstream.split_draft_models), so either order names one
+    installation. A ModelError refuses any other, before the target's family
+    is known: a second value is a Hy4-flash model's alone, so one of the two
+    must be a GGUF file on this Mac, the GGUF whose MTP block it borrows."""
+    values = draft_models(values)
+    if len(values) < 2:
+        return values[0] if values else None
+    if len(values) > 2 or len(set(values)) < 2:
+        raise ModelError(
+            "a model takes two drafts at most, each named once: a Hy4-flash "
+            "model's DFly2 draft and the Hy4-flash GGUF whose MTP block it borrows"
+        )
+    if NO_DRAFT in values:
+        raise ModelError(
+            f"{NO_DRAFT} decodes without a draft, and stands alone: name it or a draft"
+        )
+    if not any(is_gguf_file(value) for value in values):
+        raise ModelError(
+            "a model takes one draft; --draft-model is repeatable for Hy4-flash "
+            "alone, whose DFly2 draft is named beside the Hy4-flash GGUF on this "
+            "Mac whose MTP block it borrows"
+        )
+    return tuple(sorted(values))
+
+
+def draft_models(selected) -> tuple:
+    """The --draft-model values of what a selection keeps of them
+    (draft_selection), or of the values given: none, one, or a Hy4-flash
+    model's two."""
+    if selected is None:
+        return ()
+    return tuple(selected) if isinstance(selected, (list, tuple)) else (selected,)
 
 
 def hash_file(path: Path, digest) -> str:
@@ -253,11 +312,14 @@ def local_selection_link(models: Path, target, draft, mmproj, language_only) -> 
     """The selection link of a model prepared from local files (local.py):
     .selections/<hash of its paths and options>, apart from every Hub
     selection's, whose hashed form is a list."""
+    if isinstance(draft, tuple):
+        # A Hy4-flash model's two (draft_selection).
+        draft = [str(named) for named in draft]
     return _hashed_link(
         models,
         {
             "target": str(target),
-            "draft": draft and str(draft),
+            "draft": draft if isinstance(draft, list) else draft and str(draft),
             "mmproj": mmproj and str(mmproj),
             "language_only": language_only,
         },
@@ -284,12 +346,18 @@ class Selection:
     variant: str | None
     revision: str | None
     language_only: bool
-    draft_model: str | None
+    # What draft_selection keeps of the --draft-model values.
+    draft_model: str | tuple[str, str] | None
     # The draft repository's branch, tag or commit, as revision is the
     # target's; None follows its default branch.
     draft_revision: str | None
     models_root: Path
     link: Path
+    # The --max-context the model is to serve, None for auto, which the
+    # installer holds to the family's most before any download
+    # (upstream.refuse_context); it selects no other installation, and two
+    # selections of one link are equal whatever theirs.
+    max_context: int | None = field(default=None, compare=False)
 
     @classmethod
     def of(
@@ -301,6 +369,7 @@ class Selection:
         language_only=False,
         draft_model=None,
         draft_revision=None,
+        max_context=None,
     ):
         repo_id, variant = split_model_id(model)
         models_root = Path(models_root).resolve()
@@ -322,6 +391,7 @@ class Selection:
             draft_revision,
             models_root,
             link,
+            max_context,
         )
 
 
@@ -436,8 +506,12 @@ def parse_args(argv=None):
     parser.add_argument(
         "--draft-model",
         type=parse_draft_model,
+        action="append",
         help="the DFlash2 draft's repository or local directory, in place of the "
-        "family's released one",
+        "family's released one; for Hy4-flash, its DFly2 GGUF, the Hy4-flash "
+        "GGUF a target without an MTP block borrows one from, or "
+        f"{NO_DRAFT} to decode without a draft (repeatable for Hy4-flash, to "
+        "name its DFly2 draft and that GGUF)",
     )
     parser.add_argument(
         "--draft-revision", help="optional draft repository branch, tag or commit"
@@ -448,10 +522,17 @@ def parse_args(argv=None):
         help="skip vision preparation and loading",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("prepare").add_argument(
+    prepare = commands.add_parser("prepare")
+    prepare.add_argument(
         "--json-progress",
         action="store_true",
         help="also report download progress as JSON lines on stdout",
+    )
+    prepare.add_argument(
+        "--max-context",
+        type=serve_options.parse_max_context,
+        help="the context the model is to serve, which a model whose family "
+        "serves less is refused for before any download",
     )
     commands.add_parser("verify").add_argument("--full", action="store_true")
     commands.add_parser("link", help="print the selection link")
@@ -460,6 +541,10 @@ def parse_args(argv=None):
         help="remove the model's installations and the Hub cache files no other uses",
     )
     args = parser.parse_args(argv)
+    try:
+        args.draft_model = draft_selection(args.draft_model)
+    except ModelError as error:
+        parser.error(f"argument --draft-model: {error}")
     if args.draft_revision is not None and local_draft(args.draft_model):
         parser.error(DRAFT_REVISION_OF_A_DIRECTORY)
     return args
@@ -472,9 +557,11 @@ DRAFT_REVISION_OF_A_DIRECTORY = (
 
 
 def local_draft(draft_model) -> bool:
-    """Whether --draft-model names a local directory (parse_draft_model makes
-    one absolute), not a Hub repository."""
-    return draft_model is not None and Path(draft_model).is_absolute()
+    """Whether --draft-model names local files alone (parse_draft_model makes
+    them absolute: a directory, or a Hy4-flash model's GGUFs), no Hub
+    repository, of one value or of what draft_selection keeps of two."""
+    drafts = [draft for draft in draft_models(draft_model) if draft != NO_DRAFT]
+    return bool(drafts) and all(Path(draft).is_absolute() for draft in drafts)
 
 
 def main(argv=None):
@@ -486,6 +573,7 @@ def main(argv=None):
         language_only=args.language_only,
         draft_model=args.draft_model,
         draft_revision=args.draft_revision,
+        max_context=getattr(args, "max_context", None),
     )
     if args.command == "link":
         print(selection.link)

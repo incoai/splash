@@ -47,6 +47,7 @@ from server.chat_format import (
     QWEN,
     QWEN_XML,
     ToolCallSyntax,
+    with_tokenizer_chat_format,
 )
 from server.chat_templates import (
     IN_PLACE,
@@ -1185,6 +1186,28 @@ class FlintServingTests(fixtures.HarnessTestCase):
         )
 
 
+class InklingTemplateTests(unittest.TestCase):
+    def test_a_thinking_budget_ends_with_the_close_alone(self):
+        # As main() starts Inkling 2: its template closes a reasoning block
+        # with <|end_message|>, its think_close, right after the reasoning,
+        # so a thinking budget ends with that token alone.
+        tokenizer = inkling2_tokenizer()
+        chat_format = with_tokenizer_chat_format(INKLING2, tokenizer)
+        self.assertIs(chat_format, INKLING2)
+        templates = ChatTemplates(
+            tokenizer,
+            opens_own_message=chat_format.opens_own_message,
+            chat_format=chat_format,
+        )
+        native = inkling2_format(tokenizer)
+        self.assertEqual(
+            backend_api.thinking_end_tokens(
+                tokenizer, templates.select(None).thinking_end, native
+            ),
+            (native.think_end_id,),
+        )
+
+
 class InklingReadingTests(unittest.TestCase):
     """Inkling 2's output is blocks its model opens itself: the reasoning in
     <|content_thinking|> blocks, which may come again after text, the answer
@@ -1998,7 +2021,8 @@ class ServedFamilyTests(unittest.TestCase):
     def main(self, family):
         runtime = mock.Mock()
         runtime.capabilities = fixtures.engine_ready(131072)
-        tokenizer = object()
+        tokenizer = mock.Mock()
+        tokenizer.get_vocab.return_value = {}
         with (
             mock.patch.object(api, "parse_args", return_value=fixtures.main_args()),
             fixtures.unprepared_hold(family),

@@ -712,6 +712,22 @@ class GgufMetadataTests(unittest.TestCase):
         self.assertEqual(fake.downloads, [])
         self.assertIn("is already installed", self.prepare(chosen))
 
+    def test_a_family_without_a_released_draft_is_refused_before_downloads(self):
+        # Only Hy4-flash starts without a draft (test_gguf_hy4).
+        repo = "someone/Flash-Next-GGUF"
+        fake = self.flash_next_repository(repo)
+        unreleased = dataclasses.replace(FLASH_NEXT, draft_repo=None)
+        chosen = selection(self.root, repo + ":Q2_0")
+        with (
+            mock.patch.object(families, "FAMILIES", (unreleased,)),
+            self.assertRaisesRegex(
+                models.ModelError, "starts only with a DFlash2 draft"
+            ),
+        ):
+            self.prepare(chosen)
+        self.assertNotIn(f"{repo}/model-Q2_0.gguf", fake.downloads)
+        self.assertFalse(chosen.link.exists())
+
     def test_a_gguf_splash_cannot_serve_is_refused_before_its_projector(self):
         # Another architecture, with a projector Splash would not take either.
         fake = FakeHub(self, self.root / "hub")

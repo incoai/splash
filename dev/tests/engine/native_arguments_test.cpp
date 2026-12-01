@@ -30,7 +30,8 @@ using splash::test::require;
 std::filesystem::path modelConfigs;
 
 // A model directory the engine accepts: the target and draft directories and
-// the assembly's record and configurations of an MLX Qwen3.8-27B.
+// the assembly's record and configurations of an MLX model, Qwen3.8-27B or
+// another of the fixtures (`family`, `model`, its MLX `config`).
 class ModelDirectory final {
 public:
   // A Hy4-flash root whose GGUF holds its MTP block, with DFly2 beside it in
@@ -47,11 +48,10 @@ public:
                           const char *config = "config.json") {
     for (const char *directory : {"target", "draft"})
       std::filesystem::create_directory(path() / directory);
-    test::writeFile(path() / "model.json",
-                    R"({"version":1,"model":"mlx-community/Qwen3.8-27B-4bit",)"
-                    R"("target_format":"mlx-affine","vision_format":"none"})");
-    const std::filesystem::path configs = modelConfigs / "qwen3.8-27b";
-    std::filesystem::copy_file(configs / "config.json", path() / "config.json");
+    test::writeFile(path() / "model.json", std::string(R"({"version":1,"model":")") + model +
+                                               R"(","target_format":"mlx-affine","vision_format":"none"})");
+    const std::filesystem::path configs = modelConfigs / family;
+    std::filesystem::copy_file(configs / config, path() / "config.json");
     std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
   }
 
@@ -174,7 +174,7 @@ void testServerCommandLines(const char *path) {
       {"activations_auto", [](NativeArguments &read) { read.int8Activations = ops::Int8Activations::On; }},
       {"max_concurrent_requests", [](NativeArguments &read) { read.lanes = 8; }},
       {"max_concurrent_requests_default", [](NativeArguments &read) { read.lanes = 4; }},
-      {"kv_format_default", [](NativeArguments &read) { read.kvFormat = kv::Format::Int8; }},
+      {"kv_format_int8", [](NativeArguments &read) { read.kvFormat = kv::Format::Int8; }},
       {"state_format_default",
        [](NativeArguments &read) { read.stateFormat = ops::GdnStateFormat::Float32; }},
       {"cached_states_exact", [](NativeArguments &read) { read.exactCachedStates = true; }},

@@ -455,6 +455,7 @@ class Frontend:
                     content_height=image.content_height,
                     content_width=image.content_width,
                     patch=image.patch,
+                    newline=image.newline,
                 )
             )
             expanded.extend([pad_id] * image.tokens)
@@ -774,6 +775,7 @@ class Frontend:
                     "chat_template": source,
                     **{name: quote(value) for name, value in options.items()},
                 },
+                chat_format=self.chat_format,
             )
 
     def _render_prompt(
@@ -1018,8 +1020,7 @@ class Frontend:
             (
                 reasoning
                 + self._tokenize(
-                    chat_format.call_syntax.call_tag
-                    + chat_format.call_syntax.function_opening(name),
+                    chat_format.call_syntax.first_call_opening(name),
                     add_special_tokens=False,
                 )["input_ids"],
                 f"tool {name} has too many parameters to constrain",
