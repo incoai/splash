@@ -76,11 +76,13 @@ constexpr uint64_t kPartialBytes = uint64_t{32} * 130 * sizeof(float);
 constexpr uint32_t kGroupRows = kGroupQueryHeads * kRows;
 constexpr float kScale = 0.08838834765F;
 
-// The drafts of Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and
-// Qwen3.5-122B-A10B (32 query heads over 8 KV heads, the block seen whole):
-// one convolution kernel takes every hidden width. Then RadixArk's
-// Qwen4-35B-A3B draft (16 over 2, causal), and the other two pairings of
-// heads and causality, so every attention core instantiation runs.
+// The drafts of Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B,
+// Qwen3.5-122B-A10B and Muse Glimmer (32 query heads over 8 KV heads, the
+// block seen whole): one convolution kernel takes every hidden width. Muse
+// Glimmer's q/k norms run at its stated epsilon, which the kernels take with
+// their parameters. Then RadixArk's Qwen4-35B-A3B draft (16 over 2, causal),
+// and the other two pairings of heads and causality, so every attention core
+// instantiation runs.
 constexpr std::array kShapes{
     DraftAttentionShape{5120, 1280, 6144, 4096, 32, 8, 128},
     DraftAttentionShape{2560, 640, 6144, 4096, 32, 8, 128},
@@ -88,7 +90,8 @@ constexpr std::array kShapes{
     DraftAttentionShape{3072, 768, 6144, 4096, 32, 8, 128},
     DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, true},
     DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, false},
-    DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128, true}};
+    DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128, true},
+    DraftAttentionShape{6656, 1664, 6144, 4096, 32, 8, 128, false, 1e-5F}};
 
 // A shape's query groups, and the KV head whose keys and values group
 // `group`'s four query heads read.
@@ -125,6 +128,18 @@ MetalBuffer randomBfloat(MetalBackend &backend, uint64_t count, Random &random,
   for (uint64_t index = 0; index < count; ++index)
     values[index] = floatToBf16(random.unit());
   return buffer;
+}
+
+// A shape's q/k norm epsilon: its stated one, or the compiled one.
+double normEpsilon(DraftAttentionShape shape) {
+  return shape.normEpsilon ? double(shape.normEpsilon) : SPLASH_RMS_EPSILON;
+}
+// Under a stated epsilon, the q/k/v rows times 1e-3: a mean square below it,
+// where a norm at the compiled 1e-6 is over twice the one at 1e-5.
+void belowStatedEpsilon(const MetalBuffer &buffer, DraftAttentionShape shape) {
+  auto *values = static_cast<uint16_t *>(buffer.contents());
+  for (uint64_t index = 0; shape.normEpsilon && index < buffer.sizeBytes() / 2; ++index)
+    values[index] = floatToBf16(bf16ToFloat(values[index]) * 1e-3F);
 }
 
 // Reference for one lane and query group: every row attends to the ring
@@ -381,6 +396,7 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
 
   Random random(0x5eed1234 + shape.hiddenSize + lanes);
   const auto qkv = randomBfloat(backend, workspace.qkvBytes / 2, random, "QKV");
+  belowStatedEpsilon(qkv, shape);
   const auto queries = allocate(workspace.groupedQueriesBytes);
   const auto queryKeys = allocate(workspace.queryKeysBytes);
   const auto queryValues = allocate(workspace.queryValuesBytes);
@@ -442,6 +458,8 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
   DraftAttention::addPrepare(graph,
       {qkv, queries, queryNorm, keyNorm, ropeCos, ropeSin, queryKeys,
        queryValues}, plan);
+  require(graph.dispatches()[0].pipelineName == "draft_attention_qkv",
+          "draft prepare runs another epsilon's kernel");
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   require(std::equal(originalQkv.begin(), originalQkv.end(),
                      static_cast<const uint16_t *>(qkv.contents())),
@@ -466,7 +484,7 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
         double squares = 0;
         for (uint32_t d = 0; d < kHeadDim; ++d)
           squares += double(bf16ToFloat(source[d])) * bf16ToFloat(source[d]);
-        const double inverse = 1 / std::sqrt(squares / kHeadDim + SPLASH_RMS_EPSILON);
+        const double inverse = 1 / std::sqrt(squares / kHeadDim + normEpsilon(shape));
         for (uint32_t d = 0; d < kPairs; ++d) {
           const double first = bf16ToFloat(
               floatToBf16(float(bf16ToFloat(source[d]) * inverse)));
@@ -583,7 +601,7 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
         for (uint32_t d = 0; d < kHeadDim; ++d)
           square += bf16ToFloat(key[d]) * bf16ToFloat(key[d]);
         const float inverse =
-            1.0F / std::sqrt(square / kHeadDim + float(SPLASH_RMS_EPSILON));
+            1.0F / std::sqrt(square / kHeadDim + float(normEpsilon(shape)));
         std::array<float, kHeadDim> normalized;
         for (uint32_t d = 0; d < kHeadDim; ++d)
           normalized[d] = bf16ToFloat(
@@ -620,12 +638,15 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   constexpr uint32_t kTokens = 37, kStart = 6130;
   const MetalBuffer kv = randomBfloat(backend, uint64_t{kTokens} * kRowWidth,
                                       random, "draft context kv");
+  belowStatedEpsilon(kv, shape);
   const MetalBuffer ropeCos = table(kTokens, false),
                     ropeSin = table(kTokens, true);
   const MetalBuffer keys = ring(), values = ring();
   CommandGraph prefill;
   DraftAttention::addContextPrefill(prefill, kv, keyNorm, ropeCos, ropeSin,
                                     keys, values, kTokens, kStart, shape);
+  require(prefill.dispatches()[0].pipelineName == "prefill_draft_context_kv",
+          "draft context prefill runs another epsilon's kernel");
   static_cast<void>(backend.submitCommandAsync(prefill.dispatches()).wait());
   check(keys, values, static_cast<const uint16_t *>(kv.contents()),
         static_cast<const float *>(ropeCos.contents()),
@@ -640,6 +661,7 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   const MetalBuffer laneKv =
       randomBfloat(backend, uint64_t{kCommitLanes} * kRows * kRowWidth, random,
                    "draft lane kv");
+  belowStatedEpsilon(laneKv, shape);
   const MetalBuffer laneCos = table(kCommitLanes * kRopeRows, false),
                     laneSin = table(kCommitLanes * kRopeRows, true);
   MetalBuffer retainedRows = backend.allocateBuffer(
@@ -656,6 +678,8 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   DraftAttention::addContextCommit(commit, laneKv, keyNorm, laneCos, laneSin,
                                    laneKeys, laneValues, retainedRows, laneRows,
                                    starts, stepOf(blocks), shape);
+  require(commit.dispatches()[0].pipelineName == "draft_context_kv_commit",
+          "draft context commit runs another epsilon's kernel");
   static_cast<void>(backend.submitCommandAsync(commit.dispatches()).wait());
   for (uint32_t lane = 0; lane < kCommitLanes; ++lane)
     check(laneKeys[lane], laneValues[lane],

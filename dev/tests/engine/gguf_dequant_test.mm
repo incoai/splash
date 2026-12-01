@@ -1,17 +1,20 @@
 // The staged GGUF tile's dequantization (dequant32, kernels/shared/gguf_linear.metal, which the test kernels of
 // gguf_dequant_test.metal expose before the matmul): every weight of every format is the half rounding of its
-// GGML fp32 value, the CPU reference that gguf-reference pins to llama.cpp's golden hashes.
+// GGML fp32 value, the CPU reference that gguf-reference pins to llama.cpp's golden hashes; and vision
+// preparation's dequantization of an mmproj's Q8_0, Q4_K and Q6_K matrices, the BF16 rounding of that value.
 #include "GgufFormatReference.hpp"
 #include "TestBuffers.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Gguf.h"
+#include "model/VisionPreparation.hpp"
 
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace gguf_reference;
@@ -58,6 +61,23 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < values.size(); ++i) differ += got[i] != f2h(values[i]);
         std::cout << fmtName(f) << ": " << differ << " of " << values.size()
                   << " weights differ from FP16(GGML fp32 dequantization) " << (differ ? "FAIL" : "ok") << '\n';
+        failures += differ != 0;
+      }
+      // Vision preparation's CPU dequantization of an mmproj's Q8_0, Q4_K and Q6_K matrices
+      // (model::vision::dequantizeGgmlRow): every weight the BF16 rounding of its GGML fp32 value.
+      for (const auto &[f, dtype] : {std::pair{Q80, "Q8_0"}, std::pair{Q4K, "Q4_K"}, std::pair{Q6K, "Q6_K"}}) {
+        const std::vector<uint8_t> native = makeNative(f, N, K, rng);
+        const uint32_t bytes = rowBytes(f, K);
+        std::vector<float> values(K);
+        std::vector<uint16_t> got(K);
+        size_t differ = 0;
+        for (uint32_t r = 0; r < N; ++r) {
+          rowValues(f, native.data() + uint64_t{r} * bytes, K, values.data());
+          splash::model::vision::dequantizeGgmlRow(dtype, native.data() + uint64_t{r} * bytes, got.data(), K);
+          for (uint32_t i = 0; i < K; ++i) differ += got[i] != f2bf(values[i]);
+        }
+        std::cout << "vision preparation " << dtype << ": " << differ << " of " << uint64_t{N} * K
+                  << " weights differ from BF16(GGML fp32 dequantization) " << (differ ? "FAIL" : "ok") << '\n';
         failures += differ != 0;
       }
     } catch (const std::exception &e) {

@@ -1,6 +1,7 @@
 #include "model/SafetensorsImage.hpp"
 
 #include "model/Bfloat16.hpp"
+#include "model/MuseGlimmer.hpp"
 
 #include "metal/abi/QuantFormat.h"
 #include "model/StateLayout.hpp"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <array>
+#include <cstring>
 #include <initializer_list>
 #include <optional>
 #include <string_view>
@@ -94,6 +96,38 @@ public:
   // norms.
   void gatedNorm(const std::string &name, uint64_t elements) {
     normWeight(name, elements, norms_ == Conversion::None ? Conversion::None : Conversion::WidenToFloat32);
+  }
+
+  // A norm every checkpoint stores as the norm multiplies by, widened to F32
+  // (Muse Glimmer's final norm, a plain RMSNorm's w).
+  void plainNorm(const std::string &name, uint64_t elements) {
+    normWeight(name, elements, Conversion::WidenToFloat32);
+  }
+
+  // The F32 weight of a norm a checkpoint stores none of, `elements` values
+  // `value`: Muse Glimmer's q/k norms, which have no weight, the queries'
+  // `value` its q scale, which multiplies the normed queries.
+  void constantNorm(float value, uint64_t elements) {
+    std::vector<uint8_t> bytes(elements * sizeof(float));
+    for (uint64_t i = 0; i < elements; ++i) std::memcpy(bytes.data() + i * sizeof(float), &value, sizeof(float));
+    image_.constant(std::move(bytes));
+  }
+
+  // Muse Glimmer's queries and its output gate, two [rows, columns]
+  // tensors (their projection rows, projectionRows), every query row then every gate row
+  // (QwenTargetDimensions::gatesAfterQueries): one tensor's planes where both
+  // are of one format, else the gate in planes of its own after the
+  // queries', a segment of its format (readQwenAttention), so each loads as
+  // stored. Its rows are in the rotate-half order the kernels rotate, as
+  // stored.
+  void gatedQueries(const std::string &queries, const std::string &gate, uint64_t rows, uint64_t columns) {
+    const TensorRows q = projectionRows(queries, rows, columns), g = projectionRows(gate, rows, columns);
+    const bool packedGate = g.type == q.type;
+    Repack repack = image_.planes(gguf_format_of(q.type), (packedGate ? 2 : 1) * rows, columns, queries);
+    repack.sources.push_back(q);
+    if (packedGate) repack.sources.push_back(g);
+    image_.repack(std::move(repack));
+    if (!packedGate) projection(gate, rows, columns);
   }
 
   // The convolution taps of every channel, as stored: q and k channels, then
@@ -901,6 +935,32 @@ void walkImages(const QwenTargetDimensions &g, ModuleNames names, const std::vec
   done(table);
 }
 
+// Muse Glimmer's images, mlx-vlm's muse_glimmer modules in the order of its
+// GGUF's (GgufImage.cpp MuseGlimmerGguf): a layer's input norm, its queries
+// and gates (gatedQueries), k and v, the q/k norms (its q scale and ones), the
+// output projection, the attention output's norm (post_attention_layernorm),
+// the FFN's input norm (pre_feedforward_layernorm, the post-attention norm of
+// a Qwen layer's sections), the dense SwiGLU and its output's norm; the head's
+// plain final norm and the untied head; the embedding.
+template <class Walk> void museGlimmerLayer(Walk &b, const QwenTargetDimensions &g, const std::string &prefix) {
+  const std::string attention = prefix + "self_attn.";
+  const uint64_t kvRows = uint64_t{g.attentionKvHeads} * g.attentionHeadDimension;
+  b.norm(prefix + "input_layernorm", g.hiddenSize);
+  b.gatedQueries(attention + "q_proj", attention + "gate_proj", g.attentionWidth, g.hiddenSize);
+  b.projection(attention + "k_proj", kvRows, g.hiddenSize);
+  b.projection(attention + "v_proj", kvRows, g.hiddenSize);
+  b.constantNorm(kMuseGlimmerQueryScale, g.attentionHeadDimension);
+  b.constantNorm(1.0F, g.attentionHeadDimension);
+  b.projection(attention + "o_proj", g.hiddenSize, g.attentionWidth);
+  b.norm(prefix + "post_attention_layernorm", g.hiddenSize);
+  b.norm(prefix + "pre_feedforward_layernorm", g.hiddenSize);
+  const std::string mlp = prefix + "mlp.";
+  b.projection(mlp + "gate_proj", g.intermediateSize, g.hiddenSize);
+  b.projection(mlp + "up_proj", g.intermediateSize, g.hiddenSize);
+  b.projection(mlp + "down_proj", g.hiddenSize, g.intermediateSize);
+  b.norm(prefix + "post_feedforward_layernorm", g.hiddenSize);
+}
+
 } // namespace
 
 ModuleNames moduleNames(const SafetensorsCheckpoint &checkpoint) {
@@ -1009,6 +1069,30 @@ std::vector<gguf::Image> planTargetImages(const SafetensorsCheckpoint &checkpoin
       sources({Kind::Quantized, "token_embd.weight", geometry.vocabularySize, geometry.hiddenSize});
   if (table.size() != 1) throw WeightStoreError("no source of the checkpoint holds token_embd.weight");
   embedding.embedding(table.front().name);
+  images.push_back(embedding.finish());
+  return images;
+}
+
+std::vector<gguf::Image> planMuseGlimmerImages(const SafetensorsCheckpoint &checkpoint,
+                                              const QwenTargetDimensions &geometry, gguf::PlanOptions options) {
+  const ModuleNames names = moduleNames(checkpoint);
+  // Its layers' centered norms as the F32 1 + w (mlx-vlm computes 1 + w by
+  // MLX names too); its final norm widened (plainNorm).
+  const auto builder = [&](std::string name, uint32_t layer, uint32_t type) {
+    return Builder(checkpoint, geometry, names, Conversion::CenteredNorm, std::move(name), layer, type, options);
+  };
+  std::vector<gguf::Image> images;
+  for (uint32_t layer = 0; layer < geometry.layers; ++layer) {
+    Builder b = builder("layer-" + std::to_string(layer) + ".bin", layer, geometry.isFullAttentionLayer(layer) ? 1u : 0u);
+    museGlimmerLayer(b, geometry, layerPrefix(names, layer));
+    images.push_back(b.finish());
+  }
+  Builder head = builder("head.bin", geometry.layers, 2u);
+  head.plainNorm(modelPrefix(names) + "norm", geometry.hiddenSize);
+  head.projection(headName(names), geometry.vocabularySize, geometry.hiddenSize);
+  images.push_back(head.finish());
+  Builder embedding = builder("embedding.bin", geometry.vocabularySize, geometry.hiddenSize);
+  embedding.embedding(modelPrefix(names) + "embed_tokens");
   images.push_back(embedding.finish());
   return images;
 }

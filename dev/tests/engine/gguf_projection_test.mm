@@ -9,7 +9,7 @@
 //   bit for bit, each within fp64 before rounding;
 // - fused: three segments of different formats in one projection equal the projections of each segment alone, on the
 //   register tile at K 4096, so that formats of 256-input units split sixteen ways too, and one lane of them on the
-//   16-row tile the 8-row tile's;
+//   16-row tile the 8-row tile's; four segments alike, in a dispatch of three and one of the fourth;
 // - both on the staged tile's spread walk too (LinearConfig::spread), over partitions from 72 steps down to 9, an odd
 //   count, whose tiles' walks wrap past the partition's end;
 // - side by side: two tensors of one format as one projection (Projection::sideBySide) on the production plans of a
@@ -728,21 +728,26 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
 // it takes with the formats three and five further on of those: at every lane count and K split the tile takes in
 // all three, within fp64 and equal to the projections of each segment alone; one lane on the staged 16-row tile equal
 // to the 8-row tile. The register tile's K holds a 256-input unit per partition at the most splits, so that every
-// triple takes every split.
-void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, bool spread) {
+// triple takes every split. Of four segments ([512 | 256 | 256 | 256, K], every fourth format with the formats three,
+// five and seven further on: Muse Glimmer's queries, their gates of another format, its keys and values), more than
+// a dispatch takes, alike, in two dispatches (of three segments and of one).
+void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, bool spread, uint32_t segments = 3) {
   const uint32_t K = tile == LinearTile::GgufRegister ? 256 * LinearConfig::kMaximumSplits : decodeInputs(spread);
   const std::vector<Fmt> formats = tileFormats(tile);
   uint32_t mostSplits = 1;
-  for (size_t i = 0; i < formats.size(); ++i) {
+  for (size_t i = 0; i < formats.size(); i += segments == 3 ? 1 : 4) {
     const Tensor a = tensor(backend, formats[i], 512, K),
                  b = tensor(backend, formats[(i + 3) % formats.size()], 256, K),
-                 c = tensor(backend, formats[(i + 5) % formats.size()], 256, K);
-    const std::vector<const Tensor *> parts{&a, &b, &c};
+                 c = tensor(backend, formats[(i + 5) % formats.size()], 256, K),
+                 d = tensor(backend, formats[(i + 7) % formats.size()], 256, K);
+    std::vector<const Tensor *> parts{&a, &b, &c, &d};
+    parts.resize(segments);
     const uint32_t covered = segmentColumns(parts), columns = covered + kPadding;
     const Projection fused = projection(parts, columns);
     const std::vector<float> x = activations(Inputs::Dense, kMaximumRows, K);
     const std::vector<Dot> dots = products(parts, columns, x, kMaximumRows);
-    const std::string formats = std::string(fmtName(a.format)) + "|" + fmtName(b.format) + "|" + fmtName(c.format);
+    std::string formats;
+    for (const Tensor *part : parts) formats += (formats.empty() ? "" : "|") + std::string(fmtName(part->format));
     for (const uint32_t splits : kSplits) {
       if (!std::all_of(parts.begin(), parts.end(),
                        [&](const Tensor *part) { return takesSplits(tile, part->format, K, splits); }))
@@ -756,6 +761,11 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, b
         const Outcome out = run(backend, linear, plan, fused, nullptr, storageRows(x, K, rows, storage), {},
                                 kPoisonNaN, covered, label);
         checkValues(out, within(dots, tile != LinearTile::GgufRegister), {}, {}, wl, rows, covered, label);
+        // A fused dispatch per three segments, beside the register tile's table preparation.
+        if (std::count_if(out.pipelines.begin(), out.pipelines.end(), [](const std::string &name) {
+              return name.find("_fused_") != std::string::npos;
+            }) != (segments + 2) / 3)
+          fail(label + ": ran " + std::to_string(out.pipelines.size()) + " dispatches");
         // One lane on the 16-row tile, over a padding lane of NaN rows: the 8-row tile's bits.
         if (lanes == 1 && tile == LinearTile::GgufStaged) {
           LinearConfig sixteen = config(tile, splits, spread);
@@ -784,8 +794,10 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, b
       }
     }
   }
-  section(walkName(tile, spread) + " fused: three segments in " + std::to_string(formats.size()) +
-          " format triples, K " + std::to_string(K) + ", 1-4 lanes, S 1-" + std::to_string(mostSplits) +
+  section(walkName(tile, spread) + " fused: " + (segments == 3 ? "three" : "four") + " segments in " +
+          std::to_string((formats.size() + (segments == 3 ? 0 : 3)) / (segments == 3 ? 1 : 4)) + " format " +
+          (segments == 3 ? "triples" : "quadruples, in two dispatches") + ", K " + std::to_string(K) +
+          ", 1-4 lanes, S 1-" + std::to_string(mostSplits) +
           " within fp64 and equal to each segment's projection" +
           (tile == LinearTile::GgufStaged ? ", one lane on the 16-row tile equal to the 8-row tile" : ""));
 }
@@ -996,10 +1008,10 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
         lastRows(plan, out, name);
         if (splits == 1 && !sameRows(out.output, 0, tileOutput, 0, rows, columns))
           fail(name + ": differs from the 128-row tiles");
-        // A fused chunk runs its segments in one dispatch up to one tile's rows and in one each on the row groups
-        // past them, each segment's columns bitwise its own chunk's at the same split.
+        // A fused chunk runs its segments in one dispatch (one per three of them) up to one tile's rows and in one
+        // each on the row groups past them, each segment's columns bitwise its own chunk's at the same split.
         if (parts.size() > 1) {
-          const size_t dispatches = rows <= kMaximumDecodeTileRows ? 1 : parts.size();
+          const size_t dispatches = rows <= kMaximumDecodeTileRows ? (parts.size() + 2) / 3 : parts.size();
           if (out.pipelines.size() != dispatches)
             fail(name + ": ran " + std::to_string(out.pipelines.size()) + " dispatches, not " +
                  std::to_string(dispatches));
@@ -1032,10 +1044,23 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
     chunks(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None,
            std::string(fmtName(w.format)) + "|" + fmtName(b.format) + "|" + fmtName(c.format));
   }
+  // Four segments, more than a dispatch of the decode tiles takes (Muse Glimmer's queries, their gates of another
+  // format, its keys and values), of four formats, and of one, whose 128-row tiles run them as three and one.
+  for (const std::array<size_t, 4> &of : {std::array<size_t, 4>{0, 3, 5, 7}, std::array<size_t, 4>{2, 2, 2, 2}}) {
+    std::vector<Tensor> tensors;
+    for (const size_t i : of) tensors.push_back(tensor(backend, formats[i % formats.size()], 256, K));
+    std::vector<const Tensor *> parts;
+    std::string what;
+    for (const Tensor &t : tensors) {
+      parts.push_back(&t);
+      what += (what.empty() ? "" : "|") + std::string(fmtName(t.format));
+    }
+    chunks(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, what);
+  }
   section("prefill: " + std::to_string(formats.size()) + " formats, K " + std::to_string(K) +
           ", plain/residual/up-with-gate and fused segments, 128-row tiles over 168- and 136-row chunks and chunks of "
           "8-128 rows (S 1 and " + std::to_string(splitChunk) + (K / 32 % 8 ? "" : ", and 8 past 32 rows") +
-          ") within fp64, equal to the 128-row tiles; a fused chunk in one dispatch up to 64 rows, bitwise its segments' own; a "
+          ") within fp64, equal to the 128-row tiles; a fused chunk in one dispatch up to 64 rows (four segments in two), bitwise its segments' own; a "
           "chunk's last rows alone bitwise the chunk's");
 }
 
@@ -2249,6 +2274,7 @@ int main(int argc, char **argv) {
         if (!wants(tile == LinearTile::GgufRegister ? "register" : "staged")) continue;
         decodeTile(backend, linear, tile, false, decodeInputs(false), tileFormats(tile));
         fusedDecode(backend, linear, tile, false);
+        fusedDecode(backend, linear, tile, false, 4);
         gateUpPairs(backend, linear, tile);
       }
       if (wants("matrix")) {

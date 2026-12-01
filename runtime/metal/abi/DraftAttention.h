@@ -96,9 +96,11 @@ static_assert(sizeof(DraftAttentionBatchParams) == 12 + 4 * SPLASH_MAXIMUM_BATCH
 struct DraftContextParams {
   uint32_t tokens;
   uint32_t start_position;
+  // The key norm's epsilon (ops::DraftAttentionShape::normEpsilon).
+  float epsilon;
 };
 
-static_assert(sizeof(DraftContextParams) == 8,
+static_assert(sizeof(DraftContextParams) == 12,
               "Draft context prefill parameters are 8 bytes on both sides");
 
 // The context commit of each lane's retained rows (the mask acceptance
@@ -108,9 +110,11 @@ static_assert(sizeof(DraftContextParams) == 8,
 // are its verify block's positions, SPLASH_TARGET_VERIFY_ROWS a lane).
 struct DraftContextBatchParams {
   uint32_t start_position[SPLASH_MAXIMUM_BATCH_WIDTH];
+  // The key norm's epsilon (ops::DraftAttentionShape::normEpsilon).
+  float epsilon;
 };
 
-static_assert(sizeof(DraftContextBatchParams) == 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(DraftContextBatchParams) == 4 * SPLASH_MAXIMUM_BATCH_WIDTH + 4,
               "Draft context commit parameters are the same size on both sides");
 
 // A context window holds, per ring slot, the draft's context row, from which

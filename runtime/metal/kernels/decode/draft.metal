@@ -50,7 +50,7 @@ inline void draft_qkv_prepare_phase(
     device const float *rope_cos, device const float *rope_sin,
     device bfloat *query_keys, device bfloat *query_values,
     threadgroup float *reductions, threadgroup bfloat *head, uint group,
-    uint thread_index, uint lane, uint simd_group) {
+    uint thread_index, uint lane, uint simd_group, float epsilon) {
   constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS,
                  HeadDim = SPLASH_DRAFT_HEAD_DIMENSION;
   constexpr uint QWidth = draft_attention_width(QHeads), KWidth = KVHeads * HeadDim;
@@ -88,7 +88,7 @@ inline void draft_qkv_prepare_phase(
     float value = thread_index < HeadDim ? float(source[thread_index]) : 0.0f;
     const float inverse = rms_inverse_of_sums(value * value, HeadDim,
                                               reductions, thread_index, lane,
-                                              simd_group);
+                                              simd_group, epsilon);
     if (thread_index < HeadDim)
       head[thread_index] = bfloat(value * inverse * float(weight[thread_index]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -132,7 +132,7 @@ inline void draft_context_kv_commit_body(
       context_kv + (ulong(lane_rows[batch].first) + ctz(path)) * RowWidth,
       k_norm, rope_cos + rope, rope_sin + rope, keys, values,
       params.start_position[batch] + row, group.x % KVHeads, thread_index,
-      lane, simd_group, reductions, normalized);
+      lane, simd_group, reductions, normalized, params.epsilon);
 }
 
 #define SPLASH_DRAFT_CONTEXT_KV_COMMIT(NAME, KV_HEADS)                         \
@@ -534,7 +534,7 @@ inline void draft_attention_qkv_body(
     device const float *rope_cos, device const float *rope_sin,
     device bfloat *query_keys, device bfloat *query_values, uint2 group,
     uint thread_index, uint lane, uint simd_group,
-    threadgroup float *reductions, threadgroup bfloat *head) {
+    threadgroup float *reductions, threadgroup bfloat *head, float epsilon) {
   constexpr ulong Rows = SPLASH_DRAFT_QUERY_ROWS;
   constexpr ulong HeadDim = SPLASH_DRAFT_HEAD_DIMENSION;
   constexpr ulong Attention = draft_attention_width(QHeads);
@@ -549,7 +549,7 @@ inline void draft_attention_qkv_body(
       rope_cos + batch * RopeStride, rope_sin + batch * RopeStride,
       query_keys + batch * KVHeads * Rows * HeadDim,
       query_values + batch * KVHeads * HeadDim * Rows, reductions, head,
-      group.x, thread_index, lane, simd_group);
+      group.x, thread_index, lane, simd_group, epsilon);
 }
 
 #define SPLASH_DRAFT_ATTENTION_QKV(NAME, Q_HEADS, KV_HEADS)                    \
@@ -561,6 +561,7 @@ inline void draft_attention_qkv_body(
                    device const float *rope_sin [[buffer(5)]],                 \
                    device bfloat *query_keys [[buffer(6)]],                    \
                    device bfloat *query_values [[buffer(7)]],                  \
+                   constant float &epsilon [[buffer(8)]],                      \
                    uint2 group [[threadgroup_position_in_grid]],               \
                    uint thread_index [[thread_index_in_threadgroup]],          \
                    uint lane [[thread_index_in_simdgroup]],                    \
@@ -570,7 +571,7 @@ inline void draft_attention_qkv_body(
     draft_attention_qkv_body<Q_HEADS, KV_HEADS>(                               \
         proposal_qkv, queries, q_norm, k_norm, rope_cos, rope_sin, query_keys, \
         query_values, group, thread_index, lane, simd_group, reductions,       \
-        head);                                                                 \
+        head, epsilon);                                                        \
   }
 
 #define SPLASH_DRAFT_ATTENTION_QKV_PAIR(q, kv, suffix, kv_suffix)             \

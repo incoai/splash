@@ -501,6 +501,41 @@ public:
     copiedRows(*tensor, storedRowBytes(*tensor));
   }
 
+  // `heads` heads of headRows rows [heads * headRows, columns] stored in
+  // llama.cpp's interleaved RoPE order (pair i's two rows at 2 i, 2 i + 1) in
+  // the rotate-half order the kernels rotate (row j * headRows / 2 + i of a
+  // head reads its row 2 i + j: a RowOrder of single rows): Muse Glimmer's
+  // attn_q and attn_k. Given a gate tensor of as many rows (its attn_gate),
+  // its rows as stored follow every head's (QwenTargetDimensions::
+  // gatesAfterQueries): in the queries' planes where both are of one type,
+  // else in planes of their own after them, a segment of the gate's format
+  // (readQwenAttention), so every type of each loads as stored.
+  void rotaryHeads(const std::string &name, const std::string &gateName, uint32_t heads, uint32_t headRows,
+                   uint64_t columns) {
+    const GgufTensor *tensor = find(name, quantizedType);
+    const GgufTensor *gate = gateName.empty() ? nullptr : find(gateName, quantizedType);
+    if (!tensor || (!gateName.empty() && !gate)) return;
+    const uint64_t rows = uint64_t{heads} * headRows;
+    for (const GgufTensor *t : {tensor, gate})
+      if (t && (t->rows() != rows || t->columns() != columns)) throw GgufError("unexpected shape for " + t->name);
+    if (headRows % 2) throw GgufError("rotary heads of an odd row count: " + name);
+    const bool packedGate = gate && gate->type == tensor->type;
+    const uint32_t format = imageFormat(tensor->type);
+    const uint64_t rowBytes = ggufRowBytes(kQuantFormats[format], columns);
+    Repack repack = image_.planes(format, (packedGate ? 2 : 1) * rows, columns, name);
+    const TensorRows all = tensorRows(*tensor, rows, rowBytes);
+    for (uint32_t head = 0; head < heads; ++head) {
+      TensorRows rotated = all;
+      rotated.first = uint64_t{head} * headRows;
+      rotated.rows = headRows;
+      rotated.order = {0, 1, 2, headRows / 2};
+      repack.sources.push_back(std::move(rotated));
+    }
+    if (packedGate) repack.sources.push_back(tensorRows(*gate, rows, rowBytes));
+    image_.repack(std::move(repack));
+    if (gate && !packedGate) quantized(gateName, rows, columns);
+  }
+
   // Value heads of headRows rows from row `from` on, in grouped order.
   RowOrder grouped(uint64_t from, uint32_t headRows) const {
     return {from, headRows, geometry_.gdnKeyHeads, geometry_.gdnValueHeads / geometry_.gdnKeyHeads};
@@ -852,13 +887,73 @@ struct FlintGguf final {
                      std::vector<Image> &) {}
 };
 
+// Muse Glimmer's GGUFs (muse-glimmer): every layer attends, those
+// sliding_window_pattern names over a sliding window with RoPE, the others
+// without; its q and k rows in llama.cpp's interleaved RoPE order
+// (rotaryHeads), its output gate a tensor of its own (attn_gate, in some of
+// unsloth's dynamic quants of another type than attn_q), its q/k
+// norms F32 vectors (3.87s and ones, the qk_scale_factor the converter
+// absorbs); a norm before the mixer (attn_norm) and the FFN (ffn_norm) and
+// after each (post_attention_norm, post_ffw_norm), as llama.cpp's converter
+// writes its centered norms (1 + w); a dense SwiGLU; and the scale and
+// softcap of its logits (QwenTargetDimensions::logitScale, logitSoftcap).
+struct MuseGlimmerGguf final {
+  static constexpr std::string_view architecture = "muse-glimmer";
+
+  template <class Expect, class ExpectFloat, class ExpectArray>
+  static void metadata(const Expect &expect, const ExpectFloat &expectFloat, const ExpectArray &expectArray,
+                       const QwenTargetDimensions &g) {
+    expect("attention.sliding_window", g.slidingWindow);
+    expectFloat("logit_scale", g.logitScale);
+    expectFloat("final_logit_softcapping", g.logitSoftcap);
+    const auto slides = [&g](uint32_t layer) { return layer < 64 && (g.slidingLayers >> layer & 1); };
+    // A flag a layer, or (unsloth's GGUFs) a period n, which llama.cpp's
+    // load_swa_pattern reads as layer il sliding when il % n < n - 1.
+    expectArray(
+        "attention.sliding_window_pattern",
+        [&](std::span<const double> values) {
+          bool matches = values.size() == g.layers;
+          for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+            matches = values[layer] == double(slides(layer));
+          return matches;
+        },
+        [&](uint64_t period) {
+          bool matches = period > 0;
+          for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+            matches = (layer % period < period - 1) == slides(layer);
+          return matches;
+        });
+  }
+
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+    const std::string p = prefix(index);
+    const uint32_t head = g.attentionHeadDimension;
+    b.floatNorm(p + "attn_norm.weight", g.hiddenSize);
+    b.rotaryHeads(p + "attn_q.weight", p + "attn_gate.weight", g.attentionQueryHeads, head, g.hiddenSize);
+    b.rotaryHeads(p + "attn_k.weight", "", g.attentionKvHeads, head, g.hiddenSize);
+    b.quantized(p + "attn_v.weight", uint64_t{g.attentionKvHeads} * head, g.hiddenSize);
+    b.floatNorm(p + "attn_q_norm.weight", head);
+    b.floatNorm(p + "attn_k_norm.weight", head);
+    b.quantized(p + "attn_output.weight", g.hiddenSize, g.attentionWidth);
+    b.floatNorm(p + "post_attention_norm.weight", g.hiddenSize);
+    b.floatNorm(p + "ffn_norm.weight", g.hiddenSize);
+    ffnImage(b, g, p, index);
+    b.floatNorm(p + "post_ffw_norm.weight", g.hiddenSize);
+  }
+  static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
+  static void tables(const GgufFile &, const QwenTargetDimensions &, PlanOptions, Problems &,
+                     std::vector<Image> &) {}
+};
+
 // Calls `use` with what the GGUFs of `architecture` hold: the Qwen4
-// architecture's (Qwen4ExpGguf), Flint's (FlintGguf) or the Qwen3.5 hybrid's
-// (HybridGguf). Another architecture is refused, so a layout without a family
-// here fails by name rather than planning as the hybrid.
+// architecture's (Qwen4ExpGguf), Flint's (FlintGguf), Muse Glimmer's
+// (MuseGlimmerGguf) or the Qwen3.5 hybrid's (HybridGguf). Another
+// architecture is refused, so a layout without a family here fails by name
+// rather than planning as the hybrid.
 template <class Use> decltype(auto) withFamily(std::string_view architecture, Use &&use) {
   if (architecture == Qwen4ExpGguf::architecture) return use(Qwen4ExpGguf{});
   if (architecture == FlintGguf::architecture) return use(FlintGguf{});
+  if (architecture == MuseGlimmerGguf::architecture) return use(MuseGlimmerGguf{});
   if (std::ranges::find(HybridGguf::architectures, architecture) == HybridGguf::architectures.end())
     throw GgufError("no GGUF family plans architecture " + std::string(architecture));
   return use(HybridGguf{});
@@ -1122,6 +1217,11 @@ void ImageBuilder::gather(const std::vector<TensorRows> &sources, Conversion con
   }
 }
 
+void ImageBuilder::constant(std::vector<uint8_t> bytes) {
+  const uint64_t offset = section(bytes.size());
+  image_.fills.push_back({offset, std::move(bytes)});
+}
+
 void ImageBuilder::descriptor(uint32_t type, uint64_t rows, uint64_t columns, const QuantFormat &format,
                               const GgufPlaneBytes &bytes, const std::string &name) {
   if (rows > std::numeric_limits<uint32_t>::max() || columns > std::numeric_limits<uint32_t>::max())
@@ -1210,7 +1310,11 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   MetadataCheck check(file, architecture);
   const auto expect = [&](const char *key, uint64_t value) { check.expect(key, value); };
   const auto expectFloat = [&](const char *key, double value) { check.expectFloat(key, value); };
-  const auto expectArray = [&](const char *key, const auto &matches) { check.expectArray(key, matches); };
+  // An array `matches` takes; or, for a family that passes `scalar` too, an
+  // unsigned scalar in its place that `scalar` takes.
+  const auto expectArray = [&](const char *key, const auto &matches, const auto &...scalar) {
+    check.expectArray(key, matches, scalar...);
+  };
   expect("block_count", geometry.layers + metadata.unsignedValue(arch + ".nextn_predict_layers").value_or(0));
   expect("embedding_length", geometry.hiddenSize);
   expect("attention.head_count", geometry.attentionWidth / geometry.attentionHeadDimension);
@@ -1223,7 +1327,10 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
       metadata.unsignedValue(arch + ".rope.dimension_count"))
     expect("rope.dimension_count", 2ull * geometry.rotaryPairs);
   expectFloat("rope.freq_base", geometry.rotaryTheta);
-  expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
+  // The epsilon its header states: the kernels' compiled one, or the one a
+  // family states and runs as it (QwenTargetDimensions::statedNormEpsilon).
+  expectFloat("attention.layer_norm_rms_epsilon",
+              geometry.statedNormEpsilon ? geometry.statedNormEpsilon : SPLASH_RMS_EPSILON);
   if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); scaling && *scaling != "none")
     check.mismatch("rope.scaling.type " + *scaling + " (expected none)");
   if (geometry.gdnLayerCount()) {
@@ -1281,6 +1388,16 @@ void MetadataCheck::expectFloat(std::string_view key, double value) {
 void MetadataCheck::expectArray(std::string_view key, const std::function<bool(std::span<const double>)> &matches) {
   const std::optional<std::span<const double>> values = file_.numericArray(prefix_ + std::string(key));
   if (!values || !matches(*values)) mismatch(std::string(key));
+}
+
+void MetadataCheck::expectArray(std::string_view key, const std::function<bool(std::span<const double>)> &matches,
+                                const std::function<bool(uint64_t)> &scalar) {
+  bool found = false;
+  if (const std::optional<std::span<const double>> values = file_.numericArray(prefix_ + std::string(key)))
+    found = matches(*values);
+  else if (const std::optional<uint64_t> value = file_.metadata().unsignedValue(prefix_ + std::string(key)))
+    found = scalar(*value);
+  if (!found) mismatch(std::string(key));
 }
 
 void MetadataCheck::finish() const {

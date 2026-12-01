@@ -118,6 +118,19 @@ void testWindows() {
                 looped.usedSlots(5) == 8 && looped.blockPage(0) == 1 && looped.slot(46) == 7);
   static_assert(looped.region(5) == 0 && looped.region(11) == 1 && looped.region(47) == 7 && looped.region(0) == 8 &&
                 looped.region(4) == 12 && looped.region(6) == 13 && looped.region(46) == 47);
+  // Muse Glimmer's 52 layers: all but every fourth (3, 7, ..., 51) windowed,
+  // over 2047 keys; its 13 full layers' regions come first.
+  constexpr uint64_t glimmerWindowed = [] {
+    uint64_t layers = 0;
+    for (uint32_t layer = 0; layer < 52; ++layer)
+      if (layer % 4 != 3) layers |= uint64_t{1} << layer;
+    return layers;
+  }();
+  constexpr Layout glimmer{52, 2, 128, Format::Int8, 0, false, 2047, glimmerWindowed};
+  static_assert(glimmer.valid() && std::popcount(glimmerWindowed) == 39 && glimmer.regions(PageForm::Full) == 13);
+  static_assert(glimmer.region(3) == 0 && glimmer.region(7) == 1 && glimmer.region(51) == 12);
+  static_assert(glimmer.region(0) == 13 && glimmer.region(1) == 14 && glimmer.region(4) == 16 &&
+                glimmer.region(50) == 51);
   for (const Layout layout :
        {Layout{16, 4, 256}, Layout{12, 2, 256, Format::Int8, 128, true, 0, 0, Reads::SelectedBlocks}})
     for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
