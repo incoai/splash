@@ -1196,11 +1196,15 @@ std::optional<std::string> ModelDescriptor::kvFormatRefusal(kv::Format format) c
   for (const kv::Format each : kv::kFormats)
     if (holds(each)) formats += (formats.empty() ? "" : "|") + std::string(kv::formatName(each));
   const std::string model(family());
-  // A rotated format turns each head by a Hadamard rotation of its width
+  // A row that is its key and its value has no place for two widths; a
+  // rotated format rotates each head by a Hadamard rotation of its width
   // (SPLASH_KV_ROTATION_FITS).
-  const std::string why = kv::rotated(format) ? "'s KV heads are " + std::to_string(targetKvLayout.headDimension) +
-                                                    " wide, and a rotated format needs a power of two of at least 32"
-                                              : "'s KV layout cannot hold this format";
+  const std::string why =
+      targetKvLayout.sharedKeyValue
+          ? " keeps one row a token as both its key and its value, which this format cannot store"
+      : kv::rotated(format) ? "'s KV heads are " + std::to_string(targetKvLayout.headDimension) +
+                                  " wide, and a rotated format needs a power of two of at least 32"
+                            : "'s KV layout cannot hold this format";
   return "--kv-format " + std::string(kv::formatName(format)) + ": " + model + why + "; " + model + " takes " + formats;
 }
 

@@ -111,6 +111,13 @@ struct Hy4Latent final {
   static bool addPerHeadRope(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weight,
                              metal::MetalBuffer output, Hy4PerHeadParams shape, uint32_t heads, uint32_t queryWidth,
                              float theta, metal::MetalBuffer positions, const KernelCalibration &calibration);
+  // The first HY4_LATENT_WIDTH values of each of `count` lines of `stride`
+  // values rotated as `format`, a rotated format (kv::rotated), rotates its
+  // rows (kernels/common/kv_latent.h): bf16 lines, the absorbed queries and
+  // DFly2's step latents, before a latent attention over its pages; with
+  // `inverse`, rotated back, its output, bf16 or fp32, after.
+  static void addRotation(metal::CommandGraph &graph, metal::MetalBuffer lines, uint32_t count, uint32_t stride,
+                          bool inverse, bool bfloat16, kv::Format format);
 };
 
 struct Hy4CacheBindings final {

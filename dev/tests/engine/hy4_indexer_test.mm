@@ -565,8 +565,10 @@ void checkLatentAttention(Test test) {
 }
 
 // Through the kernels as Hy4's attention runs a format of one width for keys
-// and values: rows written (hy4_cache_store), the attention over the pages
-// gives the attention over the keys as they are, within the codes' error.
+// and values: rows written (hy4_cache_store), the queries rotated and the
+// output rotated back for a rotated format (kv::rotated), the
+// attention over the pages gives the attention over the keys as they are,
+// within the codes' error; without the queries' rotation it does not.
 void checkStoredAttention(Test test, kv::Format format) {
   Pages pages(test, format);
   constexpr uint32_t keys = 96, heads = 32, rows = 3;
@@ -588,47 +590,54 @@ void checkStoredAttention(Test test, kv::Format format) {
   std::vector<float> sinks(heads);
   for (uint32_t h = 0; h < heads; ++h) sinks[h] = sample(31, h);
   const double scale = 1.0 / 8;
-  double worst = 0;
+  std::array<double, 2> worst{};
   const ops::KernelCalibration calibration = test.calibration(false);
-  const bool matrix = ops::LatentAttention::matrixValues(rows, keys, calibration);
-  const auto out = test.allocate<float>(rows * heads * HY4_LATENT_WIDTH);
-  {
+  for (const bool rotateQueries : {true, false}) {
+    if (!rotateQueries && !kv::rotated(format)) continue;
+    const bool matrix = ops::LatentAttention::matrixValues(rows, keys, calibration);
+    const auto queries = test.upload<uint16_t>(q);
+    const auto out = test.allocate<float>(rows * heads * HY4_LATENT_WIDTH);
     metal::CommandGraph graph;
+    if (rotateQueries && kv::rotated(format))
+      ops::Hy4Latent::addRotation(graph, queries, rows * heads, HY4_KEY_WIDTH, false, true, format);
     ops::LatentAttention::add(
-        graph, test.upload<uint16_t>(q), test.upload<uint16_t>(raw),
+        graph, queries, test.upload<uint16_t>(raw),
         {std::make_shared<std::vector<MetalBuffer>>(1, pages.tables[0]), pages.storage.layers()[0], format},
         test.upload<uint32_t>(indices), test.upload<uint32_t>(counts), test.upload<float>(sinks),
         test.allocate<float>(ops::LatentAttention::scoreBytes(heads, rows, keys, calibration) / 4),
         test.allocate<uint8_t>(std::max(uint64_t{16}, ops::LatentAttention::partBytes(heads, rows, keys, calibration))),
         out, heads, keys, float(scale), rows, true, calibration);
+    if (kv::rotated(format)) ops::Hy4Latent::addRotation(graph, out, rows * heads, HY4_LATENT_WIDTH, true, matrix, format);
     test.run(graph);
+    for (uint32_t r = 0; r < rows; ++r)
+      for (uint32_t h = 0; h < heads; ++h) {
+        std::vector<double> weights(keys);
+        double denominator = std::exp(double(sinks[h]));
+        for (uint32_t k = 0; k < keys; ++k) {
+          double dot = 0;
+          for (uint32_t d = 0; d < HY4_KEY_WIDTH; ++d)
+            dot += kv::bfloat16ToFloat(q[(r * heads + h) * HY4_KEY_WIDTH + d]) * kv::bfloat16ToFloat(raw[k * HY4_KEY_WIDTH + d]);
+          weights[k] = std::exp(dot * scale);
+          denominator += weights[k];
+        }
+        for (uint32_t d = 0; d < HY4_LATENT_WIDTH; ++d) {
+          double expected = 0;
+          for (uint32_t k = 0; k < keys; ++k) expected += weights[k] / denominator * kv::bfloat16ToFloat(raw[k * HY4_KEY_WIDTH + d]);
+          const size_t at = (size_t{r} * heads + h) * HY4_LATENT_WIDTH + d;
+          const double got = matrix ? kv::bfloat16ToFloat(static_cast<const uint16_t *>(out.contents())[at])
+                                    : static_cast<const float *>(out.contents())[at];
+          worst[rotateQueries] = std::max(worst[rotateQueries], std::fabs(got - expected));
+        }
+      }
   }
-  for (uint32_t r = 0; r < rows; ++r)
-    for (uint32_t h = 0; h < heads; ++h) {
-      std::vector<double> weights(keys);
-      double denominator = std::exp(double(sinks[h]));
-      for (uint32_t k = 0; k < keys; ++k) {
-        double dot = 0;
-        for (uint32_t d = 0; d < HY4_KEY_WIDTH; ++d)
-          dot += kv::bfloat16ToFloat(q[(r * heads + h) * HY4_KEY_WIDTH + d]) * kv::bfloat16ToFloat(raw[k * HY4_KEY_WIDTH + d]);
-        weights[k] = std::exp(dot * scale);
-        denominator += weights[k];
-      }
-      for (uint32_t d = 0; d < HY4_LATENT_WIDTH; ++d) {
-        double expected = 0;
-        for (uint32_t k = 0; k < keys; ++k) expected += weights[k] / denominator * kv::bfloat16ToFloat(raw[k * HY4_KEY_WIDTH + d]);
-        const size_t at = (size_t{r} * heads + h) * HY4_LATENT_WIDTH + d;
-        const double got = matrix ? kv::bfloat16ToFloat(static_cast<const uint16_t *>(out.contents())[at])
-                                  : static_cast<const float *>(out.contents())[at];
-        worst = std::max(worst, std::fabs(got - expected));
-      }
-    }
-  // Groups of magnitude up to 2.1 (keyValue): an 8-bit code within 0.01;
-  // the output averages them.
-  constexpr double bound = 0.01;
-  if (worst > bound)
-    std::fprintf(stderr, "%s stored attention: worst %.5f\n", std::string(kv::formatName(format)).c_str(), worst);
-  require(worst <= bound, "the stored rows' attention is not the attention over the keys");
+  // Groups of magnitude up to 2.1 (keyValue): an 8-bit code within 0.01,
+  // a 4-bit one within 0.15; the output averages them.
+  const double bound = kv::keyBits(format) == 8 ? 0.01 : 0.06;
+  if (worst[1] > bound || (kv::rotated(format) && worst[0] <= 4 * bound))
+    std::fprintf(stderr, "%s stored attention: worst %.5f, unrotated queries %.5f\n",
+                 std::string(kv::formatName(format)).c_str(), worst[1], worst[0]);
+  require(worst[1] <= bound, "the stored rows' attention is not the attention over the keys");
+  require(!kv::rotated(format) || worst[0] > 4 * bound, "the attention needs no rotated queries");
 }
 
 } // namespace

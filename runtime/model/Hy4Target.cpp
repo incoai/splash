@@ -496,12 +496,19 @@ void Hy4Target::addAttentionTile(metal::CommandGraph &graph, uint32_t index, std
                                    rowsOf<uint32_t>(dflyKeptCounts_, slot * kDecodeStepRows, rows, 1), rows, p);
     }
   }
+  // A rotated format (kv::rotated) holds its rows' latents rotated: the
+  // queries rotate alike, and the output rotates back before v_b.
+  const bool rotated = kv::rotated(cache.format);
+  if (rotated)
+    ops::Hy4Latent::addRotation(graph, s.absorbed, rows * heads, HY4_KEY_WIDTH, false, true, cache.format);
   ops::LatentAttention::add(graph, s.absorbed, latents, {cache.inputs, cache.params.kv, cache.format}, keyIndices,
                             keyCounts, layer.attentionSinks, s.scores, s.parts, s.value, heads, stride,
                             1.0f / std::sqrt(float(d.qkHeadDimension)), rows, true, operators_.calibration());
   // The matrix passes write the values in bf16, which v_b reads as its
   // other kernels round them.
   const uint32_t bf16Values = ops::LatentAttention::matrixValues(rows, stride, operators_.calibration());
+  if (rotated)
+    ops::Hy4Latent::addRotation(graph, s.value, rows * heads, HY4_LATENT_WIDTH, true, bf16Values, cache.format);
   ops::Hy4Latent::addPerHead(graph, s.value, layer.valueB, s.gated, ops::FloatOutput::BFloat16,
                              {rows, heads, HY4_LATENT_WIDTH, d.valueHeadDimension, HY4_LATENT_WIDTH,
                               d.valueHeadDimension, bf16Values, 1},
@@ -902,12 +909,22 @@ void Hy4Target::addDfly(metal::CommandGraph &graph, std::span<const DflyLane> la
                                 HY4_KEY_WIDTH, 1, 0},
                                operators_.calibration());
     ops::Hy4Latent::addQueryRope(graph, s.q, s.absorbed, rows, heads, d.qkHeadDimension, 0, theta, dflyPositions_, true);
+    // The block's own latents sit beside the target's rotated rows of a
+    // rotated format: they rotate too, with the queries, and the output
+    // back.
+    const kv::Format format = kv.layout().format;
+    const bool rotated = kv::rotated(format);
+    if (rotated) {
+      ops::Hy4Latent::addRotation(graph, s.absorbed, rows * heads, HY4_KEY_WIDTH, false, true, format);
+      ops::Hy4Latent::addRotation(graph, s.latents, rows, HY4_KEY_WIDTH, false, true, format);
+    }
     p.layer = i;
     ops::Hy4DflyOps::addKeys(graph, dflyLaneKeys_, dflyLaneCounts_, s.keyIndices, s.keyCounts, p);
     ops::LatentAttention::add(graph, s.absorbed, s.latents, {addresses, region, kv.layout().format}, s.keyIndices,
                               s.keyCounts, layer.attentionSinks, s.scores, s.parts, s.value, heads, p.key_stride,
                               1.0f / std::sqrt(float(d.qkHeadDimension)), rows, true, operators_.calibration());
     const uint32_t bf16Values = ops::LatentAttention::matrixValues(rows, p.key_stride, operators_.calibration());
+    if (rotated) ops::Hy4Latent::addRotation(graph, s.value, rows * heads, HY4_LATENT_WIDTH, true, bf16Values, format);
     ops::Hy4Latent::addPerHead(graph, s.value, layer.valueB, s.gated, ops::FloatOutput::BFloat16,
                                {rows, heads, HY4_LATENT_WIDTH, d.valueHeadDimension, HY4_LATENT_WIDTH,
                                 d.valueHeadDimension, bf16Values, 1},

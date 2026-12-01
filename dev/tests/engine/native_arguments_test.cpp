@@ -339,6 +339,13 @@ void testRefusals() {
   require(refusal == "--kv-format rot8: Qwen3.8-27B's KV heads are 96 wide, and a rotated format needs a power of two "
                      "of at least 32; Qwen3.8-27B takes int8|bf16",
           "a rotated format's refusal did not name its rule");
+  // Hy4-flash's latent rows are its keys and its values at once: one width
+  // for both, rot8 and rot4 of the rotated formats.
+  const model::ModelDescriptor latent = parse(ModelDirectory(true), {"auto", "auto"}).model;
+  require(latent.kvFormatRefusal(kv::Format::RotatedK5V4) ==
+              "--kv-format rot-k5v4: Hy4-flash keeps one row a token as both its key and its value, which this "
+              "format cannot store; Hy4-flash takes int8|bf16|rot8|rot4",
+          "Hy4-flash's refusal of a format of two widths did not name its rule");
   for (const char *share : {"-1", "nan", "inf", "half"})
     refuses({"auto", "auto", "--decode-share", share},
             "--decode-share requires a nonnegative number");

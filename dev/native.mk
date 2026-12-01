@@ -212,6 +212,9 @@ TEST_HY4_INDEXER := $(ENGINE_TEST_BUILD)/hy4-indexer
 TEST_HY4_KERNELS := $(TEST_HY4_HC) $(TEST_HY4_RMS) $(TEST_HY4_LATENT) $(TEST_HY4_KV) $(TEST_HY4_HEAD) $(TEST_HY4_DFLY)
 TEST_VISION_ENCODER_TEST := $(ENGINE_TEST_BUILD)/vision-encoder
 TEST_Q8_AIR := $(ENGINE_TEST_BUILD)/q8-paged-kv.air
+# The shared key-value latent row's store and readers (kv_latent_test.metal),
+# which q8-paged-kv-metal checks: in the Q8 library.
+TEST_KV_LATENT_AIR := $(ENGINE_TEST_BUILD)/kv-latent-test.air
 # The attention tests' store of K/V they stage themselves, over the
 # production store routine (the q/k projection's): in the Q8 tests' library
 # and the production-and-test one.
@@ -680,8 +683,10 @@ $(TEST_Q8_AIR): dev/tests/engine/q8_page_format_oracle.metal runtime/metal/abi/E
 $(TEST_METAL_BACKEND_AIR): dev/tests/engine/metal_backend_test.metal
 $(TEST_ATTENTION_STORE_AIR): dev/tests/engine/attention_store_test.metal $(KERNEL_HEADERS)
 $(TEST_RMS_NORM_EPILOGUE_AIR): dev/tests/engine/rms_norm_epilogue_test.metal $(KERNEL_HEADERS)
+$(TEST_KV_LATENT_AIR): dev/tests/engine/kv_latent_test.metal $(KERNEL_HEADERS)
 
-$(TEST_Q8_AIR) $(TEST_METAL_BACKEND_AIR) $(TEST_ATTENTION_STORE_AIR) $(TEST_RMS_NORM_EPILOGUE_AIR): | $(ENGINE_TEST_BUILD)
+$(TEST_Q8_AIR) $(TEST_METAL_BACKEND_AIR) $(TEST_ATTENTION_STORE_AIR) $(TEST_RMS_NORM_EPILOGUE_AIR) \
+		$(TEST_KV_LATENT_AIR): | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(METAL) $(TEST_METALFLAGS) -c $(filter %.metal,$^) -o $@
 
 $(ENGINE_TEST_BUILD)/kernels/%.air: runtime/metal/kernels/%.metal \
@@ -710,7 +715,7 @@ $(TEST_GGUF_DEQUANT_AIR) $(TEST_GGUF_MOE_AIR) $(TEST_STATE_CODEC_AIR) $(TEST_MES
 
 # Test libraries, each linked from the AIRs it lists.
 $(TEST_GGUF_DEQUANT_LIB): $(TEST_GGUF_DEQUANT_AIR) $(TEST_RESIDENCY_AIR)
-$(TEST_Q8_LIB): $(TEST_Q8_AIR) $(TEST_RESIDENCY_AIR)
+$(TEST_Q8_LIB): $(TEST_Q8_AIR) $(TEST_KV_LATENT_AIR) $(TEST_RESIDENCY_AIR)
 $(TEST_Q8_ATTENTION_LIB): $(TEST_Q8_KERNEL_AIRS) $(TEST_ATTENTION_STORE_AIR)
 $(TEST_METAL_BACKEND_LIB): $(TEST_METAL_BACKEND_AIR) $(TEST_RESIDENCY_AIR)
 $(TEST_HOST_STEP_LIB): $(TEST_HOST_STEP_AIR)

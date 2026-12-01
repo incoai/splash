@@ -37,6 +37,8 @@ struct LatentAttention final {
   // weights between the passes, and `parts` (partBytes) the sums over parts
   // of the keys. The output is fp32, or bf16 where the step takes the matrix
   // passes (matrixValues) and `bf16MatrixValues` asks for it.
+  // A rotated format of the cached keys (kv::rotated) takes its queries
+  // rotated and leaves its output rotated (Hy4Latent::addRotation).
   // The passes follow the device's `calibration`: on a device with neural
   // accelerators they take the matmul units (matmulUnits), elsewhere the
   // simdgroup passes.

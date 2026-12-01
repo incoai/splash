@@ -148,6 +148,10 @@ inline constexpr uint32_t kCodeGroup = 32;
   switch (format) {
   case Format::Int8: return "q8s8_f32_scale_per_token_128_bf16_rope_k_token_major";
   case Format::BFloat16: return "bf16_k_token_major";
+  case Format::Rotated8: return "rotated_q8s8_f32_scale_per_token_128_bf16_rope_k_token_major";
+  case Format::Rotated4: return "rotated_q4_i8_factor_per_32_f32_scale_per_token_128_bf16_rope_k_token_major";
+  case Format::RotatedK8V4:
+  case Format::RotatedK5V4: return "invalid";
   }
   return "invalid";
 }
@@ -325,7 +329,7 @@ struct Layout final {
            (!sharedKeyValue || format == Format::BFloat16 || latentRows()) && !windowTokens == !windowedLayers &&
            (!sharedKeyValue || (reads == Reads::EveryPage && !windowedLayers)) &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
-           (!rotated(format) || SPLASH_KV_ROTATION_FITS(headDimension)) &&
+           (!rotated(format) || (sharedKeyValue ? latentRows() : SPLASH_KV_ROTATION_FITS(headDimension))) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
            (!windowedLayers || !indexDimension) && (reads != Reads::SelectedBlocks || valuesTokenMajor) &&
            (!indexDimension || reads == Reads::SelectedBlocks || sharedKeyValue);
@@ -384,12 +388,13 @@ struct Layout final {
   // Whether a page holds rows of a shared key-value latent
   // (SPLASH_KV_LATENT_ROW_BYTES, kernels/common/kv_latent.h): the head's
   // first headDimension - SPLASH_KV_LATENT_ROPE values in a width its store
-  // takes (SPLASH_KV_LATENT_FITS), in a quantized format of one width for keys and values, since a
+  // takes (SPLASH_KV_LATENT_FITS, a power of two a rotation turns), in a
+  // quantized format of one width for keys and values, 8 or 4 bits, since a
   // row is its key and its value at once.
   [[nodiscard]] constexpr bool latentRows() const noexcept {
     const uint32_t latent = headDimension > SPLASH_KV_LATENT_ROPE ? headDimension - SPLASH_KV_LATENT_ROPE : 0;
-    return sharedKeyValue && quantized(format) && keyBits(format) == valueBits(format) && keyBits(format) == 8 &&
-           SPLASH_KV_LATENT_FITS(latent);
+    return sharedKeyValue && quantized(format) && keyBits(format) == valueBits(format) &&
+           (keyBits(format) == 8 || keyBits(format) == 4) && SPLASH_KV_LATENT_FITS(latent, keyBits(format));
   }
   [[nodiscard]] constexpr uint32_t elementsPerScale() const noexcept {
     return !quantized(format) ? 0 : sharedKeyValue ? SPLASH_KV_LATENT_GROUP : headDimension;
