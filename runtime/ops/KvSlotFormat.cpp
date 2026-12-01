@@ -44,14 +44,25 @@ bool holdsLayer(const Layout &layout, const SlotFormat::LayerSpans &layer) noexc
 // Visits block `place`'s pieces of a page's layer in record order. Each
 // tensor's slab holds every head's tokens of the page in turn ([head][token]
 // [...], values token-major as a spillable layout's are), so a head's block
-// is one run of 1/(heads x blocks) of the slab.
+// is one run of 1/(heads x blocks) of the slab; a 4- or 5-bit tensor's head
+// holds its parts one after another, each [token][...] (kv::tokenParts), so
+// its block is a run of each.
 template <class Visit>
 void visitRecord(const Layout &layout, const SlotFormat::LayerSpans &layer, uint32_t place, Visit visit) {
-  for (const std::span<std::byte> slab : layer) {
+  for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
+    const std::span<std::byte> slab = layer[tensor];
     if (slab.empty()) continue;
-    const uint64_t run = slab.size() / (uint64_t{layout.kvHeads} * SlotFormat::kBlocksPerPage);
-    for (uint32_t head = 0; head < layout.kvHeads; ++head)
-      visit(slab.subspan((uint64_t{head} * SlotFormat::kBlocksPerPage + place) * run, run));
+    const uint64_t head = slab.size() / layout.kvHeads;
+    const std::array<uint64_t, 3> parts =
+        tensor == SPLASH_KV_KEYS     ? tokenParts(keyBits(layout.format), layout.headDimension)
+        : tensor == SPLASH_KV_VALUES ? tokenParts(valueBits(layout.format), layout.headDimension)
+                                     : std::array<uint64_t, 3>{head / kPageTokens, 0, 0};
+    for (uint32_t index = 0; index < layout.kvHeads; ++index)
+      for (uint64_t offset = index * head; const uint64_t part : parts) {
+        const uint64_t run = part * kPageTokens / SlotFormat::kBlocksPerPage;
+        if (run) visit(slab.subspan(offset + place * run, run));
+        offset += part * kPageTokens;
+      }
   }
 }
 

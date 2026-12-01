@@ -2,6 +2,7 @@
 
 #include "metal/abi/KvExtent.h"
 #include "metal/kernels/common/kv_paging.h"
+#include "metal/kernels/common/kv_packed.h"
 #include <metal_stdlib>
 
 using namespace metal;
@@ -22,27 +23,46 @@ inline device uchar *splash_kv_extent(SplashKvPage page, uint index) {
   return reinterpret_cast<device uchar *>(page - index);
 }
 
+// The elements a token of a head's slab of a tensor of `Bits` holds of a
+// page: a 4- or 5-bit tensor's codes and factors (kv_packed.h).
+template <uint HeadDim, uint Bits> constexpr uint splash_kv_slab_dim() {
+  return Bits >= 8 ? HeadDim : splash_kv_packed_token_bytes<HeadDim, Bits>();
+}
+
 // One page's bytes of keys, of values and of each one's scales in one layer.
 template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvPageBytes {
   using Format = SplashKvFormat<CacheElement>;
   static constexpr constant bool Quantized = Format::Quantized;
-  static constexpr constant uint Keys =
-      KVHeads * SplashKvPageTokens * HeadDim * sizeof(CacheElement);
-  static constexpr constant uint Values = Keys;
+  static constexpr constant uint Keys = KVHeads * SplashKvPageTokens *
+                                        splash_kv_slab_dim<HeadDim, Format::KeyBits>() *
+                                        sizeof(typename Format::Key);
+  static constexpr constant uint Values = KVHeads * SplashKvPageTokens *
+                                          splash_kv_slab_dim<HeadDim, Format::ValueBits>() *
+                                          sizeof(typename Format::Value);
   static constexpr constant uint Scale =
       Quantized ? KVHeads * SplashKvPageTokens * sizeof(float) : 0;
 };
 
 // One KV head's slab of each tensor of a page; BF16 has no scales.
 template <typename CacheElement> struct SplashKvPageTensors {
-  device CacheElement *keys;
-  device CacheElement *values;
+  device typename SplashKvFormat<CacheElement>::Key *keys;
+  device typename SplashKvFormat<CacheElement>::Value *values;
   device float *key_scales;
   device float *value_scales;
 };
 
+// A format's pages are addressed by element: a head of HeadDim values holds
+// HeadDim / KeyValues elements of keys a token and HeadDim / ValueValues of
+// values (kv_paging.h SplashKvFormat), KeyDim and ValueDim, and a 4-bit
+// or 5-bit tensor's slab adds its fifth bits and factors past them (KeySlab,
+// ValueSlab).
 template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvAddressing {
   using Bytes = SplashKvPageBytes<KVHeads, HeadDim, CacheElement>;
+  using Format = SplashKvFormat<CacheElement>;
+  static constexpr constant uint KeyDim = HeadDim / Format::KeyValues;
+  static constexpr constant uint ValueDim = HeadDim / Format::ValueValues;
+  static constexpr constant uint KeySlab = splash_kv_slab_dim<HeadDim, Format::KeyBits>();
+  static constexpr constant uint ValueSlab = splash_kv_slab_dim<HeadDim, Format::ValueBits>();
   uint layer_offset;
   uint head;
   ulong key_scales_offset;
@@ -63,10 +83,10 @@ template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvAddr
     const uint index = splash_kv_page_index(entry);
     device uchar *region = splash_kv_extent(entry, index) + layer_offset;
     SplashKvPageTensors<CacheElement> tensors{};
-    tensors.keys = reinterpret_cast<device CacheElement *>(region) +
-                   splash_kv_key_index<KVHeads, HeadDim>(index, head, 0, 0);
-    tensors.values = reinterpret_cast<device CacheElement *>(region + values_offset) +
-                     splash_kv_value_index<KVHeads, HeadDim>(index, head, 0, 0);
+    tensors.keys = reinterpret_cast<device typename Format::Key *>(region) +
+                   splash_kv_key_index<KVHeads, KeySlab>(index, head, 0, 0);
+    tensors.values = reinterpret_cast<device typename Format::Value *>(region + values_offset) +
+                     splash_kv_value_index<KVHeads, ValueSlab>(index, head, 0, 0);
     if constexpr (Bytes::Quantized) {
       const ulong scale_index = splash_q8_scale_index<KVHeads>(index, head, 0);
       tensors.key_scales =

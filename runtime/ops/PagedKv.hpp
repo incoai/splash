@@ -9,47 +9,135 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace splash::kv {
 
 // Selected once for a runtime and its entire page pool. Weight storage is
 // independent of the KV format; requests never change it while serving.
-enum class Format : uint32_t { Int8 = 1, BFloat16 = 2 };
+// Int8 and BFloat16 store each head as it is. The rotated formats store each
+// head rotated by one fixed orthogonal rotation of its dimensions, the
+// queries rotated alike so that every score is unchanged, and the attention's
+// output rotated back (kernels/common/kv_rotation.h): a rotation spreads a
+// head's outlier dimensions over all of them, so that one scale per (head,
+// token) fits every value. Rotated8 stores keys and values as INT8 codes,
+// Rotated4 as 4-bit ones (kernels/common/kv_packed.h), RotatedK8V4 keys as INT8
+// and RotatedK5V4 keys as 5-bit codes, both with 4-bit values: keys reach
+// every score through the softmax, so their errors cost more than the
+// values'.
+enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Rotated8 = 3, Rotated4 = 4, RotatedK8V4 = 5, RotatedK5V4 = 6 };
 
-// Every format, as the kernels' list holds them (kv_paging.h SPLASH_KV_FORMATS).
-inline constexpr std::array kFormats{Format::Int8, Format::BFloat16};
+// A format's facts, each in one place: its option name (--kv-format), its
+// kernels' name (kv_paging.h SPLASH_KV_FORMATS), the bits its keys and values
+// take, whether it rotates its heads, how /status names its quantization, and
+// its storage's name with values token- and dimension-major.
+struct FormatFacts final {
+  Format format;
+  std::string_view name;
+  std::string_view kernel;
+  uint32_t keyBits;
+  uint32_t valueBits;
+  bool rotated;
+  std::string_view quantization;
+  std::string_view tokenMajorStorage;
+  std::string_view dimensionMajorStorage;
+};
+inline constexpr std::array kFormatFacts{
+    FormatFacts{Format::Int8, "int8", "q8", 8, 8, false, "symmetric_int8",
+                "q8s8_f32_scale_per_token_head_k_token_major_v_token_major",
+                "q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major"},
+    FormatFacts{Format::BFloat16, "bf16", "bf16", 16, 16, false, "none", "bf16_k_token_major_v_token_major",
+                "bf16_k_token_major_v_dimension_major"},
+    FormatFacts{Format::Rotated8, "rot8", "r8", 8, 8, true, "rotated_symmetric_int8",
+                "rotated_q8s8_f32_scale_per_token_head_k_token_major_v_token_major",
+                "rotated_q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major"},
+    FormatFacts{Format::Rotated4, "rot4", "r4", 4, 4, true, "rotated_symmetric_4bit_group32",
+                "rotated_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_token_major",
+                "rotated_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_dimension_major"},
+    FormatFacts{Format::RotatedK8V4, "rot-k8v4", "rk8v4", 8, 4, true,
+                "rotated_symmetric_int8_keys_4bit_group32_values",
+                "rotated_k_q8s8_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_token_major",
+                "rotated_k_q8s8_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_dimension_major"},
+    FormatFacts{Format::RotatedK5V4, "rot-k5v4", "rk5v4", 5, 4, true,
+                "rotated_symmetric_5bit_group32_keys_4bit_group32_values",
+                "rotated_k_q5_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_token_major",
+                "rotated_k_q5_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_dimension_major"},
+};
+// The facts of a value no format has.
+inline constexpr FormatFacts kInvalidFormatFacts{Format{}, "invalid", "invalid", 0, 0, false, "invalid", "invalid",
+                                                 "invalid"};
 
-[[nodiscard]] constexpr bool validFormat(Format format) noexcept {
-  return std::find(kFormats.begin(), kFormats.end(), format) != kFormats.end();
+// Every format, in kFormatFacts' order.
+inline constexpr auto kFormats = [] {
+  std::array<Format, kFormatFacts.size()> formats{};
+  for (size_t i = 0; i < formats.size(); ++i) formats[i] = kFormatFacts[i].format;
+  return formats;
+}();
+
+// kFormatFacts lists the formats in their values' order, so a format's facts
+// are one row, read by every page-byte and element query.
+static_assert(
+    [] {
+      for (size_t i = 0; i < kFormatFacts.size(); ++i)
+        if (kFormatFacts[i].format != static_cast<Format>(i + 1)) return false;
+      return true;
+    }(),
+    "kFormatFacts lists the formats in their values' order");
+[[nodiscard]] constexpr const FormatFacts &facts(Format format) noexcept {
+  const uint32_t row = static_cast<uint32_t>(format) - 1;
+  return row < kFormatFacts.size() ? kFormatFacts[row] : kInvalidFormatFacts;
+}
+[[nodiscard]] constexpr bool validFormat(Format format) noexcept { return facts(format).keyBits != 0; }
+[[nodiscard]] constexpr std::string_view formatName(Format format) noexcept { return facts(format).name; }
+
+// The format a name (formatName) selects.
+[[nodiscard]] constexpr std::optional<Format> parseFormat(std::string_view name) noexcept {
+  for (const FormatFacts &each : kFormatFacts)
+    if (each.name == name) return each.format;
+  return std::nullopt;
 }
 
-[[nodiscard]] constexpr std::string_view formatName(Format format) noexcept {
-  switch (format) {
-  case Format::Int8: return "int8";
-  case Format::BFloat16: return "bf16";
-  }
-  return "invalid";
+// The format names, as a usage message lists them: "int8|bf16|...".
+[[nodiscard]] inline std::string formatNames() {
+  std::string names;
+  for (const FormatFacts &each : kFormatFacts) names += (names.empty() ? "" : "|") + std::string(each.name);
+  return names;
 }
 
+[[nodiscard]] constexpr bool rotated(Format format) noexcept { return facts(format).rotated; }
 // Every format but BF16 takes a scale per (head, token) for each tensor.
-[[nodiscard]] constexpr bool quantized(Format format) noexcept { return format != Format::BFloat16; }
+[[nodiscard]] constexpr bool quantized(Format format) noexcept { return validFormat(format) && facts(format).keyBits < 16; }
 // The bits a format stores a key or a value in.
-[[nodiscard]] constexpr uint32_t keyBits(Format format) noexcept { return format == Format::BFloat16 ? 16 : 8; }
-[[nodiscard]] constexpr uint32_t valueBits(Format format) noexcept { return format == Format::BFloat16 ? 16 : 8; }
-// The bytes of `elements` values of a tensor stored in `bits`.
-[[nodiscard]] constexpr uint64_t tensorBytes(uint64_t elements, uint32_t bits) noexcept { return elements * bits / 8; }
+[[nodiscard]] constexpr uint32_t keyBits(Format format) noexcept { return facts(format).keyBits; }
+[[nodiscard]] constexpr uint32_t valueBits(Format format) noexcept { return facts(format).valueBits; }
+// A 4- or 5-bit tensor's dimensions share an int8 factor of the row's scale
+// per group of kCodeGroup (kernels/common/kv_packed.h).
+inline constexpr uint32_t kCodeGroup = 32;
+// The bytes of `elements` values of a tensor stored in `bits`, with a 4- or
+// 5-bit tensor's group factors.
+[[nodiscard]] constexpr uint64_t tensorBytes(uint64_t elements, uint32_t bits) noexcept {
+  return elements * bits / 8 + (bits == 4 || bits == 5 ? elements / kCodeGroup : 0);
+}
+// The parts of a KV head's slab of a page of a tensor stored in `bits`, in
+// order, as bytes a token: a 4- or 5-bit tensor's low four bits, a 5-bit
+// one's fifth bits and its group factors (kernels/common/kv_packed.h); another
+// tensor's codes alone.
+[[nodiscard]] constexpr std::array<uint64_t, 3> tokenParts(uint32_t bits, uint32_t headDimension) noexcept {
+  if (bits == 4 || bits == 5)
+    return {headDimension / 2u, bits == 5 ? headDimension / 8u : 0u, headDimension / kCodeGroup};
+  return {uint64_t{headDimension} * bits / 8, 0, 0};
+}
+
+// How a format quantizes its keys and values, as /status names it.
+[[nodiscard]] constexpr std::string_view quantizationName(Format format) noexcept {
+  return facts(format).quantization;
+}
 
 [[nodiscard]] constexpr std::string_view storageFormatName(Format format, bool valuesTokenMajor) noexcept {
-  switch (format) {
-  case Format::Int8:
-    return valuesTokenMajor ? "q8s8_f32_scale_per_token_head_k_token_major_v_token_major"
-                            : "q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major";
-  case Format::BFloat16:
-    return valuesTokenMajor ? "bf16_k_token_major_v_token_major" : "bf16_k_token_major_v_dimension_major";
-  }
-  return "invalid";
+  return valuesTokenMajor ? facts(format).tokenMajorStorage : facts(format).dimensionMajorStorage;
 }
 
 // What a pool page holds. A Full page holds K/V in its slots
@@ -210,6 +298,7 @@ struct Layout final {
     return attentionLayers && kvHeads && headDimension && validFormat(format) &&
            !windowTokens == !windowedLayers &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
+           (!rotated(format) || SPLASH_KV_ROTATION_FITS(headDimension)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
            (!windowedLayers || !indexDimension) && (reads != Reads::SelectedBlocks || valuesTokenMajor) &&
            (!indexDimension || reads == Reads::SelectedBlocks);

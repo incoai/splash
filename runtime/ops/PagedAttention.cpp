@@ -272,13 +272,17 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
   }
   const std::string suffix = splitSuffix(kernel, variant);
-  const bool int8Queries = !sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
+  // Every quantized format's keys reach the scores as INT8 codes (4-bit ones
+  // expanded to their levels), which INT8 query codes score against.
+  const bool int8Queries = !sparse && int8Activations == Int8Activations::On && kv::quantized(layout.format) &&
                            splitReads >= calibration.int8QueriesFromPages;
   plan.splitPipeline_ =
-      kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"), suffix);
+      kernelName(kernelFormat(layout) + (int8Queries ? "q" : "") + (sparse ? "_sparse" : "_split"), suffix);
   if (sparse) plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
-  plan.reducePipeline_ =
-      kernelName(sparse ? "sparse_reduce" : "reduce", suffix + (kernel.sinks ? "_sinks" : ""));
+  // A rotated format's reduce turns its rows back from the values' rotation.
+  plan.reducePipeline_ = kernelName(std::string(sparse ? "sparse_" : "") +
+                                        (kv::rotated(layout.format) ? "rotated_reduce" : "reduce"),
+                                    suffix + (kernel.sinks ? "_sinks" : ""));
   group(plan);
   return plan;
 }

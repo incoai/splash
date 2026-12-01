@@ -193,7 +193,8 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
                            (bounded ? "" : "_unbounded") + window + (variant.positionScaled ? "_scaled" : "");
   } else {
     plan.splitPipeline_ = "relative_attention_" + format + "_split" + window;
-    plan.reducePipeline_ = "relative_attention_reduce" + window;
+    plan.reducePipeline_ =
+        std::string("relative_attention_") + (kv::rotated(layout.format) ? "rotated_reduce" : "reduce") + window;
     plan.directPipeline_ = "relative_attention_" + format + "_direct" +
                            (calibration.directRows == SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS ? "" : "_r16") + window;
   }

@@ -259,20 +259,19 @@ private:
   [[nodiscard]] uint64_t indexPlaneOffset(kv::PageForm form) const noexcept {
     return uint64_t{extentPages_} * layout_.regions(form) * layout_.bytesPerLayerPage();
   }
-  [[nodiscard]] uint32_t keyBytes() const noexcept {
-    return static_cast<uint32_t>(layout_.keyBytesPerLayerPage());
-  }
-  [[nodiscard]] uint32_t valueBytes() const noexcept {
-    return static_cast<uint32_t>(layout_.valueBytesPerLayerPage());
-  }
-  [[nodiscard]] uint32_t scaleBytes() const noexcept {
-    return static_cast<uint32_t>(layout_.scaleBytesPerLayerPage());
-  }
+  [[nodiscard]] uint32_t keyBytes() const noexcept { return keyBytes_; }
+  [[nodiscard]] uint32_t valueBytes() const noexcept { return valueBytes_; }
+  [[nodiscard]] uint32_t scaleBytes() const noexcept { return scaleBytes_; }
   [[nodiscard]] uint64_t offset(uint32_t layer, uint32_t tensor, uint32_t index) const {
     return splash_kv_offset(extentPages_, keyBytes(), valueBytes(), scaleBytes(), layout_.slot(layer), tensor, index);
   }
 
   kv::Layout layout_;
+  // The layout's bytes a layer's page, which every slab a reference reads
+  // element by element places.
+  uint32_t keyBytes_ = static_cast<uint32_t>(layout_.keyBytesPerLayerPage());
+  uint32_t valueBytes_ = static_cast<uint32_t>(layout_.valueBytesPerLayerPage());
+  uint32_t scaleBytes_ = static_cast<uint32_t>(layout_.scaleBytesPerLayerPage());
   uint32_t extentPages_ = 0;
   // The backend of the extents' memory, and the buffers that hold it: null
   // and none for extents the caller allocated.

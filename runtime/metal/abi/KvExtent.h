@@ -35,6 +35,10 @@ typedef uint64_t SplashKvPage;
 // (kernels/common/kv_paging.h).
 #define SPLASH_KV_HEAD_DIMENSION 256u
 
+// Whether a head this wide takes a rotated format (kv::rotated): its
+// transform (splash_kv_hadamard) runs whole simdgroups of a power of two.
+#define SPLASH_KV_ROTATION_FITS(dimension) ((dimension) % 32u == 0u && ((dimension) & ((dimension) - 1u)) == 0u)
+
 // The tensors of a layer, in the order they sit in its region of an extent.
 // BF16 has no scales: their bytes are zero.
 #define SPLASH_KV_KEYS 0u
