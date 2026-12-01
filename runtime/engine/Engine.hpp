@@ -855,12 +855,14 @@ private:
   [[nodiscard]] std::shared_ptr<const CompositeState> promotedCopy(Request &request, StateRestore &restore);
   [[nodiscard]] DraftContextPlan
   configureDraftStatePlan(Request &request, uint32_t stateBoundary,
-                          uint32_t junctionBoundary);
+                          uint32_t junctionBoundary, uint64_t restored);
   // Plans a disposable checkpoint kTrimmedTailTokens before the prompt's
   // replay boundary, for a next turn that rewrites this prompt's tail, a
   // prefill chunk or more past the state planned before it (or
-  // `stateBoundary`). It retires no checkpoint before it.
-  void addTailCheckpoint(Request &request, uint32_t stateBoundary);
+  // `stateBoundary`). It retires no checkpoint before it. A `rewrite` turn,
+  // restored from a tail or a branch point, with nothing planned before the
+  // tail, also plans the grid point after `stateBoundary` a chunk before it.
+  void addTailCheckpoint(Request &request, uint32_t stateBoundary, bool rewrite);
   // Plans a state at `tokens`, past `after` and no later than the replay
   // boundary, keeping the plan in order; a boundary planned both ways is
   // reusable. A new one needs a whole draft window: unless the lane's draft

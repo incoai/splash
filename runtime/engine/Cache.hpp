@@ -898,6 +898,8 @@ public:
     if (const uint32_t at = promptTokens / KvCache::pageTokens; promptTokens % KvCache::pageTokens && at < chain.size())
       kv_.noteReplyStart(chain[at], promptTokens % KvCache::pageTokens);
   }
+  // A reply's decode published the block (KvCache::noteReply).
+  [[nodiscard]] bool heldReply(uint64_t block) const { return kv_.heldReply(block); }
   // A reply's state, opportunistic or kept (StateCache::markReply).
   void markReply(StateCheckpoint checkpoint) noexcept { states_.markReply(checkpoint); }
   void keepReply(StateCheckpoint checkpoint) noexcept { states_.keepReply(checkpoint); }

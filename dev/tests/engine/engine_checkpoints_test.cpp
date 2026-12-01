@@ -1319,6 +1319,76 @@ void testBranchPointsStayBoundedAlongAConversation() {
   require(events.completedCount == 6 && events.failedCount == 0, "a turn failed");
 }
 
+// Turn B rewrites the tail of turn A's last message and restores from A's
+// tail checkpoint at 6912, off the checkpoint grid. 8192 lies within a
+// prefill chunk of that, so no rolling checkpoint is planned there, yet a
+// chunk before B's tail: B checkpoints there too. Turn C trims 384 tokens of
+// B's last message, deeper than B's tail, and restores from 8192, not from
+// 6912.
+void testRestoredTailKeepsTheGridCheckpointAfterIt() {
+  test::EngineHarness h({.pages = 2048, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  Executor &executor = h.model;
+  Events &events = h.events;
+  engine::Engine &engine = h.engine;
+  // A's checkpoint at 4096, its tail's at 6912, its replay point at 7168.
+  std::vector<uint32_t> a(7200);
+  std::iota(a.begin(), a.end(), 1);
+  engine.submit(request(1, a));
+  h.runUntilIdle();
+  // B parts from A 60 tokens before A's replay point; its tail is at 11648,
+  // its replay point at 11904.
+  std::vector<uint32_t> b(a.begin(), a.begin() + 7108);
+  b.resize(11'920);
+  std::iota(b.begin() + 7108, b.end(), 1'000'000);
+  engine.submit(request(2, b));
+  h.runUntilIdle();
+  const std::vector<DraftBoundaryPlan> &planned = executor.plans.at(2).boundaries;
+  require(events.starts.back() == 6912 &&
+              std::ranges::any_of(planned,
+                                  [](const DraftBoundaryPlan &boundary) { return boundary.boundary == 8192; }),
+          "a turn restored from a tail did not checkpoint at the grid point after it");
+  std::vector<uint32_t> c(b.begin(), b.begin() + 11'520);
+  c.resize(13'000);
+  std::iota(c.begin() + 11'520, c.end(), 2'000'000);
+  engine.submit(request(3, c));
+  h.runUntilIdle();
+  require(events.starts.back() == 8192 && events.completedCount == 3 && events.failedCount == 0,
+          "a turn trimmed below the tail did not restore from the grid checkpoint after the restored tail");
+}
+
+// A turn that renders the previous reply back resumes from the reply's last
+// state, off the checkpoint grid, an opportunistic checkpoint that is no
+// branch point: its draft plan holds only its tail, its replay point and its
+// prompt's end, as before, even though 8192 lies within a prefill chunk of
+// where it resumes and a chunk before its tail.
+void testContinuationAfterAReplyPlansNoGridCheckpoint() {
+  test::EngineHarness h({.pages = 2048, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  Executor &executor = h.model;
+  Events &events = h.events;
+  engine::Engine &engine = h.engine;
+  executor.decodeFinishes = false;
+  std::vector<uint32_t> prompt(7200);
+  std::iota(prompt.begin(), prompt.end(), 1);
+  EngineRequest first = request(1, prompt);
+  first.maxNewTokens = 300;
+  engine.submit(std::move(first));
+  h.runUntilIdle();
+  // The reply rendered back, then the next message, to a replay point at
+  // 11904 and a tail at 11648.
+  prompt.resize(7500, 42);
+  prompt.push_back(198);
+  prompt.resize(11'920, 500);
+  engine.submit(request(2, prompt));
+  h.runUntilIdle();
+  std::vector<uint32_t> planned;
+  for (const DraftBoundaryPlan &boundary : executor.plans.at(2).boundaries)
+    planned.push_back(boundary.boundary);
+  const uint32_t resumed = events.starts.back();
+  require(resumed > 7200 && resumed + model::ExecutionLimits::prefillTokenBudget > 8192 &&
+              planned == std::vector<uint32_t>{11'648, 11'904, 11'920} && events.failedCount == 0,
+          "a turn that renders the reply back planned other boundaries than its tail and replay point");
+}
+
 // The lane's command refused buffers for its tail checkpoint, with no SSD,
 // goes on past it without it. The ledger may not take the lane's recovery
 // checkpoint at 8192 for the tail mid-command, so a cancelled command leaves
@@ -1405,6 +1475,8 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testTrimmedTailRestoresNearItsDivergence", testTrimmedTailRestoresNearItsDivergence},
       {"testRestoredBranchPointIsKept", testRestoredBranchPointIsKept},
       {"testBranchPointsStayBoundedAlongAConversation", testBranchPointsStayBoundedAlongAConversation},
+      {"testRestoredTailKeepsTheGridCheckpointAfterIt", testRestoredTailKeepsTheGridCheckpointAfterIt},
+      {"testContinuationAfterAReplyPlansNoGridCheckpoint", testContinuationAfterAReplyPlansNoGridCheckpoint},
       {"testDroppedTailKeepsTheRecoveryPoint", testDroppedTailKeepsTheRecoveryPoint},
   };
   return kTests;

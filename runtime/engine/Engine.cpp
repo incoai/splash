@@ -1129,7 +1129,7 @@ bool Engine::admit(Request &active, double now) {
   active.resourceWait = {};
   governor().ledger().setWaiting(active.claim.id, false);
   DraftContextPlan draft = configureDraftStatePlan(
-      active, resumeBoundary, lookup.junctionBoundary);
+      active, resumeBoundary, lookup.junctionBoundary, lookup.state ? lookup.state->kvBlock() : 0);
   std::unique_ptr<StateRestore> transfer;
   if (lookup.state) {
     transfer = model_.beginRestore(requestId, resumeBoundary, lookup.state->state(),
@@ -1309,7 +1309,8 @@ std::shared_ptr<const CompositeState> Engine::promotedCopy(Request &active, Stat
 
 DraftContextPlan Engine::configureDraftStatePlan(Request &active,
                                                  uint32_t stateBoundary,
-                                                 uint32_t junctionBoundary) {
+                                                 uint32_t junctionBoundary,
+                                                 uint64_t restored) {
   if (!active.stateBoundaries.empty() || active.stateBoundaryCursor != 0) {
     throw std::logic_error("request already has a composite-state plan");
   }
@@ -1335,11 +1336,15 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
   addStateBoundary(active, stateBoundary, promptReplayBoundary(active), false, true);
 
   static_cast<void>(addSharedPrefillBoundaries(active, stateBoundary, true));
-  addTailCheckpoint(active, stateBoundary);
+  // A lane restored from a branch point, or from a checkpoint no reply's
+  // decode captured (a tail), is a turn that rewrote the turn before.
+  addTailCheckpoint(active, stateBoundary,
+                    restored && (cache_.branchPointOf(restored) == restored ||
+                                 (cache_.checkpointState(restored) && !cache_.heldReply(restored))));
   return pendingDraftStatePlan(active, stateBoundary);
 }
 
-void Engine::addTailCheckpoint(Request &active, uint32_t stateBoundary) {
+void Engine::addTailCheckpoint(Request &active, uint32_t stateBoundary, bool rewrite) {
   // An agent client often rewrites the tail of the previous turn's last
   // message, so its next turn diverges a few dozen tokens before this
   // prompt's replay point and would restore from the last checkpoint, up to
@@ -1354,6 +1359,14 @@ void Engine::addTailCheckpoint(Request &active, uint32_t stateBoundary) {
   // the replay point, would retire it at once. A lane that resumes past its
   // prompt rebuilds what memory pressure took from it, and plans none: under
   // that pressure it would take one more state's buffers.
+  //
+  // A rewrite turn resumes off the checkpoint grid, from a tail or a branch
+  // point, and plannedCheckpoints skips the grid point within a chunk of it.
+  // With nothing else planned before the tail, that grid point is planned
+  // too when it lies a chunk before the tail, for a next turn that trims
+  // deeper than the tail: one capture and under a chunk of draft-context
+  // rows. It is the lane's rolling checkpoint, which a restored tail kept as
+  // a branch point left empty.
   const uint32_t replay = promptReplayBoundary(active);
   const uint32_t tail = tailBoundary(active);
   if (!config_.prefillCheckpointTokens || !tail || replayStateBoundary(active) != replay)
@@ -1366,13 +1379,18 @@ void Engine::addTailCheckpoint(Request &active, uint32_t stateBoundary) {
   if (next != plan.end() && next->tokens < replay)
     return;
   const uint32_t before = next != plan.begin() ? std::prev(next)->tokens : stateBoundary;
-  if (tail >= uint64_t{before} + model::ExecutionLimits::prefillTokenBudget &&
-      addStateBoundary(active, stateBoundary, tail, true, true))
-    std::lower_bound(plan.begin(), plan.end(), tail,
-                     [](const Request::StateBoundary &point, uint32_t value) {
-                       return point.tokens < value;
-                     })
-        ->tail = true;
+  constexpr uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
+  if (tail < uint64_t{before} + chunk || !addStateBoundary(active, stateBoundary, tail, true, true))
+    return;
+  std::lower_bound(plan.begin(), plan.end(), tail,
+                   [](const Request::StateBoundary &point, uint32_t value) {
+                     return point.tokens < value;
+                   })
+      ->tail = true;
+  const uint32_t interval = config_.prefillCheckpointTokens;
+  const uint64_t grid = (uint64_t{stateBoundary} / interval + 1) * interval;
+  if (rewrite && before == stateBoundary && grid + chunk <= tail)
+    addStateBoundary(active, stateBoundary, static_cast<uint32_t>(grid), true, true);
 }
 
 bool Engine::addStateBoundary(Request &active, uint32_t after, uint32_t tokens,

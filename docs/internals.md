@@ -3032,7 +3032,12 @@ junction of its own (2048 tokens), keeps that checkpoint as a junction: its own
 rolling checkpoints do not retire it, and the next turn that parts there
 restores from it. The states published past it record it, and the next such
 branch point of the conversation retires it, so a conversation keeps one; a
-lane resumed after suspension keeps none.
+lane resumed after suspension keeps none. A request restored from a tail or a
+branch point resumes off the 4096-token grid, which skips the grid point within
+a chunk of it; with nothing else planned before its tail, it checkpoints at
+that grid point too when it lies a chunk before the tail, so a next turn that
+trims deeper than the tail restores there. It is the request's rolling
+checkpoint, one capture and under a chunk of draft-context rows more.
 The last stays cached once the replay point is published: a later request that
 shares the prompt up to it, such as another conversation with the same long
 system prompt, resumes there instead of from the start. So does the last one
