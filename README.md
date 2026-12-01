@@ -78,6 +78,9 @@ automatically:
 | Flint | `unsloth/flint-GGUF:UD-Q4_K_XL` | `mlx-community/flint-mixed-3-4bit` |
 | Inkling-2-Mini | `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | `mlx-community/Inkling-2-Mini-4bit` |
 
+It also serves [Hy4-flash](docs/models.md#hy4-flash) from its GGUFs, which
+have no DFlash2 draft: one drafts with its MTP block where it holds one.
+
 Unsloth GGUF variants span **1–8 bits**, including mixed-precision UD formats
 up to `UD-Q8_K_XL`, whose BF16 tensors load too. Whole-BF16 and F16 models are
 not supported: the installer refuses a GGUF whose projections and experts are

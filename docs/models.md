@@ -68,7 +68,7 @@ the shared attention): its target plans them, the start warms their kernels
 and the kernel tests take them from it, and the tests' shared-attention
 shapes leave it out. It is served up to 1,010,000 tokens, below its own
 window of 1,048,576, which is Splash's serving ceiling, the native window
-Qwen4-35B-A3B serves whole. It loads from a GGUF or
+Qwen4-35B-A3B and Hy4-flash serve whole. It loads from a GGUF or
 from its release's checkpoint or an MLX conversion of it ([Inkling 2's
 checkpoints](#inkling-2s-checkpoints)); its configuration, under
 `text_config`, is held to its values key by key (its weight layers, its own
@@ -592,6 +592,142 @@ change the top-1 at 31 positions too, at a KL of 0.0026 (negative log likelihood
 and its `ple_value` alone at 31, at a KL of 0.0016 (0.5346): near-ties of a
 2-bit model, which any small change of its weights moves, while two runs of
 one mode give the same logits bit for bit.
+## Hy4-flash
+
+```sh
+splash serve --model AngelSlim/Hy4-flash-GGUF:IQ2_AH
+```
+
+Hy4-flash serves text and images from a GGUF. Its 42-layer trunk combines
+sliding-window attention, sparse full attention over latent keys with an
+indexer, latent experts and an Engram table. It serves its native window of
+1,048,576 tokens, the most `--max-context` takes.
+
+### GGUFs
+
+| GGUF | MTP block | Checked |
+|---|---|---|
+| `AngelSlim/Hy4-flash-GGUF:IQ2_AH` | Yes | End to end: text, images, MTP and DFly2 drafts |
+| `nace-ai/Hy4-flash-GGUF:Q3_K_M` | No | Its logits' accuracy |
+
+Another Hy4-flash GGUF loads where its tensors' formats follow two rules,
+which the installer checks with the engine before its weights download. Its
+Engram table (`per_layer_token_embd`) is stored in a format whose block
+divides the Engram head's width, 96 values: F8_E4M3, Q8_0, Q4_0, IQ4_NL, F16
+or BF16, not a format of 256-element blocks (K-quants, IQ2 and IQ3 types).
+Its indexer projections and routers are not F16.
+
+On a 96 GB M5 Ultra, `AngelSlim/Hy4-flash-GGUF:IQ2_AH` with `--expert-memory
+auto` serves:
+
+| `--max-memory` | Routed experts | MTP block | Context | Decode tok/s |
+|---|---|---|---|---|
+| 74G | Resident, 53.5 GB | Loaded, 3.8 GB | 499,697 | 80 to 82 |
+| 48G | Streamed through a 33.7 GB store | Not loaded | 66,545 | 32 |
+| 32G | Streamed through a 17.7 GB store | Not loaded | 66,545 | 17 |
+
+Its 59.0 GB Engram table stays on the SSD behind a 1001 MB row cache, and its
+BF16 KV takes 15.4 KB a token. Decode is one greedy chat's.
+
+### Drafting
+
+A GGUF with the next-token prediction (MTP) block drafts with it, up to
+three tokens a cycle, with prompt-lookup chains beside it. A GGUF without
+the block decodes without a draft, as does one whose routed experts stream
+(`--expert-memory`): the block's experts would stream with them, so it stays
+unloaded. `--draft-model none` turns the block off. Hy4-flash is the only
+family that starts without a draft: every other family's installer refuses
+`--draft-model none` before any download.
+
+A GGUF without the block, such as nace's, can borrow another Hy4-flash
+GGUF's, since the block is a layer of the same trunk. Name
+the GGUF that holds one with `--draft-model`, as a file on this Mac (any
+part of a split GGUF, whose parts lie beside it):
+
+```sh
+splash serve --model nace-ai/Hy4-flash-GGUF:Q3_K_M \
+    --draft-model /models/Hy4-flash-IQ2_AH-00001-of-00002.gguf
+```
+
+The installation links that GGUF's files in the model's `mtp/` and records
+their digests, so each borrowed block is an installation of its own. The
+engine reads the block's tensors alone, in that file's quantization; the
+target's head and embedding serve it. A target that holds a block of its own
+drafts with it and refuses another's.
+
+Tencent's DFly2 block drafter ships in the last shard of `tencent/Hy4-flash`
+(`model-00148-of-00148.safetensors`) and fits a GGUF whose trunk matches that
+release, as AngelSlim's IQ2_AH and nace's Q3_K_M do. Its converter,
+`dev/tools/hy4_dfly_gguf.py`, is not installed with Splash (Homebrew's or the
+app's), so converting the shard takes a source checkout of Splash, whose
+`make install-development` installs the `gguf` package the converter reads
+it with. Name the result with `--draft-model` (a GGUF file, or a repository
+or directory holding one root GGUF whose header names the `hy4-dfly`
+architecture). A second `--draft-model` names the GGUF a target without the
+MTP block borrows one from, in either order:
+
+```sh
+make install-development
+.venv/bin/python -I dev/tools/hy4_dfly_gguf.py \
+    model-00148-of-00148.safetensors hy4-dfly.gguf
+splash serve --model AngelSlim/Hy4-flash-GGUF:IQ2_AH \
+    --draft-model "$PWD/hy4-dfly.gguf"
+```
+
+DFly2 accepts more tokens a cycle than MTP but costs more a cycle, so MTP
+stays the default.
+
+| Mode | When | Each cycle |
+|---|---|---|
+| MTP (default) | No DFly2 installed | The MTP block's chain: a sampled request's drawn from the block's distribution and accepted by speculative sampling; a greedy request's greedy chain. |
+| DFly2 | DFly2 installed (`--draft-model`) | DFly2's block of up to seven drafts. The MTP block, where loaded, drafts a cycle whose requests do not yet hold DFly2's indexer picks, such as the first after a prompt. |
+
+### Memory
+
+The memory cap is automatic, as for any model; `--max-memory` sets another
+([memory and context](server.md#memory-and-context)). The memory plan
+counts the attention pages, the sliding windows (held in each lane's state),
+the indexer's pending groups and the Engram cache. The Engram table stays
+on the SSD and streams through the shared GGUF row gather; `--ple-memory
+off` is refused for it. The KV cache defaults to BF16: INT8 pages, 57% of
+the BF16 bytes of its latent keys, cost a little quality on long texts, so
+`--kv-format int8` asks for them. Where the routed experts stay resident, the
+MTP block's BF16 experts load as Q8_0 under either `--weights` mode, 3.59
+GB against 6.75 stored, as a draft's weights load whatever the mode
+([16-bit weights](#16-bit-weights)). The
+model runs up to four decode lanes; further clients wait for a free one.
+
+### Hy4-flash images
+
+The vision tower is a 27-block, 1152-wide ViT with 16-pixel patches and a
+learned 128 x 128 position grid, without RoPE. Its projector applies RMSNorm,
+a 2x2 stride-2 convolution to 4608, GELU, and a 1x1 convolution to the
+trunk's 3072. A newline embedding follows each row of merged tokens, so an
+image of H x W patches takes (H / 2) x (W / 2 + 1) prompt rows, which image
+spans count ([Vision](#vision)). Splash loads the projector from an
+`hy_v4_flash` mmproj in llama.cpp's layout; AngelSlim publishes
+`mmproj-Hy4-flash-bf16.gguf` in `AngelSlim/Hy4-flash-GGUF`. The installer
+picks it like any GGUF repository's projector and checks it with the
+engine's `vision-check`; `--language-only` skips it. For a GGUF without one,
+convert the `vit.*` tensors of `tencent/Hy4-flash` (with its `config.json`
+and `processor_config.json` beside them) in a source checkout, as DFly2's
+shard above, and pass the result with `--mmproj`:
+
+```sh
+.venv/bin/python -I dev/tools/hy4_mmproj_gguf.py <vit-dir> \
+    mmproj-Hy4-flash-BF16.gguf
+splash serve --model local/Hy4-flash --model-dir <model.gguf> \
+    --mmproj mmproj-Hy4-flash-BF16.gguf
+```
+
+Images are resized as llama.cpp's `hy_v4_flash` preprocessing resizes them:
+Lanczos, sides rounded half up to whole 32-pixel blocks, and between 4,096
+pixels and the serving cap (`--max-image-pixels`, at most 4,194,304). Image
+rows take the next sequential positions in attention and in the indexer's
+pooled keys, as llama.cpp's reference does; Splash does not apply the
+`mrope_interleaved` sections in Tencent's `config.json`. An image row has no
+token, so Engram masks its contribution. Cached prefixes key image rows by
+the images' content digests, as Qwen's do.
 
 ## PQ2_0
 
@@ -933,11 +1069,11 @@ smallest BF16 weights onto its subnormal grid, and what that keeps is still a
 BF16. The processor configuration (MLX `preprocessor_config.json`, or the
 `image_processor` object of `processor_config.json`, where newer Transformers
 releases save it; the GGUF's `clip.vision` metadata) must describe the
-preprocessing Splash implements for the family's tower (`server/images.py`);
-it is checked before any weight download and not installed. The models of a
-family without a vision tower (Flint; `vision` in `install/families.py`) serve
-text only: their installation reads no projector, with or without
-`--language-only`.
+preprocessing Splash implements for the family's tower, such as
+[Hy4-flash's](#hy4-flash-images) (`server/images.py`); it is checked before
+any weight download and not installed. The models of a family without a
+vision tower (Flint; `vision` in `install/families.py`) serve text only:
+their installation reads no projector, with or without `--language-only`.
 
 Inkling 2's tower loads from each of its sources: its release's checkpoint
 (`model.visual.*`), an MLX conversion's (transformers' `model.vision_tower.*`,
@@ -1307,10 +1443,11 @@ splash serve --model local/qwen \
 `--model` remains required in `OWNER/REPO[:VARIANT]` form as the API's model
 name; it selects no files and makes no Hub request in this mode. Preparation
 never contacts the Hub, whether or not `--offline` is set. `--draft-model`
-must name a local compatible DFlash2 draft directory; without one, the
-family's released draft must already be in the Hub cache at the commit its
-default branch records, as `hf download REPO` or `splash serve` leaves it. A
-missing draft is refused with its download instruction; it is never downloaded
+must name a local compatible DFlash2 draft directory, or for Hy4-flash its
+DFly2 GGUF file, the GGUF it borrows an MTP block from
+([Hy4-flash](#hy4-flash)), or each of the two; without one, the family's released draft must already be
+in the Hub cache at the commit its default branch records, as
+`hf download REPO` or `splash serve` leaves it. A missing draft is refused with its download instruction; it is never downloaded
 implicitly.
 
 `--mmproj` supplies a local BF16, F32 or F16 GGUF vision projector (or Q8_0,
@@ -1354,7 +1491,9 @@ or have no use.
   which lie beside it; or a directory whose root holds an MLX model or else
   GGUF targets of one name ([GGUF targets](#gguf-targets)), beside any
   projectors named `mmproj`.
-- `draft`: the directory of a DFlash2 draft ([Drafts](#drafts)). Without
+- `draft`: the directory of a DFlash2 draft ([Drafts](#drafts)); for
+  Hy4-flash, its DFly2 GGUF file, the GGUF a target without an MTP block
+  borrows one from, or a pair of the two ([Hy4-flash](#hy4-flash)). Without
   one, the family's released draft is taken from the Hugging Face cache, at
   the commit last recorded there for its default branch, as `hf download
   incoai/Qwen3.8-27B-DFlash2` and `splash serve` record it.
