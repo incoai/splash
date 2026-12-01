@@ -9,7 +9,7 @@ from dataclasses import replace
 from server import protocol as wire
 
 _HEADER = struct.Struct("<4sHHQ")
-_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIII")
+_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIIBB")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 _MASK_RESPONSE = struct.Struct("<QQII")
 _ID = struct.Struct("<Q")
@@ -101,13 +101,23 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
                 "<QIQ", event.request_id, event.processed_tokens, event.elapsed_micros
             )
         case wire.TokensEvent():
-            return wire.FrameType.TOKENS, struct.pack(
-                f"<QII{len(event.tokens)}I",
-                event.request_id,
-                event.sequence_offset,
-                len(event.tokens),
-                *event.tokens,
-            )
+            has_logprobs = 1 if event.logprobs else 0
+            parts = [
+                struct.pack(
+                    f"<QIIB{len(event.tokens)}I",
+                    event.request_id,
+                    event.sequence_offset,
+                    len(event.tokens),
+                    has_logprobs,
+                    *event.tokens,
+                )
+            ]
+            if has_logprobs:
+                for entry in event.logprobs:
+                    parts.append(struct.pack("<fB", entry.logprob, len(entry.top)))
+                    for alt in entry.top:
+                        parts.append(struct.pack("<If", alt.token, alt.logprob))
+            return wire.FrameType.TOKENS, b"".join(parts)
         case wire.MaskRequestEvent():
             return wire.FrameType.MASK_REQUEST, struct.pack(
                 f"<QQII{len(event.simulation_tokens) + len(event.parents)}I",
@@ -189,6 +199,8 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         thinking_end_count,
         thinking_also_ends,
         head_tokens,
+        return_logprobs,
+        top_logprobs,
     ) = _REQUEST.unpack_from(payload)
     offset = _REQUEST.size
     prompt = _words(payload, offset, prompt_count)
@@ -245,6 +257,8 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         if thinking_tokens == 0xFFFFFFFF
         else wire.ThinkingBudget(thinking_tokens, thinking_end, thinking_also_ends),
         head_tokens,
+        bool(return_logprobs),
+        top_logprobs,
     )
 
 

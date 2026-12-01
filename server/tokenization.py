@@ -381,3 +381,63 @@ class PromptTokenizer:
                 "evictions": self.entries.evictions,
                 "reused_tokens": self.reused_tokens,
             }
+
+
+def _build_byte_decoder():
+    """Inverse of Hugging Face / GPT-2 ByteLevel byte-to-unicode mapping."""
+    byte_values = [
+        *range(ord("!"), ord("~") + 1),
+        *range(0xA1, 0xAD),
+        *range(0xAE, 0x100),
+    ]
+    codepoints = list(byte_values)
+    offset = 0
+    for value in range(256):
+        if value not in byte_values:
+            byte_values.append(value)
+            codepoints.append(256 + offset)
+            offset += 1
+    return {chr(cp): byte for byte, cp in zip(byte_values, codepoints, strict=True)}
+
+
+_BYTE_DECODER = _build_byte_decoder()
+
+
+def _has_byte_level_decoder(backend):
+    decoder = getattr(backend, "decoder", None)
+    if decoder is None:
+        return False
+    try:
+        state = json.loads(decoder.__getstate__())
+    except Exception:
+        return False
+    if state.get("type") == "ByteLevel":
+        return True
+    if state.get("type") == "Sequence":
+        return any(
+            part.get("type") == "ByteLevel" for part in state.get("decoders", ())
+        )
+    return False
+
+
+def token_piece_bytes(tokenizer, token_id):
+    """Return (token_str, utf8_bytes_list) for a single vocabulary token ID.
+
+    For byte-level BPE tokenizers (all served model families), non-added tokens
+    are mapped through the exact ByteLevel inverse table so partial multi-byte
+    UTF-8 tokens preserve their raw bytes instead of turning into U+FFFD bytes.
+    """
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is not None and _has_byte_level_decoder(backend):
+        added = backend.get_added_tokens_decoder()
+        if token_id in added:
+            text = added[token_id].content
+            return text, list(text.encode("utf-8"))
+        piece = backend.id_to_token(token_id)
+        if piece is not None and all(ch in _BYTE_DECODER for ch in piece):
+            raw = bytes(_BYTE_DECODER[ch] for ch in piece)
+            return raw.decode("utf-8", errors="replace"), list(raw)
+    text = tokenizer.decode(
+        [token_id], skip_special_tokens=False, clean_up_tokenization_spaces=False
+    )
+    return text, list(text.encode("utf-8"))

@@ -222,6 +222,7 @@ class RuntimeCall:
         self._logical_max = frame.logical_max_output_tokens
         self._score_tokens = len(frame.score_tokens)
         self._return_progress = bool(frame.flags & wire.RequestFlag.RETURN_PROGRESS)
+        self._return_logprobs = frame.return_logprobs
         self.fingerprint = request.fingerprint
         self.mask_provider = request.mask_provider
         self._on_event = on_event
@@ -367,6 +368,8 @@ class RuntimeCall:
                     f"TokensEvent stream length {next_offset} exceeds logical "
                     f"maximum {self._logical_max}"
                 )
+            if bool(event.logprobs) != self._return_logprobs:
+                return "TokensEvent logprobs presence does not match request"
             self._next_token_offset = next_offset
         self._emit(event)
         return None

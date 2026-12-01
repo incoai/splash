@@ -18,7 +18,7 @@
 // pins the bytes both sides agree on.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 16;
+inline constexpr uint16_t kProtocolVersion = 17;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -140,11 +140,13 @@ validateLimits(const ProtocolLimits &limits);
 //  106 u32 thinking end token count, u32 thinkingBudget.alsoEnds, zero
 //      without a budget
 //  114 u32 headTokens
+//  118 u8  returnLogprobs (0 or 1)
+//  119 u8  topLogprobs (0..20, 0 without returnLogprobs)
 // then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
 // low and high halves), the image pixels, the score tokens and the thinking
 // end tokens.
-inline constexpr uint64_t kRequestFixedBytes = 118;
+inline constexpr uint64_t kRequestFixedBytes = 120;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
 // A thinking budget's end holds 1 to this many tokens.
 inline constexpr uint32_t kMaximumThinkingEndTokens = 64;
@@ -192,6 +194,9 @@ struct RequestFrame {
   // Only a request that generates inside a thinking block has one; a score
   // request never does.
   std::optional<ThinkingBudget> thinkingBudget;
+  // Output token logprobs (score requests leave both false/0).
+  bool returnLogprobs = false;
+  uint8_t topLogprobs = 0;
 
   bool operator==(const RequestFrame &) const = default;
 };
@@ -210,7 +215,9 @@ struct RequestFrame {
 //   Start          u64 requestId, u32 lane, u32 matchedPromptTokens,
 //                  u32 prefixTokens, u8 stateSource, u8 lostState
 //   PromptProgress u64 requestId, u32 processedTokens, u64 elapsedMicros
-//   Tokens         u64 requestId, u32 sequenceOffset, u32 count, u32 tokens
+//   Tokens         u64 requestId, u32 sequenceOffset, u32 count,
+//                  u8 hasLogprobs, u32 tokens, [for each token when
+//                  hasLogprobs: f32 logprob, u8 topCount, (u32 token, f32 lp)*]
 //   MaskRequest    u64 requestId, u64 maskRequestId, u32 wordsPerMask,
 //                  u32 count, u32 simulation tokens, u32 their parents
 //   Done           u64 requestId, u8 reason, u8 bounded, u32 promptTokens,
@@ -322,6 +329,8 @@ struct TokensEvent {
   uint64_t requestId = 0;
   uint32_t sequenceOffset = 0;
   std::vector<uint32_t> tokens;
+  // Parallel to tokens when returnLogprobs was requested; empty otherwise.
+  std::vector<TokenLogprob> logprobs{};
 
   bool operator==(const TokensEvent &) const = default;
 };

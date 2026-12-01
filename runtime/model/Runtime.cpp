@@ -370,7 +370,10 @@ struct Runtime::Impl {
     ConstraintMode constraint = ConstraintMode::None;
     // RequestFlag bits.
     uint32_t flags = 0;
+    bool returnLogprobs = false;
+    uint8_t topLogprobs = 0;
     std::optional<uint32_t> pendingToken;
+    std::optional<TokenLogprob> pendingTokenLogprob;
     // While the request thinks under a budget (ModelRequest::thinkingBudget),
     // that budget with the thinking tokens it may still select and, once
     // they ran out, the tokens of its end it selected; none once thinking
@@ -490,6 +493,9 @@ struct Runtime::Impl {
     // Why the lane's selection is unusable (invalidSelection), found before
     // any lane commits.
     std::string failure;
+    // Logprobs for each retained row's selected token (empty unless
+    // returnLogprobs is set).
+    std::vector<TokenLogprob> rowLogprobs;
   };
 
   // What a lane's GPU tables were last written from. Their entries stay
@@ -1648,6 +1654,61 @@ struct Runtime::Impl {
            std::to_string(negative) + " -inf of " + std::to_string(vocabulary);
   }
 
+  // Exact log_softmax(logits) at temperature 1.0 over finite vocabulary entries
+  // for `logitsRow`, plus up to `topK` highest-probability tokens (descending
+  // by logprob, ascending by token id on ties). Returns an error string when
+  // logits are non-finite.
+  [[nodiscard]] std::string extractTokenLogprob(uint32_t logitsRow, uint32_t selectedToken,
+                                                uint8_t topK, TokenLogprob &out) const {
+    const uint32_t vocabulary = geometry.target.vocabularySize;
+    if (selectedToken >= vocabulary)
+      return "selected token is outside the vocabulary";
+    const float *row =
+        contents<float>(decodeArena->all(DecodeTensor::Logits), "logprobs logits") +
+        uint64_t{logitsRow} * vocabulary;
+    float maxLogit = -std::numeric_limits<float>::infinity();
+    std::array<std::pair<uint32_t, float>, kMaximumTopLogprobs + 1> top{};
+    uint32_t topCount = 0;
+    const uint32_t cap = std::min<uint32_t>(topK, kMaximumTopLogprobs);
+    for (uint32_t token = 0; token < vocabulary; ++token) {
+      const float logit = row[token];
+      if (std::isnan(logit) || logit == std::numeric_limits<float>::infinity())
+        return "target logits contain non-finite value";
+      if (logit == -std::numeric_limits<float>::infinity())
+        continue;
+      if (logit > maxLogit)
+        maxLogit = logit;
+      if (cap && (topCount < cap || logit > top[topCount - 1].second)) {
+        uint32_t pos = topCount;
+        while (pos > 0 && logit > top[pos - 1].second) {
+          top[pos] = top[pos - 1];
+          --pos;
+        }
+        top[pos] = {token, logit};
+        if (topCount < cap)
+          ++topCount;
+      }
+    }
+    const float selectedLogit = row[selectedToken];
+    if (!std::isfinite(maxLogit) || !std::isfinite(selectedLogit))
+      return "target logits have no finite log-probability";
+    double sumExp = 0.0;
+    for (uint32_t token = 0; token < vocabulary; ++token) {
+      const float logit = row[token];
+      if (logit > -std::numeric_limits<float>::infinity())
+        sumExp += std::exp(double{logit} - double{maxLogit});
+    }
+    const double lse = double{maxLogit} + std::log(sumExp);
+    if (!std::isfinite(lse))
+      return "target log-sum-exp is not finite";
+    out.logprob = static_cast<float>(double{selectedLogit} - lse);
+    out.top.clear();
+    out.top.reserve(topCount);
+    for (uint32_t i = 0; i < topCount; ++i)
+      out.top.push_back({top[i].first, static_cast<float>(double{top[i].second} - lse)});
+    return {};
+  }
+
   // A lane of an initial selection, whose final prompt row is at its lane's
   // row of Hidden0: one that selects its first token, or a score lane, which
   // needs only the logits.
@@ -1768,6 +1829,15 @@ struct Runtime::Impl {
         if (!result.failure.empty()) {
           entry.resultInvalid = true;
           continue;
+        }
+        if (entry.returnLogprobs) {
+          TokenLogprob logprob;
+          result.failure = extractTokenLogprob(selection.lane, token, entry.topLogprobs, logprob);
+          if (!result.failure.empty()) {
+            entry.resultInvalid = true;
+            continue;
+          }
+          entry.pendingTokenLogprob = std::move(logprob);
         }
         commitSelected(entry, {&token, 1});
         keepGrammarChain(entry, 0, token);
@@ -3043,6 +3113,11 @@ struct Runtime::Impl {
     if (!stop && entry.maxNewTokens - entry.generatedTokens != 1)
       return false;
     result.outputTokens.push_back(*entry.pendingToken);
+    if (entry.returnLogprobs) {
+      if (!entry.pendingTokenLogprob)
+        throw std::logic_error("missing pending token logprob");
+      result.outputLogprobs.push_back(*entry.pendingTokenLogprob);
+    }
     result.outputTokensWithoutKv = 1;
     result.finished = stop;
     ++entry.generatedTokens;
@@ -3092,8 +3167,25 @@ struct Runtime::Impl {
       // The retained target tokens, from the lane's first row, end with the
       // next anchor. A non-finite target row can also accept a sentinel draft
       // proposal as an interior token, so every retained token is checked.
-      laneResult.failure = invalidSelection({retainedTokens(laneResult), laneResult.retained}, laneResult.rows.first,
+      const uint32_t *targetTokens = retainedTokens(laneResult);
+      laneResult.failure = invalidSelection({targetTokens, laneResult.retained}, laneResult.rows.first,
                                             laneResult.retainedRows);
+      if (laneResult.failure.empty() && laneResult.request->returnLogprobs) {
+        laneResult.rowLogprobs.resize(laneResult.retained);
+        uint32_t path = laneResult.retainedRows;
+        for (uint32_t i = 0; i < laneResult.retained; ++i) {
+          const uint32_t logitsRow =
+              laneResult.rows.first + static_cast<uint32_t>(std::countr_zero(path));
+          path &= path - 1;
+          laneResult.failure = extractTokenLogprob(logitsRow, targetTokens[i],
+                                                   laneResult.request->topLogprobs,
+                                                   laneResult.rowLogprobs[i]);
+          if (!laneResult.failure.empty()) {
+            laneResult.rowLogprobs.clear();
+            break;
+          }
+        }
+      }
     }
     // A cycle whose every lane commits teaches the verify budget its lanes'
     // labels and its cost, and the lookup rates what it verified of its
@@ -3177,6 +3269,16 @@ struct Runtime::Impl {
       output.push_back(laneResult.currentAnchor);
       output.insert(output.end(), targetTokens,
                     targetTokens + (laneResult.retained - 1));
+      std::vector<TokenLogprob> outputLogprobs;
+      if (entry.returnLogprobs) {
+        if (!entry.pendingTokenLogprob || laneResult.rowLogprobs.size() != laneResult.retained)
+          throw std::logic_error("missing decode token logprobs");
+        outputLogprobs.reserve(laneResult.retained);
+        outputLogprobs.push_back(std::move(*entry.pendingTokenLogprob));
+        for (uint32_t i = 0; i + 1 < laneResult.retained; ++i)
+          outputLogprobs.push_back(std::move(laneResult.rowLogprobs[i]));
+        entry.pendingTokenLogprob = std::move(laneResult.rowLogprobs[laneResult.retained - 1]);
+      }
 
       // The lane's next step folds the path of rows acceptance retained.
       states.swapDecodeParity(entry.stateLane, laneResult.retainedRows);
@@ -3214,6 +3316,7 @@ struct Runtime::Impl {
                          verified - std::min(verified, laneResult.endDrafts),
                          accepted - std::min(accepted, laneResult.endDrafts)});
       ModelStepResult &result = results.back();
+      result.outputLogprobs = std::move(outputLogprobs);
       if (entry.generatedTokens < entry.maxNewTokens)
         emitTerminalAnchor(entry, result);
       if (laneResult.capture && laneResult.captureLengths.targetTokens <= nextLength)
@@ -3582,6 +3685,8 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.sampling = request.sampling;
   entry.constraint = request.constraint;
   entry.flags = request.flags;
+  entry.returnLogprobs = request.returnLogprobs;
+  entry.topLogprobs = request.topLogprobs;
   if (request.thinkingBudget)
     entry.thinking = Impl::Request::Thinking{*request.thinkingBudget};
   entry.scoreTokens.assign(request.scoreTokens.begin(),
@@ -3645,6 +3750,7 @@ void Runtime::finishRestore(uint64_t requestId, uint32_t restoredPrefixLength,
   if (!entry.replayingGeneration) {
     entry.finalTargetHidden.clear();
     entry.pendingToken.reset();
+    entry.pendingTokenLogprob.reset();
   }
   entry.draftContextPlan.reset();
   entry.draftRebuild.reset();
@@ -3813,6 +3919,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
       }
       // The anchor this chunk selects when it completes a generation prompt.
       std::optional<uint32_t> selected;
+      std::optional<TokenLogprob> selectedLogprob;
       if (nextLength == entry.promptTokens && !entry.replayingGeneration &&
           entry.scoreTokens.empty() && entry.constraint == ConstraintMode::None) {
         selected = impl->initialToken(lane);
@@ -3825,6 +3932,19 @@ Runtime::prefillAsync(const BatchPlan &plan,
                              .consumedPromptTokens = item.tokenCount,
                              .failure = std::move(failure)});
           continue;
+        }
+        if (entry.returnLogprobs) {
+          TokenLogprob logprob;
+          if (std::string failure =
+                  impl->extractTokenLogprob(lane, *selected, entry.topLogprobs, logprob);
+              !failure.empty()) {
+            entry.resultInvalid = true;
+            results.push_back({.requestId = entry.id,
+                               .consumedPromptTokens = item.tokenCount,
+                               .failure = std::move(failure)});
+            continue;
+          }
+          selectedLogprob = std::move(logprob);
         }
       }
       impl->states.swapParity(entry.stateLane);
@@ -3851,6 +3971,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
                              DecodeStage::Regular, 0, 0};
       if (entry.promptComplete && !entry.replayingGeneration) {
         entry.pendingToken.reset();
+        entry.pendingTokenLogprob.reset();
         if (!entry.scoreTokens.empty()) {
           // Score-only: read the raw fp32 logits at the final prompt position
           // (the lane's row) in requested order.
@@ -3872,11 +3993,16 @@ Runtime::prefillAsync(const BatchPlan &plan,
           }
           result.finished = true;
         } else if (selected) {
+          if (selectedLogprob)
+            entry.pendingTokenLogprob = std::move(*selectedLogprob);
           impl->commitSelected(entry, {&*selected, 1});
           // Unless it ends the request, the first token waits for the first
           // decode cycle; the engine sends it to the client now.
-          if (!impl->emitTerminalAnchor(entry, result))
+          if (!impl->emitTerminalAnchor(entry, result)) {
             result.firstToken = entry.pendingToken;
+            if (entry.returnLogprobs)
+              result.firstTokenLogprob = entry.pendingTokenLogprob;
+          }
         } else {
           // The first token waits for the request's first mask. A replay
           // never gets here: it keeps its stage, and a request that holds

@@ -91,11 +91,14 @@ struct EngineRequest final {
   // Set only for a request that generates inside a thinking block.
   std::optional<ThinkingBudget> thinkingBudget;
   CacheSalt cacheSalt;
+  bool returnLogprobs = false;
+  uint8_t topLogprobs = 0;
 
   [[nodiscard]] ModelRequest modelView() const noexcept {
     return {id,           prompt,   images,     imagePixels,
             maxNewTokens, sampling, constraint, scoreTokens,
-            flags,        thinkingBudget ? &*thinkingBudget : nullptr};
+            flags,        thinkingBudget ? &*thinkingBudget : nullptr,
+            0,            returnLogprobs, topLogprobs};
   }
 };
 
@@ -208,7 +211,8 @@ public:
   // Before a request's first tokens: what held it until then, the rest not
   // counted (TtftPart::Rest is 0).
   virtual void firstTokenParts(uint64_t, const TtftParts &) {}
-  virtual void tokens(uint64_t requestId, std::span<const uint32_t> tokens) = 0;
+  virtual void tokens(uint64_t requestId, std::span<const uint32_t> tokens,
+                      std::span<const TokenLogprob> logprobs = {}) = 0;
   virtual void maskRequested(const ModelMaskRequest &request) = 0;
   // bounded: a Length end short of the request's maxNewTokens, at a bound
   // of the engine's own (the SSD cache's quota, or the memory a lone lane

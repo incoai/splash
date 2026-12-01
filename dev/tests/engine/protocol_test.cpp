@@ -75,7 +75,9 @@ constexpr size_t flags = generationPrompt + 4;
 constexpr size_t cacheSalt = flags + 4;
 constexpr size_t thinkingBudget = cacheSalt + 16;
 constexpr size_t headTokens = thinkingBudget + 12;
-static_assert(headTokens + 4 == kRequestFixedBytes);
+constexpr size_t returnLogprobs = headTokens + 4;
+constexpr size_t topLogprobs = returnLogprobs + 1;
+static_assert(topLogprobs + 1 == kRequestFixedBytes);
 } // namespace request_offset
 
 uint32_t loadU32(const std::vector<uint8_t> &bytes, size_t offset) {
@@ -222,6 +224,13 @@ RequestFrame exampleProgressRequest() {
   return request;
 }
 
+RequestFrame exampleLogprobsRequest() {
+  RequestFrame request = exampleRequest();
+  request.returnLogprobs = true;
+  request.topLogprobs = 3;
+  return request;
+}
+
 const std::vector<std::pair<std::string, ClientMessage>> &clientMessages() {
   static const std::vector<std::pair<std::string, ClientMessage>> messages{
       {"request", exampleRequest()},
@@ -229,6 +238,7 @@ const std::vector<std::pair<std::string, ClientMessage>> &clientMessages() {
       {"request_score", exampleScoreRequest()},
       {"request_ignore_eos", exampleIgnoreEosRequest()},
       {"request_progress", exampleProgressRequest()},
+      {"request_logprobs", exampleLogprobsRequest()},
       {"cancel", CancelFrame{91}},
       // Mask row 1 forces two tokens after its path, row 2 one.
       {"mask_response",
@@ -269,6 +279,13 @@ const std::vector<std::pair<std::string, EngineEvent>> &engineEvents() {
       {"start", StartEvent{91, 2, 4096, 4160, splash::engine::StateSource::Disk, true}},
       {"prompt_progress", PromptProgressEvent{91, 2048, 123456}},
       {"tokens", TokensEvent{91, 17, {10, 11, 12}}},
+      {"tokens_logprobs",
+       TokensEvent{
+           91,
+           17,
+           {10, 11},
+           {splash::TokenLogprob{-0.25f, {{10, -0.25f}, {42, -1.5f}}},
+            splash::TokenLogprob{-0.5f, {{11, -0.5f}}}}}},
       {"mask_request_initial", MaskRequestEvent{91, 6, 4, {}, {}}},
       // A verify block's tree: the anchor, and two rows that follow it.
       {"mask_request_verify", MaskRequestEvent{91, 7, 4, {101, 102, 103}, {kNoMaskParent, 0, 0}}},

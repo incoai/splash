@@ -262,8 +262,9 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # 99 for the tails behind a lane, which a windowed cache gives up where the
 # budget refuses: the states that pin them leave, oldest first, and a Full
 # extent their trims empty beyond the lanes' floors pays for the Slim ones
-# (Cache::releaseTails).
-ENGINE_LINE_BUDGET = 31_209
+# (Cache::releaseTails). 31,304 adds 95 for output token logprobs across the
+# wire protocol (v17) and Engine/NativeRuntime forwarding.
+ENGINE_LINE_BUDGET = 31_311
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

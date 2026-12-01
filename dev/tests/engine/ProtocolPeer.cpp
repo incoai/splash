@@ -107,6 +107,8 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.u32(static_cast<uint32_t>(thinking.end.size()));
   out.u32(thinking.alsoEnds);
   out.u32(request.headTokens);
+  out.u8(request.returnLogprobs ? 1 : 0);
+  out.u8(request.topLogprobs);
   out.words(request.promptTokens);
   for (const ImageSpan &span : request.imageSpans) {
     out.u32(span.offset);
@@ -204,7 +206,21 @@ EngineEvent decodeEvent(FrameType type, Reader &in) {
     TokensEvent event;
     event.requestId = in.u64();
     event.sequenceOffset = in.u32();
-    event.tokens = in.words(in.u32());
+    const uint32_t count = in.u32();
+    const uint8_t hasLogprobs = in.u8();
+    event.tokens = in.words(count);
+    if (hasLogprobs) {
+      event.logprobs.resize(count);
+      for (TokenLogprob &entry : event.logprobs) {
+        entry.logprob = in.f32();
+        const uint8_t topCount = in.u8();
+        entry.top.resize(topCount);
+        for (TopLogprob &alt : entry.top) {
+          alt.token = in.u32();
+          alt.logprob = in.f32();
+        }
+      }
+    }
     return event;
   }
   case FrameType::MaskRequest: {

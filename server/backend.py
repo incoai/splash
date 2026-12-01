@@ -202,6 +202,8 @@ class Job:
     output_clamped_to_context: bool = False
     # The request's cache_salt hashed to 128 bits; zero without one.
     cache_salt: int = 0
+    return_logprobs: bool = False
+    top_logprobs: int = 0
     latency: RequestLatency | None = None
 
     @property
@@ -213,10 +215,17 @@ class Job:
 
 class CallbackStreamer:
     def __init__(
-        self, tokenizer, callback, stop_sequences=(), on_stop=None, visible_tags=()
+        self,
+        tokenizer,
+        callback,
+        stop_sequences=(),
+        on_stop=None,
+        visible_tags=(),
+        on_emit_logprobs=None,
     ):
         self.tokenizer = tokenizer
         self.callback = callback
+        self.on_emit_logprobs = on_emit_logprobs
         self.stops = StopSearch(stop_sequences) if stop_sequences else None
         self.on_stop = on_stop
         self.backend = tokenizer.backend_tokenizer
@@ -229,6 +238,8 @@ class CallbackStreamer:
         self.visible = {
             tokenizer.convert_tokens_to_ids(tag): tag for tag in visible_tags
         }
+        specials = set(getattr(tokenizer, "all_special_ids", ()) or ())
+        self._skipped_specials = specials - self.visible.keys()
         # The tokens of the run since the last visible tag, and the text the
         # stream decoded of them.
         self.run = []
@@ -238,11 +249,38 @@ class CallbackStreamer:
         self.emitted = []
         self.pending_text = ""
         self.stop_sequence = None
+        self._decoded_len = 0
+        self._emitted_len = 0
+        self._pending_logprobs = []
 
-    def _send(self, text):
+    def _drain_logprobs(self, cut, *, stopped=False, flush_all=False):
+        released = []
+        remaining = []
+        for record in self._pending_logprobs:
+            start, end, token_id, lp = record
+            if flush_all:
+                released.append((token_id, lp, start, end))
+            elif stopped:
+                if start < cut:
+                    released.append((token_id, lp, start, min(end, cut)))
+            elif end < cut or (end == cut and start < end):
+                released.append((token_id, lp, start, end))
+            else:
+                remaining.append(record)
+        self._pending_logprobs = remaining
+        return released
+
+    def _send(self, text, *, stopped=False):
         if text:
-            self.callback(text)
+            if self.on_emit_logprobs is not None:
+                self._emitted_len += len(text)
+                released = self._drain_logprobs(self._emitted_len, stopped=stopped)
+                self.on_emit_logprobs(text, released)
+            else:
+                self.callback(text)
             self.emitted.append(text)
+        elif stopped and self.on_emit_logprobs is not None:
+            self._drain_logprobs(self._emitted_len, stopped=True)
 
     def _emit(self, text):
         if not text or self.stop_sequence is not None:
@@ -254,7 +292,7 @@ class CallbackStreamer:
         found = self.stops.search(text)
         if found is not None:
             self.stop_sequence, back = found
-            self._send(self.pending_text[: len(self.pending_text) - back])
+            self._send(self.pending_text[: len(self.pending_text) - back], stopped=True)
             self.pending_text = ""
             if self.on_stop is not None:
                 self.on_stop()
@@ -265,21 +303,32 @@ class CallbackStreamer:
         self.pending_text = self.pending_text[-retained:] if retained else ""
         self._send(ready)
 
-    def put_tokens(self, token_ids):
+    def put_tokens(self, token_ids, token_logprobs=()):
         if self.stop_sequence is not None:
             return
-        for token_id in token_ids:
+        for index, token_id in enumerate(token_ids):
             token_id = int(token_id)
+            lp = token_logprobs[index] if index < len(token_logprobs) else None
             self.token_ids.append(token_id)
             if token_id in self.visible:
                 self._end_run()
-                self._emit(self.visible[token_id])
+                tag = self.visible[token_id]
+                if lp is not None:
+                    self._pending_logprobs.append(
+                        (self._decoded_len, self._decoded_len + len(tag), token_id, lp)
+                    )
+                self._decoded_len += len(tag)
+                self._emit(tag)
                 if self.stop_sequence is not None:
                     break
                 continue
             if self.visible:
                 self.run.append(token_id)
             if self.decode_stream is None:
+                if lp is not None and token_id not in self._skipped_specials:
+                    self._pending_logprobs.append(
+                        (self._decoded_len, self._decoded_len, token_id, lp)
+                    )
                 continue
             try:
                 text = self.decode_stream.step(self.backend, token_id)
@@ -290,10 +339,20 @@ class CallbackStreamer:
                 if not str(error).startswith("Invalid prefix encountered"):
                     raise
                 self.decode_stream = None
+                if lp is not None and token_id not in self._skipped_specials:
+                    self._pending_logprobs.append(
+                        (self._decoded_len, self._decoded_len, token_id, lp)
+                    )
                 continue
+            if lp is not None and token_id not in self._skipped_specials:
+                piece_len = len(text) if text else 0
+                self._pending_logprobs.append(
+                    (self._decoded_len, self._decoded_len + piece_len, token_id, lp)
+                )
             if text:
                 if self.visible:
                     self.run_text += text
+                self._decoded_len += len(text)
                 self._emit(text)
                 if self.stop_sequence is not None:
                     break
@@ -304,7 +363,9 @@ class CallbackStreamer:
         decoded = self._decode_run(self.run)
         if not decoded.startswith(self.run_text):
             raise RuntimeError("incremental tokenizer output diverged")
-        self._emit(decoded[len(self.run_text) :])
+        tail = decoded[len(self.run_text) :]
+        self._decoded_len += len(tail)
+        self._emit(tail)
         self.run, self.run_text = [], ""
         self.decode_stream = DecodeStream(skip_special_tokens=True)
 
@@ -318,10 +379,15 @@ class CallbackStreamer:
         # Bytes of a multi-byte character the output ends inside decode to
         # U+FFFD; DecodeStream held them back for the rest. Drop the trailing
         # U+FFFD, as vLLM's detokenizer does; one that text follows stays.
-        self._emit(decoded[len(handled) :].rstrip("\ufffd"))
+        tail = decoded[len(handled) :].rstrip("\ufffd")
+        self._decoded_len += len(tail)
+        self._emit(tail)
         if self.stop_sequence is None:
             self._send(self.pending_text)
             self.pending_text = ""
+            if self.on_emit_logprobs is not None and self._pending_logprobs:
+                released = self._drain_logprobs(self._emitted_len, flush_all=True)
+                self.on_emit_logprobs("", released)
 
     def _decode(self, token_ids):
         """The text of token_ids, each visible tag as its text between the
@@ -921,6 +987,8 @@ class NativeBackend:
             cache_salt=job.cache_salt,
             thinking_budget=self._thinking_budget(job),
             head_tokens=job.head_tokens,
+            return_logprobs=job.return_logprobs,
+            top_logprobs=job.top_logprobs,
         )
         return engine_runtime.GenerationRequest(
             frame,
@@ -993,13 +1061,20 @@ class NativeBackend:
         def emit(text):
             job.events.put(("text", text))
 
-        streamer = CallbackStreamer(
+        def emit_logprobs(text, records):
+            job.events.put(("text_logprobs", (text, records)))
+
+        streamer_args = (
             self.tokenizer,
             emit,
             job.stop_sequences,
             stop_matched,
             () if job.chat_format is None else job.chat_format.visible_tags,
         )
+        if job.return_logprobs:
+            streamer = CallbackStreamer(*streamer_args, on_emit_logprobs=emit_logprobs)
+        else:
+            streamer = CallbackStreamer(*streamer_args)
         state = _JobState(job, streamer)
         request = self._generation_request(job)
 
@@ -1149,7 +1224,10 @@ class NativeBackend:
                 state.first_token_batch_tokens = len(event.tokens)
             if job.constraint is not None:
                 job.constraint.commit(event.tokens)
-            state.streamer.put_tokens(event.tokens)
+            if event.logprobs:
+                state.streamer.put_tokens(event.tokens, event.logprobs)
+            else:
+                state.streamer.put_tokens(event.tokens)
 
     def cancel(self, job):
         call = None

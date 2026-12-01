@@ -143,6 +143,25 @@ struct ThinkingBudget final {
   bool operator==(const ThinkingBudget &) const = default;
 };
 
+// Maximum alternative tokens reported per emitted token (OpenAI's top_logprobs cap).
+inline constexpr uint8_t kMaximumTopLogprobs = 20;
+
+struct TopLogprob final {
+  uint32_t token = 0;
+  float logprob = 0.0F;
+
+  bool operator==(const TopLogprob &) const = default;
+};
+
+struct TokenLogprob final {
+  float logprob = 0.0F;
+  // Most likely tokens at this position, descending by logprob (ascending by
+  // token id on ties). Empty when top_logprobs is 0.
+  std::vector<TopLogprob> top{};
+
+  bool operator==(const TokenLogprob &) const = default;
+};
+
 // Immutable view of the fields a model needs to activate a sequence.  Engine
 // priority and deadline policy deliberately do not cross this boundary.
 struct ModelRequest final {
@@ -165,6 +184,10 @@ struct ModelRequest final {
   // before it are neither staged nor encoded; their spans still place
   // rotary positions.
   uint32_t restoredTokens = 0;
+  // When true, extract log_softmax(logits) (at temperature 1.0) and up to
+  // topLogprobs alternatives for every emitted output token.
+  bool returnLogprobs = false;
+  uint8_t topLogprobs = 0;
 };
 
 // One image in the prompt: the run of placeholder tokens it occupies (one per
@@ -464,6 +487,10 @@ struct ModelStepResult final {
   // and emits it first. Reported so that the engine can send it to the client
   // now rather than with that cycle.
   std::optional<uint32_t> firstToken{};
+  // Logprobs parallel to outputTokens (empty unless returnLogprobs is set).
+  std::vector<TokenLogprob> outputLogprobs{};
+  // Logprob of firstToken (present iff returnLogprobs && firstToken).
+  std::optional<TokenLogprob> firstTokenLogprob{};
 
   bool operator==(const ModelStepResult &) const = default;
 };

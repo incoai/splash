@@ -43,12 +43,17 @@ public:
   void promptProgress(uint64_t id, uint32_t processed) override {
     progress[id].push_back(processed);
   }
-  void tokens(uint64_t id, std::span<const uint32_t> values) override {
+  void tokens(uint64_t id, std::span<const uint32_t> values,
+              std::span<const TokenLogprob> logprobs = {}) override {
     emitted += values.size();
     if (clock)
       tokenTimes[id].push_back(clock());
     auto &transcript = outputs[id];
     transcript.insert(transcript.end(), values.begin(), values.end());
+    if (!logprobs.empty()) {
+      auto &recorded = outputLogprobs[id];
+      recorded.insert(recorded.end(), logprobs.begin(), logprobs.end());
+    }
   }
   void firstTokenParts(uint64_t id, const engine::TtftParts &parts) override { ttftParts[id] = parts; }
   void maskRequested(const ModelMaskRequest &request) override {
@@ -88,6 +93,7 @@ public:
   std::vector<engine::StartFound> startsFound;
   std::vector<uint64_t> startIds;
   std::unordered_map<uint64_t, std::vector<uint32_t>> outputs;
+  std::unordered_map<uint64_t, std::vector<TokenLogprob>> outputLogprobs;
   std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> usage;
   std::unordered_map<uint64_t, engine::EngineFinishReason> reasons;
   // The requests that ended at a bound of the engine's own.

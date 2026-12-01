@@ -1971,21 +1971,28 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       }
     }
     if (!result.outputTokens.empty()) {
+      const bool wantsLogprobs = active.request.returnLogprobs;
+      if (wantsLogprobs ? result.outputLogprobs.size() != result.outputTokens.size()
+                        : !result.outputLogprobs.empty())
+        throw std::logic_error("model returned mismatched output logprobs");
       active.exactTokens.insert(active.exactTokens.end(),
                                 result.outputTokens.begin(),
                                 result.outputTokens.end());
       outputTokens += static_cast<uint32_t>(result.outputTokens.size());
       std::span<const uint32_t> unsent = result.outputTokens;
+      std::span<const TokenLogprob> unsentLogprobs = result.outputLogprobs;
       if (active.sentFirstToken) {
         if (unsent.front() != *active.sentFirstToken)
           throw std::logic_error(
               "model committed another first token than the one sent");
         unsent = unsent.subspan(1);
+        if (!unsentLogprobs.empty())
+          unsentLogprobs = unsentLogprobs.subspan(1);
         active.sentFirstToken.reset();
       }
       if (!unsent.empty()) {
         firstTokens(active);
-        events_.tokens(active.request.id, unsent);
+        events_.tokens(active.request.id, unsent, unsentLogprobs);
         decodeGap(active, sample, now);
       }
     }
@@ -1993,9 +2000,14 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       if (active.sentFirstToken || !result.outputTokens.empty())
         throw std::logic_error(
             "model reported a first token twice or beside output");
+      if (active.request.returnLogprobs != result.firstTokenLogprob.has_value())
+        throw std::logic_error("model returned mismatched first token logprob");
       active.sentFirstToken = result.firstToken;
       firstTokens(active);
-      events_.tokens(active.request.id, {&*result.firstToken, 1});
+      std::span<const TokenLogprob> firstLogprob =
+          result.firstTokenLogprob ? std::span(&*result.firstTokenLogprob, 1)
+                                   : std::span<const TokenLogprob>{};
+      events_.tokens(active.request.id, {&*result.firstToken, 1}, firstLogprob);
       decodeGap(active, sample, now);
     }
     if (plan.kind == WorkKind::Decode) {

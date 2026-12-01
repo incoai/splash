@@ -1,7 +1,10 @@
 #include "engine/NativeArguments.hpp"
 
+#include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <string>
@@ -53,9 +56,13 @@ uint32_t parseMaxImagePatches(std::string_view value) {
 }
 
 bool parseFinite(std::string_view value, double &result) {
-  const char *end = value.data() + value.size();
-  auto parsed = std::from_chars(value.data(), end, result);
-  return parsed.ec == std::errc{} && parsed.ptr == end && std::isfinite(result);
+  if (value.empty() || std::isspace(static_cast<unsigned char>(value.front())))
+    return false;
+  std::string text(value);
+  char *end = nullptr;
+  errno = 0;
+  result = std::strtod(text.c_str(), &end);
+  return errno == 0 && end == text.c_str() + text.size() && std::isfinite(result);
 }
 
 double parseIdleRelease(std::string_view value) {

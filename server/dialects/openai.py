@@ -7,6 +7,7 @@ from functools import partial
 from .. import request_fields
 from ..errors import APIError
 from ..metrics import timings_dict, usage_dict
+from ..tokenization import token_piece_bytes
 
 
 def post_chat(exchange, body, deadline):
@@ -47,13 +48,72 @@ def _stream_options(body):
     return {"include_usage": include_usage}
 
 
+def _chat_logprobs(tokenizer, records):
+    content = []
+    for token_id, lp, _offset in records:
+        token_str, token_bytes = token_piece_bytes(tokenizer, token_id)
+        top = []
+        for alt in lp.top:
+            alt_str, alt_bytes = token_piece_bytes(tokenizer, alt.token)
+            top.append(
+                {
+                    "token": alt_str,
+                    "logprob": alt.logprob,
+                    "bytes": alt_bytes,
+                }
+            )
+        content.append(
+            {
+                "token": token_str,
+                "logprob": lp.logprob,
+                "bytes": token_bytes,
+                "top_logprobs": top,
+            }
+        )
+    return {"content": content, "refusal": None}
+
+
+def _text_logprobs(tokenizer, records, include_top):
+    tokens = []
+    token_logprobs = []
+    top_logprobs = [] if include_top else None
+    text_offset = []
+    for token_id, lp, offset in records:
+        token_str, _ = token_piece_bytes(tokenizer, token_id)
+        tokens.append(token_str)
+        token_logprobs.append(lp.logprob)
+        text_offset.append(offset)
+        if include_top:
+            alts = {}
+            for alt in lp.top:
+                alt_str, _ = token_piece_bytes(tokenizer, alt.token)
+                alts[alt_str] = alt.logprob
+            if token_str not in alts:
+                alts[token_str] = lp.logprob
+            top_logprobs.append(alts)
+    return {
+        "tokens": tokens,
+        "token_logprobs": token_logprobs,
+        "top_logprobs": top_logprobs,
+        "text_offset": text_offset,
+    }
+
+
 def complete(exchange, job, *, chat):
     collected = exchange.collect(job)
     model = exchange.app.response_model
+    tokenizer = exchange.app.tokenizer
     if not chat:
+        logprobs = (
+            _text_logprobs(tokenizer, collected.content_logprobs, job.top_logprobs > 0)
+            if job.return_logprobs
+            else None
+        )
         exchange.send_json(
             200,
-            text_completion_response(model, job, collected.result, collected.content),
+            text_completion_response(
+                model, job, collected.result, collected.content, logprobs=logprobs
+            ),
         )
         return
     message = {"role": "assistant", "content": collected.content or None}
@@ -61,9 +121,16 @@ def complete(exchange, job, *, chat):
         message["reasoning_content"] = collected.reasoning
     if collected.tool_calls:
         message["tool_calls"] = collected.tool_calls
+    logprobs = (
+        _chat_logprobs(tokenizer, collected.content_logprobs)
+        if job.return_logprobs
+        else None
+    )
     exchange.send_json(
         200,
-        completion_response(model, job, collected.result, message, collected.called),
+        completion_response(
+            model, job, collected.result, message, collected.called, logprobs=logprobs
+        ),
     )
 
 
@@ -76,6 +143,8 @@ def stream(exchange, job, stream_options, *, chat):
     )
     empty = {} if chat else ""
     started = False
+    return_logprobs = bool(getattr(job, "return_logprobs", False))
+    tokenizer = getattr(exchange.app, "tokenizer", None)
 
     def payload(field, text):
         return {field: text} if chat else text
@@ -97,6 +166,18 @@ def stream(exchange, job, stream_options, *, chat):
         else:
             exchange.sse_keepalive()
 
+    def on_content_logprobs(text, records):
+        if chat:
+            logprobs = _chat_logprobs(tokenizer, records) if records else None
+            exchange.sse(chunk({"content": text}, logprobs=logprobs))
+        else:
+            logprobs = (
+                _text_logprobs(tokenizer, records, job.top_logprobs > 0)
+                if records
+                else None
+            )
+            exchange.sse(chunk(text, logprobs=logprobs))
+
     def run():
         collected = exchange.collect(
             job,
@@ -107,6 +188,7 @@ def stream(exchange, job, stream_options, *, chat):
             on_progress=lambda progress: exchange.sse(
                 chunk(empty) | {"prompt_progress": progress}
             ),
+            on_content_logprobs=on_content_logprobs if return_logprobs else None,
         )
         result = collected.result
         exchange.sse(
@@ -137,26 +219,27 @@ def finish_reason(result, called):
     return result.reason
 
 
-def completion_response(model, job, result, message, called):
+def completion_response(model, job, result, message, called, logprobs=None):
+    choice = {
+        "index": 0,
+        "message": message,
+        "finish_reason": finish_reason(result, called),
+    }
+    if logprobs is not None:
+        choice["logprobs"] = logprobs
     return {
         "id": f"chatcmpl-{job.public_id}",
         "object": "chat.completion",
         "created": job.created_at,
         "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "message": message,
-                "finish_reason": finish_reason(result, called),
-            }
-        ],
+        "choices": [choice],
         "usage": usage_dict(result, job),
         "metrics": result.metrics,
         "timings": timings_dict(result),
     }
 
 
-def text_completion_response(model, job, result, text):
+def text_completion_response(model, job, result, text, logprobs=None):
     return {
         "id": f"cmpl-{job.public_id}",
         "object": "text_completion",
@@ -166,7 +249,7 @@ def text_completion_response(model, job, result, text):
             {
                 "index": 0,
                 "text": text,
-                "logprobs": None,
+                "logprobs": logprobs,
                 "finish_reason": result.reason,
             }
         ],
@@ -203,13 +286,17 @@ def stream_chunk(
     usage=None,
     metrics=None,
     timings=None,
+    logprobs=None,
 ):
+    choice = {"index": 0, "delta": delta, "finish_reason": finish_reason}
+    if logprobs is not None:
+        choice["logprobs"] = logprobs
     return _chunk(
         "chat.completion.chunk",
         f"chatcmpl-{request_id}",
         created,
         model,
-        {"index": 0, "delta": delta, "finish_reason": finish_reason},
+        choice,
         usage,
         metrics,
         timings,
@@ -225,13 +312,19 @@ def text_completion_chunk(
     usage=None,
     metrics=None,
     timings=None,
+    logprobs=None,
 ):
     return _chunk(
         "text_completion",
         f"cmpl-{request_id}",
         created,
         model,
-        {"index": 0, "text": text, "logprobs": None, "finish_reason": finish_reason},
+        {
+            "index": 0,
+            "text": text,
+            "logprobs": logprobs,
+            "finish_reason": finish_reason,
+        },
         usage,
         metrics,
         timings,
