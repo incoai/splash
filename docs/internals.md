@@ -1655,7 +1655,16 @@ token, the 512 latent values as INT8 codes with an FP32 scale per 128 of them
 and the 64 RoPE values in BF16 (`SPLASH_KV_LATENT_ROW_BYTES`), 57% of the
 BF16 key. The RoPE part is not normalized and keeps its bits. The attention
 reads a paged key as its codes times their scale, rounded to BF16, so every
-pass reads the same values; the rings stay BF16.
+pass reads the same values; the rings stay BF16. A row is the key and the
+value at once, so the rotated formats of one width apply
+(`kernels/common/kv_latent.h`, the kernels expanding over
+`SPLASH_KV_LATENT_FORMATS`): `rot8` stores the same row of the latent
+rotated by the rotated formats' rotation at 512 dimensions, and `rot4` a
+416-byte row (36% of the BF16 key) of 4-bit codes with an int8 factor per 32
+of them. Their absorbed queries rotate alike before the attention and its
+output rotates back before `v_b`; DFly2's block rotates its own latents too. A
+start with a format of two widths, `rot-k8v4` or `rot-k5v4`, is refused by
+name.
 
 The sparse layers pool four positions into an index key using gated softmax
 and learned position weights. A query scores completed groups using its

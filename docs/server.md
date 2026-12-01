@@ -201,7 +201,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--max-memory` | Auto | Set the ceiling on Metal allocations in place of the automatic one, e.g. `28G`, up to the GPU's recommended working set less a margin; not combined process RSS. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit, at most 1,048,576 (Hy4-flash's); more than the model's family serves is refused before any download; past the 256K native window a model with YaRN turns it on. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How a model's weights load: `original`, the default, every weight as the model's files store it; `auto` its BF16 and F16 projections, routed experts and output head in the form the engine picks, which is Q8_0, the reference GGUF quantization of their values, in about half the memory and of the bytes each decode step reads (Inkling-2-Mini's release: 0.98 GiB less weights, a one-lane decode cycle 45.1 ms against 52.6 on a 16-core M5 Pro). Against 1.7.3, the default newly keeps a checkpoint's 16-bit projections as stored, which 1.7.3 loaded as Q8_0, and loads a GGUF's as 1.7.3 did; `auto` loads a checkpoint's (MLX, Model Optimizer, compressed-tensors, Inkling 2's release) and Flash-Next's hyper-connection projections as 1.7.3 did, and a GGUF's other 16-bit projections and heads, which 1.7.3 kept as stored, as Q8_0 too (Unsloth's UD-Q8_K_XL attention projections and heads, a Flash-Next GGUF's BF16 PLE projections). Routed experts whose values MXFP8 holds exactly load as MXFP8, and every quantized weight, router, gate, norm and token table as stored, under either; a model without 16-bit projections, as most quants are, loads the same weights under both. The start's `Runtime precision` line names the mode (`--activations`, below), and the two modes of such a model keep apart [persistent caches](#persistent-cache). The desktop app shows the option only for an installed model that has such weights, as its installation recorded (`quantizable_weights` in its `model.json`: whether the engine plans any of its tensors, a GGUF's or a checkpoint's, in another form under `auto`); the app gives a model installed before 1.7.4 that record as it launches, and a start gives it to the model it starts. See [16-bit weights](models.md#16-bit-weights). |
-| `--kv-format` | `int8`, or the family's | Target KV storage: `int8`, `bf16`, or a rotated format, `rot8`, `rot-k8v4`, `rot-k5v4` or `rot4`. See [KV cache precision](#kv-cache-precision). |
+| `--kv-format` | `int8`, or the family's | Target KV storage: `int8`, `bf16`, or a rotated format, `rot8`, `rot-k8v4`, `rot-k5v4` or `rot4` (Hy4-flash: `rot8` or `rot4`). See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | Recurrent state storage: `fp32` or `bf16`. See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
@@ -778,6 +778,13 @@ memory, and can be slower at long contexts. Model weights are unchanged. Restart
 to switch formats. Omit `--kv-format` or use `--kv-format int8` for the default.
 Hy4-flash defaults to BF16: its INT8 pages, 57% of the BF16 bytes of its paged
 keys, cost a little quality on long texts, so `--kv-format int8` asks for them.
+Its paged latent row is its key and its value at once, so of the rotated
+formats it takes `rot8` and `rot4`, one width for both, and refuses
+`rot-k8v4` and `rot-k5v4` by name. A GB of its paged KV holds about 74K
+tokens with `bf16`, 124K with `int8` or `rot8` and 186K with `rot4`. Next-token
+KL against BF16 KV at 3.5K tokens of context, on an M5 Ultra, for the Q3_K_M
+and IQ2_AH GGUFs: `int8` 8.5e-3 and 1.21e-2, `rot8` 9.1e-3 and 1.07e-2,
+`rot4` 1.20e-2 and 2.09e-2.
 The [SSD cache](#ssd-cache) supports both formats, preserving their stored
 bytes without further quantization.
 
