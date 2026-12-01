@@ -97,13 +97,30 @@ public:
 
   [[nodiscard]] RuntimeMetricsSnapshot snapshot() const;
 
+  // Capacity of the selection scratch snapshot() copies each window into;
+  // tests pin it to show a poll never reallocates.
+  [[nodiscard]] size_t percentileScratchCapacity() const {
+    return percentileScratch_.capacity();
+  }
+
 private:
+  struct LatencyPercentiles {
+    double p50 = 0.0;
+    double p95 = 0.0;
+  };
+
   void append(std::deque<double> &samples, double value);
-  static double percentile(const std::deque<double> &samples, double fraction);
+  [[nodiscard]] LatencyPercentiles
+  percentiles(const std::deque<double> &samples) const;
+  static size_t percentileIndex(double fraction, size_t count);
 
   uint32_t latencyWindow_ = 0;
   std::deque<double> ttftMilliseconds_;
   std::deque<double> itlMilliseconds_;
+  // Reused selection buffer, reserved to the window cap so polls never
+  // allocate. Mutable because snapshot() is const; safe because snapshot()
+  // runs on the loop that owns the class, as every writer does.
+  mutable std::vector<double> percentileScratch_;
   model::LatencyHistogram decodeGaps_;
   std::array<model::LatencyHistogram, engine::kTtftParts> ttftParts_;
   uint64_t prefillTokens_ = 0;
@@ -123,6 +140,7 @@ inline RuntimeMetrics::RuntimeMetrics(uint32_t latencyWindow)
     : latencyWindow_(latencyWindow) {
   if (!latencyWindow_)
     throw std::invalid_argument("the latency window must hold a sample");
+  percentileScratch_.reserve(latencyWindow_);
 }
 
 inline void RuntimeMetrics::tokens(
@@ -199,11 +217,13 @@ inline void RuntimeMetrics::metalFailed() {
 
 inline RuntimeMetricsSnapshot RuntimeMetrics::snapshot() const {
   RuntimeMetricsSnapshot result;
-  result.ttftP50Milliseconds = percentile(ttftMilliseconds_, 0.50);
-  result.ttftP95Milliseconds = percentile(ttftMilliseconds_, 0.95);
+  const LatencyPercentiles ttft = percentiles(ttftMilliseconds_);
+  result.ttftP50Milliseconds = ttft.p50;
+  result.ttftP95Milliseconds = ttft.p95;
   result.ttftSamples = static_cast<uint32_t>(ttftMilliseconds_.size());
-  result.itlP50Milliseconds = percentile(itlMilliseconds_, 0.50);
-  result.itlP95Milliseconds = percentile(itlMilliseconds_, 0.95);
+  const LatencyPercentiles itl = percentiles(itlMilliseconds_);
+  result.itlP50Milliseconds = itl.p50;
+  result.itlP95Milliseconds = itl.p95;
   result.itlSamples = static_cast<uint32_t>(itlMilliseconds_.size());
   result.decodeGap = decodeGaps_.snapshot();
   for (size_t part = 0; part < engine::kTtftParts; ++part)
@@ -242,15 +262,26 @@ inline void RuntimeMetrics::append(std::deque<double> &samples, double value) {
   samples.push_back(value);
 }
 
-inline double RuntimeMetrics::percentile(const std::deque<double> &samples,
-                                         double fraction) {
+// Nearest-rank index of a fraction in a sorted window of count samples.
+inline size_t RuntimeMetrics::percentileIndex(double fraction, size_t count) {
+  const size_t index = static_cast<size_t>(std::ceil(fraction * count)) - 1;
+  return std::min(index, count - 1);
+}
+
+// One copy into the reserved scratch, then O(n) selection: p95 first, so p50
+// (never the larger index) only needs selecting within the part below it.
+inline RuntimeMetrics::LatencyPercentiles
+RuntimeMetrics::percentiles(const std::deque<double> &samples) const {
   if (samples.empty())
-    return 0.0;
-  std::vector<double> sorted(samples.begin(), samples.end());
-  std::sort(sorted.begin(), sorted.end());
-  const size_t index =
-      static_cast<size_t>(std::ceil(fraction * sorted.size())) - 1;
-  return sorted[std::min(index, sorted.size() - 1)];
+    return {};
+  percentileScratch_.assign(samples.begin(), samples.end());
+  const auto first = percentileScratch_.begin();
+  const size_t p95Index = percentileIndex(0.95, percentileScratch_.size());
+  const size_t p50Index = percentileIndex(0.50, percentileScratch_.size());
+  std::nth_element(first, first + p95Index, percentileScratch_.end());
+  if (p50Index < p95Index)
+    std::nth_element(first, first + p50Index, first + p95Index);
+  return {percentileScratch_[p50Index], percentileScratch_[p95Index]};
 }
 
 } // namespace splash::engine

@@ -404,8 +404,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (Scheduler::promoteStarved), admission that seeks lanes and holds refused
 # starts' followers back by each start's own priority, and the priority a
 # request is scheduled at in its snapshot, which engine-sim's release guard
-# reads.
-ENGINE_LINE_BUDGET = 35_175
+# reads. 35,206 adds 31 for status percentiles selected in a scratch reserved
+# to the latency window, where each poll sorted a fresh copy of each window
+# (RuntimeMetrics::percentiles).
+ENGINE_LINE_BUDGET = 35_206
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
