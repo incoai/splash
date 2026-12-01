@@ -4060,8 +4060,10 @@ Runtime::prefillAsync(const BatchPlan &plan,
           }
           if (!result.scoreLogits.empty()) {
             // Full-vocabulary readout: log-sum-exp in fp64 and the highest
-            // logits (ties toward the lower id), from the same fp32 row.
-            const uint32_t vocabulary = impl->geometry.target.vocabularySize;
+            // logits (ties toward the lower id), from the same fp32 row, over
+            // the head's tokens: the rows past them pad it, and its finish
+            // writes them -inf (Inkling-2-Mini's 966 of 201,024).
+            const uint32_t vocabulary = impl->geometry.target.tokens();
             float maximum = -std::numeric_limits<float>::infinity();
             bool finite = true;
             for (uint32_t token = 0; token < vocabulary; ++token) {
