@@ -3,6 +3,7 @@
 #include "engine/Json.hpp"
 #include "engine/RuntimeResources.hpp"
 #include "model/Runtime.hpp"
+#include "../tools/LoadOptions.hpp"
 #include "Supervision.hpp"
 #include "PrefillWork.hpp"
 #include "TranscriptPrompts.hpp"
@@ -1038,7 +1039,7 @@ int main(int argc, char **argv) {
                    "[--samples COUNT] [--progress PATH] "
                    "[--scenario NAME[,NAME...]] [--ane-ffn-share SHARE "
                    "[--ane-ffn-minimum-rows ROWS]] [--ane-calibration again] [--max-context TOKENS] "
-                   "[--activations auto|bf16] [--weights original|auto] [--verify-rows all|auto] "
+                   "[--max-memory SIZE] [--activations auto|bf16] [--weights original|auto] [--verify-rows all|auto] "
                    "[--logits DIR [--logits-from DIR] [--logits-width LANES] [--logits-cache evict|keep]] "
                    "[--context-lengths TOKENS[,TOKENS...]] [--short-idle SECONDS] [--prompts PATH]\n"
                    "  NAME: decode, partial, short, transcripts, context, exact, logits or resume "
@@ -1052,6 +1053,8 @@ int main(int argc, char **argv) {
                    "  TOKENS: the context the engine serves, as serve's "
                    "--max-context, with YaRN past the model's native window "
                    "(default: what memory holds)\n"
+                   "  SIZE: the most memory the engine takes, as serve's --max-memory, in bytes "
+                   "or with a K, M or G suffix of 1024, 1024^2 or 1024^3 (default: auto)\n"
                    "  --activations: as serve's (default: the model's)\n"
                    "  --weights: as serve's (default: auto)\n"
                    "  --verify-rows: as serve's (default: all, so that the times measure the "
@@ -1083,6 +1086,7 @@ int main(int argc, char **argv) {
     bool recalibrateAne = false;
     std::vector<uint32_t> contextLengths{2048, 10000, 50000, 128000};
     uint32_t maxContext = 0;
+    uint64_t maxMemory = 0;
     std::optional<ops::Int8Activations> int8Activations;
     model::gguf::Float16Weights weights = model::gguf::Float16Weights::Q8_0;
     model::VerifyRows verifyRows = model::VerifyRows::All;
@@ -1110,6 +1114,10 @@ int main(int argc, char **argv) {
         aneFfnMinimumRows = parseAneFfnMinimumRows(argv[index + 1]);
       } else if (option == "--max-context") {
         maxContext = parseMaxContext(argv[index + 1]);
+      } else if (option == "--max-memory") {
+        maxMemory = tools::parseBytes(argv[index + 1]);
+        if (!maxMemory)
+          throw std::invalid_argument("--max-memory takes a size such as 24G");
       } else if (option == "--activations") {
         int8Activations = parseInt8Activations(argv[index + 1]);
       } else if (option == "--weights") {
@@ -1158,6 +1166,7 @@ int main(int argc, char **argv) {
     config.modelRoot = std::filesystem::path(argv[2]);
     config.model = model::servedFor(model::inspectModelRoot(config.modelRoot), maxContext);
     config.buildId = SPLASH_BUILD_ID;
+    config.maximumMemoryBytes = maxMemory;
     config.aneFfn = engine::AneFfnSetting::fromGiven(aneFfnShare, aneFfnMinimumRows);
     config.aneFfn.recalibrate = recalibrateAne;
     config.int8Activations = int8Activations;

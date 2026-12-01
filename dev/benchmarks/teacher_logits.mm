@@ -4,7 +4,7 @@
 //   teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS [--window END:ROWS...]
 //                  [--kv-format int8|bf16] [--state-format fp32|bf16] [--activations auto|bf16]
 //                  [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] [--captures yes]
-//                  [--draft yes] [--captured-rows FILE]
+//                  [--draft yes] [--captured-rows FILE] [--cycle-rows N] [--max-memory SIZE]
 //
 // TOKENS holds little-endian uint32 token ids, read as they are: no BOS, no
 // chat template. For each window a cold request prefills ids [0, END - ROWS)
@@ -38,9 +38,17 @@
 // (RuntimeInstrumentation::replaceCapturedRows): fp32 rows laid out as
 // --captures yes writes them, each value a bf16, such as a reference's
 // captured rows, so that Splash's draft and the reference's read the same.
+// With --cycle-rows N each decode cycle verifies N rows, 1 to the draft's
+// query rows (RuntimeInstrumentation::forceStepRows), in place of all of
+// them: 1 has the logits come from the single-row decode kernels. Each
+// window's ROWS is then a multiple of N. --max-memory SIZE holds the memory
+// governor to SIZE, as serve's limit holds the engine's, and refuses any
+// allocation past SIZE in all (BackendInstrumentation::capAllocations), so
+// that a run fails as a Mac with less memory would.
 
 #include "engine/MemoryGovernor.hpp"
 #include "engine/Types.hpp"
+#include "metal/BackendInstrumentation.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/Bfloat16.hpp"
 #include "model/ModelFactory.hpp"
@@ -65,6 +73,7 @@
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -77,30 +86,33 @@ using namespace splash::engine;
 
 namespace {
 
-constexpr uint32_t kRows = model::ExecutionLimits::draftQueryRows;
-
 struct Window final {
   uint32_t end = 0;
   uint32_t rows = 0;
 };
 
-uint64_t parseNumber(std::string_view text, std::string_view label) {
+// A positive integer of at most `most`, checked before it narrows: 2^32
+// would wrap to 0.
+uint32_t parseNumber(std::string_view text, std::string_view label,
+                     uint32_t most = std::numeric_limits<uint32_t>::max()) {
   uint64_t value = 0;
   auto result = std::from_chars(text.data(), text.data() + text.size(), value);
   if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || !value)
     throw std::invalid_argument(std::string(label) + " must be a positive integer");
-  return value;
+  if (value > most)
+    throw std::invalid_argument(std::string(label) + " takes 1 to " + std::to_string(most));
+  return static_cast<uint32_t>(value);
 }
 
-// END:ROWS, ROWS a positive multiple of the verify rows below END.
-Window parseWindow(std::string_view text) {
+// END:ROWS, ROWS a positive multiple of a cycle's `cycleRows` below END.
+Window parseWindow(std::string_view text, uint32_t cycleRows) {
   const size_t colon = text.find(':');
   if (colon == std::string_view::npos)
     throw std::invalid_argument("--window takes END:ROWS");
-  const Window window{static_cast<uint32_t>(parseNumber(text.substr(0, colon), "a window's END")),
-                      static_cast<uint32_t>(parseNumber(text.substr(colon + 1), "a window's ROWS"))};
-  if (window.rows % kRows || window.rows >= window.end)
-    throw std::invalid_argument("a window's ROWS must be a multiple of " + std::to_string(kRows) +
+  const Window window{parseNumber(text.substr(0, colon), "a window's END"),
+                      parseNumber(text.substr(colon + 1), "a window's ROWS")};
+  if (window.rows % cycleRows || window.rows >= window.end)
+    throw std::invalid_argument("a window's ROWS must be a multiple of " + std::to_string(cycleRows) +
                                 " below its END");
   return window;
 }
@@ -177,9 +189,10 @@ void writeDraftLattice(const model::Runtime &executor, const std::string &path, 
   require(static_cast<bool>(file), "cannot write " + path);
 }
 
-// One window on state lane 0, which the request leaves free.
-void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Window window, uint64_t id,
-               std::span<const uint32_t> pages, std::span<const std::vector<uint32_t>> windowTables,
+// One window on state lane 0, which the request leaves free, `cycleRows` rows
+// a decode cycle.
+void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Window window, uint32_t cycleRows,
+               uint64_t id, std::span<const uint32_t> pages, std::span<const std::vector<uint32_t>> windowTables,
                uint32_t vocabulary, const std::string &output, uint32_t captureWidth, bool draft) {
   const uint32_t start = window.end - window.rows;
   const std::span<const uint32_t> prompt = tokens.first(start);
@@ -190,7 +203,7 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
   EngineRequest request;
   request.id = id;
   request.prompt.assign(prompt.begin(), prompt.end());
-  request.maxNewTokens = window.rows + 2 * kRows;
+  request.maxNewTokens = window.rows + 2 * cycleRows;
   ThinkingBudget budget{0, {forced.begin(), forced.end()}, sentinel};
   budget.end.push_back(sentinel);
   require(!budget.unusable(), "the forced ids cannot form a thinking end");
@@ -228,7 +241,7 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
   const double prefillSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 
   uint32_t position = start;
-  for (uint32_t cycle = 0; cycle < window.rows / kRows; ++cycle) {
+  for (uint32_t cycle = 0; cycle < window.rows / cycleRows; ++cycle) {
     BatchPlan plan{.kind = WorkKind::Decode, .items = {{id, 0}}, .decodeStage = DecodeStage::Regular};
     ModelBatchItem item{id, position, 0, pages, 1};
     item.windowTables = windowTables;
@@ -238,17 +251,17 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
     // A cycle emits its anchor and the ids its rows retained before the next
     // anchor: every row's, when the forcing held.
     const std::vector<uint32_t> &emitted = results[0].outputTokens;
-    require(emitted.size() == kRows && results[0].outputTokensWithoutKv == 0 &&
-                std::ranges::equal(emitted, tokens.subspan(position, kRows)),
+    require(emitted.size() == cycleRows && results[0].outputTokensWithoutKv == 0 &&
+                std::ranges::equal(emitted, tokens.subspan(position, cycleRows)),
             "decode cycle " + std::to_string(cycle) + " did not retain the forced ids");
     if (draft && !cycle)
       writeDraftLattice(executor, output + "-" + std::to_string(window.end) + ".draft.json", position,
                         tokens[position]);
     const std::span<const float> rows = model::RuntimeInstrumentation::lastLogits(executor, 0);
-    for (uint32_t row = 0; row < kRows; ++row)
-      logits.put(1 + cycle * kRows + row, rows.subspan(uint64_t{row} * vocabulary, vocabulary),
+    for (uint32_t row = 0; row < cycleRows; ++row)
+      logits.put(1 + cycle * cycleRows + row, rows.subspan(uint64_t{row} * vocabulary, vocabulary),
                  tokens[position + row + 1]);
-    position += kRows;
+    position += cycleRows;
   }
   executor.end(id);
   const double totalSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -271,10 +284,18 @@ int main(int argc, char **argv) {
                      "[--window END:ROWS...] [--kv-format int8|bf16] [--state-format fp32|bf16] "
                      "[--activations auto|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
                      "[--captures yes] "
-                     "[--draft yes] [--captured-rows FILE]\n";
+                     "[--draft yes] [--captured-rows FILE] [--cycle-rows N] [--max-memory SIZE]\n";
         return 2;
       }
-      std::vector<Window> windows;
+      // The windows' END:ROWS, read once every option is (ROWS is a
+      // multiple of --cycle-rows).
+      std::vector<std::string_view> windowTexts;
+      // The rows each decode cycle verifies (--cycle-rows): every query row
+      // of the draft's block, or fewer, down to one.
+      uint32_t cycleRows = model::ExecutionLimits::draftQueryRows;
+      // The most bytes the backend's buffers hold (--max-memory), zero for
+      // what the device holds.
+      uint64_t maxMemory = 0;
       bool captures = false, draft = false;
       std::string capturedRows;
       std::optional<ops::Int8Activations> int8Activations;
@@ -287,8 +308,13 @@ int main(int argc, char **argv) {
           throw std::invalid_argument(std::string(option) + " requires a value");
         const std::string_view value(argv[index + 1]);
         if (option == "--window")
-          windows.push_back(parseWindow(value));
-        else if (option == "--captured-rows")
+          windowTexts.push_back(value);
+        else if (option == "--cycle-rows") {
+          cycleRows = parseNumber(value, "--cycle-rows", model::ExecutionLimits::draftQueryRows);
+        } else if (option == "--max-memory") {
+          maxMemory = tools::parseBytes(value);
+          if (!maxMemory) throw std::invalid_argument("--max-memory takes a size such as 24G");
+        } else if (option == "--captured-rows")
           capturedRows = value;
         else if (option == "--captures" || option == "--draft") {
           if (value != "yes")
@@ -310,8 +336,11 @@ int main(int argc, char **argv) {
         } else if (!tools::takeLoadOption(option, value, loadOptions))
           throw std::invalid_argument("unknown option " + std::string(option));
       }
-      if (windows.empty())
+      if (windowTexts.empty())
         throw std::invalid_argument("no --window given");
+      std::vector<Window> windows;
+      for (const std::string_view text : windowTexts)
+        windows.push_back(parseWindow(text, cycleRows));
       const std::vector<uint32_t> tokens = readTokens(argv[3]);
       uint32_t lastEnd = 0;
       for (const Window &window : windows)
@@ -320,6 +349,7 @@ int main(int argc, char **argv) {
       require(lastEnd < tokens.size(), "TOKENS holds no id " + std::to_string(lastEnd));
 
       metal::MetalBackend backend(argv[1]);
+      if (maxMemory) metal::BackendInstrumentation::capAllocations(backend, maxMemory);
       const std::filesystem::path root(argv[2]);
       // Streamed weights read on a pool of SSD readers, as the engine's do.
       loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
@@ -335,10 +365,11 @@ int main(int argc, char **argv) {
       // blocks (kv::Layout::blockPages), in whole extents.
       const kv::Layout kvLayout = model.targetKvLayout(format);
       const uint32_t extentPages = kvLayout.maximumExtentPages();
-      const uint32_t lanePages = (lastEnd + kRows + kv::kPageTokens - 1) / kv::kPageTokens;
+      const uint32_t lanePages = (lastEnd + cycleRows + kv::kPageTokens - 1) / kv::kPageTokens;
       const uint32_t pageCount = (lanePages * kvLayout.blockPages() + extentPages - 1) / extentPages * extentPages;
-      MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory,
-                              0);
+      const uint64_t workingSet = backend.capabilities().recommendedMaxWorkingSetBytes;
+      MemoryGovernor governor(backend, maxMemory ? std::min(maxMemory, workingSet) : workingSet, 1, 1,
+                              queryHostMemory, 0);
       // Every allocation through the governor is for a claim: the run's are
       // a start's, one Floor claim for all of it.
       const MemoryGovernor::Scope run(governor, governor.ledger().open({.cls = ClaimClass::Floor}));
@@ -351,6 +382,8 @@ int main(int argc, char **argv) {
       model::RuntimeContext context{backend, model, pages, states, operators};
       context.verifyRows = model::VerifyRows::All;
       model::Runtime executor(context);
+      if (cycleRows != model::ExecutionLimits::draftQueryRows)
+        model::RuntimeInstrumentation::forceStepRows(executor, cycleRows);
 
       // Block b's base page is page b, and its window unit's j-th page
       // b + (j + 1) x lanePages.
@@ -385,8 +418,8 @@ int main(int argc, char **argv) {
       }
       model::RuntimeInstrumentation::replaceCapturedRows(executor, replacedRows);
       for (size_t index = 0; index < windows.size(); ++index)
-        runWindow(executor, tokens, windows[index], index + 1, pageTable, windowTables, vocabulary, argv[4],
-                  captures ? rowWidth : 0, draft);
+        runWindow(executor, tokens, windows[index], cycleRows, index + 1, pageTable, windowTables, vocabulary,
+                  argv[4], captures ? rowWidth : 0, draft);
       return 0;
     } catch (const std::exception &error) {
       std::cerr << "teacher-logits: " << error.what() << '\n';

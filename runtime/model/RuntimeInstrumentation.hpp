@@ -71,7 +71,11 @@ public:
   // place of its cycles' choice (StepCosts::choose), which such steps do
   // not teach; none gives the choice back. For measuring steps' costs by
   // their rows, and for steps whose lanes take fewer rows than they hold.
-  static void forceStepRows(Runtime &runtime, std::optional<uint32_t> rows, float floor = 0.0F);
+  // `laneCap`, where given, is the steps' lane cap (StepCosts::kNarrowCap or
+  // kWideCap), as the start's measured points take theirs, its rows clamped
+  // to it a lane (StepCosts::forced); else the cap their rows need.
+  static void forceStepRows(Runtime &runtime, std::optional<uint32_t> rows, float floor = 0.0F,
+                            std::optional<uint32_t> laneCap = std::nullopt);
   // With `laneRows` R, every later decode cycle is a plain step: no draft
   // dispatch runs, and each lane verifies a chain of R rows that all hold its
   // anchor (R = 1: the anchor alone; more: the copied rows of another
