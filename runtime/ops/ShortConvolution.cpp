@@ -162,6 +162,8 @@ void ShortConvolution::addConvolution(metal::CommandGraph &graph, const ShortCon
     }
     // Rows past a sequence's: its state after them, then each capture's.
     const uint32_t stateRows = kStateRows * (count ? 1 + uint32_t(count) : writeState ? 1 : 0);
+    const uint32_t totalRows = rows.bound + stateRows;
+    const uint32_t rowGroups = !inTree && !p.captures_only ? (totalRows + 7) / 8 : totalRows;
     static_assert(1 + 2 * SPLASH_MAXIMUM_BATCH_WIDTH + 7 + SHORT_CONVOLUTION_CAPTURES <= metal::kInlineBufferBindings,
                   "short convolution bindings outgrow the inline binding capacity");
     graph.add(sum ? "short_convolution_sum" : "short_convolution",
@@ -169,7 +171,7 @@ void ShortConvolution::addConvolution(metal::CommandGraph &graph, const ShortCon
                out[4], out[5], out[6], out[7], taps, shape.dynamic() ? buffers.dynamicTaps : taps,
                residual ? buffers.residual : result, result, layout, inTree ? tree : taps, inTree ? tape : result,
                captured[0], captured[1], captured[2], captured[3]},
-              p, {rows.bound + stateRows, groups(shape.channels), rows.sequences}, {kThreads, 1, 1});
+              p, {rowGroups, groups(shape.channels), rows.sequences}, {kThreads, 1, 1});
     first += count;
   } while (first < captures.size());
 }
