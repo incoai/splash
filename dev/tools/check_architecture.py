@@ -404,8 +404,17 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (Scheduler::promoteStarved), admission that seeks lanes and holds refused
 # starts' followers back by each start's own priority, and the priority a
 # request is scheduled at in its snapshot, which engine-sim's release guard
-# reads.
-ENGINE_LINE_BUDGET = 35_175
+# reads. 35,349 adds 174 for a tail checkpoint 256 tokens before a prompt's
+# replay point, which an agent's next turn that trims the prompt's last message
+# restores from (Engine::addTailCheckpoint): the rolling checkpoint it keeps, a
+# restored branch point kept as a junction, a refused tail dropped in its
+# command, and the grid checkpoint a turn restored from a tail plans within a
+# chunk of it. 35,421 adds 72 for that tail under memory pressure: the replay
+# point lets the ledger free before it takes the tail's buffers, the tail's own
+# claim is ledger-backed, a refused tail goes to the SSD when it can, and the
+# lane's recovery checkpoint is pinned meanwhile (Engine::holdsTailCheckpoint,
+# keepRecoveryPoint).
+ENGINE_LINE_BUDGET = 35_421
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
