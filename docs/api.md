@@ -686,8 +686,20 @@ Messages takes a schema in `output_config.format` (or
 `output_format`) as `{"type": "json_schema", "schema": ...}`. A schema nests at
 most 64 levels of JSON objects and arrays, as a strict tool's does, cannot
 reference a remote document, and cannot combine `unevaluatedProperties` with
-`patternProperties`. `response_format` constrains generation and validates
-final output; it does not inject formatting instructions into the prompt.
+`patternProperties`. Validation matches an answer's strings, with the `regex`
+module, to the patterns of the schemas it can reach: where a schema can stand
+or a `$ref` leads. The `regex` module writes out what a counted repeat repeats
+once more than its minimum count (`a{3}` four times, `a+` twice, `a*` once),
+nested repeats multiplying, and the patterns of a schema may write out at most
+10,000 items of their parse more than they spell: a character, a class and each
+of its members, a group and each of its branches (`[0-9]{4}` writes out four
+more, `[0-9a-f]{4}` twelve). A group is written out again for each direction
+and fuzziness other than its own that a call reaches it in, as a call in a
+look-behind to a group outside one does, and `\X` counts as six items. A
+pattern that turns on full case folding (`(?i)` with `(?f)` or `(?V1)`) is
+refused.
+`response_format` constrains generation and validates final output; it does
+not inject formatting instructions into the prompt.
 Clients should describe their output requirements in their own messages.
 Matching one of an answer's strings to a pattern stops after 50 ms, and all of
 its matches after ten seconds of processor time: the answer then fails with

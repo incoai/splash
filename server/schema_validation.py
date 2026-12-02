@@ -17,7 +17,10 @@ from jsonschema.exceptions import (
     _WrappedReferencingError,
 )
 from referencing import Registry
-from referencing.exceptions import Unresolvable
+from referencing.exceptions import NoSuchResource, Unresolvable
+from referencing.jsonschema import specification_with
+from regex import _regex_core
+from rpds import HashTrieSet
 
 from .errors import APIError
 from .lru import LRUCache, memoized
@@ -68,6 +71,84 @@ def _matches(pattern, value):
             "schema patterns exceeded their matching time limit"
         )
     return found is not None
+
+
+# The regex module compiles a counted repeat by writing out what it repeats
+# once more than the repeat's minimum count, or once if that is zero, and
+# no time limit covers compiling: 'a{1000000}' takes about 265 MiB. Nested
+# repeats multiply: twenty groups nested under '+' take 660 MiB, each level
+# doubling it. A schema's patterns may write out at most this many items of
+# the regex module's parse (characters, classes and their members, groups
+# and their branches) more than they spell: 'x|a{10000}' compiles in under a
+# millisecond, within 3 MB.
+MAX_PATTERN_REPETITIONS = 10_000
+
+
+def _regex_parse(pattern):
+    """`pattern` as the regex module parses it to compile it, and the groups
+    it compiles again: a call reaching a group in a direction or fuzziness
+    other than its own compiles a copy of it for each."""
+    flags = 0
+    while True:
+        source = _regex_core.Source(pattern)
+        info = _regex_core.Info(flags, source.char_type)
+        info.guess_encoding = regex.UNICODE
+        source.ignore_space = bool(info.flags & regex.VERBOSE)
+        try:
+            parsed = _regex_core._parse_pattern(source, info)
+            break
+        except _regex_core._UnscopedFlagSet:
+            # The pattern turns on a global flag: it is parsed again with it.
+            flags = info.global_flags
+    if not source.at_end():
+        raise regex.error("unbalanced parenthesis")
+    parsed.fix_groups(pattern, bool(info.flags & regex.REVERSE), False)
+    _regex_core._check_group_features(info, parsed)
+    return parsed, [group for group, _, _ in info.additional_groups]
+
+
+def _repetitions(pattern):
+    """How many items of the regex module's parse of `pattern` it writes out
+    compiling it more than the pattern spells, counted until they pass
+    MAX_PATTERN_REPETITIONS: each as many times as the repeats around it
+    multiply to, those of each group it compiles again once more, and for
+    each \\X, which it compiles to six, five more. 0 if the regex module
+    cannot parse the pattern, as it then compiles nothing of it. One nested
+    deeper than its parser recurses here is refused, as the regex module may
+    compile it on a shallower stack. So is one that turns on full case
+    folding, under which a class compiles to a branch of every character it
+    holds that folds to several: (?fi)[ß-ﬀ] takes 35 KB."""
+    try:
+        parsed, copies = _regex_parse(pattern)
+    except (regex.error, KeyError):
+        # The regex module raises KeyError for a pattern that turns on both
+        # V0 and V1.
+        return 0
+    except RecursionError:
+        raise APIError(400, f"schema pattern {pattern!r} nests too deep") from None
+    repetitions = 0
+    # A copy spells nothing.
+    pending = [(parsed, 1, 1)] + [(copy, 1, 0) for copy in copies]
+    # Each node of a copy, and each a repeat writes out again, adds at least
+    # one, so the walk ends within the pattern's size and the bound: 300
+    # nested groups, each called from a look-behind and under a fuzzy match,
+    # are 600 copies of what the innermost holds.
+    while pending and repetitions <= MAX_PATTERN_REPETITIONS:
+        node, times, spelled = pending.pop()
+        folding = getattr(node, "case_flags", 0) & _regex_core.FULLIGNORECASE
+        if folding == _regex_core.FULLIGNORECASE:
+            raise APIError(400, f"schema pattern {pattern!r} folds case fully")
+        repetitions += times - spelled
+        if isinstance(node, _regex_core.Grapheme):
+            repetitions += 5 * times
+        # Lazy and possessive repeats are greedy ones' subclasses.
+        if isinstance(node, _regex_core.GreedyRepeat) and node.min_count:
+            times *= node.min_count + 1
+        for value in vars(node).values():
+            for child in value if isinstance(value, (list, tuple)) else (value,):
+                if isinstance(child, _regex_core.RegexBase):
+                    pending.append((child, times, spelled))
+    return repetitions
 
 
 def _pattern(validator, pattern, instance, schema):
@@ -242,6 +323,19 @@ SUBSCHEMA_KEYWORDS = {
 }
 
 
+def _schemas_in(keyword, value):
+    """The schemas `value` holds as the value of `keyword`."""
+    if keyword in SCHEMA_MAP_KEYWORDS and isinstance(value, dict):
+        return value.values()
+    if keyword == "dependencies" and isinstance(value, dict):
+        return [child for child in value.values() if not isinstance(child, list)]
+    if keyword in SUBSCHEMA_KEYWORDS:
+        return value if isinstance(value, list) else (value,)
+    if keyword in ("type", "disallow") and isinstance(value, list):
+        return [child for child in value if isinstance(child, dict)]
+    return ()
+
+
 def subschemas(schema):
     """Yield ``schema`` and, depth first, every schema nested under it.
 
@@ -252,18 +346,87 @@ def subschemas(schema):
     if not isinstance(schema, dict):
         return
     for key, item in schema.items():
-        if key in SCHEMA_MAP_KEYWORDS and isinstance(item, dict):
-            children = item.values()
-        elif key == "dependencies" and isinstance(item, dict):
-            children = (child for child in item.values() if not isinstance(child, list))
-        elif key in SUBSCHEMA_KEYWORDS:
-            children = item if isinstance(item, list) else (item,)
-        elif key in ("type", "disallow") and isinstance(item, list):
-            children = (child for child in item if isinstance(child, dict))
-        else:
-            continue
-        for child in children:
+        for child in _schemas_in(key, item):
             yield from subschemas(child)
+
+
+# What referencing raises where an object a $ref reaches under another key
+# is malformed: for a reference to nothing, a pointer into a list by a name
+# or into a number, or an $id that is not a string or no URI it can join;
+# and for a $ref to a name a $dynamicAnchor declares, in a dynamic scope that
+# holds such an object's $id, which no crawl registers. Validation raises it
+# there too, and goes no further.
+_UNREACHABLE = (Unresolvable, NoSuchResource, AttributeError, TypeError, ValueError)
+
+
+def _reached_patterns(schema, resolver, dialect):
+    """Yield the patterns a validator of `schema` in `dialect` can match an
+    answer's strings to: those of each schema it can evaluate, and some it
+    cannot. It enters a subschema as descend does and follows a $ref as _ref
+    does, reading each schema in the dialect bounded_evolve reads it in; what
+    enters one otherwise, or resolves in the dynamic scope, it lets be
+    (LET_BE). It also walks the siblings of a $ref, which drafts 3 to 7
+    ignore, the target of a $ref to a name a $dynamicAnchor declares, which
+    _ref lets be, and, where two resources share a URI, what a $ref finds
+    under it both before referencing crawls the document and after. A $ref
+    resolves against the base URI the $ids around it set, so a schema is
+    walked once for each base it is reached with."""
+    # referencing crawls the whole document on each lookup of an anchor or an
+    # $id from a resolver whose registry it has not crawled, as validation's
+    # are until one crawls it: the walk, which looks up every $ref, crawls
+    # once. Each of validation's lookups finds what the registry not crawled
+    # holds or what the one crawled holds, so the walk looks each $ref up in
+    # both, with nothing left to crawl in the first. They hold different
+    # resources under one URI only where a resource takes the URI of the root
+    # or of a meta-schema. Where crawling raises, as where an $id is no URI it
+    # can join, each of validation's lookups that would crawl raises too, and
+    # the walk's find nothing.
+    uncrawled = attrs.evolve(resolver._registry, uncrawled=HashTrieSet())
+    try:
+        crawled = resolver._registry.crawl()
+    except _UNREACHABLE:
+        crawled = uncrawled
+    walked = set()
+    # The root may be a boolean schema, which holds no pattern.
+    pending = [(schema, resolver, dialect)] if isinstance(schema, dict) else []
+    while pending:
+        schema, resolver, dialect = pending.pop()
+        if isinstance(schema.get("$schema"), str):
+            dialect = validators.validator_for(schema, default=dialect)
+        key = id(schema), resolver._base_uri, dialect
+        if key in walked:
+            continue
+        walked.add(key)
+        keywords = _bounded_class(dialect).VALIDATORS
+        specification = specification_with(dialect.ID_OF(dialect.META_SCHEMA))
+        for keyword, value in schema.items():
+            # Validation evaluates no keyword the dialect lacks or lets be.
+            if keywords.get(keyword, _let_be) is _let_be:
+                continue
+            if keyword == "pattern" and isinstance(value, str):
+                yield value
+            elif keyword == "patternProperties" and isinstance(value, (dict, list)):
+                # additionalProperties matches a key to each pattern it lists.
+                yield from (pattern for pattern in value if isinstance(pattern, str))
+            elif keyword == "$ref" and isinstance(value, str):
+                for registry in (uncrawled, crawled):
+                    lookup = attrs.evolve(resolver, registry=registry).lookup
+                    try:
+                        resolved = lookup(value)
+                    except _UNREACHABLE:
+                        continue
+                    if isinstance(resolved.contents, dict):
+                        pending.append((resolved.contents, resolved.resolver, dialect))
+            for child in _schemas_in(keyword, value):
+                if not isinstance(child, dict):
+                    continue
+                try:
+                    entered = resolver.in_subresource(
+                        specification.create_resource(child)
+                    )
+                except _UNREACHABLE:
+                    continue
+                pending.append((child, entered, dialect))
 
 
 def _known_type(base, name):
@@ -398,4 +561,17 @@ def _validator(schema):
             if validators.validator_for(node) is not base:
                 raise APIError(400, "mixed schema dialects are not supported")
             node.pop("$schema")
-    return _bounded_class(base)(validated, registry=_REGISTRY)
+    validator = _bounded_class(base)(validated, registry=_REGISTRY)
+    # Validation compiles each pattern it reaches with the regex module, which
+    # writes out its counted repeats, and each distinct one once. The count
+    # stops past the bound, as each pattern's does.
+    patterns = dict.fromkeys(_reached_patterns(validated, validator._resolver, base))
+    repetitions = 0
+    for pattern in patterns:
+        repetitions += _repetitions(pattern)
+        if repetitions > MAX_PATTERN_REPETITIONS:
+            raise APIError(
+                400,
+                f"schema patterns repeat more than {MAX_PATTERN_REPETITIONS} items in all",
+            )
+    return validator
