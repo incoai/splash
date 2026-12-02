@@ -210,7 +210,7 @@ std::string Calibration::nextStart(const std::optional<Calibration> &record) {
 }
 
 std::string Calibration::withoutSplit() const {
-  return "the Neural Engine refused its split twice; " + nextStart(*this);
+  return "the Neural Engine refused its split twice in a row; " + nextStart(*this);
 }
 
 std::string Calibration::text() const {

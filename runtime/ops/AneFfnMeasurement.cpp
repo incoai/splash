@@ -76,8 +76,7 @@ double Measurement::layer(std::span<const SwiGluProjections> layers, uint32_t co
     if (split) {
       static_cast<void>(split->commit(graph, {}).wait());
       if (!split->completed())
-        throw std::runtime_error("ANE FFN split of " + std::to_string(rows) + " rows failed (" + split->reason() +
-                                 ")");
+        throw ane::Refused("ANE FFN split of " + std::to_string(rows) + " rows failed (" + split->reason() + ")");
     } else {
       static_cast<void>(backend_.submitCommandAsync(graph.command()).wait());
     }
