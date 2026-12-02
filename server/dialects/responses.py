@@ -176,11 +176,12 @@ class ResponseStore:
             }
 
 
-def _text(value, kinds=("input_text", "output_text", "text")):
+def _text_parts(value, kinds=("input_text", "output_text", "text")):
+    """Text content as canonical text parts: a string as one."""
     if value is None:
-        return ""
+        return []
     if isinstance(value, str):
-        return value
+        return [{"type": "text", "text": value}]
     if not isinstance(value, list):
         raise APIError(400, "Responses content must be text")
     if any(
@@ -190,7 +191,11 @@ def _text(value, kinds=("input_text", "output_text", "text")):
         for part in value
     ):
         raise APIError(400, "only text Responses content is supported")
-    return "".join(part["text"] for part in value)
+    return [{"type": "text", "text": part["text"]} for part in value]
+
+
+def _text(value, kinds=("input_text", "output_text", "text")):
+    return media_content(_text_parts(value, kinds), apart=False)
 
 
 def _content(content):
@@ -218,7 +223,7 @@ def _content(content):
             raise APIError(
                 400, "only text, image and inline PDF Responses content is supported"
             )
-    return media_content(parts)
+    return media_content(parts, apart=True)
 
 
 def normalize_input(instructions, items):
@@ -232,9 +237,10 @@ def normalize_input(instructions, items):
         messages.append({"role": "system", "content": instructions})
 
     def assistant():
-        """The assistant message consecutive items make, its content and
-        reasoning lists of their texts until flush joins each once: adding
-        each item's text would copy the text so far again."""
+        """The assistant message consecutive items make, its content a list
+        of their text parts but empty ones and its reasoning one of their
+        texts, until flush makes each the message's once: adding each item's
+        text would copy the text so far again."""
         nonlocal pending
         pending = pending or {"role": "assistant", "content": []}
         return pending
@@ -242,7 +248,7 @@ def normalize_input(instructions, items):
     def flush():
         nonlocal pending
         if pending is not None:
-            pending["content"] = "".join(pending["content"])
+            pending["content"] = media_content(pending["content"], apart=True)
             if "reasoning_content" in pending:
                 pending["reasoning_content"] = "".join(pending["reasoning_content"])
             messages.append(pending)
@@ -260,12 +266,14 @@ def normalize_input(instructions, items):
                     {"role": role, "content": _content(item.get("content"))}
                 )
                 continue
-            text = _text(item.get("content"))
+            parts = _text_parts(item.get("content"))
             if role in ("system", "developer"):
                 flush()
-                messages.append({"role": "system", "content": text})
+                messages.append(
+                    {"role": "system", "content": media_content(parts, apart=True)}
+                )
             elif role == "assistant":
-                assistant()["content"].append(text)
+                assistant()["content"] += (part for part in parts if part["text"])
             else:
                 raise APIError(400, f"unsupported message role: {role}")
         elif kind == "reasoning":

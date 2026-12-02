@@ -35,8 +35,9 @@ def post_count_tokens(exchange, body, deadline):
     exchange.send_json(200, {"input_tokens": tokens})
 
 
-def _system_text(value, label):
-    """System text without billing-header blocks; None when nothing remains."""
+def _system_content(value, label):
+    """System content without billing-header blocks, as text parts kept
+    apart (media_content); None when no text remains."""
     if isinstance(value, str):
         value = [{"type": "text", "text": value}]
     if not isinstance(value, list):
@@ -51,14 +52,17 @@ def _system_text(value, label):
             raise APIError(400, f"{label} contains unsupported content")
         # Claude Code prepends a billing-header text block; it is not user text.
         if not part["text"].startswith("x-anthropic-billing-header"):
-            parts.append(part["text"])
-    return "".join(parts) or None
+            parts.append({"type": "text", "text": part["text"]})
+    if not any(part["text"] for part in parts):
+        return None
+    return media_content(parts, apart=True)
 
 
 def _content(value, label):
     """Text for plain Anthropic content; canonical parts in document order when
-    its blocks carry images or documents. User messages and tool results share
-    it, so the template places each image where the author put it."""
+    its blocks carry images or documents, or are several text blocks, kept
+    apart (media_content). User messages and tool results share it, so the
+    template places each image where the author put it."""
     if isinstance(value, str):
         return value
     if not isinstance(value, list):
@@ -84,7 +88,7 @@ def _content(value, label):
             parts.extend(document_parts(block))
         else:
             raise APIError(400, f"{label} contains unsupported content")
-    return media_content(parts)
+    return media_content(parts, apart=True)
 
 
 def to_chat_body(body, *, thinking_resolver):
@@ -236,14 +240,14 @@ def _chat(body, thinking_resolver):
             400, f"{images[0]}: requests support at most {MAX_IMAGE_SPANS} images"
         )
     system = body.get("system")
-    system_text = None if system is None else _system_text(system, "system")
+    system_content = None if system is None else _system_content(system, "system")
     translated = [
         translation
         for message in messages
         for translation in _message(message, thinking_resolver)
     ]
-    if system_text:
-        translated.insert(0, {"role": "system", "content": system_text})
+    if system_content:
+        translated.insert(0, {"role": "system", "content": system_content})
     reasoning_effort, omitted = _thinking(body.get("thinking"), effort)
     chat = {
         "model": body["model"],
@@ -318,8 +322,8 @@ def _message(message, thinking_resolver):
         if isinstance(content, list):
             # Its tool changes apply to the request's tools.
             content = [block for block in content if not _is_tool_change(block)]
-        text = _system_text(content, "system message")
-        return [{"role": "system", "content": text}] if text else []
+        content = _system_content(content, "system message")
+        return [{"role": "system", "content": content}] if content else []
     if isinstance(content, str):
         return [{"role": role, "content": content}]
     if not isinstance(content, list):
@@ -334,7 +338,7 @@ def _message(message, thinking_resolver):
             raise APIError(400, "Anthropic content blocks must be objects")
         kind = block.get("type")
         if kind == "text" and isinstance(block.get("text"), str):
-            text_parts.append(block["text"])
+            text_parts.append({"type": "text", "text": block["text"]})
             user_blocks.append(block)
         elif role == "user" and kind in ("image", "document"):
             user_blocks.append(block)
@@ -384,7 +388,7 @@ def _message(message, thinking_resolver):
         else:
             raise APIError(400, f"unsupported Anthropic content block: {kind}")
     if role == "assistant":
-        item = {"role": role, "content": "".join(text_parts)}
+        item = {"role": role, "content": media_content(text_parts, apart=True)}
         if reasoning_parts:
             item["reasoning_content"] = "".join(reasoning_parts)
         if tool_calls:

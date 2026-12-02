@@ -1653,6 +1653,41 @@ class InklingPromptTests(unittest.TestCase):
             (True, False),
         )
 
+    def test_text_parts_render_as_its_template_frames_them(self):
+        # Each part a message of its own, in every role, as the shipped
+        # template writes them: joined into one, a system reminder and the
+        # question after it ran together.
+        def parts(*texts):
+            return [{"type": "text", "text": text} for text in texts]
+
+        call = {"name": "read", "arguments": {"path": "a.py"}}
+        messages = [
+            {"role": "system", "content": parts("You are an agent.", "Be brief.")},
+            {
+                "role": "user",
+                "content": parts(
+                    "<system-reminder>It is May.</system-reminder>", "Fix"
+                ),
+            },
+            {
+                "role": "assistant",
+                "content": parts("I will read it.", "Reading."),
+                "tool_calls": [{"id": "call_1", "type": "function", "function": call}],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": parts("Summarize this file.", "def f(): pass"),
+            },
+        ]
+        self.assertEqual(
+            self.frontend().apply_template(
+                {"model": "test-model", "messages": messages},
+                deadline=fixtures.FOREVER,
+            ),
+            inkling2_tokenizer().apply_chat_template(messages, tokenize=False),
+        )
+
     def test_tools_render_in_its_tool_declaration(self):
         tools = [
             {

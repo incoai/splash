@@ -719,7 +719,11 @@ class Frontend:
             template_kwargs.pop("reasoning_effort", None)
         template_effort = template_kwargs.get("reasoning_effort")
         messages, system_tools, later = _declarations(
-            normalize_messages(body.get("messages"), vision=self.vision)
+            normalize_messages(
+                body.get("messages"),
+                vision=self.vision,
+                frames_text_parts=self.chat_templates.frames_text_parts,
+            )
         )
         # Every declaration's tools share one name space, tool_choice and
         # grammar with the top-level ones.

@@ -1254,7 +1254,7 @@ class ResponsesTests(HarnessTestCase):
     def test_many_assistant_items_merge_without_copying_again(self):
         """Adding each item's text copied the text so far again: 10,000
         message and reasoning items of 1,000 characters each took 2.2 s on an
-        M5 Pro, where joining them once takes 6 ms."""
+        M5 Pro, where collecting them once takes 10 ms."""
         text = "x" * 1000
         assistant = {"type": "message", "role": "assistant", "content": text}
         reasoning = {
@@ -1273,7 +1273,7 @@ class ResponsesTests(HarnessTestCase):
             [
                 {
                     "role": "assistant",
-                    "content": text * 10_000,
+                    "content": [{"type": "text", "text": text}] * 10_000,
                     "reasoning_content": text * 10_000,
                 },
                 {"role": "user", "content": "again"},
