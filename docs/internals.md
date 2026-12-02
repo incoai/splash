@@ -1893,7 +1893,9 @@ Any other failure to build the split, as Metal refusing memory, keeps the
 calibration: that start runs the GPU alone, and the log says what the next
 start does. A start with `--recalibrate-ane` reads no record: it
 calibrates as a first start does and replaces the record with what it finds,
-its refusals counted from none; no gain leaves the record as it was.
+its refusals counted from none; no gain leaves the record as it was. A start
+that two refusals leave on the GPU alone names it in its warning, beside the
+app's Recalibrate Neural Engine setting, which passes it.
 Across many starts over hours of prefill on those three Macs the timings chose
 the same units within their noise, while timing every start cost 3-8 s, and a
 start whose timings strayed could change the share, each share compiling a

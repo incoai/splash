@@ -159,7 +159,8 @@ struct Calibration final {
   double mixer = 0.0;
 
   // What the next start does with `record`, as remembered, in a log's words:
-  // sets its split up, calibrates again or leaves the GPU alone.
+  // sets its split up, calibrates again, or leaves the GPU alone and names
+  // what calibrates the split again.
   [[nodiscard]] static std::string nextStart(const std::optional<Calibration> &record);
   // Why a start that takes this record, of no split, leaves the GPU alone, in
   // a log's words: the Neural Engine refused its split twice in a row.

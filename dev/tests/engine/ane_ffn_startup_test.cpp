@@ -40,8 +40,11 @@ using splash::test::require;
 
 constexpr std::string_view kSettingUp =
     "Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).";
-// What the log says later starts do once the Neural Engine refused a split twice in a row.
-constexpr std::string_view kLeft = "starts leave the GPU alone until Splash, macOS or the model changes";
+// What the log says later starts do once the Neural Engine refused a split twice in a row, and how to calibrate the
+// split again.
+constexpr std::string_view kLeft =
+    "starts leave the GPU alone until Splash, macOS or the model changes, or until a start with splash serve "
+    "--recalibrate-ane, or the app's Recalibrate Neural Engine setting, calibrates the split again";
 
 DeviceCapabilities device() {
   DeviceCapabilities result;
