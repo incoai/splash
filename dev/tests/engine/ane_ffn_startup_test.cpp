@@ -686,8 +686,9 @@ void testRelaunchContext() {
           "a relaunch's context the GPU alone does not hold was logged: " + started.log);
 }
 
-// A failure of the timings or of the prepared split leaves the GPU alone, the start's plan as it was and nothing
-// remembered, and warns; cancellation, an interrupted wait and a backend that stopped serving end the finish.
+// A failure of the timings or of the prepared split other than the Neural Engine's refusal
+// (testARefusedSplitIsNotCalibratedInALoop) leaves the GPU alone, the start's plan as it was and nothing remembered,
+// and warns; cancellation, an interrupted wait and a backend that stopped serving end the finish.
 void testFailures() {
   Fake fake;
   fake.time = []() -> Timings { throw std::runtime_error("calibration timings are not usable"); };
@@ -702,13 +703,12 @@ void testFailures() {
           "a timing that failed did not warn: " + ran.log);
   fake = {};
   fake.prepare = [](AneFfn::Shares, bool) -> AneFfnPrepared {
-    throw std::runtime_error("ANE FFN split of 640 rows failed (the Neural Engine's output or its scales were not "
-                             "finite)");
+    throw metal::MetalAllocationError("Metal buffer allocation failed");
   };
   ran = run(fake);
   require(ran.outcome().kind == Kind::Unavailable && !ran.split() && !fake.remembered &&
-              has(ran.log, "unavailable (ANE FFN split of 640 rows failed"),
-          "a split that failed verify() was not unavailable");
+              has(ran.log, "unavailable (Metal buffer allocation failed)"),
+          "a split whose memory Metal refused was not unavailable: " + ran.log);
   // Chunks that were not timed are not read.
   fake.prepare = [](AneFfn::Shares, bool) { return AneFfnPrepared{}; };
   ran = run(fake);
