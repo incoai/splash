@@ -51,16 +51,18 @@ Completions, text completions, Responses and Messages share these fields:
   scheduled one priority higher until its next step, and one more after
   another 10 s; time in which none of a higher priority runs, such as a wait
   beside requests of its own priority for a lane or memory, adds nothing and
-  takes nothing away. Beside steady `foreground` work a `normal` request takes
-  a step every 10 s and a `background` one every 20 s, each plus the step
-  under way, so a lower priority is slower, never stopped. A prompt's step on
-  a model whose prefill runs in passes can take seconds, and the higher
-  priority waits for it. A request that makes progress is never promoted, so
-  long `background` runs leave newer `background` requests their turn. A
-  promoted request still yields memory and its lane as its own priority: a
-  start of a higher one that the lanes or memory cannot hold beside it
-  suspends it, and the promoted request, waiting for a lane or memory itself,
-  holds no such start back.
+  takes nothing away. Beside steady `foreground` work that leaves it a lane and
+  memory, a `normal` request takes a step every 10 s and a `background` one
+  every 20 s, each plus the step under way: there a lower priority is slower,
+  not stopped. A prompt's step on a model whose prefill runs in passes can take
+  seconds, and the higher priority waits for it. A request that makes progress
+  is never promoted, so long `background` runs leave newer `background`
+  requests their turn. A promoted request still yields memory and its lane as
+  its own priority: a start of a higher one that the lanes or memory cannot
+  hold beside it suspends it, and the promoted request, waiting for a lane or
+  memory itself, holds no such start back. So while requests of a higher
+  priority take every lane, or memory a lower one needs, it waits as long as
+  they do.
 - `timeout`: the seconds a request may take from its arrival; it can only
   shorten `--request-timeout`. A request that runs out returns 504
   `request_timeout`.
