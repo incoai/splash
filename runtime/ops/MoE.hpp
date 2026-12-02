@@ -525,7 +525,8 @@ struct MoE final {
   // passes write, all but their routing. With `convolution` (a verify step's)
   // the combine runs it on its rows (MoeCombineConvolution).
   static void addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
-                         const BlockMoeWeights &weights, const MoePlan &plan);
+                         const BlockMoeWeights &weights, const MoePlan &plan,
+                         const std::function<void(const metal::MetalBuffer &scores)> &adjustScores = {});
   static void addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
                           const BlockMoeWeights &weights, const MoePlan &plan);
   static void addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
@@ -553,7 +554,8 @@ struct MoE final {
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatTile routerTile);
+                        MoeShape shape, FloatTile routerTile,
+                        const std::function<void(const metal::MetalBuffer &scores)> &adjustScores = {});
   // A streamed experts' load (MoeExpertStream::addLoad): the gate, up and
   // down projections of up to `jobs` experts, job j's projection z staged in
   // `staging` as native rows or as the planes its checkpoint stores, plane s

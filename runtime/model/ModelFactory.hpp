@@ -7,6 +7,8 @@
 #include "ModelDescriptor.hpp"
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
+#include "LoopedQwen3_8.hpp"
+#include "LoopedQwen4Exp.hpp"
 #include "VisionLoader.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/ExecutionPlans.hpp"
@@ -55,6 +57,8 @@ struct ModelLoadOptions final {
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  std::filesystem::path loopAdapterPath;
+  LoopedQwen3_8Config loopConfig{};
 };
 
 struct LoadedModel final {
@@ -62,6 +66,8 @@ struct LoadedModel final {
   // The memory of every image the weights below are views of.
   std::shared_ptr<WeightImages> images;
   TargetWeights target;
+  std::shared_ptr<LoopedQwen3_8AdapterWeights> loopAdapter;
+  std::shared_ptr<LoopedQwen4ExpAdapterWeights> loopAdapter4;
   DFlashDraftWeights draft;
   VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
@@ -200,7 +206,8 @@ loadModel(metal::MetalBackend &backend,
                                                        const ModelDescriptor &descriptor,
                                                        uint64_t streamedTableBytes,
                                                        std::shared_ptr<SsdReaders> readers,
-                                                       gguf::Float16Weights weights);
+                                                       gguf::Float16Weights weights,
+                                                       const std::optional<LoopedQwen3_8Config> &loopConfig = std::nullopt);
 
 // The FFN layers of a target whose every layer's FFN is dense (denseFfn),
 // which the prefill FFN's Neural Engine split (ops::AneFfn) may take; none

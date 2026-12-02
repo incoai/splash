@@ -970,9 +970,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                          "routed experts", "load with their layers");
     // A table that may stream streams through its smallest row cache while
     // the target's files give its geometry.
+    const std::optional<model::LoopedQwen3_8Config> loopCfg =
+        (!config.loopAdapterPath.empty() && config.loopConfig.numPasses > 1)
+            ? std::optional<model::LoopedQwen3_8Config>(config.loopConfig)
+            : std::nullopt;
     plannedTarget = model::plannedTargetGeometry(*backend, config.modelRoot, config.model,
                                                  streamable.tableBytes ? streamable.tableMinimumBytes : 0, readers,
-                                                 config.weights);
+                                                 config.weights, loopCfg);
     planArenas(plannedTarget);
     // Refuse a model that cannot fit before loading its weights: beside them
     // the plan needs at least their arenas, the runtime reserves, one lane's
@@ -983,6 +987,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (!planned.plan)
       throw planRefusal(planned, config.maximumMemoryBytes, hardBudgetBytes, streamable, config.model, lanes);
     loadOptions = storesOf(*planned.plan);
+    loadOptions.loopAdapterPath = config.loopAdapterPath;
+    loadOptions.loopConfig = config.loopConfig;
     cachedStatesBytes = planned.plan->cachedStatesBytes;
     // Fail before loading the model when the machine has no headroom at
     // all; the guard installed above keeps checking as residency grows.

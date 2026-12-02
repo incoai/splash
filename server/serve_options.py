@@ -1021,6 +1021,35 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--activations"),
     ),
     ServeOption(
+        "--loop-adapter",
+        "requests",
+        dict(
+            default=None,
+            help="path to a Looped-Qwen3.8-27B adapter safetensors file (loop_adapter.safetensors)",
+        ),
+        engine=EngineArgument("--loop-adapter"),
+    ),
+    ServeOption(
+        "--loop-passes",
+        "requests",
+        dict(
+            type=int,
+            default=None,
+            help="recurrent core passes T for --loop-adapter (1..8, default: 3)",
+        ),
+        engine=EngineArgument("--loop-passes"),
+    ),
+    ServeOption(
+        "--loop-cd-omega",
+        "requests",
+        dict(
+            type=float,
+            default=None,
+            help="LoopCD-Hidden contrastive exit weight omega for --loop-adapter (default: 0.15)",
+        ),
+        engine=EngineArgument("--loop-cd-omega"),
+    ),
+    ServeOption(
         "--verify-rows",
         "requests",
         dict(
