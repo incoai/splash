@@ -1758,7 +1758,7 @@ struct ChatTests {
 
     @Test func saysWhenAChatOutgrowsTheContext() {
         // As the server refuses a prompt longer than the context, before it streams anything.
-        let overflow = Data(#"{"error":{"message":"prompt exceeds the context window","type":"invalid_request_error","code":"context_length_exceeded"}}"#.utf8)
+        let overflow = Data(#"{"error":{"message":"prompt exceeds the context window: 300000 tokens > 262143 maximum input tokens","type":"invalid_request_error","code":"context_length_exceeded"}}"#.utf8)
         let chat = [ChatMessage(role: .user, text: "Hi"), ChatMessage(role: .assistant, text: "Hello"),
                     ChatMessage(role: .user, text: "And then?")]
         var target = ChatTarget(url: URL(string: "http://127.0.0.1:8000")!, model: "a/b", acceptsImages: false, effort: "", context: 262_144)
@@ -1770,6 +1770,14 @@ struct ChatTests {
         #expect(ChatClient.message(of: overflow, for: [chat[0]], server: target) == "This message is longer than the model’s 57,337-token context.")
         target.context = nil
         #expect(ChatClient.message(of: overflow, for: chat, server: target) == "This chat is longer than the model’s context. Start a new chat to continue.")
+        // The server gives the code to a request that does not fit in its memory, or in its SSD
+        // cache's quota, as well: its message says why, and what helps.
+        target.context = 262_144
+        let fit = "prompt does not fit in this server's memory: 66 tokens > 40 tokens it holds for this request now; "
+            + "send a smaller image, or restart the server with a larger --max-memory or a smaller --max-image-pixels"
+        let capacity = Data(#"{"error":{"message":"\#(fit)","type":"invalid_request_error","code":"context_length_exceeded"}}"#.utf8)
+        #expect(ChatClient.message(of: capacity, for: chat, server: target) == fit)
+        #expect(ChatClient.message(of: capacity, for: [chat[0]], server: target) == fit)
         let other = Data(#"{"error":{"message":"engine is recovering; retry shortly","code":"engine_recovering"}}"#.utf8)
         #expect(ChatClient.message(of: other, for: chat, server: target) == "engine is recovering; retry shortly")
         #expect(ChatClient.message(of: Data("Bad Gateway".utf8), for: chat, server: target) == nil)
