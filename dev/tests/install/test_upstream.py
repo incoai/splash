@@ -2726,6 +2726,13 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(outcome(), "kept")
         fake.download_failure = None
         self.assertEqual(outcome(), "updated")
+        # A draft that moved alone and cannot be fetched leaves the installed
+        # one assembled again: kept too.
+        fake.publish(DENSE.draft_repo, "e" * 40, lambda p: draft_dir(p, DENSE))
+        fake.download_failure = httpx.ReadTimeout("timed out")
+        self.assertEqual(outcome(), "kept")
+        fake.download_failure = None
+        self.assertEqual(outcome(), "updated")
         # Without JSON progress, none.
         status, events, _ = self.run_installer("prepare")
         self.assertEqual((status, events), (0, []))

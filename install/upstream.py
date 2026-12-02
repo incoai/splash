@@ -966,15 +966,18 @@ def _start_installed(selection, target, installed):
 def _start_as_installed(selection, installed, draft, changes, answered):
     """Start installed serving what it serves, assembled again first for
     changes (_changes) or where it no longer verifies, and return what that
-    did."""
+    did. A moved draft that cannot be fetched leaves the installed one in the
+    assembly (_draft): the update the start was made for did not happen, and
+    it kept the installation (KEPT), whatever else it assembled again."""
     if changes:
         print(f"Updating {selection.model}: {'; '.join(changes)}.", flush=True)
-        if not _keeping_installation(
+        assembled = _keeping_installation(
             selection,
             installed,
             f"update it ({'; '.join(changes)})",
             lambda: _reassemble(selection, installed, draft),
-        ):
+        )
+        if not assembled or (draft and assembled.identity() != draft.identity()):
             return KEPT
         return UPDATED if answered else UNREACHABLE
     if (replaced := _retain_installed(selection)) is None:
@@ -995,9 +998,10 @@ def _reassemble(selection, installed, draft):
     to serve what it serves: one that serves text only stays so, whatever its
     snapshots hold, its record keeping what the Hub's listing said of its
     tower (assembly_record), and it replaces no assembly of its commit that
-    another start gave its tower since (publish)."""
+    another start gave its tower since (publish); return the draft it
+    assembled (_install)."""
     text_only = installed["vision_format"] == "none"
-    _install(
+    return _install(
         selection,
         assembly.source(installed, "target"),
         installed,
@@ -1052,11 +1056,11 @@ def _install_commit(selection, target, installed):
 
 
 def _keeping_installation(selection, installed, attempt, install):
-    """Run install(), and return whether it succeeded; if it fails, start
-    the verified installation instead, with a warning naming the attempt
-    that failed."""
+    """Run install(), and return what it returns; if it fails, start the
+    verified installation instead, with a warning naming the attempt that
+    failed, and return None."""
     try:
-        install()
+        return install()
     except (models.ModelError, OSError) as error:
         commit = installed["sources"]["target"]["revision"]
         models.warn(
@@ -1065,8 +1069,7 @@ def _keeping_installation(selection, installed, attempt, install):
         )
         if _retain_installed(selection) is not None:
             raise
-        return False
-    return True
+        return None
 
 
 def _retain_installed(selection):
@@ -1085,12 +1088,14 @@ def _retain_installed(selection):
 def _install(
     selection, repo, installed, draft=None, *, language_only=None, keep_tower=False
 ):
-    """Assemble repo's target and its draft, and publish the assembly at the
-    selection link. draft is the draft's repository as this start resolved
-    it, or None to resolve it here, asking the Hub only when it answered for
-    repo. language_only, when given, takes the selection's place, and
-    keep_tower publishes nothing over an assembly another start gave its
-    tower since (_reassemble, publish)."""
+    """Assemble repo's target and its draft, publish the assembly at the
+    selection link, and return the draft's repository it assembled: draft,
+    or the installed one where draft cannot be fetched (_draft). draft is the
+    draft's repository as this start resolved it, or None to resolve it
+    here, asking the Hub only when it answered for repo. language_only, when
+    given, takes the selection's place, and keep_tower publishes nothing
+    over an assembly another start gave its tower since (_reassemble,
+    publish)."""
     # Every Hub request (header reads, downloads) happens here.
     with (
         hub.as_model_errors(f"cannot install {selection.model}"),
@@ -1141,6 +1146,7 @@ def _install(
         files,
         keep_tower=keep_tower,
     )
+    return draft
 
 
 def assembly_record(model, target, repo, draft, installed=None):
