@@ -296,7 +296,7 @@ struct ServeSettingsTests {
     @Test func theContextHintIsTheModels() {
         #expect(ContextLength.message(Self.flint).contains("at most 256K, the model’s own window"))
         #expect(!ContextLength.message(Self.flint).contains("YaRN"))
-        #expect(ContextLength.message(Self.moe).contains("at most 1,010,000. Past the model’s own window, 256K, it stretches it with YaRN"))
+        #expect(ContextLength.message(Self.moe).contains("at most \(1_010_000.formatted()). Past the model’s own window, 256K, it stretches it with YaRN"))
         #expect(ContextLength.message(.unknown).contains("YaRN"))
     }
 
@@ -400,7 +400,8 @@ struct ServeSettingsTests {
         #expect(ContextLength.parse("0") == nil && ContextLength.parse("12.5K") == nil && ContextLength.parse("lots") == nil)
         #expect(ContextLength.title(32768) == "32K tokens")
         #expect(ContextLength.title(1_000_000) == "1M tokens")
-        #expect(ContextLength.title(100_000) == "100,000 tokens")
+        // Numbers read as this Mac's locale writes them, as the app shows them.
+        #expect(ContextLength.title(100_000) == "\(100_000.formatted()) tokens")
         // As typed, read back alike.
         #expect([32768, 1_000_000, 100_000].map { ContextLength.parse(ContextLength.text($0)) } == [32768, 1_000_000, 100_000])
     }
@@ -423,9 +424,9 @@ struct ServeSettingsTests {
         #expect(problem(failure("context_budget", "device_memory", plan: 73728))
             == "Its context fits up to 72K tokens on this Mac. Choose a shorter context length, or Auto.")
         #expect(problem(failure("context_budget", "max_memory", plan: 73721))
-            == "Its context fits up to 73,721 tokens within the memory limit. Choose a shorter context length, or raise the memory limit.")
+            == "Its context fits up to \(73_721.formatted()) tokens within the memory limit. Choose a shorter context length, or raise the memory limit.")
         #expect(problem(failure("context_budget", "disk", plan: 73721))
-            == "Its context fits up to 73,721 tokens in the SSD cache. Choose a shorter context length, or a larger SSD cache.")
+            == "Its context fits up to \(73_721.formatted()) tokens in the SSD cache. Choose a shorter context length, or a larger SSD cache.")
         #expect(problem(failure("host_memory"))
             == "Other apps are using the memory it needs. Quit some, then start it again.")
         #expect(problem(failure("command_memory"))
@@ -1860,7 +1861,7 @@ struct ChatTests {
         // A first message too long has no earlier ones a new chat would leave behind.
         #expect(ChatClient.message(of: overflow, for: [chat[0]], server: target) == "This message is longer than the model’s 256K-token context.")
         target.context = 57_337
-        #expect(ChatClient.message(of: overflow, for: [chat[0]], server: target) == "This message is longer than the model’s 57,337-token context.")
+        #expect(ChatClient.message(of: overflow, for: [chat[0]], server: target) == "This message is longer than the model’s \(57_337.formatted())-token context.")
         target.context = nil
         #expect(ChatClient.message(of: overflow, for: chat, server: target) == "This chat is longer than the model’s context. Start a new chat to continue.")
         // The server gives the code to a request that does not fit in its memory, or in its SSD
