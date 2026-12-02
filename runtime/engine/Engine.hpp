@@ -79,7 +79,7 @@ struct EngineConfig final {
   // nothing is released.
   std::optional<WeightResidencyConfig> weights;
   // The tokens of KV the memory plan holds a lone request beside so many
-  // bytes more than its lane's state (EngineMemoryPlan::
+  // bytes more than its KV capacity is priced beside (EngineMemoryPlan::
   // residentTokensBeside), by which a start refuses at once the images whose
   // vision memory and prompt cannot fit together (Engine::imagesFit); none
   // checks nothing.

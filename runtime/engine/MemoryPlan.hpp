@@ -425,9 +425,9 @@ public:
   // What admission decides which requests spill by (EngineSpillConfig).
   [[nodiscard]] SpillGeometry spillGeometry() const noexcept;
   // The tokens of context the budget holds one request with `besideBytes`
-  // more beside its lane's state, priced as its KV capacity is, less the
-  // speculative scratch: ContextBounds::resident, uncapped by the window,
-  // beside nothing.
+  // more beside what its KV capacity is priced beside (its lane's state, the
+  // cached states' room, a spilling target's held bytes), less the speculative
+  // scratch: beside nothing, ContextBounds::resident uncapped by the window.
   [[nodiscard]] uint64_t residentTokensBeside(uint64_t besideBytes) const noexcept;
   // Takes the context a first start of `defaultLanes`, the plan of the
   // default's lanes, would serve, its most capped by `askedTokens`
