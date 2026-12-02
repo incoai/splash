@@ -37,6 +37,7 @@ constexpr bool registerBoundsHold(const RegisterBoundary &boundary) noexcept {
   return true;
 }
 static_assert(registerBoundsHold(kApple9Projection.decodeRegister) &&
+                  registerBoundsHold(kApple9LargeProjection.decodeRegister) &&
                   registerBoundsHold(kApple10Projection.decodeRegister) &&
                   registerBoundsHold(kApple11Projection.decodeRegister),
               "a class registers a grid FourBitsOrMore stages, or a mixed pair stages where its tensors register");
@@ -515,7 +516,8 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   config.narrowRows = calibration.moe.narrowRows;
   config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
-                      : routes <= shape.experts ? MoeExpertTile::M8
+                      : routes <= uint64_t{step == StepKind::Decode ? calibration.moe.eightRowRoutes : 1u} * shape.experts
+                          ? MoeExpertTile::M8
                       : step == StepKind::Prefill && !config.int8Passes &&
                               routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
                           ? MoeExpertTile::M64

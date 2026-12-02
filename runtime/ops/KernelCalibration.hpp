@@ -244,6 +244,10 @@ struct MoeCalibration final {
   // MOE_NARROW_ROWS, the rows the in-place matmul is compiled for, which is
   // also the default, as MoeConfig's.
   uint32_t narrowRows = MOE_NARROW_ROWS;
+  // A decode step whose routes average at most this many an expert runs 8-row
+  // expert tiles (MoeExpertTile::M8). Larger Apple9 GPUs take 3 (4-7.5% faster
+  // than 32-row tiles at 24 to 48 rows on a 40-core M3 Max, gguf-moe-benchmark).
+  uint32_t eightRowRoutes = 1;
   // A prefill chunk on the staged expert passes whose routes average at least
   // this many an expert runs 64-row expert tiles (MoeExpertTile::M64); kNever
   // never.
@@ -285,6 +289,11 @@ struct KernelCalibration final {
 // sixteen of 512 inputs: 11-17% less time on Flash-Next's Q8_0 320 x 10240
 // (20-core M5 Pro); eight take up to 21% more on a 10-core M4.
 inline constexpr SplitTier kRegisterTiers[] = {{4, 256}, {32, 1024}, {3, 512, 16}};
+// Larger Apple9 GPUs split below three threadgroups per core rather than four:
+// on a 40-core M3 Max (gguf-projection-benchmark) Inkling-2-Mini's 2304 x 3072
+// output projection (36 column tiles) and 2048 x 2304 paired K/V (32) run
+// 12-15% faster in four partitions than in the eight that four per core ask.
+inline constexpr SplitTier kApple9LargeRegisterTiers[] = {{3, 256}, {32, 1024}, {3, 512, 16}};
 // Apple10 and Apple11 split the register tile below one wave only to two
 // threadgroups per core: at 4-16 rows Inkling-2-Mini's k (1024 x 2304, 16
 // column tiles) took 15-27% less time on four partitions than on the eight
@@ -363,7 +372,17 @@ inline constexpr RegisterBoundary kApple9DecodeRegister{{{
     {kAlways, kAlways, kAlways, kAlways},  // UnderFourBits
     {kAlways, kAlways, kAlways, kAlways},  // FourBitsOrMore
 }}};
-
+// Past 56 threadgroups per core (224 quarters) a vocabulary head outgrows the
+// register tile's per-simdgroup traffic on larger Apple9 GPUs while every
+// layer projection stays on the register tile: Inkling-2-Mini's 201024 x 2304
+// Q8_0 head (3141 tiles) runs 19-23% faster on the staged tile at 8 to 16 rows
+// and 10-15% faster at 32 rows (40-core M3 Max, measured).
+inline constexpr RegisterBoundary kApple9LargeDecodeRegister{{{
+    {0, 0, 224, 0},       // GridLookup
+    {224, 0, 224, 0},     // GridLookupOrQ2K
+    {224, 224, 224, 224}, // UnderFourBits
+    {224, 224, 224, 224}, // FourBitsOrMore
+}}};
 // Apple10 decodes on the register tile where the grid, a threadgroup per 64
 // columns (a one-pass gate/up pair's too) and lane, holds fewer than 1.5
 // threadgroups per core, 0.75 under four bits per weight: there the staged
@@ -439,6 +458,12 @@ inline constexpr ProjectionCalibration kApple9Projection{
     .decodeInt8FromRows = kNever,
     .prefillInt8 = false,
 };
+inline constexpr ProjectionCalibration kApple9LargeProjection = [] {
+  ProjectionCalibration row = kApple9Projection;
+  row.registerSplits = TierLaw{kApple9LargeRegisterTiers};
+  row.decodeRegister = kApple9LargeDecodeRegister;
+  return row;
+}();
 inline constexpr ProjectionCalibration kApple10Projection{
     .columnSplits = kColumnLaw,
     .registerSplits = TierLaw{kApple10RegisterTiers},
@@ -588,21 +613,27 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
 // 2.46-2.58; the old 4 of 16 rows took 3.07), four lanes over 8K tokens 7-8%
 // faster at 8 splits each than at 2 (8 rows 1.81 ms against 1.95, 16 rows
 // 2.47 against 2.64; 10-core M4).
+// Larger Apple9 GPUs (40-core M3 Max, measured) keep the 16-row direct tile
+// (18% faster than 21 rows on Inkling-2-Mini's 2048-row sliding chunk and 6%
+// faster on its full chunk at 8K) and bound rescale to 24 fused rows (22%
+// faster at four 16-row lanes), while sharing Apple10's decode residency cap
+// (20-30% faster on four-lane sliding verify at 2K-8K and 9% on 32K full).
 inline constexpr AttentionCalibration kApple9Attention = [] {
   AttentionCalibration row = kApple10Attention;
   row.int8QueriesFromPages = kNever;
   row.directRows = 16;
   row.boundedRescaleRows = 24;
-  row.decodeThreadgroupsPerFourCores = kNever;
-  row.decodeWideThreadgroupsPerFourCores = kNever;
   return row;
 }();
 
 // On a 10-core M4 one split per 64 pages leaves every case within the A/A
 // spread (0.7%), where one per 32 takes 1.8% more on the 35B's 512-row chunk
-// after 4K tokens. Larger Apple9 GPUs, unmeasured, keep 32.
+// after 4K tokens, and four lanes up to 26 threadgroups per core repay full
+// splits without a shared residency bound.
 inline constexpr AttentionCalibration kApple9SmallAttention = [] {
   AttentionCalibration row = kApple9Attention;
+  row.decodeThreadgroupsPerFourCores = kNever;
+  row.decodeWideThreadgroupsPerFourCores = kNever;
   row.pagesPerSplit = 64;
   return row;
 }();
@@ -727,7 +758,12 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
   MoeCalibration moe = !pro                              ? kThirtyTwoRowMoe
                        : cores < kApple10ProMoeFromCores ? kApple10SixteenCoreMoe
                                                          : kApple10ProMoe;
-  if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
+  if (gpu == GpuClass::Apple10)
+    moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
+  else if (gpu == GpuClass::Apple9 && cores > kApple9SmallGpuCores) {
+    moe.partitions = kApple10MoePartitions;
+    moe.eightRowRoutes = 3;
+  }
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
   if (gpu != GpuClass::Apple9)
     return {cores,
@@ -735,8 +771,8 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond};
-  return {cores, kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft,
-          device.memoryBytesPerSecond};
+  return {cores, cores <= kApple9SmallGpuCores ? kApple9Projection : kApple9LargeProjection, kApple9FloatTile,
+          kApple9DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond};
 }
 
 } // namespace splash::ops
