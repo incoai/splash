@@ -413,8 +413,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # a lane's window-part read that has not started when a failed read poisons
 # its block, which fails with it (Cache::pollTierTransfers). 35,213 adds 1 for
 # the cached states' room counted beside a lone request in what the plan holds
-# it (EngineMemoryPlan::residentTokensBeside), as its context counts it.
-ENGINE_LINE_BUDGET = 35_213
+# it (EngineMemoryPlan::residentTokensBeside), as its context counts it. 35,224
+# adds 11 for admission that plans, while every lane is resident, only the
+# starts with a lane below their own priority to take, so that a promoted start
+# with none no longer leads them (Engine::admitQueued).
+ENGINE_LINE_BUDGET = 35_224
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
