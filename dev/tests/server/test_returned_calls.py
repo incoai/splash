@@ -575,7 +575,8 @@ class CutCallTests(unittest.TestCase):
 
     def test_a_call_a_stop_sequence_cuts_ends_as_each_mode_ends_one(self):
         # Dropped from a complete response; a stream, which sent the call,
-        # ends it incomplete. The finish reason is the stop in both.
+        # ends it incomplete. The finish reason is the stop in both, and
+        # Responses' end_turn holds: no call counts as made.
         # The probe: stop ["Paris"] inside the call returned finish "stop"
         # with arguments {"city":".
         text = "Checking.\n" + partial.PARIS
@@ -603,6 +604,13 @@ class CutCallTests(unittest.TestCase):
                     self.assertEqual(calls_of(items), ['{"city":"'] if stream else [])
                     self.assertEqual(text_of(items), "Checking.\n")
                     self.assertEqual(end, ENDS["stop"][path])
+                    if path == "/v1/responses":
+                        response = (
+                            partial.events(payload)[-1]["response"]
+                            if stream
+                            else json.loads(payload)
+                        )
+                        self.assertTrue(response["end_turn"])
                     self.assertEqual(
                         harness.app.status()["tool_calls"]["rejected"]["cut"], 1
                     )

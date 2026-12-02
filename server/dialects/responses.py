@@ -575,6 +575,7 @@ def complete(exchange, job, *, conversation):
         "incomplete" if incomplete else "completed",
         output,
         result=result,
+        called=collected.called,
     )
     persist(app, conversation, response, output)
     exchange.send_json(200, response)
@@ -737,7 +738,7 @@ def stream(exchange, job, *, conversation):
         incomplete = result.reason == "length"
         sequencer.finish(collected.cut, collected.reasoning_open)
         status = "incomplete" if incomplete else "completed"
-        response = snapshot(status, output, result=result)
+        response = snapshot(status, output, result=result, called=collected.called)
         persist(app, conversation, response, output)
         send(f"response.{status}", response=response)
 
@@ -752,7 +753,9 @@ def stream(exchange, job, *, conversation):
     exchange.guarded_stream(job, run, send_error)
 
 
-def response_object(model, job, conversation, status, output, result=None, error=None):
+def response_object(
+    model, job, conversation, status, output, result=None, error=None, called=False
+):
     usage = None
     if result is not None:
         cache = result.cache
@@ -795,11 +798,10 @@ def response_object(model, job, conversation, status, output, result=None, error
         "usage": usage,
         # Once complete, Chat's timings (timings_dict).
         **({} if result is None else {"timings": timings_dict(result)}),
-        "end_turn": result is not None
-        and result.reason == "stop"
-        and not any(
-            item["type"] in ("function_call", "custom_tool_call") for item in output
-        ),
+        # The model ended its turn: it stopped, and the output's calls do not
+        # count as made (Collected.called), as Chat's finish_reason and
+        # Messages' stop_reason say.
+        "end_turn": result is not None and result.reason == "stop" and not called,
     }
 
 
