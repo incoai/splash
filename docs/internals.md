@@ -4116,11 +4116,12 @@ stored (0 × NaN is NaN). GPU faults and broken engine invariants stay fatal and
 still mark the runtime unhealthy.
 
 Request logs omit bodies; full crash traces require explicit
-`SPLASH_CRASH_TRACE=1` and can contain private conversation data. With it, a
-failed engine's last frames, at most 512 and 16 MiB, are written to
-`~/Library/Logs/Splash/crash/`, which keeps the newest four traces within
-64 MiB. A frame over 16 MiB, such as a request with large images, is kept only
-as a marker with its size and SHA-256 (`omitted_frames` counts them), and a
-trace missing engine input that way cannot be replayed.
+`SPLASH_CRASH_TRACE=1` and can contain private conversation data. With it, the
+last frames of an engine that fails after Ready, at most 512 and 16 MiB, are
+written to `~/Library/Logs/Splash/crash/`, which keeps the newest four traces
+within 64 MiB; a start that fails was sent nothing to replay, and writes none.
+A frame over 16 MiB, such as a request with large images, is kept only as a
+marker with its size and SHA-256 (`omitted_frames` counts them), and a trace
+missing engine input that way cannot be replayed.
 `python -m server.crash_trace <trace>`, run from the checkout root, replays a
 trace.

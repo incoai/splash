@@ -697,8 +697,9 @@ class NativeBackend:
             f"within {self.policy.thresholds.short_lived:.0f} s of starting "
             f"({failure.message})"
         )
-        # The runtime writes an engine's crash trace before it reports that
-        # engine's failure, to the listener or from wait_ready.
+        # The runtime writes the crash trace of an engine that was Ready
+        # before it reports that engine's failure to the listener, and none
+        # for a start that fails: the trace is the last served engine's.
         trace = self.runtime.last_crash_trace
         return (
             f"Splash stopped restarting the engine: {cause}. "

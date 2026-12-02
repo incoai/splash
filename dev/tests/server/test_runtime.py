@@ -1749,6 +1749,43 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(Path(path).is_file())
             runtime.close()
 
+    def test_a_start_that_fails_leaves_the_crash_trace_of_the_engine_before(self):
+        """A start that fails was sent nothing, writes waiting for Ready, so
+        it writes no trace: relaunches the host refuses memory, retried
+        without limit, leave the trace of the crash before them, which the
+        ring would otherwise drop for the newest four."""
+        factory = FakeFactory()
+        refused = wire.StartFailedEvent(
+            wire.StartFailureKind.HOST_MEMORY,
+            wire.ShortfallBound.DEVICE_MEMORY,
+            0,
+            0,
+            0,
+            b"not enough free memory to start",
+        )
+        with (
+            TemporaryDirectory() as temporary,
+            mock.patch.dict(os.environ, {"SPLASH_CRASH_TRACE": "1"}),
+            mock.patch.object(crash_trace, "DEFAULT_TRACE_DIRECTORY", Path(temporary)),
+        ):
+            runtime = engine_runtime.MultiplexedRuntime(
+                command=("fake-native", "serve-native"),
+                process_factory=factory,
+                eager_start=True,
+            )
+            self.addCleanup(runtime.close)
+            call = runtime.submit(request(130))
+            factory.initial_output = native_peer.serialize_event(refused)
+            factory.processes[0].kill()
+            with self.assertRaises(engine_runtime.EngineUnhealthy):
+                call.result(1.0)
+            crash = runtime.last_crash_trace
+            for _ in range(crash_trace.MAX_TRACE_FILES):
+                with self.assertRaises(engine_runtime.EngineStartFailed):
+                    runtime.wait_ready(1)
+            self.assertEqual(runtime.last_crash_trace, crash)
+            self.assertEqual(list(Path(temporary).iterdir()), [Path(crash)])
+
     def test_a_crash_trace_not_written_still_ends_the_generation(self):
         factory = FakeFactory()
         failures = []

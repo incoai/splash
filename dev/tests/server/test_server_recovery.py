@@ -651,7 +651,8 @@ class ServerRecoveryTests(HarnessTestCase):
             factory.processes[0].kill()
             self.wait_until(lambda: backend.stop_reason is not None, 2)
         self.assertEqual(len(factory.processes), 2)
-        self.assertIn("Crash trace: /traces/g2.json.", backend.stop_reason)
+        # The relaunch's start was sent nothing, and wrote no trace.
+        self.assertIn("Crash trace: /traces/g1.json.", backend.stop_reason)
 
     def test_failure_right_after_a_relaunch_ready_is_counted_once(self):
         factory = FakeFactory()

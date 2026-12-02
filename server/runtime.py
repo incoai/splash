@@ -1635,7 +1635,11 @@ class MultiplexedRuntime:
                 except OSError:
                     pass
                 self._arm_kill_fallback(process)
-            if not isinstance(failure, RuntimeClosed):
+            if served_seconds is not None and not isinstance(failure, RuntimeClosed):
+                # Only an engine that was Ready has a trace to replay: writes
+                # wait for Ready, so a start that failed was sent nothing, and
+                # its trace would push a crash's out of the newest the ring
+                # keeps.
                 try:
                     self._crash_trace.dump(
                         generation,
@@ -1648,7 +1652,7 @@ class MultiplexedRuntime:
                     # from reaching the listener and the calls.
                     pass
                 listener = self.on_engine_failure
-                if served_seconds is not None and listener:
+                if listener:
                     # Before the calls end, so their terminals can follow
                     # what the listener decided about the engine.
                     try:
@@ -1656,8 +1660,6 @@ class MultiplexedRuntime:
                     except Exception:
                         pass
             if attempt is not None and attempt.generation == generation:
-                # After the crash trace, so a startup's waiter that learns of
-                # this failure finds its trace written.
                 self._complete_startup_attempt(attempt, failure)
             for call in calls:
                 self._admission_slots.release()
