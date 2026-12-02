@@ -454,6 +454,8 @@ private:
     uint32_t deduplicatedKvTokens = 0;
     // Its speculative decoding so far, which it reports when it completes.
     SpeculativeCounts speculation;
+    // Its work per command, suspension and admission; emitted with Done.
+    EngineRequestTiming timing;
     // Where its committed KV lives: chosen at each attempt to start it
     // (placement), kept from its start on, across suspensions too, and
     // turned to Spill once by a conversion.

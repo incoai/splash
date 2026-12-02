@@ -20,7 +20,7 @@ from .constraints import TokenConstraint
 from .diagnostics import print_status
 from .errors import APIError, CapacityError, ConstraintError
 from .latency import RequestLatency
-from .metrics import metrics_dict
+from .metrics import RequestRecords, engine_dict, metrics_dict
 from .output import StopSearch, mark_spelled_tags
 from .tool_schema import ToolPolicy
 
@@ -31,6 +31,9 @@ from .tool_schema import ToolPolicy
 _ENGINE_RESOURCE_CODES = frozenset(
     {"capacity_exhausted", "kv_disk_quota", "kv_write_budget", "resource_timeout"}
 )
+
+# Converts `time.time()` seconds to the Unix milliseconds `/requests` reports.
+MILLISECONDS_PER_SECOND = 1000
 
 
 class ThinkingEndError(ValueError):
@@ -151,6 +154,9 @@ class NativeResult:
     # The engine ended the response at a bound of its own, short of
     # max_new_tokens: what the SSD cache or memory holds of its context.
     bounded: bool = False
+    # The engine's per-request timing record; all zero for a request that
+    # never reached the engine.
+    engine_timing: wire.EngineTiming = field(default_factory=wire.EngineTiming)
 
     @functools.cached_property
     def metrics(self):
@@ -532,6 +538,8 @@ class NativeBackend:
         self.runtime = runtime
         self.tokenizer = tokenizer
         self.request_logger = request_logger
+        # Every finished request's record, for `GET /requests`.
+        self.request_records = RequestRecords()
         # What the engine selects where a thinking budget runs out
         # (thinking_end_tokens); None for the close of thinking alone, in
         # each job's chat format.
@@ -1469,6 +1477,7 @@ class NativeBackend:
                 accepted_draft_tokens=done.accepted_draft_tokens,
                 draft_cycles=done.draft_cycles,
                 bounded=done.bounded,
+                engine_timing=done.timing,
             )
             if job.latency is not None:
                 latency = result.metrics["request_latency"]
@@ -1611,6 +1620,7 @@ class NativeBackend:
         return APIError(500, str(error), "runtime_error")
 
     def _record(self, job, result=None, error=None, request_id=None):
+        self.request_records.append(self._timing_record(job, result))
         record = {
             "outcome": result.reason if result else "error",
             "prompt_tokens": len(job.prompt_tokens),
@@ -1635,6 +1645,40 @@ class NativeBackend:
                 record["engine_reason"] = error.message
             error.logged = True
         self._log(record)
+
+    @staticmethod
+    def _timing_record(job, result):
+        """Build the `GET /requests` record of one finished request.
+
+        A request that ended in an error carries zero completion tokens, null
+        timings and an all-zero engine record. `id` is the bare public id;
+        responses prefix it.
+        """
+        completion_tokens = result.completion_tokens if result else 0
+        reasoning_tokens = job.reasoning_tokens if result else 0
+        metrics = result.metrics if result else None
+        latency = metrics["request_latency"] if metrics else {}
+        return {
+            "id": job.public_id,
+            "finished_unix_ms": int(time.time() * MILLISECONDS_PER_SECOND),
+            "outcome": result.reason if result else "error",
+            "prompt_tokens": len(job.prompt_tokens),
+            "cached_tokens": job.cache.matched_tokens,
+            "prefill_tokens": result.prefill_tokens if result else 0,
+            "completion_tokens": completion_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "output_tokens": max(0, completion_tokens - reasoning_tokens),
+            "ttft_ms": latency.get("ttft_ms"),
+            "prefill_ms": latency.get("start_to_first_token_ms"),
+            "decode_ms": latency.get("first_token_to_done_ms"),
+            "wall_ms": latency.get("wall_ms"),
+            "drafted_tokens": result.drafted_tokens if result else 0,
+            "accepted_draft_tokens": result.accepted_draft_tokens if result else 0,
+            "draft_cycles": result.draft_cycles if result else 0,
+            "engine": (
+                metrics["engine"] if metrics else engine_dict(wire.EngineTiming())
+            ),
+        }
 
     def _log(self, record):
         # A request's start, when the engine admits it, and its end.

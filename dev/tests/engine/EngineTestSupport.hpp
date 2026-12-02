@@ -56,9 +56,11 @@ public:
   }
   void completed(uint64_t id, engine::EngineFinishReason reason, bool bounded, uint32_t prompt,
                  uint32_t completion, uint32_t deduplicated,
-                 std::span<const float>, const engine::SpeculativeCounts &speculation) override {
+                 std::span<const float>, const engine::SpeculativeCounts &speculation,
+                 const engine::EngineRequestTiming &timing) override {
     ++completedCount;
     reasons[id] = reason;
+    timings[id] = timing;
     if (bounded)
       boundedIds.push_back(id);
     usage[id] = {prompt, completion};
@@ -95,6 +97,8 @@ public:
   std::vector<uint64_t> boundedIds;
   std::unordered_map<uint64_t, uint32_t> deduplicatedTokens;
   std::unordered_map<uint64_t, engine::SpeculativeCounts> speculativeCounts;
+  // Each completed request's engine timing record.
+  std::unordered_map<uint64_t, engine::EngineRequestTiming> timings;
   std::vector<std::string> failures;
   std::vector<std::pair<std::string, bool>> failureDetails;
   // When each failure said a retry may succeed, in seconds.

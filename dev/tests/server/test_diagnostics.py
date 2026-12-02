@@ -247,6 +247,28 @@ class DiagnosticsTests(HarnessTestCase):
             " · TTFT 0.8s · 85.0 tok/s\n",
         )
 
+    def test_console_request_summary_adds_the_engine_walls(self):
+        record = {
+            "outcome": "stop",
+            "prompt_tokens": 10240,
+            "completion_tokens": 320,
+            "metrics": {
+                "cache": {"matched_tokens": 8192},
+                "request_latency": {"ttft_ms": 800},
+                "engine": {"prefill_wall_ms": 1234.0, "decode_wall_ms": 3450.0},
+            },
+        }
+        with (
+            mock.patch.object(api.time, "strftime", return_value="14:32:08"),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as output,
+        ):
+            printed(record)
+        self.assertEqual(
+            output.getvalue(),
+            "14:32:08 Done · input 10,240 · cached 8,192 · output 320"
+            " · TTFT 0.8s · prefill 1.2s · decode 3.5s\n",
+        )
+
     def test_console_names_tokens_read_from_cached_blocks(self):
         # A cold request whose first blocks matched cached ones read those
         # blocks' KV in its later chunks: cached 0 alone would hide it.

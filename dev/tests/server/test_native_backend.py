@@ -477,6 +477,43 @@ class NativeBackendContractTests(unittest.TestCase):
         self.assertEqual(constraint.finish_calls, 1)
         self.assertFalse(transport.active)
 
+    def test_done_timing_record_reaches_the_native_result(self):
+        factory = FakeFactory()
+        native = runtime.MultiplexedRuntime(
+            process_factory=factory, pending_limit=4, eager_start=True
+        )
+        transport, _runtime = self.make_transport(native)
+        job = make_job()
+        transport.submit(job)
+        process = factory.processes[0]
+        frame = process.stdin.wait_for(wire.RequestFrame)[0]
+        timing = wire.EngineTiming(2, 3, 90, 180, 4, 7, 6, 9)
+
+        process.send(wire.StartEvent(frame.request_id, 0, 0))
+        process.send(wire.TokensEvent(frame.request_id, 0, (7,)))
+        process.send(
+            wire.DoneEvent(
+                frame.request_id,
+                wire.FinishReason.STOP,
+                4,
+                1,
+                100,
+                200,
+                350,
+                (),
+                timing=timing,
+            )
+        )
+        kind, result = self.terminal(job)
+
+        self.assertEqual(kind, "done")
+        self.assertEqual(result.engine_timing, timing)
+
+    def test_native_result_without_timing_has_an_all_zero_record(self):
+        result = backend_api.NativeResult("stop", 4, 1, 1.0, 2.0, 3.0)
+
+        self.assertEqual(result.engine_timing, wire.EngineTiming())
+
     def test_a_console_that_stops_draining_holds_up_no_request(self):
         # A request's Started line is printed when the engine starts it, its
         # Done line when it completes. On a console that stops draining (a

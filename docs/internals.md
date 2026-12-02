@@ -4005,13 +4005,19 @@ counts as thinking past the budget, and it replaces no proposals before it has
 started, as only the verify reads the masks. A selection where no budget runs out dispatches nothing more.
 
 Requests carry the score-token IDs and Done events the selected f32 logits; the
-server and the engine must speak the same native wire version. Scoring requires
+server and the engine must speak the same native wire version. Done also carries
+the engine's per-request timing record (`EngineRequestTiming`: the depth its
+first admission restored, its prefilled rows, the walls of the prefill and
+decode commands it rode in, its decode commands, suspensions, decode
+suspensions and replayed rows) after the speculative counts and before the
+option logit count; the server reads it as `NativeResult.engine_timing`, all
+zero for a request that never reached the engine. Scoring requires
 2–255 distinct, in-vocabulary tokens, no images or generation constraints, and a
 zero output budget. It may use the full context window because no generated
 token needs a reserved position. The final prefill chunk runs the target head
 but no sampling policy or DFlash decode. Successful scoring emits no Tokens
-event, finishes with Stop, and reports zero decode time. Cancelled requests
-carry no logits.
+event, finishes with Stop, and reports zero decode time and no decode work in
+its timing record. Cancelled requests carry no logits.
 
 A Stop frame, its payload a request's u64 id, ends a request whose output
 matched a client stop condition: the engine finishes the request as Stop, a

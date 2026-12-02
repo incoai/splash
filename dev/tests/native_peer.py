@@ -122,7 +122,7 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
             )
         case wire.DoneEvent():
             return wire.FrameType.DONE, struct.pack(
-                f"<QBBIIQQQIIIII{len(event.option_logits)}f",
+                f"<QBBIIQQQIIIIIIQQIIIII{len(event.option_logits)}f",
                 event.request_id,
                 event.reason,
                 event.bounded,
@@ -135,6 +135,14 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
                 event.drafted_tokens,
                 event.accepted_draft_tokens,
                 event.draft_cycles,
+                event.timing.prefill_start_tokens,
+                event.timing.prefilled_tokens,
+                event.timing.prefill_wall_micros,
+                event.timing.decode_wall_micros,
+                event.timing.decode_steps,
+                event.timing.suspensions,
+                event.timing.decode_suspensions,
+                event.timing.replay_tokens,
                 len(event.option_logits),
                 *event.option_logits,
             )

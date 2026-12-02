@@ -487,7 +487,8 @@ void NativeRuntime::completed(uint64_t requestId, EngineFinishReason reason, boo
                               uint32_t promptTokens, uint32_t completionTokens,
                               uint32_t deduplicatedTokens,
                               std::span<const float> optionLogits,
-                              const SpeculativeCounts &speculation) {
+                              const SpeculativeCounts &speculation,
+                              const EngineRequestTiming &timing) {
   RequestTelemetry &telemetry = telemetry_.at(requestId);
   double now = config_.monotonicMilliseconds();
   // A request that ends before it starts counts from its arrival.
@@ -500,7 +501,7 @@ void NativeRuntime::completed(uint64_t requestId, EngineFinishReason reason, boo
       telemetry.firstTokenMilliseconds ? durationMicros(first, now) : 0,
       durationMicros(telemetry.arrivedMilliseconds, now),
       std::vector<float>(optionLogits.begin(), optionLogits.end()),
-      deduplicatedTokens, speculation, bounded});
+      deduplicatedTokens, speculation, bounded, timing});
   ended(requestId);
 }
 

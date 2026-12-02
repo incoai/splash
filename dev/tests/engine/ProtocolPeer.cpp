@@ -231,6 +231,14 @@ EngineEvent decodeEvent(FrameType type, Reader &in) {
     event.wallMicros = in.u64();
     event.deduplicatedTokens = in.u32();
     event.speculation = {in.u32(), in.u32(), in.u32()};
+    event.timing.prefillStartTokens = in.u32();
+    event.timing.prefilledTokens = in.u32();
+    event.timing.prefillWallMicros = in.u64();
+    event.timing.decodeWallMicros = in.u64();
+    event.timing.decodeSteps = in.u32();
+    event.timing.suspensions = in.u32();
+    event.timing.decodeSuspensions = in.u32();
+    event.timing.replayTokens = in.u32();
     event.optionLogits.resize(in.u32());
     for (float &logit : event.optionLogits)
       logit = in.f32();

@@ -2817,6 +2817,14 @@ void testMidPrefillSuspensionCountsOnlyProcessedTokensAsReplay() {
   // ordinary prefill, not replay.
   require(engine.snapshot().resourceReplayTokens == 2048,
           "unprocessed prompt suffix was counted as cache replay");
+  // Its own record says the same: a prefill suspension, the replay of the
+  // 2048 rows it had run, and every row it ran.
+  const EngineRequestTiming &timing = events.timings.at(48);
+  require(timing.suspensions == 1 && timing.decodeSuspensions == 0 && timing.replayTokens == 2048 &&
+              timing.prefilledTokens == 2048 + 4096,
+          "a prefill suspension's record miscounted its suspension or replay");
+  require(events.timings.at(49).suspensions == 0 && events.timings.at(49).replayTokens == 0,
+          "the foreground peer recorded the suspended lane's work");
 }
 
 void testRepeatedSuspensionKeepsTheFirstReplayEnd() {
@@ -2850,6 +2858,8 @@ void testRepeatedSuspensionKeepsTheFirstReplayEnd() {
   // before the first suspension; the rest of the prompt is ordinary prefill.
   require(engine.snapshot().resourceReplayTokens == 2048 + 4096,
           "a second suspension lowered the replay end of the first");
+  require(events.timings.at(48).suspensions == 2 && events.timings.at(48).replayTokens == 2048 + 4096,
+          "a repeated suspension's record miscounted its suspensions or replay");
 }
 
 void testPrefillGrowthPreservesAnActiveDecodePeer() {
@@ -3182,6 +3192,17 @@ void testDecodePreemptionReplaysCommittedHistoryWithoutRepeatingOutput() {
               std::vector<std::vector<uint32_t>>{committedHistory, {252}} &&
               engine.snapshot().resourceReplayTokens == committedHistory.size(),
           "replay omitted or duplicated committed generated history");
+  // The preempted lane's record: one suspension, in decode, and the replay of
+  // its committed history; its peer's records hold none of it.
+  const EngineRequestTiming &timing = events.timings.at(preempted);
+  require(timing.suspensions == 1 && timing.decodeSuspensions == 1 &&
+              timing.replayTokens == committedHistory.size() &&
+              timing.prefilledTokens == prompt + committedHistory.size(),
+          "a decode suspension's record miscounted its suspension or replay");
+  const uint64_t survivor = preempted == 250 ? 251 : 250;
+  require(events.timings.at(survivor).suspensions == 0 && events.timings.at(survivor).replayTokens == 0 &&
+              events.timings.at(252).decodeSuspensions == 0,
+          "a peer recorded the preempted lane's decode suspension or replay");
   require(events.outputs.at(250) == std::vector<uint32_t>(4, 42) &&
               events.outputs.at(251) == std::vector<uint32_t>(4, 42) &&
               events.usage.at(250) == std::pair<uint32_t, uint32_t>{prompt, 4} &&

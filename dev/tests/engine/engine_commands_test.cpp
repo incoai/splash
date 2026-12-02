@@ -249,6 +249,50 @@ void testPrefillPassesInterleaveDecodeAndEndAtACancel() {
   }
 }
 
+// Every pass of a prefill command in passes is its lane's prefill work: the
+// lane's timing record charges each pass's full wall, not only the last
+// pass's, which alone commits the rows.
+void testPrefillPassesChargeEveryPassToTheRequest() {
+  constexpr double kPrefillWallMilliseconds = 500.0;
+  constexpr uint64_t kPrefillWallMicros = 500'000;
+  test::TestKvStorage storage(512, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache cache(pool, nullptr, nullptr);
+  Executor model;
+  test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget, 48, true)(model);
+  model.decodeFinishes = false;
+  // Request 2's prefill passes, and of them those that ended a command.
+  uint64_t passes = 0;
+  uint64_t lastPasses = 0;
+  model.commandTimes = [&](const BatchPlan &plan, std::span<const ModelBatchItem> items) {
+    if (plan.kind == WorkKind::Decode)
+      return test::CommandTimes{.wallMilliseconds = 100.0};
+    if (items.front().requestId == 2) {
+      ++passes;
+      lastPasses += plan.pass + 1 == plan.passes;
+    }
+    return test::CommandTimes{.wallMilliseconds = kPrefillWallMilliseconds};
+  };
+  Events events;
+  engine::Engine engine(test::engineConfig({.decodeShare = 0.5}), cache, model, events);
+  guardReleases(storage, engine);
+  model.time(test::passingTarget());
+  EngineRequest decoding = request(1, std::vector<uint32_t>(100, 3));
+  decoding.maxNewTokens = 10'000;
+  engine.submit(std::move(decoding));
+  double now = 1;
+  tickUntil(engine, now, [&] { return events.outputs.contains(1); }, "the short request did not decode");
+  engine.submit(request(2, std::vector<uint32_t>(8193, 7)));
+  tickUntil(engine, now, [&] { return events.timings.contains(2); }, "the long prompt did not end");
+
+  require(passes > lastPasses && lastPasses > 0, "the long prompt's commands did not run in passes");
+  const EngineRequestTiming &timing = events.timings.at(2);
+  require(timing.prefilledTokens == 8193 && timing.prefillWallMicros == passes * kPrefillWallMicros,
+          "a prefill in passes did not charge every pass's wall to its request");
+  engine.cancel(1, 0.0);
+  runUntilIdle(engine);
+}
+
 // An engine on a streamed target whose prefill commands may run in six passes
 // (test::passingTarget), recording the commands it ran. A command takes 3.4 s of
 // expert reads plus 1.5 s per 2048 rows (a measured chunk), split over its
@@ -1365,6 +1409,7 @@ std::span<const test::TestCase> commandsTests() {
       {"testYieldingNoPassCommandDoesNothing", testYieldingNoPassCommandDoesNothing},
       {"testTicketAdvancesOnTheEngineWakes", testTicketAdvancesOnTheEngineWakes},
       {"testPrefillPassesInterleaveDecodeAndEndAtACancel", testPrefillPassesInterleaveDecodeAndEndAtACancel},
+      {"testPrefillPassesChargeEveryPassToTheRequest", testPrefillPassesChargeEveryPassToTheRequest},
       {"testShortPromptsShareACommandInPasses", testShortPromptsShareACommandInPasses},
       {"testAHigherPriorityIsNotHeldBehindPasses", testAHigherPriorityIsNotHeldBehindPasses},
       {"testLanesCancelledBetweenPassesHoldNoArrivalBack", testLanesCancelledBetweenPassesHoldNoArrivalBack},
