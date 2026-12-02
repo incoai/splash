@@ -1016,11 +1016,6 @@ bool Engine::admit(Request &active, double now) {
     active.outputLimit = active.request.maxNewTokens;
   if (!resuming)
     active.kvMode = *active.placement;
-  if (!resuming && active.kvMode == KvMode::Resident)
-    if (std::optional<LaneEnd> refusal = imagesFit(active, lookup.resumeBoundary())) {
-      settle(active, std::move(*refusal));
-      return true;
-    }
   // A request is in service when no other lane is resident
   // (anotherResident): the host exempts it once nothing in place meets it,
   // and it takes up to what is in use. Beside a resident lane it is a start,
@@ -1043,6 +1038,13 @@ bool Engine::admit(Request &active, double now) {
       return false;
     }
   }
+  // A start in memory, placed so or turned so where the SSD cache cannot
+  // take it, is refused at once where its images cannot fit beside it.
+  if (!resuming && active.kvMode == KvMode::Resident)
+    if (std::optional<LaneEnd> refusal = imagesFit(active, lookup.resumeBoundary())) {
+      settle(active, std::move(*refusal));
+      return true;
+    }
   modelRequest.maxNewTokens = active.outputLimit;
   const auto begin = [&] {
     modelRequest.restoredTokens = lookup.resumeBoundary();
