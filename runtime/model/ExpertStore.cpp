@@ -47,6 +47,11 @@ constexpr unsigned kAheadReaders = 4;
 // at three and four lanes' steps of 32 rows; a step of more rows loads in
 // two rounds, 29% more GPU a step at 48 rows and 19% more at 64.
 constexpr uint32_t kCycleRows = 32;
+// The most places the staging allocates (ExpertStore::fixedBytes): 64 holds
+// a single-lane decode step's top-8 experts in one round and frees staging
+// memory for resident expert slots (508 MiB on Inkling-2-Mini-4bit, 113-141
+// more slots); loads that route more experts stage in multiple rounds.
+constexpr uint64_t kMaxStagingPlaces = 64;
 // A load's rows are a long chunk when they route at least this many times as
 // many experts as a block has: routed evenly, that many routes leave about
 // e^-3, 5%, of the experts unrouted, so it routes nearly every expert.
@@ -175,13 +180,14 @@ Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
   return g;
 }
 
-// The staging: the experts of a block kCycleRows rows may route, and at
-// least two places, of which a round of a load of more rows than those
-// stages one half.
+// The staging: the experts of a block kCycleRows rows may route, capped at
+// kMaxStagingPlaces and at least two places, of which a round of a load of
+// more than kCycleRows rows stages one half.
 Places stagingOf(const Geometry &g, ops::MoeShape shape) {
   return {g.placeBytes,
           static_cast<uint32_t>(std::max<uint64_t>(
-              2, std::min<uint64_t>(shape.experts, uint64_t{kCycleRows} * shape.expertsPerToken)))};
+              2, std::min<uint64_t>({shape.experts, uint64_t{kCycleRows} * shape.expertsPerToken,
+                                     kMaxStagingPlaces})))};
 }
 
 uint64_t fixedBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape) {
@@ -623,10 +629,11 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
   // A read-ahead's group is one expert, and its pieces follow one another.
   // Of the pieces its readers still read (it is halted), the round waits for
   // those of an expert it stages, a few hundred us at most, and keeps the
-  // places of the others.
+  // places of the others unless the round needs them.
   const std::vector<Piece> &aheadPieces = ahead.reads.pieces;
   const SsdReaders::Batch *batch = ahead.batch.get();
   const auto reading = [&](size_t piece) { return piece < batch->taken() && !batch->ended(piece); };
+  std::vector<uint32_t> heldPlaces;
   for (size_t piece = 0, end = 0; batch && piece < aheadPieces.size(); piece = end) {
     const uint32_t at = aheadPieces[piece].group;
     const Group &group = ahead.reads.groups[at];
@@ -639,6 +646,7 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
     }
     if (!ended) {
       taken[group.place] = 1;
+      heldPlaces.push_back(group.place);
       continue;
     }
     countAhead(at, piece, end);
@@ -658,6 +666,12 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
   }
   const uint64_t left = std::ranges::count_if(pending, [&](const auto &entry) { return waiting[entry.first]; });
   const uint64_t due = std::max<uint64_t>(staged.size(), std::min<uint64_t>(capacity, staged.size() + left));
+  if (places.count - heldPlaces.size() < due) {
+    // Wait for the halted read-ahead's remaining in-flight pieces (at most
+    // kAheadReaders of them) so this round can reuse their places.
+    retireAhead();
+    for (const uint32_t held : heldPlaces) taken[held] = 0;
+  }
   uint32_t place = 0;
   for (size_t at = 0; at < pending.size() && staged.size() < due;) {
     if (!waiting[pending[at].first]) {
