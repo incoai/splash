@@ -87,8 +87,9 @@ else
     [ -f "$work/extract/$name/release.json" ] || fail "unexpected archive layout."
     candidate="$work/extract/$name"
 fi
-# Validate before touching an installed version or waiting on its lifecycle lock.
-if ! PYTHONDONTWRITEBYTECODE=1 "$candidate/python/bin/python3" -u \
+# Validate, as the command runs it, before touching an installed version or
+# waiting on its lifecycle lock.
+if ! PYTHONDONTWRITEBYTECODE=1 "$candidate/python/bin/python3" -s -u \
         "$candidate/install/launcher.py" --help >/dev/null 2>&1; then
     fail "Splash $version fails 'splash --help'; nothing was changed."
 fi
@@ -106,11 +107,13 @@ if [ "$candidate" != "$APP/$name" ] && [ ! -f "$APP/$name/release.json" ]; then
 fi
 # Stage the wrapper before switching current; restore the old link if the
 # final rename fails. Remove older versions only after both changes succeed.
+# -s keeps the user's site-packages, which the bundled Python reads ahead of
+# its own, from the launcher, as the app's -I does (launcher.serve).
 mkdir -p "$dir"
 cat > "$wrapper.tmp" <<WRAPPER || fail "could not write $wrapper; Splash $name was not installed."
 #!/bin/sh
 export PYTHONDONTWRITEBYTECODE=1
-exec "$APP/current/python/bin/python3" -u "$APP/current/install/launcher.py" "\$@"
+exec "$APP/current/python/bin/python3" -s -u "$APP/current/install/launcher.py" "\$@"
 WRAPPER
 chmod 0755 "$wrapper.tmp"
 previous=$(readlink "$APP/current" 2>/dev/null || true)

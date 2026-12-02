@@ -322,7 +322,7 @@ class PackageTests(unittest.TestCase):
         self.assertLess(
             text.index("satisfy(build_env: false)"), text.index("def install")
         )
-        self.assertIn("python/bin/python3", text)
+        self.assertIn('/python/bin/python3" -s -u "', text)
         self.assertIn("install/launcher.py", text)
         self.assertNotIn("make", text)
         self.assertNotIn("pip install", text)
@@ -617,6 +617,9 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.installed(), ["splash-1.0-arm64-macos26"])
         self.assertEqual(self.current(), "splash-1.0-arm64-macos26")
         self.assertIn("app/current/install/launcher.py", self.command.read_text())
+        self.assertIn(
+            'app/current/python/bin/python3" -s -u "', self.command.read_text()
+        )
         self.assertTrue(os.access(self.command, os.X_OK))
         self.assertEqual(self.completion_version(), "1.0")
         self.assertIn(

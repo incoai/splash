@@ -150,7 +150,10 @@ files they leave. A launcher run without writing bytecode (`-B` or
 before `serve` starts anything, so the installer and the server write none
 either, nor do the server's PDF workers, which start with `-B` and no
 environment, and a packaged runtime inside a signed app gains no bytecode
-beside what it ships.
+beside what it ships. A packaged launcher, which the `splash` commands start
+with `-s` and the app with `-I`, sets `PYTHONNOUSERSITE=1` there too: the
+bundled Python would read the user's site-packages ahead of the packages the
+runtime pins. The agents the agent commands start do not inherit it.
 
 `hub.Repository.resolve` alone decides whether a start asks the Hub
 ([Revisions](server.md#revisions)), each request within `hub.HUB_TIMEOUT`:
