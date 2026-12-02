@@ -1229,7 +1229,9 @@ LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
     return true;
   };
   for (NSString *key in @[@"use_dora", @"rank_pattern", @"alpha_pattern", @"bias", @"lora_bias", @"fan_in_fan_out",
-                         @"modules_to_save", @"layers_pattern", @"use_qalora", @"trainable_token_indices"])
+                         @"modules_to_save", @"layers_pattern", @"use_qalora", @"trainable_token_indices",
+                         @"layer_replication", @"alora_invocation_tokens", @"target_parameters", @"arrow_config",
+                         @"use_bdlora", @"megatron_config"])
     if (set(key))
       throw std::invalid_argument("the LoRA adapter sets " + std::string(key.UTF8String) +
                                   ", which Splash does not apply");
@@ -1239,9 +1241,16 @@ LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
       alpha <= 0)
     throw std::invalid_argument("the LoRA adapter's rank is not in [1, " +
                                 std::to_string(LoraAdapterLayout::kMaximumRank) + "] or its alpha is not positive");
+  id rsloraValue = config[@"use_rslora"];
+  if (rsloraValue && rsloraValue != [NSNull null] && ![rsloraValue isKindOfClass:[NSNumber class]])
+    throw std::invalid_argument("the LoRA adapter's use_rslora is not a boolean");
+  const bool useRslora = [rsloraValue isKindOfClass:[NSNumber class]] && [rsloraValue boolValue];
   // rsLoRA scales by alpha over the rank's root.
-  const double scale = alpha / (set(@"use_rslora") ? std::sqrt(rank) : rank);
-  return {static_cast<uint32_t>(rank), static_cast<float>(scale)};
+  const double scale = alpha / (useRslora ? std::sqrt(rank) : rank);
+  const float scaleFloat = static_cast<float>(scale);
+  if (!std::isfinite(scaleFloat) || scaleFloat <= 0.0f)
+    throw std::invalid_argument("the LoRA adapter's scale is not a positive finite float");
+  return {static_cast<uint32_t>(rank), scaleFloat};
 }
 
 } // namespace

@@ -174,6 +174,9 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   records.insert(records.end(), result.vision.files.begin(),
                  result.vision.files.end());
   result.manifestFingerprintSha256 = weightManifestFingerprint(records);
+  if (result.descriptor.lora)
+    result.manifestFingerprintSha256 =
+        weightDigest(result.manifestFingerprintSha256 + " target " + result.targetManifestFingerprint());
   requireCompatibleModel(result);
   return result;
 }

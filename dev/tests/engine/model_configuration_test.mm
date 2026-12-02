@@ -1412,6 +1412,14 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
             "an adapter of a rank Splash does not take was accepted");
   rejects([&] { static_cast<void>(inspect(dense, with(R"("lora_alpha":64)", R"("lora_alpha":0)"))); },
           "its alpha is not positive", "an adapter without a scale was accepted");
+  rejects([&] { static_cast<void>(inspect(dense, with(R"("use_rslora":false)", R"("use_rslora":"false")"))); },
+          "use_rslora is not a boolean", "a string use_rslora was accepted");
+  rejects([&] {
+            static_cast<void>(
+                inspect(dense, with(R"("use_dora":false)", R"("use_dora":false,"alora_invocation_tokens":[1])")));
+          },
+          "the LoRA adapter sets alora_invocation_tokens, which Splash does not apply",
+          "an adapter with alora_invocation_tokens was accepted");
   // The modules are the Qwen layers': a family of other layers takes none.
   const SourceModel inkling{
       R"({"version":1,"model":"community/fine-tune","target_format":"gguf","vision_format":"none"})",

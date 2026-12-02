@@ -320,7 +320,7 @@ template <ushort Rows, class Acc>
 inline void gguf_lora_steps(device const bfloat *t, device const bfloat4 *b, GgufLora l, uint index, uint origin,
                             uint lane, threadgroup half *stage, thread Acc &acc) {
   constexpr ushort Cols = GGUF_STAGED_COLUMNS, KS = GGUF_STAGED_STEP;
-  auto a = tensor(const_cast<device bfloat *>(t) + l.t_offset[index], dextents<int, 2>{int(l.t_stride), Rows},
+  auto a = tensor(const_cast<device bfloat *>(t) + l.t_offset[index], dextents<int, 2>{int(l.rank), Rows},
                   array<int, 2>{1, int(l.t_stride)});
   constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroups<1>> operation;
@@ -361,13 +361,15 @@ kernel void gguf_decode_lora(device bfloat *input [[buffer(0)]], device uchar *w
   threadgroup uint arrival;
   const GgufDecodeParams p = q.base;
   // Row group z (gguf_decode): its rows of the input and of t, its outputs, partials and counters.
-  const ulong group_rows = ulong(group.z) * Rows;
-  input += group_rows * p.input_size;
-  output += group_rows * p.out_stride;
-  aux += group_rows * p.out_stride;
-  partials += group_rows * p.splits * p.out_stride;
-  counters += group.z * (p.out_stride / GGUF_TILE_COLUMNS);
-  t += group_rows * q.lora.t_stride;
+  if (group.z != 0) {
+    const ulong group_rows = ulong(group.z) * Rows;
+    input += group_rows * p.input_size;
+    output += group_rows * p.out_stride;
+    aux += group_rows * p.out_stride;
+    partials += group_rows * p.splits * p.out_stride;
+    counters += group.z * (p.out_stride / GGUF_TILE_COLUMNS);
+    t += group_rows * q.lora.t_stride;
+  }
   const uint per = p.input_size / GGUF_STAGED_STEP / p.splits, sb = group.y * per, se = sb + per,
              origin = group.x * GGUF_TILE_COLUMNS + simd_group * GGUF_STAGED_COLUMNS, column0 = p.out_offset + origin;
   threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
@@ -492,8 +494,10 @@ GGUF_DECODE_FUSED_LORA(64)
 // tiles of the rows), one simdgroup each; the rows t hold whole tiles of rows.
 constant constexpr ushort kLoraTileRows = 32;
 // A dither of one unit of `base`'s bf16 rounding, a hash of the value's place and the seed, so that it repeats.
+// Uses exact IEEE exponent bits instead of fast-math log2/exp2.
 inline float lora_dither(float base, ulong at, uint seed) {
-  const float unit = exp2(floor(log2(max(fabs(base), 1.0e-30f))) - 7.0f);
+  const uint exp_bits = (as_type<uint>(fabs(base)) >> 23) & 0xFFu;
+  const float unit = exp_bits > 8u ? as_type<float>((exp_bits - 7u) << 23) : 0x1p-126f;
   uint h = (uint(at) + 0x9E3779B9u) ^ (seed * 0x85EBCA6Bu);
   h ^= h >> 16;
   h *= 0x7FEB352Du;
@@ -526,9 +530,10 @@ kernel void lora_tile(device const bfloat *sums [[buffer(0)]], device const bflo
     if (row >= p.rows) continue;
     const ulong at = ulong(row) * p.row_stride + p.column + origin + index[0];
     const float base = float(sums[at]);
-    float sum = base + float(acc[i]);
+    const float delta = float(acc[i]);
+    float sum = base + delta;
     if (p.flags & LORA_TILE_RESIDUAL) sum += float(residual[at]);
-    if (p.flags & LORA_TILE_DITHER) sum += lora_dither(base, at, p.seed);
+    if ((p.flags & LORA_TILE_DITHER) && delta != 0.0f) sum += lora_dither(base, at, p.seed);
     y[at] = bfloat(sum);
   }
 }

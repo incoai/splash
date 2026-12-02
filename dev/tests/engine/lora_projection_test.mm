@@ -345,6 +345,12 @@ void updates(MetalBackend &backend, const Linear &linear) {
       checkPlan(backend, linear,
                 Linear::plan({{p.outputSize, K}, 16, LinearEpilogue::None}, config(tile, 1), FloatOutput::BFloat16),
                 p, update, std::string(tile == LinearTile::GgufStaged ? "staged" : "register") + " fused");
+    if (linear.calibration().projection.matrixSplits)
+      for (const uint32_t splits : {1u, 4u})
+        checkPlan(backend, linear,
+                  Linear::plan({{p.outputSize, K}, 16, LinearEpilogue::None}, config(LinearTile::GgufMatrix, splits),
+                               FloatOutput::BFloat16),
+                  p, update, "matrix fused splits " + std::to_string(splits));
     checkPlan(backend, linear,
               Linear::plan({{p.outputSize, K}, 150, LinearEpilogue::None}, config(LinearTile::GgufPrefill, 1),
                            FloatOutput::BFloat16),
@@ -383,6 +389,14 @@ void zeroUpdate(MetalBackend &backend, const Linear &linear) {
             run(backend, linear, plan, withoutUpdate(p), x, residual, "zero"))
           fail("an update of zeros changes the staged tile's rows at " + std::to_string(rows) + " rows and splits " +
                std::to_string(splits));
+        if (linear.calibration().projection.matrixSplits) {
+          const LinearPlan mplan =
+              Linear::plan({{N, K}, rows, epilogue}, config(LinearTile::GgufMatrix, splits), FloatOutput::BFloat16);
+          if (run(backend, linear, mplan, p, x, residual, "zero matrix") !=
+              run(backend, linear, mplan, withoutUpdate(p), x, residual, "zero matrix"))
+            fail("an update of zeros changes the matrix tile's rows at " + std::to_string(rows) + " rows and splits " +
+                 std::to_string(splits));
+        }
       }
   section("zero: an update whose B is zero changes no bit of the staged decode tile's rows, in one row group and two");
 }
@@ -405,7 +419,7 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step) {
   for (const uint32_t rows : step == StepKind::Decode ? std::initializer_list<uint32_t>{80u, 128u}
                                                       : std::initializer_list<uint32_t>{16u, 200u}) {
     const std::string label = "SwiGLU rows " + std::to_string(rows);
-    if (step == StepKind::Decode && !linear.calibration().projection.matrixSplits &&
+    if (step == StepKind::Decode &&
         (!linear.takesLora(linear.plan(gate, rows)) ||
          !linear.takesLora(linear.plan(up, rows, LinearEpilogue::UpWithGate))))
       fail(label + ": a decode step's gate plan or up plan does not add its update in its tile");
@@ -648,6 +662,29 @@ void adapter(MetalBackend &backend) {
     std::vector<test::SyntheticTensor> shard = good;
     shard.front().shape = {shard.front().shape[0] * shard.front().shape[1]};
     refused(shard, "not a float matrix of the adapter's rank", "a module that is no matrix was accepted");
+  }
+  // Subnormal B with scale >= 2 must stay finite (never 0 * inf = NaN).
+  {
+    Module sub = module("0.mlp.down_proj", "F32", 256, 512, rank);
+    std::fill(sub.b.begin(), sub.b.end(), 0.0f);
+    sub.b[0] = 1e-40f;
+    Layers fresh(backend);
+    model::QwenTargetWeightsBase w;
+    static_cast<void>(attached(tensors({sub}, rank), fresh, w));
+    const auto *b = static_cast<const uint16_t *>(fresh.down.lora.segments[0].b.contents());
+    for (uint64_t i = 0; i < uint64_t{256} * fresh.down.lora.rank; ++i)
+      if (!std::isfinite(bf16ToFloat(b[i]))) {
+        fail("subnormal LoRA B produced non-finite value");
+        break;
+      }
+  }
+  // Invalid layer boundaries and overflowing layer indices are rejected.
+  {
+    std::vector<test::SyntheticTensor> shard = tensors({module("0.mlp.down_proj", "F32", 256, 512, rank)}, rank);
+    shard[0].name = "base_model.mylayers.0.mlp.down_proj.lora_A.weight";
+    refused(shard, "names no module Splash applies", "non-boundary layers. prefix was accepted");
+    shard[0].name = "base_model.layers.99999999999999999999.mlp.down_proj.lora_A.weight";
+    refused(shard, "names no module Splash applies", "overflowing layer index was accepted");
   }
   section("adapter: a tensor that is no module's, a module without its B, of another shape or rank, or of a layer "
           "without its projection is refused by name");
