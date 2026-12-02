@@ -423,8 +423,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # Engine::admit). 35,263 adds 28 for the requests a spilling target's plan runs
 # at once, counted beside a request of a served context past its resident one
 # with its KV on the SSD cache, as the engine runs it
-# (EngineMemoryPlan::noteConcurrentRequests).
-ENGINE_LINE_BUDGET = 35_263
+# (EngineMemoryPlan::noteConcurrentRequests). 35,265 adds 2 for what the plan
+# holds a lone request beside its images, counted in the extents its pool
+# allocates (EngineMemoryPlan::residentTokensBeside).
+ENGINE_LINE_BUDGET = 35_265
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

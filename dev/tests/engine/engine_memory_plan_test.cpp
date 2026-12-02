@@ -746,6 +746,29 @@ void testDense35BKeepsMainsPlan() {
   }
 }
 
+// What the budget holds a lone request beside more is counted in the extents
+// its pool allocates, the most whole ones the room holds: the 35B's pool on
+// the M6 takes extents of 512 pages, of the 256 and 512 its layout allows,
+// and an extent size of the smaller room's own, 256 pages for one beside
+// 56 MiB of images, counted an extent's 8,192 tokens the pool never holds.
+void testTheContextBesideMoreIsCountedInThePoolsExtents() {
+  const EngineMemoryPlan plan = test::requireMemoryPlan(deviceOf(kM6), k35BQ2.profile());
+  const EngineMemoryBreakdown &budget = plan.breakdown();
+  require(budget.kvExtentPages == 512 && budget.kvSmallestExtentPages == 256,
+          "the 35B's pool on the M6 does not take extents of 512 pages where its layout allows 256");
+  const uint64_t extent = uint64_t{budget.kvExtentPages} * (budget.kvPageBytes + 32 * model::kLookupIndexTokenBytes);
+  const uint64_t room = budget.dynamicBudgetBytes - budget.laneStateBytes - budget.cachedStatesBytes;
+  const uint64_t scratch = model::ExecutionLimits::speculativeScratchTokens;
+  for (uint64_t beside = 0; beside <= room; beside += kMiB) {
+    const uint64_t tokens = (room - beside) / extent * budget.kvExtentPages * 32;
+    const uint64_t held = tokens > scratch ? tokens - scratch : 0;
+    require(plan.residentTokensBeside(beside) == held,
+            "beside " + std::to_string(beside / kMiB) + " MiB more the plan holds " +
+                std::to_string(plan.residentTokensBeside(beside)) + " tokens, not the " + std::to_string(held) +
+                " the pool's extents hold");
+  }
+}
+
 // A runtime of eight lanes is planned as eight: its arenas, which hold
 // 191.6 MB more decode and 1.0 MB more prefill than four lanes' on the 35B
 // (model::plannedDecodeBytes, Apple10), and their KV runway are in the plan
@@ -1578,6 +1601,7 @@ int main() {
     testAutoStreamsTheTableWhereMemoryHoldsIt();
     testSpillAllowanceFollowsASmallerRequestedContext();
     testDense35BKeepsMainsPlan();
+    testTheContextBesideMoreIsCountedInThePoolsExtents();
     testEightLanesArePlannedAsEight();
     testDenseExplicitContextKeepsMainsExperts();
     testDenseExplicitContextStreamsExperts();
