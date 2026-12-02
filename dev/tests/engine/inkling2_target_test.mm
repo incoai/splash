@@ -1011,6 +1011,9 @@ int runScratchLayout(metal::MetalBackend &backend) {
       const std::array<Span, 8> prefillAttention{spanOf(p.keys),          spanOf(p.values),        spanOf(p.keyTaps),
                                                  spanOf(p.valueTaps),     spanOf(p.convolvedKeys), spanOf(p.convolvedValues),
                                                  spanOf(p.relativeStates), spanOf(p.rowSinks)};
+      const std::array<Span, 7> prefillAttentionPaired{
+          spanOf(p.keyValues),      spanOf(p.keyTaps),       spanOf(p.valueTaps), spanOf(p.convolvedKeys),
+          spanOf(p.convolvedValues), spanOf(p.relativeStates), spanOf(p.rowSinks)};
       const auto withPersistent = [&](std::span<const Span> phase) {
         std::vector<Span> all = persistent;
         all.insert(all.end(), phase.begin(), phase.end());
@@ -1019,11 +1022,12 @@ int runScratchLayout(metal::MetalBackend &backend) {
       requireDisjoint(withPersistent(prefillGateTiled), "prefill persistent + tiled gate");
       requireDisjoint(withPersistent(prefillGateFused), "prefill persistent + fused gate");
       requireDisjoint(withPersistent(prefillAttention), "prefill persistent + attention");
+      requireDisjoint(withPersistent(prefillAttentionPaired), "prefill persistent + paired attention");
       require(overlaps(spanOf(p.gateConcat), spanOf(p.normalizedMixed)) &&
                   overlaps(spanOf(p.gateConcat), spanOf(p.gateLow)),
               "prefill normalizedMixed and gateLow did not share bytes with mutually exclusive gateConcat");
-      require(overlaps(spanOf(p.mixed), spanOf(p.keys)),
-              "prefill attention scratch did not share bytes with gate scratch");
+      require(overlaps(spanOf(p.mixed), spanOf(p.keys)) && overlaps(spanOf(p.keys), spanOf(p.keyValues)),
+              "prefill attention scratch did not share bytes with gate scratch or paired keyValues");
       uint64_t unaliasedPrefill = 0;
       for (const Span &s : persistent) unaliasedPrefill += alignUp(static_cast<uint64_t>(s.end - s.begin));
       for (const Span &s : prefillGateTiled) unaliasedPrefill += alignUp(static_cast<uint64_t>(s.end - s.begin));

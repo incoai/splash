@@ -352,10 +352,9 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
   ops::ShortConvBuffers keys{.input = s.keys, .taps = mixer.keyConvolution, .output = s.convolvedKeys};
   ops::ShortConvBuffers values{.input = s.values, .taps = mixer.valueConvolution, .output = s.convolvedValues};
   const std::optional<ops::Projection> &keyValues = keyValues_[weightLayer];
-  // Side by side on a decode step alone: it was measured on decode steps'
-  // rows (fewer dispatches, and one table on the register tile), not on a
-  // prompt chunk's, whose scratch holds no rows of the pair (keyValues).
-  if (step.decode && keyValues && inputs[1].sameView(inputs[2])) {
+  // Side by side wherever key and value read one input row (sliding layers
+  // whose inputs are not gated apart), in prefill and decode alike.
+  if (keyValues && inputs[1].sameView(inputs[2])) {
     linear.addProjection(step.graph, inputs[1], *keyValues, s.keyValues, rows, b.linearScratch);
     keys.input = values.input = s.keyValues;
     keys.inputStride = values.inputStride = 2 * kvWidth;

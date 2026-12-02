@@ -129,9 +129,9 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
   const uint64_t valuesBytes =
       add(&Inkling2LoopScratch::values, bytesFor<uint16_t>(kv), 0, false, checkedAdd(attention, keysBytes, "Inkling-2-Mini scratch"));
   uint64_t kvBytes = checkedAdd(keysBytes, valuesBytes, "Inkling-2-Mini scratch");
-  // In decode, a layer projects either paired keyValues or separate keys and
-  // values, never both (Inkling2LoopTarget::addAttention).
-  if (decode) kvBytes = std::max(kvBytes, add(&Inkling2LoopScratch::keyValues, bytesFor<uint16_t>(2 * kv), 0, false, attention));
+  // A layer projects either paired keyValues or separate keys and values, never
+  // both (Inkling2LoopTarget::addAttention).
+  kvBytes = std::max(kvBytes, add(&Inkling2LoopScratch::keyValues, bytesFor<uint16_t>(2 * kv), 0, false, attention));
   attention = checkedAdd(attention, kvBytes, "Inkling-2-Mini scratch");
   append(attention, &Inkling2LoopScratch::keyTaps, bytesFor<uint16_t>(taps), 0, false);
   append(attention, &Inkling2LoopScratch::valueTaps, bytesFor<uint16_t>(taps), 0, false);
