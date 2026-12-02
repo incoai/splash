@@ -4073,7 +4073,12 @@ the SSD cache's room bounded it), configuration, the model's files, the
 device, a start command short of GPU memory, or internal. The server ends the
 start with its message (`Error · …`, or `Engine restart failed · …` for a
 relaunch). An engine that ends before either, as a crashed one does, ends it
-with `native protocol reached EOF`.
+with how it exited, which a serving engine's failure (`Engine failed · …`)
+says too: `the engine crashed with SIGSEGV` (or with whichever signal other
+than SIGKILL ended it), `the engine was killed by SIGKILL, likely because
+memory ran out` (macOS kills a process so when memory runs out), or `the
+engine exited with status N`; one whose output ends while it still runs, with
+`native protocol reached EOF`.
 
 The time limits the processes hold each other to live in
 `runtime/Supervision.hpp`: Metal's 5 s event wait, the 120 s command watchdog,

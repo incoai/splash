@@ -692,9 +692,14 @@ class ServerRecoveryTests(HarnessTestCase):
         ):
             factory.processes[0].kill()
             self.wait_until(lambda: console.call_count >= 2, 2)
+        # The first engine was killed; the relaunched one ended its output.
         self.assertEqual(
             [call.args[0] for call in console.call_args_list],
-            ["Engine failed · native protocol reached EOF"] * 2,
+            [
+                "Engine failed · the engine was killed by SIGKILL, likely because "
+                "memory ran out",
+                "Engine failed · native protocol reached EOF",
+            ],
         )
         self.assertEqual(backend.policy.streak, 2)
         self.assertIsNone(backend.stop_reason)
@@ -1323,7 +1328,11 @@ class ServerRecoveryTests(HarnessTestCase):
             self.wait_until(lambda: console.call_count >= 2)
             transport = backend.status()["transport"]
         failed, restart = (call.args[0] for call in console.call_args_list[:2])
-        self.assertEqual(failed, "Engine failed · native protocol reached EOF")
+        self.assertEqual(
+            failed,
+            "Engine failed · the engine was killed by SIGKILL, likely because "
+            "memory ran out",
+        )
         self.assertEqual(
             restart,
             "Engine restart failed · could not launch native engine: "
@@ -1350,7 +1359,11 @@ class ServerRecoveryTests(HarnessTestCase):
             self.wait_until(lambda: console.call_count >= 3)
         lines = [call.args[0] for call in console.call_args_list]
         self.assertEqual(len(lines), 3)
-        self.assertEqual(lines[0], "Engine failed · native protocol reached EOF")
+        self.assertEqual(
+            lines[0],
+            "Engine failed · the engine was killed by SIGKILL, likely because "
+            "memory ran out",
+        )
         self.assertRegex(
             lines[1], "^Engine restart failed · native engine executable is missing"
         )
