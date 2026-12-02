@@ -516,8 +516,19 @@
   }
 
   function displayContent(content) {
-    // Remove surrounding blank lines without stripping the first line's indentation.
-    return content.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
+    // Remove surrounding blank lines without stripping the first line's indentation or the last
+    // line's trailing spaces. The trailing ones are walked back from the end: a pattern anchored
+    // there is tried at each line break, which takes time quadratic in a run of blank lines that
+    // more text follows, and a reply renders again for each piece of it that streams.
+    const text = content.replace(/^(?:[ \t]*\r?\n)+/, '');
+    let end = text.length;
+    while (true) {
+      let at = end;
+      while (text[at - 1] === ' ' || text[at - 1] === '\t') at--;
+      if (text[at - 1] !== '\n') break;
+      end = text[at - 2] === '\r' ? at - 2 : at - 1;
+    }
+    return text.slice(0, end);
   }
 
   function renderMarkdown(element, content) {

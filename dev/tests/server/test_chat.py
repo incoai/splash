@@ -806,6 +806,30 @@ for (const [name, overrides, shouldSend] of [
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 
+    def test_a_long_run_of_blank_lines_before_more_text_renders_at_once(self):
+        # The blank lines around a reply are trimmed for each piece of it that
+        # streams. A pattern anchored at the end, tried at each of these line
+        # breaks, took over a minute for each piece after them, past
+        # run_chat's timeout.
+        self.run_chat(r"""
+(async () => {
+  const chat = createChat();
+  setText(chat, 'prompt');
+  submit(chat);
+  let deliver;
+  chat.requests[0].resolve({ok: true, body: {getReader: () => ({
+    read: () => new Promise(resolve => { deliver = resolve; }),
+  })}});
+  await flush();
+  for (const content of ['Sure.' + '\n'.repeat(200000), 'Do', 'ne', '\n \n']) {
+    deliver({done: false, value: Buffer.from('data: ' + JSON.stringify({choices: [{delta: {content}}]}) + '\n\n')});
+    await flush();
+  }
+  assert.equal(chat.elements.chat.children.at(-1).querySelector('.content').innerHTML,
+    '<p>Sure.</p>\n<p>Done</p>\n');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
     def test_stream_follows_at_bottom_and_pauses_while_reading_earlier_messages(self):
         self.run_chat(r"""
 (async () => {
