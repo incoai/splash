@@ -128,6 +128,44 @@ class PrepareTest(unittest.TestCase):
                 images.prepare(wide)
             convert.assert_not_called()
 
+    def test_a_jpeg_of_more_scans_than_the_bound_is_refused_before_decode(self):
+        from PIL import Image, ImageFile
+
+        # A progressive JPEG that restarts every 8 blocks, with its last scan
+        # repeated, each repeat another pass of the decoder over every block.
+        buffer = io.BytesIO()
+        Image.new("L", (64, 64), 128).save(
+            buffer, "JPEG", progressive=True, restart_marker_blocks=8
+        )
+        encoded = buffer.getvalue()
+        last = encoded[encoded.rindex(b"\xff\xda") : -2]
+
+        def repeated(scans):
+            extra = last * (scans - encoded.count(b"\xff\xda"))
+            return encoded[:-2] + extra + b"\xff\xd9"
+
+        # Scans' bytes inside a segment, as an EXIF thumbnail's, or after the
+        # image, as a motion photo's video, are not the image's scans.
+        hidden = last * images.MAX_JPEG_SCANS
+        length = (len(hidden) + 2).to_bytes(2, "big")
+        carrying = encoded[:2] + b"\xff\xfe" + length + hidden + encoded[2:] + hidden
+        # A reserved code has no length: in a scan whose data starts with one,
+        # libjpeg passes over it at the first restart and reads the scans after.
+        header = last[: 2 + int.from_bytes(last[2:4], "big")]
+        reserved = encoded[:-2] + header + b"\xff\x02" + length + hidden + b"\xff\xd9"
+        for prepare, tokens in ((images.prepare, 64), (images.prepare_inkling, 4)):
+            with self.subTest(prepare=prepare.__name__):
+                self.assertEqual(
+                    prepare(repeated(images.MAX_JPEG_SCANS)).tokens, tokens
+                )
+                self.assertEqual(prepare(carrying).tokens, tokens)
+                for crafted in (repeated(images.MAX_JPEG_SCANS + 1), reserved):
+                    with mock.patch.object(ImageFile.ImageFile, "load") as load:
+                        with self.assertRaises(images.ImageError) as refused:
+                            prepare(crafted)
+                        load.assert_not_called()
+                    self.assertEqual(str(refused.exception), images.UNPROCESSABLE)
+
     def test_exif_orientation_is_applied_before_resizing(self):
         from PIL import Image
 
