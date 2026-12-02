@@ -2,8 +2,10 @@ import contextlib
 import dataclasses
 import errno
 import fcntl
+import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import stat
@@ -2309,6 +2311,80 @@ class UpstreamTest(unittest.TestCase):
         self.assertTrue(hub.pinned(earlier, held).is_file())
         self.assertEqual(listing(earlier), ["model-Q4_K_M.gguf"])
         assembly.verify(held)
+    def test_another_spelling_of_a_selection_pins_as_its_link_does(self):
+        """A case-insensitive volume (APFS) finds a selection link by its
+        model's ID in any case, and the models root by any case of its path:
+        a start or a removal by another spelling pins and unpins as the
+        link's own name does, never as another models root's installation."""
+        fake = fake_hub(self, self.cache)
+        fake.publish(MODEL, "d" * 40, vision_target)
+        chosen = selection(self.root, language_only=False)
+        other = selection(
+            self.root.with_name(self.root.name.upper()),
+            MODEL.lower(),
+            language_only=False,
+        )
+        self.prepare(chosen)
+        if not other.link.is_symlink():
+            self.skipTest("the file system tells these spellings apart")
+        # What a removal frees by the link's own spelling throughout: the
+        # files the installation links.
+        freed = self.remove(chosen)
+        self.prepare(chosen)
+        # A start by the other spelling, which the installed commit serves
+        # without the Hub, then a removal by the link's own.
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.prepare(other)
+        self.assertEqual(self.remove(chosen), freed)
+        # A removal by the other spelling.
+        self.prepare(chosen)
+        self.assertEqual(self.remove(other), freed)
+        # An update by the other spelling, which the Hub answers too: its
+        # link keeps the name the volume lists, which a rename over it does
+        # not change, then a removal by that name.
+        self.prepare(chosen)
+        fake.publish(other.repo_id, "e" * 40, vision_target)
+        self.prepare(other)
+        self.assertEqual(self.remove(chosen), freed)
+        self.assertEqual(pins(self.cache), [])
+
+    def test_a_models_root_s_pins_by_its_given_spelling_stay_its_own(self):
+        """An earlier release named the pins of a models root given in a case
+        its folders do not list by that spelling: a removal through it frees
+        what the installation links, as by the root's own spelling."""
+        fake = fake_hub(self, self.cache)
+        fake.publish(MODEL, "d" * 40, vision_target)
+        chosen = selection(self.root, language_only=False)
+        self.prepare(chosen)
+        freed = self.remove(chosen)
+        given = selection(
+            self.root.with_name(self.root.name.upper()), language_only=False
+        )
+        self.prepare(given)
+        if not chosen.link.is_symlink():
+            self.skipTest("the file system tells these spellings apart")
+        owner = hub.pin_owner(given.link)
+        earlier = hashlib.sha256(
+            os.fsencode(given.link.parent.resolve() / given.link.name)
+        ).hexdigest()
+        self.assertNotEqual(owner, earlier)
+
+        def named_as_earlier():
+            for folder in self.cache.glob(f"*/refs/splash/{owner}"):
+                folder.rename(folder.with_name(earlier))
+
+        named_as_earlier()
+        self.assertEqual(self.remove(given), freed)
+        self.assertEqual(pins(self.cache), [])
+        # An update through it retires the pins of the commit before as its
+        # own, and they keep its files no longer.
+        self.prepare(given)
+        named_as_earlier()
+        fake.publish(MODEL, "e" * 40, vision_target)
+        self.prepare(given)
+        model = "models--" + MODEL.replace("/", "--")
+        self.assertEqual(list(self.cache.glob(f"{model}/refs/splash/*/{'d' * 40}")), [])
+        self.assertEqual(list(fake.snapshot(MODEL, "d" * 40).glob("*.safetensors")), [])
 
     def test_removing_a_model_takes_its_other_selections(self):
         # A start with Text only has a selection of its own, which the app's

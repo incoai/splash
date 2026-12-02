@@ -867,12 +867,16 @@ def remove(selection):
             )
         for link in links:
             # A record that cannot be read names no pins: its snapshots then
-            # keep their files, as another models root's do.
+            # keep their files, as another models root's do. Its pins are
+            # named while the link is there: its name on disk names their
+            # owner (hub.pin_owner).
             record = assembly.recorded(link)
+            pins = assembly.pins(record) if record else ()
+            refs = [ref for path, _ in pins for ref in hub.pins_of(path, link)]
             link.unlink()
-            for path, _ in assembly.pins(record) if record else ():
+            for ref in refs:
                 with models.freeing():
-                    hub.unpin(hub.pinned(path, link))
+                    hub.unpin(ref)
         return assembly.collect_garbage(root, removed=removed)
 
 
@@ -1321,7 +1325,8 @@ def publish(models_root, link, record, files, *, keep_tower=False):
         # the files of its snapshots the new one does not link, where nothing
         # says another tool shares them.
         hub.retire_other_pins(
-            pins, [hub.pinned(snapshot, link) for snapshot, _ in replaced]
+            pins,
+            [ref for snapshot, _ in replaced for ref in hub.pins_of(snapshot, link)],
         )
         assembly.collect_garbage(models_root)
     return published

@@ -203,17 +203,65 @@ def snapshot_of(path) -> Path | None:
 def pin_owner(installation: Path) -> str:
     """The refs/splash folder holding an installation's pins, named by its
     selection link's path, or, for an assembly a server held when another
-    replaced it, by the assembly's own path (upstream.publish). Each
+    replaced it, by the assembly's own path (upstream.publish), its folders
+    resolved, with each part as its folder lists it (_listed): a
+    case-insensitive volume (APFS) finds the link by its model's ID in any
+    case, and the models root by any case of its path, and a start or a
+    removal by another spelling must pin and unpin as the link's own name
+    does, which garbage collection lists (assembly.collect_garbage). Each
     installation owns its references; Hub branch updates and other
     installations must not unpin this installation's current weights."""
-    owner = installation.parent.resolve() / installation.name
+    owner = Path("/")
+    for part in (installation.parent.resolve() / installation.name).parts[1:]:
+        owner /= _listed(owner, part)
     return hashlib.sha256(os.fsencode(owner)).hexdigest()
+
+
+def pin_owners(installation: Path) -> set[str]:
+    """The owners whose pins are installation's own: pin_owner's, and the
+    one an earlier release named them by, its path with the models root
+    resolved as given and the link's own name, as it named every pin of a
+    models root given in a case its folders do not list (SPLASH_DATA_DIR or
+    --models). Where the two differ a case-insensitive volume finds both as
+    the one link, so the earlier owner is no other installation's."""
+    earlier = installation.parent.resolve() / installation.name
+    return {pin_owner(installation), hashlib.sha256(os.fsencode(earlier)).hexdigest()}
+
+
+def _listed(folder: Path, name: str) -> str:
+    """name as folder lists it: itself, or the name of the entry a case- or
+    normalization-insensitive volume finds by it (_file); name itself where
+    folder lists no such entry, as before a link is made, or cannot be
+    listed. An entry that goes between the listing and the look at it, as
+    another process's file in a shared folder can, is passed over. The
+    listing, not the kernel's path of the entry (F_GETPATH), which keeps
+    the spelling a rename over it gave, as publishing a selection link by
+    another spelling does (models.link_selection)."""
+    try:
+        names = os.listdir(folder)
+        if name in names:
+            return name
+        entry = _file(folder / name)
+        for listed in names:
+            with suppress(FileNotFoundError):
+                if _file(folder / listed) == entry:
+                    return listed
+    except OSError:
+        pass
+    return name
 
 
 def pinned(path: Path, installation: Path) -> Path:
     """installation's pin of the snapshot at path, the reference pin writes:
     refs/splash/<installation>/<commit> in its repository's folder."""
     return path.parent.parent / "refs" / "splash" / pin_owner(installation) / path.name
+
+
+def pins_of(path: Path, installation: Path) -> list[Path]:
+    """installation's pins of the snapshot at path by each of its owners
+    (pin_owners): the one pin writes, and one an earlier release wrote."""
+    folder = path.parent.parent / "refs" / "splash"
+    return [folder / owner / path.name for owner in sorted(pin_owners(installation))]
 
 
 def pin(path: Path, repo_id: str, installation: Path) -> Path:
@@ -727,14 +775,14 @@ def _cached_commits(name, revision, installation):
                 for source in sources.values()
                 if isinstance(source, dict) and source.get("repo") == name
             ]
-        pins = folder(name) / "refs" / "splash" / pin_owner(installation)
-        if pins.is_dir():
-            commits += [
-                ref.name
-                for ref in sorted(
-                    pins.iterdir(), key=lambda ref: ref.stat().st_mtime_ns, reverse=True
-                )
-            ]
+        refs = [
+            ref
+            for owner in pin_owners(installation)
+            if (pins := folder(name) / "refs" / "splash" / owner).is_dir()
+            for ref in pins.iterdir()
+        ]
+        refs.sort(key=lambda ref: ref.stat().st_mtime_ns, reverse=True)
+        commits += [ref.name for ref in refs]
     try:
         commits.append(
             (folder(name) / "refs" / (revision or "main")).read_text().strip()
