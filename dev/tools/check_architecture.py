@@ -417,8 +417,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # longer leads them (Engine::admitQueued). 35,234 adds 11 for an image start
 # that spills where its images cannot fit beside its KV in memory, short of the
 # SSD cache's quota too, and is refused at once where it starts in memory,
-# however placed (Engine::placement, Engine::admitSpill, Engine::admit).
-ENGINE_LINE_BUDGET = 35_234
+# however placed (Engine::placement, Engine::admitSpill, Engine::admit). 35,262
+# adds 28 for the requests a spilling target's plan runs at once, counted
+# beside a request of a served context past its resident one with its KV on the
+# SSD cache, as the engine runs it (EngineMemoryPlan::noteConcurrentRequests).
+ENGINE_LINE_BUDGET = 35_262
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
