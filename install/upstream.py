@@ -523,22 +523,29 @@ def gguf_target(repo, names, scratch, *, projector=None):
     files = {"target/" + Path(part).name: part for part in names}
     target = scratch / "target"
     target.mkdir()
-    headers = []
+    # The first part's metadata describes the model. Of a later part's
+    # metadata the engine decodes split.no alone, which its model check
+    # finds in the header written here, and the inspection decodes none.
+    # Once a later part's header is written, all that is kept of the part is
+    # how many values its float and its quantized tensors hold
+    # (tensor_values).
+    first, counts = None, []
     for part in names:
         with repo.open(part) as stream:
-            headers.append(gguf.Metadata(stream, tensors=True))
-        (target / Path(part).name).write_bytes(headers[-1].raw)
-    # The first part's metadata describes the model.
+            header = gguf.Metadata(stream, tensors=True, values=first is None)
+        (target / Path(part).name).write_bytes(header.raw)
+        first = first or header
+        counts.append(gguf.tensor_values(header))
     config = scratch / "config.json"
-    config.write_bytes(models.json_bytes(gguf.model_config(headers[0])))
-    gguf.require_quantized(headers)
+    config.write_bytes(models.json_bytes(gguf.model_config(first)))
+    gguf.require_quantized(counts)
     family = check_model("gguf", "none", config, gguf_headers=target)
     vision_format = "none"
     if projector is not None and family.vision:
         name, vision_header = projector(repo, family)
         try:
             _validate_processor(gguf.processor_config(vision_header), family)
-            vision_config = gguf.model_config(headers[0], vision_header)
+            vision_config = gguf.model_config(first, vision_header)
         except models.ModelError as error:
             raise models.VisionError(f"vision projector {name}: {error}") from None
         config.write_bytes(models.json_bytes(vision_config))
