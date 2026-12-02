@@ -128,8 +128,10 @@ class ParameterTypes:
     any other; None where its schema constrains no type, as for a tool that
     was not offered. A strict tool's are those its grammar generates; any
     other's are read against its schema as framed within the non-strict
-    tools' budget, and one whose schema cannot be read or framed declares
-    none."""
+    tools' budget. A tool whose schema cannot be read or framed declares
+    none, as does one whose local references chain deeper than the
+    interpreter's stack can follow, which _check_depth does not see: a call
+    is read after its request was prepared, where nothing can be refused."""
 
     def __init__(self, policy):
         self._policy = policy
@@ -146,29 +148,29 @@ class ParameterTypes:
 
     def _read(self, name):
         policy = self._policy
-        if name in policy.strict:
-            shape = policy.argument_schemas[name]
+        try:
+            if name in policy.strict:
+                shape = policy.argument_schemas[name]
 
-            def read(value):
-                # A framed value is a schema of its own.
-                return schema_types(value, value)
+                def read(value):
+                    # A framed value is a schema of its own.
+                    return schema_types(value, value)
 
-        else:
-            schema = _json_type_names(policy.schemas.get(name))
-            if schema is None:
-                return {}, None
-            try:
+            else:
+                schema = _json_type_names(policy.schemas.get(name))
+                if schema is None:
+                    return {}, None
                 shape = _argument_shape(schema, self._budget)
-            except APIError:
-                return {}, None
-            read = _type_reader(schema)
-        return (
-            {
-                parameter: read(value)
-                for parameter, value in shape["properties"].items()
-            },
-            read(shape["additionalProperties"]),
-        )
+                read = _type_reader(schema)
+            return (
+                {
+                    parameter: read(value)
+                    for parameter, value in shape["properties"].items()
+                },
+                read(shape["additionalProperties"]),
+            )
+        except (APIError, RecursionError):
+            return {}, None
 
 
 def _check_depth(schema, invalid):
@@ -1490,10 +1492,17 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
             for name in policy.strict
         }
     else:
-        strict_arguments = {
-            name: _argument_grammar(policy.argument_schemas[name], syntax)
-            for name in policy.strict
-        }
+        try:
+            strict_arguments = {
+                name: _argument_grammar(policy.argument_schemas[name], syntax)
+                for name in policy.strict
+            }
+        except RecursionError:
+            # Local references chained deeper than the interpreter's stack
+            # can follow, which _check_depth does not see.
+            raise APIError(
+                400, "tool parameter schemas chain references too deep to read"
+            ) from None
     side_grammars = []
     if len(strict_arguments) < len(policy.schemas):
         side_grammars.append(

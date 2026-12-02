@@ -641,16 +641,18 @@ first `\n</parameter>\n`, and an enumerated value that holds one returns 400.
 
 A strict tool's schema must pass that check, nest at most 64 levels of JSON
 objects and arrays, in which an object's `properties` map is a level of its
-own, and reference no remote document, or the request returns 400. Any other
-tool is declared as sent, and its parameters take the types its schema
-declares, valid or not; the arguments of one whose schema nests deeper or
-allows no object, whose references form a cycle, or whose framing exceeds the
-budget stay text, as those of a parameter it does not declare. In framing, a
-keyword that holds another kind of value than it takes, such as the `null` Go
-writes for a nil slice, constrains nothing, as one its dialect does not define,
-and so do a value that is not a schema where one belongs, a type name that
-stands for no JSON type, such as Draft 3's `any`, and a reference to nothing in
-the document.
+own, and reference no remote document, or the request returns 400, as it does
+for one whose local references chain deeper than the server can follow in
+framing its grammar, but under Inkling, whose grammar takes the schema as JSON,
+unframed. Any other tool is declared as sent, and its parameters take the types
+its schema declares, valid or not; the arguments of one whose schema nests
+deeper or allows no object, whose references form a cycle or chain deeper than
+the server can follow, or whose framing exceeds the budget stay text, as those
+of a parameter it does not declare. In framing, a keyword that holds another
+kind of value than it takes, such as the `null` Go writes for a nil slice,
+constrains nothing, as one its dialect does not define, and so do a value that
+is not a schema where one belongs, a type name that stands for no JSON type,
+such as Draft 3's `any`, and a reference to nothing in the document.
 
 A tool's name is written in its calls' tags and read back from them, so it
 holds 1 to 256 characters in Unicode NFC, which a tokenizer such as Qwen's
