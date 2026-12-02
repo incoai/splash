@@ -20,11 +20,14 @@ GGUF and vision sources and the GGUF kernels on synthetic tensors. On macOS
 `MTL_SHADER_VALIDATION_GLOBAL_MEMORY=0`: validation with several GPU processes
 at once corrupts the int8 prefill tile's registers there. `make
 check-native-build` builds every native test, benchmark and tool and runs
-none. Hosted CI runs the CPU checks, `check-native-build` and `check-app` in
-one job and `test-sanitizers` in another beside it. `make test-sanitizers`
-runs the CPU tests that start threads, the control plane's (`engine`,
-`native-engine-loop`, the cache, protocol and transport tests) among them,
-under AddressSanitizer with UndefinedBehavior and under ThreadSanitizer.
+none. Hosted CI runs the CPU checks and `check-native-build` in one job,
+`check-app` in another and `test-sanitizers` in four beside them, a part
+each (`test-sanitizers-asan`, `test-sanitizers-tsan`,
+`test-sanitizers-engine-sim-tsan` and `test-sanitizers-cache-property-tsan`).
+`make test-sanitizers` runs the CPU tests that start threads, the control
+plane's (`engine`, `native-engine-loop`, the cache, protocol and transport
+tests) among them, under AddressSanitizer with UndefinedBehavior and under
+ThreadSanitizer.
 `make test-sanitizers-metal` runs the Metal tests of the backend
 (`metal-backend`'s `behaviour` tests: its host-step runner shares each
 command's steps with the thread that encodes it) and of the
