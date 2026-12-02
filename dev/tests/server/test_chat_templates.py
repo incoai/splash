@@ -1,6 +1,7 @@
 import copy
 import json
 import tempfile
+import time
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -1850,6 +1851,21 @@ class CustomChatTemplateTests(unittest.TestCase):
 
 
 class LeadingSystemMergeTests(unittest.TestCase):
+    def test_many_leading_system_messages_merge_without_copying_again(self):
+        """A join at each message copied the text so far again: 20,000
+        messages of 1,000 characters took 4.5 s on an M5 Pro, where one join
+        takes 3 ms, and preparation checks the request's deadline only after
+        them."""
+        text = "x" * 1000
+        started = time.monotonic()
+        merged = chat_messages.normalize_messages(
+            [{"role": "system", "content": text}] * 20_000
+            + [{"role": "user", "content": "Ask"}],
+            vision=True,
+        )
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(merged[0]["content"], "\n\n".join([text] * 20_000))
+
     def test_leading_system_and_developer_messages_merge_into_one(self):
         merged = chat_messages.normalize_messages(
             [
