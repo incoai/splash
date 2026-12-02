@@ -30,9 +30,13 @@ error shape of OpenAI's APIs, which also answers on paths of no API;
 generated text as it arrives, one parser serving streamed and complete
 responses alike, in the family's chat format (`chat_format.py`), and
 `constraints.py` compiles token constraints. Messages and
-Responses build streamed and complete responses from the same block sequence;
-the one difference is a call cut by the token limit or a stop sequence, which a
-complete Messages response leaves out. `make architecture-check` prevents lower
+Responses build streamed and complete responses from the same block sequence.
+Streamed and complete answers differ where a streamed call cannot be taken
+back ([Tool calls](api.md#tool-calls)): a call cut by the token limit or a
+stop sequence ends with the arguments it sent, which every complete response
+leaves out, and a call whose JSON arguments, which the model writes (Inkling),
+do not read as an object at its close ends as sent, which a complete response
+returns as the model's text. `make architecture-check` prevents lower
 layers from importing the HTTP entry module and a dialect from importing
 another, and keeps one import style in
 `server/` and `install/`: a module imports its package's modules relatively.
