@@ -264,6 +264,9 @@ def formula(version, url, checksum, macos_min):
         escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("#{", "\\#{")
         return '"' + escaped + '"'
 
+    # The command runs the launcher as install.sh's does, with -s: the
+    # bundled Python reads the user's site-packages ahead of its own
+    # (launcher.serve).
     return f"""class SplashMacOSRequirement < Requirement
   fatal true
   satisfy(build_env: false) {{ OS.mac? && MacOS.full_version >= {quote(macos_min)} }}
@@ -289,7 +292,7 @@ class Splash < Formula
     (bin/"splash").write <<~SH
       #!/bin/sh
       export PYTHONDONTWRITEBYTECODE=1
-      exec "#{{opt_libexec}}/python/bin/python3" -u "#{{opt_libexec}}/install/launcher.py" "$@"
+      exec "#{{opt_libexec}}/python/bin/python3" -s -u "#{{opt_libexec}}/install/launcher.py" "$@"
     SH
     chmod 0755, bin/"splash"
     zsh_completion.install_symlink libexec/"install/completions/_splash"
