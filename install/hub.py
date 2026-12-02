@@ -467,6 +467,13 @@ class Repository:
         self.unreachable_reason = unreachable_reason
         self.unreachable_kind = unreachable_kind
 
+    @property
+    def listed(self):
+        """Whether the Hub listed this source this start (resolve): not local
+        files or a cached snapshot (paths), nor a commit known without a
+        listing (no files)."""
+        return self.paths is None and bool(self.files)
+
     @classmethod
     def local_directory(cls, path):
         path = Path(path)

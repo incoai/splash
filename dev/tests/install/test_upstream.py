@@ -1701,6 +1701,31 @@ class UpstreamTest(unittest.TestCase):
         self.assertIn("is already installed", output)
         self.assertEqual((fake.requests, fake.downloads), ([], []))
 
+    def test_a_family_this_release_renamed_is_assembled_again_without_a_request(self):
+        # An installation of a family this release names otherwise is
+        # assembled again from the snapshots it links, as the family the
+        # engine finds; the Hub, which did not list the commit, is not asked
+        # for the draft either.
+        fake = fake_hub(self, self.cache)
+        pinned = selection(self.root, revision="a" * 40)
+        build = assembly.build
+
+        def renamed(models_root, record, files):
+            return build(models_root, record | {"family": "Qwen3.7-27B"}, files)
+
+        with mock.patch.object(assembly, "build", renamed):
+            self.prepare(pinned)
+        installed = assembly.verify(pinned.link)
+        fake.requests.clear(), fake.downloads.clear()
+        output, _ = self.prepare(pinned)
+        self.assertIn(
+            f"Updating {MODEL}: no supported family is named Qwen3.7-27B.", output
+        )
+        record = assembly.verify(pinned.link)
+        self.assertEqual(record["family"], DENSE.name)
+        self.assertEqual(record["sources"], installed["sources"])
+        self.assertEqual((fake.requests, fake.downloads), ([], []))
+
     def test_an_offline_start_of_an_installed_model_imports_no_hub_client(self):
         # As the launcher runs it for every start: the installer finds the
         # model installed without httpx or the Hub's API, which only a

@@ -920,7 +920,7 @@ def _start_installed(selection, target, installed):
             f"using the installed draft {_at(draft)}.",
             flush=True,
         )
-    answered = _answered(target) and not (draft and draft.unreachable_reason)
+    answered = target.listed and not (draft and draft.unreachable_reason)
     changes = _changes(installed, family, draft)
     # An installation that lacks the tower its family serves (_lacks_tower)
     # takes it in once the Hub answers for its commit: the Hub's listing names
@@ -932,17 +932,17 @@ def _start_installed(selection, target, installed):
         # The Hub's listing of the commit, which a commit revision resolves
         # without: one request, which a listing without a tower Splash serves
         # is not asked again for (vision_unavailable).
-        listed = target
-        if not _answered(listed) and not target.unreachable_reason:
+        listing = target
+        if not listing.listed and not target.unreachable_reason:
             with suppress(models.ModelError, OSError):
-                listed = hub.Repository.resolve(selection.repo_id, target.revision)
-        if _answered(listed) and listed.paths is None:
+                listing = hub.Repository.resolve(selection.repo_id, target.revision)
+        if listing.listed:
             print(
                 f"Updating {selection.model}: its family serves images now.",
                 flush=True,
             )
             try:
-                _install(selection, listed, installed, draft)
+                _install(selection, listing, installed, draft)
                 return UPDATED if answered else UNREACHABLE
             except (models.ModelError, OSError) as error:
                 # A projector that cannot download, say: it serves text, and
@@ -1042,7 +1042,7 @@ def _install_commit(selection, target, installed):
         lambda: _install(selection, target, installed),
     ):
         return KEPT
-    return UPDATED if _answered(target) else UNREACHABLE
+    return UPDATED if target.listed else UNREACHABLE
 
 
 def _keeping_installation(selection, installed, attempt, install):
@@ -1141,8 +1141,8 @@ def assembly_record(model, target, repo, draft, installed=None):
     """The record of model's assembly of target, inspected in repo, and the
     draft repository draft, but for the files it links (publish). A text
     target records why it serves no images where the Hub's listing of its
-    commit said so: now (paths None: not the Hub cache's), or as installed,
-    the assembly of the same commit it replaces, records it."""
+    commit said so: now (listed: not the Hub cache's), or as installed, the
+    assembly of the same commit it replaces, records it."""
     record = {
         "version": 1,
         "model": model,
@@ -1151,7 +1151,7 @@ def assembly_record(model, target, repo, draft, installed=None):
         "vision_format": target.vision_format,
         "sources": {"target": repo.identity(), "draft": draft.identity()},
     }
-    if target.vision_note and repo.paths is None:
+    if target.vision_note and repo.listed:
         record["vision_unavailable"] = target.vision_note
     elif (
         installed
@@ -1376,7 +1376,7 @@ def _resolve_draft(family, selection, installed, target):
     target's reason and class."""
     name = selection.draft_model or family.draft_repo
     recorded = installed and installed["sources"]["draft"]
-    asked = _answered(target)
+    asked = target.listed
     if recorded and not asked:
         return hub.Repository(recorded["repo"], recorded["revision"], frozenset())
     commit = recorded["revision"] if recorded and recorded["repo"] == name else None
@@ -1423,12 +1423,6 @@ def _draft(target, installed, draft, following=0):
             )
     repo = assembly.source(installed, "draft")
     return repo, draft_files(repo, target, following)
-
-
-def _answered(repo):
-    """Whether the Hub answered for repo this start: resolve listed it, and
-    not from the Hub cache in the Hub's stead."""
-    return bool(repo.files) and not repo.unreachable_reason
 
 
 def _at(repo):
