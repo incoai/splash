@@ -457,7 +457,13 @@ def real(metadata, key):
     value = metadata.require(key, float)
     for digits in range(1, 10):
         shortest = float(f"{value:.{digits}g}")
-        if struct.unpack("<f", struct.pack("<f", shortest))[0] == value:
+        try:
+            single = struct.unpack("<f", struct.pack("<f", shortest))[0]
+        except OverflowError:
+            # Past the largest float32: a float64 beyond its range, or a
+            # shorter decimal of a float32 near it, rounded up (3.403e+38).
+            continue
+        if single == value:
             return shortest
     return value
 

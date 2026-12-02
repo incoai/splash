@@ -1804,6 +1804,39 @@ class UpstreamTest(unittest.TestCase):
         with self.assertRaisesRegex(models.ModelError, "timed out"):
             self.prepare(selection(self.root, revision="c" * 40))
 
+    def test_json_past_the_reader_s_bounds_is_refused_as_unreadable(self):
+        """An integer of more digits than Python's JSON reader converts, or
+        arrays nested deeper than it recurses, cannot be read, as a syntax
+        error cannot: a new commit whose shard index holds one keeps the
+        installed commit, and a single checkpoint's header is no header."""
+        unreadable = ("1" * 5000, "[" * 100_000 + "]" * 100_000)
+        fake = fake_hub(self, self.cache)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        installed = chosen.link.resolve()
+        for commit, value in zip(("b" * 40, "c" * 40), unreadable):
+            fake.publish(
+                MODEL,
+                commit,
+                lambda p, value=value: (
+                    mlx_target(p, DENSE) / "model.safetensors.index.json"
+                ).write_text(f'{{"weight_map": {value}}}'),
+            )
+            _, warnings = self.prepare(chosen)
+            self.assertIn(
+                f"keeping the installed {MODEL}@{'a' * 12}; cannot install "
+                f"{MODEL}@{commit}: could not read ",
+                warnings,
+            )
+            self.assertEqual(chosen.link.resolve(), installed)
+        path = self.root / "model.safetensors"
+        repo = hub.Repository.local_files("local", {path.name: path})
+        for value in unreadable:
+            header = f'{{"w": {value}}}'.encode()
+            path.write_bytes(len(header).to_bytes(8, "little") + header)
+            with self.assertRaisesRegex(models.ModelError, "invalid safetensors"):
+                upstream._safetensors_tensors(repo, path.name)
+
     def test_a_moved_draft_reassembles_the_installed_target(self):
         fake = fake_hub(self, self.cache)
         chosen = selection(self.root)

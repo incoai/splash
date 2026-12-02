@@ -686,7 +686,8 @@ def _safetensors_tensors(repo, name):
             raise models.ModelError(f"invalid safetensors header in {name}")
         try:
             header = json.loads(stream.read(size))
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        except (ValueError, RecursionError) as error:
+            # Not UTF-8 or not JSON, or past the reader's bounds (read_json).
             raise models.ModelError(f"invalid safetensors header in {name}") from error
     if not isinstance(header, dict):
         raise models.ModelError(f"invalid safetensors header in {name}")

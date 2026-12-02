@@ -155,6 +155,26 @@ class GgufMetadataTests(unittest.TestCase):
         with self.assertRaisesRegex(models.ModelError, "duplicate GGUF tensor: t"):
             gguf.Metadata(path, tensors=True)
 
+    def test_a_real_is_its_float32_s_shortest_decimal_or_a_float64_as_it_is(self):
+        """gguf.real: a float32's shortest decimal that is the same float32,
+        the largest float32's too, whose shorter decimals round up past it;
+        a float64 no float32 holds, beyond float32's range too, as it is."""
+        largest = struct.unpack("<f", struct.pack("<I", 0x7F7FFFFF))[0]
+        key = "general.value"
+        for kind, value, real in (
+            (6, 1e-06, 1e-06),
+            (6, largest, 3.4028235e38),
+            (12, 0.1, 0.1),
+            (12, 1e39, 1e39),
+        ):
+            scalar = struct.pack("<" + gguf.Metadata.SCALAR_FORMATS[kind], value)
+            header = struct.pack("<4sIQQ", b"GGUF", 3, 0, 1)
+            header += struct.pack("<Q", len(key)) + key.encode()
+            header += struct.pack("<I", kind) + scalar
+            with self.subTest(kind=kind, value=value):
+                metadata = gguf.Metadata(io.BytesIO(header))
+                self.assertEqual(gguf.real(metadata, key), real)
+
     def test_bpe_ids_special_tokens_normalization_and_local_reload(self):
         metadata = self.metadata(fixture())
         files = gguf.tokenizer_files(metadata)
