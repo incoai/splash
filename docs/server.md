@@ -1663,14 +1663,16 @@ leave the limit to the server; Claude Code keeps its own, which
 
 `splash hermes` runs Hermes in the `splash` profile (`splash-<port>`) of the
 user's Hermes root, `~/.hermes` or the root `HERMES_HOME` belongs to, and
-creates it with `hermes profile create` on first use. It writes only the
-profile's model settings; Hermes's tools and the root's `config.yaml` remain
+creates it with `hermes profile create` on first use. It changes only the
+profile's model settings, though its rewrite of the profile's `config.yaml`
+drops any comments there; Hermes's tools and the root's `config.yaml` remain
 the user's.
 
 With `SPLASH_API_KEY` set, Pi's `models.json` and the Hermes profile name the
 variable instead of holding the key: Pi and Hermes read the key from their
 environment, so one started without `splash` needs the variable in its shell.
-A file these launchers rewrite keeps its mode; one they create is private.
+A file these launchers rewrite keeps its mode, and one they create is private;
+through a symbolic link they rewrite the file the link names.
 
 ## Upgrading from earlier versions
 

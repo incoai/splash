@@ -440,7 +440,9 @@ def _write_hermes_profile(home, server, environment, created=False):
     import yaml
 
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = home / "config.yaml"
+    # Write through a symlinked config.yaml, as dotfile managers link it and
+    # Hermes's own writes keep it.
+    path = (home / "config.yaml").resolve()
     invalid = f"Invalid Hermes profile: {path}"
     try:
         profile = yaml.safe_load(path.read_text()) if path.exists() else None
@@ -471,7 +473,9 @@ def _write_hermes_profile(home, server, environment, created=False):
         # Later versions ignore it and leave the limit to the server.
         max_tokens=server.response_tokens,
     )
-    _replace_file(path, yaml.safe_dump(profile, sort_keys=False))
+    # The rewrite keeps every value, and non-ASCII text unescaped, as Hermes
+    # writes it; not the file's comments or layout, which PyYAML drops.
+    _replace_file(path, yaml.safe_dump(profile, sort_keys=False, allow_unicode=True))
 
 
 def _pi(path, server, environment, arguments):
