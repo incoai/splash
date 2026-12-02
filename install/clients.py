@@ -502,14 +502,18 @@ def _write_pi_provider(path, provider, server, environment):
     # file: each reads and replaces it under the lock, so none replaces it
     # with a copy that lacks another's provider.
     with _locked(path.parent):
-        invalid = f"Invalid Pi models.json: {path}"
         try:
             config = json.loads(path.read_text()) if path.exists() else {}
         except ValueError as error:
-            raise ClientError(invalid) from error
+            raise ClientError(
+                f"Pi's models.json is not plain JSON: {path}: {error}. splash pi "
+                "rewrites the file as JSON, which would drop any comments or "
+                "trailing commas Pi accepts in it; make it plain JSON and run "
+                "splash pi again."
+            ) from error
         providers = config.get("providers", {}) if isinstance(config, dict) else None
         if not isinstance(providers, dict):
-            raise ClientError(invalid)
+            raise ClientError(f"Invalid Pi models.json: {path}")
         # Pi reads the key from its environment for each request; the server's
         # key is never saved. Pi before 0.77 reads only a bare variable name,
         # Pi 0.79.4 and later only "$NAME"; every version runs a value that

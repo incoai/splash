@@ -665,20 +665,23 @@ class ClientTests(unittest.TestCase):
 
     def test_invalid_pi_models_are_not_overwritten(self):
         self.pi_models.parent.mkdir(parents=True)
-        for models in (
-            b"broken",
-            b"[]",
-            b"null",
-            b'{"providers": []}',
-            b'{"providers": null}',
-            # Pi strips comments; rewriting the file would drop them.
-            b'{"providers": {}} // mine\n',
-            b"\xff",
+        not_json = "Pi's models.json is not plain JSON"
+        invalid = "Invalid Pi models.json"
+        for models, error in (
+            (b"broken", not_json),
+            # Pi reads comments and trailing commas; a rewrite would drop them.
+            (b'{"providers": {}} // mine\n', not_json),
+            (b'{"providers": {},}\n', not_json),
+            (b"\xff", not_json),
+            (b"[]", invalid),
+            (b"null", invalid),
+            (b'{"providers": []}', invalid),
+            (b'{"providers": null}', invalid),
         ):
             self.pi_models.write_bytes(models)
             with (
                 self.subTest(models=models),
-                self.assertRaisesRegex(clients.ClientError, "Invalid Pi models.json"),
+                self.assertRaisesRegex(clients.ClientError, error),
             ):
                 self.command("pi")
             self.assertEqual(self.pi_models.read_bytes(), models)

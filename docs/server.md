@@ -1646,6 +1646,8 @@ and deny the calls.
 
 `splash pi` adds a `splash` provider to Pi's `models.json` (`splash-<port>` for
 a server on another port), preserving other providers, settings and sessions.
+It rewrites the file as plain JSON, so it refuses one with the `//` comments or
+trailing commas Pi accepts rather than drop them.
 Where every chat template of the server renders a later system message in
 place (`/status` `chat_template.later_system`, [tokenizer and chat
 templates](models.md#tokenizer-and-chat-templates)), the provider's model says so to
