@@ -1,15 +1,23 @@
-"""JSON Schema validation with bounded regular-expression evaluation."""
+"""JSON Schema validation with bounded regular expressions and work."""
 
 import copy
 import json
+import math
 import threading
+import time
+from collections import defaultdict
 from functools import lru_cache
 
 import attrs
 import regex
 from jsonschema import ValidationError, validators
-from jsonschema.exceptions import SchemaError, UndefinedTypeCheck
+from jsonschema.exceptions import (
+    SchemaError,
+    UndefinedTypeCheck,
+    _WrappedReferencingError,
+)
 from referencing import Registry
+from referencing.exceptions import Unresolvable
 
 from .errors import APIError
 from .lru import LRUCache, memoized
@@ -19,15 +27,47 @@ class SchemaEvaluationError(Exception):
     """A validator could not evaluate an already accepted schema."""
 
 
+# patternProperties matches every key of an object to every pattern, and
+# additionalProperties each key not in properties, each match for up to
+# 50 ms: ten patterns that take about 26 ms to miss each of twenty keys take
+# 5 s, and the time grows as patterns times keys. An answer's matches may
+# take this much of its thread's processor time in all. A match takes
+# microseconds: on an M5 Pro, an answer of 100,000 keys under one pattern,
+# 1.98 MB, spends 0.5 s matching, and 0.9 s on the efficiency cores.
+MATCHING_SECONDS = 10.0
+
+
+class _Validation(threading.local):
+    """What the validation this thread runs knows."""
+
+    # Whether the schema a $ref reaches accepts a value: by the schema's id
+    # and the dialect, then by the value's id. None outside a validation.
+    verdicts = None
+    # How many of the evaluations under way want only a verdict.
+    verdicts_only = 0
+    # The processor time left for matching patterns.
+    matching = math.inf
+
+
+_validation = _Validation()
+
+
 def _matches(pattern, value):
+    started = time.thread_time()
     try:
-        return regex.search(pattern, value, timeout=0.05, concurrent=True) is not None
+        found = regex.search(pattern, value, timeout=0.05, concurrent=True)
     except TimeoutError:
         raise SchemaEvaluationError(
             "schema pattern exceeded its evaluation time limit"
         ) from None
     except regex.error:
         raise SchemaEvaluationError("schema pattern could not be evaluated") from None
+    _validation.matching -= time.thread_time() - started
+    if _validation.matching < 0:
+        raise SchemaEvaluationError(
+            "schema patterns exceeded their matching time limit"
+        )
+    return found is not None
 
 
 def _pattern(validator, pattern, instance, schema):
@@ -59,6 +99,103 @@ def _additional_properties(validator, additional, instance, schema):
                     )
                 elif isinstance(additional, dict):
                     yield from validator.descend(value, additional, path=key)
+
+
+# A subschema is evaluated on a value each time an applicator or a $ref
+# reaches it, and a $ref, the only reference the grammar enforces, can reach
+# one from two places at every link of a chain: an allOf whose two branches
+# each refer to the next link evaluates the last link 2^links times, hours at
+# 30 links, and an anyOf whose first branch fails only after evaluating a
+# property evaluates the property's value twice, and that value's own
+# property four times: twice as often at each level of the answer. A
+# validation remembers whether the schema a $ref reaches accepts each value,
+# by ids the schema and the answer hold through the validation and by the
+# dialect the $ref is read in, which reads the schema too unless it names
+# another. Not by the dynamic scope: links that each pass through an $id of
+# their own under a keyword no schema has would each be reached in a scope
+# for every path to it. referencing resolves in that scope a name a
+# $dynamicAnchor declares, for a $ref as for a $dynamicRef, and such a $ref
+# is let be as $dynamicRef is (LET_BE), so that no verdict depends on the
+# scope. It evaluates the schema on the value again only for its error: where
+# only a verdict is wanted a placeholder serves, and elsewhere the error ends
+# the validation, save under a draft 3 type list of schemas, which keeps its
+# members' errors and which the grammar refuses.
+def _ref(validator, ref, instance, schema):
+    try:
+        resolved = validator._resolver.lookup(ref)
+    except Unresolvable as error:
+        # As jsonschema raises it.
+        raise _WrappedReferencingError(error) from error
+    target = resolved.contents
+    if (
+        isinstance(target, dict)
+        and "$dynamicAnchor" in target
+        and target["$dynamicAnchor"] == ref.partition("#")[2]
+    ):
+        return
+    errors = validator.descend(instance, target, resolver=resolved.resolver)
+    if _validation.verdicts is None:
+        yield from errors
+        return
+    verdicts = _validation.verdicts[id(target), type(validator)]
+    verdict = verdicts.get(id(instance))
+    if verdict:
+        return
+    if verdict is False and _validation.verdicts_only:
+        yield ValidationError(f"{ref!r} rejects the value")
+        return
+    for error in errors:
+        verdicts[id(instance)] = False
+        yield error
+    verdicts.setdefault(id(instance), True)
+
+
+# jsonschema's anyOf runs each failing branch to its end and keeps its
+# errors, for a context nothing here reads: this wants only each verdict.
+def _any_of(validator, any_of, instance, schema):
+    _validation.verdicts_only += 1
+    try:
+        for subschema in any_of:
+            if next(validator.descend(instance, subschema), None) is None:
+                return
+    finally:
+        _validation.verdicts_only -= 1
+    yield ValidationError(f"{instance!r} is not valid under any of the given schemas")
+
+
+# Keywords the grammar does not enforce, let be as the grammar lets them be.
+# At every schema position strict mode refuses each that asks anything, and a
+# best-effort validator leaves it out (unenforced_keywords), yet a reference
+# can reach one under a keyword no schema has, as {"$ref": "#/x", "x":
+# {"uniqueItems": true}} does. There jsonschema's checks of the first five
+# can take far longer than the rest of a validation: unevaluatedProperties
+# and unevaluatedItems find the members the rest of the schema evaluates,
+# following each reference again wherever the schema reaches it, even when
+# true; $dynamicRef and $recursiveRef follow references without the
+# verdicts; uniqueItems compares each item with each other. Letting one of
+# them be makes its schema accept more, and so makes the rest, and oneOf's at
+# most one branch, accept less, as they fail a value for a subschema's
+# accepting it: under them it would fail answers jsonschema validates. With
+# them let be too, and oneOf read as anyOf, as the grammar reads it, every
+# keyword left accepts more where its subschemas do, and letting a keyword be
+# fails no answer jsonschema validates.
+LET_BE = (
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "$dynamicRef",
+    "$recursiveRef",
+    "uniqueItems",
+    "not",
+    # With its then and else.
+    "if",
+    # With its minContains and maxContains.
+    "contains",
+    "disallow",
+)
+
+
+def _let_be(validator, value, instance, schema):
+    return ()
 
 
 def json_objects(value):
@@ -139,15 +276,26 @@ def _known_type(base, name):
 
 @lru_cache(maxsize=8)
 def _bounded_class(base):
-    bounded = validators.extend(
-        base,
-        {
-            "pattern": _pattern,
-            "patternProperties": _pattern_properties,
-            "additionalProperties": _additional_properties,
-        },
-    )
-    evolve = bounded.evolve
+    keywords = {
+        "$ref": _ref,
+        "pattern": _pattern,
+        "patternProperties": _pattern_properties,
+        "additionalProperties": _additional_properties,
+    } | dict.fromkeys(LET_BE, _let_be)
+    # Draft 3 has neither. oneOf is read as anyOf (LET_BE).
+    if "anyOf" in base.VALIDATORS:
+        keywords |= {"anyOf": _any_of, "oneOf": _any_of}
+    bounded = validators.extend(base, keywords)
+    validate, evolve = bounded.validate, bounded.evolve
+
+    def bounded_validate(self, instance):
+        _validation.verdicts = defaultdict(dict)
+        _validation.matching = MATCHING_SECONDS
+        try:
+            validate(self, instance)
+        finally:
+            _validation.verdicts = None
+            _validation.matching = math.inf
 
     # evolve validates a schema with the standard class its $schema names. A
     # reference can reach a declaration under any keyword, not only at the
@@ -167,6 +315,7 @@ def _bounded_class(base):
                 return _bounded_class(dialect)(**changes)
         return evolve(self, **changes)
 
+    bounded.validate = bounded_validate
     bounded.evolve = bounded_evolve
     return bounded
 

@@ -3,7 +3,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from jsonschema import SchemaError
+from jsonschema import SchemaError, ValidationError
 
 from server import schema_validation as validation
 from server import tool_schema
@@ -91,9 +91,9 @@ class ValidatorCacheTests(unittest.TestCase):
             self.assertEqual(caught.exception.status, 400)
         self.assertFalse(validation._validator_cache)
         self.assertFalse(self.build(patterns).is_valid({"aa": "1"}))
+        # Alone, unevaluatedProperties is let be.
         validator = self.build({"properties": {"a": {}}, **closed})
-        self.assertTrue(validator.is_valid({"a": 1}))
-        self.assertFalse(validator.is_valid({"b": 1}))
+        self.assertTrue(validator.is_valid({"b": 1}))
 
     def test_references_keep_patterns_bounded(self):
         # A reference into an unknown keyword reaches a $schema the build
@@ -126,6 +126,18 @@ class ValidatorCacheTests(unittest.TestCase):
         validator = self.build({"$ref": "#/x-stash/s", "x-stash": {"s": target}})
         self.assertTrue(validator.is_valid(["a"]))
         self.assertFalse(validator.is_valid(["a", 1]))
+        # A schema both dialects reach is read in each: draft 7 reads
+        # dependencies, and 2020-12 does not.
+        validator = self.build(
+            {
+                "allOf": [{"$ref": "#/$defs/t"}, {"$ref": "#/x-stash/s"}],
+                "$defs": {"t": {"dependencies": {"a": ["b"]}}},
+                "x-stash": {"s": {**target, "allOf": [{"$ref": "#/$defs/t"}]}},
+            }
+        )
+        validator.validate({"a": 1, "b": 2})
+        with self.assertRaises(ValidationError):
+            validator.validate({"a": 1})
 
     def test_caller_mutation_does_not_change_cached_validator(self):
         schema = {"properties": {"x": {"type": "integer"}}}

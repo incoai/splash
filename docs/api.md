@@ -689,6 +689,9 @@ reference a remote document, and cannot combine `unevaluatedProperties` with
 `patternProperties`. `response_format` constrains generation and validates
 final output; it does not inject formatting instructions into the prompt.
 Clients should describe their output requirements in their own messages.
+Matching one of an answer's strings to a pattern stops after 50 ms, and all of
+its matches after ten seconds of processor time: the answer then fails with
+`output_validation_failed`, a 500, or an error event in a stream.
 
 Some keywords the output grammar does not enforce: `not`, `if`/`then`/`else`,
 `dependentSchemas`, `dependentRequired`, `dependencies`, `propertyNames`,
@@ -712,6 +715,13 @@ strictness the request asks for, as in the API it speaks:
   not enforced · request N · uniqueItems`, counted in `/status`
   `structured_output.keywords_not_enforced` and
   `splash_schema_keywords_not_enforced_total{keyword}`.
+
+Both look for these keywords only where a schema can stand. In an object that
+only a `$ref` reaches, such as one under `components`, strict mode accepts
+them, and the answer is checked there against `oneOf` as `anyOf`, not against
+`not`, `if`/`then`/`else`, `contains`, `uniqueItems`, `unevaluatedProperties`,
+`unevaluatedItems`, `$dynamicRef`, `$recursiveRef` or `disallow`, and against
+the others as the schema writes them.
 
 A strict tool's schema is never refused for such a keyword: its grammar leaves
 the keyword out, and calls are not validated.
