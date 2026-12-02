@@ -43,14 +43,14 @@ constant constexpr uint kNorms = BLOCK_RESIDUAL_MIX_MAXIMUM_NORMS;
 // What a threadgroup's phases share in threadgroup memory: a partial per
 // simdgroup of each sum (each state's squares, the query's dot with each
 // state, the output's squares), and each state's inverse RMS without weights
-// and the query's softmax weight of each state.
+constant constexpr uint kMixCachedHidden = 4096;
 struct BlockResidualMixShared {
   float partials[(2 * kStates + 1) * kMixSimdgroups];
   float inverse[kStates];
   float weights[kStates];
+  float outputs[kMixCachedHidden];
 };
 static_assert(kMixSimdgroups == 32, "a slot's partials are one a lane of a simdgroup");
-
 // A slot's total over the threadgroup's simdgroups, past the barrier after
 // their partials: a simdgroup's partial a lane, added by simd_sum, alike in
 // every simdgroup.
@@ -134,9 +134,11 @@ __attribute__((noinline)) void block_residual_mix_outputs(BlockResidualMixRow<Cu
                                                           constant BlockResidualMixParams &p, uint tid, uint lane,
                                                           uint sg, threadgroup BlockResidualMixShared &shared) {
   float squares = 0.0f;
+  const bool cache = normalized && p.hidden <= kMixCachedHidden;
   for (uint d = tid; d < p.hidden; d += kMixThreads) {
     const float o = block_residual_mix_query_output(mix, d, shared.weights, shared.inverse);
     output[d] = o;
+    if (cache) shared.outputs[d] = o;
     squares += o * o;
   }
   if (!normalized) return;
@@ -145,7 +147,10 @@ __attribute__((noinline)) void block_residual_mix_outputs(BlockResidualMixRow<Cu
   if (lane == 0) slot[sg] = squares;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float inverse = rsqrt(block_residual_mix_total(slot, lane) / p.hidden + kRmsEpsilon);
-  for (uint d = tid; d < p.hidden; d += kMixThreads) normalized[d] = bfloat(output[d] * inverse);
+  if (cache)
+    for (uint d = tid; d < p.hidden; d += kMixThreads) normalized[d] = bfloat(shared.outputs[d] * inverse);
+  else
+    for (uint d = tid; d < p.hidden; d += kMixThreads) normalized[d] = bfloat(output[d] * inverse);
 }
 
 // Phase three of block_residual_mix_norm: the query's output's inverse RMS,
@@ -158,19 +163,24 @@ __attribute__((noinline)) void block_residual_mix_norm_outputs(BlockResidualMixR
                                                                threadgroup BlockResidualMixShared &shared) {
   threadgroup float *slot = shared.partials + 2 * kStates * kMixSimdgroups;
   float squares = 0.0f;
+  const bool cache = p.hidden <= kMixCachedHidden;
   for (uint d = tid; d < p.hidden; d += kMixThreads) {
     const float o = block_residual_mix_query_output(mix, d, shared.weights, shared.inverse);
+    if (cache) shared.outputs[d] = o;
     squares += o * o;
   }
   squares = simd_sum(squares);
   if (lane == 0) slot[sg] = squares;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float inverse = rsqrt(block_residual_mix_total(slot, lane) / p.hidden + kRmsEpsilon);
-  for (uint d = tid; d < p.hidden; d += kMixThreads)
-    output[d] = bfloat((block_residual_mix_query_output(mix, d, shared.weights, shared.inverse) * inverse) *
-                       norm[d]);
+  if (cache)
+    for (uint d = tid; d < p.hidden; d += kMixThreads)
+      output[d] = bfloat((shared.outputs[d] * inverse) * norm[d]);
+  else
+    for (uint d = tid; d < p.hidden; d += kMixThreads)
+      output[d] = bfloat((block_residual_mix_query_output(mix, d, shared.weights, shared.inverse) * inverse) *
+                         norm[d]);
 }
-
 // Each query's output of each of the dispatch's mixes as fp32 rows
 // [rows][queries][hidden], mix m's into output m, and with mixes.normalized
 // each through the message gates' input normalization into normalized m: the

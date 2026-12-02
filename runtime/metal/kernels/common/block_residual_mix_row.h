@@ -10,6 +10,12 @@
 // row and query, and block_residual_mix_rows.metal, a threadgroup a row): its
 // states, the stack's planes, then the current rows, bf16 (a layer's input)
 // or fp32 (a residual inside a layer), Current, each read as fp32.
+inline float4 block_residual_mix_quad(device const bfloat *row, uint q4) {
+  return float4(reinterpret_cast<device const bfloat4 *>(row)[q4]);
+}
+inline float4 block_residual_mix_quad(device const float *row, uint q4) {
+  return reinterpret_cast<device const float4 *>(row)[q4];
+}
 template <class Current> struct BlockResidualMixRow {
   device const bfloat *stack;
   device const Current *current;
@@ -18,6 +24,10 @@ template <class Current> struct BlockResidualMixRow {
 
   float state(uint s, uint d) const {
     return s < stack_states ? float(stack[ulong(s) * plane + d]) : float(current[d]);
+  }
+  float4 state4(uint s, uint q4) const {
+    return s < stack_states ? block_residual_mix_quad(stack + ulong(s) * plane, q4)
+                            : block_residual_mix_quad(current, q4);
   }
   uint states() const { return stack_states + 1; }
 };

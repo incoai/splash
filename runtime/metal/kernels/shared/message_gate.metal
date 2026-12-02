@@ -207,11 +207,11 @@ __attribute__((noinline)) void message_gate_apply_norm(device coherent(device) f
   const uint quads = p.hidden / 4;
   device coherent(device) float4 *rows =
       reinterpret_cast<device coherent(device) float4 *>(values + ulong(first) * p.hidden);
+  device const float4 *norm_quads = reinterpret_cast<device const float4 *>(norm);
   device bfloat4 *out = reinterpret_cast<device bfloat4 *>(output + ulong(first) * p.hidden);
   for (uint q = tid; q < count * quads; q += kGateThreads) {
-    const uint r = q / quads, e = 4 * (q % quads);
-    const float4 weights = float4(norm[e], norm[e + 1], norm[e + 2], norm[e + 3]);
-    out[q] = bfloat4((rows[q] * shared.inverses[r]) * weights);
+    const uint r = q / quads, e = q % quads;
+    out[q] = bfloat4((rows[q] * shared.inverses[r]) * norm_quads[e]);
   }
 }
 
@@ -292,21 +292,22 @@ static_assert(MESSAGE_GATE_MAXIMUM_RANK == kTileStep, "a rank's values are one s
 static_assert(kTileRows * kTileStep / MESSAGE_GATE_TILE_THREADS == 8, "a thread stages a run of 8 inputs a step");
 static_assert(kTileFragments == 4, "a lane's partial squares are a float4, a fragment each");
 
-// Eight consecutive weights of a row from input k, widened to fp32: two
-// quads, zero where `inside` is false.
+// Eight consecutive weights of a row from input k, in their native type T
+// (bfloat or float): two quads, zero where `inside` is false.
+template <typename T>
 struct MessageGateEight {
-  float4 low, high;
-  float operator[](uint i) const { return i < 4 ? low[i] : high[i - 4]; }
+  vec<T, 4> low, high;
+  T operator[](uint i) const { return i < 4 ? low[i] : high[i - 4]; }
 };
-inline MessageGateEight message_gate_eight(device const float *row, uint k, bool inside) {
+inline MessageGateEight<float> message_gate_eight(device const float *row, uint k, bool inside) {
   device const float4 *quads = reinterpret_cast<device const float4 *>(row + k);
-  return inside ? MessageGateEight{quads[0], quads[1]} : MessageGateEight{float4(0.0f), float4(0.0f)};
+  return inside ? MessageGateEight<float>{quads[0], quads[1]} : MessageGateEight<float>{float4(0.0f), float4(0.0f)};
 }
-inline MessageGateEight message_gate_eight(device const bfloat *row, uint k, bool inside) {
+inline MessageGateEight<bfloat> message_gate_eight(device const bfloat *row, uint k, bool inside) {
   device const bfloat4 *quads = reinterpret_cast<device const bfloat4 *>(row + k);
-  return inside ? MessageGateEight{float4(quads[0]), float4(quads[1])} : MessageGateEight{float4(0.0f), float4(0.0f)};
+  return inside ? MessageGateEight<bfloat>{quads[0], quads[1]}
+                : MessageGateEight<bfloat>{bfloat4(bfloat(0.0f)), bfloat4(bfloat(0.0f))};
 }
-
 // What message_gate_rows' phases share: each row's and message's inverse RMS
 // (zero past the chunk's rows); the down projection's two stages of a step's
 // normalized inputs [row][kTileStride], bf16 as rounded, whose memory the rank
@@ -319,7 +320,7 @@ struct MessageGateRowsShared {
     bfloat stages[2][kTileRows * kTileStride];
     struct {
       bfloat lows[kTileRows * kTileStride];
-      float4 partials[kTileSimdgroups * 32];
+      float partials[kTileRows * kTileSimdgroups * 4];
     } gated;
   };
   float inverses[kTileRows];
@@ -375,13 +376,14 @@ inline void message_gate_rows_stage(MessageGateRun run, bool own, uint tid, thre
   out[0] = bfloat4(run.low * scale);
   out[1] = bfloat4(run.high * scale);
 }
-// A lane's 16 staged values of a fragment's row from 8 fn, widened: the first
-// 8 and the next 8.
-inline void message_gate_rows_read(threadgroup const bfloat *row, thread MessageGateEight &low,
-                                   thread MessageGateEight &high) {
+// A lane's 16 staged values of a fragment's row from 8 fn, in T (bfloat for
+// BF16 weights, widened to float for F32 weights): the first 8 and the next 8.
+template <typename T>
+inline void message_gate_rows_read(threadgroup const bfloat *row, thread MessageGateEight<T> &low,
+                                   thread MessageGateEight<T> &high) {
   threadgroup const bfloat4 *a = reinterpret_cast<threadgroup const bfloat4 *>(row);
-  low = {float4(a[0]), float4(a[1])};
-  high = {float4(a[2]), float4(a[3])};
+  low = {vec<T, 4>(a[0]), vec<T, 4>(a[1])};
+  high = {vec<T, 4>(a[2]), vec<T, 4>(a[3])};
 }
 
 // A half's chains of a lane's four fragments: each fragment's even and odd
@@ -391,16 +393,17 @@ struct MessageGateRowsChains {
 };
 // A fragment's MMAs of a step, from its row of the stage: MMA j, j = 0 to 7 in
 // order, into `even` for even j and into `odd` for odd j.
-inline void message_gate_rows_mma(threadgroup const bfloat *row, MessageGateEight b0, MessageGateEight b1,
+template <typename T>
+inline void message_gate_rows_mma(threadgroup const bfloat *row, MessageGateEight<T> b0, MessageGateEight<T> b1,
                                   thread float2 &even, thread float2 &odd) {
-  MessageGateEight low, high;
+  MessageGateEight<T> low, high;
   message_gate_rows_read(row, low, high);
+#pragma unroll
   for (uint j = 0; j < 8; j += 2) {
-    sgmatrix::mma_acc<float>(even, float2(low[j], high[j]), float2(b0[j], b1[j]));
-    sgmatrix::mma_acc<float>(odd, float2(low[j + 1], high[j + 1]), float2(b0[j + 1], b1[j + 1]));
+    sgmatrix::mma_acc<T>(even, vec<T, 2>(low[j], high[j]), vec<T, 2>(b0[j], b1[j]));
+    sgmatrix::mma_acc<T>(odd, vec<T, 2>(low[j + 1], high[j + 1]), vec<T, 2>(b0[j + 1], b1[j + 1]));
   }
 }
-
 // Phase two: the tile's rank values, the down weights' rows ([rank][2
 // hidden]) against the normalized concatenation, x's half and then the
 // message's, a step of 64 inputs at a time, simdgroup s rank values
@@ -426,8 +429,8 @@ __attribute__((noinline)) void message_gate_rows_down(device const float *x, dev
   message_gate_rows_stage(message_gate_rows_load(x, message, p, g, first, count, 0, steps, tid), true, tid,
                           shared.stages[0], shared.scales);
   // The weights load a step ahead.
-  MessageGateEight next0 = message_gate_eight(w0, 8 * l.fm, column < p.rank),
-                   next1 = message_gate_eight(w1, 8 * l.fm, column + 1 < p.rank);
+  MessageGateEight<Weight> next0 = message_gate_eight(w0, 8 * l.fm, column < p.rank),
+                           next1 = message_gate_eight(w1, 8 * l.fm, column + 1 < p.rank);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // Step `step` into its half's chains, the four fragments' in order; the next
   // step's inputs staged and its weights loaded.
@@ -435,7 +438,7 @@ __attribute__((noinline)) void message_gate_rows_down(device const float *x, dev
     const bool next = step + 1 < 2 * steps;
     const MessageGateRun ahead =
         next ? message_gate_rows_load(x, message, p, g, first, count, step + 1, steps, tid) : MessageGateRun{};
-    const MessageGateEight b0 = next0, b1 = next1;
+    const MessageGateEight<Weight> b0 = next0, b1 = next1;
     if (next) {
       next0 = message_gate_eight(w0, (step + 1) * kTileStep + 8 * l.fm, column < p.rank);
       next1 = message_gate_eight(w1, (step + 1) * kTileStep + 8 * l.fm, column + 1 < p.rank);
@@ -481,22 +484,23 @@ __attribute__((noinline)) void message_gate_rows_gated(device const float *x, de
   float squares[kTileFragments];
   for (uint f = 0; f < kTileFragments; ++f) squares[f] = 0.0f;
   // The weights load a block ahead.
-  const auto load = [&](uint block, thread MessageGateEight(&w)[4]) {
+  const auto load = [&](uint block, thread MessageGateEight<Weight>(&w)[4]) {
     const uint column = block * kTileStep + 8 * sg + l.fn;
     w[0] = message_gate_eight(forget + ulong(column) * p.rank, k, inside);
     w[1] = message_gate_eight(forget + ulong(column + 1) * p.rank, k, inside);
     w[2] = message_gate_eight(gain + ulong(column) * p.rank, k, inside);
     w[3] = message_gate_eight(gain + ulong(column + 1) * p.rank, k, inside);
   };
-  MessageGateEight next[4];
+  MessageGateEight<Weight> next[4];
   load(0, next);
   for (uint block = 0; block < blocks; ++block) {
     const uint column = block * kTileStep + 8 * sg + l.fn;
-    const MessageGateEight f0 = next[0], f1 = next[1], e0 = next[2], e1 = next[3];
+    const MessageGateEight<Weight> f0 = next[0], f1 = next[1], e0 = next[2], e1 = next[3];
     if (block + 1 < blocks) load(block + 1, next);
     // The block's x and message values of the lane's rows, read before the
     // products (a row past the chunk's reads its last).
     float2 xs[kTileFragments], ms[kTileFragments];
+#pragma unroll
     for (uint f = 0; f < kTileFragments; ++f) {
       const ulong row = first + min(8 * f + l.fm, count - 1);
       xs[f] = *reinterpret_cast<device const float2 *>(x + row * p.x_stride + p.x_columns[g] + column);
@@ -505,15 +509,18 @@ __attribute__((noinline)) void message_gate_rows_gated(device const float *x, de
     // Every fragment's MMAs run in every lane, the rows past the chunk's too:
     // a lane's row decides only its stores.
     float2 forgets[kTileFragments], gains[kTileFragments];
+#pragma unroll
     for (uint f = 0; f < kTileFragments; ++f) {
-      MessageGateEight low, high;
+      MessageGateEight<Weight> low, high;
       message_gate_rows_read(shared.gated.lows + (8 * f + l.fm) * kTileStride + 8 * l.fn, low, high);
       forgets[f] = gains[f] = float2(0.0f);
+#pragma unroll
       for (uint j = 0; j < 8; ++j) {
-        sgmatrix::mma_acc<float>(forgets[f], float2(low[j], high[j]), float2(f0[j], f1[j]));
-        sgmatrix::mma_acc<float>(gains[f], float2(low[j], high[j]), float2(e0[j], e1[j]));
+        sgmatrix::mma_acc<Weight>(forgets[f], vec<Weight, 2>(low[j], high[j]), vec<Weight, 2>(f0[j], f1[j]));
+        sgmatrix::mma_acc<Weight>(gains[f], vec<Weight, 2>(low[j], high[j]), vec<Weight, 2>(e0[j], e1[j]));
       }
     }
+#pragma unroll
     for (uint f = 0; f < kTileFragments; ++f) {
       const uint r = 8 * f + l.fm;
       if (r < count) {
@@ -528,7 +535,9 @@ __attribute__((noinline)) void message_gate_rows_gated(device const float *x, de
       }
     }
   }
-  shared.gated.partials[sg * 32 + lane] = float4(squares[0], squares[1], squares[2], squares[3]);
+#pragma unroll
+  for (uint f = 0; f < kTileFragments; ++f)
+    shared.gated.partials[(8 * f + l.fm) * (kTileSimdgroups * 4) + sg * 4 + l.fn / 2] = squares[f];
 }
 
 // Phase four: each row's squares, by a thread a row over the simdgroups and
@@ -540,21 +549,20 @@ __attribute__((noinline)) void message_gate_rows_norm(device const float *gated,
                                                       threadgroup MessageGateRowsShared &shared) {
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
   if (tid < count) {
-    const uint f = tid / 8, fm = tid % 8;
+    threadgroup const float *row_partials = shared.gated.partials + tid * (kTileSimdgroups * 4);
     float total = 0.0f;
-    for (uint s = 0; s < kTileSimdgroups; ++s)
-      for (uint lane = 0; lane < 32; ++lane)
-        if (sgmatrix::lane_map(lane).fm == fm) total += shared.gated.partials[s * 32 + lane][f];
+#pragma unroll
+    for (uint i = 0; i < kTileSimdgroups * 4; ++i) total += row_partials[i];
     shared.inverses[tid] = rsqrt(total / p.hidden + kRmsEpsilon);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint quads = p.hidden / 4;
   device const float4 *rows = reinterpret_cast<device const float4 *>(gated + ulong(first) * p.hidden);
+  device const float4 *norm_quads = reinterpret_cast<device const float4 *>(norm);
   device bfloat4 *out = reinterpret_cast<device bfloat4 *>(output + ulong(first) * p.hidden);
   for (uint q = tid; q < count * quads; q += MESSAGE_GATE_TILE_THREADS) {
-    const uint r = q / quads, e = 4 * (q % quads);
-    const float4 weights = float4(norm[e], norm[e + 1], norm[e + 2], norm[e + 3]);
-    out[q] = bfloat4((rows[q] * shared.inverses[r]) * weights);
+    const uint r = q / quads, e = q % quads;
+    out[q] = bfloat4((rows[q] * shared.inverses[r]) * norm_quads[e]);
   }
 }
 
