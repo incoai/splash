@@ -125,9 +125,13 @@ for old in "$APP"/splash-*-arm64-macos*; do
 done
 exit 0
 INSTALL
-# Use the validated bundled Python, so the installer needs no system Python.
-# The descriptor survives exec and protects every switch, replacement and prune.
-PYTHONDONTWRITEBYTECODE=1 "$candidate/python/bin/python3" - \
+# Use the validated bundled Python, so the installer needs no system Python,
+# isolated (-I): a program read from stdin has the working directory, wherever
+# the tester runs the installer, first on sys.path, and a pathlib.py there
+# would run here in place of the standard library's, with the token at hand.
+# -B for PYTHONDONTWRITEBYTECODE, which -I ignores. The descriptor survives
+# exec and protects every switch, replacement and prune.
+"$candidate/python/bin/python3" -I -B - \
     "$APP/../runtime/serve.lock" "$work/apply.sh" "$APP" "$name" "$candidate" "$wrapper" <<'PYTHON'
 import fcntl
 import os
