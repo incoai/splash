@@ -59,8 +59,9 @@ Completions, text completions, Responses and Messages share these fields:
   is never promoted, so long `background` runs leave newer `background`
   requests their turn. A promoted request still yields memory and its lane as
   its own priority: a start of a higher one that the lanes or memory cannot
-  hold beside it suspends it, and the promoted request, waiting for a lane or
-  memory itself, holds no such start back. So while requests of a higher
+  hold beside it suspends it, and the promoted request, waiting for a lane
+  itself, holds no such start back; refused memory, it can keep one waiting
+  until it starts or its wait for memory ends. So while requests of a higher
   priority take every lane, or memory a lower one needs, it waits as long as
   they do.
 - `timeout`: the seconds a request may take from its arrival; it can only
