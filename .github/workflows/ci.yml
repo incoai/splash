@@ -1,7 +1,10 @@
 name: Splash runtime CI
 
 on:
+  # A draft pull request runs no job: its CI starts when it is marked ready
+  # for review, and again on each push after that.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
@@ -32,6 +35,7 @@ permissions:
 jobs:
   engine-check:
     name: Production, CPU runtime, native builds and the app
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: blacksmith-6vcpu-macos-27
     timeout-minutes: 30
     steps:
@@ -50,6 +54,7 @@ jobs:
 
   sanitizers:
     name: Native sanitizers
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: blacksmith-6vcpu-macos-27
     # From a fresh checkout, make test-sanitizers took 56 minutes on an M5
     # Pro at nice 15 with a load of 4 to 7 (11-05): 12 to build, 32 in
@@ -63,6 +68,7 @@ jobs:
 
   python-compatibility:
     name: Python compatibility ${{ matrix.python-version }}
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: blacksmith-6vcpu-macos-27
     timeout-minutes: 20
     strategy:
