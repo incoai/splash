@@ -1033,6 +1033,9 @@ class GgufMetadataTests(unittest.TestCase):
         self.assertEqual((record["vision_format"], warnings), ("none", ""))
         self.assertIn("vision_unavailable", record)
         self.assertIn("vision disabled (the GGUF repository has no", output)
+        # The GGUF it chose is named once, though its tower was refused.
+        selected = f"Selected model-Q4_K_M.gguf from {GGUF_REPO}."
+        self.assertEqual(output.count(selected), 1)
         pinned = selection(
             self.root, GGUF_REPO + ":Q4_K_M", language_only=False, revision="a" * 40
         )

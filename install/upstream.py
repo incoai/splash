@@ -442,7 +442,9 @@ def with_text_fallback(inspect, language_only):
         if language_only:
             raise
         refusal = error
-    # Its text configuration passed before its tower was refused.
+    # Its text configuration passed before its tower was refused, and the
+    # first inspection named any GGUF it chose (_gguf_target): the second
+    # says nothing.
     with contextlib.redirect_stdout(io.StringIO()):
         text = inspect(True)
     if not text.family.text_fallback:
@@ -502,11 +504,10 @@ def _gguf_target(repo, variant, language_only, scratch):
             f"whose name ends in {ending}.",
             flush=True,
         )
-    target = gguf_target(
+    print(f"Selected {name} from {repo.name}.", flush=True)
+    return gguf_target(
         repo, names, scratch, projector=None if language_only else select_vision
     )
-    print(f"Selected {name} from {repo.name}.", flush=True)
-    return target
 
 
 def gguf_target(repo, names, scratch, *, projector=None):
