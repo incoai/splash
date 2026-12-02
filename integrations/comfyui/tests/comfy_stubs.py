@@ -171,6 +171,14 @@ class ProgressBar:
         self.updates.append((self.current, rest[1] if len(rest) > 1 else None))
 
 
+def _torch_stub():
+    """torch as nodes.py uses it, for a test environment without torch:
+    from_numpy hands the array back."""
+    torch = types.ModuleType("torch")
+    torch.from_numpy = lambda array: array
+    return torch
+
+
 class _PromptServer:
     def __init__(self):
         self.texts = []
@@ -204,9 +212,15 @@ def install():
         "comfy_api.latest": latest,
         "server": server,
     })
+    try:
+        import torch  # noqa: F401  (ComfyUI's own; the real one is used when installed)
+    except ImportError:
+        sys.modules["torch"] = _torch_stub()
     return model_management, utils, server.PromptServer.instance
 
 
 def uninstall():
     for name in STUBBED:
         sys.modules.pop(name, None)
+    if getattr(sys.modules.get("torch"), "__file__", None) is None:
+        sys.modules.pop("torch", None)
