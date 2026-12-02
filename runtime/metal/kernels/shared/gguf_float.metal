@@ -195,11 +195,12 @@ GGUF_FLOAT_KERNEL(gguf_float_bf16_f32, bfloat, float)
 // GGUF_FLOAT_FEW_SPLITS K parts, a simdgroup each, so that the few steps of a part are the dispatch's latency. Grid
 // (the projections' output_size / 8 summed, ceil(rows / 8)), 32 GGUF_FLOAT_FEW_SPLITS threads.
 #define GGUF_FLOAT_FEW_KERNEL(Name, W, T)                                                                      \
-  kernel void Name(device const bfloat *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],      \
-                   device T *output0 [[buffer(2)]], device const uchar *weights1 [[buffer(3)]],               \
-                   device T *output1 [[buffer(4)]], constant GgufFloatParams &p [[buffer(5)]],                \
-                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],     \
-                   uint lane [[thread_index_in_simdgroup]]) {                                                 \
+  [[max_total_threads_per_threadgroup(32 * GGUF_FLOAT_FEW_SPLITS)]] kernel void Name(                          \
+      device const bfloat *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],                    \
+      device T *output0 [[buffer(2)]], device const uchar *weights1 [[buffer(3)]],                             \
+      device T *output1 [[buffer(4)]], constant GgufFloatParams &p [[buffer(5)]],                              \
+      uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                   \
+      uint lane [[thread_index_in_simdgroup]]) {                                                               \
     threadgroup float2 parts[GGUF_FLOAT_FEW_SPLITS * 32];                                                      \
     gguf_float::project<W, T, 1, GGUF_FLOAT_FEW_SPLITS>(                                                       \
         input, float_projection(p, tg.x, 8, weights0, output0, weights1, output1), p, tg.y, sg, lane, parts); \

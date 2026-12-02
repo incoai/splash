@@ -1524,12 +1524,12 @@ weight's rounding, so the update stays a second, low-rank product.
 
 Every path first writes `t = A x` of the plan's input, one dispatch for all the tensors of a
 projection or of a gate/up pair (`lora::addDown`): a decode step's few rows on a kernel that runs one
-fragment of rows a threadgroup, a chunk's on the float projection. The staged decode tile then adds
-`B t` to its own sums as further steps of its accumulation, B staged as a step's weights are
-(`gguf_decode_lora_*`), so the tile's store and epilogue are the plain tile's and an update of zeros
-changes no bit; a decode step of more than 64 rows adds it in each of the tile's two row groups, its
-gate plan and its up plan each with their own. A plan on any other tile, a chunk's int8 prefill tile and a
-decode step's column or matrix tile among them, writes its sums as
+fragment of rows a threadgroup, a chunk's on the float projection. The staged and matrix decode tiles
+then add `B t` to their own sums before rounding or epilogues (`gguf_decode_lora_*`,
+`gguf_matrix_lora_*`, `gguf_matrix_fused_lora_*`), so the tile's store and epilogue are the plain
+tile's and an update of zeros changes no bit; a decode step of more than 64 rows adds it in each of
+the tile's two row groups, its gate plan and its up plan each with their own. A plan on any other
+tile, a chunk's int8 prefill tile and a decode step's column tile among them, writes its sums as
 without the update, and a tile kernel after it adds `B t` by the same matmul where the value that
 depends on the sum is rounded (`lora_tile`, `lora_swiglu_tile`): a residual plan's sums go to the
 scratch and take the residual with the update; a gate and an up are multiplied with theirs; and rows

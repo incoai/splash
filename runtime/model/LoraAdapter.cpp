@@ -47,13 +47,17 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
     if (!isA && !name.ends_with(kB)) throw WeightStoreError("LoRA adapter tensor is not a module's A or B: " + std::string(name));
     const std::string_view stem = name.substr(0, name.size() - kA.size());
     const size_t layers = stem.rfind("layers.");
-    const size_t dot = layers == std::string_view::npos ? layers : stem.find('.', layers + 7);
+    const bool layerBoundary = layers != std::string_view::npos && (layers == 0 || stem[layers - 1] == '.');
+    const size_t dot = layerBoundary ? stem.find('.', layers + 7) : std::string_view::npos;
     uint32_t layer = 0;
     const auto module = dot == std::string_view::npos
                             ? kModuleNames.end()
                             : std::find(kModuleNames.begin(), kModuleNames.end(), stem.substr(dot + 1));
-    if (module == kModuleNames.end() ||
-        std::from_chars(stem.data() + layers + 7, stem.data() + dot, layer).ptr != stem.data() + dot)
+    const auto parsed =
+        dot == std::string_view::npos
+            ? std::from_chars_result{nullptr, std::errc::invalid_argument}
+            : std::from_chars(stem.data() + layers + 7, stem.data() + dot, layer);
+    if (module == kModuleNames.end() || parsed.ec != std::errc{} || parsed.ptr != stem.data() + dot)
       throw WeightStoreError("LoRA adapter tensor names no module Splash applies (" +
                              std::string(kModuleNames.front()) + " ... " + std::string(kModuleNames.back()) +
                              " of a layer): " + std::string(name));
@@ -62,7 +66,11 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
         (tensor.dtype != "F32" && tensor.dtype != "F16" && tensor.dtype != "BF16"))
       throw WeightStoreError("LoRA adapter tensor is not a float matrix of the adapter's rank: " + std::string(name));
     ModuleTensors &tensors = modules[{layer, static_cast<uint32_t>(module - kModuleNames.begin())}];
-    (isA ? tensors.a : tensors.b) = &tensor;
+    const SourceTensor *&slot = isA ? tensors.a : tensors.b;
+    if (slot)
+      throw WeightStoreError("LoRA adapter holds duplicate " + std::string(isA ? "A" : "B") + " tensor for layer " +
+                             std::to_string(layer) + " " + std::string(*module));
+    slot = &tensor;
   }
   for (const auto &[key, tensors] : modules)
     if (!tensors.a || !tensors.b)
@@ -108,10 +116,15 @@ std::vector<float> values(const SourceTensor &tensor) {
   return result;
 }
 
-// bf16, rounded to nearest even.
+// bf16, rounded to nearest even; finite values that round past the largest
+// finite bf16 saturate instead of becoming infinities.
 uint16_t bf16(float value) {
+  if (!std::isfinite(value))
+    throw WeightStoreError("LoRA adapter scaled value overflowed float range");
   const uint32_t bits = std::bit_cast<uint32_t>(value);
-  return static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+  const uint32_t rounded = (bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16;
+  if ((rounded & 0x7FFFu) >= 0x7F80u) return static_cast<uint16_t>((bits >> 16 & 0x8000u) | 0x7F7Fu);
+  return static_cast<uint16_t>(rounded);
 }
 
 } // namespace
@@ -183,18 +196,25 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
       std::vector<float> a = values(*module.tensors.a), b = values(*module.tensors.b);
       // B takes the adapter's scale and a power of two off A's side that
       // puts its largest value in [0.5, 1), where a tile stages it as a half.
-      float peak = 0.0f;
-      for (const float value : b) peak = std::max(peak, std::abs(value * layout.scale));
+      // Compute scaling in double and clamp the exponent so subnormal weights
+      // or extreme scales never produce infinities (0 * inf = NaN).
+      double peak = 0.0;
+      for (const float value : b) peak = std::max(peak, std::abs(double(value) * double(layout.scale)));
       int exponent = 0;
-      if (peak > 0.0f) static_cast<void>(std::frexp(peak, &exponent));
-      const float bScale = std::ldexp(layout.scale, -exponent), aScale = std::ldexp(1.0f, exponent);
+      if (peak > 0.0) {
+        static_cast<void>(std::frexp(peak, &exponent));
+        exponent = std::clamp(exponent, -120, 120);
+      }
+      const double bScale = std::ldexp(double(layout.scale), -exponent), aScale = std::ldexp(1.0, exponent);
       auto *aRows = reinterpret_cast<uint16_t *>(base + aOffset + slot * aBytes);
-      for (uint64_t i = 0; i < uint64_t{layout.rank} * inputSize; ++i) aRows[i] = bf16(a[i] * aScale);
+      for (uint64_t i = 0; i < uint64_t{layout.rank} * inputSize; ++i)
+        aRows[i] = bf16(static_cast<float>(double(a[i]) * aScale));
       const metal::MetalBuffer bView = take(uint64_t{outputSize} * rank * sizeof(uint16_t));
       auto *bRows = static_cast<uint16_t *>(bView.contents());
       for (uint32_t row = 0; row < outputSize; ++row)
         for (uint32_t j = 0; j < layout.rank; ++j)
-          bRows[uint64_t{row} * rank + j] = bf16(b[uint64_t{row} * layout.rank + j] * bScale);
+          bRows[uint64_t{row} * rank + j] =
+              bf16(static_cast<float>(double(b[uint64_t{row} * layout.rank + j]) * bScale));
       update.segments[module.segment] = {bView, slot};
     }
     update.a = ops::QuantizedSegment::rows(GGUF_FMT_BF16, slots * rank, inputSize,

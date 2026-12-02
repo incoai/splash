@@ -34,6 +34,18 @@ struct GgufDecodeFusedLoraParams {
 };
 static_assert(sizeof(GgufDecodeFusedLoraParams) == 76, "GGUF fused LoRA decode parameters are 76 bytes on both sides");
 
+// The matrix decode tile with fused LoRA updates (kernels/decode/linear_gguf_matrix.metal).
+struct GgufMatrixLoraParams {
+  GgufColumnParams base;
+  GgufLora lora;
+};
+static_assert(sizeof(GgufMatrixLoraParams) == 48, "GGUF matrix LoRA parameters are 48 bytes on both sides");
+struct GgufMatrixFusedLoraParams {
+  GgufColumnFusedParams base;
+  GgufLora lora;
+};
+static_assert(sizeof(GgufMatrixFusedLoraParams) == 76, "GGUF fused matrix LoRA parameters are 76 bytes on both sides");
+
 // A chunk's tile kernels (lora_tile, lora_swiglu_tile), which add B t to
 // the sums a plan without the update wrote: rows of row_stride values, the
 // update's segment from `column`. lora_tile takes one correction and its
