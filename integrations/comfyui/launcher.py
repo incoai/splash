@@ -5,7 +5,9 @@ there, it starts `splash serve --model MiniMaxAI/MiniMax-H3:<variant>
 --offline --port <port>` in a session of its own and waits for /ready. That
 server serves every variant of the model installed when it started, the one
 named first (videos.hold_variants, server/videos.py), so a node that finds
-it ready uses it whatever variant it was started with. The server is left
+it ready uses it whatever variant it was started with. The image node's
+server is started the same way with `--model MiniMaxAI/MiniMax-H3-Image`
+(docs/image.md), on the image node's own port. The server is left
 running afterwards: it is never stopped from here, also not when ComfyUI
 exits, and servers on other ports are neither looked at nor stopped. No
 ComfyUI imports.
@@ -42,10 +44,12 @@ def model_ref(variant: str = DEFAULT_VARIANT) -> str:
     return f"{MODEL}:{variant}"
 
 
-def setup_help(variant: str = DEFAULT_VARIANT) -> str:
+def setup_help(variant: str = DEFAULT_VARIANT, model: Optional[str] = None) -> str:
+    """`model`, when given, is the whole `--model` value and `variant` is
+    not used."""
     return (
         "Set up Splash once: `brew install incoai/tap/splash`, then run once in a "
-        f"terminal `splash install {model_ref(variant)}` (it downloads and converts "
+        f"terminal `splash install {model or model_ref(variant)}` (it downloads and converts "
         "the weights and shows the weights license)."
     )
 
@@ -79,8 +83,8 @@ def find_splash() -> Optional[str]:
     return None
 
 
-def serve_argv(binary: str, port: int, variant: str) -> list[str]:
-    return [binary, "serve", "--model", model_ref(variant), "--offline", "--port", str(port)]
+def serve_argv(binary: str, port: int, variant: str, model: Optional[str] = None) -> list[str]:
+    return [binary, "serve", "--model", model or model_ref(variant), "--offline", "--port", str(port)]
 
 
 def _tail(path: Path, lines: int = LOG_TAIL_LINES) -> str:
@@ -99,7 +103,8 @@ async def _acquire(lock: threading.Lock, is_interrupted):
 
 
 async def _wait_ready(
-    base_url, api_key, timeout, is_interrupted, on_status, process=None, log_path=None, variant=DEFAULT_VARIANT
+    base_url, api_key, timeout, is_interrupted, on_status, process=None, log_path=None, variant=DEFAULT_VARIANT,
+    model=None,
 ):
     started = time.monotonic()
     while True:
@@ -110,7 +115,7 @@ async def _wait_ready(
             raise SplashError(
                 "splash_exited",
                 f"`splash serve` exited with status {process.returncode} before it was "
-                f"ready. Last lines of {log_path}:\n{_tail(log_path)}\n{setup_help(variant)}",
+                f"ready. Last lines of {log_path}:\n{_tail(log_path)}\n{setup_help(variant, model)}",
             )
         elapsed = time.monotonic() - started
         if elapsed > timeout:
@@ -136,9 +141,11 @@ async def ensure_server(
     on_status: Optional[Callable[[str], None]] = None,
     log_dir: Optional[str] = None,
     ready_timeout: float = READY_TIMEOUT,
+    model: Optional[str] = None,
 ) -> Optional[subprocess.Popen]:
     """Make sure a Splash server answers at base_url; if one is started here,
-    it is started with `variant`. A ready server is used as it is.
+    it is started with `variant`, or with `model` as the whole `--model`
+    value when that is given (the image model). A ready server is used as it is.
     Returns the process spawned here, or None when none was. A remote
     base_url is left alone (the client reports it if unreachable)."""
     if not is_local(base_url):
@@ -152,7 +159,7 @@ async def ensure_server(
     if not auto_start:
         raise SplashError(
             "unreachable",
-            f"no Splash server at {base_url} and auto_start is off. {setup_help(variant)}",
+            f"no Splash server at {base_url} and auto_start is off. {setup_help(variant, model)}",
         )
     await _acquire(_spawn_lock, is_interrupted)
     try:
@@ -167,13 +174,13 @@ async def ensure_server(
             raise SplashError(
                 "splash_not_found",
                 f"no Splash server at {base_url} and the `splash` command was not found. "
-                f"{setup_help(variant)}",
+                f"{setup_help(variant, model)}",
             )
         log_path = Path(log_dir or tempfile.gettempdir()) / LOG_NAME
         log_path.parent.mkdir(parents=True, exist_ok=True)
         if on_status is not None:
             on_status("Starting Splash…")
-        argv = serve_argv(binary, port_of(base_url), variant)
+        argv = serve_argv(binary, port_of(base_url), variant, model)
         with open(log_path, "ab") as log:
             log.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} comfyui-splash starts: "
                       f"{' '.join(argv)}\n".encode())
@@ -187,7 +194,7 @@ async def ensure_server(
             )
         SPAWNED.append(process)
         await _wait_ready(
-            base_url, api_key, ready_timeout, is_interrupted, on_status, process, log_path, variant
+            base_url, api_key, ready_timeout, is_interrupted, on_status, process, log_path, variant, model
         )
         return process
     finally:
