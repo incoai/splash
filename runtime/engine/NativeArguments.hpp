@@ -100,8 +100,13 @@ struct NativeArguments final {
   std::optional<ops::Int8Activations> int8Activations;
   // --weights original|auto: whether the target's 16-bit projections load as
   // Q8_0 or as their files store them (RuntimeResourcesConfig::weights).
-  model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
-};
+  model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;  // --steer-path FILE: a GLP control vector applied at every layer's
+  // post-layer residual stream (model/GlpVector.hpp), or WEIGHTLESS_STEER_PATH
+  // when the flag is absent; empty for none.
+  std::filesystem::path steerPath;
+  // --steer-alpha ALPHA: the projection strength, over the file's
+  // glp.alpha_default, or WEIGHTLESS_STEER_ALPHA when the flag is absent.
+  std::optional<float> steerAlpha;};
 
 // Reads `serve-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto
 // [MAX_CACHE_DISK_BYTES] [--name value]...`, whose command main has matched,
