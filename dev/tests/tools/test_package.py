@@ -530,10 +530,14 @@ class InstallerTests(unittest.TestCase):
         (release / "python/bin").mkdir(parents=True)
         (release / "install").mkdir()
         (release / "release.json").write_text(f'{{"version": "{version}"}}\n')
+        # The program the installer pipes in (-) runs in this Python, with
+        # the flags it is given; any other run stands for launcher.py --help.
         interpreter = release / "python/bin/python3"
         interpreter.write_text(
             "#!/bin/sh\n"
-            f'if [ "$1" = - ]; then exec {shlex.quote(sys.executable)} "$@"; fi\n'
+            "for argument; do\n"
+            f'    [ "$argument" = - ] && exec {shlex.quote(sys.executable)} "$@"\n'
+            "done\n"
             f"exit {help_status}\n"
         )
         interpreter.chmod(0o755)
@@ -559,9 +563,10 @@ class InstallerTests(unittest.TestCase):
         )
         (self.releases / "latest").write_text(f"{version}\n")
 
-    def install(self):
+    def install(self, cwd=None):
         return subprocess.run(
             ["/bin/sh", str(package.ROOT / "dev/tools/install.sh")],
+            cwd=cwd,
             env={
                 "PATH": str(self.root / "commands") + os.pathsep + os.environ["PATH"],
                 "HOME": str(self.root / "home"),
@@ -698,6 +703,18 @@ class InstallerTests(unittest.TestCase):
         with lock.open("a+") as descriptor:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertFalse(old.exists())
+
+    def test_the_lock_program_imports_nothing_from_the_working_directory(self):
+        # Testers run the installer wherever their shell is. A pathlib.py
+        # there, taken for the standard library's, would run with the token
+        # and could end the program before it installs anything.
+        self.publish("1.0")
+        folder = self.root / "downloads"
+        folder.mkdir()
+        (folder / "pathlib.py").write_text("raise SystemExit(0)\n")
+        result = self.install(cwd=folder)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.current(), "splash-1.0-arm64-macos26")
 
     def test_older_release_without_completions_does_not_print_a_broken_source_command(
         self,
