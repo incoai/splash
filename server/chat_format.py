@@ -357,12 +357,14 @@ FLINT = ChatFormat(
 # Inkling 2's (Inkling2Loop.hpp), as its template and its tokenizer_config's
 # response_template lay a turn out: the model opens each of its messages
 # itself, <|message_model|> then a content kind, its text and
-# <|end_message|>, every tag a special token; reasoning (<|content_thinking|>)
-# may come again after text, the answer's text is <|content_text|>, and a
-# tool error or a text-invoked tool's text is the answer's too, and a call is
-# INKLING2_JSON. A turn ends with <|content_model_end_sampling|>, its EOS. The
-# template tells the model the request's effort in a system message (none
-# renders 0).
+# <|end_message|>, every tag a special token, and may name a message between
+# its opening and its kind, as the template names a tool's, which the
+# response_template reads past whatever the kind; reasoning
+# (<|content_thinking|>) may come again after text, the answer's text is
+# <|content_text|>, and a tool error or a text-invoked tool's text is the
+# answer's too, and a call is INKLING2_JSON. A turn ends with
+# <|content_model_end_sampling|>, its EOS. The template tells the model the
+# request's effort in a system message (none renders 0).
 INKLING2 = ChatFormat(
     stop_tokens=("<|content_model_end_sampling|>",),
     think_open="<|message_model|><|content_thinking|>",

@@ -1213,6 +1213,38 @@ class InklingReadingTests(unittest.TestCase):
                         split(text, size, INKLING2, tool_calls=False)[:2], expected
                     )
 
+    def test_a_message_is_the_block_its_kind_opens_whatever_its_name(self):
+        # The model may name its message between <|message_model|> and its
+        # kind, as the vendor's response_template reads it: text without "<",
+        # here as long as a tool's name at most. The name is dropped with the
+        # frame its kind completes; a longer one begins a call, which the
+        # splitter leaves as it is written.
+        def named(name, kind, text):
+            return MODEL + name + kind + text + END
+
+        longest = "w" * tool_schema.MAX_NAME_LENGTH
+        longer = named(longest + "w", THINKING, "Plan.")
+        for text, expected in (
+            (
+                named("weather", THINKING, "Plan.") + block(TEXT, "Answer"),
+                ("Plan.", "Answer"),
+            ),
+            (
+                named(" ", THINKING, "Plan.") + named("assistant", TEXT, "Answer"),
+                ("Plan.", "Answer"),
+            ),
+            (named("ls", "<|content_tool_error|>", "No file."), ("", "No file.")),
+            (named("py", "<|content_invoke_tool_text|>", "print(1)"), ("", "print(1)")),
+            (named(longest, THINKING, "Plan."), ("Plan.", "")),
+            (longer, ("", longer)),
+        ):
+            for tool_calls, size in product((False, True), range(1, len(text) + 2)):
+                with self.subTest(text=text, tool_calls=tool_calls, size=size):
+                    self.assertEqual(
+                        split(text, size, INKLING2, tool_calls=tool_calls)[:2],
+                        expected,
+                    )
+
     def test_reasoning_after_text_is_its_own_part_in_order(self):
         splitter = model_output.ReasoningSplitter(False, False, INKLING2)
         text = block(TEXT, "b") + block(THINKING, "c") + block(TEXT, "d")
@@ -1229,16 +1261,23 @@ class InklingReadingTests(unittest.TestCase):
         )
 
     def test_reasoning_tokens_are_those_inside_its_blocks(self):
-        model, thinking, text, end = 200001, 200008, 200004, 200010
+        model, thinking, text, end, name = 200001, 200008, 200004, 200010, 4
+        texts = {model: MODEL, thinking: THINKING, text: TEXT, end: END}
+        texts |= {1: "a", 2: "b", 3: "c", name: "weather"}
         for token_ids, expected in (
             ([model, thinking, 1, 2, end, model, text, 3, end], 2),
             ([model, text, 3, end, model, thinking, 1, end, model, thinking, 2], 2),
             ([model, text, 1, 2, end], 0),
+            ([model, name, thinking, 1, 2, end, model, name, text, 3, end], 2),
             ([], 0),
         ):
             with self.subTest(token_ids=token_ids):
                 streamer = backend_api.CallbackStreamer(
-                    SimpleNamespace(backend_tokenizer=None), lambda *_: None
+                    SimpleNamespace(
+                        backend_tokenizer=None,
+                        decode=lambda ids: "".join(texts[token] for token in ids),
+                    ),
+                    lambda *_: None,
                 )
                 streamer.token_ids = token_ids
                 self.assertEqual(

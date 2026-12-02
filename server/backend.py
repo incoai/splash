@@ -22,7 +22,7 @@ from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
 from .latency import RequestLatency
 from .metrics import metrics_dict
 from .output import StopSearch, mark_spelled_tags
-from .tool_schema import ToolPolicy
+from .tool_schema import MAX_NAME_LENGTH, ToolPolicy
 
 # Engine outcomes whose message the engine words from its own limits and
 # counts, never from a request: the console prints it beside the code, and
@@ -436,7 +436,9 @@ class CallbackStreamer:
         (chat_format.think_start_ids), to its close or, where a call may
         follow and a call's opening ends the reasoning, a call's opening;
         where the format's reasoning returns after text, those inside each
-        of its reasoning blocks; none for a request without a chat format."""
+        of its reasoning blocks, whose opening the model may split with the
+        name of its message (Inkling 2's: its message token, a name, then
+        the thinking kind); none for a request without a chat format."""
         if chat_format is None:
             return 0
         opening = chat_format.think_start_ids
@@ -447,12 +449,12 @@ class CallbackStreamer:
                     inside = self.token_ids[index] != chat_format.think_end_id
                     count += inside
                     index += 1
-                elif (
-                    opening
-                    and tuple(self.token_ids[index : index + len(opening)]) == opening
-                ):
-                    inside = True
-                    index += len(opening)
+                elif opening and self.token_ids[index] == opening[0]:
+                    index = self._name_end(index + 1)
+                    kind = opening[1:]
+                    if tuple(self.token_ids[index : index + len(kind)]) == kind:
+                        inside = True
+                        index += len(kind)
                 else:
                     index += 1
             return count
@@ -472,6 +474,17 @@ class CallbackStreamer:
             ):
                 return index - start
         return len(self.token_ids) - start
+
+    def _name_end(self, index):
+        """Where the name of a message that may begin at `index` ends, as
+        ReasoningSplitter reads one: at the first token whose text takes it
+        to a "<" or past MAX_NAME_LENGTH characters, decoded from as few
+        tokens as decide it."""
+        for end in range(index, len(self.token_ids)):
+            text = self.tokenizer.decode(self.token_ids[index : end + 1])
+            if "<" in text or len(text) > MAX_NAME_LENGTH:
+                return end
+        return len(self.token_ids)
 
     def _opens_call(self, index, call_open):
         """Whether the text from the call-open token at `index` on begins

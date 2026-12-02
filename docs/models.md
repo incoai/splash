@@ -1322,9 +1322,11 @@ format of the family its installation found, which the assembly records:
   `<|developer|>` stop.
 - Inkling 2's (`INKLING2`): the template appends no generation prompt, and the
   model opens each of its messages itself, `<|message_model|>`, a content kind
-  and its text, closed by `<|end_message|>`: reasoning in
-  `<|content_thinking|>` blocks, which may come again after text, the answer in
-  `<|content_text|>` blocks (a `<|content_tool_error|>` or
+  and its text, closed by `<|end_message|>`; it may name a message before its
+  kind, `<|message_model|>NAME<|content_thinking|>`, and the kind decides the
+  block whatever the name, as the vendor's `response_template` reads it:
+  reasoning in `<|content_thinking|>` blocks, which may come again after text,
+  the answer in `<|content_text|>` blocks (a `<|content_tool_error|>` or
   `<|content_invoke_tool_text|>` block is the answer's too), every tag a
   special token; calls are a JSON object in the model's message named for the
   function (`INKLING2_JSON`),

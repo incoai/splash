@@ -349,6 +349,54 @@ class RejectedCallTests(unittest.TestCase):
                     self.assertEqual(called_names(path, payload, stream), ["weather"])
                     self.assertIn(end, ("tool_calls", "tool_use", "completed"))
 
+    def test_inkling_s_named_message_is_the_block_its_kind_opens(self):
+        # The model may name its message before the kind, as its template
+        # names a tool's: named reasoning and text are reasoning and text, as
+        # the vendor's response_template reads them, not a call whose
+        # arguments are no object, returned as its tags and counted.
+        written = (
+            MODEL
+            + "weather"
+            + THINKING
+            + "Look it up."
+            + END
+            + MODEL
+            + " "
+            + TEXT
+            + "Sunny."
+            + END
+            + MODEL
+            + "weather"
+            + JSON_CALL
+            + '{"name":"weather","args":{"city":"Paris"}}'
+            + END
+        )
+        for path in PATHS:
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    harness = InklingHarness(self, written)
+                    status, _, payload = harness.request(path, stream)
+                    self.assertEqual(status, 200, payload)
+                    items, _ = output(path, payload, stream)
+                    self.assertEqual(
+                        items,
+                        [
+                            ("reasoning", "Look it up."),
+                            ("text", "Sunny."),
+                            ("call", '{"city":"Paris"}'),
+                        ],
+                    )
+                    status = harness.harness.app.status()
+                    self.assertEqual(
+                        status["tool_calls"]["rejected"]["invalid_arguments"], 0
+                    )
+                    if path == PATHS[0] and not stream:
+                        usage = json.loads(payload)["usage"]
+                        self.assertEqual(
+                            usage["completion_tokens_details"]["reasoning_tokens"],
+                            len("Look it up."),
+                        )
+
     def test_a_call_named_as_no_tool_could_be_is_its_text_in_every_dialect(self):
         # A name a tool could not be declared under is no name, whether a
         # header or Inkling's object gives it: its call is the text the model
