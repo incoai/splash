@@ -1303,11 +1303,13 @@ def normalize_response_format(value):
     other is best effort, as OpenAI's strict false: the grammar enforces what
     it can, and the answer is checked against that alone
     (BestEffortValidator)."""
-    if value in (None, {"type": "text"}):
+    if value is None:
         return None, None
     if not isinstance(value, dict):
         raise APIError(400, "response_format must be an object")
     kind = value.get("type")
+    if kind == "text":
+        return None, None
     if kind == "json_object":
         schema = {"type": "object"}
     elif kind == "json_schema":

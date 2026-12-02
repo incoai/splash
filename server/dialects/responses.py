@@ -9,7 +9,7 @@ from functools import partial
 
 from .. import json_codec, request_fields
 from .. import protocol as wire
-from ..chat_messages import image_part, media_content
+from ..chat_messages import field_value, image_part, media_content
 from ..errors import APIError
 from ..lru import LRUCache
 from ..metrics import timings_dict
@@ -251,7 +251,7 @@ def normalize_input(instructions, items):
     for item in items:
         if not isinstance(item, dict):
             raise APIError(400, "each input item must be an object")
-        kind = item.get("type", "message")
+        kind = field_value(item, "type", "message")
         if kind == "message":
             role = item.get("role")
             if role == "user":
@@ -393,7 +393,7 @@ def _custom_function(tool):
     name = tool.get("name")
     if not is_tag_name(name):
         raise APIError(400, f"custom tool name must be {TAG_NAME_RULE}")
-    description = tool.get("description", "")
+    description = field_value(tool, "description", "")
     if not isinstance(description, str):
         raise APIError(400, f"custom tool {name} description must be a string")
     form = tool.get("format")
