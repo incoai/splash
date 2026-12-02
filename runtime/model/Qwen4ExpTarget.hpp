@@ -49,6 +49,12 @@ public:
   // verify wrote of its block.
   void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
                       const ops::StepRows &step) const override;
+  // A decode capture's PLE history and QSA pending keys: the commit's
+  // dispatches over the lane's path's first rows alone, which write no
+  // index (the lane's commit writes its blocks), beside the GDN state's fold.
+  [[nodiscard]] bool foldsState() const noexcept override { return true; }
+  void addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers buffers, uint32_t rows,
+                    const ops::StepRows &step) const override;
 
   // The PLE rows of a lane's rows of the last step, each row's heads' in
   // order.

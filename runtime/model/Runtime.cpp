@@ -2585,8 +2585,7 @@ struct Runtime::Impl {
   }
 
   // A target that folds its state at a boundary inside a verify's retained
-  // rows (QwenTarget::foldsState) captures it there; one whose commit alone
-  // writes its auxiliary state has none of a fold's rows alone to give.
+  // rows (QwenTarget::foldsState) captures it there.
   bool capturesInDecode() const noexcept { return targetModel->foldsState(); }
 
   // The state a decode item captures, at most one: at the page boundary
@@ -3155,6 +3154,7 @@ struct Runtime::Impl {
                                .gdnTape = decodeArena->all(DecodeTensor::GdnTape),
                                .stepSlot = stepSlot,
                                .auxiliaryIn = states.current(stateLane).auxiliary,
+                               .position = position,
                                .fold = fold.stateBase,
                                .foldAuxiliary = fold.auxiliary},
                               rows, step);

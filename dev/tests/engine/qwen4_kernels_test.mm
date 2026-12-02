@@ -7,10 +7,12 @@
 //   and the streams' start; the norm's two kernels against each other, bit
 //   for bit;
 // - the PLE gate, its dilated convolution over a history, the history after
-//   a sequence's rows and after a verify step's retained rows;
+//   a sequence's rows and after a verify step's retained rows, and a decode
+//   capture's fold of a path's first rows;
 // - QSA: the indexer's normalized, rotated queries (bf16) and raw keys,
 //   pooled keys (bf16) of blocks prefill steps of several sizes and a verify
-//   step complete, the pending keys a step and a verify's commit keep, a
+//   step complete, the pending keys a step and a verify's commit keep and a
+//   decode capture's fold of a path's first rows, a
 //   block a rejected row completed, and each row's block bitmap (dense below
 //   the budget; above it the top blocks, ties towards the earlier block, and
 //   the tail block after the row's complete ones), with YaRN too, to the end
@@ -489,9 +491,11 @@ void pleTest(MetalBackend &backend) {
 // convolution inputs (and the history before the anchor), as the chain of its
 // path computes it, and the commit of the accepted path to each of `leaves`
 // writes the history after that path's rows, a chain's history after the
-// same tokens. With `whole`, the tree has rows deep enough that every tap is
-// their path's, and a leaf's path holds the whole history, which the commit
-// takes from the path alone.
+// same tokens; a decode capture's fold of the path's first rows, of each
+// count it holds, the history after those rows alone, and one of more rows
+// than it holds nothing. With `whole`, the tree has rows deep enough that
+// every tap is their path's, and a leaf's path holds the whole history,
+// which the commit takes from the path alone.
 void pleTreeTest(MetalBackend &backend, std::span<const uint32_t> parents, uint32_t taps, uint32_t dilation,
                  std::span<const uint32_t> leaves, bool whole) {
   std::mt19937 rng(41);
@@ -562,6 +566,28 @@ void pleTreeTest(MetalBackend &backend, std::span<const uint32_t> parents, uint3
       for (uint32_t c = 0; c < width; ++c)
         ok &= f32(got[j * width + c]) == input(leaf, int(tree[leaf].depth) + 1 - int(history) + int(j), c);
     check(ok, scope + ": the history after the accepted path to row " + std::to_string(leaf));
+    const uint32_t pathRows = tree[leaf].depth + 1;
+    for (uint32_t taken = 1; taken <= pathRows + 1; ++taken) {
+      // Bytes no history holds, which a fold past the path leaves.
+      const std::vector<uint16_t> untouched(history * width, 0x7F7F);
+      MetalBuffer folded = upload(backend, untouched);
+      CommandGraph fold;
+      ops::NgramEmbedding::addFold(fold, convBuffer, histIn, folded,
+                                   upload(backend, std::vector<uint32_t>{tree[leaf].ancestors}), shape,
+                                   laneRowsOf(backend, block), rows, taken);
+      run(backend, fold);
+      const auto gotFold = download<uint16_t>(folded, history * width);
+      bool okFold = true;
+      if (taken > pathRows) {
+        okFold = gotFold == untouched;
+      } else {
+        for (uint32_t j = 0; j < history; ++j)
+          for (uint32_t c = 0; c < width; ++c)
+            okFold &= f32(gotFold[j * width + c]) == input(leaf, int(taken) - int(history) + int(j), c);
+      }
+      check(okFold, scope + ": the fold of the first " + std::to_string(taken) + " rows of the path to row " +
+                        std::to_string(leaf));
+    }
   }
 }
 
@@ -1234,6 +1260,10 @@ void qsaChainAsSequential(MetalBackend &backend, uint32_t anchor, uint32_t rows,
 // accepted path of qsaTreeAsChains' tree to row 14, which completes two
 // blocks of its own at an anchor 2 past a block, each layer's index region
 // and pending keys are its path's chain's committed alone into that layer.
+// A decode capture's fold of the path's first rows, of each count it holds,
+// writes the pending keys of both layers the commit of exactly those rows
+// writes, bit for bit, and no index; one of more rows than the path holds
+// writes nothing.
 void qsaCommitLayers(MetalBackend &backend) {
   constexpr uint32_t D = kQsaDimension, H = BLOCK_INDEXER_HEADS, rows = 16, layers = 2, anchor = 2046, top = 512;
   std::mt19937 rng(61);
@@ -1293,11 +1323,12 @@ void qsaCommitLayers(MetalBackend &backend) {
   const std::array<ops::LaneRows, 1> laneRows{{{0, rows}}};
   const std::array<uint32_t, 1> anchors{anchor};
   const std::array<MetalBuffer, 1> in{upload(backend, pendingIn)}, out{pendingOut}, tables{history[0].tableBuffer};
+  const MetalBuffer keysBuffer = upload(backend, keys), blockKeysBuffer = upload(backend, blockKeys),
+                    laneRowsBuffer = laneRowsOf(backend, laneRows);
+  const auto pathOf = [&](uint32_t mask) { return upload(backend, std::vector<uint32_t>{mask}); };
   CommandGraph graph;
-  ops::BlockIndexer::addCommit(graph, {upload(backend, keys), upload(backend, blockKeys), layers, rows,
-                                       upload(backend, std::vector<uint32_t>{tree[leaf].ancestors}),
-                                       laneRowsOf(backend, laneRows), anchors, in, out, tables,
-                                       static_cast<uint32_t>(layerBytes)});
+  ops::BlockIndexer::addCommit(graph, {keysBuffer, blockKeysBuffer, layers, rows, pathOf(tree[leaf].ancestors),
+                                       laneRowsBuffer, anchors, in, out, tables, static_cast<uint32_t>(layerBytes)});
   run(backend, graph);
   const std::vector<uint8_t> treeIndex = download<uint8_t>(index, index.sizeBytes());
   const std::vector<uint16_t> treePending = download<uint16_t>(pendingOut, layers * kQsaPendingBytes / 2);
@@ -1322,6 +1353,47 @@ void qsaCommitLayers(MetalBackend &backend) {
             region(treeIndex, 1) != region(before, 1),
         "QSA commit of a tree's path in two layers: each layer's index region its path's chain's");
   check(pendingSame, "QSA commit of a tree's path in two layers: each layer's pending keys its path's chain's");
+
+  // The fold of the path's first `taken` rows, beside the commit of a path
+  // of exactly those rows: anchor + taken crosses the block the anchor's
+  // tokens leave open, reaches the next block's end (2048, which leaves no
+  // pending key) and goes past it.
+  const auto pathRows = static_cast<uint32_t>(committed.size());
+  for (uint32_t taken = 1; taken <= pathRows + 1; ++taken) {
+    const std::vector<uint16_t> untouched(layers * kQsaPendingBytes / 2, 0x7F7F);
+    const std::array<MetalBuffer, 1> folded{upload(backend, untouched)};
+    std::memcpy(index.contents(), before.data(), before.size());
+    CommandGraph fold;
+    ops::BlockIndexer::addFold(fold,
+                               {.keys = keysBuffer,
+                                .blockKeys = blockKeysBuffer,
+                                .layers = layers,
+                                .layerRows = rows,
+                                .paths = pathOf(tree[leaf].ancestors),
+                                .laneRows = laneRowsBuffer,
+                                .anchors = anchors,
+                                .pendingIn = in,
+                                .pendingOut = folded},
+                               taken);
+    run(backend, fold);
+    const std::vector<uint16_t> gotFold = download<uint16_t>(folded[0], layers * kQsaPendingBytes / 2);
+    const bool indexKept = download<uint8_t>(index, index.sizeBytes()) == before;
+    const std::string scope = "QSA fold of the first " + std::to_string(taken) + " rows of a tree's path in two layers";
+    check(indexKept, scope + ": the index as it was");
+    if (taken > pathRows) {
+      check(gotFold == untouched, scope + ": nothing written past the path's rows");
+      continue;
+    }
+    uint32_t prefix = 0;
+    for (uint32_t depth = 0; depth < taken; ++depth) prefix |= 1u << committed[depth];
+    const std::array<MetalBuffer, 1> exact{upload(backend, std::vector<uint16_t>(layers * kQsaPendingBytes / 2, 0))};
+    CommandGraph commit;
+    ops::BlockIndexer::addCommit(commit, {keysBuffer, blockKeysBuffer, layers, rows, pathOf(prefix), laneRowsBuffer,
+                                          anchors, in, exact, tables, static_cast<uint32_t>(layerBytes)});
+    run(backend, commit);
+    check(gotFold == download<uint16_t>(exact[0], layers * kQsaPendingBytes / 2),
+          scope + ": the pending keys the commit of exactly those rows writes");
+  }
 }
 
 // A full batch of lanes whose verify blocks hold different row counts,

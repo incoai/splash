@@ -5,6 +5,7 @@
 #include "metal/kernels/common/lane_bindings.h"
 #include "metal/kernels/common/rms_inverse.h"
 #include "metal/kernels/common/target_rope.h"
+#include "metal/kernels/common/verify_tree.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
@@ -258,7 +259,10 @@ kernel void block_indexer_pending(device const bfloat *keys [[buffer(0)]],
 // layer's index, its pooled key that row's block key (block_indexer_pool_tree),
 // and the lane's pending keys of the layer become those of the block the path
 // leaves open, its rows' raw keys there by depth. A lane's pending keys of
-// every layer follow each other.
+// every layer follow each other. A fold (p.fold_rows) takes the path's first
+// p.fold_rows rows alone and writes their pending keys alone, those the
+// commit writes where the lane retained exactly those rows: the index is the
+// lane's commit's. A path of fewer leaves its pending_out as it was.
 kernel void block_indexer_commit(device const bfloat *keys [[buffer(0)]],
                                  device const bfloat *block_keys [[buffer(1)]],
                                  device const uint *paths [[buffer(2)]],
@@ -280,25 +284,26 @@ kernel void block_indexer_commit(device const bfloat *keys [[buffer(0)]],
                                  uint tid [[thread_index_in_threadgroup]]) {
   const uint layer = group.x, batch = group.y;
   if (!indexer_lane(batch, p.lanes)) return;
-  const uint path = paths[batch], anchor = p.first_position[batch], end = anchor + popcount(path);
+  const uint path = paths[batch], anchor = p.first_position[batch], retained = popcount(path);
+  const uint taken = p.fold_rows ? p.fold_rows : retained;
+  if (taken > retained) return;
+  const uint end = anchor + taken;
   const ulong first = ulong(layer) * p.layer_rows + lane_rows[batch].first;
-  device const SplashKvPage *index_table =
-      SPLASH_LANE_BINDING(batch, index_table0, index_table1, index_table2, index_table3, index_table4, index_table5, index_table6, index_table7);
   // The path's rows by depth, the anchor's first.
-  uint depth = 0;
-  for (uint rest = path; rest; rest &= rest - 1, ++depth)
-    if ((anchor + depth) % kBlock == kBlock - 1)
-      indexer_block_key(index_table, layer * p.index_layer_bytes, (anchor + depth) / kBlock)[tid] =
-          block_keys[(first + ctz(rest)) * kDimension + tid];
-  // The rows of the path's tokens in the block it leaves open, its deepest
-  // the last.
+  if (!p.fold_rows) {
+    device const SplashKvPage *index_table =
+        SPLASH_LANE_BINDING(batch, index_table0, index_table1, index_table2, index_table3, index_table4, index_table5, index_table6, index_table7);
+    uint depth = 0;
+    for (uint rest = path; rest; rest &= rest - 1, ++depth)
+      if ((anchor + depth) % kBlock == kBlock - 1)
+        indexer_block_key(index_table, layer * p.index_layer_bytes, (anchor + depth) / kBlock)[tid] =
+            block_keys[(first + ctz(rest)) * kDimension + tid];
+  }
+  // The rows of the path's tokens in the block it leaves open, by depth.
   const uint open = end / kBlock * kBlock;
   uint rows[kPending] = {};
-  uint up = path;
-  for (uint position = end; position-- > max(open, anchor);) {
-    rows[position - open] = 31 - clz(up);
-    up &= ~(1u << rows[position - open]);
-  }
+  for (uint position = max(open, anchor); position < end; ++position)
+    rows[position - open] = splash_path_row(path, position - anchor);
   const ulong pending = ulong(layer) * kPending * kDimension;
   indexer_store_pending(keys + first * kDimension, rows,
                         SPLASH_LANE_BINDING(batch, pending_in0, pending_in1, pending_in2, pending_in3, pending_in4, pending_in5, pending_in6, pending_in7) + pending,
