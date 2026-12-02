@@ -326,6 +326,14 @@ class ReasoningSplitter:
             return []
         kind = "reasoning_content" if self.reasoning else "content"
         text, self.pending = self.pending, ""
+        # A message the output ends in before its kind, held at its call_tag
+        # (_content): one that names nothing is neither text nor a call, and
+        # one that names something goes on as a call's opening, which the
+        # projector reads as a call cut or closed at its name.
+        if self.call_tag and text.startswith(self.call_tag):
+            name = text[len(self.call_tag) :].split("<", 1)[0]
+            if not name.strip(NAME_SPACE):
+                return []
         return [(kind, text)]
 
 

@@ -397,6 +397,30 @@ class RejectedCallTests(unittest.TestCase):
                             len("Look it up."),
                         )
 
+    def test_inkling_s_output_cut_at_a_message_s_opening_ends_before_it(self):
+        # Inkling opens its every message with <|message_model|>, so
+        # max_tokens 1 cuts its answer there, as a limit may after any
+        # block: the answer holds no tag, and no call is counted cut, with
+        # tools or without.
+        cases = list(product(PATHS, (False, True), (True, False)))
+        for written, text in (
+            (MODEL, ""),
+            (MODEL + TEXT + "Sunny." + END + MODEL, "Sunny."),
+        ):
+            harness = InklingHarness(self, *[written] * len(cases), reason="length")
+            for path, stream, tools in cases:
+                with self.subTest(
+                    written=written, path=path, stream=stream, tools=tools
+                ):
+                    status, _, payload = harness.request(
+                        path, stream, **({} if tools else {"tools": []})
+                    )
+                    self.assertEqual(status, 200, payload)
+                    items, _ = output(path, payload, stream)
+                    self.assertEqual((text_of(items), calls_of(items)), (text, []))
+            status = harness.harness.app.status()
+            self.assertEqual(status["tool_calls"]["rejected"]["cut"], 0)
+
     def test_a_call_named_as_no_tool_could_be_is_its_text_in_every_dialect(self):
         # A name a tool could not be declared under is no name, whether a
         # header or Inkling's object gives it: its call is the text the model

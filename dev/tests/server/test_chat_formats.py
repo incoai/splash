@@ -1399,6 +1399,42 @@ class InklingCallReadingTests(unittest.TestCase):
         self.assertEqual((content, calls), ("", []))
         self.assertNotIn("tool", [kind for kind, _ in events])
 
+    def test_output_cut_at_a_message_s_opening_writes_nothing_of_it(self):
+        # Every message opens with <|message_model|>, so max_tokens 1 cuts
+        # there, as may a cut after any block. A message the output ends in
+        # before its name writes neither its tag in the answer nor a call
+        # cut before its close; from the name on, a call is cut, counted
+        # where tools may be called and the text the model wrote where not.
+        tokens = [
+            *(MODEL, THINKING, "Plan.", END, MODEL, TEXT, "Sunny.", END),
+            *(MODEL, "weather", "<|content_invoke_tool_json|>"),
+            *('{"name":"weather","args":{}}', END),
+        ]
+        named = tokens.index("weather")
+        for cut, tools in product(range(len(tokens) + 1), (False, True)):
+            splitter = model_output.ReasoningSplitter(False, tools, INKLING2)
+            projector = model_output.StreamingToolCallProjector(
+                self.POLICY if tools else None,
+                "r",
+                syntax=INKLING2_JSON,
+                think_close=END,
+            )
+            parts = [part for token in tokens[:cut] for part in splitter.put(token)]
+            for kind, value in parts + splitter.finish():
+                if kind == "content":
+                    projector.put(value)
+            content, _, _ = projector.finish(incomplete=True)
+            with self.subTest(cut=cut, tools=tools):
+                if tools or cut <= named:
+                    self.assertFalse(
+                        [tag for tag in INKLING2.visible_tags if tag in content]
+                    )
+                if tools:
+                    self.assertEqual(
+                        projector.rejections,
+                        ["cut"] if named < cut < len(tokens) else [],
+                    )
+
     def test_a_call_whose_header_names_no_function_takes_its_object_s_name(self):
         # Inkling at temperature 1 may leave the name out of a call's header:
         # its object names the tool, as a header would, and the call is read
