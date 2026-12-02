@@ -1837,15 +1837,18 @@ struct ChatTests {
 
     /// What the model can't take stays in the draft, which says why: a kind it doesn't take, a PDF
     /// over its bytes or pages, PDFs over their bytes together, an image over its bytes, more
-    /// images and pages than a request takes, or more bytes than it takes once encoded.
+    /// images and pages than a request takes, or more bytes than it takes once encoded; the PDFs'
+    /// bytes, the images and pages, and the encoded bytes also with the attachments of the chat's
+    /// earlier messages, which each message sends again, as the chat's.
     @Test func attachmentsTheModelCannotTakeSayWhy() {
         let limits = Server.Limits(request_bytes: 800, images: 4, image_bytes: 300, pdf_bytes: 400, pdf_pages: 3)
         func pdf(_ name: String, bytes: Int = 100, pages: Int? = 1) -> Splash.Attachment {
             Splash.Attachment(kind: .pdf, type: "application/pdf", bytes: bytes, name: name, pages: pages)
         }
         let image = Splash.Attachment(kind: .image, type: "image/png", bytes: 100)
-        func problem(_ attachments: [Splash.Attachment], vision: Bool = true, limits: Server.Limits? = limits) -> String? {
-            AppState.attachmentProblem(attachments, vision: vision, limits: limits)
+        func problem(_ attachments: [Splash.Attachment], earlier: [Splash.Attachment] = [], vision: Bool = true,
+                     limits: Server.Limits? = limits) -> String? {
+            AppState.attachmentProblem(attachments, earlier: earlier, vision: vision, limits: limits)
         }
         #expect(problem([]) == nil && problem([], vision: false) == nil)
         #expect(problem([image], vision: false) == "This model can’t see images")
@@ -1863,6 +1866,17 @@ struct ChatTests {
         #expect(problem([image, image, pdf("a.pdf", pages: 3)]) == "The images and PDF pages are more than the model’s 4")
         // Sent as base64, a third larger: 700 bytes are 936.
         #expect(problem([image, image, image, pdf("a.pdf", bytes: 400)]) == "The attachments are larger than one message to the model takes")
+        // With the chat's earlier attachments, which a new chat leaves behind; the draft's own
+        // problem first, and none for a message that attaches nothing.
+        #expect(problem([image], earlier: [image, pdf("a.pdf", pages: 2)]) == nil)
+        #expect(problem([pdf("b.pdf", bytes: 200)], earlier: [pdf("a.pdf", bytes: 250)])
+            == "This chat’s PDFs are larger together than the model’s \(Format.size(400)) limit. Start a new chat to attach more.")
+        #expect(problem([pdf("b.pdf", pages: 3)], earlier: [image, pdf("a.pdf")])
+            == "This chat’s images and PDF pages are more than the model’s 4. Start a new chat to attach more.")
+        #expect(problem([image, image, image], earlier: [pdf("a.pdf", bytes: 400)])
+            == "This chat’s attachments are larger than one message to the model takes. Start a new chat to attach more.")
+        #expect(problem([image, image, pdf("a.pdf", pages: 3)], earlier: [image]) == "The images and PDF pages are more than the model’s 4")
+        #expect(problem([], earlier: [image, image, image, image, image]) == nil)
     }
 
     /// A conversation keeps its attachments as files of their own: once the app adopts the files
