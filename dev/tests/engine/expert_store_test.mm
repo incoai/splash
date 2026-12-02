@@ -55,6 +55,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -67,20 +68,36 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include <dlfcn.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // The bytes read with pread while gCountReads is set, the test's own reads
 // and the store's: the engine's library, linked in, reads its sources with
-// pread, which this definition takes before the system's.
+// pread, which this definition takes before the system's. While gHoldEnd is
+// set, reads in [gHoldStart, gHoldEnd) of gHoldInode pause briefly so the late
+// read-ahead test deterministically enters stage() with unrouted pieces in flight.
 static std::atomic<bool> gCountReads{false};
 static std::atomic<uint64_t> gReadBytes{0};
+static std::atomic<uint64_t> gHoldInode{0};
+static std::atomic<uint64_t> gHoldStart{0};
+static std::atomic<uint64_t> gHoldEnd{0};
+static std::atomic<uint32_t> gHeldReads{0};
 extern "C" ssize_t pread(int descriptor, void *buffer, size_t bytes, off_t offset) {
   using Pread = ssize_t (*)(int, void *, size_t, off_t);
   static const Pread system = reinterpret_cast<Pread>(dlsym(RTLD_NEXT, "pread"));
+  if (const uint64_t end = gHoldEnd.load(std::memory_order_acquire);
+      end && offset >= 0 && uint64_t(offset) >= gHoldStart.load(std::memory_order_relaxed) && uint64_t(offset) < end) {
+    struct stat st {};
+    if (fstat(descriptor, &st) == 0 && uint64_t(st.st_ino) == gHoldInode.load(std::memory_order_relaxed)) {
+      gHeldReads.fetch_add(1, std::memory_order_release);
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  }
   const ssize_t read = system(descriptor, buffer, bytes, offset);
   if (read > 0 && gCountReads.load(std::memory_order_relaxed)) gReadBytes += uint64_t(read);
   return read;
@@ -331,10 +348,11 @@ bool longChunk(const MoeShape &shape, uint32_t rows) {
 // round, any other load half of them a round. A long chunk's load whose next
 // block streams (`nextStreams`) reads it ahead in one step more.
 uint32_t loadSteps(const MoeShape &shape, uint32_t rows, bool nextStreams) {
-  // The store's (ExpertStore.cpp's kCycleRows), fewer than four 16-row lanes'.
+  // The store's (ExpertStore.cpp's kCycleRows and kMaxStagingPlaces).
   constexpr uint32_t cycleRows = 32;
-  const uint64_t places =
-      std::max<uint64_t>(2, std::min<uint64_t>(shape.experts, uint64_t{cycleRows} * shape.expertsPerToken));
+  constexpr uint64_t maxPlaces = 64;
+  const uint64_t places = std::max<uint64_t>(
+      2, std::min<uint64_t>({shape.experts, uint64_t{cycleRows} * shape.expertsPerToken, maxPlaces}));
   const uint64_t routable = std::min<uint64_t>(shape.experts, uint64_t{rows} * shape.expertsPerToken);
   const uint64_t perRound = rows <= cycleRows ? places : places / 2;
   return static_cast<uint32_t>((routable + perRound - 1) / perRound) + (longChunk(shape, rows) && nextStreams);
@@ -2112,6 +2130,147 @@ int integerExpertsReadOnce(MetalBackend &backend, const std::filesystem::path &d
   return ok ? 0 : 1;
 }
 
+// Late read-ahead reads still in flight when the next block's load runs must
+// never leave a round short of staging places, at 1, 2 and 4 lanes (including
+// mixed routed/unrouted overlap). A 512-expert top-8 block caps staging at 64
+// places (vs 256 uncapped) and routes up to 256 experts at 4 lanes, so holding
+// unrouted predicted experts 1..7 inside pread() deterministically triggers
+// place reclamation regardless of CPU/GPU speed.
+int streamedLateReadAhead(MetalBackend &backend, const std::filesystem::path &directory) {
+  const MoeShape shape{256, 512, 8, 256};
+  const uint32_t hidden = shape.hiddenSize;
+  Model m = makeModel(backend, shape, {Q40, Q40, Q40, Q40, Q40, Q40});
+  // Deterministic group router: column g (0..63) selects experts [8*g .. 8*g+7];
+  // column 64 selects expert 0 (overlapping block 0's predicted 0..7) plus 8..14.
+  std::vector<float> router(uint64_t{shape.experts} * hidden, 0.0f);
+  for (uint32_t g = 0; g < 64; ++g)
+    for (uint32_t r = 0; r < 8; ++r) router[uint64_t{g * 8 + r} * hidden + g] = 10.0f;
+  router[uint64_t{0} * hidden + 64] = 10.0f;
+  for (uint32_t e = 8; e < 15; ++e) router[uint64_t{e} * hidden + 64] = 10.0f;
+  m.router.values = router;
+  m.router.segment = floatSegment(backend, router, shape.experts, hidden);
+  m.weights.router = m.router.segment;
+
+  ExpertFile file(m, directory / "late-read-ahead.bin");
+  struct stat st {};
+  require(stat(file.path.c_str(), &st) == 0, "late read-ahead stat failed");
+  const uint64_t gateBytes = uint64_t{shape.expertIntermediateSize} * rowBytes(Q40, hidden);
+  const uint64_t onePlaceBytes = 3 * (splash::alignUp(gateBytes) + splash::kHostPageBytes);
+
+  const uint64_t slots = shape.experts + 8;
+  ExpertStore store(backend, file.blocks, shape, storeOptions(arenaBytes(m, slots) + kSpareBytes, file.blocks, shape));
+  growToCap(store);
+  int failures = 0;
+  if (store.stats().stagingBytes != 64 * onePlaceBytes) {
+    printf("  compact staging cap: expected %llu bytes (64 places), got %llu FAIL\n",
+           (unsigned long long)(64 * onePlaceBytes), (unsigned long long)store.stats().stagingBytes);
+    ++failures;
+  }
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+
+  const auto makeGroupedInput = [&](uint32_t rows, const std::vector<uint32_t> &cols) {
+    std::vector<float> in(uint64_t{kMaximumRows} * hidden, 0.0f);
+    for (uint32_t r = 0; r < rows; ++r) {
+      in[uint64_t{r} * hidden + cols[r % cols.size()]] = 1.0f;
+      // Non-zero tail past router columns 0..64 so expert outputs are non-trivial.
+      for (uint32_t c = 65; c < hidden; ++c) in[uint64_t{r} * hidden + c] = bf16(((r + c) % 7 - 3) * 0.125);
+    }
+    return in;
+  };
+  const auto range = [](uint32_t first, uint32_t count) {
+    std::vector<uint32_t> cols(count);
+    for (uint32_t i = 0; i < count; ++i) cols[i] = first + i;
+    return cols;
+  };
+  std::vector<uint32_t> mixedCols = range(1, 32);
+  mixedCols[0] = 64;
+  struct Case final {
+    uint32_t lanes;
+    std::vector<uint32_t> block1Cols;
+    const char *label;
+  };
+  const std::vector<Case> cases = {
+      {1, range(1, 8), "1 lane (8 rows, 64 unpredicted misses)"},
+      {2, range(1, 16), "2 lanes (16 rows, 128 unpredicted misses)"},
+      {4, range(1, 32), "4 lanes (32 rows, 256 unpredicted misses)"},
+      {4, mixedCols, "4 lanes (32 rows, mixed overlap + unrouted)"},
+  };
+
+  const StepPlan warmStep = prefillStep(shape, 33);
+  Buffers b0, b1;
+  freshRows(backend, b0, shape);
+  freshRows(backend, b1, shape);
+  for (const Case &c : cases) {
+    if (!store.stats().failure.empty()) break;
+    // Reset residency so block 1 has 0 resident experts, then warm only block 0's
+    // experts 0..7 with a non-predicting 33-row prefill (> kCycleRows, not a long
+    // chunk) so no warmup read-ahead runs before the two-block graph.
+    store.release();
+    require(store.restore(splash::test::admitAll), "late read-ahead restore failed");
+    growToCap(store);
+    b0.input = makeGroupedInput(warmStep.plan.rows(), {0});
+    b0.moe.input = bfloatBuffer(backend, b0.input, "late-b0-warm");
+    static_cast<void>(runWeights(backend, streamed[0], b0, warmStep));
+
+    const StepPlan step = decodeStep(shape, c.lanes, 8);
+    const uint32_t rows = step.plan.rows();
+    b0.input = makeGroupedInput(rows, {0});
+    b0.moe.input = bfloatBuffer(backend, b0.input, "late-b0-in");
+    b1.input = makeGroupedInput(rows, c.block1Cols);
+    b1.moe.input = bfloatBuffer(backend, b1.input, "late-b1-in");
+    const std::vector<uint16_t> want0 = runWeights(backend, m.weights, b0, step);
+    const std::vector<uint16_t> want1 = runWeights(backend, m.weights, b1, step);
+    allocate(backend, b0, step.plan);
+    allocate(backend, b1, step.plan);
+    std::memset(b0.moe.output.contents(), 0, b0.moe.output.sizeBytes());
+    std::memset(b1.moe.output.contents(), 0, b1.moe.output.sizeBytes());
+    verifyLanes(backend, b0, step);
+    verifyLanes(backend, b1, step);
+    // Hold only unrouted predicted experts 1..7's gate reads (offset >= one page,
+    // past expert 0's gate at offset 0 and below expert 8's at 8 * gateBytes).
+    gHoldInode.store(uint64_t(st.st_ino), std::memory_order_relaxed);
+    gHoldStart.store(splash::kHostPageBytes, std::memory_order_relaxed);
+    gHeldReads.store(0, std::memory_order_relaxed);
+    gHoldEnd.store(8 * gateBytes, std::memory_order_release);
+    CommandGraph graph;
+    splash::test::addMoeStep(graph, b0.moe, streamed[0], step.plan);
+    graph.host([] {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+      while (!gHeldReads.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+      gHoldEnd.store(0, std::memory_order_release);
+    });
+    splash::test::addMoeStep(graph, b1.moe, streamed[1], step.plan);
+    std::string caught;
+    try {
+      static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    } catch (const std::exception &error) {
+      caught = error.what();
+    }
+    gHoldEnd.store(0, std::memory_order_release);
+    const auto *out0 = static_cast<const uint16_t *>(b0.moe.output.contents());
+    const auto *out1 = static_cast<const uint16_t *>(b1.moe.output.contents());
+    const std::vector<uint16_t> got0(out0, out0 + uint64_t{rows} * hidden);
+    const std::vector<uint16_t> got1(out1, out1 + uint64_t{rows} * hidden);
+    if (!caught.empty() || !gHeldReads.load(std::memory_order_acquire) || got0 != want0 || got1 != want1 ||
+        !slotsHoldTheirExperts(m, streamed[1], b1, step.plan) || !store.stats().failure.empty()) {
+      printf("  late read-ahead %s: held=%u err=\"%s\" failure=\"%s\" FAIL\n", c.label,
+             gHeldReads.load(std::memory_order_acquire), caught.c_str(), store.stats().failure.c_str());
+      ++failures;
+      continue;
+    }
+    // Follow-up decode step must still succeed (no latched store failure).
+    if (runWeights(backend, streamed[1], b1, step) != want1 || !store.stats().failure.empty()) {
+      printf("  late read-ahead %s follow-up: mismatch or failure \"%s\" FAIL\n", c.label,
+             store.stats().failure.c_str());
+      ++failures;
+    }
+  }
+  printf("streamed late read-ahead (1, 2 and 4 lanes, 64-place staging): %s\n", failures ? "FAIL" : "ok");
+  return failures;
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2124,6 +2283,7 @@ int main(int argc, const char *argv[]) {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
       int failures = 0;
+      failures += streamedLateReadAhead(backend, directory.path());
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,
                shape.expertIntermediateSize);
