@@ -773,6 +773,14 @@ Code, which keeps up to 100 images in a conversation, takes an image out and
 sends the request again, at one refused request for each round that brings an
 image past the 64th. It answers from the new image, then keeps the first 64
 and a note in place of the later one.
+The images' pixels travel to the engine with the request, three bytes a pixel
+at the size the model takes them (Inkling 2's padding included), and a request
+holds at most 256 MiB: at the default `--max-image-pixels`, 21 images of the
+largest size (13 on Inkling 2, whose largest takes 19.7 MB), 22 of 2000x2000
+and 55 to 57 of 1568x980. A request of more returns 400 `images exceed the
+request size limit`; a Messages request's refusal names its oldest image
+block, as past 64 images, and Claude Code takes that image out and sends the
+request again.
 
 PDFs arrive inline too: Chat `file` parts with `file_data`, Responses
 `input_file` items and Messages `document` blocks with a base64

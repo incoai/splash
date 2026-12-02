@@ -1,12 +1,13 @@
 """Anthropic's Messages API: its routes, how its requests convert to Chat,
 its answers, a message or its server-sent events, and its error shape."""
 
+from contextlib import contextmanager
 from functools import partial
 
 from .. import json_codec, request_fields
 from ..chat_messages import field_value, image_part, media_content
 from ..documents import document_parts
-from ..errors import APIError, ContextLengthError, ErrorDialect
+from ..errors import APIError, ContextLengthError, ErrorDialect, FrameSizeError
 from ..metrics import timings_dict
 from ..output import BlockSequencer
 from ..protocol import MAX_IMAGE_SPANS
@@ -17,13 +18,14 @@ def post_messages(exchange, body, deadline):
     app = exchange.app
     streamed, flags = request_fields.generation(body)
     chat, omitted = to_chat_body(body, thinking_resolver=app.thinking_codec.decode)
-    job = app.prepare(
-        chat,
-        deadline=deadline,
-        flags=flags,
-        output_field="max_tokens",
-        stop_field="stop_sequences",
-    )
+    with _oldest_image_named(body["messages"]):
+        job = app.prepare(
+            chat,
+            deadline=deadline,
+            flags=flags,
+            output_field="max_tokens",
+            stop_field="stop_sequences",
+        )
     respond = stream if streamed else complete
     return job, partial(respond, exchange, omitted=omitted)
 
@@ -31,8 +33,25 @@ def post_messages(exchange, body, deadline):
 def post_count_tokens(exchange, body, deadline):
     app = exchange.app
     prompt = to_chat_prompt(body, thinking_resolver=app.thinking_codec.decode)
-    tokens = app.count_tokens(prompt, deadline=deadline)
+    with _oldest_image_named(body["messages"]):
+        tokens = app.count_tokens(prompt, deadline=deadline)
     exchange.send_json(200, {"input_tokens": tokens})
+
+
+@contextmanager
+def _oldest_image_named(messages):
+    """A refusal of images whose pixels exceed the request frame
+    (FrameSizeError) that names the oldest image block of messages, as
+    _chat's refusal of more images than a request holds does and for its
+    reason: Claude Code takes the block named out and sends the request
+    again. A request whose images are all PDF pages, 64 of which can exceed
+    the frame on Inkling 2, has no image block to name."""
+    try:
+        yield
+    except FrameSizeError as error:
+        if images := _image_paths(messages):
+            raise APIError(400, f"{images[0]}: {error.message}") from error
+        raise
 
 
 def _system_content(value, label):
