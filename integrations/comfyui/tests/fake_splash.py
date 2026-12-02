@@ -1,5 +1,6 @@
 """A stateful fake of Splash's /v1/videos routes (aiohttp), for tests and for
-checks against a real ComfyUI.
+checks against a real ComfyUI; and FakeSplashImage, a fake of an image
+model's server (POST /v1/images/generations).
 
 Each GET of a job applies the next step of its script (a dict of job
 fields), so a test controls how the job advances. A prompt containing
@@ -7,7 +8,7 @@ fields), so a test controls how the job advances. A prompt containing
 the job fail. The mp4 it serves is a small valid H.264 + AAC clip made with
 PyAV at start.
 
-Standalone, from this directory: python fake_splash.py --port 8765 [--log requests.jsonl]
+Standalone, from this directory: python fake_splash.py --port 8765 [--log requests.jsonl] [--image]
 """
 
 from __future__ import annotations
@@ -15,8 +16,11 @@ from __future__ import annotations
 import argparse
 import email.parser
 import email.policy
+import asyncio
+import base64
 import io
 import json
+import re
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -212,7 +216,13 @@ class FakeSplash:
         app.router.add_delete("/v1/videos/{id}", self.delete_video)
         app.router.add_get("/_fake/log", self.get_log)
         app.router.add_get("/v1/models", self.get_models)
+        # A video server answers every other route with a Splash 404 (server/videos.py, _absent).
+        app.router.add_route("*", "/v1/images/{tail:.*}", self.absent)
         return app
+
+    async def absent(self, request):
+        return error(404, f"not found: this server serves the video model {MODEL} at /v1/videos; "
+                     "a language model is served by a server of its own", "not_found")
 
     def _auth(self, request):
         if self.api_key is None:
@@ -317,15 +327,180 @@ class FakeSplash:
         return web.json_response({"id": job_id, "object": "video.deleted", "deleted": True})
 
 
+IMAGE_MODEL = "MiniMaxAI/MiniMax-H3-Image"
+# The fields an image request may carry (server/image_generation.py, FIELDS).
+IMAGE_FIELDS = {
+    "prompt", "model", "size", "seed", "min_generation_area", "num_inference_steps", "steps",
+    "guidance_scale", "n", "response_format", "output_format", "quality", "background", "moderation",
+    "stream", "output_compression", "user", "safety_identifier",
+}
+IMAGE_SIZE = re.compile(r"([1-9][0-9]{0,4})x([1-9][0-9]{0,4})")
+
+
+def make_png(width: int, height: int, color=(40, 120, 200)) -> bytes:
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(out, format="PNG")
+    return out.getvalue()
+
+
+class FakeSplashImage:
+    """An image model's server as the pack sees it: /ready, /status,
+    /v1/models with output modality image, and a synchronous
+    POST /v1/images/generations that answers a base64 PNG of the requested
+    size. It checks the fields as the server does (sides 32 to 8192, aspect
+    1:3 to 3:1, seed and min_generation_area ranges, no image inputs).
+
+    `hold` makes each request wait for an asyncio.Event (set it to answer);
+    while it waits /status reports it running at denoise step 3 of 6, and a
+    client that closes the connection is counted in `cancelled`. `answer`
+    replaces the JSON answer, `raw_answer` the whole body (a non-JSON 200)."""
+
+    def __init__(self):
+        self.ready = True
+        self.queue_full = False
+        self.reject = None  # (status, message, code) answered to the next POST
+        self.api_key = None
+        self.hold = None
+        self.answer = None
+        self.raw_answer = None
+        self.posts: list[Post] = []
+        self.statuses = 0
+        self.running = False
+        self.cancelled = 0
+        self.events: list[dict] = []
+
+    def app(self) -> web.Application:
+        app = web.Application(client_max_size=64 * 1024 * 1024)
+        app.router.add_get("/ready", self.get_ready)
+        app.router.add_get("/status", self.get_status)
+        app.router.add_get("/v1/models", self.get_models)
+        app.router.add_post("/v1/images/generations", self.post_image)
+        app.router.add_route("*", "/{tail:.*}", self.absent)
+        return app
+
+    def _auth(self, request):
+        if self.api_key is None:
+            return None
+        if request.headers.get("Authorization") != f"Bearer {self.api_key}":
+            return error(401, "invalid or missing API key", "authentication_error")
+        return None
+
+    async def absent(self, request):
+        return error(404, f"not found: this server serves the image model {IMAGE_MODEL} at "
+                     "/v1/images/generations; a video or language model is served by a server of its own",
+                     "not_found")
+
+    async def get_ready(self, request):
+        return web.json_response(
+            {"status": "ready" if self.ready else "unavailable"}, status=200 if self.ready else 503
+        )
+
+    async def get_status(self, request):
+        self.statuses += 1
+        if denied := self._auth(request):
+            return denied
+        running = {"phase": "denoise", "step": 3, "steps": 6} if self.running else None
+        return web.json_response({"images": {"queued": 0, "running": running, "engine": "ready"}})
+
+    async def get_models(self, request):
+        return web.json_response({"object": "list", "data": [
+            {"id": IMAGE_MODEL, "object": "model", "created": 0, "owned_by": "splash",
+             "input_modalities": ["text"], "output_modalities": ["image"]}
+        ]})
+
+    def _refusal(self, fields):
+        """The server's 400 for fields it would refuse, or None."""
+        if not isinstance(fields, dict):
+            return error(400, "the body must be a JSON object", "invalid_request_error")
+        for name in ("image", "mask"):
+            if name in fields:
+                return error(400, f"unsupported parameter: {name}: {IMAGE_MODEL} takes no image inputs yet",
+                             "unsupported_parameter")
+        if unknown := sorted(set(fields) - IMAGE_FIELDS):
+            return error(400, f"unsupported parameter: {unknown[0]}", "unsupported_parameter")
+        prompt = fields.get("prompt")
+        if not isinstance(prompt, str) or not prompt:
+            return error(400, "prompt must be a non-empty string", "invalid_request_error")
+        size = fields.get("size", "auto")
+        match = IMAGE_SIZE.fullmatch("2048x2048" if size == "auto" else str(size))
+        if match is None:
+            return error(400, "size must be WIDTHxHEIGHT in pixels, such as 2048x2048", "invalid_request_error")
+        width, height = int(match[1]), int(match[2])
+        if not (32 <= width <= 8192 and 32 <= height <= 8192):
+            return error(400, f"size {size}: each side must be from 32 to 8192", "invalid_request_error")
+        if not 1 / 3 <= width / height <= 3:
+            return error(400, f"size {size}: the aspect must be from 1:3 to 3:1", "invalid_request_error")
+        for name, low, high in (("seed", 0, 2**32 - 1), ("min_generation_area", 1024, 4096 * 4096)):
+            if name in fields:
+                value = fields[name]
+                if type(value) is not int or not low <= value <= high:
+                    return error(400, f"{name} must be an integer in [{low}, {high}]", "invalid_request_error")
+        return None
+
+    async def post_image(self, request):
+        raw = await request.read()
+        content_type = request.headers.get("Content-Type", "")
+        post = Post(dict(request.headers), content_type, raw, [])
+        self.posts.append(post)
+        if not content_type.startswith("application/json"):
+            return error(415, "the body must be application/json", "invalid_request_error")
+        post.json = json.loads(raw or b"{}")
+        self.events.append({"event": "POST /v1/images/generations", **post.summary()})
+        if denied := self._auth(request):
+            return denied
+        if self.reject:
+            status, message, code = self.reject
+            self.reject = None
+            return error(status, message, code)
+        if self.queue_full:
+            return error(503, "4 image requests are already queued", "image_queue_full")
+        if refusal := self._refusal(post.json):
+            return refusal
+        fields = post.json
+        if self.hold is not None:
+            # As the server does, a request whose client has gone is cancelled.
+            self.running = True
+            try:
+                while not self.hold.is_set():
+                    if request.transport is None or request.transport.is_closing():
+                        self.cancelled += 1
+                        return web.Response(status=499)
+                    await asyncio.sleep(0.01)
+            finally:
+                self.running = False
+        if self.raw_answer is not None:
+            return web.Response(body=self.raw_answer, content_type="text/html")
+        size = fields.get("size", "auto")
+        width, height = map(int, ("2048x2048" if size == "auto" else size).split("x"))
+        answer = self.answer if self.answer is not None else {
+            "created": int(time.time()),
+            "data": [{"b64_json": base64.b64encode(make_png(width, height)).decode("ascii")}],
+            "output_format": "png",
+            "size": f"{width}x{height}",
+            "model": IMAGE_MODEL,
+            "seed": fields.get("seed", 0),
+            "canvas": f"{width}x{height}",
+            "phases": {},
+        }
+        return web.json_response(answer)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--log", help="append one JSON line per request to this file")
     parser.add_argument("--ready-delay", type=float, default=0.0, help="seconds to wait before listening")
+    parser.add_argument("--image", action="store_true", help="fake an image model's server instead")
     args = parser.parse_args(argv)
     if args.ready_delay:
         time.sleep(args.ready_delay)
+    if args.image:
+        print(f"fake splash image server listening on http://{args.host}:{args.port}", flush=True)
+        web.run_app(FakeSplashImage().app(), host=args.host, port=args.port, print=None)
+        return
     fake = FakeSplash(log_path=args.log)
     fake.video()
     print(f"fake splash listening on http://{args.host}:{args.port}", flush=True)

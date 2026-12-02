@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-splash"
 version = "0.1.0"
-description = "Demo ComfyUI nodes that generate MiniMax-H3 videos on a local Splash server; kept in the Splash repository at integrations/comfyui/."
+description = "Demo ComfyUI nodes that generate MiniMax-H3 videos and MiniMax-H3-Image pictures on a local Splash server; kept in the Splash repository at integrations/comfyui/."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"

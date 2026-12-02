@@ -1,14 +1,18 @@
 """Async HTTP client of a Splash video server (`splash serve`): its
-/v1/videos jobs.
+/v1/videos jobs; and of a Splash image server: its
+POST /v1/images/generations.
 
 Pure aiohttp; imports nothing from ComfyUI. The server is the source of
 truth for validation: the client builds the request, polls the job and
-downloads the mp4.
+downloads the mp4, or posts the image request and decodes the PNG of its
+answer.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
 import logging
@@ -24,6 +28,10 @@ import aiohttp
 POLL_INTERVAL = 1.0
 DELETE_TIMEOUT = 5.0
 VIDEO_MODALITY = "video"
+IMAGE_MODALITY = "image"
+IMAGE_PATH = "/v1/images/generations"
+# The first eight bytes of every PNG file.
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 # The characters of a non-JSON error body an error message quotes.
 ERROR_TEXT_CHARS = 200
 
@@ -308,6 +316,114 @@ class SplashClient:
                     break
                 await asyncio.sleep(min(left, 0.1))
             job = await self.get(session, job_id)
+
+    # ---- image server ----------------------------------------------------
+
+    async def generate_image(
+        self,
+        fields: dict,
+        *,
+        on_progress: Optional[Callable[[dict], None]] = None,
+        is_interrupted: Optional[Callable[[], bool]] = None,
+    ) -> bytes:
+        """POST /v1/images/generations and return the PNG of its answer. The
+        request is answered only when the image is done; meanwhile the
+        server's /status is read every poll_interval seconds and its
+        "images" object handed to on_progress (best effort). On interrupt,
+        cancellation or any exception from a callback the request's
+        connection is closed, which cancels it on the server, and the
+        exception raised; a 503 queue-full answer is raised, not retried."""
+        session = self._session or aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=None, connect=10, sock_read=None)
+        )
+        try:
+            post = asyncio.ensure_future(self._post(session, IMAGE_PATH, fields))
+            try:
+                answer = await self._await_image(session, post, on_progress, is_interrupted)
+            except SplashError as error:
+                if error.status == 404:
+                    await self._check_image_server(session, error)
+                raise
+            finally:
+                if not post.done():
+                    post.cancel()
+                    try:
+                        await post
+                    except BaseException:  # its own error is not the one raised
+                        pass
+            return self._png_of(answer)
+        finally:
+            if self._session is None:
+                await session.close()
+
+    async def _await_image(self, session, post, on_progress, is_interrupted):
+        polled = time.monotonic()
+        while True:
+            done, _ = await asyncio.wait({post}, timeout=0.1)
+            if done:
+                return post.result()
+            if is_interrupted is not None and is_interrupted():
+                raise SplashInterrupted("the image request was interrupted; closing it cancels it on the server")
+            if on_progress is not None and time.monotonic() - polled >= self.poll_interval:
+                polled = time.monotonic()
+                images = await self._image_status(session)
+                if images is not None:
+                    on_progress(images)
+
+    async def _image_status(self, session) -> Optional[dict]:
+        """The "images" object of the server's /status, or None."""
+        try:
+            status = await asyncio.wait_for(self._request(session, "GET", "/status"), self.poll_interval + 2.0)
+        except (SplashError, asyncio.TimeoutError, aiohttp.ClientError, ValueError):
+            return None
+        images = status.get("images") if isinstance(status, dict) else None
+        return images if isinstance(images, dict) else None
+
+    def _png_of(self, answer) -> bytes:
+        """The PNG bytes of a POST /v1/images/generations answer, or
+        SplashError("bad_response")."""
+        data = answer.get("data") if isinstance(answer, dict) else None
+        item = data[0] if isinstance(data, list) and data and isinstance(data[0], dict) else {}
+        encoded = item.get("b64_json")
+        if not isinstance(encoded, str):
+            raise SplashError(
+                "bad_response",
+                f"the answer of the Splash server at {self.base_url} to POST {IMAGE_PATH} holds no "
+                "data[0].b64_json",
+            )
+        try:
+            png = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            png = b""
+        if not png.startswith(PNG_SIGNATURE):
+            raise SplashError(
+                "bad_response",
+                f"the image from the Splash server at {self.base_url} is not a PNG: {len(png)} bytes "
+                "without the PNG signature",
+            )
+        return png
+
+    async def _check_image_server(self, session, error: SplashError):
+        """After a 404 from POST /v1/images/generations:
+        SplashError("not_image_server") naming what the server's /v1/models
+        lists, unless a model of it has "image" among its output_modalities.
+        A video or language-model server answers the route with 404."""
+        try:
+            entries = await self.models(session)
+        except SplashError:
+            entries = []
+        if any(IMAGE_MODALITY in (entry.get("output_modalities") or ()) for entry in entries):
+            return
+        model = self.serve_model or "MiniMaxAI/MiniMax-H3-Image"
+        parts = urlsplit(self.base_url)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        raise SplashError(
+            "not_image_server",
+            f"the server at {self.base_url} serves {_served(entries)}, not the H3 image model: it answers "
+            f"POST {IMAGE_PATH} with HTTP 404 ({error.code}). The image node needs a Splash server of the "
+            f"image model: run `splash serve --model {model} --port {port}`, or set base_url to where one runs.",
+            error.status,
+        ) from error
 
     async def models(self, session) -> list:
         """The entries of the server's /v1/models."""

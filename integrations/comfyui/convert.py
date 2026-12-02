@@ -1,4 +1,5 @@
-"""ComfyUI values to the files a Splash request carries.
+"""ComfyUI values to the files a Splash request carries, and a Splash PNG
+back to a ComfyUI IMAGE.
 
 Duck-typed: an IMAGE is anything np.asarray turns into [B,]H,W,C floats in
 [0, 1] (a torch tensor, or numpy in tests); an AUDIO is {"waveform":
@@ -44,6 +45,14 @@ def image_to_png(image) -> bytes:
     out = io.BytesIO()
     Image.fromarray(pixels, "RGB").save(out, format="PNG")
     return out.getvalue()
+
+
+def png_to_image(png: bytes) -> np.ndarray:
+    """PNG bytes as an IMAGE batch of one, [1, H, W, 3] float32 in [0, 1];
+    a grey, palette or alpha PNG is converted to RGB."""
+    with Image.open(io.BytesIO(png)) as image:
+        pixels = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    return (pixels.astype(np.float32) / 255.0)[None]
 
 
 def audio_to_wav(audio) -> bytes:

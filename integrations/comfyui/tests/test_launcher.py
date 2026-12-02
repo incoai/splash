@@ -24,10 +24,11 @@ import json, os, sys, time
 with open(os.environ["FAKE_ARGV_LOG"], "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 port = sys.argv[sys.argv.index("--port") + 1]
+image = sys.argv[sys.argv.index("--model") + 1] == "MiniMaxAI/MiniMax-H3-Image"
 time.sleep(0.5)
 sys.path.insert(0, {str(TESTS)!r})
 import fake_splash
-fake_splash.main(["--port", port])
+fake_splash.main(["--port", port] + (["--image"] if image else []))
 """
 
 BAD = f"""#!{sys.executable}

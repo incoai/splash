@@ -1,4 +1,5 @@
-"""ComfyUI V3 nodes: clients of a local Splash video server (POST /v1/videos)."""
+"""ComfyUI V3 nodes: clients of a local Splash video server (POST /v1/videos)
+and of a local Splash image server (POST /v1/images/generations)."""
 
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ from io import BytesIO
 
 import comfy.model_management
 import comfy.utils
+import torch
 from comfy_api.latest import IO, ComfyExtension, InputImpl
 from server import PromptServer
 
@@ -16,6 +18,7 @@ from .options import MAX_SECONDS, MIN_SECONDS, SEED_MAX
 from .splash_client import FilePart, SplashClient, SplashError, SplashInterrupted
 
 CATEGORY = "video/Splash"
+IMAGE_CATEGORY = "image/Splash"
 PREVIEW_MAX_SIZE = 512
 POLL_INTERVAL = 1.0
 # The type of an mp4's first box (ISO BMFF), at bytes 4-8 of the file.
@@ -184,6 +187,7 @@ async def _prepare(settings: dict, is_interrupted, text):
         is_interrupted=is_interrupted,
         on_status=text,
         log_dir=_log_dir(),
+        model=settings["model"] or None,
     )
     if settings["unload_comfy_models"]:
         comfy.model_management.unload_all_models()
@@ -242,11 +246,14 @@ async def _run(cls, settings: dict, fields: dict, files: list) -> IO.NodeOutput:
     return IO.NodeOutput(InputImpl.VideoFromFile(BytesIO(mp4)))
 
 
-def _settings(base_url, api_key, auto_start, unload_comfy_models, variant):
-    """`variant` is the one a server started here starts with."""
+def _settings(base_url, api_key, auto_start, unload_comfy_models, variant, model="",
+              default_url=options.DEFAULT_BASE_URL):
+    """`variant` is the one a server started here starts with; `model`, when
+    set, is that server's whole `--model` (the image model)."""
     return {
-        "base_url": base_url.strip() or options.DEFAULT_BASE_URL,
+        "base_url": base_url.strip() or default_url,
         "variant": variant,
+        "model": model,
         "api_key": api_key.strip(),
         "auto_start": bool(auto_start),
         "unload_comfy_models": bool(unload_comfy_models),
@@ -341,7 +348,125 @@ class SplashH3ReferenceToVideo(IO.ComfyNode):
         )
 
 
-NODES = [SplashH3TextToVideo, SplashH3FirstLastFrameToVideo, SplashH3ReferenceToVideo]
+# ---- image ---------------------------------------------------------------
+
+# The share of the progress bar each phase of an image request fills, as the
+# server's /status names the running request's phase.
+IMAGE_PHASE_SPANS = {"encode": (0, 5), "prepare": (5, 10), "denoise": (10, 90), "decode": (90, 99)}
+
+
+def _image_progress(images: dict, last: int) -> tuple[str, int]:
+    """The progress text and bar value of the "images" object of /status.
+    The server runs one image at a time, possibly another client's."""
+    running = images.get("running")
+    if not isinstance(running, dict):
+        queued = images.get("queued") or 0
+        return (f"queued · {queued} waiting" if queued else "waiting for the server"), last
+    phase = str(running.get("phase") or "")
+    step, steps = running.get("step") or 0, running.get("steps") or 0
+    low, high = IMAGE_PHASE_SPANS.get(phase, (last, last))
+    value = low + (high - low) * step // steps if steps else low
+    detail = f"{phase} {step}/{steps}" if steps else phase or "running"
+    return detail, max(last, value)
+
+
+async def _run_image(cls, settings: dict, fields: dict) -> IO.NodeOutput:
+    node_id = cls.hidden.unique_id
+    server = PromptServer.instance
+
+    def text(message):
+        if node_id is not None:
+            server.send_progress_text(message, node_id)
+
+    is_interrupted = comfy.model_management.processing_interrupted
+    bar = comfy.utils.ProgressBar(100)
+    try:
+        await _prepare(settings, is_interrupted, text)
+
+        started = time.monotonic()
+        last = {"progress": 0}
+
+        def on_progress(images):
+            detail, last["progress"] = _image_progress(images, last["progress"])
+            text(f"{detail} · {time.monotonic() - started:.0f}s")
+            bar.update_absolute(last["progress"], 100)
+
+        client = SplashClient(
+            settings["base_url"], settings["api_key"], poll_interval=POLL_INTERVAL, node=_node_id(cls),
+            serve_model=settings["model"],
+        )
+        png = await client.generate_image(fields, on_progress=on_progress, is_interrupted=is_interrupted)
+        bar.update_absolute(100, 100)
+    except SplashInterrupted:
+        comfy.model_management.throw_exception_if_processing_interrupted()
+        raise comfy.model_management.InterruptProcessingException()
+    except SplashError as error:
+        raise RuntimeError(str(error)) from error
+    return IO.NodeOutput(torch.from_numpy(convert.png_to_image(png)))
+
+
+class SplashH3Image(IO.ComfyNode):
+    @classmethod
+    async def execute(
+        cls, prompt, size, seed, min_generation_area=0, base_url=options.IMAGE_BASE_URL, api_key="",
+        auto_start=True, unload_comfy_models=True,
+    ) -> IO.NodeOutput:
+        fields = options.image_fields(prompt, size, seed, min_generation_area)
+        settings = _settings(
+            base_url, api_key, auto_start, unload_comfy_models, options.DEFAULT_VARIANT,
+            model=options.IMAGE_MODEL, default_url=options.IMAGE_BASE_URL,
+        )
+        return await _run_image(cls, settings, fields)
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="SplashH3Image",
+            display_name="Splash H3 Image",
+            category=IMAGE_CATEGORY,
+            description="Generate an image from a text prompt with MiniMax-H3-Image on a local Splash server.",
+            inputs=[
+                _prompt("What the picture shows, in any language; sent as typed."),
+                IO.Combo.Input(
+                    "size",
+                    options=options.IMAGE_SIZES,
+                    default=options.IMAGE_SIZES[0],
+                    tooltip="Width x height of the picture in pixels.",
+                ),
+                IO.Int.Input(
+                    "seed", min=0, max=SEED_MAX, step=1, default=42, display_mode=IO.NumberDisplay.number,
+                    control_after_generate=True, tooltip="Random seed of the picture; the same request and seed "
+                    "give the same picture.",
+                ),
+                IO.Int.Input(
+                    "min_generation_area", min=0, max=options.MAX_GENERATION_AREA, step=1024, default=0,
+                    display_mode=IO.NumberDisplay.number, advanced=True,
+                    tooltip="Pixels the picture is drawn with before it is scaled to size; 0 leaves it to the "
+                    f"server (about 4 MP). Otherwise {options.MIN_GENERATION_AREA} to "
+                    f"{options.MAX_GENERATION_AREA}.",
+                ),
+                IO.String.Input(
+                    "base_url", default=options.IMAGE_BASE_URL, advanced=True,
+                    tooltip="URL of the Splash image server. Port 8001 is this pack's default for it; "
+                    "change it to match your server.",
+                ),
+                IO.String.Input("api_key", default="", tooltip="Splash server API key, if it has one.", advanced=True),
+                IO.Boolean.Input(
+                    "auto_start", advanced=True, default=True,
+                    tooltip=f"Start `splash serve --model {options.IMAGE_MODEL}` when nothing listens at a local "
+                    "base_url. It is left running.",
+                ),
+                IO.Boolean.Input(
+                    "unload_comfy_models", advanced=True, default=True,
+                    tooltip="Unload ComfyUI's models before the request to free memory for Splash.",
+                ),
+            ],
+            outputs=[IO.Image.Output()],
+            hidden=[IO.Hidden.unique_id],
+        )
+
+
+NODES = [SplashH3TextToVideo, SplashH3FirstLastFrameToVideo, SplashH3ReferenceToVideo, SplashH3Image]
 
 
 class SplashExtension(ComfyExtension):

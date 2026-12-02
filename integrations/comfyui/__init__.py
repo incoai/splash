@@ -1,4 +1,4 @@
-"""ComfyUI custom nodes: clients of a local Splash video server.
+"""ComfyUI custom nodes: clients of a local Splash video or image server.
 
 V3 entry point only (no NODE_CLASS_MAPPINGS). The comfy import is guarded,
 so the package also imports outside ComfyUI (tests, tooling).

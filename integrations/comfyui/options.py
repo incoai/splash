@@ -1,5 +1,6 @@
 """The request options the nodes expose, in one place: ranges, sizes,
-variants and the mapping from the nodes' widgets to POST /v1/videos fields.
+variants and the mapping from the nodes' widgets to the fields of
+POST /v1/videos and POST /v1/images/generations.
 
 No ComfyUI imports, so it can be tested on its own.
 """
@@ -61,4 +62,36 @@ def video_fields(
     }
     if variant and variant != "auto":
         fields["variant"] = variant
+    return fields
+
+
+# ---- image: MiniMax-H3-Image, POST /v1/images/generations ------------------
+
+# The image model is served by a `splash serve` of its own, which answers no
+# video route (docs/image.md). Both default to port 8000
+# (server/serve_options.py), so the image node uses the next port by default
+# and the two servers can run side by side.
+IMAGE_MODEL = "MiniMaxAI/MiniMax-H3-Image"
+IMAGE_BASE_URL = "http://127.0.0.1:8001"
+# The sizes the node offers: the server's default, 2048x2048
+# (install/families.py, H3_IMAGE), a smaller and a larger square, and about
+# 4 MP at 4:3 and 16:9 in both orientations. The server takes any WIDTHxHEIGHT
+# with sides 32 to 8192 and an aspect from 1:3 to 3:1.
+IMAGE_SIZES = [
+    "2048x2048", "1024x1024", "4096x4096",
+    "2304x1728", "1728x2304", "2560x1440", "1440x2560",
+]
+# min_generation_area: 0 leaves it to the server (4,194,304); otherwise
+# 1,024 to 16,777,216 (install/families.py, H3_IMAGE).
+MIN_GENERATION_AREA = 1024
+MAX_GENERATION_AREA = 4096 * 4096
+
+
+def image_fields(prompt: str, size: str, seed: int, min_generation_area: int = 0) -> dict:
+    """The JSON body of a POST /v1/images/generations. `model` is never
+    sent (the server answers with its own); min_generation_area 0 is
+    omitted."""
+    fields = {"prompt": prompt, "size": size, "seed": int(seed)}
+    if min_generation_area:
+        fields["min_generation_area"] = int(min_generation_area)
     return fields
