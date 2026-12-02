@@ -199,8 +199,10 @@ all stands in, named in the log (`upstream._cached_holding`); a selection that
 names no variant, or another revision, never takes another snapshot. Splash downloads by
 commit, which records no branch, so when the Hub names the commit of a
 default branch, Splash records it as `refs/main`, as a download of the branch
-does, once the cache holds that commit, when the Hub names it or a download of
-it ends: a model another Splash, such as a source checkout, installed from the
+does, once the cache holds that commit's files: when a download of them ends,
+or when the Hub names the commit an installation records. A snapshot folder
+alone is no sign of them, as a download that failed leaves the files it read
+first. A model another Splash, such as a source checkout, installed from the
 default branch installs here too. Another installation's pins stand in
 only so, for a variant the recorded snapshot lacks, as a pin does not say
 which revision it was installed for. Only files

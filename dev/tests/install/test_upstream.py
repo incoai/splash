@@ -2839,9 +2839,9 @@ class UpstreamTest(unittest.TestCase):
         fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE), branch="v2")
         refs = self.cache / hub.folder_name(MODEL) / "refs"
         # Only the default branch is recorded, and only once the cache holds
-        # its commit: a resolve whose download fails or never runs, or an
-        # installation whose links may name another cache's files, records
-        # nothing.
+        # its commit's files: a resolve whose download fails or never runs,
+        # or an installation whose links may name another cache's files,
+        # records nothing.
         branch = hub.Repository.resolve(MODEL, "v2")
         branch.download(["config.json"])
         default = hub.Repository.resolve(MODEL)
@@ -2859,14 +2859,50 @@ class UpstreamTest(unittest.TestCase):
         # A record that holds the commit is not written again, so a
         # read-only cache that holds it is left alone.
         with mock.patch.object(hub, "_publish") as publish:
-            hub.Repository.resolve(MODEL)
+            hub.Repository.resolve(MODEL, installed="a" * 40)
         publish.assert_not_called()
-        # The branch moves to a commit the cache holds: the record follows.
+        # The branch moves on. Its commit's snapshot holds what a download
+        # that failed read before it: no record follows it there,
         fake.publish(MODEL, "c" * 40, lambda p: mlx_target(p, DENSE))
-        cached_snapshot(self.cache, MODEL, "c" * 40, lambda p: mlx_target(p, DENSE))
+        hub.Repository.resolve(MODEL).file("config.json")
         hub.Repository.resolve(MODEL, installed="a" * 40)
+        self.assertEqual((refs / "main").read_text(), "a" * 40)
+        # while the record of the commit an installation records does.
+        cached_snapshot(self.cache, MODEL, "c" * 40, lambda p: mlx_target(p, DENSE))
+        hub.Repository.resolve(MODEL, installed="c" * 40)
         self.assertEqual(listing(refs), ["main"])
         self.assertEqual((refs / "main").read_text(), "c" * 40)
+
+    def test_a_new_draft_that_failed_to_download_is_not_its_branch_s_record(self):
+        """A moved draft whose weights cannot download, here for want of
+        room, leaves in its commit's snapshot the config.json checked before
+        them: starts keep the installed draft, and the Hub cache's record of
+        the draft's default branch keeps naming the commit it holds whole,
+        which a new selection installs without the Hub."""
+        fake = fake_hub(self, self.cache)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        fake.publish(
+            DENSE.draft_repo,
+            "e" * 40,
+            lambda p: (draft_dir(p, DENSE) / "model.safetensors").write_bytes(b"new"),
+        )
+        with mock.patch.object(hub, "_available_bytes", return_value=0):
+            for _ in range(2):
+                _, warnings = self.prepare(chosen)
+                self.assertIn("keeping the installed one: not enough disk", warnings)
+        self.assertEqual(
+            listing(fake.snapshot(DENSE.draft_repo, "e" * 40)), ["config.json"]
+        )
+        refs = self.cache / hub.folder_name(DENSE.draft_repo) / "refs"
+        self.assertEqual((refs / "main").read_text(), DRAFT_COMMIT)
+        pinned = selection(self.root, revision="a" * 40)
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.prepare(pinned)
+        self.assertEqual(
+            assembly.verify(pinned.link)["sources"]["draft"],
+            {"repo": DENSE.draft_repo, "revision": DRAFT_COMMIT},
+        )
 
     def test_offline_rebuild_uses_the_recorded_or_pinned_snapshot(self):
         fake = fake_hub(self, self.cache)

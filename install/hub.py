@@ -527,10 +527,11 @@ class Repository:
         wherever HF_HUB_CACHE points now; with it, a commit revision (which
         never moves) or HF_HUB_OFFLINE returns that commit, unlisted, without a
         request or a look at the Hub cache. Otherwise one request resolves
-        revision, and the default branch's commit is recorded once the cache
-        holds it (_record_default_branch). When the Hub cannot answer,
-        installed stands in the same way, with unreachable_reason and its class
-        (unreachable_kind, failure_kind); without it, a cached snapshot does
+        revision; a default branch's commit is recorded here where it is
+        installed, else once a download of it ends (_record_default_branch).
+        When the Hub cannot answer, installed stands in the same way, with
+        unreachable_reason and its class (unreachable_kind, failure_kind);
+        without it, a cached snapshot does
         (_cached_commits); without either, the ModelError carries that class
         for the app. unreachable and unreachable_kind, from another repository
         this start, stand for the Hub's answer without a request. A different
@@ -570,7 +571,7 @@ class Repository:
                     raise models.ModelError(
                         f"the Hub did not resolve {name} to a commit"
                     )
-                if revision is None:
+                if revision is None and info.sha == installed:
                     _record_default_branch(name, info.sha)
                 return cls(
                     name,
@@ -747,9 +748,15 @@ def _record_default_branch(name, commit):
     """Record commit as name's default branch in the Hub cache, refs/main, as
     huggingface_hub does when it downloads the branch (Splash downloads by
     commit, which records no branch), so a new selection of it installs without
-    the Hub (_cached_commits). It is recorded only once the cache holds the
-    commit's snapshot, so no record names what the cache lacks, and written
-    only when it changes, so a read-only cache is left alone."""
+    the Hub (_cached_commits). It is recorded only where the cache holds the
+    commit's files, so no record names what the cache lacks: once a download
+    of them ends (Repository.download), or when the Hub names the commit a
+    verified installation records and its snapshot is here (resolve). A
+    snapshot folder alone is no sign: a download that failed leaves the files
+    read before it, such as a draft's config.json (upstream.draft_files),
+    whose commit would then stand in for the older one the cache holds
+    whole. It is written only when it changes, so a read-only cache is left
+    alone."""
     if not snapshot(name, commit).is_dir():
         return
     ref = folder(name) / "refs" / "main"
