@@ -310,7 +310,7 @@ void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const Moe
 } // namespace
 
 void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
-                     const MoePlan &plan) {
+                     const MoePlan &plan, const std::function<void(const metal::MetalBuffer &scores)> &adjustScores) {
   const MoeShape shape = plan.shape();
   const uint32_t rows = plan.rows();
   validate(weights, shape);
@@ -330,7 +330,7 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   group.lanes = lanes;
   MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
-                 plan.configuration().ggufRouterTile);
+                 plan.configuration().ggufRouterTile, adjustScores);
   // The expert passes launch the live tiles alone, on grids the grouping
   // writes with the tile count: a one-lane 35B decode step fills a median of
   // 30 of the 65 tiles it could, and the idle ones' threadgroups, returning at
@@ -402,13 +402,15 @@ void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &co
 void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                     const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                     const metal::MetalBuffer &scores, const metal::MetalBuffer &selected,
-                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatTile routerTile) {
+                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatTile routerTile,
+                    const std::function<void(const metal::MetalBuffer &scores)> &adjustScores) {
   // The router's fp32 scores, in the format its checkpoint holds it
   // (BlockMoeWeights), in rows of routerWidth() expert slots, as the select
   // kernel of that width reads, which weights gated shared slices by the
   // sigmoid of the input's product with the scalar gate.
   const uint32_t width = shape.routerWidth();
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerTile);
+  if (adjustScores) adjustScores(scores);
   const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken};
   const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
   if (shape.selectionBias) {

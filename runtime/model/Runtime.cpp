@@ -9,6 +9,8 @@
 #include "model/ExpertStore.hpp"
 #include "model/KvBlockCache.hpp"
 #include "model/KvHistoryStream.hpp"
+#include "model/LoopedQwen3_8Target.hpp"
+#include "model/LoopedQwen4ExpTarget.hpp"
 #include "model/LookupProposals.hpp"
 #include "model/ModelPools.hpp"
 #include "model/QwenState.hpp"
@@ -778,7 +780,20 @@ struct Runtime::Impl {
         states(value.stateStorage),
         sampling(geometry.target.vocabularySize),
         targetModel(std::visit(
-                        [&](const auto &weights) {
+                        [&](const auto &weights) -> std::unique_ptr<QwenTarget> {
+                          if constexpr (std::is_same_v<std::decay_t<decltype(weights)>, Qwen3_8Weights>) {
+                            if (value.model.loopAdapter && value.model.loopAdapter->config.numPasses > 1) {
+                              return std::make_unique<LoopedQwen3_8Target>(weights, *value.model.loopAdapter,
+                                                                           geometry.target, value.backend, operators,
+                                                                           geometry.prefillChunks);
+                            }
+                          } else if constexpr (std::is_same_v<std::decay_t<decltype(weights)>, Qwen4ExpWeights>) {
+                            if (value.model.loopAdapter4 && value.model.loopAdapter4->config.numPasses > 1) {
+                              return std::make_unique<LoopedQwen4ExpTarget>(weights, *value.model.loopAdapter4,
+                                                                             geometry.target, value.backend, operators,
+                                                                             geometry.prefillChunks);
+                            }
+                          }
                           return makeQwenTarget(weights, geometry.target, value.backend, operators,
                                                 geometry.prefillChunks);
                         },
