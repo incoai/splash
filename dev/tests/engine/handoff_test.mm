@@ -384,6 +384,18 @@ void eventsNeverDecrease(MetalBackend &backend) {
   std::cout << "PASS a shared event never decreases\n";
 }
 
+// A handoff replaces a retired one when the split resumes, taking the fresh
+// one's event, and the moved-from handoff is safe to destroy.
+void replaces(MetalBackend &backend) {
+  ane::Handoff old(backend, kBound), fresh(backend, kBound);
+  old.cancel("the command was not committed");
+  old = std::move(fresh);
+  require(!old.retired() && old.reason().empty(), "a replaced handoff kept the old one's retirement");
+  const uint64_t first = old.next(), second = old.next();
+  require(second > first, "a replaced handoff's event did not start afresh");
+  std::cout << "PASS a moved handoff takes the fresh one's event\n";
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -404,6 +416,7 @@ int main(int argc, const char *argv[]) {
       }
       times(backend);
       cancels(backend);
+      replaces(backend);
     } catch (const std::exception &error) {
       std::cout << "FAIL " << error.what() << '\n';
       return 1;

@@ -121,7 +121,19 @@ struct Handoff::State final {
 Handoff::Handoff(metal::MetalBackend &backend, AwakeClock::duration bound)
     : state_(std::make_shared<State>(backend.newSharedEvent(), bound)) {}
 
+Handoff::Handoff(Handoff &&other) noexcept : state_(std::move(other.state_)) {}
+
+Handoff &Handoff::operator=(Handoff &&other) {
+  if (this != &other) {
+    if (state_) cancel("the handoff ended");
+    state_ = std::move(other.state_);
+  }
+  return *this;
+}
+
 Handoff::~Handoff() {
+  // A moved-from handoff has no state: the one it was moved into owns it.
+  if (!state_) return;
   try {
     cancel("the handoff ended");
   } catch (...) {

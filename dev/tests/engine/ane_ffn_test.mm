@@ -1088,6 +1088,30 @@ void programAndInFlight(MetalBackend &backend, const Linear &linear, const Model
           "are the most the ANE holds in flight, and a command of 127 evaluations runs, one of 128 is refused");
 }
 
+// A command that carried the split's evaluations and did not finish (the engine's command failed, or macOS aborted
+// it) retires that command's handoff, but no longer stops the split for the life of the process: it pauses, the GPU
+// alone runs prefill for a while, and the split comes back.
+void unfinished(MetalBackend &backend, const Model &model, const Chunk &chunk) {
+  constexpr uint32_t kRows = AneFfn::kMinimumRows;
+  const std::unique_ptr<AneFfn> split = splitOf(backend, model, {kAneUnits, 0}, kOneStep);
+  fillRows(chunk, kRows, [](uint64_t) { return 1.0f; });
+  const auto &[ffn, hidden] = chunk;
+  CommandGraph graph;
+  if (!split->begin(AneFfn::Steps::One)) fail("unfinished: the split does not begin: " + split->reason());
+  for (uint32_t layer = 0; layer < model.layers.size(); ++layer) {
+    if (layer) split->join(graph);
+    split->add(graph, layer, ffn, hidden[layer & 1], hidden[(layer & 1) ^ 1], kRows);
+  }
+  split->join(graph);
+  static_cast<void>(split->commit(graph, {}).wait());
+  // The command never finished: its evaluations are lost, and the split pauses
+  // for a while (the GPU alone runs prefill), rather than stopping for the life
+  // of the process.
+  if (split->begin(AneFfn::Steps::One)) fail("unfinished: a paused split began a command");
+  if (split->stopped()) fail("unfinished: a command that did not finish stopped the split: " + split->reason());
+  section("unfinished: a command that did not finish pauses the split instead of stopping it");
+}
+
 // The split of the MLX and the GGUF model over normalized rows of normal values, and the numerics of rows the ANE's
 // fp16 barely holds.
 void split(MetalBackend &backend) {
@@ -1106,6 +1130,7 @@ void split(MetalBackend &backend) {
   quietRows(backend, linear, mlx, buffers);
   massiveChannel(backend, linear, buffers);
   idle(backend, linear, mlx, buffers);
+  unfinished(backend, mlx, buffers);
   fillRows(buffers, AneFfn::kMaximumRows, [](uint64_t) { return 1.0f; });
   stops(backend, linear, mlx, buffers, {.poisonedEvaluation = 3}, "an infinity in layer 1's output",
         AneFfn::kMaximumRows, "not finite");
