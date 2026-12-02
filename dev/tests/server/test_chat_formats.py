@@ -1819,6 +1819,7 @@ class InklingServingTests(fixtures.HarnessTestCase):
         57: "weather",
         58: '{"name":"weather","args":{"ci',
         60: 'ty":"Paris"}}',
+        61: "Again.",
     }
     CALLED = [[50], [51], [52], [53], [50], [57], [59], [58], [60], [53]]
     # Inkling 2's format over the fake vocabulary's IDs.
@@ -1828,6 +1829,17 @@ class InklingServingTests(fixtures.HarnessTestCase):
     REASONED = [[50], [51], [52], [53], [50], [54], [55], [56], [53]]
     # A text block, then reasoning, then another text block.
     RETURNING = [[50], [54], [55], [53], [50], [51], [52], [53], [50], [54], [56], [53]]
+    # Reasoning, text, reasoning again, text.
+    REASONED_TWICE = [[50], [51], [52], [53], [50], [54], [55], [53]] + [
+        [50],
+        [51],
+        [61],
+        [53],
+        [50],
+        [54],
+        [56],
+        [53],
+    ]
 
     def harness(self, *plans, **options):
         tokenizer = fixtures.TemplateTokenizer(INKLING2_TEMPLATE)
@@ -1938,6 +1950,65 @@ class InklingServingTests(fixtures.HarnessTestCase):
             [item["type"] for item in json.loads(payload)["output"]],
             ["message", "reasoning", "message"],
         )
+
+    def test_each_hidden_thinking_block_is_signed_with_its_own_reasoning(self):
+        # Hidden, reasoning that returns after text is a block of its own
+        # whose signature holds that block's reasoning alone, streamed or
+        # not, so that history sent back restores each block's once.
+        harness = self.harness(
+            fixtures.Plan(self.REASONED_TWICE),
+            fixtures.Plan(self.REASONED_TWICE),
+            fixtures.Plan(self.REASONED),
+        )
+        thinking = {"type": "adaptive", "display": "omitted"}
+        signed = {}
+        for stream in (False, True):
+            status, _, payload = harness.request(
+                "POST",
+                "/v1/messages",
+                fixtures.anthropic_body(
+                    max_tokens=64, thinking=thinking, stream=stream
+                ),
+            )
+            self.assertEqual(status, 200, payload)
+            if stream:
+                signatures = [
+                    event["delta"]["signature"]
+                    for event in fixtures.stream_events(payload)
+                    if event.get("delta", {}).get("type") == "signature_delta"
+                ]
+            else:
+                content = json.loads(payload)["content"]
+                self.assertEqual(
+                    [block["type"] for block in content],
+                    ["thinking", "text", "thinking", "text"],
+                )
+                signatures = [
+                    block["signature"]
+                    for block in content
+                    if block["type"] == "thinking"
+                ]
+            signed[stream] = [
+                harness.app.thinking_codec.decode(signature) for signature in signatures
+            ]
+        self.assertEqual(
+            signed, {False: ["Check.", "Again."], True: ["Check.", "Again."]}
+        )
+        status, _, payload = harness.request(
+            "POST",
+            "/v1/messages",
+            fixtures.anthropic_body(
+                max_tokens=64,
+                messages=[
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": content},
+                    {"role": "user", "content": "and tomorrow?"},
+                ],
+            ),
+        )
+        self.assertEqual(status, 200, payload)
+        history = harness.tokenizer.templates[-1][0]
+        self.assertEqual(history[1]["reasoning_content"], "Check.Again.")
 
     def test_a_call_is_read_streamed_and_complete(self):
         harness = self.harness(fixtures.Plan(self.CALLED), fixtures.Plan(self.CALLED))

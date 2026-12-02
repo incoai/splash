@@ -572,11 +572,6 @@ def complete(exchange, job, *, omitted):
     )
     result = collected.result
     blocks = sequencer.finish(collected.cut, collected.reasoning_open)
-    signature = (
-        app.thinking_codec.encode(collected.reasoning)
-        if collected.reasoning and omitted
-        else ""
-    )
     exchange.send_json(
         200,
         message_response(
@@ -586,7 +581,7 @@ def complete(exchange, job, *, omitted):
             result,
             collected.called,
             omitted,
-            signature,
+            app.thinking_codec.encode,
         ),
     )
 
@@ -730,16 +725,21 @@ def message_usage(prompt_tokens, output_tokens, cache, thinking_tokens=None):
     return usage
 
 
-def content_block(block, omitted, signature=""):
+def content_block(block, omitted, sign=None):
     """The Messages content block of `block` as a complete response shows it
     or, while it is in progress, as a stream starts it, before its text or
-    input. Reasoning whose display is `omitted` shows only `signature`. A
-    complete response's call has closed with arguments that read as a JSON
-    object, as the projector returns one there; a stream starts each call
-    in progress, and one that streamed ends with the input it sent."""
+    input. Reasoning whose display is `omitted` shows no text, only its
+    signature, `sign` of its own text: each block's, streamed or not, as a
+    stream's signature_delta closes it, so that history sent back restores
+    each block's reasoning once. A stream starts it with none. A complete
+    response's call has closed with arguments that read as a JSON object, as
+    the projector returns one there; a stream starts each call in progress,
+    and one that streamed ends with the input it sent."""
     if block.kind == "reasoning":
-        thinking = "" if omitted else block.text
-        return {"type": "thinking", "thinking": thinking, "signature": signature}
+        if not omitted:
+            return {"type": "thinking", "thinking": block.text, "signature": ""}
+        signature = sign(block.text) if sign else ""
+        return {"type": "thinking", "thinking": "", "signature": signature}
     if block.kind == "text":
         return {"type": "text", "text": block.text}
     return {
@@ -750,8 +750,8 @@ def content_block(block, omitted, signature=""):
     }
 
 
-def message_response(model, job, blocks, result, called, omitted, thinking_signature):
-    content = [content_block(block, omitted, thinking_signature) for block in blocks]
+def message_response(model, job, blocks, result, called, omitted, sign):
+    content = [content_block(block, omitted, sign) for block in blocks]
     if all(item["type"] == "thinking" for item in content):
         content.append({"type": "text", "text": ""})
     return {
