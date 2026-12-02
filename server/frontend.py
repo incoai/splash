@@ -969,14 +969,6 @@ class Frontend:
                 else "max_tokens"
             )
         max_new = self._output_budget(requested, prompt_tokens, output_field)
-        budget = options.thinking_token_budget
-        if budget is not None and requested is not None:
-            # Where the context leaves less room than the request's limit, the
-            # thinking keeps its share of that room, and the answer the rest; a
-            # limit past the budget plus the room counts as the budget plus the
-            # room.
-            budget = budget * max_new // min(requested, budget + max_new)
-        # A budget the output limit reaches first closes nothing.
         return self._generation_job(
             options,
             prompt_tokens,
@@ -991,9 +983,7 @@ class Frontend:
                 prompt.template_effort,
             ),
             chat_format=self.chat_format,
-            thinking_token_budget=(
-                budget if thinking and budget is not None and budget < max_new else None
-            ),
+            thinking_token_budget=options.thinking_token_budget if thinking else None,
             tool_policy=tool_policy,
             response_validator=response_validator,
             response_format=body.get("response_format"),
@@ -1004,7 +994,7 @@ class Frontend:
             tools_signature=tools_signature,
             generation_prompt_tokens=rendered.generation_prompt_tokens,
             head_tokens=rendered.head_tokens,
-            output_clamped_to_context=requested is not None and max_new < requested,
+            requested_max_new_tokens=requested,
         )
 
     def _call_openings(self, policy, thinking):

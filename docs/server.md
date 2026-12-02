@@ -84,7 +84,10 @@ restarted engine is asked for the first engine's context, with
 ([Neural Engine prefill](internals.md#neural-engine-prefill)): one whose plan
 holds less, as once the Mac's memory budget shrank, serves less, and the
 server serves that until a later restart regains it; `/status` reports it as
-`capabilities.max_context_tokens`.
+`capabilities.max_context_tokens`. A request waiting for its re-run is fitted
+to a context that shrank as a new one is: its output, and its thinking
+budget's share of it, to the room its prompt leaves, or, where its prompt no
+longer fits, 400 `context_length_exceeded`.
 
 Ctrl+C or SIGTERM stops the server. It first drains for up to
 `--shutdown-timeout` (5 s by default): it admits nothing more, answering each
