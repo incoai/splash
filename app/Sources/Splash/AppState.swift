@@ -293,6 +293,10 @@ final class AppState {
         let null = URL(filePath: "/dev/null")
         let install = { [weak self] in
             guard let self else { return }
+            // Once the app quits, the records' end starts no installations, which would hold the
+            // quit up until they end, and lets go of the records' program, which `busy` still
+            // counts.
+            guard !self.quitting else { self.cachedInstaller = nil; return }
             self.cachedInstaller = try? ChildProcess(command: self.runtime.cachedInstallCommand, environment: self.runtime.environment,
                                                      log: null) { [weak self] _ in
                 self?.cachedInstaller = nil
