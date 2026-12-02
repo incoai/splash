@@ -25,7 +25,7 @@ Messages requires it.
 | `GET /v1/models`, `/v1/models/{id}` | The served model and its aliases, with the context limit, the input it takes (`input_modalities`), what a request may carry (`limits`: `request_bytes`, `images`, `image_bytes`, `image_aspect`, `pdf_bytes`, `pdf_pages`, as [images and PDFs](#images-and-pdfs) has them) and what reasoning efforts do ([default reasoning effort](server.md#default-reasoning-effort)) |
 | `POST /tokenize`, `/apply-template` | A text's tokens, or a conversation's rendered prompt, without inference |
 | `POST /v1/judgments`, `/v1/systemone` | Scores over fixed answers ([judgment contracts](#judgment-contracts)) |
-| `POST /v1/memory/release` | Gives the weights back now, as the idle release does, when no request is in service; the next request restores them ([explicit release](internals.md#explicit-weights-release)). It takes no body (or `{}`); `200` with `{"released": true, "weights": …}`, `409 engine_busy` while the engine serves a request or restores its weights, `503 engine_busy` when the engine does not answer within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, and `500 engine_failed` once the engine has stopped for good, before the server exits |
+| `POST /v1/memory/release` | Gives the weights back now, as the idle release does, when no request is in service, and the prefix cache's memory as it writes the cache to the SSD cache (dropped where that cache takes no writes); the next request restores the weights and reads back, or prefills again, what it reuses ([explicit release](internals.md#explicit-weights-release)). It takes no body (or `{}`); `200` with `{"released": true, "weights": …}`, `409 engine_busy` while the engine serves a request or restores its weights, `503 engine_busy` when the engine does not answer within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, and `500 engine_failed` once the engine has stopped for good, before the server exits |
 | `GET /status`, `/metrics` | JSON status and Prometheus metrics ([status](#status-readiness-and-metrics)) |
 | `GET /health` | 200 while the server answers; public |
 | `GET /ready` | 200 while the engine is ready and the server admits requests, else 503; public |
@@ -45,12 +45,22 @@ Completions, text completions, Responses and Messages share these fields:
 - `priority`: `foreground`, `normal` (the default) or `background`. A request
   waits while one of a higher priority runs, and when lanes or memory run short
   a higher priority suspends a running request of a lower one
-  ([admission and eviction](internals.md#admission-and-eviction)). A
-  `background` request still waiting or running 10 s after its arrival runs as
-  `normal`, so attended work cannot hold it back for long, but it still yields
-  memory and its lane as `background`: a `normal` start that the lanes or
-  memory cannot hold beside it suspends it, and it then waits as `background`
-  for another 10 s.
+  ([admission and eviction](internals.md#admission-and-eviction)). A request
+  that has spent 10 s in all without progress, waiting to start or between its
+  steps, while one of a higher priority ran or waited for its token mask is
+  scheduled one priority higher until its next step, and one more after
+  another 10 s; time in which none of a higher priority runs, such as a wait
+  beside requests of its own priority for a lane or memory, adds nothing and
+  takes nothing away. Beside steady `foreground` work a `normal` request takes
+  a step every 10 s and a `background` one every 20 s, each plus the step
+  under way, so a lower priority is slower, never stopped. A prompt's step on
+  a model whose prefill runs in passes can take seconds, and the higher
+  priority waits for it. A request that makes progress is never promoted, so
+  long `background` runs leave newer `background` requests their turn. A
+  promoted request still yields memory and its lane as its own priority: a
+  start of a higher one that the lanes or memory cannot hold beside it
+  suspends it, and the promoted request, waiting for a lane or memory itself,
+  holds no such start back.
 - `timeout`: the seconds a request may take from its arrival; it can only
   shorten `--request-timeout`. A request that runs out returns 504
   `request_timeout`.
@@ -74,8 +84,9 @@ Completions, text completions, Responses and Messages share these fields:
   which it may take from one cache the runtime keeps for every request, keyed
   by the image and not the salt.
 
-Chat Completions also takes `messages`, `tools`, `tool_choice` and
-`parallel_tool_calls` ([tool calls](#tool-calls)), `response_format`
+Chat Completions also takes `messages`, whose system and developer messages may
+carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`
+([tool calls](#tool-calls)), `response_format`
 ([structured output](#structured-output)), `reasoning_effort` and
 `chat_template_kwargs` ([default reasoning effort](server.md#default-reasoning-effort)),
 `enable_thinking`, which is `chat_template_kwargs`' `enable_thinking` sent at
@@ -93,7 +104,11 @@ control tokens: a `<tool_call>`, `<think>` or `<|im_end|>` that a message, a
 tool result, a call or a tool definition spells reaches the model as those
 characters, in every API, and so does one that a text only begins, such as a
 call's name ending in `<|im_end|` before the `>` the template writes after it
-([tokenizer and chat templates](models.md#tokenizer-and-chat-templates)). A
+([tokenizer and chat templates](models.md#tokenizer-and-chat-templates)). The
+reply is read the same way: a tag ends the reasoning, frames the answer or opens
+a call only where the model wrote the tag's token, and one the model spells in
+text, as a reasoning or an answer that quotes `</think>` or `<tool_call>` does,
+is that text, in the reasoning or the answer where the model wrote it. A
 U+0000 in any of them reaches the model as U+FFFD, as a lone surrogate does: a
 template may delete the character, and with it what kept a tag apart. A
 history tool call whose `arguments` are not a JSON object,
@@ -120,7 +135,10 @@ Chat's `ignore_eos`, `chat_template_kwargs` and `preserve_thinking`, and `store`
 and `previous_response_id` ([Responses state](#responses-state)). Reasoning
 comes back as `reasoning` output items. `conversation`, `background: true` and
 `truncation` other than `disabled` return 400; Splash compacts nothing, so
-`context_management` leaves the input as sent.
+`context_management` leaves the input as sent. A tool that OpenAI's servers run
+(`web_search`, `file_search`, `code_interpreter`, `image_generation` or a remote
+`mcp` server) returns 400 saying so: Splash runs no tool itself, so offer it as
+a function tool your client runs, or leave it out.
 
 A custom tool, such as Codex's `apply_patch`, reaches the model as a function
 of one string parameter, `input`, whose description carries the tool's
@@ -539,14 +557,15 @@ Which calls are returned, in every dialect:
 - a call is returned under the name of the tool in `tools` it names: that
   tool's, or that of the one declared tool its name matches whatever its case,
   as a model may write a name (Flint writes `Bash` as `bash`); a call whose
-  name matches no declared tool, or several, is the text the model wrote,
-  from its opening tag to its close, streamed or not;
-- streaming, a call of a declared tool streams as the model writes it, as
-  OpenAI and Anthropic stream one, once its arguments begin as an
-  object: at once in Qwen's and Flint's tags, whose arguments the server
-  writes, and at the first non-space character, `{`, where the model writes its
-  arguments as JSON (Inkling); arguments that begin otherwise make the call its
-  text;
+  name matches no declared tool, or several, is returned under the name the
+  model wrote: its client answers it as it answers a call of any tool it does
+  not have, and the model goes on, where the call as text in the answer would
+  end an agent's turn;
+- streaming, a call streams as the model writes it, as OpenAI and Anthropic
+  stream one, once its arguments begin as an object: at once in Qwen's and
+  Flint's tags, whose arguments the server writes, and at the first non-space
+  character, `{`, where the model writes its arguments as JSON (Inkling);
+  arguments that begin otherwise make the call its text;
 - not streaming, a call is returned once it closes, if its arguments read as a
   JSON object; otherwise it is the text the model wrote.
 
@@ -554,15 +573,15 @@ When a call does not end as a call:
 
 | case | Chat, streamed | Chat, complete | Messages, streamed | Messages, complete | Responses, streamed | Responses, complete |
 |---|---|---|---|---|---|---|
-| name of no declared tool or of several, or JSON arguments not beginning with `{` | text | text | text block | text block | message item | message item |
+| JSON arguments not beginning with `{` | text | text | text block | text block | message item | message item |
 | cut by the token limit | call ends with the arguments it sent; `finish_reason` `length` | call left out; `length` | `tool_use` block closed with the input it sent; `stop_reason` `max_tokens` | block left out; `max_tokens` | `function_call` item `incomplete`; response `incomplete` | item left out; response `incomplete` |
 | cut by a stop sequence | as above; `stop` | call left out; `stop` | as above; `stop_sequence` | block left out; `stop_sequence` | `function_call` item `incomplete`; response `completed` | item left out; `completed` |
 | arguments not JSON at the close (model-written JSON) | call as sent; `tool_calls` | text; `stop` | `tool_use` as sent; `tool_use` | text block; `end_turn` | item as sent; `completed` | message item; `completed` |
 
 Text before such a call, and calls closed before it, stay. Each such call is
-counted in `/status` `tool_calls.rejected` (`undeclared`, `invalid_arguments`,
-`cut`) and `splash_tool_calls_rejected_total{reason}`, and its request logs one
-line, `Tool calls · request N · ...`. No model output answers with a 500.
+counted in `/status` `tool_calls.rejected` (`invalid_arguments`, `cut`) and
+`splash_tool_calls_rejected_total{reason}`, and its request logs one line,
+`Tool calls · request N · ...`. No model output answers with a 500.
 
 The output is read as the chat template lays calls out, in the family's
 syntax ([chat formats](models.md#chat-formats)). In Qwen's XML a call opens at
@@ -574,13 +593,16 @@ next `<arg_key>` or `</tool_call>` follows. A value may hold the tags in any
 other order, as a file an agent writes may. Tags written otherwise are text.
 Besides:
 
-- names lose the space around them; an opening that names no function, or a
-  name too long to be one, opens no call and reads as the text the model
-  wrote, and a call after it still reads; a `</think>` in text is dropped;
+- names lose the space around them, and a call's name is one a tool could be
+  declared under, by the rule for a tool's name below: an opening that names
+  no function, or whose name is not one, such as a name too long or one
+  holding a line break, opens no call and reads as the text the model wrote,
+  and a call after it still reads; a `</think>` token in text is dropped, and
+  a `</think>` the model spells in text is text;
 - where the model writes a call's arguments as JSON (Inkling), a call whose
   header names no function, `<|message_model|><|content_invoke_tool_json|>`,
-  is named by its object's `name` as a header would name it, and is held until
-  it closes; one whose object names no declared tool is its text;
+  is named by its object's `name` as a header would name it, by the same rule,
+  and is held until it closes; one whose object names no function is its text;
 - a repeated parameter keeps its first value, which has streamed;
 - text after a call stays content, with or without its `</tool_call>`;
 - a call the token limit or a stop sequence cuts ends as the table above says;
@@ -631,8 +653,27 @@ holds 1 to 256 characters in Unicode NFC, which a tokenizer such as Qwen's
 keeps text in, other than `<`, `>`, line breaks and lone surrogates, and does
 not start or end with whitespace; a `tool_reference` names a tool the same way.
 A Chat tool or named `tool_choice` that gives no `type` is a function. A
-Responses `namespace` function goes by `namespace__name`. Hosted search is
-unsupported; configure client-owned tools such as MCP.
+Responses `namespace` function goes by `namespace__name`.
+
+A Chat system or developer message may carry `tools`, function tools as the
+top-level `tools` takes them, to offer them from where it occurs, as a client
+that finds a tool during a conversation does:
+`{"role": "system", "tools": [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}]}`,
+with or without `content`; `null` and `[]` offer none. The tools of the
+top level and of every message share one name space, so a name offered twice
+returns 400, one `tool_choice` and one grammar. Before the first user,
+assistant or tool message, a message's tools are declared after the top-level
+ones, as its text joins the leading system message. After it, they are
+declared where the message occurs, ahead of its text, in the block the
+template declares tools with, wherever the template can declare them there
+([tokenizer and chat templates](models.md#tokenizer-and-chat-templates);
+`/status` `chat_template.later_tools` is then `in_place`): the turns before
+the message keep their tokens, so the cache reads only what follows them.
+Elsewhere (`top_level`) they are declared after the top-level tools, as
+though the request had sent them there: the request is served, and its
+prompt changes from the top-level tools on, which the cache reads again. A
+later request sends the top-level `tools` and the messages, the declaration
+among them, as before, for the model to see the tools in the same place.
 
 ## Structured output
 
@@ -897,6 +938,7 @@ fields; additional fields may be added:
 | `reasoning_switch` | Whether a request's reasoning effort or `enable_thinking` turns the model's reasoning on and off ([default reasoning effort](server.md#default-reasoning-effort)): `true` for the Qwen families; `false` for Flint, whose model decides each turn, for Inkling 2, whose model is told the effort but opens its reasoning itself and still reasons at `none`, and under `--reasoning-effort`, where the server sets every request's effort |
 | `reasoning_effort` | The effort `--reasoning-effort` gives every request, whatever it asks; `null` without the option |
 | `chat_template.later_system` | `native`, `patched` or `unsupported`: how system messages after the first render (per name for named templates) |
+| `chat_template.later_tools` | `in_place` or `top_level`: where the tools a system message after the first carries are declared, where it occurs or with the top-level tools ([tool calls](#tool-calls); per name for named templates) |
 | `transport.recovering`, `transport.stopped`, `transport.error` | The engine is restarting, or Splash stopped restarting it after a failure a restart would meet again, or after 6 failures in a row, and the server is exiting ([engine restarts](server.md#engine-restarts-and-sleep)); `error` names its failure, the last failed restart, or why restarts stopped |
 | `capabilities.max_context_tokens` | The context the server serves now: the latest engine's, which a restart whose plan holds less may lower until a later one regains it |
 | `console.dropped_lines` | The console lines, the server's and its engine's, dropped since the server started because stdout or stderr stopped draining with 1024 lines waiting; the log marks each gap with a `Warning · N console lines dropped …` line ([console](server.md#console)) |
@@ -995,7 +1037,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | --- | --- | --- |
 | 400 | `invalid_request_error` | A malformed request, or a field Splash cannot honor; the message names it. |
 | 400 | `context_length_exceeded` | The prompt exceeds the context limit, or leaves no room in it for output; the message names both counts (`prompt exceeds the context window: N tokens > M maximum input tokens`, in Messages Anthropic's `prompt is too long: ...`). Also a request that cannot fit even alone, in memory or in the SSD cache's quota (`--max-cache-disk`): its message names its tokens and, where the engine can say it and its prompt is what does not fit, the prompt tokens memory or the quota holds it now (`prompt does not fit in this server's memory: N tokens > M tokens it holds for this request now`, in Messages `prompt is too long: N tokens > M maximum input tokens ...`), and what helps (a shorter conversation or a larger `--max-memory`, `--max-cache-disk` for the quota, for a request with images a smaller image, `--max-memory` or `--max-image-pixels`); retrying it unchanged fails the same way, so agents compact as for an overlong prompt. The console line keeps the engine's code (`capacity_exhausted`, `kv_disk_quota`) and its sentence, with the same advice. |
-| 400 | `request_quarantined` | The engine had started this request at each of two engine failures in a row; Splash refuses it for an hour after the second failure, or until the server restarts, and retrying within that hour fails the same way ([engine restarts](server.md#engine-restarts-and-sleep)). |
+| 400 | `request_quarantined` | The engine had started this request at each of two engine failures in a row, a failure while it ran only re-runs not counted; Splash refuses it for an hour after the second failure, or until the server restarts, and retrying within that hour fails the same way ([engine restarts](server.md#engine-restarts-and-sleep)). |
 | 401 | `authentication_error` | The API key is missing or wrong. |
 | 403 | `forbidden` | A Host or Origin the server does not serve; the message names the flag that admits it. |
 | 404 | `model_not_found` | `model` is neither the served ID nor an alias. |
@@ -1007,7 +1049,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | 500 | `model_result_invalid` | The model produced a non-finite result for this request; others continue ([failures](internals.md#failures-and-crash-traces)). |
 | 500 | `internal_server_error` | A fault in the server, not in the request; the console names the error's type and the server line it arose at. |
 | 501 | `not_implemented` | The request's method is not one the server has. |
-| 503 | `engine_recovering`, `runtime_unavailable` | The engine is restarting; retry. |
+| 503 | `engine_recovering`, `runtime_unavailable` | The engine is restarting; retry. A request with no output yet (and no image) is re-run once instead ([engine restarts](server.md#engine-restarts-and-sleep)). |
 | 503 | `server_shutdown` | The server is stopping: requests that arrive or are still running get it. |
 | 503 | `frontend_overloaded` | The server holds `--queue-size` requests, every connection slot holds a request ([request limits](#request-limits-and-timeouts)), or a shared input budget or request preparation is full; retry. |
 | 503 | `resource_timeout` | The request waited for memory, or for the SSD cache's room for its KV, and got none in time; retry, or free memory. |

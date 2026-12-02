@@ -77,7 +77,8 @@ the launch options picked in the app that differ from the server's defaults,
 ready once that process's [serve record](server.md#serve-record) says it is,
 which the app reads in its own home's Application Support, the account's
 whatever `HOME` says, and so runs the runtime's commands with that home as
-their `HOME`, where a packaged runtime keeps its data (`install/paths.py`),
+their `HOME`, where a packaged runtime keeps its locks and serve records
+(`install/paths.py`), whatever data directory `SPLASH_DATA_DIR` names,
 or that it already starts a failed engine again, which the Server shows as
 recovering; while the engine warms up,
 the record counts its steps, and the Server shows them with why the first
@@ -93,9 +94,12 @@ opens the Chat, whose sidebar of conversations ⌘B hides, and the Server's
 button at its end the Server: it shows the model that runs, a spinner while
 one starts and a ring for a download's progress. Models, locks and
 downloads are the ones a packaged `splash` uses, in `~/Library/Application
-Support/Splash` and the Hugging Face cache, where the user's login shell has it:
-as it launches, the app reads that shell's Hugging Face variables, the cache's
-and the token's among them, for every program it runs. The app offers
+Support/Splash`, its models in the data directory `SPLASH_DATA_DIR` names where
+it names one, and the Hugging Face cache, where the user's login shell has
+them: as it launches, the app reads that shell's `SPLASH_DATA_DIR` and Hugging
+Face variables, the cache's and the token's among them, for every program it
+runs, and stops, saying why, where `SPLASH_DATA_DIR` names no absolute path,
+which every program of the runtime refuses. The app offers
 `install/suggested-models.tsv`, per model the variant meant for the Mac's
 memory with its download size and a few words about the model, and starts
 coding agents with `splash AGENT --port PORT`, typed into a new terminal of the
@@ -142,7 +146,9 @@ taken from the cache, and the Metal memory it holds, with a row for each
 request, folded: from the server's line that starts it or the status that has it
 first, how far it has read its prompt or answered, or why it waits, back too
 where the engine suspends it, until the line that ends it, which names it by
-the same id, or a status no longer has it. A start that fails
+the same id, or a status no longer has it; a run whose engine failed before
+its first token ends as run again, and the restarted engine's run of the
+request is a row of its own. A start that fails
 says why, as its serve record
 has it, the log keeping the starts before it; one that failed for want of
 memory offers the start that would fit, under a memory limit that holds the

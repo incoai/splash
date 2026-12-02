@@ -18,7 +18,7 @@ from server.dialects import responses as responses_dialect
 
 class ResponsesTests(HarnessTestCase):
     def test_responses_nonstream_contract_and_reasoning(self):
-        runtime = FakeRuntime(Plan([[1], [2], [3]]))
+        runtime = FakeRuntime(Plan([[1], [26], [27]]))
         harness = self.harness(runtime)
         body = responses_body(
             instructions="Be concise.",
@@ -256,7 +256,7 @@ class ResponsesTests(HarnessTestCase):
         )
 
     def test_responses_streams_reasoning_summary_before_answer(self):
-        harness = self.harness(FakeRuntime(Plan([[1], [2], [3]])))
+        harness = self.harness(FakeRuntime(Plan([[1], [26], [27]])))
         status, _, payload = harness.request(
             "POST",
             "/v1/responses",
@@ -376,8 +376,8 @@ class ResponsesTests(HarnessTestCase):
     def test_responses_reasoning_status_tracks_the_truncated_phase(self):
         answer_harness = self.harness(
             FakeRuntime(
-                Plan([[1], [2], [3]], reason="length"),
-                Plan([[1], [2], [3]], reason="length"),
+                Plan([[1], [26], [27]], reason="length"),
+                Plan([[1], [26], [27]], reason="length"),
             )
         )
         for stream in (False, True):
@@ -412,8 +412,8 @@ class ResponsesTests(HarnessTestCase):
         }
         tool_harness = self.harness(
             FakeRuntime(
-                Plan([[1], [2], [25], [13]], reason="length"),
-                Plan([[1], [2], [25], [13]], reason="length"),
+                Plan([[1], [26], [13]], reason="length"),
+                Plan([[1], [26], [13]], reason="length"),
             )
         )
         for stream in (False, True):
@@ -446,7 +446,7 @@ class ResponsesTests(HarnessTestCase):
             self.assertNotIn("<tool_call>", payload.decode())
 
     def test_openai_sdk_parses_responses_reasoning_lifecycle(self):
-        harness = self.harness(FakeRuntime(Plan([[1], [2], [3]])))
+        harness = self.harness(FakeRuntime(Plan([[1], [26], [27]])))
         with openai_client(harness) as client:
             events = list(
                 client.responses.create(
@@ -544,7 +544,7 @@ class ResponsesTests(HarnessTestCase):
         self.assertEqual(reasoning_events[-1].response.status, "incomplete")
 
         phase_harness = self.harness(
-            FakeRuntime(Plan([[1], [2], [3]], reason="length"))
+            FakeRuntime(Plan([[1], [26], [27]], reason="length"))
         )
         with openai_client(phase_harness) as client:
             phase_events = list(
@@ -744,6 +744,8 @@ class ResponsesTests(HarnessTestCase):
         )
 
     def test_responses_rejects_hosted_tools_without_native_work(self):
+        # A tool OpenAI's servers run is refused, saying so and what to do
+        # instead: ChatGPT's app offers web_search.
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         for tool in (
@@ -751,7 +753,11 @@ class ResponsesTests(HarnessTestCase):
             {"type": "web_search", "external_web_access": False},
             {"type": "web_search", "external_web_access": True},
             {"type": "web_search_preview"},
-            {"type": "file_search"},
+            {"type": "web_search_preview_2025_03_11"},
+            {"type": "file_search", "vector_store_ids": ["vs_1"]},
+            {"type": "code_interpreter", "container": {"type": "auto"}},
+            {"type": "image_generation"},
+            {"type": "mcp", "server_label": "docs", "server_url": "https://x.test"},
         ):
             for stream in (False, True):
                 with self.subTest(tool=tool, stream=stream):
@@ -761,9 +767,25 @@ class ResponsesTests(HarnessTestCase):
                         responses_body(tools=[tool], stream=stream),
                     )
                     self.assertEqual(status, 400, payload)
+                    error = json.loads(payload)["error"]
+                    self.assertEqual(error["code"], "invalid_request_error")
                     self.assertEqual(
-                        json.loads(payload)["error"]["code"], "invalid_request_error"
+                        error["message"],
+                        "only function and custom tools are supported, not "
+                        f"{tool['type']!r}: OpenAI's servers run {tool['type']!r} "
+                        "tools, and Splash runs no tool itself; offer it as a "
+                        "function tool your client runs, or leave it out",
                     )
+        # A type that is no hosted tool is refused without that reason.
+        for tool in ({"type": "local_shell"}, {"type": "mcp_server"}, "web_search"):
+            with self.subTest(tool=tool):
+                status, _, payload = harness.request(
+                    "POST", "/v1/responses", responses_body(tools=[tool])
+                )
+                self.assertEqual(status, 400, payload)
+                self.assertNotIn(
+                    "OpenAI's servers", json.loads(payload)["error"]["message"]
+                )
         self.assertEqual(runtime.requests, [])
         self.assertEqual(harness.tokenizer.templates, [])
 
@@ -1059,7 +1081,7 @@ class ResponsesTests(HarnessTestCase):
             },
         }
         # Text, a tool call, then more text.
-        harness = self.harness(FakeRuntime(Plan([[4, 5, 4]]), Plan([[1, 2, 3, 5]])))
+        harness = self.harness(FakeRuntime(Plan([[4, 5, 4]]), Plan([[1, 26, 27, 5]])))
         status, _, payload = harness.request(
             "POST",
             "/v1/responses",

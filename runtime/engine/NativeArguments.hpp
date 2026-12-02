@@ -45,6 +45,9 @@ struct NativeArguments final {
   // --max-cache-disk-writes BYTES: the SSD cache's write budget, the most it
   // writes a day on average; zero for none.
   uint64_t maxCacheDiskWritesBytes = 0;
+  // --cache-history-spacing TOKENS: how far apart sparse history writes a
+  // conversation's earlier turns, from Cache::kSparseHistoryFloorTokens.
+  uint32_t cacheHistorySpacingTokens = Cache::kSparseHistoryTokens;
   // --persistent-cache on|off: whether the cache tier keeps its files for the
   // next process, instead of temporary ones.
   bool persistentCache = false;

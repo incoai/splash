@@ -24,11 +24,6 @@ constexpr double kMaskWaitMilliseconds = double(supervision::kMaskWait.count());
 // A junction costs a cached state, its capture and up to a draft window of
 // draft-context rows; a later request must save at least that much prefill.
 constexpr uint32_t kMinimumJunctionGain = model::ExecutionLimits::draftContextTokens;
-// A Background request still in the engine this long after its first tick
-// runs as Normal (Engine::age): work that outlasts a title or a summary is a
-// run the user asked for, and strict priority starved one behind attended
-// work for minutes (14.5 min for 9 tool calls on a busy 64 GB Mac).
-constexpr double kBackgroundAgeMilliseconds = 10'000.0;
 
 constexpr std::string_view kKvUnreadableMessage =
     "KV of an earlier part of the conversation could not be read from the SSD cache";
@@ -222,7 +217,7 @@ bool Engine::tick(double now) {
   // however the tick ends, what holds each from now on is as it leaves the
   // engine.
   holds(now);
-  age(now);
+  scheduler_.promoteStarved(now);
   // The wait the last tick left the next prefill unit in, for a decoder whose
   // memory lands, is this tick's to decide again: one that plans it again
   // goes on with it, and any other ends it, however it ends, the time it
@@ -435,8 +430,7 @@ bool Engine::tick(double now) {
     // the decode that follows each of its passes, or a lower one, its next
     // pass comes after that plan: the command goes on, its other lanes
     // keeping the passes they ran, and the lane ends at its last pass.
-    if (passCommand_.anyEnded() && !plan->pass &&
-        scheduler_.yieldsTo(requests_.at(plan->items.front().requestId).request.priority, in)) {
+    if (passCommand_.anyEnded() && !plan->pass && scheduler_.yieldsTo(plan->items.front().requestId, in)) {
       settleEnded(passCommand_.yield());
       sweepTerminal(now);
       return true;
@@ -522,8 +516,8 @@ std::optional<RequestPriority> Engine::suspendedTier() const {
   std::optional<RequestPriority> tier;
   for (const auto &[id, active] : requests_) {
     // A finalized request keeps the scheduler's flag until it is swept.
-    if (!active.finalized && scheduler_.suspended(id) && (!tier || yieldsAs(active) < *tier))
-      tier = yieldsAs(active);
+    if (!active.finalized && scheduler_.suspended(id) && (!tier || active.request.priority < *tier))
+      tier = active.request.priority;
   }
   return tier;
 }
@@ -532,25 +526,12 @@ bool Engine::admissionTries(const Request &active, std::optional<RequestPriority
                             bool draining) const {
   if (!tier)
     return !draining;
-  return yieldsAs(active) < *tier || (scheduler_.suspended(active.request.id) && !draining);
+  return active.request.priority < *tier || (scheduler_.suspended(active.request.id) && !draining);
 }
 
 bool Engine::belowRunnable(const Request &active) const {
   const std::optional<RequestPriority> runnable = scheduler_.highestRunnablePriority();
-  return runnable && active.request.priority > *runnable;
-}
-
-void Engine::age(double now) {
-  for (auto &[id, active] : requests_) {
-    if (active.finalized || active.request.priority != RequestPriority::Background)
-      continue;
-    const double since = active.backgroundSince.value_or(now);
-    active.backgroundSince = since;
-    if (now - since < kBackgroundAgeMilliseconds)
-      continue;
-    active.request.priority = RequestPriority::Normal;
-    scheduler_.setPriority(id, RequestPriority::Normal);
-  }
+  return runnable && scheduler_.priority(active.request.id) > *runnable;
 }
 
 void Engine::holds(double now) noexcept {
@@ -678,6 +659,7 @@ EngineSnapshot Engine::snapshot() const {
         {.id = id,
          .phase = phase,
          .priority = active.request.priority,
+         .scheduledPriority = scheduler_.priority(id),
          .promptTokens = active.promptTokens,
          .promptProcessed =
              std::min(scheduler_.promptProcessed(id), active.promptTokens),
@@ -723,21 +705,21 @@ bool Engine::admitQueued(double now) {
   };
   // A request starts only in a free lane. While every lane is resident,
   // record each wait of a request the scheduler would start as a failed
-  // admission would. The first wanted start that waits for a lane takes one
-  // from the lowest-priority resident below it, if there is one: the order
-  // is by priority, so no later request has one to take. The pass then runs
-  // again at once, in the engine as the suspension left it, and admits the
-  // start above the lane it suspended, so the tick's command is the start's:
-  // left to the next tick's pass, a Foreground prompt under four Background
-  // decodes waited out one more command of the three that remained, 63 ms at
-  // a 27B's command times on a 32-core M5 Max. A request waiting for a prefix
-  // takes none: it would leave the freed lane to the suspended one, which
-  // would resume into it and replay for nothing.
+  // admission would. The first wanted start that waits for a lane and has one
+  // to take, a resident below its own priority, takes the lowest-priority
+  // one: the order is by the priority each is scheduled at, which a
+  // promotion raises above its own (Scheduler::promoteStarved). The pass then
+  // runs again at once, in the engine as the suspension left it, and admits
+  // the start above the lane it suspended, so the tick's command is the
+  // start's: left to the next tick's pass, a Foreground prompt under four
+  // Background decodes waited out one more command of the three that
+  // remained, 63 ms at a 27B's command times on a 32-core M5 Max. A request
+  // waiting for a prefix takes none: it would leave the freed lane to the
+  // suspended one, which would resume into it and replay for nothing.
   const bool lanesFull =
       std::count_if(requests_.begin(), requests_.end(), [](const auto &entry) {
         return entry.second.lane.has_value();
       }) >= model_.commandLimits().lanes;
-  bool laneSought = false;
   const auto waitForLane = [&](uint64_t id, Request &active) {
     scheduler_.waitForResources(id);
     deferResourceRetry(active, now, {}, StateFailure::ConcurrencyLimit);
@@ -798,15 +780,22 @@ bool Engine::admitQueued(double now) {
       queue(candidate.requestId);
       startWaits = true;
     }
-  // The wanted starts are tried in lead order, each once its backoff is over,
-  // up to the first that stands refused or is refused: the wanted starts
-  // after it that compete for what it was refused are held, not tried, in
-  // this pass, so what reclaim, finishing lanes and returned commitments
-  // free goes to it before the starts it leads. Every start competes for
-  // memory; for the SSD cache's quota only those that will hold some of it
+  // The wanted starts are tried in lead order, each once its backoff is over.
+  // One that stands refused or is refused holds back the wanted starts after
+  // it whose own priority is not above its own and that compete for what it
+  // was refused: they are held, not tried, in this pass, so what reclaim,
+  // finishing lanes and returned commitments free goes to it before the
+  // starts it leads; one above it, after it only as a promotion orders them,
+  // takes that memory first anyway (rankOf). Every start competes for memory;
+  // for the SSD cache's quota only those that will hold some of it
   // (competesForQuota). A start waiting for a prefix holds back nothing.
   std::optional<uint64_t> refused;
   std::optional<uint64_t> refusedQuota;
+  // The refused start `by` where it holds `active` back. Of two refused, the
+  // one of the higher own priority is kept: it holds back the more.
+  const auto holder = [&](std::optional<uint64_t> by, const Request &active) {
+    return by && request(*by).request.priority <= active.request.priority ? by : std::nullopt;
+  };
   bool progressed = false;
   for (const uint64_t id : wanted) {
     Request &active = request(id);
@@ -816,28 +805,25 @@ bool Engine::admitQueued(double now) {
     // Whether it competes for the quota and where its start puts its KV
     // both read it (competesForQuota, admit).
     active.placement = placement(active);
-    std::optional<uint64_t> behind = refused;
-    if (!behind && refusedQuota && competesForQuota(active))
+    std::optional<uint64_t> behind = holder(refused, active);
+    if (!behind && holder(refusedQuota, active) && competesForQuota(active))
       behind = refusedQuota;
     if (behind) {
       queue(id);
       active.heldBehind = behind;
       continue;
     }
-    // A start that stood refused holds the rest even when its retry
+    // A start that stood refused holds starts back even when its retry
     // succeeds: its restore or first work takes what freed it in the
     // commands that follow.
     const bool stoodRefused = active.refusedResources;
     bool quota = active.resourceWait.diskQuota;
     if (resourceRetryReady(active, now)) {
       if (lanesFull) {
-        if (!laneSought) {
-          laneSought = true;
-          if (preemptBelow(yieldsAs(active), now)) {
-            // The suspension is this pass's progress, whatever the next admits.
-            static_cast<void>(admitQueued(now));
-            return true;
-          }
+        if (preemptBelow(active.request.priority, now)) {
+          // The suspension is this pass's progress, whatever the next admits.
+          static_cast<void>(admitQueued(now));
+          return true;
         }
         waitForLane(id, active);
       } else if (admit(active, now)) {
@@ -851,8 +837,9 @@ bool Engine::admitQueued(double now) {
         quota = active.resourceWait.diskQuota;
       }
     }
-    if (stoodRefused || active.refusedResources)
-      (quota ? refusedQuota : refused) = id;
+    if (std::optional<uint64_t> &kept = quota ? refusedQuota : refused;
+        (stoodRefused || active.refusedResources) && !holder(kept, active))
+      kept = id;
   }
   if (!tier)
     return progressed;
@@ -990,10 +977,6 @@ uint32_t Engine::awaitedBoundary(const Request &producer, uint32_t end) const {
 
 bool Engine::admit(Request &active, double now) {
   const bool resuming = scheduler_.suspended(active.request.id);
-  // A start of a higher priority than the command between its passes may
-  // take that command, as its prompt's command does once it runs
-  // (ClaimSpec::supersedes).
-  const bool supersedes = scheduler_.yieldsTo(active.request.priority, {.passes = passCommand_.progress()});
   ModelRequest modelRequest = active.request.modelView();
   modelRequest.prompt = active.exactTokens;
   CacheLookup lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
@@ -1026,9 +1009,10 @@ bool Engine::admit(Request &active, double now) {
   // (anotherResident): the host exempts it once nothing in place meets it,
   // and it takes up to what is in use. Beside a resident lane it is a start,
   // which takes only the cache nothing in use holds, the model's caches it
-  // rebuilds on use among them, and waits for that lane.
+  // rebuilds on use among them, and waits for that lane: never a command
+  // between its passes, whose lanes are resident, which only the prefill that
+  // supersedes it takes as it runs (ClaimSpec::supersedes).
   ClaimSpec spec = claimFor(active, anotherResident(active.request.id) ? ClaimClass::Start : ClaimClass::InService);
-  spec.supersedes = supersedes;
   bool commits = false;
   if (active.kvMode == KvMode::Spill) {
     switch (admitSpill(active, resuming, chainEnd(lookup), spec, now)) {
@@ -1950,8 +1934,8 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       const uint32_t promptProcessed =
           item.promptOffset + result.consumedPromptTokens;
       inputTokens += result.consumedPromptTokens;
-      if (active.replaying)
-        counters_.resourceReplayTokens += result.consumedPromptTokens;
+      if (active.replaying && item.promptOffset < active.replayCountEnd)
+        counters_.resourceReplayTokens += std::min(promptProcessed, active.replayCountEnd) - item.promptOffset;
       if (promptProcessed == active.replayTokens)
         active.replaying = false;
       // The model captured every state but one taken from the lane, last.

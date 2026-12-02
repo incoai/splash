@@ -585,7 +585,8 @@ PQ2_0 is Prism ML's type 142, `block_pq2_0` of PrismML-Eng/llama.cpp, which
 upstream GGML does not define: 2-bit codes q worth d (q - 1) with one half d per
 128 weights.
 
-Prism ML's GGUFs, such as `prism-ml/Ternary-Bonsai-2-27B-gguf:PQ2_0`, store
+Prism ML's GGUFs, such as `prism-ml/Ternary-Bonsai-2-27B-gguf:PQ2_0` and
+`prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0`, store
 every projection for rotated inputs: the `prism.hadamard.*` metadata names the
 tensors whose weights multiply H (D x), H the normalized Walsh-Hadamard
 transform of each block of 1024 inputs and D an explicit sign per input, and the
@@ -601,6 +602,12 @@ model decodes in int8 activations, one scale per row and block of 1024 rotated
 inputs (next-token KL 2.8e-4 against bf16, 13-16% less time a decode cycle on a
 20-core M5 Pro), which `--activations bf16` turns off
 ([server options](server.md#server-options)).
+
+Bonsai 2 keeps its GDN alpha/beta in BF16 and Bonsai 2.5 in F32. Either pair
+loads as one float tensor, which reads its input unrotated: a BF16 pair as
+stored, and an F32 pair as BF16 where every value is a BF16 value, else as F32.
+Only the PQ2_0 packing is served: PTQ1_0 is a type the engine does not
+implement, and Q2_0 keeps a Q2_0 token table the rotation cannot gather.
 
 ## Drafts
 
@@ -1032,7 +1039,10 @@ system message, joined by a blank line: Responses instructions and developer
 items, or an Anthropic `system` and a leading system message. A system message
 after that, as agent clients send when they change instructions during a
 conversation, renders where it occurs as a system turn in the template's own
-markup.
+markup. The tools a Chat system message carries ([tool calls](api.md#tool-calls))
+are declared after the top-level tools where it leads, and where it occurs,
+ahead of its text, where it follows another message and the template can
+declare tools there (below).
 
 Responses and Messages history replay an assistant turn as one message whose
 text precedes its calls, the order the chat template renders, even where the
@@ -1108,6 +1118,28 @@ it as `chat_template.later_system`:
   such construct, renders something before its system block (such as a BOS
   token), or its patch failed a probe. A request with a later system message
   fails with a 400 instead of losing it.
+
+The probe also finds whether the template can declare the tools a later
+system message carries where it occurs. Jinja's parser finds the template's
+block for tools, the one `if` outside its message loop whose condition reads
+`tools`, and a copy of it goes to the start of the loop, for a system message
+that carries tools, with `tools` set to the message's. Requests that carry
+such a message render with the copy, which is kept only if, under every
+option the patch is verified under, a declaration after an answer (with and
+without a system prompt) and after a tool call and its result renders as the
+conversation without it, with what the template declares the same tools with
+at the top level between the turns before and after it. Where the template
+renders the earlier turns otherwise once a later one follows, as Qwen3.6's
+does unless `preserve_thinking` is true, no prefix stays to keep, and the
+probe checks none. Startup logs the outcome on the same line (`declares later
+tools in place` or `with the top-level tools`), and `/status` reports it as
+`chat_template.later_tools`, `in_place` or `top_level`. Inkling 2's and
+Flint's templates keep the copy. The Qwen templates' tools block also writes
+the system prompt, and Qwen3.8's the reasoning instructions, which a copy
+would write again, so their later system messages' tools are declared with
+the top-level tools, as are those of a template without such a block, or one
+that declares tools after the conversation: that request is served, and
+reads its prompt again from the tools on.
 
 Every request, including image placeholder, token-count and judgment
 (`/v1/judgments`, `/v1/systemone`) rendering, uses the template chosen at
@@ -1225,8 +1257,9 @@ Reasoning the model writes after text stays where it is in Messages and
 Responses, and joins the rest in Chat Completions' `reasoning_content`.
 
 Flint's template renders as shipped: its roles, the tools block it adds before
-the first message that is not a system message, each assistant turn's
-reasoning and calls, and tool results as `<|observation|>` turns. Request
+the first message that is not a system message, and where a later system
+message declares tools, each assistant turn's reasoning and calls, and tool
+results as `<|observation|>` turns. Request
 preparation merges leading system and developer messages into one system
 message for every family, so a developer message renders as `<|system|>`.
 

@@ -1486,7 +1486,7 @@ void testCertainReuseByClass() {
                           Case{{.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate}, false, true, true},
                           Case{{.cls = ClaimClass::InService}, true, false, true},
                           Case{{.cls = ClaimClass::Host}, false, true, true},
-                          Case{{.cls = ClaimClass::Host, .forRefusedStart = true}, true, false, true}}) {
+                          Case{{.cls = ClaimClass::Host, .takesReuse = true}, true, false, true}}) {
     Prefixes prefixes;
     for (const uint64_t block : prefixes.blocks)
       prefixes.cache.publishCompositeState(block, std::make_shared<TestState>(100), false);
@@ -7709,9 +7709,12 @@ void testAClaimOfManyPagesCountsOnceForItsUnit() {
 // window. Judging each block of a tail by the states within a window below it walked afresh
 // (unitPoints) cost a window of windows a candidate: at 1,024 pages, 21,114 visits a page and 20.6 million a peek
 // on the temporary shape, where this search visits 298 and 714K (the M6's Inkling ticks of 246 to 598 ms at the
-// memory wall, 40 to 133 million visits each).
+// memory wall, 40 to 133 million visits each). The same holds at the least spacing --cache-history-spacing takes
+// (Cache::kSparseHistoryFloorTokens, one history point in 128 pages here); at half of it the temporary tier with
+// a window of 128 freed 184 pages of the claim at 40,569 visits a page, and with every point written 56 to 120.
 void testATailSearchCostsItsWindow() {
   constexpr uint32_t kUnit = 2, kChain = 3'100, kStride = 64, kClaim = 1280;
+  for (const uint32_t spacing : {engine::Cache::kSparseHistoryTokens, engine::Cache::kSparseHistoryFloorTokens})
   for (const uint32_t window : {32u, 128u})
     for (const bool persistent : {false, true}) {
       test::TestKvTier tier{persistent, 200};
@@ -7721,6 +7724,7 @@ void testATailSearchCostsItsWindow() {
       test::TestKvStorage storage{49'152, 100, 64};
       KvPool pool{storage, 4};
       engine::Cache cache{pool, &tier, budget, std::nullopt, CacheWindowPolicy{window, kUnit}};
+      cache.sparseHistory(spacing);
       auto control = std::make_shared<TransferControl>();
       control->ready = true;
       control->capacity = 1000;
@@ -7764,13 +7768,14 @@ void testATailSearchCostsItsWindow() {
           ledger.free(id, {.bytes = uint64_t{1} << 40, .pages = kClaim}, 0, engine::MemoryPressure::Normal);
       ledger.close(id);
       const uint64_t perPage = (cache.reachVisits() - from) / std::max<uint32_t>(freed.pages, 1);
-      std::cout << "a tail search on a window of " << window << (persistent ? ", persistent" : ", temporary") << ": "
-                << counted << " visits a peek of " << states << " states, " << perPage << " a page of "
-                << freed.pages << " in place\n";
-      const uint64_t reach = window + engine::Cache::kSparseHistoryTokens / KvCache::pageTokens;
+      std::cout << "a tail search at a spacing of " << spacing << " on a window of " << window
+                << (persistent ? ", persistent" : ", temporary") << ": " << counted << " visits a peek of " << states
+                << " states, " << perPage << " a page of " << freed.pages << " in place\n";
+      const uint64_t reach = window + spacing / KvCache::pageTokens;
       require(freed.pages >= kClaim && perPage <= 2048 && counted <= uint64_t{8} * states * reach + 65'536,
-              "a tail search on a window of " + std::to_string(window) + " visited " + std::to_string(counted) +
-                  " a peek and " + std::to_string(perPage) + " a page");
+              "a tail search at a spacing of " + std::to_string(spacing) + " on a window of " +
+                  std::to_string(window) + " freed " + std::to_string(freed.pages) + " pages, visited " +
+                  std::to_string(counted) + " a peek and " + std::to_string(perPage) + " a page");
       for (; tier.inFlight(); static_cast<void>(cache.pollTransfers()))
         tier.complete();
       cache.endRequest(3);
@@ -8471,7 +8476,7 @@ void testResumePointAndWantedChainsAreCertainReuse() {
   };
   // Prompt 1's state (wanted), prompt 2's and prompt 3's (the resume point).
   for (const ClaimSpec spec : {ClaimSpec{.cls = ClaimClass::InService}, ClaimSpec{.cls = ClaimClass::Start},
-                               ClaimSpec{.cls = ClaimClass::Host, .forRefusedStart = true}})
+                               ClaimSpec{.cls = ClaimClass::Host, .takesReuse = true}})
     require(offered(spec, {.stateBuffers = 1}).first == 3,
             "a claim of class " + std::to_string(static_cast<int>(spec.cls)) +
                 " was not offered the resume point and the wanted chain's state");

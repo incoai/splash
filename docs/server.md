@@ -61,7 +61,14 @@ stopped. While the engine restarts, the [serve record](#serve-record) says
 503 `engine_recovering`, whose message names the last failure and whose
 `Retry-After` the time until the next bound on the restart's start: when it
 should be ready, as long after its spawn as the start before took, then up to
-30 s more while it waits for memory the Mac refused ([errors](api.md#errors)). An engine whose
+30 s more while it waits for memory the Mac refused ([errors](api.md#errors)).
+A request the failed engine was running that has no output yet, and carried no
+image, is re-run once on the restarted engine, its client seeing one start and
+no error; one with output, an image, or whose re-run fails too, gets 503
+`runtime_unavailable`, and one waiting for its re-run gets 500 `engine_failed`
+if restarts stop, or 503 `server_shutdown` if the server stops. An engine that
+fails while it runs only re-runs is restarted at once, its failure counting
+toward neither the six nor the quarantine below. An engine whose
 loop leaves a status request unanswered for 30 seconds, while requests are
 pending or during a background status refresh, is failed and restarted by the
 same rules; so is one that leaves a frame unread for 30 seconds. A request the
@@ -69,7 +76,10 @@ engine had started at each of two engine failures in a row that a request may
 cause (an execution failure, broken output, or a crash by a fault signal; not
 a kill, nor a command short of GPU memory) is refused with 400
 `request_quarantined` for an hour the Mac is awake, or until the server
-restarts. A restarted engine is asked for the first engine's context, with
+restarts. So a request whose run and re-run both fail that way gets 503
+`runtime_unavailable`, and the refusal once its client's next run has failed
+the engine too, while one re-run beside it is not refused for that. A
+restarted engine is asked for the first engine's context, with
 `--max-context` as without, and serves what its plan holds of it
 ([Neural Engine prefill](internals.md#neural-engine-prefill)): one whose plan
 holds less, as once the Mac's memory budget shrank, serves less, and the
@@ -197,9 +207,10 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor, which auto keeps. See [KV on the SSD](#kv-on-the-ssd). |
-| `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights; the next request restores them. `off` keeps both, though `POST /v1/memory/release` still frees the weights. See [weight loading](internals.md#weight-loading). |
+| `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights and the cache. See [weight loading](internals.md#weight-loading). |
 | `--max-cache-disk` | `auto` | SSD quota for cached KV pages and states: `auto` follows the volume, a quarter of its free space beyond a floor of 10 GiB (5% of a volume under 200 GiB), at most 32 GiB; a size such as `16G` is held as given while the volume keeps that floor; `0` turns the cache off. Kept for the session, or across restarts with `--persistent-cache`. See [SSD cache](#ssd-cache). |
 | `--max-cache-disk-writes` | `0` (no limit) | The most the SSD cache writes a day, e.g. `200G`. See [SSD cache](#ssd-cache). |
+| `--cache-history-spacing` | `8K` | How far apart, in tokens, the SSD cache writes the points of a conversation's earlier turns once it goes on, from `4K`. A turn regenerated or edited there recomputes from the nearest one: a smaller spacing recomputes less and writes more to the SSD. Needs the SSD cache. |
 | `--persistent-cache` | Off | Keep the SSD cache across restarts. See [persistent cache](#persistent-cache). |
 | `--cache-dir` | `~/Library/Caches/Splash/prefix-cache` | Where `--persistent-cache` keeps its files; needs `--persistent-cache`. |
 | `--served-model-name` | None | Additional model name the API accepts; repeatable. See [API model aliases](#api-model-aliases). |
@@ -235,7 +246,8 @@ suffix of 1024 tokens or an `M` suffix of a million: `100K` is 102,400 tokens an
 and `--max-cache-disk-writes 0`, its default, sets no write budget. Durations
 (`--idle-release`, `--request-timeout`) are seconds, or a number with an `s`,
 `m` or `h` suffix, such as `90s`, `30m` or `1.5h`; `--idle-release off` turns
-the timer off, and only `POST /v1/memory/release` then frees the weights.
+the timer off, and only `POST /v1/memory/release` then frees the weights and
+the cache.
 
 ### Network and authentication
 
@@ -251,7 +263,10 @@ Connect to the server's LAN IP. `--host` selects the IPv4 bind address;
 listener or allowlist client IPs. A request that names the server any other way
 gets 403 with the `--allowed-host` flag that would accept it; the check keeps out
 web pages that rebind a DNS name to this address. The chat page works over plain
-HTTP from another machine too.
+HTTP from another machine too, and behind a proxy that serves it under a path,
+such as `https://example.com/splash/`, and strips the path from what it
+forwards: the page names its files and the API relative to its own address, so
+it is opened at the path with its trailing slash.
 
 `--host unix:PATH` listens on a UNIX socket at `PATH` instead of a TCP port, so
 that the server listens on no IP address and file permissions decide who
@@ -842,6 +857,13 @@ waits for that memory, and take at most a quarter of its writes in flight. The
 whether memory has run short or not and while their requests run too, and makes
 room for them only from copies no state needs and history.
 
+Once a conversation goes on, the restore points of its earlier turns are
+history. As they leave memory the cache writes a conversation's first one and
+then one per 8K tokens of it (`--cache-history-spacing`), while it has room for
+them, and lets the rest go unwritten: a turn regenerated or edited there
+recomputes from the nearest one written, at most about that many tokens. A
+smaller spacing, from 4K, recomputes less and writes more to the SSD.
+
 `--max-cache-disk` sizes it. The default, `auto`, holds at most a quarter of
 what its volume has beyond the space it keeps free (10 GiB, or 5% of a volume
 smaller than 200 GiB), its own files counted, and at most 32 GiB. A size such
@@ -1339,12 +1361,23 @@ also when a new draft has Splash assemble it again.
 
 | Path | Holds |
 | --- | --- |
-| `~/Library/Application Support/Splash` | The data directory of a packaged install: `models/`, the installed models' links into the Hugging Face cache and the metadata derived from GGUFs; `runtime/`, the locks and [serve records](#serve-record) of running servers; and `thinking.key`, which encrypts the Messages reasoning a response hides. A source checkout keeps the first two in `install/models` and `build/runtime`. |
+| `~/Library/Application Support/Splash` | The data directory of a packaged install: `models/`, the installed models' links into the Hugging Face cache and the metadata derived from GGUFs; `runtime/`, the locks and [serve records](#serve-record) of running servers; and `thinking.key`, which encrypts the Messages reasoning a response hides. A source checkout keeps the first two in `install/models` and `build/runtime`. `SPLASH_DATA_DIR` names another directory for `models/` and `thinking.key`, of a checkout too; `runtime/` stays where it is. |
 | Hugging Face cache (`HF_HUB_CACHE`, by default `~/.cache/huggingface/hub`) | Model and draft downloads, with Splash's pins under `refs/splash` and the commit of a default branch as `refs/main` ([revisions](#revisions)). |
 | `~/Library/Caches/Splash/prefix-cache` (`--cache-dir`) | The [persistent cache](#persistent-cache), with `--persistent-cache` only, within the [SSD cache](#ssd-cache)'s limit. Every start removes the caches there that nobody used for 14 days. |
 | `$TMPDIR/splash-cache-*` | The [SSD cache](#ssd-cache)'s files, on by default, without `--persistent-cache`, or when another process holds the persistent cache's directory or it cannot be used: one of KV pages and one of states, together at most about the SSD cache's limit: under `auto` a quarter of the volume's free space beyond its floor, up to 32 GiB, or the size `--max-cache-disk` sets while the volume keeps its floor. Each is unlinked as it is created, so no directory lists it and macOS's storage settings count it as System Data, and its space returns when the engine exits, even after a crash. `--cache-dir` does not move them; they follow `TMPDIR`. |
 | `~/Library/Logs/Splash/crash` | [Crash traces](internals.md#failures-and-crash-traces), with `SPLASH_CRASH_TRACE=1` only. |
 | Pi's `models.json` (`~/.pi/agent`, or `PI_CODING_AGENT_DIR`) and the Hermes profile (`~/.hermes/profiles/splash`, or `splash-<port>`) | The settings `splash pi` and `splash hermes` write ([agent launchers](#agent-launchers)). Every agent keeps its sessions in its own home; `splash claude`, `codex` and `opencode` pass their settings at launch and write none. |
+
+`SPLASH_DATA_DIR` keeps the models and the thinking key apart, as for a second
+installation beside the first: an absolute path, `~` and `~USER` expanded,
+which every `splash` command, the server, shell completion and the
+[desktop app](package.md#desktop-app) read. A relative one would move with each
+program's working directory: every command and the app refuse it, and
+completion offers no installed model. The locks and serve records stay in
+`runtime/` whatever it names, so that it divides none: a second server on a
+port still finds Splash serving there, the
+[tester installer](package.md#private-test-releases) still sees every server,
+and a checkout's builds still wait for one another.
 
 ## API model aliases
 
@@ -1463,7 +1496,13 @@ its `enable_thinking` when it set one that counted; and whether it thinks, as in
 `effort low (chat_template_kwargs) · thinking on`
 or, under `--reasoning-effort none`, `effort high → none · thinking off`. A
 model that opens its own reasoning, as Inkling 2 and Flint do, decides whether
-it thinks, and the line names the effort alone.
+it thinks, and the line names the effort alone. A run whose engine failed
+before its first token ends with a line
+`Retry · request N · after the engine restart`, and the restarted engine's run
+of the request has lines of its own, under another id
+([engine restarts](#engine-restarts-and-sleep)); a request whose re-run never
+runs ends with a line under the failed run's id: Error where it is refused or
+ended while it waits, and Cancelled where its client leaves.
 
 A Chat or Messages request's `chat_template_kwargs` are passed to the template
 as variables and outrank the effort, and in Messages `thinking`, so
@@ -1513,10 +1552,12 @@ request thinks on until the character is complete, a token or a few, and its
 
 A model whose thinking is cut mid-thought may go on planning in its answer, and
 may close that with a `</think>` of its own. A chat answer drops every `</think>`
-after the reasoning's end, the budget's or the model's own, and with thinking
-off: only the tag goes, the newlines around it stay, and a tool call's arguments
-and a structured answer's JSON keep theirs. A text completion keeps its text as
-written. An end text that turns to the answer first helps it answer at once,
+token after the reasoning's end, the budget's or the model's own, and with
+thinking off: only the tag goes, the newlines around it stay, and a tool call's
+arguments and a structured answer's JSON keep theirs. A `</think>` the model
+spells in text, as an answer that quotes it does, stays. A text completion keeps
+its text as written. An end text that turns to the answer first helps it answer
+at once,
 such as this one adapted from the sentence Qwen suggests for its models: a blank
 line sets it apart from the cut thought, and the model writes the one after
 `</think>` itself.

@@ -3312,9 +3312,10 @@ void run(const std::string &metallibPath) {
                           290'677'085'356ULL &&
                       splash::DeviceCapabilities::classMemoryBytesPerSecond(splash::GpuClass::Apple9, 10) ==
                           109'553'136'383ULL &&
-                      splash::DeviceCapabilities::classMemoryBytesPerSecond(splash::GpuClass::Apple10, 24) == 0 &&
+                      splash::DeviceCapabilities::classMemoryBytesPerSecond(splash::GpuClass::Apple10, 64) ==
+                          2 * 450'935'564'252ULL &&
                       splash::DeviceCapabilities::classMemoryBytesPerSecond(splash::GpuClass::Apple11, 0) == 0,
-                  "a listed class has its rate and any other class none");
+                  "a listed class has its rate, another count its family's scaled, and no count none");
     require(backend.healthy(), "new backend is unhealthy");
     require(BackendInstrumentation::submittedCommands(backend) == 0,
             "new backend has submissions");

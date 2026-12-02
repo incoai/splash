@@ -243,10 +243,12 @@ class ToolCallReadingTests(unittest.TestCase):
         # A </think> in text is dropped.
         content, calls = self.read("Sure.</think> Here" + call("roll_cut"))
         self.assertEqual((content, calls), ("Sure. Here", [("roll_cut", {})]))
-        # A call of a tool the request does not declare is the text the
-        # model wrote.
+        # A call of a tool the request does not declare is a call of that
+        # name, whose values, of no declared type, stay text.
         text = call("search", ("limit", "5"), ("query", "a b"))
-        self.assertEqual(self.read(text), (text, []))
+        self.assertEqual(
+            self.read(text), ("", [("search", {"limit": "5", "query": "a b"})])
+        )
 
     def test_values_convert_by_their_declared_types(self):
         for schema, text, value in CONVERSIONS:

@@ -390,8 +390,22 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # that creates the decode pipelines of the lane counts memory kept from their
 # warmup, with no step run, so that such a count's first cycle compiles
 # nothing while its requests wait (Bootstrap.mm, RuntimeModel::
-# prepareDecodeBatch).
-ENGINE_LINE_BUDGET = 35_122
+# prepareDecodeBatch). 35,135 adds 13, approved by the owner on 2026-12-01
+# with the 1.7.5 review, for an engine whose weights are released, which
+# gives back its cache as well: each control pass is then the host's pass for
+# the whole cache, certain reuse too (MemoryGovernor::setReleased). 35,157
+# adds 22, raised by the owner on 2026-12-01, for sparse history's spacing as
+# an option (--cache-history-spacing), which the engine's arguments read and
+# its start gives the cache, from a floor the tail search keeps to its bounds
+# (Cache::kSparseHistoryFloorTokens). 35,175 adds 18, raised by the owner on
+# 2026-12-01, for a starved request's count, which gains the time between
+# ticks that find work above it in service, waiting for its mask too, and
+# starts again only once a command serves it or it is promoted
+# (Scheduler::promoteStarved), admission that seeks lanes and holds refused
+# starts' followers back by each start's own priority, and the priority a
+# request is scheduled at in its snapshot, which engine-sim's release guard
+# reads.
+ENGINE_LINE_BUDGET = 35_175
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

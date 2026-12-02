@@ -868,6 +868,8 @@ class DiagnosticsTests(HarnessTestCase):
             # A request the engine took, and one refused before it.
             {"outcome": "error", "request_id": 9, "error_code": "runtime_unavailable"},
             {"outcome": "error", "error_code": "invalid_request_error"},
+            # A run whose engine failed before its first token, run again.
+            {"outcome": "retry", "request_id": 10},
         ]
         self.assertEqual(len(golden), len(records))
         for line, record in zip(golden, records):

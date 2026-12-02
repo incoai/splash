@@ -264,11 +264,16 @@ final class AppState {
                               message: "Splash can’t run from the disk image. Drag it to your Applications folder, then open it from there.")
             return
         }
+        runtime.shellSettings.set(await shellSettings.value)
+        // Every program of the runtime refuses a data folder it can't keep its data in.
+        if let problem = runtime.dataProblem {
+            blocker = Blocker(title: "Splash Can’t Use Its Data Folder", symbol: "folder.badge.questionmark", message: problem)
+            return
+        }
         // The drafts of chats gone since, deleted by another copy of the app, go, unless a chat
         // that can't be read, as one a newer app wrote, may be theirs; the others' attachments stay.
         if chats.readAll { draft.forget(draft.chats.subtracting(chats.conversations.map(\.id))) }
         chats.adoptFiles(keeping: draft.attachmentFiles)
-        runtime.shellSettings.set(await shellSettings.value)
         // Which families the runtime serves, read beside the listing and the stops, and known before
         // the window shows the models, so that it lists from the first only those it offers.
         let served = Task { await runtime.families() }

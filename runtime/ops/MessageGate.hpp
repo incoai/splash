@@ -109,6 +109,14 @@ struct MessageGate final {
   [[nodiscard]] static constexpr bool readsNormalized(uint32_t rows, bool splitFree = false) noexcept {
     return !splitFree && rows <= kFusedRows;
   }
+  // The partial sums of the fused gates of `gates` gates of `rows` rows of
+  // `hidden` values (message_gate_apply).
+  [[nodiscard]] static constexpr uint64_t partialSumsBytes(uint32_t gates, uint32_t hidden, uint32_t rows) noexcept {
+    const uint64_t group = groupRows(rows);
+    const uint64_t groups = (uint64_t{rows} + group - 1) / group;
+    const uint64_t slices = (uint64_t{hidden} + MESSAGE_GATE_THREADS - 1) / MESSAGE_GATE_THREADS;
+    return uint64_t{gates} * groups * slices * group * sizeof(float);
+  }
   // The gated rows of `rows` rows of `hidden` values, each gate's through its
   // norm into its output. The projections reading the outputs prepare their
   // own tables, so the scratch describes nothing. Throws for a call the fused

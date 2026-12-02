@@ -52,7 +52,10 @@ class RequestContractTests(HarnessTestCase):
             (
                 "/v1/chat/completions",
                 {
-                    "messages": messages,
+                    "messages": [
+                        {"role": "system", "content": "Be brief.", "tools": None},
+                        *messages,
+                    ],
                     "max_tokens": 16,
                     "stream_options": {"include_usage": None},
                     **dict.fromkeys(

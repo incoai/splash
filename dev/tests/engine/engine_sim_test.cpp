@@ -625,6 +625,100 @@ void testLongPromptBesideTwoDecoders() {
        std::to_string(alone) + " ms alone");
 }
 
+// Steady attended traffic: a Foreground lane decodes without end and a
+// Foreground prompt of 1,024 tokens, 32 of output, arrives every 8 s. Beside
+// it a Normal and a Background request of 1,024-token prompts, which strict
+// priority never started with lanes free, make progress at least every 10 s
+// and 20 s (Scheduler::promoteStarved) and two commands: the one under way as
+// a span ends, whole where it runs in passes with the decodes between them,
+// and the first of its own. What each promotion costs the Foreground work,
+// its decode and its prompts' first tokens against the same traffic alone, is
+// noted.
+struct Attended final {
+  size_t foregroundTokens = 0;
+  // The longest command, a command in passes from its first pass to its last.
+  double longestFirstToken = 0.0, longestCommand = 0.0;
+  std::vector<double> normal, background;
+};
+Attended attendedTraffic(const test::TimingProfile &profile, bool starved, double span = 120'000.0) {
+  TimedHarness served(profile);
+  test::EngineHarness &harness = served.harness;
+  const auto submit = [&](uint64_t id, uint32_t output, engine::RequestPriority priority) {
+    engine::EngineRequest request = harness.request(id, prompt(id, 1024));
+    request.maxNewTokens = output;
+    request.priority = priority;
+    request.deadlineMilliseconds = harness.now() + 3'600'000.0;
+    served.submitted[id] = harness.now();
+    harness.engine.submit(std::move(request));
+  };
+  submit(1, 100'000, engine::RequestPriority::Foreground);
+  harness.runUntil([&] { return served.ttft(1).has_value(); }, "the Foreground lane did not start");
+  const double from = harness.now();
+  const size_t decoded = harness.events.outputs[1].size();
+  if (starved) {
+    submit(2, 100'000, engine::RequestPriority::Normal);
+    submit(3, 100'000, engine::RequestPriority::Background);
+  }
+  Attended result;
+  uint64_t next = 10;
+  for (double arrival = from; arrival < from + span; arrival += 8'000.0) {
+    harness.runUntil([&] { return harness.now() >= arrival; }, "the traffic did not move");
+    submit(next++, 32, engine::RequestPriority::Foreground);
+  }
+  harness.runUntil([&] { return harness.now() >= from + span; }, "the traffic did not move");
+  result.foregroundTokens = harness.events.outputs[1].size() - decoded;
+  for (uint64_t id = 10; id < next; ++id)
+    if (const std::optional<double> ttft = served.ttft(id))
+      result.longestFirstToken = std::max(result.longestFirstToken, *ttft);
+  // A request's progress: the ends of the commands that served it, from its
+  // arrival to now.
+  result.normal = result.background = {from};
+  double commandStart = 0.0, commandEnd = 0.0;
+  for (const test::EngineHarness::Command &command : harness.commands()) {
+    const double end = command.startMilliseconds + command.wallMilliseconds;
+    result.longestCommand = std::max(result.longestCommand, command.wallMilliseconds);
+    if (command.kind == WorkKind::Prefill) {
+      if (!command.pass)
+        commandStart = command.startMilliseconds;
+      commandEnd = end;
+      result.longestCommand = std::max(result.longestCommand, commandEnd - commandStart);
+    }
+    for (const auto &[id, progress] : {std::pair{2, &result.normal}, std::pair{3, &result.background}})
+      if (std::ranges::count(command.lanes, uint64_t(id)))
+        progress->push_back(end);
+  }
+  result.normal.push_back(harness.now());
+  result.background.push_back(harness.now());
+  return result;
+}
+
+double longestWait(const std::vector<double> &progress) {
+  double longest = 0.0;
+  for (size_t index = 1; index < progress.size(); ++index)
+    longest = std::max(longest, progress[index] - progress[index - 1]);
+  return longest;
+}
+
+void testStarvedRequestsProgressBesideAttendedTraffic() {
+  for (const test::TimingProfile *profile :
+       {&test::kDense27B, &test::kFlint, &test::kStudio36FlashNextQ2, &test::kM6FlashNextQ2, &test::k35BStudio18G}) {
+    const Attended alone = attendedTraffic(*profile, false), beside = attendedTraffic(*profile, true);
+    const double step = 2 * beside.longestCommand;
+    const double normal = longestWait(beside.normal), background = longestWait(beside.background);
+    require(normal <= 10'000.0 + step && background <= 20'000.0 + step,
+            std::string(profile->name) + ": the Normal request waited " + std::to_string(normal) +
+                " ms for progress and the Background one " + std::to_string(background) +
+                " ms beside steady Foreground traffic, past 10 and 20 s and two commands of " +
+                std::to_string(beside.longestCommand) + " ms");
+    note(std::string(profile->name) + ": beside steady Foreground traffic a Normal request made progress " +
+         std::to_string(beside.normal.size() - 2) + " times in 120 s, at most " + std::to_string(normal) +
+         " ms apart, a Background one " + std::to_string(beside.background.size() - 2) + " times, " +
+         std::to_string(background) + " ms; the Foreground lane decoded " + std::to_string(beside.foregroundTokens) +
+         " tokens against " + std::to_string(alone.foregroundTokens) + " alone, its prompts' longest first token " +
+         std::to_string(beside.longestFirstToken) + " ms against " + std::to_string(alone.longestFirstToken));
+  }
+}
+
 // Three 60K prompts at once, 2,000 tokens of output each, with the model's states written behind to the
 // SSD cache as the 35B's are; runs until they end, observing each step, and gives their prompts.
 std::vector<std::vector<uint32_t>> burst(Serving &serving, const std::function<void()> &observe) {
@@ -884,7 +978,8 @@ void testAColdPromptStartsWithinTheOvertakesAmidCachedResends() {
 // reads, the starts and the host's critical passes release the pages whose copies landed, between commands. Nothing
 // breaks an engine rule (std::logic_error), the cache's invariants hold after every step, no claim's count of what it
 // takes covered its need where its takes then did not (MemoryLedger::CountChecks), no lane yields outside the
-// critical pressure and the 5 s after it where none yields at twice the limit, and each request ends as it does where
+// critical pressure and the 5 s after it where none yields at twice the limit but one a promotion runs beside a higher
+// priority or one of its priority it ranks above (Scheduler::promoteStarved), and each request ends as it does where
 // the limit and the host hold every request, at twice the limit: with the same output and finish reason (the fake
 // model's tokens do not depend on the K/V it reads). SPLASH_SIM_RELEASE_SEEDS runs more seeds than the four.
 void testRandomSchedulesWithReleasesEndAsWithoutThem() {
@@ -895,7 +990,7 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
   ample.name = "studio-ample";
   ample.limitBytes *= 2;
   ample.hostBytes *= 2;
-  uint64_t releases = 0;
+  uint64_t releases = 0, promotedTotal = 0, tightReplayed = 0, ampleReplayed = 0;
   const char *seeds = std::getenv("SPLASH_SIM_RELEASE_SEEDS");
   const uint32_t count = seeds ? static_cast<uint32_t>(std::stoul(seeds)) : 4;
   for (uint32_t seed = 1; seed <= count; ++seed) {
@@ -940,19 +1035,36 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
     const std::vector<test::HostEvent> script{
         {critical, kStudio18G.otherBytes, engine::MemoryPressure::Critical},
         {critical + 3'000.0, kStudio18G.otherBytes, engine::MemoryPressure::Normal}};
-    // The tight run's yields outside the critical pressure and the 5 s after it.
-    size_t calmYields = 0;
+    // A run's yields outside the critical pressure and the 5 s after it, the calm ones and those of promoted
+    // lanes or lanes of their priority, and the tokens it replayed after yields (resource_replay_tokens).
+    size_t calmYields = 0, promotedYields = 0;
+    uint64_t replayed = 0;
     const auto run = [&](const Machine &machine) {
       Serving serving(machine, &machine == &tight ? script : std::vector<test::HostEvent>{});
       size_t next = 0, yields = 0;
-      calmYields = 0;
+      calmYields = promotedYields = 0;
       const auto observe = [&] {
         if (!serving.fixture.loop.commandInFlight())
           serving.fixture.cache.checkInvariants();
-        const size_t now = serving.fixture.executor.suspendedIds.size();
-        if (now != yields && (serving.now() < critical || serving.now() > critical + 8'000.0))
-          calmYields += now - yields;
-        yields = now;
+        const std::vector<uint64_t> &suspended = serving.fixture.executor.suspendedIds;
+        if (suspended.size() != yields && (serving.now() < critical || serving.now() > critical + 8'000.0)) {
+          // A request promoted to run beside a higher priority (Scheduler::promoteStarved) holds memory that,
+          // as memory runs short, it or a lane of its own priority it ranks above yields as that priority
+          // (Engine::laneToYield): a yield is calm unless a lane of its priority, it or one in service, is
+          // promoted.
+          const std::vector<engine::ActiveRequestSnapshot> requests =
+              serving.fixture.loop.statusSnapshot().activeRequests;
+          for (size_t index = yields; index < suspended.size(); ++index) {
+            const auto lane = std::ranges::find(requests, suspended[index], &engine::ActiveRequestSnapshot::id);
+            const auto promoted = [&](const engine::ActiveRequestSnapshot &other) {
+              return other.priority == lane->priority && other.scheduledPriority < other.priority &&
+                     (other.id == lane->id || other.phase == engine::Phase::Prefill ||
+                      other.phase == engine::Phase::Decode || other.phase == engine::Phase::WaitingMask);
+            };
+            ++(lane != requests.end() && std::ranges::any_of(requests, promoted) ? promotedYields : calmYields);
+          }
+        }
+        yields = suspended.size();
       };
       while (serving.ended.size() < schedule.size()) {
         for (; next < schedule.size() && schedule[next].at <= serving.now(); ++next)
@@ -971,18 +1083,25 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
               at(machine) + "seed " + std::to_string(seed) + ": " + std::to_string(checks.overcountedRuns) + " of " +
                   std::to_string(checks.coveredRuns) + " claims whose count covered their need took less");
       releases += serving.fixture.cache.spillSnapshot().releases;
+      replayed = serving.fixture.loop.statusSnapshot().resourceReplayTokens;
       return serving.endings;
     };
     const auto ends = run(tight);
     const size_t tightYields = calmYields;
+    promotedTotal += promotedYields;
+    tightReplayed += replayed;
     require(ends == run(ample), "seed " + std::to_string(seed) +
                                     ": a request ended otherwise than where the limit and the host hold them all");
     require(calmYields != 0 || tightYields == 0,
             "seed " + std::to_string(seed) + ": " + std::to_string(tightYields) +
                 " lanes yielded at the tight limit outside the critical pressure, none at twice the limit");
+    ampleReplayed += replayed;
   }
   require(releases != 0, "no schedule released a lane's pages");
-  note("random schedules with " + std::to_string(releases) + " releases ended as where nothing was short");
+  note("random schedules with " + std::to_string(releases) + " releases ended as where nothing was short; at the " +
+       "tight limit " + std::to_string(promotedTotal) + " yields of promoted lanes or lanes of their priority " +
+       "outside the critical pressure, and " + std::to_string(tightReplayed) + " tokens replayed after yields " +
+       "against " + std::to_string(ampleReplayed) + " at twice the limit");
 }
 
 } // namespace
@@ -990,6 +1109,7 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
 std::span<const test::TestCase> simTests() {
   static constexpr test::TestCase kTests[] = {
       {"testLongPromptBesideTwoDecoders", testLongPromptBesideTwoDecoders},
+      {"testStarvedRequestsProgressBesideAttendedTraffic", testStarvedRequestsProgressBesideAttendedTraffic},
       {"testChurnKeepsTheStoreThroughAHostEpisode", testChurnKeepsTheStoreThroughAHostEpisode},
       {"testChurnKeepsItsBoundsWhereLanesConvert", testChurnKeepsItsBoundsWhereLanesConvert},
       {"testRegrowthAfterABurstTakesOnlyCacheThatFreesNow", testRegrowthAfterABurstTakesOnlyCacheThatFreesNow},
