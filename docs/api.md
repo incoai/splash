@@ -492,6 +492,13 @@ end's tokens in its cycles.
 
 ## Tool calls
 
+Chat Completions supports the optional boolean `direct_tool_call` for Inkling 2.
+It starts with a named or required tool call and omits Inkling's optional
+reasoning frame. It requires one tool call and no response schema or
+already-open reasoning block. For `tool_choice: "required"`, send
+`parallel_tool_calls: false`. Offered tools and argument rules still apply.
+Defaults to false.
+
 With `tool_choice` `auto`, parallel calls allowed and no tool marked
 `"strict": true`, nothing constrains the output: the model writes its calls in
 the chat template's layout as it would without a grammar, and each call reads

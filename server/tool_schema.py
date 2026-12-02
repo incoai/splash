@@ -1468,7 +1468,9 @@ def normalize_tools(tools, tool_choice, parallel, namespaces=None, system_tools=
     return offered, policy
 
 
-def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
+def tool_grammar(
+    policy, thinking, response_schema=None, *, chat_format, direct_first_tool=False
+):
     """The output grammar of a request whose tool calls are constrained, or
     whose tools stand beside a response schema: after the reasoning
     chat_format lets come first (_reasoning), each call names an offered tool
@@ -1530,7 +1532,10 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
             body = f"(({body}) | answer)"
     else:
         body = f"({text} {call})* {text}" if policy.parallel else f"{text} ({call} WS)?"
-    think, think_rule = _reasoning(thinking, chat_format)
+    if direct_first_tool:
+        think, think_rule = "", None
+    else:
+        think, think_rule = _reasoning(thinking, chat_format)
     main = ["%llguidance {}", f"start: {think}{body}"]
     if response_schema is not None and not policy.required:
         main.append(f"answer: {_answer(response_schema, chat_format)} WS")

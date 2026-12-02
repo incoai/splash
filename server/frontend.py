@@ -15,7 +15,7 @@ from . import images as image_input
 from . import protocol as wire
 from . import request_fields
 from .backend import Job, ReasoningRequest
-from .chat_format import REASONING_EFFORTS
+from .chat_format import INKLING2, REASONING_EFFORTS
 from .chat_messages import normalize_messages, template_messages
 from .chat_templates import (
     LATER_SYSTEM_UNSUPPORTED,
@@ -889,6 +889,9 @@ class Frontend:
         # Fields checked without the prompt fail before it is prepared, which
         # can render documents and build validators.
         options = self._generation_options(body, stop_field)
+        direct_tool_call = body.get("direct_tool_call", False)
+        if not isinstance(direct_tool_call, bool):
+            raise APIError(400, "direct_tool_call must be a boolean")
         n = body.get("n", 1)
         logprobs = body.get("logprobs")
         if (
@@ -925,6 +928,19 @@ class Frontend:
         rendered = self._render_prompt(prompt, deadline)
         prompt_tokens, prepared_images = rendered.tokens, rendered.images
         image_positions, thinking = rendered.image_positions, rendered.thinking
+        if direct_tool_call and (
+            self.chat_format is not INKLING2
+            or thinking
+            or tool_policy is None
+            or not tool_policy.required
+            or tool_policy.parallel
+            or response_schema is not None
+        ):
+            raise APIError(
+                400,
+                "direct_tool_call requires Inkling, one required tool call, "
+                "and no response schema or open thinking block",
+            )
         constraint = None
         remaining_request_time(deadline)
         if constrained:
@@ -936,6 +952,7 @@ class Frontend:
                             thinking,
                             response_schema,
                             chat_format=self.chat_format,
+                            direct_first_tool=direct_tool_call,
                         ),
                         timeout=remaining_request_time(deadline),
                         prefixes=lambda: self._call_openings(tool_policy, thinking),
