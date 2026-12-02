@@ -66,7 +66,7 @@ ThinkingCutoffs thinkingCutoffs(std::span<const SamplingPolicy> policies, uint32
     // hold.
     params.count[lane] = static_cast<uint32_t>(std::min<size_t>(cutoff->end.size(), laneCap - cutoff->row));
     std::copy_n(cutoff->end.begin(), params.count[lane], params.tokens[lane]);
-    params.close[lane] = cutoff->end.back();
+    params.close[lane] = cutoff->close ? cutoff->close : cutoff->end.back();
     params.also_ends[lane] = cutoff->alsoEnds;
     cutoffs.cutLanes = lane + 1;
   }

@@ -222,6 +222,8 @@ class Job:
     cache_salt: int = 0
     return_logprobs: bool = False
     top_logprobs: int = 0
+    echo: bool = False
+    echo_prompt_text: str | None = None
     latency: RequestLatency | None = None
 
     @property
@@ -1019,6 +1021,9 @@ class NativeBackend:
             head_tokens=job.head_tokens,
             return_logprobs=job.return_logprobs,
             top_logprobs=job.top_logprobs,
+            echo_prompt_logprobs=(
+                job.echo and job.return_logprobs and len(job.prompt_tokens) > 1
+            ),
         )
         return engine_runtime.GenerationRequest(
             frame,
@@ -1034,16 +1039,41 @@ class NativeBackend:
         reasoning, at any call-open token, while count_reasoning_tokens ends
         the reasoning at a call-open token only where it begins the call's
         opening: a stray call-open token in the thinking ends the engine's
-        count, and the reasoning can then run past the budget."""
+        count, and the reasoning can then run past the budget.
+
+        For self-opened thinking formats (Inkling 2, where `think_start_ids`
+        is non-empty), the budget arms only when the model emits
+        `think_start_ids` and, when no tool call may follow, appends the
+        format's answer-channel opening tags after `think_end_id` so the model
+        is forced into the answer channel instead of reopening thinking."""
         if job.thinking_token_budget is None:
             return None
         chat_format = job.chat_format
+        start = chat_format.think_start_ids
+        if start and job.thinking_token_budget == 0:
+            end = (chat_format.think_end_id,)
+        else:
+            end = self.thinking_end or (chat_format.think_end_id,)
+        if start and chat_format.text_frames and not job.may_call_tools:
+            answer_open = tuple(
+                self.tokenizer.convert_tokens_to_ids(tag)
+                for tag in chat_format.frame_tags(chat_format.text_frames[0])
+            )
+            if (
+                all(isinstance(token, int) for token in answer_open)
+                and end[-len(answer_open) :] != answer_open
+            ):
+                if len(end) + len(answer_open) <= wire.MAX_THINKING_END_TOKENS:
+                    end = end + answer_open
+                else:
+                    end = (chat_format.think_end_id,) + answer_open
         return wire.ThinkingBudget(
             job.thinking_token_budget,
-            self.thinking_end or (chat_format.think_end_id,),
+            end,
             chat_format.call_open_id
             if job.may_call_tools and chat_format.calls_end_reasoning
             else chat_format.think_end_id,
+            start=start,
         )
 
     def release_weights(self, timeout=5.0):
@@ -1254,6 +1284,8 @@ class NativeBackend:
                     },
                 )
             )
+        elif isinstance(event, wire.PromptLogprobsEvent):
+            job.events.put(("prompt_logprobs", (event.start_position, event.logprobs)))
         elif isinstance(event, wire.TokensEvent):
             if job.latency is not None and event.tokens:
                 job.latency.tokens()

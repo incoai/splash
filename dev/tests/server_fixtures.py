@@ -331,6 +331,7 @@ class Plan:
         logits=None,
         start=None,
         logprobs=None,
+        prompt_logprobs=None,
     ):
         self.batches = list(batches)
         self.reason = reason
@@ -340,6 +341,9 @@ class Plan:
         self.matched_tokens = matched_tokens
         self.logits = logits
         self.logprobs = None if logprobs is None else list(logprobs)
+        self.prompt_logprobs = (
+            None if prompt_logprobs is None else list(prompt_logprobs)
+        )
         # What the start found beside matched_tokens: prefix tokens, state
         # source and lost state; by default the matched prefix, in RAM. Its
         # reuse end follows from them, as the engine's does without a failed
@@ -546,6 +550,30 @@ class FakeRuntime:
             return
         completion = 0
         if not plan.ended.is_set():
+            if (
+                request.frame.echo_prompt_logprobs
+                and len(request.frame.prompt_tokens) > 1
+            ):
+                if plan.prompt_logprobs is not None:
+                    echo_lps = tuple(plan.prompt_logprobs)
+                else:
+                    top_k = request.frame.top_logprobs
+                    echo_lps = tuple(
+                        wire.TokenLogprob(
+                            -0.4,
+                            tuple(
+                                wire.TopLogprob(
+                                    token
+                                    if alt == 0
+                                    else ((token + alt) % 28) or 1,
+                                    -0.4 - 0.5 * alt,
+                                )
+                                for alt in range(top_k)
+                            ),
+                        )
+                        for token in request.frame.prompt_tokens[1:]
+                    )
+                call.emit(wire.PromptLogprobsEvent(call.request_id, 1, echo_lps))
             offset = 0
             for batch_index, batch in enumerate(plan.batches):
                 if plan.ended.is_set():

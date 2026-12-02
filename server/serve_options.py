@@ -821,7 +821,7 @@ SERVE_OPTIONS = (
             "SPLASH_THINKING_TOKEN_BUDGET, else no cap)",
         ),
         environment="SPLASH_THINKING_TOKEN_BUDGET",
-        needs="prompt_switches_reasoning",
+        needs="reasoning_switch",
     ),
     ServeOption(
         "--thinking-end-text",
@@ -829,13 +829,14 @@ SERVE_OPTIONS = (
         dict(
             metavar="TEXT",
             help="text that ends thinking where a thinking budget runs out, such "
-            "as a sentence that turns to the answer, then </think> as its last "
-            f"token; at most {MAX_THINKING_END_TOKENS} tokens (default: "
-            "SPLASH_THINKING_END_TEXT, else the close the chat template writes "
-            "after a reasoning)",
+            "as a sentence that turns to the answer, then the model's thinking "
+            "close token as its last token (</think> for Qwen, <|end_message|> "
+            f"for Inkling 2); at most {MAX_THINKING_END_TOKENS} tokens "
+            "(default: SPLASH_THINKING_END_TEXT, else the close the chat "
+            "template writes after a reasoning)",
         ),
         environment="SPLASH_THINKING_END_TEXT",
-        needs="prompt_switches_reasoning",
+        needs="reasoning_switch",
     ),
     ServeOption(
         "--chat-template-file",

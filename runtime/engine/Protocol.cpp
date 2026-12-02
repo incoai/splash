@@ -33,6 +33,7 @@ constexpr uint64_t kReadyFixedBytes = 21;
 constexpr uint64_t kStartFixedBytes = 27;
 constexpr uint64_t kPromptProgressFixedBytes = 20;
 constexpr uint64_t kTokensFixedBytes = 17;
+constexpr uint64_t kPromptLogprobsFixedBytes = 16;
 constexpr uint64_t kMaskRequestFixedBytes = 24;
 constexpr uint64_t kDoneFixedBytes = 62;
 constexpr uint64_t kErrorFixedBytes = 27;
@@ -389,6 +390,10 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
                      "thinking end token count must be in [1, " +
                          std::to_string(kMaximumThinkingEndTokens) + "]");
     }
+    if (request.thinkingBudget->start.size() > kMaximumThinkingStartTokens) {
+      return invalid(IssueCode::InvalidCount,
+                     "thinking start token count exceeds its limit");
+    }
     // Thinking ends where its end does, and nowhere inside it.
     if (const char *reason = request.thinkingBudget->unusable())
       return invalid(IssueCode::InvalidCount, reason);
@@ -410,6 +415,10 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
   if (scoring && request.returnLogprobs) {
     return invalid(IssueCode::InvalidCount,
                    "score requests cannot return logprobs");
+  }
+  if (request.echoPromptLogprobs && !request.returnLogprobs) {
+    return invalid(IssueCode::InvalidCount,
+                   "echo_prompt_logprobs requires return_logprobs");
   }
   return std::nullopt;
 }
@@ -522,6 +531,49 @@ std::optional<ProtocolIssue> validateTokens(const TokensEvent &event,
         return invalidEvent(IssueCode::LimitExceeded, event.requestId,
                             "tokens event payload exceeds its safe limit");
       }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<ProtocolIssue>
+validatePromptLogprobs(const PromptLogprobsEvent &event,
+                       const ProtocolLimits &limits) {
+  if (!event.requestId) {
+    return invalidEvent(IssueCode::InvalidRequestId, 0,
+                        "prompt logprobs event request id must be non-zero");
+  }
+  if (event.startPosition == 0 || event.logprobs.empty() ||
+      event.logprobs.size() > limits.maxPromptTokens) {
+    return invalidEvent(IssueCode::InvalidCount, event.requestId,
+                        "prompt logprobs event range is invalid");
+  }
+  uint64_t end = 0;
+  if (!checkedAdd(event.startPosition, event.logprobs.size(), end) ||
+      end > limits.maxPromptTokens) {
+    return invalidEvent(IssueCode::LimitExceeded, event.requestId,
+                        "prompt logprobs event exceeds prompt limit");
+  }
+  uint64_t payloadBytes = kPromptLogprobsFixedBytes;
+  for (const TokenLogprob &entry : event.logprobs) {
+    if (!std::isfinite(entry.logprob)) {
+      return invalidEvent(IssueCode::InvalidCount, event.requestId,
+                          "prompt logprobs event logprob must be finite");
+    }
+    if (entry.top.size() > kMaximumTopLogprobs) {
+      return invalidEvent(IssueCode::LimitExceeded, event.requestId,
+                          "prompt logprobs event top_logprobs exceeds its limit");
+    }
+    for (const TopLogprob &alt : entry.top) {
+      if (!std::isfinite(alt.logprob)) {
+        return invalidEvent(IssueCode::InvalidCount, event.requestId,
+                            "prompt logprobs event top logprob must be finite");
+      }
+    }
+    if (!checkedAdd(payloadBytes, 5 + entry.top.size() * 8, payloadBytes) ||
+        payloadBytes > limits.maxFramePayloadBytes) {
+      return invalidEvent(IssueCode::LimitExceeded, event.requestId,
+                          "prompt logprobs event payload exceeds its safe limit");
     }
   }
   return std::nullopt;
@@ -760,6 +812,28 @@ EncodedEvent encodeTokens(const TokensEvent &event,
   return success(writer.take());
 }
 
+EncodedEvent encodePromptLogprobs(const PromptLogprobsEvent &event,
+                                  const ProtocolLimits &limits) {
+  if (auto issue = validatePromptLogprobs(event, limits))
+    return failure<std::vector<uint8_t>>(std::move(*issue));
+  uint64_t payloadBytes = kPromptLogprobsFixedBytes;
+  for (const TokenLogprob &entry : event.logprobs)
+    payloadBytes += 5 + entry.top.size() * 8;
+  Writer writer = frameWriter(FrameType::PromptLogprobs, payloadBytes);
+  writer.u64(event.requestId);
+  writer.u32(event.startPosition);
+  writer.u32(static_cast<uint32_t>(event.logprobs.size()));
+  for (const TokenLogprob &entry : event.logprobs) {
+    writer.f32(entry.logprob);
+    writer.u8(static_cast<uint8_t>(entry.top.size()));
+    for (const TopLogprob &alt : entry.top) {
+      writer.u32(alt.token);
+      writer.f32(alt.logprob);
+    }
+  }
+  return success(writer.take());
+}
+
 EncodedEvent encodeMaskRequest(const MaskRequestEvent &event,
                                const ProtocolLimits &limits) {
   if (auto issue = validateMaskRequest(event, limits))
@@ -860,7 +934,9 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   uint32_t imageSpanCount = 0;
   uint32_t scoreCount = 0;
   uint32_t thinkingEndCount = 0;
+  uint32_t thinkingStartCount = 0;
   uint8_t returnLogprobsRaw = 0;
+  uint8_t echoPromptLogprobsRaw = 0;
   ThinkingBudget thinking;
   if (!reader.u64(request.requestId) || !reader.u8(priority) ||
       !reader.u8(constraint) ||
@@ -881,21 +957,23 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
       !reader.u64(request.cacheSalt.hi) || !reader.u32(thinking.tokens) ||
       !reader.u32(thinkingEndCount) || !reader.u32(thinking.alsoEnds) ||
       !reader.u32(request.headTokens) || !reader.u8(returnLogprobsRaw) ||
-      !reader.u8(request.topLogprobs)) {
+      !reader.u8(request.topLogprobs) || !reader.u8(echoPromptLogprobsRaw) ||
+      !reader.u32(thinkingStartCount)) {
     return failure<ClientMessage>(
         makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
                   0, "request fixed payload is truncated"));
   }
-  if (returnLogprobsRaw > 1) {
+  if (returnLogprobsRaw > 1 || echoPromptLogprobsRaw > 1) {
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidEnumValue, request.requestId,
-                     "return_logprobs must be 0 or 1"));
+                     "return_logprobs and echo_prompt_logprobs must be 0 or 1"));
   }
   request.returnLogprobs = returnLogprobsRaw != 0;
+  request.echoPromptLogprobs = echoPromptLogprobsRaw != 0;
   request.priority = static_cast<RequestPriority>(priority);
   request.constraint = static_cast<ConstraintMode>(constraint);
   if (thinking.tokens == kNoThinkingBudget &&
-      (thinkingEndCount || thinking.alsoEnds))
+      (thinkingEndCount || thinking.alsoEnds || thinkingStartCount))
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidCount, request.requestId,
                      "thinking end tokens need a thinking budget"));
@@ -903,6 +981,11 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidCount, request.requestId,
                      "thinking end token count exceeds its limit"));
+  }
+  if (thinkingStartCount > kMaximumThinkingStartTokens) {
+    return failure<ClientMessage>(
+        requestIssue(IssueCode::InvalidCount, request.requestId,
+                     "thinking start token count exceeds its limit"));
   }
   if (scoreCount > ExecutionLimits::maximumScoreOptions) {
     return failure<ClientMessage>(
@@ -939,11 +1022,13 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   }
   const size_t pixelsOffset = payload.size() - reader.remaining();
   const uint64_t wordBytes =
-      (uint64_t{scoreCount} + thinkingEndCount) * sizeof(uint32_t);
+      (uint64_t{scoreCount} + thinkingEndCount + thinkingStartCount) *
+      sizeof(uint32_t);
   if (reader.remaining() != pixelBytes + wordBytes ||
       !reader.skip(pixelBytes) ||
       !reader.words(scoreCount, request.scoreTokens) ||
-      !reader.words(thinkingEndCount, thinking.end)) {
+      !reader.words(thinkingEndCount, thinking.end) ||
+      !reader.words(thinkingStartCount, thinking.start)) {
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
                      "image pixel, score or thinking end payload does not "
@@ -1069,6 +1154,8 @@ std::string_view frameTypeName(FrameType type) {
     return "start_failed";
   case FrameType::Warming:
     return "warming";
+  case FrameType::PromptLogprobs:
+    return "prompt_logprobs";
   }
   return "unknown";
 }
@@ -1229,6 +1316,8 @@ serializeEvent(const EngineEvent &event, const ProtocolLimits &limits) {
             return encodeStartFailed(value, limits);
           } else if constexpr (std::is_same_v<T, WarmingEvent>) {
             return encodeWarming(value);
+          } else if constexpr (std::is_same_v<T, PromptLogprobsEvent>) {
+            return encodePromptLogprobs(value, limits);
           } else {
             return encodeStatusJson(value, limits);
           }

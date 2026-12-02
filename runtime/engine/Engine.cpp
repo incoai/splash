@@ -125,6 +125,8 @@ void Engine::submit(EngineRequest value) {
       throw std::invalid_argument(reason);
     if (std::any_of(value.thinkingBudget->end.begin(),
                     value.thinkingBudget->end.end(), outOfVocabulary) ||
+        std::any_of(value.thinkingBudget->start.begin(),
+                    value.thinkingBudget->start.end(), outOfVocabulary) ||
         outOfVocabulary(value.thinkingBudget->alsoEnds))
       throw std::invalid_argument("thinking end token is out of vocabulary");
   }
@@ -996,11 +998,14 @@ bool Engine::admit(Request &active, double now) {
   const bool supersedes = scheduler_.yieldsTo(active.request.priority, {.passes = passCommand_.progress()});
   ModelRequest modelRequest = active.request.modelView();
   modelRequest.prompt = active.exactTokens;
-  CacheLookup lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
-                                     active.admissionProbe ? &*active.admissionProbe : nullptr);
+  CacheLookup lookup = (!resuming && active.request.echoPromptLogprobs)
+                           ? CacheLookup{}
+                           : cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
+                                           active.admissionProbe ? &*active.admissionProbe : nullptr);
   // Only unstarted requests wait for a resident producer. Recheck planned
   // boundaries each step so producer loss leaves no stale dependency or lease.
-  if (!resuming && pendingSharedPrefill(active, lookup.resumeBoundary())) {
+  if (!resuming && !active.request.echoPromptLogprobs &&
+      pendingSharedPrefill(active, lookup.resumeBoundary())) {
     deferWait(active);
     scheduler_.waitForPrefix(active.request.id);
     return false;
@@ -1082,7 +1087,7 @@ bool Engine::admit(Request &active, double now) {
   cache_.beginRequest(requestId, active.kvMode);
   active.lane = *state.admission.lane;
   active.admission = ++admissions_;
-  if (droppedLease)
+  if (droppedLease && (resuming || !active.request.echoPromptLogprobs))
     lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request));
   // The commitment covers the chain it restores too, once the lookup is
   // final, beside the copies on it the quota counts once the start holds
@@ -1969,6 +1974,12 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
           processed > active.reportedPromptTokens) {
         active.reportedPromptTokens = processed;
         events_.promptProgress(active.request.id, processed);
+      }
+      if (!result.promptLogprobs.empty()) {
+        if (!active.request.echoPromptLogprobs)
+          throw std::logic_error("model returned unexpected prompt logprobs");
+        events_.promptLogprobs(active.request.id, result.promptLogprobsStart,
+                               result.promptLogprobs);
       }
     }
     if (!result.outputTokens.empty()) {

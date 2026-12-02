@@ -239,6 +239,7 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.cacheSalt = request.cacheSalt;
     engineRequest.returnLogprobs = request.returnLogprobs;
     engineRequest.topLogprobs = request.topLogprobs;
+    engineRequest.echoPromptLogprobs = request.echoPromptLogprobs;
     engineRequest.returnProgress =
         request.flags & protocol::kReturnProgressFlag;
     engineRequest.deadlineMilliseconds =
@@ -464,6 +465,13 @@ void NativeRuntime::tokens(uint64_t requestId,
   telemetry.lastTokenMilliseconds = now;
   send(protocol::TokensEvent{
       requestId, offset, std::vector<uint32_t>(values.begin(), values.end()),
+      std::vector<TokenLogprob>(logprobs.begin(), logprobs.end())});
+}
+
+void NativeRuntime::promptLogprobs(uint64_t requestId, uint32_t startPosition,
+                                   std::span<const TokenLogprob> logprobs) {
+  send(protocol::PromptLogprobsEvent{
+      requestId, startPosition,
       std::vector<TokenLogprob>(logprobs.begin(), logprobs.end())});
 }
 

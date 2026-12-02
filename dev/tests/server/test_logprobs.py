@@ -355,6 +355,142 @@ class LogprobsServerTests(unittest.TestCase):
         self.assertEqual(delta_tokens, ["first ", "second\n"])
         self.assertEqual(done_tokens, ["first ", "second\n"])
 
+    def test_text_completions_echo_prompt_logprobs_and_streaming(self):
+        class EchoTokenizer(FakeTokenizer):
+            def __len__(self):
+                return 32
+
+            def __call__(self, text, **kwargs):
+                return {"input_ids": [14, 15]}
+
+        prompt_lps = [
+            wire.TokenLogprob(
+                -0.75, (wire.TopLogprob(15, -0.75), wire.TopLogprob(4, -1.5))
+            ),
+        ]
+        gen_lps = [
+            [
+                wire.TokenLogprob(
+                    -0.1, (wire.TopLogprob(14, -0.1), wire.TopLogprob(4, -1.0))
+                )
+            ],
+            [
+                wire.TokenLogprob(
+                    -0.2, (wire.TopLogprob(15, -0.2), wire.TopLogprob(4, -2.0))
+                )
+            ],
+        ]
+        # Prompt token IDs [14, 15] -> fragments "first ", "second\n" (len 6, 7).
+        # Generated tokens [14], [15] -> "first ", "second\n".
+        harness, runtime = self.make_harness(
+            Plan([[14], [15]], logprobs=gen_lps, prompt_logprobs=prompt_lps),
+            Plan([[14], [15]], logprobs=gen_lps, prompt_logprobs=prompt_lps),
+            Plan([[14]], logprobs=[[wire.TokenLogprob(-0.1, ())]]),
+            Plan([[14]]),
+            Plan([[14]], logprobs=[[wire.TokenLogprob(-0.1, ())]]),
+            tokenizer=EchoTokenizer(),
+        )
+        host, port = harness.server.server_address
+        client = OpenAI(base_url=f"http://{host}:{port}/v1", api_key="test")
+
+        # 1. Non-streaming echo=True + logprobs=2
+        res = client.completions.create(
+            model="test-model",
+            prompt=[14, 15],
+            echo=True,
+            logprobs=2,
+            max_tokens=4,
+        )
+        self.assertTrue(runtime.requests[0].frame.echo_prompt_logprobs)
+        self.assertEqual(res.choices[0].text, "first second\nfirst second\n")
+        lp = res.choices[0].logprobs
+        self.assertEqual(lp.tokens, ["first ", "second\n", "first ", "second\n"])
+        self.assertEqual(lp.text_offset, [0, 6, 13, 19])
+        self.assertIsNone(lp.token_logprobs[0])
+        self.assertAlmostEqual(lp.token_logprobs[1], -0.75, places=5)
+        self.assertAlmostEqual(lp.token_logprobs[2], -0.1, places=5)
+        self.assertAlmostEqual(lp.token_logprobs[3], -0.2, places=5)
+        self.assertIsNone(lp.top_logprobs[0])
+        self.assertEqual(set(lp.top_logprobs[1].keys()), {"second\n", "plain answer\n"})
+        self.assertEqual(set(lp.top_logprobs[2].keys()), {"first ", "plain answer\n"})
+
+        # 2. Streaming echo=True + logprobs=2
+        status, _, payload = harness.request(
+            "POST",
+            "/v1/completions",
+            {
+                "model": "test-model",
+                "prompt": [14, 15],
+                "echo": True,
+                "logprobs": 2,
+                "max_tokens": 4,
+                "stream": True,
+            },
+        )
+        self.assertEqual(status, 200, payload)
+        chunks = sse_chunks(payload)
+        stream_text = "".join(c["choices"][0]["text"] for c in chunks)
+        self.assertEqual(stream_text, "first second\nfirst second\n")
+        stream_tokens = []
+        stream_lps = []
+        stream_offsets = []
+        stream_tops = []
+        for chunk in chunks[:-1]:
+            clp = chunk["choices"][0]["logprobs"]
+            if clp is not None:
+                stream_tokens.extend(clp["tokens"])
+                stream_lps.extend(clp["token_logprobs"])
+                stream_offsets.extend(clp["text_offset"])
+                stream_tops.extend(clp["top_logprobs"])
+        self.assertEqual(stream_tokens, ["first ", "second\n", "first ", "second\n"])
+        self.assertEqual(stream_offsets, [0, 6, 13, 19])
+        self.assertIsNone(stream_lps[0])
+        self.assertAlmostEqual(stream_lps[1], -0.75, places=5)
+        self.assertAlmostEqual(stream_lps[2], -0.1, places=5)
+        self.assertAlmostEqual(stream_lps[3], -0.2, places=5)
+        self.assertIsNone(stream_tops[0])
+
+        # 3. Single-token prompt with echo=True + logprobs=0 (no PromptLogprobsEvent)
+        res_single = client.completions.create(
+            model="test-model",
+            prompt=[14],
+            echo=True,
+            logprobs=0,
+            max_tokens=1,
+        )
+        self.assertFalse(runtime.requests[2].frame.echo_prompt_logprobs)
+        self.assertEqual(res_single.choices[0].text, "first first ")
+        self.assertEqual(res_single.choices[0].logprobs.tokens, ["first ", "first "])
+        self.assertEqual(res_single.choices[0].logprobs.text_offset, [0, 6])
+        self.assertIsNone(res_single.choices[0].logprobs.token_logprobs[0])
+        self.assertAlmostEqual(
+            res_single.choices[0].logprobs.token_logprobs[1], -0.1, places=5
+        )
+        self.assertIsNone(res_single.choices[0].logprobs.top_logprobs)
+
+        # 4. echo=True without logprobs (echoes prompt text only)
+        res_echo_only = client.completions.create(
+            model="test-model",
+            prompt=[14, 15],
+            echo=True,
+            max_tokens=1,
+        )
+        self.assertFalse(runtime.requests[3].frame.return_logprobs)
+        self.assertFalse(runtime.requests[3].frame.echo_prompt_logprobs)
+        self.assertEqual(res_echo_only.choices[0].text, "first second\nfirst ")
+        self.assertIsNone(res_echo_only.choices[0].logprobs)
+
+        # 5. String prompt with echo=True + logprobs=1
+        res_str = client.completions.create(
+            model="test-model",
+            prompt="hello",
+            echo=True,
+            logprobs=1,
+            max_tokens=1,
+        )
+        self.assertTrue(res_str.choices[0].text.startswith("hello"))
+        self.assertIsNone(res_str.choices[0].logprobs.token_logprobs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

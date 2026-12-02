@@ -109,9 +109,9 @@ images apply: `text` is the generated text, decoded without special tokens.
 `max_tokens` defaults to 16, OpenAI's default for the endpoint; that or a
 larger value is lowered to what the context leaves, as in Chat
 ([output limits](#output-limits-and-streaming)). The sampling fields
-below, `seed`, `stop`, `logprobs` (0–5, [logprobs](#logprobs)), `priority`,
-`timeout` and `stream` with `stream_options.include_usage` work as in Chat.
-Batched prompts, `suffix`, `echo`, `best_of` and `n` other than 1 are rejected.
+below, `seed`, `stop`, `echo`, `logprobs` (0–5, [logprobs](#logprobs)),
+`priority`, `timeout` and `stream` with `stream_options.include_usage` work as
+in Chat. Batched prompts, `suffix`, `best_of` and `n` other than 1 are rejected.
 
 Responses takes `input` and `instructions`, function `tools` and `namespace`
 groups of them, custom (freeform) `tools`, `tool_choice`,
@@ -365,9 +365,14 @@ three OpenAI routes, both streaming and non-streaming:
   `"top_logprobs": 0..20` (`top_logprobs` without `logprobs: true` returns 400).
   Each choice carries `logprobs: {"content": [...], "refusal": null}` where
   every item has `token`, `logprob`, raw UTF-8 `bytes`, and `top_logprobs`.
-- **`POST /v1/completions`**: pass `"logprobs": 0..5`. Each choice carries
+- **`POST /v1/completions`**: pass `"logprobs": 0..5` and optionally
+  `"echo": true`. Each choice carries
   `logprobs: {"tokens": [...], "token_logprobs": [...], "top_logprobs": [...], "text_offset": [...]}`
-  (`top_logprobs` is `null` when `"logprobs": 0`).
+  (`top_logprobs` is `null` when `"logprobs": 0`). With `"echo": true`, the
+  prompt is prepended to `text` and `logprobs`, with `token_logprobs[0]` and
+  `top_logprobs[0]` set to `null` (no prior context for token 0) and exact
+  prompt-token logprobs for positions `1..N-1` followed by the completion
+  tokens with continuous `text_offset`.
 - **`POST /v1/responses`**: pass `"include": ["message.output_text.logprobs"]`
   and/or `"top_logprobs": 0..20`. Completed `output_text` parts include a
   `logprobs` list, and streaming emits per-chunk `logprobs` on
@@ -388,8 +393,7 @@ On Chat Completions and Responses, reasoning blocks and tool-call markup are
 excluded from `content` / `output_text` logprobs, and matched `stop` sequences
 trim trailing stop-token logprobs.
 
-Prompt-token logprobs (`echo: true` on `/v1/completions`) and Anthropic
-`/v1/messages` logprobs are not supported and return 400.
+Anthropic `/v1/messages` logprobs are not supported and return 400.
 
 ## Output limits and streaming
 

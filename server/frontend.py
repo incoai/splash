@@ -488,8 +488,9 @@ class Frontend:
                 raise APIError(400, "logprobs must be an integer between 0 and 5")
             else:
                 return_logprobs, top_logprobs = True, logprobs
-            if body.get("echo", False) is not False:
-                raise APIError(400, "echo is not supported")
+            echo = body.get("echo", False)
+            if not isinstance(echo, bool):
+                raise APIError(400, "echo must be a boolean")
             for field in ("best_of", "n"):
                 value = body.get(field, 1)
                 if not isinstance(value, int) or isinstance(value, bool) or value != 1:
@@ -501,7 +502,15 @@ class Frontend:
                 raise APIError(
                     400, "thinking_token_budget is not supported for text completions"
                 )
-            prompt_tokens = self._completion_prompt(body.get("prompt"))
+            prompt_raw = body.get("prompt")
+            prompt_tokens = self._completion_prompt(prompt_raw)
+            echo_prompt_text = None
+            if echo:
+                echo_prompt_text = (
+                    prompt_raw
+                    if isinstance(prompt_raw, str)
+                    else self.tokenizer.decode(prompt_tokens, skip_special_tokens=False)
+                )
             remaining_request_time(deadline)
             requested = body.get("max_tokens")
             max_new = self._output_budget(
@@ -517,6 +526,8 @@ class Frontend:
                 flags,
                 return_logprobs=return_logprobs,
                 top_logprobs=top_logprobs,
+                echo=echo,
+                echo_prompt_text=echo_prompt_text,
             )
 
     def _completion_prompt(self, prompt):
@@ -956,6 +967,32 @@ class Frontend:
             # limit past the budget plus the room counts as the budget plus the
             # room.
             budget = budget * max_new // min(requested, budget + max_new)
+        # Self-opened reasoning-switch models (Inkling 2) do not open thinking
+        # in the generation prompt, so `thinking` is False even when the model
+        # reasons. Bound them with the budget too, and cap effort "none" /
+        # enable_thinking=False at 0 thinking tokens so any self-opened
+        # thinking block closes immediately into the answer channel.
+        self_opened_thinking = self.chat_format.reasoning_switch and bool(
+            self.chat_format.think_start_ids
+        )
+        effective_effort = (
+            prompt.template_effort
+            if prompt.template_effort is not None
+            else prompt.reasoning_effort
+        )
+        effort_none = prompt.enable_thinking is False or (
+            prompt.enable_thinking is None and effective_effort == "none"
+        )
+        if self_opened_thinking and effort_none:
+            effective_budget = 0 if max_new > 0 else None
+        elif (
+            (thinking or self_opened_thinking)
+            and budget is not None
+            and budget < max_new
+        ):
+            effective_budget = budget
+        else:
+            effective_budget = None
         # A budget the output limit reaches first closes nothing.
         return self._generation_job(
             options,
@@ -971,9 +1008,7 @@ class Frontend:
                 prompt.template_effort,
             ),
             chat_format=self.chat_format,
-            thinking_token_budget=(
-                budget if thinking and budget is not None and budget < max_new else None
-            ),
+            thinking_token_budget=effective_budget,
             tool_policy=tool_policy,
             response_validator=response_validator,
             response_format=body.get("response_format"),

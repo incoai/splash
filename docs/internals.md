@@ -3942,7 +3942,7 @@ started, as only the verify reads the masks. A selection where no budget runs ou
 
 Requests carry the score-token IDs and Done events the selected f32 logits; the
 server and the engine must speak the same native wire version (protocol
-version 18). Scoring requires
+version 19). Scoring requires
 2–255 distinct, in-vocabulary tokens, no images or generation constraints, and a
 zero output budget. It may use the full context window because no generated
 token needs a reserved position. The final prefill chunk runs the target head
@@ -3950,13 +3950,18 @@ but no sampling policy or DFlash decode. Successful scoring emits no Tokens
 event, finishes with Stop, and reports zero decode time. Cancelled requests
 carry no logits.
 
-Generation requests may also request output-token logprobs via two request
-frame fields (`returnLogprobs` and `topLogprobs`, 0–20). When enabled, the
-model runtime extracts exact `log_softmax` (FP64 accumulation over finite FP32
-`DecodeTensor::Logits`, excluding `-inf` padding) on the CPU across prefill,
-`ApplyInitialMask`, and speculative decode's retained rows (`retainedRows`
-mapped 1:1 to `targetTokens`, aligned with the 1-token `pendingTokenLogprob`
-anchor pipeline and preserved across mid-generation suspension/replay). When
+Generation requests may also request output-token logprobs via three request
+frame fields (`returnLogprobs`, `topLogprobs` 0–20, and `echoPromptLogprobs`).
+When enabled, `ops::Logprobs` runs the `decode_logprobs_rows` Metal 4 GPU
+kernel (`runtime/metal/kernels/decode/logprobs.metal`) when present in the
+loaded metallib, or falls back transparently to exact FP64 CPU extraction over
+finite FP32 `DecodeTensor::Logits` (excluding `-inf` padding) across prefill,
+`ApplyInitialMask`, speculative decode's retained rows (`retainedRows` mapped
+1:1 to `targetTokens`, aligned with the 1-token `pendingTokenLogprob` anchor
+pipeline and preserved across mid-generation suspension/replay), and
+`echoPromptLogprobs` prefill hidden spans (which bypass prefix cache reuse so
+all prompt rows `0..N-2` project through `addHeadBatch` in bounded slices of
+`DecodeTensor::Logits` and emit `PromptLogprobs` events `0x010B`). When
 disabled, no logit readout runs. `Tokens` events carry a `hasLogprobs` byte and,
 when set, one `(f32 logprob, u8 topCount, (u32 token, f32 logprob)*)` entry per
 emitted token, stripped in lockstep with `sentFirstToken` in `Engine`.

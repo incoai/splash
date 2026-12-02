@@ -120,23 +120,40 @@ struct SamplingParameters final {
 
 // A request that generates inside a thinking block may select at most
 // `tokens` thinking tokens, and a constrained one more until its grammar
-// admits the end; the target then selects the `end` tokens in order, the
-// last of which closes the block. Thinking also ends where the request
-// selects that close or `alsoEnds` first, such as a tool call's opening that
-// follows thinking directly; no other end token is either.
+// admits the end; the target then selects the `end` tokens in order, closing
+// the block (and, for self-opened thinking such as Inkling 2, optionally
+// opening the answer channel immediately after). Thinking also ends where the
+// request selects that close or `alsoEnds` first, such as a tool call's
+// opening that follows thinking directly. When `start` is non-empty, thinking
+// begins only after the model emits `start` in order (and re-arms on repeat
+// blocks), rather than starting inside thinking at token 0.
 struct ThinkingBudget final {
   uint32_t tokens = 0;
   std::vector<uint32_t> end;
   uint32_t alsoEnds = 0;
+  std::vector<uint32_t> start{};
 
   // Why the target cannot end thinking with this budget: no end tokens, or
-  // one before the last that would end thinking itself. Null when it can.
+  // one before the last that would end thinking itself (for prompt-opened
+  // thinking), or malformed self-opened start/end sequences. Null when usable.
   [[nodiscard]] const char *unusable() const noexcept {
     if (end.empty())
       return "a thinking budget needs end tokens";
+    if (start.empty()) {
+      if (std::any_of(end.begin(), end.end() - 1,
+                      [&](uint32_t token) { return token == end.back() || token == alsoEnds; }))
+        return "only the last thinking end token may end thinking";
+      return nullptr;
+    }
+    if (std::any_of(start.begin(), start.end(),
+                    [&](uint32_t token) { return token == alsoEnds; }))
+      return "thinking start tokens cannot include the thinking close token";
     if (std::any_of(end.begin(), end.end() - 1,
-                    [&](uint32_t token) { return token == end.back() || token == alsoEnds; }))
+                    [&](uint32_t token) { return token == end.back(); }))
       return "only the last thinking end token may end thinking";
+    if (std::none_of(end.begin(), end.end(),
+                     [&](uint32_t token) { return token == alsoEnds; }))
+      return "self-opened thinking end must include the thinking close token";
     return nullptr;
   }
 
@@ -188,6 +205,9 @@ struct ModelRequest final {
   // topLogprobs alternatives for every emitted output token.
   bool returnLogprobs = false;
   uint8_t topLogprobs = 0;
+  // When true (with returnLogprobs), also extract logprobs for prompt tokens
+  // 1..prompt.size()-1 from prefill hidden rows 0..prompt.size()-2.
+  bool echoPromptLogprobs = false;
 };
 
 // One image in the prompt: the run of placeholder tokens it occupies (one per
@@ -498,6 +518,11 @@ struct ModelStepResult final {
   std::vector<TokenLogprob> outputLogprobs{};
   // Logprob of firstToken (present iff returnLogprobs && firstToken).
   std::optional<TokenLogprob> firstTokenLogprob{};
+  // Prompt-token logprobs emitted during prefill when echoPromptLogprobs is
+  // true: promptLogprobs[i] is the logprob of prompt[promptLogprobsStart + i]
+  // (1-based prompt token index, since token 0 has no prior context).
+  uint32_t promptLogprobsStart = 0;
+  std::vector<TokenLogprob> promptLogprobs{};
 
   bool operator==(const ModelStepResult &) const = default;
 };

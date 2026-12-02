@@ -207,6 +207,8 @@ class Collected:
     cut_call: str | None = None
     # Content token logprob records: (token_id, TokenLogprob, char_offset).
     content_logprobs: list = field(default_factory=list)
+    # Prompt token logprobs for echo=True (map: 1-based pos -> TokenLogprob).
+    prompt_logprobs: dict = field(default_factory=dict)
 
     @property
     def cut(self):
@@ -883,6 +885,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         on_idle=None,
         on_progress=None,
         on_content_logprobs=None,
+        on_prompt_logprobs=None,
         streaming=False,
     ):
         """Gather a generation until it is done. The callbacks receive the
@@ -912,6 +915,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             _ContentLogprobAligner() if getattr(job, "return_logprobs", False) else None
         )
         content_logprobs = []
+        prompt_logprobs = {}
 
         def publish(events):
             for kind, value in events:
@@ -957,6 +961,12 @@ class FrontendHandler(BaseHTTPRequestHandler):
                         append(field, text)
             elif kind == "progress" and on_progress is not None:
                 on_progress(value)
+            elif kind == "prompt_logprobs":
+                start_pos, lps = value
+                for offset, lp in enumerate(lps):
+                    prompt_logprobs[start_pos + offset] = lp
+                if on_prompt_logprobs is not None:
+                    on_prompt_logprobs(start_pos, lps)
             elif kind == "done":
                 result = value
         for field, text in splitter.finish():
@@ -983,6 +993,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             cut_in_call,
             None if projector is None else projector.cut_call,
             content_logprobs,
+            prompt_logprobs,
         )
 
     @staticmethod

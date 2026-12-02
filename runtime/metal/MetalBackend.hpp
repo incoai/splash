@@ -416,6 +416,9 @@ public:
   MetalBackend &operator=(MetalBackend &&) = delete;
 
   [[nodiscard]] const DeviceCapabilities &capabilities() const noexcept;
+  // True when the loaded production metallib contains `name` (used to enable
+  // optional GPU kernels with a transparent CPU fallback).
+  [[nodiscard]] bool hasFunction(std::string_view name) const noexcept;
 
   // Every buffer the backend allocates belongs to one residency set until its
   // memory is released or its last view is gone. Metal by itself wires a

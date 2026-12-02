@@ -391,8 +391,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # warmup, with no step run, so that such a count's first cycle compiles
 # nothing while its requests wait (Bootstrap.mm, RuntimeModel::
 # prepareDecodeBatch). 35,222 adds 100 for output token logprobs across the
-# wire protocol (v18) and Engine/NativeRuntime forwarding.
-ENGINE_LINE_BUDGET = 35_222
+# wire protocol (v18) and Engine/NativeRuntime forwarding. 35,331 adds 109 for
+# Protocol v19 PromptLogprobsEvent and echoPromptLogprobs forwarding. 35,350
+# adds 19 for self-opened thinking start tokens in Protocol v19.
+ENGINE_LINE_BUDGET = 35_350
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

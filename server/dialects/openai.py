@@ -73,7 +73,7 @@ def _chat_logprobs(tokenizer, records):
     return {"content": content, "refusal": None}
 
 
-def _text_logprobs(tokenizer, records, include_top):
+def _text_logprobs(tokenizer, records, include_top, base_offset=0):
     tokens = []
     token_logprobs = []
     top_logprobs = [] if include_top else None
@@ -81,8 +81,13 @@ def _text_logprobs(tokenizer, records, include_top):
     for token_id, lp, offset in records:
         token_str, _ = token_piece_bytes(tokenizer, token_id)
         tokens.append(token_str)
+        text_offset.append(offset + base_offset)
+        if lp is None:
+            token_logprobs.append(None)
+            if include_top:
+                top_logprobs.append(None)
+            continue
         token_logprobs.append(lp.logprob)
-        text_offset.append(offset)
         if include_top:
             alts = {}
             for alt in lp.top:
@@ -99,20 +104,53 @@ def _text_logprobs(tokenizer, records, include_top):
     }
 
 
+def _echo_prompt_records(tokenizer, job, prompt_logprobs_map):
+    records = []
+    offset = 0
+    pieces = []
+    for index, token_id in enumerate(job.prompt_tokens):
+        piece, _ = token_piece_bytes(tokenizer, token_id)
+        lp = None if index == 0 else prompt_logprobs_map.get(index)
+        records.append((token_id, lp, offset))
+        pieces.append(piece)
+        offset += len(piece)
+    echo_text = (
+        job.echo_prompt_text if job.echo_prompt_text is not None else "".join(pieces)
+    )
+    return echo_text, records, len(echo_text)
+
+
 def complete(exchange, job, *, chat):
     collected = exchange.collect(job)
     model = exchange.app.response_model
     tokenizer = exchange.app.tokenizer
     if not chat:
-        logprobs = (
-            _text_logprobs(tokenizer, collected.content_logprobs, job.top_logprobs > 0)
-            if job.return_logprobs
-            else None
-        )
+        text = collected.content
+        if getattr(job, "echo", False):
+            echo_text, prompt_records, echo_len = _echo_prompt_records(
+                tokenizer, job, collected.prompt_logprobs
+            )
+            text = echo_text + text
+            if job.return_logprobs:
+                combined = prompt_records + [
+                    (tid, lp, off + echo_len)
+                    for tid, lp, off in collected.content_logprobs
+                ]
+                logprobs = _text_logprobs(tokenizer, combined, job.top_logprobs > 0)
+            else:
+                logprobs = None
+        else:
+            logprobs = (
+                _text_logprobs(
+                    tokenizer, collected.content_logprobs, job.top_logprobs > 0
+                )
+                if job.return_logprobs
+                else None
+            )
         exchange.send_json(
             200,
             text_completion_response(
-                model, job, collected.result, collected.content, logprobs=logprobs
+                model, job, collected.result, text, logprobs=logprobs
             ),
         )
         return
@@ -144,10 +182,30 @@ def stream(exchange, job, stream_options, *, chat):
     empty = {} if chat else ""
     started = False
     return_logprobs = bool(getattr(job, "return_logprobs", False))
+    echo = not chat and bool(getattr(job, "echo", False))
+    echo_sent = False
+    echo_offset = 0
+    prompt_logprobs_map = {}
     tokenizer = getattr(exchange.app, "tokenizer", None)
 
     def payload(field, text):
         return {field: text} if chat else text
+
+    def flush_echo():
+        nonlocal echo_sent, echo_offset
+        if not echo or echo_sent:
+            return
+        echo_sent = True
+        echo_text, prompt_records, echo_len = _echo_prompt_records(
+            tokenizer, job, prompt_logprobs_map
+        )
+        echo_offset = echo_len
+        logprobs = (
+            _text_logprobs(tokenizer, prompt_records, job.top_logprobs > 0)
+            if return_logprobs
+            else None
+        )
+        exchange.sse(chunk(echo_text, logprobs=logprobs))
 
     def start():
         nonlocal started
@@ -166,13 +224,27 @@ def stream(exchange, job, stream_options, *, chat):
         else:
             exchange.sse_keepalive()
 
+    def on_prompt_logprobs(start_pos, lps):
+        for offset, lp in enumerate(lps):
+            prompt_logprobs_map[start_pos + offset] = lp
+
+    def on_text(field, text):
+        flush_echo()
+        exchange.sse(chunk(payload(field, text)))
+
     def on_content_logprobs(text, records):
         if chat:
             logprobs = _chat_logprobs(tokenizer, records) if records else None
             exchange.sse(chunk({"content": text}, logprobs=logprobs))
         else:
+            flush_echo()
             logprobs = (
-                _text_logprobs(tokenizer, records, job.top_logprobs > 0)
+                _text_logprobs(
+                    tokenizer,
+                    records,
+                    job.top_logprobs > 0,
+                    base_offset=echo_offset,
+                )
                 if records
                 else None
             )
@@ -183,14 +255,16 @@ def stream(exchange, job, stream_options, *, chat):
             job,
             on_start=start,
             streaming=True,
-            on_text=lambda field, text: exchange.sse(chunk(payload(field, text))),
+            on_text=on_text,
             on_tool_delta=lambda delta: exchange.sse(chunk({"tool_calls": [delta]})),
             on_idle=keepalive,
             on_progress=lambda progress: exchange.sse(
                 chunk(empty) | {"prompt_progress": progress}
             ),
             on_content_logprobs=on_content_logprobs if return_logprobs else None,
+            on_prompt_logprobs=on_prompt_logprobs if echo else None,
         )
+        flush_echo()
         result = collected.result
         exchange.sse(
             chunk(
