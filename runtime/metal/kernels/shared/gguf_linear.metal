@@ -81,17 +81,20 @@ inline void gguf_store_gate_up(thread Acc &gate, thread Acc &up, uint splits, ui
 // gguf_prefill_sums hands store(row, column, sum) each sum of the simdgroups' rows, padding rows past `rows` in a
 // simdgroup that owns some among them, the row from the tile's first and the column from output_origin's tile's
 // first of the segment; gguf_prefill_tile stores them into bf16 rows through the GGUF epilogue.
+// A prefill stage column is padded by 8 halfs so consecutive columns' 32-half writes land in distinct shared-memory banks.
+constant constexpr ushort kPrefillStageStride = GGUF_PREFILL_STEP + 8;
 template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, class Store>
 inline void gguf_prefill_sums(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
                               uint input_size, uint output_origin, uint rows, threadgroup half *stage,
                               threadgroup half2 *tl, uint simd_lane, uint simd_group, Store store) {
+  constexpr ushort Stride = KS + 8;
   const bool owns_rows = simd_group * RowsPerSG < rows;   // uniform per simdgroup
   device bfloat *rows_input = input + ulong(simd_group) * RowsPerSG * input_size;
-  auto acc = staged_accumulator<RowsPerSG, TileN, KS>(rows_input, input_size, stage);
+  auto acc = staged_accumulator<RowsPerSG, TileN, KS, Stride>(rows_input, input_size, stage);
   gguf_zero(acc);
-  gguf_staged_steps<F, RowsPerSG, TileN, KS, Simdgroups * 32>(rows_input, w0, w1, meta, input_size, output_origin, stage, tl,
-                                                              simd_group * 32 + simd_lane, 0, input_size / KS, 0, owns_rows,
-                                                              acc);
+  gguf_staged_steps<F, RowsPerSG, TileN, KS, Simdgroups * 32, Stride>(rows_input, w0, w1, meta, input_size, output_origin, stage, tl,
+                                                                      simd_group * 32 + simd_lane, 0, input_size / KS, 0, owns_rows,
+                                                                      acc);
   if (!owns_rows) return;
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
@@ -112,8 +115,7 @@ inline void gguf_prefill_tile(device bfloat *input, device uchar *w0, device uch
 }
 
 // The two stages of a prefill tile.
-constant constexpr uint kPrefillStages = 2 * GGUF_TILE_COLUMNS * GGUF_PREFILL_STEP;
-
+constant constexpr uint kPrefillStages = 2 * GGUF_TILE_COLUMNS * kPrefillStageStride;
 // ---------------- decode dispatches over (64-column tiles, K partitions): two simdgroups of 32 columns per
 // threadgroup, every row of the plan in its tile, `splits` partitions of K (grid.y; kernels/common/split_reduce.h).
 // MPP computes 16-row fragments, so a tile holds 8, 16, 32, 48 or 64 rows, the fewest that hold the plan's (these

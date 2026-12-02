@@ -304,6 +304,12 @@ void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const Moe
         *convolution);
     return;
   }
+  if (shape.hiddenSize % 4 == 0) {
+    graph.add("moe_combine_vec4",
+              {scratch.expertOutput, scratch.routeRows, scratch.routingWeights, buffers.residual, buffers.output},
+              params, {plan.rows(), (shape.hiddenSize / 4 + 255) / 256, 1});
+    return;
+  }
   graph.add("moe_combine",
             {scratch.expertOutput, scratch.routeRows, scratch.routingWeights,
              buffers.residual, buffers.output},

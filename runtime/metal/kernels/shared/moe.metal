@@ -469,6 +469,33 @@ kernel void moe_combine(
       bfloat(moe_combine_value(expert_output, route_rows, routing_weights, residual, params, row, dimension));
 }
 
+kernel void moe_combine_vec4(
+    device const bfloat *expert_output [[buffer(0)]],
+    device const uint *route_rows [[buffer(1)]],
+    device const float *routing_weights [[buffer(2)]],
+    device const bfloat *residual [[buffer(3)]],
+    device bfloat *output [[buffer(4)]],
+    constant MoeCombineParams &params [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+  const uint row = group.x;
+  const uint quad = group.y * 256 + thread_index;
+  const uint dimension = quad * 4;
+  if (row >= params.rows || dimension >= params.hidden_size)
+    return;
+  float4 value = float4(*reinterpret_cast<device const bfloat4 *>(residual + ulong(row) * params.hidden_size + dimension));
+  const ulong route = ulong(row) * params.routes_per_row;
+  for (uint slot = 0; slot < params.routes_per_row; ++slot) {
+    const uint grouped = route_rows[route + slot];
+    if (grouped == ~0u)
+      continue;
+    const float weight = routing_weights[route + slot];
+    const float4 expert =
+        float4(*reinterpret_cast<device const bfloat4 *>(expert_output + ulong(grouped) * params.hidden_size + dimension));
+    value += weight * expert;
+  }
+  *reinterpret_cast<device bfloat4 *>(output + ulong(row) * params.hidden_size + dimension) = bfloat4(value);
+}
 // A verify step's combine and the short convolution of its rows
 // (MoeCombineConvolutionParams, ops::MoeCombineConvolution), what moe_combine
 // and then short_convolution's ROUNDED_SUM of its rows write, in one

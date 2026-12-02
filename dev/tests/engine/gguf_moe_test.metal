@@ -47,7 +47,7 @@ kernel void gguf_moe_test_pass(device bfloat *input [[buffer(0)]], device const 
                                uint2 group [[threadgroup_position_in_grid]],
                                uint simd_lane [[thread_index_in_simdgroup]],
                                uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half stage[Partitions * kStagedStages]; threadgroup half2 tl[kQuantPairTableEntries];
+  threadgroup half stage[Partitions * kMoeStages<Rows>]; threadgroup half2 tl[kQuantPairTableEntries];
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const uint format = moe_shared_slice(tiles[t].expert, p.experts) < Shared ? p.shared_format : p.routed_format;
