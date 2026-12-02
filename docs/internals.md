@@ -3147,13 +3147,7 @@ scratch; its fold is the commit's own dispatches over the path's first rows
 (`ops::NgramEmbedding::addFold`, `ops::BlockIndexer::addFold`), bit for bit
 what the commit writes where the lane retained exactly those rows, and leaves
 the indexer's blocks to the lane's commit; a page ends an indexer block, so a
-state's pending keys are zeros. Qwen3.8-Flash-Next's capture took 0.57 to 0.62 ms
-of GPU time at a page 1 to 8 rows into its cycle's path and 0.88 ms 16 rows
-in (20-core M5 Pro), nearly all of it the GDN state's fold, which reads the
-108 MiB state and writes 28.7 MiB; the folds of the auxiliary state
-add 5 to 7 µs, and the window a lane's decode keeps current with its rings 2
-to 3 µs a cycle. Its state takes 33.9 MiB: the cached cell 31.1 MiB, of which
-the auxiliary state is 189 KiB, and the window 2.8 MiB. Each such state is a rolling
+state's pending keys are zeros. Each such state is a rolling
 checkpoint of the reply that retires the one before it, which a preempted lane
 resumes from once its KV holds a token past it, and the last, once the request
 ends, is the reply's state: the point a next request whose prompt renders the
@@ -3172,8 +3166,8 @@ distribution lay at KL 3.0e-3 on Qwen3.6-35B-A3B UD-Q4_K_M through its codes
 Qwen3.8-27B UD-Q4_K_M (16-core M5 Pro), where a state a prefill captured lies
 within the release logits check's noise floor (1.2e-3) and Inkling-2-Mini's,
 whose decode leaves no recurrence in its state, at 1e-6 to 7e-6.
-Qwen3.8-Flash-Next's lay at 4.3e-3 after a 103-token reply (a 24 GB M6, its
-experts streamed).
+Qwen3.8-Flash-Next GSQ-RCO Q2_0's lay at 4.3e-3 after a 103-token reply (a
+24 GB M6, its experts streamed).
 model-runtime-oracle's reply_state_cold holds a GDN target's to twice the
 largest of these, 1.3e-2, and every other state to 1.2e-3.
 
