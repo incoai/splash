@@ -552,10 +552,13 @@ class Frontend:
 
     def count_tokens(self, body, *, deadline):
         with self.preparation(deadline) as without_slot:
+            cache_salt = request_fields.cache_salt(body)
             prompt = self._prepare_prompt(
                 body, None, deadline=deadline, without_slot=without_slot
             )
-            rendered = self._render_prompt(prompt, deadline, check_context=False)
+            rendered = self._render_prompt(
+                prompt, deadline, cache_salt, check_context=False
+            )
             return self._image_token_count(rendered.tokens, rendered.images)
 
     def tokenize(self, body, *, deadline):
@@ -601,12 +604,14 @@ class Frontend:
         if not isinstance(add_generation_prompt, bool):
             raise APIError(400, "add_generation_prompt must be a boolean")
         with self.preparation(deadline) as without_slot:
+            cache_salt = request_fields.cache_salt(body)
             prompt = self._prepare_prompt(
                 body, None, deadline=deadline, without_slot=without_slot
             )
             return self._render_prompt(
                 prompt,
                 deadline,
+                cache_salt,
                 check_context=False,
                 add_generation_prompt=add_generation_prompt,
             ).text
@@ -777,7 +782,13 @@ class Frontend:
             )
 
     def _render_prompt(
-        self, prompt, deadline, *, check_context=True, add_generation_prompt=True
+        self,
+        prompt,
+        deadline,
+        cache_salt,
+        *,
+        check_context=True,
+        add_generation_prompt=True,
     ):
         chat_template = self.chat_templates.select(prompt.tools)
         messages, tools, source = prompt.messages, prompt.tools, chat_template.source
@@ -814,7 +825,7 @@ class Frontend:
         try:
             rendered = self._apply_chat_template(messages, source, options)
             with self.latencies.measure("tokenization"):
-                tokens = self.prompt_tokenizer.encode(rendered)
+                tokens = self.prompt_tokenizer.encode(rendered, cache_salt)
         except APIError:
             raise
         except Exception as error:
@@ -922,7 +933,7 @@ class Frontend:
                 "ignore_eos cannot be combined with constrained tool calls, "
                 "tool_choice none or structured output",
             )
-        rendered = self._render_prompt(prompt, deadline)
+        rendered = self._render_prompt(prompt, deadline, options.cache_salt)
         prompt_tokens, prepared_images = rendered.tokens, rendered.images
         image_positions, thinking = rendered.image_positions, rendered.thinking
         constraint = None

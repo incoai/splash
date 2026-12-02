@@ -77,9 +77,9 @@ Completions, text completions, Responses and Messages share these fields:
   structured answer is not validated.
 - `return_progress`, with `stream` true: prompt progress before the output
   ([output limits and streaming](#output-limits-and-streaming)).
-- `cache_salt`: a nonempty string. A request shares cached prompts, their KV and
-  states, only with requests of the same salt, and a request without one only
-  with others without one. A salt no other request uses
+- `cache_salt`: a nonempty string. A request shares cached prompts, their
+  tokens, KV and states, only with requests of the same salt, and a request
+  without one only with others without one. A salt no other request uses
   makes it compute its whole prompt itself, except its images' encoded rows,
   which it may take from one cache the runtime keeps for every request, keyed
   by the image and not the salt.
@@ -196,7 +196,9 @@ Both endpoints run without inference and share bounded preparation capacity with
 tools and reasoning options as Chat Completions and returns `{"input_tokens": N}`.
 The count includes the chat template and image embeddings, even when the prompt
 exceeds the serving context. It does not generate an answer or reserve output
-tokens.
+tokens. Both count endpoints and `/apply-template` take `cache_salt` as the
+generation APIs do ([request fields](#request-fields)): the tokenized history
+a prompt reuses and keeps is that salt's.
 
 ## Request limits and timeouts
 
@@ -1027,7 +1029,8 @@ with images and with tags a message quotes as without, where the family's
 boundary is one added token of the tokenizer and no other holds it. This
 process-local cache retains the newest prefix of up to sixteen conversations,
 in storage sized for four prompts of the served context however Python stores
-their text (24 bytes a token).
+their text (24 bytes a token), and a request reuses only the history of
+requests of its own `cache_salt`.
 `/status.tokenizer_cache` reports its usage: `hits` and `misses` count the
 prompts long enough to look up (4,096 characters through their last message
 end) that found a cached prefix and that did not, and `evictions` the prefixes
