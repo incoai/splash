@@ -904,23 +904,27 @@ class NativeBackend:
         engine before to exit, it is as long after the later of now and the
         time the relaunch is due; a relaunch not owed yet, before the failure
         listener has run, is due now. At least 1, and at most
-        supervision.RETRY_AFTER_LIMIT_SECONDS."""
+        supervision.RETRY_AFTER_LIMIT_SECONDS.
+
+        The wait is worked out from differences of the clock, never as a
+        time on it less now: near a power of two of the clock, now + start
+        rounds, and now + 20 - now came to 20.00000000000003, which the
+        ceiling made 21 (CI, 12-02)."""
         now = time.monotonic()
         start = self.runtime.last_start_seconds
         spawned = self.runtime.spawned_at
         if spawned is None:
-            due = now if self.restart_due is None else max(self.restart_due, now)
-            ready = due + start
+            late = 0.0 if self.restart_due is None else self.restart_due - now
+            wait = max(late, 0.0) + start
         else:
-            bounds = (
-                spawned + start,
-                spawned + start + self.policy.thresholds.start_retry_window,
-                spawned + supervision.START_TIMEOUT_SECONDS,
+            since = now - spawned
+            waits = (
+                start - since,
+                start + self.policy.thresholds.start_retry_window - since,
+                supervision.START_TIMEOUT_SECONDS - since,
             )
-            ready = next((bound for bound in bounds if bound > now), now)
-        return min(
-            max(math.ceil(ready - now), 1), supervision.RETRY_AFTER_LIMIT_SECONDS
-        )
+            wait = next((each for each in waits if each > 0), 0.0)
+        return min(max(math.ceil(wait), 1), supervision.RETRY_AFTER_LIMIT_SECONDS)
 
     def refusal(self):
         """The error a request not yet admitted gets now; None while the

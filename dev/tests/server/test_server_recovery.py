@@ -225,6 +225,25 @@ class ServerRecoveryTests(HarnessTestCase):
                 runtime.last_start_seconds = start
                 self.assertEqual(backend.refusal().retry_after, retry_after)
 
+    def test_retry_after_is_the_start_whatever_the_clock_reads(self):
+        """A start of 20 s asks for 20 s at any reading of the clock, before
+        the spawn and at it: at 255.00000000000009, 255 + 20 - 255 rounds to
+        20.00000000000003, which a ceiling of a time less now made 21."""
+        runtime = RecoveringRuntime()
+        backend = self.backend(runtime)
+        clock = [255.00000000000009]
+        with (
+            mock.patch.object(
+                backend_api, "time", SimpleNamespace(monotonic=lambda: clock[0])
+            ),
+            mock.patch.object(backend_api, "print_status"),
+        ):
+            runtime.last_start_seconds = 20.0
+            runtime.fail(backend)
+            self.assertEqual(backend.refusal().retry_after, 20)
+            runtime.spawned_at = clock[0]
+            self.assertEqual(backend.refusal().retry_after, 20)
+
     def test_retry_after_past_the_expected_ready_covers_the_start_retry_window(self):
         """A relaunch past its usual start waits for memory the host or Metal
         refused, up to the start retry window (it said 1 s, and clients spent
