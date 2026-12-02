@@ -246,7 +246,7 @@ class HubLoopAdapter:
 
 def parse_loop_adapter(value):
     path = Path(value).expanduser().absolute()
-    if value.strip() and (path / LOOP_ADAPTER_FILES[0]).is_file():
+    if value.strip() and ((path / LOOP_ADAPTER_FILES[0]).is_file() or path.is_file()):
         return path
     repo, colon, folder = value.partition(":")
     folder = folder.strip("/")
@@ -258,8 +258,9 @@ def parse_loop_adapter(value):
     ):
         return HubLoopAdapter(repo, folder)
     raise argparse.ArgumentTypeError(
-        "must name a folder holding loop_adapter_mlx.json, or one of a Hub "
-        "repository as OWNER/REPO:FOLDER"
+        "must name a folder holding loop_adapter_mlx.json, one of a Hub "
+        "repository as OWNER/REPO:FOLDER, or a Looped-Qwen3.8 adapter's "
+        "safetensors file"
     )
 
 
@@ -1105,17 +1106,38 @@ SERVE_OPTIONS = (
         dict(
             type=parse_loop_adapter,
             default=None,
-            metavar="FOLDER",
+            metavar="FOLDER|FILE",
             help="a looped Qwen4 adapter's folder (loop_adapter_mlx.json and "
             ".safetensors, as Looped-Qwen4-35B-A3B ships them), local or of a "
             "Hub repository as OWNER/REPO:FOLDER, such as "
             "sliderforthewin/Looped-Qwen4-35B-A3B:mlx/default_t2, which runs "
             "the loop it names over a Qwen4-35B-A3B target: its middle layers "
-            "two or three times a token, with the KV and state of each pass "
-            "(default: none)",
+            "two or three times a token, with the KV and state of each pass; "
+            "or a Looped-Qwen3.8-27B or -Flash-Next adapter's safetensors file "
+            "(loop_adapter.safetensors) (default: none)",
         ),
         engine=EngineArgument("--loop-adapter"),
         needs="loops",
+    ),
+    ServeOption(
+        "--loop-passes",
+        "requests",
+        dict(
+            type=int,
+            default=None,
+            help="recurrent core passes T for a Looped-Qwen3.8 --loop-adapter file (1..8, default: 3)",
+        ),
+        engine=EngineArgument("--loop-passes"),
+    ),
+    ServeOption(
+        "--loop-cd-omega",
+        "requests",
+        dict(
+            type=float,
+            default=None,
+            help="LoopCD-Hidden contrastive exit weight omega for a Looped-Qwen3.8 --loop-adapter file (default: 0.15)",
+        ),
+        engine=EngineArgument("--loop-cd-omega"),
     ),
     ServeOption(
         "--verify-rows",

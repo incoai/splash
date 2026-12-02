@@ -125,6 +125,9 @@ OPTIONS = {
         "--loop-adapter",
         {
             str(LOOP_ADAPTER): LOOP_ADAPTER,
+            # A file: a Looped Qwen3.8 adapter's safetensors.
+            str(LOOP_ADAPTER / "loop_adapter_mlx.json"): LOOP_ADAPTER
+            / "loop_adapter_mlx.json",
             "owner/looped:mlx/default_t2": serve_options.HubLoopAdapter(
                 "owner/looped", "mlx/default_t2"
             ),
@@ -161,6 +164,10 @@ OPTIONS = {
     "--recalibrate-ane": (
         [(["--recalibrate-ane"], True)],
         [["--recalibrate-ane", "--disable-ane"]],
+    ),
+    "--loop-passes": values("--loop-passes", {"2": 2, "3": 3}, ("", "two", "1.5")),
+    "--loop-cd-omega": values(
+        "--loop-cd-omega", {"0.25": 0.25, "0": 0.0}, ("", "omega")
     ),
     "--activations": values(
         "--activations", {"auto": "auto", "bf16": "bf16"}, ("", "on", "off", "BF16")
