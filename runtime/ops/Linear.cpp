@@ -306,8 +306,8 @@ std::array<metal::MetalBuffer, 2> Linear::splitScratch(const LinearBuffers &buff
 
 bool Linear::takesLora(const LinearPlan &plan) const noexcept {
   const LinearConfig c = plan.configuration();
-  return c.tile == LinearTile::GgufStaged && !c.decodeInt8 && !plan.rotated_ &&
-         plan.destination() == FloatOutput::BFloat16;
+  return (c.tile == LinearTile::GgufStaged || c.tile == LinearTile::GgufMatrix) && !c.decodeInt8 && !plan.rotated_ &&
+         plan.destination() == FloatOutput::BFloat16 && plan.workload().epilogue != LinearEpilogue::HyperLow;
 }
 
 PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const Projection &p,
@@ -359,8 +359,13 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b, const Pro
     throw std::invalid_argument("a projection with a LoRA update writes bf16 rows");
   const ProjectionLora *first = gate ? &gate->lora : &p.lora, *second = gate ? &p.lora : nullptr;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+  const auto hasFloat = [](const Projection &proj) {
+    return std::any_of(proj.blocks().segments.begin(), proj.blocks().segments.end(),
+                       [](const QuantizedSegment &s) { return s.isFloat(); });
+  };
   LinearLora corrections;
-  if (takesLora(selected) && segments.size() <= corrections.terms.size()) {
+  if (takesLora(selected) && segments.size() <= corrections.terms.size() && !hasFloat(p) &&
+      (!gate || !hasFloat(*gate))) {
     const LoraRows down = lora::addDown(graph, *this, b.input, w.rows, first, second, b.scratch.loraDown, true);
     corrections.t = down.t;
     corrections.tStride = down.stride;
@@ -385,9 +390,10 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b, const Pro
     b.lora = &corrections;
     return addPlan(graph, std::move(b), p, selected, gate);
   }
+  const bool decodeDown = step_ == StepKind::Decode && w.rows <= kMaximumStagedRows;
   if (w.epilogue == LinearEpilogue::None) {
     const PreparedInput prepared = addPlan(graph, b, p, selected, nullptr);
-    const LoraRows down = lora::addDown(graph, *this, b.input, w.rows, first, nullptr, b.scratch.loraDown, false);
+    const LoraRows down = lora::addDown(graph, *this, b.input, w.rows, first, nullptr, b.scratch.loraDown, decodeDown);
     lora::addTile(graph, p, down, b.output, {}, b.output, w.rows);
     return prepared;
   }
@@ -401,7 +407,7 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b, const Pro
   plain.output = b.scratch.loraRows;
   plain.residual = {};
   const PreparedInput prepared = addPlan(graph, std::move(plain), p, sums, nullptr);
-  const LoraRows down = lora::addDown(graph, *this, b.input, w.rows, first, nullptr, b.scratch.loraDown, false);
+  const LoraRows down = lora::addDown(graph, *this, b.input, w.rows, first, nullptr, b.scratch.loraDown, decodeDown);
   lora::addTile(graph, p, down, b.scratch.loraRows, b.residual, b.output, w.rows);
   return prepared;
 }
@@ -455,7 +461,8 @@ void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn,
             {.input = b.normalized, .output = b.intermediate, .scratch = b.scratch, .prepared = normalized},
             *ffn.up, plan(*ffn.up, rows, LinearEpilogue::None, nullptr, chunkRows), nullptr);
     const LoraRows down =
-        lora::addDown(graph, *this, b.normalized, rows, &ffn.gate->lora, &ffn.up->lora, b.scratch.loraDown, false);
+        lora::addDown(graph, *this, b.normalized, rows, &ffn.gate->lora, &ffn.up->lora, b.scratch.loraDown,
+                      step_ == StepKind::Decode && rows <= kMaximumStagedRows);
     lora::addSwiGluTile(graph, *ffn.gate, *ffn.up, down, b.scratch.loraRows, b.intermediate, b.intermediate, rows);
   } else {
     normalized = add(graph,

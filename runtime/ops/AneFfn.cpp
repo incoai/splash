@@ -785,7 +785,12 @@ void AneFfn::prepareLora(std::span<const SwiGluProjections> layers) {
         const float *row = values.data() + uint64_t{j} * shape_.ane;
         for (uint32_t i = 0; i < ane; ++i) peak = std::max(peak, std::fabs(row[i]));
       }
-      const int exponent = peak > 0.0f ? -static_cast<int>(std::floor(std::log2(peak))) - 1 : 0;
+      int exponent = 0;
+      if (peak > 0.0f) {
+        int raw = 0;
+        static_cast<void>(std::frexp(double(peak), &raw));
+        exponent = std::clamp(-raw, -120, 120);
+      }
       const float scale = std::ldexp(1.0f, exponent);
       for (uint32_t j = 0; j < rank; ++j) {
         const float *row = values.data() + uint64_t{j} * shape_.ane;
