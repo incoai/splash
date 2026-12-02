@@ -32,6 +32,13 @@ inline constexpr uint32_t kPrefillCheckpointTokens =
 static_assert(kPrefillCheckpointTokens >= model::ExecutionLimits::draftContextTokens &&
                   kPrefillCheckpointTokens % KvCache::pageTokens == 0,
               "a prefill checkpoint interval spans a draft window and whole KV pages");
+// A checkpoint sits this many tokens before a prompt's replay boundary
+// (addTailCheckpoint): an agent's next turn that rewrites the tail of this
+// prompt's last message, as one trims a ~60-token status block, restores
+// within this distance of where it diverges.
+inline constexpr uint32_t kTrimmedTailTokens = 256;
+static_assert(kTrimmedTailTokens % KvCache::pageTokens == 0,
+              "a tail checkpoint sits on a KV page boundary");
 // How long a request waits for memory before it fails, and a resident
 // drain lasts, by default.
 inline constexpr double kResourceWaitTimeoutMilliseconds = 30000.0;
@@ -425,6 +432,9 @@ private:
       // own state fits beside it (keepsCheckpoint). Otherwise a state a later
       // request resumes from.
       bool disposable = false;
+      // The tail checkpoint addTailCheckpoint planned, which retires no
+      // checkpoint before it.
+      bool tail = false;
     };
 
     EngineRequest request;
@@ -552,6 +562,10 @@ private:
     // Its prompt rendered an earlier reply back (CacheLookup::rendersReply):
     // its end keeps its own reply's last state ordinary (Engine::finish).
     bool rendersReplies = false;
+    // The block of the newest restored checkpoint kept as a branch point on
+    // this request's chain (completeAdmission), which its states record, so
+    // a conversation keeps one at a time; 0 for none.
+    uint64_t branchPoint = 0;
     // The block of the prompt's replay boundary, where the conversation's
     // next turn resumes: its state is in use from the moment the request
     // reaches, reuses or restores it until the request ends, suspended or not.
@@ -815,6 +829,9 @@ private:
   // inside the head's last page.
   [[nodiscard]] static bool keepsCheckpoint(const Request &request,
                                             Request::StateBoundary boundary) noexcept;
+  // Where the tail checkpoint sits, kTrimmedTailTokens before the prompt's
+  // replay boundary (addTailCheckpoint); 0 for a prompt too short for one.
+  [[nodiscard]] static uint32_t tailBoundary(const Request &request) noexcept;
   [[nodiscard]] static uint32_t sharedPrefillBoundary(const Request &left,
                                                       const Request &right);
   // An unstarted request waits while a resident producer has yet to publish
@@ -838,7 +855,14 @@ private:
   [[nodiscard]] std::shared_ptr<const CompositeState> promotedCopy(Request &request, StateRestore &restore);
   [[nodiscard]] DraftContextPlan
   configureDraftStatePlan(Request &request, uint32_t stateBoundary,
-                          uint32_t junctionBoundary);
+                          uint32_t junctionBoundary, uint64_t restored);
+  // Plans a disposable checkpoint kTrimmedTailTokens before the prompt's
+  // replay boundary, for a next turn that rewrites this prompt's tail, a
+  // prefill chunk or more past the state planned before it (or
+  // `stateBoundary`). It retires no checkpoint before it. A `rewrite` turn,
+  // restored from a tail or a branch point, with nothing planned before the
+  // tail, also plans the grid point after `stateBoundary` a chunk before it.
+  void addTailCheckpoint(Request &request, uint32_t stateBoundary, bool rewrite);
   // Plans a state at `tokens`, past `after` and no later than the replay
   // boundary, keeping the plan in order; a boundary planned both ways is
   // reusable. A new one needs a whole draft window: unless the lane's draft

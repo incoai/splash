@@ -3010,20 +3010,44 @@ Higher-priority work does not wait for a lower-priority producer. `/status` expo
 
 Long prefill uses disposable rolling checkpoints every 4096 tokens; none is
 planned within one prefill chunk (2048 tokens) of where the request resumes or
-of its replay boundary. Each retires only once the next one or a junction is
-published, which takes its buffers, when memory refuses others, only after its
-command has completed: a request whose command is cancelled, expires or fails
-keeps it, and a retry resumes there. One only on the SSD retires when that
-state lands.
+of its replay boundary. One more sits 256 tokens before the replay boundary
+when that lies a prefill chunk or more past the state before it: an agent's
+next turn often rewrites the tail of this prompt's last message (one client
+trims a ~60-token status block), and restores there instead of up to a
+checkpoint interval back. A lane resumed past its prompt plans none. The tail
+retires no checkpoint: the last rolling one stays for another conversation of
+the same system prompt or a rewrite below the tail, so a request keeps at most
+its last rolling checkpoint, its tail and its replay state at rest, one state
+more than without the tail. Both are checkpoints like any: reclaim takes them
+first, oldest first, and once the replay point is published they are history
+that sparse history writes or lets go unwritten; write-behind copies neither.
+Refused memory inside its command, the tail's capture is dropped rather than
+end its command. Each other checkpoint retires only once the next one or a
+junction is published, which takes its buffers, when memory refuses others,
+only after its command has completed: a request whose command is cancelled,
+expires or fails keeps it, and a retry resumes there. One only on the SSD
+retires when that state lands. A request restored from a checkpoint
+where its prompt leaves another branch of cached history, too near for a
+junction of its own (2048 tokens), keeps that checkpoint as a junction: its own
+rolling checkpoints do not retire it, and the next turn that parts there
+restores from it. The states published past it record it, and the next such
+branch point of the conversation retires it, so a conversation keeps one; a
+lane resumed after suspension keeps none. A request restored from a tail or a
+branch point resumes off the 4096-token grid, which skips the grid point within
+a chunk of it; with nothing else planned before its tail, it checkpoints at
+that grid point too when it lies a chunk before the tail, so a next turn that
+trims deeper than the tail restores there. It is the request's rolling
+checkpoint, one capture and under a chunk of draft-context rows more.
 The last stays cached once the replay point is published: a later request that
 shares the prompt up to it, such as another conversation with the same long
 system prompt, resumes there instead of from the start. So does the last one
 below a prompt's head once the head's state is published (below). It stays only
-if that state fits beside it; refused memory, the state takes its buffers
-rather than another lane's checkpoint. With the SSD cache it costs a write as
-well: reclaim takes checkpoints first and writes the states it evicts to the
-SSD, this one too (47 MiB for 27B), and one published straight to the SSD,
-when no RAM slot took it, stays there. These writes draw on the SSD cache's
+if that state fits beside it; refused memory, the state takes the lane's
+checkpoint's buffers, the tail's when the request has one, rather than another
+lane's checkpoint. With the SSD cache it costs a write as well: reclaim takes
+checkpoints first and writes the states it evicts to the SSD, this one too
+(47 MiB for 27B), and one published straight to the SSD, when no RAM slot took
+it, stays there. These writes draw on the SSD cache's
 write budget when one is set, which drops them while it is spent, a suspended
 request's own too, and a full quota makes room for one as for any state's
 write ([disk tier](#disk-tier)): one a reclaim evicts takes only the points

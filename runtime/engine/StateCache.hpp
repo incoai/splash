@@ -208,6 +208,16 @@ public:
   [[nodiscard]] bool contains(uint64_t kvBlock) const noexcept;
   // An ordinary state, in either tier.
   [[nodiscard]] bool ordinary(uint64_t kvBlock) const noexcept;
+  // A restored checkpoint kept as a conversation's branch point (made
+  // ordinary first): the states published past it record it
+  // (recordBranchPoint), and the next branch point of their conversation
+  // retires it (retireBranchPoint), so a conversation keeps one.
+  void markBranchPoint(uint64_t kvBlock) noexcept;
+  void recordBranchPoint(uint64_t kvBlock, uint64_t branchPoint) noexcept;
+  // The block's own branch point, or the one it recorded; 0 for none.
+  [[nodiscard]] uint64_t branchPointOf(uint64_t kvBlock) const noexcept;
+  // Retires the branch point at this block unless a request pins or uses it.
+  void retireBranchPoint(uint64_t kvBlock) noexcept;
   [[nodiscard]] size_t entryCount() const noexcept { return entries_.size(); }
   // The size of the state at this block; zero without one.
   [[nodiscard]] uint64_t bytes(uint64_t kvBlock) const noexcept;
@@ -364,6 +374,10 @@ private:
     uint64_t copyUsed = 0;
     bool checkpoint = false;
     Reply reply = Reply::None;
+    // A conversation's kept branch point (markBranchPoint), or the one below
+    // this state that its conversation keeps.
+    bool branchPoint = false;
+    uint64_t branchParent = 0;
     bool invalid = false;
     uint64_t publication = 0;
     RecencyOrder::Node ramNode;

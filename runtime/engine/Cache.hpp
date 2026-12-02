@@ -501,6 +501,15 @@ public:
   [[nodiscard]] uint32_t chainLength(uint64_t block) const {
     return kv_.contains(block) ? kv_.chainLength(block) : 0;
   }
+  // A conversation's branch point: see StateCache::markBranchPoint.
+  void markBranchPoint(uint64_t block) noexcept { states_.markBranchPoint(block); }
+  void recordBranchPoint(uint64_t block, uint64_t branchPoint) noexcept {
+    states_.recordBranchPoint(block, branchPoint);
+  }
+  [[nodiscard]] uint64_t branchPointOf(uint64_t block) const noexcept {
+    return states_.branchPointOf(block);
+  }
+  void retireBranchPoint(uint64_t block) noexcept { states_.retireBranchPoint(block); }
   // The block holds a restore point a conversation still resumes from: an
   // ordinary state nothing superseded. persist() copies only such a point.
   [[nodiscard]] bool newestPoint(uint64_t block) const;
@@ -889,6 +898,8 @@ public:
     if (const uint32_t at = promptTokens / KvCache::pageTokens; promptTokens % KvCache::pageTokens && at < chain.size())
       kv_.noteReplyStart(chain[at], promptTokens % KvCache::pageTokens);
   }
+  // A reply's decode published the block (KvCache::noteReply).
+  [[nodiscard]] bool heldReply(uint64_t block) const { return kv_.heldReply(block); }
   // A reply's state, opportunistic or kept (StateCache::markReply).
   void markReply(StateCheckpoint checkpoint) noexcept { states_.markReply(checkpoint); }
   void keepReply(StateCheckpoint checkpoint) noexcept { states_.keepReply(checkpoint); }

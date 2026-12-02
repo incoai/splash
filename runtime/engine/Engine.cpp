@@ -892,6 +892,11 @@ bool Engine::keepsCheckpoint(const Request &active, Request::StateBoundary bound
          (boundary.tokens == promptReplayBoundary(active) || boundary.tokens == headBoundary(active));
 }
 
+uint32_t Engine::tailBoundary(const Request &active) noexcept {
+  const uint32_t replay = promptReplayBoundary(active);
+  return replay > kTrimmedTailTokens ? replay - kTrimmedTailTokens : 0;
+}
+
 uint32_t Engine::sharedPrefillBoundary(const Request &left,
                                        const Request &right) {
   // Requests of different cache salts share no block.
@@ -1124,7 +1129,7 @@ bool Engine::admit(Request &active, double now) {
   active.resourceWait = {};
   governor().ledger().setWaiting(active.claim.id, false);
   DraftContextPlan draft = configureDraftStatePlan(
-      active, resumeBoundary, lookup.junctionBoundary);
+      active, resumeBoundary, lookup.junctionBoundary, lookup.state ? lookup.state->kvBlock() : 0);
   std::unique_ptr<StateRestore> transfer;
   if (lookup.state) {
     transfer = model_.beginRestore(requestId, resumeBoundary, lookup.state->state(),
@@ -1155,6 +1160,7 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   if (resuming)
     scheduler_.resumeFromResources(active.request.id, resumeBoundary, active.replayTokens);
   active.latestCheckpoint = {};
+  active.branchPoint = 0;
   active.unprovenState.reset();
   // A start shows whether its conversation renders replies back; a
   // suspended lane's resume, through its own reply, shows nothing.
@@ -1162,7 +1168,28 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
     active.rendersReplies = lookup.rendersReply;
   if (lookup.state) {
     active.unprovenState = lookup.state->kvBlock();
-    active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
+    const uint64_t restored = lookup.state->kvBlock();
+    active.latestCheckpoint = cache_.checkpointState(restored);
+    // The conversation's newest branch point on this chain: the restored
+    // state's own, or the one it recorded.
+    active.branchPoint = cache_.branchPointOf(restored);
+    // A restored checkpoint where a new turn's prompt leaves another branch
+    // of cached history too near for a junction of its own
+    // (kMinimumJunctionGain) is that branch point: kept as a junction, the
+    // lane's rolling rule and the replay point no longer take it, and the
+    // next turn that parts there finds it. It retires the branch point the
+    // conversation kept before, so it keeps one at a time. A few cache
+    // updates, once per admission.
+    if (!resuming && active.latestCheckpoint && lookup.junctionBoundary &&
+        lookup.junctionBoundary < uint64_t{resumeBoundary} + kMinimumJunctionGain &&
+        resumeBoundary != promptReplayBoundary(active)) {
+      if (active.branchPoint && active.branchPoint != restored)
+        cache_.retireBranchPoint(active.branchPoint);
+      static_cast<void>(cache_.reuseStoredState(restored));
+      cache_.markBranchPoint(restored);
+      active.branchPoint = restored;
+      active.latestCheckpoint = {};
+    }
     // A restored replay point of the prompt already has the ordinary state
     // the lane needs, in whichever tier holds it: a promotion that found no
     // cache slot leaves it on disk. Other restored progress points, the end of
@@ -1282,7 +1309,8 @@ std::shared_ptr<const CompositeState> Engine::promotedCopy(Request &active, Stat
 
 DraftContextPlan Engine::configureDraftStatePlan(Request &active,
                                                  uint32_t stateBoundary,
-                                                 uint32_t junctionBoundary) {
+                                                 uint32_t junctionBoundary,
+                                                 uint64_t restored) {
   if (!active.stateBoundaries.empty() || active.stateBoundaryCursor != 0) {
     throw std::logic_error("request already has a composite-state plan");
   }
@@ -1308,7 +1336,61 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
   addStateBoundary(active, stateBoundary, promptReplayBoundary(active), false, true);
 
   static_cast<void>(addSharedPrefillBoundaries(active, stateBoundary, true));
+  // A lane restored from a branch point, or from a checkpoint no reply's
+  // decode captured (a tail), is a turn that rewrote the turn before.
+  addTailCheckpoint(active, stateBoundary,
+                    restored && (cache_.branchPointOf(restored) == restored ||
+                                 (cache_.checkpointState(restored) && !cache_.heldReply(restored))));
   return pendingDraftStatePlan(active, stateBoundary);
+}
+
+void Engine::addTailCheckpoint(Request &active, uint32_t stateBoundary, bool rewrite) {
+  // An agent client often rewrites the tail of the previous turn's last
+  // message, so its next turn diverges a few dozen tokens before this
+  // prompt's replay point and would restore from the last checkpoint, up to
+  // a checkpoint interval and a chunk back. A checkpoint kTrimmedTailTokens
+  // before the replay point keeps that restore within that distance. Like a
+  // planned checkpoint, it is planned a prefill chunk or more past the state
+  // before it. It retires no checkpoint before it, which stays for another
+  // conversation of the same system prompt or a rewrite below the tail: a
+  // request costs one capture, kTrimmedTailTokens more draft-context rows
+  // and one more cached state at rest, beside its last rolling checkpoint
+  // and its replay point, reclaimed oldest first. A junction past it, nearer
+  // the replay point, would retire it at once. A lane that resumes past its
+  // prompt rebuilds what memory pressure took from it, and plans none: under
+  // that pressure it would take one more state's buffers.
+  //
+  // A rewrite turn resumes off the checkpoint grid, from a tail or a branch
+  // point, and plannedCheckpoints skips the grid point within a chunk of it.
+  // With nothing else planned before the tail, that grid point is planned
+  // too when it lies a chunk before the tail, for a next turn that trims
+  // deeper than the tail: one capture and under a chunk of draft-context
+  // rows. It is the lane's rolling checkpoint, which a restored tail kept as
+  // a branch point left empty.
+  const uint32_t replay = promptReplayBoundary(active);
+  const uint32_t tail = tailBoundary(active);
+  if (!config_.prefillCheckpointTokens || !tail || replayStateBoundary(active) != replay)
+    return;
+  auto &plan = active.stateBoundaries;
+  const auto next = std::lower_bound(plan.begin(), plan.end(), tail,
+                                     [](const Request::StateBoundary &point, uint32_t value) {
+                                       return point.tokens < value;
+                                     });
+  if (next != plan.end() && next->tokens < replay)
+    return;
+  const uint32_t before = next != plan.begin() ? std::prev(next)->tokens : stateBoundary;
+  constexpr uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
+  if (tail < uint64_t{before} + chunk || !addStateBoundary(active, stateBoundary, tail, true, true))
+    return;
+  std::lower_bound(plan.begin(), plan.end(), tail,
+                   [](const Request::StateBoundary &point, uint32_t value) {
+                     return point.tokens < value;
+                   })
+      ->tail = true;
+  const uint32_t interval = config_.prefillCheckpointTokens;
+  const uint64_t grid = (uint64_t{stateBoundary} / interval + 1) * interval;
+  if (rewrite && before == stateBoundary && grid + chunk <= tail)
+    addStateBoundary(active, stateBoundary, static_cast<uint32_t>(grid), true, true);
 }
 
 bool Engine::addStateBoundary(Request &active, uint32_t after, uint32_t tokens,
@@ -1479,8 +1561,11 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   // rebuilt replay point counts as a replay-state publication, not a
   // junction.
   const bool replay = !checkpoint && objective.tokens == promptReplayBoundary(active);
-  // It and the head's state keep the lane's checkpoint cached.
+  // It and the head's state keep the lane's checkpoint cached. So does the
+  // tail checkpoint, which retires none before it: the lane's last rolling
+  // checkpoint stays cached beside it, as beside the replay point.
   const bool keeps = keepsCheckpoint(active, objective);
+  const bool tail = checkpoint && objective.tail;
   uint64_t &failures = checkpoint ? counters_.checkpointPublicationFailures
                        : replay   ? counters_.replayStatePublicationFailures
                                   : counters_.junctionMaterializationFailures;
@@ -1509,15 +1594,15 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     // ended at without them (below). One only on disk gives none: it stays
     // the recovery point until this state is published, and retires after
     // the publication, as does the one a reused state leaves. No checkpoint
-    // is published while a restore lease pins the one before it. The
-    // prompt's replay point and the head's state keep the lane's checkpoint
-    // (below).
-    if (checkpoint && checkpointPinned(active)) {
+    // is published while a restore lease pins the one before it, but the
+    // tail. The prompt's replay point, the head's state and the tail keep
+    // the lane's checkpoint (below).
+    if (checkpoint && !tail && checkpointPinned(active)) {
       ++failures;
       return false;
     }
     const bool resident = cache_.stateResident(active.latestCheckpoint.kvBlock);
-    if (!keeps && resident)
+    if (!keeps && !tail && resident)
       static_cast<void>(retireCheckpoint(active));
     // The command has completed, so the state it ended at for its lane's
     // checkpoint is taken from the lane now. The replay point and the
@@ -1567,17 +1652,20 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     }
   }
   // The previous recovery point, if the lane still holds one, retires now,
-  // except at the prompt's replay point and the head's state: there it
-  // stays cached, as disposable as any checkpoint, for a later request that
-  // shares the prompt up to it but not up to that state, as a conversation
-  // whose head ends in text of its own does not share the head's last
-  // page. The lane holds it until this state is published; a refused
-  // publication leaves it the lane's recovery point, unless it retired
-  // above to give this state its buffers.
-  if (!keeps)
+  // except at the prompt's replay point, the head's state and the tail:
+  // there it stays cached, as disposable as any checkpoint, for a later
+  // request that shares the prompt up to it but not up to that state, as a
+  // conversation whose head ends in text of its own does not share the
+  // head's last page. The lane holds it until this state is published; a
+  // refused publication leaves it the lane's recovery point, unless it
+  // retired above to give this state its buffers.
+  if (!keeps && !tail)
     static_cast<void>(retireCheckpoint(active));
   active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
                                        : StateCheckpoint{};
+  // The state records the conversation's branch point below it.
+  if (active.branchPoint)
+    cache_.recordBranchPoint(block, active.branchPoint);
   // The head's state goes to write-behind as a head, which new conversations
   // start from whether or not this one goes on from it.
   if (objective.tokens == headBoundary(active))
