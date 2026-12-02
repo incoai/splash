@@ -223,7 +223,7 @@ class PackageTests(unittest.TestCase):
             def run(command, **options):
                 # pip installs a console script naming the stage, and its own
                 # run leaves bytecode.
-                if command[1:3] == ["-m", "pip"]:
+                if "pip" in command:
                     (stage / "python/bin/hf").write_text(
                         f"#!{stage}/python/bin/python3\n"
                     )
@@ -259,12 +259,15 @@ class PackageTests(unittest.TestCase):
                     for source in stage.rglob("*.py")
                 },
             )
-            # The smoke tests run the stage as Splash does, writing no bytecode.
+            # pip installs every pin into the stage, whatever the build Mac's
+            # user site-packages hold, and the smoke tests run the stage as
+            # Splash does, without them and writing no bytecode.
             pip, *smoke, _ = (call.args[0] for call in runs.call_args_list)
-            self.assertEqual(pip[1:4], ["-m", "pip", "install"])
+            self.assertEqual(pip[1:5], ["-s", "-m", "pip", "install"])
             self.assertEqual(len(smoke), 3)
             for command in smoke:
                 self.assertIn("-B", command)
+                self.assertTrue({"-I", "-s"} & set(command), command)
 
     def test_every_installer_and_server_module_and_the_suggested_models_ship(self):
         # The packaged launcher, installer and server import these by module
