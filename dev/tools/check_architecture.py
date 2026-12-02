@@ -414,8 +414,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # its block, which fails with it (Cache::pollTierTransfers). 35,223 adds 11 for
 # admission that plans, while every lane is resident, only the starts with a
 # lane below their own priority to take, so that a promoted start with none no
-# longer leads them (Engine::admitQueued).
-ENGINE_LINE_BUDGET = 35_223
+# longer leads them (Engine::admitQueued). 35,234 adds 11 for an image start
+# that spills where its images cannot fit beside its KV in memory, short of the
+# SSD cache's quota too, and is refused at once where it starts in memory,
+# however placed (Engine::placement, Engine::admitSpill, Engine::admit).
+ENGINE_LINE_BUDGET = 35_234
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
