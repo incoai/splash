@@ -6,6 +6,7 @@ import math
 import threading
 import time
 from collections import defaultdict
+from fractions import Fraction
 from functools import lru_cache
 
 import attrs
@@ -279,6 +280,20 @@ def _let_be(validator, value, instance, schema):
     return ()
 
 
+def _multiple_of(validator, step, instance, schema):
+    # The grammar holds a number to a decimal step exactly, and 19.99 / 0.01
+    # is 1998.9999999999998 in binary floating point: with a float step,
+    # compare the decimals the shortest text of each number spells.
+    if not validator.is_type(instance, "number"):
+        return
+    if isinstance(step, float):
+        failed = Fraction(repr(instance)) % Fraction(repr(step))
+    else:
+        failed = instance % step
+    if failed:
+        yield ValidationError(f"{instance!r} is not a multiple of {step}")
+
+
 def json_objects(value):
     """Yield every object in a JSON document."""
     pending = [value]
@@ -448,6 +463,9 @@ def _bounded_class(base):
     # Draft 3 has neither. oneOf is read as anyOf (LET_BE).
     if "anyOf" in base.VALIDATORS:
         keywords |= {"anyOf": _any_of, "oneOf": _any_of}
+    # Draft 3 has divisibleBy instead, which the grammar does not enforce.
+    if "multipleOf" in base.VALIDATORS:
+        keywords["multipleOf"] = _multiple_of
     bounded = validators.extend(base, keywords)
     validate, evolve = bounded.validate, bounded.evolve
 
