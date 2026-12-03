@@ -313,12 +313,30 @@ def family(path: Path):
 
 
 def vocabulary(path: Path) -> int:
-    """The vocabulary the assembly path names serves: its DFlash2 draft's
-    (draft/config.json), which the engine refuses unless it is its target's
-    (ModelDescriptor.mm readDraftLayout)."""
-    size = models.read_json(Path(path) / "draft/config.json").get("vocab_size")
+    """获取已装配模型的词表大小。
+
+    功能：优先读取 DFlash2 草稿的 draft/config.json；当草稿为 GGUF（如 DeepSeek-V4.1
+          DSpark，不含 draft/config.json）或无草稿时，回退读取主模型 config.json 的
+          text_config.vocab_size 或顶层 vocab_size。
+    参数：path 已装配模型根目录。
+    返回值：正整数词表大小；缺失或非法时抛出 models.ModelError。
+    """
+    root = Path(path)
+    draft_config = root / "draft/config.json"
+    if draft_config.exists():
+        size = models.read_json(draft_config).get("vocab_size")
+        if type(size) is not int or size <= 0:
+            raise models.ModelError(f"{path}/draft/config.json names no vocabulary size")
+        return size
+    config = models.read_json(root / "config.json")
+    text_config = config.get("text_config")
+    size = (
+        text_config.get("vocab_size")
+        if isinstance(text_config, dict) and "vocab_size" in text_config
+        else config.get("vocab_size")
+    )
     if type(size) is not int or size <= 0:
-        raise models.ModelError(f"{path}/draft/config.json names no vocabulary size")
+        raise models.ModelError(f"{path}/config.json names no vocabulary size")
     return size
 
 

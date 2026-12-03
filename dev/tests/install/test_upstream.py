@@ -2163,6 +2163,12 @@ class UpstreamTest(unittest.TestCase):
                 (broken / "draft/config.json").write_text(config)
                 with self.assertRaises(models.ModelError):
                     assembly.vocabulary(broken)
+        gguf_draft = self.root / "gguf-draft"
+        gguf_draft.mkdir(parents=True)
+        (gguf_draft / "config.json").write_text(
+            '{"model_type": "deepseek_v41", "text_config": {"vocab_size": 129280}}'
+        )
+        self.assertEqual(assembly.vocabulary(gguf_draft), 129280)
 
     def test_a_recorded_path_that_climbs_out_of_its_snapshot_is_never_freed(self):
         fake = fake_hub(self, self.cache)
