@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <string_view>
 #include <variant>
 
 namespace splash::ops {
@@ -437,20 +439,33 @@ uint32_t moeRouterFormat(std::span<const BlockMoeWeights *const> blocks) noexcep
   return *router && router < routers.end() - 1 ? uint32_t(router - routers.begin()) : QuantizedSegment::kFloat32;
 }
 
+// 功能：检查是否通过环境变量显式开启 MXFP4 MoE 的 INT8 预填充通道（用于 A/B 实测对比，默认关闭以走更快的融合 staged BF16 NAX 路径）。
+// 参数：无。
+// 返回值：启用返回 true，默认返回 false。
+bool mxfp4MoeInt8OptIn() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_MOE_INT8");
+  if (!env || !env[0]) return false;
+  const std::string_view value(env);
+  return value == "1" || value == "true" || value == "on" || value == "TRUE" || value == "ON";
+}
+
 // 功能：判断模型全部 MoE 块是否满足 M5 Metal 4 INT8 专家预填充通道的路由与权重格式要求。
 // 参数：shape MoE 结构定义；blocks 所有层的 MoE 权重块指针切片。
-// 返回值：满足要求返回 true（支持同构 af4g64/af5g64/mxfp4 以及单共享切片的 MXFP4 路由 + Q8_0 共享混合块），否则返回 false。
+// 返回值：默认仅对 af4g64/af5g64 同构块返回 true；当设置 SPLASH_DS41_MOE_INT8=1 时同时放行 MXFP4 同构与 MXFP4+Q8_0 混合块。
 bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *const> blocks) noexcept {
   // moe_int8.metal compiles the passes for a routing of one or two shared
   // slices (slicesSuffix "" and "_s2") whose gate/up applies SiLU (no
-  // activationSuffix), in the formats quant_moe_int8_format takes (plus the
-  // DeepSeek-V4.1 MXFP4 routed + Q8_0 shared mix for one shared slice).
+  // activationSuffix), in the formats quant_moe_int8_format takes (plus opt-in
+  // MXFP4 / MXFP4+Q8_0 when SPLASH_DS41_MOE_INT8=1).
   const CompiledMoeRouting *routing = shape.compiledRouting();
   if (!routing || (routing->sharedSlices != 1 && routing->sharedSlices != 2) || !routing->activationSuffix.empty())
     return false;
+  const bool allowMxfp4 = mxfp4MoeInt8OptIn();
   const auto takes = [&](const BlockExpertProjection &p) {
-    if (p.routed.formatId == p.shared.formatId) return quant_moe_int8_format(p.routed.formatId);
-    return routing->sharedSlices == 1 && p.routed.formatId == GGUF_FMT_MXFP4 && p.shared.formatId == GGUF_FMT_Q80;
+    if (p.routed.formatId == p.shared.formatId)
+      return quant_moe_int8_format(p.routed.formatId) || (allowMxfp4 && p.routed.formatId == GGUF_FMT_MXFP4);
+    return allowMxfp4 && routing->sharedSlices == 1 && p.routed.formatId == GGUF_FMT_MXFP4 &&
+           p.shared.formatId == GGUF_FMT_Q80;
   };
   return !blocks.empty() && std::ranges::all_of(blocks, [&](const BlockMoeWeights *block) {
     return takes(block->gate) && takes(block->up) && takes(block->down);

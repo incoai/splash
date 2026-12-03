@@ -37,6 +37,16 @@
 #define LATENT_ATTENTION_MMA_THREADS 128u
 #define LATENT_ATTENTION_MMA_KEYS 64u
 #define LATENT_ATTENTION_MMA_VALUES 64u
+// Metal 4 NAX 大瓦片隐注意力分块常量：
+// - scores_nax：64 头 × 64 键 × 128 隐维步进，128 线程（4 simdgroups），16 KiB 共享内存（4 轮完成 512 维）；
+// - values_nax：64 头 × 128 输出维 × 32 键步进，256 线程（8 simdgroups），16 KiB 共享内存，双 BF16 残差保持 < 1e-4 精度。
+#define LATENT_ATTENTION_NAX_HEADS 64u
+#define LATENT_ATTENTION_NAX_SCORE_KEYS 64u
+#define LATENT_ATTENTION_NAX_SCORE_K 128u
+#define LATENT_ATTENTION_NAX_SCORE_THREADS 128u
+#define LATENT_ATTENTION_NAX_VALUE_DIM 128u
+#define LATENT_ATTENTION_NAX_VALUE_KEYS 32u
+#define LATENT_ATTENTION_NAX_VALUE_THREADS 256u
 // The most parts a values pass splits a row's keys into, so that a decode's
 // few rows fill the GPU: each part's sums apart, then added in part order
 // (latent_attention_sum).

@@ -278,17 +278,13 @@ inline constexpr bool quant_register_format(uint32_t format) {
 // gguf_decode_int8_*) take a format: PQ2_0, whose two-bit codes q stand for
 // q - 1, exact in int8, with one d per 128-input block.
 inline constexpr bool quant_decode_int8_format(uint32_t format) { return format == GGUF_FMT_PQ20; }
-// The formats the int8 prefill tile decodes, as X(format id, kernel name
-// token): codes of 4, 5 or 8 bits in Q4_K's, Q5_K's or Q8_0's planes, int8
-// exactly (8-bit affine codes less 128), under an affine s and z per 64
-// inputs (MLX in groups of 64), a d per 32 (Q8_0), or exact 2*E2M1 int8 codes
-// with an E8M0 half-exponent per 32 (MXFP4). The tile's kernels
-// (kernels/prefill/gguf_prefill_int8.metal gguf_prefill_int8_<token>_*) are
-// this list's, and so is quant_prefill_int8_format: a format the tile
-// decodes is one every unit of it takes the tile for.
+// The formats the int8 prefill tile decodes automatically in the planner, as
+// X(format id, kernel name token): MLX affine 4/5/8-bit in groups of 64 and
+// Q8_0. MXFP4 is also decoded by prefill_int8_tile (for opt-in MoE A/B), but
+// M5 Ultra microbenchmarks show MXFP4's 32-group staged/prefill128 BF16 NAX
+// path is 15-30% faster than INT8 due to 2x per-32-group fold overhead.
 #define QUANT_PREFILL_INT8_FORMATS(X)                                                                               \
-  X(GGUF_FMT_AF4G64, af4g64) X(GGUF_FMT_AF5G64, af5g64) X(GGUF_FMT_AF8G64, af8g64) X(GGUF_FMT_Q80, q80)            \
-      X(GGUF_FMT_MXFP4, mxfp4)
+  X(GGUF_FMT_AF4G64, af4g64) X(GGUF_FMT_AF5G64, af5g64) X(GGUF_FMT_AF8G64, af8g64) X(GGUF_FMT_Q80, q80)
 // Whether the int8 prefill tile takes a format (QUANT_PREFILL_INT8_FORMATS).
 inline constexpr bool quant_prefill_int8_format(uint32_t format) {
 #define QUANT_PREFILL_INT8_IS(F, f) || format == (F)
@@ -296,11 +292,11 @@ inline constexpr bool quant_prefill_int8_format(uint32_t format) {
 #undef QUANT_PREFILL_INT8_IS
 }
 // Whether the MoE experts' int8 prefill passes (kernels/shared/moe_int8.metal
-// moe_expert_int8_*) take a format: MLX affine 4/5 bits in groups of 64 and
-// MXFP4 (routed experts; DeepSeek-V4.1's Q8_0 shared expert pairs with MXFP4
-// routed experts in moeInt8Experts). Pure Q8_0 blocks stay on staged passes.
+// moe_expert_int8_*) take a format by default: MLX affine 4 and 5 bits in
+// groups of 64. MXFP4 and Q8_0 (32-group formats) stay on the faster fused
+// gate+up staged BF16 NAX passes by default (opt-in via SPLASH_DS41_MOE_INT8=1).
 inline constexpr bool quant_moe_int8_format(uint32_t format) {
-  return format == GGUF_FMT_AF4G64 || format == GGUF_FMT_AF5G64 || format == GGUF_FMT_MXFP4;
+  return format == GGUF_FMT_AF4G64 || format == GGUF_FMT_AF5G64;
 }
 // The MLX affine format of b bits in groups of g; GGUF_FMT_COUNT when none
 // (QUANT_AFFINE_TYPE holds b and g in a byte each).

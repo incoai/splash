@@ -2,6 +2,7 @@
 #include "metal/kernels/common/kv_extent.h"
 #include "metal/kernels/common/sgmatrix.h"
 
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 
 using namespace metal;
@@ -410,6 +411,228 @@ kernel void latent_attention_values_mma_paged(device const float *weights [[buff
                                               uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float values[kMmaValueKeys * kMmaValues];
   latent_values_mma<PagedKeys>(weights, window, pages, indices, counts, out, p, ring, group, tid, lane, sg, values);
+}
+
+// Metal 4 NAX 大瓦片隐注意力（64x64x64 Q@K^T 与 64x128x32 双 BF16 残差 P@V）：
+// 相比 8x8 sgmatrix 路径，使用 M5 原生 NAX matmul2d 大瓦片（高算术强度、每线程仅 32 个 FP32 累加寄存器、零溢出），
+// 同时将 values 阶段的输出分块从 64 维扩至 128 维使键查表与加载次数减半，并在双 BF16 拆分下保持误差 < 1e-4。
+constant constexpr ushort kNaxHeads = LATENT_ATTENTION_NAX_HEADS;
+constant constexpr ushort kNaxScoreKeys = LATENT_ATTENTION_NAX_SCORE_KEYS;
+constant constexpr ushort kNaxScoreK = LATENT_ATTENTION_NAX_SCORE_K;
+constant constexpr ushort kNaxScoreThreads = LATENT_ATTENTION_NAX_SCORE_THREADS;
+constant constexpr ushort kNaxValDim = LATENT_ATTENTION_NAX_VALUE_DIM;
+constant constexpr ushort kNaxValKeys = LATENT_ATTENTION_NAX_VALUE_KEYS;
+constant constexpr ushort kNaxValThreads = LATENT_ATTENTION_NAX_VALUE_THREADS;
+static_assert(kNaxHeads == 64 && kNaxScoreKeys == 64 && kNaxScoreK == 128 && kNaxScoreThreads == 128 &&
+                  kNaxValDim == 128 && kNaxValKeys == 32 && kNaxValThreads == 256,
+              "Metal 4 NAX 隐注意力分块常量必须与 64x64x128 / 64x128x32 瓦片匹配");
+
+// 功能：使用 Metal 4 NAX matmul2d(64, 64, 128) 计算单行 64 个头对 64 个键的缩放点积分数（4 轮完成 512 维）。
+// 参数：q 查询矩阵 [rows][64][512]；window/ring 局部窗口隐向量；compressed 压缩键池或页表；
+//      indices/counts 键索引与键数；scores 输出分数 [rows][64][key_stride]；p 隐注意力参数；
+//      group/tid 线程组与线程索引；keys_stage 16 KiB 键共享内存。
+// 返回值：无（有效键范围内的缩放分数写入 scores）。
+template <class Keys>
+inline void latent_scores_nax(device bfloat *q, device const bfloat *window, typename Keys::Source compressed,
+                              device const uint *indices, device const uint *counts, device float *scores,
+                              constant LatentAttentionParams &p, device const bfloat *ring, uint2 group, uint tid,
+                              threadgroup bfloat *keys_stage) {
+  using namespace mpp::tensor_ops;
+  const uint row = group.x, first = group.y * kNaxScoreKeys;
+  if (row >= p.rows || p.heads != kNaxHeads) return;
+  const uint count = counts[row];
+  if (first >= count) return;
+
+  device bfloat *row_q = q + ulong(row) * kNaxHeads * kDim;
+  const uint key_idx = tid / 2, d_part = (tid % 2) * 64;
+  device const bfloat *key_ptr =
+      first + key_idx < count
+          ? latent_key<Keys>(window, ring, compressed, p, indices[ulong(row) * p.key_stride + first + key_idx])
+          : nullptr;
+
+  auto qt = tensor(row_q, dextents<int, 2>{int(kDim), int(kNaxHeads)}, array<int, 2>{1, int(kDim)});
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> kvt(
+      keys_stage, dextents<int, 2>{int(kNaxScoreK), int(kNaxScoreKeys)}, array<int, 2>{1, int(kNaxScoreK)});
+  auto kv0 = kvt.template slice<kNaxScoreK, kNaxScoreKeys>(0, 0);
+
+  constexpr auto desc_mul = matmul2d_descriptor(kNaxHeads, kNaxScoreKeys, kNaxScoreK, false, true, false,
+                                                matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_acc = matmul2d_descriptor(kNaxHeads, kNaxScoreKeys, kNaxScoreK, false, true, false,
+                                                matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mul, execution_simdgroups<kNaxScoreThreads / 32>> op_mul;
+  matmul2d<desc_acc, execution_simdgroups<kNaxScoreThreads / 32>> op_acc;
+  auto q0 = qt.template slice<kNaxScoreK, kNaxHeads>(0, 0);
+  auto acc = op_mul.template get_destination_cooperative_tensor<decltype(q0), decltype(kv0), float>();
+
+  for (uint chunk = 0; chunk < kDim; chunk += kNaxScoreK) {
+#pragma unroll
+    for (uint i = 0; i < 64; i += 4) {
+      *reinterpret_cast<threadgroup bfloat4 *>(keys_stage + key_idx * kNaxScoreK + d_part + i) =
+          key_ptr ? *reinterpret_cast<device const bfloat4 *>(key_ptr + chunk + d_part + i) : bfloat4(bfloat(0.0f));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto q_slice = qt.template slice<kNaxScoreK, kNaxHeads>(int(chunk), 0);
+    if (chunk == 0) op_mul.run(q_slice, kv0, acc);
+    else op_acc.run(q_slice, kv0, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i)
+    if (acc.is_valid_element(i)) acc[i] *= p.scale;
+
+  device float *row_scores = scores + ulong(row) * kNaxHeads * p.key_stride + first;
+  const int valid_keys = int(min(uint(kNaxScoreKeys), count - first));
+  auto st = tensor(row_scores, dextents<int, 2>{valid_keys, int(kNaxHeads)}, array<int, 2>{1, int(p.key_stride)});
+  acc.store(st);
+}
+
+// 功能：Metal 4 NAX 隐注意力分数核入口（池化压缩键）。
+// 参数：q/window/compressed/indices/counts/scores/ring/p/group/tid 见 latent_scores_nax。
+// 返回值：无。
+kernel void latent_attention_scores_nax(device bfloat *q [[buffer(0)]], device const bfloat *window [[buffer(1)]],
+                                        device const bfloat *compressed [[buffer(2)]],
+                                        device const uint *indices [[buffer(3)]],
+                                        device const uint *counts [[buffer(4)]], device float *scores [[buffer(5)]],
+                                        device const bfloat *ring [[buffer(6)]],
+                                        constant LatentAttentionParams &p [[buffer(7)]],
+                                        uint2 group [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+  alignas(16) threadgroup bfloat keys_stage[kNaxScoreKeys * kNaxScoreK];
+  latent_scores_nax<PooledKeys>(q, window, compressed, indices, counts, scores, p, ring, group, tid, keys_stage);
+}
+
+// 功能：Metal 4 NAX 隐注意力分数核入口（分页 KV 压缩键）。
+// 参数：q/window/pages/indices/counts/scores/ring/p/group/tid 见 latent_scores_nax。
+// 返回值：无。
+kernel void latent_attention_scores_nax_paged(device bfloat *q [[buffer(0)]],
+                                              device const bfloat *window [[buffer(1)]],
+                                              device const SplashKvPage *pages [[buffer(2)]],
+                                              device const uint *indices [[buffer(3)]],
+                                              device const uint *counts [[buffer(4)]],
+                                              device float *scores [[buffer(5)]],
+                                              device const bfloat *ring [[buffer(6)]],
+                                              constant LatentAttentionParams &p [[buffer(7)]],
+                                              uint2 group [[threadgroup_position_in_grid]],
+                                              uint tid [[thread_index_in_threadgroup]]) {
+  alignas(16) threadgroup bfloat keys_stage[kNaxScoreKeys * kNaxScoreK];
+  latent_scores_nax<PagedKeys>(q, window, pages, indices, counts, scores, p, ring, group, tid, keys_stage);
+}
+
+// Metal 4 NAX 值加权阶段线程组共享内存布局（16 KiB：vals 8 KiB + w_hi 4 KiB + w_lo 4 KiB）。
+struct LatentValuesNaxScratch {
+  alignas(16) bfloat vals[kNaxValKeys * kNaxValDim];
+  alignas(16) bfloat w_hi[kNaxHeads * kNaxValKeys];
+  alignas(16) bfloat w_lo[kNaxHeads * kNaxValKeys];
+};
+
+// 功能：使用 Metal 4 NAX matmul2d(64, 128, 32) 与双 BF16 权重残差拆分计算单行 64 头 128 维加权值输出。
+// 参数：weights Softmax 权重 [rows][64][key_stride]；window/ring 局部窗口隐向量；compressed 压缩键池或页表；
+//      indices/counts 键索引与键数；out 输出缓冲 [rows][64][512] FP32；p 隐注意力参数；
+//      group/tid 线程组与线程索引；scratch 16 KiB 线程组共享内存。
+// 返回值：无（FP32 结果直接写入 out）。
+template <class Keys>
+inline void latent_values_nax(device const float *weights, device const bfloat *window,
+                              typename Keys::Source compressed, device const uint *indices, device const uint *counts,
+                              device float *out, constant LatentAttentionParams &p, device const bfloat *ring,
+                              uint2 group, uint tid, threadgroup LatentValuesNaxScratch &scratch) {
+  using namespace mpp::tensor_ops;
+  const uint row = group.x, first_dim = group.y * kNaxValDim;
+  if (row >= p.rows || p.heads != kNaxHeads || first_dim >= kDim) return;
+  const uint count = counts[row];
+
+  device const uint *row_indices = indices + ulong(row) * p.key_stride;
+  device const float *row_weights = weights + ulong(row) * kNaxHeads * p.key_stride;
+  device float *row_out = out + ulong(row) * kNaxHeads * kDim + first_dim;
+
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> vt(
+      scratch.vals, dextents<int, 2>{int(kNaxValDim), int(kNaxValKeys)}, array<int, 2>{1, int(kNaxValDim)});
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> wht(
+      scratch.w_hi, dextents<int, 2>{int(kNaxValKeys), int(kNaxHeads)}, array<int, 2>{1, int(kNaxValKeys)});
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> wlt(
+      scratch.w_lo, dextents<int, 2>{int(kNaxValKeys), int(kNaxHeads)}, array<int, 2>{1, int(kNaxValKeys)});
+  auto v0 = vt.template slice<kNaxValDim, kNaxValKeys>(0, 0);
+  auto wh0 = wht.template slice<kNaxValKeys, kNaxHeads>(0, 0);
+  auto wl0 = wlt.template slice<kNaxValKeys, kNaxHeads>(0, 0);
+
+  constexpr auto desc_pv = matmul2d_descriptor(kNaxHeads, kNaxValDim, kNaxValKeys, false, false, false,
+                                               matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_pv, execution_simdgroups<kNaxValThreads / 32>> pv;
+  auto acc = pv.template get_destination_cooperative_tensor<decltype(wh0), decltype(v0), float>();
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i)
+    if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+  // 256 线程搬运 32x128 值矩阵（每线程 16 bf16 = 4 次 bfloat4）并加载拆分 64x32 权重（每线程 8 float）。
+  const uint vk_idx = tid / 8, vd_off = (tid % 8) * 16;
+  const uint wh_idx = tid / 4, wk_off = (tid % 4) * 8;
+  device const float *head_weights = row_weights + ulong(wh_idx) * p.key_stride;
+
+  for (uint block = 0; block < count; block += kNaxValKeys) {
+    const uint gk = block + vk_idx;
+    device const bfloat *key_ptr =
+        gk < count ? latent_key<Keys>(window, ring, compressed, p, row_indices[gk]) : nullptr;
+#pragma unroll
+    for (uint i = 0; i < 16; i += 4) {
+      *reinterpret_cast<threadgroup bfloat4 *>(scratch.vals + vk_idx * kNaxValDim + vd_off + i) =
+          key_ptr ? *reinterpret_cast<device const bfloat4 *>(key_ptr + first_dim + vd_off + i) : bfloat4(bfloat(0.0f));
+    }
+#pragma unroll
+    for (uint i = 0; i < 8; i += 4) {
+      const uint k = block + wk_off + i;
+      float4 wf;
+      if (k + 4 <= count) {
+        wf = *reinterpret_cast<device const float4 *>(head_weights + k);
+      } else {
+        wf = float4(k < count ? head_weights[k] : 0.0f, k + 1 < count ? head_weights[k + 1] : 0.0f,
+                    k + 2 < count ? head_weights[k + 2] : 0.0f, k + 3 < count ? head_weights[k + 3] : 0.0f);
+      }
+      const bfloat4 hi = bfloat4(wf);
+      const bfloat4 lo = bfloat4(wf - float4(hi));
+      *reinterpret_cast<threadgroup bfloat4 *>(scratch.w_hi + wh_idx * kNaxValKeys + wk_off + i) = hi;
+      *reinterpret_cast<threadgroup bfloat4 *>(scratch.w_lo + wh_idx * kNaxValKeys + wk_off + i) = lo;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    pv.run(wh0, v0, acc);
+    pv.run(wl0, v0, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  auto ot = tensor(row_out, dextents<int, 2>{int(kNaxValDim), int(kNaxHeads)}, array<int, 2>{1, int(kDim)});
+  acc.store(ot);
+}
+
+// 功能：Metal 4 NAX 隐注意力值加权核入口（池化压缩键）。
+// 参数：weights/window/compressed/indices/counts/out/ring/p/group/tid 见 latent_values_nax。
+// 返回值：无。
+kernel void latent_attention_values_nax(device const float *weights [[buffer(0)]],
+                                        device const bfloat *window [[buffer(1)]],
+                                        device const bfloat *compressed [[buffer(2)]],
+                                        device const uint *indices [[buffer(3)]],
+                                        device const uint *counts [[buffer(4)]], device float *out [[buffer(5)]],
+                                        device const bfloat *ring [[buffer(6)]],
+                                        constant LatentAttentionParams &p [[buffer(7)]],
+                                        uint2 group [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup LatentValuesNaxScratch scratch;
+  latent_values_nax<PooledKeys>(weights, window, compressed, indices, counts, out, p, ring, group, tid, scratch);
+}
+
+// 功能：Metal 4 NAX 隐注意力值加权核入口（分页 KV 压缩键）。
+// 参数：weights/window/pages/indices/counts/out/ring/p/group/tid 见 latent_values_nax。
+// 返回值：无。
+kernel void latent_attention_values_nax_paged(device const float *weights [[buffer(0)]],
+                                              device const bfloat *window [[buffer(1)]],
+                                              device const SplashKvPage *pages [[buffer(2)]],
+                                              device const uint *indices [[buffer(3)]],
+                                              device const uint *counts [[buffer(4)]],
+                                              device float *out [[buffer(5)]],
+                                              device const bfloat *ring [[buffer(6)]],
+                                              constant LatentAttentionParams &p [[buffer(7)]],
+                                              uint2 group [[threadgroup_position_in_grid]],
+                                              uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup LatentValuesNaxScratch scratch;
+  latent_values_nax<PagedKeys>(weights, window, pages, indices, counts, out, p, ring, group, tid, scratch);
 }
 
 // Each head's output of a row from the values pass's parts, parts [rows]

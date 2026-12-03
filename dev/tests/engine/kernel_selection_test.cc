@@ -631,20 +631,19 @@ void int8ExpertRoutings() {
       block.up = {segment(format, slots * n, h), segment(format, n, h)};
       block.down = {segment(format, slots * h, n), segment(format, h, n)};
       const BlockMoeWeights *blocks[] = {&block};
-      const bool takes = (format == GGUF_FMT_AF4G64 || format == GGUF_FMT_MXFP4) && name != "Inkling-2-Mini";
+      // 默认策略仅对 64-group affine (af4g64/af5g64) 启用 int8 专家通道；32-group MXFP4/Q8_0 默认保持更快的融合 staged BF16 通道。
+      const bool takes = format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini";
       test::require(moeInt8Experts(shape, blocks) == takes, name + "'s " + formatName(format) + " experts " +
                                                                (takes ? "miss" : "take") + " the int8 passes");
     }
-    // 验证 DeepSeek-V4.1 的 MXFP4 路由专家 + Q8_0 单共享专家混合块仅在单共享切片路由下启用 int8 专家通道。
+    // 默认未设 SPLASH_DS41_MOE_INT8=1 时，MXFP4 路由 + Q8_0 共享专家保持更快的 staged 通道。
     {
       BlockMoeWeights block;
       block.gate = {segment(GGUF_FMT_MXFP4, slots * n, h), segment(GGUF_FMT_Q80, n, h)};
       block.up = {segment(GGUF_FMT_MXFP4, slots * n, h), segment(GGUF_FMT_Q80, n, h)};
       block.down = {segment(GGUF_FMT_MXFP4, slots * h, n), segment(GGUF_FMT_Q80, h, n)};
       const BlockMoeWeights *blocks[] = {&block};
-      const bool takes = shape.sharedSlices == 1 && name != "Inkling-2-Mini";
-      test::require(moeInt8Experts(shape, blocks) == takes, name + "'s mxfp4+q80 experts " +
-                                                               (takes ? "miss" : "take") + " the int8 passes");
+      test::require(!moeInt8Experts(shape, blocks), name + "'s mxfp4+q80 experts stay on staged passes by default");
     }
   });
 }

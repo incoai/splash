@@ -4,18 +4,27 @@
 // experts' prefill passes (kernels/shared/moe_int8.metal) run: see gguf_prefill_int8.metal for its arithmetic and
 // fragment schedules.
 #include "metal/abi/Gguf.h"
-#include "metal/abi/QuantTables.h"
 #include "metal/kernels/common/gguf_tile.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 using namespace metal;
 
-// 功能：将 MXFP4 的 E8M0 指数解码为半倍 FP32 缩放因子 2^(e - 128)，与 kFP4Values（2 * E2M1）相乘精确还原原始权重。
-// 参数：e 8 位无符号 E8M0 指数（含 0/1 次正规数与 2..255 正规指数，与 FmtMXFP4::coef 逐位一致）。
-// 返回值：对应的 FP32 缩放因子。
-inline float mxfp4_e8m0_half_scale(uchar e) {
-  return as_type<float>(e < 2 ? (0x00200000u << e) : (uint(e - 1) << 23));
+// 功能：使用 32 位寄存器常量位图无查表将 4 位 E2M1 编码精确解码为 signed int8（2*E2M1，范围 -12..12）。
+// 参数：n 低 4 位为 MXFP4 编码（bit3 为符号位，bit0..2 为幅值索引 0..7）。
+// 返回值：等价于 kFP4Values[n & 15] 的有符号 int8 值，消除 constant 内存随机查表开销。
+inline char mxfp4_int8(uint n) {
+  const int mag = int((0xC8643210u >> ((n & 7u) << 2)) & 0xFu);
+  return char((n & 8u) ? -mag : mag);
+}
+
+// 功能：四路向量化将 MXFP4 的 E8M0 指数解码为半倍 FP32 缩放因子 2^(e - 128)，与 2*E2M1 相乘精确还原原始权重。
+// 参数：e 4 个 8 位无符号 E8M0 指数（含 0/1 次正规数与 2..255 正规指数，与 FmtMXFP4::coef 逐位一致）。
+// 返回值：对应的 4 通道 FP32 缩放因子向量。
+inline float4 mxfp4_e8m0_half_scale4(uchar4 e) {
+  const uint4 eu = uint4(e);
+  const uint4 bits = select((eu - 1u) << 23u, uint4(0x00200000u) << eu, eu < 2u);
+  return as_type<float4>(bits);
 }
 
 // What a tile reads and writes: K inputs a row, `rows` rows of codes from the codes' start (the scales' row stride
@@ -144,10 +153,10 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
           for (int q = 0; q < 4; ++q) {
             const uint w = t ? (wv[q] >> 8) : wv[q];
             const int base = (q >> 1) * 8 + (q & 1) * 4;
-            ct_b[base + 0] = kFP4Values[w & 0xFu];
-            ct_b[base + 1] = kFP4Values[(w >> 16) & 0xFu];
-            ct_b[base + 2] = kFP4Values[(w >> 4) & 0xFu];
-            ct_b[base + 3] = kFP4Values[(w >> 20) & 0xFu];
+            ct_b[base + 0] = mxfp4_int8(w);
+            ct_b[base + 1] = mxfp4_int8(w >> 16);
+            ct_b[base + 2] = mxfp4_int8(w >> 4);
+            ct_b[base + 3] = mxfp4_int8(w >> 20);
           }
 #pragma unroll
           for (int hf = 0; hf < kInt8RowFrags; ++hf) {
@@ -165,13 +174,8 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
             }
           }
         }
-        const uchar4 e0 = *((device const uchar4 *)(mm + g32)), e1 = *((device const uchar4 *)(mm + g32 + 16));
-        float d0[4], d1[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          d0[j] = mxfp4_e8m0_half_scale(e0[j]);
-          d1[j] = mxfp4_e8m0_half_scale(e1[j]);
-        }
+        const float4 d0 = mxfp4_e8m0_half_scale4(*((device const uchar4 *)(mm + g32)));
+        const float4 d1 = mxfp4_e8m0_half_scale4(*((device const uchar4 *)(mm + g32 + 16)));
 #pragma unroll
         for (int e = 0; e < kInt8Elements; ++e) {
           const int r = (e & 7) >> 2;

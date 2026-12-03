@@ -588,7 +588,8 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
           {rowsOf<uint16_t>(latents, sequence.rowBegin, sequence.rows, kLatent), ring(sequence.stateIn, index), window},
           {{}, sequence.pageTable, kvLayers[source]}, keyIndices, keyCounts, layer.sinks,
           rowsOf<float>(s.scores, at, count, heads * keyStride), s.parts,
-          rowsOf<float>(s.out, at, count, heads * kLatent), heads, keyStride, scale, count);
+          rowsOf<float>(s.out, at, count, heads * kLatent), heads, keyStride, scale, count,
+          operators_.calibration().floatTile.neuralAccelerator);
     }
     ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
                              {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F}, n);

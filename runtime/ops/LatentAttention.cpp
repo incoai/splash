@@ -3,11 +3,30 @@
 #include "ops/BufferExtent.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace splash::ops {
+
+namespace {
+
+// 功能：检查是否强制回退到旧三遍 8x8 sgmatrix 隐注意力路径（默认关闭，设 SPLASH_DS41_LATENT_MMA=1 可用于 A/B 测速对照）。
+// 参数：无。
+// 返回值：强制回退返回 true，默认走 Metal 4 NAX 大瓦片核返回 false。
+bool latentLegacyMmaEnabled() noexcept {
+  static const bool enabled = [] {
+    const char *env = std::getenv("SPLASH_DS41_LATENT_MMA");
+    if (!env || !env[0]) return false;
+    const std::string_view value(env);
+    return value == "1" || value == "true" || value == "on" || value == "TRUE" || value == "ON";
+  }();
+  return enabled;
+}
+
+} // namespace
 
 uint32_t LatentAttention::splits(uint32_t rows) noexcept {
   // A decode row's 8 head blocks in 16 parts take 128 threadgroups.
@@ -64,16 +83,19 @@ void LatentAttention::addKeys(metal::CommandGraph &graph, metal::MetalBuffer pos
 void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer window,
                           metal::MetalBuffer compressed, metal::MetalBuffer indices, metal::MetalBuffer counts,
                           metal::MetalBuffer sinks, metal::MetalBuffer scores, metal::MetalBuffer parts,
-                          metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows) {
+                          metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows,
+                          bool neuralAccelerator) {
   add(graph, std::move(q), WindowLatents{.step = std::move(window), .ring = {}, .ringSlots = 0},
       CompressedKeys{.pool = std::move(compressed), .pageTable = {}, .kv = {}}, std::move(indices), std::move(counts),
-      std::move(sinks), std::move(scores), std::move(parts), std::move(out), heads, keyStride, scale, rows);
+      std::move(sinks), std::move(scores), std::move(parts), std::move(out), heads, keyStride, scale, rows,
+      neuralAccelerator);
 }
 
 void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, const WindowLatents &window,
                           const CompressedKeys &compressed, metal::MetalBuffer indices, metal::MetalBuffer counts,
                           metal::MetalBuffer sinks, metal::MetalBuffer scores, metal::MetalBuffer parts,
-                          metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows) {
+                          metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows,
+                          bool neuralAccelerator) {
   if (!rows || !heads || heads > LATENT_ATTENTION_MAX_HEADS || !keyStride || !window.step ||
       (window.ringSlots && !window.ring) || !compressed.pool == !compressed.pageTable)
     throw std::invalid_argument("invalid latent attention shape");
@@ -91,9 +113,21 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, cons
   // Without a ring the step's latents stand in its binding, unread.
   const metal::MetalBuffer ring = window.ringSlots ? window.ring : window.step;
   const metal::MetalBuffer keys = paged ? compressed.pageTable : compressed.pool;
-  // A step of many rows multiplies each row's heads in simdgroup matrices; a
-  // decode's few rows take their keys in parts instead (splits).
+  // 多行步在支持 NAX 的芯片（Apple10+ M5/M6）上走 Metal 4 NAX 大瓦片隐注意力（64x64x128 Q@K^T + softmax + 64x128x32 双 BF16 P@V）；
+  // 在 Apple8/9、头数非 64 或显式设置 SPLASH_DS41_LATENT_MMA=1 时回退至 8x8 sgmatrix 路径。
   if (rows > LATENT_ATTENTION_MAX_SPLITS) {
+    if (neuralAccelerator && heads == LATENT_ATTENTION_NAX_HEADS && !latentLegacyMmaEnabled()) {
+      graph.add(paged ? "latent_attention_scores_nax_paged" : "latent_attention_scores_nax",
+                {std::move(q), window.step, keys, indices, counts, scores, ring}, params,
+                {rows, (keyStride + LATENT_ATTENTION_NAX_SCORE_KEYS - 1) / LATENT_ATTENTION_NAX_SCORE_KEYS, 1},
+                {LATENT_ATTENTION_NAX_SCORE_THREADS, 1, 1});
+      graph.add("latent_attention_softmax", {scores, counts, std::move(sinks)}, params, {rows, heads, 1}, {32, 1, 1});
+      graph.add(paged ? "latent_attention_values_nax_paged" : "latent_attention_values_nax",
+                {std::move(scores), window.step, keys, std::move(indices), std::move(counts), std::move(out), ring},
+                params, {rows, LATENT_ATTENTION_DIM / LATENT_ATTENTION_NAX_VALUE_DIM, 1},
+                {LATENT_ATTENTION_NAX_VALUE_THREADS, 1, 1});
+      return;
+    }
     graph.add(paged ? "latent_attention_scores_mma_paged" : "latent_attention_scores_mma",
               {std::move(q), window.step, keys, indices, counts, scores, ring}, params,
               {rows, (keyStride + LATENT_ATTENTION_MMA_KEYS - 1) / LATENT_ATTENTION_MMA_KEYS, 1},

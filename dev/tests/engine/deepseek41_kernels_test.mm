@@ -366,7 +366,11 @@ void routerTest(MetalBackend &backend, uint32_t rows) {
 constexpr uint32_t kHeads = 64, kLatent = LATENT_ATTENTION_DIM, kWindow = 128, kSelected = 512;
 constexpr uint32_t kKeyStride = kWindow + kSelected, kCompressedPool = 2000;
 
-void latentAttentionTest(MetalBackend &backend, const std::vector<uint32_t> &keyCounts) {
+// 功能：测试隐注意力核在不同键数下的输出精度（支持同时校验 sgmatrix 路径与 Metal 4 NAX 大瓦片路径）。
+// 参数：backend Metal 后端；keyCounts 每行键数列表；neuralAccelerator 是否启用 Metal 4 NAX 大瓦片路径。
+// 返回值：无（误差超限记入全局 failures）。
+void latentAttentionTest(MetalBackend &backend, const std::vector<uint32_t> &keyCounts,
+                         bool neuralAccelerator = false) {
   const uint32_t rows = uint32_t(keyCounts.size());
   std::mt19937 rng(17 + rows);
   const auto bf16Randoms = [&](size_t n, float scale) {
@@ -410,7 +414,7 @@ void latentAttentionTest(MetalBackend &backend, const std::vector<uint32_t> &key
   MetalBuffer parts = partBytes ? scratch(backend, partBytes) : MetalBuffer{};
   CommandGraph graph;
   ops::LatentAttention::add(graph, qBuffer, windowBuffer, compressedBuffer, indexBuffer, countBuffer, sinkBuffer,
-                            scores, parts, out, kHeads, kKeyStride, scale, rows);
+                            scores, parts, out, kHeads, kKeyStride, scale, rows, neuralAccelerator);
   run(backend, graph);
   const std::vector<float> got = download<float>(out, size_t(rows) * kHeads * kLatent);
   double worst = 0.0;
@@ -1151,10 +1155,10 @@ void pagedLatentTest(MetalBackend &backend, uint32_t rows) {
     CommandGraph graph;
     ops::LatentAttention::add(graph, qBuffer, {stepBuffer, ringBuffer, kWindow}, {{}, table, extents.layer(1)},
                               indices, counts, sinkBuffer, scratch(backend, uint64_t{rows} * kHeads * keyStride * 4),
-                              parts(), fromPages, kHeads, keyStride, scale, rows);
+                              parts(), fromPages, kHeads, keyStride, scale, rows, true);
     ops::LatentAttention::add(graph, qBuffer, windowBuffer, poolBuffer, indices, counts, sinkBuffer,
                               scratch(backend, uint64_t{rows} * kHeads * keyStride * 4), parts(), fromPools, kHeads,
-                              keyStride, scale, rows);
+                              keyStride, scale, rows, true);
     run(backend, graph);
   }
   check(std::memcmp(fromPages.contents(), fromPools.contents(), outBytes) == 0,
@@ -1564,7 +1568,8 @@ void bench(MetalBackend &backend) {
     MetalBuffer parts = splits > 1 ? scratch(backend, ops::LatentAttention::partBytes(kHeads, rows)) : out;
     std::cout << "latent attention over 640 keys, " << at << ": " << microseconds(backend, [&](CommandGraph &g) {
       ops::LatentAttention::add(g, q, window, compressed, indexBuffer, countBuffer, sinks, scores, parts, out, kHeads,
-                                kKeyStride, 1.0f / std::sqrt(512.0f), rows);
+                                kKeyStride, 1.0f / std::sqrt(512.0f), rows,
+                                backend.capabilities().appleGpuFamily >= 10);
     }) << " us\n";
     std::vector<uint32_t> positions(rows);
     for (uint32_t r = 0; r < rows; ++r) positions[r] = 70000 + r;
@@ -1637,10 +1642,12 @@ int main(int argc, const char *argv[]) {
       latentAttentionTest(backend, {kKeyStride});
       latentAttentionTest(backend, {1});
       latentAttentionTest(backend, {129, 300, kKeyStride, 37});
-      // A prefill's rows, in simdgroup matrices, of key counts about the
+      // A prefill's rows, in both simdgroup matrices and Metal 4 NAX tiles, of key counts about the
       // blocks of their passes (64 keys scored, 32 summed, at a time).
-      latentAttentionTest(backend, {1, 2, 7, 8, 9, 31, 32, 33, 63, 64, 65, 127, 128, 129, 200, 255, 256, 257, 300, 511,
-                                    512, 513, 600, kKeyStride});
+      const std::vector<uint32_t> prefillCounts{1, 2, 7, 8, 9, 31, 32, 33, 63, 64, 65, 127, 128, 129, 200, 255, 256,
+                                                257, 300, 511, 512, 513, 600, kKeyStride};
+      latentAttentionTest(backend, prefillCounts, false);
+      latentAttentionTest(backend, prefillCounts, true);
       keyListTest(backend);
       streamInitTest(backend);
       streamMeanTest(backend);

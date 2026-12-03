@@ -40,15 +40,19 @@ struct LatentAttention final {
   // (fp32 [heads]). `scores` (fp32 [rows][heads][keyStride]) holds the
   // weights between the passes, and `parts` (partBytes, none for many rows)
   // the sums over parts of the keys.
+  // neuralAccelerator 为 true 时在多行步优先派发 Metal 4 NAX 大瓦片（适用于 Apple10+ M5/M6），
+  // 为 false 时保持 8x8 sgmatrix 路径（适用于无 BF16 NAX 的 Apple8/9）。
   static void add(metal::CommandGraph &graph, metal::MetalBuffer q, const WindowLatents &window,
                   const CompressedKeys &compressed, metal::MetalBuffer indices, metal::MetalBuffer counts,
                   metal::MetalBuffer sinks, metal::MetalBuffer scores, metal::MetalBuffer parts,
-                  metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows);
+                  metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows,
+                  bool neuralAccelerator = false);
   // The same with a pool of window latents and a pool of compressed ones.
   static void add(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer window,
                   metal::MetalBuffer compressed, metal::MetalBuffer indices, metal::MetalBuffer counts,
                   metal::MetalBuffer sinks, metal::MetalBuffer scores, metal::MetalBuffer parts,
-                  metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows);
+                  metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows,
+                  bool neuralAccelerator = false);
   // A step's key lists for add: indices (uint32 [rows][keyStride]) and
   // counts (uint32 [rows]) of each row's `window` window keys that end at
   // positions[row] (uint32 [rows]), as slots of a pool of `ring` latents

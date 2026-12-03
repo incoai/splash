@@ -1449,22 +1449,24 @@ int int8Experts(MetalBackend &backend) {
   struct Int8Case {
     std::string name;
     std::array<Fmt, 6> formats;
-    bool takes;
+    bool defaultTakes;
+    bool runInt8;
   };
   std::vector<Int8Case> cases;
   for (const Fmt f : {fmtNamed("af4g64"), fmtNamed("af5g64"), fmtNamed("mxfp4"), fmtNamed("q80"), fmtNamed("af3g64")})
-    cases.push_back({fmtName(f), {f, f, f, f, f, f}, quant_moe_int8_format(f)});
+    cases.push_back({fmtName(f), {f, f, f, f, f, f}, quant_moe_int8_format(f),
+                     quant_moe_int8_format(f) || f == fmtNamed("mxfp4")});
   if (kShape.sharedSlices == 1) {
     const Fmt mx = fmtNamed("mxfp4"), q8 = fmtNamed("q80");
-    cases.push_back({"mxfp4_q80", {mx, mx, mx, q8, q8, q8}, true});
+    cases.push_back({"mxfp4_q80", {mx, mx, mx, q8, q8, q8}, false, true});
   }
   for (const Int8Case &tc : cases) {
     const Model m = makeModel(backend, kShape, tc.formats);
     std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
-    const bool takes = tc.takes;
+    const bool takes = tc.runInt8;
     const splash::ops::BlockMoeWeights *block = &m.weights;
-    if (splash::ops::moeInt8Experts(kShape, {&block, 1}) != takes) {
-      printf("  %s: moeInt8Experts %s the block FAIL\n", tc.name.c_str(), takes ? "refuses" : "takes");
+    if (splash::ops::moeInt8Experts(kShape, {&block, 1}) != tc.defaultTakes) {
+      printf("  %s: moeInt8Experts %s the block FAIL\n", tc.name.c_str(), tc.defaultTakes ? "refuses" : "takes");
       ++failures;
     }
     for (const bool on : {true, false}) {
