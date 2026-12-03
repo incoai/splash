@@ -350,10 +350,20 @@ def tier(width, height):
     return H3.reference_tiers[min(width, height)]
 
 
-def normalize(files, num_frames, width, height):
+# A request's `reference_detail`, the short edge an image reference is
+# resized to: "full" the tier's image edge (Pika trains and renders it: 1024
+# at 480p), "half" about half its area (736, 1440 at 768p), "low" the
+# canvas's short edge (480, 768). The image's vision rows in the text and its
+# reference rows in the DiT shrink alike, and the clip's time with them: a
+# 1664 x 960 image at 480p takes 1,760, 920 or 390 rows.
+DETAIL = ("full", "half", "low")
+
+
+def normalize(files, num_frames, width, height, detail="full"):
     """The references of a request in presentation order, each decoded and
-    normalized for a clip of num_frames frames on a width x height canvas;
-    APIError(400) for a reference Pika refuses."""
+    normalized for a clip of num_frames frames on a width x height canvas,
+    an image at its `detail` (DETAIL); APIError(400) for a reference Pika
+    refuses."""
     from PIL import Image
 
     kinds = [kind(f.content_type) for f in files]
@@ -375,6 +385,11 @@ def normalize(files, num_frames, width, height):
     if any(len(f.data) > MAX_FILE_BYTES for f in files):
         raise APIError(400, f"a reference file holds at most {MAX_FILE_BYTES} bytes")
     short_edge, max_pixels, image_edge = tier(width, height)
+    image_edge = {
+        "full": image_edge,
+        "half": round(image_edge / 2**0.5 / H3.canvas_step) * H3.canvas_step,
+        "low": short_edge,
+    }[detail]
     max_samples = round(num_frames / H3.fps * H3.sample_rate)
     decoders = {"image": decode_image, "video": decode_video, "audio": decode_audio}
     decoded = [decoders[k](f.data) for k, f in zip(kinds, files)]

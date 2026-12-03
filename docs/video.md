@@ -74,7 +74,11 @@ clip's frame count and LANCZOS-resized to the canvas its own aspect ratio
 resolves to on the clip's tier (480p: short edge 480 within 832 x 480 pixels;
 768p: 768 within 1344 x 768); an image is LANCZOS-resized to the tier's
 reference short edge (1024 at 480p, 2048 at 768p, upscaled, no area cap,
-both sides rounded to 32); a soundtrack or an audio clip is truncated to
+both sides rounded to 32; Splash's multipart field `reference_detail` takes
+`half` in place of the default `full`, about half the area: 736 and 1440, or
+`low`, the canvas's short edge: 480 and 768, fewer vision and reference rows
+for a faster clip that differs from the default one: a 1664 x 960 image at
+480p gives 1,760, 920 or 390 of each); a soundtrack or an audio clip is truncated to
 round(frames / 24 x 32000) samples. Pika's limits hold: at most 9 images, 3
 videos and 3 audio clips, 12 in all; each video and each audio clip 2 to 15 s
 of decoded source, and the videos 15 s at most in all, the audio clips
