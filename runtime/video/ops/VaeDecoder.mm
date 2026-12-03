@@ -74,10 +74,11 @@ void VaeDecoder::producer(Encoder &e, const char *kernel, const metal::MetalBuff
   e.dispatch(size3(rows), size3(16 * (K / 128) / groups));
 }
 
-void VaeDecoder::gemm(Encoder &e, const char *kernel, device::Tile tile, const metal::MetalBuffer &a, int32_t rows,
-                      int32_t N, int32_t K, BufferView w, BufferView scale, BufferView bias,
+void VaeDecoder::gemm(Encoder &e, const char *kernel, device::Tile tile, int32_t swizzle, const metal::MetalBuffer &a,
+                      int32_t rows, int32_t N, int32_t K, BufferView w, BufferView scale, BufferView bias,
                       const metal::MetalBuffer &y, size_t yOffset, int32_t ldo, BufferView aux, BufferView aux2) {
   VaeParams p = baseParams(*profile_, rows, S_, Spad_);
+  p.swizzle = swizzle;
   p.N = N;
   p.K = K;
   p.ldo = ldo;
@@ -116,14 +117,14 @@ void VaeDecoder::glu(Encoder &e, int32_t rows, const VaeLayerWeights &w) {
 void VaeDecoder::attention(Encoder &e, int32_t tiles) {
   VaeParams p = baseParams(*profile_, tiles * S_, S_, Spad_);
   p.ldo = D;
-  const int32_t ns = profile_->vaeAttentionSimdgroups;
+  const int32_t ns = profile_->vaeAttentionSimdgroups, rows = profile_->vaeAttentionRows * ns;
   e.pipeline(profile_->vaeAttention);
   e.bind(q_, 0);
   e.bind(k_, 1);
   e.bind(v_, 2);
   e.bind(o_, 3);
   e.bytes(p, 4);
-  e.dispatch(size3((Spad_ + 16 * ns - 1) / (16 * ns), H, tiles), size3(32 * ns));
+  e.dispatch(size3((Spad_ + rows - 1) / rows, H, tiles), size3(32 * ns));
 }
 
 void VaeDecoder::embed(Encoder &e, int32_t tiles, const int32_t *origins, int32_t latentFrames, int32_t LH,
@@ -154,22 +155,22 @@ void VaeDecoder::layer(Encoder &e, int l, int32_t tiles) {
   const int32_t groups = pr.vaeProducerGroups;
   // attention half
   producer(e, "vae_producer_rms_i8", x_, M, D, groups, w.norm1, {}, g.signs2048, {});
-  gemm(e, pr.vaeQkv, tq, aq_, M, 3 * D, D, w.qkv, w.qkvScale, w.qkvBias, {}, 0, 0, g.cos, g.sin);
+  gemm(e, pr.vaeQkv, tq, pr.vaeSwizzle, aq_, M, 3 * D, D, w.qkv, w.qkvScale, w.qkvBias, {}, 0, 0, g.cos, g.sin);
   attention(e, tiles);
   producer(e, "vae_producer_i8", o_, M, D, groups, {}, {}, g.signs2048, {});
-  gemm(e, pr.vaeGemm, t, aq_, M, D, D, w.out, w.outScale, w.outBias, x_, 0, D, w.scale1, {});
+  gemm(e, pr.vaeGemm, t, pr.vaeResidualSwizzle, aq_, M, D, D, w.out, w.outScale, w.outBias, x_, 0, D, w.scale1, {});
   // MLP half
   producer(e, "vae_producer_rms_i8", x_, M, D, groups, w.norm2, {}, g.signs2048, {});
   glu(e, M, w);
   producer(e, "vae_producer_ffn_i8", hidden_, M, F, pr.vaeFfnProducerGroups, {}, {}, g.signs8192, {});
-  gemm(e, pr.vaeGemm, t, aq_, M, D, F, w.fc2, w.fc2Scale, w.fc2Bias, x_, 0, D, w.scale2, {});
+  gemm(e, pr.vaeGemm, t, pr.vaeResidualSwizzle, aq_, M, D, F, w.fc2, w.fc2Scale, w.fc2Bias, x_, 0, D, w.scale2, {});
 }
 
 void VaeDecoder::head(Encoder &e, int32_t tiles, size_t outRow0) {
   const int32_t M = tiles * S_;
   const VaeDecoderWeights &g = w_;
   producer(e, "vae_producer_ln_f16", x_, M, D, profile_->vaeProducerGroups, g.lnWeight, g.lnBias, {}, a16_);
-  gemm(e, profile_->vaeProj, profile_->vaeTile, a16_, M, NP, D, g.proj, {}, g.projBias, out_,
+  gemm(e, profile_->vaeProj, profile_->vaeTile, profile_->vaeSwizzle, a16_, M, NP, D, g.proj, {}, g.projBias, out_,
        outRow0 * NP * sizeof(float), NP, {}, {});
 }
 

@@ -5,6 +5,9 @@
 //   vae_residual_i8        x += scale[c] * (acc + bias[c])  (fp32 residual, in place)
 //   vae_proj_f16           y = acc + bias (fp32; proj_out)
 //   vae_glu_i8             fc1 with fused bias + silu(gate) * up -> fp16 h [M, 8192]
+// vae_qkv_i8 and vae_glu_i8 also have a _barrier instance (vae_qkv_i8_barrier, vae_glu_i8_barrier): the same template
+// with a threadgroup barrier before the K loop, so the simdgroups of a threadgroup start it together; a profile row
+// names the one it dispatches.
 #include "metal/abi/video/VaeABI.h"
 #include "metal/kernels/video/common/tensor.h"
 
@@ -123,7 +126,7 @@ inline void vae_tile(thread Op &op, thread TA &a, thread TB &b, int m0, int n0, 
   }
 }
 
-template <class TE, class ACC, bool INT, int TM, int TN, int NSG, int EPI>
+template <class TE, class ACC, bool INT, int TM, int TN, int NSG, int EPI, bool BARRIER = false>
 kernel void vae_gemm(device TE *A [[buffer(0)]], device TE *W [[buffer(1)]], device const float *sa [[buffer(2)]],
                      device const float *sw [[buffer(3)]], device const float *bias [[buffer(4)]],
                      device float *Y [[buffer(5)]], device const float *aux [[buffer(6)]],
@@ -131,6 +134,7 @@ kernel void vae_gemm(device TE *A [[buffer(0)]], device TE *W [[buffer(1)]], dev
                      device half *Vh [[buffer(10)]], device const float *aux2 [[buffer(11)]],
                      uint2 tg0 [[threadgroup_position_in_grid]], uint2 ng [[threadgroups_per_grid]],
                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  if constexpr (BARRIER) threadgroup_barrier(mem_flags::mem_threadgroup);  // simdgroups start the K loop together
   const uint2 tg = swz(tg0, ng, p.swizzle);
   static_assert(EPI != EPI_QKV || TN == 128, "qkv epilogue needs two heads per tile");
   threadgroup float tile[EPI == EPI_QKV ? TM * 128 : 4];
@@ -162,13 +166,17 @@ kernel void vae_gemm(device TE *A [[buffer(0)]], device TE *W [[buffer(1)]], dev
 GEMM_I8(H3_VAE_QKV_TM, EPI_QKV, "vae_qkv_i8")
 GEMM_I8(H3_VAE_TM, EPI_RES, "vae_residual_i8")
 GEMM_F16(H3_VAE_TM, EPI_OUT, "vae_proj_f16")
+#define GEMM_I8_BARRIER(TM, EPI, NAME) \
+  template [[host_name(NAME)]] [[kernel]] void vae_gemm<int8_t, int, true, TM, H3_VAE_TN, H3_VAE_NSG, EPI, true>(GEMM_ARGS(int8_t));
+GEMM_I8_BARRIER(H3_VAE_QKV_TM, EPI_QKV, "vae_qkv_i8_barrier")
 
 // fc1 + SwiGLU (two matmuls with one descriptor: gate rows [n0, n0 + TNH) and up rows [F + n0, ...)).
-template <class TE, class ACC, bool INT, int TM, int TNH, int NSG>
+template <class TE, class ACC, bool INT, int TM, int TNH, int NSG, bool BARRIER = false>
 kernel void vae_glu(device TE *A [[buffer(0)]], device TE *W [[buffer(1)]], device const float *sa [[buffer(2)]],
                     device const float *sw [[buffer(3)]], device const float *bias [[buffer(4)]],
                     device half *Hd [[buffer(5)]], constant VaeParams &p [[buffer(6)]],
                     uint2 tg0 [[threadgroup_position_in_grid]], uint2 ng [[threadgroups_per_grid]]) {
+  if constexpr (BARRIER) threadgroup_barrier(mem_flags::mem_threadgroup);  // simdgroups start the K loop together
   const uint2 tg = swz(tg0, ng, p.swizzle);
   auto tA = mk<TE>(A, p.K, p.M);
   auto tW = mk<TE>(W, p.K, 2 * p.F);
@@ -235,3 +243,5 @@ kernel void vae_glu(device TE *A [[buffer(0)]], device TE *W [[buffer(1)]], devi
       constant VaeParams &, uint2, uint2
 template [[host_name("vae_glu_i8")]] [[kernel]] void
 vae_glu<int8_t, int, true, H3_VAE_TM, H3_VAE_TN, H3_VAE_NSG>(GLU_ARGS(int8_t));
+template [[host_name("vae_glu_i8_barrier")]] [[kernel]] void
+vae_glu<int8_t, int, true, H3_VAE_TM, H3_VAE_TN, H3_VAE_NSG, true>(GLU_ARGS(int8_t));

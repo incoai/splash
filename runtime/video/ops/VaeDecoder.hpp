@@ -54,9 +54,9 @@ private:
   void ensure(size_t bytes, metal::MetalBuffer &buffer, const char *what);
   void producer(Encoder &e, const char *kernel, const metal::MetalBuffer &x, int32_t rows, int32_t K, int32_t groups,
                 BufferView normWeight, BufferView normBias, BufferView signs, const metal::MetalBuffer &y);
-  void gemm(Encoder &e, const char *kernel, device::Tile tile, const metal::MetalBuffer &a, int32_t rows, int32_t N,
-            int32_t K, BufferView w, BufferView scale, BufferView bias, const metal::MetalBuffer &y, size_t yOffset,
-            int32_t ldo, BufferView aux, BufferView aux2);
+  void gemm(Encoder &e, const char *kernel, device::Tile tile, int32_t swizzle, const metal::MetalBuffer &a,
+            int32_t rows, int32_t N, int32_t K, BufferView w, BufferView scale, BufferView bias,
+            const metal::MetalBuffer &y, size_t yOffset, int32_t ldo, BufferView aux, BufferView aux2);
   void glu(Encoder &e, int32_t rows, const VaeLayerWeights &w);
   void attention(Encoder &e, int32_t tiles);
   void embed(Encoder &e, int32_t tiles, const int32_t *origins, int32_t latentFrames, int32_t LH, int32_t LW);
