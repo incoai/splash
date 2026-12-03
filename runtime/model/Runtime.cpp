@@ -4741,11 +4741,17 @@ void Runtime::prepareWarmupDecode(uint64_t requestId, uint32_t anchor) {
 }
 
 std::vector<uint32_t> Runtime::prefillRowClasses() const { return impl_->prefillClasses; }
+// 功能：生成启动精度日志中的激活精度描述（跳过使用 RelativeAttention 或 DeepSeek-V4.1 LatentAttention 的目标，
+//      避免对非 PagedAttention KV 布局查询分页注意力存储核）。
+// 参数：contextTokens 运行时最大上下文 token 数。
+// 返回值：可读的激活精度描述字符串。
 std::string Runtime::activationsDescription(uint32_t contextTokens) const {
   // Each attention layer's variant, where they attend through paged attention.
   std::vector<ops::AttentionVariant> paged;
   const QwenTargetGeometry &target = impl_->geometry.target;
-  for (uint32_t layer = 0; impl_->relativeAttention.empty() && layer < target.kvLayout.attentionLayers; ++layer)
+  const bool usesPagedAttention =
+      impl_->relativeAttention.empty() && !std::holds_alternative<DeepSeek41Layout>(impl_->geometry.layout);
+  for (uint32_t layer = 0; usesPagedAttention && layer < target.kvLayout.attentionLayers; ++layer)
     if (std::find(paged.begin(), paged.end(), target.attentionVariant(layer)) == paged.end())
       paged.push_back(target.attentionVariant(layer));
   return impl_->operators.activationsDescription(target.kvLayout, target.attentionQueryHeads, contextTokens, paged, impl_->relativeAttention);
