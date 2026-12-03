@@ -676,6 +676,24 @@ class StepsTest(unittest.TestCase):
                 {"prompt": "a cat", "variant": "fasth3-4", "steps": 8}, (MODEL,)
             )
 
+    def test_a_six_rung_variant_also_takes_3_to_5(self):
+        # Subsets of its trained rungs (the engine's kRungSubsets); a four-rung one takes none.
+        for steps in (3, 4, 5, 6):
+            request = videos.parse_request(
+                {"prompt": "a cat", "variant": "pika-6", "steps": steps}, (MODEL,)
+            )
+            self.assertEqual(request.steps, steps)
+        with self.assertRaisesRegex(
+            videos.APIError, "steps must be 0, 3 to 5 or 6, the pika-6 variant's"
+        ):
+            videos.parse_request(
+                {"prompt": "a cat", "variant": "pika-6", "steps": 2}, (MODEL,)
+            )
+        with self.assertRaisesRegex(videos.APIError, "steps must be 0 or 4"):
+            videos.parse_request(
+                {"prompt": "a cat", "variant": "fasth3-4", "steps": 3}, (MODEL,)
+            )
+
 
 # An engine that sends the events of its hex argument, then waits for its
 # input to end.
