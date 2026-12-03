@@ -92,10 +92,14 @@ CedPlan planChunkCed(const QwenTargetPrefillChunk &chunk, uint32_t window) noexc
     return plan;
   }
   // 保证至少运行末尾 128 行，使本分块结束后的 stateOut 窗口环 100% 填满，后续分块可无缝衔接；
-  // 并将 localStart 向下对齐到 64 行，确保尾部视图与 64 行投影/MoE 瓦片缓冲对齐。
+  // 并将 localStart 向下对齐到 GGUF_PREFILL_ROWS（128 行），确保 fromRow 截断后的缓冲余量始终满足
+  // Linear/MoE 向上取整至 128 行预填充瓦片的字节校验（kPrefillRows=2048 为 128 的整数倍）。
   uint64_t replayPos = std::min(earliestNeeded, seqEnd > window ? seqEnd - window : uint64_t{0});
   replayPos = std::max(replayPos, seqStart);
-  const uint32_t localStart = static_cast<uint32_t>(replayPos - seqStart) & ~63u;
+  constexpr uint32_t kCedAlign = GGUF_PREFILL_ROWS;
+  static_assert((kCedAlign & (kCedAlign - 1u)) == 0 && kPrefillRows % kCedAlign == 0,
+                "CED 行对齐粒度必须为 2 的幂且整除 kPrefillRows");
+  const uint32_t localStart = static_cast<uint32_t>(replayPos - seqStart) & ~(kCedAlign - 1u);
   plan.localStart = localStart;
   plan.replayRows = seq.rows - localStart;
   // 若本分块内部已裁去前缀，或重放需求完全始于本分块内（前序分块可能跳过了第 20..39 层），
