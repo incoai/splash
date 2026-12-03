@@ -1318,22 +1318,26 @@ def publish(models_root, link, record, files, *, keep_tower=False):
         )
         record["reasoning"] = _reasoning(record["family"], files)
         record["files"] = {name: records[path] for name, path in sorted(files.items())}
-        # A new installation requires its pins before it is published; its
-        # older pins are retired once it is, in the repositories the
-        # assembly it replaces linked too. A server that holds that assembly
-        # keeps it (assembly.collect_garbage) and opens its files again to
-        # relaunch its engine: its snapshots are pinned in its own name until
-        # it goes.
-        pins = [
-            hub.pin(snapshot, repo_id, link)
-            for snapshot, repo_id in assembly.pins(record)
-        ]
+        # A new installation requires its pins before it is published; once
+        # it is, whose they are is recorded (hub.record_owner), and its older
+        # pins are retired, in the repositories the assembly it replaces
+        # linked too. Until then the record is the link's as it stands: none
+        # for a link not there yet, not one a link removed earlier left. A
+        # server that holds the assembly replaced keeps it
+        # (assembly.collect_garbage) and opens its files again to relaunch
+        # its engine: its snapshots are pinned in its own name until it goes.
+        snapshots = assembly.pins(record)
+        if snapshots:
+            hub.record_owner(link)
+        pins = [hub.pin(snapshot, repo_id, link) for snapshot, repo_id in snapshots]
         replaced = assembly.pins(previous) if previous else []
         if replaced and assembly.is_held(link.resolve()):
             for snapshot, repo_id in replaced:
                 hub.pin(snapshot, repo_id, link.resolve())
         published = assembly.build(models_root, record, files)
         models.link_selection(link, published)
+        if pins:
+            hub.record_owner(link)
         # Published: what follows only frees space; its failures are
         # warnings. The assembly replaced goes once no server holds it, with
         # the files of its snapshots the new one does not link, where nothing

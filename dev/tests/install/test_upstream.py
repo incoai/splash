@@ -42,6 +42,7 @@ from dev.tests.installer_fixtures import (
     missing_repository,
     missing_revision,
     mlx_target,
+    pin_owners,
     pins,
     prepared_towers,
     selection,
@@ -2285,8 +2286,9 @@ class UpstreamTest(unittest.TestCase):
             self.remove(chosen)
         held.close()
         assembly.verify(chosen.link)
-        # An installation of another models root pins its snapshot: its
-        # files stay; the draft's, which nothing else pins, go.
+        # An installation of another models root pins its snapshot, of which
+        # this account keeps no record, as of one an earlier release pinned
+        # for: its files stay; the draft's, which nothing else pins, go.
         snapshot = next((self.cache / hub.folder_name(MODEL) / "snapshots").iterdir())
         elsewhere = hub.pinned(snapshot, self.root / "elsewhere" / "models" / MODEL)
         elsewhere.parent.mkdir(parents=True)
@@ -2346,6 +2348,88 @@ class UpstreamTest(unittest.TestCase):
         self.assertTrue(hub.pinned(earlier, held).is_file())
         self.assertEqual(listing(earlier), ["model-Q4_K_M.gguf"])
         assembly.verify(held)
+
+    def test_the_pins_of_a_models_root_that_went_keep_nothing(self):
+        # A source checkout installed the model, then the app from the cache.
+        # While the checkout is there, or on a volume that is not mounted
+        # now, another volume mounted in its place, its pins keep the files
+        # the app's removal would free; once it is gone from its volume, the
+        # removal frees them, and the checkout's pins go too.
+        fake_hub(self, self.cache)
+        checkout = selection(self.root / "checkout")
+        app = selection(self.root / "app")
+        self.prepare(checkout)
+        self.prepare(app)
+        size = blob_bytes(self.cache)
+        self.assertEqual(self.remove(app), 0)
+        record = pin_owners(self.cache) / hub.pin_owner(checkout.link)
+        written = json.loads(record.read_text())
+        (self.root / "checkout").rename(self.root / "unmounted")
+        another = "00000000-0000-0000-0000-000000000000"
+        record.write_text(json.dumps(written | {"volume": another}))
+        self.prepare(app)
+        self.assertEqual(self.remove(app), 0)
+        record.write_text(json.dumps(written))
+        self.prepare(app)
+        self.assertEqual(self.remove(app), size)
+        self.assertEqual(pins(self.cache), [])
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_an_update_frees_a_commit_only_a_models_root_that_went_pins(self):
+        fake = fake_hub(self, self.cache)
+        checkout = selection(self.root / "checkout")
+        app = selection(self.root / "app")
+        self.prepare(checkout)
+        self.prepare(app)
+        shutil.rmtree(self.root / "checkout")
+        fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))
+        self.prepare(app)
+        self.assertFalse(fake.snapshot(MODEL, "a" * 40).exists())
+        self.assertEqual(pins(self.cache), sorted(["b" * 40, DRAFT_COMMIT]))
+
+    def test_a_removal_keeps_what_an_installation_being_published_pins(self):
+        # An installation of another models root pins its snapshots before
+        # it publishes its link, and records whose the pins are once the link
+        # is there, the record of its link removed earlier gone before the
+        # pins: a removal meanwhile keeps the files it is about to link.
+        fake_hub(self, self.cache)
+        app = selection(self.root / "app")
+        checkout = selection(self.root / "checkout")
+        self.prepare(checkout)
+        self.remove(checkout)
+        self.prepare(app)
+        link_selection, freed = models.link_selection, []
+
+        def removal_first(link, published):
+            freed.append(self.remove(app))
+            link_selection(link, published)
+
+        with mock.patch.object(models, "link_selection", removal_first):
+            self.prepare(checkout)
+        self.assertEqual(freed, [0])
+        assembly.verify(checkout.link, full=True)
+
+    def test_a_models_root_that_cannot_be_looked_at_keeps_only_what_it_pins(self):
+        # The app cannot look into the checkout's folder, as where macOS
+        # keeps it out: the checkout's pin of the target keeps that snapshot,
+        # and the app's removal frees the draft's, which the checkout does
+        # not pin, blobs and all, without a warning.
+        fake = fake_hub(self, self.cache)
+        checkout = selection(self.root / "checkout")
+        app = selection(self.root / "app")
+        self.prepare(checkout)
+        self.prepare(app)
+        draft = fake.snapshot(DENSE.draft_repo, DRAFT_COMMIT)
+        hub.pinned(draft, checkout.link).unlink()
+        size = blob_bytes(self.cache, DENSE.draft_repo)
+        (self.root / "checkout").chmod(0)
+        self.addCleanup((self.root / "checkout").chmod, 0o755)
+        with contextlib.redirect_stderr(io.StringIO()) as warnings:
+            self.assertEqual(self.remove(app), size)
+        self.assertEqual(warnings.getvalue(), "")
+        self.assertFalse(draft.parent.parent.exists())
+        self.assertTrue(any(fake.snapshot(MODEL, "a" * 40).iterdir()))
+
     def test_another_spelling_of_a_selection_pins_as_its_link_does(self):
         """A case-insensitive volume (APFS) finds a selection link by its
         model's ID in any case, and the models root by any case of its path:
