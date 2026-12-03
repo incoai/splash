@@ -1,9 +1,10 @@
 // gguf-moe's two-pass reference (gguf_moe_test.mm): the gate and up passes that the production gate/up pass
 // (moe_expert_gguf_m<rows>_gate_up[_mixed]) runs in one, apart, each on the expert tile of the production down pass
 // (kernels/common/moe_gguf_expert_tile.h), built with the production flags, each sum times its expert's scale: the gate
-// pass writes bf16(gate), and the up pass bf16(bf16(up) * silu(gate)) (gguf_epilogue<EpUpWithGate>) with the gate from
-// `aux`. The production gate/up pass's intermediate is bitwise theirs. A softcapped routing's up pass (Activation,
-// kernels/common/softcapped_swiglu.h) writes bf16(Activation::value(bf16(up), gate)) instead.
+// pass writes bf16(gate), and the up pass bf16(bf16(up) * silu(gate)), both clamped by the pass's SwiGLU limit
+// (gguf_epilogue<EpUpWithGate>), with the gate from `aux`. The production gate/up pass's intermediate is bitwise
+// theirs. A softcapped routing's up pass (Activation, kernels/common/softcapped_swiglu.h) writes
+// bf16(Activation::value(bf16(up), gate)) instead.
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/moe_gguf_expert_tile.h"
 #include "metal/kernels/common/softcapped_swiglu.h"
@@ -28,7 +29,7 @@ __attribute__((noinline)) void gguf_moe_test_tile(device bfloat *input, device c
   moe_gguf_expert_tile<Rows, Shared, Up ? 1 : 0, Partitions>(
       input, tiles, tile_count, sw0, sw1, smeta, slots, expert_scales, p, chunks, group, simd_lane, simd_group, stage, tl,
       [&](ulong o, float v) {
-        if constexpr (Up && is_same<Activation, void>::value) output[o] = gguf_epilogue<EpUpWithGate>(v, aux, o);
+        if constexpr (Up && is_same<Activation, void>::value) output[o] = gguf_epilogue<EpUpWithGate>(v, aux, o, p.swiglu_limit);
         else if constexpr (Up) output[o] = bfloat(Activation::value(float(bfloat(v)), float(aux[o])));
         else output[o] = bfloat(v);
       },

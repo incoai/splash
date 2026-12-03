@@ -1,6 +1,7 @@
 #include "TestChecks.hpp"
 #include "TestDrafts.hpp"
 #include "TestModel.hpp"
+#include "model/DeepSeek41.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/QwenTargetLoader.hpp"
@@ -34,6 +35,7 @@ using splash::test::require;
 // Qwen hybrid's.
 template <class Layout> void requireLayout(const Layout &layout) { model::requireQwenLayout(layout); }
 void requireLayout(const model::Inkling2LoopLayout &layout) { model::requireInkling2Layout(layout); }
+void requireLayout(const model::DeepSeek41Layout &layout) { model::requireDeepSeek41Layout(layout); }
 
 template <class Weights>
 model::DFlashDraftLayout draftOf() {

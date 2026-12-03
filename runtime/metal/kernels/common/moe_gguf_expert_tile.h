@@ -65,7 +65,8 @@ inline void moe_gguf_expert_tile(device bfloat *input, device const MoeTileDescr
   const MoeTileDescriptor tile = tiles[t];
   const MoeGgufSegment s =
       moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
-                               slots, chunks, p.floor_slots, p.chunk_slots, Projection, sw0, sw1, smeta);
+                               p.routed_slot_bytes, slots, chunks, p.floor_slots, p.chunk_slots, Projection, sw0, sw1,
+                               smeta);
   const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, Projection);
   device bfloat *x = input + ulong(tile.first_row) * p.input_size;
   const ulong out = ulong(tile.first_row) * p.output_size;

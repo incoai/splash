@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DFlashDraft.hpp"
+#include "DeepSeek41.hpp"
 #include "Flint.hpp"
 #include "Inkling2Loop.hpp"
 #include "Model.hpp"
@@ -21,17 +22,20 @@
 
 namespace splash::model {
 
-using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, Inkling2LoopLayout>;
+using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, Inkling2LoopLayout,
+                                  DeepSeek41Layout>;
 
 // The families Splash serves, values of the layout types TargetLayout holds,
 // one type for each architecture's code. A family of an architecture is one
 // more value here. Refusals name them in this order, and a config's model type
 // finds its family among those of its type in it (describeSourceModel).
 inline constexpr std::tuple kFamilies{Qwen3_8Layout{}, Qwen3_6MoeLayout{}, kQwen3_5_122BLayout, Qwen4ExpLayout{},
-                                      FlintLayout{}, Inkling2LoopLayout{}};
-static_assert(std::apply([](const auto &...family) { return ((family.attentionNormMean > 0.0F) && ...); },
-                         kFamilies),
-              "every family states its attentionNormMean, by which its safetensors checkpoints' norm storage is told");
+                                      FlintLayout{}, Inkling2LoopLayout{}, DeepSeek41Layout{}};
+static_assert(
+    std::apply([](const auto &...family) { return ((!family.loadsSafetensors || family.attentionNormMean > 0.0F) && ...); },
+               kFamilies),
+    "every family that loads safetensors states its attentionNormMean, by which its safetensors checkpoints' norm "
+    "storage is told");
 
 // Calls `use` with each family's layout, in kFamilies' order.
 template <class Use> constexpr void forEachFamily(Use use) {
@@ -80,6 +84,14 @@ struct ModelDescriptor final {
   // (QwenTargetDimensions::activations).
   [[nodiscard]] ops::Int8Activations activations() const noexcept {
     return std::visit([](const auto &layout) { return layout.activations; }, target);
+  }
+  // The target's KV layout in the format the runtime stores KV in
+  // (--kv-format), or in its own where the family fixes it
+  // (QwenHybridLayout::fixedKvFormat).
+  [[nodiscard]] kv::Layout kvLayout(kv::Format format) const noexcept {
+    kv::Layout layout = targetKvLayout;
+    if (!std::visit([](const auto &layout) { return layout.fixedKvFormat(); }, target)) layout.format = format;
+    return layout;
   }
   [[nodiscard]] bool valid() const noexcept;
 };

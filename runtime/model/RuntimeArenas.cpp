@@ -30,11 +30,15 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   put(TargetTensor::GdnHidden, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
   put(TargetTensor::Intermediate, bytesFor<uint16_t>(rows * target.intermediateSize));
   put(TargetTensor::FullPacked, bytesFor<uint16_t>(rows * target.packedFullWidth));
+  // The paged attention's scratch, which a target whose attention runs on
+  // its own scratch has none of (QwenTargetGeometry::pagedAttention).
+  const uint64_t attentionRows = target.pagedAttention() ? rows : 0;
   put(TargetTensor::FullQueries,
-      bytesFor<uint16_t>(uint64_t{target.attentionQueryHeads} * stagedRows * target.attentionHeadDimension));
+      bytesFor<uint16_t>(uint64_t{target.attentionQueryHeads} * (attentionRows ? stagedRows : 0) *
+                         target.attentionHeadDimension));
   put(TargetTensor::AttentionPartials, shape.attention.partialsBytes);
   put(TargetTensor::AttentionStatistics, shape.attention.statisticsBytes);
-  put(TargetTensor::AttentionHidden, bytesFor<uint16_t>(rows * target.attentionWidth));
+  put(TargetTensor::AttentionHidden, bytesFor<uint16_t>(attentionRows * target.attentionWidth));
   // The rows a mixer adds its output to, which the FFN adds to.
   if (target.mixersAddToHidden()) {
     put(TargetTensor::GdnOutput, bytesFor<uint16_t>(gdnRows * target.hiddenSize));
@@ -151,9 +155,10 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   for (const auto &projection : geometry.target.prefillProjections)
     linear.include(operators.linear().scratchSize(projection, rows));
   const auto &draft = geometry.draft;
-  for (const ops::ProjectionShape projection :
-       {ops::ProjectionShape{draft.hiddenSize, draft.targetHiddenSize()}, {draft.contextKvSize(), draft.hiddenSize}})
-    linear.include(operators.draftLinear().scratchSize(projection, rows));
+  if (draft.dflash())
+    for (const ops::ProjectionShape projection :
+         {ops::ProjectionShape{draft.hiddenSize, draft.targetHiddenSize()}, {draft.contextKvSize(), draft.hiddenSize}})
+      linear.include(operators.draftLinear().scratchSize(projection, rows));
   put(PrefillTensor::LinearPartials, linear.partials);
   put(PrefillTensor::LinearCounters, linear.counters);
   put(PrefillTensor::LinearTable, linear.input);
@@ -204,8 +209,10 @@ std::array<uint64_t, decodeTensorCount>
 decodeTensorBytes(const RuntimeGeometry &geometry,
                   const ops::ExecutionPlans &operators) {
   std::array<uint64_t, decodeTensorCount> result{};
-  const auto draftWorkspace =
-      operators.draftAttentionWorkspacePerLane(geometry.draft.attentionShape());
+  // A model without a DFlash2 draft has no draft attention, nor its scratch.
+  const ops::DraftAttentionWorkspace draftWorkspace =
+      geometry.draft.dflash() ? operators.draftAttentionWorkspacePerLane(geometry.draft.attentionShape())
+                              : ops::DraftAttentionWorkspace{};
   const auto samplingWorkspace = ops::Sampling::workspace(kDecodeRows);
   const auto selectorWorkspace = ops::DraftSelector::workspace(kDraftProposalTokens);
   auto put = [&](DecodeTensor tensor, uint64_t bytes) {
@@ -332,17 +339,21 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
   const auto &t = geometry.target;
   const uint32_t rows = lanes * kDraftRows;
   uint32_t storage = rows;
-  for (const auto &[output, input] : {std::pair{d.dynamicSize, d.hiddenSize}, {d.qkvSize, d.hiddenSize},
-                                      {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
-                                      {d.hiddenSize, d.intermediateSize}, {d.selectorRank, d.hiddenSize},
-                                      {d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
-    storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input)));
+  if (d.dflash())
+    for (const auto &[output, input] : {std::pair{d.dynamicSize, d.hiddenSize}, {d.qkvSize, d.hiddenSize},
+                                        {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
+                                        {d.hiddenSize, d.intermediateSize}, {d.selectorRank, d.hiddenSize},
+                                        {d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
+      storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input)));
   // The target's vocabulary head and the draft's view of its subset's rows,
   // as the target's weights give them (QwenTargetGeometry::finish).
-  for (const ops::ProjectionShape &shape : t.decodeProjections)
-    if (shape.inputSize == t.hiddenSize &&
-        (shape.outputSize == t.vocabularySize || shape.outputSize == t.draftVocabulary.columns(t.vocabularySize)))
-      storage = std::max(storage, operators.decodeLinear().storageRows(rows, shape));
+  if (d.present()) {
+    const ops::Linear &headLinear = d.dspark() ? operators.linear() : operators.decodeLinear();
+    for (const ops::ProjectionShape &shape : t.decodeProjections)
+      if (shape.inputSize == t.hiddenSize &&
+          (shape.outputSize == t.vocabularySize || shape.outputSize == t.draftVocabulary.columns(t.vocabularySize)))
+        storage = std::max(storage, headLinear.storageRows(rows, shape));
+  }
   return (storage + kDraftRows - 1) / kDraftRows;
 }
 
@@ -370,9 +381,16 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
   const auto &d = geometry.draft;
   ops::LinearScratchSize result;
   // A step's rows: the target's projections, the vocabulary head shared with
-  // the draft among them, and the draft's context projections.
+  // the draft among them, and the draft's context projections. DeepSeek-V4.1
+  // runs its decode projections on operators.linear().
+  const ops::Linear &targetDecodeLinear =
+      geometry.target.deepseek.present() ? operators.linear() : operators.decodeLinear();
   for (const auto &p : geometry.target.decodeProjections)
-    result.include(operators.decodeLinear().scratchSize(p, geometry.target.stepRows()));
+    result.include(targetDecodeLinear.scratchSize(p, geometry.target.stepRows()));
+  // DSpark's projections run on scratch of its own (DSparkDraft), and a model
+  // without a draft has none.
+  if (!d.dflash())
+    return result;
   for (const ops::ProjectionShape shape :
        {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
     result.include(operators.draftDecodeLinear().scratchSize(shape, geometry.target.stepRows()));

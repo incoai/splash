@@ -26,10 +26,12 @@ struct MoeRouteParams {
   uint32_t input_size;
   uint32_t experts;
   uint32_t top_k;
+  // The factor of the routed experts' weights (ops::MoeShape::routeScale).
+  float route_scale;
 };
 
-static_assert(sizeof(MoeRouteParams) == 16,
-              "MoE routing parameters are 16 bytes on both sides");
+static_assert(sizeof(MoeRouteParams) == 20,
+              "MoE routing parameters are 20 bytes on both sides");
 
 // A biased selection's routing (ops::MoeShape::selectionBias): the scale of
 // its routing weights beside the routing's parameters.
@@ -38,8 +40,8 @@ struct MoeBiasedRouteParams {
   float scale;
 };
 
-static_assert(sizeof(MoeBiasedRouteParams) == 20,
-              "biased MoE routing parameters are 20 bytes on both sides");
+static_assert(sizeof(MoeBiasedRouteParams) == 24,
+              "biased MoE routing parameters are 24 bytes on both sides");
 
 // Every row carries top_k routed experts followed by the slices of the shared
 // expert, ids `experts` on, whose routing weight is the sigmoid of the
@@ -182,8 +184,11 @@ static_assert(sizeof(MoeGatherParams) == 8,
 // meta regions, at z * 3 + 0, 1 and 2; a format without plane1 has its meta
 // region's address in plane1's entry. A region holds its chunk's slots in
 // order, each the projection's rows, so local slot l starts at row l * rows
-// of it. A table holds at most MOE_EXPERT_MAX_CHUNKS chunks, which setBytes
-// passes (4 KiB).
+// of it; or, where a chunk keeps each slot's planes together, slots
+// routed_slot_bytes apart (an expert store's, model/ExpertStore.cpp), each
+// entry is its plane's place in the chunk's first slot, so local slot l's
+// plane starts l * routed_slot_bytes bytes after it. A table holds at most
+// MOE_EXPERT_MAX_CHUNKS chunks, which setBytes passes (4 KiB).
 #define MOE_EXPERT_CHUNK_ADDRESSES 9u
 #define MOE_EXPERT_MAX_CHUNKS 48u
 
@@ -191,10 +196,10 @@ static_assert(sizeof(MoeGatherParams) == 8,
 // moe_expert_gguf_m<rows>_down; kernels/common/moe_gguf_expert_tile.h):
 // routed expert e's planes start at row local * output_size of the
 // projection's regions in the chunk that holds slot slots[e] (local is the
-// slot's place in it); the shared expert's slices (ids `experts` on) have a
-// segment of their own, slice s's planes from tile
-// s * output_size / QUANT_TILE_ROWS on. Formats are GGUF_FMT_*
-// (metal/abi/QuantFormat.h).
+// slot's place in it), or local * routed_slot_bytes bytes into them; the
+// shared expert's slices (ids `experts` on) have a segment of their own,
+// slice s's planes from tile s * output_size / QUANT_TILE_ROWS on. Formats
+// are GGUF_FMT_* (metal/abi/QuantFormat.h).
 struct MoeGgufExpertParams {
   uint32_t input_size;
   uint32_t output_size; // per expert
@@ -204,10 +209,16 @@ struct MoeGgufExpertParams {
   uint32_t floor_slots;
   uint32_t chunk_slots;
   uint32_t tiles; // MOE_TILES_*
+  // An up pass's SwiGLU clamp (ops::MoeShape::swigluLimit), 0 for none:
+  // gguf-moe's reference runs the up pass apart; the down pass ignores it.
+  float swiglu_limit;
+  // The bytes from a routed expert's slot to the next one's, 0 for a
+  // region's slots of the projection's rows in turn.
+  uint32_t routed_slot_bytes;
 };
 
-static_assert(sizeof(MoeGgufExpertParams) == 32,
-              "MoE GGUF expert parameters are 32 bytes on both sides");
+static_assert(sizeof(MoeGgufExpertParams) == 40,
+              "MoE GGUF expert parameters are 40 bytes on both sides");
 
 // An int8 expert pass of a prefill chunk (kernels/shared/moe_int8.metal,
 // ops/MoE.cpp): the grouped rows' int8 codes and scales (the dense prefill's
@@ -224,10 +235,12 @@ struct MoeInt8ExpertParams {
   uint32_t chunk_slots;
   uint32_t tiles; // MOE_TILES_*
   uint32_t routes;
+  float swiglu_limit;
+  uint32_t routed_slot_bytes;
 };
 
-static_assert(sizeof(MoeInt8ExpertParams) == 36,
-              "MoE int8 expert parameters are 36 bytes on both sides");
+static_assert(sizeof(MoeInt8ExpertParams) == 44,
+              "MoE int8 expert parameters are 44 bytes on both sides");
 
 // moe_gather_int8: the grouped rows' codes and scales from the chunk's
 // (rows of input_size codes, scales [input_size / 64][rows]).
@@ -242,12 +255,12 @@ static_assert(sizeof(MoeGatherInt8Params) == 16,
               "MoE int8 gather parameters are 16 bytes on both sides");
 
 // The gate and up passes in one (moe_expert_gguf_m<rows>_gate_up[_mixed]):
-// their sizes, expert count, floor and chunk slots, as MoeGgufExpertParams
-// holds them, and each pass's routed and shared formats. Gate reads
-// projection 0 and up projection 1 of the same chunk. A narrow step's pass
-// (ops::MoePlan::narrow) reads its input_rows rows in place, grouped row g
-// the row of route grouped_routes[g], route / routes_per_row; input_rows is
-// 0 for a pass that reads the grouped rows the gather wrote.
+// their sizes, expert count, floor and chunk slots and routed experts' slot
+// bytes, as MoeGgufExpertParams holds them, and each pass's routed and shared
+// formats. Gate reads projection 0 and up projection 1 of the same chunk. A
+// narrow step's pass (ops::MoePlan::narrow) reads its input_rows rows in place,
+// grouped row g the row of route grouped_routes[g], route / routes_per_row;
+// input_rows is 0 for a pass that reads the grouped rows the gather wrote.
 struct MoeGgufGateUpParams {
   uint32_t input_size;
   uint32_t output_size; // per expert
@@ -261,19 +274,23 @@ struct MoeGgufGateUpParams {
   uint32_t tiles; // MOE_TILES_*
   uint32_t input_rows;
   uint32_t routes_per_row;
+  // The up pass's SwiGLU clamp (ops::MoeShape::swigluLimit), 0 for none.
+  float swiglu_limit;
+  uint32_t routed_slot_bytes;
 };
 
-static_assert(sizeof(MoeGgufGateUpParams) == 48,
-              "MoE GGUF gate/up parameters are 48 bytes on both sides");
+static_assert(sizeof(MoeGgufGateUpParams) == 56,
+              "MoE GGUF gate/up parameters are 56 bytes on both sides");
 
 // One projection (gate, up or down) of the experts a load writes into their
 // slots (moe_expert_load, model/ExpertStore.cpp): rows x columns in `format`,
 // job j's rows staged from wherever the job's sources name, and its plane0,
 // plane1 and meta planes slot_bytes[i] bytes per slot in the regions of the
-// slot's chunk. The rows are staged as native rows of row_bytes each, or,
-// where stored_bytes[0] is not 0, as the planes an MLX affine or mxfp4
-// tensor stores them in, stored_bytes[p] bytes a row of plane p: its codes,
-// scales and biases (model/GgufPreparation.hpp storedPlanes).
+// slot's chunk (each the slot's bytes where the chunk keeps a slot's planes
+// together). The rows are staged as native rows of row_bytes each, or, where
+// stored_bytes[0] is not 0, as the planes an MLX affine or mxfp4 tensor stores
+// them in, stored_bytes[p] bytes a row of plane p: its codes, scales and biases
+// (model/GgufPreparation.hpp storedPlanes).
 struct MoeExpertLoadProjection {
   uint32_t format;
   uint32_t rows;

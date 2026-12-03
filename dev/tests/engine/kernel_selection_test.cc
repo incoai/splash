@@ -865,7 +865,7 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
           }
         // The q/k norms of each type the family's loaders store (test::familyNorms).
         const auto ofFamily = [&](const auto &other) { return std::string_view(other.family) == f; };
-        if (library)
+        if (library && !std::is_same_v<std::decay_t<decltype(family)>, model::DeepSeek41Layout>)
           for (const bool float32 : test::normsOfFamilies(ofFamily))
             library->queryKeyNorms(name + " " + f + " " + variant + (float32 ? " f32" : " bf16") + " norms",
                                    family.attentionQueryHeads, layout, v, float32);
@@ -1229,8 +1229,13 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
         check("attention " + f + (format == kv::Format::Int8 ? " int8" : " bf16") + " window " +
                   std::to_string(v.windowTokens) + (v.rotated ? " rope" : " nope"),
               kAttentionHistories, [&](uint32_t rows, uint32_t history) {
-                const AttentionPlan plan = chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
-                return plan.splitPipeline() + " " + plan.reducePipeline();
+                // A layout of no paged attention (DeepSeek-V4.1's latent
+                // attention, whose prefill runs its own kernels) is refused
+                // alike at every chunk, as the golden records it.
+                return attempt([&] {
+                  const AttentionPlan plan = chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
+                  return plan.splitPipeline() + " " + plan.reducePipeline();
+                });
               });
     }
     // Relative attention's kernels as a chunk runs them, a dispatch's direct

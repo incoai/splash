@@ -81,13 +81,14 @@ template [[host_name("moe_expert_gguf_m64_down_s0")]] kernel MoeExpertGgufKernel
 // and up in different formats) each its own, a kilobyte more threadgroup memory that costs up to 5%. Every thread fills
 // the tables before one barrier (none without a table), so the simdgroups' walks, of different formats, meet no barrier
 // but their own. Each simdgroup parks bf16 of its sums in its stage, which its loop no longer reads, and the up
-// simdgroup writes bf16(up) * silu(gate) as gguf_epilogue<EpUpWithGate> does, so the intermediate is bitwise that of
-// the gate and up passes apart (moe_gguf_expert_tile of projections 0 and 1), which gguf-moe's reference runs. Each
-// simdgroup's sums are its expert's scale of its projection (moe_expert_scale, `scale`) times the products'.
-// Activation: the up simdgroup's output, Activation::value(up, gate) of the bf16 up and gate values: MoeSiluGate's
-// bf16(up) * silu(gate), as gguf_epilogue<EpUpWithGate>, or a compiled routing's (kernels/common/softcapped_swiglu.h).
+// simdgroup writes bf16(up) * silu(gate), both clamped by a SwiGLU limit (splash_swiglu), as
+// gguf_epilogue<EpUpWithGate> does, so the intermediate is bitwise that of the gate and up passes apart
+// (moe_gguf_expert_tile of projections 0 and 1), which gguf-moe's reference runs. Each simdgroup's sums are its
+// expert's scale of its projection (moe_expert_scale, `scale`) times the products'.
+// Activation: the up simdgroup's output, Activation::value(up, gate, limit) of the bf16 up and gate values:
+// MoeSiluGate's splash_swiglu(up, gate, limit), or a compiled routing's (kernels/common/softcapped_swiglu.h).
 struct MoeSiluGate {
-  static float value(float up, float gate) { return up * splash_silu(gate); }
+  static float value(float up, float gate, float limit) { return splash_swiglu(up, gate, limit); }
 };
 // The input rows of a column tile's live rows: its grouped rows, or a narrow step's rows in place
 // (moe_expert_gguf_gate_up).
@@ -156,11 +157,13 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
   const bool up = simd_group % 2 == 1;
   const uint partition = simd_group / 2;
   const MoeGgufSegment gs = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size,
-                                                     p.gate_routed_format, p.gate_shared_format, slots, chunks,
-                                                     p.floor_slots, p.chunk_slots, 0, gsw0, gsw1, gsmeta);
+                                                     p.gate_routed_format, p.gate_shared_format, p.routed_slot_bytes,
+                                                     slots, chunks, p.floor_slots, p.chunk_slots, 0, gsw0, gsw1,
+                                                     gsmeta);
   const MoeGgufSegment us = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size,
-                                                     p.up_routed_format, p.up_shared_format, slots, chunks,
-                                                     p.floor_slots, p.chunk_slots, 1, usw0, usw1, usmeta);
+                                                     p.up_routed_format, p.up_shared_format, p.routed_slot_bytes,
+                                                     slots, chunks, p.floor_slots, p.chunk_slots, 1, usw0, usw1,
+                                                     usmeta);
   const uint thread_index = simd_group * 32 + simd_lane;
   bool tables = false;
   moe_formats<4>()(gs.format, [&](auto f) {
@@ -197,7 +200,8 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
     if (partition == 0 && up)
       for (uint row = 0; row < rows; ++row)
         output[out + ulong(row) * N + origin + simd_lane] = bfloat(Activation::value(
-            float(bfloat(sum(at(row)) * scale)), float(gate[at(row) * GGUF_STAGED_COLUMNS + simd_lane])));
+            float(bfloat(sum(at(row)) * scale)), float(gate[at(row) * GGUF_STAGED_COLUMNS + simd_lane]),
+            p.swiglu_limit));
   };
   const auto parked = [&](uint row) { return moe_partition_total<Partitions>(stage, up ? 1 : 0, row, simd_lane); };
   if (kMoeColumnTiles && moe_column_tile(tiles, t)) {
@@ -240,7 +244,7 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
       for (uint row = 0; row < tile.rows; ++row)
         output[out + ulong(row) * N + origin + simd_lane] = bfloat(Activation::value(
             float(park[at(row) * GGUF_STAGED_COLUMNS + simd_lane]),
-            float(gate[at(row) * GGUF_STAGED_COLUMNS + simd_lane])));
+            float(gate[at(row) * GGUF_STAGED_COLUMNS + simd_lane]), p.swiglu_limit));
     }
   };
   if (p.input_rows)

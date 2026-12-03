@@ -77,6 +77,8 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
                                   uint32_t block) {
   ops::BlockMoeWeights ffn;
   ffn.router = readFloatSegment(file, "router");
+  if (target.moeRouter == ops::MoeRouter::SqrtSoftplusNormalized)
+    ffn.selectionBias = file.section(uint64_t{target.experts} * kFloat32Bytes, "router-bias");
   if (!experts.store) {
     ffn.gate.routed = readQuantizedSegment(file, "experts-gate");
     ffn.up.routed = readQuantizedSegment(file, "experts-up");

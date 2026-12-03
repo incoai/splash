@@ -56,13 +56,23 @@ UNUSABLE = {
         "--thinking-token-budget",
         "--thinking-end-text",
     },
+    "DeepSeek-V4.1-Flash": {
+        "--language-only",
+        "--state-format",
+        "--cached-states",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--max-image-pixels",
+    },
 }
 # The context each family's models serve: their native window, and the most
-# past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
-# window, 1048576 tokens, is served up to the most --max-context takes.
+# past it, with YaRN, which stretches only the Qwen families'. Flint,
+# Inkling-2-Mini and DeepSeek-V4.1-Flash serve their native windows alone.
 CONTEXT = {
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
+    "DeepSeek-V4.1-Flash": (1048576, 1048576),
 }
 
 
@@ -92,6 +102,10 @@ class OptionReportTests(unittest.TestCase):
         # app's sampling fields show.
         self.assertEqual(
             report["Inkling-2-Mini"]["sampling"],
+            {"temperature": 1.0, "top_p": 1.0, "top_k": 0},
+        )
+        self.assertEqual(
+            report["DeepSeek-V4.1-Flash"]["sampling"],
             {"temperature": 1.0, "top_p": 1.0, "top_k": 0},
         )
         self.assertEqual(

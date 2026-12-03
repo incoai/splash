@@ -53,15 +53,75 @@ GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &i
     : GgufTargetLoader(backend, images, std::make_shared<Planned>(paths), plan, std::move(table), experts, weights) {}
 
 GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
+                                   const std::vector<std::filesystem::path> &paths, std::string_view architecture,
+                                   const QwenTargetDimensions &geometry, SparseRowStoreOptions table,
+                                   ExpertStoreOptions experts, gguf::Float16Weights weights)
+    : GgufTargetLoader(
+          backend, images, paths,
+          GgufTargetPlan{geometry.layers, geometry.leadingDenseLayers,
+                         [arch = std::string(architecture), geometry](const GgufFile &file,
+                                                                      gguf::PlanOptions options) {
+                           return gguf::planImages(file, arch, geometry, options);
+                         }},
+          std::move(table), experts, weights) {}
+
+GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                                    std::shared_ptr<Planned> planned, const GgufTargetPlan &plan,
                                    SparseRowStoreOptions table, ExpertStoreOptions experts,
                                    gguf::Float16Weights weights)
     : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
                    [planned] { planned->source.checkUnchanged(); }, plan.layerImages, plan.firstMoeLayer,
                    std::move(table), experts, weights),
-      planned_(std::move(planned)) {
+      backend_(backend), weightImages_(images), planned_(std::move(planned)), layers_(plan.layerImages) {
   const gguf::PlanOptions options = readingValues(planOptions());
   planned_->images = plan.images(planned_->source.file(), options);
+}
+
+GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
+                                   const std::vector<std::filesystem::path> &paths,
+                                   const std::function<std::vector<gguf::Image>(const GgufFile &)> &plan,
+                                   uint32_t layers, std::string directory)
+    : GgufTargetLoader(backend, images, std::make_shared<Planned>(paths), plan, layers, std::move(directory)) {}
+
+GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
+                                   std::shared_ptr<Planned> planned,
+                                   const std::function<std::vector<gguf::Image>(const GgufFile &)> &plan,
+                                   uint32_t layers, std::string directory)
+    : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
+                   [planned] { planned->source.checkUnchanged(); }, layers, 0, {}, {},
+                   gguf::Float16Weights::Published),
+      backend_(backend), weightImages_(images), planned_(std::move(planned)), layers_(layers),
+      directory_(std::move(directory)) {
+  planned_->images = plan(planned_->source.file());
+  if (planned_->images.size() < uint64_t{layers} + 2)
+    throw GgufError("a GGUF's plan holds no head or embedding past its layers");
+}
+
+WeightFile GgufTargetLoader::open(size_t index) {
+  return loadImage(backend_, weightImages_, directory_, {planned_, &planned_->images[index]},
+                   [planned = planned_] { planned->source.checkUnchanged(); });
+}
+
+WeightFile GgufTargetLoader::layer(uint32_t index) {
+  if (directory_ == "target/") return TargetImages::layer(index);
+  if (index >= layers_) throw WeightStoreError("target layer is out of range");
+  return open(index);
+}
+
+WeightFile GgufTargetLoader::head() {
+  return directory_ == "target/" ? TargetImages::head() : open(layers_);
+}
+
+WeightFile GgufTargetLoader::embedding() {
+  return directory_ == "target/" ? TargetImages::embedding() : open(layers_ + 1);
+}
+
+WeightFile GgufTargetLoader::table() {
+  if (directory_ == "target/") return TargetImages::table();
+  const gguf::Image *plan = tablePlan();
+  if (!plan) throw WeightStoreError("the target has no table");
+  if (plan->streamedRows) throw WeightStoreError("the target's table streams");
+  return open(layers_ + 2);
 }
 
 std::optional<TargetImages::StreamedTable> GgufTargetLoader::streamTable() const {
@@ -75,7 +135,7 @@ std::optional<TargetImages::StreamedTable> GgufTargetLoader::streamTable() const
       std::make_shared<SparseRowStore>(SparseRowTable{rows.tensor, rows.rows, rows.rowBytes, rows.offset},
                                        openRowReader(std::shared_ptr<const WeightSource>(planned_, &source)),
                                        tableOptions()),
-      rows.format, tableRecord(*plan)};
+      rows.format, directory_ == "target/" ? tableRecord(*plan) : imageRecord(weightImages_, directory_, *plan)};
 }
 
 } // namespace splash::model
