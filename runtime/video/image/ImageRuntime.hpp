@@ -7,7 +7,8 @@
 // A text-to-image request runs four stages on the GPU of this process, each announced by VideoProgress as it starts
 // and as it completes:
 //   Encode    the text encoder (video/model/TextEncoder.hpp) on the prompt tokens: hidden_states[50], f32 [L][5120];
-//             the encoder streams its weights a layer at a time and holds none once the call returns
+//             the encoder streams its weights a layer at a time and holds none once the call returns. The hidden
+//             states of the last kKeptPrompts prompts are kept: another request of one of them skips the encode
 //   Prepare   ImagePrep::run (refined text, RoPE, adaLN rows of every step, the seed's noise), the DiT's weights
 //             (model::DitWeights::load) and output heads (ImageHeads::load), then the memory check: the activation
 //             plan, the weight stream's slots and the VAE decoder's working set against the device's recommended
@@ -35,6 +36,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -155,6 +157,9 @@ public:
   // The stages one at a time, as generate runs them:
   // hidden_states[50] of the prompt, f32 [tokens][5120].
   [[nodiscard]] std::vector<float> encode(std::span<const uint32_t> tokens);
+  // The prompts whose hidden states encode keeps, the least recently used going first: a prompt's other seeds and
+  // sizes take them with no weight read and no GPU work (a 29-token prompt's are 0.6 MB, a 4,096-token one's 84 MB).
+  static constexpr size_t kKeptPrompts = 8;
   // A request's DiT inputs, weights and heads.
   struct Prepared {
     const ImageDitEntry *dit = nullptr;
@@ -185,6 +190,8 @@ private:
   const ImageProfile *profile_ = nullptr;
   const device::Profile *shared_ = nullptr;
   model::TextEncoder encoder_;
+  // Token ids and their hidden states, the most recently used first (encode).
+  std::list<std::pair<std::vector<uint32_t>, std::vector<float>>> kept_;
 };
 
 // Whether the assembly at modelRoot holds an image model: its model.json's target_format is h3-image.

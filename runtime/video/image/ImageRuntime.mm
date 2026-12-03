@@ -148,9 +148,19 @@ const ImageDitEntry &ImageRuntime::dit(std::string_view name) const {
 std::vector<float> ImageRuntime::encode(std::span<const uint32_t> tokens) {
   if (!model::TextEncoder::visionBlocks(tokens).empty())
     throw std::invalid_argument("a text-to-image prompt holds no vision blocks");
+  // The hidden states are the token ids' alone: the process has one encoder, and a request gives it nothing else.
+  const auto kept =
+      std::ranges::find_if(kept_, [&](const auto &entry) { return std::ranges::equal(entry.first, tokens); });
+  if (kept != kept_.end()) {
+    kept_.splice(kept_.begin(), kept_, kept);
+    logLine(std::format("H3 image encode: {} rows, kept", tokens.size()));
+    return kept->second;
+  }
   const auto t0 = AwakeClock::now();
   std::vector<float> hidden = encoder_.encode(tokens);
   logLine(std::format("H3 image encode: {} rows, {:.2f}s", tokens.size(), millisecondsSince(t0) / 1e3));
+  kept_.emplace_front(std::vector<uint32_t>(tokens.begin(), tokens.end()), hidden);
+  if (kept_.size() > kKeptPrompts) kept_.pop_back();
   return hidden;
 }
 
