@@ -70,4 +70,27 @@ void DraftBridge::addWrite(metal::CommandGraph &graph, metal::MetalBuffer raw, m
             {static_cast<uint32_t>((values + kThreads - 1) / kThreads), 1, 1});
 }
 
+void DraftBridge::addSenderRows(metal::CommandGraph &graph, metal::MetalBuffer rows, metal::MetalBuffer weight,
+                                uint32_t count, uint32_t hidden) {
+  if (!count || count > kRank || !hidden) throw std::invalid_argument("invalid draft sender table rows");
+  const uint64_t values = uint64_t{count} * hidden;
+  requireBytes(rows, values * 2, "draft sender table rows");
+  requireBytes(weight, uint64_t{hidden} * 2, "draft final norm weight");
+  const DraftSenderTableParams p{.first = 0, .rows = count, .hidden = hidden, .vocabulary = 0};
+  graph.add("draft_sender_table_rows", {std::move(rows), std::move(weight)}, p,
+            {static_cast<uint32_t>((values + kThreads - 1) / kThreads), 1, 1});
+}
+
+void DraftBridge::addSenderStore(metal::CommandGraph &graph, metal::MetalBuffer outputs, metal::MetalBuffer table,
+                                 uint32_t first, uint32_t count, uint32_t vocabulary) {
+  if (!count || first > kRank || count > kRank - first || !vocabulary)
+    throw std::invalid_argument("invalid draft sender table rows");
+  const uint64_t values = uint64_t{count} * vocabulary;
+  requireBytes(outputs, values * 2, "draft sender table head outputs");
+  requireBytes(table, uint64_t{vocabulary} * kRank * 2, "draft sender table");
+  const DraftSenderTableParams p{.first = first, .rows = count, .hidden = 0, .vocabulary = vocabulary};
+  graph.add("draft_sender_table_store", {std::move(outputs), std::move(table)}, p,
+            {static_cast<uint32_t>((values + kThreads - 1) / kThreads), 1, 1});
+}
+
 } // namespace splash::ops

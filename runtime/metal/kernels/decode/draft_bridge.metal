@@ -119,3 +119,27 @@ kernel void draft_bridge_write(device const bfloat *raw [[buffer(0)]],
                         ? raw[element]
                         : bfloat(float(raw[element]) + rms[row] * float(written[element]));
 }
+
+// One thread a value: the last write's columns, one a row, times the final
+// norm's weight (DraftSenderTableParams), in place, for the head to project.
+kernel void draft_sender_table_rows(device bfloat *rows [[buffer(0)]],
+                                    device const bfloat *weight [[buffer(1)]],
+                                    constant DraftSenderTableParams &params [[buffer(2)]],
+                                    uint element [[thread_position_in_grid]]) {
+  if (element >= params.rows * params.hidden)
+    return;
+  rows[element] = bfloat(float(rows[element]) * float(weight[element % params.hidden]));
+}
+
+// One thread a value: the head's outputs of `rows` table rows from `first`,
+// [rows][vocabulary], into the sender table, [vocabulary][rank].
+kernel void draft_sender_table_store(device const bfloat *outputs [[buffer(0)]],
+                                     device bfloat *table [[buffer(1)]],
+                                     constant DraftSenderTableParams &params [[buffer(2)]],
+                                     uint element [[thread_position_in_grid]]) {
+  if (element >= params.rows * params.vocabulary)
+    return;
+  const uint token = element / params.rows, row = element % params.rows;
+  table[ulong(token) * SPLASH_DRAFT_BRIDGE_RANK + params.first + row] =
+      outputs[ulong(row) * params.vocabulary + token];
+}

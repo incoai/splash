@@ -7,6 +7,7 @@
 #include "ops/Embedding.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <array>
 #include <stdexcept>
 #include <string>
@@ -181,6 +182,8 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
   if (!finish.tokens || finish.tokens > head.outputSize || !(finish.softcap >= 0.0F) ||
       (finish.tokens != head.outputSize && subset != ops::DraftVocabulary{}))
     throw std::invalid_argument("a draft's head finish holds its tokens, a padded head's over its whole vocabulary");
+  if (weights.layout.kind == DraftKind::DSpine)
+    buildSenderTable(backend, operators, weights, head);
 }
 
 ops::DraftVocabulary DFlashDraft::vocabulary(ops::DraftVocabulary subset,
@@ -216,7 +219,7 @@ const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const 
 
 void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                                const DFlashDraftStep &step) const {
-  selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
+  selector_.add(graph, buffers, ops::DraftCodebooks{weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
                 head(step.vocabulary).outputSize, step.lanes,
                 operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
 }
@@ -478,6 +481,57 @@ void addDraftBridge(metal::CommandGraph &graph, const DFlashDraftWeights &weight
   project(buffers.message, bridge.bridgeWrite, buffers.written);
   ops::DraftBridge::addWrite(graph, buffers.raw, buffers.written, buffers.rms, buffers.output, lanes,
                              layout.hiddenSize);
+}
+
+void buildSenderTable(metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
+                      const DFlashDraftWeights &weights, const ops::Projection &head) {
+  const DFlashDraftLayout &layout = weights.layout;
+  if (layout.kind != DraftKind::DSpine || weights.layers.empty())
+    throw std::invalid_argument("a sender table is a DSpine draft's");
+  const uint32_t rank = layout.bridgeRank, hidden = layout.hiddenSize, vocabulary = layout.vocabularySize;
+  if (head.outputSize != vocabulary || head.inputSize != hidden)
+    throw std::invalid_argument("a sender table's head is its draft's vocabulary's");
+  if (weights.finalNorm.float32)
+    throw std::invalid_argument("a DSpine draft's final norm weight is bf16");
+  // The head runs on the draft's plans, in bf16 activations and outputs, as
+  // the table keeps them; 128 rows at a time keep its outputs to 64 MB on a
+  // vocabulary of 248,320.
+  constexpr uint32_t kRowsAtOnce = 128;
+  static_assert(SPLASH_DRAFT_BRIDGE_RANK % kRowsAtOnce == 0);
+  const ops::Linear &linear = operators.draftLinear();
+  const ops::Projection &write = weights.layers.back().bridgeWrite;
+  ops::Projection table = head;
+  table.destination = ops::FloatOutput::BFloat16;
+  ops::LinearScratchSize size = linear.scratchSize(write.shape(), rank);
+  size.include(linear.scratchSize(table.shape(), kRowsAtOnce));
+  const auto allocate = [&](uint64_t bytes, const char *label) {
+    return backend.allocateBuffer(std::max<uint64_t>(bytes, 16), metal::BufferStorage::Shared, label);
+  };
+  const ops::LinearScratch scratch{allocate(size.input, "sender table input"), allocate(size.sums, "sender table sums"),
+                                   allocate(size.partials, "sender table partials"),
+                                   allocate(size.counters, "sender table counters"),
+                                   allocate(size.rotated, "sender table rotated")};
+  std::memset(scratch.counters.contents(), 0, scratch.counters.sizeBytes());
+  // The write's columns, one a row, are its projection of the identity.
+  const metal::MetalBuffer identity = allocate(uint64_t{rank} * rank * kBFloat16Bytes, "sender table identity");
+  auto *bits = static_cast<uint16_t *>(identity.contents());
+  std::fill_n(bits, uint64_t{rank} * rank, uint16_t{0});
+  for (uint32_t i = 0; i < rank; ++i) bits[uint64_t{i} * rank + i] = 0x3f80;
+  const uint64_t rowBytes = uint64_t{hidden} * kBFloat16Bytes;
+  const metal::MetalBuffer columns = allocate(rank * rowBytes, "sender table columns");
+  const metal::MetalBuffer outputs = allocate(uint64_t{kRowsAtOnce} * vocabulary * kBFloat16Bytes,
+                                              "sender table head outputs");
+  metal::CommandGraph graph;
+  linear.add(graph, {.input = identity, .output = columns, .scratch = scratch}, write, linear.plan(write, rank));
+  ops::DraftBridge::addSenderRows(graph, columns, weights.finalNorm.buffer, rank, hidden);
+  for (uint32_t first = 0; first < rank; first += kRowsAtOnce) {
+    linear.add(graph,
+               {.input = backend.view(columns, first * rowBytes, kRowsAtOnce * rowBytes), .output = outputs,
+                .scratch = scratch},
+               table, linear.plan(table, kRowsAtOnce));
+    ops::DraftBridge::addSenderStore(graph, outputs, weights.senderTable, first, kRowsAtOnce, vocabulary);
+  }
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
 }
 
 // Reads a draft's images in their section order: each layer, then model.bin.

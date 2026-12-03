@@ -29,3 +29,30 @@ struct DraftBridgeParams {
 
 static_assert(sizeof(DraftBridgeParams) == 8 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft bridge parameters are the same size on both sides");
+
+// The exact-sender edges of a DSpine draft's proposal rows (ops::DraftSelector
+// with ops::DraftSenderEdges), `lanes` lanes of SPLASH_DRAFT_QUERY_ROWS block
+// rows `hidden` wide: each proposal row's last write redone with each of its
+// SPLASH_DRAFT_CANDIDATES predecessor candidates (the anchor for the first),
+// whose rows the sender buffers hold at block row x SPLASH_DRAFT_CANDIDATES +
+// sender (a lane's anchor row's unused), and scored against each of its
+// candidates through the sender table, [vocabulary][SPLASH_DRAFT_BRIDGE_RANK].
+struct DraftSenderParams {
+  uint32_t lanes;
+  uint32_t hidden;
+  uint32_t vocabulary;
+};
+
+static_assert(sizeof(DraftSenderParams) == 12, "Draft sender parameters are 12 bytes on both sides");
+
+// A step of the sender table's build (model::buildSenderTable): `rows` rows
+// from row `first` of the table's SPLASH_DRAFT_BRIDGE_RANK rows of the last
+// write's columns `hidden` wide, and of the head's `vocabulary` outputs.
+struct DraftSenderTableParams {
+  uint32_t first;
+  uint32_t rows;
+  uint32_t hidden;
+  uint32_t vocabulary;
+};
+
+static_assert(sizeof(DraftSenderTableParams) == 16, "Draft sender table parameters are 16 bytes on both sides");

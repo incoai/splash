@@ -284,8 +284,8 @@ struct DFlashDraftWeights final {
   // the gate's bias (BF16) and the codebook of the anchor codes (BF16
   // [vocabulary][codeSize]); and its sender table, each token's head row
   // through the final norm's weight and the last layer's write (BF16
-  // [bridgeRank][vocabulary]), which DFlashDraft computes from its target's
-  // head (addSenderTable).
+  // [vocabulary][bridgeRank]), which DFlashDraft computes from its target's
+  // head (buildSenderTable).
   ops::Projection bridgeCode;
   ops::Projection bridgeSender;
   metal::MetalBuffer bridgeGateBias;
@@ -315,6 +315,14 @@ struct DFlashBridgeBuffers final {
   metal::MetalBuffer written;
   ops::LinearScratch scratch{};
 };
+
+// Fills a DSpine draft's sender table from its target's `head`: each token's
+// head row through the final norm's weight and the last layer's write, the
+// head's projection of the write's columns scaled by that weight, on the
+// draft's plans. It waits for the GPU: 1.3 TFLOP for a 27B's draft
+// (512 x 248,320 x 5,120 multiply-adds).
+void buildSenderTable(metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
+                      const DFlashDraftWeights &weights, const ops::Projection &head);
 
 // Layer `layer`'s bridge of a DSpine draft over a step whose lanes' anchors
 // are `anchors` (ops::DraftBridge): its projections on `linear`, the draft's

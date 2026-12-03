@@ -6,6 +6,13 @@
 // read another layer's read or write weights, or the code projection's
 // three parts in another order, misses by far more than the tolerance.
 //
+// Then, on the same draft and a random bf16 head, its sender table
+// (model::buildSenderTable) and the exact-sender edges of its proposals
+// (ops::DraftSelector with ops::DraftSenderEdges) against a CPU port of the
+// reference's sampled table (propose.py RefinementTail.sampled_table): the
+// score of each candidate after the last write redone with each predecessor
+// candidate, less its unary score.
+//
 //   draft-bridge METALLIB
 #include "LinearNumerics.hpp"
 #include "TestChecks.hpp"
@@ -14,10 +21,15 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/DraftBridge.h"
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/QuantFormat.h"
+#include "metal/abi/Sampling.h"
+#include "metal/abi/VerifyTree.h"
 #include "model/DFlashDraft.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/WeightImages.hpp"
+#include "ops/DraftSelector.hpp"
 #include "ops/ExecutionPlans.hpp"
+#include "ops/Weights.hpp"
 
 #include <algorithm>
 #include <array>
@@ -176,6 +188,204 @@ double relativeError(const MetalBuffer &actual, std::span<const float> expected,
   return worst / std::sqrt(squares / double(expected.size()) + 1e-30);
 }
 
+std::vector<float> readBf16(const MetalBuffer &buffer, uint64_t count) {
+  const auto *bits = static_cast<const uint16_t *>(buffer.contents());
+  std::vector<float> result(count);
+  for (uint64_t i = 0; i < count; ++i) result[i] = bf16ToFloat(bits[i]);
+  return result;
+}
+
+// The final norm's bf16 rows of `rows` rows, as the draft's norm rounds them.
+std::vector<float> finalNorm(std::span<const float> rows, std::span<const float> weight, uint32_t hidden) {
+  std::vector<float> result(rows.size());
+  for (uint64_t r = 0; r < rows.size() / hidden; ++r) {
+    double squares = 0.0;
+    for (uint32_t i = 0; i < hidden; ++i) squares += double(rows[r * hidden + i]) * rows[r * hidden + i];
+    const double inverse = 1.0 / std::sqrt(squares / hidden + double(SPLASH_RMS_EPSILON));
+    for (uint32_t i = 0; i < hidden; ++i)
+      result[r * hidden + i] = roundBf16(rows[r * hidden + i] * inverse * weight[i]);
+  }
+  return result;
+}
+
+// The sender table, against each token's head row through the final norm's
+// weight and the last write, and the exact-sender edges of each proposal row
+// of a step of `anchors`, against the reference's scores of the candidates
+// the selector kept.
+void checkSenderEdges(MetalBackend &backend, const ops::ExecutionPlans &operators, model::DFlashDraftWeights weights,
+                      const BridgeWeights &w, std::span<const float> norm, std::mt19937 &random) {
+  const model::DFlashDraftLayout &l = weights.layout;
+  const uint32_t hidden = l.hiddenSize, vocabulary = l.vocabularySize, last = l.layers - 1;
+  const ops::Linear &linear = operators.draftLinear();
+  const Values headValues = randomValues(random, uint64_t{vocabulary} * hidden, 0.2F);
+  const ops::Projection head(vocabulary, hidden,
+                             ops::BlockWeights{{ops::QuantizedSegment::rows(
+                                 GGUF_FMT_BF16, vocabulary, hidden, upload(backend, headValues.values, "head"))}});
+  weights.senderTable = scratch(backend, uint64_t{vocabulary} * kRank * 2, "sender table");
+  model::buildSenderTable(backend, operators, weights, head);
+  const float *write = w.writeOf(last, hidden);
+  std::vector<float> table(uint64_t{vocabulary} * kRank);
+  for (uint32_t token = 0; token < vocabulary; ++token)
+    for (uint32_t j = 0; j < kRank; ++j) {
+      double sum = 0.0;
+      for (uint32_t i = 0; i < hidden; ++i)
+        sum += double(roundBf16(double(write[uint64_t{i} * kRank + j]) * norm[i])) *
+               headValues.values[uint64_t{token} * hidden + i];
+      table[uint64_t{token} * kRank + j] = roundBf16(sum);
+    }
+  const double tableError = relativeError(weights.senderTable, table);
+  std::cout << "sender table: " << tableError << " of its RMS\n";
+  require(tableError <= 0.02, "the sender table is not the head through the final norm and the last write");
+
+  const ops::DraftSelector selector(vocabulary);
+  for (const std::vector<uint32_t> &anchors : {std::vector<uint32_t>{7}, std::vector<uint32_t>{0, 63, 21}}) {
+    const uint32_t lanes = static_cast<uint32_t>(anchors.size()), rows = lanes * kRows;
+    const uint32_t positions = lanes * SPLASH_DRAFT_PROPOSAL_TOKENS;
+    const uint32_t senders = rows * SPLASH_DRAFT_CANDIDATES;
+    const uint64_t storage = std::max<uint64_t>(64, rows);
+    ops::LinearScratchSize size;
+    for (const ops::ProjectionShape shape :
+         {weights.layers[0].bridgeRead.shape(), weights.bridgeCode.shape(), weights.layers[0].bridgeWrite.shape()})
+      size.include(linear.scratchSize(shape, rows));
+    size.include(linear.scratchSize(weights.bridgeSender.shape(), senders));
+    size.include(linear.scratchSize(weights.layers[last].bridgeWrite.shape(), senders));
+    const ops::LinearScratch linearScratch{
+        scratch(backend, size.input, "input"), scratch(backend, size.sums, "sums"),
+        scratch(backend, size.partials, "partials"), scratch(backend, size.counters, "counters"),
+        scratch(backend, size.rotated, "rotated")};
+    std::memset(linearScratch.counters.contents(), 0, linearScratch.counters.sizeBytes());
+    const Values raw = randomValues(random, uint64_t{rows} * hidden, 3.0F);
+    const model::DFlashBridgeBuffers bridge{
+        .raw = upload(backend, raw.values, "raw"),
+        .output = scratch(backend, storage * hidden * 2, "output"),
+        .normalized = scratch(backend, storage * hidden * 2, "normalized"),
+        .rms = scratch(backend, storage * 4, "rms"),
+        .codes = scratch(backend, storage * kCode * 2, "codes"),
+        .packed = scratch(backend, storage * 3 * kRank * 2, "packed"),
+        .message = scratch(backend, storage * kRank * 2, "message"),
+        .written = scratch(backend, storage * hidden * 2, "written"),
+        .scratch = linearScratch};
+    {
+      CommandGraph graph;
+      model::addDraftBridge(graph, weights, last, linear, bridge, anchors);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    }
+    // The unary scores: the head's logits of the bridge's outputs through
+    // the final norm.
+    const std::vector<float> normalized = finalNorm(readBf16(bridge.output, uint64_t{rows} * hidden), norm, hidden);
+    std::vector<float> logits(uint64_t{rows} * vocabulary);
+    for (uint32_t r = 0; r < rows; ++r)
+      for (uint32_t token = 0; token < vocabulary; ++token) {
+        double sum = 0.0;
+        for (uint32_t i = 0; i < hidden; ++i)
+          sum += double(normalized[uint64_t{r} * hidden + i]) * headValues.values[uint64_t{token} * hidden + i];
+        logits[uint64_t{r} * vocabulary + token] = static_cast<float>(sum);
+      }
+    MetalBuffer logitsBuffer = scratch(backend, logits.size() * sizeof(float), "logits");
+    std::memcpy(logitsBuffer.contents(), logits.data(), logits.size() * sizeof(float));
+    const ops::DraftSelectorWorkspace workspace = ops::DraftSelector::workspace(positions);
+    const uint64_t block = uint64_t{lanes} * SPLASH_TARGET_VERIFY_ROWS;
+    const ops::DraftSelectorBuffers buffers{
+        .logits = logitsBuffer,
+        .partialIds = scratch(backend, workspace.partialIdsBytes, "partial ids"),
+        .partialValues = scratch(backend, workspace.partialValuesBytes, "partial values"),
+        .candidates = scratch(backend, workspace.candidatesBytes, "candidates"),
+        .unary = scratch(backend, workspace.unaryBytes, "unary"),
+        .selectorHidden = {},
+        .chainTokens = scratch(backend, uint64_t{lanes} * SPLASH_TREE_CHAIN_TOKENS * 4, "chain tokens"),
+        .chainRates = scratch(backend, uint64_t{lanes} * SPLASH_TREE_CHAIN_TOKENS * SPLASH_TREE_AGREEMENTS * 4,
+                              "chain rates"),
+        .treeTokens = scratch(backend, block * 4, "tree tokens"),
+        .trees = scratch(backend, block * sizeof(SplashTreeRow), "trees"),
+        .treeScores = scratch(backend, block * 8, "tree scores"),
+        .treeSizes = scratch(backend, uint64_t{lanes} * 4, "tree sizes"),
+        .treeDraws = scratch(backend, block * SPLASH_TREE_CHILDREN, "tree draws"),
+        .treeNext = scratch(backend, block * SPLASH_DRAFT_CANDIDATES * 4, "tree next"),
+        .treeCaps = scratch(backend, block * 4, "tree caps")};
+    const ops::DraftSenderEdges edges{
+        .linear = &linear,
+        .scratch = linearScratch,
+        .sender = weights.bridgeSender,
+        .write = weights.layers[last].bridgeWrite,
+        .hidden = hidden,
+        .raw = bridge.raw,
+        .output = bridge.output,
+        .rms = bridge.rms,
+        .packed = bridge.packed,
+        .message = bridge.message,
+        .codebook = weights.bridgeCodebook,
+        .gateBias = weights.bridgeGateBias,
+        .senderTable = weights.senderTable,
+        .senderCodes = scratch(backend, uint64_t{senders} * kCode * 2, "sender codes"),
+        .senderValues = scratch(backend, uint64_t{senders} * 2 * kRank * 2, "sender values"),
+        .senderMessages = scratch(backend, uint64_t{senders} * kRank * 2, "sender messages"),
+        .senderWritten = scratch(backend, uint64_t{senders} * hidden * 2, "sender written")};
+    std::vector<ops::DraftTreeLane> trees;
+    for (const uint32_t anchor : anchors) trees.push_back({anchor, 3, 0, 1});
+    {
+      CommandGraph graph;
+      selector.add(graph, buffers, edges, {}, vocabulary, trees, 2);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    }
+    const auto *candidates = static_cast<const uint32_t *>(buffers.candidates.contents());
+    const auto *unary = static_cast<const float *>(buffers.unary.contents());
+    const float *edgeTable = static_cast<const float *>(buffers.partialValues.contents()) +
+                             uint64_t{positions} * SPLASH_DRAFT_SAMPLING_MOST_SHARDS * SPLASH_DRAFT_CANDIDATES;
+    const std::vector<float> packed = readBf16(bridge.packed, uint64_t{rows} * 3 * kRank);
+    const double root = std::sqrt(double(kCode));
+    double worst = 0.0, squares = 0.0;
+    for (uint32_t row = 0; row < positions; ++row) {
+      const uint32_t lane = row / SPLASH_DRAFT_PROPOSAL_TOKENS, position = row % SPLASH_DRAFT_PROPOSAL_TOKENS;
+      const uint32_t blockRow = lane * kRows + position + 1;
+      const float *own = raw.values.data() + uint64_t{blockRow} * hidden;
+      double rawSquares = 0.0;
+      for (uint32_t i = 0; i < hidden; ++i) rawSquares += double(own[i]) * own[i];
+      const double rms = std::sqrt(std::max(rawSquares / hidden, 1.1754943508222875e-38));
+      for (uint32_t sender = 0; sender < SPLASH_DRAFT_CANDIDATES; ++sender) {
+        const uint32_t token = position == 0 ? anchors[lane]
+                                             : candidates[(row - 1) * SPLASH_DRAFT_CANDIDATES + sender];
+        const float *code = w.codebook.values.data() + uint64_t{token} * kCode;
+        std::vector<double> message(kRank);
+        for (uint32_t j = 0; j < kRank; ++j) {
+          double p = 0.0, v = 0.0;
+          for (uint32_t i = 0; i < kCode; ++i) {
+            p += double(w.predecessorGate.values[uint64_t{j} * kCode + i]) * root * code[i];
+            v += double(w.previous.values[uint64_t{j} * kCode + i]) * root * code[i];
+          }
+          const double q = packed[uint64_t{blockRow} * 3 * kRank + j];
+          message[j] = v / (1.0 + std::exp(-(q + p + w.gateBias.values[j])));
+        }
+        std::vector<double> refined(hidden);
+        double refinedSquares = 0.0;
+        for (uint32_t i = 0; i < hidden; ++i) {
+          double sum = 0.0;
+          for (uint32_t j = 0; j < kRank; ++j) sum += double(write[uint64_t{i} * kRank + j]) * message[j];
+          refined[i] = own[i] + rms * sum;
+          refinedSquares += refined[i] * refined[i];
+        }
+        const double n = std::sqrt(refinedSquares / hidden + double(SPLASH_RMS_EPSILON));
+        for (uint32_t c = 0; c < SPLASH_DRAFT_CANDIDATES; ++c) {
+          const uint32_t candidate = candidates[row * SPLASH_DRAFT_CANDIDATES + c];
+          require(candidate < vocabulary &&
+                      unary[row * SPLASH_DRAFT_CANDIDATES + c] == logits[uint64_t{blockRow} * vocabulary + candidate],
+                  "a DSpine candidate's unary score is not its logit");
+          double score = 0.0;
+          for (uint32_t i = 0; i < hidden; ++i)
+            score += refined[i] / n * norm[i] * headValues.values[uint64_t{candidate} * hidden + i];
+          const double expected = score - logits[uint64_t{blockRow} * vocabulary + candidate];
+          const double actual = edgeTable[(uint64_t{row} * SPLASH_DRAFT_CANDIDATES + sender) * SPLASH_DRAFT_CANDIDATES + c];
+          require(std::isfinite(actual), "a DSpine edge is not finite");
+          worst = std::max(worst, std::fabs(actual - expected));
+          squares += expected * expected;
+        }
+      }
+    }
+    const double error = worst / std::sqrt(squares / (double(positions) * 256) + 1e-30);
+    std::cout << "lanes " << lanes << ": edges " << error << " of their RMS\n";
+    require(error <= 0.1, "the DSpine edges are not the reference's sampled table less the unary scores");
+  }
+}
+
 void checkBridge(MetalBackend &backend) {
   const model::DFlashDraftLayout l = layout();
   const uint32_t hidden = l.hiddenSize, layers = l.layers, vocabulary = l.vocabularySize;
@@ -189,6 +399,12 @@ void checkBridge(MetalBackend &backend) {
   w.previous = randomValues(random, uint64_t{kRank} * kCode, 0.06F);
   w.gateBias = randomValues(random, kRank, 0.5F);
   w.codebook = randomValues(random, uint64_t{vocabulary} * kCode, 1.0F);
+  Values norm = randomValues(random, hidden, 0.5F);
+  for (uint32_t i = 0; i < hidden; ++i) {
+    const uint16_t bits = floatToBf16(1.0F + norm.values[i]);
+    norm.values[i] = bf16ToFloat(bits);
+    std::memcpy(norm.bytes.data() + uint64_t{i} * 2, &bits, 2);
+  }
   std::vector<splash::test::SyntheticTensor> tensors = splash::test::draftTensors(l);
   const std::string bridge = "selected_prefix_bridge.";
   for (splash::test::SyntheticTensor &tensor : tensors) {
@@ -203,6 +419,7 @@ void checkBridge(MetalBackend &backend) {
     set("prev.weight", w.previous);
     set("gate.bias", w.gateBias);
     set("codebook", w.codebook);
+    if (tensor.name == "norm.weight") tensor.data = norm.bytes;
   }
   const splash::test::TemporaryDirectory directory("splash-draft-bridge");
   splash::test::writeSyntheticShard(directory.path() / "model.safetensors", tensors);
@@ -253,6 +470,7 @@ void checkBridge(MetalBackend &backend) {
                 "the bridge changed an anchor row");
     }
   }
+  checkSenderEdges(backend, operators, weights, w, norm.values, random);
 }
 
 } // namespace
