@@ -130,6 +130,10 @@ struct RuntimeGeometry final {
     if (parts.experts) result.target.moeInt8Experts = false;
     if (parts.experts || parts.kv) {
       result.prefillChunks = kPrefillGroupChunks;
+    } else if (std::holds_alternative<DeepSeek41Layout>(descriptor.target)) {
+      // DeepSeek-V4.1 常驻专家模式启用 4 分块预填充组（8192 行），通过跨块合并 MoE 将 384 专家权重读取量降低 4 倍。
+      result.prefillChunks = kPrefillGroupChunks;
+      result.target.groupedMoePrefill = true;
     } else if (result.target.ffnKind != QwenFfnKind::SparseMoe) {
       result.prefillChunks = 2;
       result.prefillChunkRows = kPrefillRows / 2;
@@ -185,7 +189,7 @@ struct RuntimeGeometry final {
           .lanesPastChunk = 1,
           .lanes = geometry.target.lanes,
           .indexPageLanes = geometry.spilledKv ? 1u : 0u,
-          .streamsWeights = geometry.streamedExperts,
+          .streamsWeights = geometry.streamedExperts || geometry.target.groupedMoePrefill,
           .attentionPairs = denseAttentionPairs(geometry.target.nativeContextTokens - kPrefillRows, kPrefillRows)};
 }
 

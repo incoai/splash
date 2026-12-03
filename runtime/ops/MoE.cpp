@@ -561,4 +561,33 @@ MoePlan MoE::plan(MoeShape shape, uint32_t rows, MoeConfig config) {
   return MoePlan(shape, rows, config);
 }
 
+// 功能：构造跨分块合并的 MoE 预填充执行计划，放宽行数上限至 kMaximumGroupedMoeRows（8192）。
+// 参数：shape MoE 形状定义；rows 合并行数（1..8192）；config MoE 瓦片与精度配置。
+// 返回值：已计算工作区大小与最大瓦片数的 MoePlan。
+MoePlan MoE::groupedPlan(MoeShape shape, uint32_t rows, MoeConfig config) {
+  if (!rows || rows > kMaximumGroupedMoeRows)
+    throw std::invalid_argument("invalid grouped MoE rows");
+  return MoePlan(shape, rows, config);
+}
+
+// 功能：计算跨分块合并 MoE 在 M32/M64 瓦片及可选 INT8 预填充路径下的统一工作区字节上界。
+// 参数：shape MoE 形状；maxRows 最大合并行数（1..kMaximumGroupedMoeRows）；includeInt8 是否包含 INT8 暂存缓冲。
+// 返回值：各字段取最大值后的 MoeWorkspace。
+MoeWorkspace MoE::groupedWorkspace(MoeShape shape, uint32_t maxRows, bool includeInt8) {
+  if (!maxRows || maxRows > kMaximumGroupedMoeRows)
+    throw std::invalid_argument("invalid grouped MoE rows");
+  MoeWorkspace bound = workspaceFor(shape, maxRows, static_cast<uint32_t>(MoeExpertTile::M32), false, false);
+  const auto merge = [&](const MoeWorkspace &candidate) {
+    for (const auto field : kMoeWorkspaceFields) bound.*field = std::max(bound.*field, candidate.*field);
+  };
+  if (shape.sharedSlices != 2)
+    merge(workspaceFor(shape, maxRows, static_cast<uint32_t>(MoeExpertTile::M64), false, false));
+  if (includeInt8) {
+    merge(workspaceFor(shape, maxRows, static_cast<uint32_t>(MoeExpertTile::M32), true, false));
+    if (shape.sharedSlices != 2)
+      merge(workspaceFor(shape, maxRows, static_cast<uint32_t>(MoeExpertTile::M64), true, false));
+  }
+  return bound;
+}
+
 } // namespace splash::ops

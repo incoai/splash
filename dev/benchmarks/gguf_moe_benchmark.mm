@@ -88,7 +88,7 @@ using moe_fixture::upload;
 using moe_fixture::zeros;
 
 constexpr uint32_t kDecodeLayers = 16, kPrefillLayers = 2, kLaneRows = 8, kPoolTopK = 3;
-constexpr uint32_t kPrefillRows[] = {64, 128, 256, 512, 2048};
+constexpr uint32_t kPrefillRows[] = {64, 128, 256, 512, 2048, 4096, 8192};
 
 void allocate(MetalBackend &backend, MoeBuffers &m, const MoePlan &plan) {
   const auto &w = plan.workspace();
@@ -244,9 +244,9 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
       return sum / l.buffers.size();
     };
     const auto tiled = [&](uint32_t rows, splash::ops::MoeExpertTile tile) {
-      splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration();
+      splash::ops::MoeConfig config = plans.groupedMoe(shape, routerFormat, rows).configuration();
       config.expertTile = tile;
-      return MoE::plan(shape, rows, config);
+      return MoE::groupedPlan(shape, rows, config);
     };
     // Warm the clocks as the default mode's prefill chunks do.
     static_cast<void>(time(layers(plans.moe(shape, routerFormat, 2048, splash::ops::StepKind::Prefill), Routing::Random)));
@@ -263,29 +263,30 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
     // Two shared slices (Flint's routing) have no 64-row passes (MoePlan).
     if (shape.sharedSlices == 2) return 0;
     printf("  rows | routes per expert | M32 ms | M64 ms | M64/M32 | plan's tile\n");
-    for (const uint32_t rows : {256u, 512u, 768u, 1024u, 1536u, 2048u}) {
+    for (const uint32_t rows : {256u, 512u, 768u, 1024u, 1536u, 2048u, 4096u, 8192u}) {
       const Layers m32 = layers(tiled(rows, splash::ops::MoeExpertTile::M32), Routing::Random);
       const Layers m64 = layers(tiled(rows, splash::ops::MoeExpertTile::M64), Routing::Random);
       const double a = time(m32), b = time(m64), b2 = time(m64), a2 = time(m32);
       const double thirtyTwo = (a + a2) / 2, sixtyFour = (b + b2) / 2;
       printf("  %4u | %6.2f | %.4f | %.4f | %.3f | M%u\n", rows, double(rows) * topK / E, thirtyTwo, sixtyFour,
              sixtyFour / thirtyTwo,
-             uint32_t(plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration().expertTile));
+             uint32_t(plans.groupedMoe(shape, routerFormat, rows).configuration().expertTile));
     }
     return 0;
   }
   if (int8) {
     const auto passes = [&](uint32_t rows, bool on) {
-      splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration();
+      splash::ops::MoeConfig config = plans.groupedMoe(shape, routerFormat, rows).configuration();
       config.int8Passes = on;
-      return MoE::plan(shape, rows, config);
+      if (on && config.expertTile == splash::ops::MoeExpertTile::M64) config.expertTile = splash::ops::MoeExpertTile::M32;
+      return MoE::groupedPlan(shape, rows, config);
     };
     // The plan's passes where every block's experts take them (MoeShape::int8Experts).
     MoeShape int8Shape = shape;
     int8Shape.int8Experts = true;
     static_cast<void>(time(layers(passes(2048, false), Routing::Random)));
     printf("  rows | routes per expert | rows per routed expert | staged ms | int8 ms | int8/staged | tile | plan\n");
-    for (const uint32_t rows : {64u, 96u, 128u, 160u, 192u, 256u, 320u, 384u, 512u, 768u, 1024u, 2048u}) {
+    for (const uint32_t rows : {64u, 96u, 128u, 160u, 192u, 256u, 320u, 384u, 512u, 768u, 1024u, 2048u, 4096u, 8192u}) {
       const Layers staged = layers(passes(rows, false), Routing::Random);
       const Layers quantized = layers(passes(rows, true), Routing::Random);
       const double a = time(staged), b = time(quantized), a2 = time(staged), b2 = time(quantized);
@@ -301,14 +302,14 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
       }
       printf("  %4u | %5.2f | %6.2f | %.4f | %.4f | %.3f | M%u | %s\n", rows, double(rows) * topK / E, perExpert,
              before, after, after / before, uint32_t(passes(rows, false).configuration().expertTile),
-             plans.moe(int8Shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration().int8Passes ? "int8" : "staged");
+             plans.groupedMoe(int8Shape, routerFormat, rows).configuration().int8Passes ? "int8" : "staged");
     }
     return 0;
   }
   // Prefill chunks first: they also bring the GPU clocks up for the short decode layers.
   for (const uint32_t rows : kPrefillRows)
     printf("  prefill chunk of %4u rows: %.4f\n", rows,
-           time(layers(plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill), Routing::Random)));
+           time(layers(plans.groupedMoe(shape, routerFormat, rows), Routing::Random)));
   // The weights a layer streams: each distinct routed expert's three projections and the shared slices.
   const double expertBytes = 2.0 * I * rowBytes(gateUpFormat, H) + double(H) * rowBytes(downFormat, I),
                sharedBytes = shape.sharedSlices * (2.0 * I * rowBytes(sharedFormat, H) + double(H) * rowBytes(sharedFormat, I));

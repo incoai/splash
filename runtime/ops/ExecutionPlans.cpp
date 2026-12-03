@@ -222,6 +222,19 @@ MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows
   return MoE::plan(shape, rows, config);
 }
 
+// 功能：为多预填充块合并行数（最高 8192 行）推导 MoE 执行计划，在支持 NAX 的 Apple10+ 硬件上达到每专家 64 路由时自动升级至 M64 宽瓦片。
+// 参数：shape MoE 形状；routerFormat 路由器权重格式；rows 合并总行数。
+// 返回值：对应合并行数的 MoePlan。
+MoePlan ExecutionPlans::groupedMoe(MoeShape shape, uint32_t routerFormat, uint32_t rows) const {
+  MoeConfig config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, shape, routerFormat, rows);
+  if (calibration().floatTile.neuralAccelerator && !config.int8Passes && shape.sharedSlices != 2 &&
+      uint64_t{rows} * shape.expertsPerToken >= 64ull * shape.experts) {
+    config.expertTile = MoeExpertTile::M64;
+  }
+  if (config.int8Passes) Int8PathsTaken::mark(taken_->prefillTile);
+  return MoE::groupedPlan(shape, rows, config);
+}
+
 AttentionWorkspace ExecutionPlans::sequenceAttentionWorkspace(uint32_t queryHeads, kv::Layout layout) const {
   return PagedAttention::workspace(kAttentionSequenceSplits, queryHeads, layout);
 }

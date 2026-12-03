@@ -74,12 +74,14 @@ public:
   void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
                       const ops::StepRows &step) const override;
 
-  // The step scratch a target of `layout` keeps, whose prefill commands run
-  // up to `prefillChunks` chunks and whose Engram rows stage rows of
-  // `tableRowBytes` bytes.
+  // 功能：计算 DeepSeek-V4.1 目标模型自持的预填充与解码暂存缓冲总字节数（含可选的跨分块合并 MoE 暂存区）。
+  // 参数：layout DeepSeek-V4.1 模型结构；mhc 流形超连接形状；prefillChunks 预填充组最大分块数；
+  //      tableRowBytes Engram 单行字节数；groupedMoe 是否启用跨分块合并 MoE；moeInt8Experts 是否为合并 MoE 预留 INT8 缓冲。
+  // 返回值：预填充与解码各自的暂存区字节数。
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const DeepSeek41Layout &layout,
                                                            const ops::ManifoldHyperShape &mhc, uint32_t prefillChunks,
-                                                           uint64_t tableRowBytes);
+                                                           uint64_t tableRowBytes, bool groupedMoe = false,
+                                                           bool moeInt8Experts = false);
 
 private:
   struct Scratch;
@@ -149,6 +151,9 @@ private:
   // The scratch of each prefill chunk and of the decode step, and the lanes'
   // positions a decode step was prepared for.
   std::vector<Scratch> prefill_;
+  // 跨分块合并 MoE（最多 prefillChunks_ * kPrefillRows 行）共用的输入、输出及专家暂存缓冲。
+  metal::MetalBuffer groupedMoeInput_, groupedMoeOutput_;
+  ops::MoeScratch groupedMoeScratch_{};
   std::unique_ptr<Scratch> verify_;
   std::array<uint64_t, ExecutionLimits::maximumBatchWidth> preparedPositions_{};
   uint64_t allocatedPrefill_ = 0, allocatedDecode_ = 0;

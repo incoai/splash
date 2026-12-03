@@ -531,10 +531,21 @@ struct MoeCombineConvolution final {
   metal::MetalBuffer tape;
 };
 
+// 分组多块预填充 MoE 单次派发支持的最大总行数（4 个 2048 行分块合并为 8192 行，将 384 专家权重读取量降低 4 倍）。
+inline constexpr uint32_t kMaximumGroupedMoeRows = 4u * SPLASH_PREFILL_TOKEN_BUDGET;
+
 // Routes and executes grouped experts from immutable weight views.
 struct MoE final {
   // The plan of a step of 1 to SPLASH_PREFILL_TOKEN_BUDGET rows.
   [[nodiscard]] static MoePlan plan(MoeShape shape, uint32_t rows, MoeConfig config);
+  // 功能：构造支持跨分块合并（1 至 kMaximumGroupedMoeRows 行）的 MoE 预填充执行计划。
+  // 参数：shape MoE 形状；rows 合并总行数；config MoE 瓦片与精度配置。
+  // 返回值：对应规模的 MoePlan（含工作区字节数）。
+  [[nodiscard]] static MoePlan groupedPlan(MoeShape shape, uint32_t rows, MoeConfig config);
+  // 功能：计算跨分块合并 MoE（最多 maxRows 行）覆盖全部瓦片与可选 INT8 通道的工作区字节上界。
+  // 参数：shape MoE 形状；maxRows 合并最大行数（1..kMaximumGroupedMoeRows）；includeInt8 是否包含 INT8 激活暂存区。
+  // 返回值：覆盖所有合并瓦片路径的 MoeWorkspace 上界。
+  [[nodiscard]] static MoeWorkspace groupedWorkspace(MoeShape shape, uint32_t maxRows, bool includeInt8);
   // A step's routing (addRouting: the router, the selection and the
   // grouping into tiles), the load of its streamed experts, and its routed
   // work (the gather but a narrow step's, MoePlan::narrow, the expert passes

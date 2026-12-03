@@ -234,30 +234,63 @@ void layoutScratch(const DeepSeek41Layout &layout, const ops::ManifoldHyperShape
   }
 }
 
-// The fixed buffers beside the scratch: the RoPE frequencies, the first
-// mix's weights and the MoE's zeros of a chunk's rows.
-uint64_t fixedBytes(const DeepSeek41Layout &layout) {
+// 功能：通过统一分配回调布局跨分块合并 MoE 所需的输入、输出及专家暂存区，保证预算统计与实际分配逐字节一致。
+// 参数：layout 模型结构；prefillChunks 预填充最大分块数；groupedMoe 是否启用合并 MoE；includeInt8 是否包含 INT8 缓冲；
+//      input/output/scratch 目标缓冲句柄引用；allocate 统一字节分配回调。
+// 返回值：无。
+template <class Allocate>
+void layoutGroupedMoe(const DeepSeek41Layout &layout, uint32_t prefillChunks, bool groupedMoe, bool includeInt8,
+                      metal::MetalBuffer &input, metal::MetalBuffer &output, ops::MoeScratch &scratch,
+                      Allocate allocate) {
+  if (!groupedMoe || prefillChunks <= 1) return;
+  const uint32_t groupedRows = prefillChunks * kPrefillRows;
+  const uint64_t hiddenBytes = uint64_t{groupedRows} * layout.hiddenSize * 2;
+  input = allocate(hiddenBytes, "deepseek41/grouped-moe-input");
+  output = allocate(hiddenBytes, "deepseek41/grouped-moe-output");
+  ops::MoeShape shape = layout.moeBlockShape();
+  shape.int8Experts = includeInt8;
+  const ops::MoeWorkspace w = ops::MoE::groupedWorkspace(shape, groupedRows, includeInt8);
+  for (const ops::MoeScratchField &field : ops::kMoeScratchFields) {
+    const uint64_t bytes = w.*field.bytes;
+    if (bytes) scratch.*field.buffer = allocate(bytes, field.name);
+  }
+}
+
+// 功能：计算固定常驻缓冲（RoPE 频率、首层混合权重与 MoE 零残差缓冲）的总字节数。
+// 参数：layout 模型结构；prefillChunks 预填充最大分块数；groupedMoe 是否启用跨分块合并 MoE。
+// 返回值：固定缓冲总字节数。
+uint64_t fixedBytes(const DeepSeek41Layout &layout, uint32_t prefillChunks, bool groupedMoe) {
+  const uint64_t zeroRows = groupedMoe && prefillChunks > 1 ? uint64_t{prefillChunks} * kPrefillRows : kPrefillRows;
   return 2 * uint64_t{layout.rotaryPairs} * 4 + uint64_t{kPrefillRows} * MHC_MIXES * 4 +
-         uint64_t{kPrefillRows} * layout.hiddenSize * 2;
+         zeroRows * layout.hiddenSize * 2;
 }
 
 } // namespace
 
+// 功能：统计 DeepSeek-V4.1 目标模型预填充与解码自持暂存区的精确字节数（与构造函数实际分配逐字节一致）。
+// 参数：layout 模型结构；mhc 流形超连接形状；prefillChunks 最大预填充分块数；tableRowBytes Engram 行字节数；
+//      groupedMoe 是否启用跨分块合并 MoE；moeInt8Experts 是否启用 INT8 专家预填充通道。
+// 返回值：预填充与解码各自所需暂存字节数。
 QwenTargetScratchBytes DeepSeek41Target::scratchBytes(const DeepSeek41Layout &layout,
                                                       const ops::ManifoldHyperShape &mhc, uint32_t prefillChunks,
-                                                      uint64_t tableRowBytes) {
-  QwenTargetScratchBytes bytes{.prefill = fixedBytes(layout)};
+                                                      uint64_t tableRowBytes, bool groupedMoe, bool moeInt8Experts) {
+  const uint32_t chunks = std::max<uint32_t>(prefillChunks, 1);
+  QwenTargetScratchBytes bytes{.prefill = fixedBytes(layout, chunks, groupedMoe)};
   const auto counter = [](uint64_t &total) {
     return [&total](uint64_t size, const char *) {
       total += std::max<uint64_t>(size, 16);
       return metal::MetalBuffer{};
     };
   };
-  for (uint32_t chunk = 0; chunk < std::max<uint32_t>(prefillChunks, 1); ++chunk) {
+  for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
     Scratch s;
     layoutScratch(layout, mhc, tableRowBytes, s, kPrefillRows, kLayerTile, true, chunk == 0, false,
                   counter(bytes.prefill));
   }
+  metal::MetalBuffer groupedIn, groupedOut;
+  ops::MoeScratch groupedScratch;
+  layoutGroupedMoe(layout, chunks, groupedMoe, moeInt8Experts, groupedIn, groupedOut, groupedScratch,
+                   counter(bytes.prefill));
   Scratch s;
   layoutScratch(layout, mhc, tableRowBytes, s, kLanes * kVerifyRows, kLanes * kVerifyRows, true, true, true,
                 counter(bytes.decode));
@@ -305,7 +338,9 @@ DeepSeek41Target::DeepSeek41Target(const DeepSeek41Weights &weights, const QwenT
   std::vector<float> first(uint64_t{kPrefillRows} * MHC_MIXES, 0.0F);
   for (uint32_t row = 0; row < kPrefillRows; ++row) first[uint64_t{row} * MHC_MIXES] = 1.0F;
   firstMixes_ = upload(first, "deepseek41/first-mixes");
-  zeros_ = upload(std::vector<uint16_t>(uint64_t{kPrefillRows} * layout.hiddenSize, 0), "deepseek41/zeros");
+  const uint64_t zeroRows =
+      geometry_.groupedMoePrefill && prefillChunks_ > 1 ? uint64_t{prefillChunks_} * kPrefillRows : kPrefillRows;
+  zeros_ = upload(std::vector<uint16_t>(zeroRows * layout.hiddenSize, 0), "deepseek41/zeros");
   for (const DeepSeek41LayerWeights &layer : weights.layers)
     if (layer.engram) engramGates_.push_back(layer.engram->gate);
   const uint64_t rowBytes = weights_.streamedTable->table().rowBytes;
@@ -315,6 +350,8 @@ DeepSeek41Target::DeepSeek41Target(const DeepSeek41Weights &weights, const QwenT
     layoutScratch(layout, mhc_, rowBytes, s, kPrefillRows, kLayerTile, true, chunk == 0, false,
                   allocate(allocatedPrefill_));
   }
+  layoutGroupedMoe(layout, prefillChunks_, geometry_.groupedMoePrefill, geometry_.moeInt8Experts, groupedMoeInput_,
+                   groupedMoeOutput_, groupedMoeScratch_, allocate(allocatedPrefill_));
   verify_ = std::make_unique<Scratch>();
   layoutScratch(layout, mhc_, rowBytes, *verify_, kLanes * kVerifyRows, kLanes * kVerifyRows, true, true, true,
                 allocate(allocatedDecode_));
@@ -758,13 +795,16 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
     parts.push_back({&ffn[c], &plans[c]});
     if (!ced[c].skipDecoder) decoderParts.push_back({&decoderFfn[c], &decoderPlans[c]});
   }
+  bool anyCedCompress = false;
+  for (uint32_t c = 0; c < chunks.size(); ++c)
+    anyCedCompress |= ced[c].skipDecoder || ced[c].localStart > 0;
   for (uint32_t index = layers.first; index < layers.end; ++index) {
     const DeepSeek41LayerWeights &layer = weights_.layers[index];
     const bool inDecoder = index >= decoderStart;
-    // 在解码层起始处（第 20 层）：先对启用 CED 跳过或裁剪的分块全量执行层 20 压缩器，写入所有 token 的全局压缩 KV。
-    if (index == decoderStart && layer.compressor) {
+    // 在解码层起始处（第 20 层）：若任一分块触发 CED 跳过或尾部裁剪，按分块升序全量执行层 20 压缩器，
+    // 确保多块链式 openGroup 状态传递严格有序，且全部 token 的全局压缩 KV 均在解码注意力前写入。
+    if (index == decoderStart && layer.compressor && anyCedCompress) {
       for (uint32_t c = 0; c < chunks.size(); ++c) {
-        if (!ced[c].skipDecoder && ced[c].localStart == 0) continue;
         const QwenTargetPrefillChunk &chunk = chunks[c];
         const Scratch &s = prefill_[c];
         ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, index ? s.ffnMixes : firstMixes_,
@@ -775,6 +815,20 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
       }
     }
     if (inDecoder && decoderParts.empty()) continue;
+    const bool streams = layer.ffn.stream != nullptr;
+    // 统计本层活跃分块及其行偏移，当满足常驻多块且总行数超过单块预算（2048）时合并为单次跨块 MoE 派发。
+    uint32_t activeChunks = 0, totalActiveRows = 0;
+    std::array<uint32_t, kPrefillGroupChunks> groupRowOffsets{};
+    for (uint32_t c = 0; c < chunks.size(); ++c) {
+      if (inDecoder && ced[c].skipDecoder) continue;
+      const uint32_t rowOff = inDecoder ? ced[c].localStart : 0u;
+      const uint32_t activeRows = rowOff ? ced[c].replayRows : chunks[c].rows;
+      groupRowOffsets[c] = totalActiveRows;
+      totalActiveRows += activeRows;
+      ++activeChunks;
+    }
+    const bool useGroupedMoe = !streams && geometry_.groupedMoePrefill && activeChunks > 1 &&
+                               totalActiveRows > kPrefillRows && totalActiveRows <= prefillChunks_ * kPrefillRows;
     for (uint32_t c = 0; c < chunks.size(); ++c) {
       if (inDecoder && ced[c].skipDecoder) continue;
       const QwenTargetPrefillChunk &chunk = chunks[c];
@@ -794,7 +848,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
           }
       const metal::MetalBuffer normView =
           rowOff ? fromRow(chunk.buffers.normalized, rowOff, hidden, 2) : chunk.buffers.normalized;
-      const bool skipComp = index == decoderStart && rowOff > 0;
+      const bool skipComp = index == decoderStart && anyCedCompress;
       addAttention(graph, s, chunk.buffers.linearScratch, false, index,
                    inDecoder ? decoderSequences[c] : sequences[c], activeRows, normView,
                    index ? s.ffnMixes : firstMixes_, kvLayers, rowOff, skipComp);
@@ -808,13 +862,41 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
                                            s.mixChunks, ffnMixView, mhc_, activeRows);
       ops::ManifoldHyperConnection::addPreNorm(graph, streamsView, attnMixView, layer.ffnNorm.buffer, normView, mhc_,
                                                activeRows);
-      ops::MoE::addRouting(graph, inDecoder ? decoderFfn[c] : ffn[c], layer.ffn,
-                           inDecoder ? decoderPlans[c] : plans[c]);
+      if (useGroupedMoe) {
+        ops::RowCopy::add(graph, normView, {0, hidden, 0}, groupedMoeInput_, {groupRowOffsets[c], hidden, 0},
+                          activeRows, hidden);
+      } else {
+        ops::MoE::addRouting(graph, inDecoder ? decoderFfn[c] : ffn[c], layer.ffn,
+                             inDecoder ? decoderPlans[c] : plans[c]);
+      }
+    }
+    if (useGroupedMoe) {
+      // 跨分块合并 MoE 路径：单次路由与专家前向处理全部活跃行（最高 8192 行），零拷贝按切片回写各分块流形残差。
+      const ops::MoePlan groupedPlan = operators_.groupedMoe(moeShape_, geometry_.moeRouterFormat, totalActiveRows);
+      const ops::MoeBuffers groupedFfn{.input = groupedMoeInput_,
+                                       .residual = zeros_,
+                                       .output = groupedMoeOutput_,
+                                       .scratch = groupedMoeScratch_};
+      ops::MoE::addRouting(graph, groupedFfn, layer.ffn, groupedPlan);
+      ops::MoE::addRouted(graph, groupedFfn, layer.ffn, groupedPlan);
+      for (uint32_t c = 0; c < chunks.size(); ++c) {
+        if (inDecoder && ced[c].skipDecoder) continue;
+        const Scratch &s = prefill_[c];
+        const uint32_t rowOff = inDecoder ? ced[c].localStart : 0u;
+        const uint32_t activeRows = rowOff ? ced[c].replayRows : chunks[c].rows;
+        const metal::MetalBuffer streamsView =
+            rowOff ? rowsOf<float>(s.streams, rowOff, activeRows, MHC_STREAMS * hidden) : s.streams;
+        const metal::MetalBuffer ffnOutView =
+            rowsOf<uint16_t>(groupedMoeOutput_, groupRowOffsets[c], activeRows, hidden);
+        const metal::MetalBuffer ffnMixView =
+            rowOff ? rowsOf<float>(s.ffnMixes, rowOff, activeRows, MHC_MIXES) : s.ffnMixes;
+        ops::ManifoldHyperConnection::addPost(graph, streamsView, ffnOutView, ffnMixView, mhc_, activeRows);
+      }
+      continue;
     }
     // A streamed block's load of the union of the chunks' experts, the first
     // chunk's passes over those resident before it running beside it, each
     // later chunk's after the chunk before it's (QwenTarget::addPrefillLayers).
-    const bool streams = layer.ffn.stream != nullptr;
     uint32_t firstActive = UINT32_MAX;
     for (uint32_t c = 0; c < chunks.size(); ++c)
       if (!inDecoder || !ced[c].skipDecoder) {
@@ -1076,11 +1158,15 @@ std::unique_ptr<QwenTarget> makeQwenTarget(const DeepSeek41Weights &weights, con
   return std::make_unique<DeepSeek41Target>(weights, geometry, backend, operators, prefillChunks);
 }
 
-QwenTargetScratchBytes qwenTargetScratchBytes(const DeepSeek41Layout &layout, const QwenTargetGeometry &,
+// 功能：汇总 DeepSeek-V4.1 目标模型预填充与解码自持暂存字节数（透传跨分块合并 MoE 与 INT8 专家标志）。
+// 参数：layout 模型结构；geometry 目标几何配置；prefillChunks 预填充分块数；tableRowBytes Engram 单行字节数。
+// 返回值：预填充与解码各自的暂存区字节数。
+QwenTargetScratchBytes qwenTargetScratchBytes(const DeepSeek41Layout &layout, const QwenTargetGeometry &geometry,
                                               uint32_t prefillChunks, uint64_t tableRowBytes) {
   const DeepSeek41Dimensions &d = layout.deepseek;
   return DeepSeek41Target::scratchBytes(layout, {layout.hiddenSize, d.sinkhornIterations, d.hcEpsilon, d.normEpsilon},
-                                        prefillChunks, tableRowBytes);
+                                        prefillChunks, tableRowBytes, geometry.groupedMoePrefill,
+                                        geometry.moeInt8Experts);
 }
 
 // A step stages the Engram rows of its rows, every Engram layer's at once

@@ -2195,6 +2195,26 @@ struct Runtime::Impl {
     SpilledKvReads reads;
     static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads,
                                               {0, geometry.target.layers}, nullptr));
+    // 若开启常驻跨分块合并 MoE（如 DeepSeek-V4.1 8192 行），在预热阶段同步预编译合并大瓦片管线，保证服务期零管线编译。
+    if (geometry.target.groupedMoePrefill && rows == kPrefillRows && geometry.prefillChunks > 1 &&
+        context >= geometry.prefillChunks * rows) {
+      std::vector<QwenTargetPrefillSequence> groupSeqs;
+      std::vector<QwenTargetPrefillChunk> groupChunks;
+      groupSeqs.reserve(geometry.prefillChunks);
+      groupChunks.reserve(geometry.prefillChunks);
+      const uint32_t groupBase = context - geometry.prefillChunks * rows;
+      for (uint32_t c = 0; c < geometry.prefillChunks; ++c) {
+        const uint32_t pos = groupBase + c * rows;
+        QwenTargetPrefillSequence seq = sequence;
+        seq.tokens = std::span(tokens).subspan(pos, rows);
+        seq.chunk = chunkParams(pos, rows, pages);
+        groupSeqs.push_back(std::move(seq));
+      }
+      for (uint32_t c = 0; c < geometry.prefillChunks; ++c)
+        groupChunks.push_back({prefillBuffers(*prefillArena, c), std::span(&groupSeqs[c], 1), rows, nullptr});
+      // 传入 {1, 2} 跳过 begins 阶段的 Engram 主机预取，仅构建并预编译跨块合并 MoE 的全部 Metal 管线。
+      static_cast<void>(targetModel->addPrefill(graph, groupChunks, kvPages, reads, {1, std::min<uint32_t>(2, geometry.target.layers)}, nullptr));
+    }
     backend.preparePipelines(graph.dispatches());
   }
 
