@@ -10,10 +10,15 @@
 
 namespace splash::model {
 
+// 功能：从草稿 GGUF 文件读取 DSpark 布局（兼容 llama.cpp 的 dflash 与 ds4 的 deepseek41-dspark 架构）。
+// 参数：file 草稿 GGUF 文件；target 对应的 DeepSeek-V4.1 目标模型布局。
+// 返回值：完整校验后的 DSparkLayout 配置。
 DSparkLayout readDSparkLayout(const GgufFile &file, const DeepSeek41Layout &target) {
   const GgufMetadata &metadata = file.metadata();
-  if (metadata.architecture() != "dflash")
-    throw GgufError("GGUF architecture is " + metadata.architecture() + ", but a DSpark draft's is dflash");
+  const std::string arch = metadata.architecture();
+  const bool ds4 = arch == "deepseek41-dspark";
+  if (!ds4 && arch != "dflash")
+    throw GgufError("GGUF architecture is " + arch + ", but a DSpark draft's is dflash or deepseek41-dspark");
   const auto value = [&](const std::string &key) {
     const std::optional<uint64_t> found = metadata.unsignedValue(key);
     if (!found) throw GgufError("a DSpark GGUF states no " + key);
@@ -22,12 +27,22 @@ DSparkLayout readDSparkLayout(const GgufFile &file, const DeepSeek41Layout &targ
   DSparkLayout layout;
   DeepSeek41Layout &layers = layout.layers;
   layers = target;
-  layers.layers = static_cast<uint32_t>(value("dflash.block_count"));
-  layers.experts = static_cast<uint32_t>(value("dflash.expert_count"));
-  layers.expertsPerToken = static_cast<uint32_t>(value("dflash.expert_used_count"));
-  layers.expertIntermediateSize = static_cast<uint32_t>(value("dflash.expert_feed_forward_length"));
-  if (const std::optional<double> base = metadata.floatValue("dflash.rope.freq_base"))
-    layers.rotaryTheta = static_cast<float>(*base);
+  if (ds4) {
+    if (metadata.stringValue("dspark.target_architecture") != "deepseek41")
+      throw GgufError("a ds4 DSpark GGUF's target_architecture is not deepseek41");
+    uint32_t blockCount = 0;
+    while (file.find("mtp." + std::to_string(blockCount) + ".attn_norm.weight")) ++blockCount;
+    layers.layers = blockCount;
+    layers.experts = static_cast<uint32_t>(value("dspark.n_routed_experts"));
+    layers.expertsPerToken = static_cast<uint32_t>(value("dspark.num_experts_per_tok"));
+  } else {
+    layers.layers = static_cast<uint32_t>(value("dflash.block_count"));
+    layers.experts = static_cast<uint32_t>(value("dflash.expert_count"));
+    layers.expertsPerToken = static_cast<uint32_t>(value("dflash.expert_used_count"));
+    layers.expertIntermediateSize = static_cast<uint32_t>(value("dflash.expert_feed_forward_length"));
+    if (const std::optional<double> base = metadata.floatValue("dflash.rope.freq_base"))
+      layers.rotaryTheta = static_cast<float>(*base);
+  }
   if (!layers.layers || layers.layers >= 64) throw GgufError("a DSpark GGUF's block_count is out of range");
   const uint64_t every = (uint64_t{1} << layers.layers) - 1;
   layers.slidingLayers = every;
@@ -35,12 +50,16 @@ DSparkLayout readDSparkLayout(const GgufFile &file, const DeepSeek41Layout &targ
   d.compressedLayers = d.pairedLayers = d.compressorLayers = d.indexerLayers = d.engramLayers = 0;
   requireDeepSeek41Layout(layers);
 
-  layout.blockSize = static_cast<uint32_t>(value("dflash.block_size"));
-  layout.noiseToken = static_cast<uint32_t>(value("tokenizer.ggml.mask_token_id"));
-  const GgufTensor *markov = file.find("markov_w1.weight");
-  if (!markov) throw GgufError("a DSpark GGUF holds no markov_w1.weight");
+  layout.blockSize = static_cast<uint32_t>(value(ds4 ? "dspark.block_size" : "dflash.block_size"));
+  layout.noiseToken = static_cast<uint32_t>(value(ds4 ? "dspark.noise_token_id" : "tokenizer.ggml.mask_token_id"));
+  const std::string markovName =
+      ds4 ? "mtp." + std::to_string(layers.layers - 1) + ".markov_head.markov_w1.weight" : "markov_w1.weight";
+  const GgufTensor *markov = file.find(markovName);
+  if (!markov) throw GgufError("a DSpark GGUF holds no " + markovName);
   layout.markovRank = static_cast<uint32_t>(markov->columns());
-  const auto targets = file.numericArray("dflash.target_layers");
+  if (ds4 && value("dspark.markov_rank") != layout.markovRank)
+    throw GgufError("a ds4 DSpark GGUF's markov_rank does not match " + markovName);
+  const auto targets = file.numericArray(ds4 ? "dspark.target_layer_ids" : "dflash.target_layers");
   if (!targets || targets->empty() || targets->size() > layout.targetLayerValues.size())
     throw GgufError("a DSpark GGUF's target_layers are out of range");
   for (const double layer : *targets) {

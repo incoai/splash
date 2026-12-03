@@ -1384,6 +1384,48 @@ void engramHashTest() {
   check(same, "Engram hash: each token's 48 rows the reference's, from the sequence's start on");
 }
 
+// 功能：穷举校验 ds4 E4M3+E8M0 264 字节 Engram 查表核函数的全部 256*256 (scale, code) 编码对，确认与 ds4_engram.c 位级一致。
+// 参数：backend 已初始化的 Metal 后端。
+// 返回值：无（通过 check() 汇报结果）。
+void engramGatherE4m3Test(MetalBackend &backend) {
+  constexpr uint32_t kDim = 256, kRowBytes = 264, kTableRows = 256;
+  std::vector<uint8_t> table(kTableRows * kRowBytes, 0);
+  for (uint32_t scale = 0; scale < kTableRows; ++scale) {
+    uint8_t *row = table.data() + size_t(scale) * kRowBytes;
+    for (uint32_t code = 0; code < kDim; ++code) row[code] = static_cast<uint8_t>(code);
+    for (uint32_t g = 0; g < kDim / 32; ++g) row[kDim + g] = static_cast<uint8_t>(scale);
+  }
+  std::vector<uint32_t> indices(kTableRows);
+  for (uint32_t i = 0; i < kTableRows; ++i) indices[i] = kTableRows - 1 - i;
+  MetalBuffer indexBuf = upload(backend, indices);
+  MetalBuffer tableBuf = upload(backend, table);
+  MetalBuffer outBuf = scratch(backend, uint64_t{kTableRows} * kDim * sizeof(uint16_t));
+  CommandGraph graph;
+  ops::Engram::addGatherE4m3(graph, indexBuf, tableBuf, outBuf, kTableRows, kDim, kRowBytes);
+  run(backend, graph);
+  const auto *got = static_cast<const uint16_t *>(outBuf.contents());
+  uint32_t mismatches = 0;
+  for (uint32_t i = 0; i < kTableRows; ++i) {
+    const uint32_t scale = indices[i];
+    for (uint32_t code = 0; code < kDim; ++code) {
+      uint16_t expected = 0;
+      if ((code & 127u) != 127u && scale != 255u) {
+        const uint32_t exp = (code >> 3) & 15u, mant = code & 7u;
+        float val = exp ? std::ldexp(float(8u + mant), int(exp) - 10) : std::ldexp(float(mant), -9);
+        if (code & 128u) val = -val;
+        val = std::ldexp(val, int(scale) - 127);
+        uint32_t bits = 0;
+        std::memcpy(&bits, &val, sizeof(bits));
+        bits = (bits + 0x7FFFu + ((bits >> 16) & 1u)) & 0xFFFF0000u;
+        if ((bits & 0x7F800000u) == 0x7F800000u) continue; // overflow to inf in bf16; skip non-finite
+        expected = static_cast<uint16_t>(bits >> 16);
+      }
+      if (got[size_t(i) * kDim + code] != expected) ++mismatches;
+    }
+  }
+  check(mismatches == 0, "Engram E4M3+E8M0 gather: all finite (scale, code) pairs bit-exact against ds4_engram.c");
+}
+
 void engramGateTest(MetalBackend &backend, uint32_t rows) {
   std::mt19937 rng(53 + rows);
   std::vector<float> streams(size_t(rows) * kWidth);
@@ -1595,6 +1637,7 @@ int main(int argc, const char *argv[]) {
       std::iota(piece.begin(), piece.end(), 65'536u);
       candidateTest(backend, 65'793, 65'793, 8, 2048, 1, piece, 256);
       engramHashTest();
+      engramGatherE4m3Test(backend);
       for (uint32_t rows : {1u, 5u}) engramGateTest(backend, rows);
       // DeepSeek-V4.1-Flash's rotations, at positions up to past a million.
       const std::vector<uint32_t> positions{0, 1, 127, 65535, 65536, 1'048'575};

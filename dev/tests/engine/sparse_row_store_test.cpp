@@ -517,6 +517,44 @@ void readsAnOpenFile(const std::filesystem::path &directory) {
   require(truncated.stats().poisoned, "a truncated file did not poison its store");
 }
 
+// 功能：校验多段非连续偏移稀疏表（模拟 ds4 分层 264 字节 Engram 表中间隔 10048 字节对齐空洞）按逻辑行号准确读取。
+// 参数：无。
+// 返回值：无（出错时通过 require() 抛出异常）。
+void stagesSegmentedTable() {
+  constexpr uint32_t kWidth = 264, kSeg0Rows = 12, kSeg1Rows = 15, kGap = 10048;
+  constexpr uint64_t kOff0 = 128, kOff1 = kOff0 + kSeg0Rows * kWidth + kGap;
+  std::vector<uint8_t> file(kOff1 + kSeg1Rows * kWidth, 0xA5);
+  const auto fillRow = [&](uint64_t off, uint32_t id) {
+    for (uint32_t j = 0; j < kWidth; ++j) file[off + j] = uint8_t((id * 37u + j) & 0xFFu);
+  };
+  for (uint32_t r = 0; r < kSeg0Rows; ++r) fillRow(kOff0 + uint64_t{r} * kWidth, r);
+  for (uint32_t r = 0; r < kSeg1Rows; ++r) fillRow(kOff1 + uint64_t{r} * kWidth, kSeg0Rows + r);
+  SparseRowTable table;
+  table.name = "ds4-engram-segmented";
+  table.rows = kSeg0Rows + kSeg1Rows;
+  table.rowBytes = kWidth;
+  table.offset = kOff0;
+  table.segments = {{kSeg0Rows, kOff0}, {kSeg1Rows, kOff1}};
+  auto readers = std::make_shared<SsdReaders>(2);
+  SparseRowStoreOptions opts{.cacheBytes = SparseRowStore::cacheBytesFor(32, kWidth) +
+                                           SparseRowStore::workingBytes(kWidth, 16, 64),
+                             .readers = readers,
+                             .prefetchRows = 16,
+                             .stageRows = 64};
+  SparseRowStore store(table, std::make_unique<MemoryReader>(file), opts);
+  const std::vector<uint32_t> ids{0, kSeg0Rows - 1, kSeg0Rows, kSeg0Rows + kSeg1Rows - 1, 5, kSeg0Rows + 7};
+  std::vector<uint8_t> staged(ids.size() * kWidth);
+  std::vector<uint32_t> slots(ids.size());
+  const SparseRowStageResult result = store.stage(ids, staged, slots, SparseRowUse::Prefill, false);
+  require(result.uniqueRows == ids.size(), "segmented table unique row count mismatch");
+  for (size_t i = 0; i < ids.size(); ++i) {
+    const uint32_t id = ids[i];
+    const uint8_t *got = staged.data() + uint64_t{slots[i]} * kWidth;
+    for (uint32_t j = 0; j < kWidth; ++j)
+      require(got[j] == uint8_t((id * 37u + j) & 0xFFu), "segmented table row byte mismatch");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -525,6 +563,7 @@ int main() {
     // back already resident, which the footprint would not count again.
     rowBytes = 90;
     commitTakesTheCacheMemory();
+    stagesSegmentedTable();
     for (const uint32_t width : {90u, 170u}) {
       rowBytes = width;
       const splash::test::TemporaryDirectory directory("sparse-row-store");

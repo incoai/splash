@@ -87,3 +87,50 @@ kernel void engram_hash(device const uint *tokens [[buffer(0)]], device const ui
     }
   }
 }
+
+// 功能：以纯整数位运算将 FP8 E4M3FN 码与 E8M0 指数精确解码为 bf16 位模式（规避 Metal 次正规数归零 FTZ，与 ds4_engram.c 全量位级一致）。
+// 参数：code 为 8 位 E4M3FN 编码；scale 为 8 位无符号 E8M0 偏置指数（偏移 127）。
+// 返回值：解码后的 bfloat 值（非有限码或 0xFF 指数返回 0.0）。
+inline bfloat decode_engram_e4m3_e8m0(uchar code, uchar scale) {
+  if ((code & 0x7Fu) == 0x7Fu || scale == 0xFFu) return bfloat(0.0f);
+  const ushort sign = ushort(code & 0x80u) << 8;
+  const uint c_exp = (code >> 3) & 0xFu;
+  const uint c_man = code & 0x7u;
+  if (c_exp == 0u && c_man == 0u) return as_type<bfloat>(sign);
+  int be;
+  uint sig4;
+  if (c_exp != 0u) {
+    be = int(c_exp) + int(scale) - 7;
+    sig4 = 8u | c_man;
+  } else {
+    const uint shift = (c_man >= 4u) ? 1u : (c_man >= 2u) ? 2u : 3u;
+    be = int(scale) - 6 - int(shift);
+    sig4 = c_man << shift;
+  }
+  if (be >= 255) return as_type<bfloat>(ushort(sign | 0x7F80u));
+  if (be >= 1) return as_type<bfloat>(ushort(sign | (uint(be) << 7) | ((sig4 & 7u) << 4)));
+  const uint rshift = uint(1 - be);
+  if (rshift >= 9u) return as_type<bfloat>(sign);
+  const uint full = sig4 << 4;
+  uint q = full >> rshift;
+  const uint rem = full & ((1u << rshift) - 1u);
+  const uint half_bit = 1u << (rshift - 1u);
+  if (rem > half_bit || (rem == half_bit && (q & 1u))) ++q;
+  return as_type<bfloat>(ushort(sign | q));
+}
+
+// 功能：从暂存的 ds4 E4M3+E8M0 264 字节行中按索引查表并解码为 bf16 行输出。
+// 参数：indices 行索引数组 [count]；table 暂存原始字节表；out 解码输出 [count][dim]；p 参数；gid 为 (col, row)。
+// 返回值：无（结果写入 out）。
+kernel void engram_gather_e4m3_e8m0(device const uint *indices [[buffer(0)]],
+                                    device const uchar *table [[buffer(1)]],
+                                    device bfloat *out [[buffer(2)]],
+                                    constant EngramGatherE4m3Params &p [[buffer(3)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+  const uint col = gid.x, row = gid.y;
+  if (row >= p.count || col >= p.dim) return;
+  const ulong src = ulong(indices[row]) * p.row_bytes;
+  const uchar code = table[src + col];
+  const uchar scale = table[src + p.dim + (col >> 5)];
+  out[ulong(row) * p.dim + col] = decode_engram_e4m3_e8m0(code, scale);
+}

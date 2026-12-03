@@ -141,13 +141,16 @@ enum class Conversion : uint8_t {
   Decay,
   DequantizeToFloat32,
   CenteredNorm,
-  TransposeToFloat32
+  TransposeToFloat32,
+  MultiplyFloat32
 };
 // Rows written back to back, each value converted as `conversion` says.
 struct Copy {
   uint64_t destination = 0;
   TensorRows source;
   Conversion conversion = Conversion::None;
+  // 仅用于 Conversion::MultiplyFloat32：逐元素相乘的第二个 F32 源张量（如 ds4 Engram 的 q_norm * k_norm）。
+  std::optional<TensorRows> factor{};
 };
 // Quantized rows repacked into the planes of their format; the rows of the
 // sources in order, then zero rows up to `rows`.
@@ -339,6 +342,10 @@ public:
   void gather(const std::vector<TensorRows> &sources, Conversion conversion = Conversion::None);
   // Rows copied to `destination`, inside a section already laid out.
   void copyAt(uint64_t destination, TensorRows source, Conversion conversion);
+  // 功能：分配一个 F32 段并记录两个同形状 F32 张量的逐元素乘积拷贝（如 engram_q_norm * engram_k_norm）。
+  // 参数：left 左操作数张量行；right 右操作数张量行。
+  // 返回值：无。
+  void copyProduct(TensorRows left, TensorRows right);
   // The descriptor of a tensor of `type`, quantized in `format` (a float or
   // native-rows tensor has neither per-group nor meta bytes).
   void descriptor(uint32_t type, uint64_t rows, uint64_t columns, const QuantFormat &format,

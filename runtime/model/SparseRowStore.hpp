@@ -34,6 +34,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace splash::model {
 
@@ -44,15 +45,35 @@ public:
   using std::runtime_error::runtime_error;
 };
 
+// 稀疏表在源文件中的单个连续段（用于非连续多段表，例如 ds4 布局的分层 Engram 表）。
+struct SparseRowSegment final {
+  uint64_t rows = 0;
+  uint64_t offset = 0; // 该段第 0 行相对文件起始的字节偏移
+};
+
 // Where a table's rows are in its source file.
 struct SparseRowTable final {
   std::string name;
   uint64_t rows = 0;
   uint32_t rowBytes = 0;
   uint64_t offset = 0; // of row 0, from the start of the file
-  // Throws std::invalid_argument for a table without rows, with rows wider
-  // than kSparseRowMaximumBytes, or with row ids that do not fit 32 bits.
+  // 可选的多段偏移描述；为空时退化为单段 [offset, offset + rows * rowBytes)。
+  std::vector<SparseRowSegment> segments = {};
+
+  // 功能：校验稀疏表的行数、行宽及段偏移合法性（不溢出且行号适配 32 位索引）。
+  // 参数：无（使用成员字段）。
+  // 返回值：无；不合法时抛出 std::invalid_argument。
   void validate() const;
+
+  // 功能：计算指定逻辑行号在源文件中的字节偏移。
+  // 参数：id 逻辑行号（须小于 rows）。
+  // 返回值：该行在源文件中的绝对字节偏移。
+  [[nodiscard]] uint64_t rowOffset(uint32_t id) const noexcept;
+
+  // 功能：计算该表所有段在源文件中触及的最大结束偏移（用于边界校验）。
+  // 参数：无。
+  // 返回值：最大结束字节偏移。
+  [[nodiscard]] uint64_t maxEndOffset() const noexcept;
 };
 
 // The widest row a store takes.

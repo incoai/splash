@@ -38,4 +38,20 @@ void Engram::addGate(metal::CommandGraph &graph, metal::MetalBuffer streams, met
             EngramParams{rows, hidden, normEpsilon, 1e-6f}, {rows, 1, 1}, {ENGRAM_THREADS, 1, 1});
 }
 
+// 功能：校验参数并将 ds4 E4M3+E8M0 Engram 查表核函数加入 Metal 计算图。
+// 参数：graph 计算图；indices 槽位索引缓冲；table 原始字节暂存表；output bf16 输出缓冲；
+//      count 行数；dim 每行元素数（须为 32 的倍数）；rowBytes 每行字节数（须等于 dim + dim / 32）。
+// 返回值：无；参数非法时抛出 std::invalid_argument。
+void Engram::addGatherE4m3(metal::CommandGraph &graph, metal::MetalBuffer indices, metal::MetalBuffer table,
+                           metal::MetalBuffer output, uint32_t count, uint32_t dim, uint32_t rowBytes) {
+  if (!count || !dim || (dim % 32u) != 0u || rowBytes != dim + dim / 32u)
+    throw std::invalid_argument("invalid Engram E4M3 gather shape");
+  requireBytes(indices, uint64_t{count} * sizeof(uint32_t), "Engram E4M3 gather indices");
+  requireBytes(output, uint64_t{count} * dim * sizeof(uint16_t), "Engram E4M3 gather output");
+  const uint32_t threadsX = std::min<uint32_t>(dim, 256u);
+  const uint32_t groupsX = (dim + threadsX - 1u) / threadsX;
+  graph.add("engram_gather_e4m3_e8m0", {std::move(indices), std::move(table), std::move(output)},
+            EngramGatherE4m3Params{count, dim, rowBytes, 0u}, {groupsX, count, 1}, {threadsX, 1, 1});
+}
+
 } // namespace splash::ops

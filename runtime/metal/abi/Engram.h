@@ -45,3 +45,13 @@ struct EngramHashParams {
 };
 
 static_assert(sizeof(EngramHashParams) == 40, "Engram hash parameters are 40 bytes on both sides");
+
+// ds4 单文件 GGUF 的 E4M3+E8M0 分组编码 Engram 查表参数（每行 256 字节 E4M3 码 + 8 字节 E8M0 指数，共 264 字节）。
+struct EngramGatherE4m3Params {
+  uint32_t count;     // 本次需解码的输出行数
+  uint32_t dim;       // 每行有效维度（须为 32 的倍数，如 256）
+  uint32_t row_bytes; // 每行原始字节数（dim + dim / 32，如 264）
+  uint32_t pad;
+};
+
+static_assert(sizeof(EngramGatherE4m3Params) == 16, "Engram gather parameters are 16 bytes on both sides");

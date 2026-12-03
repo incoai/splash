@@ -304,8 +304,13 @@ void DeepSeek41Target::addEngram(metal::CommandGraph &graph, const Scratch &s, c
   const uint32_t tile = decode ? rows : kLayerTile;
   for (uint32_t begin = 0; begin < rows; begin += tile) {
     const uint32_t n = std::min(tile, rows - begin);
-    ops::Embedding::add(graph, rowsOf<uint32_t>(s.engramSlots, table * rows + begin, n, perToken), stagedRows,
-                        s.engramRows, n * perToken);
+    const metal::MetalBuffer slots = rowsOf<uint32_t>(s.engramSlots, table * rows + begin, n, perToken);
+    if (weights_.engramE4m3) {
+      ops::Engram::addGatherE4m3(graph, slots, s.engramStaging, s.engramRows, n * perToken, d_.engramHeadDimension,
+                                 weights_.streamedTable->table().rowBytes);
+    } else {
+      ops::Embedding::add(graph, slots, stagedRows, s.engramRows, n * perToken);
+    }
     project(graph, s.engramRows, layer.engram->kv, s.engramKv, n, linear);
     ops::Engram::addGate(graph, rowsOf<float>(s.streams, begin, n, MHC_STREAMS * hidden), s.engramKv,
                          engramGates_[table], hidden, d_.normEpsilon, n);

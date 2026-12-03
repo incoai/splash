@@ -225,6 +225,32 @@ def derived_files(target, vision=None):
     return {"config.json": models.json_bytes(config), **tokenizer_files(metadata)}
 
 
+def is_ds4_deepseek41(metadata, arch=None):
+    """判断 GGUF 元数据是否为 ds4 单文件布局的 DeepSeek-V4.1（包含 engram.encoding 键）。
+    参数：metadata 为已解析的 Metadata；arch 为可选架构名。
+    返回值：为 ds4 单文件布局返回 True，否则返回 False。"""
+    if arch is None:
+        arch = metadata.values.get("general.architecture")
+    return arch == "deepseek41" and f"{arch}.engram.encoding" in metadata.values
+
+
+def _ds4_added_token_types(tokens, types):
+    """为 ds4 布局 DeepSeek-V4.1 补齐 128000..129279 扩展词元类型（原转换器均写为 NORMAL_TOKEN）。
+    参数：tokens 词表字符串列表；types 原始 token_type 列表。
+    返回值：补齐后的 token_type 列表副本（不修改入参）。"""
+    if len(tokens) != 129280 or any(t != NORMAL_TOKEN for t in types[128000:]):
+        return types
+    updated = list(types)
+    user_defined = (set(range(128800, 128846)) - {128803, 128804}) | set(
+        range(129264, 129271)
+    )
+    for index in range(128000, len(tokens)):
+        updated[index] = (
+            USER_DEFINED_TOKEN if index in user_defined else CONTROL_TOKEN
+        )
+    return updated
+
+
 def tokenizer_files(metadata):
     from tokenizers import (
         AddedToken,
@@ -237,6 +263,7 @@ def tokenizer_files(metadata):
     )
     from tokenizers import models as token_models
 
+    ds4_deepseek = is_ds4_deepseek41(metadata)
     if (
         metadata.require("tokenizer.ggml.model", str) != "gpt2"
         or (
@@ -266,6 +293,8 @@ def tokenizer_files(metadata):
         )
     ):
         raise ModelError("invalid or unsupported GGUF tokenizer vocabulary")
+    if ds4_deepseek:
+        types = _ds4_added_token_types(tokens, types)
     if not set(pre_tokenizers.ByteLevel.alphabet()) <= set(tokens):
         raise ModelError("GGUF byte-level tokenizer is missing byte tokens")
     pairs = []
@@ -275,7 +304,10 @@ def tokenizer_files(metadata):
         pairs.append(tuple(parts))
     for key in ("tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"):
         if metadata.values.get(key, False) is not False:
-            raise ModelError("GGUF automatic BOS/EOS insertion is unsupported: " + key)
+            if not (ds4_deepseek and key == "tokenizer.ggml.add_bos_token"):
+                raise ModelError(
+                    "GGUF automatic BOS/EOS insertion is unsupported: " + key
+                )
     try:
         backend = Tokenizer(
             token_models.BPE(
@@ -325,14 +357,21 @@ def tokenizer_files(metadata):
             raise ModelError("invalid GGUF special token: " + key)
         return tokens[index]
 
-    template = metadata.require("tokenizer.chat_template", str)
+    if ds4_deepseek and "tokenizer.chat_template" not in metadata.values:
+        template = Path(__file__).with_name("deepseek41.jinja").read_text(
+            encoding="utf-8"
+        )
+    else:
+        template = metadata.require("tokenizer.chat_template", str)
     if not template.strip():
         raise ModelError("GGUF chat template is empty")
+    arch = text_architecture(metadata)
+    max_length_key = (
+        arch + ".max_position_embeddings" if ds4_deepseek else arch + ".context_length"
+    )
     config = {
         "tokenizer_class": "TokenizersBackend",
-        "model_max_length": metadata.positive(
-            text_architecture(metadata) + ".context_length"
-        ),
+        "model_max_length": metadata.positive(max_length_key),
         "clean_up_tokenization_spaces": False,
         "bos_token": special_token("bos", optional=True),
         "eos_token": special_token("eos"),
@@ -383,6 +422,28 @@ def model_config(metadata, vision=None):
     Flint's flat."""
     arch = text_architecture(metadata)
     architecture = ARCHITECTURES[arch]
+    if is_ds4_deepseek41(metadata, arch):
+        text = {
+            "hidden_size": metadata.positive(arch + ".hidden_size"),
+            "max_position_embeddings": metadata.positive(
+                arch + ".max_position_embeddings"
+            ),
+            "num_attention_heads": metadata.positive(arch + ".num_attention_heads"),
+            "num_key_value_heads": metadata.positive(arch + ".num_key_value_heads"),
+            "head_dim": metadata.positive(arch + ".head_dim"),
+            "num_experts": metadata.positive(arch + ".n_routed_experts"),
+            "num_hidden_layers": metadata.positive(arch + ".num_hidden_layers"),
+            "model_type": architecture.model_type,
+            "vocab_size": len(metadata.require("tokenizer.ggml.tokens", list)),
+        }
+        text.update(deepseek41_ds4_text_config(metadata, arch))
+        config = {
+            "model_type": architecture.model_type.removesuffix("_text"),
+            "text_config": text,
+        }
+        if vision is not None:
+            config["vision_config"] = vision_config(vision)
+        return config
     fields = {
         "hidden_size": "embedding_length",
         "max_position_embeddings": "context_length",
@@ -708,6 +769,119 @@ def inkling_vision_config(vision):
         layer_norm_eps=real(vision, "clip.vision.attention.layer_norm_epsilon"),
     )
     return result
+
+
+def deepseek41_ds4_text_config(metadata, arch):
+    """将 ds4 单文件布局 DeepSeek-V4.1 的 GGUF 元数据映射为 Splash 统一 text_config。
+    参数：metadata 为已解析的 Metadata；arch 为架构名（deepseek41）。
+    返回值：与标准 DeepSeek-V4.1 config.json text_config 字段一致的字典。"""
+    layers = metadata.positive(f"{arch}.num_hidden_layers")
+
+    def as_float(key):
+        value = metadata.values.get(f"{arch}.{key}")
+        if type(value) is int:
+            return float(value)
+        if type(value) is float:
+            return value
+        raise ModelError(f"missing or invalid GGUF metadata: {arch}.{key}")
+
+    def as_pos_int(key):
+        value = metadata.values.get(f"{arch}.{key}")
+        if type(value) is int and value > 0:
+            return value
+        if type(value) is float and value > 0 and value == math.floor(value):
+            return int(value)
+        raise ModelError(f"missing or invalid GGUF metadata: {arch}.{key}")
+
+    def nonneg_int(key):
+        value = metadata.require(f"{arch}.{key}", int)
+        if value < 0:
+            raise ModelError(f"invalid GGUF metadata: {arch}.{key}")
+        return value
+
+    def int_list(key, *, expected_len=None, positive=False):
+        values = metadata.values.get(f"{arch}.{key}")
+        if (
+            type(values) is not list
+            or not values
+            or (expected_len is not None and len(values) != expected_len)
+            or any(type(v) is not int or (positive and v <= 0) for v in values)
+        ):
+            raise ModelError(f"missing or invalid GGUF metadata: {arch}.{key}")
+        return values
+
+    def ds4_layer_ids(key):
+        values = int_list(key)
+        if any(not 0 <= v < layers for v in values) or values != sorted(set(values)):
+            raise ModelError(f"missing or invalid GGUF metadata: {arch}.{key}")
+        return values
+
+    if metadata.require(f"{arch}.engram.encoding", str) != "e4m3_e8m0_32_row264":
+        raise ModelError(f"unsupported ds4 Engram encoding in {arch}")
+    if metadata.require(f"{arch}.scoring_func", str) != "sqrtsoftplus":
+        raise ModelError(f"unsupported GGUF expert gating function in {arch}")
+    engram_layers = ds4_layer_ids("engram.layer_ids")
+    engram_layer_rows = int_list(
+        "engram.rows", expected_len=len(engram_layers), positive=True
+    )
+    engram_ngram = 4
+    engram_heads = 8
+    engram_head_dim = 256
+    heads_per_layer = (engram_ngram - 1) * engram_heads
+    primes = int_list(
+        "engram.primes",
+        expected_len=len(engram_layers) * heads_per_layer,
+        positive=True,
+    )
+    for i, expected in enumerate(engram_layer_rows):
+        if sum(primes[i * heads_per_layer : (i + 1) * heads_per_layer]) != expected:
+            raise ModelError(f"invalid GGUF metadata: {arch}.engram.primes")
+    return {
+        "moe_intermediate_size": metadata.positive(arch + ".moe_intermediate_size"),
+        "qk_rope_head_dim": metadata.positive(arch + ".qk_rope_head_dim"),
+        "q_lora_rank": metadata.positive(arch + ".q_lora_rank"),
+        "o_lora_rank": metadata.positive(arch + ".o_lora_rank"),
+        "o_groups": metadata.positive(arch + ".o_groups"),
+        "swiglu_limit": as_float("swiglu_limit"),
+        "rms_norm_eps": as_float("rms_norm_eps"),
+        "rope_theta": as_float("rope_theta"),
+        "rope_scaling": {
+            "rope_type": "yarn",
+            "factor": as_float("rope_scaling.factor"),
+            "beta_fast": as_float("rope_scaling.beta_fast"),
+            "beta_slow": as_float("rope_scaling.beta_slow"),
+            "original_max_position_embeddings": as_pos_int(
+                "rope_scaling.original_max_position_embeddings"
+            ),
+        },
+        "n_routed_experts": metadata.positive(arch + ".n_routed_experts"),
+        "n_shared_experts": metadata.positive(arch + ".n_shared_experts"),
+        "num_experts_per_tok": metadata.positive(arch + ".num_experts_per_tok"),
+        "scoring_func": "sqrtsoftplus",
+        "norm_topk_prob": metadata.require(arch + ".norm_topk_prob", bool),
+        "routed_scaling_factor": as_float("routed_scaling_factor"),
+        "sliding_window": metadata.positive(arch + ".sliding_window"),
+        "compress_ratios": int_list("compress_ratios", expected_len=layers),
+        "compress_rope_theta": as_float("compress_rope_theta"),
+        "kv_source_layer_ids": ds4_layer_ids("kv_source_layer_ids"),
+        "index_source_layer_ids": ds4_layer_ids("index_source_layer_ids"),
+        "index_n_heads": metadata.positive(arch + ".index_n_heads"),
+        "index_head_dim": metadata.positive(arch + ".index_head_dim"),
+        "index_topk": metadata.positive(arch + ".index_topk"),
+        "candidate_source_layer_id": nonneg_int("candidate_source_layer_id"),
+        "candidate_topk_blocks": metadata.positive(arch + ".candidate_topk_blocks"),
+        "candidate_block_size": metadata.positive(arch + ".candidate_block_size"),
+        "hc_mult": metadata.positive(arch + ".hc_mult"),
+        "hc_sinkhorn_iters": metadata.positive(arch + ".hc_sinkhorn_iters"),
+        "hc_eps": as_float("hc_eps"),
+        "engram_layer_ids": engram_layers,
+        "engram_num_embeddings": engram_layer_rows,
+        "engram_max_ngram_size": engram_ngram,
+        "engram_n_heads": engram_heads,
+        "engram_head_dim": engram_head_dim,
+        "engram_pad_token_id": nonneg_int("engram.pad_id"),
+        "eos_token_id": metadata.require("tokenizer.ggml.eos_token_id", int),
+    }
 
 
 def deepseek41_text_config(metadata, arch):

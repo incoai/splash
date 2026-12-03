@@ -499,6 +499,20 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
           writeGdnDecay(staging.data(), count * width / (bfloat16 ? 2 : 4), bfloat16, to);
           break;
         }
+        case gguf::Conversion::MultiplyFloat32: {
+          if (!copy.factor) throw GgufError("missing factor tensor for MultiplyFloat32: " + rows.name);
+          std::vector<uint8_t> rhs(count * width);
+          readRows(*copy.factor, first, count, column, width, rhs.data());
+          const uint64_t values = count * width / sizeof(float);
+          for (uint64_t i = 0; i < values; ++i) {
+            float a = 0.0F, b = 0.0F;
+            std::memcpy(&a, staging.data() + 4 * i, 4);
+            std::memcpy(&b, rhs.data() + 4 * i, 4);
+            const float product = a * b;
+            std::memcpy(to + 4 * i, &product, 4);
+          }
+          break;
+        }
         case gguf::Conversion::DequantizeToFloat32: // decoded on the GPU (addDecodedChunks)
         case gguf::Conversion::TransposeToFloat32:  // one task of its own (above)
         case gguf::Conversion::None: break;

@@ -30,6 +30,13 @@ struct Engram final {
   static void addHash(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer prior,
                       metal::MetalBuffer tokenMap, metal::MetalBuffer multipliers, metal::MetalBuffer primes,
                       metal::MetalBuffer offsets, metal::MetalBuffer rows, const EngramHashParams &params);
+
+  // 功能：向计算图追加 ds4 E4M3+E8M0（每行 dim + dim/32 字节）Engram 暂存表查表与 bf16 解码算子。
+  // 参数：graph 计算图；indices 行槽索引 [count]；table 暂存原始行缓冲；output 输出 bf16 缓冲 [count][dim]；
+  //      count 行数；dim 行维度（须为 32 的倍数）；rowBytes 每行原始字节数（dim + dim / 32）。
+  // 返回值：无。
+  static void addGatherE4m3(metal::CommandGraph &graph, metal::MetalBuffer indices, metal::MetalBuffer table,
+                            metal::MetalBuffer output, uint32_t count, uint32_t dim, uint32_t rowBytes);
 };
 
 } // namespace splash::ops

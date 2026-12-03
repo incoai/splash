@@ -113,7 +113,11 @@ def _prepare(target, draft, mmproj, language_only, models_root):
             f"{mmproj} is a vision projector, which a model that serves text "
             "only (language_only) does not load"
         )
-    if draft and draft != models.NO_DRAFT and not draft.is_dir():
+    if (
+        draft
+        and draft != models.NO_DRAFT
+        and not (draft.is_dir() or (draft.is_file() and draft.name.endswith(".gguf")))
+    ):
         raise ModelError(
             f"draft {draft} is not a directory: a DFlash2 draft is the "
             "directory of its config.json and safetensors weights"
@@ -337,6 +341,13 @@ def _draft(family, draft):
     if draft == models.NO_DRAFT or (not draft and family.draft_repo is None):
         return upstream.NO_DRAFT
     if draft:
+        if draft.is_file():
+            if not family.dspark:
+                raise ModelError(
+                    f"draft {draft} is not a directory: a DFlash2 draft is the "
+                    "directory of its config.json and safetensors weights"
+                )
+            return hub.Repository.local_files(str(draft), {draft.name: draft})
         return hub.Repository.local_directory(draft)
     try:
         return hub.Repository.resolve(

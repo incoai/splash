@@ -141,8 +141,37 @@ void requireDeepSeek41Layout(const DeepSeek41Layout &layout) {
     throw WeightStoreError("DeepSeek-V4.1 layout is inconsistent");
 }
 
+// 功能：解析目标 GGUF 中的 Engram 查表位置与编码（兼容 llama.cpp 合并 IQ4_NL 表及 ds4 分层 E4M3+E8M0 表）。
+// 参数：target 目标 GGUF 文件；layout DeepSeek-V4.1 布局配置。
+// 返回值：包含多段偏移与行字节数的 DeepSeek41EngramTables 结构。
 DeepSeek41EngramTables deepSeek41EngramTables(const GgufFile &target, const DeepSeek41Layout &layout) {
   const DeepSeek41Dimensions &d = layout.deepseek;
+  if (const std::optional<std::string> encoding = target.metadata().stringValue("deepseek41.engram.encoding")) {
+    if (*encoding != "e4m3_e8m0_32_row264" || (d.engramHeadDimension % 32u) != 0u)
+      throw WeightStoreError("unsupported ds4 Engram encoding: " + *encoding);
+    const uint32_t rowBytes = d.engramHeadDimension + d.engramHeadDimension / 32u;
+    DeepSeek41EngramTables result{.table = {.name = "engram", .rowBytes = rowBytes}, .format = 0, .e4m3 = true};
+    uint64_t totalRows = 0;
+    bool first = true;
+    for (uint32_t layer = 0; layer < layout.layers; ++layer) {
+      if (!DeepSeek41Dimensions::has(d.engramLayers, layer)) continue;
+      const GgufTensor &table = target.require("blk." + std::to_string(layer) + ".engram_embd.weight");
+      if (table.type != ggml::kI8 || table.columns() != rowBytes || table.bytes != table.rows() * rowBytes)
+        throw WeightStoreError("the ds4 Engram table is not I8 rows of " + std::to_string(rowBytes) + " bytes");
+      if (first) {
+        result.file = table.file;
+        result.table.offset = target.source(table.file).dataOffset() + table.offset;
+        first = false;
+      } else if (table.file != result.file) {
+        throw WeightStoreError("ds4 Engram tables must reside in the same GGUF file");
+      }
+      result.table.segments.push_back({table.rows(), target.source(table.file).dataOffset() + table.offset});
+      totalRows += table.rows();
+    }
+    result.table.rows = totalRows;
+    result.table.validate();
+    return result;
+  }
   DeepSeek41EngramTables result{.table = {.name = "engram", .rowBytes = d.engramHeadDimension / 32 * 18},
                                 .format = GGUF_FMT_IQ4NL};
   const GgufTensor &table = target.require("per_layer_token_embd.weight");
@@ -162,6 +191,9 @@ uint64_t deepSeek41EngramHashBytes(const DeepSeek41Layout &layout) {
   return uint64_t{layout.vocabularySize} * sizeof(int32_t) + engrams * (d.engramNgram + 2 * hashes) * sizeof(int64_t);
 }
 
+// 功能：从 GGUF 元数据读取 Engram 哈希表（词表映射、乘数、素数与段内偏移）并上传至 Metal 共享缓冲。
+// 参数：backend Metal 后端；target 目标 GGUF；tableRows Engram 总行数；weights 待填充的权重结构。
+// 返回值：无；元数据缺失或越界时抛出 GgufError / WeightStoreError。
 void readDeepSeek41EngramHash(metal::MetalBackend &backend, const GgufFile &target, uint64_t tableRows,
                               DeepSeek41Weights &weights) {
   // Whole numbers below 2^53, which the metadata's doubles hold exactly.
@@ -181,21 +213,44 @@ void readDeepSeek41EngramHash(metal::MetalBackend &backend, const GgufFile &targ
     }
     return whole;
   };
+  const bool ds4 = target.metadata().stringValue("deepseek41.engram.encoding").has_value();
   const std::vector<uint64_t> tokens = array("engram.token_map", weights.layout.vocabularySize, INT32_MAX);
-  const std::vector<uint64_t> multipliers = array("ple.layer_multipliers", engrams * d.engramNgram, kWholeLimit);
-  const std::vector<uint64_t> primes = array("ple.head_vocab_sizes", engrams * hashes, double(tableRows) + 1);
-  const std::vector<uint64_t> offsets = array("ple.head_offsets", engrams * hashes, double(tableRows));
+  const std::vector<uint64_t> multipliers =
+      array(ds4 ? "engram.multipliers" : "ple.layer_multipliers", engrams * d.engramNgram, kWholeLimit);
+  const std::vector<uint64_t> primes =
+      array(ds4 ? "engram.primes" : "ple.head_vocab_sizes", engrams * hashes, double(tableRows) + 1);
   std::vector<uint64_t> relative;
+  relative.reserve(engrams * hashes);
   weights.engramFirstRows.clear();
-  for (uint32_t table = 0; table < engrams; ++table) {
-    // The offsets count from the tables' first row; the hash counts each
-    // Engram layer's from its own, where its first head's rows start.
-    const uint64_t first = offsets[table * hashes];
-    weights.engramFirstRows.push_back(static_cast<uint32_t>(first));
-    for (uint64_t head = table * hashes; head < (table + 1) * hashes; ++head) {
-      if (offsets[head] < first || !primes[head] || offsets[head] + primes[head] > tableRows)
-        throw WeightStoreError("an Engram head's rows lie outside the Engram's tables");
-      relative.push_back(offsets[head] - first);
+  if (ds4) {
+    const std::vector<uint64_t> layerRows = array("engram.rows", engrams, double(tableRows) + 1);
+    uint64_t base = 0;
+    for (uint32_t table = 0; table < engrams; ++table) {
+      weights.engramFirstRows.push_back(static_cast<uint32_t>(base));
+      uint64_t cursor = 0;
+      for (uint64_t head = table * hashes; head < (table + 1) * hashes; ++head) {
+        if (!primes[head] || cursor > layerRows[table] || primes[head] > layerRows[table] - cursor)
+          throw WeightStoreError("a ds4 Engram head's rows lie outside its layer table");
+        relative.push_back(cursor);
+        cursor += primes[head];
+      }
+      if (cursor != layerRows[table] || base > tableRows || layerRows[table] > tableRows - base)
+        throw WeightStoreError("ds4 Engram layer rows do not match sum of primes");
+      base += layerRows[table];
+    }
+    if (base != tableRows) throw WeightStoreError("ds4 Engram total rows do not match table rows");
+  } else {
+    const std::vector<uint64_t> offsets = array("ple.head_offsets", engrams * hashes, double(tableRows));
+    for (uint32_t table = 0; table < engrams; ++table) {
+      // The offsets count from the tables' first row; the hash counts each
+      // Engram layer's from its own, where its first head's rows start.
+      const uint64_t first = offsets[table * hashes];
+      weights.engramFirstRows.push_back(static_cast<uint32_t>(first));
+      for (uint64_t head = table * hashes; head < (table + 1) * hashes; ++head) {
+        if (offsets[head] < first || !primes[head] || offsets[head] + primes[head] > tableRows)
+          throw WeightStoreError("an Engram head's rows lie outside the Engram's tables");
+        relative.push_back(offsets[head] - first);
+      }
     }
   }
   // Each in a buffer of the type the GGUF's tensors stored it in before.
@@ -272,6 +327,7 @@ DeepSeek41Weights loadDeepSeek41Weights(metal::MetalBackend &backend, DeepSeek41
     const auto source = std::make_shared<WeightSource>(loader.file().source(tables.file).path());
     result.streamedTable = std::make_shared<SparseRowStore>(tables.table, openRowReader(source), rows);
     result.engramFormat = tables.format;
+    result.engramE4m3 = tables.e4m3;
   }
   result.manifestFingerprintSha256 = weightManifestFingerprint(result.files);
   result.actualAllocatedBytes = metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);

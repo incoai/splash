@@ -89,19 +89,15 @@ bool routerType(uint32_t type) { return floatProjectionType(type) || (quantizedT
 // A projection of fewer rows than a plane tile (smallProjection): a float
 // projection's type, or a quantized one.
 bool smallProjectionType(uint32_t type) { return floatProjectionType(type) || quantizedType(type); }
-// A tensor of F32 rows (floatRows): F32, or BF16 or Q8_0, which widen or
+// A tensor of F32 rows (floatRows): F32, or BF16, F16 or Q8_0, which widen or
 // decode to it.
-bool floatRowType(uint32_t type) { return floatProjectionType(type) || type == ggml::kQ8_0; }
+bool floatRowType(uint32_t type) { return floatProjectionType(type) || type == ggml::kF16 || type == ggml::kQ8_0; }
 // A tensor the float projection runs (floatTensor): a float projection's
 // type, or any of a format, which decodes to F32.
 bool floatTensorType(uint32_t type) { return floatProjectionType(type) || quantizedType(type); }
-// A DeepSeek-V4.1 QSA projection (qsaProjection), which the float projection
-// runs in fp32 as stored: a router's types, a float projection's or a
-// quantized one's but F16, whose native rows it decodes. The published
-// quantizations of the family store them as BF16 or Q8_0 (ggml-org's Q2_K,
-// unsloth's UD-Q4_K_XL), and a mixed one a gate as Q5_K (orcarouter's
-// Mix-256G).
+// A DeepSeek-V4.1 QSA projection (qsaProjection): 标准 llama.cpp 布局不允许 F16，ds4 布局通过 qsaProjectionF16 展宽为 F32。
 bool qsaProjectionType(uint32_t type) { return routerType(type); }
+bool qsaProjectionDs4Type(uint32_t type) { return routerType(type) || type == ggml::kF16; }
 
 // Throws unless a [rows, columns] tensor in format is whole plane tiles,
 // naming it, its shape and the unit its format's rows take.
@@ -407,7 +403,7 @@ public:
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != columns)
       throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] tensor: " + name);
-    const bool widen = widened && tensor->type == ggml::kBF16;
+    const bool widen = tensor->type == ggml::kF16 || (widened && tensor->type == ggml::kBF16);
     if (floatProjectionType(tensor->type) && !widen) return floatKernelRows(*tensor, !widened);
     image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, name);
     image_.copy(tensorRows(*tensor, rows, storedRowBytes(*tensor)),
@@ -430,17 +426,28 @@ public:
     image_.repack(std::move(repack));
   }
 
-  // A DeepSeek-V4.1 compressor or indexer projection [rows, columns] as
-  // stored, which the float projection runs in fp32: F32 or BF16, or a
-  // quantized type's native rows, of whose decoded values it gives the
-  // outputs bit for bit.
-  void qsaProjection(const std::string &name, uint64_t rows, uint64_t columns) {
-    const GgufTensor *tensor = find(name, qsaProjectionType);
+  // 功能：规划 DeepSeek-V4.1 的压缩/索引投影张量 [rows, columns]；当 allowFloat16 为 true（ds4 布局）时将 F16 无损展宽为 F32。
+  // 参数：name 张量名；rows 输出行数；columns 输入列数；allowFloat16 是否允许 F16 展宽。
+  // 返回值：无。
+  void qsaProjection(const std::string &name, uint64_t rows, uint64_t columns, bool allowFloat16 = false) {
+    const GgufTensor *tensor = find(name, allowFloat16 ? qsaProjectionDs4Type : qsaProjectionType);
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != columns)
       throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) +
                       "] compressor or indexer projection: " + name);
+    if (tensor->type == ggml::kF16) {
+      image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, name);
+      image_.copy(tensorRows(*tensor, rows, storedRowBytes(*tensor)), Conversion::WidenToFloat32);
+      return;
+    }
     copiedRows(*tensor, storedRowBytes(*tensor));
+  }
+
+  // 功能：判断底层 GGUF 是否采用 ds4 单文件布局（存在 deepseek41.engram.encoding 元数据键）。
+  // 参数：无。
+  // 返回值：ds4 布局返回 true，否则返回 false。
+  [[nodiscard]] bool isDs4DeepSeek() const {
+    return file_.metadata().stringValue("deepseek41.engram.encoding").has_value();
   }
 
   // The MoE router [rows, columns], which the float projection runs in fp32
@@ -462,19 +469,53 @@ public:
   // hyper-connections' injection weights and the MoE shared-expert scalar
   // gate, which the select kernel reads). withDescriptor makes it a float
   // tensor a projection or the MoE block reads, else it is its rows alone.
+  // 功能：将 F32、BF16、F16 或 Q8_0 张量 [rows, columns] 规划为 F32 行段。
+  // 参数：name 张量名；rows 行数；columns 列数；withDescriptor 是否写入张量描述符头。
+  // 返回值：无。
   void floatRows(const std::string &name, uint64_t rows, uint64_t columns, bool withDescriptor) {
     const GgufTensor *tensor = find(name, floatRowType);
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != columns)
-      throw GgufError("expected an F32, BF16 or Q8_0 [" + std::to_string(rows) + ", " + std::to_string(columns) +
+      throw GgufError("expected an F32, BF16, F16 or Q8_0 [" + std::to_string(rows) + ", " + std::to_string(columns) +
                       "] tensor: " + name);
-    const bool widen = tensor->type == ggml::kBF16, dequantize = tensor->type == ggml::kQ8_0;
+    const bool widen = float16Type(tensor->type), dequantize = tensor->type == ggml::kQ8_0;
     if (withDescriptor)
       image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, name);
     image_.copy(tensorRows(*tensor, rows, tensor->bytes / rows),
                 widen        ? Conversion::WidenToFloat32
                 : dequantize ? Conversion::DequantizeToFloat32
                              : Conversion::None);
+  }
+
+  // 功能：判断 GGUF 中是否存在指定名称的张量。
+  // 参数：name 张量名。
+  // 返回值：存在返回 true，否则返回 false。
+  [[nodiscard]] bool hasTensor(std::string_view name) const noexcept { return file_.find(name) != nullptr; }
+
+  // 功能：将两个同形状 F32 张量规划为逐元素相乘的 F32 行段（用于 ds4 Engram q_norm * k_norm 融合门控）。
+  // 参数：leftName 左张量名；rightName 右张量名；rows 行数；columns 列数。
+  // 返回值：无。
+  void floatProduct(const std::string &leftName, const std::string &rightName, uint64_t rows, uint64_t columns) {
+    const GgufTensor *left = find(leftName, floatType);
+    const GgufTensor *right = find(rightName, floatType);
+    if (!left || !right) return;
+    if (left->rows() != rows || left->columns() != columns)
+      throw GgufError("expected an F32 [" + std::to_string(rows) + ", " + std::to_string(columns) +
+                      "] tensor: " + leftName);
+    if (right->rows() != rows || right->columns() != columns)
+      throw GgufError("expected an F32 [" + std::to_string(rows) + ", " + std::to_string(columns) +
+                      "] tensor: " + rightName);
+    image_.copyProduct(tensorRows(*left, rows, left->bytes / rows), tensorRows(*right, rows, right->bytes / rows));
+  }
+
+  // 功能：校验并登记一个原始字节表张量（GGML_TYPE_I8，用于 ds4 分层 E4M3+E8M0 Engram 表）。
+  // 参数：name 张量名；rowBytes 期望每行字节数（列数）。
+  // 返回值：无。
+  void rawI8Table(const std::string &name, uint64_t rowBytes) {
+    const GgufTensor *tensor = find(name, [](uint32_t type) { return type == ggml::kI8; });
+    if (!tensor) return;
+    if (tensor->columns() != rowBytes || !tensor->rows() || tensor->bytes != tensor->rows() * rowBytes)
+      throw GgufError("unexpected shape for " + name);
   }
 
   // A table's rows [rows, columns] in a GGUF format, after their descriptor
@@ -930,13 +971,109 @@ struct DeepSeek41Gguf final {
     expectFloat("rope.scaling.yarn_beta_slow", d.yarnBetaSlow);
   }
 
-  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+  // 功能：判断 DeepSeek-V4.1 GGUF 是否采用 ds4 单文件 HF 键布局（存在 engram.encoding 字段）。
+  // 参数：file 已解析的 GGUF 文件头。
+  // 返回值：为 ds4 布局返回 true，llama.cpp 标准布局返回 false。
+  static bool isDs4Layout(const GgufFile &file) {
+    return file.metadata().stringValue("deepseek41.engram.encoding").has_value();
+  }
+
+  // 功能：校验 ds4 单文件布局下 DeepSeek-V4.1 的全部结构元数据与几何参数。
+  // 参数：file GGUF 文件；g 目标几何定义。
+  // 返回值：无；不匹配时抛出 GgufError 汇总所有差异项。
+  static void requireDs4Metadata(const GgufFile &file, const QwenTargetDimensions &g) {
+    const GgufMetadata &metadata = file.metadata();
     const DeepSeek41Dimensions &d = g.deepseek;
-    const std::string p = prefix(index);
+    MetadataCheck check(file, architecture);
+    const std::string p = std::string(architecture) + ".";
+    const auto expect = [&](const char *key, uint64_t value) { check.expect(key, value); };
+    const auto expectFloat = [&](const char *key, double value) { check.expectFloat(key, value); };
+    const auto expectNumber = [&](const char *key, double value) {
+      const std::optional<double> f = metadata.floatValue(p + key);
+      const std::optional<uint64_t> u = metadata.unsignedValue(p + key);
+      const std::optional<double> found = f ? f : (u ? std::optional<double>(double(*u)) : std::nullopt);
+      if (found && std::abs(*found - value) <= std::max(std::abs(value) * 1e-6, 1e-30)) return;
+      check.mismatch(std::string(key) + " mismatch (expected " + std::to_string(value) + ")");
+    };
+    const auto expectString = [&](const char *key, std::string_view expected) {
+      const std::optional<std::string> found = metadata.stringValue(p + key);
+      if (found != expected)
+        check.mismatch(std::string(key) + " " + found.value_or("missing") + " (expected " + std::string(expected) +
+                       ")");
+    };
+    const auto expectArray = [&](const char *key, const auto &matches) { check.expectArray(key, matches); };
+    expect("num_hidden_layers", g.layers);
+    expect("hidden_size", g.hiddenSize);
+    expect("num_attention_heads", g.attentionWidth / g.attentionHeadDimension);
+    expect("num_key_value_heads", g.attentionKvHeads);
+    expect("head_dim", g.attentionHeadDimension);
+    expect("qk_rope_head_dim", 2ull * g.rotaryPairs);
+    expectNumber("rope_theta", g.rotaryTheta);
+    expectNumber("compress_rope_theta", d.compressRopeTheta);
+    expectFloat("rms_norm_eps", d.normEpsilon);
+    expectFloat("hc_eps", d.hcEpsilon);
+    expectFloat("routed_scaling_factor", d.routeScale);
+    expectFloat("swiglu_limit", d.swigluLimit);
+    expect("q_lora_rank", d.queryRank);
+    expect("o_lora_rank", d.outputRank);
+    expect("o_groups", d.outputGroups);
+    expect("sliding_window", g.slidingWindow);
+    expect("index_n_heads", d.indexerHeads);
+    expect("index_head_dim", d.indexerHeadDimension);
+    expect("index_topk", d.indexerTopGroups);
+    expect("candidate_source_layer_id", d.candidateLayer);
+    expect("candidate_block_size", d.candidateBlockGroups);
+    expect("candidate_topk_blocks", d.candidateTopBlocks);
+    expect("hc_mult", MHC_STREAMS);
+    expect("hc_sinkhorn_iters", d.sinkhornIterations);
+    expect("n_routed_experts", g.experts);
+    expect("num_experts_per_tok", g.expertsPerToken);
+    expect("moe_intermediate_size", g.expertIntermediateSize);
+    expect("n_shared_experts", g.sharedExpertSlices);
+    expect("norm_topk_prob", 1);
+    expectString("scoring_func", "sqrtsoftplus");
+    expectString("engram.encoding", "e4m3_e8m0_32_row264");
+    expect("engram.pad_id", d.engramPadToken);
+    expectFloat("rope_scaling.factor", d.yarnFactor);
+    expectFloat("rope_scaling.beta_fast", d.yarnBetaFast);
+    expectFloat("rope_scaling.beta_slow", d.yarnBetaSlow);
+    expectNumber("rope_scaling.original_max_position_embeddings", double(d.yarnOriginalContextTokens));
+    expectArray("compress_ratios", [&](std::span<const double> ratios) {
+      bool matches = ratios.size() >= g.layers;
+      for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+        matches = ratios[layer] == (!d.has(d.compressedLayers, layer) ? 0.0 : d.has(d.pairedLayers, layer) ? 2.0 : 1.0);
+      return matches;
+    });
+    const auto layersOf = [&](uint64_t bits) {
+      return [&g, bits](std::span<const double> ids) {
+        uint64_t found = 0;
+        for (const double id : ids) {
+          if (id < 0 || id >= g.layers || id != std::floor(id)) return false;
+          found |= uint64_t{1} << static_cast<uint32_t>(id);
+        }
+        return ids.size() == static_cast<size_t>(std::popcount(bits)) && found == bits;
+      };
+    };
+    expectArray("kv_source_layer_ids", layersOf(d.compressorLayers));
+    expectArray("index_source_layer_ids", layersOf(d.indexerLayers));
+    expectArray("engram.layer_ids", layersOf(d.engramLayers));
+    check.finish();
+  }
+
+  // 功能：规划 DeepSeek-V4.1 单层镜像张量（同时支持目标模型 blk.N. 与 ds4 DSpark mtp.N. 前缀及分离式 Engram 门控）。
+  // 参数：b 镜像构造器；g 几何参数；index 层序号；blockPrefix 层张量名前缀（默认 "blk."）。
+  // 返回值：无。
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index, std::string_view blockPrefix = "blk.") {
+    const DeepSeek41Dimensions &d = g.deepseek;
+    const std::string p = std::string(blockPrefix) + std::to_string(index) + ".";
     const uint64_t latent = g.attentionHeadDimension, streams = uint64_t{MHC_STREAMS} * g.hiddenSize;
     if (d.has(d.engramLayers, index)) {
       b.quantized(p + "engram_kv.weight", uint64_t{MHC_STREAMS + 1} * g.hiddenSize, d.engramWidth());
-      b.floatRows(p + "engram_gate.weight", MHC_STREAMS, g.hiddenSize, false);
+      if (b.hasTensor(p + "engram_gate.weight")) {
+        b.floatRows(p + "engram_gate.weight", MHC_STREAMS, g.hiddenSize, false);
+      } else {
+        b.floatProduct(p + "engram_q_norm.weight", p + "engram_k_norm.weight", MHC_STREAMS, g.hiddenSize);
+      }
     }
     mixImage(b, p + "hc_attn", streams);
     b.floatNorm(p + "attn_norm.weight", g.hiddenSize);
@@ -946,16 +1083,18 @@ struct DeepSeek41Gguf final {
     b.quantized(p + "attn_kv.weight", latent, g.hiddenSize);
     b.floatNorm(p + "attn_kv_a_norm.weight", latent);
     b.floatNorm(p + "attn_sinks.weight", g.attentionQueryHeads);
+    const bool ds4 = b.isDs4DeepSeek();
     if (d.has(d.compressorLayers, index)) {
-      b.qsaProjection(p + "attn_compressor_kv.weight", latent, g.hiddenSize);
-      if (d.has(d.pairedLayers, index)) b.qsaProjection(p + "attn_compressor_gate.weight", latent, g.hiddenSize);
+      b.qsaProjection(p + "attn_compressor_kv.weight", latent, g.hiddenSize, ds4);
+      if (d.has(d.pairedLayers, index)) b.qsaProjection(p + "attn_compressor_gate.weight", latent, g.hiddenSize, ds4);
       b.floatNorm(p + "attn_compressor_norm.weight", latent);
-      b.qsaProjection(p + "indexer.attn_k.weight", d.indexerHeadDimension, latent);
+      b.qsaProjection(p + "indexer.attn_k.weight", d.indexerHeadDimension, latent, ds4);
       b.floatNorm(p + "indexer.k_norm.weight", d.indexerHeadDimension);
     }
     if (d.has(d.indexerLayers, index)) {
-      b.qsaProjection(p + "indexer.attn_q_b.weight", uint64_t{d.indexerHeads} * d.indexerHeadDimension, d.queryRank);
-      b.qsaProjection(p + "indexer.proj.weight", d.indexerHeads, g.hiddenSize);
+      b.qsaProjection(p + "indexer.attn_q_b.weight", uint64_t{d.indexerHeads} * d.indexerHeadDimension, d.queryRank,
+                      ds4);
+      b.qsaProjection(p + "indexer.proj.weight", d.indexerHeads, g.hiddenSize, ds4);
     }
     b.quantizedGroups(p + "attn_output_a.weight", d.outputGroups, d.outputRank, d.groupWidth(g.attentionWidth));
     b.quantized(p + "attn_output_b.weight", g.hiddenSize, uint64_t{d.outputGroups} * d.outputRank);
@@ -967,11 +1106,19 @@ struct DeepSeek41Gguf final {
 
   static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
 
-  // Its Engram tables, in no image, as they stream from the split's last part
-  // (deepSeek41EngramTables), checked as a family's table is.
+  // 功能：校验流式 Engram 查表张量（llama.cpp 合并 IQ4_NL 表或 ds4 分层 I8 E4M3+E8M0 264 字节行表）。
+  // 参数：file GGUF 文件；g 几何参数；problems 诊断收集器。
+  // 返回值：无。
   static void tables(const GgufFile &file, const QwenTargetDimensions &g, PlanOptions, Problems &problems,
                      std::vector<Image> &) {
     Builder b(file, g, problems, "engram.bin", g.layers, kTableImageType);
+    if (isDs4Layout(file)) {
+      const DeepSeek41Dimensions &d = g.deepseek;
+      const uint64_t rowBytes = d.engramHeadDimension + d.engramHeadDimension / 32;
+      for (uint32_t layer = 0; layer < g.layers; ++layer)
+        if (d.has(d.engramLayers, layer)) b.rawI8Table(prefix(layer) + "engram_embd.weight", rowBytes);
+      return;
+    }
     b.storedTable("per_layer_token_embd.weight", g.deepseek.engramHeadDimension);
   }
 };
@@ -1192,6 +1339,7 @@ uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_
     if (sourceBytes % source.rowBytes) throw GgufError("decoded bytes are not whole rows: " + source.name);
     return sourceBytes / source.rowBytes * columns * sizeof(float);
   }
+  case Conversion::MultiplyFloat32:
   case Conversion::None: break;
   }
   return sourceBytes;
@@ -1235,6 +1383,14 @@ void ImageBuilder::copy(TensorRows source, Conversion conversion) {
 
 void ImageBuilder::copyAt(uint64_t destination, TensorRows source, Conversion conversion) {
   image_.copies.push_back({destination, std::move(source), conversion});
+}
+
+// 功能：在当前镜像中分配目标段并添加两个同形 F32 张量的逐元素乘积拷贝任务。
+// 参数：left 左操作数源行；right 右操作数源行。
+// 返回值：无。
+void ImageBuilder::copyProduct(TensorRows left, TensorRows right) {
+  const uint64_t bytes = left.rows * left.imageRowBytes();
+  image_.copies.push_back({section(bytes), std::move(left), Conversion::MultiplyFloat32, std::move(right)});
 }
 
 void ImageBuilder::gather(const std::vector<TensorRows> &sources, Conversion conversion) {
@@ -1330,6 +1486,10 @@ namespace {
 // scaling; and the keys and arrays of what the family adds. Throws GgufError
 // naming every mismatch.
 void requireMetadata(const GgufFile &file, std::string_view architecture, const QwenTargetDimensions &geometry) {
+  if (architecture == DeepSeek41Gguf::architecture && DeepSeek41Gguf::isDs4Layout(file)) {
+    DeepSeek41Gguf::requireDs4Metadata(file, geometry);
+    return;
+  }
   const GgufMetadata &metadata = file.metadata();
   const std::string arch(architecture);
   MetadataCheck check(file, architecture);
@@ -1441,12 +1601,52 @@ std::vector<Image> planTargetImages(const GgufFile &file, const QwenTargetDimens
       [&](Builder &b) { add(b, head); }, [](Problems &, std::vector<Image> &) {});
 }
 
+// 功能：为 DSpark 草稿 GGUF 规划权重镜像（兼容 llama.cpp 的 dflash 架构与 ds4 的 deepseek41-dspark 架构）。
+// 参数：file 草稿 GGUF 文件；g 草稿层几何参数；mainLayers 主模型特征输入层数；markovRank Markov 头秩。
+// 返回值：规划后的各层、头与 Markov 嵌入镜像列表。
 std::vector<Image> planDSparkImages(const GgufFile &file, const QwenTargetDimensions &g, uint32_t mainLayers,
                                     uint32_t markovRank) {
   const GgufMetadata &metadata = file.metadata();
-  const std::string arch = "dflash";
-  if (metadata.architecture() != arch)
-    throw GgufError("GGUF architecture is " + metadata.architecture() + ", but a DSpark draft's is " + arch);
+  const std::string arch = metadata.architecture();
+  if (arch == "deepseek41-dspark") {
+    std::string mismatched;
+    const auto mismatch = [&](std::string_view key) {
+      mismatched += (mismatched.empty() ? "" : ", ") + std::string(key);
+    };
+    if (metadata.stringValue("dspark.target_architecture") != "deepseek41") mismatch("dspark.target_architecture");
+    if (metadata.unsignedValue("dspark.n_routed_experts") != g.experts) mismatch("dspark.n_routed_experts");
+    if (metadata.unsignedValue("dspark.num_experts_per_tok") != g.expertsPerToken)
+      mismatch("dspark.num_experts_per_tok");
+    if (metadata.unsignedValue("dspark.markov_rank") != markovRank) mismatch("dspark.markov_rank");
+    if (!mismatched.empty()) throw GgufError("DSpark GGUF metadata does not match its target: " + mismatched);
+
+    Problems problems;
+    std::vector<Image> images;
+    for (uint32_t index = 0; index < g.layers; ++index) {
+      Builder layer(file, g, problems, "dspark-layer-" + std::to_string(index) + ".bin", index, 1);
+      DeepSeek41Gguf::layer(layer, g, index, "mtp.");
+      images.push_back(layer.finish());
+    }
+    const std::string last = "mtp." + std::to_string(g.layers - 1) + ".";
+    Builder head(file, g, problems, "dspark-head.bin", g.layers, 2);
+    head.floatNorm("mtp.0.main_norm.weight", g.hiddenSize);
+    head.quantized("mtp.0.main_proj.weight", g.hiddenSize, uint64_t{mainLayers} * g.hiddenSize);
+    head.floatNorm(last + "norm.weight", g.hiddenSize);
+    head.floatTensor(last + "markov_head.markov_w2.weight", g.vocabularySize, markovRank);
+    head.floatNorm(last + "confidence_head.proj.weight", uint64_t{g.hiddenSize} + markovRank);
+    images.push_back(head.finish());
+    Builder markov(file, g, problems, "dspark-markov.bin", g.vocabularySize, markovRank);
+    const std::string markovW1 = last + "markov_head.markov_w1.weight";
+    if (const GgufTensor *rows = file.find(markovW1); rows && rows->rows() != g.vocabularySize)
+      throw GgufError("unexpected shape for " + markovW1);
+    markov.storedTable(markovW1, markovRank);
+    images.push_back(markov.finish());
+    problems.addUnread(file, 0, 0);
+    if (!problems.empty()) throw GgufError("DSpark GGUF tensors this build cannot load: " + problems.text());
+    return images;
+  }
+  if (arch != "dflash")
+    throw GgufError("GGUF architecture is " + arch + ", but a DSpark draft's is dflash or deepseek41-dspark");
   const DeepSeek41Dimensions &d = g.deepseek;
   std::string mismatched;
   const auto mismatch = [&](std::string_view key) { mismatched += (mismatched.empty() ? "" : ", ") + std::string(key); };

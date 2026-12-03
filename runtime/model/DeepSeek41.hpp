@@ -232,18 +232,19 @@ struct DeepSeek41Weights final : QwenTargetWeightsBase {
   // format (GGUF_FMT_*).
   std::vector<uint32_t> engramFirstRows;
   uint32_t engramFormat = 0;
+  // 为 true 表示 Engram 流式表采用 ds4 E4M3+E8M0 264 字节行编码，需由 engram_gather_e4m3_e8m0 核函数解码。
+  bool engramE4m3 = false;
 
   [[nodiscard]] EngramHashTables engramHash() const noexcept;
 };
 
-// The Engram's tables in the target's GGUF: per_layer_token_embd, the IQ4_NL
-// rows of a head's values of every Engram layer's heads, back to back as one
-// table in the split GGUF's last part (the file `file` of the target's),
-// which one row store streams (DeepSeek41Weights::streamedTable).
+// The Engram's tables in the target's GGUF: per_layer_token_embd (IQ4_NL), or
+// ds4 分层 blk.{L}.engram_embd (I8, e4m3_e8m0_32_row264), streamed through one row store.
 struct DeepSeek41EngramTables final {
   SparseRowTable table;
   uint32_t file = 0;
   uint32_t format = 0;
+  bool e4m3 = false;
 };
 // The Engram's tables the target GGUF `target` holds. Throws unless they are
 // rows of IQ4_NL of the Engram's head width.

@@ -383,6 +383,154 @@ class DeepSeek41GgufTests(unittest.TestCase):
                         )
                     )
 
+    def test_ds4_single_file_target_and_dspark_prepare(self):
+        """验证 ds4 单文件布局的 DeepSeek-V4.1（MXFP4 + 分层 E4M3/E8M0 Engram）及单文件 DSpark GGUF
+        能够无损派生 config/tokenizer 并通过 engine model-check 与 prepare_local_model。"""
+        base = header_values()
+        ds4_types = [NORMAL] * VOCABULARY
+        ds4_types[0] = ds4_types[1] = ds4_types[2] = CONTROL
+        primes = base["deepseek41.ple.head_vocab_sizes"]
+        layer_rows = [sum(primes[:24]), sum(primes[24:])]
+        ds4_values = {
+            "general.architecture": "deepseek41",
+            "general.alignment": 16384,
+            "deepseek41.engram.encoding": "e4m3_e8m0_32_row264",
+            "deepseek41.engram.layer_ids": [1, 14],
+            "deepseek41.engram.rows": layer_rows,
+            "deepseek41.engram.compressed_vocab_size": 99092,
+            "deepseek41.engram.pad_id": 2,
+            "deepseek41.engram.token_map": base["deepseek41.engram.token_map"],
+            "deepseek41.engram.primes": primes,
+            "deepseek41.engram.multipliers": base["deepseek41.ple.layer_multipliers"],
+            "tokenizer.ggml.model": "gpt2",
+            "tokenizer.ggml.pre": "joyai-llm",
+            "tokenizer.ggml.tokens": base["tokenizer.ggml.tokens"],
+            "tokenizer.ggml.token_type": ds4_types,
+            "tokenizer.ggml.merges": base["tokenizer.ggml.merges"],
+            "tokenizer.ggml.bos_token_id": 0,
+            "tokenizer.ggml.eos_token_id": 1,
+            "tokenizer.ggml.add_bos_token": True,
+            "tokenizer.ggml.add_eos_token": False,
+            "deepseek41.vocab_size": VOCABULARY,
+            "deepseek41.hidden_size": 5120,
+            "deepseek41.moe_intermediate_size": 2304,
+            "deepseek41.num_hidden_layers": 40,
+            "deepseek41.num_attention_heads": 64,
+            "deepseek41.num_key_value_heads": 1,
+            "deepseek41.head_dim": 512,
+            "deepseek41.qk_rope_head_dim": 64,
+            "deepseek41.q_lora_rank": 1280,
+            "deepseek41.o_lora_rank": 1024,
+            "deepseek41.o_groups": 8,
+            "deepseek41.n_routed_experts": 384,
+            "deepseek41.n_shared_experts": 1,
+            "deepseek41.num_experts_per_tok": 6,
+            "deepseek41.max_position_embeddings": 1048576,
+            "deepseek41.sliding_window": 128,
+            "deepseek41.index_n_heads": 32,
+            "deepseek41.index_head_dim": 128,
+            "deepseek41.index_topk": 512,
+            "deepseek41.candidate_source_layer_id": 20,
+            "deepseek41.candidate_topk_blocks": 2048,
+            "deepseek41.candidate_block_size": 8,
+            "deepseek41.hc_mult": 4,
+            "deepseek41.hc_sinkhorn_iters": 20,
+            "deepseek41.rope_theta": 10000,
+            "deepseek41.compress_rope_theta": 160000,
+            "deepseek41.rms_norm_eps": 1e-20,
+            "deepseek41.hc_eps": 1e-6,
+            "deepseek41.swiglu_limit": 10.0,
+            "deepseek41.routed_scaling_factor": 1.5,
+            "deepseek41.scoring_func": "sqrtsoftplus",
+            "deepseek41.norm_topk_prob": True,
+            "deepseek41.compress_ratios": [0, 0, *([2] * 18), *([1] * 20)],
+            "deepseek41.kv_source_layer_ids": [2, 8, 14, 20],
+            "deepseek41.index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+            "deepseek41.rope_scaling.factor": 16.0,
+            "deepseek41.rope_scaling.beta_fast": 32.0,
+            "deepseek41.rope_scaling.beta_slow": 1.0,
+            "deepseek41.rope_scaling.original_max_position_embeddings": 65536.0,
+        }
+        # 构造 ds4 张量表：将 engram_gate 拆成 q_norm/k_norm，F16 压缩/索引/HC，I8 分层 Engram，MXFP4 专家。
+        ds4_tensors = []
+        f16_suffixes = (
+            "hc_attn_fn.weight",
+            "hc_ffn_fn.weight",
+            "attn_compressor_kv.weight",
+            "attn_compressor_gate.weight",
+            "indexer.attn_k.weight",
+            "indexer.attn_q_b.weight",
+            "indexer.proj.weight",
+            "engram_kv.weight",
+        )
+        for name, extents, kind in tensor_table():
+            if name == TABLE[0]:
+                continue
+            if name.endswith("engram_gate.weight"):
+                stem = name.removesuffix("engram_gate.weight")
+                ds4_tensors.append((stem + "engram_q_norm.weight", [5120, 4], GGML["F32"]))
+                ds4_tensors.append((stem + "engram_k_norm.weight", [5120, 4], GGML["F32"]))
+                continue
+            if name.endswith(f16_suffixes) or name == "token_embd.weight":
+                kind = GGML["F16"]
+            elif name.endswith("_exps.weight"):
+                kind = GGML["MXFP4"]
+            elif name.endswith(("_shexp.weight", "output.weight")):
+                kind = GGML["Q8_0"]
+            ds4_tensors.append((name, extents, kind))
+        ds4_tensors.append(("blk.1.engram_embd.weight", [264, layer_rows[0]], 24))
+        ds4_tensors.append(("blk.14.engram_embd.weight", [264, layer_rows[1]], 24))
+
+        meta = self.metadata(ds4_values, ds4_tensors, name="ds4-target.gguf")
+        # 1) 派生配置与官方 DeepSeek-V4.1 完全一致（llama.cpp 夹具的 compress_ratios 含 3 个 MTP 占位 0）
+        derived = gguf.model_config(meta)
+        expected = gguf.model_config(self.metadata())
+        expected["text_config"]["compress_ratios"] = expected["text_config"][
+            "compress_ratios"
+        ][:40]
+        self.assertEqual(derived, expected)
+        # 2) 派生分词器正确处理扩展词元与内置 DeepSeek-V4.1 模板
+        tok_files = gguf.tokenizer_files(meta)
+        tokenizer = Tokenizer.from_str(tok_files["tokenizer/tokenizer.json"].decode())
+        self.assertEqual(
+            tokenizer.encode("<｜User｜><think>｜DSML｜<｜end▁of▁sentence｜>").ids,
+            [128803, 128821, 128825, 1],
+        )
+        self.assertEqual(tok_files["tokenizer/chat_template.jinja"].decode(), TEMPLATE)
+        # 3) 真实原生 build/splash model-check 通过全部 1046 张量规划
+        headers = self.root / "ds4-headers"
+        headers.mkdir()
+        fixture_files.write_gguf(
+            headers / "ds4-target.gguf",
+            ds4_values,
+            [(n, e, k, b"") for n, e, k in ds4_tensors],
+        )
+        config_path = self.root / "ds4-config.json"
+        config_path.write_bytes(models.json_bytes(derived))
+        self.assertIs(
+            upstream.check_model("gguf", "none", config_path, gguf_headers=headers),
+            DEEPSEEK,
+        )
+        # 4) 单文件目标 + 单文件 DSpark GGUF 通过 prepare_local_model
+        dspark_file = self.root / "DeepSeek-V4.1-Flash-1017-DSpark-MXFP4-uncensored.gguf"
+        fixture_files.write_gguf(
+            dspark_file,
+            {"general.architecture": "deepseek41-dspark"},
+            [],
+        )
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            prepared = local.prepare_local_model(
+                self.root / "ds4-target.gguf",
+                draft=dspark_file,
+                models_dir=self.root / "ds4-models",
+            )
+            record = assembly.verify(prepared)
+            self.assertEqual(record["family"], "DeepSeek-V4.1-Flash")
+            self.assertIn("draft/" + dspark_file.name, record["files"])
+
 
 if __name__ == "__main__":
     unittest.main()
