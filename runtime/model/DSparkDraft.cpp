@@ -84,16 +84,17 @@ void layoutScratch(const DSparkWeights &weights, const ops::Projection &head, co
                    const ops::ManifoldHyperShape &mhc, const ops::MoeShape &moeShape, uint32_t moeRouterFormat, Scratch &s, Allocate allocate) {
   const DeepSeek41Layout &layout = weights.layout.layers;
   const DeepSeek41Dimensions &d = layout.deepseek;
-  const ops::Linear &linear = operators.linear();
+  const ops::Linear &decodeLinear = operators.decodeLinear();
+  const ops::Linear &prefillLinear = operators.linear();
   uint32_t rows = kLanes * kLaneRows;
   ops::LinearScratchSize decode{}, prefill{};
   forEachDecodeProjection(weights, head, [&](const ops::Projection &p) {
-    rows = std::max(rows, linear.storageRows(kLanes * kLaneRows, p.shape()));
-    decode.include(linear.scratchSize(p.shape(), kCommitRows));
+    rows = std::max(rows, decodeLinear.storageRows(kLanes * kLaneRows, p.shape()));
+    decode.include(decodeLinear.scratchSize(p.shape(), kCommitRows));
   });
-  prefill.include(linear.scratchSize(weights.mainProjection.shape(), ExecutionLimits::prefillTokenBudget));
+  prefill.include(prefillLinear.scratchSize(weights.mainProjection.shape(), ExecutionLimits::prefillTokenBudget));
   for (const DeepSeek41LayerWeights &layer : weights.layers)
-    prefill.include(linear.scratchSize(layer.kv.shape(), ExecutionLimits::prefillTokenBudget));
+    prefill.include(prefillLinear.scratchSize(layer.kv.shape(), ExecutionLimits::prefillTokenBudget));
   const uint64_t r = rows, hidden = layout.hiddenSize, width = layout.attentionWidth;
   const uint64_t heads = layout.attentionQueryHeads;
   s.rows = rows;
@@ -208,13 +209,19 @@ metal::MetalBuffer DSparkDraft::ring(const metal::MetalBuffer &keys) const {
   return backend_.view(keys, 0, bytes);
 }
 
+// 功能：使用解码投影器执行 DSpark 草稿步及提交步（最高 8×16=128 行）的线性投影派发。
+// 参数：graph 计算图；input 输入缓冲；projection 投影权重；output 输出缓冲；rows 行数。
+// 返回值：无。
 void DSparkDraft::project(metal::CommandGraph &graph, const metal::MetalBuffer &input, const ops::Projection &projection,
                           const metal::MetalBuffer &output, uint32_t rows) const {
-  operators_.linear().addProjection(graph, input, projection, output, rows, scratch_->decodeLinear);
+  operators_.decodeLinear().addProjection(graph, input, projection, output, rows, scratch_->decodeLinear);
 }
 
+// 功能：按解码投影器计算 `lanes` 并发下 DSpark 草稿步所需的存储通道数。
+// 参数：lanes 并发通道数（1..8）。
+// 返回值：覆盖全部解码投影存储对齐要求所需的通道数。
 uint32_t DSparkDraft::decodeStorageLanes(uint32_t lanes) const {
-  const ops::Linear &linear = operators_.linear();
+  const ops::Linear &linear = operators_.decodeLinear();
   const uint32_t rows = lanes * kLaneRows;
   uint32_t storageRows = rows;
   forEachDecodeProjection(weights_, head_, [&](const ops::Projection &p) {

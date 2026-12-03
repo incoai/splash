@@ -111,8 +111,11 @@ private:
   // after its last sequence of `chunks`, a command's chunks of rows at most.
   void readAhead(std::span<const QwenTargetPrefillChunk> chunks) const;
   // The rows' projection through ops::Linear, on the plans of `rows` rows.
+  // 功能：按预填充或解码阶段选择对应线性投影器（decode=true 走 decodeLinear()，支持 5–8 路 65–128 行解码瓦片）并追加投影派发。
+  // 参数：graph 计算图；input 输入缓冲；projection 投影权重；output 输出缓冲；rows 行数；linear 线性算子暂存；decode 是否为解码步。
+  // 返回值：无。
   void project(metal::CommandGraph &graph, metal::MetalBuffer input, const ops::Projection &projection,
-               metal::MetalBuffer output, uint32_t rows, const ops::LinearScratch &linear) const;
+               metal::MetalBuffer output, uint32_t rows, const ops::LinearScratch &linear, bool decode = false) const;
   // The KV source of layer `index`: the last compressor layer at or before
   // it, by its index among them, and its ratio.
   [[nodiscard]] uint32_t sourceOf(uint32_t index) const;

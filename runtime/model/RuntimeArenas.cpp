@@ -348,7 +348,7 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
   // The target's vocabulary head and the draft's view of its subset's rows,
   // as the target's weights give them (QwenTargetGeometry::finish).
   if (d.present()) {
-    const ops::Linear &headLinear = d.dspark() ? operators.linear() : operators.decodeLinear();
+    const ops::Linear &headLinear = operators.decodeLinear();
     for (const ops::ProjectionShape &shape : t.decodeProjections)
       if (shape.inputSize == t.hiddenSize &&
           (shape.outputSize == t.vocabularySize || shape.outputSize == t.draftVocabulary.columns(t.vocabularySize)))
@@ -381,10 +381,9 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
   const auto &d = geometry.draft;
   ops::LinearScratchSize result;
   // A step's rows: the target's projections, the vocabulary head shared with
-  // the draft among them, and the draft's context projections. DeepSeek-V4.1
-  // runs its decode projections on operators.linear().
-  const ops::Linear &targetDecodeLinear =
-      geometry.target.deepseek.present() ? operators.linear() : operators.decodeLinear();
+  // the draft among them, and the draft's context projections. 全部解码投影（含 DeepSeek-V4.1 的 5–8 路宽步）
+  // 统一使用 operators.decodeLinear() 以支持最多 128 行的双行组解码瓦片与 FP32 logits 投影。
+  const ops::Linear &targetDecodeLinear = operators.decodeLinear();
   for (const auto &p : geometry.target.decodeProjections)
     result.include(targetDecodeLinear.scratchSize(p, geometry.target.stepRows()));
   // DSpark's projections run on scratch of its own (DSparkDraft), and a model
