@@ -193,6 +193,46 @@ private:
   bool representativePrefillTiming_ = true;
 };
 
+// 功能：当分层预填充子段经 CED 全部跳过而无任何 GPU 派发时，零开销立即完成该票据，并标记 representative=false 避免污染调度器耗时估计。
+class ImmediateMetalTicket final : public ModelBatchTicket {
+public:
+  using Completion = DeferredMetalTicket::Completion;
+
+  // 功能：构造即时完成的空子段票据，并在构造时立即触发外部唤醒回调。
+  // 参数：completion 票据收尾回调；count 工作量计数器；wake 引擎线程唤醒回调。
+  // 返回值：无。
+  ImmediateMetalTicket(Completion completion, WorkCount count, const std::function<void()> &wake)
+      : count_(std::move(count)), completion_(std::move(completion)) {
+    if (wake) wake();
+  }
+
+  bool ready() const noexcept override { return true; }
+
+  // 功能：执行空子段的收尾回调并回收工作量统计。
+  // 参数：无。
+  // 返回值：该子段产生的 ModelStepResult 列表。
+  std::vector<ModelStepResult> wait() override {
+    if (!completion_) throw std::logic_error("Metal ticket was already consumed");
+    CommandTiming timing{};
+    Completion completion = std::move(completion_);
+    std::vector<ModelStepResult> results = completion(timing);
+    work_ = count_.realize();
+    return results;
+  }
+
+  // 功能：返回空子段的采样信息，representative 恒为 false 以免零耗时拉偏调度器预估。
+  // 参数：无。
+  // 返回值：CommandSample。
+  CommandSample sample() const noexcept override {
+    return {.work = work_, .wallMilliseconds = 0.0, .imageEncodeMilliseconds = 0.0, .representative = false};
+  }
+
+private:
+  WorkCount count_;
+  CommandWork work_;
+  Completion completion_;
+};
+
 using kv::ChunkedPrefillParams;
 
 bool isStopToken(const RuntimeGeometry &geometry, uint32_t token) noexcept {
@@ -4291,6 +4331,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     impl->counters.totalPrefillGpuSeconds += timing.gpuSeconds;
     return results;
   };
+  const bool graphEmpty = graph.empty();
   const auto submit = [impl, graph = std::make_shared<CommandGraph>(std::move(graph)),
                        completion](const CommandTiming &) {
     return impl->aneFfn ? impl->aneFfn->commit(*graph, completion)
@@ -4303,7 +4344,10 @@ Runtime::prefillAsync(const BatchPlan &plan,
                                      plan.passes - plan.pass),
                   impl_->model.expertStore(), reads);
   std::unique_ptr<ModelBatchTicket> ticket;
-  if (encodes.empty()) {
+  if (encodes.empty() && graphEmpty) {
+    // 整个分层子段被 CED 跳过（无 GPU 派发）：零开销即时完成，避免向 MetalBackend 提交空命令。
+    ticket = std::make_unique<ImmediateMetalTicket>(std::move(finish), std::move(count), completion);
+  } else if (encodes.empty()) {
     ticket = std::make_unique<DeferredMetalTicket>(submit({}), std::move(finish), std::move(count));
   } else {
     // The images' encodes, seconds of GPU work on a small GPU, run as a

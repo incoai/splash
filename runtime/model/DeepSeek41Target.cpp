@@ -935,19 +935,18 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
   std::vector<metal::MetalBuffer> outputs;
   if (layers.end != layout.layers) return outputs;
   for (uint32_t c = 0; c < chunks.size(); ++c) {
-    if (!ced[c].skipDecoder) {
-      const uint32_t rowOff = ced[c].localStart;
-      const uint32_t activeRows = rowOff ? ced[c].replayRows : chunks[c].rows;
-      const metal::MetalBuffer streamsView =
-          rowOff ? rowsOf<float>(prefill_[c].streams, rowOff, activeRows, MHC_STREAMS * hidden) : prefill_[c].streams;
-      const metal::MetalBuffer ffnMixView =
-          rowOff ? rowsOf<float>(prefill_[c].ffnMixes, rowOff, activeRows, MHC_MIXES) : prefill_[c].ffnMixes;
-      const metal::MetalBuffer outView =
-          rowOff ? rowsOf<uint16_t>(chunks[c].buffers.hidden[1], rowOff, activeRows, hidden)
-                 : chunks[c].buffers.hidden[1];
-      ops::ManifoldHyperConnection::addPreNorm(graph, streamsView, ffnMixView, weights_.finalNorm.buffer, outView,
-                                               mhc_, activeRows);
-    }
+    // 若本分块经 CED 跳过解码层（第 20..39 层），仍对其末行执行单行 finalNorm 供 Runtime::finiteRow 校验编码器数值有限性。
+    const uint32_t rowOff = ced[c].skipDecoder ? chunks[c].rows - 1 : ced[c].localStart;
+    const uint32_t activeRows = ced[c].skipDecoder ? 1u : (rowOff ? ced[c].replayRows : chunks[c].rows);
+    const metal::MetalBuffer streamsView =
+        rowOff ? rowsOf<float>(prefill_[c].streams, rowOff, activeRows, MHC_STREAMS * hidden) : prefill_[c].streams;
+    const metal::MetalBuffer ffnMixView =
+        rowOff ? rowsOf<float>(prefill_[c].ffnMixes, rowOff, activeRows, MHC_MIXES) : prefill_[c].ffnMixes;
+    const metal::MetalBuffer outView =
+        rowOff ? rowsOf<uint16_t>(chunks[c].buffers.hidden[1], rowOff, activeRows, hidden)
+               : chunks[c].buffers.hidden[1];
+    ops::ManifoldHyperConnection::addPreNorm(graph, streamsView, ffnMixView, weights_.finalNorm.buffer, outView,
+                                             mhc_, activeRows);
     outputs.push_back(chunks[c].buffers.hidden[1]);
   }
   return outputs;
