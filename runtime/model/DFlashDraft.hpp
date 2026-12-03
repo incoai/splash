@@ -70,12 +70,27 @@ private:
   uint64_t actualAllocatedBytes_ = 0;
 };
 
-// The dimensions of a DFlash2 draft, as its checkpoint's config.json gives
-// them (ModelDescriptor.mm readDraftLayout): its attention heads one of the
-// pairs the kernels are built for, causal or not, and its selector theirs;
-// its layers, intermediate size, rotary base and the target layers it reads
-// are its own, and its hidden size and vocabulary its target's.
+// The block drafts of the DFlash family Splash serves, as a checkpoint's
+// architectures name them (ModelDescriptor.mm readDraftLayout). Both read
+// their target's rows into every layer's keys and values and draft a block
+// of rows from the anchor and mask tokens through attention and SiLU MLP
+// layers, and both score each proposal position's 16 candidates after each
+// of its predecessor's (ops::DraftSelector). They differ in what passes a
+// row's features to the next row: DFlash2's dynamic convolutions around each
+// attention and MLP, its block rows attending each other both ways (or
+// causally, as RadixArk's Qwen4-35B-A3B draft), and a
+// selector's codebooks for the candidates' edges; DSpine's code bridge after
+// each layer (ops::DraftBridge), its block rows attending those before them,
+// and the edges of its last write redone with each predecessor candidate.
+enum class DraftKind : uint8_t { DFlash2, DSpine };
+
+// The dimensions of a draft, as its checkpoint's config.json gives them
+// (ModelDescriptor.mm readDraftLayout): its attention heads one of the pairs
+// the kernels are built for, causal or not, and its kind's selector or bridge
+// theirs; its layers, intermediate size, rotary base and the target layers it
+// reads are its own, and its hidden size and vocabulary its target's.
 struct DFlashDraftLayout final {
+  DraftKind kind = DraftKind::DFlash2;
   uint32_t layers = 0;
   uint32_t hiddenSize = 0;
   uint32_t vocabularySize = 0;
@@ -85,11 +100,16 @@ struct DFlashDraftLayout final {
   uint32_t intermediateSize = 0;
   uint32_t attentionHeadDimension = 0;
   float rotaryTheta = 0.0F;
+  // A DFlash2 draft's selector rank, 0 for DSpine; a DSpine draft's code
+  // bridge (SPLASH_DRAFT_BRIDGE_CODE, SPLASH_DRAFT_BRIDGE_RANK), 0 for
+  // DFlash2. A DSpine draft's dynamicSize is 0: it has no convolutions.
   uint32_t selectorRank = 0;
+  uint32_t codeSize = 0;
+  uint32_t bridgeRank = 0;
   uint32_t kvHeads = 0;
   // Whether a block row attends only the block rows up to its own
-  // (is_causal), as RadixArk's Qwen4-35B-A3B draft was trained, or all of
-  // them, as the incoai drafts were.
+  // (is_causal), as RadixArk's Qwen4-35B-A3B draft and every DSpine draft
+  // were trained, or all of them, as the incoai DFlash2 drafts were.
   bool causalAttention = false;
   // The target layer ids whose rows the draft reads, ascending, as its
   // target's family names them (QwenTargetDimensions::draftReadsLayerInputs,
@@ -123,23 +143,31 @@ struct DFlashDraftLayout final {
 
 // A DFlash2 draft's attention heads, as its config states them
 // (num_attention_heads, num_key_value_heads, is_causal): by default the draft
-// kernels' first pair, every block row seeing every other.
+// kernels' first pair, every block row seeing every other. A DSpine draft's
+// are the first pair, causal.
 struct DraftAttentionHeads final {
   uint32_t query = SPLASH_DRAFT_QUERY_HEADS;
   uint32_t kv = SPLASH_DRAFT_KV_HEADS;
   bool causal = false;
 };
 
-// The layout of a DFlash2 draft of a target of `hiddenSize` and
+// The layout of a draft of `kind` of a target of `hiddenSize` and
 // `vocabularySize` with `layers` (at least one) layers of `intermediateSize`
 // (a positive multiple of 64), rotary base `rotaryTheta` (positive), reading
 // the target's layers `targetLayers` (ascending, 1 to
 // ExecutionLimits::maximumDraftTargetLayers), with attention `heads` (a pair
-// the kernels are built for); its selector is the kernels'.
+// the kernels are built for; a DSpine draft's the first, causal): its kind's
+// selector or bridge is the kernels'.
 [[nodiscard]] DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
                                             uint32_t intermediateSize, float rotaryTheta,
                                             std::span<const uint32_t> targetLayers,
-                                            DraftAttentionHeads heads = {});
+                                            DraftAttentionHeads heads = {},
+                                            DraftKind kind = DraftKind::DFlash2);
+// The layout of a draft of `kind` with its kind's default heads: DFlash2's
+// the kernels' first pair, DSpine's that pair, causal.
+[[nodiscard]] DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
+                                            uint32_t intermediateSize, float rotaryTheta,
+                                            std::span<const uint32_t> targetLayers, DraftKind kind);
 
 struct DFlashDecodeBuffers final {
   ops::LinearScratch linearScratch{};
@@ -235,6 +263,10 @@ struct DFlashDraftLayerWeights final {
   ops::Projection gateProjection;
   ops::Projection upProjection;
   ops::Projection downProjection;
+  // A DSpine layer's bridge (ops::DraftBridge): its read of each row's
+  // output into a code, and its write of each row's message.
+  ops::Projection bridgeRead;
+  ops::Projection bridgeWrite;
 };
 
 struct DFlashDraftWeights final {
@@ -246,6 +278,19 @@ struct DFlashDraftWeights final {
   ops::Projection selectorProjection;
   metal::MetalBuffer predecessorCodebook;
   metal::MetalBuffer successorCodebook;
+  // A DSpine draft's bridge: the projection of a code into its gate, its
+  // predecessor gate and its predecessor value ([q; p; v], 3 x bridgeRank
+  // rows) and the view of its last two (a predecessor candidate's p and v),
+  // the gate's bias (BF16) and the codebook of the anchor codes (BF16
+  // [vocabulary][codeSize]); and its sender table, each token's head row
+  // through the final norm's weight and the last layer's write (BF16
+  // [bridgeRank][vocabulary]), which DFlashDraft computes from its target's
+  // head (addSenderTable).
+  ops::Projection bridgeCode;
+  ops::Projection bridgeSender;
+  metal::MetalBuffer bridgeGateBias;
+  metal::MetalBuffer bridgeCodebook;
+  metal::MetalBuffer senderTable;
   // The mask token's BF16 embedding the checkpoint ships, or none
   // (kDraftMaskEmbedding).
   metal::MetalBuffer maskEmbedding;

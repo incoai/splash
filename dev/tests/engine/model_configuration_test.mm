@@ -1302,6 +1302,52 @@ void testNextLayerMix(const std::filesystem::path &fixtures) {
           "a Qwen4-35B-A3B draft reading its last layer's next mix was accepted");
 }
 
+// Qwen3.8-27B's DSpine draft (tencent/Qwen3.8-27B-DSpine-b16's config) makes
+// its descriptor's draft through --draft-model alone: its architecture names
+// its kind, and its layout is DSpine's, its target layers its own. Its
+// 8192-token window and 16-row block are at least the kernels'. A config of
+// another bridge, refinement or write order is refused naming the value, as
+// is one that names a DFlash2 selector or block rows that attend both ways.
+void testDSpine(const std::filesystem::path &fixtures) {
+  SourceModel dspine = mlxModel(fixtures, "qwen3.8-27b");
+  dspine.draft = text(fixtures / "qwen3.8-27b" / "dspine-draft" / "config.json");
+  constexpr std::array<uint32_t, 5> ids{1, 16, 31, 46, 61};
+  require(inspect(dspine).draft ==
+              model::draftLayout(5120, 248320, 5, 17408, 1e7F, ids, model::DraftKind::DSpine),
+          "a DSpine draft config did not make a DSpine draft of its own layers");
+  struct Refused final {
+    std::string_view from, to, error;
+  };
+  for (const Refused &refused : std::initializer_list<Refused>{
+           {R"("DSpineDraftModel")", R"("DSpineDraft")", "draft is not a DFlash2 or DSpine model"},
+           {R"("is_causal": true)", R"("is_causal": false)", "draft config is_causal must be true"},
+           {R"("draft_block_causal": true)", R"("draft_block_causal": false)",
+            "draft config dflash_config draft_block_causal must be true"},
+           {R"("rank": 512)", R"("rank": 256)",
+            "draft config dflash_config selected_prefix_code_bridge rank mismatch: checkpoint 256, runtime 512"},
+           {R"("code_size": 1024)", R"("code_size": 2048)",
+            "draft config dflash_config selected_prefix_code_bridge code_size mismatch"},
+           {"      4,\n      5\n", "      4\n", "a DSpine draft writes after every layer"},
+           {R"("kind": "exact_sender")", R"("kind": "approximate")",
+            "draft config dflash_config selected_prefix_last_write_refine kind mismatch"},
+           {R"("head_topk": 16,
+    "mode")", R"("head_topk": 8,
+    "mode")", "draft config code_bridge_second_pass head_topk mismatch: checkpoint 8, runtime 16"},
+           {R"("selected_prefix_feature_write_mode": "independent")",
+            R"("selected_prefix_feature_write_mode": "cumulative")",
+            "draft config dflash_config selected_prefix_feature_write_mode mismatch"},
+           {R"("selected_prefix_terminal": false)", R"("selected_prefix_terminal": true)",
+            "draft config dflash_config selected_prefix_terminal must be false"},
+           {R"("mask_token_id": 248070)", R"("mask_token_id": 248070, "selector_rank": 256)",
+            "draft config dflash_config selector_rank: a DSpine draft has none"},
+           {R"("sliding_window": 8192)", R"("sliding_window": 1024)",
+            "draft config sliding_window is less than the 2048 tokens a draft attends"},
+           {R"("block_size": 16)", R"("block_size": 4)", "draft config block_size is less than the 8 rows"},
+       })
+    refuses(dspine.with(&SourceModel::draft, refused.from, refused.to), refused.error,
+            "a DSpine draft config with " + std::string(refused.to) + " was accepted");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
@@ -1317,8 +1363,9 @@ int main(int argc, char **argv) {
     testInkling2(argv[1]);
     testNextLayerMix(argv[1]);
     testDraftHeads(argv[1]);
+    testDSpine(argv[1]);
     std::cout << "model configuration: every family, sources, one rule per value, quantization, vision, pruned "
-                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, draft heads PASS\n";
+                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, draft heads, DSpine PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

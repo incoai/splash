@@ -77,8 +77,10 @@ inline void writeSyntheticShard(const std::filesystem::path &path,
   require(bool(file), "unable to write a synthetic safetensors shard's data");
 }
 
-// The tensors of a DFlash2 draft of layout as its repository releases them,
-// every one BF16, which model/DraftCheckpoint.cpp reads.
+// The tensors of a draft of layout as its repository releases them, which
+// model/DraftCheckpoint.cpp reads: every one BF16 but a DSpine release's
+// version scalars (I64 1) and its bridge's gate bias and terminal projection,
+// which DSpine releases as zeros it leaves unread.
 inline std::vector<SyntheticTensor> draftTensors(const model::DFlashDraftLayout &layout) {
   std::vector<SyntheticTensor> result;
   const auto add = [&](const std::string &name, std::vector<uint64_t> shape) {
@@ -90,6 +92,7 @@ inline std::vector<SyntheticTensor> draftTensors(const model::DFlashDraftLayout 
     const std::string attention = prefix + "self_attn.";
     add(prefix + "input_layernorm.weight", {hidden});
     for (const std::string convolution : {"attention_conv.", "mlp_conv."}) {
+      if (layout.kind == model::DraftKind::DSpine) break;
       add(prefix + convolution + "base_kernel",
           {SPLASH_DRAFT_CONVOLUTION_STAGES, SPLASH_DRAFT_CONVOLUTION_TAPS, hidden});
       add(prefix + convolution + "kernel_projection.weight", {layout.dynamicSize, hidden});
@@ -108,6 +111,23 @@ inline std::vector<SyntheticTensor> draftTensors(const model::DFlashDraftLayout 
   add("fc.weight", {hidden, layout.targetHiddenSize()});
   add("hidden_norm.weight", {hidden});
   add("norm.weight", {hidden});
+  if (layout.kind == model::DraftKind::DSpine) {
+    const std::string bridge = "selected_prefix_bridge.";
+    const uint64_t code = layout.codeSize, rank = layout.bridgeRank, layers = layout.layers;
+    const std::vector<uint8_t> one{1, 0, 0, 0, 0, 0, 0, 0};
+    for (const std::string &version : std::vector<std::string>{"draft_block_causal_version", "last_write_refine_version",
+                                      bridge + "independent_write_version", bridge + "terminal_disabled_version"})
+      result.push_back({version, "I64", {}, one});
+    add(bridge + "read_weight", {code, hidden});
+    add(bridge + "early_read_weights", {layers - 1, code, hidden});
+    add(bridge + "feature_write_weights", {layers, hidden, rank});
+    for (const char *gate : {"gate.weight", "predecessor_gate.weight", "prev.weight"})
+      add(bridge + gate, {rank, code});
+    add(bridge + "gate.bias", {rank});
+    add(bridge + "out.weight", {code, rank});
+    add(bridge + "codebook", {layout.vocabularySize, code});
+    return result;
+  }
   add("candidate_selector.hidden_projection.weight", {layout.selectorRank, hidden});
   add("candidate_selector.predecessor_codebook", {layout.vocabularySize, layout.selectorRank});
   add("candidate_selector.successor_codebook", {layout.vocabularySize, layout.selectorRank});
@@ -360,7 +380,7 @@ SyntheticAccounting writeSyntheticModel(const std::filesystem::path &root, const
          return model::safetensors::planImages(checkpoint, target, model::safetensors::normStorage(checkpoint, target));
        }())
     targetBytes += image.bytes;
-  return {targetBytes, model::draftImageBytes(root / "draft", draft), model::VisionLoader(root / "vision", model::VisionSource::Safetensors, vision).image().bytes};
+  return {targetBytes, model::draftLoadedBytes(root / "draft", draft), model::VisionLoader(root / "vision", model::VisionSource::Safetensors, vision).image().bytes};
 }
 
 } // namespace splash::test

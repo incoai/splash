@@ -2,6 +2,7 @@
 #include "Checked.hpp"
 #include "DraftCheckpoint.hpp"
 #include "metal/abi/DraftAttention.h"
+#include "metal/abi/DraftBridge.h"
 #include "ops/Embedding.hpp"
 
 #include <algorithm>
@@ -16,17 +17,25 @@ namespace {
 
 void requireLayout(const DFlashDraftLayout &layout) {
   if (!layout.layers || !layout.hiddenSize || !layout.vocabularySize ||
-      !layout.dynamicSize || !layout.qkvSize || !layout.attentionSize ||
+      !layout.qkvSize || !layout.attentionSize ||
       !layout.intermediateSize || !layout.attentionHeadDimension ||
       !(layout.rotaryTheta > 0.0F) ||
-      !layout.targetLayerCount || !layout.selectorRank ||
-      !layout.kvHeads) {
+      !layout.targetLayerCount || !layout.kvHeads) {
     throw WeightStoreError("DFlash draft layout contains a zero dimension");
   }
-  if (layout.selectorRank != SPLASH_DRAFT_SELECTOR_RANK) {
+  // A DFlash2 draft's convolutions and selector, or a DSpine draft's bridge,
+  // as the kernels are compiled.
+  const bool dspine = layout.kind == DraftKind::DSpine;
+  if (!layout.dynamicSize != dspine)
+    throw WeightStoreError(dspine ? "a DSpine draft has no convolutions" : "a DFlash2 draft has convolutions");
+  if (layout.selectorRank != (dspine ? 0 : SPLASH_DRAFT_SELECTOR_RANK))
     throw WeightStoreError("draft selector kernels are compiled for rank " +
                            std::to_string(SPLASH_DRAFT_SELECTOR_RANK));
-  }
+  if (layout.codeSize != (dspine ? SPLASH_DRAFT_BRIDGE_CODE : 0) ||
+      layout.bridgeRank != (dspine ? SPLASH_DRAFT_BRIDGE_RANK : 0))
+    throw WeightStoreError("draft bridge kernels are compiled for codes of " +
+                           std::to_string(SPLASH_DRAFT_BRIDGE_CODE) + " and rank " +
+                           std::to_string(SPLASH_DRAFT_BRIDGE_RANK));
 }
 
 // The key and value rows of each layer's fused QKV projection, a view of its
@@ -54,7 +63,7 @@ ops::Projection subsetRows(const metal::MetalBackend &backend, const ops::Projec
 
 DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
                               uint32_t intermediateSize, float rotaryTheta, std::span<const uint32_t> targetLayers,
-                              DraftAttentionHeads heads) {
+                              DraftAttentionHeads heads, DraftKind kind) {
   constexpr uint32_t most = ExecutionLimits::maximumDraftTargetLayers;
   if (targetLayers.empty() || targetLayers.size() > most ||
       std::ranges::adjacent_find(targetLayers, std::ranges::greater_equal{}) != targetLayers.end())
@@ -75,22 +84,38 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
     throw std::invalid_argument("a DFlash2 draft's attention has " + std::to_string(heads.query) + " query heads over " +
                                 std::to_string(heads.kv) + " KV heads; the draft kernels are built for " + compiled);
   }
-  DFlashDraftLayout layout{.layers = layers,
+  const bool dspine = kind == DraftKind::DSpine;
+  // A DSpine draft's attention is the kernels' first pair, causal, as
+  // Qwen3.8-27B-DSpine-b16's.
+  if (dspine && (heads.query != SPLASH_DRAFT_QUERY_HEADS || heads.kv != SPLASH_DRAFT_KV_HEADS || !heads.causal))
+    throw std::invalid_argument("a DSpine draft's attention has " + std::to_string(SPLASH_DRAFT_QUERY_HEADS) +
+                                " query heads over " + std::to_string(SPLASH_DRAFT_KV_HEADS) + " KV heads, causal");
+  DFlashDraftLayout layout{.kind = kind,
+                           .layers = layers,
                            .hiddenSize = hiddenSize,
                            .vocabularySize = vocabularySize,
-                           .dynamicSize = draft_dynamic_width(hiddenSize),
+                           .dynamicSize = dspine ? 0 : draft_dynamic_width(hiddenSize),
                            .qkvSize = draft_qkv_width(heads.query, heads.kv),
                            .attentionSize = draft_attention_width(heads.query),
                            .intermediateSize = intermediateSize,
                            .attentionHeadDimension = SPLASH_DRAFT_HEAD_DIMENSION,
                            .rotaryTheta = rotaryTheta,
-                           .selectorRank = SPLASH_DRAFT_SELECTOR_RANK,
+                           .selectorRank = dspine ? 0 : SPLASH_DRAFT_SELECTOR_RANK,
+                           .codeSize = dspine ? SPLASH_DRAFT_BRIDGE_CODE : 0,
+                           .bridgeRank = dspine ? SPLASH_DRAFT_BRIDGE_RANK : 0,
                            .kvHeads = heads.kv,
                            .causalAttention = heads.causal,
                            .targetLayerCount = static_cast<uint32_t>(targetLayers.size())};
   std::ranges::copy(targetLayers, layout.targetLayers.begin());
   requireLayout(layout);
   return layout;
+}
+
+DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
+                              uint32_t intermediateSize, float rotaryTheta, std::span<const uint32_t> targetLayers,
+                              DraftKind kind) {
+  return draftLayout(hiddenSize, vocabularySize, layers, intermediateSize, rotaryTheta, targetLayers,
+                     DraftAttentionHeads{.causal = kind == DraftKind::DSpine}, kind);
 }
 
 DFlashDraftRing::DFlashDraftRing(
@@ -449,15 +474,15 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
       layout.attentionHeadDimension, kBFloat16Bytes,
       "draft head norm bytes");
 
+  const bool dspine = layout.kind == DraftKind::DSpine;
   for (uint32_t layerIndex = 0; layerIndex < layout.layers; ++layerIndex) {
     WeightFile file = files.layer(layerIndex);
     DFlashDraftLayerWeights layer;
     layer.inputNorm = readNorm(file, layout.hiddenSize, false, "input-norm");
-    layer.attentionConvolution =
-        file.section(convolutionBytes, "attention-convolution");
-    layer.attentionDynamic = readBlockProjection(
-        file, layout.dynamicSize, layout.hiddenSize,
-        "attention-dynamic");
+    if (!dspine) {
+      layer.attentionConvolution = file.section(convolutionBytes, "attention-convolution");
+      layer.attentionDynamic = readBlockProjection(file, layout.dynamicSize, layout.hiddenSize, "attention-dynamic");
+    }
     layer.qkvProjection = readBlockProjection(
         file, layout.qkvSize, layout.hiddenSize, "qkv");
     layer.queryNorm = file.section(headNormBytes, "query-norm");
@@ -467,15 +492,20 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
         "attention-output");
     layer.postAttentionNorm =
         readNorm(file, layout.hiddenSize, false, "post-attention-norm");
-    layer.mlpConvolution = file.section(convolutionBytes, "mlp-convolution");
-    layer.mlpDynamic = readBlockProjection(
-        file, layout.dynamicSize, layout.hiddenSize, "mlp-dynamic");
+    if (!dspine) {
+      layer.mlpConvolution = file.section(convolutionBytes, "mlp-convolution");
+      layer.mlpDynamic = readBlockProjection(file, layout.dynamicSize, layout.hiddenSize, "mlp-dynamic");
+    }
     layer.gateProjection = readBlockProjection(
         file, layout.intermediateSize, layout.hiddenSize, "mlp-gate");
     layer.upProjection = readBlockProjection(
         file, layout.intermediateSize, layout.hiddenSize, "mlp-up");
     layer.downProjection = readBlockProjection(
         file, layout.hiddenSize, layout.intermediateSize, "mlp-down");
+    if (dspine) {
+      layer.bridgeRead = readBlockProjection(file, layout.codeSize, layout.hiddenSize, "bridge-read");
+      layer.bridgeWrite = readBlockProjection(file, layout.hiddenSize, layout.bridgeRank, "bridge-write");
+    }
     file.finish();
     result.files.push_back(file.record());
     result.layers.push_back(std::move(layer));
@@ -488,17 +518,24 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
         "context-projection");
     result.hiddenNorm = readNorm(file, layout.hiddenSize, false, "hidden-norm");
     result.finalNorm = readNorm(file, layout.hiddenSize, false, "final-norm");
-    result.selectorProjection = readBlockProjection(
-        file, layout.selectorRank, layout.hiddenSize, "selector");
-    const uint64_t codebookBytes = checkedMultiply<WeightStoreError>(
-        checkedMultiply<WeightStoreError>(layout.vocabularySize,
-                                          layout.selectorRank,
-                                          "draft codebook elements"),
-        kBFloat16Bytes, "draft codebook bytes");
-    result.predecessorCodebook =
-        file.section(codebookBytes, "predecessor-codebook");
-    result.successorCodebook =
-        file.section(codebookBytes, "successor-codebook");
+    const auto codebookBytes = [&](uint32_t width) {
+      return checkedMultiply<WeightStoreError>(
+          checkedMultiply<WeightStoreError>(layout.vocabularySize, width, "draft codebook elements"), kBFloat16Bytes,
+          "draft codebook bytes");
+    };
+    if (dspine) {
+      const uint32_t rank = layout.bridgeRank;
+      result.bridgeCode = readBlockProjection(file, 3 * rank, layout.codeSize, "bridge-code");
+      result.bridgeSender = result.bridgeCode.rows(backend, {{rank, 2 * rank}});
+      result.bridgeGateBias = file.section(uint64_t{rank} * kBFloat16Bytes, "bridge-gate-bias");
+      result.bridgeCodebook = file.section(codebookBytes(layout.codeSize), "bridge-codebook");
+      result.senderTable = backend.allocateBuffer(codebookBytes(rank), metal::BufferStorage::Private,
+                                                  "draft sender table");
+    } else {
+      result.selectorProjection = readBlockProjection(file, layout.selectorRank, layout.hiddenSize, "selector");
+      result.predecessorCodebook = file.section(codebookBytes(layout.selectorRank), "predecessor-codebook");
+      result.successorCodebook = file.section(codebookBytes(layout.selectorRank), "successor-codebook");
+    }
     if (files.hasMaskEmbedding())
       result.maskEmbedding = file.section(uint64_t{layout.hiddenSize} * kBFloat16Bytes, "mask-embedding");
     file.finish();
