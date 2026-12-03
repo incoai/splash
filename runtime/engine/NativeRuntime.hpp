@@ -172,9 +172,8 @@ private:
   void completed(uint64_t requestId, EngineFinishReason reason, bool bounded,
                  uint32_t promptTokens, uint32_t completionTokens,
                  uint32_t deduplicatedTokens,
-                 std::span<const float> optionLogits,
-                 const SpeculativeCounts &speculation,
-                 const ScoreReadout &score) override;
+                 const ScoreReadout &score,
+                 const SpeculativeCounts &speculation) override;
   void failed(uint64_t requestId, LaneOutcome outcome,
               std::string message, uint32_t retryAfterSeconds,
               CapacityShortfall capacity) override;

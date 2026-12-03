@@ -27,7 +27,7 @@ assistant turn's opening plus an optional `assistant_prefix` such as
 
 Splash already has a score-only native request: `EngineRequest.scoreTokens`.
 The prompt is prefilled to its end, no token is generated, and the raw fp32
-logits at the requested token ids are returned in `DoneEvent.optionLogits`.
+logits at the requested token ids are returned in `DoneEvent.score.optionLogits`.
 `/v1/judgments` and `/v1/systemone` use it with a fixed prompt shape.
 `/v1/score` reuses it with Chat's own rendering and adds a full-vocabulary
 readout.
@@ -39,7 +39,8 @@ readout.
      accumulation),
    - the 20 highest logits, with ties broken toward the lower id.
 
-   The `DoneEvent` carries both. The native protocol (version 17) appends
+   The engine carries both as one `ScoreReadout`, the `DoneEvent`'s
+   `score`. The native protocol (version 17) appends
    `f64 log_normalizer, u32 top_count, u32 ids[], f32 logits[]` after the
    option logits, only when there are option logits; generation Done events
    keep their bytes. CPU cost is about 1 ms per score request.

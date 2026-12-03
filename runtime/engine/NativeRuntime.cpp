@@ -486,9 +486,8 @@ void NativeRuntime::maskRequested(const ModelMaskRequest &request) {
 void NativeRuntime::completed(uint64_t requestId, EngineFinishReason reason, bool bounded,
                               uint32_t promptTokens, uint32_t completionTokens,
                               uint32_t deduplicatedTokens,
-                              std::span<const float> optionLogits,
-                              const SpeculativeCounts &speculation,
-                              const ScoreReadout &score) {
+                              const ScoreReadout &score,
+                              const SpeculativeCounts &speculation) {
   RequestTelemetry &telemetry = telemetry_.at(requestId);
   double now = config_.monotonicMilliseconds();
   // A request that ends before it starts counts from its arrival.
@@ -500,11 +499,7 @@ void NativeRuntime::completed(uint64_t requestId, EngineFinishReason reason, boo
       durationMicros(started, first),
       telemetry.firstTokenMilliseconds ? durationMicros(first, now) : 0,
       durationMicros(telemetry.arrivedMilliseconds, now),
-      std::vector<float>(optionLogits.begin(), optionLogits.end()),
-      deduplicatedTokens, speculation, bounded,
-      optionLogits.empty() ? 0.0 : score.logNormalizer,
-      optionLogits.empty() ? std::vector<uint32_t>{} : score.topIds,
-      optionLogits.empty() ? std::vector<float>{} : score.topLogits});
+      score, deduplicatedTokens, speculation, bounded});
   ended(requestId);
 }
 

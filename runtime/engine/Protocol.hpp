@@ -351,9 +351,9 @@ struct DoneEvent {
   uint64_t prefillMicros = 0;
   uint64_t decodeMicros = 0;
   uint64_t wallMicros = 0;
-  // Raw final-prompt-position logits at the request's scoreTokens, in
-  // requested order. Empty for generation and for cancelled/failed scoring.
-  std::vector<float> optionLogits{};
+  // A score request's option logits and full-vocabulary readout
+  // (ScoreReadout). Empty for generation and for cancelled/failed scoring.
+  ScoreReadout score{};
   // Tokens whose KV the request read from cached blocks another request
   // computed, past the cached prefix it started from
   // (engine::EngineEventSink::completed).
@@ -364,13 +364,6 @@ struct DoneEvent {
   // engine's own: the SSD cache's quota, or memory a lone lane could not
   // grow past (engine::EngineEventSink::completed).
   bool bounded = false;
-  // With optionLogits only: log(sum(exp(logit))) over the whole vocabulary at
-  // that position, and its highest logits (at most
-  // ExecutionLimits::scoreTopTokens, descending), so a client can read
-  // full-vocabulary log probabilities and its options' probability mass.
-  double logNormalizer = 0.0;
-  std::vector<uint32_t> topTokenIds{};
-  std::vector<float> topLogits{};
 
   bool operator==(const DoneEvent &) const = default;
 };

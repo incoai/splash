@@ -276,12 +276,12 @@ const std::vector<std::pair<std::string, EngineEvent>> &engineEvents() {
       {"done", DoneEvent{91, EngineFinishReason::Stop, 4096, 512, 1000, 2000,
                          3500, {}, 64, {350, 280, 50}}},
       {"done_scored", DoneEvent{91, EngineFinishReason::Stop, 4096, 0, 1000, 0,
-                                3500, {1.5f, -2.25f, 0.5f}, 32}},
+                                3500, {{1.5f, -2.25f, 0.5f}}, 32}},
       {"done_bounded", DoneEvent{91, EngineFinishReason::Length, 4096, 63, 1000,
                                  2000, 3500, {}, 0, {}, true}},
       {"done_scored_readout",
-       DoneEvent{91, EngineFinishReason::Stop, 4096, 0, 1000, 0, 3500, {1.5f, -2.25f}, 16, {}, false,
-                 12.75, {7, 3, 11}, {9.5f, 9.25f, -1.0f}}},
+       DoneEvent{91, EngineFinishReason::Stop, 4096, 0, 1000, 0, 3500,
+                 {{1.5f, -2.25f}, 12.75, {7, 3, 11}, {9.5f, 9.25f, -1.0f}}, 16, {}, false}},
       {"error_request",
        ErrorEvent{FailureClass::RequestError, 91, true, "deadline_exceeded",
                   "request deadline expired"}},
@@ -458,7 +458,7 @@ void testScoreRequestAndDoneLogits() {
   expectRequestIssue(test, topP, IssueCode::InvalidSampling);
 
   DoneEvent scored{91, EngineFinishReason::Stop, 4096, 0, 1000, 0, 3500,
-                   {1.5f, -2.0f, 0.25f}, 96};
+                   {{1.5f, -2.0f, 0.25f}}, 96};
   CHECK(test, roundTripEvent(scored) == scored);
   auto encodedDone = serializeEvent(scored, kLimits);
   CHECK(test, encodedDone);
@@ -492,16 +492,25 @@ void testScoreRequestAndDoneLogits() {
   CHECK(test, roundTripEvent(cancelled) == cancelled);
 
   DoneEvent oneLogit = scored;
-  oneLogit.optionLogits = {1.0f};
+  oneLogit.score.optionLogits = {1.0f};
   expectEventIssue(test, oneLogit, IssueCode::InvalidCount);
 
   DoneEvent nanLogit = scored;
-  nanLogit.optionLogits = {1.0f, std::numeric_limits<float>::quiet_NaN()};
+  nanLogit.score.optionLogits = {1.0f, std::numeric_limits<float>::quiet_NaN()};
   expectEventIssue(test, nanLogit, IssueCode::InvalidCount);
 
   DoneEvent infLogit = scored;
-  infLogit.optionLogits = {1.0f, std::numeric_limits<float>::infinity()};
+  infLogit.score.optionLogits = {1.0f, std::numeric_limits<float>::infinity()};
   expectEventIssue(test, infLogit, IssueCode::InvalidCount);
+
+  // A readout's top ids come with a logit each, and only a scored Done event
+  // carries one.
+  DoneEvent unevenTop = scored;
+  unevenTop.score.topIds = {7};
+  expectEventIssue(test, unevenTop, IssueCode::InvalidCount);
+  DoneEvent strayReadout = generation;
+  strayReadout.score.logNormalizer = 1.0;
+  expectEventIssue(test, strayReadout, IssueCode::InvalidCount);
 
   DoneEvent withCompletion = scored;
   withCompletion.completionTokens = 1;

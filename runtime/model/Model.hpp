@@ -426,6 +426,19 @@ struct ModelBatchItem final {
   std::span<const std::vector<uint32_t>> windowTables{};
 };
 
+// A score request's answer at its final prompt position, as the engine
+// carries it to its Done event (protocol::DoneEvent::score): its options' raw
+// logits (ModelStepResult::scoreLogits) and the full-vocabulary readout. Empty
+// for generation and for cancelled or failed scoring.
+struct ScoreReadout final {
+  std::vector<float> optionLogits{};
+  double logNormalizer = 0.0;
+  std::vector<uint32_t> topIds{};
+  std::vector<float> topLogits{};
+
+  bool operator==(const ScoreReadout &) const = default;
+};
+
 struct ModelStepResult final {
   uint64_t requestId = 0;
   // A prefill's rows, which only its last pass consumes (BatchPlan::passes):
