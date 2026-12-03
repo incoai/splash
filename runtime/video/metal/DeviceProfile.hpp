@@ -72,8 +72,10 @@ struct Profile {
   int32_t vaeBatch;  // tile-clips per layer dispatch (768p-tuned: 28 tiles = 4 x 7; 480p 12 / 15)
   Tile vaeQkvTile;
   Tile vaeTile;  // out, fc1 (GLU), fc2, proj_out
-  int32_t vaeSwizzle;
+  int32_t vaeSwizzle;          // tile-order swizzle (M-blocks per group) of qkv, fc1 (GLU) and proj_out
+  int32_t vaeResidualSwizzle;  // out and fc2 (vaeGemm)
   int32_t vaeAttentionSimdgroups;
+  int32_t vaeAttentionRows;  // query rows per simdgroup, compiled into vaeAttention; divides 32 (rows are padded to 32)
   // Producer groups per thread: K = 2048 -> 2, K = 8192 -> 4
   int32_t vaeProducerGroups;
   int32_t vaeFfnProducerGroups;
@@ -81,7 +83,7 @@ struct Profile {
   const char *vaeGemm;       // out and fc2 (residual epilogue), with vaeTile
   const char *vaeGlu;        // fc1 + SwiGLU, with vaeTile
   const char *vaeProj;       // proj_out, with vaeTile
-  const char *vaeAttention;  // with vaeAttentionSimdgroups
+  const char *vaeAttention;  // with vaeAttentionSimdgroups and vaeAttentionRows
 
   // ---- Video VAE encoder (FL2VA keyframes) ---------------------------------------------------------------------
   // The convolutions' kernels are named by their tile (vae_enc_<kind><tm>x<tn>x<nsg>).
@@ -137,7 +139,9 @@ inline constexpr Profile kM5{
     .vaeQkvTile = {H3_VAE_QKV_TM, H3_VAE_TN, H3_VAE_NSG},
     .vaeTile = {H3_VAE_TM, H3_VAE_TN, H3_VAE_NSG},
     .vaeSwizzle = 0,
+    .vaeResidualSwizzle = 0,
     .vaeAttentionSimdgroups = H3_VAE_ATTENTION_NSG,
+    .vaeAttentionRows = 16,
     .vaeProducerGroups = 2,
     .vaeFfnProducerGroups = 4,
     .vaeQkv = "vae_qkv_i8",
@@ -161,7 +165,12 @@ inline constexpr Profile kM5{
 //   the QKV GEMMs' tile swizzle 4 (int8 and QKFIX; the image's M6 row runs 4 too);
 //   fc2 with a LoRA in K blocks of 1792 with a barrier before each (dit_fc2_lora_kloop);
 //   fc1 + SwiGLU with a LoRA as one 64 x 128 run over gate / value rows interleaved per 64 (dit_fc1_swiglu_lora_run);
-//   dense attention with two query chunks per threadgroup sharing each K / V block (dit_vsa_attention_dense_staged).
+//   dense attention with two query chunks per threadgroup sharing each K / V block (dit_vsa_attention_dense_staged);
+//   the VAE's qkv and fc1 (GLU) GEMMs starting the K loop after a threadgroup barrier (vae_qkv_i8_barrier,
+//   vae_glu_i8_barrier);
+//   the VAE's out and fc2 GEMMs walking their tiles 4 M-blocks per group (vaeResidualSwizzle); fc1 (GLU) keeps
+//   vaeSwizzle 0;
+//   the VAE attention with two 16-row query blocks per simdgroup sharing each V tile (vae_attention_2x16, 32 rows).
 // Every other kernel, tile and constant is kM5's.
 inline constexpr Profile kM6 = [] {
   Profile row = kM5;
@@ -174,6 +183,11 @@ inline constexpr Profile kM6 = [] {
   row.fc1LoraRun = H3_FC1_RUN_TN;
   row.vsaAttentionDense = "dit_vsa_attention_dense_staged";
   row.vsaDenseChunks = H3_VSA_DENSE_CHUNKS;
+  row.vaeQkv = "vae_qkv_i8_barrier";
+  row.vaeGlu = "vae_glu_i8_barrier";
+  row.vaeResidualSwizzle = 4;
+  row.vaeAttention = "vae_attention_2x16";
+  row.vaeAttentionRows = 32;
   return row;
 }();
 // Every row, by family ascending.
