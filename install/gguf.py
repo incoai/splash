@@ -235,19 +235,27 @@ def is_ds4_deepseek41(metadata, arch=None):
 
 
 def _ds4_added_token_types(tokens, types):
-    """为 ds4 布局 DeepSeek-V4.1 补齐 128000..129279 扩展词元类型（原转换器均写为 NORMAL_TOKEN）。
+    """为 ds4 布局 DeepSeek-V4.1 补齐 128000..129279 扩展词元类型。
+
+    功能：ds4 转换器仅将 special=True 词元写为 CONTROL_TOKEN，而把官方 tokenizer.json 中
+          54 个 special=False 的扩展词元（128799..128845 及 129264..129270，含 <｜User｜>、
+          <think>、</think>、｜DSML｜、<｜deepseek_image｜> 等）写为 NORMAL_TOKEN。
+          本函数将缺失的扩展词元补全为 USER_DEFINED_TOKEN（若全段均为 NORMAL_TOKEN 则同时补齐 CONTROL_TOKEN）。
     参数：tokens 词表字符串列表；types 原始 token_type 列表。
-    返回值：补齐后的 token_type 列表副本（不修改入参）。"""
-    if len(tokens) != 129280 or any(t != NORMAL_TOKEN for t in types[128000:]):
+    返回值：补齐后的 token_type 列表副本（不修改入参）。
+    """
+    if len(tokens) != 129280:
         return types
+    user_defined = set(range(128799, 128846)) | set(range(129264, 129271))
+    all_normal = all(t == NORMAL_TOKEN for t in types[128000:])
     updated = list(types)
-    user_defined = (set(range(128800, 128846)) - {128803, 128804}) | set(
-        range(129264, 129271)
-    )
     for index in range(128000, len(tokens)):
-        updated[index] = (
-            USER_DEFINED_TOKEN if index in user_defined else CONTROL_TOKEN
-        )
+        if updated[index] != NORMAL_TOKEN:
+            continue
+        if index in user_defined or not all_normal:
+            updated[index] = USER_DEFINED_TOKEN
+        else:
+            updated[index] = CONTROL_TOKEN
     return updated
 
 
