@@ -27,17 +27,11 @@ namespace {
 // The most rows of a lane of a decode step, a verify block, and the lanes.
 constexpr uint32_t kVerifyRows = ExecutionLimits::targetVerifyRows;
 constexpr uint32_t kLanes = ExecutionLimits::maximumBatchWidth;
-// The rows of a tile of a prefill chunk's layers' work: whole tiles of the
-// prefill projections (Linear::ggufBaseline), so that a tile's projections
-// read and write inside the chunk's buffers.
-constexpr uint32_t kLayerTile = 256;
+// 预填充单层注意力/Engram 瓦片行数：放大至 1024 行（kPrefillRows=2048 仅需 2 轮），
+// 将每层 Q8_0 注意力权重重复读取与 8 组 outputA/RowCopy 派发数降至原来的 1/4，并减少索引器主机同步次数。
+constexpr uint32_t kLayerTile = 1024;
 static_assert(kPrefillRows % kLayerTile == 0, "a prefill chunk is whole tiles");
-// The rows of a prefill's indexer layer between host steps. Metal fails a
-// wait still unmet 5 s after its queue reached it (MetalBackend.hpp), and an
-// indexer's scores of every group grow with the context: at 60K tokens a
-// layer's attention of a command's 8192 rows took 2.5 s on an M4 Pro, and
-// past 5 s while it was hot. Two tiles take a sixteenth of that, and a
-// command's 16 steps a layer keep its buffers within the queue's.
+// 索引器层两次主机步之间的行数（2048 行，每 2048 行分块同步一次，避免频繁打断 M5 Ultra GPU 流水线）。
 constexpr uint32_t kIndexerStepRows = 2 * kLayerTile;
 static_assert(kPrefillRows % kIndexerStepRows == 0, "a prefill chunk is whole indexer steps");
 constexpr uint32_t kLatent = LATENT_ATTENTION_DIM;
@@ -111,12 +105,14 @@ CedPlan planChunkCed(const QwenTargetPrefillChunk &chunk, uint32_t window) noexc
 
 template <class T> T *contents(const metal::MetalBuffer &buffer) { return static_cast<T *>(buffer.contents()); }
 
-// A float projection (F32, BF16 or a quantized type's rows as the GGUF
-// stores it) into fp32 rows, on the float tile a router runs on.
+// 功能：执行浮点/半精度投影（F32/BF16/F16/量化行）至 FP32 输出，在 Apple10+ 且行数达标时自动选用 Metal 4 NAX 浮点瓦片。
+// 参数：graph 计算图；input BF16 输入缓冲；projection 目标投影权重；output FP32 输出缓冲；rows 行数；linear 线性算子选择器。
+// 返回值：无。
 void addFloatProjection(metal::CommandGraph &graph, const metal::MetalBuffer &input, const ops::Projection &projection,
-                        const metal::MetalBuffer &output, uint32_t rows) {
-  ops::addGgufFloat(graph, input, projection.blocks().segments.front(), output, rows, projection.outputSize, 0,
-                    ops::FloatOutput::Float32, ops::FloatTile::Simdgroup);
+                        const metal::MetalBuffer &output, uint32_t rows, const ops::Linear &linear) {
+  const ops::QuantizedSegment &segment = projection.blocks().segments.front();
+  const ops::FloatTile tile = linear.ggufFloatTile(rows, projection.outputSize, segment.formatId);
+  ops::addGgufFloat(graph, input, segment, output, rows, projection.outputSize, 0, ops::FloatOutput::Float32, tile);
 }
 
 } // namespace
@@ -413,8 +409,9 @@ void DeepSeek41Target::addSourceGroups(metal::CommandGraph &graph, const Scratch
     kv = backend_.view(s.sourceKv, at, laneBytes);
     gate = backend_.view(s.sourceGate, at, laneBytes);
   }
-  addFloatProjection(graph, input, compressor.kv, rowsOf<float>(kv, 1, n, kLatent), n);
-  if (ratio > 1) addFloatProjection(graph, input, *compressor.gate, rowsOf<float>(gate, 1, n, kLatent), n);
+  addFloatProjection(graph, input, compressor.kv, rowsOf<float>(kv, 1, n, kLatent), n, operators_.linear());
+  if (ratio > 1)
+    addFloatProjection(graph, input, *compressor.gate, rowsOf<float>(gate, 1, n, kLatent), n, operators_.linear());
   // An fp32 row copies as a row of bf16 pairs.
   constexpr uint32_t row = 2 * kLatent;
   if (open) {
@@ -438,7 +435,7 @@ void DeepSeek41Target::addSourceGroups(metal::CommandGraph &graph, const Scratch
     ops::LatentRotation::add(graph, pooled, true, compressor.norm.buffer, freqs, positions, s.compressed,
                              {1, kLatent, pairs, false, ops::LatentRounding::Fp4E4m3Scale, true, d_.normEpsilon},
                              groups);
-    addFloatProjection(graph, s.groupNormalized, compressor.indexKey, s.indexKeysFloat, groups);
+    addFloatProjection(graph, s.groupNormalized, compressor.indexKey, s.indexKeysFloat, groups, operators_.linear());
     ops::LatentRotation::add(graph, s.indexKeysFloat, true, compressor.indexKeyNorm.buffer, freqs, positions,
                              s.indexKeys,
                              {1, d_.indexerHeadDimension, pairs, false, ops::LatentRounding::Fp4Pow2Scale, true,
@@ -487,15 +484,16 @@ void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, 
   for (uint32_t at = 0; at < count; at += piece) {
     const uint32_t m = std::min(piece, count - at), row = first + at;
     const metal::MetalBuffer positions = rowsOf<uint32_t>(positionsAll, row, m, 1);
-    addFloatProjection(graph, rowsOf<uint16_t>(s.qr, row - begin, m, d_.queryRank), indexer.query, s.indexQueries, m);
+    addFloatProjection(graph, rowsOf<uint16_t>(s.qr, row - begin, m, d_.queryRank), indexer.query, s.indexQueries, m,
+                       operators_.linear());
     ops::LatentRotation::add(graph, s.indexQueries, true, weights_.layers[index].queryNorm.buffer, frequencies_[1],
                              positions, s.indexRotated,
                              {heads, dim, pairs, false, ops::LatentRounding::Fp4Pow2Scale, false, 0.0F}, m);
-    // The heads' weights, of fewer columns than a 64-row tile, on the float
-    // tile alone, as a router's.
-    ops::addGgufFloat(graph, rowsOf<uint16_t>(normalized, row, m, weights_.layout.hiddenSize),
-                      indexer.weights.blocks().segments.front(), s.indexWeights, m, heads, 0,
-                      ops::FloatOutput::Float32, ops::FloatTile::Simdgroup);
+    // 索引器头权重投影：按行数与硬件能力自动在 NAX 浮点瓦片与 Simdgroup 间切换。
+    const ops::QuantizedSegment &weightSeg = indexer.weights.blocks().segments.front();
+    ops::addGgufFloat(graph, rowsOf<uint16_t>(normalized, row, m, weights_.layout.hiddenSize), weightSeg,
+                      s.indexWeights, m, heads, 0, ops::FloatOutput::Float32,
+                      operators_.linear().ggufFloatTile(m, heads, weightSeg.formatId));
     ops::LatentIndex::addScores(graph, s.indexRotated, s.indexWeights, {sequence.pageTable, kvLayers[source]},
                                 positions, s.indexScores, heads, groups, groups, ratio, scale, m);
     const metal::MetalBuffer kept = rowsOf<uint32_t>(keptAll, row, m, keptStride);
