@@ -211,6 +211,9 @@ std::filesystem::path splashCaches() {
                        : std::filesystem::path();
 }
 
+// 功能：将解析后的命令行参数映射为运行时引导配置，并在显式增大前缀缓存间距时同步放宽预填充中间检查点间隔以减少长提示重放开销。
+// 参数：arguments 原生引擎命令行参数。
+// 返回值：组装完成的 RuntimeBootstrapConfig。
 engine::RuntimeBootstrapConfig
 bootstrapConfig(const engine::NativeArguments &arguments) {
   engine::RuntimeBootstrapConfig config;
@@ -246,6 +249,12 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.weights = arguments.weights;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.decodeShare = arguments.decodeShare;
+  // 当显式增大前缀历史缓存间距（--cache-history-spacing > 8192）时，同步放宽预填充中间一次性进度检查点间隔，
+  // 避免长上下文预填充期间每 4096 token 强制执行完整解码层重放，同时完整保留首段、分叉点与提示末尾前缀缓存。
+  if (arguments.cacheHistorySpacingTokens > engine::Cache::kSparseHistoryTokens) {
+    config.nativeLoop.engine.prefillCheckpointTokens =
+        std::max(config.nativeLoop.engine.prefillCheckpointTokens, arguments.cacheHistorySpacingTokens);
+  }
   return config;
 }
 
