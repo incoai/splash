@@ -9,6 +9,7 @@
 #define H3_VSA_TILE 64          // tokens per full tile (4 x 4 x 4)
 #define H3_VSA_MAX_TILES 6144   // tiles per request held in threadgroup memory by dit_vsa_route (24 KB)
 #define H3_VSA_ROUTE_THREADS 256
+#define H3_VSA_DENSE_CHUNKS 2   // dit_vsa_attention_dense_staged: 64-row chunks per threadgroup (128 threads each)
 
 // dit_vsa_permute: dst[i] = src[index[i]], rows of D bf16 (i < rows)
 struct VsaPermuteParams {

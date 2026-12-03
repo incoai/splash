@@ -17,6 +17,9 @@
 //                            the two for dense attention (flags bit1, every 64-row chunk over the keys [0, M)): the
 //                            same arithmetic, operand shapes and key-block order, with the key loop a constant
 //                            [0, M) range (no range walk; only the last 32-key block masked). Bit-identical output.
+//   dit_vsa_attention_dense_staged
+//                            dit_vsa_attention_dense with two chunks per threadgroup sharing each K / V block through
+//                            threadgroup memory (the M6's)
 //   dit_producer_vsa         out-projection input: O + out_c[tile(row)] (.) gate -> Hadamard + int8 (K = 7168)
 #include "metal/abi/video/LinearABI.h"
 #include "metal/abi/video/QkFixABI.h"
@@ -578,6 +581,97 @@ kernel void dit_vsa_attention_dense(device uchar *Qb [[buffer(0)]], device uchar
     const float ks = skh[kt];
     auto mK = K.template slice<D, BK>(0, k0);
     auto mV = Vt.template slice<D, BK>(0, k0);
+    auto s0 = opqk.template get_destination_cooperative_tensor<decltype(mQ0), decltype(mK), int>();
+    opqk.run(qL0, mK, s0);
+    vsa_softmax(s0, pL0, oT0, qA0 * ks, qB0 * ks, mA0, mB0, lA0, lB0, valid, full);
+    oppv.run(pL0, mV, oT0);
+  }
+  vsa_store(oT0, lA0, lB0, h, q0, tq.x + tq.y, r0, cb, O);
+}
+
+// dit_vsa_attention_dense with H3_VSA_DENSE_CHUNKS 64-row chunks per threadgroup (4 simdgroups x 16 rows each), which
+// share each K / V block: every 32-key block of K (int8, 4 KB) and V (fp16, 8 KB) is copied once into threadgroup memory
+// (double buffer, one barrier per block, the next block's loads in flight during this one) and every simdgroup's QK^T
+// and PV read it there, instead of each simdgroup loading it from device memory. The operand shapes, arithmetic and
+// key order of dit_vsa_attention_dense. Grid ceil(nitems / chunks) x heads, 128 x chunks threads (ops::vsaAttention
+// with the row's vsaDenseChunks). M6, 832x480 5 s: 14.81 -> 13.61 s per step for the dense attention.
+kernel void dit_vsa_attention_dense_staged(device uchar *Qb [[buffer(0)]], device uchar *Kb [[buffer(1)]],
+                                           device half *Vb [[buffer(2)]], device bfloat *O [[buffer(3)]],
+                                           device const float *sq [[buffer(4)]], device const float *sk [[buffer(5)]],
+                                           constant VsaParams &p [[buffer(6)]], device const int *items [[buffer(7)]],
+                                           device const int2 *tiles [[buffer(8)]],
+                                           uint tgx [[threadgroup_position_in_grid]],
+                                           ushort sg [[simdgroup_index_in_threadgroup]],
+                                           ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr int D = kHeadDim, BQ = kRowsPerTile, BK = kKeysPerTile, CH = H3_VSA_DENSE_CHUNKS, NT = 128 * CH;
+  constexpr int KU = BK * D / 16, VU = BK * D * 2 / 16;  // uint4 per K / V block
+  constexpr int KN = (KU + NT - 1) / NT, VN = (VU + NT - 1) / NT;
+  threadgroup int8_t kS[2][BK * D];
+  threadgroup half vS[2][BK * D];
+  const int ng = (p.nitems + CH - 1) / CH;
+  const int g = int(tgx) % ng, hl = int(tgx) / ng, h = p.head0 + hl;
+  const int it = g * CH + sg / 4;
+  // every simdgroup stays for the barriers: a chunk past the last item, and the rows past the end of a partial chunk,
+  // run on rows inside Spad and are not stored
+  const int2 tq = it < p.nitems ? tiles[items[it]] : int2(0, 0);
+  const int q0 = tq.x + (sg % 4) * BQ;
+  const ushort tid = sg * 32 + lane, r0 = lane_r0(lane), cb = lane_cb(lane);
+  const ulong hs = ulong(p.Spad) * D;
+  auto Q = mk<int8_t>((device int8_t *)Qb + hs * h, D, p.Spad);
+  device const uint4 *kG = (device const uint4 *)(Kb + hs * h);
+  device const uint4 *vG = (device const uint4 *)(Vb + hs * h);
+  using kmat = tensor<threadgroup int8_t, dextents<int, 2>, tensor_inline>;
+  using vmat = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+  auto mQ0 = Q.template slice<D, BQ>(0, q0);
+  constexpr auto dqk = matmul2d_descriptor(BQ, BK, D, false, true, false);
+  matmul2d<dqk, execution_simdgroup> opqk;
+  constexpr auto dpv = matmul2d_descriptor(BQ, D, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<dpv, execution_simdgroup> oppv;
+  auto qL0 = opqk.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+  qL0.load(mQ0);
+  auto pL0 = oppv.template get_left_input_cooperative_tensor<half, half, float>();
+  vmat V0(vS[0], dextents<int, 2>(D, BK), array<int, 2>{1, D});
+  auto oT0 = oppv.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(pL0)>, decltype(V0), float>();
+#pragma unroll
+  for (ushort i = 0; i < kOutSlots; ++i) oT0[i] = 0.0f;
+  const ulong sqo = ulong(h) * p.Spad + q0 + r0;
+  const float qA0 = sq[sqo], qB0 = sq[sqo + 8];
+  float mA0 = -INFINITY, mB0 = -INFINITY, lA0 = 0.0f, lB0 = 0.0f;
+  const int e = p.M, nk = (e - 1) / BK + 1;
+  device const float *skh = sk + ulong(h) * p.nkb;
+  // block kt's K / V in registers (loaded during block kt - 1), stored to buffer kt & 1 at the top of iteration kt
+  uint4 kR[KN], vR[VN];
+#pragma unroll
+  for (int j = 0; j < KN; ++j)
+    if (KU % NT == 0 || j * NT + tid < KU) kR[j] = kG[j * NT + tid];
+#pragma unroll
+  for (int j = 0; j < VN; ++j)
+    if (VU % NT == 0 || j * NT + tid < VU) vR[j] = vG[j * NT + tid];
+  for (int kt = 0; kt < nk; ++kt) {
+    const int k0 = kt * BK;
+    threadgroup uint4 *kD = (threadgroup uint4 *)kS[kt & 1], *vD = (threadgroup uint4 *)vS[kt & 1];
+#pragma unroll
+    for (int j = 0; j < KN; ++j)
+      if (KU % NT == 0 || j * NT + tid < KU) kD[j * NT + tid] = kR[j];
+#pragma unroll
+    for (int j = 0; j < VN; ++j)
+      if (VU % NT == 0 || j * NT + tid < VU) vD[j * NT + tid] = vR[j];
+    if (kt + 1 < nk) {
+#pragma unroll
+      for (int j = 0; j < KN; ++j)
+        if (KU % NT == 0 || j * NT + tid < KU) kR[j] = kG[(kt + 1) * KU + j * NT + tid];
+#pragma unroll
+      for (int j = 0; j < VN; ++j)
+        if (VU % NT == 0 || j * NT + tid < VU) vR[j] = vG[(kt + 1) * VU + j * NT + tid];
+    }
+    // block kt visible to every simdgroup; every simdgroup is done with block kt - 1, whose buffer iteration kt + 1
+    // overwrites
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool full = k0 + BK <= e;
+    const uint valid = full ? 0xFFFFu : vsa_mask(k0, 0, e, cb);
+    const float ks = skh[kt];
+    kmat mK(kS[kt & 1], dextents<int, 2>(D, BK), array<int, 2>{1, D});
+    vmat mV(vS[kt & 1], dextents<int, 2>(D, BK), array<int, 2>{1, D});
     auto s0 = opqk.template get_destination_cooperative_tensor<decltype(mQ0), decltype(mK), int>();
     opqk.run(qL0, mK, s0);
     vsa_softmax(s0, pL0, oT0, qA0 * ks, qB0 * ks, mA0, mB0, lA0, lB0, valid, full);

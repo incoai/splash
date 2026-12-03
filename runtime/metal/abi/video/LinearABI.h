@@ -12,6 +12,8 @@
 // execution_simdgroups<NSG>, no tile swizzle. TM divides 64 (the LoRA T rows are padded to 64).
 #define H3_FC1_LORA32_TM 32
 #define H3_FC1_LORA32_NSG 4
+// dit_fc2_lora_kloop: fc2 with a LoRA (K = 14336 = 8 x 1792) in K blocks of H3_FC2_LORA_BK, on the linear tile
+#define H3_FC2_LORA_BK 1792
 // Producers: a thread holds 8 channels of G 128-groups (threads per row = 16 * K / 128 / G).
 #define H3_PRODUCER_GROUPS_HIDDEN 3  // K = 5376 -> 224 threads
 #define H3_PRODUCER_GROUPS_FFN 8     // K = 14336 -> 224 threads

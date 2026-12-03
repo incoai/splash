@@ -10,6 +10,7 @@ namespace {
 
 constexpr int32_t D = H3_DIT_HIDDEN, F = H3_DIT_FFN, C = H3_DIT_INNER, H = H3_DIT_HEADS;
 constexpr int32_t kAdaStride = H3_ADA_ROWS * D;
+static_assert(F % H3_FC2_LORA_BK == 0, "dit_fc2_lora_kloop's K blocks divide fc2's K");
 
 int32_t producerThreads(int32_t K, int32_t groups) { return 16 * (K / 128) / groups; }
 
@@ -149,7 +150,7 @@ void gatedResidual(Encoder &e, const device::Profile &profile, ProducerOut in, i
                    BufferView weight, BufferView weightScale, BufferView x, BufferView tags, BufferView ada,
                    AdaRow gate, const LoraBinding &lora) {
   if (lora) loraDown(e, profile, in, rows, K, lora);
-  e.pipeline(lora ? profile.residualLora : profile.residual);
+  e.pipeline(lora ? (K == F ? profile.fc2Lora : profile.residualLora) : profile.residual);
   rowChunks(profile, rows, [&](int32_t r0, int32_t m) {
     const GatedResidualParams p{m, D, K, D, kAdaStride, static_cast<int32_t>(gate) * D, profile.residualSwizzle};
     e.bind(in.q + size_t(r0) * K, 0);

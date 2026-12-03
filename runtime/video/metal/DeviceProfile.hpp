@@ -19,6 +19,7 @@
 #include "metal/abi/video/LinearABI.h"
 #include "metal/abi/video/QkFixABI.h"
 #include "metal/abi/video/VaeABI.h"
+#include "metal/abi/video/VsaABI.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +51,7 @@ struct Profile {
   // The kernels (host names) each DiT operator dispatches: dispatched with linearTile ...
   const char *qkv, *qkvLora;            // ops::qkv, ops::qkvGate (int8 QKV GEMM; with a LoRA)
   const char *residual, *residualLora;  // ops::gatedResidual: out, to_out_linear (no LoRA) and fc2
+  const char *fc2Lora;                  // ops::gatedResidual over K = F (fc2) with a LoRA, instead of residualLora
   const char *fc1, *fc1Lora;            // ops::fc1SwiGlu
   Tile fc1LoraTile;                     // fc1Lora's tile: ops::fc1SwiGlu with a LoRA is dispatched with it instead
   const char *loraDown, *loraDownHalf;  // ops::loraDown (int8 rows), ops::loraDownHalf (fp16 rows)
@@ -58,6 +60,9 @@ struct Profile {
   // ... and the attention kernels
   const char *windowAttention, *windowAttentionQkFix;  // ops::window, ops::windowQkFix
   const char *vsaAttention, *vsaAttentionDense, *vsaAttentionQkFix, *vsaAttentionQkFixDense;  // ops::vsaAttention
+  // 64-row query chunks per threadgroup of vsaAttentionDense, compiled into it, which its grid follows: 1 for
+  // dit_vsa_attention_dense, H3_VSA_DENSE_CHUNKS for dit_vsa_attention_dense_staged
+  int32_t vsaDenseChunks;
 
   // ---- Video VAE --------------------------------------------------------------------------------------------------
   int32_t vaeBatch;  // tile-clips per layer dispatch (768p-tuned: 28 tiles = 4 x 7; 480p 12 / 15)
@@ -108,6 +113,7 @@ inline constexpr Profile kM5{
     .qkvLora = "dit_qkv_lora_post",
     .residual = "dit_gated_residual",
     .residualLora = "dit_gated_residual_lora_post",
+    .fc2Lora = "dit_gated_residual_lora_post",
     .fc1 = "dit_fc1_swiglu",
     .fc1Lora = "dit_fc1_swiglu_lora_post",
     .fc1LoraTile = {H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG},
@@ -121,6 +127,7 @@ inline constexpr Profile kM5{
     .vsaAttentionDense = "dit_vsa_attention_dense",
     .vsaAttentionQkFix = "dit_vsa_attention_qkfix",
     .vsaAttentionQkFixDense = "dit_vsa_attention_qkfix_dense",
+    .vsaDenseChunks = 1,
     .vaeBatch = 7,
     .vaeQkvTile = {H3_VAE_QKV_TM, H3_VAE_TN, H3_VAE_NSG},
     .vaeTile = {H3_VAE_TM, H3_VAE_TN, H3_VAE_NSG},
@@ -145,14 +152,22 @@ inline constexpr Profile kM5{
     .previewTile64 = {32, 64, 2},
     .previewTileOut = {32, 16, 1},
 };
-// M6 (Apple11): kM5's row but for fc1 + SwiGLU with a LoRA, at 32 x 128 x 4 without tile swizzle. Every other
-// kernel, tile and constant is kM5's.
+// M6 (Apple11): kM5's row but for these values and kernels, which give equal outputs:
+//   the QKV GEMMs' tile swizzle 4 (int8 and QKFIX; the image's M6 row runs 4 too);
+//   fc2 with a LoRA in K blocks of 1792 with a barrier before each (dit_fc2_lora_kloop);
+//   fc1 + SwiGLU with a LoRA at 32 x 128 x 4 without tile swizzle;
+//   dense attention with two query chunks per threadgroup sharing each K / V block (dit_vsa_attention_dense_staged).
+// Every other kernel, tile and constant is kM5's.
 inline constexpr Profile kM6 = [] {
   Profile row = kM5;
   row.name = "m6";
   row.appleGpuFamily = 11;
+  row.qkvSwizzle = 4;
+  row.fc2Lora = "dit_fc2_lora_kloop";
   row.fc1Lora = "dit_fc1_swiglu_lora_post_32x128x4_gm0";
   row.fc1LoraTile = {H3_FC1_LORA32_TM, H3_LINEAR_TN, H3_FC1_LORA32_NSG};
+  row.vsaAttentionDense = "dit_vsa_attention_dense_staged";
+  row.vsaDenseChunks = H3_VSA_DENSE_CHUNKS;
   return row;
 }();
 // Every row, by family ascending.
