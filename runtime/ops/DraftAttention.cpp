@@ -82,7 +82,8 @@ void requireLanes(uint32_t lanes) {
 
 // A draft attention the kernels are built for (metal/abi/DraftAttention.h):
 // one of their head pairs, causal or not, over a hidden state of any whole
-// number of convolution groups.
+// number of convolution groups, with its convolutions' dynamic width or none
+// (a draft without them).
 // The head pairs the draft kernels are compiled for (SPLASH_DRAFT_HEAD_PAIRS)
 // and their kernels' name suffixes: a pair's, and its context writers', which
 // read the KV heads alone.
@@ -104,7 +105,7 @@ const CompiledDraftHeads *compiledHeads(DraftAttentionShape shape) {
 
 void requireCompiledShape(DraftAttentionShape shape) {
   const DraftAttentionShape compiled{shape.hiddenSize,
-                                     draft_dynamic_width(shape.hiddenSize),
+                                     shape.dynamicSize ? draft_dynamic_width(shape.hiddenSize) : 0,
                                      draft_qkv_width(shape.queryHeads, shape.kvHeads),
                                      draft_attention_width(shape.queryHeads),
                                      shape.queryHeads,
@@ -163,6 +164,7 @@ void DraftAttention::addConvolution(metal::CommandGraph &graph,
   requireBytes(buffers.input, workspace.convolutionBytes, "draft convolution input");
   requireBytes(buffers.output, workspace.convolutionBytes, "draft convolution output");
   requireBytes(buffers.residual, workspace.convolutionBytes, "draft convolution residual");
+  if (!shape.dynamicSize) throw std::invalid_argument("a draft without convolutions runs none");
   requireBytes(buffers.dynamic, uint64_t{lanes} * kRows * shape.dynamicSize * 2, "draft dynamic convolution");
   requireBytes(buffers.weights,
                uint64_t{SPLASH_DRAFT_CONVOLUTION_STAGES} * SPLASH_DRAFT_CONVOLUTION_TAPS * shape.hiddenSize * 2,

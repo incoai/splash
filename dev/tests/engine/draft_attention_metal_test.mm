@@ -1158,6 +1158,14 @@ int main(int argc, char **argv) {
         runCase(backend, kLanes, shape, {262137, 4094, 500, 6143, 512, 2049, 0, 8191}, splits);
       }
     }
+    // A causal draft without convolutions (DSpine's, Qwen3.8-27B's): its rows
+    // see the block rows at or before their own.
+    const DraftAttentionShape spine{5120, 0, 6144, 4096, 32, 8, 128, true};
+    for (const uint32_t splits : kSplitCounts) {
+      runCase(backend, 1, spine, {0, 0, 0, 0}, splits);
+      runCase(backend, 4, spine, {2046, 2049, 4095, 4096}, splits);
+      runCase(backend, kLanes, spine, {262137, 4094, 500, 6143, 512, 2049, 0, 8191}, splits);
+    }
     std::cout << "draft_attention_metal_test: PASS\n";
     return 0;
   } catch (const std::exception &error) {

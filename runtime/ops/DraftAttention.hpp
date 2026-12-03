@@ -15,6 +15,7 @@ namespace splash::ops {
 // the ring window it reaches either way.
 struct DraftAttentionShape final {
   uint32_t hiddenSize = 0;
+  // Its convolutions' dynamic width; 0 for a draft without them (DSpine).
   uint32_t dynamicSize = 0;
   uint32_t qkvSize = 0;
   uint32_t attentionSize = 0;
