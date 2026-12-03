@@ -676,6 +676,19 @@ enum class DecodeTensor : uint32_t {
   DraftIntermediate,
   DraftFinalHidden,
   SelectorHidden,
+  // A DSpine draft's bridge (model::DFlashBridgeBuffers): each row's RMS
+  // (fp32), code, packed code and message, which the last layer's leave for
+  // its proposals' edges; and those edges' sender rows (ops::DraftSenderEdges),
+  // SPLASH_DRAFT_CANDIDATES a row: their codes, [p; v], messages and written
+  // rows. Empty for a DFlash2 draft.
+  DraftBridgeRms,
+  DraftBridgeCodes,
+  DraftBridgePacked,
+  DraftBridgeMessage,
+  DraftSenderCodes,
+  DraftSenderValues,
+  DraftSenderMessages,
+  DraftSenderWritten,
   Candidates,
   Unary,
   TopPartialIds,

@@ -218,9 +218,28 @@ const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const 
 }
 
 void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
-                               const DFlashDraftStep &step) const {
-  selector_.add(graph, buffers, ops::DraftCodebooks{weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
-                head(step.vocabulary).outputSize, step.lanes,
+                               const DFlashDecodeBuffers &decode, const DFlashDraftStep &step) const {
+  const DFlashDraftLayout &layout = weights_.layout;
+  ops::DraftEdges edges = ops::DraftCodebooks{weights_.predecessorCodebook, weights_.successorCodebook};
+  if (layout.kind == DraftKind::DSpine)
+    edges = ops::DraftSenderEdges{.linear = &operators_.draftLinear(),
+                                  .scratch = decode.linearScratch,
+                                  .sender = weights_.bridgeSender,
+                                  .write = weights_.layers.back().bridgeWrite,
+                                  .hidden = layout.hiddenSize,
+                                  .raw = decode.projected,
+                                  .output = decode.hidden[layout.layers & 1],
+                                  .rms = decode.bridgeRms,
+                                  .packed = decode.bridgePacked,
+                                  .message = decode.bridgeMessage,
+                                  .codebook = weights_.bridgeCodebook,
+                                  .gateBias = weights_.bridgeGateBias,
+                                  .senderTable = weights_.senderTable,
+                                  .senderCodes = decode.senderCodes,
+                                  .senderValues = decode.senderValues,
+                                  .senderMessages = decode.senderMessages,
+                                  .senderWritten = decode.senderWritten};
+  selector_.add(graph, buffers, edges, step.vocabulary, head(step.vocabulary).outputSize, step.lanes,
                 operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
 }
 
@@ -314,10 +333,60 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   const ops::Linear &linear = operators_.draftLinear();
   const ops::LinearScratch &scratch = buffers.linearScratch;
 
+  std::array<uint32_t, ExecutionLimits::maximumBatchWidth> anchors{};
+  std::ranges::transform(step.lanes, anchors.begin(), &ops::DraftTreeLane::anchor);
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
     const uint32_t current = layer & 1;
     const uint32_t next = current ^ 1;
     const DFlashDraftLayerWeights &weights = weights_.layers[layer];
+    if (layout.kind == DraftKind::DSpine) {
+      // A Qwen3 layer, its attention block-causal (attentionShape), then its
+      // bridge from its output to the next layer's input. The bridge's
+      // normalized rows reuse the layer's and its written rows the
+      // residual's, which the down projection has added by then; its raw
+      // rows, the projected ones, and its RMSes, packed codes and messages
+      // stay for the selection's edges after the last layer.
+      const ops::LinearPlan qkvPlan = linear.plan(weights.qkvProjection, rows);
+      const ops::PreparedInput attentionNormalized =
+          ops::Normalization::addRms(graph, buffers.hidden[current], weights.inputNorm, buffers.normalized,
+                                     layout.hiddenSize, rows, scratch, qkvPlan.input());
+      linear.add(graph,
+                 {.input = buffers.normalized, .output = buffers.proposalQkv, .scratch = scratch,
+                  .prepared = attentionNormalized},
+                 weights.qkvProjection, qkvPlan);
+      ops::DraftAttention::addPrepare(graph,
+                                      {buffers.proposalQkv, buffers.attention, weights.queryNorm, weights.keyNorm,
+                                       buffers.ropeCos, buffers.ropeSin, buffers.queryKeys, buffers.queryValues},
+                                      attentionPlan);
+      ops::DraftAttention::addDecode(graph,
+                                     {buffers.attention, buffers.persistentKeys[layer],
+                                      buffers.persistentValues[layer], buffers.queryKeys, buffers.queryValues},
+                                     cacheLengths, attentionPlan);
+      linear.add(graph,
+                 {.input = buffers.attention, .output = buffers.residual, .residual = buffers.hidden[current],
+                  .scratch = scratch},
+                 weights.outputProjection,
+                 linear.plan(weights.outputProjection, rows, ops::LinearEpilogue::Residual));
+      const ops::LinearPlan upPlan =
+          linear.plan(weights.upProjection, rows, ops::LinearEpilogue::GateUp, &weights.gateProjection);
+      const ops::PreparedInput mlpNormalized =
+          ops::Normalization::addRms(graph, buffers.residual, weights.postAttentionNorm, buffers.normalized,
+                                     layout.hiddenSize, rows, scratch, upPlan.input());
+      linear.add(graph,
+                 {.input = buffers.normalized, .output = buffers.intermediate, .gateScratch = buffers.gateScratch,
+                  .scratch = scratch, .prepared = mlpNormalized},
+                 weights.upProjection, upPlan, &weights.gateProjection);
+      linear.add(graph,
+                 {.input = buffers.intermediate, .output = buffers.projected, .residual = buffers.residual,
+                  .scratch = scratch},
+                 weights.downProjection, linear.plan(weights.downProjection, rows, ops::LinearEpilogue::Residual));
+      addDraftBridge(graph, weights_, layer, linear,
+                     {.raw = buffers.projected, .output = buffers.hidden[next], .normalized = buffers.normalized,
+                      .rms = buffers.bridgeRms, .codes = buffers.bridgeCodes, .packed = buffers.bridgePacked,
+                      .message = buffers.bridgeMessage, .written = buffers.residual, .scratch = scratch},
+                     std::span(anchors).first(lanes));
+      continue;
+    }
     const ops::LinearPlan attentionDynamicPlan = linear.plan(weights.attentionDynamic, rows);
     const ops::PreparedInput attentionNormalized = ops::Normalization::addRms(
         graph, buffers.hidden[current], weights.inputNorm, buffers.normalized,
@@ -400,10 +469,12 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   // head to its whole vocabulary: a view of the head holds whole tiles of its
   // rows, QUANT_TILE_ROWS, which need not end at its tokens), and the softcap
   // waits for the selector's edges (addSelection).
-  linear.add(graph,
-             {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
-              .prepared = afterHead},
-             weights_.selectorProjection, linear.plan(weights_.selectorProjection, rows));
+  // A DSpine draft scores its edges from its bridge instead (addSelection).
+  if (layout.kind == DraftKind::DFlash2)
+    linear.add(graph,
+               {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
+                .prepared = afterHead},
+               weights_.selectorProjection, linear.plan(weights_.selectorProjection, rows));
 }
 
 void DFlashDraft::addMaskRows(metal::CommandGraph &graph, metal::MetalBuffer rows, uint32_t lanes) const {

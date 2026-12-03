@@ -183,6 +183,17 @@ struct DFlashDecodeBuffers final {
   metal::MetalBuffer finalHidden;
   metal::MetalBuffer logits;
   metal::MetalBuffer selectorHidden;
+  // A DSpine draft's bridge (DFlashBridgeBuffers), whose last layer's rows
+  // the selection's edges read, and the edges' sender rows
+  // (ops::DraftSenderEdges); none for DFlash2.
+  metal::MetalBuffer bridgeRms;
+  metal::MetalBuffer bridgeCodes;
+  metal::MetalBuffer bridgePacked;
+  metal::MetalBuffer bridgeMessage;
+  metal::MetalBuffer senderCodes;
+  metal::MetalBuffer senderValues;
+  metal::MetalBuffer senderMessages;
+  metal::MetalBuffer senderWritten;
   metal::MetalBuffer queryKeys;
   metal::MetalBuffer queryValues;
   metal::MetalBuffer ropeCos;
@@ -406,10 +417,11 @@ public:
                          uint32_t rows, uint32_t startPosition) const;
 
   // A step's draft layers and its logits over its vocabulary, then its
-  // proposals from them.
+  // proposals from them, whose edges a DSpine draft scores from the step's
+  // decode buffers.
   void addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers, const DFlashDraftStep &step) const;
   void addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
-                    const DFlashDraftStep &step) const;
+                    const DFlashDecodeBuffers &decode, const DFlashDraftStep &step) const;
   // Sets each of `lanes` lanes' mask rows of the draft input `rows` (all but
   // its anchor's, row 0 of its draftQueryRows) to the mask embedding the
   // checkpoint ships; without one they keep the target table's row.

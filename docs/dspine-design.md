@@ -45,7 +45,7 @@ chooses each cycle's verify rows from measured step costs and the draft's
 estimates (`StepCosts::choose`), and already rolls back Qwen3.8-27B's GDN
 state with its DFlash2 draft.
 
-## Where it goes (one rule: a draft is layers, a per-position mixer, a score table)
+## Where it goes (one rule: a draft is layers, a per-position mixer, an edge stage)
 
 - `ModelDescriptor.mm readDraftLayout`: `architectures` names the kind
   (`DFlash2DraftModel` or `DSpineDraftModel`); the layout gains the kind and
@@ -56,19 +56,23 @@ state with its DFlash2 draft.
 - `DFlashDraft.cpp addDecode`: the layer's mixer stage is the kind's: DFlash2's
   two convolution stages, or DSpine's bridge after the MLP. Attention takes
   the kind's block mask (new kernel parameter, causal or not).
-- Selector: today `draft_select_edges` writes unary + edge parts and the
-  tree adds them. Change the interface to one score table [row][pred][cand]
-  that the tree reads; DFlash2's edge kernel writes unary + edge, a new
-  `draft_dspine_scores` kernel writes the exact-sender scores. The tree,
-  verify and sampling code stay shared. This deletes the unary/edge split
-  instead of adding a second path beside it.
-- No precomputed tables: the reference builds TG/TSV tables (V x 512 and
-  V x 1024, about 760 MB BF16 for this vocabulary). Splash computes the
-  16 x 16 scores per row directly from the target's head as served (about
-  0.5 G multiply-adds a lane a step).
-- New Metal kernel `draft_code_bridge` (normalize, shift by one row inside
-  each lane's 8 rows, gate, write); its projections run on the existing BF16
-  draft linear.
+- Selector (as built, the smallest change the one rule allows): the tree
+  keeps reading unary + edge. The selector takes one edge stage per draft
+  kind (`ops::DraftEdges`): DFlash2's `draft_select_edges` from its
+  codebooks, unchanged, or DSpine's exact-sender stage, which writes
+  edge = exact score - unary. Top-16, tree, verify and sampling stay shared.
+- Exact-sender stage (`ops::DraftSenderEdges`, kernels `draft_select_senders`,
+  `draft_sender_messages`, `draft_sender_edges`): each predecessor
+  candidate's code, then [p; v] and W_last . m_s on the draft's BF16 linear
+  over 16 sender rows a row, then each edge as
+  (n_o u_c + rms (m_s - m) . T_c) / n_s - u_c, where n_o and n_s are the norms
+  of the row's output and of its output redone with s.
+- One table, built at load (`buildSenderTable`): T, each token's head row
+  through the final norm's weight and W_last (V x 512 BF16, 254 MB for this
+  vocabulary; 1.3 TFLOP once, on the draft's plans). The reference's second
+  table (V x 1024) is computed per step instead (a 128-row projection).
+- Bridge kernels (`draft_bridge_read`, `_codes`, `_message`, `_write`); its
+  projections run on the existing BF16 draft linear.
 
 ## Decision needed: the window
 
@@ -77,22 +81,26 @@ accept a draft trained for a larger one, as a draft trained for 16 rows is
 already served with 8. Below 2048 tokens of context this is exact; past it
 the draft sees less than it was trained on, which can only lower acceptance
 (the target verifies every token). The real-model check measures acceptance
-at 2K and 16K. If it drops, the window becomes a layout value, as a later
+at 2K, 16K and 32K+. If it drops, the window becomes a layout value, as a later
 change (ring memory per lane grows 4x: about 170 MB at 8192).
 
 ## Tests (all in `make check`, no weights)
 
-- `draft_code_bridge` Metal test against a NumPy port of `bridge.py`
-  (random tiny shapes, BF16 rounding points as the reference).
-- Score-table Metal test: exact-sender scores against a NumPy port of
-  `propose.py sampled_table`; DFlash2's scores unchanged (existing
-  `draft_selector_metal_test`).
-- Block-causal attention: a block row's output does not change when later
-  block rows change; DFlash2 (bidirectional) unchanged.
-- `readDraftLayout`: the real DSpine config is accepted with no flag; a config
-  with a selector and a bridge, or a bridge without `exact_sender`, is refused.
-- A tiny random DSpine checkpoint end to end through `DraftCheckpointLoader`
-  and `addDecode`, proposals against the NumPy reference greedy chain.
+- `draft-bridge` Metal test: the bridge against a CPU port of `bridge.py`;
+  the sender table against the head through the final norm and W_last; the
+  exact-sender edges against a CPU port of `propose.py sampled_table`
+  (0.7% of the edges' RMS). It fails when the code projection's parts are
+  swapped or a sender's message is shifted.
+- `draft-selector`: DFlash2's selection unchanged.
+- `draft-attention`: block-causal rows against a reference; DFlash2's
+  bidirectional rows unchanged.
+- `model-configuration` and `draft-preparation`: the real DSpine config is
+  accepted with no flag; a tiny DSpine checkpoint loads; missing tensors and
+  wrong versions are refused.
+- Not built: a tiny end-to-end decode test. No such test exists for DFlash2
+  either; the real-model check covers the wiring.
 
 Real-model check (needs the live Splash stopped first): acceptance and
-tok/s for Qwen3.8-27B with DSpine against its DFlash2 draft, short runs.
+tok/s for Qwen3.8-27B with DSpine at 2K, 16K and 32K+ of context, against
+its DFlash2 draft; and DFlash2's acceptance and tok/s on the same prompts
+against the current build.
