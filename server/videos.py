@@ -83,6 +83,7 @@ FIELDS = {
     "input_reference",
     "last_frame",
     "references",
+    "reference_detail",
 }
 # The image fields of a multipart body: the clip's first and last frames.
 KEYFRAMES = ("input_reference", "last_frame")
@@ -220,8 +221,14 @@ def _keyframes(fields, width, height):
 
 def _references(fields, frames, width, height):
     """The request's references, decoded and normalized
-    (references.normalize), or none: the files of the repeated multipart
-    field `references`, each an image or a video by its content type."""
+    (references.normalize) at its `reference_detail`, or none: the files of
+    the repeated multipart field `references`, each an image or a video by
+    its content type."""
+    detail = fields.get("reference_detail", "full")
+    if detail not in refs.DETAIL:
+        raise APIError(400, "reference_detail must be one of " + ", ".join(refs.DETAIL))
+    if "reference_detail" in fields and not fields.get(REFERENCES):
+        raise APIError(400, "reference_detail sizes a request's references")
     files = fields.get(REFERENCES)
     if files is None:
         return ()
@@ -238,7 +245,7 @@ def _references(fields, frames, width, height):
         raise APIError(
             400, "references condition a clip without input_reference or last_frame"
         )
-    return tuple(refs.normalize(files, frames, width, height))
+    return tuple(refs.normalize(files, frames, width, height, detail))
 
 
 def clip_seconds(value):

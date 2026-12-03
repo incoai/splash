@@ -258,6 +258,35 @@ class RequestTest(unittest.TestCase):
             self.assertEqual(caught.exception.status, 400)
             self.assertIn(message, str(caught.exception))
 
+    def test_reference_detail_sizes_the_image_references(self):
+        # An image's short edge: the tier's (full, the default), about half its
+        # area, or the canvas's.
+        image = [file("image/png", png(64, 36))]
+        for extra, size in (
+            ({}, (1824, 1024)),
+            ({"reference_detail": "full"}, (1824, 1024)),
+            ({"reference_detail": "half"}, (1312, 736)),
+            ({"reference_detail": "low"}, (864, 480)),
+            ({"reference_detail": "half", "size": "1344x768"}, (2560, 1440)),
+        ):
+            fields = self.fields(references=image, **extra)
+            request = videos.parse_request(fields, self.NAMES, self.VARIANTS)
+            self.assertEqual(request.references[0].size, size)
+        for fields, message in (
+            (
+                self.fields(references=image, reference_detail="quarter"),
+                "reference_detail must be one of full, half, low",
+            ),
+            (
+                {"prompt": "x", "reference_detail": "half"},
+                "reference_detail sizes a request's references",
+            ),
+        ):
+            with self.subTest(message=message), self.assertRaises(APIError) as caught:
+                videos.parse_request(fields, self.NAMES, self.VARIANTS)
+            self.assertEqual(caught.exception.status, 400)
+            self.assertIn(message, str(caught.exception))
+
     def test_the_multipart_field_repeats_in_order(self):
         boundary = "XyZ"
         parts = [("prompt", None, None, b"a shop"), ("references", "a.png", "image/png", png(8, 8)),
