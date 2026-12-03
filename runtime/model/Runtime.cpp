@@ -2539,8 +2539,10 @@ struct Runtime::Impl {
         // it writes them to (above, or sealStates).
         destination.stateCaptures = inside.emplace_back(insideStateCaptures(sequence.stateCaptures, part.tokenCount));
         for (const PrefillStateCapture &capture : sequence.stateCaptures)
-          if (capture.row == part.tokenCount)
+          if (capture.row == part.tokenCount) {
             destination.endCodes = capture.reservation->buffers().gdn->buffers().recurrentLayers;
+            destination.hasEndStateCapture = true;
+          }
         // The rows the draft's context reads.
         destination.captureCount = static_cast<uint32_t>(sequence.captures.size());
         for (uint32_t index = 0; index < sequence.captures.size(); ++index) {

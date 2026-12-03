@@ -564,6 +564,40 @@ void keyListTest(MetalBackend &backend) {
     check(same, std::string("key lists, ") + (selections ? "window and selection" : "window alone") +
                     ": each row's window slots in order, then its groups");
   }
+  // 验证 CED 受限解码重放时的 windowFloor 截断逻辑：不读取早于 floor 的窗口槽位，
+  // 且当 position - floor + 1 >= window 时恢复完整 128 槽窗口，同时保留选中压缩组。
+  {
+    constexpr uint32_t floor = 2048;
+    const std::vector<uint32_t> cedPos{2048, 2049, 2100, 2175, 2176, 2300};
+    const uint32_t cedRows = uint32_t(cedPos.size());
+    std::vector<uint32_t> cedSelected(size_t(cedRows) * stride, LATENT_INDEX_NONE);
+    for (uint32_t r = 0; r < cedRows; ++r)
+      for (uint32_t i = 0; i < (r * 2 + 1) % (stride + 1); ++i) cedSelected[size_t(r) * stride + i] = 11 * i + r;
+    MetalBuffer posBuf = upload(backend, cedPos), selBuf = upload(backend, cedSelected);
+    MetalBuffer indices = scratch(backend, uint64_t{cedRows} * keyStride * 4), counts = scratch(backend, cedRows * 4);
+    CommandGraph graph;
+    ops::LatentAttention::addKeys(graph, posBuf, selBuf, indices, counts,
+                                  {window, ring, floor, 1, {}, 0, floor}, stride, keyStride, cedRows);
+    run(backend, graph);
+    const std::vector<uint32_t> got = download<uint32_t>(indices, size_t(cedRows) * keyStride),
+                                gotCounts = download<uint32_t>(counts, cedRows);
+    bool same = true;
+    for (uint32_t r = 0; r < cedRows; ++r) {
+      std::vector<uint32_t> want;
+      const uint32_t p = cedPos[r];
+      const uint32_t avail = p >= floor ? (p - floor + 1u) : 0u;
+      const uint32_t keys = std::min(window, avail);
+      for (uint32_t q = p + 1 - keys; q <= p; ++q) {
+        // q >= floor == committed，映射到当前步 step 槽位 ring + (q - floor)
+        want.push_back((ring + q - floor) | LATENT_ATTENTION_WINDOW_KEY);
+      }
+      for (uint32_t i = 0; i < stride && cedSelected[size_t(r) * stride + i] != LATENT_INDEX_NONE; ++i)
+        want.push_back(cedSelected[size_t(r) * stride + i]);
+      same = same && gotCounts[r] == want.size() &&
+             std::equal(want.begin(), want.end(), got.begin() + size_t(r) * keyStride);
+    }
+    check(same, "key lists, CED windowFloor clamp: no ring slots read below floor, full 128 window restored after");
+  }
 }
 
 // The streams of each row, four copies of its embedding.

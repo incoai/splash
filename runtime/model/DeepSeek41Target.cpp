@@ -15,8 +15,10 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace splash::model {
@@ -39,6 +41,69 @@ static_assert(kPrefillRows % kLayerTile == 0, "a prefill chunk is whole tiles");
 constexpr uint32_t kIndexerStepRows = 2 * kLayerTile;
 static_assert(kPrefillRows % kIndexerStepRows == 0, "a prefill chunk is whole indexer steps");
 constexpr uint32_t kLatent = LATENT_ATTENTION_DIM;
+
+// DeepSeek-V4.1 CED（Causal Encoder-Decoder）解码层受限重放窗口大小与最短触发提示长度。
+constexpr uint32_t kCedTail = 256;
+constexpr uint32_t kCedMinPrompt = 512;
+
+// 功能：检查是否启用 DeepSeek-V4.1 预填充 CED 解码层受限重放（默认开启，设 SPLASH_DS41_CED=0/off/false 可关闭用于精确对照）。
+// 参数：无。
+// 返回值：启用返回 true，关闭返回 false。
+bool deepSeek41CedEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_CED");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
+}
+
+// 单分块的 CED 解码层执行裁剪计划（第 20..39 层）。
+struct CedPlan final {
+  bool skipDecoder = false;  // true 表示本分块在第 20 层完成全局压缩 KV 写入后完全跳过第 20..39 层
+  uint32_t localStart = 0;   // 非 0 表示第 20..39 层仅重放分块尾部 [localStart, chunk.rows)
+  uint32_t replayRows = 0;   // 重放行数（chunk.rows - localStart）
+  uint32_t windowFloor = 0;  // 滑动窗口下界绝对位置（防止读入被跳过行的旧窗口环槽位）
+};
+
+// 功能：为单个预填充计算分块推导 CED 解码层裁剪计划，保证提示末尾、前缀缓存状态点与 DSpark 捕获均具备完整 128 槽窗口环。
+// 参数：chunk 预填充计算分块；window 模型滑动窗口大小（128）。
+// 返回值：该分块的 CedPlan（不满足条件时返回全量执行的默认计划）。
+CedPlan planChunkCed(const QwenTargetPrefillChunk &chunk, uint32_t window) noexcept {
+  CedPlan plan;
+  if (!deepSeek41CedEnabled() || chunk.decode || chunk.sequences.size() != 1) return plan;
+  const QwenTargetPrefillSequence &seq = chunk.sequences.front();
+  if (seq.rowBegin != 0 || seq.rows != chunk.rows || !seq.rows) return plan;
+  const uint64_t totalPrompt = seq.request.tokens.size();
+  if (totalPrompt < kCedMinPrompt) return plan;
+  const uint64_t seqStart = seq.chunk.committed_tokens;
+  const uint64_t seqEnd = seqStart + seq.rows;
+  const uint64_t promptFloor = totalPrompt - kCedTail;
+  uint64_t earliestNeeded = UINT64_MAX;
+  if (seqEnd > promptFloor) earliestNeeded = std::min(earliestNeeded, promptFloor);
+  if (seq.hasEndStateCapture)
+    earliestNeeded = std::min(earliestNeeded, seqEnd > kCedTail ? seqEnd - kCedTail : uint64_t{0});
+  for (const QwenTargetStateCapture &capture : seq.stateCaptures) {
+    const uint64_t pos = seqStart + capture.row;
+    earliestNeeded = std::min(earliestNeeded, pos > kCedTail ? pos - kCedTail : uint64_t{0});
+  }
+  for (uint32_t i = 0; i < seq.captureCount; ++i)
+    earliestNeeded = std::min(earliestNeeded, seqStart + seq.captures[i].sourceStart);
+  if (earliestNeeded == UINT64_MAX) {
+    plan.skipDecoder = true;
+    return plan;
+  }
+  // 保证至少运行末尾 128 行，使本分块结束后的 stateOut 窗口环 100% 填满，后续分块可无缝衔接；
+  // 并将 localStart 向下对齐到 64 行，确保尾部视图与 64 行投影/MoE 瓦片缓冲对齐。
+  uint64_t replayPos = std::min(earliestNeeded, seqEnd > window ? seqEnd - window : uint64_t{0});
+  replayPos = std::max(replayPos, seqStart);
+  const uint32_t localStart = static_cast<uint32_t>(replayPos - seqStart) & ~63u;
+  plan.localStart = localStart;
+  plan.replayRows = seq.rows - localStart;
+  // 若本分块内部已裁去前缀，或重放需求完全始于本分块内（前序分块可能跳过了第 20..39 层），
+  // 必须将滑动窗口下界锁定到 seqStart + localStart，杜绝读入前序未写的窗口环槽位。
+  if (localStart > 0 || (earliestNeeded >= seqStart && seqStart > 0))
+    plan.windowFloor = static_cast<uint32_t>(seqStart + localStart);
+  return plan;
+}
 
 template <class T> T *contents(const metal::MetalBuffer &buffer) { return static_cast<T *>(buffer.contents()); }
 
@@ -70,6 +135,8 @@ struct DeepSeek41Target::Rows {
   // A decode step's row count of each lane (a uint32 per lane), past which
   // its rows attend nothing; none for a prefill's.
   metal::MetalBuffer verifyRows;
+  // CED 解码层受限重放的滑动窗口位置下界（0 表示不截断）。
+  uint32_t windowFloor = 0;
 };
 
 // A step's scratch: what lives across a chunk's layers, its own; a layer's
@@ -395,9 +462,15 @@ void DeepSeek41Target::addSourceGroups(metal::CommandGraph &graph, const Scratch
 // layer `index`: each row's top groups of its KV source, among the
 // candidate blocks after the candidate layer, into s.selected; in pieces of
 // rows whose scores of every group fit the scratch.
+// 功能：执行单层索引器打分、候选块筛选与 top-K 压缩组选择（支持 CED 子视图行缓冲）。
+// 参数：graph 计算图；s 临时缓冲；index 层号；sequence 序列信息；begin/first/count 块与行范围；
+//      normalized/positionsAll/selectedAll/keptAll 当前行段视图；kvLayers KV 页层信息。
+// 返回值：无。
 void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, uint32_t index, const Rows &sequence,
                                   uint32_t begin, uint32_t first, uint32_t count,
-                                  const metal::MetalBuffer &normalized, std::span<const SplashKvLayer> kvLayers) const {
+                                  const metal::MetalBuffer &normalized, const metal::MetalBuffer &positionsAll,
+                                  const metal::MetalBuffer &selectedAll, const metal::MetalBuffer &keptAll,
+                                  std::span<const SplashKvLayer> kvLayers) const {
   const DeepSeek41IndexerWeights &indexer = *weights_.layers[index].indexer;
   const uint32_t source = sourceOf(index), ratio = ratioOf(source), pairs = weights_.layout.rotaryPairs;
   const uint32_t groups = (sequence.committed + sequence.rows) / ratio;
@@ -408,7 +481,7 @@ void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, 
   const float scale = 1.0F / std::sqrt(float(dim)) / std::sqrt(float(heads));
   for (uint32_t at = 0; at < count; at += piece) {
     const uint32_t m = std::min(piece, count - at), row = first + at;
-    const metal::MetalBuffer positions = rowsOf<uint32_t>(s.positions, row, m, 1);
+    const metal::MetalBuffer positions = rowsOf<uint32_t>(positionsAll, row, m, 1);
     addFloatProjection(graph, rowsOf<uint16_t>(s.qr, row - begin, m, d_.queryRank), indexer.query, s.indexQueries, m);
     ops::LatentRotation::add(graph, s.indexQueries, true, weights_.layers[index].queryNorm.buffer, frequencies_[1],
                              positions, s.indexRotated,
@@ -420,7 +493,7 @@ void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, 
                       ops::FloatOutput::Float32, ops::FloatTile::Simdgroup);
     ops::LatentIndex::addScores(graph, s.indexRotated, s.indexWeights, {sequence.pageTable, kvLayers[source]},
                                 positions, s.indexScores, heads, groups, groups, ratio, scale, m);
-    const metal::MetalBuffer kept = rowsOf<uint32_t>(s.kept, row, m, keptStride);
+    const metal::MetalBuffer kept = rowsOf<uint32_t>(keptAll, row, m, keptStride);
     if (index == d_.candidateLayer) {
       ops::LatentIndex::addBlocks(graph, s.indexScores, positions, s.blockScores, groups, groups, block, ratio, m);
       ops::LatentIndex::addSelect(graph, s.blockScores, kept, blocks, keptStride, blocks, keptStride, m);
@@ -430,22 +503,22 @@ void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, 
       // sequence too short for its groups left it none of.
       ops::LatentIndex::addMask(graph, s.indexScores, kept, groups, groups, block, keptStride, m);
     }
-    ops::LatentIndex::addSelect(graph, s.indexScores, rowsOf<uint32_t>(s.selected, row, m, topK), groups, topK,
+    ops::LatentIndex::addSelect(graph, s.indexScores, rowsOf<uint32_t>(selectedAll, row, m, topK), groups, topK,
                                 groups, topK, m);
   }
 }
 
-// A layer's attention of the step's rows: its mix and norm of the streams,
-// every row's latent (the step's window latents), a KV source's groups into
-// the pages; then by tiles of rows, the queries, and of each sequence's
-// rows in the tile its indexer's selection, its key lists and its attention,
-// the output's groups and projection into the branch; a prefill's rings
-// after each sequence's rows and captures; and the branch into the streams.
+// 功能：执行单层隐注意力（支持 CED 解码层按 rowOffset 切片与跳过已提前执行的第 20 层压缩器）。
+// 参数：graph 计算图；s 临时缓冲；linear 线性算子暂存；decode 是否解码步；index 层号；sequences 序列列表；
+//      rows 当前活跃行数；normalized 归一化输入视图；previousMixes 前序混合权重；kvLayers KV 页信息；
+//      rowOffset CED 在原分块内的起始行偏移；skipCompressor 是否跳过压缩器（第 20 层已提前全量写入时为 true）。
+// 返回值：无。
 void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s, const ops::LinearScratch &linear,
                                     bool decode, uint32_t index, std::span<const Rows> sequences,
                                     uint32_t rows, const metal::MetalBuffer &normalized,
                                     const metal::MetalBuffer &previousMixes,
-                                    std::span<const SplashKvLayer> kvLayers) const {
+                                    std::span<const SplashKvLayer> kvLayers, uint32_t rowOffset,
+                                    bool skipCompressor) const {
   const DeepSeek41Layout &layout = weights_.layout;
   const DeepSeek41LayerWeights &layer = weights_.layers[index];
   const bool compressed = DeepSeek41Dimensions::has(d_.compressedLayers, index);
@@ -454,24 +527,34 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
   const uint32_t pairs = layout.rotaryPairs, window = layout.slidingWindow, topK = d_.indexerTopGroups;
   const uint32_t keyStride = window + topK, source = sourceOf(index);
   const uint32_t groupWidth = d_.groupWidth(width), rank = d_.outputRank, joinedWidth = d_.outputGroups * rank;
-  ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.attentionMix.fn, layer.attentionMix.scale,
-                                       layer.attentionMix.base, s.mixChunks, s.attentionMixes, mhc_, rows);
-  ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, previousMixes, layer.attentionNorm.buffer, normalized,
+  const metal::MetalBuffer streamsView =
+      rowOffset ? rowsOf<float>(s.streams, rowOffset, rows, MHC_STREAMS * hidden) : s.streams;
+  const metal::MetalBuffer prevMixView =
+      rowOffset ? rowsOf<float>(previousMixes, rowOffset, rows, MHC_MIXES) : previousMixes;
+  const metal::MetalBuffer attnMixView =
+      rowOffset ? rowsOf<float>(s.attentionMixes, rowOffset, rows, MHC_MIXES) : s.attentionMixes;
+  const metal::MetalBuffer positionsAll = rowOffset ? rowsOf<uint32_t>(s.positions, rowOffset, rows, 1) : s.positions;
+  const metal::MetalBuffer selectedAll = rowOffset ? rowsOf<uint32_t>(s.selected, rowOffset, rows, topK) : s.selected;
+  const metal::MetalBuffer keptAll =
+      rowOffset ? rowsOf<uint32_t>(s.kept, rowOffset, rows, d_.candidateTopBlocks) : s.kept;
+  ops::ManifoldHyperConnection::addMix(graph, streamsView, layer.attentionMix.fn, layer.attentionMix.scale,
+                                       layer.attentionMix.base, s.mixChunks, attnMixView, mhc_, rows);
+  ops::ManifoldHyperConnection::addPreNorm(graph, streamsView, prevMixView, layer.attentionNorm.buffer, normalized,
                                            mhc_, rows);
   // The rows' latents, normed, rotated at their positions and rounded to
   // FP8; a decode step keeps every layer's for its commit.
   const metal::MetalBuffer latents =
       decode ? rowsOf<uint16_t>(s.layerLatents, index * s.rows, s.rows, kLatent) : s.latents;
   project(graph, normalized, layer.kv, s.latentsRaw, rows, linear);
-  ops::LatentRotation::add(graph, s.latentsRaw, false, layer.kvNorm.buffer, freqs, s.positions, latents,
+  ops::LatentRotation::add(graph, s.latentsRaw, false, layer.kvNorm.buffer, freqs, positionsAll, latents,
                            {1, kLatent, pairs, false, ops::LatentRounding::Fp8, true, d_.normEpsilon}, rows);
-  if (layer.compressor)
+  if (layer.compressor && !skipCompressor)
     for (const Rows &sequence : sequences) addSourceGroups(graph, s, index, sequence, normalized, kvLayers);
   const uint32_t tile = decode ? rows : kLayerTile;
   const float scale = 1.0F / std::sqrt(float(kLatent));
   for (uint32_t begin = 0; begin < rows; begin += tile) {
     const uint32_t n = std::min(tile, rows - begin);
-    const metal::MetalBuffer positions = rowsOf<uint32_t>(s.positions, begin, n, 1);
+    const metal::MetalBuffer positions = rowsOf<uint32_t>(positionsAll, begin, n, 1);
     project(graph, decode ? normalized : fromRow(normalized, begin, hidden, 2), layer.queryA, s.qa, n, linear);
     ops::LatentRotation::add(graph, s.qa, false, layer.queryNorm.buffer, freqs, positions, s.qr,
                              {1, d_.queryRank, 0, false, ops::LatentRounding::None, true, d_.normEpsilon}, n);
@@ -487,17 +570,18 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
       // none before its source's first group.
       const uint32_t groups = compressed ? (sequence.committed + sequence.rows) / ratioOf(source) : 0;
       if (layer.indexer && groups)
-        addIndexer(graph, s, index, sequence, begin, first, count, normalized, kvLayers);
+        addIndexer(graph, s, index, sequence, begin, first, count, normalized, positionsAll, selectedAll, keptAll,
+                   kvLayers);
       const uint32_t selectedStride = groups ? topK : 0;
       const metal::MetalBuffer keyIndices = rowsOf<uint32_t>(s.keyIndices, at, count, keyStride);
       const metal::MetalBuffer keyCounts = rowsOf<uint32_t>(s.keyCounts, at, count, 1);
-      const metal::MetalBuffer rowPositions = rowsOf<uint32_t>(s.positions, first, count, 1);
+      const metal::MetalBuffer rowPositions = rowsOf<uint32_t>(positionsAll, first, count, 1);
       ops::LatentAttention::addKeys(
-          graph, rowPositions, groups ? rowsOf<uint32_t>(s.selected, first, count, topK) : rowPositions, keyIndices,
+          graph, rowPositions, groups ? rowsOf<uint32_t>(selectedAll, first, count, topK) : rowPositions, keyIndices,
           keyCounts,
-          {window, window, sequence.committed, groups ? ratioOf(source) : 0, sequence.verifyRows, sequence.lane},
-          selectedStride, keyStride,
-          count);
+          {window, window, sequence.committed, groups ? ratioOf(source) : 0, sequence.verifyRows, sequence.lane,
+           sequence.windowFloor},
+          selectedStride, keyStride, count);
       ops::LatentAttention::add(
           graph, rowsOf<uint16_t>(s.qRotated, at, count, width),
           {rowsOf<uint16_t>(latents, sequence.rowBegin, sequence.rows, kLatent), ring(sequence.stateIn, index), window},
@@ -529,7 +613,7 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
         ops::LatentAttention::addRingUpdate(graph, before, step, ring(capture.auxiliary, index), {},
                                             sequence.committed, capture.row, window);
     }
-  ops::ManifoldHyperConnection::addPost(graph, s.streams, s.branch, s.attentionMixes, mhc_, rows);
+  ops::ManifoldHyperConnection::addPost(graph, streamsView, s.branch, attnMixView, mhc_, rows);
 }
 
 void DeepSeek41Target::addStreamCapture(metal::CommandGraph &graph, const metal::MetalBuffer &streams, uint32_t slot,
@@ -625,13 +709,74 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
     ops::ManifoldHyperConnection::addInit(graph, chunk.buffers.hidden[0], s.streams, mhc_, chunk.rows);
   }
   if (begins) readAhead(chunks);
-  std::vector<ops::MoeLoadPart> parts;
-  for (uint32_t c = 0; c < chunks.size(); ++c) parts.push_back({&ffn[c], &plans[c]});
+  // 为各分块构造 CED 解码层（第 candidateLayer..layers-1 层）裁剪计划与子视图。
+  const uint32_t hidden = layout.hiddenSize;
+  const uint32_t decoderStart = d_.candidateLayer;
+  std::vector<CedPlan> ced(chunks.size());
+  std::vector<std::vector<Rows>> decoderSequences(chunks.size());
+  std::vector<std::vector<QwenTargetStateCapture>> decoderCaptures(chunks.size());
+  std::vector<ops::MoePlan> decoderPlans;
+  decoderPlans.reserve(chunks.size());
+  std::vector<ops::MoeBuffers> decoderFfn(chunks.size());
+  for (uint32_t c = 0; c < chunks.size(); ++c) {
+    ced[c] = planChunkCed(chunks[c], layout.slidingWindow);
+    if (ced[c].localStart > 0) {
+      const uint32_t off = ced[c].localStart, r = ced[c].replayRows;
+      decoderPlans.push_back(operators_.moe(moeShape_, geometry_.moeRouterFormat, r, ops::StepKind::Prefill));
+      decoderFfn[c] = {.input = fromRow(chunks[c].buffers.normalized, off, hidden, 2),
+                       .residual = zeros_,
+                       .output = fromRow(prefill_[c].ffnOut, off, hidden, 2),
+                       .scratch = chunks[c].buffers.moe};
+      Rows trimmed = sequences[c].front();
+      for (const QwenTargetStateCapture &cap : trimmed.captures) {
+        if (cap.row > off) {
+          QwenTargetStateCapture shifted = cap;
+          shifted.row -= off;
+          decoderCaptures[c].push_back(std::move(shifted));
+        }
+      }
+      trimmed.rowBegin = 0;
+      trimmed.rows = r;
+      trimmed.committed += off;
+      trimmed.captures = decoderCaptures[c];
+      trimmed.windowFloor = ced[c].windowFloor;
+      decoderSequences[c].push_back(trimmed);
+    } else {
+      decoderPlans.push_back(plans[c]);
+      decoderFfn[c] = ffn[c];
+      decoderSequences[c] = sequences[c];
+      if (ced[c].windowFloor > 0 && !decoderSequences[c].empty())
+        decoderSequences[c].front().windowFloor = ced[c].windowFloor;
+    }
+  }
+  std::vector<ops::MoeLoadPart> parts, decoderParts;
+  for (uint32_t c = 0; c < chunks.size(); ++c) {
+    parts.push_back({&ffn[c], &plans[c]});
+    if (!ced[c].skipDecoder) decoderParts.push_back({&decoderFfn[c], &decoderPlans[c]});
+  }
   for (uint32_t index = layers.first; index < layers.end; ++index) {
     const DeepSeek41LayerWeights &layer = weights_.layers[index];
+    const bool inDecoder = index >= decoderStart;
+    // 在解码层起始处（第 20 层）：先对启用 CED 跳过或裁剪的分块全量执行层 20 压缩器，写入所有 token 的全局压缩 KV。
+    if (index == decoderStart && layer.compressor) {
+      for (uint32_t c = 0; c < chunks.size(); ++c) {
+        if (!ced[c].skipDecoder && ced[c].localStart == 0) continue;
+        const QwenTargetPrefillChunk &chunk = chunks[c];
+        const Scratch &s = prefill_[c];
+        ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, index ? s.ffnMixes : firstMixes_,
+                                                 layer.attentionNorm.buffer, chunk.buffers.normalized, mhc_,
+                                                 chunk.rows);
+        for (const Rows &sequence : sequences[c])
+          addSourceGroups(graph, s, index, sequence, chunk.buffers.normalized, kvLayers);
+      }
+    }
+    if (inDecoder && decoderParts.empty()) continue;
     for (uint32_t c = 0; c < chunks.size(); ++c) {
+      if (inDecoder && ced[c].skipDecoder) continue;
       const QwenTargetPrefillChunk &chunk = chunks[c];
       const Scratch &s = prefill_[c];
+      const uint32_t rowOff = inDecoder ? ced[c].localStart : 0u;
+      const uint32_t activeRows = rowOff ? ced[c].replayRows : chunk.rows;
       if (layer.engram)
         addEngram(graph, s, chunk.buffers.linearScratch, false, index, chunk.rows,
                   engramLayers * chunk.rows * perToken);
@@ -640,38 +785,78 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
           for (uint32_t i = 0; i < sequence.captureCount; ++i) {
             const QwenTargetPrefillCapture &capture = sequence.captures[i];
             addStreamCapture(graph,
-                             rowsOf<float>(s.streams, capture.sourceStart, capture.rows,
-                                           MHC_STREAMS * layout.hiddenSize),
-                             *slot, chunk.buffers.captured, capture.destinationStart, capture.rows);
+                             rowsOf<float>(s.streams, capture.sourceStart, capture.rows, MHC_STREAMS * hidden), *slot,
+                             chunk.buffers.captured, capture.destinationStart, capture.rows);
           }
-      addAttention(graph, s, chunk.buffers.linearScratch, false, index, sequences[c], chunk.rows,
-                   chunk.buffers.normalized, index ? s.ffnMixes : firstMixes_, kvLayers);
-      ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
-                                           s.mixChunks, s.ffnMixes, mhc_, chunk.rows);
-      ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.attentionMixes, layer.ffnNorm.buffer,
-                                               chunk.buffers.normalized, mhc_, chunk.rows);
-      ops::MoE::addRouting(graph, ffn[c], layer.ffn, plans[c]);
+      const metal::MetalBuffer normView =
+          rowOff ? fromRow(chunk.buffers.normalized, rowOff, hidden, 2) : chunk.buffers.normalized;
+      const bool skipComp = index == decoderStart && rowOff > 0;
+      addAttention(graph, s, chunk.buffers.linearScratch, false, index,
+                   inDecoder ? decoderSequences[c] : sequences[c], activeRows, normView,
+                   index ? s.ffnMixes : firstMixes_, kvLayers, rowOff, skipComp);
+      const metal::MetalBuffer streamsView =
+          rowOff ? rowsOf<float>(s.streams, rowOff, activeRows, MHC_STREAMS * hidden) : s.streams;
+      const metal::MetalBuffer attnMixView =
+          rowOff ? rowsOf<float>(s.attentionMixes, rowOff, activeRows, MHC_MIXES) : s.attentionMixes;
+      const metal::MetalBuffer ffnMixView =
+          rowOff ? rowsOf<float>(s.ffnMixes, rowOff, activeRows, MHC_MIXES) : s.ffnMixes;
+      ops::ManifoldHyperConnection::addMix(graph, streamsView, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
+                                           s.mixChunks, ffnMixView, mhc_, activeRows);
+      ops::ManifoldHyperConnection::addPreNorm(graph, streamsView, attnMixView, layer.ffnNorm.buffer, normView, mhc_,
+                                               activeRows);
+      ops::MoE::addRouting(graph, inDecoder ? decoderFfn[c] : ffn[c], layer.ffn,
+                           inDecoder ? decoderPlans[c] : plans[c]);
     }
     // A streamed block's load of the union of the chunks' experts, the first
     // chunk's passes over those resident before it running beside it, each
     // later chunk's after the chunk before it's (QwenTarget::addPrefillLayers).
     const bool streams = layer.ffn.stream != nullptr;
-    if (streams)
-      layer.ffn.stream->addLoad(graph, parts, layer.ffn.streamBlock,
-                                [&] { ops::MoE::addResident(graph, ffn[0], layer.ffn, plans[0]); });
+    uint32_t firstActive = UINT32_MAX;
+    for (uint32_t c = 0; c < chunks.size(); ++c)
+      if (!inDecoder || !ced[c].skipDecoder) {
+        firstActive = c;
+        break;
+      }
+    if (streams && firstActive != UINT32_MAX)
+      layer.ffn.stream->addLoad(graph, inDecoder ? decoderParts : parts, layer.ffn.streamBlock, [&] {
+        ops::MoE::addResident(graph, inDecoder ? decoderFfn[firstActive] : ffn[firstActive], layer.ffn,
+                              inDecoder ? decoderPlans[firstActive] : plans[firstActive]);
+      });
     for (uint32_t c = 0; c < chunks.size(); ++c) {
+      if (inDecoder && ced[c].skipDecoder) continue;
       const Scratch &s = prefill_[c];
-      if (streams && c) ops::MoE::addResident(graph, ffn[c], layer.ffn, plans[c]);
-      ops::MoE::addRouted(graph, ffn[c], layer.ffn, plans[c]);
-      ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, chunks[c].rows);
+      const uint32_t rowOff = inDecoder ? ced[c].localStart : 0u;
+      const uint32_t activeRows = rowOff ? ced[c].replayRows : chunks[c].rows;
+      if (streams && c != firstActive)
+        ops::MoE::addResident(graph, inDecoder ? decoderFfn[c] : ffn[c], layer.ffn,
+                              inDecoder ? decoderPlans[c] : plans[c]);
+      ops::MoE::addRouted(graph, inDecoder ? decoderFfn[c] : ffn[c], layer.ffn,
+                          inDecoder ? decoderPlans[c] : plans[c]);
+      const metal::MetalBuffer streamsView =
+          rowOff ? rowsOf<float>(s.streams, rowOff, activeRows, MHC_STREAMS * hidden) : s.streams;
+      const metal::MetalBuffer ffnOutView =
+          rowOff ? fromRow(s.ffnOut, rowOff, hidden, 2) : s.ffnOut;
+      const metal::MetalBuffer ffnMixView =
+          rowOff ? rowsOf<float>(s.ffnMixes, rowOff, activeRows, MHC_MIXES) : s.ffnMixes;
+      ops::ManifoldHyperConnection::addPost(graph, streamsView, ffnOutView, ffnMixView, mhc_, activeRows);
     }
   }
   std::vector<metal::MetalBuffer> outputs;
   if (layers.end != layout.layers) return outputs;
   for (uint32_t c = 0; c < chunks.size(); ++c) {
-    ops::ManifoldHyperConnection::addPreNorm(graph, prefill_[c].streams, prefill_[c].ffnMixes,
-                                             weights_.finalNorm.buffer, chunks[c].buffers.hidden[1], mhc_,
-                                             chunks[c].rows);
+    if (!ced[c].skipDecoder) {
+      const uint32_t rowOff = ced[c].localStart;
+      const uint32_t activeRows = rowOff ? ced[c].replayRows : chunks[c].rows;
+      const metal::MetalBuffer streamsView =
+          rowOff ? rowsOf<float>(prefill_[c].streams, rowOff, activeRows, MHC_STREAMS * hidden) : prefill_[c].streams;
+      const metal::MetalBuffer ffnMixView =
+          rowOff ? rowsOf<float>(prefill_[c].ffnMixes, rowOff, activeRows, MHC_MIXES) : prefill_[c].ffnMixes;
+      const metal::MetalBuffer outView =
+          rowOff ? rowsOf<uint16_t>(chunks[c].buffers.hidden[1], rowOff, activeRows, hidden)
+                 : chunks[c].buffers.hidden[1];
+      ops::ManifoldHyperConnection::addPreNorm(graph, streamsView, ffnMixView, weights_.finalNorm.buffer, outView,
+                                               mhc_, activeRows);
+    }
     outputs.push_back(chunks[c].buffers.hidden[1]);
   }
   return outputs;

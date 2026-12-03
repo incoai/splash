@@ -92,7 +92,8 @@ private:
   void addAttention(metal::CommandGraph &graph, const Scratch &s, const ops::LinearScratch &linear, bool decode,
                     uint32_t index, std::span<const Rows> sequences, uint32_t rows,
                     const metal::MetalBuffer &normalized, const metal::MetalBuffer &previousMixes,
-                    std::span<const SplashKvLayer> kvLayers) const;
+                    std::span<const SplashKvLayer> kvLayers, uint32_t rowOffset = 0,
+                    bool skipCompressor = false) const;
   // A decode step's forward (addPrefill with a decode chunk).
   [[nodiscard]] std::vector<metal::MetalBuffer> addDecode(metal::CommandGraph &graph,
                                                           const QwenTargetPrefillChunk &chunk,
@@ -101,7 +102,8 @@ private:
                        const metal::MetalBuffer &normalized, std::span<const SplashKvLayer> kvLayers) const;
   void addIndexer(metal::CommandGraph &graph, const Scratch &s, uint32_t index, const Rows &sequence, uint32_t begin,
                   uint32_t first, uint32_t count, const metal::MetalBuffer &normalized,
-                  std::span<const SplashKvLayer> kvLayers) const;
+                  const metal::MetalBuffer &positionsAll, const metal::MetalBuffer &selectedAll,
+                  const metal::MetalBuffer &keptAll, std::span<const SplashKvLayer> kvLayers) const;
   // The Engram rows of the next prefill command, read ahead from the tables'
   // file while this one runs (Qwen4Steps::readAhead): each lane's prompt
   // after its last sequence of `chunks`, a command's chunks of rows at most.

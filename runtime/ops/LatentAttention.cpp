@@ -48,7 +48,7 @@ void LatentAttention::addKeys(metal::CommandGraph &graph, metal::MetalBuffer pos
                               metal::MetalBuffer indices, metal::MetalBuffer counts, uint32_t window, uint32_t ring,
                               uint32_t selectedStride, uint32_t keyStride, uint32_t rows) {
   addKeyLists(graph, std::move(positions), std::move(selected), std::move(indices), std::move(counts),
-              {rows, window, ring, selectedStride, keyStride, 0, 0, 0, 0, 0});
+              {rows, window, ring, selectedStride, keyStride, 0, 0, 0, 0, 0, 0, 0});
 }
 
 void LatentAttention::addKeys(metal::CommandGraph &graph, metal::MetalBuffer positions, metal::MetalBuffer selected,
@@ -56,8 +56,8 @@ void LatentAttention::addKeys(metal::CommandGraph &graph, metal::MetalBuffer pos
                               uint32_t selectedStride, uint32_t keyStride, uint32_t rows) {
   const bool limited = static_cast<bool>(keys.limits);
   addKeyLists(graph, std::move(positions), std::move(selected), std::move(indices), std::move(counts),
-              {rows, keys.window, keys.ring, selectedStride, keyStride, keys.committed, 1, keys.ratio, limited ? 1u : 0u,
-               keys.lane},
+              {rows, keys.window, keys.ring, selectedStride, keyStride, keys.committed, 1, keys.ratio,
+               limited ? 1u : 0u, keys.lane, keys.windowFloor, 0u},
               keys.limits);
 }
 

@@ -308,6 +308,8 @@ struct QwenTargetPrefillSequence final {
   // without one. Its convolution rows and auxiliary state are
   // convolutionOut's and auxiliaryOut's.
   std::span<const metal::MetalBuffer> endCodes;
+  // 标记本分块末尾是否触发前缀缓存状态捕获（供 DeepSeek-V4.1 CED 保留完整解码层窗口环）。
+  bool hasEndStateCapture = false;
   // The target's auxiliary state before and after the sequence's rows.
   metal::MetalBuffer auxiliaryIn;
   metal::MetalBuffer auxiliaryOut;
