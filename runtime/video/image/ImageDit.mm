@@ -50,7 +50,8 @@ std::unique_ptr<ops::VsaTable> uploadedVsaTable(metal::MetalBackend &backend, co
 std::unique_ptr<model::WeightStream> startedStream(metal::MetalBackend &backend, const model::DitWeights *weights,
                                                    const ops::VsaSpec &spec) {
   if (weights->streamed().empty()) return nullptr;
-  return std::make_unique<model::WeightStream>(backend, weights->streamed(), weights->qkfixBlocks(), spec.dense);
+  // no adapter: fc1's rows in their converted order, which the image's fc1 kernels read
+  return std::make_unique<model::WeightStream>(backend, weights->streamed(), weights->qkfixBlocks(), spec.dense, 0);
 }
 
 } // namespace

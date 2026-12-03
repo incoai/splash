@@ -8,10 +8,9 @@
 #define H3_LINEAR_TM 64
 #define H3_LINEAR_TN 128
 #define H3_LINEAR_NSG 4
-// The second tile of dit_fc1_swiglu_lora_post (host name dit_fc1_swiglu_lora_post_32x128x4_gm0): TM x H3_LINEAR_TN,
-// execution_simdgroups<NSG>, no tile swizzle. TM divides 64 (the LoRA T rows are padded to 64).
-#define H3_FC1_LORA32_TM 32
-#define H3_FC1_LORA32_NSG 4
+// dit_fc1_swiglu_lora_run: hidden channels per tile, one H3_LINEAR_TM x 2 H3_FC1_RUN_TN run over the fc1 weight and
+// LoRA B rows laid out gate / value interleaved in runs of H3_FC1_RUN_TN
+#define H3_FC1_RUN_TN 64
 // dit_fc2_lora_kloop: fc2 with a LoRA (K = 14336 = 8 x 1792) in K blocks of H3_FC2_LORA_BK, on the linear tile
 #define H3_FC2_LORA_BK 1792
 // Producers: a thread holds 8 channels of G 128-groups (threads per row = 16 * K / 128 / G).

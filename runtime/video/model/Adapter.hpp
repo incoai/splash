@@ -53,9 +53,10 @@ struct AdapterBlock {
 class Adapter {
 public:
   // Reads the adapter's DiT tensors (blocks) into resident buffers, qkv.a_plain of the DiT's QKFIX blocks
-  // (DitWeights::qkfixBlocks); the refiner's stay on disk for the prep.
+  // (DitWeights::qkfixBlocks); the refiner's stay on disk for the prep. fc1's B rows are put in the order of the
+  // fc1 kernel with a LoRA, fc1Row(row, fc1Run) (DitWeights.hpp; device::Profile::fc1LoraRun).
   static std::unique_ptr<Adapter> load(metal::MetalBackend &backend, const AdapterSpec &spec,
-                                       const std::set<int> &qkfixBlocks);
+                                       const std::set<int> &qkfixBlocks, int32_t fc1Run);
 
   [[nodiscard]] const AdapterBlock &block(int b) const { return blocks_.at(b); }
   [[nodiscard]] int32_t rank() const { return rank_; }

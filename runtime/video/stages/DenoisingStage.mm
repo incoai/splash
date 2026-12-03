@@ -81,9 +81,16 @@ std::unique_ptr<ops::VsaTable> uploadedVsaTable(metal::MetalBackend &backend, co
 }
 
 std::unique_ptr<model::WeightStream> startedStream(metal::MetalBackend &backend, const model::DitWeights &weights,
-                                                   const std::optional<ops::VsaSpec> &vsa) {
+                                                   const std::optional<ops::VsaSpec> &vsa, int32_t fc1Run) {
   if (weights.streamed().empty()) return nullptr;
-  return std::make_unique<model::WeightStream>(backend, weights.streamed(), weights.qkfixBlocks(), vsa && vsa->dense);
+  return std::make_unique<model::WeightStream>(backend, weights.streamed(), weights.qkfixBlocks(), vsa && vsa->dense,
+                                               fc1Run);
+}
+
+// The order of fc1's rows the DiT's fc1 kernel reads (model::fc1Row): with an adapter the row's fc1Lora's, without
+// one the converted order of fc1.
+int32_t fc1RunOf(const device::Profile &profile, const model::Adapter *adapter) {
+  return adapter ? profile.fc1LoraRun : 0;
 }
 
 // Rectified-flow Euler step (eta 0), float32 op by op as the numpy reference:
@@ -130,12 +137,16 @@ Dit::Dit(metal::MetalBackend &backend, const device::Profile &profile, const ops
     : backend_(backend), profile_(&profile), layout_(layoutOf(geometry, inputs, vsa.has_value())),
       weights_(std::move(weights)), table_(uploadedTable(backend, layout_, profile)),
       vsa_(uploadedVsaTable(backend, layout_, vsa)),
-      stream_(startedStream(backend, *weights_, vsa)),
+      stream_(startedStream(backend, *weights_, vsa, fc1RunOf(profile, adapter.get()))),
       plan_(backend, layout_, vsa_ ? 0 : table_.partialSlots(), vsa_.get()), branch_(layout_, branchBuffers()),
       adapter_(std::move(adapter)) {
   if (weights_->fastH3() != static_cast<bool>(vsa_))
     throw std::invalid_argument("the DiT's block layout is not its variant's (VDN-H3 or FastH3)");
   const int32_t M = layout_.rows();
+  // resident fc1 rows (the native tests' synthetic weights) in the order the stream reads streamed ones
+  for (int b = 0; b < H3_DIT_BLOCKS; ++b)
+    if (const metal::MetalBuffer &fc1 = weights_->block(b).fc1)
+      model::orderFc1Rows(fc1.contents(), H3_DIT_HIDDEN, fc1RunOf(profile, adapter_.get()));
   if (adapter_) {
     loraT_ = allocate(backend_, (uint64_t((M + 63) / 64 * 64) + 64) * 3 * H3_LORA_RANK * 2, "LoRA down-projection");
     splash::logLine(std::format("H3 DiT adapter {} rank {} scale {:.4g} resident_MB={:.0f}", adapter_->name(),
@@ -452,7 +463,8 @@ void DenoisingStage::forward(VideoBatch &batch, StageEvents &events) {
     }
     std::unique_ptr<model::DitWeights> weights = model::DitWeights::load(backend_, dir);
     std::unique_ptr<model::Adapter> adapter =
-        specs.empty() ? nullptr : model::Adapter::load(backend_, specs[0], weights->qkfixBlocks());
+        specs.empty() ? nullptr
+                      : model::Adapter::load(backend_, specs[0], weights->qkfixBlocks(), profile_->fc1LoraRun);
     Dit dit(backend_, *profile_, g, inputs, std::move(weights), vsa, std::move(adapter));
     const size_t videoCount = size_t(g.videoRows()) * H3_DIT_VIDEO_CHANNELS;
     const size_t audioCount = size_t(g.audioRows) * H3_DIT_AUDIO_CHANNELS;

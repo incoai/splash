@@ -11,6 +11,7 @@
 // Each has a _lora_post variant (dit_qkv_lora_post, dit_gated_residual_lora_post, dit_fc1_swiglu_lora_post): the
 // runtime LoRA's up-projection T B^T (common/lora.h), computed after the K loop, element i of its destination added to
 // element i of the GEMM's dequantized output before the epilogue; the plain kernels are the same templates without it.
+// dit_fc1_swiglu_lora_run computes fc1 + SwiGLU with a LoRA as one matmul over gate / value interleaved weight rows.
 #include "metal/abi/video/ImageDitABI.h"
 #include "metal/abi/video/LinearABI.h"
 #include "metal/kernels/video/common/lora.h"
@@ -517,13 +518,78 @@ dit_fc1_swiglu_lora_post<H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG, 4>(device in
                                                                       device bfloat *, constant SwiGluParams &,
                                                                       device const half *, device const bfloat *,
                                                                       constant LoraUpParams &, uint2, uint2);
-// A second instance at 32 x 128 x 4 with no tile swizzle (the M6's, video/metal/DeviceProfile.hpp kM6). Its LoRA
-// tile reads T rows [m0, m0 + TM) of the 64-row padded T.
-static_assert(64 % H3_FC1_LORA32_TM == 0, "dit_fc1_swiglu_lora_post tile");
-template [[host_name("dit_fc1_swiglu_lora_post_32x128x4_gm0")]] [[kernel]] void
-dit_fc1_swiglu_lora_post<H3_FC1_LORA32_TM, H3_LINEAR_TN, H3_FC1_LORA32_NSG, 0>(
-    device int8_t *, device int8_t *, device const float *, device const float *, device bfloat *,
-    constant SwiGluParams &, device const half *, device const bfloat *, constant LoraUpParams &, uint2, uint2);
+
+// One run: a TM x 2 TNH matmul over the W rows [2 n0, 2 n0 + 2 TNH) of W and LB laid out gate / value interleaved in
+// runs of TNH (rows [2 n0, 2 n0 + TNH) the gate channels [n0, n0 + TNH), the next TNH their value channels; the video
+// weight stream and Adapter::load order them so, video/model/DitWeights.hpp fc1Row), then one TM x 2 TNH LoRA tile;
+// g = dequant + LoRA of a gate column goes through threadgroup memory (gt [TM][TNH]) to the value element of the same
+// (row, channel). The expressions of swiglu_tile_post, integer sums: the same values. One run keeps the matmul at 64 x
+// 128 while the accumulators stay those of one tile (M6, 832x480 5 s: fc1 8.23 -> 6.54 s per step against 32x128x4).
+template <int TM, int TNH, int NSG, class TA, class TB>
+inline void swiglu_tile_run(thread TA &a, thread TB &b, int m0, int n0, device const float *sa, device const float *sw,
+                            device bfloat *Hb, constant SwiGluParams &p, threadgroup float *gt, LoraArgs la) {
+  constexpr auto desc = matmul2d_descriptor(TM, 2 * TNH, static_cast<int>(dynamic_extent), false, true, false);
+  matmul2d<desc, execution_simdgroups<NSG>> op;
+  auto c = op.template get_destination_cooperative_tensor<TA, TB, int>();
+  const ushort cap = c.get_capacity();
+#pragma unroll
+  for (ushort i = 0; i < cap; ++i)
+    if (c.is_valid_element(i)) c[i] = 0;
+  op.run(a, b, c);
+  auto cl = lora_up<TM, 2 * TNH, NSG>(la.LT, la.LB, la.lp, m0, 0, 2 * n0);
+#pragma unroll
+  for (ushort i = 0; i < cap; ++i) {
+    if (!c.is_valid_element(i)) continue;
+    auto idx = c.get_multidimensional_index(i);
+    if (idx[0] >= TNH) continue;
+    const int row = m0 + idx[1], col = n0 + idx[0];
+    gt[idx[1] * TNH + idx[0]] = (row < p.M && col < p.F) ? float(c[i]) * sa[row] * sw[col] + float(cl[i]) : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+  for (ushort i = 0; i < cap; ++i) {
+    if (!c.is_valid_element(i)) continue;
+    auto idx = c.get_multidimensional_index(i);
+    if (idx[0] < TNH) continue;
+    const int ch = idx[0] - TNH, row = m0 + idx[1], col = n0 + ch;
+    if (row >= p.M || col >= p.F) continue;
+    const float g = gt[idx[1] * TNH + ch];
+    const float v = float(c[i]) * sa[row] * sw[p.F + col] + float(cl[i]);
+    Hb[ulong(row) * p.F + col] = bfloat(g * v / (1.0f + precise::exp(-g)));
+  }
+}
+
+// LT fp16 [Mpad][ldt] (T = scale A x); W [2F][K] and LB bf16 [2F][128] rows gate / value interleaved in runs of TNH
+// (swiglu_tile_run). TNH hidden channels per tile.
+template <int TM, int TNH, int NSG, int GM>
+kernel void dit_fc1_swiglu_lora_run(device int8_t *A [[buffer(0)]], device int8_t *W [[buffer(1)]],
+                                    device const float *sa [[buffer(2)]], device const float *sw [[buffer(3)]],
+                                    device bfloat *Hb [[buffer(4)]], constant SwiGluParams &p [[buffer(5)]],
+                                    device const half *LT [[buffer(6)]], device const bfloat *LB [[buffer(7)]],
+                                    constant LoraUpParams &lp [[buffer(8)]],
+                                    uint2 tg0 [[threadgroup_position_in_grid]], uint2 ng [[threadgroups_per_grid]]) {
+  threadgroup_barrier(mem_flags::mem_threadgroup);  // simdgroups start the K loop together
+  const uint2 tg = swz(tg0, ng, GM);
+  threadgroup float gt[TM * TNH];
+  auto tA = mk<int8_t>(A, p.K, p.M);
+  auto tW = mk<int8_t>(W, p.K, 2 * p.F);
+  const int m0 = tg.y * TM, n0 = tg.x * TNH;
+  auto b = tW.template slice<dynamic_extent, 2 * TNH>(0, 2 * n0);
+  const LoraArgs la{LT, LB, lp, 0, 0};
+  if (m0 + TM <= p.M) {
+    auto a = tA.template slice<dynamic_extent, TM>(0, m0);
+    swiglu_tile_run<TM, TNH, NSG>(a, b, m0, n0, sa, sw, Hb, p, gt, la);
+  } else {
+    auto a = tA.slice(0, m0);
+    swiglu_tile_run<TM, TNH, NSG>(a, b, m0, n0, sa, sw, Hb, p, gt, la);
+  }
+}
+template [[host_name("dit_fc1_swiglu_lora_run")]] [[kernel]] void
+dit_fc1_swiglu_lora_run<H3_LINEAR_TM, H3_FC1_RUN_TN, H3_LINEAR_NSG, 4>(device int8_t *, device int8_t *,
+                                                                      device const float *, device const float *,
+                                                                      device bfloat *, constant SwiGluParams &,
+                                                                      device const half *, device const bfloat *,
+                                                                      constant LoraUpParams &, uint2, uint2);
 
 // ---------------------------------------------------------------------------------------------------- K loops
 // GEMMs in K blocks: the image DiT's own instances (metal/abi/video/ImageDitABI.h), dispatched only by the image DiT

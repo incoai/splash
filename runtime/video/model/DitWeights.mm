@@ -74,6 +74,14 @@ std::set<int> qkfixBlocksOf(NSDictionary *manifest, const std::string &path) {
 
 } // namespace
 
+void orderFc1Rows(void *rows, uint64_t rowBytes, int32_t run) {
+  if (run == 0) return;
+  auto *b = static_cast<uint8_t *>(rows);
+  const std::vector<uint8_t> converted(b, b + 2 * F * rowBytes);
+  for (uint64_t row = 0; row < uint64_t(2 * F); row += uint64_t(run))
+    std::memcpy(b + fc1Row(row, run) * rowBytes, converted.data() + row * rowBytes, uint64_t(run) * rowBytes);
+}
+
 std::unique_ptr<DitWeights> DitWeights::load(metal::MetalBackend &backend, const std::string &dir) {
   auto w = std::unique_ptr<DitWeights>(new DitWeights());
   const std::string path = dir + "/manifest.json";

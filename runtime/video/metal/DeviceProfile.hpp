@@ -54,6 +54,10 @@ struct Profile {
   const char *fc2Lora;                  // ops::gatedResidual over K = F (fc2) with a LoRA, instead of residualLora
   const char *fc1, *fc1Lora;            // ops::fc1SwiGlu
   Tile fc1LoraTile;                     // fc1Lora's tile: ops::fc1SwiGlu with a LoRA is dispatched with it instead
+  // The order of fc1's rows (int8 weights and the adapter's LoRA B, 2 x 14336) fc1Lora reads: 0, [gate | value] as
+  // converted; n, gate / value interleaved in runs of n channels (video/model/DitWeights.hpp fc1Row). A DiT with an
+  // adapter lays its fc1 rows out so: the weight stream as it reads them, resident ones once, Adapter::load its B.
+  int32_t fc1LoraRun;
   const char *loraDown, *loraDownHalf;  // ops::loraDown (int8 rows), ops::loraDownHalf (fp16 rows)
   // ... with qkFixTileRows
   const char *qkfixQkv, *qkfixQkvLora;  // ops::qkfixQkv
@@ -117,6 +121,7 @@ inline constexpr Profile kM5{
     .fc1 = "dit_fc1_swiglu",
     .fc1Lora = "dit_fc1_swiglu_lora_post",
     .fc1LoraTile = {H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG},
+    .fc1LoraRun = 0,
     .loraDown = "dit_lora_down",
     .loraDownHalf = "dit_lora_down_f16",
     .qkfixQkv = "dit_qkfix_qkv",
@@ -155,7 +160,7 @@ inline constexpr Profile kM5{
 // M6 (Apple11): kM5's row but for these values and kernels, which give equal outputs:
 //   the QKV GEMMs' tile swizzle 4 (int8 and QKFIX; the image's M6 row runs 4 too);
 //   fc2 with a LoRA in K blocks of 1792 with a barrier before each (dit_fc2_lora_kloop);
-//   fc1 + SwiGLU with a LoRA at 32 x 128 x 4 without tile swizzle;
+//   fc1 + SwiGLU with a LoRA as one 64 x 128 run over gate / value rows interleaved per 64 (dit_fc1_swiglu_lora_run);
 //   dense attention with two query chunks per threadgroup sharing each K / V block (dit_vsa_attention_dense_staged).
 // Every other kernel, tile and constant is kM5's.
 inline constexpr Profile kM6 = [] {
@@ -164,19 +169,24 @@ inline constexpr Profile kM6 = [] {
   row.appleGpuFamily = 11;
   row.qkvSwizzle = 4;
   row.fc2Lora = "dit_fc2_lora_kloop";
-  row.fc1Lora = "dit_fc1_swiglu_lora_post_32x128x4_gm0";
-  row.fc1LoraTile = {H3_FC1_LORA32_TM, H3_LINEAR_TN, H3_FC1_LORA32_NSG};
+  row.fc1Lora = "dit_fc1_swiglu_lora_run";
+  row.fc1LoraTile = {H3_LINEAR_TM, H3_FC1_RUN_TN, H3_LINEAR_NSG};
+  row.fc1LoraRun = H3_FC1_RUN_TN;
   row.vsaAttentionDense = "dit_vsa_attention_dense_staged";
   row.vsaDenseChunks = H3_VSA_DENSE_CHUNKS;
   return row;
 }();
 // Every row, by family ascending.
 inline constexpr const Profile *kProfiles[] = {&kM5, &kM6};
-// fc1Lora's LoRA tile reads T rows [m0, m0 + tm) of T, whose rows are padded to 64 (ops::loraUp), and the _post
-// kernels compute H3_LINEAR_TN columns per tile.
+// fc1Lora's LoRA tile reads T rows [m0, m0 + tm) of T, whose rows are padded to 64 (ops::loraUp); its tn hidden
+// channels per tile, which the grid follows, and its row order are compiled into the kernel together: H3_LINEAR_TN
+// over [gate | value] (dit_fc1_swiglu_lora_post), or one run of H3_FC1_RUN_TN (dit_fc1_swiglu_lora_run).
 static_assert([] {
   for (const Profile *p : kProfiles)
-    if (64 % p->fc1LoraTile.tm != 0 || p->fc1LoraTile.tn != H3_LINEAR_TN) return false;
+    if (64 % p->fc1LoraTile.tm != 0 ||
+        p->fc1LoraTile.tn != (p->fc1LoraRun ? H3_FC1_RUN_TN : H3_LINEAR_TN) ||
+        (p->fc1LoraRun != 0 && p->fc1LoraRun != H3_FC1_RUN_TN))
+      return false;
   return true;
 }());
 

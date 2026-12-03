@@ -41,9 +41,10 @@ public:
 
   // The tensors DitWeights left on disk (DitWeights::streamed), which must stay open while the stream runs; starts
   // reading the first blocks of forwards of all 50 blocks, the QKFIX blocks among them. dense: the blocks attend
-  // densely (ops::VsaSpec::dense) and read no gate rows.
+  // densely (ops::VsaSpec::dense) and read no gate rows. fc1Run: fc1's rows land in the order of fc1Row(row, fc1Run)
+  // (DitWeights.hpp), the order the DiT's fc1 kernel reads.
   WeightStream(metal::MetalBackend &backend, const std::vector<StreamedTensor> &tensors,
-               const std::set<int> &qkfixBlocks, bool dense);
+               const std::set<int> &qkfixBlocks, bool dense, int32_t fc1Run);
   ~WeightStream();
   WeightStream(const WeightStream &) = delete;
   WeightStream &operator=(const WeightStream &) = delete;

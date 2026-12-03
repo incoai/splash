@@ -1,6 +1,7 @@
 #include "video/model/Adapter.hpp"
 
 #include "metal/abi/video/Layout.h"
+#include "video/model/DitWeights.hpp"
 
 #include <cstdlib>
 #include <stdexcept>
@@ -70,7 +71,7 @@ AdapterSpec parseAdapterSpec(const std::string &text) {
 }
 
 std::unique_ptr<Adapter> Adapter::load(metal::MetalBackend &backend, const AdapterSpec &spec,
-                                       const std::set<int> &qkfixBlocks) {
+                                       const std::set<int> &qkfixBlocks, int32_t fc1Run) {
   auto out = std::unique_ptr<Adapter>(new Adapter());
   Manifest m;
   @autoreleasepool {
@@ -95,6 +96,7 @@ std::unique_ptr<Adapter> Adapter::load(metal::MetalBackend &backend, const Adapt
     b.qkv = {resident(p + "qkv.a", {3 * r, D}), resident(p + "qkv.b", {QKV, r}), 3, int32_t(QKV), int32_t(D)};
     b.out = {resident(p + "out.a", {r, C}), resident(p + "out.b", {D, r}), 1, int32_t(D), int32_t(C)};
     b.fc1 = {resident(p + "fc1.a", {r, D}), resident(p + "fc1.b", {2 * F, r}), 1, int32_t(2 * F), int32_t(D)};
+    orderFc1Rows(b.fc1.b.contents(), uint64_t(r) * 2, fc1Run);
     b.fc2 = {resident(p + "fc2.a", {r, F}), resident(p + "fc2.b", {D, r}), 1, int32_t(D), int32_t(F)};
     if (qkfixBlocks.count(i)) b.qkvPlain = resident(p + "qkv.a_plain", {3 * r, D});
   }
