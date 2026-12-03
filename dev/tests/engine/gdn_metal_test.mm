@@ -8,6 +8,7 @@
 #include "../../../runtime/metal/CommandGraph.hpp"
 #include "../../../runtime/metal/MetalBackend.hpp"
 #include "../../../runtime/ops/GDN.hpp"
+#include "../../../runtime/ops/StateCodec.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/GDN.h"
 
@@ -41,6 +42,8 @@ using splash::ops::GdnPrefillCapture;
 using splash::ops::GdnShape;
 using splash::ops::GdnStateFormat;
 using splash::ops::NormWeights;
+using splash::ops::StateCodec;
+using splash::ops::StateCodecShape;
 
 constexpr uint32_t kHeadDim = 128;
 // The convolution's taps; a state carries the inputs of all but the current
@@ -538,13 +541,16 @@ struct RaggedRun final {
 // A prefill that caches states inside its rows runs the prepare and scan
 // dispatches once per run between them, chaining the state through its own
 // output, and the gate once, each cached state's codes following the run
-// that ends at it: ragged lanes in one command, each from the shared
-// starting state, caching one to three states at rows off the sixteen-token
-// scan block, with segments of one and two rows, one also at its rows' end.
-// Each cached state is the state a prefill split there stores, convolution
-// carry byte for byte and its recurrent state's codes as the CPU makes them
-// of the split's state, and the whole command equals the split; with an fp32
-// state, whose segments are invisible, it also equals the single pass.
+// that ends at it and the state continuing from them decoded: ragged lanes
+// in one command, each from the shared starting state, caching one to three
+// states at rows off the sixteen-token scan block, with segments of one and
+// two rows, one also at its rows' end. Each cached state is the state a
+// prefill split there stores, convolution carry byte for byte and its
+// recurrent state's codes as the CPU makes them of the split's state, and
+// the whole command equals the split whose parts each start from the codes
+// decoded, as a request restored from them does. Cached in the running
+// format, the command equals the plain split; with an fp32 state, whose
+// segments are invisible, it also equals the single pass.
 void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format) {
   const std::string label = "vh" + std::to_string(shape.valueHeads) + " " +
                             std::string(splash::ops::formatName(format)) + " captured states: ";
@@ -594,52 +600,77 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
   };
   const auto submit = [&](const CommandGraph &graph) { (void)backend.submitCommandAsync(graph.dispatches()).wait(); };
 
-  RaggedRun captured = run(), single = run(), split = run();
-  captured.captures.resize(lanes.size());
-  split.captures.resize(lanes.size());
-  CommandGraph capturing, whole, parts;
-  uint64_t dispatches = 0;
-  for (size_t lane = 0; lane < lanes.size(); ++lane) {
+  // A lane split at its cached states, each part a prefill of its own; with
+  // `restore`, each part past a cached state starts from its codes decoded.
+  // The lane's last state: with `restore` and a state cached at its end, its
+  // codes decoded, as the command leaves it.
+  const StateCodecShape codec{1, stateRows, kHeadDim, stateBytes, codesBytes, format};
+  const auto addSplit = [&](CommandGraph &graph, RaggedRun &target, size_t lane, bool restore) {
     const RaggedLane &ragged = lanes[lane];
-    // The split's states are the running ones, the command's their codes.
-    for (uint32_t row : ragged.captures) {
-      captured.captures[lane].push_back(
-          {row, shared(backend, carriedBytes, "captured conv"), shared(backend, codesBytes, "captured codes")});
-      split.captures[lane].push_back(
-          {row, shared(backend, carriedBytes, "split conv"), shared(backend, stateBytes, "split state")});
-    }
-    GDN::addPrefill(capturing, backend,
-                    rows(captured, ragged.rowBegin, ragged.tokens, source.convolutionIn, source.recurrentIn,
-                         captured.convolution[lane], captured.recurrent[lane]),
-                    shape, ragged.tokens, format, GdnHeadOrder::Grouped, captured.captures[lane]);
     const bool atEnd = !ragged.captures.empty() && ragged.captures.back() == ragged.tokens;
-    dispatches += 2 * (ragged.captures.size() - (atEnd ? 1 : 0) + 1) + 1 + ragged.captures.size();
-    GDN::addPrefill(whole, backend,
-                    rows(single, ragged.rowBegin, ragged.tokens, source.convolutionIn, source.recurrentIn,
-                         single.convolution[lane], single.recurrent[lane]),
-                    shape, ragged.tokens, format, GdnHeadOrder::Grouped);
     MetalBuffer convolution = source.convolutionIn, recurrent = source.recurrentIn;
     uint32_t begin = 0;
     const size_t splitParts = ragged.captures.size() - (atEnd ? 1 : 0) + 1;
     for (size_t part = 0; part < splitParts; ++part) {
       const bool last = part + 1 == splitParts;
       const uint32_t end = last ? ragged.tokens : ragged.captures[part];
-      const MetalBuffer convolutionOut = last ? split.convolution[lane] : split.captures[lane][part].convolution;
-      const MetalBuffer recurrentOut = last ? split.recurrent[lane] : split.captures[lane][part].recurrent;
-      GDN::addPrefill(parts, backend,
-                      rows(split, ragged.rowBegin + begin, end - begin, convolution, recurrent, convolutionOut,
+      const MetalBuffer convolutionOut = last ? target.convolution[lane] : target.captures[lane][part].convolution;
+      const MetalBuffer recurrentOut = last ? target.recurrent[lane] : target.captures[lane][part].recurrent;
+      GDN::addPrefill(graph, backend,
+                      rows(target, ragged.rowBegin + begin, end - begin, convolution, recurrent, convolutionOut,
                            recurrentOut),
                       shape, end - begin, format, GdnHeadOrder::Grouped);
       convolution = convolutionOut;
       recurrent = recurrentOut;
+      if (restore && (!last || atEnd)) {
+        const MetalBuffer codes = shared(backend, codesBytes, "split codes");
+        recurrent = shared(backend, stateBytes, "restored state");
+        StateCodec::addQuantize(graph, recurrentOut, codes, codec);
+        StateCodec::addDequantize(graph, codes, recurrent, codec);
+      }
       begin = end;
     }
+    return recurrent;
+  };
+
+  RaggedRun captured = run(), single = run(), split = run(), restored = run();
+  captured.captures.resize(lanes.size());
+  split.captures.resize(lanes.size());
+  restored.captures.resize(lanes.size());
+  CommandGraph capturing, whole, parts, restoring;
+  std::vector<MetalBuffer> restoredEnds;
+  uint64_t dispatches = 0;
+  for (size_t lane = 0; lane < lanes.size(); ++lane) {
+    const RaggedLane &ragged = lanes[lane];
+    // The splits' states are the running ones, the command's their codes.
+    for (uint32_t row : ragged.captures) {
+      captured.captures[lane].push_back(
+          {row, shared(backend, carriedBytes, "captured conv"), shared(backend, codesBytes, "captured codes")});
+      split.captures[lane].push_back(
+          {row, shared(backend, carriedBytes, "split conv"), shared(backend, stateBytes, "split state")});
+      restored.captures[lane].push_back(
+          {row, shared(backend, carriedBytes, "restored conv"), shared(backend, stateBytes, "restored split state")});
+    }
+    GDN::addPrefill(capturing, backend,
+                    rows(captured, ragged.rowBegin, ragged.tokens, source.convolutionIn, source.recurrentIn,
+                         captured.convolution[lane], captured.recurrent[lane]),
+                    shape, ragged.tokens, format, GdnHeadOrder::Grouped, captured.captures[lane]);
+    const bool atEnd = !ragged.captures.empty() && ragged.captures.back() == ragged.tokens;
+    dispatches += 2 * (ragged.captures.size() - (atEnd ? 1 : 0) + 1) + 1 + 2 * ragged.captures.size();
+    GDN::addPrefill(whole, backend,
+                    rows(single, ragged.rowBegin, ragged.tokens, source.convolutionIn, source.recurrentIn,
+                         single.convolution[lane], single.recurrent[lane]),
+                    shape, ragged.tokens, format, GdnHeadOrder::Grouped);
+    addSplit(parts, split, lane, false);
+    restoredEnds.push_back(addSplit(restoring, restored, lane, true));
   }
   require(capturing.dispatches().size() == dispatches,
-          label + "a cached state does not add one prepare and one scan inside the rows, and one quantize");
+          label + "a cached state does not add one prepare and one scan inside the rows, one quantize and one "
+                  "dequantize");
   submit(capturing);
   submit(whole);
   submit(parts);
+  submit(restoring);
 
   const auto same = [&](const MetalBuffer &got, const MetalBuffer &want, const std::string &what) {
     requireSameBytes(got, want, 0, want.sizeBytes(), label + what);
@@ -671,9 +702,10 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
       const std::string where = " of lane " + std::to_string(lane) + " at row " + std::to_string(row);
       const bool end = row == lanes[lane].tokens;
       if (!end)
-        same(captured.captures[lane][index].convolution, split.captures[lane][index].convolution,
+        same(captured.captures[lane][index].convolution, restored.captures[lane][index].convolution,
              "cached convolution carry differs from the split's" + where);
-      const std::vector<uint8_t> codes = codesOf(end ? split.recurrent[lane] : split.captures[lane][index].recurrent);
+      const std::vector<uint8_t> codes =
+          codesOf(end ? restored.recurrent[lane] : restored.captures[lane][index].recurrent);
       require(std::memcmp(captured.captures[lane][index].recurrent.contents(), codes.data(), codes.size()) == 0,
               label + "cached codes differ from the CPU's of the split's state" + where);
     }
@@ -699,11 +731,14 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
            "an exact cached state differs from the split's state of lane " + std::to_string(lane) + " at row " +
                std::to_string(lanes[lane].captures[index]));
     }
-  sameRows(captured, split, "the split");
+  RaggedRun restoredLast = restored;
+  restoredLast.recurrent = restoredEnds;
+  sameRows(captured, restoredLast, "the split restored at each cached state");
+  sameRows(exact, split, "the split");
   if (format == GdnStateFormat::Float32)
-    sameRows(captured, single, "the single pass");
-  std::cout << label << "each captured state is the split's, and the command "
-            << (format == GdnStateFormat::Float32 ? "the single pass\n" : "the split\n");
+    sameRows(exact, single, "the single pass");
+  std::cout << label << "each captured state is the split's, the command the split restored at each, and "
+            << (format == GdnStateFormat::Float32 ? "cached exact the single pass\n" : "cached exact the split\n");
 }
 
 // The tiled head order only moves each value head's output block: over the
