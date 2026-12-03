@@ -10,9 +10,21 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// 256 项两半字节查找表（512 字节常驻常量缓存）：单次查表将 MXFP4 单字节的低/高 4 位 E2M1 编码同时无损解码为 signed int8（2*E2M1，范围 -12..12）。
+#define SPLASH_E2M1_ROW(hi)                                                                                            \
+  char2(0, hi), char2(1, hi), char2(2, hi), char2(3, hi), char2(4, hi), char2(6, hi), char2(8, hi), char2(12, hi),    \
+  char2(0, hi), char2(-1, hi), char2(-2, hi), char2(-3, hi), char2(-4, hi), char2(-6, hi), char2(-8, hi), char2(-12, hi)
+constant constexpr char2 kE2M1x2[256] = {
+    SPLASH_E2M1_ROW(0),   SPLASH_E2M1_ROW(1),  SPLASH_E2M1_ROW(2),  SPLASH_E2M1_ROW(3),
+    SPLASH_E2M1_ROW(4),   SPLASH_E2M1_ROW(6),  SPLASH_E2M1_ROW(8),  SPLASH_E2M1_ROW(12),
+    SPLASH_E2M1_ROW(0),   SPLASH_E2M1_ROW(-1), SPLASH_E2M1_ROW(-2), SPLASH_E2M1_ROW(-3),
+    SPLASH_E2M1_ROW(-4),  SPLASH_E2M1_ROW(-6), SPLASH_E2M1_ROW(-8), SPLASH_E2M1_ROW(-12),
+};
+#undef SPLASH_E2M1_ROW
+
 // 功能：使用 32 位寄存器常量位图无查表将 4 位 E2M1 编码精确解码为 signed int8（2*E2M1，范围 -12..12）。
 // 参数：n 低 4 位为 MXFP4 编码（bit3 为符号位，bit0..2 为幅值索引 0..7）。
-// 返回值：等价于 kFP4Values[n & 15] 的有符号 int8 值，消除 constant 内存随机查表开销。
+// 返回值：等价于 kFP4Values[n & 15] 的有符号 int8 值。
 inline char mxfp4_int8(uint n) {
   const int mag = int((0xC8643210u >> ((n & 7u) << 2)) & 0xFu);
   return char((n & 8u) ? -mag : mag);
@@ -152,11 +164,13 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
 #pragma unroll
           for (int q = 0; q < 4; ++q) {
             const uint w = t ? (wv[q] >> 8) : wv[q];
+            const char2 p0 = kE2M1x2[w & 0xFFu];
+            const char2 p1 = kE2M1x2[(w >> 16) & 0xFFu];
             const int base = (q >> 1) * 8 + (q & 1) * 4;
-            ct_b[base + 0] = mxfp4_int8(w);
-            ct_b[base + 1] = mxfp4_int8(w >> 16);
-            ct_b[base + 2] = mxfp4_int8(w >> 4);
-            ct_b[base + 3] = mxfp4_int8(w >> 20);
+            ct_b[base + 0] = p0.x;
+            ct_b[base + 1] = p1.x;
+            ct_b[base + 2] = p0.y;
+            ct_b[base + 3] = p1.y;
           }
 #pragma unroll
           for (int hf = 0; hf < kInt8RowFrags; ++hf) {

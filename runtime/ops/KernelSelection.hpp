@@ -92,6 +92,10 @@ struct SplitChoice final {
 // they load. Whether the experts stream is the start's choice
 // (RuntimeGeometry::from takes it); MoeShape::int8Experts is both.
 [[nodiscard]] bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *const> blocks) noexcept;
+// 功能：判断模型 MoE 块是否满足单共享切片 MXFP4 / MXFP4+Q8_0 融合 BM=64 INT8 宽瓦片条件。
+// 参数：shape MoE 形状定义；blocks 所有层的 MoE 权重块指针切片。
+// 返回值：满足融合 BM=64 INT8 宽瓦片条件返回 true，否则返回 false。
+[[nodiscard]] bool moeInt8WideTile(const MoeShape &shape, std::span<const BlockMoeWeights *const> blocks) noexcept;
 // The routes an expert takes on average from which a chunk's experts run the
 // int8 passes (selectMoe).
 inline constexpr uint32_t kInt8PassRoutesPerExpert = 6;

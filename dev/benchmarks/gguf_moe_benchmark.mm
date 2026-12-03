@@ -275,10 +275,15 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
     return 0;
   }
   if (int8) {
+    const bool mxfp4Fused =
+        shape.sharedSlices == 1 && gateUpFormat == Fmt(GGUF_FMT_MXFP4) && downFormat == Fmt(GGUF_FMT_MXFP4) &&
+        (sharedFormat == Fmt(GGUF_FMT_MXFP4) || sharedFormat == Fmt(GGUF_FMT_Q80));
     const auto passes = [&](uint32_t rows, bool on) {
       splash::ops::MoeConfig config = plans.groupedMoe(shape, routerFormat, rows).configuration();
       config.int8Passes = on;
-      if (on && config.expertTile == splash::ops::MoeExpertTile::M64) config.expertTile = splash::ops::MoeExpertTile::M32;
+      if (on && config.expertTile == splash::ops::MoeExpertTile::M64 && !mxfp4Fused)
+        config.expertTile = splash::ops::MoeExpertTile::M32;
+      if (on && mxfp4Fused && rows >= 1024u) config.expertTile = splash::ops::MoeExpertTile::M64;
       return MoE::groupedPlan(shape, rows, config);
     };
     // The plan's passes where every block's experts take them (MoeShape::int8Experts).
@@ -303,6 +308,18 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
       printf("  %4u | %5.2f | %6.2f | %.4f | %.4f | %.3f | M%u | %s\n", rows, double(rows) * topK / E, perExpert,
              before, after, after / before, uint32_t(passes(rows, false).configuration().expertTile),
              plans.groupedMoe(int8Shape, routerFormat, rows).configuration().int8Passes ? "int8" : "staged");
+    }
+    // 按 8192 行逐 dispatch 拆解 staged M64 与 int8 M64 的耗时分布，定位真实瓶颈。
+    for (const auto &[label, plan] : {std::pair{"staged 8192", passes(8192u, false)},
+                                      std::pair{"int8 8192", passes(8192u, true)}}) {
+      const Layers l = layers(plan, Routing::Random);
+      std::map<std::string, double> spent;
+      for (uint32_t i = 0; i < rounds; ++i)
+        for (const auto &[name, seconds] : splash::benchmark::replayDispatches(backend, l.graph.dispatches()))
+          spent[name] += seconds * 1e3 / (rounds * l.buffers.size());
+      printf("  %s:", label);
+      for (const auto &[name, ms] : spent) printf(" %s %.4f", name.c_str(), ms);
+      printf("\n");
     }
     return 0;
   }

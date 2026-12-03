@@ -742,7 +742,7 @@ std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const
   for (ComputeDispatch dispatch : graph.dispatches()) {
     dispatch.indirectThreadgroups = {};
     const size_t merged = dispatch.pipelineName.rfind("_gate_up");
-    if (merged == std::string::npos) {
+    if (merged == std::string::npos || !dispatch.pipelineName.starts_with(kMerged)) {
       dispatches.push_back(std::move(dispatch));
       continue;
     }
@@ -977,23 +977,31 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   // Each expert pass runs the live tiles of its column tiles; gate and up run
   // in one pass (_gate_up, _gate_up_mixed where their formats differ), then
   // down.
-  uint32_t gateUpPasses = 0, downPasses = 0, int8Passes = 0;
+  uint32_t gateUpPasses = 0, downPasses = 0, int8Passes = 0, int8FusedGateUp = 0, int8Down = 0;
   for (const ComputeDispatch &dispatch : graph.dispatches()) {
     const uint32_t *grid = nullptr;
     if (const MetalBuffer &buffer = dispatch.indirectThreadgroups.buffer)
       grid = static_cast<const uint32_t *>(buffer.contents()) + dispatch.indirectThreadgroups.offsetBytes / 4;
-    require(dispatch.pipelineName.starts_with("moe_expert_gguf") == (grid != nullptr) &&
+    const bool indirectExpected = dispatch.pipelineName.starts_with("moe_expert_gguf") ||
+                                  dispatch.pipelineName.ends_with("_gate_up_m64") ||
+                                  dispatch.pipelineName.ends_with("_down_m64");
+    require(indirectExpected == (grid != nullptr) &&
                 (!grid || (grid[0] == dispatch.threadgroups.x && grid[1] == tiles && grid[2] == 1 &&
                            dispatch.threadgroups.y == plan.maximumTiles())),
             label + ": " + dispatch.pipelineName + " runs another grid than its live tiles");
     const std::string_view pass = withoutSlices(dispatch.pipelineName);
     gateUpPasses += pass.ends_with("_gate_up") || pass.ends_with("_gate_up_mixed");
     downPasses += pass.ends_with("_down");
-    int8Passes += pass.starts_with("moe_expert_int8_");
+    const bool isInt8 = pass.starts_with("moe_expert_int8_");
+    int8Passes += isInt8;
+    int8FusedGateUp += isInt8 && pass.ends_with("_gate_up_m64");
+    int8Down += isInt8 && (pass.ends_with("_down") || pass.ends_with("_down_m64"));
   }
   const bool int8 = int8Passes != 0;
-  require(int8 ? int8Passes == 3 && downPasses == 1 && gateUpPasses == 0 : gateUpPasses == 1 && downPasses == 1,
-          label + (int8 ? ": the int8 passes are not gate, up and down" :
+  const bool validInt8 = (int8Passes == 3 && downPasses == 1 && gateUpPasses == 0) ||
+                         (int8FusedGateUp == 1 && (int8Down == 1 || downPasses == 1));
+  require(int8 ? validInt8 : gateUpPasses == 1 && downPasses == 1,
+          label + (int8 ? ": the int8 passes are not gate/up and down" :
                           ": gate and up do not run in one pass before down"));
   for (uint32_t r = 0; r < rows; ++r) {
     const float *x = b.input.data() + uint64_t{r} * kHidden;
@@ -1453,12 +1461,14 @@ int int8Experts(MetalBackend &backend) {
     bool runInt8;
   };
   std::vector<Int8Case> cases;
-  for (const Fmt f : {fmtNamed("af4g64"), fmtNamed("af5g64"), fmtNamed("mxfp4"), fmtNamed("q80"), fmtNamed("af3g64")})
-    cases.push_back({fmtName(f), {f, f, f, f, f, f}, quant_moe_int8_format(f),
+  for (const Fmt f : {fmtNamed("af4g64"), fmtNamed("af5g64"), fmtNamed("mxfp4"), fmtNamed("q80"), fmtNamed("af3g64")}) {
+    const bool mxfp4Single = f == fmtNamed("mxfp4") && kShape.sharedSlices == 1;
+    cases.push_back({fmtName(f), {f, f, f, f, f, f}, quant_moe_int8_format(f) || mxfp4Single,
                      quant_moe_int8_format(f) || f == fmtNamed("mxfp4")});
+  }
   if (kShape.sharedSlices == 1) {
     const Fmt mx = fmtNamed("mxfp4"), q8 = fmtNamed("q80");
-    cases.push_back({"mxfp4_q80", {mx, mx, mx, q8, q8, q8}, false, true});
+    cases.push_back({"mxfp4_q80", {mx, mx, mx, q8, q8, q8}, true, true});
   }
   for (const Int8Case &tc : cases) {
     const Model m = makeModel(backend, kShape, tc.formats);
@@ -1475,7 +1485,9 @@ int int8Experts(MetalBackend &backend) {
       MoeRun widest;
       uint32_t compared = 0;
       for (const uint32_t rows : {kMaximumRows, 33u, 16u, 1u}) {
-        MoeConfig config{MoeExpertTile::M32};
+        const bool m64Fused =
+            kSharedSlices == 1 && tc.formats[0] == fmtNamed("mxfp4") && rows == kMaximumRows;
+        MoeConfig config{m64Fused ? MoeExpertTile::M64 : MoeExpertTile::M32};
         config.int8Passes = on && runs && takes;
         const MoePlan plan = MoE::plan(kShape, rows, config);
         const std::string label = tc.name + (on ? " int8" : " staged") + " prefill rows=" +
@@ -2264,12 +2276,22 @@ int stagedTiles(MetalBackend &backend, const char *metallib) {
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool stress = argc == 4 && std::string(argv[2]) == "float-stress";
-    if (argc != 2 && !stress) {
-      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress <iterations>]\n";
+    const bool int8Only = argc == 3 && std::string(argv[2]) == "int8";
+    if (argc != 2 && !stress && !int8Only) {
+      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress <iterations>|int8]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
+      if (int8Only) {
+        const int failures = int8Experts(backend);
+        if (failures) {
+          std::cerr << "gguf_moe_test(int8): " << failures << " failures\n";
+          return 1;
+        }
+        std::cout << "gguf_moe_test(int8): PASS\n";
+        return 0;
+      }
       if (stress) {
         const int iterations = std::atoi(argv[3]);
         int failed = 0;

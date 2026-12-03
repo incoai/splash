@@ -101,6 +101,8 @@ struct MoeShape final {
   // its prefill plans then run the int8 passes and size their scratch
   // (MoeConfig::int8Passes).
   bool int8Experts = false;
+  // 标识 INT8 专家预填充通道是否支持 64 行融合宽瓦片（单共享切片 MXFP4 / MXFP4+Q8_0）。
+  bool int8WideTile = false;
   // A biased selection ranks the experts by sigmoid(score) plus each one's
   // bias (BlockMoeWeights::selectionBias) and scales its weights by
   // routedScale, which is 1 for every other selection.

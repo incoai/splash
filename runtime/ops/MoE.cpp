@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -202,8 +203,8 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
 
 MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
     : shape_(shape), rows_(rows), config_(config) {
-  // The int8 passes run an expert tile's rows in one int8 tile (moe_expert_int8).
-  if (config.int8Passes && tileRows() > GGUF_PREFILL_INT8_ROWS)
+  // INT8 专家预填充通道支持 32 行（通用）及 64 行（MXFP4 融合宽瓦片）专家瓦片。
+  if (config.int8Passes && tileRows() > static_cast<uint32_t>(MoeExpertTile::M64))
     throw std::invalid_argument("invalid MoE int8 passes: expert tiles past the int8 tile's rows");
   // The 64-row passes are compiled for a routing of one shared slice or none
   // (moe_gguf.metal): two slices' (Flint's) chunks never average the routes
@@ -263,6 +264,19 @@ void addGather(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoeP
 // per route, the scales' row stride. Each pass is named by its projection's
 // format, which its routed and shared experts share where the plan has the
 // passes (moeInt8Experts).
+// 功能：判断 MXFP4 融合 INT8 通道的下投影是否走 BM=64 INT8 内核（默认开启，设 SPLASH_DS41_MOE_INT8_DOWN=0 可对照 staged BF16 下投影）。
+// 参数：无。
+// 返回值：true 走 INT8 BM=64 下投影，false 走 staged BF16 下投影。
+bool mxfp4Int8DownEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_MOE_INT8_DOWN");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
+}
+
+// 功能：执行常驻 MoE 块的 INT8 激活专家预填充通道；针对 MXFP4/MXFP4+Q8_0 单共享切片走 BM=64 融合 Gate+Up+SwiGLU（就地读激活，跳过 gather），其余格式保持原三段路径。
+// 参数：graph 计算图；buffers MoE 输入输出与暂存缓冲；weights 专家权重；plan 当前 MoE 执行计划。
+// 返回值：无。
 void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
                     const MoePlan &plan) {
   const MoeShape shape = plan.shape();
@@ -270,6 +284,63 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
   const uint32_t rows = plan.rows(), hidden = shape.hiddenSize, intermediate = shape.expertIntermediateSize;
   const uint32_t routes = rows * shape.routesPerToken();
   addGgufPrefillInt8Quantize(graph, buffers.input, scratch.inputCodes, scratch.inputScales, hidden, rows, rows);
+  const bool fusedMxfp4 = shape.sharedSlices == 1 && weights.gate.routed.formatId == GGUF_FMT_MXFP4 &&
+                          weights.up.routed.formatId == GGUF_FMT_MXFP4 &&
+                          weights.down.routed.formatId == GGUF_FMT_MXFP4 &&
+                          weights.gate.shared.formatId == weights.up.shared.formatId &&
+                          weights.gate.shared.formatId == weights.down.shared.formatId &&
+                          (weights.gate.shared.formatId == GGUF_FMT_MXFP4 ||
+                           weights.gate.shared.formatId == GGUF_FMT_Q80);
+  if (fusedMxfp4) {
+    const std::string formatToken =
+        weights.gate.routed.formatId == weights.gate.shared.formatId
+            ? std::string(weights.gate.routed.name())
+            : std::string(weights.gate.routed.name()) + "_" + weights.gate.shared.name();
+    const metal::IndirectGrid gateUpGrid{scratch.tileCount, offsetof(MoeTileCount, gate_up_grid)};
+    const metal::IndirectGrid downGrid{scratch.tileCount, offsetof(MoeTileCount, down_grid)};
+    // 融合 Gate+Up+SwiGLU：直接经 groupedRoutes 就地读 inputCodes/inputScales，彻底省略 moe_gather_int8 与中间结果往返。
+    graph.add("moe_expert_int8_" + formatToken + "_gate_up_m64",
+              {scratch.inputCodes, scratch.inputScales, scratch.tileDescriptors, scratch.tileCount,
+               weights.gate.shared.plane0, weights.gate.shared.plane1Slot(), weights.gate.shared.meta,
+               weights.up.shared.plane0, weights.up.shared.plane1Slot(), weights.up.shared.meta,
+               scratch.expertIntermediate, weights.slotTable, weights.expertScales, scratch.groupedRoutes},
+              MoeGgufGateUpParams{hidden, intermediate, shape.experts, weights.gate.routed.formatId,
+                                  weights.gate.shared.formatId, weights.up.routed.formatId,
+                                  weights.up.shared.formatId, weights.chunks.floorSlots(),
+                                  weights.chunks.chunkSlots(), MOE_TILES_ALL, rows, shape.routesPerToken(),
+                                  shape.swigluLimit, weights.chunks.slotBytes()},
+              {intermediate / GGUF_STAGED_COLUMNS, plan.maximumTiles(), 1}, gateUpGrid, {128u, 1, 1});
+    graph.addresses(weights.chunks.planes());
+    if (mxfp4Int8DownEnabled()) {
+      addGgufPrefillInt8Quantize(graph, scratch.expertIntermediate, scratch.groupedCodes, scratch.groupedScales,
+                                 intermediate, routes, routes);
+      graph.add("moe_expert_int8_" + formatToken + "_down_m64",
+                {scratch.groupedCodes, scratch.groupedScales, scratch.tileDescriptors, scratch.tileCount,
+                 weights.down.shared.plane0, weights.down.shared.plane1Slot(), weights.down.shared.meta,
+                 scratch.expertOutput, weights.slotTable, weights.expertScales},
+                MoeInt8ExpertParams{intermediate, hidden, shape.experts, weights.down.routed.formatId,
+                                    weights.down.shared.formatId, weights.chunks.floorSlots(),
+                                    weights.chunks.chunkSlots(), MOE_TILES_ALL, routes, shape.swigluLimit,
+                                    weights.chunks.slotBytes()},
+                {hidden / GGUF_TILE_COLUMNS, plan.maximumTiles(), 1}, downGrid, {128u, 1, 1});
+      graph.addresses(weights.chunks.planes());
+    } else {
+      const BlockExpertProjection &down = weights.down;
+      graph.add("moe_expert_gguf_m" + std::to_string(plan.tileRows()) + "_down",
+                {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
+                 down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, weights.slotTable,
+                 weights.expertScales},
+                MoeGgufExpertParams{intermediate, hidden, shape.experts, down.routed.formatId, down.shared.formatId,
+                                    weights.chunks.floorSlots(), weights.chunks.chunkSlots(), MOE_TILES_ALL, 0.0f,
+                                    weights.chunks.slotBytes()},
+                {hidden / GGUF_TILE_COLUMNS, plan.maximumTiles(), 1}, downGrid, {GGUF_STAGED_THREADS, 1, 1});
+      graph.specialize(passFormats<2>({down.routed.formatId, down.shared.formatId}));
+      graph.addresses(weights.chunks.planes());
+    }
+    return;
+  }
+  if (plan.tileRows() > GGUF_PREFILL_INT8_ROWS)
+    throw std::invalid_argument("invalid MoE int8 passes: expert tiles past the int8 tile's rows");
   graph.add("moe_gather_int8",
             {scratch.inputCodes, scratch.inputScales, scratch.groupedRoutes, scratch.tileDescriptors,
              scratch.tileCount, scratch.groupedCodes, scratch.groupedScales},

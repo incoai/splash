@@ -130,12 +130,15 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // Whether the blocks' experts take the int8 prefill passes: their routing
   // and formats (ops::moeInt8Experts), and resident (RuntimeGeometry::from).
   bool moeInt8Experts = false;
+  // 标识常驻 MoE 的 INT8 预填充通道是否支持 64 行融合宽瓦片（ops::moeInt8WideTile）。
+  bool moeInt8WideTile = false;
   // 是否启用跨预填充块合并 MoE（仅 DeepSeek-V4.1 常驻专家模式开启，将 4×2048 行合并为单次 8192 行 MoE 派发）。
   bool groupedMoePrefill = false;
   // The blocks' shape as their plans take it.
   [[nodiscard]] ops::MoeShape moeShape() const noexcept {
     ops::MoeShape shape = moeBlockShape();
     shape.int8Experts = moeInt8Experts;
+    shape.int8WideTile = moeInt8WideTile;
     return shape;
   }
   // The target layer ids whose rows the DFlash2 draft reads, ascending; of

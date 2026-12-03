@@ -127,7 +127,10 @@ struct RuntimeGeometry final {
     // Streamed experts run the staged passes on the slots their load fills
     // (MoE::addRouted), so a start that streams them takes no int8 passes:
     // the plan from the files and the model as it loaded decide it alike.
-    if (parts.experts) result.target.moeInt8Experts = false;
+    if (parts.experts) {
+      result.target.moeInt8Experts = false;
+      result.target.moeInt8WideTile = false;
+    }
     if (parts.experts || parts.kv) {
       result.prefillChunks = kPrefillGroupChunks;
     } else if (std::holds_alternative<DeepSeek41Layout>(descriptor.target)) {

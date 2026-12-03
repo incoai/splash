@@ -631,19 +631,27 @@ void int8ExpertRoutings() {
       block.up = {segment(format, slots * n, h), segment(format, n, h)};
       block.down = {segment(format, slots * h, n), segment(format, h, n)};
       const BlockMoeWeights *blocks[] = {&block};
-      // 默认策略仅对 64-group affine (af4g64/af5g64) 启用 int8 专家通道；32-group MXFP4/Q8_0 默认保持更快的融合 staged BF16 通道。
-      const bool takes = format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini";
+      // af4g64 对单/双共享切片 SiLU 模型开启 int8 专家通道；MXFP4 对单共享切片模型启用融合 BM=64 int8 通道；Q8_0 不启用。
+      const bool takes =
+          (format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini") ||
+          (format == GGUF_FMT_MXFP4 && shape.sharedSlices == 1 && name != "Inkling-2-Mini");
       test::require(moeInt8Experts(shape, blocks) == takes, name + "'s " + formatName(format) + " experts " +
                                                                (takes ? "miss" : "take") + " the int8 passes");
+      const bool wide = format == GGUF_FMT_MXFP4 && shape.sharedSlices == 1 && name != "Inkling-2-Mini";
+      test::require(moeInt8WideTile(shape, blocks) == wide, name + "'s " + formatName(format) + " wide int8 tile mismatch");
     }
-    // 默认未设 SPLASH_DS41_MOE_INT8=1 时，MXFP4 路由 + Q8_0 共享专家保持更快的 staged 通道。
+    // 单共享切片 MXFP4 路由 + Q8_0 共享专家默认启用融合 BM=64 int8 通道与宽瓦片；其余共享切片配置保持关闭。
     {
       BlockMoeWeights block;
       block.gate = {segment(GGUF_FMT_MXFP4, slots * n, h), segment(GGUF_FMT_Q80, n, h)};
       block.up = {segment(GGUF_FMT_MXFP4, slots * n, h), segment(GGUF_FMT_Q80, n, h)};
       block.down = {segment(GGUF_FMT_MXFP4, slots * h, n), segment(GGUF_FMT_Q80, h, n)};
       const BlockMoeWeights *blocks[] = {&block};
-      test::require(!moeInt8Experts(shape, blocks), name + "'s mxfp4+q80 experts stay on staged passes by default");
+      const bool takesMixed = shape.sharedSlices == 1 && name != "Inkling-2-Mini";
+      test::require(moeInt8Experts(shape, blocks) == takesMixed,
+                    name + "'s mxfp4+q80 experts int8 pass selection mismatch");
+      test::require(moeInt8WideTile(shape, blocks) == takesMixed,
+                    name + "'s mxfp4+q80 experts wide int8 tile mismatch");
     }
   });
 }
