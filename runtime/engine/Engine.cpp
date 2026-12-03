@@ -2022,12 +2022,12 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
     if (scoring && !result.outputTokens.empty()) {
       throw std::logic_error("score request produced output tokens");
     }
-    if (!result.scoreLogits.empty()) {
+    if (!result.score.optionLogits.empty()) {
       if (!scoring ||
-          result.scoreLogits.size() != active.request.scoreTokens.size()) {
+          result.score.optionLogits.size() != active.request.scoreTokens.size()) {
         throw std::logic_error("model returned mismatched score logits");
       }
-      active.score = {result.scoreLogits, result.scoreLogNormalizer, result.scoreTopIds, result.scoreTopLogits};
+      active.score = result.score;
     }
     // Score requests carry maxNewTokens == 0; only the model's finished flag
     // on the final prompt chunk completes them. A request whose output the

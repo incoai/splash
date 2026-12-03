@@ -4048,21 +4048,21 @@ Runtime::prefillAsync(const BatchPlan &plan,
           // (the lane's row) in requested order.
           const float *row =
               contents<float>(impl->decodeArena->rows(DecodeTensor::Logits, {lane, 1}), "score logits");
-          result.scoreLogits.reserve(entry.scoreTokens.size());
+          result.score.optionLogits.reserve(entry.scoreTokens.size());
           for (uint32_t token : entry.scoreTokens) {
             const float logit = row[token];
             if (!std::isfinite(logit)) {
               // A numerical outcome for this request, not a broken invariant:
               // report it as a lane failure so the engine drops this request
               // before cache publication or output and the batch survives.
-              result.scoreLogits.clear();
+              result.score.optionLogits.clear();
               result.failure = "score logit is not finite";
               entry.resultInvalid = true;
               break;
             }
-            result.scoreLogits.push_back(logit);
+            result.score.optionLogits.push_back(logit);
           }
-          if (!result.scoreLogits.empty()) {
+          if (!result.score.optionLogits.empty()) {
             // Full-vocabulary readout: log-sum-exp in fp64 and the highest
             // logits (ties toward the lower id), from the same fp32 row, over
             // the head's tokens: the rows past them pad it, and its finish
@@ -4084,13 +4084,13 @@ Runtime::prefillAsync(const BatchPlan &plan,
               return row[a] != row[b] ? row[a] > row[b] : a < b;
             });
             if (!finite) {
-              result.scoreLogits.clear();
+              result.score.optionLogits.clear();
               result.failure = "score logits are not finite";
               entry.resultInvalid = true;
             } else {
-              result.scoreLogNormalizer = static_cast<double>(maximum) + std::log(sum);
-              result.scoreTopIds.assign(ids.begin(), ids.begin() + top);
-              for (uint32_t i = 0; i < top; ++i) result.scoreTopLogits.push_back(row[ids[i]]);
+              result.score.logNormalizer = static_cast<double>(maximum) + std::log(sum);
+              result.score.topIds.assign(ids.begin(), ids.begin() + top);
+              for (uint32_t i = 0; i < top; ++i) result.score.topLogits.push_back(row[ids[i]]);
             }
           }
           result.finished = true;

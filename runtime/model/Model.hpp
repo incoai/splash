@@ -155,7 +155,7 @@ struct ModelRequest final {
   ConstraintMode constraint = ConstraintMode::None;
   // Nonempty selects score-only mode: prefill runs to completion, no token is
   // generated, and the raw final-position logits at these ids are returned in
-  // ModelStepResult::scoreLogits. maxNewTokens must be zero.
+  // ModelStepResult::score. maxNewTokens must be zero.
   std::span<const uint32_t> scoreTokens{};
   // RequestFlag bits.
   uint32_t flags = 0;
@@ -426,10 +426,12 @@ struct ModelBatchItem final {
   std::span<const std::vector<uint32_t>> windowTables{};
 };
 
-// A score request's answer at its final prompt position, as the engine
-// carries it to its Done event (protocol::DoneEvent::score): its options' raw
-// logits (ModelStepResult::scoreLogits) and the full-vocabulary readout. Empty
-// for generation and for cancelled or failed scoring.
+// A score request's answer at its final prompt position, as the model returns
+// it (ModelStepResult::score) and the engine carries it to its Done event
+// (protocol::DoneEvent::score): the raw logits at the request's scoreTokens, in
+// requested order, and the full-vocabulary readout: the position's log-sum-exp
+// (fp64 over the fp32 logits) and its highest logits, descending. Empty for
+// generation and for cancelled or failed scoring.
 struct ScoreReadout final {
   std::vector<float> optionLogits{};
   double logNormalizer = 0.0;
@@ -455,9 +457,8 @@ struct ModelStepResult final {
   // last budgeted token is emitted as soon as it is selected instead of
   // spending one more verify cycle on it. They never enter a cached block.
   uint32_t outputTokensWithoutKv = 0;
-  // Raw final-prompt-position logits at the request's scoreTokens, in
-  // requested order. Empty for generation and for cancelled/failed scoring.
-  std::vector<float> scoreLogits{};
+  // A score request's answer on its final prompt chunk (ScoreReadout).
+  ScoreReadout score{};
   // The states of the chunk's stateCaptures, in order, when the chunk
   // commits; empty when it does not. A decode cycle's, only when the lane
   // retained the rows before its boundary.
@@ -484,11 +485,6 @@ struct ModelStepResult final {
   // and emits it first. Reported so that the engine can send it to the client
   // now rather than with that cycle.
   std::optional<uint32_t> firstToken{};
-  // With scoreLogits: the position's log-sum-exp over the whole vocabulary
-  // (fp64 over the fp32 logits) and its highest logits, descending.
-  double scoreLogNormalizer = 0.0;
-  std::vector<uint32_t> scoreTopIds{};
-  std::vector<float> scoreTopLogits{};
 
   bool operator==(const ModelStepResult &) const = default;
 };

@@ -393,7 +393,7 @@ public:
           step.failure = "score logit is not finite";
         for (size_t index = 0; step.failure.empty() && index < state.scoreTokens.size();
              ++index)
-          step.scoreLogits.push_back(static_cast<float>(index) + 0.5f);
+          step.score.optionLogits.push_back(static_cast<float>(index) + 0.5f);
       } else if (last && prefillAnchor) {
         // Prefill selected a stop token or the last budgeted token: emitted
         // now, without a KV row, and the request never decodes.
