@@ -298,6 +298,32 @@ struct DFlashDraftWeights final {
   uint64_t actualAllocatedBytes = 0;
 };
 
+// A step's buffers of a DSpine layer's bridge (addDraftBridge): the layer's
+// raw output rows, the rows it writes the bridge's output to, and its
+// scratch, each a step's rows of the draft (lanes x SPLASH_DRAFT_QUERY_ROWS):
+// normalized rows and written rows of the hidden size, the RMS of each row
+// (fp32), codes of the code size, packed codes of three ranks and messages
+// of one.
+struct DFlashBridgeBuffers final {
+  metal::MetalBuffer raw;
+  metal::MetalBuffer output;
+  metal::MetalBuffer normalized;
+  metal::MetalBuffer rms;
+  metal::MetalBuffer codes;
+  metal::MetalBuffer packed;
+  metal::MetalBuffer message;
+  metal::MetalBuffer written;
+  ops::LinearScratch scratch{};
+};
+
+// Layer `layer`'s bridge of a DSpine draft over a step whose lanes' anchors
+// are `anchors` (ops::DraftBridge): its projections on `linear`, the draft's
+// plans, in BF16 activations as the release's reference computes them. The
+// buffers keep what the last layer's leaves for the edges of its proposals:
+// each row's raw output, RMS, packed code and message.
+void addDraftBridge(metal::CommandGraph &graph, const DFlashDraftWeights &weights, uint32_t layer,
+                    const ops::Linear &linear, const DFlashBridgeBuffers &buffers, std::span<const uint32_t> anchors);
+
 class DraftCheckpointLoader;
 
 // Reads a draft from the images DraftCheckpointLoader writes from a DFlash2

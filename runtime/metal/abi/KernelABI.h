@@ -5,6 +5,7 @@
 
 #include "metal/abi/AneFfn.h"
 #include "metal/abi/DraftAttention.h"
+#include "metal/abi/DraftBridge.h"
 #include "metal/abi/Embedding.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/GDN.h"

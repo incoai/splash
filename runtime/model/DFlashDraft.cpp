@@ -3,6 +3,7 @@
 #include "DraftCheckpoint.hpp"
 #include "metal/abi/DraftAttention.h"
 #include "metal/abi/DraftBridge.h"
+#include "ops/DraftBridge.hpp"
 #include "ops/Embedding.hpp"
 
 #include <algorithm>
@@ -455,6 +456,28 @@ void DFlashDraft::addContextCommit(
         buffers.persistentValues[layer], buffers.retainedRows, buffers.laneRows,
         startPositions, step, layout.attentionShape());
   }
+}
+
+void addDraftBridge(metal::CommandGraph &graph, const DFlashDraftWeights &weights, uint32_t layer,
+                    const ops::Linear &linear, const DFlashBridgeBuffers &buffers, std::span<const uint32_t> anchors) {
+  const DFlashDraftLayout &layout = weights.layout;
+  if (layout.kind != DraftKind::DSpine || layer >= layout.layers)
+    throw std::invalid_argument("a bridge is a DSpine layer's");
+  const uint32_t lanes = static_cast<uint32_t>(anchors.size()), rows = lanes * ExecutionLimits::draftQueryRows;
+  const DFlashDraftLayerWeights &bridge = weights.layers[layer];
+  const auto project = [&](const metal::MetalBuffer &input, const ops::Projection &projection,
+                           const metal::MetalBuffer &output) {
+    linear.add(graph, {.input = input, .output = output, .scratch = buffers.scratch}, projection,
+               linear.plan(projection, rows));
+  };
+  ops::DraftBridge::addRead(graph, buffers.raw, buffers.normalized, buffers.rms, lanes, layout.hiddenSize);
+  project(buffers.normalized, bridge.bridgeRead, buffers.codes);
+  ops::DraftBridge::addCodes(graph, buffers.codes, weights.bridgeCodebook, anchors, layout.vocabularySize);
+  project(buffers.codes, weights.bridgeCode, buffers.packed);
+  ops::DraftBridge::addMessage(graph, buffers.packed, weights.bridgeGateBias, buffers.message, lanes);
+  project(buffers.message, bridge.bridgeWrite, buffers.written);
+  ops::DraftBridge::addWrite(graph, buffers.raw, buffers.written, buffers.rms, buffers.output, lanes,
+                             layout.hiddenSize);
 }
 
 // Reads a draft's images in their section order: each layer, then model.bin.

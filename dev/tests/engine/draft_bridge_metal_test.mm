@@ -1,0 +1,271 @@
+// A DSpine draft's code bridge (model::addDraftBridge, ops::DraftBridge)
+// against a CPU port of the release's reference (dspine_mlx bridge.py), from
+// a synthetic DSpine checkpoint of random bridge weights loaded as Splash
+// loads a release: each layer's write of each block row's output, from its
+// predecessor's code, and the messages the write projects. A reference that
+// read another layer's read or write weights, or the code projection's
+// three parts in another order, misses by far more than the tolerance.
+//
+//   draft-bridge METALLIB
+#include "LinearNumerics.hpp"
+#include "TestChecks.hpp"
+#include "TestCheckpoint.hpp"
+#include "TestFiles.hpp"
+#include "metal/MetalBackend.hpp"
+#include "metal/abi/DraftBridge.h"
+#include "metal/abi/ExecutionGeometry.h"
+#include "model/DFlashDraft.hpp"
+#include "model/DraftCheckpoint.hpp"
+#include "model/WeightImages.hpp"
+#include "ops/ExecutionPlans.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace model = splash::model;
+namespace ops = splash::ops;
+using splash::metal::BufferStorage;
+using splash::metal::CommandGraph;
+using splash::metal::MetalBackend;
+using splash::metal::MetalBuffer;
+using splash::test::bf16ToFloat;
+using splash::test::floatToBf16;
+using splash::test::require;
+
+constexpr uint32_t kRows = SPLASH_DRAFT_QUERY_ROWS;
+constexpr uint32_t kCode = SPLASH_DRAFT_BRIDGE_CODE;
+constexpr uint32_t kRank = SPLASH_DRAFT_BRIDGE_RANK;
+constexpr double kEpsilon = SPLASH_DRAFT_BRIDGE_EPSILON;
+
+float roundBf16(double value) { return bf16ToFloat(floatToBf16(static_cast<float>(value))); }
+
+// A DSpine draft of two layers of width 256 over 64 tokens.
+model::DFlashDraftLayout layout() {
+  constexpr std::array<uint32_t, 1> targetLayers{3};
+  return model::draftLayout(256, 64, 2, 256, 1e7F, targetLayers, model::DraftKind::DSpine);
+}
+
+// Random bf16 values in [-scale, scale], as values (rounded) and as bytes.
+struct Values final {
+  std::vector<float> values;
+  std::vector<uint8_t> bytes;
+};
+Values randomValues(std::mt19937 &random, uint64_t count, float scale) {
+  std::uniform_real_distribution<float> unit(-1.0F, 1.0F);
+  Values result{std::vector<float>(count), std::vector<uint8_t>(count * 2)};
+  for (uint64_t i = 0; i < count; ++i) {
+    const uint16_t bits = floatToBf16(unit(random) * scale);
+    result.values[i] = bf16ToFloat(bits);
+    std::memcpy(result.bytes.data() + i * 2, &bits, 2);
+  }
+  return result;
+}
+
+// The bridge's weights as the checkpoint holds them.
+struct BridgeWeights final {
+  Values earlyRead, read, write, gate, predecessorGate, previous, gateBias, codebook;
+  // Layer `layer`'s read weight [code][hidden] and write weight
+  // [hidden][rank].
+  [[nodiscard]] const float *readOf(uint32_t layer, uint32_t layers, uint32_t hidden) const {
+    return layer + 1 == layers ? read.values.data() : earlyRead.values.data() + uint64_t{layer} * kCode * hidden;
+  }
+  [[nodiscard]] const float *writeOf(uint32_t layer, uint32_t hidden) const {
+    return write.values.data() + uint64_t{layer} * hidden * kRank;
+  }
+};
+
+// bf16(rows x weight^T) of `count` rows of `inputs`, the weight [outputs][inputs].
+std::vector<float> project(std::span<const float> rows, const float *weight, uint32_t count, uint32_t inputs,
+                           uint32_t outputs) {
+  std::vector<float> result(uint64_t{count} * outputs);
+  for (uint32_t r = 0; r < count; ++r)
+    for (uint32_t o = 0; o < outputs; ++o) {
+      double sum = 0.0;
+      for (uint32_t i = 0; i < inputs; ++i) sum += double(rows[uint64_t{r} * inputs + i]) * weight[uint64_t{o} * inputs + i];
+      result[uint64_t{r} * outputs + o] = roundBf16(sum);
+    }
+  return result;
+}
+
+// The reference's write after layer `layer` (bridge.py DSpineCodeBridge),
+// its rounding points the reference's: the messages and the output rows.
+struct Written final {
+  std::vector<float> message, output;
+};
+Written reference(const BridgeWeights &w, const model::DFlashDraftLayout &l, uint32_t layer,
+                  std::span<const float> raw, std::span<const uint32_t> anchors) {
+  const uint32_t hidden = l.hiddenSize, rows = static_cast<uint32_t>(anchors.size()) * kRows;
+  std::vector<float> normalized(uint64_t{rows} * hidden), rms(rows);
+  for (uint32_t r = 0; r < rows; ++r) {
+    double squares = 0.0;
+    for (uint32_t i = 0; i < hidden; ++i) squares += double(raw[uint64_t{r} * hidden + i]) * raw[uint64_t{r} * hidden + i];
+    rms[r] = static_cast<float>(std::sqrt(std::max(squares / hidden, 1.1754943508222875e-38)));
+    for (uint32_t i = 0; i < hidden; ++i)
+      normalized[uint64_t{r} * hidden + i] = roundBf16(raw[uint64_t{r} * hidden + i] / (double(rms[r]) + kEpsilon));
+  }
+  std::vector<float> codes = project(normalized, w.readOf(layer, l.layers, hidden), rows, hidden, kCode);
+  const double root = std::sqrt(double(kCode));
+  for (uint32_t r = 0; r < rows; ++r) {
+    float *code = codes.data() + uint64_t{r} * kCode;
+    if (r % kRows == 0) {
+      const float *row = w.codebook.values.data() + uint64_t{anchors[r / kRows]} * kCode;
+      for (uint32_t i = 0; i < kCode; ++i) code[i] = roundBf16(root * row[i]);
+      continue;
+    }
+    double squares = 0.0;
+    for (uint32_t i = 0; i < kCode; ++i) squares += double(code[i]) * code[i];
+    const double norm = std::sqrt(squares);
+    for (uint32_t i = 0; i < kCode; ++i) code[i] = roundBf16(root * code[i] / (norm + kEpsilon));
+  }
+  std::vector<float> packedWeight;
+  for (const Values *part : {&w.gate, &w.predecessorGate, &w.previous})
+    packedWeight.insert(packedWeight.end(), part->values.begin(), part->values.end());
+  const std::vector<float> packed = project(codes, packedWeight.data(), rows, kCode, 3 * kRank);
+  Written result{std::vector<float>(uint64_t{rows} * kRank, 0.0F), std::vector<float>(uint64_t{rows} * hidden)};
+  for (uint32_t r = 0; r < rows; ++r) {
+    if (r % kRows == 0) continue;
+    const float *own = packed.data() + uint64_t{r} * 3 * kRank, *before = own - 3 * kRank;
+    for (uint32_t i = 0; i < kRank; ++i) {
+      const double gate = 1.0 / (1.0 + std::exp(-(double(own[i]) + before[kRank + i] + w.gateBias.values[i])));
+      result.message[uint64_t{r} * kRank + i] = roundBf16(gate * before[2 * kRank + i]);
+    }
+  }
+  const std::vector<float> delta = project(result.message, w.writeOf(layer, hidden), rows, kRank, hidden);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t i = 0; i < hidden; ++i) {
+      const uint64_t at = uint64_t{r} * hidden + i;
+      result.output[at] = r % kRows == 0 ? raw[at] : roundBf16(raw[at] + double(rms[r]) * delta[at]);
+    }
+  return result;
+}
+
+MetalBuffer upload(MetalBackend &backend, std::span<const float> values, const char *label) {
+  MetalBuffer buffer = backend.allocateBuffer(values.size() * 2, BufferStorage::Shared, label);
+  auto *bits = static_cast<uint16_t *>(buffer.contents());
+  for (size_t i = 0; i < values.size(); ++i) bits[i] = floatToBf16(values[i]);
+  return buffer;
+}
+
+MetalBuffer scratch(MetalBackend &backend, uint64_t bytes, const char *label) {
+  return backend.allocateBuffer(std::max<uint64_t>(bytes, 16), BufferStorage::Shared, label);
+}
+
+// The largest difference of `actual` (bf16) from `expected`, relative to the
+// RMS of expected's difference from `base` (none: from zero), so that an
+// output is measured against what the bridge wrote into it.
+double relativeError(const MetalBuffer &actual, std::span<const float> expected, std::span<const float> base = {}) {
+  const auto *bits = static_cast<const uint16_t *>(actual.contents());
+  double worst = 0.0, squares = 0.0;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    const double value = bf16ToFloat(bits[i]), change = expected[i] - (base.empty() ? 0.0F : base[i]);
+    require(std::isfinite(value), "the bridge wrote a value that is not finite");
+    worst = std::max(worst, std::fabs(value - expected[i]));
+    squares += change * change;
+  }
+  return worst / std::sqrt(squares / double(expected.size()) + 1e-30);
+}
+
+void checkBridge(MetalBackend &backend) {
+  const model::DFlashDraftLayout l = layout();
+  const uint32_t hidden = l.hiddenSize, layers = l.layers, vocabulary = l.vocabularySize;
+  std::mt19937 random(0xd5a1e);
+  BridgeWeights w;
+  w.earlyRead = randomValues(random, uint64_t{layers - 1} * kCode * hidden, 0.12F);
+  w.read = randomValues(random, uint64_t{kCode} * hidden, 0.12F);
+  w.write = randomValues(random, uint64_t{layers} * hidden * kRank, 0.08F);
+  w.gate = randomValues(random, uint64_t{kRank} * kCode, 0.06F);
+  w.predecessorGate = randomValues(random, uint64_t{kRank} * kCode, 0.06F);
+  w.previous = randomValues(random, uint64_t{kRank} * kCode, 0.06F);
+  w.gateBias = randomValues(random, kRank, 0.5F);
+  w.codebook = randomValues(random, uint64_t{vocabulary} * kCode, 1.0F);
+  std::vector<splash::test::SyntheticTensor> tensors = splash::test::draftTensors(l);
+  const std::string bridge = "selected_prefix_bridge.";
+  for (splash::test::SyntheticTensor &tensor : tensors) {
+    const auto set = [&](const std::string &name, const Values &values) {
+      if (tensor.name == bridge + name) tensor.data = values.bytes;
+    };
+    set("early_read_weights", w.earlyRead);
+    set("read_weight", w.read);
+    set("feature_write_weights", w.write);
+    set("gate.weight", w.gate);
+    set("predecessor_gate.weight", w.predecessorGate);
+    set("prev.weight", w.previous);
+    set("gate.bias", w.gateBias);
+    set("codebook", w.codebook);
+  }
+  const splash::test::TemporaryDirectory directory("splash-draft-bridge");
+  splash::test::writeSyntheticShard(directory.path() / "model.safetensors", tensors);
+  model::WeightImages images(backend, "bridge");
+  model::DraftCheckpointLoader loader(backend, images, directory.path(), l);
+  const model::DFlashDraftWeights weights = model::loadDFlashDraftWeights(backend, loader, l);
+  const ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::On);
+  const ops::Linear &linear = operators.draftLinear();
+
+  for (const std::vector<uint32_t> &anchors : {std::vector<uint32_t>{7}, std::vector<uint32_t>{0, 63, 21}}) {
+    const uint32_t lanes = static_cast<uint32_t>(anchors.size()), rows = lanes * kRows;
+    // Storage for the most rows any plan of these binds.
+    const uint64_t storage = std::max<uint64_t>(64, rows);
+    ops::LinearScratchSize size;
+    for (const ops::ProjectionShape shape :
+         {weights.layers[0].bridgeRead.shape(), weights.bridgeCode.shape(), weights.layers[0].bridgeWrite.shape()})
+      size.include(linear.scratchSize(shape, rows));
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+      const Values raw = randomValues(random, uint64_t{rows} * hidden, 3.0F);
+      const model::DFlashBridgeBuffers buffers{
+          .raw = upload(backend, raw.values, "raw"),
+          .output = scratch(backend, storage * hidden * 2, "output"),
+          .normalized = scratch(backend, storage * hidden * 2, "normalized"),
+          .rms = scratch(backend, storage * 4, "rms"),
+          .codes = scratch(backend, storage * kCode * 2, "codes"),
+          .packed = scratch(backend, storage * 3 * kRank * 2, "packed"),
+          .message = scratch(backend, storage * kRank * 2, "message"),
+          .written = scratch(backend, storage * hidden * 2, "written"),
+          .scratch = {scratch(backend, size.input, "input"), scratch(backend, size.sums, "sums"),
+                      scratch(backend, size.partials, "partials"), scratch(backend, size.counters, "counters"),
+                      scratch(backend, size.rotated, "rotated")}};
+      std::memset(buffers.scratch.counters.contents(), 0, buffers.scratch.counters.sizeBytes());
+      CommandGraph graph;
+      model::addDraftBridge(graph, weights, layer, linear, buffers, anchors);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      const Written expected = reference(w, l, layer, raw.values, anchors);
+      const double message = relativeError(buffers.message, expected.message);
+      const double output = relativeError(buffers.output, expected.output, raw.values);
+      std::cout << "lanes " << lanes << " layer " << layer << ": message " << message << ", output " << output
+                << " of the RMS of what the bridge wrote\n";
+      require(message <= 0.05 && output <= 0.1, "the bridge's write is not the reference's");
+      // An anchor row is left as it was.
+      const auto *out = static_cast<const uint16_t *>(buffers.output.contents());
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        require(std::equal(raw.bytes.begin() + uint64_t{lane} * kRows * hidden * 2,
+                           raw.bytes.begin() + (uint64_t{lane} * kRows * hidden + hidden) * 2,
+                           reinterpret_cast<const uint8_t *>(out + uint64_t{lane} * kRows * hidden)),
+                "the bridge changed an anchor row");
+    }
+  }
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  try {
+    if (argc != 2) throw std::invalid_argument("usage: draft-bridge METALLIB");
+    MetalBackend backend(argv[1]);
+    checkBridge(backend);
+    std::cout << "draft_bridge_metal_test: PASS\n";
+    return 0;
+  } catch (const std::exception &error) {
+    std::cerr << "draft_bridge_metal_test: FAIL: " << error.what() << '\n';
+    return 1;
+  }
+}
