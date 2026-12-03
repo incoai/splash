@@ -6,6 +6,7 @@
 // of the QKFIX blocks + split dims) and io.safetensors (patch projections and final layer). Two block layouts:
 // VDN-H3's (q | k | v | 256 gate rows, out, to_out_linear, fc1, fc2, the linear branch) and FastH3's (format
 // kFastH3Format of video/model/FastH3.hpp: q | k | v | 7168 VSA compression-gate rows, out, fc1, fc2).
+#include "metal/abi/video/Layout.h"
 #include "video/metal/Encoder.hpp"
 #include "video/model/WeightFiles.hpp"
 
@@ -51,6 +52,18 @@ struct StreamedTensor {
   const SourceTensor *tensor = nullptr;
   std::string name;
 };
+
+// fc1's 2 x 14336 rows ([gate | value] as converted, int8 weights or an adapter's LoRA B) in the order of a kernel
+// that reads them gate / value interleaved in runs of `run` channels (device::Profile::fc1LoraRun; 0: as converted):
+// converted row `row` is row fc1Row(row, run) of that order, so the run of gate channels [c, c + run) is followed by
+// their value channels.
+[[nodiscard]] constexpr uint64_t fc1Row(uint64_t row, int32_t run) {
+  if (run == 0) return row;
+  const uint64_t channel = row % H3_DIT_FFN, r = static_cast<uint64_t>(run);
+  return 2 * channel - channel % r + (row >= H3_DIT_FFN ? r : 0);
+}
+// Puts fc1's rows of rowBytes each, in place, from the converted order into fc1Row's.
+void orderFc1Rows(void *rows, uint64_t rowBytes, int32_t run);
 
 class DitWeights {
 public:

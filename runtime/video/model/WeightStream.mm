@@ -22,7 +22,7 @@ constexpr uint64_t kQkvRowBytes = uint64_t(H3_DIT_QKV) * H3_DIT_HIDDEN;  // int8
 } // namespace
 
 WeightStream::WeightStream(metal::MetalBackend &backend, const std::vector<StreamedTensor> &tensors,
-                           const std::set<int> &qkfixBlocks, bool dense)
+                           const std::set<int> &qkfixBlocks, bool dense, int32_t fc1Run)
     : readers_(splash::model::kSsdReaders) {
   // A slot tensor holds the largest of its block's streamed tensors (FastH3's qkv + gates are larger than VDN-H3's,
   // and it has no to_out_linear).
@@ -46,6 +46,13 @@ WeightStream::WeightStream(metal::MetalBackend &backend, const std::vector<Strea
     // the qkv + gates slot needs this condition changed with it.
     if (t.slotTensor == Qkvg && (t.slotOffset < kQkvRowBytes ? qkfixBlocks.count(t.block) != 0 : dense)) continue;
     auto &pieces = t.slotTensor >= 0 ? pieces_[t.block] : qkfixPieces_[t.block];
+    if (t.slotTensor == Fc1 && fc1Run) {  // one piece per run of rows, read into its place in fc1Row's order
+      const uint64_t runBytes = uint64_t(fc1Run) * H3_DIT_HIDDEN;
+      for (uint64_t row = 0; row < uint64_t(2 * H3_DIT_FFN); row += uint64_t(fc1Run))
+        pieces.push_back({t.tensor, row * H3_DIT_HIDDEN, runBytes, t.slotTensor,
+                          t.slotOffset + fc1Row(row, fc1Run) * H3_DIT_HIDDEN});
+      continue;
+    }
     for (uint64_t at = 0; at < t.tensor->bytes; at += splash::model::kLoadStepBytes)
       pieces.push_back({t.tensor, at, std::min(splash::model::kLoadStepBytes, t.tensor->bytes - at), t.slotTensor,
                         t.slotOffset + at});
