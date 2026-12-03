@@ -58,7 +58,8 @@ void qkv(Encoder &e, const device::Profile &profile, ProducerOut in, int32_t row
          BufferView weightScale, BufferView qNorm, BufferView kNorm, BufferView rope, const QkvTargets &out,
          const LoraBinding &lora = {});
 // X[row] += gate[mod[row]] * dequant(A W^T), N = 5376 (out: K = 7168, fc2: K = 14336, to_out_linear: K = 7168).
-// With a LoRA (down-projection included): X[row] += gate[mod[row]] * (dequant(A W^T) + scale B (A_lora x)).
+// With a LoRA (down-projection included): X[row] += gate[mod[row]] * (dequant(A W^T) + scale B (A_lora x)), on the
+// row's residualLora, or its fc2Lora for fc2 (K = 14336).
 void gatedResidual(Encoder &e, const device::Profile &profile, ProducerOut in, int32_t rows, int32_t K,
                    BufferView weight, BufferView weightScale, BufferView x, BufferView tags, BufferView ada,
                    AdaRow gate, const LoraBinding &lora = {});

@@ -126,6 +126,7 @@ void vsaAttention(Encoder &e, const device::Profile &profile, const VsaTable &t,
   const bool qkfix = static_cast<bool>(qExact), dense = t.spec().dense;
   VsaParams p = params(t, a.rows, a.paddedRows, (qkfix ? 1 : 0) | (dense ? 2 : 0));
   if (dense) p.nitems = t.denseItems();
+  int32_t chunks = 1;  // query chunks per threadgroup
   if (qkfix) {
     e.pipeline(dense ? profile.vsaAttentionQkFixDense : profile.vsaAttentionQkFix);
     e.bind(a.qHalf, 0);
@@ -136,6 +137,7 @@ void vsaAttention(Encoder &e, const device::Profile &profile, const VsaTable &t,
     e.bind(kExact, 5);
   } else {
     e.pipeline(dense ? profile.vsaAttentionDense : profile.vsaAttention);
+    if (dense) chunks = profile.vsaDenseChunks;
     e.bind(a.qInt8, 0);
     e.bind(a.kInt8, 1);
     e.bind(a.v, 2);
@@ -147,7 +149,7 @@ void vsaAttention(Encoder &e, const device::Profile &profile, const VsaTable &t,
   e.bind(dense ? t.denseItemBuffer() : t.itemBuffer(), 7);
   e.bind(dense ? t.denseTileBuffer() : t.tileBuffer(), 8);
   e.bind(dense ? t.denseTileBuffer() : v.selected, 9);  // dense: no selection read
-  e.dispatch(size3(uint64_t(p.nitems) * H, 1, 1), size3(128, 1, 1));
+  e.dispatch(size3(uint64_t((p.nitems + chunks - 1) / chunks) * H, 1, 1), size3(128 * chunks, 1, 1));
 }
 
 void vsaQuantize(Encoder &e, const VsaTable &t, BufferView attention, BufferView gate, const VsaBuffers &v,

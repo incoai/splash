@@ -525,21 +525,24 @@ dit_fc1_swiglu_lora_post<H3_FC1_LORA32_TM, H3_LINEAR_TN, H3_FC1_LORA32_NSG, 0>(
     device int8_t *, device int8_t *, device const float *, device const float *, device bfloat *,
     constant SwiGluParams &, device const half *, device const bfloat *, constant LoraUpParams &, uint2, uint2);
 
-// ---------------------------------------------------------------------------------------------------- image DiT
-// The image DiT's own instances (metal/abi/video/ImageDitABI.h), dispatched only by the image DiT when its profile row
-// names them (runtime/video/image/ImageProfile.hpp, ImageDit.mm); no video operator dispatches them, and the
-// templates and instances above are unchanged.
+// ---------------------------------------------------------------------------------------------------- K loops
+// GEMMs in K blocks: the image DiT's own instances (metal/abi/video/ImageDitABI.h), dispatched only by the image DiT
+// when its profile row names them (runtime/video/image/ImageProfile.hpp, ImageDit.mm), and the video fc2 with a LoRA
+// of the M6 row (dit_fc2_lora_kloop, video/metal/DeviceProfile.hpp). The templates and instances above are unchanged.
 //   image_dit_fc2_kloop         fc2: dit_gated_residual's GEMM in K blocks of BK (multiply_accumulate into the one
 //                               int32 destination, exact integer sums), a threadgroup barrier before each block so the
 //                               simdgroups stay together along K, then gated_residual_epi unchanged
+//   dit_fc2_lora_kloop          the same with the LoRA tile after the K loop and its add before the epilogue, as
+//                               dit_gated_residual_lora_post (M6, 832x480 5 s: fc2 4.25 -> 3.72 s per step against it)
 //   image_dit_fc1_swiglu_kloop  fc1 + SwiGLU the same way (the gate and value products per block), then swiglu_epi,
 //                               swiglu_tile's epilogue
 // BK divides K (ImageDit.mm checks it at compile time). AM / BN: TM / TN for a full tile, dynamic_extent for a partial one
 // (bounds-checked, as the plain kernels' dynamic slices).
-template <int TM, int TN, int NSG, int BK, size_t AM, size_t BN>
+// POST: the LoRA tile after the K loop.
+template <int TM, int TN, int NSG, int BK, size_t AM, size_t BN, bool POST = false>
 inline void gated_residual_tile_kloop(dmat<int8_t> tA, dmat<int8_t> tW, int m0, int n0, device const float *sa,
                                       device const float *sw, device bfloat *Y, device const uchar *mod,
-                                      device const bfloat *ada, constant GatedResidualParams &p) {
+                                      device const bfloat *ada, constant GatedResidualParams &p, LoraArgs la = {}) {
   constexpr auto desc =
       matmul2d_descriptor(TM, TN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<NSG>> op;
@@ -555,8 +558,13 @@ inline void gated_residual_tile_kloop(dmat<int8_t> tA, dmat<int8_t> tW, int m0, 
     auto b = tW.template slice<BK, BN>(k0, n0);
     op.run(a, b, c);
   }
-  int none = 0;
-  gated_residual_epi<false, TM, TN>(c, m0, n0, sa, sw, Y, mod, ada, p, none);
+  if constexpr (POST) {
+    auto cp = lora_up<TM, TN, NSG>(la.LT, la.LB, la.lp, m0, la.col0, la.brow);
+    gated_residual_epi<true, TM, TN>(c, m0, n0, sa, sw, Y, mod, ada, p, cp);
+  } else {
+    int none = 0;
+    gated_residual_epi<false, TM, TN>(c, m0, n0, sa, sw, Y, mod, ada, p, none);
+  }
 }
 
 template <int TM, int TN, int NSG, int BK>
@@ -580,6 +588,36 @@ template [[host_name("image_dit_fc2_kloop")]] [[kernel]] void
 dit_gated_residual_kloop<H3_IMAGE_FC2_TM, H3_IMAGE_FC2_TN, H3_IMAGE_FC2_NSG, H3_IMAGE_FC2_BK>(
     device int8_t *, device int8_t *, device const float *, device const float *, device bfloat *,
     device const uchar *, device const bfloat *, constant GatedResidualParams &, uint2, uint2);
+
+// LT fp16 [Mpad][ldt] (T = scale A x), LB bf16 [N][128], as dit_gated_residual_lora_post.
+template <int TM, int TN, int NSG, int BK>
+kernel void dit_gated_residual_lora_post_kloop(device int8_t *A [[buffer(0)]], device int8_t *W [[buffer(1)]],
+                                               device const float *sa [[buffer(2)]],
+                                               device const float *sw [[buffer(3)]], device bfloat *Y [[buffer(4)]],
+                                               device const uchar *mod [[buffer(5)]],
+                                               device const bfloat *ada [[buffer(6)]],
+                                               constant GatedResidualParams &p [[buffer(7)]],
+                                               device const half *LT [[buffer(8)]],
+                                               device const bfloat *LB [[buffer(9)]],
+                                               constant LoraUpParams &lp [[buffer(10)]],
+                                               uint2 tg0 [[threadgroup_position_in_grid]],
+                                               uint2 ng [[threadgroups_per_grid]]) {
+  const uint2 tg = swz(tg0, ng, p.swizzle);
+  auto tA = mk<int8_t>(A, p.K, p.M);
+  auto tW = mk<int8_t>(W, p.K, p.N);
+  const int m0 = tg.y * TM, n0 = tg.x * TN;
+  const LoraArgs la{LT, LB, lp, 0, n0};
+  if (m0 + TM <= p.M && n0 + TN <= p.N)
+    gated_residual_tile_kloop<TM, TN, NSG, BK, TM, TN, true>(tA, tW, m0, n0, sa, sw, Y, mod, ada, p, la);
+  else
+    gated_residual_tile_kloop<TM, TN, NSG, BK, dynamic_extent, dynamic_extent, true>(tA, tW, m0, n0, sa, sw, Y, mod,
+                                                                                      ada, p, la);
+}
+template [[host_name("dit_fc2_lora_kloop")]] [[kernel]] void
+dit_gated_residual_lora_post_kloop<H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG, H3_FC2_LORA_BK>(
+    device int8_t *, device int8_t *, device const float *, device const float *, device bfloat *, device const uchar *,
+    device const bfloat *, constant GatedResidualParams &, device const half *, device const bfloat *,
+    constant LoraUpParams &, uint2, uint2);
 
 // swiglu_tile's epilogue (above) on the two destinations of a finished K loop.
 template <bool LORA, class C, class CL>
