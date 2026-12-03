@@ -133,7 +133,7 @@ struct VideoRequestFrame {
   uint32_t frames = 0;
   uint32_t width = 0;
   uint32_t height = 0;
-  // Denoising steps: a VDN-H3 DiT's; a FastH3 DiT's zero or its rungs'.
+  // Denoising steps: a VDN-H3 DiT's; a FastH3 DiT's zero or its rungs', a six-rung one's also 3-5 (a subset).
   uint32_t steps = 0;
   uint64_t seed = 0;
   std::vector<uint32_t> promptTokens;

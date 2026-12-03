@@ -279,7 +279,8 @@ def parse_request(fields, names, variants=H3.variants):
     kind: one whose spec has references for a request with references
     (else REF2VA_VARIANT), which takes no other request, else one without.
     A VDN-H3 variant's steps (recipe h3) are its row's; a FastH3 one's 0
-    leaves its trained rungs to the engine."""
+    leaves its trained rungs to the engine, and a six-rung one's 3 to 5
+    picks a subset of them."""
     if unknown := sorted(set(fields) - FIELDS):
         raise APIError(
             400, f"unsupported parameter: {unknown[0]}", "unsupported_parameter"
@@ -327,10 +328,13 @@ def parse_request(fields, names, variants=H3.variants):
             f"{H3.default_variant} variant",
         )
     steps = _integer(fields, "steps", 0, 1000)
-    if steps not in (0, row.steps):
+    # A six-rung FastH3 variant also takes 3 to 5: fixed subsets of its
+    # trained rungs (the engine's kRungSubsets), drafts that change the clip.
+    subsets = (3, 4, 5) if row.recipe == "fasth3" and row.steps == 6 else ()
+    if steps not in (0, row.steps, *subsets):
         raise APIError(
             400,
-            f"steps must be 0 or {row.steps}, the {variant} variant's",
+            f"steps must be 0{', 3 to 5' if subsets else ''} or {row.steps}, the {variant} variant's",
         )
     return VideoRequest(
         prompt,

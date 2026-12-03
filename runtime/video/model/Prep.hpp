@@ -54,7 +54,8 @@ struct ReferenceInput {
 struct PrepInputs {
   const float *hidden = nullptr;  // [textRows][5120] fp32: Qwen3-VL-32B hidden_states[50], unnormalized
   int32_t textRows = 0;           // >= 2
-  int32_t steps = 0;              // its adaLN tables': a VDN-H3 DiT's (> 0), a FastH3 DiT's rungs' (or 0)
+  int32_t steps = 0;              // its adaLN tables': a VDN-H3 DiT's (> 0), a FastH3 DiT's rungs' (or 0), or 3-5 of
+                                  // one trained on Pika's six (a subset of its rungs)
   uint64_t seed = 0;
   const uint8_t *textTags = nullptr;  // [textRows] 1 text, 0 video (rows of a keyframe's vision block); null: all 1
   // FL2VA keyframes: uint8 RGB [height][width][3] of the request canvas (resized / cropped by the host as the port's

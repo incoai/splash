@@ -141,15 +141,33 @@ void applyLora(const uint16_t *h, const std::vector<double> &st, const float *A,
   });
 }
 
-// The schedule of `steps`, a FastH3 DiT's its trained rungs (the DiT's manifest in ditDir; steps 0 or their count).
+// Operating points of a DiT trained on Pika's six rungs: steps 5, 4 and 3 run these of them, fewer DiT forwards
+// that change the picture: faster clips, by request only.
+const std::map<int32_t, std::vector<int32_t>> kRungSubsets = {
+    {5, {1000, 750, 500, 250, 40}}, {4, {1000, 750, 500, 100}}, {3, {1000, 500, 100}}};
+
+// The schedule of `steps`, a FastH3 DiT's its trained rungs (the DiT's manifest in ditDir; steps 0 or their count)
+// or a subset of them (kRungSubsets). A subset's timesteps index the table of all the rungs, which holds them (each
+// rung's timestep is computed alone), so the DiT's adaLN tables serve it as they are.
 void ditSchedule(const std::string &ditDir, bool fastH3, int32_t steps, bool conditioned, Prepared &p) {
   if (!fastH3) return Prep::schedule(steps, conditioned, p);
-  const FastH3Contract contract = fastH3Contract(ditDir);
-  if (steps > 0 && steps != static_cast<int32_t>(contract.rungs.size()))
+  FastH3Contract contract = fastH3Contract(ditDir);
+  Prep::scheduleRungs(contract, conditioned, p);
+  if (steps == 0 || steps == static_cast<int32_t>(contract.rungs.size())) return;
+  const auto subset = kRungSubsets.find(steps);
+  if (subset == kRungSubsets.end() || !std::ranges::all_of(subset->second, [&](int32_t rung) {
+        return std::ranges::find(contract.rungs, rung) != contract.rungs.end();
+      }))
     throw std::invalid_argument(std::format("prep: {} runs its {} trained rungs, not {} steps",
                                             std::filesystem::path(ditDir).filename().string().substr(4),
                                             contract.rungs.size(), steps));
+  const std::vector<float> table = std::move(p.table);
+  contract.rungs = subset->second;
   Prep::scheduleRungs(contract, conditioned, p);
+  p.table = table;
+  for (auto [t, index] : {std::pair{&p.vT, &p.tv}, std::pair{&p.aT, &p.ta}, std::pair{&p.cT, &p.tc}})
+    for (size_t i = 0; i < t->size(); ++i)
+      (*index)[i] = std::lower_bound(table.begin(), table.end(), (*t)[i]) - table.begin();
 }
 
 // The tensors of adaln.safetensors, by schedule: text, keyframes, references.

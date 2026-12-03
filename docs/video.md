@@ -30,7 +30,10 @@ takes `3`, 73 frames, under `SPLASH_GOLDEN_CLIPS=1`) and `size` (`832x480`, the
 default, or another canvas of
 [the 768p and 480p tiers](#video-canvases), such as `1344x768`), and
 Splash's `variant` (a served one: `vdn-8`, `vdn-50`, `fasth3-8`, `fasth3-4`, `pika-6` or `pika-ref2va-6`), `seed`, `steps` (0 or the variant's: its adaLN tables are those of
-its schedule), `preview` (false) and `audio` (true). OpenAI's
+its schedule; a six-rung FastH3 variant's, `pika-6` or `pika-ref2va-6`, also
+3, 4 or 5, fixed subsets of its trained rungs 1000, 750, 500, 250, 100 and 40:
+1000, 750, 500, 250, 40; 1000, 750, 500, 100; 1000, 500, 100, faster clips
+that differ from the six-step one), `preview` (false) and `audio` (true). OpenAI's
 `input_reference`, a PNG or JPEG file field, is the clip's first frame, and
 Splash's `last_frame`, another (with `input_reference`), its last; the server
 puts each on the request's canvas as the model's MLX port does
