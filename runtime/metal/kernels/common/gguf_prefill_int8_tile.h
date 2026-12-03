@@ -4,11 +4,19 @@
 // experts' prefill passes (kernels/shared/moe_int8.metal) run: see gguf_prefill_int8.metal for its arithmetic and
 // fragment schedules.
 #include "metal/abi/Gguf.h"
+#include "metal/abi/QuantTables.h"
 #include "metal/kernels/common/gguf_tile.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 using namespace metal;
+
+// 功能：将 MXFP4 的 E8M0 指数解码为半倍 FP32 缩放因子 2^(e - 128)，与 kFP4Values（2 * E2M1）相乘精确还原原始权重。
+// 参数：e 8 位无符号 E8M0 指数（含 0/1 次正规数与 2..255 正规指数，与 FmtMXFP4::coef 逐位一致）。
+// 返回值：对应的 FP32 缩放因子。
+inline float mxfp4_e8m0_half_scale(uchar e) {
+  return as_type<float>(e < 2 ? (0x00200000u << e) : (uint(e - 1) << 23));
+}
 
 // What a tile reads and writes: K inputs a row, `rows` rows of codes from the codes' start (the scales' row stride
 // storage_rows), destination rows of out_stride columns from out_offset on, and planes of plane_input_size inputs a
@@ -33,18 +41,20 @@ inline uint prefill_int8_fifth(uint b) {
   return ((b & 1u) | ((b & 0x10u) << 4) | ((b & 2u) << 15) | ((b & 0x20u) << 19)) << 4;
 }
 
-// A tile of GGUF_PREFILL_INT8_SIMDGROUPS simdgroups, each 32 rows (two 16-row fragments) by 32 columns, at (column
-// tile, row tile) `tile`, its sums times `scale` (an expert pass's expert scale, moe_int8.metal) before the epilogue,
-// of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS).
+// 功能：执行单瓦片 INT8 激活 × 量化权重的 Metal 4 NAX 矩阵乘（支持 MLX affine 4/5/8-bit、Q8_0 与 MXFP4），并融合专家缩放与尾声算子。
+// 参数：codes/scales 量化激活与行组缩放；w0/w1/meta 权重平面与元数据；output/aux 输出与残差/门控缓冲；
+//      p 瓦片形状；tile 瓦片二维坐标；lane/simd_group 线程索引；scale 专家缩放因子；swiglu_limit SwiGLU 截断上限（0 表示不截断）。
+// 返回值：无（结果直接写入 output）。
 template <uint F, GgufEpilogue Ep>
 inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
                               device const uchar *w1, device const uchar *meta, device bfloat *output,
                               device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane,
-                              ushort simd_group, float scale = 1.0f) {
+                              ushort simd_group, float scale = 1.0f, float swiglu_limit = 0.0f) {
   using namespace mpp::tensor_ops;
-  // The codes' width; an affine format's group of 64 holds one s and z, Q8_0's 32-groups a d each.
+  // The codes' width; an affine format's group of 64 holds one s and z, Q8_0's and MXFP4's 32-groups hold one scale each.
   constexpr bool kAffine = quant_affine_format(F);
-  constexpr int BITS = kAffine ? int(quant_affine_bits(F)) : 8;
+  constexpr bool kMxfp4 = F == GGUF_FMT_MXFP4;
+  constexpr int BITS = kAffine ? int(quant_affine_bits(F)) : (kMxfp4 ? 4 : 8);
   constexpr int BM = kInt8RowFrags * kInt8FragM, BN = GGUF_TILE_COLUMNS;
   static_assert(BN == kInt8FragN * GGUF_PREFILL_INT8_SIMDGROUPS, "the simdgroups cover the column tile");
   static_assert(BM == GGUF_PREFILL_INT8_ROWS, "a simdgroup holds the tile's rows");
@@ -108,7 +118,70 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
     }
   };
 
-  if constexpr (BITS == 8) {
+  if constexpr (kMxfp4) {
+    // MXFP4 平面：每 32 组 16 字节（4 个 uint，chunk cx 对应 8 个 4-bit E2M1 槽位），元数据为每 32 组 1 字节 E8M0 指数。
+    // 复用与 Q8_0 完全一致的激活编码顺序（32*h + cx*8 + t*4），使 MXFP4 路由专家与 Q8_0 共享专家只需量化一次激活。
+    // 每个 4-bit 索引通过 kFP4Values 查表无损映射为 signed int8（2*E2M1），按 32 组折叠乘以 2^(e - 128)。
+    device const uchar *wm = w0 + record0 * 16 + 4 * cx;
+    device const uchar *mm = meta + ulong(n_run / T) * plane_groups32 * T + n_run % T;
+    for (int g = 0; g < groups; ++g) {
+      float sa[kInt8RowFrags][2];
+#pragma unroll
+      for (int i = 0; i < kInt8RowFrags; ++i)
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+          sa[i][r] = scales[ulong(g) * p.storage_rows + min(m_base + i * kInt8FragM + r * 8, M - 1)].x;
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const ulong g32 = ulong(2 * g + h) * T;
+        uint wv[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+          wv[q] = *((device const uint *)(wm + (g32 + (q & 1) * 8 + (q >> 1) * 16) * 16));
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            const uint w = t ? (wv[q] >> 8) : wv[q];
+            const int base = (q >> 1) * 8 + (q & 1) * 4;
+            ct_b[base + 0] = kFP4Values[w & 0xFu];
+            ct_b[base + 1] = kFP4Values[(w >> 16) & 0xFu];
+            ct_b[base + 2] = kFP4Values[(w >> 4) & 0xFu];
+            ct_b[base + 3] = kFP4Values[(w >> 20) & 0xFu];
+          }
+#pragma unroll
+          for (int hf = 0; hf < kInt8RowFrags; ++hf) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+              const int m = min(m_base + hf * kInt8FragM + r * 8, M - 1);
+              const ulong at = ulong(m) * K + g * GGUF_PREFILL_INT8_GROUP + 32 * h + cx * 8 + t * 4;
+              const char4 quad = as_type<char4>(*((device const uint *)(codes + at)));
+              ct_a[r * 4 + 0] = quad.x; ct_a[r * 4 + 1] = quad.y; ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
+            }
+            if (t == 0) {
+              if (hf == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1);
+            } else {
+              if (hf == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1);
+            }
+          }
+        }
+        const uchar4 e0 = *((device const uchar4 *)(mm + g32)), e1 = *((device const uchar4 *)(mm + g32 + 16));
+        float d0[4], d1[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          d0[j] = mxfp4_e8m0_half_scale(e0[j]);
+          d1[j] = mxfp4_e8m0_half_scale(e1[j]);
+        }
+#pragma unroll
+        for (int e = 0; e < kInt8Elements; ++e) {
+          const int r = (e & 7) >> 2;
+          const float d = (e >> 3) ? d1[e & 3] : d0[e & 3];
+          cf[0][e] = fma(sa[0][r] * d, float(acc0[e]), cf[0][e]);
+          cf[1][e] = fma(sa[1][r] * d, float(acc1[e]), cf[1][e]);
+        }
+      }
+    }
+  } else if constexpr (BITS == 8) {
     // Q8_0's planes, which af8g64 keeps its codes in: records of 32 codes, chunk c at bytes 8c .. 8c + 7 (slots
     // 8c .. 8c + 7). Steps 2h and 2h + 1 of a 64-input group take its 32-group h alone, lane column x its chunk x,
     // chunk slots {0, 4, 1, 5} in the even step and {2, 6, 3, 7} in the odd one, which the quantizer's order holds at
@@ -218,6 +291,6 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
       const int m = m_base + i * kInt8FragM + ((e & 7) >> 2) * 8;
       if (m >= M) continue;
       const ulong o = ulong(m) * p.out_stride + p.out_offset + n_run + (e & 3) + 16 * (e >> 3);
-      output[o] = gguf_epilogue<Ep>(cf[i][e] * scale, aux, o);
+      output[o] = gguf_epilogue<Ep>(cf[i][e] * scale, aux, o, swiglu_limit);
     }
 }

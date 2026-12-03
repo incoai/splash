@@ -625,14 +625,25 @@ void int8ExpertRoutings() {
     const MoeShape shape = family.moeBlockShape();
     const std::string name(family.family);
     const uint32_t h = shape.hiddenSize, n = shape.expertIntermediateSize, slots = shape.experts;
-    for (const uint32_t format : {GGUF_FMT_AF4G64, GGUF_FMT_Q80}) {
+    for (const uint32_t format : {GGUF_FMT_AF4G64, GGUF_FMT_MXFP4, GGUF_FMT_Q80}) {
       BlockMoeWeights block;
       block.gate = {segment(format, slots * n, h), segment(format, n, h)};
       block.up = {segment(format, slots * n, h), segment(format, n, h)};
       block.down = {segment(format, slots * h, n), segment(format, h, n)};
       const BlockMoeWeights *blocks[] = {&block};
-      const bool takes = format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini";
+      const bool takes = (format == GGUF_FMT_AF4G64 || format == GGUF_FMT_MXFP4) && name != "Inkling-2-Mini";
       test::require(moeInt8Experts(shape, blocks) == takes, name + "'s " + formatName(format) + " experts " +
+                                                               (takes ? "miss" : "take") + " the int8 passes");
+    }
+    // 验证 DeepSeek-V4.1 的 MXFP4 路由专家 + Q8_0 单共享专家混合块仅在单共享切片路由下启用 int8 专家通道。
+    {
+      BlockMoeWeights block;
+      block.gate = {segment(GGUF_FMT_MXFP4, slots * n, h), segment(GGUF_FMT_Q80, n, h)};
+      block.up = {segment(GGUF_FMT_MXFP4, slots * n, h), segment(GGUF_FMT_Q80, n, h)};
+      block.down = {segment(GGUF_FMT_MXFP4, slots * h, n), segment(GGUF_FMT_Q80, h, n)};
+      const BlockMoeWeights *blocks[] = {&block};
+      const bool takes = shape.sharedSlices == 1 && name != "Inkling-2-Mini";
+      test::require(moeInt8Experts(shape, blocks) == takes, name + "'s mxfp4+q80 experts " +
                                                                (takes ? "miss" : "take") + " the int8 passes");
     }
   });

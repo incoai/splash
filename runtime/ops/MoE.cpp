@@ -278,7 +278,10 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
   const std::string slices(compiledRouting(shape).slicesSuffix);
   const auto pass = [&](const char *name, const BlockExpertProjection &p, uint32_t k, uint32_t n,
                         const metal::MetalBuffer &output) {
-    graph.add(std::string("moe_expert_int8_") + p.routed.name() + "_" + name + slices,
+    const std::string formatToken =
+        p.routed.formatId == p.shared.formatId ? std::string(p.routed.name())
+                                               : std::string(p.routed.name()) + "_" + p.shared.name();
+    graph.add("moe_expert_int8_" + formatToken + "_" + name + slices,
               {scratch.groupedCodes, scratch.groupedScales, scratch.tileDescriptors, scratch.tileCount,
                p.shared.plane0, p.shared.plane1Slot(), p.shared.meta, output, weights.slotTable,
                weights.expertScales},

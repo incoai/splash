@@ -276,7 +276,8 @@ DeepSeek41Target::DeepSeek41Target(const DeepSeek41Weights &weights, const QwenT
   if (!weights.streamedTable || weights.engramFirstRows.size() != static_cast<size_t>(std::popcount(d_.engramLayers)))
     throw std::invalid_argument("DeepSeek-V4.1 runs with its Engram tables streaming, which these weights do not");
   mhc_ = {layout.hiddenSize, d_.sinkhornIterations, d_.hcEpsilon, d_.normEpsilon};
-  moeShape_ = geometry_.moeBlockShape();
+  // 使用 geometry_.moeShape() 以继承 moeInt8Experts 标志，在 Apple10/M5 启用 MXFP4+Q8_0 INT8 专家预填充路径。
+  moeShape_ = geometry_.moeShape();
   for (uint32_t layer = 0; layer < layout.layers; ++layer)
     if (DeepSeek41Dimensions::has(d_.compressorLayers, layer)) {
       pairedOf_.push_back(DeepSeek41Dimensions::has(d_.pairedLayers, layer)

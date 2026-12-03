@@ -1446,13 +1446,25 @@ int int8Experts(MetalBackend &backend) {
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
-  for (const Fmt f : {fmtNamed("af4g64"), fmtNamed("af5g64"), fmtNamed("q80"), fmtNamed("af3g64")}) {
-    const Model m = makeModel(backend, kShape, f, false, true);
+  struct Int8Case {
+    std::string name;
+    std::array<Fmt, 6> formats;
+    bool takes;
+  };
+  std::vector<Int8Case> cases;
+  for (const Fmt f : {fmtNamed("af4g64"), fmtNamed("af5g64"), fmtNamed("mxfp4"), fmtNamed("q80"), fmtNamed("af3g64")})
+    cases.push_back({fmtName(f), {f, f, f, f, f, f}, quant_moe_int8_format(f)});
+  if (kShape.sharedSlices == 1) {
+    const Fmt mx = fmtNamed("mxfp4"), q8 = fmtNamed("q80");
+    cases.push_back({"mxfp4_q80", {mx, mx, mx, q8, q8, q8}, true});
+  }
+  for (const Int8Case &tc : cases) {
+    const Model m = makeModel(backend, kShape, tc.formats);
     std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
-    const bool takes = quant_moe_int8_format(f);
+    const bool takes = tc.takes;
     const splash::ops::BlockMoeWeights *block = &m.weights;
     if (splash::ops::moeInt8Experts(kShape, {&block, 1}) != takes) {
-      printf("  %s: moeInt8Experts %s the block FAIL\n", fmtName(f), takes ? "refuses" : "takes");
+      printf("  %s: moeInt8Experts %s the block FAIL\n", tc.name.c_str(), takes ? "refuses" : "takes");
       ++failures;
     }
     for (const bool on : {true, false}) {
@@ -1464,7 +1476,7 @@ int int8Experts(MetalBackend &backend) {
         MoeConfig config{MoeExpertTile::M32};
         config.int8Passes = on && runs && takes;
         const MoePlan plan = MoE::plan(kShape, rows, config);
-        const std::string label = std::string(fmtName(f)) + (on ? " int8" : " staged") + " prefill rows=" +
+        const std::string label = tc.name + (on ? " int8" : " staged") + " prefill rows=" +
                                   std::to_string(rows);
         allocate(backend, b, plan);
         CommandGraph graph;
@@ -1493,9 +1505,9 @@ int int8Experts(MetalBackend &backend) {
             }
         }
       }
-      printf("%-8s %s prefill 263/33/16/1: gate/up worst %.1e, down %.1e of sum|x w|, %u rows bitwise the widest "
+      printf("%-9s %s prefill 263/33/16/1: gate/up worst %.1e, down %.1e of sum|x w|, %u rows bitwise the widest "
              "chunk's %s\n",
-             fmtName(f), on && takes && runs ? "int8  " : "staged", stats.gateUpWorst, stats.downWorst, compared,
+             tc.name.c_str(), on && takes && runs ? "int8  " : "staged", stats.gateUpWorst, stats.downWorst, compared,
              failures > before ? "FAIL" : "ok");
     }
   }

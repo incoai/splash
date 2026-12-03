@@ -437,15 +437,20 @@ uint32_t moeRouterFormat(std::span<const BlockMoeWeights *const> blocks) noexcep
   return *router && router < routers.end() - 1 ? uint32_t(router - routers.begin()) : QuantizedSegment::kFloat32;
 }
 
+// 功能：判断模型全部 MoE 块是否满足 M5 Metal 4 INT8 专家预填充通道的路由与权重格式要求。
+// 参数：shape MoE 结构定义；blocks 所有层的 MoE 权重块指针切片。
+// 返回值：满足要求返回 true（支持同构 af4g64/af5g64/mxfp4 以及单共享切片的 MXFP4 路由 + Q8_0 共享混合块），否则返回 false。
 bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *const> blocks) noexcept {
   // moe_int8.metal compiles the passes for a routing of one or two shared
   // slices (slicesSuffix "" and "_s2") whose gate/up applies SiLU (no
-  // activationSuffix), in the formats quant_moe_int8_format takes.
+  // activationSuffix), in the formats quant_moe_int8_format takes (plus the
+  // DeepSeek-V4.1 MXFP4 routed + Q8_0 shared mix for one shared slice).
   const CompiledMoeRouting *routing = shape.compiledRouting();
   if (!routing || (routing->sharedSlices != 1 && routing->sharedSlices != 2) || !routing->activationSuffix.empty())
     return false;
-  const auto takes = [](const BlockExpertProjection &p) {
-    return p.routed.formatId == p.shared.formatId && quant_moe_int8_format(p.routed.formatId);
+  const auto takes = [&](const BlockExpertProjection &p) {
+    if (p.routed.formatId == p.shared.formatId) return quant_moe_int8_format(p.routed.formatId);
+    return routing->sharedSlices == 1 && p.routed.formatId == GGUF_FMT_MXFP4 && p.shared.formatId == GGUF_FMT_Q80;
   };
   return !blocks.empty() && std::ranges::all_of(blocks, [&](const BlockMoeWeights *block) {
     return takes(block->gate) && takes(block->up) && takes(block->down);
