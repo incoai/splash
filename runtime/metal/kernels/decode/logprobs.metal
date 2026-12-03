@@ -14,8 +14,8 @@
 
 namespace {
 
-constexpr uint kLogprobsThreads = 128u;
-constexpr uint kLogprobsSimdGroups = 4u;
+constant constexpr uint kLogprobsThreads = 128u;
+constant constexpr uint kLogprobsSimdGroups = 4u;
 
 struct LogprobCandidate {
   float value;
@@ -96,8 +96,8 @@ kernel void decode_logprobs_rows(
   threadgroup float shared_sum[kLogprobsSimdGroups];
   threadgroup uint shared_invalid[kLogprobsSimdGroups];
   threadgroup uint shared_valid[kLogprobsSimdGroups];
-  threadgroup float shared_lse;
-  threadgroup uint shared_row_invalid;
+  threadgroup float shared_lse[1];  // mảng 1 phần tử: -Wsometimes-uninitialized không lần theo ghi của tid 0 qua barrier
+  threadgroup uint shared_row_invalid[1];
 
   if (simd_lane == 0u) {
     shared_max[simd_group] = sg_max;
@@ -127,13 +127,13 @@ kernel void decode_logprobs_rows(
         (total_invalid == 0u && total_valid > 0u && total_sum > 0.0f && isfinite(total_sum))
             ? (global_max + log(total_sum))
             : NAN;
-    shared_lse = lse;
-    shared_row_invalid = (total_invalid != 0u || total_valid == 0u || !isfinite(lse)) ? 1u : 0u;
+    shared_lse[0] = lse;
+    shared_row_invalid[0] = (total_invalid != 0u || total_valid == 0u || !isfinite(lse)) ? 1u : 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint row_invalid = shared_row_invalid;
-  const float lse = shared_lse;
+  const uint row_invalid = shared_row_invalid[0];
+  const float lse = shared_lse[0];
 
   if (row_invalid != 0u) {
     if (tid == 0u) {
