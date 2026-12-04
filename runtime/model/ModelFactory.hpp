@@ -93,6 +93,11 @@ struct LoadedModel final {
       return weights.manifestFingerprintSha256;
     }, target);
   }
+  // The target's vocabulary head (QwenTarget::vocabularyProjection).
+  [[nodiscard]] const ops::Projection &vocabularyProjection() const noexcept {
+    return std::visit([](const auto &weights) -> const ops::Projection & { return weights.logitsProjection; },
+                      target);
+  }
   // The store streamed routed experts are read through, or null.
   [[nodiscard]] ExpertStore *expertStore() const noexcept {
     return std::visit([](const auto &weights) -> ExpertStore * { return weights.experts.get(); }, target);

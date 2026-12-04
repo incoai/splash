@@ -36,6 +36,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <random>
 #include <span>
@@ -222,7 +223,7 @@ void checkSenderEdges(MetalBackend &backend, const ops::ExecutionPlans &operator
                              ops::BlockWeights{{ops::QuantizedSegment::rows(
                                  GGUF_FMT_BF16, vocabulary, hidden, upload(backend, headValues.values, "head"))}});
   weights.senderTable = scratch(backend, uint64_t{vocabulary} * kRank * 2, "sender table");
-  model::buildSenderTable(backend, operators, weights, head);
+  model::DraftSenderTable senderTable(backend, operators, weights, head);
   const float *write = w.writeOf(last, hidden);
   std::vector<float> table(uint64_t{vocabulary} * kRank);
   for (uint32_t token = 0; token < vocabulary; ++token)
@@ -236,6 +237,30 @@ void checkSenderEdges(MetalBackend &backend, const ops::ExecutionPlans &operator
   const double tableError = relativeError(weights.senderTable, table);
   std::cout << "sender table: " << tableError << " of its RMS\n";
   require(tableError <= 0.02, "the sender table is not the head through the final norm and the last write");
+
+  // Released while idle, the table gives its memory back; a restore whose
+  // admission refuses leaves it released, and one admitted for the table and
+  // its build's buffers builds it again.
+  senderTable.release();
+  require(senderTable.released() && !weights.senderTable.contents(), "a released sender table kept its memory");
+  bool threw = false;
+  try {
+    static_cast<void>(senderTable.restore([](uint64_t, const std::function<void()> &) {
+      return splash::metal::AllocationResult{splash::metal::AllocationFailure::EngineBudget};
+    }));
+  } catch (const splash::metal::MetalAllocationError &) {
+    threw = true;
+  }
+  require(threw && senderTable.released(), "a sender table restored past a refused admission");
+  uint64_t admitted = 0;
+  require(senderTable.restore([&](uint64_t bytes, const std::function<void()> &operation) {
+    admitted += bytes;
+    operation();
+    return splash::metal::AllocationResult{};
+  }) && !senderTable.released(), "a sender table did not come back in one restore");
+  require(admitted == weights.senderTable.sizeBytes() + model::senderTableBuildBytes(operators, weights, head),
+          "a sender table's restore did not admit the table and its build's buffers");
+  require(relativeError(weights.senderTable, table) == tableError, "a restored sender table is not the one built");
 
   const ops::DraftSelector selector(vocabulary);
   for (const std::vector<uint32_t> &anchors : {std::vector<uint32_t>{7}, std::vector<uint32_t>{0, 63, 21}}) {

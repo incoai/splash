@@ -2,6 +2,7 @@
 
 #include "Model.hpp"
 #include "StateLayout.hpp"
+#include "WeightMemory.hpp"
 #include "WeightStore.hpp"
 #include "metal/abi/DraftAttention.h"
 #include "ops/DraftAttention.hpp"
@@ -295,8 +296,8 @@ struct DFlashDraftWeights final {
   // the gate's bias (BF16) and the codebook of the anchor codes (BF16
   // [vocabulary][codeSize]); and its sender table, each token's head row
   // through the final norm's weight and the last layer's write (BF16
-  // [vocabulary][bridgeRank]), which DFlashDraft computes from its target's
-  // head (buildSenderTable).
+  // [vocabulary][bridgeRank]), which DraftSenderTable computes from its
+  // target's head.
   ops::Projection bridgeCode;
   ops::Projection bridgeSender;
   metal::MetalBuffer bridgeGateBias;
@@ -331,9 +332,40 @@ struct DFlashBridgeBuffers final {
 // head row through the final norm's weight and the last layer's write, the
 // head's projection of the write's columns scaled by that weight, on the
 // draft's plans. It waits for the GPU: 1.3 TFLOP for a 27B's draft
-// (512 x 248,320 x 5,120 multiply-adds).
+// (512 x 248,320 x 5,120 multiply-adds). Its buffers, which it frees before
+// it returns, take senderTableBuildBytes, 16 MB of them the head's outputs
+// for that draft.
 void buildSenderTable(metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
                       const DFlashDraftWeights &weights, const ops::Projection &head);
+[[nodiscard]] uint64_t senderTableBuildBytes(const ops::ExecutionPlans &operators, const DFlashDraftWeights &weights,
+                                             const ops::Projection &head);
+
+// A DSpine draft's sender table as memory the engine gives back while idle
+// (engine::ReleasableMemory): built when made, and built again from the head
+// on a restore, since the table derives from the weights; a restore comes
+// after the images' (the head's and the draft's), which it reads. Its one
+// admission takes the table and its build's buffers: the table is 254 MB for
+// a 27B's draft. Scoring the head's rows a step instead would need a
+// gather of every quantized format's planes, which no kernel has. At the
+// start it builds before the runtime's arenas, which the start's plan holds
+// and which the build's buffers fit in.
+class DraftSenderTable final : public WeightMemory {
+public:
+  DraftSenderTable(metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
+                   const DFlashDraftWeights &weights, const ops::Projection &head);
+
+  [[nodiscard]] bool released() const noexcept override { return released_; }
+  void release() override;
+  [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override;
+
+private:
+  metal::MetalBackend &backend_;
+  const ops::ExecutionPlans &operators_;
+  const DFlashDraftWeights &weights_;
+  const ops::Projection &head_;
+  uint64_t buildBytes_ = 0;
+  bool released_ = false;
+};
 
 // Layer `layer`'s bridge of a DSpine draft over a step whose lanes' anchors
 // are `anchors` (ops::DraftBridge): its projections on `linear`, the draft's
