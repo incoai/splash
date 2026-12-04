@@ -645,8 +645,9 @@ each layer passes each block row's code to the next (`selected_prefix_bridge`,
 code 1024 and rank 512, the sizes the kernels are built for). A DSpine
 draft's selector scores the edge from each predecessor candidate by redoing
 its row's last bridge write with that candidate (`ops::DraftSenderEdges`),
-through a table of each token's head row built at load (512 BF16 values a
-token, 254 MB for Qwen3.8's vocabulary). Its window is served at the kernels'
+through a table of each token's head row built at the start (512 BF16 values
+a token, 254 MB for Qwen3.8's vocabulary), which the engine gives back with
+the weights while idle and builds again on the restore. Its window is served at the kernels'
 2048 tokens (`sliding_window` at least that); its config's version scalars
 must be 1, the versions the loader reads.
 

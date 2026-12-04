@@ -64,13 +64,23 @@ state with its DFlash2 draft.
 - Exact-sender stage (`ops::DraftSenderEdges`, kernels `draft_select_senders`,
   `draft_sender_messages`, `draft_sender_edges`): each predecessor
   candidate's code, then [p; v] and W_last . m_s on the draft's BF16 linear
-  over 16 sender rows a row, then each edge as
+  over 16 sender rows a proposal row, then each edge as
   (n_o u_c + rms (m_s - m) . T_c) / n_s - u_c, where n_o and n_s are the norms
-  of the row's output and of its output redone with s.
-- One table, built at load (`buildSenderTable`): T, each token's head row
-  through the final norm's weight and W_last (V x 512 BF16, 254 MB for this
-  vocabulary; 1.3 TFLOP once, on the draft's plans). The reference's second
-  table (V x 1024) is computed per step instead (a 128-row projection).
+  of the row's output and of its output redone with s. u_c is the head's
+  logit of the final norm's bf16 rows, as every draft score is; the
+  reference scores unrounded rows in fp32, so candidates closer than that
+  rounding may rank the other way (58 of 53,760 pairs in `draft-bridge`).
+- One table (`model::DraftSenderTable`): T, each token's head row through the
+  final norm's weight and W_last (V x 512 BF16, 254 MB for this vocabulary;
+  1.3 TFLOP, on the draft's plans, 32 head rows at a time). It is built at the
+  start, given back with the weights while the engine is idle, and built
+  again from the head on the restore, after the images it reads. Scoring the
+  head's rows each step instead would need a gather of every quantized
+  format's planes. The reference's second table (V x 1024) is computed per
+  step instead (a 128-row projection).
+- The draft's RMS norms round each normalized value to bf16 before they
+  weight it, as the reference's Qwen3RMSNorm does
+  (`ops::NormWeights::roundsNormalized`).
 - Bridge kernels (`draft_bridge_read`, `_codes`, `_message`, `_write`); its
   projections run on the existing BF16 draft linear.
 
@@ -87,16 +97,21 @@ change (ring memory per lane grows 4x: about 170 MB at 8192).
 ## Tests (all in `make check`, no weights)
 
 - `draft-bridge` Metal test: the bridge against a CPU port of `bridge.py`;
-  the sender table against the head through the final norm and W_last; the
-  exact-sender edges against a CPU port of `propose.py sampled_table`
-  (0.7% of the edges' RMS). It fails when the code projection's parts are
-  swapped or a sender's message is shifted.
+  the sender table, from a Q8_0 head, against the head through the final norm
+  and W_last, and again after an idle release and restore; the exact-sender
+  edges over the head's logits on a decode step's plans against a CPU port of
+  `propose.py sampled_table` (0.9% of the edges' RMS); a close-ranking case;
+  and the rounded norm on each of its kernels. It fails when the code
+  projection's parts are swapped or a sender's message is shifted.
+- `model-execution-plans`: a DSpine draft's decode arena holds its bridge and
+  sender plans.
 - `draft-selector`: DFlash2's selection unchanged.
 - `draft-attention`: block-causal rows against a reference; DFlash2's
   bidirectional rows unchanged.
 - `model-configuration` and `draft-preparation`: the real DSpine config is
-  accepted with no flag; a tiny DSpine checkpoint loads; missing tensors and
-  wrong versions are refused.
+  accepted with no flag, and a null key read as absent; options the kernels do
+  not run are refused; a tiny DSpine checkpoint loads; missing tensors, wrong
+  versions and a terminal projection that is not zeros are refused.
 - Not built: a tiny end-to-end decode test. No such test exists for DFlash2
   either; the real-model check covers the wiring.
 
