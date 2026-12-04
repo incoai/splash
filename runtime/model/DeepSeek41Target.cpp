@@ -3,6 +3,7 @@
 #include "metal/abi/LatentAttention.h"
 #include "metal/abi/LatentIndex.h"
 #include "model/Bfloat16.hpp"
+#include "model/DeepSeek41RemotePrefill.hpp"
 #include "model/EngramHash.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "ops/Embedding.hpp"
@@ -568,6 +569,305 @@ void DeepSeek41Target::importPrefillStage(std::span<const uint32_t> chunkRows, u
       std::memcpy(contents<uint32_t>(s.selected), selArr->bytes.data(), selArr->bytes.size());
     }
   }
+}
+
+namespace {
+
+// 功能：构建 E4M3FN 单字节缩放码到 bfloat16 位模式的无损查表（E4M3 仅 3 位尾数，bf16 7 位尾数逐比特精确）。
+// 返回值：256 项查表常量引用。
+const std::array<uint16_t, 256> &e4m3ScaleToBf16Lut() noexcept {
+  static const std::array<uint16_t, 256> lut = [] {
+    std::array<uint16_t, 256> table{};
+    for (uint32_t code = 0; code < 256; ++code) {
+      const uint32_t exp = (code & 0x7Fu) >> 3;
+      const uint32_t man = code & 0x7u;
+      float val = (exp == 0u) ? (static_cast<float>(man) * (1.0f / 512.0f))
+                              : std::ldexp(1.0f + static_cast<float>(man) * 0.125f, static_cast<int>(exp) - 7);
+      if (code & 0x80u) val = -val;
+      table[code] = roundBfloat16(val);
+    }
+    return table;
+  }();
+  return lut;
+}
+
+// 功能：将 E8M0 偏置指数（偏移 127）无损转换为 2 的幂 bfloat16 位模式。
+// 参数：expByte 8 位无符号 E8M0 指数。
+// 返回值：精确 bfloat16 位模式（0 或 0xFF 返回 0）。
+inline uint16_t e8m0ScaleToBf16(uint8_t expByte) noexcept {
+  if (expByte == 0u || expByte == 0xFFu) return 0u;
+  return static_cast<uint16_t>(uint16_t{expByte} << 7);
+}
+
+// 功能：按名称在线性数组中查找远端 WireArray。
+// 参数：arrays 远端张量列表；name 目标张量名。
+// 返回值：找到返回指针，否则返回 nullptr。
+const helper::WireArray *findWireArray(std::span<const helper::WireArray> arrays, std::string_view name) noexcept {
+  for (const helper::WireArray &a : arrays) {
+    if (a.spec.name == name) return &a;
+  }
+  return nullptr;
+}
+
+} // namespace
+
+bool DeepSeek41Target::canApplyRemoteStage(std::span<const QwenTargetPrefillChunk> chunks,
+                                           const RemotePrefillChunk &remote) const noexcept {
+  if (chunks.empty() || chunks.size() > prefill_.size()) return false;
+  if (remote.layersRan == 0 || remote.layersRan >= weights_.layout.layers || !remote.count) return false;
+  if (geometry_.kvLayout.format != kv::Format::Fp4Packed) return false;
+
+  uint32_t totalRows = 0;
+  for (uint32_t c = 0; c < chunks.size(); ++c) {
+    const QwenTargetPrefillChunk &chunk = chunks[c];
+    if (chunk.decode || chunk.sequences.size() != 1 || !chunk.rows || chunk.rows > prefill_[c].rows) return false;
+    const QwenTargetPrefillSequence &seq = chunk.sequences.front();
+    if (seq.rowBegin != 0 || seq.rows != chunk.rows) return false;
+    if (seq.chunk.committed_tokens != uint64_t{remote.offset} + totalRows) return false;
+    totalRows += chunk.rows;
+  }
+  if (totalRows != remote.count) return false;
+
+  const uint32_t hidden = weights_.layout.hiddenSize;
+  const uint32_t window = weights_.layout.slidingWindow;
+  const uint32_t cmdEnd = remote.offset + remote.count;
+
+  const helper::WireArray *hArr = findWireArray(remote.arrays, "h");
+  if (!hArr) return false;
+  const uint64_t streamElems = uint64_t{remote.count} * MHC_STREAMS * hidden;
+  if (hArr->spec.dtype == "bfloat16") {
+    if (hArr->bytes.size() != streamElems * sizeof(uint16_t)) return false;
+  } else if (hArr->spec.dtype == "float32") {
+    if (hArr->bytes.size() != streamElems * sizeof(float)) return false;
+  } else {
+    return false;
+  }
+
+  const helper::WireArray *preArr = findWireArray(remote.arrays, "pre");
+  if (!preArr || preArr->bytes.size() != uint64_t{remote.count} * MHC_STREAMS * sizeof(float)) return false;
+
+  if (stageSplitNeedsSelected(remote.layersRan)) {
+    const helper::WireArray *selArr = findWireArray(remote.arrays, "selected");
+    if (!selArr || selArr->bytes.size() != uint64_t{remote.count} * d_.indexerTopGroups * sizeof(uint32_t))
+      return false;
+  }
+
+  for (uint32_t source = 0; source < sources_.size(); ++source) {
+    const uint32_t srcLayer = sources_[source];
+    if (srcLayer >= remote.layersRan) continue;
+    const uint32_t ratio = ratioOf(source);
+    const uint32_t firstGroup = remote.offset / ratio;
+    const uint32_t groups = cmdEnd / ratio - firstGroup;
+    const std::string pfx = "s:" + std::to_string(srcLayer);
+    const helper::WireArray *kvArr = findWireArray(remote.arrays, pfx + ".kv");
+    const helper::WireArray *idxArr = findWireArray(remote.arrays, pfx + ".idxk");
+    if (!kvArr || !idxArr) return false;
+    if (kvArr->bytes.size() != uint64_t{groups} * 288u) return false;
+    if (idxArr->bytes.size() != uint64_t{groups} * 68u) return false;
+    if (ratio > 1 && (cmdEnd % ratio) == 1u) {
+      const helper::WireArray *openArr = findWireArray(remote.arrays, pfx + ".open");
+      if (!openArr || openArr->bytes.size() != uint64_t{2} * kLatent * sizeof(float)) return false;
+    }
+  }
+
+  const uint32_t endWin = std::min(cmdEnd, window);
+  for (uint32_t l = 0; l < remote.layersRan; ++l) {
+    const helper::WireArray *rArr = findWireArray(remote.arrays, "s:" + std::to_string(l) + ".ring");
+    if (!rArr || rArr->bytes.size() != uint64_t{endWin} * kLatent * sizeof(uint16_t)) return false;
+  }
+
+  // 检查所有块内状态捕获边界（严格早于 cmdEnd）是否均带有对应的 cap:{pos}.s:{l}.ring。
+  const auto checkCapRings = [&](uint32_t capPos) -> bool {
+    const uint32_t capWin = std::min(capPos, window);
+    const std::string capPrefix = "cap:" + std::to_string(capPos) + ".s:";
+    for (uint32_t l = 0; l < remote.layersRan; ++l) {
+      const helper::WireArray *rArr = findWireArray(remote.arrays, capPrefix + std::to_string(l) + ".ring");
+      if (!rArr || rArr->bytes.size() != uint64_t{capWin} * kLatent * sizeof(uint16_t)) return false;
+    }
+    return true;
+  };
+  for (uint32_t c = 0; c < chunks.size(); ++c) {
+    const QwenTargetPrefillSequence &seq = chunks[c].sequences.front();
+    const uint32_t seqStart = static_cast<uint32_t>(seq.chunk.committed_tokens);
+    for (const QwenTargetStateCapture &cap : seq.stateCaptures) {
+      if (!checkCapRings(seqStart + cap.row)) return false;
+    }
+    if (c + 1 < chunks.size() && seq.hasEndStateCapture) {
+      if (!checkCapRings(seqStart + seq.rows)) return false;
+    }
+  }
+  return true;
+}
+
+void DeepSeek41Target::applyRemoteStage(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,
+                                        std::span<const uint32_t> pageTable, const RemotePrefillChunk &remote) {
+  if (!canApplyRemoteStage(chunks, remote))
+    throw std::invalid_argument("remote prefill chunk failed validation");
+
+  const uint32_t hidden = weights_.layout.hiddenSize;
+  const uint32_t window = weights_.layout.slidingWindow;
+  const uint32_t topK = d_.indexerTopGroups;
+  const uint32_t perToken = (d_.engramNgram - 1) * d_.engramHeads;
+  const uint32_t engramLayers = static_cast<uint32_t>(std::popcount(d_.engramLayers));
+  const uint32_t cmdEnd = remote.offset + remote.count;
+
+  // 计算层号 >= remote.layersRan 的首个 Engram 表索引（K=8 时跳过表 0，仅暂存表 1 即第 14 层）。
+  const uint32_t firstStage2Table =
+      static_cast<uint32_t>(std::popcount(d_.engramLayers & ((uint64_t{1} << remote.layersRan) - 1)));
+  const EngramHashTables hash = weights_.engramHash();
+  const uint64_t rowBytes = weights_.streamedTable ? weights_.streamedTable->table().rowBytes : 0;
+  std::vector<uint32_t> rowIds(uint64_t{hash.layers} * hash.rowsPerLayer());
+
+  const helper::WireArray *hArr = findWireArray(remote.arrays, "h");
+  const helper::WireArray *preArr = findWireArray(remote.arrays, "pre");
+  const bool needSelected = stageSplitNeedsSelected(remote.layersRan);
+  const helper::WireArray *selArr = needSelected ? findWireArray(remote.arrays, "selected") : nullptr;
+  const bool hIsBf16 = hArr->spec.dtype == "bfloat16";
+
+  // 1. 填充各子分块的位置、分组位置、Stage 2 Engram 暂存行以及跨界流形状态（h / pre / selected）。
+  uint32_t rowCursor = 0;
+  for (uint32_t c = 0; c < chunks.size(); ++c) {
+    const QwenTargetPrefillChunk &chunk = chunks[c];
+    const QwenTargetPrefillSequence &seq = chunk.sequences.front();
+    const Scratch &s = prefill_[c];
+    const uint32_t rows = chunk.rows;
+    const uint32_t committed = static_cast<uint32_t>(seq.chunk.committed_tokens);
+
+    auto *positions = contents<uint32_t>(s.positions);
+    auto *ids = contents<uint32_t>(s.engramIds);
+    for (uint32_t r = 0; r < rows; ++r) {
+      const uint32_t pos = committed + r;
+      positions[r] = pos;
+      if (firstStage2Table < engramLayers && weights_.streamedTable) {
+        engramRows(hash, seq.request.tokens, pos, rowIds.data());
+        for (uint32_t table = firstStage2Table; table < engramLayers; ++table) {
+          uint32_t *dst = ids + (uint64_t{table} * rows + r) * perToken;
+          const uint32_t *src = rowIds.data() + uint64_t{table} * perToken;
+          const uint32_t firstRow = weights_.engramFirstRows[table];
+          for (uint32_t j = 0; j < perToken; ++j) dst[j] = src[j] + firstRow;
+        }
+      }
+    }
+    for (uint32_t ratio = 1; ratio <= 2; ++ratio) {
+      const metal::MetalBuffer grpBuf =
+          rowsOf<uint32_t>(s.groupPositions, (ratio == 2 ? 0u : 1u) * (s.rows + 1), s.rows + 1, 1);
+      auto *groups = contents<uint32_t>(grpBuf);
+      const uint32_t firstGroup = committed / ratio;
+      for (uint32_t g = 0; g <= rows; ++g) groups[g] = (firstGroup + g) * ratio;
+    }
+    if (firstStage2Table < engramLayers && weights_.streamedTable) {
+      const uint64_t baseOffset = uint64_t{firstStage2Table} * rows * perToken;
+      const uint64_t stageCount = uint64_t{engramLayers - firstStage2Table} * rows * perToken;
+      weights_.streamedTable->stage({ids + baseOffset, stageCount},
+                                    {contents<uint8_t>(s.engramStaging), stageCount * rowBytes},
+                                    {contents<uint32_t>(s.engramSlots) + baseOffset, stageCount}, SparseRowUse::Prefill,
+                                    true);
+    }
+
+    // 写入 h -> s.streams。
+    const uint64_t rowStrideElems = uint64_t{MHC_STREAMS} * hidden;
+    auto *streamsDst = contents<float>(s.streams);
+    if (hIsBf16) {
+      const auto *src = reinterpret_cast<const uint16_t *>(hArr->bytes.data()) + uint64_t{rowCursor} * rowStrideElems;
+      const uint64_t countElems = uint64_t{rows} * rowStrideElems;
+      for (uint64_t i = 0; i < countElems; ++i) streamsDst[i] = widenBfloat16(src[i]);
+    } else {
+      const auto *src = reinterpret_cast<const float *>(hArr->bytes.data()) + uint64_t{rowCursor} * rowStrideElems;
+      std::memcpy(streamsDst, src, uint64_t{rows} * rowStrideElems * sizeof(float));
+    }
+
+    // 写入 pre -> s.ffnMixes 每行前 4 个槽位。
+    const auto *preSrc = reinterpret_cast<const float *>(preArr->bytes.data()) + uint64_t{rowCursor} * MHC_STREAMS;
+    auto *mixDst = contents<float>(s.ffnMixes);
+    for (uint32_t r = 0; r < rows; ++r) {
+      std::memcpy(mixDst + uint64_t{r} * MHC_MIXES, preSrc + uint64_t{r} * MHC_STREAMS, MHC_STREAMS * sizeof(float));
+    }
+
+    // 按需写入 selected -> s.selected。
+    if (needSelected && selArr) {
+      const auto *selSrc = reinterpret_cast<const uint32_t *>(selArr->bytes.data()) + uint64_t{rowCursor} * topK;
+      std::memcpy(contents<uint32_t>(s.selected), selSrc, uint64_t{rows} * topK * sizeof(uint32_t));
+    }
+    rowCursor += rows;
+  }
+
+  // 2. 将 GX10 产出的前 K 层压缩源 KV 增量无损散写到 Splash 64 KiB FP4 KV 页。
+  const auto &e4m3Lut = e4m3ScaleToBf16Lut();
+  for (uint32_t source = 0; source < sources_.size(); ++source) {
+    const uint32_t srcLayer = sources_[source];
+    if (srcLayer >= remote.layersRan) continue;
+    const uint32_t ratio = ratioOf(source);
+    const uint32_t firstGroup = remote.offset / ratio;
+    const uint32_t groups = cmdEnd / ratio - firstGroup;
+    const std::string pfx = "s:" + std::to_string(srcLayer);
+    const helper::WireArray *kvArr = findWireArray(remote.arrays, pfx + ".kv");
+    const helper::WireArray *idxArr = findWireArray(remote.arrays, pfx + ".idxk");
+
+    for (uint32_t g = 0; g < groups; ++g) {
+      const uint32_t pos = (firstGroup + g + 1u) * ratio - 1u;
+      const uint32_t pageIdx = pos / kv::kPageTokens;
+      const uint32_t tok = pos % kv::kPageTokens;
+      if (pageIdx >= pageTable.size()) throw std::out_of_range("remote KV group exceeds sequence page table");
+      const auto spans = kv.layerSpans(pageTable[pageIdx], source);
+      constexpr uint32_t kTokenBytes = 256u;
+      auto *kDst = reinterpret_cast<uint8_t *>(spans[SPLASH_KV_KEYS].data()) + uint64_t{tok} * kTokenBytes;
+      auto *vDst = reinterpret_cast<uint8_t *>(spans[SPLASH_KV_VALUES].data()) + uint64_t{tok} * kTokenBytes;
+
+      const uint8_t *kvRow = kvArr->bytes.data() + uint64_t{g} * 288u;
+      const uint8_t *idxRow = idxArr->bytes.data() + uint64_t{g} * 68u;
+      // K-slab [0..255]: 512 维隐向量 FP4 E2M1 半字节（偶低奇高，与 GX10 quant.pack 完全一致）。
+      std::memcpy(kDst, kvRow, 256u);
+      // V-slab [0..63]: 32 个 bfloat16 隐向量块缩放因子。
+      auto *latScales = reinterpret_cast<uint16_t *>(vDst);
+      for (uint32_t b = 0; b < 32u; ++b) latScales[b] = e4m3Lut[kvRow[256u + b]];
+      // V-slab [64..127]: 128 维索引键 FP4 E2M1 半字节。
+      std::memcpy(vDst + 64u, idxRow, 64u);
+      // V-slab [128..135]: 4 个 bfloat16 索引键 2 的幂缩放因子。
+      auto *idxScales = reinterpret_cast<uint16_t *>(vDst + 128u);
+      for (uint32_t b = 0; b < 4u; ++b) idxScales[b] = e8m0ScaleToBf16(idxRow[64u + b]);
+      // V-slab [136..255]: 保留零填充。
+      std::memset(vDst + 136u, 0, 120u);
+    }
+
+    // 奇数尾部未闭合分组写回末块状态（供下一命令或解码步拼接）。
+    if (ratio > 1 && (cmdEnd % ratio) == 1u) {
+      const helper::WireArray *openArr = findWireArray(remote.arrays, pfx + ".open");
+      const metal::MetalBuffer openBuf = openGroup(chunks.back().sequences.front().auxiliaryOut, pairedOf_[source]);
+      std::memcpy(contents<uint8_t>(openBuf), openArr->bytes.data(), openArr->bytes.size());
+    }
+  }
+
+  // 3. 将前 K 层的滑动窗口环散写到末块主输出状态及全部块内捕获状态（槽位按 pos % 128 对齐）。
+  const auto scatterRings = [&](const metal::MetalBuffer &auxBuf, uint32_t endPos, const std::string &prefix) {
+    const uint32_t countWin = std::min(endPos, window);
+    for (uint32_t l = 0; l < remote.layersRan; ++l) {
+      const helper::WireArray *rArr = findWireArray(remote.arrays, prefix + std::to_string(l) + ".ring");
+      const auto *src = reinterpret_cast<const uint16_t *>(rArr->bytes.data());
+      auto *dst = contents<uint16_t>(ring(auxBuf, l));
+      for (uint32_t i = 0; i < countWin; ++i) {
+        const uint32_t pos = endPos - countWin + i;
+        const uint32_t slot = pos % window;
+        std::memcpy(dst + uint64_t{slot} * kLatent, src + uint64_t{i} * kLatent, kLatent * sizeof(uint16_t));
+      }
+    }
+  };
+
+  scatterRings(chunks.back().sequences.front().auxiliaryOut, cmdEnd, "s:");
+  for (uint32_t c = 0; c < chunks.size(); ++c) {
+    const QwenTargetPrefillSequence &seq = chunks[c].sequences.front();
+    const uint32_t seqStart = static_cast<uint32_t>(seq.chunk.committed_tokens);
+    for (const QwenTargetStateCapture &cap : seq.stateCaptures) {
+      const uint32_t capPos = seqStart + cap.row;
+      scatterRings(cap.auxiliary, capPos, "cap:" + std::to_string(capPos) + ".s:");
+    }
+    if (c + 1 < chunks.size() && seq.hasEndStateCapture) {
+      const uint32_t capPos = seqStart + seq.rows;
+      scatterRings(seq.auxiliaryOut, capPos, "cap:" + std::to_string(capPos) + ".s:");
+    }
+  }
+
+  // 4. 维持下一预填充命令的 Engram SSD 预读流水线。
+  readAhead(chunks);
 }
 
 uint32_t DeepSeek41Target::sourceOf(uint32_t index) const {

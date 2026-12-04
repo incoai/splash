@@ -1,13 +1,14 @@
 #include "model/Runtime.hpp"
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
 #include "metal/abi/GDN.h"
-#include "model/DeepSeek41Target.hpp"
 #include "model/RuntimeInstrumentation.hpp"
 #endif
 #include "AwakeClock.hpp"
 #include "Checked.hpp"
 #include "StderrLine.hpp"
 #include "model/DSparkDraft.hpp"
+#include "model/DeepSeek41RemotePrefill.hpp"
+#include "model/DeepSeek41Target.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/KvBlockCache.hpp"
 #include "model/KvHistoryStream.hpp"
@@ -467,6 +468,16 @@ struct Runtime::Impl {
     // its lane's draft rings may hold such rows, so the lane returns them
     // cleared (QwenStateStorage::clearDraftRings).
     bool resultInvalid = false;
+    // 当前多 Pass 预填充命令的远端 GX10 覆盖状态与本机累计耗时。
+    struct RemoteCommandState final {
+      uint32_t layersRan = 0;
+      uint32_t tokens = 0;
+      double helperSeconds = 0.0;
+      double stage2WallSeconds = 0.0;
+      bool active = false;
+    };
+    RemoteCommandState remoteCmd;
+    double localCmdWallSeconds = 0.0;
     // Every token the model has read or will read before the pending one:
     // the prompt (with any replayed generation) and the emitted output, which
     // the target may read (QwenTargetRequest).
@@ -628,6 +639,8 @@ struct Runtime::Impl {
   // context the target's captures feed as a DFlash2 draft's and whose
   // proposals are a chain a lane.
   std::unique_ptr<DSparkDraft> dsparkModel;
+  // 远端 GX10 CUDA Prefill Helper 异构预填充协调器（仅在配置 SPLASH_PREFILL_HELPER 且加载 DeepSeek-V4.1 时启用）。
+  std::unique_ptr<DeepSeek41RemotePrefill> remotePrefill;
   // The acceptance model and costs a decode cycle's rows follow
   // (--verify-rows auto): its step's rows, by the costs the start measures
   // (StepCosts), each of which a lane holds it verifies, or for a target
@@ -851,6 +864,18 @@ struct Runtime::Impl {
     if (value.model.dspark)
       dsparkModel = std::make_unique<DSparkDraft>(*value.model.dspark, targetModel->vocabularyProjection(),
                                                   value.backend, operators);
+    if (auto helperCfg = DeepSeek41RemotePrefill::configFromEnv()) {
+      if (auto *ds41 = dynamic_cast<DeepSeek41Target *>(targetModel.get());
+          ds41 && kvPages.layout().format == kv::Format::Fp4Packed && !aneFfn) {
+        const char *cedEnv = std::getenv("SPLASH_DS41_CED");
+        const bool cedEnabled = !cedEnv || !cedEnv[0] ||
+                                (std::string_view(cedEnv) != "0" && std::string_view(cedEnv) != "off" &&
+                                 std::string_view(cedEnv) != "false" && std::string_view(cedEnv) != "OFF" &&
+                                 std::string_view(cedEnv) != "FALSE");
+        remotePrefill = std::make_unique<DeepSeek41RemotePrefill>(
+            std::move(*helperCfg), ds41->weights(), geometry.prefillChunks * kPrefillRows, cedEnabled);
+      }
+    }
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
     constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
@@ -2507,7 +2532,8 @@ struct Runtime::Impl {
   PrefillOutputs encodePrefillGraph(CommandGraph &graph, CommandGraph &encodes,
                                     std::span<const ModelBatchItem> items,
                                     std::array<Request *, kLaneCount> &entries, SpilledKvReads &reads,
-                                    QwenPrefillLayers layers) {
+                                    QwenPrefillLayers layers, const RemotePrefillChunk *remoteStage = nullptr,
+                                    bool *usedRemote = nullptr) {
     const bool begins = !layers.first, ends = layers.end == geometry.target.layers;
     const std::vector<PrefillChunk> chunks = preparePrefill(items, entries);
     const uint32_t lanes = static_cast<uint32_t>(items.size());
@@ -2566,22 +2592,12 @@ struct Runtime::Impl {
     modelChunks.reserve(chunks.size());
     for (uint32_t c = 0; c < chunks.size(); ++c) {
       const PrefillChunk &chunk = chunks[c];
-      const auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, c); };
       QwenTargetPrefillChunk &model = modelChunks.emplace_back();
       model.buffers = prefillBuffers(*prefillArena, c);
       model.rows = chunk.rows;
-      if (begins) {
-        addRopeTables(graph, p(PrefillTensor::TargetPositions), chunk.rows, p(PrefillTensor::DraftPositions),
-                      chunk.capturedRows, model.buffers.ropeCos, model.buffers.ropeSin,
-                      p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin));
-        targetModel->addEmbedding(graph, p(PrefillTensor::InputTokens), model.buffers.hidden[0], chunk.rows);
-      }
       for (uint32_t s = 0; s < chunk.sequences.size(); ++s) {
         const PrefillSequence &sequence = chunk.sequences[s];
         const ModelBatchItem &part = sequence.part;
-        std::vector<QwenTargetImageRows> &imageRows = imageRuns.emplace_back();
-        if (begins)
-          imageRows = addImageRows(graph, encodes, *sequence.entry, part, model.buffers.hidden[0], sequence.rowBegin);
         const GdnParityBuffers &in = *from[sequence.lane], &out = *written[c][s];
         from[sequence.lane] = &out;
         QwenTargetPrefillSequence &destination = sequences[c].emplace_back();
@@ -2599,7 +2615,6 @@ struct Runtime::Impl {
         destination.recurrentOut = out.recurrentLayers;
         destination.auxiliaryIn = in.auxiliary;
         destination.auxiliaryOut = out.auxiliary;
-        destination.imageRows = imageRows;
         // A state at the part's end takes the codes of the state the part
         // writes, and the convolution rows and auxiliary state of the cell
         // it writes them to (above, or sealStates).
@@ -2620,8 +2635,47 @@ struct Runtime::Impl {
       }
       model.sequences = sequences[c];
     }
-    const std::vector<MetalBuffer> finalHidden =
-        targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn);
+
+    auto *ds41Target = dynamic_cast<DeepSeek41Target *>(targetModel.get());
+    const bool useRemote = remoteStage && ds41Target && begins && items.size() == 1 &&
+                           ds41Target->canApplyRemoteStage(modelChunks, *remoteStage);
+    if (usedRemote) *usedRemote = useRemote;
+    uint32_t skipToLayer = 0;
+    if (useRemote) {
+      // 远端 GX10 已完成前 K 层计算：仍生成 Draft RoPE 表供末尾 DSpark 捕获复用，跳过嵌入与前 K 层。
+      for (uint32_t c = 0; c < chunks.size(); ++c) {
+        const PrefillChunk &chunk = chunks[c];
+        const auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, c); };
+        addRopeTables(graph, p(PrefillTensor::TargetPositions), chunk.rows, p(PrefillTensor::DraftPositions),
+                      chunk.capturedRows, modelChunks[c].buffers.ropeCos, modelChunks[c].buffers.ropeSin,
+                      p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin));
+      }
+      ds41Target->applyRemoteStage(modelChunks, kvPages, items[0].pageTable, *remoteStage);
+      skipToLayer = remoteStage->layersRan;
+    } else if (!begins && items.size() == 1 && entries[0]->remoteCmd.active) {
+      skipToLayer = entries[0]->remoteCmd.layersRan;
+    } else if (begins) {
+      for (uint32_t c = 0; c < chunks.size(); ++c) {
+        const PrefillChunk &chunk = chunks[c];
+        const auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, c); };
+        addRopeTables(graph, p(PrefillTensor::TargetPositions), chunk.rows, p(PrefillTensor::DraftPositions),
+                      chunk.capturedRows, modelChunks[c].buffers.ropeCos, modelChunks[c].buffers.ropeSin,
+                      p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin));
+        targetModel->addEmbedding(graph, p(PrefillTensor::InputTokens), modelChunks[c].buffers.hidden[0], chunk.rows);
+        for (uint32_t s = 0; s < chunk.sequences.size(); ++s) {
+          const PrefillSequence &sequence = chunk.sequences[s];
+          std::vector<QwenTargetImageRows> &imageRows = imageRuns.emplace_back();
+          imageRows = addImageRows(graph, encodes, *sequence.entry, sequence.part, modelChunks[c].buffers.hidden[0],
+                                   sequence.rowBegin);
+          sequences[c][s].imageRows = imageRows;
+        }
+      }
+    }
+    const uint32_t effFirst = std::max(layers.first, skipToLayer);
+    std::vector<MetalBuffer> finalHidden;
+    if (effFirst < layers.end) {
+      finalHidden = targetModel->addPrefill(graph, modelChunks, kvPages, reads, {effFirst, layers.end}, aneFfn);
+    }
     for (uint32_t c = 0; ends && c < chunks.size(); ++c) addDraftContext(graph, chunks, c);
 
     PrefillOutputs outputs;
@@ -4116,8 +4170,49 @@ Runtime::prefillAsync(const BatchPlan &plan,
     impl_->aneFfn->begin(impl_->aneFfn->steps(rows));
   }
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
+  std::optional<RemotePrefillChunk> remoteChunk;
+  bool usedRemote = false;
+  const bool warmupId = !items.empty() && items[0].requestId >= std::numeric_limits<uint64_t>::max() - 1000;
+  if (begins) {
+    for (const ModelBatchItem &it : items) {
+      Impl::Request &r = impl_->request(it.requestId);
+      r.remoteCmd = {};
+      r.localCmdWallSeconds = 0.0;
+    }
+  }
+  if (impl_->remotePrefill && items.size() == 1 && begins && !impl_->aneFfn && !warmupId
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+      && !impl_->forcedPrefillLayers
+#endif
+  ) {
+    const Impl::Request &req = impl_->request(items[0].requestId);
+    if (req.images.empty() && !req.draftRebuild && !req.replayingGeneration && req.tokens.size() >= req.promptTokens) {
+      std::vector<uint32_t> captureBoundaries;
+      if (items[0].logicalPosition == 0) {
+        if (req.draftContextPlan) {
+          for (const DraftBoundaryPlan &b : req.draftContextPlan->boundaries) {
+            if (b.purpose == DraftBoundaryPurpose::Materialization) captureBoundaries.push_back(b.boundary);
+          }
+        }
+        for (const StateCapture &cap : items[0].stateCaptures) captureBoundaries.push_back(cap.tokens);
+      }
+      remoteChunk = impl_->remotePrefill->acquireChunk(
+          req.id, std::span<const uint32_t>(req.tokens).first(req.promptTokens),
+          static_cast<uint32_t>(items[0].logicalPosition), items[0].tokenCount, captureBoundaries);
+    }
+  }
   CommandGraph encodes;
-  const auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
+  const auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers,
+                                                 remoteChunk ? &*remoteChunk : nullptr, &usedRemote);
+  if (usedRemote && remoteChunk) {
+    entries[0]->remoteCmd = {.layersRan = remoteChunk->layersRan,
+                             .tokens = items[0].tokenCount,
+                             .helperSeconds = remoteChunk->helperSeconds,
+                             .stage2WallSeconds = 0.0,
+                             .active = true};
+  } else if (remoteChunk && !usedRemote && impl_->remotePrefill) {
+    impl_->remotePrefill->cancelRequest(items[0].requestId);
+  }
   impl_->recordGraph(Impl::GraphSite::Prefill, graph);
   // A state captured inside the command starts from the lane's context
   // window as the command finds it, whose older rows the command's own rows
@@ -4131,7 +4226,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
   // has waited for every run of the command.
   std::vector<ModelBatchItem> copiedItems(items.begin(), items.end());
   Impl *impl = impl_.get();
-  auto finish = [impl, entries, outputs, draws, reads, layers, ends,
+  auto finish = [impl, entries, outputs, draws, reads, layers, ends, warmupId,
                  items = std::move(copiedItems)](CommandTiming &timing) mutable {
     // A chunk whose Neural Engine work failed holds no usable outputs, and
     // the split has stopped: the GPU runs the chunk again alone, which
@@ -4165,6 +4260,13 @@ Runtime::prefillAsync(const BatchPlan &plan,
       ++impl->counters.aneFfnReruns;
     }
     reads->end();
+    if (impl->remotePrefill && items.size() == 1 && !warmupId) {
+      if (entries[0]->remoteCmd.active) {
+        entries[0]->remoteCmd.stage2WallSeconds += timing.wallSeconds;
+      } else {
+        entries[0]->localCmdWallSeconds += timing.wallSeconds;
+      }
+    }
     std::array<std::vector<uint64_t>, kLaneCount> unreadable = Impl::unreadableBlocks(*reads);
     // A pass before the last commits nothing: the rows go on in the next,
     // and the blocks its reads could not read fail them at the last.
@@ -4335,6 +4437,17 @@ Runtime::prefillAsync(const BatchPlan &plan,
     impl->counters.totalPrefillWallSeconds += timing.wallSeconds;
     impl->counters.lastPrefillGpuSeconds = timing.gpuSeconds;
     impl->counters.totalPrefillGpuSeconds += timing.gpuSeconds;
+    if (impl->remotePrefill && items.size() == 1 && !warmupId) {
+      if (entries[0]->remoteCmd.active) {
+        const auto rc = entries[0]->remoteCmd;
+        entries[0]->remoteCmd = {};
+        impl->remotePrefill->observeStage2(rc.layersRan, rc.tokens, rc.helperSeconds, rc.stage2WallSeconds);
+      } else if (items[0].tokenCount >= 1024 && entries[0]->localCmdWallSeconds > 0.0) {
+        const double aloneSec = entries[0]->localCmdWallSeconds;
+        entries[0]->localCmdWallSeconds = 0.0;
+        impl->remotePrefill->observeAlone(items[0].tokenCount, aloneSec);
+      }
+    }
     return results;
   };
   const bool graphEmpty = graph.empty();
@@ -4728,6 +4841,7 @@ Runtime::provideMask(uint64_t requestId, std::span<const uint32_t> words, std::s
 }
 
 void Runtime::end(uint64_t requestId) {
+  if (impl_->remotePrefill) impl_->remotePrefill->cancelRequest(requestId);
   auto found = impl_->requests.find(requestId);
   if (found == impl_->requests.end())
     return;

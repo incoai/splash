@@ -47,6 +47,8 @@
 
 namespace splash::model {
 
+struct RemotePrefillChunk;
+
 class DeepSeek41Target final : public QwenTarget {
 public:
   // A target whose prefill commands run up to `prefillChunks` chunks.
@@ -96,6 +98,23 @@ public:
   // 返回值：无（缺张量或尺寸不匹配时抛出 std::invalid_argument）。
   void importPrefillStage(std::span<const uint32_t> chunkRows, uint32_t splitLayer,
                           std::span<const helper::WireArray> arrays);
+
+  // 功能：返回 DeepSeek-V4.1 权重只读引用（供远端 Prefill Helper 协调器计算表 0 Engram 哈希与布局）。
+  // 返回值：DeepSeek41Weights 常量引用。
+  [[nodiscard]] const DeepSeek41Weights &weights() const noexcept { return weights_; }
+
+  // 功能：无副作用预检远端跨界结果包是否完整覆盖本次预填充命令所需的全部张量、KV 增量与块内状态捕获环。
+  // 参数：chunks 本次预填充命令的子分块列表（单序列）；remote 从 GX10 收到的跨界结果包。
+  // 返回值：完整且可直接导入返回 true；任一必需张量缺失或不匹配返回 false（触发无缝回退本地）。
+  [[nodiscard]] bool canApplyRemoteStage(std::span<const QwenTargetPrefillChunk> chunks,
+                                         const RemotePrefillChunk &remote) const noexcept;
+
+  // 功能：将 GX10 执行完 [0, remote.layersRan) 的跨界激活、FP4 KV 页增量、滑动窗口环与未闭合分组写入本地暂存区与状态缓冲，
+  //      并仅为层号 >= remote.layersRan 的 Engram 表（如第 14 层）准备暂存行，以便后续 addPrefill 直接续跑 [K, layers)。
+  // 参数：chunks 本次预填充命令的子分块列表（单序列）；kv 本地分页 KV 存储；pageTable 该序列的物理页表；remote GX10 跨界结果包。
+  // 返回值：无。
+  void applyRemoteStage(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,
+                        std::span<const uint32_t> pageTable, const RemotePrefillChunk &remote);
 
   // 功能：计算 DeepSeek-V4.1 目标模型自持的预填充与解码暂存缓冲总字节数（含可选的跨分块合并 MoE 暂存区）。
   // 参数：layout DeepSeek-V4.1 模型结构；mhc 流形超连接形状；prefillChunks 预填充组最大分块数；
