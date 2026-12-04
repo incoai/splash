@@ -53,6 +53,10 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
   // GGUF states both (ple.eos_token_id, ple.image_token_id).
   uint32_t pleEosToken = stopTokens.ids[0];
   uint32_t pleImageToken = 248056;
+  // The seed of the PLE hash's multipliers (qwen4PleMultipliers): the
+  // reference's config seed, whose default (1234) every release keeps and no
+  // config.json states.
+  uint64_t pleSeed = 1234;
 
   // Qwen3.8-Flash-Next's, its first family (kFamilies).
   constexpr Qwen4ExpLayout()
@@ -169,7 +173,8 @@ static_assert(compiledForQwen4Kernels(Qwen4ExpLayout{}) && compiledForQwen4Kerne
 // The longest n-gram the PLE hash mixes (metal/abi/NgramEmbedding.h).
 inline constexpr uint32_t kPleMaximumNgram = NGRAM_EMBEDDING_MAXIMUM_NGRAM;
 
-// The hash of the PLE n-gram embedding, from the GGUF's metadata: the
+// The hash of the PLE n-gram embedding, from the GGUF's metadata or a
+// checkpoint's (model/Qwen4Exp.cpp readPleHash): the
 // multiplier of each n-gram position (0 past pleNgram), each head's table
 // rows and the table's rows.
 struct Qwen4PleHash final {
@@ -178,6 +183,16 @@ struct Qwen4PleHash final {
   std::vector<uint32_t> headVocabularies;
   uint64_t tableRows = 0;
 };
+
+// The PLE hash's multipliers as the reference derives them (Qwen4's n-gram
+// embedding, _build_layer_multipliers), its first pleNgram: for n-gram
+// position i, 2 (splitmix64(pleSeed + 10007 l + 0x9E3779B97F4A7C15 (i + 1))
+// mod h) + 1, h half the largest multiplier that keeps a token of the
+// vocabulary times it below 2^63, l the PLE layer's index among the PLE
+// layers (0: a layout has one). A checkpoint that keeps no hash buffers
+// (mlx-community's Qwen4-35B-A3B conversions) has these, which equal the
+// multipliers every Qwen4 GGUF states.
+[[nodiscard]] std::vector<uint64_t> qwen4PleMultipliers(const Qwen4ExpLayout &layout);
 
 // One hyper-connection mix of the streamWidth() values of the streams: their
 // norm (streamWidth() F32 multipliers), the low-rank gate's down

@@ -418,6 +418,9 @@ void validateTextConfig(NSDictionary *text, const Qwen4ExpLayout &target, Target
   const std::array<uint32_t, 1> pleLayers{target.pleLayer + 1};
   requireWholes(requireArray(text, @"ple_layer_ids", "text config ple_layer_ids"), pleLayers, sourceName(source),
                 "text config ple_layer_ids");
+  // The seed its PLE hash's multipliers derive from where a checkpoint keeps
+  // no hash buffers (Qwen4ExpLayout::pleSeed), where its config states one.
+  if (stated(text, @"seed")) requireNumbers(text, sourceName(source), "text config", {{"seed", double(target.pleSeed)}});
 }
 
 // The layers of `mask` among `layers`, a bit each, in order.
