@@ -46,6 +46,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/HyperConnection.h"
 #include "model/SparseRowStore.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/KernelCalibration.hpp"
@@ -142,6 +143,7 @@ const char *epilogueName(LinearEpilogue e) {
     case LinearEpilogue::Residual: return "residual";
     case LinearEpilogue::GateUp: return "gate/up";
     case LinearEpilogue::UpWithGate: return "up-with-gate";
+    case LinearEpilogue::HyperLow: return "hyper-low";
   }
   return "?";
 }
@@ -283,6 +285,25 @@ Interval withGate(Interval up, float gate) {
       hi = std::max(hi, u * g);
     }
   if (std::min(std::fabs(lo), std::fabs(hi)) < kSmallestNormal) return {std::min(lo, 0.0), std::max(hi, 0.0)};
+  return {lo, hi};
+}
+// fl(silu_gate(bf16(p) / streams)), a hyper-connection mix's low step (LinearEpilogue::HyperLow): the division by
+// four is exact and rounding monotonic, so its argument lies between the ends' over four, where silu takes its
+// extremes at the ends and at its minimum, each within silu's error; zero too where the fast-math division is
+// unbounded or the value lies below fp32's normal range, as for withGate's gate.
+Interval withLow(Interval p) {
+  constexpr double kSmallestNormal = 0x1p-126, kLargestDivisorExponent = 126, kSiluMinimum = -1.2784645427610738;
+  const double a = bf16(p.lo) / HYPER_CONNECTION_MAXIMUM_STREAMS, b = bf16(p.hi) / HYPER_CONNECTION_MAXIMUM_STREAMS;
+  double lo = INFINITY, hi = -INFINITY;
+  const auto take = [&](double x) {
+    const double s = silu(x), e = siluError(x) * std::fabs(s);
+    const bool zero = -x * 1.4426950408889634 >= kLargestDivisorExponent || std::fabs(s) + e < kSmallestNormal;
+    lo = std::min({lo, s - e, zero ? 0.0 : s - e});
+    hi = std::max({hi, s + e, zero ? 0.0 : s + e});
+  };
+  take(a);
+  take(b);
+  if (a < kSiluMinimum && kSiluMinimum < b) take(kSiluMinimum);
   return {lo, hi};
 }
 
@@ -435,6 +456,7 @@ void checkValues(const Outcome &out, const Want &want, const Want &gate, const s
           check("the output", i, out.output[i], withResidual(p, bf16ToFloat(aux[i])));
           break;
         case LinearEpilogue::UpWithGate: check("the output", i, out.output[i], withGate(p, bf16ToFloat(aux[i]))); break;
+        case LinearEpilogue::HyperLow: check("the output", i, out.output[i], withLow(p)); break;
         case LinearEpilogue::GateUp:
           check("the gate", i, out.gate[i], gate(i));
           check("the output", i, out.output[i], withGate(p, bf16ToFloat(out.gate[i])));
@@ -516,8 +538,8 @@ LinearWorkload decode(LinearMatrix matrix, uint32_t lanes, LinearEpilogue epilog
 // ---------------------------------------------------------------- decode
 // One tile and walk on single tensors [512, K] in each of `formats` (gate in the format three further on of those):
 // at every lane count the tile holds (the register tile's four, the staged tile's eight), K split the tile takes and
-// epilogue, on dense and sparse inputs, every output within fp64 and each lane's rows equal to a one-lane projection of
-// them, on the staged tile's 16-row tile too.
+// epilogue (the matrix tile's hyper-connection low step too), on dense and sparse inputs, every output within fp64 and
+// each lane's rows equal to a one-lane projection of them, on the staged tile's 16-row tile too.
 void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bool spread, uint32_t K,
                 const std::vector<Fmt> &formats) {
   constexpr uint32_t N = 512, columns = N + kPadding;
@@ -536,8 +558,10 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
       const std::vector<float> residual = residuals(mostRows, columns);
       const std::vector<Dot> dots = products({&w}, columns, x, mostRows);
       const std::vector<Dot> gateDots = products({&g}, columns, x, mostRows);
-      for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp})
+      for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp,
+                                            LinearEpilogue::HyperLow})
         for (const uint32_t splits : kSplits) {
+          if (epilogue == LinearEpilogue::HyperLow && !matrix) break;
           if (!takesSplits(tile, w.format, K, splits) || !takesSplits(tile, g.format, K, splits)) continue;
           mostSplits = std::max(mostSplits, splits);
           const std::string what = std::string(fmtName(w.format)) +
@@ -598,17 +622,18 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
   }
   section(walkName(tile, spread) + " decode: " + std::to_string(formats.size()) + " formats, K " + std::to_string(K) +
           ", 1-" + std::to_string(mostLanes) + " lanes, S 1-" + std::to_string(mostSplits) +
-          ", plain/residual/gate-up, dense and sparse inputs within fp64, lanes equal to one-lane projections" +
+          (matrix ? ", plain/residual/gate-up/hyper-low" : ", plain/residual/gate-up") +
+          ", dense and sparse inputs within fp64, lanes equal to one-lane projections" +
           (staged ? " (one lane on the 16-row tile too)" : "") + ", fp32 plain outputs rounding to bf16's");
 }
 
 // A decode step of one or two live rows on the column tile, which the device's policy picks for it: single tensors
 // [512, K] in every format, and a fused projection of three formats ([512 | 256 | 256, K], each format with the two
 // after it), at K 2048 and 2304 (a split of K whose parts end inside a meta unit), plain, residual, one-pass gate/up
-// (both tensors in one format) and the fp32 plain destination, on dense and sparse inputs: every output within fp64
-// on the staged tiles' half weights, and the rows past the live ones neither read (they hold NaN) nor written. Each
-// plan runs at the policy's K splits and at every split of whole groups per simdgroup (the counters reset, the
-// partials' rows each within fp64), whatever the device's cores.
+// (both tensors in one format), the hyper-connection low step and the fp32 plain destination, on dense and sparse
+// inputs: every output within fp64 on the staged tiles' half weights, and the rows past the live ones neither read
+// (they hold NaN) nor written. Each plan runs at the policy's K splits and at every split of whole groups per simdgroup
+// (the counters reset, the partials' rows each within fp64), whatever the device's cores.
 void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<uint32_t> &inputs = {2048u, 2304u},
                 const std::vector<Fmt> &formats = tileFormats(LinearTile::GgufStaged)) {
   constexpr uint32_t N = 512, columns = N + kPadding;
@@ -628,7 +653,8 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
         const std::vector<Dot> dots = products({&w}, columns, x, GGUF_COLUMN_ROWS);
         const std::vector<Dot> gateDots = products({&g}, columns, x, GGUF_COLUMN_ROWS);
         for (uint32_t live = 1; live <= GGUF_COLUMN_ROWS; ++live)
-          for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp}) {
+          for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp,
+                                                LinearEpilogue::HyperLow}) {
             const std::string label = std::string(fmtName(f)) + " K=" + std::to_string(K) +
                                       (inputs == Inputs::Sparse ? " sparse " : " dense ") + epilogueName(epilogue) +
                                       " live=" + std::to_string(live);
@@ -720,8 +746,9 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
   std::string widths;
   for (const uint32_t K : inputs) widths += (widths.empty() ? "" : ", ") + std::to_string(K);
   section("column decode: " + std::to_string(formats.size()) + " formats and fused triples, K " + widths +
-          ", one and two live rows at every K split, plain/residual/gate-up and fp32 plain within fp64, fused segments "
-          "equal to each one's projection at its splits, rows past the live ones unread and unwritten");
+          ", one and two live rows at every K split, plain/residual/gate-up/hyper-low and fp32 plain within fp64, "
+          "fused segments equal to each one's projection at its splits, rows past the live ones unread and "
+          "unwritten");
 }
 
 // One fused projection of three segments of different formats ([512 | 256 | 256, K]) on one tile and walk, each format

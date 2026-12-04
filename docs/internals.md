@@ -45,7 +45,9 @@ standard library, since the launcher parses them before `.venv` exists.
 
 The two hyper-connection norm kernels of each compiled width
 (`HYPER_CONNECTION_NORM_WIDTHS`, the Qwen4 families' hidden sizes), which split
-a mix's rows between them, must write the same bits, which only an uninstrumented run of
+a mix's rows between them, must write the same bits, and so must their combining
+pair and the combine and norm it stands for, and a down projection's low-step
+epilogue and the low step apart, which only an uninstrumented run of
 the production metallib on the release GPU and toolchain shows
 (`build/engine-tests/qwen4-kernels build/splash.metallib bitwise`, which
 `make test-engine-metal` runs). Shader validation is a separate bounds and
@@ -2071,17 +2073,18 @@ threw, and must not throw: the command may have completed by then, so a
 those right after it (`EventStep::beside`), run while its work runs, in a
 buffer of their own after its signal, and the work after them waits for the
 step (a streamed MoE layer's passes over its resident experts beside its
-load). They write nothing the work reads and use no 128-byte line, the GPU's
-cache line, of the buffers the step names as its work's writes, which the
-backend checks as the command is submitted: a line the GPU read while the step
-ran is unproven fresh after it. So those MoE passes read the grouping's copy of
-the slot table, and the passes after the load a table of their own. Only
-Metal's tracking of the buffers they use orders the work after the step, and
-the command's end, after them, so that work reads what they write (the MoE
-combine reads those passes' outputs). A step's work may run after
-submitCommandAsync or wait() threw (its encoding failed after its first
-buffers were committed, or the watchdog or a shutdown gave the command up),
-so the work owns what it touches.
+load; a Qwen4 verify's dispatches before its PLE layer beside the stage of its
+rows, which `CommandGraph::hostBeside` adds before they are encoded). They
+write nothing the work reads and use no 128-byte line, the GPU's cache line, of
+the buffers the step names as its work's writes, which the backend checks as
+the command is submitted: a line the GPU read while the step ran is unproven
+fresh after it. So those MoE passes read the grouping's copy of the slot table,
+and the passes after the load a table of their own. Only Metal's tracking of
+the buffers they use orders the work after the step, and the command's end,
+after them, so that work reads what they write (the MoE combine reads those
+passes' outputs). A step's work may run after submitCommandAsync or wait()
+threw (its encoding failed after its first buffers were committed, or the
+watchdog or a shutdown gave the command up), so the work owns what it touches.
 
 Metal fails a command buffer whose event wait is still unmet 5 s after its
 queue reached the wait ("Caused GPU Timeout Error"), and with it the command

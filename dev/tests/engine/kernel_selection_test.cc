@@ -382,6 +382,9 @@ std::string describe(const LinearScratchSize &s) {
 constexpr uint32_t kPrefillRows[] = {1, 8, 9, 16, 17, 24, 32, 33, 48, 64, 65, 128, 512, 2048};
 constexpr uint32_t kWideDecodeRows[] = {40, 48, 56, 64};
 static_assert(kWideDecodeRows[std::size(kWideDecodeRows) - 1] == kMaximumDecodeTileRows);
+// A decode step's rows, of one to eight lanes, at which a hyper-connection
+// mix's down projection is planned.
+constexpr uint32_t kHyperLowRows[] = {1, 2, 3, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128};
 
 void projections(Golden &golden, const std::string &name, const ExecutionPlans &plans, Pipelines *library) {
   const Linear &linear = plans.linear();
@@ -458,6 +461,20 @@ void projections(Golden &golden, const std::string &name, const ExecutionPlans &
                               std::to_string(config.decodeInt8);
                      }));
           }
+      }
+      // A hyper-connection mix's down projection, which runs the mix's low
+      // step as its epilogue where its plain decode plan takes it
+      // (Qwen4ExpTarget::addMix): those plans, and the rows where the step
+      // runs apart.
+      if (c.name.ends_with("hyper-down")) {
+        Group &low = golden.group(name, "projection-hyper-low", c.name);
+        for (const uint32_t rows : kHyperLowRows) {
+          const bool takes =
+              Linear::takesHyperLow(plans.decodeLinear().plan({{c.n, c.k}, rows, LinearEpilogue::None}, *p), *p);
+          low.add(takes ? planned("rows " + std::to_string(rows), {{c.n, c.k}, rows, LinearEpilogue::HyperLow},
+                                  plans.decodeLinear())
+                        : set.name + " rows " + std::to_string(rows) + ": apart");
+        }
       }
       // The arena bounds, which read the shape alone, and its rotated twin.
       for (const bool rotated : {false, true}) {
