@@ -285,13 +285,15 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
            {&SourceModel::draft, R"("rope_theta": 10000000)", R"("rope_theta": -1)",
             "a DFlash2 draft's rotary theta is positive"},
            {&SourceModel::draft, R"("num_attention_heads": 32)", R"("num_attention_heads": 16)",
-            "draft config num_attention_heads mismatch: checkpoint 16, runtime 32"},
+            "a DFlash2 draft's attention has 16 query heads over 8 KV heads; the draft kernels are built for 32 "
+            "over 8 and 16 over 2"},
            {&SourceModel::draft, R"("selector_top_k": 16)", R"("selector_top_k": 8)",
             "draft config dflash_config selector_top_k mismatch"},
            {&SourceModel::draft, R"("selector_top_k": 16)",
             R"("selector_top_k": 16, "target_hidden_reduction": "stream_mean")",
             "draft config dflash_config target_hidden_reduction mismatch: checkpoint stream_mean, runtime none"},
-           {&SourceModel::draft, R"("is_causal": false)", R"("is_causal": 0)", "draft config is_causal must be false"},
+           {&SourceModel::draft, R"("is_causal": false)", R"("is_causal": 0)",
+            "draft config is_causal must be true or false"},
            {&SourceModel::draft, R"("num_target_layers": 64)", R"("num_target_layers": 65)",
             "draft config num_target_layers mismatch: checkpoint 65, runtime 64"},
            {&SourceModel::draft, R"("selector_top_k": 16)", R"("selector_top_k": 16, "output_multiplier": 2.0)",
@@ -1177,6 +1179,72 @@ void testInkling2(const std::filesystem::path &fixtures) {
           "vision config text_hidden_size mismatch", "a tower projecting into another width was accepted");
 }
 
+// RadixArk's Qwen4-35B-A3B draft, as released: 16 query heads over 2 KV
+// heads, causal, the options it leaves unset null (num_target_layers,
+// final_logit_softcapping, projector_type, attention_value_scale, ...),
+// which read as absent. Its config also states what the draft kernels run,
+// which each must be: a key stating another is refused. It reads a target of
+// Qwen3.6-35B-A3B's width, vocabulary and mask token, which Qwen4-35B-A3B
+// shares. The incoai drafts keep 32 over 8, the whole block seen.
+void testDraftHeads(const std::filesystem::path &fixtures) {
+  SourceModel source = mlxModel(fixtures, "qwen3.6-35b-a3b");
+  const model::ModelDescriptor incoai = inspect(source);
+  require(incoai.draft.attentionShape() == ops::DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128, false},
+          "the incoai Qwen3.6-35B-A3B draft changed its attention");
+  source.draft = text(fixtures / "qwen4-35b-a3b" / "draft" / "config.json");
+  const model::ModelDescriptor radix = inspect(source);
+  require(radix.draft == test::qwen4_35bDraft() &&
+              radix.draft.attentionShape() == ops::DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, true} &&
+              radix.draft.stateLayout().kvHeads == 2,
+          "RadixArk's Qwen4-35B-A3B draft made another layout");
+  struct Refused final {
+    std::string_view from, to, error;
+  };
+  for (const Refused &refused : std::initializer_list<Refused>{
+           {R"("num_key_value_heads": 2)", R"("num_key_value_heads": 8)",
+            "a DFlash2 draft's attention has 16 query heads over 8 KV heads"},
+           {R"("is_causal": true)", R"("is_causal": "yes")", "draft config is_causal must be true or false"},
+           {R"("num_target_layers": null)", R"("num_target_layers": 48)",
+            "draft config num_target_layers mismatch: checkpoint 48, runtime 40"},
+           {R"("attention_value_scale": null)", R"("attention_value_scale": 0.5)",
+            "draft config dflash_config attention_value_scale is unsupported"},
+           {R"("projector_type": null)", R"("projector_type": "mlp")",
+            "draft config dflash_config projector_type is unsupported"},
+           {R"("attention_mode": "gqa")", R"("attention_mode": "mha")",
+            "draft config dflash_config attention_mode mismatch: checkpoint mha, runtime gqa"},
+           {R"("final_logit_softcapping": null)", R"("final_logit_softcapping": 30.0)",
+            "draft config dflash_config final_logit_softcapping mismatch: checkpoint 30, runtime 0"},
+           {R"("draft_vocab_size": 248320)", R"("draft_vocab_size": 32000)",
+            "draft config draft_vocab_size mismatch: checkpoint 32000, runtime 248320"},
+           {R"("use_gemma_norm": false)", R"("use_gemma_norm": true)", "draft config use_gemma_norm must be false"},
+           {R"("rope_is_neox_style": true)", R"("rope_is_neox_style": false)",
+            "draft config rope_is_neox_style must be true"},
+           {R"("partial_rotary_factor": 1.0,
+  "rope_scaling")",
+            R"("partial_rotary_factor": 0.5,
+  "rope_scaling")",
+            "draft config partial_rotary_factor mismatch: checkpoint 0.5, runtime 1"},
+           {R"("rope_parameters": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 1.0,)",
+            R"("rope_parameters": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 0.25,)",
+            "draft config rope_parameters partial_rotary_factor mismatch: checkpoint 0.25, runtime 1"},
+           {R"("rope_type": "default",
+    "use_fope": false
+  },
+  "rope_is_neox_style")",
+            R"("rope_type": "default",
+    "use_fope": true
+  },
+  "rope_is_neox_style")",
+            "draft config rope_parameters use_fope must be false"},
+       })
+    refuses(source.with(&SourceModel::draft, refused.from, refused.to), refused.error,
+            "RadixArk's draft config was accepted with " + std::string(refused.to));
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
@@ -1190,8 +1258,9 @@ int main(int argc, char **argv) {
     testYarn(argv[1]);
     testFlint(argv[1]);
     testInkling2(argv[1]);
+    testDraftHeads(argv[1]);
     std::cout << "model configuration: every family, sources, one rule per value, quantization, vision, pruned "
-                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini PASS\n";
+                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini, draft heads PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

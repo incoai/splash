@@ -630,9 +630,13 @@ target's (Flint's vocabulary keeps no mask token: a Flint draft chooses one of
 its reserved special tokens, 150019 to 150143, as its
 `dflash_config.mask_token_id`, which the target's layout then holds,
 `QwenTargetDimensions::firstDraftMaskToken`), and its attention (32 query and
-8 KV heads of 128), selector (rank 256, 16 candidates) and 2048-token window
-in every layer (its `layer_types` all `sliding_attention`) are
-those the kernels are built for, and its block at least their 8 rows, of which a
+8 KV heads of 128, as the incoai drafts have, or 16 and 2, as RadixArk's
+Qwen4-35B-A3B draft has), selector (rank 256, 16 candidates) and 2048-token
+window in every layer (its `layer_types` all `sliding_attention`) are
+those the kernels are built for. Its block rows see each other, or, where its
+`is_causal` is true (RadixArk's), each only those up to its own; either way
+every row sees the window of context it reaches. A key its config states as
+`null` reads as absent. Its block is at least the kernels' 8 rows, of which a
 cycle drafts the first (the Qwen3.5-122B-A10B draft was trained to fill 16;
 `readDraftLayout` in `ModelDescriptor.mm`); the kernels take any hidden width of
 whole 16-channel convolution groups. How a draft reads its target is its
