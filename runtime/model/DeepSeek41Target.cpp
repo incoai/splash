@@ -533,8 +533,9 @@ void DeepSeek41Target::addSourceGroups(metal::CommandGraph &graph, const Scratch
                              {1, d_.indexerHeadDimension, pairs, false, ops::LatentRounding::Fp4Pow2Scale, true,
                               d_.normEpsilon},
                              groups);
-    ops::LatentIndex::addStore(graph, s.compressed, s.indexKeys, {sequence.pageTable, kvLayers[source]}, first,
-                               groups, ratio);
+    const bool packedFp4 = geometry_.kvLayout.format == kv::Format::Fp4Packed;
+    ops::LatentIndex::addStore(graph, s.compressed, s.indexKeys, {sequence.pageTable, kvLayers[source], packedFp4},
+                               first, groups, ratio);
   }
   if (ratio == 1 || verify) return;
   // The group open after `rows` of the rows: its first token's projections,
@@ -602,15 +603,16 @@ void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, 
     }
     const metal::MetalBuffer kept = rowsOf<uint32_t>(keptAll, row, m, keptStride);
     const metal::MetalBuffer selected = rowsOf<uint32_t>(selectedAll, row, m, topK);
+    const bool packedFp4 = geometry_.kvLayout.format == kv::Format::Fp4Packed;
     if (useKept) {
-      ops::LatentIndex::addScoresKept(graph, rotated, idxWeights, {sequence.pageTable, kvLayers[source]},
+      ops::LatentIndex::addScoresKept(graph, rotated, idxWeights, {sequence.pageTable, kvLayers[source], packedFp4},
                                       positions, kept, s.indexScores, heads, groups, keptStride, block, keptGroups,
                                       ratio, scale, m);
       ops::LatentIndex::addSelect(graph, s.indexScores, selected, keptGroups, topK, keptGroups, topK, m);
       ops::LatentIndex::addRemapKept(graph, selected, kept, topK, topK, keptStride, block, m);
       continue;
     }
-    ops::LatentIndex::addScores(graph, rotated, idxWeights, {sequence.pageTable, kvLayers[source]},
+    ops::LatentIndex::addScores(graph, rotated, idxWeights, {sequence.pageTable, kvLayers[source], packedFp4},
                                 positions, s.indexScores, heads, groups, groups, ratio, scale, m,
                                 operators_.calibration().floatTile.neuralAccelerator);
     if (index == d_.candidateLayer) {
@@ -735,11 +737,12 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
            sequence.windowFloor},
           selectedStride, keyStride, count);
       if (!batchDecodeAttn) {
+        const bool packedFp4 = geometry_.kvLayout.format == kv::Format::Fp4Packed;
         ops::LatentAttention::add(
             graph, rowsOf<uint16_t>(s.qRotated, at, count, width),
             {rowsOf<uint16_t>(latents, sequence.rowBegin, sequence.rows, kLatent), ring(sequence.stateIn, index),
              window},
-            {{}, sequence.pageTable, kvLayers[source]}, keyIndices, keyCounts, layer.sinks,
+            {{}, sequence.pageTable, kvLayers[source], packedFp4}, keyIndices, keyCounts, layer.sinks,
             rowsOf<float>(s.scores, at, count, heads * keyStride), s.parts,
             rowsOf<float>(s.out, at, count, heads * kLatent), heads, keyStride, scale, count,
             operators_.calibration().floatTile.neuralAccelerator);
@@ -753,6 +756,7 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
         laneRings[i] = ring(sequences[i].stateIn, index);
         lanePages[i] = sequences[i].pageTable;
       }
+      const bool packedFp4 = geometry_.kvLayout.format == kv::Format::Fp4Packed;
       ops::LatentAttention::addBatched(
           graph, rowsOf<uint16_t>(s.qRotated, 0, rows, width),
           {.step = rowsOf<uint16_t>(latents, 0, rows, kLatent),
@@ -761,6 +765,7 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
            .ringSlots = window,
            .laneRows = laneStride,
            .paged = true,
+           .packedFp4 = packedFp4,
            .kv = kvLayers[source]},
           rowsOf<uint32_t>(s.keyIndices, 0, rows, keyStride), rowsOf<uint32_t>(s.keyCounts, 0, rows, 1), layer.sinks,
           rowsOf<float>(s.scores, 0, rows, heads * keyStride), rowsOf<float>(s.out, 0, rows, heads * kLatent), heads,
@@ -1357,7 +1362,7 @@ void DeepSeek41Target::addStateCommit(metal::CommandGraph &graph, QwenTargetComm
 
 QwenTargetGeometry qwenTargetGeometry(const DeepSeek41Weights &weights, std::span<const uint32_t> captureLayers) {
   QwenTargetGeometry geometry(weights.layout, captureLayers);
-  geometry.kvLayout = weights.layout.kvLayout();
+  geometry.kvLayout = weights.layout.kvLayout(deepSeek41PackedFp4KvEnabled());
   geometry.stateLayout = weights.layout.gdnStateLayout();
   std::vector<const ops::BlockMoeWeights *> moeBlocks;
   for (const DeepSeek41LayerWeights &layer : weights.layers) {

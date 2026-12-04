@@ -118,6 +118,7 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, cons
   requireBytes(parts, partBytes(heads, rows), "latent attention parts");
   const uint32_t split = splits(rows);
   const bool paged = static_cast<bool>(compressed.pageTable);
+  const bool fp4 = paged && compressed.packedFp4;
   const LatentAttentionParams params{rows, heads, keyStride, scale, split, window.ringSlots, compressed.kv};
   // Without a ring the step's latents stand in its binding, unread.
   const metal::MetalBuffer ring = window.ringSlots ? window.ring : window.step;
@@ -127,20 +128,31 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, cons
   // 在 Apple8/9、头数非 64 或显式设置 SPLASH_DS41_LATENT_MMA=1 时回退至原有 sgmatrix/标量路径。
   if (neuralAccelerator && heads == LATENT_ATTENTION_NAX_HEADS && !latentLegacyMmaEnabled()) {
     const bool useFp16Values = valuesFp16Enabled();
-    graph.add(paged ? "latent_attention_scores_nax_paged" : "latent_attention_scores_nax",
-              {std::move(q), window.step, keys, indices, counts, scores, ring}, params,
+    const char *scoresKernel =
+        fp4 ? "latent_attention_scores_nax_paged_fp4"
+            : (paged ? "latent_attention_scores_nax_paged" : "latent_attention_scores_nax");
+    const char *batchedScoresKernel =
+        fp4 ? "latent_attention_scores_nax_batched_paged_fp4"
+            : (paged ? "latent_attention_scores_nax_batched_paged" : "latent_attention_scores_nax_batched");
+    graph.add(scoresKernel, {std::move(q), window.step, keys, indices, counts, scores, ring}, params,
               {rows, (keyStride + LATENT_ATTENTION_NAX_SCORE_KEYS - 1) / LATENT_ATTENTION_NAX_SCORE_KEYS, 1},
               {LATENT_ATTENTION_NAX_SCORE_THREADS, 1, 1});
-    graph.alternate(paged ? "latent_attention_scores_nax_batched_paged" : "latent_attention_scores_nax_batched");
+    graph.alternate(batchedScoresKernel);
     graph.add(useFp16Values ? "latent_attention_softmax_f16" : "latent_attention_softmax",
               {scores, counts, std::move(sinks)}, params, {rows, heads, 1}, {32, 1, 1});
-    const char *valuesKernel = useFp16Values
-                                   ? (paged ? "latent_attention_values_nax_f16_paged" : "latent_attention_values_nax_f16")
-                                   : (paged ? "latent_attention_values_nax_paged" : "latent_attention_values_nax");
+    const char *valuesKernel =
+        useFp16Values
+            ? (fp4 ? "latent_attention_values_nax_f16_paged_fp4"
+                   : (paged ? "latent_attention_values_nax_f16_paged" : "latent_attention_values_nax_f16"))
+            : (fp4 ? "latent_attention_values_nax_paged_fp4"
+                   : (paged ? "latent_attention_values_nax_paged" : "latent_attention_values_nax"));
     const char *batchedValuesKernel =
-        useFp16Values ? (paged ? "latent_attention_values_nax_f16_batched_paged"
-                               : "latent_attention_values_nax_f16_batched")
-                      : (paged ? "latent_attention_values_nax_batched_paged" : "latent_attention_values_nax_batched");
+        useFp16Values
+            ? (fp4 ? "latent_attention_values_nax_f16_batched_paged_fp4"
+                   : (paged ? "latent_attention_values_nax_f16_batched_paged"
+                            : "latent_attention_values_nax_f16_batched"))
+            : (fp4 ? "latent_attention_values_nax_batched_paged_fp4"
+                   : (paged ? "latent_attention_values_nax_batched_paged" : "latent_attention_values_nax_batched"));
     graph.add(valuesKernel,
               {std::move(scores), window.step, keys, std::move(indices), std::move(counts), std::move(out), ring},
               params, {rows, LATENT_ATTENTION_DIM / LATENT_ATTENTION_NAX_VALUE_DIM, 1},
@@ -149,23 +161,27 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, cons
     return;
   }
   if (rows > LATENT_ATTENTION_MAX_SPLITS) {
-    graph.add(paged ? "latent_attention_scores_mma_paged" : "latent_attention_scores_mma",
+    graph.add(fp4 ? "latent_attention_scores_mma_paged_fp4"
+                  : (paged ? "latent_attention_scores_mma_paged" : "latent_attention_scores_mma"),
               {std::move(q), window.step, keys, indices, counts, scores, ring}, params,
               {rows, (keyStride + LATENT_ATTENTION_MMA_KEYS - 1) / LATENT_ATTENTION_MMA_KEYS, 1},
               {LATENT_ATTENTION_MMA_THREADS, 1, 1});
     graph.add("latent_attention_softmax", {scores, counts, std::move(sinks)}, params, {rows, heads, 1}, {32, 1, 1});
-    graph.add(paged ? "latent_attention_values_mma_paged" : "latent_attention_values_mma",
+    graph.add(fp4 ? "latent_attention_values_mma_paged_fp4"
+                  : (paged ? "latent_attention_values_mma_paged" : "latent_attention_values_mma"),
               {std::move(scores), window.step, keys, std::move(indices), std::move(counts), std::move(out), ring},
               params, {rows, LATENT_ATTENTION_DIM / LATENT_ATTENTION_MMA_VALUES, 1},
               {LATENT_ATTENTION_MMA_THREADS, 1, 1});
     return;
   }
-  graph.add(paged ? "latent_attention_scores_paged" : "latent_attention_scores",
+  graph.add(fp4 ? "latent_attention_scores_paged_fp4"
+                : (paged ? "latent_attention_scores_paged" : "latent_attention_scores"),
             {std::move(q), window.step, keys, indices, counts, scores, ring}, params,
             {rows, (keyStride + LATENT_ATTENTION_KEY_BLOCK - 1) / LATENT_ATTENTION_KEY_BLOCK, 1},
             {LATENT_ATTENTION_THREADS, 1, 1});
   graph.add("latent_attention_softmax", {scores, counts, std::move(sinks)}, params, {rows, heads, 1}, {32, 1, 1});
-  graph.add(paged ? "latent_attention_values_paged" : "latent_attention_values",
+  graph.add(fp4 ? "latent_attention_values_paged_fp4"
+                : (paged ? "latent_attention_values_paged" : "latent_attention_values"),
             {std::move(scores), window.step, keys, std::move(indices), std::move(counts), split > 1 ? parts : out,
              ring},
             params, {rows, (heads + LATENT_ATTENTION_HEAD_BLOCK - 1) / LATENT_ATTENTION_HEAD_BLOCK, split},
@@ -206,7 +222,9 @@ void LatentAttention::addBatched(metal::CommandGraph &graph, metal::MetalBuffer 
   const LatentAttentionParams base{rows, heads, keyStride, scale, 1u, lanes.ringSlots, lanes.kv};
   const LatentAttentionBatchedParams batched{base, lanes.laneRows, laneCount};
   const bool useFp16Values = valuesFp16Enabled();
-  graph.add(lanes.paged ? "latent_attention_scores_nax_batched_paged" : "latent_attention_scores_nax_batched",
+  const bool fp4 = lanes.paged && lanes.packedFp4;
+  graph.add(fp4 ? "latent_attention_scores_nax_batched_paged_fp4"
+                : (lanes.paged ? "latent_attention_scores_nax_batched_paged" : "latent_attention_scores_nax_batched"),
             {std::move(q), lanes.step, indices, counts, scores}, batched,
             {rows, (keyStride + LATENT_ATTENTION_NAX_SCORE_KEYS - 1) / LATENT_ATTENTION_NAX_SCORE_KEYS, 1},
             {LATENT_ATTENTION_NAX_SCORE_THREADS, 1, 1});
@@ -215,8 +233,11 @@ void LatentAttention::addBatched(metal::CommandGraph &graph, metal::MetalBuffer 
             {scores, counts, std::move(sinks)}, base, {rows, heads, 1}, {32, 1, 1});
   const char *valuesKernel =
       useFp16Values
-          ? (lanes.paged ? "latent_attention_values_nax_f16_batched_paged" : "latent_attention_values_nax_f16_batched")
-          : (lanes.paged ? "latent_attention_values_nax_batched_paged" : "latent_attention_values_nax_batched");
+          ? (fp4 ? "latent_attention_values_nax_f16_batched_paged_fp4"
+                 : (lanes.paged ? "latent_attention_values_nax_f16_batched_paged"
+                                : "latent_attention_values_nax_f16_batched"))
+          : (fp4 ? "latent_attention_values_nax_batched_paged_fp4"
+                 : (lanes.paged ? "latent_attention_values_nax_batched_paged" : "latent_attention_values_nax_batched"));
   graph.add(valuesKernel, {std::move(scores), lanes.step, std::move(indices), std::move(counts), std::move(out)},
             batched, {rows, LATENT_ATTENTION_DIM / LATENT_ATTENTION_NAX_VALUE_DIM, 1},
             {LATENT_ATTENTION_NAX_VALUE_THREADS, 1, 1});

@@ -1,5 +1,6 @@
 #include "metal/abi/LatentIndex.h"
 #include "metal/kernels/common/kv_extent.h"
+#include "metal/kernels/common/latent_fp4.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
@@ -56,13 +57,25 @@ LATENT_COMPRESS_ENTRY(latent_compress_f32, float)
 // position (g + 1) * ratio - 1, through the sequence's page table.
 struct PooledIndexKeys {
   using Source = device const bfloat *;
+  using Handle = device const bfloat *;
+  static Handle none() { return nullptr; }
   template <class Params>
-  static device const bfloat *at(Source keys, constant Params &, uint g) { return keys + ulong(g) * kDim; }
+  static Handle at(Source keys, constant Params &, uint g) { return keys + ulong(g) * kDim; }
+  static bfloat4 load4(Handle key, uint d) { return *reinterpret_cast<device const bfloat4 *>(key + d); }
+  static void load64(Handle key, threadgroup bfloat *dst, uint d_part) {
+#pragma unroll
+    for (uint i = 0u; i < 64u; i += 4u) {
+      *reinterpret_cast<threadgroup bfloat4 *>(dst + i) =
+          key ? *reinterpret_cast<device const bfloat4 *>(key + d_part + i) : bfloat4(bfloat(0.0f));
+    }
+  }
 };
 struct PagedIndexKeys {
   using Source = device const SplashKvPage *;
+  using Handle = device const bfloat *;
+  static Handle none() { return nullptr; }
   template <class Params>
-  static device const bfloat *at(Source pages, constant Params &p, uint g) {
+  static Handle at(Source pages, constant Params &p, uint g) {
     const uint position = (g + 1) * p.ratio - 1;
     const SplashKvPage entry = pages[position / SplashKvPageTokens];
     const uint page = splash_kv_page_index(entry);
@@ -70,6 +83,57 @@ struct PagedIndexKeys {
     const ulong values = ulong(p.kv.extent_pages) * SplashKvPageTokens * LATENT_STORE_WIDTH * sizeof(bfloat);
     return reinterpret_cast<device const bfloat *>(splash_kv_extent(entry, page) + p.kv.offset + values) +
            splash_kv_value_index<1, LATENT_STORE_WIDTH, true>(page, 0, position % SplashKvPageTokens, 0);
+  }
+  static bfloat4 load4(Handle key, uint d) { return *reinterpret_cast<device const bfloat4 *>(key + d); }
+  static void load64(Handle key, threadgroup bfloat *dst, uint d_part) {
+#pragma unroll
+    for (uint i = 0u; i < 64u; i += 4u) {
+      *reinterpret_cast<threadgroup bfloat4 *>(dst + i) =
+          key ? *reinterpret_cast<device const bfloat4 *>(key + d_part + i) : bfloat4(bfloat(0.0f));
+    }
+  }
+};
+// 无损打包 FP4 KV 页的索引键读取策略：从 V-slab[64..135] 读取 64B 半字节 + 8B bfloat 缩放（72B vs BF16 256B，3.56x 带宽缩减）。
+struct PagedFp4IndexKeys {
+  using Source = device const SplashKvPage *;
+  using Handle = device const uchar *;
+  static Handle none() { return nullptr; }
+  template <class Params>
+  static Handle at(Source pages, constant Params &p, uint g) {
+    const uint position = (g + 1u) * p.ratio - 1u;
+    const SplashKvPage entry = pages[position / SplashKvPageTokens];
+    const uint page = splash_kv_page_index(entry);
+    const ulong values = ulong(p.kv.extent_pages) * kLatentFp4PageDataBytes;
+    return splash_kv_extent(entry, page) + p.kv.offset + values +
+           ulong(page) * kLatentFp4PageDataBytes + ulong(position % SplashKvPageTokens) * kLatentFp4TokenBytes;
+  }
+  static bfloat4 load4(Handle v_ptr, uint d) {
+    const float scale = float(reinterpret_cast<device const bfloat *>(v_ptr + kLatentFp4IndexScalesOffset)[d >> 5]);
+    const uint byte_at = kLatentFp4IndexNibblesOffset + (d >> 1);
+    return latent_fp4_unpack4_bf16(v_ptr[byte_at], v_ptr[byte_at + 1u], scale);
+  }
+  static void load64(Handle v_ptr, threadgroup bfloat *dst, uint d_part) {
+    if (!v_ptr) {
+#pragma unroll
+      for (uint i = 0u; i < 64u; i += 4u) *reinterpret_cast<threadgroup bfloat4 *>(dst + i) = bfloat4(bfloat(0.0f));
+      return;
+    }
+    const uint blk0 = d_part >> 5;
+    const bfloat2 sc = *reinterpret_cast<device const bfloat2 *>(
+        v_ptr + kLatentFp4IndexScalesOffset + blk0 * sizeof(bfloat));
+    const float s0 = float(sc.x), s1 = float(sc.y);
+    device const uint *nib_words =
+        reinterpret_cast<device const uint *>(v_ptr + kLatentFp4IndexNibblesOffset + (d_part >> 1));
+    const uint4 w0 = *reinterpret_cast<device const uint4 *>(nib_words);
+    const uint4 w1 = *reinterpret_cast<device const uint4 *>(nib_words + 4u);
+    latent_fp4_unpack8_to_tg_bf16(w0.x, s0, dst + 0u);
+    latent_fp4_unpack8_to_tg_bf16(w0.y, s0, dst + 8u);
+    latent_fp4_unpack8_to_tg_bf16(w0.z, s0, dst + 16u);
+    latent_fp4_unpack8_to_tg_bf16(w0.w, s0, dst + 24u);
+    latent_fp4_unpack8_to_tg_bf16(w1.x, s1, dst + 32u);
+    latent_fp4_unpack8_to_tg_bf16(w1.y, s1, dst + 40u);
+    latent_fp4_unpack8_to_tg_bf16(w1.z, s1, dst + 48u);
+    latent_fp4_unpack8_to_tg_bf16(w1.w, s1, dst + 56u);
   }
 };
 
@@ -88,11 +152,11 @@ inline void latent_index_row_scores(device const bfloat *q, device const float *
   const uint reachable = min(p.groups, (positions[row] + 1) / p.ratio);
   float score = -numeric_limits<float>::infinity();
   if (g < reachable) {
-    device const bfloat *key = Keys::at(keys, p, g);
+    typename Keys::Handle key = Keys::at(keys, p, g);
     float dots[kMaxHeads];
     for (uint h = 0; h < kMaxHeads; ++h) dots[h] = 0.0f;
     for (uint d = 0; d < kDim; d += 4) {
-      const float4 k = float4(*reinterpret_cast<device const bfloat4 *>(key + d));
+      const float4 k = float4(Keys::load4(key, d));
       for (uint h = 0; h < kMaxHeads; ++h)
         if (h < p.heads) dots[h] += dot(*reinterpret_cast<threadgroup const float4 *>(row_q + h * kDim + d), k);
     }
@@ -120,6 +184,21 @@ kernel void latent_index_scores_paged(device const bfloat *q [[buffer(0)]], devi
   threadgroup float row_q[kMaxHeads * kDim];
   threadgroup float row_weights[kMaxHeads];
   latent_index_row_scores<PagedIndexKeys>(q, weights, pages, positions, scores, p, group, tid, row_q, row_weights);
+}
+// 功能：无损 FP4 分页 KV 标量索引器打分入口。
+// 参数：q/weights/pages/positions/scores/p/group/tid 同 latent_index_scores_paged。
+// 返回值：无。
+kernel void latent_index_scores_paged_fp4(device const bfloat *q [[buffer(0)]],
+                                          device const float *weights [[buffer(1)]],
+                                          device const SplashKvPage *pages [[buffer(2)]],
+                                          device const uint *positions [[buffer(3)]],
+                                          device float *scores [[buffer(4)]],
+                                          constant LatentIndexParams &p [[buffer(5)]],
+                                          uint2 group [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float row_q[kMaxHeads * kDim];
+  threadgroup float row_weights[kMaxHeads];
+  latent_index_row_scores<PagedFp4IndexKeys>(q, weights, pages, positions, scores, p, group, tid, row_q, row_weights);
 }
 
 // Metal 4 NAX 索引器线程组共享内存（约 24.1 KiB）：64×128 BF16 键缓存（16 KiB）+ 32×64 FP32 临时点积（8 KiB）+ 32 头权重（128 B）。
@@ -162,16 +241,12 @@ inline void latent_index_scores_nax_body(device bfloat *q, device const float *w
     return;
   }
 
-  // 128 线程协作一次性加载 64×128 BF16 键瓦片（2 线程/组，每线程 16 个 bfloat4），复用于全部 row_end-row0 行查询。
+  // 128 线程协作一次性加载 64×128 BF16 键瓦片（2 线程/组，每线程 64 维；FP4 路径直接流式解压 72B/键），复用于全部行查询。
   const uint key_idx = tid / 2u;
   const uint d_part = (tid % 2u) * 64u;
   const uint g_abs = first_g + key_idx;
-  device const bfloat *key_ptr = g_abs < max_reachable ? Keys::at(keys, p, g_abs) : nullptr;
-#pragma unroll
-  for (uint i = 0u; i < 64u; i += 4u) {
-    *reinterpret_cast<threadgroup bfloat4 *>(scratch.keys + key_idx * kDim + d_part + i) =
-        key_ptr ? *reinterpret_cast<device const bfloat4 *>(key_ptr + d_part + i) : bfloat4(bfloat(0.0f));
-  }
+  typename Keys::Handle key_ptr = g_abs < max_reachable ? Keys::at(keys, p, g_abs) : Keys::none();
+  Keys::load64(key_ptr, scratch.keys + key_idx * kDim + d_part, d_part);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> kt(
@@ -241,6 +316,20 @@ kernel void latent_index_scores_nax_paged(device bfloat *q [[buffer(0)]], device
   latent_index_scores_nax_body<PagedIndexKeys>(q, weights, pages, positions, scores, p, group, tid, scratch);
 }
 
+// 功能：Metal 4 NAX 无损 FP4 分页 KV 键索引器打分入口。
+// 参数：q/weights/pages/positions/scores/p/group/tid 见 latent_index_scores_nax_body。
+// 返回值：无。
+kernel void latent_index_scores_nax_paged_fp4(device bfloat *q [[buffer(0)]], device const float *weights [[buffer(1)]],
+                                              device const SplashKvPage *pages [[buffer(2)]],
+                                              device const uint *positions [[buffer(3)]],
+                                              device float *scores [[buffer(4)]],
+                                              constant LatentIndexParams &p [[buffer(5)]],
+                                              uint2 group [[threadgroup_position_in_grid]],
+                                              uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup LatentIndexNaxScratch scratch;
+  latent_index_scores_nax_body<PagedFp4IndexKeys>(q, weights, pages, positions, scores, p, group, tid, scratch);
+}
+
 // 候选块直算 NAX 共享内存：在基础 24.1 KiB 暂存区上增加 64 字节有效标志位，避免无效/越界槽位参与加权写入。
 struct LatentIndexKeptNaxScratch {
   alignas(16) bfloat keys[LATENT_INDEX_NAX_GROUPS * LATENT_INDEX_DIM];
@@ -291,12 +380,8 @@ inline void latent_index_scores_kept_nax_body(device bfloat *q, device const flo
   if ((tid & 1u) == 0u) scratch.valid[key_idx] = is_valid ? uchar(1u) : uchar(0u);
   if (tid < kNaxHeads) scratch.weights[tid] = weights[ulong(row) * kNaxHeads + tid] * p.weight_scale;
 
-  device const bfloat *key_ptr = is_valid ? Keys::at(keys, p, g_abs) : nullptr;
-#pragma unroll
-  for (uint i = 0u; i < 64u; i += 4u) {
-    *reinterpret_cast<threadgroup bfloat4 *>(scratch.keys + key_idx * kDim + d_part + i) =
-        key_ptr ? *reinterpret_cast<device const bfloat4 *>(key_ptr + d_part + i) : bfloat4(bfloat(0.0f));
-  }
+  typename Keys::Handle key_ptr = is_valid ? Keys::at(keys, p, g_abs) : Keys::none();
+  Keys::load64(key_ptr, scratch.keys + key_idx * kDim + d_part, d_part);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> kt(
@@ -357,6 +442,23 @@ kernel void latent_index_scores_kept_nax_paged(device bfloat *q [[buffer(0)]], d
   latent_index_scores_kept_nax_body<PagedIndexKeys>(q, weights, pages, positions, kept, scores, p, group, tid, scratch);
 }
 
+// 功能：Metal 4 NAX 无损 FP4 分页 KV 键候选块直算打分入口。
+// 参数：q/weights/pages/positions/kept/scores/p/group/tid 见 latent_index_scores_kept_nax_body。
+// 返回值：无。
+kernel void latent_index_scores_kept_nax_paged_fp4(device bfloat *q [[buffer(0)]],
+                                                   device const float *weights [[buffer(1)]],
+                                                   device const SplashKvPage *pages [[buffer(2)]],
+                                                   device const uint *positions [[buffer(3)]],
+                                                   device const uint *kept [[buffer(4)]],
+                                                   device float *scores [[buffer(5)]],
+                                                   constant LatentIndexKeptParams &p [[buffer(6)]],
+                                                   uint2 group [[threadgroup_position_in_grid]],
+                                                   uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup LatentIndexKeptNaxScratch scratch;
+  latent_index_scores_kept_nax_body<PagedFp4IndexKeys>(q, weights, pages, positions, kept, scores, p, group, tid,
+                                                       scratch);
+}
+
 // 功能：将候选块紧凑空间 top-K 选中下标原地映射回全局压缩组号（保持升序与平局顺序严格一致）。
 // 参数：selected 原地输入/输出 [rows][out_stride]；kept 候选块列表 [rows][kept_stride]；p 映射参数；group/tid 线程坐标。
 // 返回值：无。
@@ -395,6 +497,86 @@ kernel void latent_index_store(device const bfloat *latents [[buffer(0)]], devic
     *reinterpret_cast<device bfloat4 *>(key + d) =
         *reinterpret_cast<device const bfloat4 *>(latents + ulong(i) * LATENT_STORE_WIDTH + d);
   if (tid < kDim) value[tid] = index_keys[ulong(i) * kDim + tid];
+}
+
+// 功能：将已 FP4 舍入的 BF16 压缩隐向量（512 维，每 16 维 E4M3 缩放）与索引键（128 维，每 32 维 2 的幂缩放）
+//      无损打包写入 64 KiB FP4 KV 页（单 token 占 K-slab 256B + V-slab 256B），含亚正规底界逐比特校验。
+// 参数：latents 压缩隐向量 [groups][512]；index_keys 索引键 [groups][128]；pages 页表；p 写入参数；i/tid/lane/sg 线程坐标。
+// 返回值：无。
+kernel void latent_index_store_fp4(device const bfloat *latents [[buffer(0)]],
+                                   device const bfloat *index_keys [[buffer(1)]],
+                                   device const SplashKvPage *pages [[buffer(2)]],
+                                   constant LatentStoreParams &p [[buffer(3)]],
+                                   uint i [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+  if (i >= p.groups || tid >= 128u) return;
+  const uint position = (p.first + i + 1u) * p.ratio - 1u;
+  const SplashKvPage entry = pages[position / SplashKvPageTokens];
+  const uint page = splash_kv_page_index(entry), token = position % SplashKvPageTokens;
+  device uchar *region = splash_kv_extent(entry, page) + p.kv.offset;
+  const ulong values_off = ulong(p.kv.extent_pages) * kLatentFp4PageDataBytes;
+  const ulong tok_off = ulong(page) * kLatentFp4PageDataBytes + ulong(token) * kLatentFp4TokenBytes;
+  device uchar *k_dst = region + tok_off;
+  device uchar *v_dst = region + values_off + tok_off;
+
+  // 1) 压缩隐向量（512 维 = 32 块 × 16 维）：每 4 线程在同 simdgroup 内协作规约 16 维块。
+  const uint blk = tid >> 2;
+  const uint sub = tid & 3u;
+  const uint d = tid * 4u;
+  const bfloat4 xb = *reinterpret_cast<device const bfloat4 *>(latents + ulong(i) * LATENT_STORE_WIDTH + d);
+  const float4 xf = float4(xb);
+  float amax = max(max(fabs(xf.x), fabs(xf.y)), max(fabs(xf.z), fabs(xf.w)));
+  amax = max(amax, simd_shuffle_xor(amax, 1u));
+  amax = max(amax, simd_shuffle_xor(amax, 2u));
+  float s = 0.0f;
+  if (amax > 0.0f) {
+    s = (amax <= 6.0f * 0x1p-9f) ? 0x1p-9f : precise::divide(amax, 6.0f);
+    // 亚正规 E4M3 阶梯（s_orig ∈ {2,3}*2^-9）可能出现 q_max=4.0：逐比特校验 16 维全块，必要时退回 amax/4。
+    if (amax <= 12.0f * 0x1p-9f) {
+      const float s_try = float(bfloat(s));
+      bool ok = true;
+      for (uint j = 0u; j < 4u; ++j) {
+        const uchar c = latent_fp4_encode(precise::divide(xf[j], s_try));
+        if (as_type<ushort>(bfloat(kLatentFp4Lut[c] * s_try)) != as_type<ushort>(xb[j])) ok = false;
+      }
+      uint bad = ok ? 0u : 1u;
+      bad |= simd_shuffle_xor(bad, 1u);
+      bad |= simd_shuffle_xor(bad, 2u);
+      if (bad != 0u) s = amax * 0.25f;
+    }
+  }
+  const bfloat s_bf = bfloat(s);
+  const float s_val = float(s_bf);
+  const uchar c0 = latent_fp4_encode(s_val > 0.0f ? precise::divide(xf.x, s_val) : xf.x);
+  const uchar c1 = latent_fp4_encode(s_val > 0.0f ? precise::divide(xf.y, s_val) : xf.y);
+  const uchar c2 = latent_fp4_encode(s_val > 0.0f ? precise::divide(xf.z, s_val) : xf.z);
+  const uchar c3 = latent_fp4_encode(s_val > 0.0f ? precise::divide(xf.w, s_val) : xf.w);
+  k_dst[tid * 2u + 0u] = uchar(c0 | (c1 << 4));
+  k_dst[tid * 2u + 1u] = uchar(c2 | (c3 << 4));
+  if (sub == 0u) reinterpret_cast<device bfloat *>(v_dst + kLatentFp4LatentScalesOffset)[blk] = s_bf;
+
+  // 2) 索引键（128 维 = 4 块 × 32 维）：每 simdgroup 对应 1 个 32 维块，恢复精确 2 的幂缩放因子。
+  const bfloat ib = index_keys[ulong(i) * kDim + tid];
+  const float iv = float(ib);
+  const float iamax = simd_max(fabs(iv));
+  float is = 0.0f;
+  if (iamax > 0.0f) {
+    if (iamax <= 6.0f * 0x1p-126f) {
+      is = 0x1p-126f;
+    } else if ((as_type<uint>(iamax) & 0x7FFFFFu) == 0u) {
+      is = iamax * 0.25f;
+    } else {
+      is = precise::divide(iamax, 6.0f);
+    }
+  }
+  const bfloat is_bf = bfloat(is);
+  const float is_val = float(is_bf);
+  const uchar ic = latent_fp4_encode(is_val > 0.0f ? precise::divide(iv, is_val) : iv);
+  const uchar ic_hi = simd_shuffle_xor(ic, 1u);
+  if ((lane & 1u) == 0u) v_dst[kLatentFp4IndexNibblesOffset + (tid >> 1)] = uchar(ic | (ic_hi << 4));
+  if (lane == 0u) reinterpret_cast<device bfloat *>(v_dst + kLatentFp4IndexScalesOffset)[sg] = is_bf;
 }
 
 // A score's key in the order of the scores: its bits, the sign flipped for a

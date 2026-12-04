@@ -1071,7 +1071,7 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
       [&](const auto &layout) {
         result.capabilities = {layout.vocabularySize,
                                layout.nativeContextTokens, sparseKvShape(layout), vision.patchSize};
-        result.targetKvLayout = layout.kvLayout();
+        result.targetKvLayout = layout.kvLayout(deepSeek41PackedFp4KvEnabled());
         result.stateLayout = {layout.gdnStateLayout(), draft.stateLayout()};
       },
       target);
@@ -1110,7 +1110,7 @@ bool ModelDescriptor::valid() const noexcept {
                (!capabilities.sparseKv || capabilities.sparseKv->blockTokens == SPLASH_ATTENTION_BLOCK_TOKENS) &&
                vision.tower == layout.visionTower && vision.outputHiddenSize == layout.hiddenSize &&
                capabilities.imagePatchPixels == vision.patchSize && draftFits &&
-               layout.kvLayout() == targetKvLayout &&
+               layout.kvLayout(deepSeek41PackedFp4KvEnabled()) == targetKvLayout &&
                layout.gdnStateLayout() == stateLayout.target;
       },
       target);

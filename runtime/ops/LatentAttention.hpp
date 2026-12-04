@@ -32,6 +32,7 @@ struct LatentAttention final {
     metal::MetalBuffer pool;
     metal::MetalBuffer pageTable;
     SplashKvLayer kv{};
+    bool packedFp4 = false;
   };
   // out = fp32 [rows][heads][LATENT_ATTENTION_DIM]: each head of q (bf16
   // [rows][heads][LATENT_ATTENTION_DIM]) over its row's keys, the first
@@ -62,6 +63,7 @@ struct LatentAttention final {
     uint32_t ringSlots = 0;
     uint32_t laneRows = 0;
     bool paged = false;
+    bool packedFp4 = false;
     SplashKvLayer kv{};
   };
   // 功能：将多道解码步的隐注意力合并为单次 Metal 4 NAX 分数/Softmax/值加权派发，消除串行小网格调度与核闲置。

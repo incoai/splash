@@ -14,9 +14,21 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string_view>
 
 namespace splash::model {
+
+// 功能：检查 DeepSeek-V4.1 是否启用无损压缩 FP4 KV 页存储（64 KiB/页，较 BF16 省 4× 显存并减少 3.2×–3.56× 带宽；
+//      默认开启，设 SPLASH_DS41_KV_FP4_PACKED=0/off/false 可退回 256 KiB BF16 页用于对照）。
+// 参数：无。
+// 返回值：启用返回 true，显式关闭返回 false。
+[[nodiscard]] inline bool deepSeek41PackedFp4KvEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_KV_FP4_PACKED");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
+}
 
 enum class QwenFfnKind : uint8_t { Dense, SparseMoe };
 
@@ -408,12 +420,14 @@ struct QwenHybridLayout : QwenTargetDimensions {
   // group's latent as the key of the place of the position that completes
   // it, its index key in that place's value, token-major, in BF16, which
   // holds their FP4 values exactly (fixedKvFormat).
-  [[nodiscard]] constexpr kv::Layout kvLayout() const noexcept {
+  // DeepSeek-V4.1 压缩组默认以无损打包 FP4（Format::Fp4Packed，64 KiB/页）存储；
+  // 设 packedFp4=false（SPLASH_DS41_KV_FP4_PACKED=0）可退回 256 KiB BF16 页对照。
+  [[nodiscard]] constexpr kv::Layout kvLayout(bool packedFp4 = true) const noexcept {
     if (deepseek.present())
       return {.attentionLayers = deepseekKvSources(),
               .kvHeads = 1,
               .headDimension = attentionHeadDimension,
-              .format = kv::Format::BFloat16,
+              .format = packedFp4 ? kv::Format::Fp4Packed : kv::Format::BFloat16,
               .valuesTokenMajor = true};
     const kv::Reads reads = hasIndexer() ? kv::Reads::SelectedBlocks : kv::Reads::EveryPage;
     return {.attentionLayers = attentionLayerCount(),

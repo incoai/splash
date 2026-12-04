@@ -16,16 +16,17 @@ namespace splash::kv {
 
 // Selected once for a runtime and its entire page pool. Weight storage is
 // independent of the KV format; requests never change it while serving.
-enum class Format : uint32_t { Int8 = 1, BFloat16 = 2 };
+enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Fp4Packed = 3 };
 
 [[nodiscard]] constexpr bool validFormat(Format format) noexcept {
-  return format == Format::Int8 || format == Format::BFloat16;
+  return format == Format::Int8 || format == Format::BFloat16 || format == Format::Fp4Packed;
 }
 
 [[nodiscard]] constexpr std::string_view formatName(Format format) noexcept {
   switch (format) {
   case Format::Int8: return "int8";
   case Format::BFloat16: return "bf16";
+  case Format::Fp4Packed: return "fp4";
   }
   return "invalid";
 }
@@ -37,6 +38,8 @@ enum class Format : uint32_t { Int8 = 1, BFloat16 = 2 };
                             : "q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major";
   case Format::BFloat16:
     return valuesTokenMajor ? "bf16_k_token_major_v_token_major" : "bf16_k_token_major_v_dimension_major";
+  case Format::Fp4Packed:
+    return "fp4_e2m1_bf16_scale_k_token_major_v_token_major";
   }
   return "invalid";
 }
@@ -197,6 +200,7 @@ struct Layout final {
   // block's one page, so a windowed layout has none.
   [[nodiscard]] constexpr bool valid() const noexcept {
     return attentionLayers && kvHeads && headDimension && validFormat(format) &&
+           (format != Format::Fp4Packed || (headDimension % 2 == 0 && valuesTokenMajor)) &&
            !windowTokens == !windowedLayers &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
@@ -265,6 +269,7 @@ struct Layout final {
   }
   // Keys and values share one data and one scale geometry per layer page.
   [[nodiscard]] constexpr uint64_t dataBytesPerLayerPage() const noexcept {
+    if (format == Format::Fp4Packed) return elementsPerLayerPage() / 2;
     return elementsPerLayerPage() * (format == Format::Int8 ? 1 : 2);
   }
   [[nodiscard]] constexpr uint64_t scaleBytesPerLayerPage() const noexcept {
@@ -306,10 +311,10 @@ struct Layout final {
   // needs only 1 or 2 pages, or 32 with a 128-wide index. This is
   // allocation geometry only; prefix matching remains Page32 in both cases.
   [[nodiscard]] constexpr uint32_t extentAlignmentPages() const noexcept {
-    uint64_t pages = format == Format::BFloat16
-                         ? detail::pagesForAlignedRegion(dataBytesPerLayerPage())
-                         : detail::lcm(detail::pagesForAlignedRegion(dataBytesPerLayerPage()),
-                                       detail::pagesForAlignedRegion(scaleBytesPerLayerPage()));
+    uint64_t pages = format == Format::Int8
+                         ? detail::lcm(detail::pagesForAlignedRegion(dataBytesPerLayerPage()),
+                                       detail::pagesForAlignedRegion(scaleBytesPerLayerPage()))
+                         : detail::pagesForAlignedRegion(dataBytesPerLayerPage());
     if (indexDimension)
       pages = detail::lcm(pages, detail::pagesForAlignedRegion(indexBytesPerLayerPage()));
     return static_cast<uint32_t>(pages);

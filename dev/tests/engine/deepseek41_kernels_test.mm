@@ -1384,6 +1384,230 @@ void pagedLatentTest(MetalBackend &backend, uint32_t rows) {
                  "as it was");
 }
 
+// 功能：端到端校验 DeepSeek-V4.1 无损压缩 FP4 KV 页（单页 4 倍缩小）在真实 LatentRotation(Fp4E4m3Scale/Fp4Pow2Scale) 输出
+//      （含全零、亚正规底界 2^-9 / 2^-126 与多尺度正常块）上的写入、索引器打分（标量/NAX/候选块）与隐注意力（标量/MMA/NAX/FP16/多道合并）
+//      与原 BF16 池化路径完全逐比特一致。
+// 参数：backend 已初始化的 Metal 后端；rows 测试行数（5 覆写标量/解码路径，24 覆盖 MMA/预填充路径）。
+// 返回值：无（误差或越界记入全局 failures）。
+void pagedFp4LatentTest(MetalBackend &backend, uint32_t rows) {
+  constexpr uint32_t committed = 301, ratio = 2;
+  const uint32_t end = committed + rows, groups = end / ratio;
+  constexpr uint32_t pageTokens = SPLASH_TARGET_KV_BLOCK_TOKENS;
+  const uint32_t pages = (end + pageTokens - 1) / pageTokens;
+  constexpr uint32_t indexHeads = 32, indexDim = LATENT_INDEX_DIM, topK = 100, keyStride = kWindow + topK;
+  const kv::Layout fp4Layout{.attentionLayers = 2,
+                             .kvHeads = 1,
+                             .headDimension = kLatent,
+                             .format = kv::Format::Fp4Packed,
+                             .valuesTokenMajor = true};
+  const kv::Layout bf16Layout{.attentionLayers = 2,
+                              .kvHeads = 1,
+                              .headDimension = kLatent,
+                              .format = kv::Format::BFloat16,
+                              .valuesTokenMajor = true};
+  check(fp4Layout.valid() && fp4Layout.bytesPerModelPage() * 4 == bf16Layout.bytesPerModelPage() &&
+            fp4Layout.extentAlignmentPages() == 8,
+        "fp4 packed layout: 4x smaller page (" + std::to_string(fp4Layout.bytesPerModelPage()) + "B) and 8-page alignment");
+  const auto spread = test::HostKvExtents::spread(pages);
+  const test::HostKvExtents extents(backend, fp4Layout, spread.extentPages, spread.extents);
+  const std::vector<uint32_t> ids = test::HostKvExtents::mixedPages(spread, pages, 11);
+  MetalBuffer table = scratch(backend, uint64_t{pages} * sizeof(SplashKvPage));
+  extents.writeTable(ids, table);
+  const ops::LatentIndex::PagedKeys paged{table, extents.layer(1), true};
+
+  // 通过真实 LatentRotation 构造带 Fp4E4m3Scale / Fp4Pow2Scale 舍入的压缩隐向量与索引键，并注入边界应力组。
+  std::mt19937 rng(91 + rows);
+  std::vector<float> rawLatents(size_t(groups) * kLatent), rawIndexKeys(size_t(groups) * indexDim);
+  for (uint32_t g = 0; g < groups; ++g) {
+    float scale = 1.0f;
+    if (g == 0) scale = 0.0f;                              // 全零块
+    else if (g == 1) scale = 0.5f * 6.0f * 0x1p-9f;        // E4M3 亚正规底界内
+    else if (g == 2) scale = 1.55f * 6.0f * 0x1p-9f;       // E4M3 亚正规 1->2 跳变（触发 q_max=4.0 校验）
+    else if (g == 3) scale = 2.55f * 6.0f * 0x1p-9f;       // E4M3 亚正规 2->3 跳变
+    else if (g == 4) scale = 1e-37f;                       // Pow2 极小底界
+    else scale = std::ldexp(1.0f, int(g % 9) - 4);         // 多尺度正常块
+    std::normal_distribution<float> dist(0.0f, scale);
+    for (uint32_t d = 0; d < kLatent; ++d) rawLatents[size_t(g) * kLatent + d] = scale == 0.0f ? 0.0f : dist(rng);
+    for (uint32_t d = 0; d < indexDim; ++d) rawIndexKeys[size_t(g) * indexDim + d] = scale == 0.0f ? 0.0f : dist(rng);
+  }
+  std::vector<uint32_t> groupPos(groups);
+  for (uint32_t g = 0; g < groups; ++g) groupPos[g] = g * ratio;
+  const std::vector<float> unitNorm512(kLatent, 1.0f), unitNorm128(indexDim, 1.0f), freqs = ropeFrequencies(true);
+  MetalBuffer rawLatentBuf = upload(backend, rawLatents), rawIndexBuf = upload(backend, rawIndexKeys),
+              norm512Buf = upload(backend, unitNorm512), norm128Buf = upload(backend, unitNorm128),
+              freqBuf = upload(backend, freqs), groupPosBuf = upload(backend, groupPos);
+  MetalBuffer latentBuffer = scratch(backend, uint64_t{groups} * kLatent * sizeof(uint16_t));
+  MetalBuffer indexKeyBuffer = scratch(backend, uint64_t{groups} * indexDim * sizeof(uint16_t));
+  {
+    CommandGraph graph;
+    ops::LatentRotation::add(graph, rawLatentBuf, true, norm512Buf, freqBuf, groupPosBuf, latentBuffer,
+                             {1, kLatent, 32, false, ops::LatentRounding::Fp4E4m3Scale, false, 0.0f}, groups);
+    ops::LatentRotation::add(graph, rawIndexBuf, true, norm128Buf, freqBuf, groupPosBuf, indexKeyBuffer,
+                             {1, indexDim, 32, false, ops::LatentRounding::Fp4Pow2Scale, false, 0.0f}, groups);
+    constexpr uint32_t before = committed / ratio;
+    ops::LatentIndex::addStore(graph, latentBuffer, indexKeyBuffer, paged, 0, before, ratio);
+    ops::LatentIndex::addStore(
+        graph, backend.view(latentBuffer, uint64_t{before} * kLatent * 2, uint64_t{groups - before} * kLatent * 2),
+        backend.view(indexKeyBuffer, uint64_t{before} * indexDim * 2, uint64_t{groups - before} * indexDim * 2), paged,
+        before, groups - before, ratio);
+    run(backend, graph);
+  }
+  // 校验第 0 层区域完全保持全零，未越界写入。
+  bool layer0Clean = true;
+  for (uint32_t p = 0; p < pages; ++p) {
+    const uint8_t *k0 = extents.slab<uint8_t>(0, SPLASH_KV_KEYS, ids[p]);
+    const uint8_t *v0 = extents.slab<uint8_t>(0, SPLASH_KV_VALUES, ids[p]);
+    for (uint32_t b = 0; b < fp4Layout.dataBytesPerLayerPage(); ++b)
+      layer0Clean = layer0Clean && k0[b] == 0 && v0[b] == 0;
+  }
+  const std::string at = "paged fp4, " + std::to_string(rows) + " rows: ";
+  check(layer0Clean, at + "unused layer 0 stays all zero");
+
+  const auto bf16Randoms = [&](size_t n, float scale) {
+    std::vector<uint16_t> out(n);
+    for (uint16_t &v : out) v = bf16(std::normal_distribution<float>(0.0f, scale)(rng));
+    return out;
+  };
+  std::vector<uint32_t> positions(rows);
+  std::iota(positions.begin(), positions.end(), committed);
+  MetalBuffer positionBuffer = upload(backend, positions);
+  {
+    const std::vector<uint16_t> q = bf16Randoms(size_t(rows) * indexHeads * indexDim, 1.0f);
+    const std::vector<float> weights = randoms(rng, size_t(rows) * indexHeads, 1.0f);
+    MetalBuffer qBuffer = upload(backend, q), weightBuffer = upload(backend, weights);
+    MetalBuffer fromPages = scratch(backend, uint64_t{rows} * groups * 4),
+                fromPool = scratch(backend, uint64_t{rows} * groups * 4);
+    CommandGraph graph;
+    ops::LatentIndex::addScores(graph, qBuffer, weightBuffer, paged, positionBuffer, fromPages, indexHeads, groups,
+                                groups, ratio, 1.0f / 64, rows, false);
+    ops::LatentIndex::addScores(graph, qBuffer, weightBuffer, indexKeyBuffer, positionBuffer, fromPool, indexHeads,
+                                groups, groups, ratio, 1.0f / 64, rows, false);
+    run(backend, graph);
+    check(std::memcmp(fromPages.contents(), fromPool.contents(), uint64_t{rows} * groups * 4) == 0,
+          at + "scalar indexer scores bitwise identical to BF16 pool");
+    if (backend.capabilities().appleGpuFamily >= 10) {
+      CommandGraph naxGraph;
+      ops::LatentIndex::addScores(naxGraph, qBuffer, weightBuffer, paged, positionBuffer, fromPages, indexHeads, groups,
+                                  groups, ratio, 1.0f / 64, rows, true);
+      ops::LatentIndex::addScores(naxGraph, qBuffer, weightBuffer, indexKeyBuffer, positionBuffer, fromPool, indexHeads,
+                                  groups, groups, ratio, 1.0f / 64, rows, true);
+      run(backend, naxGraph);
+      check(std::memcmp(fromPages.contents(), fromPool.contents(), uint64_t{rows} * groups * 4) == 0,
+            at + "NAX indexer scores bitwise identical to BF16 pool");
+
+      constexpr uint32_t kBlock = 8, kKeptStride = 12, kScoreStride = kBlock * kKeptStride;
+      std::vector<uint32_t> kept(size_t(rows) * kKeptStride, LATENT_INDEX_NONE);
+      for (uint32_t r = 0; r < rows; ++r) {
+        const uint32_t maxBlk = (std::min(groups, (positions[r] + 1) / ratio) + kBlock - 1) / kBlock;
+        for (uint32_t j = 0; j < std::min(kKeptStride, maxBlk); ++j) kept[size_t(r) * kKeptStride + j] = j;
+      }
+      MetalBuffer keptBuf = upload(backend, kept);
+      MetalBuffer keptPages = scratch(backend, uint64_t{rows} * kScoreStride * 4),
+                  keptPool = scratch(backend, uint64_t{rows} * kScoreStride * 4);
+      CommandGraph keptGraph;
+      ops::LatentIndex::addScoresKept(keptGraph, qBuffer, weightBuffer, paged, positionBuffer, keptBuf, keptPages,
+                                      indexHeads, groups, kKeptStride, kBlock, kScoreStride, ratio, 1.0f / 64, rows);
+      ops::LatentIndex::addScoresKept(keptGraph, qBuffer, weightBuffer, indexKeyBuffer, positionBuffer, keptBuf,
+                                      keptPool, indexHeads, groups, kKeptStride, kBlock, kScoreStride, ratio, 1.0f / 64,
+                                      rows);
+      run(backend, keptGraph);
+      check(std::memcmp(keptPages.contents(), keptPool.contents(), uint64_t{rows} * kScoreStride * 4) == 0,
+            at + "NAX kept-block indexer scores bitwise identical to BF16 pool");
+    }
+  }
+
+  // 隐注意力逐比特校验：覆盖标量/MMA、NAX 双 BF16、NAX 单遍 FP16 及多道合并路径。
+  std::vector<uint32_t> selected(size_t(rows) * topK, LATENT_INDEX_NONE);
+  for (uint32_t r = 0; r < rows; ++r) {
+    const uint32_t reachable = (committed + r + 1) / ratio, count = std::min(reachable, topK);
+    for (uint32_t i = 0; i < count; ++i) selected[size_t(r) * topK + i] = i;
+  }
+  MetalBuffer selectedBuffer = upload(backend, selected), indices = scratch(backend, uint64_t{rows} * keyStride * 4),
+              counts = scratch(backend, rows * 4);
+  {
+    CommandGraph graph;
+    ops::LatentAttention::addKeys(graph, positionBuffer, selectedBuffer, indices, counts,
+                                  {kWindow, kWindow, committed, ratio}, topK, keyStride, rows);
+    run(backend, graph);
+  }
+  const std::vector<uint16_t> latents = download<uint16_t>(latentBuffer, size_t(groups) * kLatent);
+  const std::vector<uint16_t> ring = bf16Randoms(size_t(kWindow) * kLatent, 1.0f),
+                              step = bf16Randoms(size_t(rows) * kLatent, 1.0f),
+                              q = bf16Randoms(size_t(rows) * kHeads * kLatent, 1.0f);
+  std::vector<uint16_t> window(ring), pool(size_t(end) * kLatent, 0);
+  window.insert(window.end(), step.begin(), step.end());
+  for (uint32_t g = 0; g < groups; ++g)
+    std::copy_n(latents.begin() + size_t(g) * kLatent, kLatent, pool.begin() + size_t((g + 1) * ratio - 1) * kLatent);
+  const std::vector<float> sinks = randoms(rng, kHeads, 2.0f);
+  MetalBuffer ringBuffer = upload(backend, ring), stepBuffer = upload(backend, step), qBuffer = upload(backend, q),
+              windowBuffer = upload(backend, window), poolBuffer = upload(backend, pool),
+              sinkBuffer = upload(backend, sinks);
+  const uint64_t outBytes = uint64_t{rows} * kHeads * kLatent * 4;
+  const float scale = 1.0f / std::sqrt(float(kLatent));
+  const uint64_t partBytes = ops::LatentAttention::partBytes(kHeads, rows);
+  const auto runAttnCompare = [&](bool nax, bool fp16, const std::string &label) {
+    setenv("SPLASH_DS41_LATENT_VALUES_FP16", fp16 ? "1" : "0", 1);
+    MetalBuffer fromPages = scratch(backend, outBytes), fromPools = scratch(backend, outBytes);
+    CommandGraph graph;
+    ops::LatentAttention::add(graph, qBuffer, {stepBuffer, ringBuffer, kWindow}, {{}, table, extents.layer(1), true},
+                              indices, counts, sinkBuffer, scratch(backend, uint64_t{rows} * kHeads * keyStride * 4),
+                              partBytes ? scratch(backend, partBytes) : MetalBuffer{}, fromPages, kHeads, keyStride,
+                              scale, rows, nax);
+    ops::LatentAttention::add(graph, qBuffer, windowBuffer, poolBuffer, indices, counts, sinkBuffer,
+                              scratch(backend, uint64_t{rows} * kHeads * keyStride * 4),
+                              partBytes ? scratch(backend, partBytes) : MetalBuffer{}, fromPools, kHeads, keyStride,
+                              scale, rows, nax);
+    run(backend, graph);
+    unsetenv("SPLASH_DS41_LATENT_VALUES_FP16");
+    check(std::memcmp(fromPages.contents(), fromPools.contents(), outBytes) == 0,
+          at + label + " bitwise identical to BF16 pool");
+  };
+  runAttnCompare(false, false, "latent attention (scalar/mma)");
+  if (backend.capabilities().appleGpuFamily >= 10) {
+    runAttnCompare(true, false, "latent attention (NAX dual-bf16)");
+    runAttnCompare(true, true, "latent attention (NAX fp16)");
+    // 多道合并 FP4 分页 NAX 逐比特校验（2 道）。
+    for (bool fp16 : {false, true}) {
+      setenv("SPLASH_DS41_LATENT_VALUES_FP16", fp16 ? "1" : "0", 1);
+      std::vector<uint16_t> q2(q);
+      q2.insert(q2.end(), q.begin(), q.end());
+      std::vector<uint16_t> step2(step);
+      step2.insert(step2.end(), step.begin(), step.end());
+      std::vector<uint32_t> idx2 = download<uint32_t>(indices, size_t(rows) * keyStride);
+      idx2.insert(idx2.end(), idx2.begin(), idx2.end());
+      std::vector<uint32_t> cnt2 = download<uint32_t>(counts, rows);
+      cnt2.insert(cnt2.end(), cnt2.begin(), cnt2.end());
+      MetalBuffer q2Buf = upload(backend, q2), step2Buf = upload(backend, step2), idx2Buf = upload(backend, idx2),
+                  cnt2Buf = upload(backend, cnt2);
+      MetalBuffer outBatched = scratch(backend, outBytes * 2), outRef = scratch(backend, outBytes);
+      std::array<MetalBuffer, 2> rings{ringBuffer, ringBuffer}, tables{table, table};
+      CommandGraph graph;
+      ops::LatentAttention::addBatched(
+          graph, q2Buf,
+          {.step = step2Buf,
+           .rings = rings,
+           .compressed = tables,
+           .ringSlots = kWindow,
+           .laneRows = rows,
+           .paged = true,
+           .packedFp4 = true,
+           .kv = extents.layer(1)},
+          idx2Buf, cnt2Buf, sinkBuffer, scratch(backend, uint64_t{rows * 2} * kHeads * keyStride * 4), outBatched,
+          kHeads, keyStride, scale);
+      ops::LatentAttention::add(graph, qBuffer, windowBuffer, poolBuffer, indices, counts, sinkBuffer,
+                                scratch(backend, uint64_t{rows} * kHeads * keyStride * 4),
+                                partBytes ? scratch(backend, partBytes) : MetalBuffer{}, outRef, kHeads, keyStride,
+                                scale, rows, true);
+      run(backend, graph);
+      unsetenv("SPLASH_DS41_LATENT_VALUES_FP16");
+      const auto *batchedBytes = static_cast<const uint8_t *>(outBatched.contents());
+      const bool ok = std::memcmp(batchedBytes, outRef.contents(), outBytes) == 0 &&
+                      std::memcmp(batchedBytes + outBytes, outRef.contents(), outBytes) == 0;
+      check(ok, at + std::string("batched NAX ") + (fp16 ? "fp16" : "dual-bf16") + " bitwise identical to BF16 pool");
+    }
+  }
+}
+
 // Each row's top k of `scores` (rows of `stride`, the first `count` read) as
 // the reference takes them: by descending score, the lower index first among
 // equal ones (a stable argsort), above -inf, ascending, then the none mark.
@@ -2177,6 +2401,8 @@ int main(int argc, const char *argv[]) {
       // simdgroup matrices.
       pagedLatentTest(backend, 5);
       pagedLatentTest(backend, 24);
+      pagedFp4LatentTest(backend, 5);
+      pagedFp4LatentTest(backend, 24);
       selectTest(backend);
       // Blocks of 8 groups; keep the top 16 blocks; rows reaching 0, 9, 1000
       // and every group.

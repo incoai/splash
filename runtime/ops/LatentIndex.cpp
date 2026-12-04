@@ -87,15 +87,19 @@ void LatentIndex::addScores(metal::CommandGraph &graph, metal::MetalBuffer q, me
   requireBytes(positions, uint64_t{rows} * sizeof(uint32_t), "latent index positions");
   requireBytes(scores, uint64_t{rows} * stride * sizeof(float), "latent index scores");
   if (neuralAccelerator && heads == LATENT_INDEX_NAX_HEADS && latentIndexNaxEnabled()) {
-    graph.add("latent_index_scores_nax_paged",
+    graph.add(keys.packedFp4 ? "latent_index_scores_nax_paged_fp4" : "latent_index_scores_nax_paged",
               {std::move(q), std::move(weights), std::move(keys.pageTable), std::move(positions), std::move(scores)},
               LatentIndexParams{rows, heads, groups, stride, ratio, weightScale, keys.kv},
               {(rows + LATENT_INDEX_NAX_ROWS - 1) / LATENT_INDEX_NAX_ROWS,
                (stride + LATENT_INDEX_NAX_GROUPS - 1) / LATENT_INDEX_NAX_GROUPS, 1},
               {LATENT_INDEX_NAX_THREADS, 1, 1});
+    if (keptNaxEnabled()) {
+      graph.alternate(keys.packedFp4 ? "latent_index_scores_kept_nax_paged_fp4" : "latent_index_scores_kept_nax_paged");
+      graph.alternate("latent_index_remap_kept");
+    }
     return;
   }
-  graph.add("latent_index_scores_paged",
+  graph.add(keys.packedFp4 ? "latent_index_scores_paged_fp4" : "latent_index_scores_paged",
             {std::move(q), std::move(weights), std::move(keys.pageTable), std::move(positions), std::move(scores)},
             LatentIndexParams{rows, heads, groups, stride, ratio, weightScale, keys.kv},
             {rows, (stride + LATENT_INDEX_THREADS - 1) / LATENT_INDEX_THREADS, 1}, {LATENT_INDEX_THREADS, 1, 1});
@@ -107,7 +111,8 @@ void LatentIndex::addStore(metal::CommandGraph &graph, metal::MetalBuffer latent
     throw std::invalid_argument("invalid latent store");
   requireBytes(latents, uint64_t{groups} * LATENT_STORE_WIDTH * sizeof(uint16_t), "latent store latents");
   requireBytes(indexKeys, uint64_t{groups} * LATENT_INDEX_DIM * sizeof(uint16_t), "latent store index keys");
-  graph.add("latent_index_store", {std::move(latents), std::move(indexKeys), std::move(pages.pageTable)},
+  graph.add(pages.packedFp4 ? "latent_index_store_fp4" : "latent_index_store",
+            {std::move(latents), std::move(indexKeys), std::move(pages.pageTable)},
             LatentStoreParams{groups, first, ratio, pages.kv}, {groups, 1, 1}, {LATENT_STORE_WIDTH / 4, 1, 1});
 }
 
@@ -205,7 +210,7 @@ void LatentIndex::addScoresKept(metal::CommandGraph &graph, metal::MetalBuffer q
   requireBytes(positions, uint64_t{rows} * sizeof(uint32_t), "latent index positions");
   requireBytes(kept, uint64_t{rows} * keptStride * sizeof(uint32_t), "latent kept blocks");
   requireBytes(scores, uint64_t{rows} * scoreStride * sizeof(float), "latent kept scores");
-  graph.add("latent_index_scores_kept_nax_paged",
+  graph.add(keys.packedFp4 ? "latent_index_scores_kept_nax_paged_fp4" : "latent_index_scores_kept_nax_paged",
             {std::move(q), std::move(weights), std::move(keys.pageTable), std::move(positions), std::move(kept),
              std::move(scores)},
             LatentIndexKeptParams{rows, heads, groups, keptStride, block, scoreStride, ratio, weightScale, keys.kv},

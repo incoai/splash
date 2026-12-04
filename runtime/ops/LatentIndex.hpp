@@ -33,6 +33,7 @@ struct LatentIndex final {
   struct PagedKeys final {
     metal::MetalBuffer pageTable;
     SplashKvLayer kv{};
+    bool packedFp4 = false;
   };
   static void addScores(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer weights, PagedKeys keys,
                         metal::MetalBuffer positions, metal::MetalBuffer scores, uint32_t heads, uint32_t groups,
