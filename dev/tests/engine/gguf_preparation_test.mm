@@ -333,8 +333,8 @@ void checkMoe(MetalBackend &backend, const std::filesystem::path &directory, con
 // hc_*_down_inject), each a tensor of two parts' rows, prepare into the images
 // of the tensors they hold: of qwen35 with quantized alpha/beta, of qwen35moe
 // with F32 and with BF16 alpha/beta, and of qwen4exp with its down projections
-// and injection weights Q8_0, Q4_K (its up projections, of 64 inputs, Q8_0)
-// and BF16, whose injection rows prepare into GGML's F32 values of them.
+// and injection weights in the formats community quantizations store. Their
+// injection rows prepare into GGML's F32 values, including 16-bit sources.
 void checkFusedTensors(MetalBackend &backend, const std::filesystem::path &directory) {
   // `name` as a tensor of `type` of random values.
   const auto retype = [](std::vector<Tensor> &tensors, const std::string &name, uint32_t type, uint32_t seed) {
@@ -356,7 +356,8 @@ void checkFusedTensors(MetalBackend &backend, const std::filesystem::path &direc
   cases.push_back({"qwen35moe, BF16 alpha/beta", cases.back().target});
   for (const char *name : {"blk.0.ssm_beta.weight", "blk.0.ssm_alpha.weight"})
     retype(cases.back().target.tensors, name, model::ggml::kBF16, 1603);
-  for (const uint32_t hyper : {kQ8_0, kQ4_K, uint32_t{model::ggml::kBF16}}) {
+  for (const uint32_t hyper : {kQ8_0, kQ4_K, kQ6_K, kIQ4_XS, kIQ3_S,
+                                uint32_t{model::ggml::kBF16}, uint32_t{model::ggml::kF16}}) {
     SmallTarget target;
     target.geometry = qwen4ExpGeometry();
     TensorTypes types = qwen4ExpTypes();
@@ -364,9 +365,18 @@ void checkFusedTensors(MetalBackend &backend, const std::filesystem::path &direc
                              "hc_ffn_inject.weight", "output_hc_down.weight"})
       types[name] = hyper;
     for (const char *name : {"hc_attn_up.weight", "hc_ffn_up.weight", "output_hc_up.weight"})
-      types[name] = hyper == kQ4_K ? kQ8_0 : hyper;
+      types[name] = hyper == model::ggml::kBF16 || hyper == model::ggml::kF16 ? hyper : kQ8_0;
     target.tensors = targetTensors(target.geometry, types);
     randomize(target.tensors, 1610 + hyper);
+    if (hyper == model::ggml::kF16)
+      for (Tensor &tensor : target.tensors)
+        if (tensor.type == model::ggml::kF16) {
+          const auto values = q8_0Values(tensor.data.size() / 2, 1630);
+          for (size_t index = 0; index < values.size(); ++index) {
+            const uint16_t bits = f2h(values[index]);
+            std::memcpy(tensor.data.data() + index * 2, &bits, sizeof(bits));
+          }
+        }
     cases.push_back({"qwen4exp, " + model::ggmlTypeName(hyper) + " down/injection", std::move(target)});
   }
   for (size_t index = 0; index < cases.size(); ++index) {

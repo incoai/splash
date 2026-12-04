@@ -508,11 +508,11 @@ void checkFusedTensors(const std::filesystem::path &directory) {
         "planner reads attn_qkv's rows and then attn_gate's of attn_qkv_gate, beta's and then alpha's of "
         "ssm_beta_alpha");
 
-  // Hyper-connections: each mix's down projection and injection weights of hc_*_down_inject, of Q8_0 or, as
-  // llama-quantize's default type selection stores them, of Q4_K, the injection rows decoded to F32 from their rows
-  // as stored. The up projections, of 64 inputs, are Q8_0.
+  // Hyper-connections: each mix's down projection and injection weights of
+  // hc_*_down_inject in the formats community quantizations store. Their
+  // injection rows decode to F32; the up projections, of 64 inputs, are Q8_0.
   const model::QwenTargetDimensions hyper = qwen4ExpGeometry();
-  for (const uint32_t type : {kQ8_0, kQ4_K}) {
+  for (const uint32_t type : {kQ8_0, kQ4_K, kQ6_K, kIQ4_XS, kIQ3_S}) {
     TensorTypes types = qwen4ExpTypes();
     for (const char *name : {"hc_attn_up.weight", "hc_ffn_up.weight", "output_hc_down.weight", "output_hc_up.weight"})
       types[name] = kQ8_0;
