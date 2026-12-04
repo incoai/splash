@@ -57,10 +57,10 @@ Qwen4IndexerWeights readIndexer(WeightFile &file, const BlockTargetFormat &forma
   return indexer;
 }
 
-// Throws unless Flash-Next's own dimensions are set: the hyper-connections,
-// the QSA indexer, and a PLE n-gram embedding of 2 to kPleMaximumNgram tokens
-// that feeds a GDN layer. loadQwenTarget checks the hybrid's
-// (requireQwenLayout).
+// Throws unless the Qwen4 architecture's own dimensions are set: the
+// hyper-connections, the QSA indexer, and a PLE n-gram embedding of 2 to
+// kPleMaximumNgram tokens that feeds a GDN layer. loadQwenTarget checks the
+// hybrid's (requireQwenLayout).
 void requireQwen4Layout(const Qwen4ExpLayout &layout) {
   if (!layout.hyperConnections || !layout.hyperRank || !layout.indexerHeads || !layout.indexerHeadDimension ||
       !layout.indexerTopBlocks || !layout.indexerBlockTokens || layout.pleNgram < 2 ||

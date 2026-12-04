@@ -456,8 +456,8 @@ inline void includeMixer(QwenTargetGeometry &geometry, const QwenMixerWeights &m
 void includeDenseFfn(QwenTargetGeometry &geometry, ops::SwiGluProjections ffn);
 
 // The projections a family's layers and head dispatch beyond their mixers',
-// dense FFNs' and MoE blocks' (qwenTargetGeometry): none, but
-// Qwen3.8-Flash-Next's (model/Qwen4Exp.hpp).
+// dense FFNs' and MoE blocks' (qwenTargetGeometry): none, but the Qwen4
+// architecture's (model/Qwen4Exp.hpp).
 template <class Weights> void includeFamilyProjections(QwenTargetGeometry &, const Weights &) {}
 
 // The geometry of a target of `weights` whose DFlash2 draft reads the output
@@ -487,8 +487,9 @@ template <class Weights>
 // residual of one row (a dense SwiGLU and a MoE block's routing and
 // experts), the draft's captures and the normed head; each family composes
 // them into its layers and residual: the Qwen3.5 architecture's
-// (Qwen3.8-27B, Qwen3.6-35B-A3B and Flint, model/QwenTarget.cpp) and
-// Qwen3.8-Flash-Next's (model/Qwen4ExpTarget.cpp).
+// (Qwen3.8-27B, Qwen3.6-35B-A3B and Flint, model/QwenTarget.cpp) and the Qwen4
+// architecture's (Qwen3.8-Flash-Next and Qwen4-35B-A3B,
+// model/Qwen4ExpTarget.cpp).
 // A family that needs more of a step than the buffers the runtime binds
 // keeps that scratch itself (qwenTargetScratchBytes) and makes its own
 // inputs of the step's tokens; the runtime calls the same functions for

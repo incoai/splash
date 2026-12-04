@@ -42,8 +42,10 @@ inline void prefill_draft_context_kv_body(
         thread_index, lane, simd_group, reductions, normalized);               \
   }
 
-SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv, SPLASH_DRAFT_KV_HEADS)
-SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv_kv2, SPLASH_DRAFT_NARROW_KV_HEADS)
+#define SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR(q, kv, suffix, kv_suffix)        \
+  SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv##kv_suffix, kv)
+SPLASH_DRAFT_HEAD_PAIRS(SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR)
+#undef SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR
 
 kernel void
 prefill_draft_context_store(device const bfloat *context [[buffer(0)]],

@@ -53,7 +53,7 @@ inline void draft_qkv_prepare_phase(
     uint thread_index, uint lane, uint simd_group) {
   constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS,
                  HeadDim = SPLASH_DRAFT_HEAD_DIMENSION;
-  constexpr uint QWidth = QHeads * HeadDim, KWidth = KVHeads * HeadDim;
+  constexpr uint QWidth = draft_attention_width(QHeads), KWidth = KVHeads * HeadDim;
   constexpr uint PackedWidth = QWidth + 2 * KWidth;
   constexpr uint QueryTasks = Rows * QHeads;
   constexpr uint Tasks = QueryTasks + Rows * KVHeads;
@@ -176,8 +176,10 @@ inline void draft_context_kv_commit_body(
         normalized);                                                           \
   }
 
-SPLASH_DRAFT_CONTEXT_KV_COMMIT(draft_context_kv_commit, SPLASH_DRAFT_KV_HEADS)
-SPLASH_DRAFT_CONTEXT_KV_COMMIT(draft_context_kv_commit_kv2, SPLASH_DRAFT_NARROW_KV_HEADS)
+#define SPLASH_DRAFT_CONTEXT_KV_COMMIT_PAIR(q, kv, suffix, kv_suffix)         \
+  SPLASH_DRAFT_CONTEXT_KV_COMMIT(draft_context_kv_commit##kv_suffix, kv)
+SPLASH_DRAFT_HEAD_PAIRS(SPLASH_DRAFT_CONTEXT_KV_COMMIT_PAIR)
+#undef SPLASH_DRAFT_CONTEXT_KV_COMMIT_PAIR
 
 // The rows a lane retained of its rows of a decode step (`retained_rows`, its
 // acceptance's mask, among its rows `lane_rows`), in path order, to the slots
@@ -206,14 +208,14 @@ kernel void draft_context_window_commit(
                       at, lane);
 }
 
-// One split of the attention of one query group over its 32 query rows of
-// one lane (four query heads of one KV head x eight proposals); a Causal
-// draft's row sees the current rows up to its own, as all the ring's. The live window occupies one or
-// two physical ranges of the ring; the ring-aligned tiles touching them are
-// dealt round-robin to the splits, so every context length spreads over all
-// splits and no tile reads past the ring. Each split runs an online softmax
-// over its tiles, the last split adds the eight current rows, and the
-// unnormalized fp32 accumulator with its row maxima and sums lands in
+// One split of the attention of one query group over its 32 query rows of one
+// lane (four query heads of one KV head x eight proposals); a Causal draft's
+// row sees the current rows up to its own, as all the ring's. The live window
+// occupies one or two physical ranges of the ring; the ring-aligned tiles
+// touching them are dealt round-robin to the splits, so every context length
+// spreads over all splits and no tile reads past the ring. Each split runs an
+// online softmax over its tiles, the last split adds the eight current rows,
+// and the unnormalized fp32 accumulator with its row maxima and sums lands in
 // `partial` for the fixed-order reduce.
 template <bool Causal>
 inline void draft_attention_split_phase(
@@ -535,8 +537,8 @@ inline void draft_attention_qkv_body(
     threadgroup float *reductions, threadgroup bfloat *head) {
   constexpr ulong Rows = SPLASH_DRAFT_QUERY_ROWS;
   constexpr ulong HeadDim = SPLASH_DRAFT_HEAD_DIMENSION;
-  constexpr ulong Attention = QHeads * HeadDim;
-  constexpr ulong Packed = Attention + 2 * KVHeads * HeadDim;
+  constexpr ulong Attention = draft_attention_width(QHeads);
+  constexpr ulong Packed = draft_qkv_width(QHeads, KVHeads);
   // A lane's RoPE rows hold its verify block's positions, the first Rows of
   // which its draft's rows take.
   constexpr ulong RopeStride = SPLASH_TARGET_VERIFY_ROWS * SPLASH_DRAFT_ROPE_PAIRS;
@@ -571,9 +573,10 @@ inline void draft_attention_qkv_body(
         head);                                                                 \
   }
 
-SPLASH_DRAFT_ATTENTION_QKV(draft_attention_qkv, SPLASH_DRAFT_QUERY_HEADS, SPLASH_DRAFT_KV_HEADS)
-SPLASH_DRAFT_ATTENTION_QKV(draft_attention_qkv_q16kv2, SPLASH_DRAFT_NARROW_QUERY_HEADS,
-                           SPLASH_DRAFT_NARROW_KV_HEADS)
+#define SPLASH_DRAFT_ATTENTION_QKV_PAIR(q, kv, suffix, kv_suffix)             \
+  SPLASH_DRAFT_ATTENTION_QKV(draft_attention_qkv##suffix, q, kv)
+SPLASH_DRAFT_HEAD_PAIRS(SPLASH_DRAFT_ATTENTION_QKV_PAIR)
+#undef SPLASH_DRAFT_ATTENTION_QKV_PAIR
 
 // Grid {query groups, lanes, splits}: every split streams its share of the
 // live ring tiles of its group's KV head and the last one adds the eight
@@ -589,10 +592,10 @@ inline void draft_attention_split_body(
   constexpr uint AttentionM = SPLASH_DRAFT_ATTENTION_ROWS, AttentionN = 128;
   constexpr ulong Rows = SPLASH_DRAFT_QUERY_ROWS;
   constexpr ulong HeadDim = SPLASH_DRAFT_HEAD_DIMENSION;
-  constexpr ulong Attention = QHeads * HeadDim;
+  constexpr ulong Attention = draft_attention_width(QHeads);
   constexpr ulong Window = SPLASH_DRAFT_SLIDING_WINDOW;
   constexpr ulong PartialFloats = AttentionM * HeadDim + 2 * AttentionM;
-  constexpr uint Groups = QHeads / SPLASH_DRAFT_GROUP_QUERY_HEADS;
+  constexpr uint Groups = draft_query_groups(QHeads);
   static_assert(Groups % KVHeads == 0, "a KV head's query heads are whole groups");
   constexpr uint GroupsPerKvHead = Groups / KVHeads;
   uint batch = group.y;
@@ -651,15 +654,13 @@ inline void draft_attention_split_body(
         thread_index, lane, simd_group, workspace);                            \
   }
 
-SPLASH_DRAFT_ATTENTION_SPLIT(draft_attention_bf16_split, SPLASH_DRAFT_QUERY_HEADS,
-                             SPLASH_DRAFT_KV_HEADS, false)
-SPLASH_DRAFT_ATTENTION_SPLIT(draft_attention_bf16_split_causal, SPLASH_DRAFT_QUERY_HEADS,
-                             SPLASH_DRAFT_KV_HEADS, true)
-SPLASH_DRAFT_ATTENTION_SPLIT(draft_attention_bf16_split_q16kv2, SPLASH_DRAFT_NARROW_QUERY_HEADS,
-                             SPLASH_DRAFT_NARROW_KV_HEADS, false)
-SPLASH_DRAFT_ATTENTION_SPLIT(draft_attention_bf16_split_q16kv2_causal,
-                             SPLASH_DRAFT_NARROW_QUERY_HEADS,
-                             SPLASH_DRAFT_NARROW_KV_HEADS, true)
+#define SPLASH_DRAFT_ATTENTION_SPLIT_PAIR(q, kv, suffix, kv_suffix)           \
+  SPLASH_DRAFT_ATTENTION_SPLIT(draft_attention_bf16_split##suffix, q, kv,     \
+                               false)                                          \
+  SPLASH_DRAFT_ATTENTION_SPLIT(draft_attention_bf16_split##suffix##_causal, q, \
+                               kv, true)
+SPLASH_DRAFT_HEAD_PAIRS(SPLASH_DRAFT_ATTENTION_SPLIT_PAIR)
+#undef SPLASH_DRAFT_ATTENTION_SPLIT_PAIR
 
 template <uint QHeads>
 inline void draft_attention_reduce_body(
@@ -668,9 +669,9 @@ inline void draft_attention_reduce_body(
   constexpr uint AttentionM = SPLASH_DRAFT_ATTENTION_ROWS;
   constexpr ulong Rows = SPLASH_DRAFT_QUERY_ROWS;
   constexpr ulong HeadDim = SPLASH_DRAFT_HEAD_DIMENSION;
-  constexpr ulong Attention = QHeads * HeadDim;
+  constexpr ulong Attention = draft_attention_width(QHeads);
   constexpr ulong PartialFloats = AttentionM * HeadDim + 2 * AttentionM;
-  constexpr uint Groups = QHeads / SPLASH_DRAFT_GROUP_QUERY_HEADS;
+  constexpr uint Groups = draft_query_groups(QHeads);
   uint batch = group.y;
   device const float *partials =
       reinterpret_cast<device const float *>(queries +
@@ -690,5 +691,7 @@ inline void draft_attention_reduce_body(
                                          thread_index);                        \
   }
 
-SPLASH_DRAFT_ATTENTION_REDUCE(draft_attention_bf16_reduce, SPLASH_DRAFT_QUERY_HEADS)
-SPLASH_DRAFT_ATTENTION_REDUCE(draft_attention_bf16_reduce_q16kv2, SPLASH_DRAFT_NARROW_QUERY_HEADS)
+#define SPLASH_DRAFT_ATTENTION_REDUCE_PAIR(q, kv, suffix, kv_suffix)          \
+  SPLASH_DRAFT_ATTENTION_REDUCE(draft_attention_bf16_reduce##suffix, q)
+SPLASH_DRAFT_HEAD_PAIRS(SPLASH_DRAFT_ATTENTION_REDUCE_PAIR)
+#undef SPLASH_DRAFT_ATTENTION_REDUCE_PAIR

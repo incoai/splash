@@ -15,21 +15,21 @@
 #define HYPER_CONNECTION_ROW_THREADS 256u
 // The most streams a mix reads.
 #define HYPER_CONNECTION_MAXIMUM_STREAMS 4u
-// The mix norm's kernels, compiled for HYPER_CONNECTION_MAXIMUM_STREAMS
-// streams of each width of HYPER_CONNECTION_NORM_HIDDENS
-// (ops::HyperConnection::addNorm; the Qwen4 families' widths, which
-// model/Qwen4Exp.hpp asserts): Qwen3.8-Flash-Next's 2560 and
-// Qwen4-35B-A3B's 2048. For each width w, hyper_connection_norm_quarters_w,
+// The widths, in values per stream, the mix norm's kernels are compiled for
+// (ops::HyperConnection::addNorm; model/Qwen4Exp.hpp asserts each Qwen4
+// family's hidden size is one), each as X(width). For each width w and
+// HYPER_CONNECTION_MAXIMUM_STREAMS streams: hyper_connection_norm_quarters_w,
 // a threadgroup of HYPER_CONNECTION_NORM_QUARTER_THREADS threads per row, for
 // an injecting mix of at most HYPER_CONNECTION_NORM_QUARTER_ROWS rows, and
 // hyper_connection_norm_loaded_w, a threadgroup of
 // HYPER_CONNECTION_ROW_THREADS per row, for the rest.
-#define HYPER_CONNECTION_NORM_HIDDEN_FLASH_NEXT 2560u
-#define HYPER_CONNECTION_NORM_HIDDEN_QWEN4_35B 2048u
+#define HYPER_CONNECTION_NORM_WIDTHS(X) X(2048) X(2560)
 #ifndef __METAL_VERSION__
 // Whether the mix norm's kernels are compiled for `hidden` values per stream.
 inline constexpr bool hyper_connection_norm_compiled(uint32_t hidden) {
-  return hidden == HYPER_CONNECTION_NORM_HIDDEN_FLASH_NEXT || hidden == HYPER_CONNECTION_NORM_HIDDEN_QWEN4_35B;
+#define HYPER_CONNECTION_NORM_WIDTH_MATCHES(width) hidden == width ||
+  return HYPER_CONNECTION_NORM_WIDTHS(HYPER_CONNECTION_NORM_WIDTH_MATCHES) false;
+#undef HYPER_CONNECTION_NORM_WIDTH_MATCHES
 }
 #endif
 #define HYPER_CONNECTION_NORM_QUARTER_THREADS (HYPER_CONNECTION_MAXIMUM_STREAMS * HYPER_CONNECTION_ROW_THREADS)

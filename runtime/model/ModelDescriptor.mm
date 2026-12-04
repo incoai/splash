@@ -390,7 +390,7 @@ void requireWholes(NSArray *values, std::span<const uint32_t> expected, std::str
                               text(expected));
 }
 
-// Qwen3.8-Flash-Next's text configuration: the hybrid's (validateTextConfig
+// The Qwen4 architecture's text configuration: the hybrid's (validateTextConfig
 // above) but attn_output_gate, which it leaves unstated (its attention is
 // gated: Qwen4ExpLayout's packedFullWidth), then, where a safetensors config
 // states them (a GGUF's metadata

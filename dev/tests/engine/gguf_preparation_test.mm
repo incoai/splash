@@ -329,15 +329,11 @@ void checkMoe(MetalBackend &backend, const std::filesystem::path &directory, con
   }
 }
 
-// The MoE layer with its router, shared-expert scalar gate and norms in 16-bit
-// floats, as some GGUFs store them, but the scalar gate in `gate`, BF16 or
-// Q8_0: the BF16 router's rows as stored, which the float projection runs, and
-// the F32 values the scalar gate (widened, or decoded on the GPU) and the F16
-// and BF16 norms hold.
-// llama.cpp's fused tensors (withFusedLayers: attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject) prepare into the
-// images of the tensors they hold: of qwen35 with quantized alpha/beta, of qwen35moe with F32 and with BF16
-// alpha/beta, and of qwen4exp with its down projections and injection weights Q8_0 and BF16, as Unsloth's and
-// ggml-org's Qwen4-35B-A3B GGUFs store them.
+// Fused tensors (withFusedLayers: attn_qkv_gate, ssm_beta_alpha,
+// hc_*_down_inject), each a tensor of two parts' rows, prepare into the images
+// of the tensors they hold: of qwen35 with quantized alpha/beta, of qwen35moe
+// with F32 and with BF16 alpha/beta, and of qwen4exp with its down projections
+// and injection weights Q8_0 and BF16.
 void checkFusedTensors(MetalBackend &backend, const std::filesystem::path &directory) {
   // `name` as a tensor of `type` of random values.
   const auto retype = [](std::vector<Tensor> &tensors, const std::string &name, uint32_t type, uint32_t seed) {
@@ -384,6 +380,11 @@ void checkFusedTensors(MetalBackend &backend, const std::filesystem::path &direc
   }
 }
 
+// The MoE layer with its router, shared-expert scalar gate and norms in 16-bit
+// floats, as some GGUFs store them, but the scalar gate in `gate`, BF16 or
+// Q8_0: the BF16 router's rows as stored, which the float projection runs, and
+// the F32 values the scalar gate (widened, or decoded on the GPU) and the F16
+// and BF16 norms hold.
 void checkSixteenBitFloats(MetalBackend &backend, const std::filesystem::path &directory, Fmt gate) {
   SmallTarget target = smallTarget(true);
   const model::QwenTargetDimensions &g = target.geometry;

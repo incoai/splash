@@ -4,8 +4,8 @@
 // several parallel fp32 streams per row, which a mix (norm, low, mix) joins
 // into a block's input in place of a norm, and to which the block's output
 // is added back, scaled by each stream's injection weight (combine).
-// Qwen3.8-Flash-Next's (model/Qwen4ExpTarget.cpp) composes them with the
-// mixes' projections, which run through ops::Linear.
+// The Qwen4 architecture's target (model/Qwen4ExpTarget.cpp) composes them
+// with the mixes' projections, which run through ops::Linear.
 
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/HyperConnection.h"

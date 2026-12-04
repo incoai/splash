@@ -229,11 +229,11 @@ struct ServeSettingsTests {
     }
 
     /// The app takes the context lengths `splash serve` takes: its ceiling is the server's
-    /// MAX_YARN_CONTEXT_TOKENS.
+    /// MAX_CONTEXT_TOKENS.
     @Test func theAppTakesTheContextLengthsSplashServeTakes() throws {
         let options = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../server/serve_options.py")
         let source = try String(contentsOf: options, encoding: .utf8)
-        let bound = try #require(source.firstMatch(of: /(?m)^MAX_YARN_CONTEXT_TOKENS = ([\d_]+)$/))
+        let bound = try #require(source.firstMatch(of: /(?m)^MAX_CONTEXT_TOKENS = ([\d_]+)$/))
         #expect(Int(bound.1.replacing("_", with: "")) == ContextLength.ceiling)
     }
 

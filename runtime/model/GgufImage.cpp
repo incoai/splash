@@ -729,7 +729,7 @@ struct HybridGguf final {
                      std::vector<Image> &) {}
 };
 
-// Qwen3.8-Flash-Next's GGUFs (qwen4exp): hyper-connection mixes in place of
+// The Qwen4 architecture's GGUFs (qwen4exp): hyper-connection mixes in place of
 // the hybrid's norms, a QSA indexer after each full-attention mixer, and the
 // PLE n-gram embedding: its projections, norms and convolution after its
 // layer's FFN, and its table in an image of its own.
@@ -852,10 +852,10 @@ struct FlintGguf final {
                      std::vector<Image> &) {}
 };
 
-// Calls `use` with what the GGUFs of `architecture` hold: Qwen3.8-Flash-Next's
-// (Qwen4ExpGguf), Flint's (FlintGguf) or the Qwen3.5 hybrid's (HybridGguf).
-// Another architecture is refused, so a layout without a family here fails
-// by name rather than planning as the hybrid.
+// Calls `use` with what the GGUFs of `architecture` hold: the Qwen4
+// architecture's (Qwen4ExpGguf), Flint's (FlintGguf) or the Qwen3.5 hybrid's
+// (HybridGguf). Another architecture is refused, so a layout without a family
+// here fails by name rather than planning as the hybrid.
 template <class Use> decltype(auto) withFamily(std::string_view architecture, Use &&use) {
   if (architecture == Qwen4ExpGguf::architecture) return use(Qwen4ExpGguf{});
   if (architecture == FlintGguf::architecture) return use(FlintGguf{});

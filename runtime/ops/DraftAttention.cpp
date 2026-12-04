@@ -6,6 +6,7 @@
 #include "ops/LaneBindings.hpp"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -82,6 +83,25 @@ void requireLanes(uint32_t lanes) {
 // A draft attention the kernels are built for (metal/abi/DraftAttention.h):
 // one of their head pairs, causal or not, over a hidden state of any whole
 // number of convolution groups.
+// The head pairs the draft kernels are compiled for (SPLASH_DRAFT_HEAD_PAIRS)
+// and their kernels' name suffixes: a pair's, and its context writers', which
+// read the KV heads alone.
+struct CompiledDraftHeads final {
+  uint32_t queryHeads;
+  uint32_t kvHeads;
+  std::string_view suffix;
+  std::string_view kvSuffix;
+};
+#define SPLASH_COMPILED_DRAFT_HEADS(q, kv, suffix, kv_suffix) CompiledDraftHeads{q, kv, #suffix, #kv_suffix},
+constexpr std::array kCompiledDraftHeads{SPLASH_DRAFT_HEAD_PAIRS(SPLASH_COMPILED_DRAFT_HEADS)};
+#undef SPLASH_COMPILED_DRAFT_HEADS
+
+const CompiledDraftHeads *compiledHeads(DraftAttentionShape shape) {
+  for (const CompiledDraftHeads &compiled : kCompiledDraftHeads)
+    if (compiled.queryHeads == shape.queryHeads && compiled.kvHeads == shape.kvHeads) return &compiled;
+  return nullptr;
+}
+
 void requireCompiledShape(DraftAttentionShape shape) {
   const DraftAttentionShape compiled{shape.hiddenSize,
                                      draft_dynamic_width(shape.hiddenSize),
@@ -92,17 +112,16 @@ void requireCompiledShape(DraftAttentionShape shape) {
                                      SPLASH_DRAFT_HEAD_DIMENSION,
                                      shape.causal};
   if (!shape.hiddenSize || shape.hiddenSize % SPLASH_DRAFT_CONVOLUTION_GROUP ||
-      !draft_heads_compiled(shape.queryHeads, shape.kvHeads) || shape != compiled)
+      !compiledHeads(shape) || shape != compiled)
     throw std::invalid_argument("unsupported compiled draft attention shape");
 }
 
-// A draft kernel's name for the shape: the narrow head pair's instantiation
-// ends in `narrow` (_q16kv2; _kv2 for a context writer, which reads the KV
-// heads alone), and a causal attention core's split in _causal
-// (metal/abi/DraftAttention.h).
-std::string kernelName(std::string name, DraftAttentionShape shape, std::string_view narrow = "_q16kv2") {
-  if (shape.queryHeads == SPLASH_DRAFT_NARROW_QUERY_HEADS) name += narrow;
-  return name;
+// A draft kernel's name for the shape: its head pair's suffix, or its KV
+// suffix for a context writer (kvOnly); a causal attention core's split adds
+// _causal (metal/abi/DraftAttention.h).
+std::string kernelName(std::string_view name, DraftAttentionShape shape, bool kvOnly = false) {
+  const CompiledDraftHeads &compiled = *compiledHeads(shape);
+  return std::string(name) + std::string(kvOnly ? compiled.kvSuffix : compiled.suffix);
 }
 
 } // namespace
@@ -233,7 +252,7 @@ void DraftAttention::addContextPrefill(
   requireBytes(keys, ringBytes(shape), "draft key ring");
   requireBytes(values, ringBytes(shape), "draft value ring");
   const DraftContextParams params{tokens, startPosition};
-  graph.add(kernelName("prefill_draft_context_kv", shape, "_kv2"),
+  graph.add(kernelName("prefill_draft_context_kv", shape, true),
             {std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
              std::move(ropeSin), std::move(keys), std::move(values)},
             params, {uint64_t{tokens} * shape.kvHeads, 1, 1});
@@ -274,7 +293,7 @@ void DraftAttention::addContextCommit(
   appendLaneBindings(bindings, persistentKeys, persistentValues);
   bindings.push_back(std::move(retainedRows));
   bindings.push_back(std::move(laneRows));
-  graph.add(kernelName("draft_context_kv_commit", shape, "_kv2"), std::move(bindings), params,
+  graph.add(kernelName("draft_context_kv_commit", shape, true), std::move(bindings), params,
             {uint64_t{step.laneCap} * shape.kvHeads, lanes, 1});
 }
 

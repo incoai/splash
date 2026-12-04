@@ -25,7 +25,7 @@ from .protocol import MAX_THINKING_END_TOKENS, SAMPLING_FIELDS
 # as the engine's families command reports it; dev/tests/install/
 # test_families.py holds the two equal), at most the runtime's KV ceiling
 # (SPLASH_MAXIMUM_CONTEXT_TOKENS). The engine refuses more than the model's own.
-MAX_YARN_CONTEXT_TOKENS = 1048576
+MAX_CONTEXT_TOKENS = 1048576
 # The suffixes of a --max-context: K, 1024 tokens, and M, a million.
 _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
 # The spacing --cache-history-spacing takes, in tokens: sparse history's by
@@ -102,15 +102,15 @@ def parse_model_id(value):
 
 def parse_max_context(value):
     """'auto' (None), or a token count with an optional _CONTEXT_UNITS suffix,
-    up to MAX_YARN_CONTEXT_TOKENS: the engine serves one past the native
-    window with YaRN."""
+    up to MAX_CONTEXT_TOKENS, the most any family serves: its native window,
+    or one past it that YaRN stretches it to."""
     normalized = value.strip().upper()
     if normalized == "AUTO":
         return None
     tokens = _token_count(normalized)
-    if not 1 <= tokens <= MAX_YARN_CONTEXT_TOKENS:
+    if not 1 <= tokens <= MAX_CONTEXT_TOKENS:
         raise argparse.ArgumentTypeError(
-            f"must be 'auto' or a token count up to {MAX_YARN_CONTEXT_TOKENS}, "
+            f"must be 'auto' or a token count up to {MAX_CONTEXT_TOKENS}, "
             "such as 100K or 1M (K = 1024 tokens, M = 1000000 tokens)"
         )
     return tokens
@@ -118,11 +118,11 @@ def parse_max_context(value):
 
 def parse_cache_history_spacing(value):
     """A token count with an optional _CONTEXT_UNITS suffix, from
-    MIN_CACHE_HISTORY_SPACING up to MAX_YARN_CONTEXT_TOKENS."""
+    MIN_CACHE_HISTORY_SPACING up to MAX_CONTEXT_TOKENS."""
     tokens = _token_count(value.strip().upper())
-    if not MIN_CACHE_HISTORY_SPACING <= tokens <= MAX_YARN_CONTEXT_TOKENS:
+    if not MIN_CACHE_HISTORY_SPACING <= tokens <= MAX_CONTEXT_TOKENS:
         raise argparse.ArgumentTypeError(
-            f"must be a token count from 4K up to {MAX_YARN_CONTEXT_TOKENS}, "
+            f"must be a token count from 4K up to {MAX_CONTEXT_TOKENS}, "
             "such as 8K or 16K (K = 1024 tokens)"
         )
     return tokens
@@ -594,7 +594,7 @@ SERVE_OPTIONS = (
             metavar="TOKENS",
             help="context token limit, e.g. 100K or 1M (K = 1024 tokens, M = "
             "1000000 tokens), up to the model's limit, at most "
-            f"{MAX_YARN_CONTEXT_TOKENS}; past its "
+            f"{MAX_CONTEXT_TOKENS}; past its "
             "native window a model with YaRN turns it on, which is static and "
             "changes answers at every length, so pass more than the native "
             "window only when a request needs it (default: auto, the native "

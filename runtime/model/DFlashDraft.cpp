@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace splash::model {
 namespace {
@@ -64,13 +65,16 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
   if (!intermediateSize || intermediateSize % 64)
     throw std::invalid_argument("a DFlash2 draft's intermediate size is a positive multiple of 64");
   if (!(rotaryTheta > 0)) throw std::invalid_argument("a DFlash2 draft's rotary theta is positive");
-  if (!draft_heads_compiled(heads.query, heads.kv))
+  if (!draft_heads_compiled(heads.query, heads.kv)) {
+    std::vector<std::string> pairs;
+#define SPLASH_DRAFT_HEADS_NAME(q, kv, suffix, kv_suffix) pairs.push_back(std::to_string(q) + " over " + std::to_string(kv));
+    SPLASH_DRAFT_HEAD_PAIRS(SPLASH_DRAFT_HEADS_NAME)
+#undef SPLASH_DRAFT_HEADS_NAME
+    std::string compiled = pairs.front();
+    for (size_t i = 1; i < pairs.size(); ++i) compiled += (i + 1 == pairs.size() ? " and " : ", ") + pairs[i];
     throw std::invalid_argument("a DFlash2 draft's attention has " + std::to_string(heads.query) + " query heads over " +
-                                std::to_string(heads.kv) + " KV heads; the draft kernels are built for " +
-                                std::to_string(SPLASH_DRAFT_QUERY_HEADS) + " over " +
-                                std::to_string(SPLASH_DRAFT_KV_HEADS) + " and " +
-                                std::to_string(SPLASH_DRAFT_NARROW_QUERY_HEADS) + " over " +
-                                std::to_string(SPLASH_DRAFT_NARROW_KV_HEADS));
+                                std::to_string(heads.kv) + " KV heads; the draft kernels are built for " + compiled);
+  }
   DFlashDraftLayout layout{.layers = layers,
                            .hiddenSize = hiddenSize,
                            .vocabularySize = vocabularySize,

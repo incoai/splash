@@ -140,10 +140,15 @@ ops::StepRows stepOf(std::span<const ops::LaneRows> lanes) {
   return {static_cast<uint32_t>(lanes.size()), static_cast<uint32_t>(splash::test::rowsEnd(lanes)), splash::test::mostRows(lanes)};
 }
 
-// Flash-Next's mix: HYPER_CONNECTION_MAXIMUM_STREAMS streams of
-// HYPER_CONNECTION_NORM_HIDDEN_FLASH_NEXT values, the hyper-connections' low rank
-// of 320; Qwen4-35B-A3B's mix is 2048 values of rank 256 (hyperTest runs both).
-constexpr uint32_t kHidden = HYPER_CONNECTION_NORM_HIDDEN_FLASH_NEXT, kStreams = HYPER_CONNECTION_MAXIMUM_STREAMS, kRank = 320;
+// Flash-Next's mix: HYPER_CONNECTION_MAXIMUM_STREAMS streams of its hidden
+// size, of its hyper-connections' low rank; hyperTest also runs
+// Qwen4-35B-A3B's.
+constexpr uint32_t kHidden = model::Qwen4ExpLayout{}.hiddenSize, kStreams = HYPER_CONNECTION_MAXIMUM_STREAMS,
+                   kRank = model::Qwen4ExpLayout{}.hyperRank;
+// Every width the mix norm's kernels are compiled for.
+#define SPLASH_TEST_NORM_WIDTH(width) width,
+constexpr std::array kNormWidths{HYPER_CONNECTION_NORM_WIDTHS(SPLASH_TEST_NORM_WIDTH)};
+#undef SPLASH_TEST_NORM_WIDTH
 
 void hyperTest(MetalBackend &backend, uint32_t hidden, uint32_t rank) {
   std::mt19937 rng(7);
@@ -1723,11 +1728,12 @@ void pleHashPackedLanes(MetalBackend &backend) {
 // as Qwen4ExpTarget lays them out, whose bitmaps must reach the rows' last
 // block and whose lists and counts the scratch must hold, a 16-row lane's
 // two tiles' each; the native window's scratch refuses rows at the end of
-// YaRN's, to both.
+// YaRN's, to both. Qwen4-35B-A3B's native window, the runtime's 1,048,576
+// tokens, which no YaRN stretches, takes the same rows.
 void qsaScratchCoversWindow(MetalBackend &backend) {
   constexpr uint32_t kChunk = 2048, kVerify = 8, kBlock = SPLASH_TARGET_VERIFY_ROWS;
   const model::Qwen4ExpWeights weights;
-  const std::array<uint32_t, 1> captured{47};
+  const std::array<uint32_t, 1> captured{47}, qwen4Captured{35};
   // A runtime of the default's lanes and one of the most.
   for (const uint32_t runtimeLanes : {SPLASH_DEFAULT_LANES, SPLASH_MAXIMUM_BATCH_WIDTH}) {
     const model::QwenTargetGeometry native = [&] {
@@ -1781,22 +1787,35 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
       }
       return !graph.empty();
     };
-    uint64_t nativeScores = 0;
-    for (const auto &[geometry, window] :
-         {std::pair{&native, 262'144U}, std::pair{&yarn, 1'010'000U}, std::pair{&stretched, 300'020U}}) {
-      const model::Qwen4Steps steps(weights, *geometry, backend, 1);
-      const model::Qwen4Scratch prefill = steps.prefillScratch(0), verify = steps.verifyScratch(geometry->stepRows());
+    // The scratch of `geometry` takes its window's last rows, within the
+    // scores of its native window's (`nativeScores`, 0 for its own).
+    const auto covers = [&](std::string_view family, const model::Qwen4ExpWeights &targetWeights,
+                            const model::QwenTargetGeometry &geometry, uint32_t window, uint64_t &nativeScores) {
+      const model::Qwen4Steps steps(targetWeights, geometry, backend, 1);
+      const model::Qwen4Scratch prefill = steps.prefillScratch(0), verify = steps.verifyScratch(geometry.stepRows());
       const uint64_t scores = uint64_t{prefill.scoreRows} * prefill.scoreStride;
       if (!nativeScores) nativeScores = scores;
-      check(geometry->contextTokens() == window && selects(prefill, kChunk, {window - kChunk}) &&
+      const std::string name = std::string(family) + "'s " + std::to_string(window) + "-token window";
+      check(geometry.contextTokens() == window && selects(prefill, kChunk, {window - kChunk}) &&
                 selects(verify, kVerify, std::vector<uint32_t>(verifyLanes, window - kVerify)) &&
                 selects(verify, kBlock, std::vector<uint32_t>(blockLanes, window - 2)) && scores <= nativeScores,
-            "QSA scratch of a " + std::to_string(window) + "-token window: its last rows, within the native scores");
+            "QSA scratch of " + name + ": its last rows, within the native scores");
       check(lists(prefill, kChunk, {window - kChunk}) &&
                 lists(verify, kVerify, std::vector<uint32_t>(verifyLanes, window - kVerify)) &&
                 lists(verify, kBlock, std::vector<uint32_t>(blockLanes, window - 2)),
-            "QSA block lists of a " + std::to_string(window) + "-token window: its last rows' tiles");
-    }
+            "QSA block lists of " + name + ": its last rows' tiles");
+    };
+    uint64_t nativeScores = 0;
+    for (const auto &[geometry, window] :
+         {std::pair{&native, 262'144U}, std::pair{&yarn, 1'010'000U}, std::pair{&stretched, 300'020U}})
+      covers(model::Qwen4ExpLayout{}.family, weights, *geometry, window, nativeScores);
+    model::Qwen4ExpWeights qwen4Weights;
+    qwen4Weights.layout = model::kQwen4_35BLayout;
+    model::QwenTargetGeometry qwen4(model::kQwen4_35BLayout, qwen4Captured);
+    qwen4.lanes = runtimeLanes;
+    uint64_t qwen4Scores = 0;
+    covers(model::kQwen4_35BLayout.family, qwen4Weights, qwen4, model::kQwen4_35BLayout.nativeContextTokens,
+           qwen4Scores);
     const model::Qwen4Steps steps(weights, native, backend, 1);
     check(!selects(steps.prefillScratch(0), kChunk, {1'010'000 - kChunk}) &&
               !lists(steps.prefillScratch(0), kChunk, {1'010'000 - kChunk}),
@@ -2243,13 +2262,13 @@ int main(int argc, const char *argv[]) {
       if (bitwise) {
         // Uninstrumented: the norm's kernels alone, exact.
         if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
-        for (const uint32_t hidden : {HYPER_CONNECTION_NORM_HIDDEN_FLASH_NEXT, HYPER_CONNECTION_NORM_HIDDEN_QWEN4_35B})
+        for (const uint32_t hidden : kNormWidths)
           hyperNormKernelsTest(backend, true, hidden);
       } else {
         hyperTest(backend, kHidden, kRank);
-        hyperTest(backend, HYPER_CONNECTION_NORM_HIDDEN_QWEN4_35B, 256);
+        hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
         hyperTableTest(backend);
-        for (const uint32_t hidden : {HYPER_CONNECTION_NORM_HIDDEN_FLASH_NEXT, HYPER_CONNECTION_NORM_HIDDEN_QWEN4_35B})
+        for (const uint32_t hidden : kNormWidths)
           hyperNormKernelsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
         pleTest(backend);
         // A chain of four, a branch off row 1 and one off the anchor,

@@ -167,6 +167,27 @@ void testFamilies(const std::filesystem::path &fixtures) {
   otherBlocks.capabilities.sparseKv->blockTokens = 8;
   otherBlocks.capabilities.sparseKv->denseHistoryTokens = 4'096;
   require(!otherBlocks.valid(), "a target whose blocks are not the attention kernels' was valid");
+  // Qwen4-35B-A3B, the architecture's family of Qwen3.6-35B-A3B's sizes, from
+  // its GGUF config and from its MLX config, whose model type is
+  // qwen4_moe_text: its own layout, block-sparse attention over an index of
+  // its pages, hyper-connected streams, and RadixArk's draft; Flash-Next's
+  // config still makes Flash-Next's layout.
+  for (const auto &[file, source] : {std::pair{"config.json", model::TargetSource::Gguf},
+                                     std::pair{"mlx-config.json", model::TargetSource::Safetensors}}) {
+    SourceModel qwen4 = mlxModel(fixtures, "qwen4-35b-a3b");
+    qwen4.config = text(fixtures / "qwen4-35b-a3b" / file);
+    if (source == model::TargetSource::Gguf) qwen4 = qwen4.with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
+    const model::ModelDescriptor descriptor = inspect(qwen4);
+    const auto *layout = std::get_if<model::Qwen4ExpLayout>(&descriptor.target);
+    require(layout && *layout == model::kQwen4_35BLayout && descriptor.targetSource == source &&
+                descriptor.draft == test::qwen4_35bDraft() && layout->hyperConnected() &&
+                descriptor.targetKvLayout.reads == kv::Reads::SelectedBlocks &&
+                descriptor.targetKvLayout.indexDimension == layout->indexerHeadDimension &&
+                descriptor.capabilities.sparseKv == test::sparseKvShape() && descriptor.valid(),
+            std::string("Qwen4-35B-A3B's ") + file + " made another descriptor");
+  }
+  require(std::get<model::Qwen4ExpLayout>(flashDescriptor.target) == model::Qwen4ExpLayout{},
+          "Qwen3.8-Flash-Next's config made another family's layout");
   // A draft states its own layers, intermediate size, rotary base and the
   // target layers it reads.
   constexpr std::array<uint32_t, 6> ownLayers{5, 19, 33, 47, 61, 63};

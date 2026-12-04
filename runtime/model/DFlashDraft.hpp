@@ -3,6 +3,7 @@
 #include "Model.hpp"
 #include "StateLayout.hpp"
 #include "WeightStore.hpp"
+#include "metal/abi/DraftAttention.h"
 #include "ops/DraftAttention.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/ExecutionPlans.hpp"
@@ -121,12 +122,11 @@ struct DFlashDraftLayout final {
 };
 
 // A DFlash2 draft's attention heads, as its config states them
-// (num_attention_heads, num_key_value_heads, is_causal): by default the
-// incoai drafts' 32 query heads over 8 KV heads, every block row seeing
-// every other.
+// (num_attention_heads, num_key_value_heads, is_causal): by default the draft
+// kernels' first pair, every block row seeing every other.
 struct DraftAttentionHeads final {
-  uint32_t query = 32;
-  uint32_t kv = 8;
+  uint32_t query = SPLASH_DRAFT_QUERY_HEADS;
+  uint32_t kv = SPLASH_DRAFT_KV_HEADS;
   bool causal = false;
 };
 

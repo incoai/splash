@@ -276,7 +276,7 @@ have it (`ffn_gate_exps.weight (Q8_1) in 40 layers`). The types it accepts:
   target's quantized router loads);
 - the shared-expert scalar gate: F32, BF16 or Q8_0, loaded as the F32 values
   it holds;
-- the projections a family runs in fp32 (Qwen3.8-Flash-Next's QSA indexer
+- the projections a family runs in fp32 (the Qwen4 families' QSA indexer
   projections, Inkling 2's message gates and sink projections): F32 or BF16
   as stored (an F32 one of BF16's values as BF16, below), or any of the
   linears' formats, loaded as the F32 values it
@@ -297,6 +297,16 @@ have it (`ffn_gate_exps.weight (Q8_1) in 40 layers`). The types it accepts:
   BF16 alpha and beta need, and leaves the GDN input projection on Apple9's
   register tile, which takes no F16;
 - Flint's attention sinks: F32, as llama.cpp writes them.
+
+A hybrid layer's projections may come fused, each tensor the first part's
+rows then the second's, as current llama.cpp writes them: `attn_qkv_gate`
+(`attn_qkv` and `attn_gate`), `ssm_beta_alpha` (`ssm_beta` and `ssm_alpha`)
+and a hyper-connection mix's `hc_*_down_inject` (`hc_*_down`, then the
+injection rows `hc_*_inject`). The planner reads each part as a row range of
+the fused tensor, of the types above for that part (the injection rows decode
+to the F32 values they hold), which makes the image the separate tensors
+make; a fused tensor beside one of its parts is refused as unused, and one of
+another shape by name.
 
 Flint's GGUFs (`flint`, as llama.cpp writes them from release b11803) differ
 from Qwen's beyond their tensor types: every layer attends, its norm before the

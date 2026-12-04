@@ -1,6 +1,6 @@
 #pragma once
 
-// What Qwen3.8-Flash-Next (model/Qwen4Exp.hpp) needs of a step beyond its
+// What the Qwen4 architecture (model/Qwen4Exp.hpp) needs of a step beyond its
 // weights and the buffers every Qwen target binds, which its target keeps
 // (model/Qwen4ExpTarget.hpp): the scratch of its hyper-connected streams, its
 // PLE layer and its QSA attention, and the inputs it makes of a step's tokens

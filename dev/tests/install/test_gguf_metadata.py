@@ -628,8 +628,8 @@ class GgufMetadataTests(unittest.TestCase):
             ),
         )
 
-    def flash_next_repository(self, repo, family=FLASH_NEXT):
-        """A GGUF of family's (Qwen3.8-Flash-Next's by default) in repo on a
+    def qwen4exp_repository(self, repo, family):
+        """A GGUF of family's (one of the qwen4exp architecture's) in repo on a
         FakeHub, of a real file's tensors (tensor_table), with the family's
         DFlash2 draft repository, of the fixture's made-up sizes."""
 
@@ -650,16 +650,16 @@ class GgufMetadataTests(unittest.TestCase):
         )
         return fake
 
-    def test_flash_next_drafts_with_its_released_draft(self):
-        """Qwen3.8-Flash-Next's GGUF with incoai's draft, and Qwen4-35B-A3B's,
-        of Flash-Next's architecture, with RadixArk's."""
+    def test_each_qwen4exp_family_drafts_with_its_released_draft(self):
+        """Each qwen4exp family's GGUF (Qwen3.8-Flash-Next's and
+        Qwen4-35B-A3B's) installs with the draft released for it."""
         base = self.root
         for family in (FLASH_NEXT, QWEN4):
             with self.subTest(family=family.name):
                 # Each family's hub and installation apart.
                 self.root = base / family.name
                 repo, draft = f"someone/{family.name}-GGUF", family.draft_repo
-                fake = self.flash_next_repository(repo, family)
+                fake = self.qwen4exp_repository(repo, family)
                 chosen = selection(self.root, repo + ":Q2_0")
                 output = self.prepare(chosen)
                 self.assertIn(f"Selected model-Q2_0.gguf from {repo}.", output)
@@ -677,11 +677,11 @@ class GgufMetadataTests(unittest.TestCase):
                 )
                 record = assembly.verify(chosen.link, full=True)
                 self.assertEqual(record["family"], family.name)
-                if family is FLASH_NEXT:
-                    # None of its tensors is 16-bit: --weights auto loads it
-                    # as the default does, as the engine's check of its
-                    # headers says.
-                    self.assertIs(record["quantizable_weights"], False)
+                # Flash-Next's file holds no 16-bit tensor, so --weights auto
+                # loads it as the default does; Qwen4-35B-A3B's keeps its PLE
+                # projections BF16, which auto loads as Q8_0, as the engine's
+                # check of its headers says.
+                self.assertIs(record["quantizable_weights"], family is QWEN4)
                 self.assertEqual(
                     record["sources"]["draft"],
                     {"repo": draft, "revision": DRAFT_COMMIT},

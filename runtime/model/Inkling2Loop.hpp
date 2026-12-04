@@ -347,10 +347,8 @@ struct Inkling2LoopLayout final : QwenHybridLayout {
 
   // Inkling-2-Mini's, its first family (kFamilies).
   constexpr Inkling2LoopLayout()
-      : QwenHybridLayout{{// Served up to Splash's serving ceiling of 1,010,000 tokens
-                          // (serve_options.MAX_YARN_CONTEXT_TOKENS, which every family's served
-                          // context stays within), below its own window (modelContextTokens) until
-                          // that ceiling is raised; it has no RoPE to stretch.
+      : QwenHybridLayout{{// Served up to 1,010,000 tokens, below its own window
+                          // (modelContextTokens); it has no RoPE to stretch.
                           .nativeContextTokens = 1'010'000,
                           // Its applications (applications()).
                           .layers = 48,

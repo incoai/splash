@@ -9,7 +9,7 @@
 
 using namespace metal;
 
-// Hyper-connections (metal/abi/HyperConnection.h, Qwen3.8-Flash-Next's:
+// Hyper-connections (metal/abi/HyperConnection.h, the Qwen4 architecture's:
 // model/Qwen4Exp.hpp). The residual streams are fp32 [rows][streams][hidden];
 // the projections between these kernels read and write bf16 rows.
 
@@ -24,20 +24,20 @@ inline void hyper_table16_write(device bfloat *table, device float *sums, uint w
 }
 
 // The first mix step of a row: each stream's RMS norm times the mix's norm
-// weights (the GGUF stores 1 + w) into bf16 rows of streams * hidden, and,
-// when it injects, the injection weights 2 sigmoid(inject(normalized) /
-// streams) of the block's output into each stream. Its kernels are compiled
-// for Flash-Next's shape, kStreams streams of kNormHidden values. Each takes
-// every load of a pass before the pass's arithmetic: at decode's few rows, a
-// threadgroup per row that waits on each load in turn runs latency-bound.
-// The two sum alike, so a row's output and weights are bit for bit the same
-// whichever of them runs it. They write no table: a register-tile down
-// projection prepares its own (decode_linear_gguf_prepare, a simdgroup per
+// weights (the GGUF stores 1 + w) into bf16 rows of streams * hidden, and, when
+// it injects, the injection weights 2 sigmoid(inject(normalized) / streams) of
+// the block's output into each stream. Its kernels are compiled for kStreams
+// streams of kNormHidden values, a kernel pair for each width of
+// HYPER_CONNECTION_NORM_WIDTHS, as a thread holds kNormValues of each stream.
+// Each takes every load of a pass before the pass's arithmetic: at decode's few
+// rows, a threadgroup per row that waits on each load in turn runs
+// latency-bound. The two sum alike, so a row's output and weights are bit for
+// bit the same whichever of them runs it. They write no table: a register-tile
+// down projection prepares its own (decode_linear_gguf_prepare, a simdgroup per
 // span and row over the whole GPU). A threadgroup per row writing its row's
-// table stores two bytes at a time into a lane's eight-row tiles from one
-// core, which costs 1.5 to 5.2 us per mix more than the plain norm and that
-// preparation. Each width kNormHidden of HYPER_CONNECTION_NORM_HIDDENS has
-// its own kernels (below), as a thread holds kNormValues of each stream.
+// table stores two bytes at a time into a lane's eight-row tiles from one core,
+// which costs 1.5 to 5.2 us per mix more than the plain norm and that
+// preparation.
 
 // Prefill's rows, and a mix that injects nothing: a threadgroup of
 // kRowThreads threads per row; each thread holds its values of every stream.
@@ -171,11 +171,7 @@ inline void hyper_norm_quarter_row(device const float *streams, device const flo
                                    simdgroup, scratch, scales);                                                   \
   }
 
-// HYPER_CONNECTION_NORM_HIDDEN_FLASH_NEXT and HYPER_CONNECTION_NORM_HIDDEN_QWEN4_35B.
-HYPER_NORM_KERNELS(2560)
-HYPER_NORM_KERNELS(2048)
-static_assert(HYPER_CONNECTION_NORM_HIDDEN_FLASH_NEXT == 2560 && HYPER_CONNECTION_NORM_HIDDEN_QWEN4_35B == 2048,
-              "a kernel pair for each compiled width");
+HYPER_CONNECTION_NORM_WIDTHS(HYPER_NORM_KERNELS)
 
 #undef HYPER_NORM_KERNELS
 #undef HYPER_NORM_ARGUMENTS

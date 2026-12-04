@@ -52,7 +52,7 @@ struct QwenTargetDimensions {
   uint32_t gdnKeyHeads = 0;
   uint32_t gdnValueHeads = 0;
   uint32_t gdnHeadDimension = 0;
-  // Whether the GDN output gate is sigmoid(z) (Qwen3.8-Flash-Next) rather
+  // Whether the GDN output gate is sigmoid(z) (the Qwen4 families') rather
   // than silu(z).
   bool gdnSigmoidGate = false;
   uint32_t attentionWidth = 0;
@@ -67,8 +67,8 @@ struct QwenTargetDimensions {
   // its reduce adds (Flint's).
   bool attentionSinks = false;
   // Whether the norm kernels of its geometry are compiled for F32 norms alone
-  // (ops::CompiledAttention, ops::CompiledGdn: Flint's and
-  // Qwen3.8-Flash-Next's), so that its images widen norms a checkpoint stores
+  // (ops::CompiledAttention, ops::CompiledGdn: Flint's and the Qwen4
+  // families'), so that its images widen norms a checkpoint stores
   // bf16; else they take bf16 norms as stored too.
   bool float32NormsOnly = false;
   // The mean of the multipliers its attention q and k norms hold, over every
@@ -163,16 +163,16 @@ struct QwenTargetDimensions {
   // intermediateSize instead (a config's mlp_only_layers); its MoE blocks
   // are those of the layers after them, in layer order.
   uint32_t leadingDenseLayers = 0;
-  // Qwen3.8-Flash-Next's additions (model/Qwen4Exp.hpp), which its family
-  // takes together and the Qwen3.5 families leave zero: hyper-connected
-  // streams (hyperConnected), the residual's streams and the mixes' low rank;
-  // a QSA indexer (hasIndexer), its heads of indexerHeadDimension values, past
-  // indexerTopBlocks blocks of indexerBlockTokens tokens of which a row
-  // attends sparsely; and a PLE n-gram embedding, its layer, n-gram size,
-  // heads per n-gram, head width and convolution taps. Shared code reads them
-  // only where zero means none: the KV pages' index region, a state cell's
-  // PLE history and QSA pending keys, and the rows a mixer adds to (kvLayout,
-  // gdnStateLayout, QwenTargetGeometry::mixersAddToHidden).
+  // The Qwen4 architecture's additions (model/Qwen4Exp.hpp), which its families
+  // take together and the Qwen3.5 families leave zero: hyper-connected streams
+  // (hyperConnected), the residual's streams and the mixes' low rank; a QSA
+  // indexer (hasIndexer), its heads of indexerHeadDimension values, past
+  // indexerTopBlocks blocks of indexerBlockTokens tokens of which a row attends
+  // sparsely; and a PLE n-gram embedding, its layer, n-gram size, heads per
+  // n-gram, head width and convolution taps. Shared code reads them only where
+  // zero means none: the KV pages' index region, a state cell's PLE history and
+  // QSA pending keys, and the rows a mixer adds to (kvLayout, gdnStateLayout,
+  // QwenTargetGeometry::mixersAddToHidden).
   uint32_t hyperConnections = 0;
   uint32_t hyperRank = 0;
   uint32_t indexerHeads = 0;

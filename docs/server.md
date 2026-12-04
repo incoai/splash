@@ -204,9 +204,9 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--kv-format` | `int8` | Target KV storage: `int8` or `bf16`. See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | Recurrent state storage: `fp32` or `bf16`. See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
-| `--ple-memory` | Auto | Qwen3.8-Flash-Next: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
+| `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
-| `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor; auto takes the memory the history staging already sets aside. See [KV on the SSD](#kv-on-the-ssd). |
+| `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor; auto takes the memory the history staging already sets aside. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights and the cache. See [weight loading](internals.md#weight-loading). |
 | `--max-cache-disk` | `auto` | SSD quota for cached KV pages and states: `auto` follows the volume, a quarter of its free space beyond a floor of 10 GiB (5% of a volume under 200 GiB), at most 32 GiB; a size such as `16G` is held as given while the volume keeps that floor; `0` turns the cache off. Kept for the session, or across restarts with `--persistent-cache`. See [SSD cache](#ssd-cache). |
 | `--max-cache-disk-writes` | `0` (no limit) | The most the SSD cache writes a day, e.g. `200G`. See [SSD cache](#ssd-cache). |
@@ -357,8 +357,9 @@ than the host's memory leaves the engine when it starts (below); on a Mac that
 also runs other applications, `--max-memory` leaves them room whatever they hold
 later: the automatic expert store and PLE row cache are planned smaller with it.
 The budget caps Metal allocations, not combined process RSS. The context limit
-is the model's native window, 256K tokens for the Qwen families and Flint and
-1,010,000 for Inkling 2, when the budget holds it beside the weights and,
+is the model's native window, 256K tokens for the Qwen families and Flint,
+1,048,576 for Qwen4-35B-A3B and 1,010,000 for Inkling 2, when the budget holds
+it beside the weights and,
 unless `--disable-ane`, the largest
 [Neural Engine split](internals.md#neural-engine-prefill) a dense model could
 take (none once the Neural Engine refused this Mac's split twice), and
@@ -442,14 +443,15 @@ opens however little room the volume has, and each request's commitment
 checks the room as it starts. The plans that size the streamed stores take
 the room the volume leaves when the start begins, before the weights load.
 
-On the Qwen families, a `--max-context` past the native window, up to the
-1,010,000 tokens Qwen validates these models to, turns on YaRN RoPE scaling,
+On the Qwen families of a 256K native window, a `--max-context` past it, up to
+the 1,010,000 tokens Qwen validates these models to, turns on YaRN RoPE scaling,
 as Qwen describes for them: the factor is the context over the native window,
 so that the stretched window is the context asked for, such as 2 for
 `--max-context 512K` and about 3.81 for `1M`. Flint's full layers have no RoPE
 to stretch, so its native window is its most, and a longer `--max-context`
 stops its startup. Inkling 2 has no RoPE either; its own window is 1,048,576
-tokens, and it is served up to Splash's ceiling of 1,010,000. Without
+tokens, and it is served up to 1,010,000. Qwen4-35B-A3B's native window is
+1,048,576 tokens, the most Splash serves, so YaRN never applies to it. Without
 `--max-context`, or at 256K or less, YaRN stays off, so
 answers and the persistent cache are the native window's. The budget must
 hold the context: about a million tokens of the 27B's int8 KV on a 64 GB Mac,
@@ -509,8 +511,10 @@ memory a lone request lacks.
 
 ### PLE table streaming
 
-Qwen3.8-Flash-Next's PLE n-gram table (`per_layer_token_embd.weight`, 320M rows
-of 160 values, 28.8 GB in IQ4_NL; other row widths come from GGUF metadata;
+The PLE n-gram table of Qwen3.8-Flash-Next and Qwen4-35B-A3B
+(`per_layer_token_embd.weight`: Flash-Next's 320M rows of 160 values, 28.8 GB
+in IQ4_NL, and Qwen4-35B-A3B's 160M rows of 128 values, 11.5 GB in IQ4_NL;
+other row widths come from GGUF metadata;
 an MLX checkpoint's is its shards `ple.ple_embedding.ngram_embedding.shards.N`
 of quantized rows, each row read as its codes, scales and biases)
 is read by a handful of rows per token: 16 per position, eight heads each of
@@ -1144,7 +1148,7 @@ this under `disk` (`persistent`, `taken_back`).
 
 ### KV on the SSD
 
-Qwen3.8-Flash-Next attends only the blocks its index selects
+Qwen3.8-Flash-Next and Qwen4-35B-A3B attend only the blocks their index selects
 ([sparse attention](internals.md#sparse-attention)), so the KV of a long request can stay
 on the SSD cache while memory keeps each page's index and the blocks decode
 steps read. No option turns this on: it needs only the

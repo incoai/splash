@@ -106,7 +106,7 @@ class OptionReportTests(unittest.TestCase):
         )
         # --max-context takes at most the most context any family serves.
         self.assertEqual(
-            serve_options.MAX_YARN_CONTEXT_TOKENS,
+            serve_options.MAX_CONTEXT_TOKENS,
             max(facts["max_context_tokens"] for facts in engine_facts.values()),
         )
 
