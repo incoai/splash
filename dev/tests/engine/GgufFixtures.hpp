@@ -509,6 +509,38 @@ inline std::vector<Tensor> withFusedGateUp(std::vector<Tensor> tensors, uint32_t
   return tensors;
 }
 
+// The tensors with `first` and `second`, of one type and width, held as llama.cpp's fused tensor `fused` in first's
+// place: first's rows, then second's (attn_qkv_gate, ssm_beta_alpha, hc_attn_down_inject, hc_ffn_down_inject).
+inline std::vector<Tensor> withFused(std::vector<Tensor> tensors, const std::string &first, const std::string &second,
+                                     const std::string &fused) {
+  const Tensor next = tensorNamed(tensors, second);
+  Tensor &head = tensorNamed(tensors, first);
+  if (head.type != next.type || head.dims.size() != 2 || next.dims.size() != 2 || head.dims[0] != next.dims[0])
+    throw std::invalid_argument("a fused tensor's parts are of one type and width: " + first + ", " + second);
+  test_gguf::Bytes rows = head.data;
+  rows.insert(rows.end(), next.data.begin(), next.data.end());
+  head = {fused, {head.dims[0], head.dims[1] + next.dims[1]}, head.type, std::move(rows)};
+  std::erase_if(tensors, [&](const Tensor &tensor) { return tensor.name == second; });
+  return tensors;
+}
+
+// The tensors with every GDN layer's input projections and alpha/beta, and every hyper-connection mix's down
+// projection and injection weights, held as llama.cpp's fused tensors (withFused).
+inline std::vector<Tensor> withFusedLayers(std::vector<Tensor> tensors, const model::QwenTargetDimensions &g) {
+  for (uint32_t layer = 0; layer < g.layers; ++layer) {
+    const std::string p = "blk." + std::to_string(layer) + ".";
+    if (!g.isFullAttentionLayer(layer)) {
+      tensors = withFused(std::move(tensors), p + "attn_qkv.weight", p + "attn_gate.weight", p + "attn_qkv_gate.weight");
+      tensors = withFused(std::move(tensors), p + "ssm_beta.weight", p + "ssm_alpha.weight", p + "ssm_beta_alpha.weight");
+    }
+    if (g.hyperConnected())
+      for (const char *mix : {"hc_attn", "hc_ffn"})
+        tensors = withFused(std::move(tensors), p + mix + "_down.weight", p + mix + "_inject.weight",
+                            p + mix + "_down_inject.weight");
+  }
+  return tensors;
+}
+
 // The architecture metadata a GGUF of the geometry declares: with
 // hyper-connected streams their keys, with a QSA indexer its keys and each
 // layer's compress ratio, with a PLE embedding its keys and layer, with GDN

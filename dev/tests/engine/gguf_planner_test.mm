@@ -28,6 +28,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <tuple>
 #include <utility>
 
@@ -445,6 +446,107 @@ void checkMoe(const std::filesystem::path &directory) {
   writeGguf(path, fused, g);
   check(names(plan(path, g), {"ffn_gate_up_exps.weight (Q8_1) in 1 layer"}),
         "planner refuses a fused gate/up experts tensor of a type it does not read by name");
+}
+
+// llama.cpp's fused tensors (withFusedLayers): the plan of a GGUF holding them is the plan of the separate tensors,
+// each part read as its rows of the fused tensor, the first part's from row 0 and the second's after them. A fused
+// tensor beside either of its parts is refused as unused; one of the wrong shape, and one of a type its parts do
+// not read, by name, once a layer however many parts read it.
+void checkFusedTensors(const std::filesystem::path &directory) {
+  SmallTarget target = smallTarget(true);
+  const model::QwenTargetDimensions &g = target.geometry;
+  Tensor &gate = tensorNamed(target.tensors, "blk.0.attn_gate.weight");
+  gate.type = kQ8_0;
+  gate.data = fixture(gguf_reference::Q80, uint32_t(gate.dims[1]), uint32_t(gate.dims[0]), 1650);
+  const auto path = directory / "fused.gguf";
+  writeGguf(path, target.tensors, g);
+  const Plan separate = plan(path, g);
+  // A plan's images, copies and repacks, of their rows by their type, count, size and order alone.
+  const auto layout = [](const Plan &result) {
+    std::ostringstream text;
+    const auto rows = [&](const model::gguf::TensorRows &r) {
+      text << ' ' << r.type << ' ' << r.rows << ' ' << r.rowBytes << ' ' << r.order.from << ' ' << r.order.headRows
+           << ' ' << r.windows << ' ' << r.window;
+    };
+    for (const model::gguf::Image &image : result.images) {
+      text << image.name << ' ' << image.bytes << '\n';
+      for (const model::gguf::Copy &copy : image.copies) {
+        text << "copy " << copy.destination << ' ' << int(copy.conversion);
+        rows(copy.source);
+        text << '\n';
+      }
+      for (const model::gguf::Repack &repack : image.repacks) {
+        text << "repack " << repack.format << ' ' << repack.rows << ' ' << repack.columns << ' ' << repack.plane0
+             << ' ' << repack.plane1 << ' ' << repack.meta;
+        for (const model::gguf::TensorRows &source : repack.sources) rows(source);
+        text << '\n';
+      }
+    }
+    return text.str();
+  };
+  // The first row each source of the fused tensor `name` reads, lowest first.
+  const auto firsts = [](const Plan &result, const std::string &name) {
+    std::vector<uint64_t> found;
+    for (const model::gguf::Image &image : result.images) {
+      for (const model::gguf::Copy &copy : image.copies)
+        if (copy.source.name == name) found.push_back(copy.source.first);
+      for (const model::gguf::Repack &repack : image.repacks)
+        for (const model::gguf::TensorRows &source : repack.sources)
+          if (source.name == name) found.push_back(source.first);
+    }
+    std::ranges::sort(found);
+    return found;
+  };
+  std::vector<Tensor> fused = withFusedLayers(target.tensors, g);
+  writeGguf(path, fused, g);
+  const Plan fusedPlan = plan(path, g);
+  check(!separate.error && !fusedPlan.error && layout(fusedPlan) == layout(separate),
+        "planner plans llama.cpp's fused attn_qkv_gate and ssm_beta_alpha as the tensors they hold" +
+            (fusedPlan.error ? ": " + *fusedPlan.error : ""));
+  check(firsts(fusedPlan, "blk.0.attn_qkv_gate.weight") == std::vector<uint64_t>{0, g.convolutionDimension} &&
+            firsts(fusedPlan, "blk.0.ssm_beta_alpha.weight") == std::vector<uint64_t>{0, g.gdnValueHeads},
+        "planner reads attn_qkv's rows and then attn_gate's of attn_qkv_gate, beta's and then alpha's of "
+        "ssm_beta_alpha");
+
+  // Hyper-connections: each mix's down projection and injection weights of hc_*_down_inject.
+  const model::QwenTargetDimensions hyper = qwen4ExpGeometry();
+  TensorTypes types = qwen4ExpTypes();
+  for (const char *name : {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_ffn_down.weight",
+                           "hc_ffn_inject.weight", "hc_attn_up.weight", "hc_ffn_up.weight", "output_hc_down.weight",
+                           "output_hc_up.weight"})
+    types[name] = kQ8_0;
+  std::vector<Tensor> hyperTensors = targetTensors(hyper, types);
+  randomize(hyperTensors, 1660);
+  const auto hyperPath = directory / "fused-hyper.gguf";
+  writeGguf(hyperPath, hyperTensors, hyper);
+  const Plan hyperSeparate = plan(hyperPath, hyper);
+  writeGguf(hyperPath, withFusedLayers(hyperTensors, hyper), hyper);
+  const Plan hyperFused = plan(hyperPath, hyper);
+  check(!hyperSeparate.error && !hyperFused.error && layout(hyperFused) == layout(hyperSeparate) &&
+            firsts(hyperFused, "blk.1.hc_ffn_down_inject.weight") == std::vector<uint64_t>{0, hyper.hyperRank},
+        "planner plans llama.cpp's fused hc_*_down_inject as each mix's down projection and injection weights" +
+            (hyperFused.error ? ": " + *hyperFused.error : ""));
+
+  std::vector<Tensor> both = fused;
+  both.push_back(gate);
+  writeGguf(path, both, g);
+  check(names(plan(path, g), {"attn_qkv_gate.weight (unused) in 1 layer", "attn_qkv.weight (missing) in 1 layer"}),
+        "planner refuses a fused tensor beside one of its parts as unused");
+
+  std::vector<Tensor> shorter = fused;
+  Tensor &cut = tensorNamed(shorter, "blk.0.attn_qkv_gate.weight");
+  cut.dims[1] -= 32;
+  cut.data.resize(cut.data.size() - 32 * cut.data.size() / (cut.dims[1] + 32));
+  writeGguf(path, shorter, g);
+  check(names(plan(path, g), {"unexpected shape for blk.0.attn_qkv_gate.weight"}),
+        "planner refuses a fused tensor of the wrong shape by name");
+
+  Tensor &unread = tensorNamed(fused, "blk.0.attn_qkv_gate.weight");
+  unread.type = kQ8_1;
+  unread.data.resize(unread.dims[1] * unread.dims[0] / 32 * 36);
+  writeGguf(path, fused, g);
+  check(names(plan(path, g), {"attn_qkv_gate.weight (Q8_1) in 1 layer"}),
+        "planner refuses a fused tensor of a type it does not read by name, once a layer");
 }
 
 // The rotary embedding and norms the kernels compute: a GGUF declares their
@@ -2099,6 +2201,7 @@ int main() {
     guarded("planner on the dense target", [&] { checkDense(directory.path()); });
     guarded("planner on the MoE target", [&] { checkMoe(directory.path()); });
     guarded("planner on quantized alpha/beta", [&] { checkQuantizedAlphaBeta(directory.path()); });
+    guarded("planner on llama.cpp's fused tensors", [&] { checkFusedTensors(directory.path()); });
     guarded("planner on the rotary metadata", [&] { checkRotary(directory.path()); });
     guarded("planner on a rotated target", [&] { checkRotation(directory.path()); });
     guarded("planner on a streamed PLE table", [&] { checkPleTableRows(directory.path()); });

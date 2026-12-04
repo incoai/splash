@@ -334,6 +334,56 @@ void checkMoe(MetalBackend &backend, const std::filesystem::path &directory, con
 // Q8_0: the BF16 router's rows as stored, which the float projection runs, and
 // the F32 values the scalar gate (widened, or decoded on the GPU) and the F16
 // and BF16 norms hold.
+// llama.cpp's fused tensors (withFusedLayers: attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject) prepare into the
+// images of the tensors they hold: of qwen35 with quantized alpha/beta, of qwen35moe with F32 and with BF16
+// alpha/beta, and of qwen4exp with its down projections and injection weights Q8_0 and BF16, as Unsloth's and
+// ggml-org's Qwen4-35B-A3B GGUFs store them.
+void checkFusedTensors(MetalBackend &backend, const std::filesystem::path &directory) {
+  // `name` as a tensor of `type` of random values.
+  const auto retype = [](std::vector<Tensor> &tensors, const std::string &name, uint32_t type, uint32_t seed) {
+    Tensor &tensor = tensorNamed(tensors, name);
+    tensor.type = type;
+    std::vector<Tensor> one{tensor};
+    randomize(one, seed);
+    tensor.data = std::move(one.front().data);
+  };
+  struct Case {
+    std::string name;
+    SmallTarget target;
+  };
+  std::vector<Case> cases;
+  cases.push_back({"qwen35, Q8_0 alpha/beta", smallTarget(false)});
+  retype(cases.back().target.tensors, "blk.0.attn_gate.weight", kQ4_K, 1601);
+  cases.push_back({"qwen35moe, F32 alpha/beta", smallTarget(true)});
+  retype(cases.back().target.tensors, "blk.0.attn_gate.weight", kQ8_0, 1602);
+  cases.push_back({"qwen35moe, BF16 alpha/beta", cases.back().target});
+  for (const char *name : {"blk.0.ssm_beta.weight", "blk.0.ssm_alpha.weight"})
+    retype(cases.back().target.tensors, name, model::ggml::kBF16, 1603);
+  for (const uint32_t hyper : {kQ8_0, uint32_t{model::ggml::kBF16}}) {
+    SmallTarget target;
+    target.geometry = qwen4ExpGeometry();
+    TensorTypes types = qwen4ExpTypes();
+    for (const char *name : {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_ffn_down.weight",
+                             "hc_ffn_inject.weight", "hc_attn_up.weight", "hc_ffn_up.weight", "output_hc_down.weight",
+                             "output_hc_up.weight"})
+      types[name] = hyper;
+    target.tensors = targetTensors(target.geometry, types);
+    randomize(target.tensors, 1610 + hyper);
+    cases.push_back({std::string("qwen4exp, ") + (hyper == kQ8_0 ? "Q8_0" : "BF16") + " down/injection",
+                     std::move(target)});
+  }
+  for (size_t index = 0; index < cases.size(); ++index) {
+    const Case &c = cases[index];
+    const model::QwenTargetDimensions &g = c.target.geometry;
+    const auto separate = directory / ("separate-" + std::to_string(index) + ".gguf");
+    const auto fused = directory / ("fused-" + std::to_string(index) + ".gguf");
+    writeGguf(separate, c.target.tensors, g);
+    writeGguf(fused, withFusedLayers(c.target.tensors, g), g);
+    check(preparedImages(backend, fused, g) == preparedImages(backend, separate, g),
+          "llama.cpp's fused tensors prepare into the images of the tensors they hold (" + c.name + ")");
+  }
+}
+
 void checkSixteenBitFloats(MetalBackend &backend, const std::filesystem::path &directory, Fmt gate) {
   SmallTarget target = smallTarget(true);
   const model::QwenTargetDimensions &g = target.geometry;
@@ -2043,6 +2093,7 @@ int main(int argc, char **argv) {
     guarded("preparation of the dense target", [&] { checkDense(backend, directory.path(), hashes); });
     guarded("preparation of the MoE target", [&] { checkMoe(backend, directory.path(), hashes); });
     guarded("preparation of BF16 and F16 alpha/beta", [&] { checkFloatAlphaBeta(backend, directory.path()); });
+    guarded("preparation of llama.cpp's fused tensors", [&] { checkFusedTensors(backend, directory.path()); });
     guarded("preparation of 16-bit float routers, gates and norms",
             [&] {
               for (const Fmt gate : {BF16, Q80}) checkSixteenBitFloats(backend, directory.path(), gate);
