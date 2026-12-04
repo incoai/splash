@@ -136,16 +136,17 @@ change (ring memory per lane grows 4x: about 170 MB at 8192).
   rule with non-unit weights (0 misses each way).
 - `runtime-resources`: a synthetic DSpine model starts through
   `RuntimeResources`; its table has the head's row structure; prompts and
-  decodes run through the live arenas; an idle release and restore give the
-  same table and tokens; a runtime refuses the model without its table; a
-  rounded context has its own cache namespace.
+  decodes run through the live arenas with nonzero sender edges, which
+  change when the table is zeroed; an idle release and restore give the
+  same table, tokens and edges; a runtime refuses the model without its
+  table; a rounded context has its own cache namespace.
 - `model-configuration` and `draft-preparation`: the real DSpine config is
   accepted with no flag, and a null key read as absent; options the kernels do
   not run are refused; a tiny DSpine checkpoint loads; missing tensors, wrong
   versions and a terminal projection that is not zeros are refused.
-- Not built: a check that a live decode's sender edges match a reference.
-  The synthetic model's codebook and bridge reads are zero, so its decode
-  runs the sender stage with a nonzero table but messages of zero.
+- Not built: a check that a live decode's sender edges match a reference
+  value by value; `draft-bridge` checks the edges' arithmetic on the decode
+  plans, the runtime test that the live decode reads the started table.
 
 Real-model check (needs the live Splash stopped first): acceptance and
 tok/s for Qwen3.8-27B with DSpine at 2K, 16K and 32K+ of context, against

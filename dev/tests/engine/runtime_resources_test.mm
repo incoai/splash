@@ -14,6 +14,7 @@
 #include "model/Qwen4Exp.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "model/RuntimeInstrumentation.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/SsdReaders.hpp"
 #include "model/WorkFormulas.hpp"
@@ -28,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -2322,11 +2324,15 @@ void testDSpineStartsItsSenderTable(const char *metallibPath) {
       tensor.data = bytesOf(uint64_t{vocabulary} * (hidden / 64), [&](uint64_t i) { return bias(i / (hidden / 64)); });
   test::writeSyntheticShard(root.path() / "target" / "model.safetensors", target);
   std::vector<test::SyntheticTensor> tensors = test::draftTensors(draft);
+  // The bridge's tensors but its zero terminal projection and gate bias, so
+  // that senders' messages, and with them their edges, are not zero.
   for (test::SyntheticTensor &tensor : tensors) {
-    if (tensor.name == "norm.weight") tensor.data = bytesOf(hidden, [](uint64_t) { return 1.0F; });
-    if (tensor.name == "selected_prefix_bridge.feature_write_weights")
-      tensor.data = bytesOf(uint64_t{draft.layers} * hidden * rank,
-                            [](uint64_t i) { return float(int(i * 7 % 13) - 6) / 64.0F; });
+    uint64_t count = 1;
+    for (const uint64_t extent : tensor.shape) count *= extent;
+    if (tensor.name == "norm.weight") tensor.data = bytesOf(count, [](uint64_t) { return 1.0F; });
+    if (tensor.name.starts_with("selected_prefix_bridge.") && tensor.dtype == "BF16" &&
+        !tensor.name.ends_with("out.weight") && !tensor.name.ends_with("gate.bias"))
+      tensor.data = bytesOf(count, [](uint64_t i) { return float(int(i * 7 % 13) - 6) / 64.0F; });
   }
   test::writeSyntheticShard(root.path() / "draft" / "model.safetensors", tensors);
 
@@ -2389,7 +2395,18 @@ void testDSpineStartsItsSenderTable(const char *metallibPath) {
     runtime->end(id);
     return tokens;
   };
+  // The edges of the last decode's lattice past its first position, whose
+  // predecessor is the anchor alone.
+  const auto edges = [&] {
+    const auto lattice = model::RuntimeInstrumentation::lastDraftLattice(*runtime, 0, 1);
+    const size_t first = lattice.edges.size() / model::kDraftProposalTokens;
+    return std::vector<float>(lattice.edges.begin() + first, lattice.edges.end());
+  };
   const std::vector<uint32_t> first = generate(950);
+  const std::vector<float> corrected = edges();
+  require(std::ranges::all_of(corrected, [](float edge) { return std::isfinite(edge); }) &&
+              std::ranges::any_of(corrected, [](float edge) { return edge != 0.0F; }),
+          "a live DSpine decode's sender edges are not finite or all zero");
 
   // An idle release and the restore before the next decode.
   ReleasableMemory &memory = resources->releasableMemory();
@@ -2405,7 +2422,20 @@ void testDSpineStartsItsSenderTable(const char *metallibPath) {
   }
   require(!memory.released() && !context.model.senderTable->released(), "the idle restore was refused");
   require(table() == built, "the restored sender table differs from the start's");
-  require(generate(951) == first, "a decode after the idle restore differs from the one before");
+  require(generate(951) == first && edges() == corrected,
+          "a decode after the idle restore differs from the one before");
+  // The table's term reaches the decode: with a table of zeros the same
+  // decode's edges differ.
+  {
+    const metal::MetalBuffer zeros =
+        backend.allocateBuffer(uint64_t{vocabulary} * rank * 2, metal::BufferStorage::Shared, "zero sender table");
+    std::memset(zeros.contents(), 0, zeros.sizeBytes());
+    metal::CommandGraph graph;
+    ops::RowCopy::add(graph, zeros, {0, rank, 0}, context.model.draft.senderTable, {0, rank, 0}, vocabulary, rank);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    static_cast<void>(generate(952));
+    require(edges() != corrected, "a live DSpine decode's edges do not read its sender table");
+  }
 
   // A model whose table no start built.
   model::LoadedModel unstarted = context.model;
