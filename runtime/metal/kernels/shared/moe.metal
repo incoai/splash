@@ -735,6 +735,44 @@ kernel void moe_combine(
       bfloat(moe_combine_value(expert_output, route_rows, routing_weights, residual, params, row, dimension));
 }
 
+// 功能：四路向量化（bfloat4 / 8 字节合并读写）MoE 专家输出加权合并核，共享内存缓存本行路由索引与权重，
+//      消除每通道重复元数据读取与 2 字节标量读写，与 moe_combine 逐比特等价。
+// 参数：expert_output 分组专家输出；route_rows 路由映射；routing_weights 路由权重；residual 残差；output 合并输出；
+//      params 合并参数；group/thread_index 线程坐标。
+// 返回值：无。
+kernel void moe_combine_vec4(
+    device const bfloat4 *expert_output [[buffer(0)]],
+    device const uint *route_rows [[buffer(1)]],
+    device const float *routing_weights [[buffer(2)]],
+    device const bfloat4 *residual [[buffer(3)]],
+    device bfloat4 *output [[buffer(4)]],
+    constant MoeCombineParams &params [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+  constexpr uint kMaxCachedRoutes = 32u;
+  threadgroup uint tg_rows[kMaxCachedRoutes];
+  threadgroup float tg_weights[kMaxCachedRoutes];
+  const uint row = group.x;
+  if (row >= params.rows) return;
+  const ulong route_base = ulong(row) * params.routes_per_row;
+  if (thread_index < params.routes_per_row && thread_index < kMaxCachedRoutes) {
+    tg_rows[thread_index] = route_rows[route_base + thread_index];
+    tg_weights[thread_index] = routing_weights[route_base + thread_index];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint hidden4 = params.hidden_size >> 2;
+  const uint d4 = group.y * 256u + thread_index;
+  if (d4 >= hidden4) return;
+  float4 value = float4(residual[ulong(row) * hidden4 + d4]);
+  for (uint slot = 0u; slot < params.routes_per_row; ++slot) {
+    const uint grouped = slot < kMaxCachedRoutes ? tg_rows[slot] : route_rows[route_base + slot];
+    if (grouped == ~0u) continue;
+    const float weight = slot < kMaxCachedRoutes ? tg_weights[slot] : routing_weights[route_base + slot];
+    value += weight * float4(expert_output[ulong(grouped) * hidden4 + d4]);
+  }
+  output[ulong(row) * hidden4 + d4] = bfloat4(value);
+}
+
 // A verify step's combine and the short convolution of its rows
 // (MoeCombineConvolutionParams, ops::MoeCombineConvolution), what moe_combine
 // and then short_convolution's ROUNDED_SUM of its rows write, in one

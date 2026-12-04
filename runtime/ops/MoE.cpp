@@ -368,7 +368,7 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
     const bool splitGateUp = mxfp4Int8SplitGateUpEnabled(rows);
     const bool gatherInput = splitGateUp || mxfp4Int8GatherEnabled(rows, hidden);
     if (gatherInput) {
-      graph.add("moe_gather_int8",
+      graph.add(mxfp8Shared ? "moe_gather_int8_routed" : "moe_gather_int8",
                 {scratch.inputCodes, scratch.inputScales, scratch.groupedRoutes, scratch.tileDescriptors,
                  scratch.tileCount, scratch.groupedCodes, scratch.groupedScales},
                 MoeGatherInt8Params{hidden, shape.routesPerToken(), rows, routes},
@@ -449,8 +449,10 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
       graph.addresses(weights.chunks.planes());
     }
     if (mxfp4Int8DownEnabled()) {
+      // 常驻非流式块中路由专家行严格位于 [0, rows * expertsPerToken)，MXFP8 共享专家走 BF16 下投影无需对其做 INT8 量化。
+      const uint32_t quantRows = mxfp8Shared ? rows * shape.expertsPerToken : routes;
       addGgufPrefillInt8Quantize(graph, scratch.expertIntermediate, scratch.groupedCodes, scratch.groupedScales,
-                                 intermediate, routes, routes);
+                                 intermediate, quantRows, routes);
       graph.add("moe_expert_int8_" + formatToken + "_down_m64",
                 {scratch.groupedCodes, scratch.groupedScales, scratch.tileDescriptors, scratch.tileCount,
                  weights.down.shared.plane0, weights.down.shared.plane1Slot(), weights.down.shared.meta,
@@ -530,6 +532,13 @@ void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const Moe
     MoE::addCombineConvolution(
         graph, {scratch.expertOutput, scratch.routeRows, scratch.routingWeights, buffers.residual, params},
         *convolution);
+    return;
+  }
+  if (shape.hiddenSize % 4u == 0u) {
+    const uint32_t hidden4 = shape.hiddenSize / 4u;
+    graph.add("moe_combine_vec4",
+              {scratch.expertOutput, scratch.routeRows, scratch.routingWeights, buffers.residual, buffers.output},
+              params, {plan.rows(), (hidden4 + 255u) / 256u, 1}, {256u, 1, 1});
     return;
   }
   graph.add("moe_combine",

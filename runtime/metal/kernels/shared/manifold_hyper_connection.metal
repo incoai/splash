@@ -270,7 +270,7 @@ kernel void mhc_pre_norm_vec4(device const float4 *streams [[buffer(0)]],
     out[d4] = bfloat4(values[i] * inverse * norm[d4]);
 }
 
-// 功能：四路向量化（float4 / 16 字节合并读写，128 线程/组）原地更新流形超连接子层后四流残差，与标量 mhc_post 逐比特一致。
+// 功能：四路向量化（float4 / 16 字节合并读写，128 线程/组）原地更新流形超连接子层后四流残差，预加载混合系数消除写后别名重载，与标量 mhc_post 逐比特一致。
 // 参数：streams 流形状态；branch 子层输出（bf16）；mixes 混合权重；p 形状参数；group/tid 线程坐标。
 // 返回值：无。
 kernel void mhc_post_vec4(device float4 *streams [[buffer(0)]],
@@ -284,12 +284,74 @@ kernel void mhc_post_vec4(device float4 *streams [[buffer(0)]],
   if (row >= p.rows || d4 >= hidden4) return;
   device float4 *x = streams + ulong(row) * kStreams * hidden4 + d4;
   device const float *m = mixes + ulong(row) * kMixes;
-  const float4 b = float4(branch[ulong(row) * hidden4 + d4]);
-  float4 residual[kStreams];
-  for (uint s = 0; s < kStreams; ++s) residual[s] = x[s * hidden4];
+  // 预加载全部 20 个混合权重至寄存器，避免向 streams 写回后因潜在指针别名触发重复加载与停顿。
+  float post_w[kStreams];
+  float comb_w[kStreams][kStreams];
   for (uint j = 0; j < kStreams; ++j) {
-    float4 v = m[kStreams + j] * b;
-    for (uint i = 0; i < kStreams; ++i) v = fma(m[kComb + i * kStreams + j], residual[i], v);
-    x[j * hidden4] = v;
+    post_w[j] = m[kStreams + j];
+    for (uint i = 0; i < kStreams; ++i) comb_w[i][j] = m[kComb + i * kStreams + j];
+  }
+  const float4 b = float4(branch[ulong(row) * hidden4 + d4]);
+  const float4 r0 = x[0];
+  const float4 r1 = x[hidden4];
+  const float4 r2 = x[2u * hidden4];
+  const float4 r3 = x[3u * hidden4];
+  float4 out[kStreams];
+  for (uint j = 0; j < kStreams; ++j) {
+    float4 v = post_w[j] * b;
+    v = fma(comb_w[0][j], r0, v);
+    v = fma(comb_w[1][j], r1, v);
+    v = fma(comb_w[2][j], r2, v);
+    v = fma(comb_w[3][j], r3, v);
+    out[j] = v;
+  }
+  x[0] = out[0];
+  x[hidden4] = out[1];
+  x[2u * hidden4] = out[2];
+  x[3u * hidden4] = out[3];
+}
+
+// 功能：单行单线程组（256 线程）流式 float4 原地更新流形四流残差（大批量 rows >= 128 启用，
+//      每行仅读一次 mixes 并连续顺序流式读写整行 4 流，消除跨行跳读与重复加载，逐比特等价 mhc_post）。
+// 参数：streams 流形状态；branch 子层输出（bf16）；mixes 混合权重；p 形状参数；row/tid 线程坐标。
+// 返回值：无。
+kernel void mhc_post_vec4_row(device float4 *streams [[buffer(0)]],
+                              device const bfloat4 *branch [[buffer(1)]],
+                              device const float *mixes [[buffer(2)]],
+                              constant ManifoldHyperParams &p [[buffer(3)]],
+                              uint row [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float m_tg[kMixes];
+  if (row >= p.rows) return;
+  if (tid < kMixes) m_tg[tid] = mixes[ulong(row) * kMixes + tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float post_w[kStreams];
+  float comb_w[kStreams][kStreams];
+  for (uint j = 0; j < kStreams; ++j) {
+    post_w[j] = m_tg[kStreams + j];
+    for (uint i = 0; i < kStreams; ++i) comb_w[i][j] = m_tg[kComb + i * kStreams + j];
+  }
+  const uint hidden4 = p.hidden >> 2;
+  device float4 *x = streams + ulong(row) * kStreams * hidden4;
+  device const bfloat4 *br = branch + ulong(row) * hidden4;
+  for (uint d4 = tid; d4 < hidden4; d4 += kThreads) {
+    const float4 b = float4(br[d4]);
+    const float4 r0 = x[d4];
+    const float4 r1 = x[hidden4 + d4];
+    const float4 r2 = x[2u * hidden4 + d4];
+    const float4 r3 = x[3u * hidden4 + d4];
+    float4 out[kStreams];
+    for (uint j = 0; j < kStreams; ++j) {
+      float4 v = post_w[j] * b;
+      v = fma(comb_w[0][j], r0, v);
+      v = fma(comb_w[1][j], r1, v);
+      v = fma(comb_w[2][j], r2, v);
+      v = fma(comb_w[3][j], r3, v);
+      out[j] = v;
+    }
+    x[d4] = out[0];
+    x[hidden4 + d4] = out[1];
+    x[2u * hidden4 + d4] = out[2];
+    x[3u * hidden4 + d4] = out[3];
   }
 }

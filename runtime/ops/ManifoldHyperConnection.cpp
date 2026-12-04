@@ -64,6 +64,9 @@ uint64_t ManifoldHyperConnection::mixScratchBytes(ManifoldHyperShape shape, uint
   return uint64_t{rows} * chunks * MHC_MIX_ROW_PARTIALS * sizeof(float);
 }
 
+// 功能：计算流形超连接混合权重（两阶段部分和与 Sinkhorn 平衡）。
+// 参数：graph 计算图；streams 流形状态；fn/scale/base 混合投影与参数；chunks 部分和暂存；mixes 输出；shape 形状；rows 行数。
+// 返回值：无。
 void ManifoldHyperConnection::addMix(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer fn,
                                      metal::MetalBuffer scale, metal::MetalBuffer base, metal::MetalBuffer chunks,
                                      metal::MetalBuffer mixes, ManifoldHyperShape shape, uint32_t rows) {
@@ -97,7 +100,8 @@ void ManifoldHyperConnection::addPreNorm(metal::CommandGraph &graph, metal::Meta
             {rows, 1, 1}, {kThreads, 1, 1});
 }
 
-// 功能：原地更新流形超连接子层后残差；当 hidden 为 4 的倍数时启用 128 线程 float4 向量核（逐比特等价标量核）。
+// 功能：原地更新流形超连接子层后残差；hidden 为 4 的倍数时大批量（rows >= 128）启用单行 256 线程流式向量核，
+//      小批量启用 128 线程列切分向量核（均逐比特等价标量核）。
 // 参数：graph 计算图；streams 流形状态；branch 子层输出；mixes 混合权重；shape 形状参数；rows 行数。
 // 返回值：无。
 void ManifoldHyperConnection::addPost(metal::CommandGraph &graph, metal::MetalBuffer streams,
@@ -108,6 +112,11 @@ void ManifoldHyperConnection::addPost(metal::CommandGraph &graph, metal::MetalBu
   requireBytes(branch, uint64_t{rows} * shape.hidden * sizeof(uint16_t), "manifold hyper-connection output");
   requireMixes(mixes, rows);
   if (shape.hidden % 4 == 0) {
+    if (rows >= 128u) {
+      graph.add("mhc_post_vec4_row", {std::move(streams), std::move(branch), std::move(mixes)}, params(shape, rows),
+                {rows, 1, 1}, {kThreads, 1, 1});
+      return;
+    }
     constexpr uint32_t kPostThreads = 128;
     const uint32_t hidden4 = shape.hidden / 4;
     graph.add("mhc_post_vec4", {std::move(streams), std::move(branch), std::move(mixes)}, params(shape, rows),

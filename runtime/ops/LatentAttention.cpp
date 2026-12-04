@@ -138,8 +138,8 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, cons
               {rows, (keyStride + LATENT_ATTENTION_NAX_SCORE_KEYS - 1) / LATENT_ATTENTION_NAX_SCORE_KEYS, 1},
               {LATENT_ATTENTION_NAX_SCORE_THREADS, 1, 1});
     graph.alternate(batchedScoresKernel);
-    graph.add(useFp16Values ? "latent_attention_softmax_f16" : "latent_attention_softmax",
-              {scores, counts, std::move(sinks)}, params, {rows, heads, 1}, {32, 1, 1});
+    graph.add(useFp16Values ? "latent_attention_softmax_f16_v4" : "latent_attention_softmax_v4",
+              {scores, counts, std::move(sinks)}, params, {rows, heads, 1}, {256, 1, 1});
     const char *valuesKernel =
         useFp16Values
             ? (fp4 ? "latent_attention_values_nax_f16_paged_fp4"
@@ -229,8 +229,8 @@ void LatentAttention::addBatched(metal::CommandGraph &graph, metal::MetalBuffer 
             {rows, (keyStride + LATENT_ATTENTION_NAX_SCORE_KEYS - 1) / LATENT_ATTENTION_NAX_SCORE_KEYS, 1},
             {LATENT_ATTENTION_NAX_SCORE_THREADS, 1, 1});
   graph.addresses(laneAddresses);
-  graph.add(useFp16Values ? "latent_attention_softmax_f16" : "latent_attention_softmax",
-            {scores, counts, std::move(sinks)}, base, {rows, heads, 1}, {32, 1, 1});
+  graph.add(useFp16Values ? "latent_attention_softmax_f16_v4" : "latent_attention_softmax_v4",
+            {scores, counts, std::move(sinks)}, base, {rows, heads, 1}, {256, 1, 1});
   const char *valuesKernel =
       useFp16Values
           ? (fp4 ? "latent_attention_values_nax_f16_batched_paged_fp4"

@@ -367,6 +367,175 @@ kernel void latent_attention_softmax_f16(device float *scores [[buffer(0)]],
   latent_softmax_impl<true>(scores, counts, sinks, p, group, lane);
 }
 
+// 功能：256 线程低寄存器单趟读隐注意力 Softmax（count <= 3072 时每线程仅占 3 个 float4 寄存器、2 次线程组同步，
+//      仅 1 次 float4 DRAM 读 + 1 次 fast::exp2 + 1 次 half4/float4 写回，消除原 32 线程核 3 遍读 DRAM 与 2 遍 exp 开销）。
+// 参数：WriteF16 true 原地写入 half 权重，false 原地写回 float；scores/counts/sinks/p/group/tid/lane/sg/partials 核参数。
+// 返回值：无。
+template <bool WriteF16>
+inline void latent_softmax_v4_impl(device float *scores, device const uint *counts, device const float *sinks,
+                                   constant LatentAttentionParams &p, uint2 group, uint tid, uint lane, uint sg,
+                                   threadgroup float *partials) {
+  constexpr uint kSoftThreads = 256u;
+  constexpr uint kSoftSgs = 8u;
+  constexpr uint kVecStride = kSoftThreads * 4u;
+  constexpr uint kMaxVecs = 3u;
+  constexpr uint kFastCap = kMaxVecs * kVecStride;
+  constexpr float kLog2E = 1.4426950408889634f;
+  const uint row = group.x, h = group.y;
+  if (row >= p.rows || h >= p.heads) return;
+  const uint count = counts[row];
+  device float *s = scores + (ulong(row) * p.heads + h) * p.key_stride;
+  const float sink = sinks[h];
+  const bool aligned4 = (p.key_stride & 3u) == 0u;
+
+  if (count <= kFastCap) {
+    float4 vals[kMaxVecs];
+    float peak = sink;
+#pragma unroll
+    for (uint i = 0u; i < kMaxVecs; ++i) {
+      const uint base = i * kVecStride + tid * 4u;
+      float4 v = float4(-numeric_limits<float>::infinity());
+      if (aligned4 && base + 4u <= count) {
+        v = *reinterpret_cast<device const float4 *>(s + base);
+        peak = max(peak, max(max(v.x, v.y), max(v.z, v.w)));
+      } else if (base < count) {
+        if (base + 0u < count) { v.x = s[base + 0u]; peak = max(peak, v.x); }
+        if (base + 1u < count) { v.y = s[base + 1u]; peak = max(peak, v.y); }
+        if (base + 2u < count) { v.z = s[base + 2u]; peak = max(peak, v.z); }
+        if (base + 3u < count) { v.w = s[base + 3u]; peak = max(peak, v.w); }
+      }
+      vals[i] = v;
+    }
+    peak = simd_max(peak);
+    if (lane == 0u) partials[sg] = peak;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gmax = partials[0];
+#pragma unroll
+    for (uint g = 1u; g < kSoftSgs; ++g) gmax = max(gmax, partials[g]);
+    peak = gmax;
+
+    float sum = 0.0f;
+#pragma unroll
+    for (uint i = 0u; i < kMaxVecs; ++i) {
+      const uint base = i * kVecStride + tid * 4u;
+      if (base + 4u <= count) {
+        const float4 e = fast::exp2((vals[i] - peak) * kLog2E);
+        vals[i] = e;
+        sum += (e.x + e.y) + (e.z + e.w);
+      } else if (base < count) {
+        float4 e = float4(0.0f);
+        if (base + 0u < count) { e.x = fast::exp2((vals[i].x - peak) * kLog2E); sum += e.x; }
+        if (base + 1u < count) { e.y = fast::exp2((vals[i].y - peak) * kLog2E); sum += e.y; }
+        if (base + 2u < count) { e.z = fast::exp2((vals[i].z - peak) * kLog2E); sum += e.z; }
+        if (base + 3u < count) { e.w = fast::exp2((vals[i].w - peak) * kLog2E); sum += e.w; }
+        vals[i] = e;
+      }
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) partials[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gsum = fast::exp2((sink - peak) * kLog2E);
+#pragma unroll
+    for (uint g = 0u; g < kSoftSgs; ++g) gsum += partials[g];
+    const float inverse = 1.0f / gsum;
+
+    if constexpr (WriteF16) {
+      device half *sh = reinterpret_cast<device half *>(s);
+#pragma unroll
+      for (uint i = 0u; i < kMaxVecs; ++i) {
+        const uint base = i * kVecStride + tid * 4u;
+        if (aligned4 && base + 4u <= count) {
+          *reinterpret_cast<device half4 *>(sh + base) = half4(vals[i] * inverse);
+        } else if (base < count) {
+          const float4 w = vals[i] * inverse;
+          if (base + 0u < count) sh[base + 0u] = half(w.x);
+          if (base + 1u < count) sh[base + 1u] = half(w.y);
+          if (base + 2u < count) sh[base + 2u] = half(w.z);
+          if (base + 3u < count) sh[base + 3u] = half(w.w);
+        }
+      }
+    } else {
+#pragma unroll
+      for (uint i = 0u; i < kMaxVecs; ++i) {
+        const uint base = i * kVecStride + tid * 4u;
+        if (aligned4 && base + 4u <= count) {
+          *reinterpret_cast<device float4 *>(s + base) = vals[i] * inverse;
+        } else if (base < count) {
+          const float4 w = vals[i] * inverse;
+          if (base + 0u < count) s[base + 0u] = w.x;
+          if (base + 1u < count) s[base + 1u] = w.y;
+          if (base + 2u < count) s[base + 2u] = w.z;
+          if (base + 3u < count) s[base + 3u] = w.w;
+        }
+      }
+    }
+    return;
+  }
+
+  // 超长 count（> 3072）通用 256 线程回退路径。
+  float peak = sink;
+  for (uint k = tid; k < count; k += kSoftThreads) peak = max(peak, s[k]);
+  peak = simd_max(peak);
+  if (lane == 0u) partials[sg] = peak;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float gmax = partials[0];
+#pragma unroll
+  for (uint g = 1u; g < kSoftSgs; ++g) gmax = max(gmax, partials[g]);
+  peak = gmax;
+
+  float sum = 0.0f;
+  for (uint k = tid; k < count; k += kSoftThreads) sum += fast::exp2((s[k] - peak) * kLog2E);
+  sum = simd_sum(sum);
+  if (lane == 0u) partials[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float gsum = fast::exp2((sink - peak) * kLog2E);
+#pragma unroll
+  for (uint g = 0u; g < kSoftSgs; ++g) gsum += partials[g];
+  const float inverse = 1.0f / gsum;
+
+  if constexpr (WriteF16) {
+    device half *sh = reinterpret_cast<device half *>(s);
+    for (uint block = 0u; block < count; block += kSoftThreads) {
+      const uint k = block + tid;
+      const float w = k < count ? fast::exp2((s[k] - peak) * kLog2E) * inverse : 0.0f;
+      threadgroup_barrier(mem_flags::mem_device);
+      if (k < count) sh[k] = half(w);
+    }
+  } else {
+    for (uint k = tid; k < count; k += kSoftThreads) s[k] = fast::exp2((s[k] - peak) * kLog2E) * inverse;
+  }
+}
+
+// 功能：256 线程寄存器驻留隐注意力 Softmax 核入口（FP32 写回）。
+// 参数：scores/counts/sinks/p/group/tid/lane/sg 见 latent_softmax_v4_impl。
+// 返回值：无。
+kernel void latent_attention_softmax_v4(device float *scores [[buffer(0)]],
+                                        device const uint *counts [[buffer(1)]],
+                                        device const float *sinks [[buffer(2)]],
+                                        constant LatentAttentionParams &p [[buffer(3)]],
+                                        uint2 group [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partials[8];
+  latent_softmax_v4_impl<false>(scores, counts, sinks, p, group, tid, lane, sg, partials);
+}
+
+// 功能：256 线程寄存器驻留隐注意力 Softmax 核入口（FP16 原地写回）。
+// 参数：scores/counts/sinks/p/group/tid/lane/sg 见 latent_softmax_v4_impl。
+// 返回值：无。
+kernel void latent_attention_softmax_f16_v4(device float *scores [[buffer(0)]],
+                                            device const uint *counts [[buffer(1)]],
+                                            device const float *sinks [[buffer(2)]],
+                                            constant LatentAttentionParams &p [[buffer(3)]],
+                                            uint2 group [[threadgroup_position_in_grid]],
+                                            uint tid [[thread_index_in_threadgroup]],
+                                            uint lane [[thread_index_in_simdgroup]],
+                                            uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partials[8];
+  latent_softmax_v4_impl<true>(scores, counts, sinks, p, group, tid, lane, sg, partials);
+}
+
 // Each head's output of a row: its keys summed by its weights, fp32; with
 // p.splits parts, part `split` of it, over that part of the keys, at
 // out [rows][splits][heads][LATENT_ATTENTION_DIM]. A threadgroup per row,

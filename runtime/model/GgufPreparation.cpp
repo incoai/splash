@@ -184,8 +184,18 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
         std::memcpy(out + 1, in, codes);
       } else {
         out[0] = scales[sb];
-        for (uint64_t j = 0; j < 16; ++j)
-          out[1 + j] = uint8_t(((in[j / 2] >> (4 * (j % 2))) & 15) | ((in[8 + j / 2] >> (4 * (j % 2))) & 15) << 4);
+        // 将 16 字节 MLX MXFP4 nibble 展平为定长 8 路向量化交错写出（逐比特等价原标量循环，提速首次 240 GB 打包）。
+        uint8_t lo[8], hi[8];
+        for (uint64_t k = 0; k < 8; ++k) {
+          const uint8_t a = in[k];
+          const uint8_t b8 = in[8 + k];
+          lo[k] = uint8_t((a & 0x0Fu) | ((b8 & 0x0Fu) << 4));
+          hi[k] = uint8_t((a >> 4) | (b8 & 0xF0u));
+        }
+        for (uint64_t k = 0; k < 8; ++k) {
+          out[1 + 2 * k] = lo[k];
+          out[2 + 2 * k] = hi[k];
+        }
       }
     }
   }

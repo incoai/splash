@@ -34,6 +34,33 @@ kernel void moe_gather_int8(device const char *codes [[buffer(0)]], device const
   }
 }
 
+// 功能：仅将路由专家瓦片（排除单共享切片尾路由）的 INT8 激活与缩放聚拢到连续缓冲，
+//      供 MXFP4(INT8 路由) + MXFP8(BF16 共享) 混合预填充跳过 14.3% 共享专家无效拷贝。
+// 参数：同 moe_gather_int8。
+// 返回值：无。
+kernel void moe_gather_int8_routed(device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],
+                                   device const uint *grouped_routes [[buffer(2)]],
+                                   device const MoeTileDescriptor *tiles [[buffer(3)]],
+                                   device const uint *tile_count [[buffer(4)]], device char *grouped_codes [[buffer(5)]],
+                                   device float2 *grouped_scales [[buffer(6)]],
+                                   constant MoeGatherInt8Params &p [[buffer(7)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint thread_index [[thread_index_in_threadgroup]]) {
+  if (group.x >= *tile_count) return;
+  const MoeTileDescriptor tile = tiles[group.x];
+  if (tile.rows == 0u || grouped_routes[tile.first_row] % p.routes_per_row == p.routes_per_row - 1u) return;
+  const uint lane = thread_index % 16, column = group.y * 256 + lane * 16;
+  for (uint row = tile.first_row + thread_index / 16; row < tile.first_row + tile.rows; row += 16) {
+    const uint source = grouped_routes[row] / p.routes_per_row;
+    *reinterpret_cast<device uint4 *>(grouped_codes + ulong(row) * p.input_size + column) =
+        *reinterpret_cast<device const uint4 *>(codes + ulong(source) * p.input_size + column);
+    if (lane < 4) {
+      const uint g = group.y * 4 + lane;
+      grouped_scales[ulong(g) * p.routes + row] = scales[ulong(g) * p.rows + source];
+    }
+  }
+}
+
 // An expert pass of the grouping's tiles: threadgroup (x, y) computes column tile x of tile moe_first_tile + y with
 // its expert's weights, the tile's rows (at most GGUF_PREFILL_INT8_ROWS, the grouping's tile_rows) as the dense tile's
 // one row tile, its sums times its expert's scale of the projection (moe_expert_scale). The up pass (EpUpWithGate)
