@@ -195,7 +195,7 @@ downloaded before are available, which is enough to rebuild a damaged or
 deleted assembly. `install/cached.py` installs this way every model the Hub
 cache holds whole that Splash serves, leaving out what the installer refuses,
 for the desktop app to offer: a GGUF by the ID `install/suggested-models.tsv`
-gives it, or else by its split parts' folder or by its name past the model's,
+gives it, or else by its folder or by its name past the model's,
 `MODEL-VARIANT.gguf` as `OWNER/MODEL-GGUF:VARIANT`, an ID that selects it from
 the Hub's listing too. The installer never rewrites upstream files.
 
@@ -264,7 +264,8 @@ target's quantized shared-expert gate, and its quantized GDN alpha
 or beta beside one of another format or an unquantized one, an MLX target's
 ([MLX targets](models.md#mlx-targets)) or a Model Optimizer or compressed-tensors
 target's in NVFP4 or FP8, and a GGUF's quantized alpha or beta beside one of
-another type and its quantized tensors of a float projection (Inkling 2's
+another type, its quantized shared-expert gate and hyper-connection injection
+weights, and its quantized tensors of a float projection (Inkling 2's
 message gates, which its fused gate kernels read as F32 rows, and its sink
 projections), which the GPU decodes as GGML does.
 In the second conversion, a
@@ -3199,11 +3200,10 @@ only once the next is published, beside which its cycle holds that next state's
 reservation, so once the lanes end the pool holds those reservations' cached
 cells beside the lanes' cells (`state.idle_cached_cells` 2 beside
 `idle_gdn_cells` 8 after four lanes' 300-token replies at a 22 GB limit, where
-1.6.2 leaves 8 cells), which a claim takes first (step 1 above). A target
-whose state commit alone writes auxiliary state after its retained rows
-(Qwen3.8-Flash-Next's PLE history and its indexer's pending keys) folds none
-and captures none in decode (`Model::capturesInDecode`), and its decode writes
-the rings alone. A target without GDN layers or auxiliary state keeps no
+1.6.2 leaves 8 cells), which a claim takes first (step 1 above). The Qwen4 architecture captures its GDN state and folds the accepted
+path's convolution inputs into the page's PLE history. A page ends on a
+complete QSA block, so the fold clears the entire pending-key region of the
+cached cell, including cells reused from an earlier request. A target without GDN layers or auxiliary state keeps no
 state in its cells: they have no bytes, every lane and state shares one empty cell
 that holds no memory, so a lane holds the draft's rings and window and a
 cached state the window alone, and `state.idle_gdn_cells` and

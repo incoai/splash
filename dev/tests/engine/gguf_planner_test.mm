@@ -508,24 +508,37 @@ void checkFusedTensors(const std::filesystem::path &directory) {
         "planner reads attn_qkv's rows and then attn_gate's of attn_qkv_gate, beta's and then alpha's of "
         "ssm_beta_alpha");
 
-  // Hyper-connections: each mix's down projection and injection weights of hc_*_down_inject.
+  // Hyper-connections: each mix's down projection and injection weights of
+  // hc_*_down_inject in the formats community quantizations store. Their
+  // injection rows decode to F32; the up projections, of 64 inputs, are Q8_0.
   const model::QwenTargetDimensions hyper = qwen4ExpGeometry();
-  TensorTypes types = qwen4ExpTypes();
-  for (const char *name : {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_ffn_down.weight",
-                           "hc_ffn_inject.weight", "hc_attn_up.weight", "hc_ffn_up.weight", "output_hc_down.weight",
-                           "output_hc_up.weight"})
-    types[name] = kQ8_0;
-  std::vector<Tensor> hyperTensors = targetTensors(hyper, types);
-  randomize(hyperTensors, 1660);
-  const auto hyperPath = directory / "fused-hyper.gguf";
-  writeGguf(hyperPath, hyperTensors, hyper);
-  const Plan hyperSeparate = plan(hyperPath, hyper);
-  writeGguf(hyperPath, withFusedLayers(hyperTensors, hyper), hyper);
-  const Plan hyperFused = plan(hyperPath, hyper);
-  check(!hyperSeparate.error && !hyperFused.error && layout(hyperFused) == layout(hyperSeparate) &&
-            firsts(hyperFused, "blk.1.hc_ffn_down_inject.weight") == std::vector<uint64_t>{0, hyper.hyperRank},
-        "planner plans llama.cpp's fused hc_*_down_inject as each mix's down projection and injection weights" +
-            (hyperFused.error ? ": " + *hyperFused.error : ""));
+  for (const uint32_t type : {kQ8_0, kQ4_K, kQ6_K, kIQ4_XS, kIQ3_S}) {
+    TensorTypes types = qwen4ExpTypes();
+    for (const char *name : {"hc_attn_up.weight", "hc_ffn_up.weight", "output_hc_down.weight", "output_hc_up.weight"})
+      types[name] = kQ8_0;
+    for (const char *name :
+         {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight"})
+      types[name] = type;
+    std::vector<Tensor> hyperTensors = targetTensors(hyper, types);
+    randomize(hyperTensors, 1660);
+    const auto hyperPath = directory / "fused-hyper.gguf";
+    writeGguf(hyperPath, hyperTensors, hyper);
+    const Plan hyperSeparate = plan(hyperPath, hyper);
+    writeGguf(hyperPath, withFusedLayers(hyperTensors, hyper), hyper);
+    const Plan hyperFused = plan(hyperPath, hyper);
+    const std::string typeName = model::ggmlTypeName(type);
+    check(!hyperSeparate.error && !hyperFused.error && layout(hyperFused) == layout(hyperSeparate) &&
+              firsts(hyperFused, "blk.1.hc_ffn_down_inject.weight") == std::vector<uint64_t>{0, hyper.hyperRank},
+          "planner plans llama.cpp's fused " + typeName +
+              " hc_*_down_inject as each mix's down projection and injection weights" +
+              (hyperSeparate.error ? ": " + *hyperSeparate.error : hyperFused.error ? ": " + *hyperFused.error : ""));
+    const model::gguf::Copy *injection =
+        hyperFused.error ? nullptr : copyOf(hyperFused.images[1], "blk.1.hc_ffn_down_inject.weight");
+    check(injection && injection->conversion == model::gguf::Conversion::DequantizeToFloat32 &&
+              injection->source.first == hyper.hyperRank && injection->source.rows == hyper.hyperConnections &&
+              injection->source.rowBytes == gguf_reference::rowBytes(Fmt(gguf_format_of(type)), hyper.streamWidth()),
+          "planner decodes the " + typeName + " injection rows of hc_*_down_inject from their rows as stored");
+  }
 
   std::vector<Tensor> both = fused;
   both.push_back(gate);

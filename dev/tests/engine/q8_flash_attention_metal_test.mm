@@ -1249,7 +1249,7 @@ void run(const char *libraryPath) {
     // read that page whole below their first rows, off their paths' rows
     // too.
     raggedTrees(device, queue, pipelines, shape, 120, 32, true);
-    if (shape.queryHeadsPerKvHead == 12) {
+    if (shape.sparse()) {
       // Tree rows through QSA lists and row masks, causal and sparse, and
       // against their paths as chains.
       runCase(device, queue, pipelines, shape, 160, 8, 2, true, 32, true, true);

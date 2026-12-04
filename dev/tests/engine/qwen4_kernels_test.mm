@@ -562,6 +562,28 @@ void pleTreeTest(MetalBackend &backend, std::span<const uint32_t> parents, uint3
       for (uint32_t c = 0; c < width; ++c)
         ok &= f32(got[j * width + c]) == input(leaf, int(tree[leaf].depth) + 1 - int(history) + int(j), c);
     check(ok, scope + ": the history after the accepted path to row " + std::to_string(leaf));
+    // Capture inside a branch and just beyond it. Recycle a nonzero cell to
+    // catch stale pending keys and writes for paths that fell short.
+    constexpr uint32_t pending = 531;
+    const uint32_t retained = std::popcount(tree[leaf].ancestors);
+    for (uint32_t count : {1u, retained, retained + 1}) {
+      if (count > rows) continue;
+      const std::vector<uint16_t> previous(history * width + pending, bf16(17.0f));
+      const MetalBuffer cell = upload(backend, previous);
+      CommandGraph page;
+      ops::NgramEmbedding::addPageFold(page, convBuffer, histIn, cell,
+                                       upload(backend, std::vector<uint32_t>{tree[leaf].ancestors}),
+                                       laneRowsOf(backend, block), shape, rows, count, pending);
+      run(backend, page);
+      std::vector<uint16_t> wanted = previous;
+      if (count <= retained) {
+        for (uint32_t j = 0; j < history; ++j)
+          for (uint32_t c = 0; c < width; ++c)
+            wanted[j * width + c] = bf16(input(leaf, int(count) - int(history) + int(j), c));
+        std::fill(wanted.begin() + history * width, wanted.end(), 0);
+      }
+      check(download<uint16_t>(cell, wanted.size()) == wanted, scope + ": cached page inside accepted path");
+    }
   }
 }
 

@@ -50,6 +50,10 @@ public:
   void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
                       const ops::StepRows &step) const override;
 
+  [[nodiscard]] bool foldsState() const noexcept override { return true; }
+  void addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers buffers, uint32_t rows,
+                    const ops::StepRows &step) const override;
+
   // The PLE rows of a lane's rows of the last step, each row's heads' in
   // order.
   [[nodiscard]] std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const override;

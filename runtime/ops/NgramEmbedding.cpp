@@ -5,6 +5,7 @@
 #include "ops/BufferExtent.hpp"
 #include "ops/LaneBindings.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -136,6 +137,21 @@ void NgramEmbedding::addCommit(metal::CommandGraph &graph, metal::MetalBuffer co
              std::move(layout)},
             ngramParams(shape, rows.rows, true, false, rows.sequences),
             {shape.history(), groups(shape.width()), rows.sequences}, {kThreads, 1, 1});
+}
+
+void NgramEmbedding::addPageFold(metal::CommandGraph &graph, metal::MetalBuffer input, metal::MetalBuffer history,
+                                 metal::MetalBuffer cell, metal::MetalBuffer path, metal::MetalBuffer layout,
+                                 NgramShape shape, uint32_t stepRows, uint32_t pathRows, uint32_t pendingValues) {
+  requireShape(shape);
+  if (!pathRows || pathRows > 32 || pathRows > stepRows) throw std::invalid_argument("invalid n-gram page fold");
+  requireBytes(input, bfloat16Rows(shape, stepRows), "n-gram embedding verify inputs");
+  requireBytes(history, historyBytes(shape), "n-gram embedding history");
+  requireBytes(cell, historyBytes(shape) + uint64_t{pendingValues} * sizeof(uint16_t), "cached auxiliary state");
+  requireBytes(path, sizeof(uint32_t), "retained path");
+  requireBytes(layout, sizeof(SplashLaneRows), "verify layout");
+  const NgramPageFoldParams params{ngramParams(shape, stepRows, false), pathRows, pendingValues};
+  graph.add("ngram_embedding_page_fold", {input, history, cell, path, layout}, params,
+            {shape.history() + 1, groups(std::max(shape.width(), pendingValues)), 1}, {kThreads, 1, 1});
 }
 
 void NgramEmbedding::addHash(metal::CommandGraph &graph, NgramHashBuffers buffers, NgramHashParams params,

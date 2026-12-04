@@ -333,7 +333,8 @@ void checkMoe(MetalBackend &backend, const std::filesystem::path &directory, con
 // hc_*_down_inject), each a tensor of two parts' rows, prepare into the images
 // of the tensors they hold: of qwen35 with quantized alpha/beta, of qwen35moe
 // with F32 and with BF16 alpha/beta, and of qwen4exp with its down projections
-// and injection weights Q8_0 and BF16.
+// and injection weights in the formats community quantizations store. Their
+// injection rows prepare into GGML's F32 values, including 16-bit sources.
 void checkFusedTensors(MetalBackend &backend, const std::filesystem::path &directory) {
   // `name` as a tensor of `type` of random values.
   const auto retype = [](std::vector<Tensor> &tensors, const std::string &name, uint32_t type, uint32_t seed) {
@@ -355,28 +356,65 @@ void checkFusedTensors(MetalBackend &backend, const std::filesystem::path &direc
   cases.push_back({"qwen35moe, BF16 alpha/beta", cases.back().target});
   for (const char *name : {"blk.0.ssm_beta.weight", "blk.0.ssm_alpha.weight"})
     retype(cases.back().target.tensors, name, model::ggml::kBF16, 1603);
-  for (const uint32_t hyper : {kQ8_0, uint32_t{model::ggml::kBF16}}) {
+  for (const uint32_t hyper : {kQ8_0, kQ4_K, kQ6_K, kIQ4_XS, kIQ3_S,
+                                uint32_t{model::ggml::kBF16}, uint32_t{model::ggml::kF16}}) {
     SmallTarget target;
     target.geometry = qwen4ExpGeometry();
     TensorTypes types = qwen4ExpTypes();
     for (const char *name : {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_ffn_down.weight",
-                             "hc_ffn_inject.weight", "hc_attn_up.weight", "hc_ffn_up.weight", "output_hc_down.weight",
-                             "output_hc_up.weight"})
+                             "hc_ffn_inject.weight", "output_hc_down.weight"})
       types[name] = hyper;
+    for (const char *name : {"hc_attn_up.weight", "hc_ffn_up.weight", "output_hc_up.weight"})
+      types[name] = hyper == model::ggml::kBF16 || hyper == model::ggml::kF16 ? hyper : kQ8_0;
     target.tensors = targetTensors(target.geometry, types);
     randomize(target.tensors, 1610 + hyper);
-    cases.push_back({std::string("qwen4exp, ") + (hyper == kQ8_0 ? "Q8_0" : "BF16") + " down/injection",
-                     std::move(target)});
+    if (hyper == model::ggml::kF16)
+      for (Tensor &tensor : target.tensors)
+        if (tensor.type == model::ggml::kF16) {
+          const auto values = q8_0Values(tensor.data.size() / 2, 1630);
+          for (size_t index = 0; index < values.size(); ++index) {
+            const uint16_t bits = f2h(values[index]);
+            std::memcpy(tensor.data.data() + index * 2, &bits, sizeof(bits));
+          }
+        }
+    cases.push_back({"qwen4exp, " + model::ggmlTypeName(hyper) + " down/injection", std::move(target)});
   }
   for (size_t index = 0; index < cases.size(); ++index) {
     const Case &c = cases[index];
     const model::QwenTargetDimensions &g = c.target.geometry;
     const auto separate = directory / ("separate-" + std::to_string(index) + ".gguf");
     const auto fused = directory / ("fused-" + std::to_string(index) + ".gguf");
+    std::vector<Tensor> fusedTensors = withFusedLayers(c.target.tensors, g);
     writeGguf(separate, c.target.tensors, g);
-    writeGguf(fused, withFusedLayers(c.target.tensors, g), g);
-    check(preparedImages(backend, fused, g) == preparedImages(backend, separate, g),
+    writeGguf(fused, fusedTensors, g);
+    const std::vector<std::vector<uint8_t>> prepared = preparedImages(backend, fused, g);
+    check(prepared == preparedImages(backend, separate, g),
           "llama.cpp's fused tensors prepare into the images of the tensors they hold (" + c.name + ")");
+    if (!g.hyperConnected()) continue;
+    // Each mix's injection rows, those after its down projection's, prepare
+    // into GGML's F32 values of them (gguf_reference::rowValues), bit for bit,
+    // where the loader's plan places them (readingValues, under
+    // preparedImages' Q8_0 weights).
+    model::WeightSource source(fused);
+    const std::vector<model::gguf::Image> images = model::gguf::planImages(
+        model::GgufFile(source), architecture(g), g,
+        model::readingValues({.weights = model::gguf::Float16Weights::Q8_0}));
+    const uint32_t columns = g.streamWidth();
+    bool exact = true;
+    for (uint32_t layer = 0; layer < g.layers; ++layer)
+      for (const char *mix : {"hc_attn", "hc_ffn"}) {
+        const Tensor &tensor =
+            tensorNamed(fusedTensors, "blk." + std::to_string(layer) + "." + mix + "_down_inject.weight");
+        const Fmt f = Fmt(gguf_format_of(tensor.type));
+        const uint64_t stride = rowBytes(f, columns);
+        std::vector<uint8_t> expected(uint64_t{g.hyperConnections} * columns * sizeof(float));
+        for (uint32_t row = 0; row < g.hyperConnections; ++row)
+          rowValues(f, tensor.data.data() + (uint64_t{g.hyperRank} + row) * stride, columns,
+                    reinterpret_cast<float *>(expected.data()) + uint64_t{row} * columns);
+        const model::gguf::Copy *copy = copyOf(images[layer], tensor.name);
+        exact = exact && copy && slice(prepared[layer], copy->destination, expected.size()) == expected;
+      }
+    check(exact, "prepared injection rows are GGML's F32 values of them (" + c.name + ")");
   }
 }
 
