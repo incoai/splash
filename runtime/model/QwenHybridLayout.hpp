@@ -11,6 +11,7 @@
 #include "ops/Vision.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <string_view>
@@ -18,6 +19,45 @@
 namespace splash::model {
 
 enum class QwenFfnKind : uint8_t { Dense, SparseMoe };
+
+// Hy4's absorbed MLA, latent experts, hyper-connections and Engram.
+struct Hy4Dimensions final {
+  uint32_t queryRank = 0;
+  uint32_t kvRank = 0;
+  uint32_t qkHeadDimension = 0;
+  uint32_t valueHeadDimension = 0;
+  uint32_t expertLatentSize = 0;
+  uint32_t nextnLayers = 0;
+  bool mtpEnabled = false;
+  // Its MTP block is another Hy4-flash GGUF's (model/Hy4.hpp Hy4MtpSource),
+  // where its own holds none (nextnLayers 0).
+  bool mtpExternal = false;
+  // The DFly2 block drafter (model/Hy4.hpp Hy4DflyLayout), beside the
+  // embedded MTP or alone. Either keeps the trunk's last hidden row in a
+  // state (Hy4Target::mtpHidden), which MTP's input and DFly2's fusion read.
+  bool dflyEnabled = false;
+  uint32_t hcStreams = 0;
+  float hcEpsilon = 0.0F;
+  float hcMagnitude = 0.0F;
+  float normEpsilon = 0.0F;
+  float slidingRopeTheta = 0.0F;
+  float swigluLimit = 0.0F;
+  uint32_t indexerHeads = 0;
+  uint32_t indexerHeadDimension = 0;
+  uint32_t indexerTopK = 0;
+  uint32_t indexerPool = 0;
+  uint64_t indexerLayers = 0;
+  uint64_t engramLayers = 0;
+  uint32_t engramNgram = 0;
+  uint32_t engramHeads = 0;
+  uint32_t engramHeadDimension = 0;
+  uint32_t engramPadToken = 0;
+  std::array<uint32_t, 64> attentionHeads{};
+
+  [[nodiscard]] constexpr bool present() const noexcept { return queryRank != 0; }
+  [[nodiscard]] constexpr uint32_t engramColumns() const noexcept { return (engramNgram - 1) * engramHeads; }
+  bool operator==(const Hy4Dimensions &) const = default;
+};
 
 // The tokens a DFlash2 draft of the Qwen families' vocabulary of 248,320
 // proposes from while a step's text stays in them: its first 148,288 tokens,
@@ -188,6 +228,9 @@ struct QwenTargetDimensions {
   // rounded to int8 where an int8-activation path takes them (ops::Int8Activations), unless the family's default is
   // bf16 because those paths gain it little.
   ops::Int8Activations activations = ops::Int8Activations::On;
+  Hy4Dimensions hy4{};
+
+  [[nodiscard]] constexpr bool latentFamily() const noexcept { return hy4.present(); }
 
   [[nodiscard]] constexpr bool
   isFullAttentionLayer(uint32_t layer) const noexcept {
@@ -221,19 +264,23 @@ struct QwenTargetDimensions {
   }
   [[nodiscard]] constexpr uint32_t moeBlock(uint32_t layer) const noexcept { return layer - leadingDenseLayers; }
   // The shape of the MoE blocks but for the formats of their expert weights,
-  // which the loaded weights give (QwenTargetGeometry::moeShape).
+  // which the loaded weights give (QwenTargetGeometry::moeShape), with
+  // Hy4's routing scale and SwiGLU clamp.
   [[nodiscard]] constexpr ops::MoeShape moeBlockShape() const noexcept {
-    return {.hiddenSize = hiddenSize,
+    return {.hiddenSize = hy4.present() ? hy4.expertLatentSize : hiddenSize,
             .experts = experts,
             .expertsPerToken = expertsPerToken,
             .expertIntermediateSize = expertIntermediateSize,
             .router = moeRouter,
-            .sharedSlices = sharedExpertSlices,
+            .sharedSlices = hy4.present() ? 0 : sharedExpertSlices,
             .sharedGate = sharedExpertGate,
             .selectionBias = expertSelectionBias,
             .routedScale = expertRoutedScale,
             .gateSoftcap = expertGateSoftcap,
-            .upSoftcap = expertUpSoftcap};
+            .upSoftcap = expertUpSoftcap,
+            .swigluLimit = hy4.present() ? static_cast<uint32_t>(hy4.swigluLimit) : 0,
+            .routerInputSize = hy4.present() ? hiddenSize : 0,
+            .flooredRouting = hy4.present()};
   }
   // The window the target serves with `scaling`: the native one, or YaRN's,
   // the native one times its factor, rounded to the nearest token so that a
@@ -270,6 +317,24 @@ struct QwenTargetDimensions {
   }
   // The tokens a QSA row attends to sparsely past (the indexer's top_k).
   [[nodiscard]] constexpr uint32_t indexerTokens() const noexcept { return indexerTopBlocks * indexerBlockTokens; }
+  [[nodiscard]] constexpr uint32_t hy4SparseLayers() const noexcept {
+    return static_cast<uint32_t>(std::popcount(hy4.indexerLayers));
+  }
+  [[nodiscard]] constexpr uint32_t hy4KvLayers() const noexcept {
+    return hy4SparseLayers() + hy4.mtpEnabled;
+  }
+  [[nodiscard]] constexpr uint64_t hy4PendingLayerBytes() const noexcept {
+    return uint64_t{hy4.indexerPool - 1} * 2 * hy4.indexerHeadDimension * sizeof(uint16_t);
+  }
+  [[nodiscard]] constexpr uint32_t hy4SparseLayer(uint32_t layer) const noexcept {
+    return static_cast<uint32_t>(std::popcount(hy4.indexerLayers & ((uint64_t{1} << layer) - 1)));
+  }
+  [[nodiscard]] constexpr uint64_t hy4WindowLayerBytes() const noexcept {
+    return uint64_t{slidingWindow} * attentionHeadDimension * GdnStateLayout::bfloat16Bytes;
+  }
+  [[nodiscard]] constexpr uint64_t hy4WindowBytes() const noexcept {
+    return std::popcount(slidingLayers) * hy4WindowLayerBytes();
+  }
   // The QSA indexer's pending keys in a state cell, after the PLE history:
   // per attention layer the raw keys (bf16) of the tokens of the block a
   // sequence has not completed, all but its last, which no page holds
@@ -324,8 +389,17 @@ struct QwenHybridLayout : QwenTargetDimensions {
   // The KV pages, which also hold a QSA indexer's pooled keys; a QSA target's
   // attention reads the blocks its indexer selects, in the value order that
   // reader takes. A sliding layer reads the slidingWindow - 1 keys before its
-  // row's.
+  // row's. Hy4's hold each sparse layer's latents as keys alone, with its
+  // indexer's keys: BF16 keys, or INT8 rows of the latent (kv::Layout::
+  // latentRows) in the runtime's INT8 (ModelDescriptor::kvLayout).
   [[nodiscard]] constexpr kv::Layout kvLayout() const noexcept {
+    if (hy4.present())
+      return {.attentionLayers = hy4KvLayers(),
+              .kvHeads = 1,
+              .headDimension = attentionHeadDimension,
+              .format = kv::Format::BFloat16,
+              .indexDimension = hy4.indexerHeadDimension,
+              .sharedKeyValue = true};
     const kv::Reads reads = hasIndexer() ? kv::Reads::SelectedBlocks : kv::Reads::EveryPage;
     return {.attentionLayers = attentionLayerCount(),
             .kvHeads = attentionKvHeads,
@@ -337,8 +411,12 @@ struct QwenHybridLayout : QwenTargetDimensions {
             .reads = reads};
   }
   // The GDN layers' state and, after it in a cell, a PLE convolution's
-  // history and the QSA indexer's pending keys.
+  // history and the QSA indexer's pending keys; Hy4's windows, pending
+  // indexer keys and its draft's hidden row alone.
   [[nodiscard]] constexpr GdnStateLayout gdnStateLayout() const noexcept {
+    if (hy4.present())
+      return {.auxiliaryBytes = hy4WindowBytes() + hy4KvLayers() * hy4PendingLayerBytes() +
+                                (hy4.mtpEnabled || hy4.dflyEnabled ? hiddenSize * sizeof(uint16_t) : 0)};
     return {.layers = gdnLayerCount(),
             .convolutionHistory = gdnLayerCount() ? kGdnConvolutionTaps - 1 : 0,
             .convolutionChannels = convolutionDimension,
@@ -346,6 +424,14 @@ struct QwenHybridLayout : QwenTargetDimensions {
             .recurrentRows = gdnHeadDimension,
             .recurrentColumns = gdnHeadDimension,
             .auxiliaryBytes = pleHistoryBytes() + indexerPendingBytes()};
+  }
+  // The format its KV pages take where --kv-format names none: the runtime's
+  // INT8, or Hy4's BF16. Hy4's INT8 latent rows pass parity on 8K texts (KL
+  // against FP32 1.06 to 1.09 times BF16's) and fail it on a long one (a
+  // token's NLL +0.055 on AngelSlim IQ2_AH and +0.068 on nace Q3_K_M, both
+  // intervals above none), so --kv-format int8 asks for them.
+  [[nodiscard]] constexpr kv::Format defaultKvFormat() const noexcept {
+    return latentFamily() ? kv::Format::BFloat16 : kv::Format::Int8;
   }
   bool operator==(const QwenHybridLayout &) const = default;
 };

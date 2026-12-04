@@ -339,9 +339,8 @@ LinearInput Linear::swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uin
     return plan(*ffn.up, rows, LinearEpilogue::GateUp, ffn.gate, chunkRows).input();
   return plan(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows).input();
 }
-void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
-                       metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows,
-                       PreparedInput normalized) const {
+void Linear::addSwiGluProduct(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
+                              uint32_t rows, uint32_t chunkRows, PreparedInput normalized) const {
   if ((chunkRows ? chunkRows : rows) <= kMaximumDecodeTileRows) {
     add(graph,
         {.input = b.normalized, .output = b.intermediate, .gateScratch = b.gateScratch, .scratch = b.scratch,
@@ -356,6 +355,12 @@ void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn,
          .prepared = normalized},
         *ffn.up, plan(*ffn.up, rows, LinearEpilogue::UpWithGate, nullptr, chunkRows));
   }
+}
+
+void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
+                       metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows,
+                       PreparedInput normalized) const {
+  addSwiGluProduct(graph, ffn, b, rows, chunkRows, normalized);
   addResidualProjection(graph, b.intermediate, *ffn.down, residual, output, rows, b.scratch, chunkRows);
 }
 

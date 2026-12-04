@@ -42,12 +42,13 @@ void clear(const MetalBuffer &buffer, const char *name) {
 
 // What a state file slot holds of a state: the first `cellBytes` of the
 // buffer that holds its cached cell, unless the cell has no bytes, then its
-// context window.
+// context window, unless it has none (a model without a draft).
 std::vector<std::span<std::byte>> stateSpans(const MetalBuffer &cell, uint64_t cellBytes, const MetalBuffer &window) {
   std::vector<std::span<std::byte>> spans;
   if (cellBytes)
     spans.emplace_back(static_cast<std::byte *>(writableContents(cell, "state IO")), cellBytes);
-  spans.emplace_back(static_cast<std::byte *>(writableContents(window, "state IO")), window.sizeBytes());
+  if (window)
+    spans.emplace_back(static_cast<std::byte *>(writableContents(window, "state IO")), window.sizeBytes());
   return spans;
 }
 
@@ -514,8 +515,10 @@ uint64_t QwenStateStorage::bytes(BufferCounts buffers) const noexcept {
 
 std::optional<uint32_t> QwenStateStorage::statesToActivate() const noexcept {
   const BufferCounts lacked = beyond(kLaneBuffers, idle());
-  // A lane takes no cell of the pool's when its cells have no bytes.
-  if (lacked.rings || (lacked.cells && !emptyCell_))
+  // A lane takes no cell of the pool's when its cells have no bytes. No
+  // cached state holds draft rings; a model without a draft has rings of no
+  // bytes, which take nothing.
+  if ((lacked.rings && layout_.draft.ringBytes()) || (lacked.cells && !emptyCell_))
     return std::nullopt;
   return lacked.windows;
 }
@@ -662,9 +665,10 @@ QwenStateStorage::snapshotToDisk(uint32_t index, std::function<void()> completio
       file_, staging_,
       [&](std::span<std::byte> staged) {
         code(true, current(index), cachedCellBuffers(backend_, staging_->buffer, layout_.target));
-        const MetalBuffer &from = window(index);
-        std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
-                    from.sizeBytes());
+        // A model without a draft keeps no window.
+        if (const MetalBuffer &from = window(index))
+          std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
+                      from.sizeBytes());
       },
       layout_, source.metadata.lengths, std::move(completion));
 }
@@ -691,32 +695,36 @@ QwenStateStorage::acquire(BufferCounts counts, std::string_view label, Buffers &
   const bool pooledRings = !pool_->rings.empty();
   const bool pooledWindow = !pool_->windows.empty();
   Buffers fresh;
-  if (const uint64_t missing = bytes(beyond(counts, idle())) + extraBytes) {
-    const auto admission = admitAllocation_(missing, [&] {
-      if (allocateExtra)
-        allocateExtra();
-      for (uint32_t cell = pooledCells; cell < cells; ++cell) {
-        fresh.gdn[cell] = std::shared_ptr<QwenGdnCell>(new QwenGdnCell(
-            backend_, allocations_, layout_.target, GdnCellKind::Running,
-            std::string(label) + "-gdn-" + std::to_string(cell)));
-      }
-      if (cached && !pooledCached) {
-        fresh.cached = std::shared_ptr<QwenGdnCell>(
-            new QwenGdnCell(backend_, allocations_, layout_.target, GdnCellKind::Cached, std::string(label) + "-gdn"));
-      }
-      if (rings && !pooledRings) {
-        fresh.draft = std::shared_ptr<DFlashDraftRing>(new DFlashDraftRing(
-            backend_, allocations_, layout_.draft,
-            std::string(label) + "-draft"));
-      }
-      if (!pooledWindow) {
-        fresh.window = std::shared_ptr<DFlashContextWindow>(new DFlashContextWindow(
-            backend_, allocations_, layout_.draft, std::string(label) + "-window"));
-      }
-    });
+  const uint64_t missing = bytes(beyond(counts, idle())) + extraBytes;
+  const auto allocate = [&] {
+    if (missing && allocateExtra) allocateExtra();
+    for (uint32_t cell = pooledCells; cell < cells; ++cell) {
+      fresh.gdn[cell] = std::shared_ptr<QwenGdnCell>(new QwenGdnCell(
+          backend_, allocations_, layout_.target, GdnCellKind::Running,
+          std::string(label) + "-gdn-" + std::to_string(cell)));
+    }
+    if (cached && !pooledCached) {
+      fresh.cached = std::shared_ptr<QwenGdnCell>(
+          new QwenGdnCell(backend_, allocations_, layout_.target, GdnCellKind::Cached, std::string(label) + "-gdn"));
+    }
+    if (rings && !pooledRings) {
+      fresh.draft = std::shared_ptr<DFlashDraftRing>(new DFlashDraftRing(
+          backend_, allocations_, layout_.draft,
+          std::string(label) + "-draft"));
+    }
+    if (!pooledWindow) {
+      fresh.window = std::shared_ptr<DFlashContextWindow>(new DFlashContextWindow(
+          backend_, allocations_, layout_.draft, std::string(label) + "-window"));
+    }
+  };
+  if (missing) {
     // What a driver's refusal left of the attempt goes with `fresh`.
-    if (!admission)
+    if (auto admission = admitAllocation_(missing, allocate); !admission)
       return admission;
+  } else {
+    // A draftless lane can reuse every Metal cell and still need the empty
+    // ring or window wrapper. Those wrappers take no admission bytes.
+    allocate();
   }
   for (uint32_t cell = 0; cell < pooledCells; ++cell) {
     buffers.gdn[cell] = std::move(pool_->cells.back());

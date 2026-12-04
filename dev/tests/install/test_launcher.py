@@ -683,6 +683,115 @@ class LauncherTests(unittest.TestCase):
         options = set(re.findall(r'flag: "(--[a-z0-9-]+)"', table.read_text()))
         self.assertEqual(options, flags)
 
+    def test_local_files_take_a_draft_directory_or_a_dfly_gguf(self):
+        # With --model-dir a draft is a local DFlash2 directory, or Hy4-flash's
+        # DFly2 GGUF file, which the installer checks against the target; a
+        # Hub repository is not local.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            dfly = base / "hy4-dfly.gguf"
+            dfly.write_bytes(b"GGUF")
+            (base / "draft").mkdir()
+            local = ["serve", "--model", MODEL_ID, "--model-dir", str(base / "m.gguf")]
+            for draft in (dfly, base / "draft"):
+                with self.subTest(draft=draft.name):
+                    args = launcher.parse_args([*local, "--draft-model", str(draft)])
+                    self.assertEqual(args.draft_model, str(draft))
+            with (
+                mock.patch("sys.stderr", io.StringIO()) as error,
+                self.assertRaises(SystemExit),
+            ):
+                launcher.parse_args([*local, "--draft-model", "someone/Hy4-dfly"])
+            self.assertIn("a Hy4-flash DFly2 GGUF", error.getvalue())
+
+    def test_a_second_draft_model_names_the_gguf_hy4_borrows_an_mtp_block_from(self):
+        # --draft-model twice names Hy4-flash's DFly2 draft and the GGUF whose
+        # MTP block its target borrows, which the installer tells apart: one
+        # selection in either order, passed on to the installer of a Hub
+        # model and of local files.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            dfly, donor = base / "hy4-dfly.gguf", base / "Hy4-flash-IQ2_AH.gguf"
+            for path in (dfly, donor):
+                path.write_bytes(b"GGUF")
+            pair = tuple(sorted((str(dfly), str(donor))))
+            serve = ["serve", "--model", MODEL_ID]
+            local = [*serve, "--model-dir", str(base / "m.gguf")]
+            for command in (serve, local):
+                for first, second in (pair, pair[::-1]):
+                    with self.subTest(command=command, first=first):
+                        args = launcher.parse_args(
+                            [*command, "--draft-model", first]
+                            + ["--draft-model", second]
+                        )
+                        self.assertEqual(args.draft_model, pair)
+            for drafts, refusal in (
+                ((str(dfly), str(donor), "owner/draft"), "two drafts at most"),
+                ((str(dfly), str(dfly)), "each named once"),
+                (("none", str(donor)), "none decodes without a draft"),
+            ):
+                with (
+                    self.subTest(refusal=refusal),
+                    mock.patch("sys.stderr", io.StringIO()) as error,
+                    self.assertRaises(SystemExit),
+                ):
+                    launcher.parse_args(
+                        [*serve, *(f"--draft-model={draft}" for draft in drafts)]
+                    )
+                self.assertIn("error: argument --draft-model: ", error.getvalue())
+                self.assertIn(refusal, error.getvalue())
+            with (
+                mock.patch("sys.stderr", io.StringIO()) as error,
+                self.assertRaises(SystemExit),
+            ):
+                launcher.parse_args(
+                    [*local, "--draft-model", str(donor)]
+                    + ["--draft-model", "someone/Hy4-dfly"]
+                )
+            self.assertIn("a Hy4-flash DFly2 GGUF", error.getvalue())
+
+            selection = launcher.model_artifacts.Selection.of(
+                base / "models", MODEL_ID, draft_model=pair
+            )
+            self.assertNotIn(
+                selection.link,
+                [
+                    launcher.model_artifacts.Selection.of(
+                        base / "models", MODEL_ID, draft_model=draft
+                    ).link
+                    for draft in (None, *pair)
+                ],
+            )
+            with (
+                mock.patch.object(launcher, "_ensure_runtime"),
+                mock.patch.object(launcher, "_run_held", return_value=0) as run,
+            ):
+                launcher._ensure_installed(selection)
+            parsed = launcher.model_artifacts.parse_args(run.call_args.args[0][2:])
+            self.assertEqual((parsed.command, parsed.draft_model), ("prepare", pair))
+
+            def prepared(command, **options):
+                options["stdout"].write("/prepared\n")
+                return 0
+
+            args = launcher.parse_args(
+                [*local, "--draft-model", pair[1], "--draft-model", pair[0]]
+            )
+            with (
+                mock.patch.object(launcher, "_ensure_runtime"),
+                mock.patch.object(launcher, "_run_held", side_effect=prepared) as run,
+            ):
+                self.assertEqual(launcher._prepare_local_model(args), Path("/prepared"))
+            command = run.call_args.args[0]
+            self.assertEqual(
+                [
+                    value
+                    for flag, value in zip(command, command[1:])
+                    if flag == "--draft-model"
+                ],
+                list(pair),
+            )
+
     def test_distinct_ports_have_independent_locks_and_same_port_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary, socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -1692,10 +1801,32 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(failed.exception.code, 2)
                 self.assertIn(
                     "argument --draft-model: must be a local DFlash2 draft "
-                    "directory or a Hugging Face repository ID",
+                    "directory, a local DFly2 GGUF or Hy4-flash GGUF holding an MTP "
+                    "block, a Hugging Face repository ID",
                     error.getvalue(),
                 )
                 install.assert_not_called()
+
+    def test_the_installer_is_given_the_context_to_refuse_before_downloads(self):
+        args = launcher.parse_args(
+            ["serve", "--model", MODEL_ID, "--max-context", "1M"]
+        )
+        for max_context in (args.max_context, None):
+            with (
+                self.subTest(max_context=max_context),
+                mock.patch.object(launcher, "_ensure_runtime"),
+                mock.patch.object(launcher, "_run_held", return_value=0) as run,
+            ):
+                launcher._ensure_installed(
+                    selection(launcher.paths.MODELS, max_context=max_context)
+                )
+                command = run.call_args.args[0]
+                parsed = launcher.model_artifacts.parse_args(command[2:])
+                self.assertEqual(
+                    (parsed.command, parsed.max_context), ("prepare", max_context)
+                )
+                self.assertEqual("--max-context" in command, max_context is not None)
+        self.assertEqual(args.max_context, 1000000)
 
     def test_packaged_serve_never_invokes_make_or_system_python(self):
         with (

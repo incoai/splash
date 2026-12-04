@@ -672,8 +672,9 @@ SERVE_OPTIONS = (
         "memory",
         dict(
             choices=("int8", "bf16"),
-            default="int8",
-            help="target KV cache storage (default: int8); bf16 uses more memory",
+            default=None,
+            help="target KV cache storage (default: the engine's for the "
+            "model's family, int8); bf16 uses more memory",
         ),
         engine=EngineArgument("--kv-format"),
     ),

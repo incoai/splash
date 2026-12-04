@@ -18,6 +18,7 @@
 // pass.
 #include "TestChecks.hpp"
 #include "model/Flint.hpp"
+#include "model/Hy4.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
 #include "model/Qwen4Exp.hpp"
@@ -161,6 +162,28 @@ void testLimitsAreTheRuntimes() {
   }
 }
 
+void testStreamedHy4BoundsItsPrefillPasses() {
+  auto geometry = geometryOf<model::Hy4Layout>(true);
+  geometry.streamedExperts = true;
+  const auto limits = model::commandLimits(geometry, 0);
+  require(limits.commandRows == 4 * kChunk && limits.layersPerPass(kChunk) == 12 &&
+              limits.layersPerPass(4 * kChunk) == 3,
+          "streamed Hy4 did not bound per-layer expert load tiles");
+  const std::array<ModelBatchItem, 1> items{{{.tokenCount = 4 * kChunk}}};
+  BatchPlan plan{.kind = WorkKind::Prefill, .passes = 13};
+  for (uint32_t pass = 0; pass < 12; ++pass) plan = followingPass(std::move(plan), limits.layers);
+  require(model::commandViolation(limits, plan, items).has_value(),
+          "a streamed Hy4 pass that exceeds its tile budget was accepted");
+  plan = {.kind = WorkKind::Prefill, .passes = 14};
+  for (uint32_t pass = 0; pass < 14; ++pass) {
+    require(!model::commandViolation(limits, plan, items), "a bounded streamed Hy4 pass was refused");
+    if (pass + 1 < plan.passes) plan = followingPass(std::move(plan), limits.layers);
+  }
+  geometry.streamedExperts = false;
+  require(model::commandLimits(geometry, 0).layersPerPass(kChunk) >= geometry.target.layers,
+          "resident Hy4 unexpectedly bounds the layers of a pass");
+}
+
 void testPassesCountTheirOwnLayers() {
   for (const model::RuntimeGeometry &geometry :
        {geometryOf<model::Qwen3_6MoeLayout>(true), geometryOf<model::FlintLayout>(true),
@@ -192,6 +215,7 @@ int main() {
     testFlintHalvesPastNativeLikeDense();
     testFlashNextKeepsItsGroupAtAnyDepth();
     testLimitsAreTheRuntimes();
+    testStreamedHy4BoundsItsPrefillPasses();
     testPassesCountTheirOwnLayers();
     std::cout << "command limits tests passed\n";
     return EXIT_SUCCESS;

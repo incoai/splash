@@ -3,6 +3,7 @@
 #include "engine/MemoryPlan.hpp"
 #include "engine/StreamedMemoryPlan.hpp"
 #include "TestModel.hpp"
+#include "model/Hy4.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -1154,6 +1155,64 @@ void testOverridesAndRefusals() {
           "floors beyond the budget were planned");
 }
 
+// A table that only streams, Hy4's Engram tables, streams where its
+// share and the budget would hold it whole, through a store of all of it, and
+// otherwise through at most its share; and through a store of all of it where
+// a setting would load it. (--ple-memory off, of which the table is no part,
+// is refused before planning: RuntimeResources.)
+void testTableThatOnlyStreams() {
+  StreamedMemoryInputs inputs = k35BQ2.inputs(kM5Pro);
+  inputs.table = {.allBytes = 2 * kGiB, .minimumBytes = 16 * kMiB};
+  inputs.tableShareBytes = 4 * kGiB;
+  require(!requirePlan(inputs).tableBytes, "a table its share and the budget hold did not load whole");
+  inputs.table.streamsOnly = true;
+  require(requirePlan(inputs).tableBytes == 2 * kGiB,
+          "a table that only streams did not stream through a store of all of it where its share holds it");
+  inputs.tableShareBytes = 512 * kMiB;
+  const uint64_t automatic = requirePlan(inputs).tableBytes;
+  require(automatic >= 16 * kMiB && automatic <= 512 * kMiB, "a table that only streams took more than its share");
+  inputs.table.setting = {StreamedSetting::Mode::Size, 4 * kGiB};
+  require(requirePlan(inputs).tableBytes == 2 * kGiB,
+          "a table that only streams did not stream through a store that holds all of it");
+}
+
+void testHy4EngramStaysOnSsd() {
+  model::Hy4Layout target;
+  target.hy4.indexerLayers = (1ull << 12) - 1;
+  target.slidingLayers = ((1ull << target.layers) - 1) ^ target.hy4.indexerLayers;
+  StreamedMemoryInputs inputs = k35BQ2.inputs(kM5Pro);
+  inputs.hardBudgetBytes = 78 * kGiB;
+  inputs.fixedBytes = 9 * kGiB;
+  inputs.kvLayout = target.kvLayout();
+  const uint64_t keyBytes = 12 * 576 * 2 * kv::kPageTokens;
+  const uint64_t indexBytes = 12 * 128 * 2 * (kv::kPageTokens / 4);
+  require(inputs.kvLayout.sharedKeyValue && inputs.kvLayout.bytesPerModelPage() == keyBytes + indexBytes,
+          "Hy4 did not plan its BF16 latent pages and FP16 pooled index");
+  kv::Layout int8 = inputs.kvLayout;
+  int8.format = kv::Format::Int8;
+  require(int8.valid() && int8.latentRows() && int8.bytesPerModelPage() == 12 * 656 * kv::kPageTokens + indexBytes,
+          "Hy4 did not plan its INT8 latent rows (656 bytes a token and layer) beside the same index");
+  require(target.gdnStateLayout().auxiliaryBytes == (30 * 512 * 576 + 12 * 3 * 2 * 128) * 2,
+          "Hy4 did not keep its sliding rings and the open index group for each sparse layer");
+  inputs.windowTokens = target.nativeContextTokens;
+  inputs.experts = {.allBytes = 59 * kGiB, .minimumBytes = 2 * kGiB};
+  inputs.table = {.allBytes = 660'006'416ull * 96, .minimumBytes = 64 * kMiB, .streamsOnly = true};
+  inputs.tableShareBytes = 256 * kMiB;
+  const auto plan = requirePlan(inputs);
+  require(!plan.expertBytes && plan.tableBytes >= inputs.table.minimumBytes &&
+              plan.tableBytes <= inputs.tableShareBytes && !plan.spill.enabled,
+          "Hy4 did not keep its resident experts and a bounded F8 row store");
+  // A 32 GB Mac's budget streams the experts through a store of what the
+  // rest leaves; a 16 GB Mac's holds no plan beside the other 9 GB.
+  inputs.hardBudgetBytes = 24 * kGiB;
+  const auto streamed = requirePlan(inputs);
+  require(streamed.expertBytes >= inputs.experts.minimumBytes && streamed.expertBytes < inputs.experts.allBytes &&
+              streamed.tableBytes >= inputs.table.minimumBytes,
+          "Hy4 did not stream its experts and Engram rows on a 32 GB budget");
+  inputs.hardBudgetBytes = 11 * kGiB;
+  require(!planStreamedMemory(inputs).plan, "Hy4 was planned on a 16 GB budget");
+}
+
 // A target spills only with a spillable layout that declares its sparse
 // attention and an SSD cache that takes writes, and only where its floors
 // hold an empty Spill request; otherwise it plans as a dense target.
@@ -1519,6 +1578,8 @@ int main() {
     testDense35BContextGrowsWithTheBudget();
     testArenasFollowWhatStreams();
     testOverridesAndRefusals();
+    testTableThatOnlyStreams();
+    testHy4EngramStaysOnSsd();
     testSpillNeedsATierAndRoom();
     testSpillHoldsTheArenasOfASpillingRuntime();
     testDiskBoundsTheSpilledContext();

@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -69,13 +70,15 @@ protected:
   // of loading; with expert memory (experts.memoryBytes), a MoE target's
   // routed experts. 16-bit projections load as `weights` says. The images
   // begin with `layerImages` layer images, the first MoE layer's
-  // `firstMoeLayer`.
+  // `firstMoeLayer`. Their records are components of `directory` of the
+  // model (a Hy4 drafter's its own).
   TargetImages(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<std::vector<gguf::Image>> planned,
                std::function<void()> checkUnchanged, uint32_t layerImages, uint32_t firstMoeLayer,
-               SparseRowStoreOptions table, ExpertStoreOptions experts, gguf::Float16Weights weights)
+               SparseRowStoreOptions table, ExpertStoreOptions experts, gguf::Float16Weights weights,
+               std::string directory = "target/")
       : backend_(backend), weightImages_(images), images_(std::move(planned)),
         checkUnchanged_(std::move(checkUnchanged)), layers_(layerImages), firstMoeLayer_(firstMoeLayer),
-        table_(std::move(table)), experts_(experts), weights_(weights) {}
+        table_(std::move(table)), experts_(experts), weights_(weights), directory_(std::move(directory)) {}
   ~TargetImages() = default;
 
   // What the planner takes: whether experts and a table stream, and how
@@ -91,12 +94,12 @@ protected:
   [[nodiscard]] const SparseRowStoreOptions &tableOptions() const noexcept { return table_; }
   // The record of a streamed table's image (StreamedTable::record).
   [[nodiscard]] WeightFileRecord tableRecord(const gguf::Image &plan) const {
-    return imageRecord(weightImages_, "target/", plan);
+    return imageRecord(weightImages_, directory_, plan);
   }
 
 private:
   [[nodiscard]] WeightFile open(size_t index) {
-    return loadImage(backend_, weightImages_, "target/", {images_, &(*images_)[index]}, checkUnchanged_);
+    return loadImage(backend_, weightImages_, directory_, {images_, &(*images_)[index]}, checkUnchanged_);
   }
 
   metal::MetalBackend &backend_;
@@ -107,6 +110,7 @@ private:
   SparseRowStoreOptions table_;
   ExpertStoreOptions experts_;
   gguf::Float16Weights weights_;
+  std::string directory_;
 };
 
 } // namespace splash::model

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -21,6 +22,38 @@ namespace {
 void testByteAccounting() {
   constexpr Layout bf16{16, 4, 256, Format::BFloat16};
   static_assert(bf16.valid());
+  // A row that is its key and its value takes BF16 keys, or INT8 latent
+  // rows of whole scale groups past the RoPE part (SPLASH_KV_LATENT_ROW_BYTES), the scales inline, no values.
+  constexpr Layout sharedBf16{.attentionLayers = 1, .kvHeads = 1, .headDimension = 576, .format = Format::BFloat16,
+                              .sharedKeyValue = true};
+  constexpr Layout sharedInt8{.attentionLayers = 1, .kvHeads = 1, .headDimension = 576, .format = Format::Int8,
+                              .sharedKeyValue = true};
+  static_assert(sharedBf16.valid() && sharedInt8.valid() && sharedInt8.latentRows() && !sharedBf16.latentRows());
+  static_assert(SPLASH_KV_LATENT_ROW_BYTES(576u, 8) == 656 && SPLASH_KV_LATENT_ROW_BYTES(576u, 8) % 16 == 0);
+  static_assert(sharedInt8.dataBytesPerLayerPage() == 32 * 656 && sharedInt8.bytesPerLayerPage() == 32 * 656 &&
+                sharedInt8.scaleBytesPerLayerPage() == 0 && sharedInt8.elementsPerScale() == 128);
+  static_assert(sharedBf16.dataBytesPerLayerPage() == 32 * 576 * 2 &&
+                sharedBf16.bytesPerLayerPage() == 32 * 576 * 2);
+  // The host admits the widths the store compiles (SPLASH_KV_LATENT_FITS):
+  // a 384-wide latent fills three scale groups, but a lane's 12 values do
+  // not divide a group.
+  static_assert(SPLASH_KV_LATENT_FITS(512u) && !SPLASH_KV_LATENT_FITS(384u) && !SPLASH_KV_LATENT_FITS(8192u));
+  static_assert(!Layout{.attentionLayers = 1, .kvHeads = 1, .headDimension = 448, .format = Format::Int8,
+                        .sharedKeyValue = true}
+                     .valid());
+  // Shared rows are read on every page, unwindowed, so none spills.
+  static_assert(!Layout{.attentionLayers = 1, .kvHeads = 1, .headDimension = 576, .format = Format::Int8,
+                        .indexDimension = 128, .valuesTokenMajor = true, .reads = Reads::SelectedBlocks,
+                        .sharedKeyValue = true}
+                     .valid() &&
+                !Layout{.attentionLayers = 2, .kvHeads = 1, .headDimension = 576, .format = Format::Int8,
+                        .windowTokens = 512, .windowedLayers = 0b01, .sharedKeyValue = true}
+                     .valid());
+  static_assert(!Layout{.attentionLayers = 1, .kvHeads = 1, .headDimension = 64 + 100, .sharedKeyValue = true}.valid() &&
+                !Layout{.attentionLayers = 1, .kvHeads = 1, .headDimension = 64, .sharedKeyValue = true}.valid());
+  require(sharedInt8.storageName() == "q8s8_f32_scale_per_token_128_bf16_rope_k_token_major" &&
+              sharedBf16.storageName() == "bf16_k_token_major" && sharedBf16.valueLayoutName() == "key_prefix",
+          "shared key-value pages did not name their storage");
   static_assert(bf16.bytesPerModelPage() == 2'097'152);
   static_assert(bf16.extentAlignmentPages() == 1);
   static_assert(bf16.minimumExtentPages() == 32 && bf16.maximumExtentPages() == 96);
@@ -62,6 +95,62 @@ void testByteAccounting() {
   static_assert(kOracleLayout.attentionLayers * kKeyScaleBytesPerLayerPage == 8 * 1024);
   static_assert(kBytesPerModelPage == 2 * (512 + 8) * 1024);
   static_assert(4608 * kBytesPerModelPage == 4'907'335'680ULL); // 147456 tokens.
+}
+
+// Keys-only pages (absorbed latent attention, Hy4): BF16 keys, or INT8 latent
+// rows of 656 bytes for 576-wide keys, scales inline, so that 12 layers'
+// pages take 59 % of their BF16 bytes with the 128-wide index.
+void testLatentRows() {
+  constexpr Layout bf16{.attentionLayers = 12, .kvHeads = 1, .headDimension = 576, .format = Format::BFloat16,
+                        .indexDimension = 128, .sharedKeyValue = true};
+  constexpr Layout int8{.attentionLayers = 12, .kvHeads = 1, .headDimension = 576, .format = Format::Int8,
+                        .indexDimension = 128, .sharedKeyValue = true};
+  static_assert(bf16.valid() && int8.valid() && int8.latentRows() && !bf16.latentRows());
+  static_assert(SPLASH_KV_LATENT_ROW_BYTES(576u, 8) == 656 && SPLASH_KV_LATENT_ROW_BYTES(576u, 8) % 16 == 0);
+  static_assert(bf16.bytesPerModelPage() == 466'944 && bf16.extentAlignmentPages() == 32);
+  static_assert(int8.dataBytesPerLayerPage() == 32 * 656 &&
+                int8.scaleBytesPerLayerPage() == 0);
+  static_assert(int8.bytesPerLayerPage() == 20'992 && int8.bytesPerModelPage() == 12 * 20'992 + 24'576);
+  static_assert(int8.elementsPerScale() == 128 && bf16.elementsPerScale() == 0);
+  static_assert(int8.extentAlignmentPages() == 128 && int8.extentAlignmentPages() * int8.bytesPerLayerPage() %
+                                                          kExtentRegionAlignmentBytes == 0);
+  static_assert(int8.minimumExtentPages() == 256 && int8.maximumExtentPages() == 640);
+  static_assert(int8.bytesPerModelPage() * 1000 / bf16.bytesPerModelPage() == 592);
+  require(int8.storageName() == "q8s8_f32_scale_per_token_128_bf16_rope_k_token_major" &&
+              bf16.storageName() == "bf16_k_token_major",
+          "keys-only pages did not name their storage");
+  // Keys-only INT8 needs whole groups past the RoPE part.
+  static_assert(!Layout{.attentionLayers = 1, .kvHeads = 1, .headDimension = 64 + 100, .sharedKeyValue = true}.valid());
+  static_assert(!Layout{.attentionLayers = 1, .kvHeads = 1, .headDimension = 64, .sharedKeyValue = true}.valid());
+
+  // The row: codes within half a scale, a scale per group of 128, the RoPE
+  // part's bits unchanged, a zero group all zero, extremes at +-127.
+  std::vector<BFloat16Bits> key(576);
+  for (size_t i = 0; i < key.size(); ++i)
+    key[i] = floatToBFloat16(i < 128 ? 0.0F : (i < 512 ? 0.37F * std::sin(float(i) * 0.71F) * float(i / 128) : 41.5F - i));
+  key[300] = floatToBFloat16(-9.25F);
+  const std::vector<uint8_t> row = encodeLatentRow(key);
+  require(row.size() == 656, "a 576-wide latent row is not 656 bytes");
+  const std::vector<BFloat16Bits> decoded = decodeLatentRow(row, key.size());
+  for (size_t group = 0; group < 4; ++group) {
+    float scale, maximum = 0.0F;
+    std::memcpy(&scale, row.data() + 640 + group * 4, 4);
+    for (size_t i = group * 128; i < group * 128 + 128; ++i) maximum = std::max(maximum, std::abs(bfloat16ToFloat(key[i])));
+    require(scale == (maximum == 0.0F ? 0.0F : maximum / 127.0F), "a latent group's scale is not its maximum over 127");
+    for (size_t i = group * 128; i < group * 128 + 128; ++i) {
+      const float x = bfloat16ToFloat(key[i]), y = bfloat16ToFloat(decoded[i]);
+      require(std::abs(y - x) <= scale * 0.51F + std::abs(x) / 128.0F, "a latent value is off by more than half a step");
+      if (std::abs(x) == maximum && maximum > 0.0F)
+        require(std::abs(std::bit_cast<int8_t>(row[i])) == 127, "a group's largest value did not code to 127");
+    }
+  }
+  require(std::all_of(row.begin(), row.begin() + 128, [](uint8_t code) { return code == 0; }),
+          "a zero group did not code to zeros");
+  require(std::equal(key.begin() + 512, key.end(), decoded.begin() + 512) &&
+              !std::memcmp(row.data() + 512, key.data() + 512, 128),
+          "the RoPE part did not keep its bf16 bits");
+  rejects([&] { (void)encodeLatentRow(std::span(key).first(64 + 100)); },
+          "a latent row's key has no whole groups and RoPE part", "a latent row without whole groups was coded");
 }
 
 // A sliding window: windowedLayers names the layers whose rows read only the
@@ -242,6 +331,7 @@ void testZeroAndInvalidInputs() {
 int main() {
   try {
     testByteAccounting();
+    testLatentRows();
     testWindows();
     testLayouts();
     testBFloat16();

@@ -642,6 +642,9 @@ void precisionLineNamesWhatThePlansSelect() {
                     (queries || before == "auto, bf16 throughout for this model on this GPU") &&
                     off.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative) == "bf16",
                 where + "the precision line named what no plan selected: " + before);
+        // Hy4-flash projects no packed attention input (its latent attention's
+        // projections are per head).
+        if (!model.packedFullWidth) continue;
         const Projection af4(model.packedFullWidth, model.hiddenSize,
                              BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, model.packedFullWidth,
                                                                     model.hiddenSize, {}, {}, {})}});

@@ -329,11 +329,15 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// The sampling a request of its models gets where it names none, by setting (`temperature`,
     /// `top_p`, `top_k`): its publisher's; nil for a family not known.
     var sampling: [String: Double]?
+    /// Its models' default `--kv-format`, as the engine gives its family; nil for a family not
+    /// known, whose is the engine's, 8-bit.
+    var kvFormat: String?
 
     static let unknown = ModelFamily()
 
     enum CodingKeys: String, CodingKey {
         case unusable, contextTokens = "context_tokens", maxContextTokens = "max_context_tokens", activations, sampling
+        case kvFormat = "kv_format"
     }
 
     /// The model picked's reasoning, where its record says it (`thinking`); nil for a family alone.
@@ -352,11 +356,12 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     }
 
     /// The value its models start with where the option `flag` is not set, for an option whose
-    /// default is the family's or the model's: `--activations`, and Thinking where the model's
-    /// template renders a request that sends no effort like one of its efforts, or doesn't think.
-    /// nil for any other.
+    /// default is the family's or the model's: `--activations`, `--kv-format`, and Thinking where
+    /// the model's template renders a request that sends no effort like one of its efforts, or
+    /// doesn't think. nil for any other.
     func standard(_ flag: String) -> String? {
         if flag == "--activations" { return activations ?? "auto" }
+        if flag == "--kv-format" { return kvFormat ?? "int8" }
         guard flag == Self.effort, let reasoning else { return nil }
         return reasoning.standard ?? (reasoning.thinks == false ? "none" : nil)
     }
@@ -464,7 +469,7 @@ extension LaunchOption {
         LaunchOption(
             flag: "--kv-format", title: "KV cache",
             help: "How the model keeps what it has read in memory. 16-bit takes twice the memory.",
-            section: .memory, kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit")], custom: nil)),
+            section: .memory, kind: .choice(standard: "8-bit", choices: [("int8", "8-bit"), ("bf16", "16-bit")], custom: nil)),
         LaunchOption(
             flag: "--state-format", title: "Recurrent state",
             help: "How a hybrid model such as Qwen3.6 keeps the state of the requests it is running. 16-bit takes half the memory. Cached conversations keep the form Cached state sets.",

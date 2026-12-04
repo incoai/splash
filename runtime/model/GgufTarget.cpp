@@ -53,12 +53,22 @@ GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &i
     : GgufTargetLoader(backend, images, std::make_shared<Planned>(paths), plan, std::move(table), experts, weights) {}
 
 GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
+                                   const std::vector<std::filesystem::path> &paths,
+                                   const std::function<std::vector<gguf::Image>(const GgufFile &, gguf::PlanOptions)> &plan,
+                                   uint32_t layers, gguf::Float16Weights weights, std::string directory)
+    : GgufTargetLoader(backend, images, std::make_shared<Planned>(paths), GgufTargetPlan{layers, 0, plan}, {}, {},
+                       weights, std::move(directory)) {
+  if (planned_->images.size() < uint64_t{layers} + 2)
+    throw GgufError("a GGUF's plan holds no head or embedding past its layers");
+}
+
+GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                                    std::shared_ptr<Planned> planned, const GgufTargetPlan &plan,
                                    SparseRowStoreOptions table, ExpertStoreOptions experts,
-                                   gguf::Float16Weights weights)
+                                   gguf::Float16Weights weights, std::string directory)
     : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
                    [planned] { planned->source.checkUnchanged(); }, plan.layerImages, plan.firstMoeLayer,
-                   std::move(table), experts, weights),
+                   std::move(table), experts, weights, std::move(directory)),
       planned_(std::move(planned)) {
   const gguf::PlanOptions options = readingValues(planOptions());
   planned_->images = plan.images(planned_->source.file(), options);

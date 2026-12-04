@@ -137,6 +137,65 @@ class InstallerTest(unittest.TestCase):
         args = installer.parse_args(["--model", self.MODEL_ID, "prepare"])
         self.assertEqual((args.command, args.model), ("prepare", self.MODEL_ID))
 
+    def test_two_draft_models_select_one_installation_in_either_order(self):
+        # Hy4-flash's DFly2 GGUF and the GGUF it borrows an MTP block from.
+        dfly, donor = self.root / "hy4-dfly.gguf", self.root / "donor.gguf"
+        for path in (dfly, donor):
+            path.write_bytes(b"GGUF")
+        pair = tuple(sorted(os.path.abspath(path) for path in (dfly, donor)))
+        links = set()
+        for first, second in (pair, pair[::-1]):
+            args = installer.parse_args(
+                ["--model", self.MODEL_ID, "--draft-model", first]
+                + ["--draft-model", second, "prepare"]
+            )
+            self.assertEqual(args.draft_model, pair)
+            links.add(
+                installer.Selection.of(
+                    self.root, self.MODEL_ID, draft_model=args.draft_model
+                ).link
+            )
+        self.assertEqual(len(links), 1)
+        # Either alone is another installation.
+        for draft in (None, *pair):
+            self.assertNotIn(
+                installer.Selection.of(
+                    self.root, self.MODEL_ID, draft_model=draft
+                ).link,
+                links,
+            )
+        self.assertEqual(installer.draft_models(None), ())
+        self.assertEqual(installer.draft_models(pair[0]), pair[:1])
+        self.assertEqual(installer.draft_models(pair), pair)
+        for drafts in (
+            (*pair, "owner/draft"),
+            (installer.NO_DRAFT, pair[0]),
+            # A second value is Hy4-flash's alone, beside a GGUF on this Mac.
+            ("owner/draft", "owner/other"),
+        ):
+            with (
+                self.subTest(drafts=drafts),
+                mock.patch("sys.stderr", io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                installer.parse_args(
+                    ["--model", self.MODEL_ID]
+                    + [f"--draft-model={draft}" for draft in drafts]
+                    + ["prepare"]
+                )
+
+    def test_draft_model_none_selects_its_own_installation(self):
+        args = installer.parse_args(
+            ["--model", self.MODEL_ID, "--draft-model", installer.NO_DRAFT, "prepare"]
+        )
+        self.assertEqual(args.draft_model, installer.NO_DRAFT)
+        alone = installer.Selection.of(
+            self.root, self.MODEL_ID, draft_model=installer.NO_DRAFT
+        )
+        self.assertNotEqual(
+            alone.link, installer.Selection.of(self.root, self.MODEL_ID).link
+        )
+
     def test_prepare_json_progress_has_downloads_report_their_progress(self):
         reporting = []
         base = ["--models", str(self.root), "--model", self.MODEL_ID, "prepare"]

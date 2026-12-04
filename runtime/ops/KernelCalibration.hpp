@@ -258,6 +258,28 @@ struct DraftKernelCalibration final {
   uint32_t topThreadgroupsPerFourCores;
 };
 
+// Hy4-flash's per-head projections and latent attention (selectPerHeadProjection,
+// selectLatentAttention). The matmul units' counts are read only on a device
+// with neural accelerators (LatentAttention::matmulUnits).
+struct Hy4KernelCalibration final {
+  // The fewest rows the per-head row tile runs.
+  uint32_t perHeadMmaMinimumRows;
+  // The fewest rows of the latent attention's passes on the matmul units,
+  // and the fewest whose scores pass runs there too: below it the scores
+  // stay on the head-parallel pass of Hy4's cached keys.
+  uint32_t latentMppFewRows, latentMppMinimumRows;
+  // The most parts of a row's keys the units' values pass takes from
+  // latentMppMinimumRows rows, and of the width its scores pass takes.
+  uint32_t latentMatrixSplits, latentScoreSplits;
+  // The fewest rows of the simdgroup matrix passes, where the matmul units
+  // do not run them.
+  uint32_t latentMatrixRows;
+  // A DFly2 lane drafts its block's last two drafts while at least this
+  // share of its DFly cycles keep five (model::Hy4Draft): the break-even of
+  // their cost, about a tenth of a cycle, against the tokens they add.
+  float dflyFullShare;
+};
+
 // Every measured constant of kernel selection for one device.
 struct KernelCalibration final {
   // DeviceCapabilities::plannedGpuCores.
@@ -268,6 +290,7 @@ struct KernelCalibration final {
   AttentionCalibration attention;
   MoeCalibration moe;
   DraftKernelCalibration draft;
+  Hy4KernelCalibration hy4;
   // The memory rate of the device's class (DeviceCapabilities::memoryBytesPerSecond: a plain read in bytes a
   // second, by GPU family and core count), which the laws take per core over `cores`; 0 for a device that reports
   // no core count.
@@ -711,6 +734,27 @@ inline constexpr uint32_t kApple9MoeNarrowRows = 8;
 // past it at 2 (119.6 against 4 shards' 111.0). Apple9 takes it unmeasured.
 inline constexpr DraftKernelCalibration kApple10Draft{.topThreadgroupsPerFourCores = 6};
 
+// ---- Hy4-flash -------------------------------------------------------------
+
+// Apple10, measured on the 64-core M5 Ultra alone (Hy4-flash fused GPU ms a
+// cycle): the per-head row tile pays from 3 rows, the units' passes from one
+// row and their scores pass from 3, and more than 4 parts of a row's keys or
+// of the width gain nothing (four of the width: a four-row cycle 33.70 ->
+// 33.01 ms); a DFly2 lane's last two drafts paid where 0.4 of its cycles kept
+// five (one lane's code, math, thinking and chat tasks). latentMatrixRows is
+// where a decode values pass runs out of parts (LATENT_ATTENTION_MAX_SPLITS + 1
+// rows), unmeasured on every class.
+inline constexpr Hy4KernelCalibration kApple10Hy4{.perHeadMmaMinimumRows = 3,
+                                                  .latentMppFewRows = 1,
+                                                  .latentMppMinimumRows = 3,
+                                                  .latentMatrixSplits = 4,
+                                                  .latentScoreSplits = 4,
+                                                  .latentMatrixRows = 17,
+                                                  .dflyFullShare = 0.4F};
+// Apple9, unmeasured: Apple10's counts. Without matmul units it reads the
+// per-head tile's rows and latentMatrixRows alone.
+inline constexpr Hy4KernelCalibration kApple9Hy4 = kApple10Hy4;
+
 // ---- The device's row ------------------------------------------------------
 
 // Apple11 takes the rows measured on the 12-core M6 (kApple11Projection and
@@ -734,8 +778,9 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
             gpu == GpuClass::Apple11            ? kApple11Projection
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
-            kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond};
-  return {cores, kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft,
+            kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Hy4,
+            device.memoryBytesPerSecond};
+  return {cores, kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft, kApple9Hy4,
           device.memoryBytesPerSecond};
 }
 

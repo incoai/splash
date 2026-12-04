@@ -75,7 +75,7 @@ class UpstreamTest(unittest.TestCase):
         return output.getvalue(), warnings.getvalue()
 
     def test_every_family_names_its_own_draft_repository(self):
-        repos = [family.draft_repo for family in families.FAMILIES]
+        repos = [family.draft_repo for family in families.FAMILIES if family.draft_repo]
         for repo in repos:
             with self.subTest(repo=repo):
                 self.assertEqual(models.validate_repo_id(repo), repo)
@@ -161,6 +161,9 @@ class UpstreamTest(unittest.TestCase):
         # The engine's check (its model-check command), with and without the
         # draft, of each family's MLX checkpoint (Inkling 2's release's).
         for family in families.FAMILIES:
+            # Hy4's split, load-only GGUF is checked by test_gguf_hy4.
+            if family.name == "Hy4-flash":
+                continue
             config = mlx_target(self.root / family.name, family) / "config.json"
             draft = draft_dir(self.root / family.name / "draft", family)
             vision = "safetensors" if family.vision else "none"
@@ -1007,6 +1010,60 @@ class UpstreamTest(unittest.TestCase):
             "draft/" + upstream.DRAFT_MASK_EMBEDDING,
             assembly.verify(chosen.link)["files"],
         )
+
+    def test_draft_model_none_is_refused_where_a_draft_is_needed(self):
+        # Only Hy4-flash starts without a draft (test_gguf_hy4); every other
+        # family is refused before any download.
+        fake = FakeHub(self, self.cache)
+        fake.publish(
+            "someone/my-favourite-model", "a" * 40, lambda p: mlx_target(p, MOE)
+        )
+        chosen = selection(
+            self.root, "someone/my-favourite-model", draft_model=models.NO_DRAFT
+        )
+        with self.assertRaisesRegex(
+            models.ModelError, "starts only with a DFlash2 draft"
+        ):
+            self.prepare(chosen)
+        # The target's configuration alone, no weights.
+        self.assertEqual(fake.downloads, ["someone/my-favourite-model/config.json"])
+        self.assertNotIn(MOE.draft_repo, [repo for repo, _ in fake.requests])
+        self.assertFalse(chosen.link.exists())
+
+    def test_a_context_past_the_familys_is_refused_before_downloads(self):
+        # --max-context takes Hy4-flash's 1048576 tokens, the most of any
+        # family's; a Qwen model serves at most 1010000 and is refused for
+        # more before its weights or draft download.
+        fake = FakeHub(self, self.cache)
+        fake.publish(
+            "someone/my-favourite-model", "a" * 40, lambda p: mlx_target(p, MOE)
+        )
+        fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
+        model = "someone/my-favourite-model"
+        chosen = selection(self.root, model, max_context=1010001)
+        with self.assertRaisesRegex(
+            models.ModelError,
+            f"--max-context 1010001: a {MOE.name} model serves at most 1010000",
+        ):
+            self.prepare(chosen)
+        self.assertEqual(fake.downloads, [f"{model}/config.json"])
+        self.assertFalse(chosen.link.exists())
+        # Up to its most, it installs, at the selection of auto.
+        within = selection(self.root, model, max_context=1010000)
+        self.assertEqual(within, selection(self.root, model))
+        self.prepare(within)
+        assembly.verify(within.link)
+        # Installed, the start is refused too.
+        with self.assertRaisesRegex(models.ModelError, "serves at most 1010000"):
+            self.prepare(selection(self.root, model, max_context=1048576))
+
+    def test_a_family_the_engine_reports_no_most_for_refuses_a_context(self):
+        with mock.patch.object(upstream, "_family_facts", return_value={}):
+            with self.assertRaisesRegex(
+                models.ModelError, f"reports no most context for {MOE.name}"
+            ):
+                upstream.refuse_context(MOE, 1000)
+            upstream.refuse_context(MOE, None)
 
     def test_source_assembly_pairs_the_draft_by_architecture(self):
         fake = FakeHub(self, self.cache)

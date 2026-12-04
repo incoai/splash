@@ -255,8 +255,42 @@ class LocalPreparationCommandTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "/prepared/model with spaces\n")
         self.assertEqual(progress.getvalue(), "Preparing the model...\n")
         prepare_model.assert_called_once_with(
-            Path("/target"), "/draft", "/projector", False, Path("/models")
+            Path("/target"), "/draft", "/projector", False, Path("/models"), None
         )
+
+    def test_helper_takes_a_hy4_models_two_drafts(self):
+        # --draft-model twice, as the launcher passes on Hy4-flash's DFly2
+        # GGUF and the GGUF it borrows an MTP block from, in name order.
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        dfly, donor = (Path(temporary.name) / n for n in ("dfly.gguf", "a.gguf"))
+        for path in (dfly, donor):
+            path.write_bytes(b"GGUF")
+        with (
+            mock.patch.object(
+                local, "_prepare_paths", return_value=Path("/prepared")
+            ) as prepare_model,
+            mock.patch("sys.stdout", io.StringIO()),
+        ):
+            result = local._main(
+                ["/target", "--draft-model", str(dfly), "--draft-model", str(donor)]
+            )
+        self.assertEqual(result, 0)
+        self.assertEqual(prepare_model.call_args.args[1], (str(donor), str(dfly)))
+        for drafts, refusal in (
+            (("none", str(donor)), "stands alone"),
+            # A second value is Hy4-flash's alone, beside a GGUF on this Mac.
+            (("/draft", "/other"), "repeatable for Hy4-flash"),
+        ):
+            with (
+                self.subTest(drafts=drafts),
+                mock.patch("sys.stdout", io.StringIO()) as output,
+            ):
+                result = local._main(
+                    ["/target", "--draft-model", drafts[0], "--draft-model", drafts[1]]
+                )
+            self.assertEqual(result, 1)
+            self.assertIn(refusal, json.loads(output.getvalue())["message"])
 
     def test_helper_reports_refusals_and_interruptions_without_a_traceback(self):
         """A refusal reaches the launcher as a serve record failure, which it

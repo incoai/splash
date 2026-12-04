@@ -595,6 +595,124 @@ def check_inkling(binary, root):
         )
 
 
+def hy4_fixture(root, shift=0, case=None):
+    """Writes a tiny hy_v4_flash mmproj (depth 2, width 8, 2x2 patches, a 2x2
+    position grid) whose tensors cycle through BF16, F16 and F32, and the
+    vision/model.bin Hy4's tower must prepare from it: q, k and v stacked,
+    the 2x2 conv's columns reordered to (row, col, channel) as the merged
+    patches are, a zero bias for the merger's RMSNorm and the newline row."""
+    tensors = {}
+    sections = []
+    counter = [0]
+
+    def values_of(count):
+        index = counter[0]
+        counter[0] += 1
+        values = [-0.0, math.inf, 2.0**-24] + [
+            ((i * 5 + index * 13) % 255 - 127) / 64 for i in range(3, count)
+        ]
+        return values[:count], DTYPES[(index + shift) % 3]
+
+    def tensor(name, shape):
+        values, dtype = values_of(math.prod(shape))
+        tensors[name] = (shape, dtype, encode(values, dtype))
+        return values
+
+    def section(values, rows, columns=1, padded_rows=None, padded_columns=None):
+        output = []
+        for row in range(padded_rows or rows):
+            output.extend(
+                values[row * columns : (row + 1) * columns]
+                if row < rows
+                else [0.0] * columns
+            )
+            output.extend([0.0] * ((padded_columns or columns) - columns))
+        sections.append(bfloat16(output))
+
+    def affine(name, rows, columns, padded_rows=None, padded_columns=None):
+        # GGUF's dims run innermost first: [columns, rows].
+        section(
+            tensor(name + ".weight", [columns, rows]),
+            rows,
+            columns,
+            padded_rows,
+            padded_columns,
+        )
+        section(tensor(name + ".bias", [rows]), rows, padded_rows=padded_rows)
+
+    def norm(name):
+        section(tensor(name + ".weight", [8]), 8)
+        section(tensor(name + ".bias", [8]), 8)
+
+    # The patch conv [out][channel][row][col], the image's row order too.
+    section(tensor("v.patch_embd.weight", [2, 2, 3, 8]), 8, 12)
+    section(tensor("v.patch_embd.bias", [8]), 8)
+    section(tensor("v.position_embd.weight", [8, 4]), 4, 8)
+    for layer in range(2):
+        g = f"v.blk.{layer}."
+        norm(g + "ln1")
+        qkv = [tensor(g + f"attn_{p}.weight", [8, 8]) for p in "qkv"]
+        section(qkv[0] + qkv[1] + qkv[2], 24, 8)
+        qkv = [tensor(g + f"attn_{p}.bias", [8]) for p in "qkv"]
+        section(qkv[0] + qkv[1] + qkv[2], 24)
+        affine(g + "attn_out", 8, 8)
+        norm(g + "ln2")
+        affine(g + "ffn_up", 10, 8, padded_rows=16)
+        affine(g + "ffn_down", 8, 10, padded_columns=16)
+    section(tensor("mm.pre_norm.weight", [8]), 8)
+    section([0.0] * 8, 8)
+    # The 2x2 conv [out][channel][row][col] -> [out][row][col][channel].
+    conv = tensor("mm.0.weight", [2, 2, 8, 32])
+    section(
+        [
+            conv[((out * 8 + channel) * 2 + row) * 2 + col]
+            for out in range(32)
+            for row in range(2)
+            for col in range(2)
+            for channel in range(8)
+        ],
+        32,
+        32,
+    )
+    section(tensor("mm.0.bias", [32]), 32)
+    section(tensor("mm.2.weight", [1, 1, 32, 8]), 8, 32)
+    section(tensor("mm.2.bias", [8]), 8)
+    section(tensor("v.image_newline", [8]), 8)
+    if case == "no-newline":
+        del tensors["v.image_newline"]
+    if case == "unused":
+        tensors["v.post_ln.weight"] = ([8], "F32", bytes(32))
+    (root / "expected.bin").write_bytes(weight_file("MDFV0001", 2, 0, sections))
+    metadata = {
+        "general.architecture": "clip",
+        "clip.projector_type": "hy_v4_flash",
+        "clip.vision.projection_dim": 8,
+        "clip.vision.image_size": 4,
+        "clip.vision.patch_size": 2,
+        "clip.vision.embedding_length": 8,
+        "clip.vision.feed_forward_length": 10,
+        "clip.vision.block_count": 2,
+        "clip.vision.attention.head_count": 2,
+        "clip.vision.spatial_merge_size": 2,
+        "clip.use_gelu": True,
+        "clip.vision.attention.layer_norm_epsilon": 1e-6 if case == "epsilon" else 1e-5,
+        "clip.vision.image_mean": [0.5] * 3,
+        "clip.vision.image_std": [0.5] * 3,
+        "clip.vision.image_min_pixels": 4096,
+        "clip.vision.image_max_pixels": 4194304,
+    }
+    if case == "projector":
+        metadata["clip.projector_type"] = "qwen3vl_merger"
+    write_gguf(
+        root / "mmproj.gguf",
+        metadata,
+        [
+            (name, shape, GGML_TYPES[dtype], raw)
+            for name, (shape, dtype, raw) in tensors.items()
+        ],
+    )
+
+
 def quantized_scales(source):
     scales = "scales" if source in ("mlx", "mlx-community") else "weight_scale"
     return TOWER[source] + "blocks.0.attn.qkv." + scales
@@ -676,6 +794,39 @@ def main():
                     result.stderr,
                 )
 
+        # Hy4-flash's tower, from its hy_v4_flash mmproj.
+        for shift in range(3):
+            directory = root / f"hy4-{shift}"
+            directory.mkdir()
+            hy4_fixture(directory, shift)
+            result = subprocess.run(
+                [binary, "hy4", str(directory), str(directory / "expected.bin")],
+                text=True,
+                capture_output=True,
+            )
+            assert result.returncode == 0, ("hy4", shift, result.stderr)
+        for case, parts in {
+            "no-newline": ("v.image_newline",),
+            "unused": ("v.post_ln.weight", "does not use"),
+            "epsilon": ("epsilon",),
+            "projector": ("architecture",),
+        }.items():
+            directory = root / f"hy4-{case}"
+            directory.mkdir()
+            hy4_fixture(directory, 0, case)
+            result = subprocess.run(
+                [binary, "hy4", str(directory), str(directory / "expected.bin")],
+                text=True,
+                capture_output=True,
+            )
+            errors = result.stderr.strip().splitlines()
+            assert result.returncode == 1 and errors, ("hy4", case, result.stderr)
+            assert all(part in errors[-1] for part in parts), (
+                "hy4",
+                case,
+                result.stderr,
+            )
+
         directory = root / "padding"
         directory.mkdir()
         result = subprocess.run(
@@ -684,8 +835,8 @@ def main():
         assert result.returncode == 0, result.stderr
         check_inkling(binary, root)
         print(
-            "Vision layouts from MLX, transformers, mlx-community's Qwen4 and GGUF, "
-            "exact BF16 conversion, "
+            "Vision layouts from MLX, transformers, mlx-community's Qwen4, GGUF and "
+            "Hy4's mmproj, exact BF16 conversion, "
             "rejected sources and zero padding, and Inkling's tower from an mmproj "
             "with Q8_0 matrices and from its release's and transformers' "
             "checkpoints and oMLX's and an nvfp4 conversion's under vision_tower. PASS"

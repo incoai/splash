@@ -3,6 +3,8 @@
 // Shared Qwen prefill/decode scratch layouts and allocation owners.
 
 #include "model/DFlashDraft.hpp"
+#include "model/ExpertStore.hpp"
+#include "model/Hy4.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTarget.hpp"
@@ -14,6 +16,7 @@
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/PagedKv.hpp"
+#include "ops/Sampling.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -135,11 +138,14 @@ struct RuntimeGeometry final {
       result.prefillChunks = 2;
       result.prefillChunkRows = kPrefillRows / 2;
     }
+    // A draft reads the target's rows and shares its vocabulary; a model
+    // without one captures none.
+    const bool draftFits = !result.draft.present() ||
+                           (result.target.hiddenSize == result.draft.hiddenSize &&
+                            result.target.vocabularySize == result.draft.vocabularySize);
     if (!result.target.valid() || !result.draft.stateLayout().valid() ||
         (parts.kv && !result.target.kvLayout.spillable()) ||
-        result.target.contextTokens() != descriptor.capabilities.maximumContextTokens ||
-        result.target.hiddenSize != result.draft.hiddenSize ||
-        result.target.vocabularySize != result.draft.vocabularySize ||
+        result.target.contextTokens() != descriptor.capabilities.maximumContextTokens || !draftFits ||
         result.target.capturedHiddenSize() != result.draft.targetHiddenSize()) {
       throw std::invalid_argument("invalid model runtime geometry");
     }
@@ -153,8 +159,10 @@ struct RuntimeGeometry final {
     return result;
   }
 
+  // The pairs of the RoPE tables of a DFlash2 draft's rows; a model without
+  // one has none.
   [[nodiscard]] uint32_t draftRotaryPairs() const noexcept {
-    return draft.attentionHeadDimension / 2;
+    return draft.dflash() ? draft.attentionHeadDimension / 2 : 0;
   }
   [[nodiscard]] uint32_t maskWords() const noexcept {
     return maskWordsPerToken(target.vocabularySize);
@@ -173,15 +181,31 @@ struct RuntimeGeometry final {
 // stays in memory; whether its experts stream; and in one attention layer
 // the pairs of a full chunk at the end of the native window.
 [[nodiscard]] inline CommandLimits commandLimits(const RuntimeGeometry &geometry, uint32_t aneFfnRows) noexcept {
-  return {.commandRows = geometry.prefillChunks * geometry.prefillChunkRows,
-          .layers = geometry.target.layers,
-          .maximumPasses = aneFfnRows ? 1u : geometry.target.layers,
-          .minimumUnitRows = aneFfnRows ? aneFfnRows : 1u,
-          .lanesPastChunk = 1,
-          .lanes = geometry.target.lanes,
-          .indexPageLanes = geometry.spilledKv ? 1u : 0u,
-          .streamsWeights = geometry.streamedExperts,
-          .attentionPairs = denseAttentionPairs(geometry.target.nativeContextTokens - kPrefillRows, kPrefillRows)};
+  const auto &target = geometry.target;
+  CommandLimits limits{.commandRows = geometry.prefillChunks * geometry.prefillChunkRows,
+                       .layers = target.layers,
+                       .maximumPasses = aneFfnRows ? 1u : target.layers,
+                       .minimumUnitRows = aneFfnRows ? aneFfnRows : 1u,
+                       .lanesPastChunk = 1,
+                       .lanes = target.lanes,
+                       .indexPageLanes = geometry.spilledKv ? 1u : 0u,
+                       .streamsWeights = geometry.streamedExperts,
+                       .attentionPairs = denseAttentionPairs(target.nativeContextTokens - kPrefillRows, kPrefillRows)};
+  if (geometry.streamedExperts && target.hy4.present()) {
+    // Hy4 reuses its FFN scratch every tile. Each tile loads its experts in
+    // half-staging rounds and may add a resident overlap and a read-ahead
+    // buffer, a command buffer each: the tiles take three quarters of the
+    // queue's (384 of 512), the rest of the pass the last quarter.
+    const uint64_t routes = target.expertsPerToken;
+    const uint64_t staging = std::max<uint64_t>(2, std::min<uint64_t>(target.experts, ExpertStore::cycleRows() * routes));
+    const uint64_t routed = std::min<uint64_t>(target.experts, kHy4PrefillTileRows * routes);
+    const uint64_t rounds = (routed + staging / 2 - 1) / (staging / 2);
+    limits.passTileRows = kHy4PrefillTileRows;
+    constexpr uint64_t tileBuffers = metal::kMaximumCommandBuffers - metal::kMaximumCommandBuffers / 4;
+    limits.maximumPassTiles = std::max(1u, static_cast<uint32_t>(tileBuffers / (rounds + 2)));
+    limits.commandRows = std::min(limits.commandRows, limits.maximumPassTiles * limits.passTileRows);
+  }
+  return limits;
 }
 
 // The attention layers of `target` before its layer `layer`.
@@ -195,8 +219,12 @@ struct RuntimeGeometry final {
 // How far the rows of attention layer `attention` of `target` reach back: a
 // sliding layer's window, the row's own key included (the window's other
 // keys are kv::Layout::windowTokens); a block-sparse target's indexer
-// selection; else every key.
+// selection; Hy4's window on its sliding layers, its indexer's top keys on
+// the others; else every key.
 [[nodiscard]] inline AttentionReach attentionReach(const QwenTargetGeometry &target, uint32_t attention) noexcept {
+  if (target.hy4.present())
+    return target.slidingLayers >> attention & 1 ? AttentionReach{.windowTokens = target.slidingWindow}
+                                                 : AttentionReach{.windowTokens = target.hy4.indexerTopK};
   if (const uint32_t window = target.attentionVariant(attention).windowTokens)
     return {.windowTokens = window + 1};
   if (target.kvLayout.reads == kv::Reads::SelectedBlocks)
@@ -579,7 +607,8 @@ public:
         get(PrefillTensor::TargetInverseFrequencies).contents());
     auto *draft = static_cast<float *>(
         get(PrefillTensor::DraftInverseFrequencies).contents());
-    if ((geometry.target.rotaryPairs && !target) || !draft)
+    // A model without a draft has no draft frequencies.
+    if ((geometry.target.rotaryPairs && !target) || (!draft && geometry.draftRotaryPairs()))
       throw std::logic_error("RoPE frequencies are not CPU-visible");
     if (geometry.target.rotaryPairs)
       rotaryInverseFrequencies(geometry.target.rotaryTheta, geometry.target.rotaryPairs,
@@ -890,6 +919,27 @@ public:
   }
   // A tensor's slice of every lane the arena holds.
   [[nodiscard]] metal::MetalBuffer all(DecodeTensor tensor) const { return batchSlice(tensor, geometry_.target.lanes); }
+  // The buffers a sampling pass of `lanes` lanes binds (ops::Sampling).
+  [[nodiscard]] ops::SamplingBuffers samplingBuffers(uint32_t lanes) const {
+    auto d = [&](DecodeTensor tensor) { return batchSlice(tensor, lanes); };
+    return {d(DecodeTensor::Logits),
+            d(DecodeTensor::TargetPartialMasses),
+            d(DecodeTensor::TargetVocabularyRows),
+            d(DecodeTensor::SamplingUniforms),
+            d(DecodeTensor::ConstraintMasks),
+            d(DecodeTensor::OutputTokens),
+            d(DecodeTensor::ArgmaxValues),
+            d(DecodeTensor::ArgmaxIndices),
+            d(DecodeTensor::InputTokens),
+            d(DecodeTensor::TreeRows),
+            d(DecodeTensor::TargetVocabularyRanges),
+            d(DecodeTensor::TargetVocabularyArrivals),
+            d(DecodeTensor::LaneLayout),
+            d(DecodeTensor::VerifySources),
+            d(DecodeTensor::Candidates),
+            d(DecodeTensor::DraftTreeDraws),
+            d(DecodeTensor::DraftTreeNext)};
+  }
 
   // The target step tensors of the lanes' rows.
   [[nodiscard]] const TargetArena &target() const noexcept { return target_; }
@@ -926,10 +976,13 @@ public:
                                   const ops::ExecutionPlans &operators) {
     // One private gate buffer is reused serially by the target dense FFN (when
     // present), over a step's rows, and the always-dense DFlash draft, over
-    // its block's. Sparse target FFNs use their own route-major arena tensors,
-    // but must not remove the draft's scratch.
-    const uint64_t draft = operators.gateUpWorkspace({geometry.draft.intermediateSize, geometry.draft.hiddenSize},
-                                                     geometry.target.lanes * kDraftRows);
+    // its block's, when the model has one. Sparse target FFNs use their own
+    // route-major arena tensors, but must not remove the draft's scratch.
+    const uint64_t draft =
+        geometry.draft.dflash()
+            ? operators.gateUpWorkspace({geometry.draft.intermediateSize, geometry.draft.hiddenSize},
+                                        geometry.target.lanes * kDraftRows)
+            : 0;
     uint64_t target = 0;
     for (const auto &p : geometry.target.gateUpProjections)
       target = std::max(target, operators.gateUpWorkspace(p, geometry.target.stepRows()));

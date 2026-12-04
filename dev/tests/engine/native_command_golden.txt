@@ -36,7 +36,7 @@ verify_rows_all | --verify-rows all | auto auto --verify-rows all
 verify_rows_auto | --verify-rows auto | auto auto
 max_concurrent_requests | --max-concurrent-requests 8 | auto auto --max-concurrent-requests 8
 max_concurrent_requests_default | --max-concurrent-requests 4 | auto auto
-kv_format_default | --kv-format int8 | auto auto
+kv_format_int8 | --kv-format int8 | auto auto --kv-format int8
 state_format_default | --state-format fp32 | auto auto
 cached_states_exact | --cached-states exact | auto auto --cached-states exact
 cached_states_default | --cached-states int8 | auto auto
