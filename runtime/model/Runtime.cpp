@@ -309,6 +309,15 @@ QwenTargetPrefillBuffers prefillBuffers(const PrefillArena &arena, uint32_t chun
   return buffers;
 }
 
+// A loaded model's draft, whose DSpine sender table startSenderTable has
+// built: a table no start built would score every sender edge from
+// whatever its 254 MB (Qwen3.8-27B) held.
+const DFlashDraftWeights &startedDraft(const LoadedModel &model) {
+  if (model.draft.layout.kind == DraftKind::DSpine && !model.senderTable)
+    throw std::logic_error("a DSpine draft runs only after model::startSenderTable");
+  return model.draft;
+}
+
 } // namespace
 
 struct Runtime::Impl {
@@ -783,7 +792,7 @@ struct Runtime::Impl {
                                                 geometry.prefillChunks);
                         },
                         value.model.target)),
-        draftModel(value.model.draft, value.backend, operators, targetModel->vocabularyProjection(),
+        draftModel(startedDraft(value.model), value.backend, operators, targetModel->vocabularyProjection(),
                    geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
