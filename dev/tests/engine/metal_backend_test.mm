@@ -12,6 +12,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -32,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -962,6 +964,52 @@ bool waitFor(Predicate done, std::chrono::milliseconds limit) {
     while (!done() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return done();
+}
+
+// A residency sample reads memory never touched as not resident and the
+// pages written as resident, one share per page, and follows a buffer's memory
+// as the status read takes it: nothing while released, the restored memory
+// after a restore. It asserts nothing of wiring, which macOS 26 does not report.
+void residencySampleFollowsTheMemory(const std::string &metallibPath) {
+    using splash::metal::PageResidency;
+    using splash::metal::sampleResidency;
+    const auto sample = [](const MetalBuffer &buffer) {
+        const auto *bytes = static_cast<const uint8_t *>(buffer.contents());
+        return sampleResidency({bytes, bytes ? buffer.sizeBytes() : 0}, buffer.sizeBytes());
+    };
+    const PageResidency none = sampleResidency({}, 0);
+    require(none.bytes == 0 && none.residentBytes == 0, "a sample of no memory counted bytes");
+
+    constexpr uint64_t kPages = 64;
+    const uint64_t pageBytes = static_cast<uint64_t>(getpagesize());
+    const uint64_t bytes = kPages * pageBytes;
+    void *mapped = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    require(mapped != MAP_FAILED, "no anonymous memory could be mapped");
+    const std::span<const uint8_t> anonymous(static_cast<const uint8_t *>(mapped), bytes);
+    const PageResidency untouched = sampleResidency(anonymous, bytes);
+    std::memset(mapped, 1, bytes / 2);
+    const PageResidency halfWritten = sampleResidency(anonymous, bytes);
+    require(munmap(mapped, bytes) == 0, "the anonymous memory could not be unmapped");
+    require(untouched.bytes == bytes && untouched.residentBytes == 0, "memory never touched read as resident");
+    require(halfWritten.bytes == bytes && halfWritten.residentBytes == bytes / 2,
+            "the written half of the memory did not read as resident, page for page");
+
+    MetalBackend backend(metallibPath);
+    const MetalBuffer buffer = backend.allocateBuffer(bytes, BufferStorage::Shared, "residency sample");
+    std::memset(buffer.contents(), 1, bytes);
+    const PageResidency written = sample(buffer);
+    require(written.bytes == bytes && written.residentBytes == bytes,
+            "a written buffer the backend holds did not read as resident");
+
+    backend.releaseMemory(buffer);
+    const PageResidency released = sample(buffer);
+    require(released.bytes == 0 && released.residentBytes == 0, "released memory was sampled");
+    backend.restoreMemory(buffer);
+    std::memset(buffer.contents(), 1, bytes);
+    const PageResidency restored = sample(buffer);
+    require(restored.bytes == bytes && restored.residentBytes == bytes,
+            "the restored memory was not the memory sampled");
+    std::cout << "PASS a residency sample follows the buffer's memory\n";
 }
 
 // A lapsed keep-alive ends residency with one dispatch of a kernel built with
@@ -3572,6 +3620,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"synchronousWaitObeysTheWatchdog", [] { synchronousWaitObeysTheWatchdog(metallib); }},
         {"abandonedTicketReturnsAfterTheWatchdog", [] { abandonedTicketReturnsAfterTheWatchdog(metallib); }},
         {"stopRefusesSubmission", [] { stopRefusesSubmission(metallib); }},
+        {"residencySampleFollowsTheMemory", [] { residencySampleFollowsTheMemory(metallib); }},
         {"shutdownInterruptsACommandWait", [] { shutdownInterruptsACommandWait(metallib); }},
         {"shutdownLeavesTicketTeardownToTheCommand", [] { shutdownLeavesTicketTeardownToTheCommand(metallib); }},
         {"shutdownSparesACommandThatCompletes", [] { shutdownSparesACommandThatCompletes(metallib); }},
