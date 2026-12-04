@@ -76,6 +76,9 @@ struct NgramEmbedding final {
                         std::span<const metal::MetalBuffer> historyIn, std::span<const metal::MetalBuffer> historyOut,
                         metal::MetalBuffer paths, NgramShape shape, metal::MetalBuffer layout,
                         const LayoutRows &rows);
+  static void addPageFold(metal::CommandGraph &graph, metal::MetalBuffer input, metal::MetalBuffer history,
+                          metal::MetalBuffer cell, metal::MetalBuffer path, metal::MetalBuffer layout,
+                          NgramShape shape, uint32_t stepRows, uint32_t pathRows, uint32_t pendingValues);
   // The table rows of each lane's rows of a verify step (`step`) by the hash
   // `params` describes, whose lane count it sets.
   static void addHash(metal::CommandGraph &graph, NgramHashBuffers buffers, NgramHashParams params,
