@@ -317,6 +317,33 @@ struct GgufEmbedMXFP8 {
 #pragma clang fp reassociate(off)
     return float(quant_e4m3_pair(block[Values + dim % Weights]).x) * quant_mxfp8_scale(block[E]);
   }
+  // 功能：批量读取 8 个连续 E4M3 字节与同组 E8M0 缩放因子，按 4 路向量化精确解码（供浮点投影与单分段 NAX 核复用）。
+  struct Run {
+    uint w0 = 0, w1 = 0;
+    float scale = 0.0f;
+    // 功能：从 33 字节 MXFP8 原生块读取输入偏移 k 起连续 8 个 E4M3 编码及组缩放因子。
+    // 参数：block 指向 33 字节 MXFP8 块起始；k 为 8 对齐的元素列号。
+    // 返回值：包含双 32 位打包码与 FP32 缩放因子的 Run 结构。
+    __attribute__((always_inline)) static Run fetch(device const uchar *block, uint k) {
+      device const uchar *at = block + Values + (k % Weights);
+      const uint lo = uint(at[0]) | (uint(at[1]) << 8) | (uint(at[2]) << 16) | (uint(at[3]) << 24);
+      const uint hi = uint(at[4]) | (uint(at[5]) << 8) | (uint(at[6]) << 16) | (uint(at[7]) << 24);
+      return {lo, hi, quant_mxfp8_scale(block[E])};
+    }
+    // 功能：向量化解码前 4 个元素为精确 FP32（低 16 位对所有正规权重均为 0，单 bf16 无损精确表示）。
+    // 返回值：4 路 FP32 权重向量。
+    __attribute__((always_inline)) float4 lo() const {
+#pragma clang fp reassociate(off)
+      return float4(quant_e4m3_word(w0)) * scale;
+    }
+    // 功能：向量化解码后 4 个元素为精确 FP32。
+    // 返回值：4 路 FP32 权重向量。
+    __attribute__((always_inline)) float4 hi() const {
+#pragma clang fp reassociate(off)
+      return float4(quant_e4m3_word(w1)) * scale;
+    }
+    float operator[](uint i) const { return i < 4 ? lo()[i] : hi()[i - 4]; }
+  };
 };
 // MLX affine {bf16 s, bf16 z, codes}: element l of the group is code l of the codes' little-endian bit string of
 // Bits-bit codes; value = s * code + z, fused as the projections compute it.

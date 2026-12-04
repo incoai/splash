@@ -97,6 +97,9 @@ template <typename F> struct RunOf {
 template <uint Bits, uint Group> struct RunOf<GgufEmbedAffine<Bits, Group>> {
   typedef typename GgufEmbedAffine<Bits, Group>::Run type;
 };
+template <> struct RunOf<GgufEmbedMXFP8> {
+  typedef typename GgufEmbedMXFP8::Run type;
+};
 template <typename F> struct Eight<Native<F>> {
   typedef typename RunOf<F>::type Run;
   Run run;
@@ -106,6 +109,7 @@ template <typename F> struct Eight<Native<F>> {
   float operator[](uint i) const { return run[i]; }
   // The fp32 values, decoded once for every product of a step.
   Eight<float> values() const {
+    if constexpr (is_same_v<F, GgufEmbedMXFP8>) return {run.lo(), run.hi()};
     return {float4(run[0], run[1], run[2], run[3]), float4(run[4], run[5], run[6], run[7])};
   }
 };
@@ -212,9 +216,11 @@ constant constexpr ushort kColumns = 32;
 constant constexpr ushort kStep = 32;   // inputs per stage
 constant constexpr ushort kPerThread = kColumns * kStep / (kSimdgroups * 32);
 constant constexpr uint kPlane = kColumns * kStep;
-// The bf16 parts of a weight of type W, one for BF16 values and three for fp32 ones (F32 values, a quantized format's
-// decoded), and the stage of a K step's (two such stages alternate).
-template <typename W> constant constexpr ushort kParts = is_same_v<W, bfloat> ? 1 : 3;
+// The bf16 parts of a weight of type W, one for BF16 and MXFP8 values (E4M3 has 3 mantissa bits + E8M0 power-of-2
+// scale, exact in a single bf16) and three for fp32 ones (F32 values, other quantized formats' decoded), and the stage
+// of a K step's (two such stages alternate).
+template <typename W>
+constant constexpr ushort kParts = (is_same_v<W, bfloat> || is_same_v<W, Native<GgufEmbedMXFP8>>) ? 1 : 3;
 template <typename W> constant constexpr uint kBuffer = kParts<W> * kPlane;
 using gguf_float::Eight;
 static_assert(kPerThread == 8, "a thread stages one run of 8 weights of a step");
@@ -273,8 +279,20 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
     threadgroup ushort *parts =
         reinterpret_cast<threadgroup ushort *>(stage + (step & 1) * Buffer) + column * kStep + first;
     if constexpr (Parts == 1) {
-      *reinterpret_cast<threadgroup uint2 *>(parts) = next.pairs.xy;
-      *reinterpret_cast<threadgroup uint2 *>(parts + 4) = next.pairs.zw;
+      if constexpr (is_same_v<W, bfloat>) {
+        *reinterpret_cast<threadgroup uint2 *>(parts) = next.pairs.xy;
+        *reinterpret_cast<threadgroup uint2 *>(parts + 4) = next.pairs.zw;
+      } else {
+        // MXFP8 单分段路径：按 4 路向量化精确解码并取高 16 位精确 bfloat16 写入暂存平面。
+        const float4 lo4 = next.run.lo();
+        const float4 hi4 = next.run.hi();
+        *reinterpret_cast<threadgroup ushort4 *>(parts) =
+            ushort4(ushort(as_type<uint>(lo4.x) >> 16), ushort(as_type<uint>(lo4.y) >> 16),
+                    ushort(as_type<uint>(lo4.z) >> 16), ushort(as_type<uint>(lo4.w) >> 16));
+        *reinterpret_cast<threadgroup ushort4 *>(parts + 4) =
+            ushort4(ushort(as_type<uint>(hi4.x) >> 16), ushort(as_type<uint>(hi4.y) >> 16),
+                    ushort(as_type<uint>(hi4.z) >> 16), ushort(as_type<uint>(hi4.w) >> 16));
+      }
     } else {
 #pragma unroll
       for (ushort j = 0; j < kPerThread / 4; ++j) {
@@ -342,6 +360,7 @@ GGUF_FLOAT_NA_KERNEL_ROWS(gguf_float_na128_f32_bf16, float, bfloat, 32)
 GGUF_FLOAT_NA_KERNEL_ROWS(gguf_float_na128_f32_f32, float, float, 32)
 GGUF_FLOAT_NA_KERNEL_ROWS(gguf_float_na128_bf16_bf16, bfloat, bfloat, 32)
 GGUF_FLOAT_NA_KERNEL_ROWS(gguf_float_na128_bf16_f32, bfloat, float, 32)
+GGUF_FLOAT_NA_KERNEL_ROWS(gguf_float_na128_mxfp8_f32, Native<GgufEmbedMXFP8>, float, 32)
 // A quantized format's rows into fp32: gguf_float_na_<token>_f32.
 #define GGUF_FLOAT_NA_NATIVE(f, F) GGUF_FLOAT_NA_KERNEL(gguf_float_na_##f##_f32, Native<F>, float)
 GGUF_QUANTIZED_EMBEDDING_FORMATS(GGUF_FLOAT_NA_NATIVE)

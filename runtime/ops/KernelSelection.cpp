@@ -279,10 +279,11 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
     return {.tile = LinearTile::GgufColumn,
             .splits = columnSplits(p.columnSplits, n, k, unit.weightBits16, cores),
             .oneGateUpPass = gateUp};
-  // Apple10+ Ultra（cores > 40）在 R64（49..64 行）宽输出解码（>= 4*cores 个 64 列瓦片，如 queryB 32768 与 logits 129280）时，
-  // matrix _m64 寄存器压力偏高且滞留率下降；M5 Ultra 实测 staged S1 在 queryB 快 2.11x（0.1216 -> 0.0575 ms）、logits 快 18.4%（1.1657 -> 0.9510 ms）。
+  // Apple10+ Ultra（cores > 40）在 R33..R64 宽输出解码（>= 4*cores 个 64 列瓦片，如 queryB 32768、engram.wkv 25600 与 logits 129280）时，
+  // matrix 3–4 片段（_m48/_m64）寄存器压力偏高且滞留率下降；M5 Ultra 80 核实测 staged S1 在 queryB R40/R48/R64 分别快 1.54x/1.40x/2.16x，
+  // engram.wkv R40/R48/R64 分别快 1.17x/1.14x/1.26x，logits R64 快 20.8%。
   const bool ultraWideR64 =
-      step == StepKind::Decode && calibration.floatTile.neuralAccelerator && cores > 40u && w.rows > 48u &&
+      step == StepKind::Decode && calibration.floatTile.neuralAccelerator && cores > 40u && w.rows > 32u &&
       w.rows <= kMaximumDecodeTileRows && uint64_t{n / GGUF_TILE_COLUMNS} >= uint64_t{4u} * cores && !gateUp &&
       deepSeek41UltraWideStagedEnabled();
   // A unit the int8 decode tiles take (rotated PQ2_0) keeps the staged and
@@ -458,9 +459,10 @@ FloatTile selectFloatTile(const KernelCalibration &calibration, uint32_t rows, u
   const FloatTileCalibration &f = calibration.floatTile;
   const uint64_t tiles = uint64_t{(rows + 63) / 64} * ((outputSize + 31) / 32);
   // The grid in half tiles per core.
-  const uint32_t halves = formatId == GGUF_FMT_BF16                 ? f.bf16Halves
-                          : formatId == QuantizedSegment::kFloat32 ? f.f32Halves
-                                                                   : f.quantizedRowsHalves;
+  // MXFP8 在 NAX 上仅需单分段 bf16（与 BF16 相同 4 KiB 暂存区、单次 matmul2d 且权重带宽减半），沿用 bf16Halves 阈值。
+  const uint32_t halves = (formatId == GGUF_FMT_BF16 || formatId == GGUF_FMT_MXFP8) ? f.bf16Halves
+                          : formatId == QuantizedSegment::kFloat32                   ? f.f32Halves
+                                                                                     : f.quantizedRowsHalves;
   return f.neuralAccelerator && rows >= f.minimumRows && 2 * tiles >= uint64_t{halves} * calibration.cores
              ? FloatTile::NeuralAccelerator
              : FloatTile::Simdgroup;

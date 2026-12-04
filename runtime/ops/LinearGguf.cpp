@@ -737,12 +737,19 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
            projections[first + count].tile == lead.tile)
       ++count;
     const bool accelerator = lead.tile == FloatTile::NeuralAccelerator;
+    uint32_t naColTiles = 0;
+    if (accelerator) {
+      for (size_t i = 0; i < count; ++i) naColTiles += (projections[first + i].weights->outputSize + 31u) / 32u;
+    }
     const auto useNa128 = [&]() noexcept -> bool {
       if (!accelerator) return false;
       const uint32_t fmt = lead.weights->formatId;
-      // M5 Ultra 实测：BF16 在 >=128 行提速 20%（0.173 -> 0.138 ms）；F32 因三段拆分寄存器压力仅在 >=4096 行（8K 分组路由）净胜 8.2%。
+      // M5 Ultra 80 核实测：BF16/MXFP8 单分段在 >=128 行且 na128 网格达 128 瓦片（饱和全核）时提速 1.2x–2.07x；
+      // 低于 128 瓦片（如 comp.wkv R512 仅 64 瓦片）保留 na64 更优（0.140 vs 0.167 ms）；F32 仅 >=4096 行净胜。
       if (fmt == GGUF_FMT_BF16) {
         if (rows < 128) return false;
+      } else if (fmt == GGUF_FMT_MXFP8) {
+        if (rows < 128 || uint64_t{(rows + 127u) / 128u} * naColTiles < 128u) return false;
       } else if (fmt == QuantizedSegment::kFloat32) {
         if (rows < 4096) return false;
       } else {

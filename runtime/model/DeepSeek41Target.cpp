@@ -288,19 +288,21 @@ void layoutScratch(const DeepSeek41Layout &layout, const ops::ManifoldHyperShape
   }
 }
 
-// 功能：通过统一分配回调布局跨分块合并 MoE 所需的输入、输出及专家暂存区，保证预算统计与实际分配逐字节一致。
+// 功能：通过统一分配回调布局跨分块合并 MoE 所需的输入、输出、编码/解码视觉掩码及专家暂存区，保证预算统计与实际分配逐字节一致。
 // 参数：layout 模型结构；prefillChunks 预填充最大分块数；groupedMoe 是否启用合并 MoE；includeInt8 是否包含 INT8 缓冲；
-//      input/output/scratch 目标缓冲句柄引用；allocate 统一字节分配回调。
+//      input/output/visualMask/scratch 目标缓冲句柄引用；allocate 统一字节分配回调。
 // 返回值：无。
 template <class Allocate>
 void layoutGroupedMoe(const DeepSeek41Layout &layout, uint32_t prefillChunks, bool groupedMoe, bool includeInt8,
-                      metal::MetalBuffer &input, metal::MetalBuffer &output, ops::MoeScratch &scratch,
-                      Allocate allocate) {
+                      metal::MetalBuffer &input, metal::MetalBuffer &output,
+                      std::array<metal::MetalBuffer, 2> &visualMask, ops::MoeScratch &scratch, Allocate allocate) {
   if (!groupedMoe || prefillChunks <= 1) return;
   const uint32_t groupedRows = prefillChunks * kPrefillRows;
   const uint64_t hiddenBytes = uint64_t{groupedRows} * layout.hiddenSize * 2;
   input = allocate(hiddenBytes, "deepseek41/grouped-moe-input");
   output = allocate(hiddenBytes, "deepseek41/grouped-moe-output");
+  visualMask[0] = allocate(groupedRows, "deepseek41/grouped-moe-visual-mask-enc");
+  visualMask[1] = allocate(groupedRows, "deepseek41/grouped-moe-visual-mask-dec");
   ops::MoeShape shape = layout.moeBlockShape();
   shape.int8Experts = includeInt8;
   const ops::MoeWorkspace w = ops::MoE::groupedWorkspace(shape, groupedRows, includeInt8);
@@ -342,8 +344,9 @@ QwenTargetScratchBytes DeepSeek41Target::scratchBytes(const DeepSeek41Layout &la
                   counter(bytes.prefill));
   }
   metal::MetalBuffer groupedIn, groupedOut;
+  std::array<metal::MetalBuffer, 2> groupedVisualMask;
   ops::MoeScratch groupedScratch;
-  layoutGroupedMoe(layout, chunks, groupedMoe, moeInt8Experts, groupedIn, groupedOut, groupedScratch,
+  layoutGroupedMoe(layout, chunks, groupedMoe, moeInt8Experts, groupedIn, groupedOut, groupedVisualMask, groupedScratch,
                    counter(bytes.prefill));
   Scratch s;
   layoutScratch(layout, mhc, tableRowBytes, s, kLanes * kVerifyRows, kLanes * kVerifyRows, true, true, true,
@@ -406,7 +409,7 @@ DeepSeek41Target::DeepSeek41Target(const DeepSeek41Weights &weights, const QwenT
   }
   chunkHasVisual_.assign(prefillChunks_, 0);
   layoutGroupedMoe(layout, prefillChunks_, geometry_.groupedMoePrefill, geometry_.moeInt8Experts, groupedMoeInput_,
-                   groupedMoeOutput_, groupedMoeScratch_, allocate(allocatedPrefill_));
+                   groupedMoeOutput_, groupedMoeVisualMask_, groupedMoeScratch_, allocate(allocatedPrefill_));
   verify_ = std::make_unique<Scratch>();
   layoutScratch(layout, mhc_, rowBytes, *verify_, kLanes * kVerifyRows, kLanes * kVerifyRows, true, true, true,
                 allocate(allocatedDecode_));
@@ -1442,6 +1445,27 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
   bool anyCedCompress = false;
   for (uint32_t c = 0; c < chunks.size(); ++c)
     anyCedCompress |= ced[c].skipDecoder || ced[c].localStart > 0;
+  // 若多块预填充中含视觉 token 且启用跨块合并 MoE，预先按编码器/解码器两阶段顺序打包合并视觉行掩码，
+  // 使多图或图文长提示（> 2048 tokens）同样享有 4 块合并 MoE 吞吐并逐行精确切换 bias_vl。
+  bool anyChunkVisual = false;
+  for (uint32_t c = 0; c < chunks.size(); ++c) anyChunkVisual |= chunkHasVisual_[c] != 0;
+  if (anyChunkVisual && geometry_.groupedMoePrefill && prefillChunks_ > 1) {
+    for (uint32_t phase = 0; phase < 2u; ++phase) {
+      auto *dst = contents<uint8_t>(groupedMoeVisualMask_[phase]);
+      uint32_t cursor = 0;
+      for (uint32_t c = 0; c < chunks.size(); ++c) {
+        if (phase == 1u && ced[c].skipDecoder) continue;
+        const uint32_t rowOff = phase == 1u ? ced[c].localStart : 0u;
+        const uint32_t activeRows = rowOff ? ced[c].replayRows : chunks[c].rows;
+        if (chunkHasVisual_[c]) {
+          std::memcpy(dst + cursor, contents<const uint8_t>(prefill_[c].visualMask) + rowOff, activeRows);
+        } else {
+          std::memset(dst + cursor, 0, activeRows);
+        }
+        cursor += activeRows;
+      }
+    }
+  }
   for (uint32_t index = layers.first; index < layers.end; ++index) {
     const DeepSeek41LayerWeights &layer = weights_.layers[index];
     const bool inDecoder = index >= decoderStart;
@@ -1473,7 +1497,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
       anyVisual |= chunkHasVisual_[c] != 0;
       ++activeChunks;
     }
-    const bool useGroupedMoe = !streams && !anyVisual && geometry_.groupedMoePrefill && activeChunks > 1 &&
+    const bool useGroupedMoe = !streams && geometry_.groupedMoePrefill && activeChunks > 1 &&
                                totalActiveRows > kPrefillRows && totalActiveRows <= prefillChunks_ * kPrefillRows;
     // 关闭 CED 执行全 40 层大批量预填充时，在第 20 层处保留单次保持唤醒的命令缓冲区切分（约 12 us），
     // 兼顾超长上下文下 Metal 单缓冲区时长安全与零空闲排空开销。
@@ -1523,12 +1547,15 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
       }
     }
     if (useGroupedMoe) {
-      // 跨分块合并 MoE 路径：单次路由与专家前向处理全部活跃行（最高 8192 行），零拷贝按切片回写各分块流形残差。
+      // 跨分块合并 MoE 路径：单次路由与专家前向处理全部活跃行（最高 8192 行），含逐行 visualMask 支持并零拷贝回写流形残差。
       const ops::MoePlan groupedPlan = operators_.groupedMoe(moeShape_, geometry_.moeRouterFormat, totalActiveRows);
-      const ops::MoeBuffers groupedFfn{.input = groupedMoeInput_,
-                                       .residual = zeros_,
-                                       .output = groupedMoeOutput_,
-                                       .scratch = groupedMoeScratch_};
+      const ops::MoeBuffers groupedFfn{
+          .input = groupedMoeInput_,
+          .residual = zeros_,
+          .output = groupedMoeOutput_,
+          .scratch = groupedMoeScratch_,
+          .visualMask = anyVisual ? rowsOf<uint8_t>(groupedMoeVisualMask_[inDecoder ? 1u : 0u], 0, totalActiveRows, 1)
+                                  : metal::MetalBuffer{}};
       ops::MoE::addRouting(graph, groupedFfn, layer.ffn, groupedPlan);
       ops::MoE::addRouted(graph, groupedFfn, layer.ffn, groupedPlan);
       for (uint32_t c = 0; c < chunks.size(); ++c) {

@@ -17,6 +17,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -307,6 +308,17 @@ std::filesystem::path findPackedEngramPath(const std::filesystem::path &targetDi
   return {};
 }
 
+// 功能：解析 SPLASH_DS41_ENGRAM_RESIDENT_SCALES 环境变量（0=自动按预算开启，-1=显式关闭，1=显式开启）。
+// 参数：无。
+// 返回值：策略枚举整数（-1/0/1）。
+int engramResidentScalesPolicy() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_ENGRAM_RESIDENT_SCALES");
+  if (!env || !env[0]) return 0;
+  const std::string_view v(env);
+  if (v == "0" || v == "off" || v == "false" || v == "OFF" || v == "FALSE") return -1;
+  return 1;
+}
+
 // 单个真 FP8 Engram 表在原始 safetensors 分片中的定位信息（每行 256B E4M3 + 8B E8M0）。
 struct SafetensorsEngramSlice final {
   uint64_t firstRow = 0;
@@ -315,6 +327,8 @@ struct SafetensorsEngramSlice final {
   uint64_t weightOffset = 0;
   std::shared_ptr<WeightSource> scaleFile;
   uint64_t scaleOffset = 0;
+  // 可选常驻主机内存的整表 E8M0 缩放字节（每行 dim/32 字节）；非空时随机查表免去第二次 pread，将 SSD IOPS 减半。
+  std::vector<uint8_t> residentScales;
 };
 
 // 功能：直接从原始 safetensors 分片按行读取真 FP8 Engram（F8_E4M3 + F8_E8M0）并实时拼装为 264 字节行。
@@ -323,7 +337,9 @@ public:
   // 参数：slices 各 Engram 层的分片定位；dim 嵌入维度（256）；totalRows 总行数。
   DeepSeek41SafetensorsEngramReader(std::vector<SafetensorsEngramSlice> slices, uint32_t dim, uint64_t totalRows)
       : slices_(std::move(slices)), dim_(dim), scaleBytes_(dim / 32u), rowBytes_(dim + dim / 32u),
-        totalBytes_(totalRows * rowBytes_) {}
+        totalBytes_(totalRows * rowBytes_) {
+    for (const SafetensorsEngramSlice &slice : slices_) residentBytes_ += slice.residentScales.size();
+  }
 
   // 功能：从逻辑字节偏移读取整行真 FP8 Engram 数据并按 [E4M3[dim] | E8M0[dim/32]] 交错输出。
   // 参数：offset 逻辑字节偏移（须为 rowBytes_ 整数倍）；bytes 输出缓冲（长度须为 rowBytes_ 整数倍）。
@@ -346,19 +362,33 @@ public:
       if (!slice) throw SparseRowError("Engram row out of slice bounds");
       const uint64_t localRow = row - slice->firstRow;
       const uint64_t count = std::min(remaining, slice->rows - localRow);
+      const bool resident = !slice->residentScales.empty();
       if (count == 1) {
-        slice->weightFile->readData(slice->weightOffset + localRow * dim_, {dst, dim_});
-        slice->scaleFile->readData(slice->scaleOffset + localRow * scaleBytes_, {dst + dim_, scaleBytes_});
+        slice->weightFile->readFile(slice->weightOffset + localRow * dim_, {dst, dim_});
+        if (resident) {
+          std::memcpy(dst + dim_, slice->residentScales.data() + localRow * scaleBytes_, scaleBytes_);
+        } else {
+          slice->scaleFile->readFile(slice->scaleOffset + localRow * scaleBytes_, {dst + dim_, scaleBytes_});
+        }
         dst += rowBytes_;
       } else {
         std::vector<uint8_t> weights(count * dim_);
-        std::vector<uint8_t> scales(count * scaleBytes_);
-        slice->weightFile->readData(slice->weightOffset + localRow * dim_, weights);
-        slice->scaleFile->readData(slice->scaleOffset + localRow * scaleBytes_, scales);
-        for (uint64_t i = 0; i < count; ++i) {
-          std::memcpy(dst, weights.data() + i * dim_, dim_);
-          std::memcpy(dst + dim_, scales.data() + i * scaleBytes_, scaleBytes_);
-          dst += rowBytes_;
+        slice->weightFile->readFile(slice->weightOffset + localRow * dim_, weights);
+        if (resident) {
+          const uint8_t *scalesPtr = slice->residentScales.data() + localRow * scaleBytes_;
+          for (uint64_t i = 0; i < count; ++i) {
+            std::memcpy(dst, weights.data() + i * dim_, dim_);
+            std::memcpy(dst + dim_, scalesPtr + i * scaleBytes_, scaleBytes_);
+            dst += rowBytes_;
+          }
+        } else {
+          std::vector<uint8_t> scales(count * scaleBytes_);
+          slice->scaleFile->readFile(slice->scaleOffset + localRow * scaleBytes_, scales);
+          for (uint64_t i = 0; i < count; ++i) {
+            std::memcpy(dst, weights.data() + i * dim_, dim_);
+            std::memcpy(dst + dim_, scales.data() + i * scaleBytes_, scaleBytes_);
+            dst += rowBytes_;
+          }
         }
       }
       row += count;
@@ -385,12 +415,18 @@ public:
   // 返回值：总字节数。
   [[nodiscard]] uint64_t size() const override { return totalBytes_; }
 
+  // 功能：返回常驻主机内存的 E8M0 缩放表总字节数，供 SparseRowStore 纳入 --ple-memory 预算核算。
+  // 参数：无。
+  // 返回值：常驻缩放表字节数。
+  [[nodiscard]] uint64_t residentBytes() const noexcept override { return residentBytes_; }
+
 private:
   std::vector<SafetensorsEngramSlice> slices_;
   uint32_t dim_ = 0;
   uint32_t scaleBytes_ = 0;
   uint32_t rowBytes_ = 0;
   uint64_t totalBytes_ = 0;
+  uint64_t residentBytes_ = 0;
 };
 
 } // namespace
@@ -462,7 +498,7 @@ void loadDeepSeek41SafetensorsEngram(metal::MetalBackend &backend, const Safeten
       auto wf = std::make_shared<WeightSource>(w.file->path());
       auto sf = (s.file->path() == w.file->path()) ? wf : std::make_shared<WeightSource>(s.file->path());
       slices.push_back({totalRows, rows, std::move(wf), w.file->dataOffset() + w.offset, std::move(sf),
-                        s.file->dataOffset() + s.offset});
+                        s.file->dataOffset() + s.offset, {}});
     }
     totalRows += rows;
   }
@@ -525,7 +561,7 @@ void loadDeepSeek41SafetensorsEngram(metal::MetalBackend &backend, const Safeten
   weights.engramFormat = 0;
   weights.engramE4m3 = true;
 
-  // 3. 当启用流式表缓存时打开稀疏行存储（优先单文件预交错 engram-fp8.bin，否则直读双分片）。
+  // 3. 当启用流式表缓存时打开稀疏行存储（优先单文件预交错 engram-fp8.bin，否则直读双分片并按预算常驻 E8M0 缩放表）。
   if (const SparseRowStoreOptions &rowsOpt = loader.tableOptions(); rowsOpt.cacheBytes) {
     SparseRowTable table{.name = "engram", .rows = totalRows, .rowBytes = rowBytes, .offset = 0};
     table.validate();
@@ -534,6 +570,28 @@ void loadDeepSeek41SafetensorsEngram(metal::MetalBackend &backend, const Safeten
     if (!packed.empty()) {
       reader = openRowReader(std::make_shared<WeightSource>(packed));
     } else {
+      const uint32_t scaleBytes = dim / 32u;
+      const uint64_t totalScaleBytes = totalRows * scaleBytes;
+      const uint64_t working = SparseRowStore::workingBytes(rowBytes, rowsOpt.prefetchRows, rowsOpt.stageRows);
+      const uint64_t minCache = SparseRowStore::cacheBytesFor(64u, rowBytes);
+      const int policy = engramResidentScalesPolicy();
+      const bool fitsBudget =
+          totalScaleBytes > 0 && rowsOpt.cacheBytes > working + minCache &&
+          totalScaleBytes <= rowsOpt.cacheBytes - working - minCache;
+      const bool useResidentScales =
+          fitsBudget && (policy > 0 || (policy == 0 && totalScaleBytes <= rowsOpt.cacheBytes / 4u));
+      if (useResidentScales) {
+        // 启动时按 16 MiB 顺序大块预载全部 E8M0 缩放字节（两层合计约 5.72 GiB），将每次 SSD 缺失从 2 次随机 pread 降至 1 次。
+        constexpr uint64_t kScaleReadChunk = 16ull << 20;
+        for (SafetensorsEngramSlice &slice : slices) {
+          const uint64_t sliceBytes = slice.rows * scaleBytes;
+          slice.residentScales.resize(static_cast<size_t>(sliceBytes));
+          for (uint64_t off = 0; off < sliceBytes; off += kScaleReadChunk) {
+            const uint64_t take = std::min(kScaleReadChunk, sliceBytes - off);
+            slice.scaleFile->readFile(slice.scaleOffset + off, {slice.residentScales.data() + off, take});
+          }
+        }
+      }
       reader = std::make_unique<DeepSeek41SafetensorsEngramReader>(std::move(slices), dim, totalRows);
     }
     weights.streamedTable = std::make_shared<SparseRowStore>(table, std::move(reader), rowsOpt);

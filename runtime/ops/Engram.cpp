@@ -62,9 +62,10 @@ void Engram::addGatherE4m3(metal::CommandGraph &graph, metal::MetalBuffer indice
     throw std::invalid_argument("invalid Engram E4M3 gather shape");
   requireBytes(indices, uint64_t{count} * sizeof(uint32_t), "Engram E4M3 gather indices");
   requireBytes(output, uint64_t{count} * dim * sizeof(uint16_t), "Engram E4M3 gather output");
-  const uint32_t threadsX = std::min<uint32_t>(dim, 256u);
-  const uint32_t groupsX = (dim + threadsX - 1u) / threadsX;
-  graph.add("engram_gather_e4m3_e8m0", {std::move(indices), std::move(table), std::move(output)},
+  const uint32_t dim4 = dim / 4u;
+  const uint32_t threadsX = std::min<uint32_t>(dim4, 64u);
+  const uint32_t groupsX = (dim4 + threadsX - 1u) / threadsX;
+  graph.add("engram_gather_e4m3_e8m0_vec4", {std::move(indices), std::move(table), std::move(output)},
             EngramGatherE4m3Params{count, dim, rowBytes, 0u}, {groupsX, count, 1}, {threadsX, 1, 1});
 }
 

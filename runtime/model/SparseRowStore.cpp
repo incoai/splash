@@ -233,8 +233,12 @@ struct SparseRowStore::Impl {
   [[nodiscard]] uint64_t bucketOf(uint32_t id) const noexcept { return hashBucket(id, bucketShift); }
 
   void allocate(uint64_t cacheBytes) {
+    const uint64_t resident = reader->residentBytes();
     const uint64_t working = workingBytes(table.rowBytes, options.prefetchRows, options.stageRows);
-    capacity = cacheBytes > working ? cacheRowsFor(cacheBytes - working, table.rowBytes) : 0;
+    const uint64_t overhead = resident > std::numeric_limits<uint64_t>::max() - working
+                                  ? std::numeric_limits<uint64_t>::max()
+                                  : resident + working;
+    capacity = cacheBytes > overhead ? cacheRowsFor(cacheBytes - overhead, table.rowBytes) : 0;
     if (!capacity) throw std::invalid_argument("the row cache holds no row of " + table.name);
     const uint64_t bucketCount = indexBuckets(capacity);
     bucketMask = bucketCount - 1;
@@ -395,7 +399,8 @@ const SparseRowTable &SparseRowStore::table() const noexcept { return impl_->tab
 
 uint64_t SparseRowStore::committedBytes() const noexcept {
   return cacheBytesFor(impl_->capacity, impl_->table.rowBytes) +
-         workingBytes(impl_->table.rowBytes, impl_->options.prefetchRows, impl_->options.stageRows);
+         workingBytes(impl_->table.rowBytes, impl_->options.prefetchRows, impl_->options.stageRows) +
+         impl_->reader->residentBytes();
 }
 
 void SparseRowStore::commit() {

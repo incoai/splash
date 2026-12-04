@@ -199,8 +199,9 @@ private:
   std::vector<Scratch> prefill_;
   // 记录各预填充子分块当前批次是否包含视觉 token，跨多层分段预填充保持一致。
   std::vector<uint8_t> chunkHasVisual_;
-  // 跨分块合并 MoE（最多 prefillChunks_ * kPrefillRows 行）共用的输入、输出及专家暂存缓冲。
+  // 跨分块合并 MoE（最多 prefillChunks_ * kPrefillRows 行）共用的输入、输出、编码/解码视觉掩码及专家暂存缓冲。
   metal::MetalBuffer groupedMoeInput_, groupedMoeOutput_;
+  std::array<metal::MetalBuffer, 2> groupedMoeVisualMask_;
   ops::MoeScratch groupedMoeScratch_{};
   std::unique_ptr<Scratch> verify_;
   std::array<uint64_t, ExecutionLimits::maximumBatchWidth> preparedPositions_{};

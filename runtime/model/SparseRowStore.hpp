@@ -91,6 +91,9 @@ public:
   virtual void checkUnchanged() = 0;
   // The file's size when it was opened.
   [[nodiscard]] virtual uint64_t size() const = 0;
+  // 功能：返回读取器自身常驻主机内存字节数（例如常驻 Engram E8M0 缩放表），纳入 SparseRowStore 总内存预算。
+  // 返回值：常驻主机字节数（默认 0）。
+  [[nodiscard]] virtual uint64_t residentBytes() const noexcept { return 0; }
 };
 
 // A reader of the source the table's metadata was parsed from, uncached, as

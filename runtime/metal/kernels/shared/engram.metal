@@ -298,3 +298,29 @@ kernel void engram_gather_e4m3_e8m0(device const uint *indices [[buffer(0)]],
   const uchar scale = table[src + p.dim + (col >> 5)];
   out[ulong(row) * p.dim + col] = decode_engram_e4m3_e8m0(code, scale);
 }
+
+// 功能：四路向量化查表解码 ds4 E4M3+E8M0 行（每线程读取 4 个连续 E4M3 码并复用同组 E8M0 缩放字节，合并 8 字节 bfloat4 写出）。
+// 参数：indices 槽位索引数组 [count]；table 暂存原始字节表；out 解码输出 [count][dim/4]；p 参数；gid 为 (col4, row)。
+// 返回值：无（与标量 engram_gather_e4m3_e8m0 逐比特一致）。
+kernel void engram_gather_e4m3_e8m0_vec4(device const uint *indices [[buffer(0)]],
+                                         device const uchar *table [[buffer(1)]],
+                                         device bfloat4 *out [[buffer(2)]],
+                                         constant EngramGatherE4m3Params &p [[buffer(3)]],
+                                         uint2 gid [[thread_position_in_grid]]) {
+  const uint dim4 = p.dim >> 2;
+  const uint col4 = gid.x, row = gid.y;
+  if (row >= p.count || col4 >= dim4) return;
+  const uint col = col4 << 2;
+  const ulong src = ulong(indices[row]) * p.row_bytes;
+  const uchar scale = table[src + p.dim + (col >> 5)];
+  uchar4 codes;
+  if ((p.row_bytes & 3u) == 0u) {
+    codes = *reinterpret_cast<device const uchar4 *>(table + src + col);
+  } else {
+    codes = uchar4(table[src + col], table[src + col + 1u], table[src + col + 2u], table[src + col + 3u]);
+  }
+  out[ulong(row) * dim4 + col4] = bfloat4(decode_engram_e4m3_e8m0(codes.x, scale),
+                                          decode_engram_e4m3_e8m0(codes.y, scale),
+                                          decode_engram_e4m3_e8m0(codes.z, scale),
+                                          decode_engram_e4m3_e8m0(codes.w, scale));
+}
