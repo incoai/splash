@@ -36,6 +36,7 @@
 // work of a layer shared by the chunks in tiles of rows, and a decode step's.
 
 #include "model/DeepSeek41.hpp"
+#include "model/PrefillHelperWire.hpp"
 #include "ops/ManifoldHyperConnection.hpp"
 
 #include <array>
@@ -73,6 +74,28 @@ public:
   // step's latents and projections.
   void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
                       const ops::StepRows &step) const override;
+
+  // 功能：判断在 splitLayer 处切分预填充时，后半段是否需要跨界传输 indexer 选中的压缩组索引（selected）。
+  // 参数：splitLayer 切分层号 K（Stage 1 执行 [0, K)，Stage 2 执行 [K, layers)）。
+  // 返回值：当第 K 层属于压缩层且自身不带 indexer 时返回 true。
+  [[nodiscard]] bool stageSplitNeedsSelected(uint32_t splitLayer) const noexcept;
+
+  // 功能：返回在 [0, splitLayer) 内执行了压缩器并写入 KV 页的 KV source 索引列表。
+  // 参数：splitLayer 切分层号 K。
+  // 返回值：所有满足 sourceLayer < splitLayer 的 KV source 序号列表。
+  [[nodiscard]] std::vector<uint32_t> kvSourcesBefore(uint32_t splitLayer) const;
+
+  // 功能：从 Stage 1（[0, splitLayer)）结束后的预填充暂存区导出跨界张量（h、pre 及按需 selected）用于网络传输。
+  // 参数：chunkRows 本次预填充命令各分块的有效行数；splitLayer 切分层号 K；bf16Streams 是否将 4 路 fp32 流压缩为 bf16 传输。
+  // 返回值：符合 PrefillHelperWire 协议的张量数组列表。
+  [[nodiscard]] std::vector<helper::WireArray> exportPrefillStage(std::span<const uint32_t> chunkRows,
+                                                                  uint32_t splitLayer, bool bf16Streams) const;
+
+  // 功能：先彻底污染 Stage 2 本地 GPU 暂存区（防隐式残留），再将网络收到的跨界张量导入暂存区以续跑 [splitLayer, layers)。
+  // 参数：chunkRows 各分块有效行数；splitLayer 切分层号 K；arrays 从远端或回环接收的跨界张量列表。
+  // 返回值：无（缺张量或尺寸不匹配时抛出 std::invalid_argument）。
+  void importPrefillStage(std::span<const uint32_t> chunkRows, uint32_t splitLayer,
+                          std::span<const helper::WireArray> arrays);
 
   // 功能：计算 DeepSeek-V4.1 目标模型自持的预填充与解码暂存缓冲总字节数（含可选的跨分块合并 MoE 暂存区）。
   // 参数：layout DeepSeek-V4.1 模型结构；mhc 流形超连接形状；prefillChunks 预填充组最大分块数；

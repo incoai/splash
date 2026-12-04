@@ -2,6 +2,7 @@
 
 #include "metal/abi/LatentAttention.h"
 #include "metal/abi/LatentIndex.h"
+#include "model/Bfloat16.hpp"
 #include "model/EngramHash.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "ops/Embedding.hpp"
@@ -411,6 +412,162 @@ DeepSeek41Target::~DeepSeek41Target() = default;
 
 QwenTargetScratchBytes DeepSeek41Target::allocatedScratchBytes() const noexcept {
   return {allocatedPrefill_, allocatedDecode_};
+}
+
+bool DeepSeek41Target::stageSplitNeedsSelected(uint32_t splitLayer) const noexcept {
+  if (splitLayer == 0 || splitLayer >= weights_.layout.layers) return false;
+  return DeepSeek41Dimensions::has(d_.compressedLayers, splitLayer) && !weights_.layers[splitLayer].indexer;
+}
+
+std::vector<uint32_t> DeepSeek41Target::kvSourcesBefore(uint32_t splitLayer) const {
+  std::vector<uint32_t> result;
+  for (uint32_t s = 0; s < sources_.size(); ++s) {
+    if (sources_[s] < splitLayer) result.push_back(s);
+  }
+  return result;
+}
+
+std::vector<helper::WireArray> DeepSeek41Target::exportPrefillStage(std::span<const uint32_t> chunkRows,
+                                                                    uint32_t splitLayer, bool bf16Streams) const {
+  if (splitLayer == 0 || splitLayer >= weights_.layout.layers)
+    throw std::invalid_argument("invalid DeepSeek-V4.1 prefill split layer");
+  if (chunkRows.empty() || chunkRows.size() > prefill_.size())
+    throw std::invalid_argument("invalid DeepSeek-V4.1 prefill split chunk count");
+
+  const uint32_t hidden = weights_.layout.hiddenSize;
+  const uint32_t topK = d_.indexerTopGroups;
+  const bool needSelected = stageSplitNeedsSelected(splitLayer);
+  std::vector<helper::WireArray> out;
+  out.reserve(chunkRows.size() * (needSelected ? 3 : 2));
+
+  for (uint32_t c = 0; c < chunkRows.size(); ++c) {
+    const uint32_t rows = chunkRows[c];
+    const Scratch &s = prefill_[c];
+    if (!rows || rows > s.rows) throw std::invalid_argument("invalid DeepSeek-V4.1 prefill split chunk rows");
+    const std::string prefix = "c" + std::to_string(c) + ".";
+
+    // 1. 导出流形残差流 h：[rows, MHC_STREAMS, hidden]（支持 fp32 无损与 bf16 半带宽模式）。
+    const uint64_t streamElems = uint64_t{rows} * MHC_STREAMS * hidden;
+    const auto *streamsPtr = contents<const float>(s.streams);
+    helper::WireArray hArr;
+    hArr.spec.name = prefix + "h";
+    hArr.spec.shape = {rows, MHC_STREAMS, hidden};
+    if (bf16Streams) {
+      hArr.spec.dtype = "bfloat16";
+      hArr.spec.npDtype = "<u2";
+      hArr.spec.byteSize = streamElems * sizeof(uint16_t);
+      hArr.bytes.resize(static_cast<size_t>(hArr.spec.byteSize));
+      auto *dst = reinterpret_cast<uint16_t *>(hArr.bytes.data());
+      for (uint64_t i = 0; i < streamElems; ++i) dst[i] = roundBfloat16(streamsPtr[i]);
+    } else {
+      hArr.spec.dtype = "float32";
+      hArr.spec.npDtype = "<f4";
+      hArr.spec.byteSize = streamElems * sizeof(float);
+      hArr.bytes.resize(static_cast<size_t>(hArr.spec.byteSize));
+      std::memcpy(hArr.bytes.data(), streamsPtr, hArr.bytes.size());
+    }
+    out.push_back(std::move(hArr));
+
+    // 2. 仅导出前 4 个 pre 权重：[rows, MHC_STREAMS]（与 oMLX pre 张量完全同构，每 2048 行仅 32 KiB）。
+    const auto *mixPtr = contents<const float>(s.ffnMixes);
+    helper::WireArray preArr;
+    preArr.spec.name = prefix + "pre";
+    preArr.spec.dtype = "float32";
+    preArr.spec.npDtype = "<f4";
+    preArr.spec.shape = {rows, MHC_STREAMS};
+    preArr.spec.byteSize = uint64_t{rows} * MHC_STREAMS * sizeof(float);
+    preArr.bytes.resize(static_cast<size_t>(preArr.spec.byteSize));
+    auto *preDst = reinterpret_cast<float *>(preArr.bytes.data());
+    for (uint32_t r = 0; r < rows; ++r) {
+      std::memcpy(preDst + uint64_t{r} * MHC_STREAMS, mixPtr + uint64_t{r} * MHC_MIXES, MHC_STREAMS * sizeof(float));
+    }
+    out.push_back(std::move(preArr));
+
+    // 3. 若切分层第 K 层不带独立 indexer，额外导出上一索引器选出的 top-K 压缩组编号。
+    if (needSelected) {
+      helper::WireArray selArr;
+      selArr.spec.name = prefix + "selected";
+      selArr.spec.dtype = "uint32";
+      selArr.spec.npDtype = "<u4";
+      selArr.spec.shape = {rows, topK};
+      selArr.spec.byteSize = uint64_t{rows} * topK * sizeof(uint32_t);
+      selArr.bytes.resize(static_cast<size_t>(selArr.spec.byteSize));
+      std::memcpy(selArr.bytes.data(), contents<const uint32_t>(s.selected), selArr.bytes.size());
+      out.push_back(std::move(selArr));
+    }
+  }
+  return out;
+}
+
+void DeepSeek41Target::importPrefillStage(std::span<const uint32_t> chunkRows, uint32_t splitLayer,
+                                          std::span<const helper::WireArray> arrays) {
+  if (splitLayer == 0 || splitLayer >= weights_.layout.layers)
+    throw std::invalid_argument("invalid DeepSeek-V4.1 prefill split layer");
+  if (chunkRows.empty() || chunkRows.size() > prefill_.size())
+    throw std::invalid_argument("invalid DeepSeek-V4.1 prefill split chunk count");
+
+  const uint32_t hidden = weights_.layout.hiddenSize;
+  const uint32_t topK = d_.indexerTopGroups;
+  const bool needSelected = stageSplitNeedsSelected(splitLayer);
+  const auto findArray = [&](const std::string &name) -> const helper::WireArray * {
+    for (const helper::WireArray &a : arrays) {
+      if (a.spec.name == name) return &a;
+    }
+    return nullptr;
+  };
+  const uint32_t nanBits = 0x7fc00000u;
+  float nanVal = 0.0f;
+  std::memcpy(&nanVal, &nanBits, sizeof(float));
+
+  for (uint32_t c = 0; c < chunkRows.size(); ++c) {
+    const uint32_t rows = chunkRows[c];
+    const Scratch &s = prefill_[c];
+    if (!rows || rows > s.rows) throw std::invalid_argument("invalid DeepSeek-V4.1 prefill split chunk rows");
+    const std::string prefix = "c" + std::to_string(c) + ".";
+
+    // 先将本块所有 GPU 计算态暂存区涂污为 NaN/0xFF，确保 Stage 2 绝不会隐式复用 Stage 1 的本地残值。
+    const uint64_t streamElems = uint64_t{rows} * MHC_STREAMS * hidden;
+    std::fill_n(contents<float>(s.streams), streamElems, nanVal);
+    std::fill_n(contents<float>(s.ffnMixes), uint64_t{rows} * MHC_MIXES, nanVal);
+    std::fill_n(contents<float>(s.attentionMixes), uint64_t{rows} * MHC_MIXES, nanVal);
+    std::fill_n(contents<uint32_t>(s.selected), uint64_t{rows} * topK, 0xffffffffu);
+    std::fill_n(contents<uint32_t>(s.kept), uint64_t{rows} * d_.candidateTopBlocks, 0xffffffffu);
+
+    // 1. 恢复 h。
+    const helper::WireArray *hArr = findArray(prefix + "h");
+    if (!hArr) throw std::invalid_argument("missing stage boundary array: " + prefix + "h");
+    auto *streamsDst = contents<float>(s.streams);
+    if (hArr->spec.dtype == "bfloat16") {
+      if (hArr->bytes.size() != streamElems * sizeof(uint16_t))
+        throw std::invalid_argument("mismatched bf16 h byte size");
+      const auto *src = reinterpret_cast<const uint16_t *>(hArr->bytes.data());
+      for (uint64_t i = 0; i < streamElems; ++i) streamsDst[i] = widenBfloat16(src[i]);
+    } else if (hArr->spec.dtype == "float32") {
+      if (hArr->bytes.size() != streamElems * sizeof(float))
+        throw std::invalid_argument("mismatched fp32 h byte size");
+      std::memcpy(streamsDst, hArr->bytes.data(), hArr->bytes.size());
+    } else {
+      throw std::invalid_argument("unsupported h dtype: " + hArr->spec.dtype);
+    }
+
+    // 2. 仅恢复每行前 4 个 pre 权重（后 20 个 post/comb 保持 NaN，反向证明后半段绝不越界读取）。
+    const helper::WireArray *preArr = findArray(prefix + "pre");
+    if (!preArr || preArr->bytes.size() != uint64_t{rows} * MHC_STREAMS * sizeof(float))
+      throw std::invalid_argument("missing or mismatched pre boundary array: " + prefix + "pre");
+    const auto *preSrc = reinterpret_cast<const float *>(preArr->bytes.data());
+    auto *mixDst = contents<float>(s.ffnMixes);
+    for (uint32_t r = 0; r < rows; ++r) {
+      std::memcpy(mixDst + uint64_t{r} * MHC_MIXES, preSrc + uint64_t{r} * MHC_STREAMS, MHC_STREAMS * sizeof(float));
+    }
+
+    // 3. 按需恢复 selected。
+    if (needSelected) {
+      const helper::WireArray *selArr = findArray(prefix + "selected");
+      if (!selArr || selArr->bytes.size() != uint64_t{rows} * topK * sizeof(uint32_t))
+        throw std::invalid_argument("missing or mismatched selected boundary array: " + prefix + "selected");
+      std::memcpy(contents<uint32_t>(s.selected), selArr->bytes.data(), selArr->bytes.size());
+    }
+  }
 }
 
 uint32_t DeepSeek41Target::sourceOf(uint32_t index) const {

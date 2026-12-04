@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/abi/KvExtent.h"
+#include "model/PrefillHelperWire.hpp"
 #include "model/Runtime.hpp"
 #include "model/StepCosts.hpp"
 
@@ -176,6 +177,32 @@ public:
   // share its rows: an entry for each image whose rows something holds, and
   // for each whose rows went since the last start with images.
   [[nodiscard]] static size_t imageEntries(const Runtime &runtime);
+
+  // 功能：按显式层区间 [firstLayer, endLayer) 执行一次预填充阶段（用于验证 B1/B2 跨机分阶段预填充等效性）。
+  // 参数：runtime 运行时实例；plan 批计划；items 批输入项；firstLayer 起始层（含）；endLayer 结束层（不含）。
+  // 返回值：预填充步骤结果向量。
+  [[nodiscard]] static std::vector<ModelStepResult> prefillStageRange(Runtime &runtime, const BatchPlan &plan,
+                                                                      std::span<const ModelBatchItem> items,
+                                                                      uint32_t firstLayer, uint32_t endLayer);
+
+  // 功能：查询 DeepSeek-V4.1 在 splitLayer 之前写入 KV 页的 KV source 序号列表。
+  // 参数：runtime 运行时实例；splitLayer 切分层号 K。
+  // 返回值：source 索引数组。
+  [[nodiscard]] static std::vector<uint32_t> deepSeek41KvSourcesBefore(const Runtime &runtime, uint32_t splitLayer);
+
+  // 功能：从 DeepSeek-V4.1 目标模型导出 Stage 1 跨界张量（h、pre 及按需 selected）。
+  // 参数：runtime 运行时实例；chunkRows 各分块行数；splitLayer 切分层号；bf16Streams 是否使用 bf16 压缩残差流。
+  // 返回值：待发送的 WireArray 列表。
+  [[nodiscard]] static std::vector<helper::WireArray> exportDeepSeek41PrefillStage(const Runtime &runtime,
+                                                                                   std::span<const uint32_t> chunkRows,
+                                                                                   uint32_t splitLayer,
+                                                                                   bool bf16Streams);
+
+  // 功能：向 DeepSeek-V4.1 目标模型导入跨界张量（先涂污本地暂存区再恢复，用于严格验证零隐式泄露）。
+  // 参数：runtime 运行时实例；chunkRows 各分块行数；splitLayer 切分层号；arrays 接收到的 WireArray 列表。
+  // 返回值：无。
+  static void importDeepSeek41PrefillStage(Runtime &runtime, std::span<const uint32_t> chunkRows, uint32_t splitLayer,
+                                           std::span<const helper::WireArray> arrays);
 };
 
 } // namespace splash::model

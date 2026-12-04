@@ -44,6 +44,7 @@
 #include "metal/MetalBackend.hpp"
 #include "model/Bfloat16.hpp"
 #include "model/ModelFactory.hpp"
+#include "model/PrefillHelperWire.hpp"
 #include "model/QwenState.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
@@ -54,6 +55,7 @@
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -65,10 +67,14 @@
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <netinet/in.h>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 #include <variant>
 #include <vector>
 
@@ -191,21 +197,166 @@ RestoreMode parseRestoreMode(std::string_view value) {
   throw std::invalid_argument("--restore-mode takes cold, split, or restore");
 }
 
-// 功能：按给定偏移区间分块执行预填充，并在到达提示末尾时校验首个强制 token。
+// 分阶段预填充跨 TCP 回环配置与累计统计（B1/B2 真机 764B 等效性验证）。
+struct SplitStageConfig final {
+  uint32_t splitLayer = 0;
+  uint32_t totalLayers = 0;
+  bool bf16Streams = false;
+  int clientFd = -1;
+  int serverFd = -1;
+  uint64_t totalWireBytes = 0;
+  uint64_t totalKvBytes = 0;
+  double totalWireSeconds = 0.0;
+};
+
+// 功能：建立一对经双向 HMAC-SHA256 鉴权的 127.0.0.1 TCP 回环套接口，用于跨段张量真实线协议传输验证。
+// 参数：cfg 分阶段配置引用（写入 clientFd 与 serverFd）。
+// 返回值：无（失败抛异常）。
+void openAuthenticatedLoopback(SplitStageConfig &cfg) {
+  const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+  require(listener >= 0, "failed to create loopback listener socket");
+  int one = 1;
+  (void)::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  require(::bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0 && ::listen(listener, 1) == 0,
+          "failed to bind/listen loopback socket");
+  socklen_t len = sizeof(addr);
+  require(::getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &len) == 0, "getsockname failed");
+  const int client = ::socket(AF_INET, SOCK_STREAM, 0);
+  require(client >= 0, "failed to create loopback client socket");
+  int server = -1;
+  std::thread acceptThread([&] { server = ::accept(listener, nullptr, nullptr); });
+  const int connRc = ::connect(client, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+  acceptThread.join();
+  ::close(listener);
+  require(connRc == 0 && server >= 0, "failed to connect loopback TCP pair");
+  model::helper::tuneSocket(client);
+  model::helper::tuneSocket(server);
+  const std::string tokenStr = "splash-teacher-logits-b1-split-verify";
+  const std::span<const uint8_t> token{reinterpret_cast<const uint8_t *>(tokenStr.data()), tokenStr.size()};
+  bool serverAuthed = false;
+  std::thread authThread([&] { serverAuthed = model::helper::authenticateSocket(server, token, true, 10000); });
+  const bool clientAuthed = model::helper::authenticateSocket(client, token, false, 10000);
+  authThread.join();
+  require(clientAuthed && serverAuthed, "loopback mutual HMAC authentication failed");
+  cfg.clientFd = client;
+  cfg.serverFd = server;
+}
+
+// 功能：按给定偏移区间分块执行预填充（可选经真实认证 TCP 回环切分 [0,K) 与 [K,40) 并涂污验真），
+//      到达提示末尾时校验首个强制 token。
 // 参数：executor 运行时实例；id 请求 ID；prompt 完整提示 token；pages/windowTables KV 页表；
+//      kvStorage KV 页存储（供导出/涂污/恢复压缩 FP4 KV 页）；splitCfg 分阶段回环配置；
 //      begin/end 本段预填充起止位置；start 提示总长度；firstForced 提示末尾首个强制目标 token。
 // 返回值：无（失败时抛异常）。
 void prefillRange(model::Runtime &executor, uint64_t id, std::span<const uint32_t> prompt,
                   std::span<const uint32_t> pages, std::span<const std::vector<uint32_t>> windowTables,
-                  uint32_t begin, uint32_t end, uint32_t start, uint32_t firstForced) {
+                  kv::PageStorage &kvStorage, SplitStageConfig &splitCfg, uint32_t begin, uint32_t end,
+                  uint32_t start, uint32_t firstForced) {
   const uint32_t chunk = executor.commandLimits().commandRows;
+  const uint32_t kPrefillChunkRows = model::ExecutionLimits::prefillTokenBudget;
   for (uint32_t offset = begin; offset < end;) {
     const uint32_t count = std::min(chunk, end - offset);
     BatchPlan plan{.kind = WorkKind::Prefill, .items = {{id, count, offset}}, .decodeStage = DecodeStage::Regular};
     ModelBatchItem item{id, offset, count, pages, 1};
     item.windowTables = windowTables;
     item.inputTokens = prompt.subspan(offset, count);
-    const std::vector<ModelStepResult> results = executor.prefill(plan, std::span(&item, 1));
+    std::vector<ModelStepResult> results;
+    if (splitCfg.splitLayer == 0) {
+      results = executor.prefill(plan, std::span(&item, 1));
+    } else {
+      // Stage 1：[0, splitLayer)
+      const auto stage1 = model::RuntimeInstrumentation::prefillStageRange(
+          executor, plan, std::span(&item, 1), 0, splitCfg.splitLayer);
+      require(stage1.size() == 1 && stage1[0].failure.empty(),
+              "stage1 prefill failed: " + (stage1.empty() ? std::string("no result") : stage1[0].failure));
+
+      std::vector<uint32_t> chunkRows;
+      for (uint32_t rem = count; rem > 0;) {
+        const uint32_t r = std::min(kPrefillChunkRows, rem);
+        chunkRows.push_back(r);
+        rem -= r;
+      }
+      // 导出跨界张量（h、pre 及按需 selected）并导出/涂污 Stage 1 写入的压缩 FP4 KV 页。
+      std::vector<model::helper::WireArray> payload = model::RuntimeInstrumentation::exportDeepSeek41PrefillStage(
+          executor, chunkRows, splitCfg.splitLayer, splitCfg.bf16Streams);
+      const std::vector<uint32_t> sources =
+          model::RuntimeInstrumentation::deepSeek41KvSourcesBefore(executor, splitCfg.splitLayer);
+      const uint32_t firstPage = offset / kv::kPageTokens;
+      const uint32_t lastPage = (offset + count - 1) / kv::kPageTokens;
+      uint64_t kvBytesThisCmd = 0;
+      for (uint32_t source : sources) {
+        for (uint32_t p = firstPage; p <= lastPage; ++p) {
+          const auto spans = kvStorage.layerSpans(pages[p], source);
+          for (uint32_t part = 0; part < spans.size(); ++part) {
+            if (spans[part].empty()) continue;
+            model::helper::WireArray arr;
+            arr.spec.name = "kv.s" + std::to_string(source) + ".p" + std::to_string(p) + ".k" + std::to_string(part);
+            arr.spec.dtype = "uint8";
+            arr.spec.npDtype = "|u1";
+            arr.spec.shape = {static_cast<uint64_t>(spans[part].size())};
+            arr.spec.byteSize = static_cast<uint64_t>(spans[part].size());
+            arr.bytes.resize(spans[part].size());
+            std::memcpy(arr.bytes.data(), spans[part].data(), spans[part].size());
+            // 涂污本地 GPU KV 页，证明 Stage 2 必须且完全依赖网络收到的 FP4 KV 页。
+            std::fill(spans[part].begin(), spans[part].end(), std::byte{0xff});
+            kvBytesThisCmd += arr.bytes.size();
+            payload.push_back(std::move(arr));
+          }
+        }
+      }
+
+      std::vector<model::helper::WireArrayView> views;
+      views.reserve(payload.size());
+      uint64_t totalBytesThisCmd = 0;
+      for (const model::helper::WireArray &a : payload) {
+        totalBytesThisCmd += a.bytes.size();
+        views.push_back({a.spec, a.bytes});
+      }
+      model::helper::WireFrame received;
+      double recvSec = 0.0;
+      bool recvOk = false;
+      std::thread recvThread([&] { recvOk = model::helper::recvFrame(splitCfg.clientFd, received, 60000, &recvSec); });
+      const std::string meta = "{\"op\":\"chunk\",\"offset\":" + std::to_string(offset) +
+                               ",\"count\":" + std::to_string(count) +
+                               ",\"layers\":" + std::to_string(splitCfg.splitLayer) + "}";
+      const bool sendOk = model::helper::sendFrame(splitCfg.serverFd, meta, views, 60000);
+      recvThread.join();
+      require(sendOk && recvOk, "loopback TCP wire transfer failed");
+      splitCfg.totalWireBytes += totalBytesThisCmd;
+      splitCfg.totalKvBytes += kvBytesThisCmd;
+      splitCfg.totalWireSeconds += recvSec;
+
+      // 从 TCP 接收帧恢复 FP4 KV 页，再涂污并恢复 Stage 2 跨界激活张量。
+      const auto findRecv = [&](const std::string &name) -> const model::helper::WireArray & {
+        for (const model::helper::WireArray &a : received.arrays) {
+          if (a.spec.name == name) return a;
+        }
+        throw std::runtime_error("missing received wire array: " + name);
+      };
+      for (uint32_t source : sources) {
+        for (uint32_t p = firstPage; p <= lastPage; ++p) {
+          const auto spans = kvStorage.layerSpans(pages[p], source);
+          for (uint32_t part = 0; part < spans.size(); ++part) {
+            if (spans[part].empty()) continue;
+            const std::string key =
+                "kv.s" + std::to_string(source) + ".p" + std::to_string(p) + ".k" + std::to_string(part);
+            const model::helper::WireArray &a = findRecv(key);
+            require(a.bytes.size() == spans[part].size(), "received KV span byte size mismatch");
+            std::memcpy(spans[part].data(), a.bytes.data(), spans[part].size());
+          }
+        }
+      }
+      model::RuntimeInstrumentation::importDeepSeek41PrefillStage(executor, chunkRows, splitCfg.splitLayer,
+                                                                  received.arrays);
+
+      // Stage 2：[splitLayer, totalLayers)
+      results = model::RuntimeInstrumentation::prefillStageRange(
+          executor, plan, std::span(&item, 1), splitCfg.splitLayer, splitCfg.totalLayers);
+    }
     require(results.size() == 1 && results[0].failure.empty() && results[0].consumedPromptTokens == count,
             "prefill failed: " + (results.empty() ? std::string("no result") : results[0].failure));
     offset += count;
@@ -217,8 +368,9 @@ void prefillRange(model::Runtime &executor, uint64_t id, std::span<const uint32_
 // One window on state lane 0 (or restoredLane when testing cross-lane restore), which the request leaves free.
 void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Window window, uint64_t id,
                std::span<const uint32_t> pages, std::span<const std::vector<uint32_t>> windowTables,
-               uint32_t vocabulary, const std::string &output, uint32_t captureWidth, bool draft,
-               RestoreMode restoreMode, uint32_t restoreBoundary, uint32_t restoreLane) {
+               kv::PageStorage &kvStorage, SplitStageConfig &splitCfg, uint32_t vocabulary, const std::string &output,
+               uint32_t captureWidth, bool draft, RestoreMode restoreMode, uint32_t restoreBoundary,
+               uint32_t restoreLane) {
   const uint32_t start = window.end - window.rows;
   const std::span<const uint32_t> prompt = tokens.first(start);
   const std::span<const uint32_t> forced = tokens.subspan(start, window.rows + 1);
@@ -240,13 +392,13 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
   const uint32_t chunk = executor.commandLimits().commandRows;
   uint32_t activeLane = 0;
   if (restoreMode == RestoreMode::Cold) {
-    prefillRange(executor, id, prompt, pages, windowTables, 0, start, start, forced[0]);
+    prefillRange(executor, id, prompt, pages, windowTables, kvStorage, splitCfg, 0, start, start, forced[0]);
   } else {
     require(restoreBoundary > 0 && restoreBoundary < start && restoreBoundary % kv::kPageTokens == 0,
             "--restore-boundary must be a positive multiple of page tokens strictly below window start");
     const std::array<uint32_t, 1> boundaries{restoreBoundary};
     executor.setDraftContextPlan(id, planDraftContext(0, start, boundaries));
-    prefillRange(executor, id, prompt, pages, windowTables, 0, restoreBoundary, start, forced[0]);
+    prefillRange(executor, id, prompt, pages, windowTables, kvStorage, splitCfg, 0, restoreBoundary, start, forced[0]);
     if (restoreMode == RestoreMode::Restore) {
       std::shared_ptr<const CompositeState> cachedState = executor.snapshot(id);
       require(static_cast<bool>(cachedState), "snapshot at restore boundary returned null");
@@ -257,7 +409,7 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
               "resident state restore unexpectedly returned an async read");
       executor.setDraftContextPlan(id, planDraftContext(restoreBoundary, start, {}));
     }
-    prefillRange(executor, id, prompt, pages, windowTables, restoreBoundary, start, start, forced[0]);
+    prefillRange(executor, id, prompt, pages, windowTables, kvStorage, splitCfg, restoreBoundary, start, start, forced[0]);
   }
   if (captureWidth) {
     require(start <= chunk, "--captures takes a window whose prefill is one command");
@@ -330,6 +482,7 @@ int main(int argc, char **argv) {
       RestoreMode restoreMode = RestoreMode::Cold;
       uint32_t restoreBoundary = 0;
       uint32_t restoreLane = 0;
+      SplitStageConfig splitCfg{};
       for (int index = 5; index < argc; index += 2) {
         const std::string_view option(argv[index]);
         if (index + 1 >= argc)
@@ -347,6 +500,12 @@ int main(int argc, char **argv) {
           if (value != "0" && value != "1")
             throw std::invalid_argument("--restore-lane takes 0 or 1");
           restoreLane = value == "1" ? 1u : 0u;
+        } else if (option == "--split-layer") {
+          splitCfg.splitLayer = static_cast<uint32_t>(parseNumber(value, "--split-layer"));
+        } else if (option == "--split-dtype") {
+          if (value != "f32" && value != "bf16")
+            throw std::invalid_argument("--split-dtype takes f32 or bf16");
+          splitCfg.bf16Streams = (value == "bf16");
         } else if (option == "--captures" || option == "--draft") {
           if (value != "yes")
             throw std::invalid_argument(std::string(option) + " takes yes");
@@ -441,9 +600,24 @@ int main(int argc, char **argv) {
         }
       }
       model::RuntimeInstrumentation::replaceCapturedRows(executor, replacedRows);
+      if (splitCfg.splitLayer > 0) {
+        splitCfg.totalLayers =
+            std::visit([](const auto &layout) { return layout.layers; }, model.descriptor.target);
+        require(splitCfg.splitLayer < splitCfg.totalLayers, "--split-layer must be strictly below total layers");
+        openAuthenticatedLoopback(splitCfg);
+      }
       for (size_t index = 0; index < windows.size(); ++index)
-        runWindow(executor, tokens, windows[index], index + 1, pageTable, windowTables, vocabulary, argv[4],
-                  captures ? rowWidth : 0, draft, restoreMode, restoreBoundary, restoreLane);
+        runWindow(executor, tokens, windows[index], index + 1, pageTable, windowTables, pages, splitCfg, vocabulary,
+                  argv[4], captures ? rowWidth : 0, draft, restoreMode, restoreBoundary, restoreLane);
+      if (splitCfg.splitLayer > 0) {
+        std::printf("split_stage layer=%u dtype=%s wire_mib=%.2f kv_mib=%.2f wire_ms=%.1f\n", splitCfg.splitLayer,
+                    splitCfg.bf16Streams ? "bf16" : "f32",
+                    static_cast<double>(splitCfg.totalWireBytes) / (1024.0 * 1024.0),
+                    static_cast<double>(splitCfg.totalKvBytes) / (1024.0 * 1024.0),
+                    splitCfg.totalWireSeconds * 1000.0);
+        ::close(splitCfg.clientFd);
+        ::close(splitCfg.serverFd);
+      }
       return 0;
     } catch (const std::exception &error) {
       std::cerr << "teacher-logits: " << error.what() << '\n';

@@ -1,6 +1,7 @@
 #include "model/Runtime.hpp"
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
 #include "metal/abi/GDN.h"
+#include "model/DeepSeek41Target.hpp"
 #include "model/RuntimeInstrumentation.hpp"
 #endif
 #include "AwakeClock.hpp"
@@ -819,6 +820,8 @@ struct Runtime::Impl {
   // The temperature and noise a request's next cycle draws its tree at, by
   // request (RuntimeInstrumentation::redrawTree).
   std::unordered_map<uint64_t, std::pair<float, uint64_t>> treeDraws;
+  // 测试专用显式预填充分段层区间（RuntimeInstrumentation::prefillStageRange）。
+  std::optional<QwenPrefillLayers> forcedPrefillLayers;
 #endif
   explicit Impl(RuntimeContext value)
       : backend(value.backend),
@@ -1470,6 +1473,9 @@ struct Runtime::Impl {
   // BatchPlan::layer, an even share of the layers left over the passes left
   // (model::passLayers), all of them for a command that runs whole.
   [[nodiscard]] QwenPrefillLayers passLayers(const BatchPlan &plan) const noexcept {
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    if (forcedPrefillLayers) return *forcedPrefillLayers;
+#endif
     const LayerRange layers = splash::model::passLayers(plan.layer, plan.passes - plan.pass, limits.layers);
     return {layers.first, layers.end};
   }
@@ -5531,6 +5537,39 @@ std::vector<uint8_t> RuntimeInstrumentation::pendingGdnRows(const Runtime &runti
 
 size_t RuntimeInstrumentation::imageEntries(const Runtime &runtime) {
   return runtime.impl_->imageRows.size();
+}
+
+std::vector<ModelStepResult> RuntimeInstrumentation::prefillStageRange(Runtime &runtime, const BatchPlan &plan,
+                                                                       std::span<const ModelBatchItem> items,
+                                                                       uint32_t firstLayer, uint32_t endLayer) {
+  struct Guard final {
+    std::optional<QwenPrefillLayers> &slot;
+    ~Guard() { slot.reset(); }
+  };
+  runtime.impl_->forcedPrefillLayers = QwenPrefillLayers{firstLayer, endLayer};
+  Guard reset{runtime.impl_->forcedPrefillLayers};
+  return runtime.prefill(plan, items);
+}
+
+std::vector<uint32_t> RuntimeInstrumentation::deepSeek41KvSourcesBefore(const Runtime &runtime, uint32_t splitLayer) {
+  const auto *target = dynamic_cast<const DeepSeek41Target *>(runtime.impl_->targetModel.get());
+  if (!target) throw std::logic_error("target model is not DeepSeek41Target");
+  return target->kvSourcesBefore(splitLayer);
+}
+
+std::vector<helper::WireArray> RuntimeInstrumentation::exportDeepSeek41PrefillStage(
+    const Runtime &runtime, std::span<const uint32_t> chunkRows, uint32_t splitLayer, bool bf16Streams) {
+  const auto *target = dynamic_cast<const DeepSeek41Target *>(runtime.impl_->targetModel.get());
+  if (!target) throw std::logic_error("target model is not DeepSeek41Target");
+  return target->exportPrefillStage(chunkRows, splitLayer, bf16Streams);
+}
+
+void RuntimeInstrumentation::importDeepSeek41PrefillStage(Runtime &runtime, std::span<const uint32_t> chunkRows,
+                                                          uint32_t splitLayer,
+                                                          std::span<const helper::WireArray> arrays) {
+  auto *target = dynamic_cast<DeepSeek41Target *>(runtime.impl_->targetModel.get());
+  if (!target) throw std::logic_error("target model is not DeepSeek41Target");
+  target->importPrefillStage(chunkRows, splitLayer, arrays);
 }
 #endif
 
