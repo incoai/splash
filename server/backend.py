@@ -1231,19 +1231,25 @@ class NativeBackend:
         if refusal is not None:
             self._refuse(state, refusal)
             return
+        rerun = state.retried
         try:
             call = self.runtime.submit(
                 request,
                 # Bound to this run: a re-run's listener knows the failed
                 # run's late events from its own.
-                on_event=functools.partial(self._call_event, state, state.retried),
+                on_event=functools.partial(self._call_event, state, rerun),
                 on_complete=functools.partial(self._call_completed, state),
             )
             with self.lock:
-                if not state.detached:
+                # A submit that returns after its run failed, was parked and
+                # its re-run admitted leaves the re-run's call and id alone:
+                # a stop or a cancel goes to the run in flight.
+                current = rerun == state.retried and job.request_id not in self.parked
+                if current and not state.detached:
                     state.call = call
                 cancel = state.detached or self.closing or job.cancelled.is_set()
-            job.engine_request_id = call.request_id
+            if current:
+                job.engine_request_id = call.request_id
             if cancel:
                 call.cancel()
         except Exception as error:
@@ -1298,8 +1304,15 @@ class NativeBackend:
             if state.call is None:
                 state.call = call
             cancel = state.job.cancelled.is_set() or self.closing
+            # A start or a prompt's progress is published under the lock
+            # that parks the run, so a failed run's never reaches its client
+            # once the run is parked or its re-run admitted.
+            published = isinstance(event, (wire.StartEvent, wire.PromptProgressEvent))
+            if published:
+                self._on_event(state, event)
         # A raise here is the call's callback error, which cancels it.
-        self._on_event(state, event)
+        if not published:
+            self._on_event(state, event)
         if cancel:
             call.cancel()
 

@@ -1526,6 +1526,80 @@ class NativeBackendRetryTests(unittest.TestCase):
         self.assertEqual([kind for kind, _ in events], ["start", "error"])
         self.assertEqual(events[-1][1].code, "runtime_unavailable")
 
+    def test_a_late_return_of_the_failed_runs_submit_keeps_the_reruns_call(self):
+        """The failed run's submit returns only after the run failed, was
+        parked and its re-run admitted: the request's call and engine id stay
+        the re-run's, so a stop or a cancel reaches the run in flight."""
+        job = make_job()
+        native_submit = self.native.submit
+        written, release = threading.Event(), threading.Event()
+
+        def late_first_return(request, **listeners):
+            call = native_submit(request, **listeners)
+            if len(self.native.calls) == 1:
+                written.set()
+                release.wait(2)
+            return call
+
+        self.enterContext(
+            mock.patch.object(self.native, "submit", side_effect=late_first_return)
+        )
+        submitter = threading.Thread(target=self.transport.submit, args=(job,))
+        submitter.start()
+        self.assertTrue(written.wait(2))
+        failed = self.native.calls[0]
+        self.fail_call(failed)
+        self.wait_for_retry(failed)
+        self.relaunch()
+        rerun = self.native.calls[1]
+        release.set()
+        submitter.join(2)
+        self.assertFalse(submitter.is_alive())
+        with self.transport.lock:
+            state = self.transport.active[job.request_id]
+            self.assertIs(state.call, rerun)
+        self.assertEqual(job.engine_request_id, rerun.request_id)
+
+    def test_a_failed_runs_progress_is_published_before_it_is_parked(self):
+        """The reader takes the failed run's prompt progress just as the run
+        fails: its publication and the run's parking are one under the lock,
+        so the progress is published before the run is parked, never after
+        its Retry line."""
+        job = make_job()
+        self.transport.submit(job)
+        call = self.native.calls[0]
+        call.emit(wire.StartEvent(call.request_id, 0, 0))
+        deliver = self.transport._on_event
+        taken = threading.Event()
+        retry = {"outcome": "retry", "request_id": call.request_id}
+        # Whether the run's Retry line was logged before its progress was
+        # published.
+        retried_first = []
+
+        def deliver_late(state, event):
+            if isinstance(event, wire.PromptProgressEvent):
+                taken.set()
+                deadline = time.monotonic() + 0.5
+                while retry not in self.records and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                retried_first.append(retry in self.records)
+            deliver(state, event)
+
+        self.enterContext(
+            mock.patch.object(self.transport, "_on_event", side_effect=deliver_late)
+        )
+        reader = threading.Thread(
+            target=call.emit,
+            args=(wire.PromptProgressEvent(call.request_id, 2, len(job.prompt_tokens)),),
+        )
+        reader.start()
+        self.assertTrue(taken.wait(2))
+        self.native.fail()
+        call.complete(error=runtime.EngineUnhealthy("native protocol reached EOF"))
+        self.wait_for_retry(call)
+        reader.join(2)
+        self.assertEqual(retried_first, [False])
+
     def test_request_with_output_is_not_rerun(self):
         job = make_job()
         self.transport.submit(job)
