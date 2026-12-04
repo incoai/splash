@@ -18,8 +18,8 @@ kernel void hy4_cache_positions(device uint *out [[buffer(0)]], device const Spl
   }
 }
 
-// A row's latent into its page: bf16 keys, or an INT8 latent row
-// (kv_latent.h): simdgroup 0 loads its
+// A row's latent into its page: bf16 keys, or a latent row of a format of
+// one width for keys and values (kv_latent.h): simdgroup 0 loads its
 // HY4_LATENT_WIDTH latent values, 16 a lane, and stores their codes
 // (splash_kv_latent_store); threads 32 to 47 copy the RoPE part. The
 // caller's threads reach it together.
@@ -131,8 +131,8 @@ kernel void hy4_cache_store_of(device const bfloat *latents [[buffer(0)]],
     hy4_write_latent<CacheElement>(latents, p, cache, group.y, seq.row_begin + group.x, seq.position + group.x, t);
 }
 
-// The writing kernels for BF16 pages and for each latent-row format
-// (kv_latent.h SPLASH_KV_LATENT_FORMATS), whose names add
+// The writing kernels for BF16 pages and for each format of one width for
+// keys and values (kv_latent.h SPLASH_KV_LATENT_FORMATS), whose names add
 // the format's.
 using Hy4CacheKeysKernel = void(device const bfloat *, device uint *, device uint *, device const SplashLaneRows *,
                                 constant Hy4CacheParams &, constant ulong *, uint2, uint);

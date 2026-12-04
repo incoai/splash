@@ -1,4 +1,5 @@
 #include "Q8PageFormatReference.hpp"
+#include "RotatedKv.hpp"
 #include "TestChecks.hpp"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace splash::kv;
@@ -22,18 +24,18 @@ namespace {
 void testByteAccounting() {
   constexpr Layout bf16{16, 4, 256, Format::BFloat16};
   static_assert(bf16.valid());
-  // A row that is its key and its value takes BF16 keys, or INT8 latent
-  // rows of whole scale groups past the RoPE part (SPLASH_KV_LATENT_ROW_BYTES), the scales inline, no values.
+  // A row that is its key and its value takes a format of one width for
+  // both: BF16 keys, or INT8 latent rows of whole scale groups past the
+  // RoPE part (SPLASH_KV_LATENT_ROW_BYTES), the scales inline, no values.
   constexpr Layout sharedBf16{.attentionLayers = 1, .kvHeads = 1, .headDimension = 576, .format = Format::BFloat16,
                               .sharedKeyValue = true};
   constexpr Layout sharedInt8{.attentionLayers = 1, .kvHeads = 1, .headDimension = 576, .format = Format::Int8,
                               .sharedKeyValue = true};
   static_assert(sharedBf16.valid() && sharedInt8.valid() && sharedInt8.latentRows() && !sharedBf16.latentRows());
   static_assert(SPLASH_KV_LATENT_ROW_BYTES(576u, 8) == 656 && SPLASH_KV_LATENT_ROW_BYTES(576u, 8) % 16 == 0);
-  static_assert(sharedInt8.dataBytesPerLayerPage() == 32 * 656 && sharedInt8.bytesPerLayerPage() == 32 * 656 &&
+  static_assert(sharedInt8.keyBytesPerLayerPage() == 32 * 656 && sharedInt8.valueBytesPerLayerPage() == 0 &&
                 sharedInt8.scaleBytesPerLayerPage() == 0 && sharedInt8.elementsPerScale() == 128);
-  static_assert(sharedBf16.dataBytesPerLayerPage() == 32 * 576 * 2 &&
-                sharedBf16.bytesPerLayerPage() == 32 * 576 * 2);
+  static_assert(sharedBf16.keyBytesPerLayerPage() == 32 * 576 * 2 && sharedBf16.valueBytesPerLayerPage() == 0);
   // The host admits the widths the store compiles (SPLASH_KV_LATENT_FITS):
   // a 384-wide latent fills three scale groups, but a lane's 12 values do
   // not divide a group.
@@ -89,6 +91,37 @@ void testByteAccounting() {
   static_assert(bf16.extentPagesFor(31) == 0 && bf16.extentPagesFor(448) == 64 &&
                 bf16.extentPagesFor(97) == 48);
   static_assert(!Layout{16, 4, 256, static_cast<Format>(0)}.valid());
+  // The rotated formats keep INT8's scales: Rotated8 is INT8's bytes, a
+  // 4-bit tensor half its data and a byte per 32 values, and a 5-bit one
+  // five eighths and a byte per 32, so a 27B page (16 layers of 4 heads of
+  // 256) holds 1,040 KiB in INT8 and Rotated8, 800 KiB in RotatedK8V4, 624 KiB
+  // in RotatedK5V4 and 560 KiB in Rotated4; their extents align as INT8's.
+  constexpr Layout rotated8{16, 4, 256, Format::Rotated8}, rotatedK8V4{16, 4, 256, Format::RotatedK8V4},
+      rotated4{16, 4, 256, Format::Rotated4}, rotatedK5V4{16, 4, 256, Format::RotatedK5V4};
+  static_assert(rotated8.valid() && rotatedK8V4.valid() && rotated4.valid() && rotatedK5V4.valid());
+  // A rotated head is a width its transform takes (SPLASH_KV_ROTATION_FITS):
+  // 128 is, 96 (three simdgroups) and 320 are not; INT8 takes all three.
+  static_assert(Layout{1, 1, 128, Format::Rotated8}.valid() && !Layout{1, 1, 96, Format::Rotated8}.valid() &&
+                !Layout{1, 1, 320, Format::Rotated4}.valid() && Layout{1, 1, 96, Format::Int8}.valid());
+  static_assert(rotatedK5V4.keyBytesPerLayerPage() == 21'504 && rotatedK5V4.valueBytesPerLayerPage() == 17'408 &&
+                rotatedK5V4.bytesPerModelPage() == 638'976 && rotatedK5V4.extentAlignmentPages() == 128);
+  static_assert(rotated8.bytesPerModelPage() == kOracleLayout.bytesPerModelPage());
+  static_assert(rotatedK8V4.keyBytesPerLayerPage() == 32'768 && rotatedK8V4.valueBytesPerLayerPage() == 17'408 &&
+                rotatedK8V4.scaleBytesPerLayerPage() == 512);
+  static_assert(rotatedK8V4.bytesPerModelPage() == 819'200 && rotated4.bytesPerModelPage() == 573'440);
+  static_assert(rotated4.extentAlignmentPages() == 128 && rotatedK8V4.extentAlignmentPages() == 128);
+  static_assert(rotated4.elementsPerScale() == 256 && rotatedK8V4.elementsPerScale() == 256);
+  // A block-selecting layout (Flash-Next) takes every format, its 4-bit
+  // tensors' factors after their codes (2 heads of 256: 8,704 B a layer
+  // page's values).
+  static_assert(Layout{12, 2, 256, Format::Rotated4, 128, true, 0, 0, Reads::SelectedBlocks}.valid() &&
+                Layout{12, 2, 256, Format::RotatedK8V4, 128, true, 0, 0, Reads::SelectedBlocks}
+                        .valueBytesPerLayerPage() == 8'704);
+  for (const Format format : kFormats) {
+    require(parseFormat(formatName(format)) == format, "a format's name does not select it");
+    require(formatNames().find(formatName(format)) != std::string::npos, "the format names leave one out");
+  }
+  require(!parseFormat("q4") && !parseFormat("") && !parseFormat("INT8"), "a name of no format selects one");
   static_assert(kBytesPerModelPage == 1'064'960);
   // One page's keys (or values) and their scales across the layers.
   static_assert(kOracleLayout.attentionLayers * kKeyDataBytesPerLayerPage == 512 * 1024);
@@ -108,7 +141,7 @@ void testLatentRows() {
   static_assert(bf16.valid() && int8.valid() && int8.latentRows() && !bf16.latentRows());
   static_assert(SPLASH_KV_LATENT_ROW_BYTES(576u, 8) == 656 && SPLASH_KV_LATENT_ROW_BYTES(576u, 8) % 16 == 0);
   static_assert(bf16.bytesPerModelPage() == 466'944 && bf16.extentAlignmentPages() == 32);
-  static_assert(int8.dataBytesPerLayerPage() == 32 * 656 &&
+  static_assert(int8.keyBytesPerLayerPage() == 32 * 656 && int8.valueBytesPerLayerPage() == 0 &&
                 int8.scaleBytesPerLayerPage() == 0);
   static_assert(int8.bytesPerLayerPage() == 20'992 && int8.bytesPerModelPage() == 12 * 20'992 + 24'576);
   static_assert(int8.elementsPerScale() == 128 && bf16.elementsPerScale() == 0);
@@ -326,6 +359,69 @@ void testZeroAndInvalidInputs() {
           "a page with a non-finite value was quantized");
 }
 
+// The rotated formats' rotation is orthogonal, so it keeps every score
+// (R q . R k = q . k) and turns back exactly; their 4- and 5-bit codes give
+// a group's extreme the lowest code, -8 or -16 (where its factor is 16 or
+// more, so that the factor's rounding moves it by under a quarter step), and
+// every value of a group its nearest of the group's 16 or 32 steps, within
+// half a step and the level's rounding to int8, but past the top step.
+void testRotationAndCodebook() {
+  uint32_t state = 0x9e3779b9u;
+  const auto uniform = [&] {
+    state = state * 1664525u + 1013904223u;
+    return (double(state >> 8) + 0.5) / double(1u << 24);
+  };
+  const auto gaussian = [&] { return std::sqrt(-2 * std::log(uniform())) * std::cos(6.283185307179586 * uniform()); };
+  for (const uint32_t dimension : {128u, 256u}) {
+    std::vector<double> query(dimension), key(dimension);
+    for (uint32_t d = 0; d < dimension; ++d) {
+      query[d] = d == 7 ? 40 : gaussian();
+      key[d] = gaussian();
+    }
+    const std::vector<double> back = splash::test::unrotate(splash::test::rotate(query));
+    const std::vector<double> rotatedQuery = splash::test::rotate(query), rotatedKey = splash::test::rotate(key);
+    double score = 0, rotatedScore = 0, largest = 0, rotatedLargest = 0;
+    for (uint32_t d = 0; d < dimension; ++d) {
+      require(std::fabs(back[d] - query[d]) <= 1e-12 * (1 + std::fabs(query[d])), "the rotation does not turn back");
+      score += query[d] * key[d];
+      rotatedScore += rotatedQuery[d] * rotatedKey[d];
+      largest = std::max(largest, std::fabs(query[d]));
+      rotatedLargest = std::max(rotatedLargest, std::fabs(rotatedQuery[d]));
+    }
+    require(std::fabs(score - rotatedScore) <= 1e-9 * (1 + std::fabs(score)), "the rotation changes a score");
+    // One outlier dimension of 40 spreads over every dimension.
+    require(rotatedLargest < largest / 4, "the rotation leaves an outlier dimension");
+  }
+  for (const uint32_t bits : {4u, 5u})
+    for (uint32_t row = 0; row < 64; ++row) {
+      std::vector<double> values(256);
+      double maximum = 0;
+      for (double &value : values) {
+        value = gaussian() * (row % 4 + 1);
+        maximum = std::max(maximum, std::fabs(value));
+      }
+      const double scale = maximum / 127;
+      const uint32_t lowest = 1u << bits >> 1;
+      for (uint32_t first = 0; first < 256; first += splash::kv::kCodeGroup) {
+        const double extreme = splash::test::q4Extreme(values, first);
+        const int factor = splash::test::q4Factor(extreme, maximum);
+        require(std::abs(factor) <= 127 && factor != 0, "a group factor is not within int8's codes");
+        const double step = splash::test::q4Step(factor, scale, bits);
+        require(std::abs(factor) < int(2 * lowest) || splash::test::q4Code(extreme, factor, scale, bits) == lowest,
+                "a group's extreme is not its lowest code");
+        for (uint32_t d = first; d < first + splash::kv::kCodeGroup; ++d) {
+          const uint32_t code = splash::test::q4Code(values[d], factor, scale, bits);
+          const double read = splash::test::q4Level(code, factor, bits) * scale;
+          // The level's rounding to int8 adds at most half the row's scale.
+          const double top = (lowest - 1) * step;
+          require(std::fabs(read - values[d]) <= 0.5 * std::fabs(step) + 0.5 * scale + 1e-12 ||
+                      (code == lowest - 1 && std::fabs(values[d]) >= std::fabs(top)),
+                  "a 4- or 5-bit code is not its value's nearest step");
+        }
+      }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -338,6 +434,7 @@ int main() {
     testQuantization(kPageTokens);
     testQuantization(17);
     testZeroAndInvalidInputs();
+    testRotationAndCodebook();
     std::cout << "q8_paged_kv_test: ok\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {

@@ -22,7 +22,7 @@ namespace splash::ops {
 struct LatentAttention final {
   // The cached latents a step's keys name: each lane's page table or ring
   // (`table`, an address table), its pages in `format` (bf16 keys, or latent
-  // rows in INT8, kv::Layout::latentRows) and the
+  // rows of one width for keys and values, kv::Layout::latentRows) and the
   // layer's region `kv` in every extent.
   struct CachedKeys final {
     std::shared_ptr<const std::vector<metal::MetalBuffer>> table;

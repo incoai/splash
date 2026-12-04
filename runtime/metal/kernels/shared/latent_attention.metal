@@ -47,7 +47,7 @@ struct Hy4CachedKeys {
   }
 };
 
-// Hy4's INT8 pages (kv_latent.h):
+// Hy4's pages of a format of one width for keys and values (kv_latent.h):
 // a paged key is a latent row, read as bf16 values, a code's level times its
 // group's scale; a ring's or the step's stays a bf16 latent. `offset` values
 // on from the row's start.
@@ -768,8 +768,8 @@ LATENT_MPP_FAMILY(true, _pair)
 LATENT_MPP_FAMILY(false, )
 #undef LATENT_MPP_FAMILY
 
-// Hy4's passes over its pages of each latent-row format (kv_latent.h
-// SPLASH_KV_LATENT_FORMATS, Hy4CachedLatentKeys), named
+// Hy4's passes over its pages of each format of one width for keys and
+// values (kv_latent.h SPLASH_KV_LATENT_FORMATS, Hy4CachedLatentKeys), named
 // _cached_ and the format's name: the head-parallel decode scores, the decode
 // values, the matrix passes and the matmul units' passes, each values pass
 // with fp32 and bf16 output.

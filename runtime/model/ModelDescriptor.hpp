@@ -83,6 +83,14 @@ struct ModelDescriptor final {
   [[nodiscard]] ops::Int8Activations activations() const noexcept {
     return std::visit([](const auto &layout) { return layout.activations; }, target);
   }
+  // Why the target's KV cannot be stored in `format` (kv::Layout::valid),
+  // naming it and the formats the family's layout holds; nothing for one it
+  // holds. A start refuses it before the engine loads.
+  [[nodiscard]] std::optional<std::string> kvFormatRefusal(kv::Format format) const;
+  // As above for a start's --kv-format, nothing for none (defaultKvFormat).
+  [[nodiscard]] std::optional<std::string> kvFormatRefusal(std::optional<kv::Format> format) const {
+    return format ? kvFormatRefusal(*format) : std::nullopt;
+  }
   // The format a start without --kv-format stores KV in: INT8, or the
   // family's own (QwenHybridLayout::defaultKvFormat, Hy4's BF16).
   [[nodiscard]] kv::Format defaultKvFormat() const noexcept {

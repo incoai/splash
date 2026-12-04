@@ -36,16 +36,14 @@ PageStorage::PageStorage(metal::MetalBackend &backend,
             "KV page pool is not a whole number of extents");
     }
     // splash_kv_offset places an extent's slot regions one after another (a
-    // shared key-value layout's keys alone, splash_kv_shared_offset); a
-    // layer's is its slot on the page of its block that holds it.
-    const auto data = static_cast<uint32_t>(layout_.dataBytesPerLayerPage());
+    // shared key-value layout's keys alone); a layer's is its slot on the page
+    // of its block that holds it.
+    const auto keys = static_cast<uint32_t>(layout_.keyBytesPerLayerPage());
+    const auto values = static_cast<uint32_t>(layout_.valueBytesPerLayerPage());
     const auto scale = static_cast<uint32_t>(layout_.scaleBytesPerLayerPage());
     regionLayers_.resize(layout_.attentionLayers);
     for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer) {
-        layers_.push_back(layout_.sharedKeyValue
-                              ? SplashKvLayer{extentPages_, static_cast<uint32_t>(splash_kv_shared_offset(
-                                                                extentPages_, data, layout_.slot(layer), 0))}
-                              : splash_kv_layer(extentPages_, data, scale, layout_.slot(layer)));
+        layers_.push_back(splash_kv_layer(extentPages_, keys, values, scale, layout_.slot(layer)));
         regionLayers_[layout_.region(layer)] = layer;
     }
     extents_.resize(pageCount_ / extentPages_);
@@ -277,19 +275,16 @@ std::array<std::span<std::byte>, 4> PageStorage::slotSpans(uint32_t page, uint32
     if (extent.form == PageForm::Index)
         throw std::logic_error("KV page " + std::to_string(page) + " holds only its index");
     auto *contents = static_cast<std::byte *>(extent.buffer.contents());
-    const auto data = static_cast<uint32_t>(layout_.dataBytesPerLayerPage());
+    const auto keys = static_cast<uint32_t>(layout_.keyBytesPerLayerPage());
+    const auto values = static_cast<uint32_t>(layout_.valueBytesPerLayerPage());
     const auto scale = static_cast<uint32_t>(layout_.scaleBytesPerLayerPage());
     const uint32_t index = page % extentPages_;
-    std::array<std::span<std::byte>, 4> result;
     // A shared key-value layout's pages hold no values and no scales apart:
     // their spans are empty.
-    if (layout_.sharedKeyValue) {
-        result[SPLASH_KV_KEYS] = {contents + splash_kv_shared_offset(extentPages_, data, slot, index), data};
-        return result;
-    }
+    std::array<std::span<std::byte>, 4> result{};
     for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
-        result[tensor] = {contents + splash_kv_offset(extentPages_, data, scale, slot, tensor, index),
-                          splash_kv_page_bytes(data, scale, tensor)};
+        result[tensor] = {contents + splash_kv_offset(extentPages_, keys, values, scale, slot, tensor, index),
+                          splash_kv_page_bytes(keys, values, scale, tensor)};
     }
     return result;
 }

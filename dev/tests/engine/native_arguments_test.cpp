@@ -139,6 +139,10 @@ void testServerCommandLines(const char *path) {
          read.cacheRoot = "/srv/cache";
        }},
       {"bf16", [](NativeArguments &read) { read.kvFormat = kv::Format::BFloat16; }},
+      {"rot8", [](NativeArguments &read) { read.kvFormat = kv::Format::Rotated8; }},
+      {"rot_k8v4", [](NativeArguments &read) { read.kvFormat = kv::Format::RotatedK8V4; }},
+      {"rot_k5v4", [](NativeArguments &read) { read.kvFormat = kv::Format::RotatedK5V4; }},
+      {"rot4", [](NativeArguments &read) { read.kvFormat = kv::Format::Rotated4; }},
       {"disk_bf16",
        [](NativeArguments &read) {
          read.maxCacheDisk = {.bytes = 5 * kGiB};
@@ -302,13 +306,39 @@ void testRefusals() {
             "the engine read a command line it must refuse");
   };
   refuses({"auto", "auto", "--kv-format", "fp16"},
-          "--kv-format requires int8 or bf16");
+          "--kv-format requires int8|bf16|rot8|rot4|rot-k8v4|rot-k5v4");
   // An option's missing value fails its check.
-  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8 or bf16");
+  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8|bf16|rot8|rot4|rot-k8v4|rot-k5v4");
+  // Every family's attention reads the rotated KV formats: the dense page
+  // loop, the block-selecting reader and relative attention.
+  require(parse(model, {"auto", "auto", "--kv-format", "rot4"}).kvFormat == kv::Format::Rotated4,
+          "Qwen3.8-27B's attention did not take a rotated KV format");
+  const ModelDirectory selecting("qwen3.8-flash-next", "mlx-community/Qwen3.8-Flash-Next-4bit", "mlx-config.json");
+  require(parse(selecting, {"auto", "auto", "--kv-format", "rot8"}).kvFormat == kv::Format::Rotated8,
+          "Qwen3.8-Flash-Next's attention did not take a rotated KV format");
+  const ModelDirectory relative("inkling-2-mini", "ddalcu/Inkling-2-Mini-MLX-8bit");
+  require(parse(relative, {"auto", "auto", "--kv-format", "rot-k8v4"}).kvFormat == kv::Format::RotatedK8V4,
+          "Inkling-2-Mini's attention did not take a rotated KV format");
+  require(parse(relative, {"auto", "auto", "--kv-format", "rot-k5v4"}).kvFormat == kv::Format::RotatedK5V4,
+          "Inkling-2-Mini's attention did not take 5-bit keys");
   refuses({"auto", "auto", "--state-format", "fp16"},
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--cached-states", "fp32"}, "--cached-states requires int8 or exact");
+  // A start refuses a KV format its family's layout cannot hold by name,
+  // before the engine loads; every family here holds every format.
+  for (const ModelDirectory *family : {&model, &selecting, &relative})
+    for (const kv::Format format : kv::kFormats)
+      require(!parse(*family, {"auto", "auto"}).model.kvFormatRefusal(format),
+              "a family refused a KV format its layout holds");
+  // A layout of 96-wide heads holds no rotated format: the refusal names the
+  // rule and the formats the family takes.
+  model::ModelDescriptor narrow = parse(model, {"auto", "auto"}).model;
+  narrow.targetKvLayout.headDimension = 96;
+  const std::optional<std::string> refusal = narrow.kvFormatRefusal(kv::Format::Rotated8);
+  require(refusal == "--kv-format rot8: Qwen3.8-27B's KV heads are 96 wide, and a rotated format needs a power of two "
+                     "of at least 32; Qwen3.8-27B takes int8|bf16",
+          "a rotated format's refusal did not name its rule");
   for (const char *share : {"-1", "nan", "inf", "half"})
     refuses({"auto", "auto", "--decode-share", share},
             "--decode-share requires a nonnegative number");

@@ -7,8 +7,9 @@
 using namespace metal;
 
 // The page formats that store latent rows, as X(name, CacheElement, ...):
-// INT8, a code a byte. The kernels that store and read the rows expand over
-// these.
+// those of one width for keys and values (kv_paging.h SPLASH_KV_FORMATS), since
+// a latent row is its key and its value at once. The kernels that store and
+// read the rows expand over these.
 #define SPLASH_KV_LATENT_FORMATS(X, ...) X(q8, int8_t, __VA_ARGS__)
 
 // A latent row (KvExtent.h SPLASH_KV_LATENT_ROW_BYTES) of a page whose row a
@@ -18,8 +19,10 @@ using namespace metal;
 // byte. A format's readers read a row as its levels times their scale
 // (splash_kv_latent_levels, splash_kv_latent_scale), whatever its codes.
 template <typename CacheElement, uint Latent> struct SplashKvLatentRow {
-  static constexpr constant uint Bits = 8;
-  static_assert(is_same<CacheElement, int8_t>::value, "a latent row takes INT8 codes");
+  using Format = SplashKvFormat<CacheElement>;
+  static constexpr constant uint Bits = Format::KeyBits;
+  static_assert(Format::Quantized && Format::KeyBits == Format::ValueBits && Bits == 8,
+                "a latent row takes 8-bit codes, one width for its key and its value");
   static_assert(Latent % SPLASH_KV_LATENT_GROUP == 0, "whole scale groups");
   // Byte offsets of the RoPE part and the scales.
   static constexpr constant uint Rope = Latent * Bits / 8;

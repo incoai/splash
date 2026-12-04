@@ -79,7 +79,7 @@ public:
 
   // Token `token`'s key of lane `lane`: a bf16 key, or a latent row.
   std::span<std::byte> row(uint32_t lane, uint32_t token) {
-    const auto bytes = layout.dataBytesPerLayerPage() / kv::kPageTokens;
+    const auto bytes = layout.keyBytesPerLayerPage() / kv::kPageTokens;
     return storage.layerSpans(pages.at(lane).at(token / kv::kPageTokens), 0)[SPLASH_KV_KEYS].subspan(
         token % kv::kPageTokens * bytes, bytes);
   }
@@ -453,9 +453,10 @@ uint16_t keyValue(uint32_t token, uint32_t d) {
   return kv::floatToBFloat16(magnitude * sample(token + 3, d));
 }
 
-// Hy4's INT8 latent pages: the cache kernels write a row's latent through
-// the dense key list's write (hy4_cache_keys) and the commit's
-// (hy4_cache_store), no write past the rows, and INT8's as the CPU codes it (Q8PageFormatReference.hpp
+// Hy4's latent pages of a format of one width for keys and values: the
+// cache kernels write a row's latent through the dense key list's write
+// (hy4_cache_keys) and the commit's (hy4_cache_store), no write past the
+// rows, and INT8's as the CPU codes it (Q8PageFormatReference.hpp
 // encodeLatentRow), byte for byte; checkStoredAttention reads back every
 // format's.
 void checkLatentWrites(Test test, kv::Format format) {
@@ -563,8 +564,9 @@ void checkLatentAttention(Test test) {
   }
 }
 
-// Through the kernels as Hy4's attention runs INT8 pages: rows written
-// (hy4_cache_store), the attention over the pages gives the attention over the keys as they are, within the codes' error.
+// Through the kernels as Hy4's attention runs a format of one width for keys
+// and values: rows written (hy4_cache_store), the attention over the pages
+// gives the attention over the keys as they are, within the codes' error.
 void checkStoredAttention(Test test, kv::Format format) {
   Pages pages(test, format);
   constexpr uint32_t keys = 96, heads = 32, rows = 3;
@@ -648,7 +650,7 @@ int main(int argc, char **argv) {
       checkPackedCommit(test, pages);
       checkLatentAttention(test);
       // Every format Hy4's latent rows hold (kv::Layout::latentRows).
-      for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+      for (const kv::Format format : kv::kFormats) {
         if (!Pages::latentLayout(format).latentRows()) continue;
         checkLatentWrites(test, format);
         checkStoredAttention(test, format);

@@ -1185,6 +1185,25 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
   return result;
 }
 
+std::optional<std::string> ModelDescriptor::kvFormatRefusal(kv::Format format) const {
+  const auto holds = [this](kv::Format each) {
+    kv::Layout layout = targetKvLayout;
+    layout.format = each;
+    return layout.valid();
+  };
+  if (holds(format)) return std::nullopt;
+  std::string formats;
+  for (const kv::Format each : kv::kFormats)
+    if (holds(each)) formats += (formats.empty() ? "" : "|") + std::string(kv::formatName(each));
+  const std::string model(family());
+  // A rotated format turns each head by a Hadamard rotation of its width
+  // (SPLASH_KV_ROTATION_FITS).
+  const std::string why = kv::rotated(format) ? "'s KV heads are " + std::to_string(targetKvLayout.headDimension) +
+                                                    " wide, and a rotated format needs a power of two of at least 32"
+                                              : "'s KV layout cannot hold this format";
+  return "--kv-format " + std::string(kv::formatName(format)) + ": " + model + why + "; " + model + " takes " + formats;
+}
+
 bool ModelDescriptor::valid() const noexcept {
   if (name.empty() || targetSource == TargetSource{} || visionSource == VisionSource{} ||
       !capabilities.vocabularySize ||
