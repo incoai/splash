@@ -1478,6 +1478,92 @@ void engramGatherE4m3Test(MetalBackend &backend) {
   check(mismatches == 0, "Engram E4M3+E8M0 gather: all finite (scale, code) pairs bit-exact against ds4_engram.c");
 }
 
+// 功能：校验双阶段 CommandGraph::host(..., beside, writes) 异步重叠暂存两张 Engram 表（模拟第 1 层与第 14 层）
+//      在 Metal 真实执行与 Awake 自旋调度下无缓存行冲突，且输出与同步单次暂存完全位级一致。
+// 参数：backend 已初始化的 Metal 后端。
+// 返回值：无（通过 check() 汇报结果）。
+void engramOverlapTest(MetalBackend &backend) {
+  constexpr uint32_t kDim = 256, kRowBytes = 264, kPerTable = 64, kTables = 2;
+  constexpr uint32_t kTotalTableRows = 1024;
+  std::mt19937 rng(20261204);
+  std::vector<uint8_t> disk(size_t(kTotalTableRows) * kRowBytes);
+  for (uint8_t &b : disk) b = static_cast<uint8_t>(rng() & 0x7Eu);
+  std::vector<uint32_t> ids(size_t(kTables) * kPerTable);
+  for (uint32_t i = 0; i < kPerTable; ++i) {
+    ids[i] = (i * 7u) % 512u;
+    ids[kPerTable + i] = 512u + ((i * 11u) % 512u);
+  }
+  const auto stageCpu = [&](std::span<const uint32_t> reqIds, uint8_t *staging, uint32_t *slots) {
+    for (size_t i = 0; i < reqIds.size(); ++i) {
+      std::memcpy(staging + i * kRowBytes, disk.data() + size_t(reqIds[i]) * kRowBytes, kRowBytes);
+      slots[i] = static_cast<uint32_t>(i);
+    }
+  };
+  MetalBuffer idsBuf = upload(backend, ids);
+  MetalBuffer slotsSync = scratch(backend, ids.size() * sizeof(uint32_t));
+  MetalBuffer stagingSync = scratch(backend, ids.size() * kRowBytes);
+  MetalBuffer outSync0 = scratch(backend, uint64_t{kPerTable} * kDim * sizeof(uint16_t));
+  MetalBuffer outSync1 = scratch(backend, uint64_t{kPerTable} * kDim * sizeof(uint16_t));
+  {
+    CommandGraph syncGraph;
+    syncGraph.host(
+        [&] {
+          stageCpu({static_cast<const uint32_t *>(idsBuf.contents()), ids.size()},
+                   static_cast<uint8_t *>(stagingSync.contents()), static_cast<uint32_t *>(slotsSync.contents()));
+        },
+        {}, splash::metal::HostStepGpu::Awake);
+    ops::Engram::addGatherE4m3(syncGraph, backend.view(slotsSync, 0, kPerTable * sizeof(uint32_t)), stagingSync,
+                               outSync0, kPerTable, kDim, kRowBytes);
+    ops::Engram::addGatherE4m3(syncGraph, backend.view(slotsSync, kPerTable * sizeof(uint32_t), kPerTable * sizeof(uint32_t)),
+                               stagingSync, outSync1, kPerTable, kDim, kRowBytes);
+    run(backend, syncGraph);
+  }
+  MetalBuffer slotsOv = scratch(backend, ids.size() * sizeof(uint32_t));
+  MetalBuffer stagingOv = scratch(backend, ids.size() * kRowBytes);
+  MetalBuffer outOv0 = scratch(backend, uint64_t{kPerTable} * kDim * sizeof(uint16_t));
+  MetalBuffer outOv1 = scratch(backend, uint64_t{kPerTable} * kDim * sizeof(uint16_t));
+  std::vector<uint16_t> dummyHidden(kHidden, bf16(0.5f));
+  MetalBuffer hiddenBuf = upload(backend, dummyHidden);
+  MetalBuffer streamsBuf = scratch(backend, uint64_t{kWidth} * sizeof(float));
+  {
+    CommandGraph ovGraph;
+    // 前置轻量派发模拟 addLaneRows + engram_hash，在 CB0 完成后触发主机步 0。
+    ops::ManifoldHyperConnection::addInit(ovGraph, hiddenBuf, streamsBuf, kShape, 1);
+    const std::vector<MetalBuffer> writes{slotsOv, stagingOv};
+    ovGraph.host(
+        [&] {
+          stageCpu({static_cast<const uint32_t *>(idsBuf.contents()), kPerTable},
+                   static_cast<uint8_t *>(stagingOv.contents()), static_cast<uint32_t *>(slotsOv.contents()));
+        },
+        {}, splash::metal::HostStepGpu::Awake, {},
+        [&] { ops::ManifoldHyperConnection::addInit(ovGraph, hiddenBuf, streamsBuf, kShape, 1); }, writes);
+    ops::Engram::addGatherE4m3(ovGraph, backend.view(slotsOv, 0, kPerTable * sizeof(uint32_t)), stagingOv, outOv0,
+                               kPerTable, kDim, kRowBytes);
+    ovGraph.host(
+        [&] {
+          stageCpu({static_cast<const uint32_t *>(idsBuf.contents()) + kPerTable, kPerTable},
+                   static_cast<uint8_t *>(stagingOv.contents()),
+                   static_cast<uint32_t *>(slotsOv.contents()) + kPerTable);
+        },
+        {}, splash::metal::HostStepGpu::Awake, {},
+        [&] {
+          for (uint32_t layer = 0; layer < 4; ++layer)
+            ops::ManifoldHyperConnection::addInit(ovGraph, hiddenBuf, streamsBuf, kShape, 1);
+        },
+        writes);
+    ops::Engram::addGatherE4m3(ovGraph,
+                               backend.view(slotsOv, kPerTable * sizeof(uint32_t), kPerTable * sizeof(uint32_t)),
+                               stagingOv, outOv1, kPerTable, kDim, kRowBytes);
+    run(backend, ovGraph);
+  }
+  const auto sync0 = download<uint16_t>(outSync0, size_t(kPerTable) * kDim);
+  const auto sync1 = download<uint16_t>(outSync1, size_t(kPerTable) * kDim);
+  const auto ov0 = download<uint16_t>(outOv0, size_t(kPerTable) * kDim);
+  const auto ov1 = download<uint16_t>(outOv1, size_t(kPerTable) * kDim);
+  check(sync0 == ov0 && sync1 == ov1,
+        "Engram two-stage overlapped host/beside staging: table 0 and table 1 gather bitwise identical to sync");
+}
+
 void engramGateTest(MetalBackend &backend, uint32_t rows) {
   std::mt19937 rng(53 + rows);
   std::vector<float> streams(size_t(rows) * kWidth);
@@ -1739,6 +1825,7 @@ int main(int argc, const char *argv[]) {
       candidateTest(backend, 65'793, 65'793, 8, 2048, 1, piece, 256);
       engramHashTest();
       engramGatherE4m3Test(backend);
+      engramOverlapTest(backend);
       for (uint32_t rows : {1u, 5u}) engramGateTest(backend, rows);
       // DeepSeek-V4.1-Flash's rotations, at positions up to past a million.
       const std::vector<uint32_t> positions{0, 1, 127, 65535, 65536, 1'048'575};

@@ -50,6 +50,16 @@ bool deepSeek41CedEnabled() noexcept {
   return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
 }
 
+// 功能：检查是否启用 DeepSeek-V4.1 解码 Engram 双阶段异步重叠暂存（默认开启，设 SPLASH_DS41_ENGRAM_OVERLAP=0/off/false 可关闭对照）。
+// 参数：无。
+// 返回值：启用返回 true，关闭返回 false。
+bool deepSeek41EngramOverlapEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_ENGRAM_OVERLAP");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
+}
+
 // 单分块的 CED 解码层执行裁剪计划（第 20..39 层）。
 struct CedPlan final {
   bool skipDecoder = false;  // true 表示本分块在第 20 层完成全局压缩 KV 写入后完全跳过第 20..39 层
@@ -989,6 +999,9 @@ void DeepSeek41Target::prepareVerifyLane(uint32_t lane, uint64_t position, const
   preparedPositions_[lane] = position;
 }
 
+// 功能：构造 DeepSeek-V4.1 解码校验步的道内行布局与全表 Engram 哈希行号（实际 SSD 暂存延后至 addDecode 与前序层计算异步重叠）。
+// 参数：graph 计算图；input 校验步输入（token、树行与道布局）。
+// 返回值：无。
 void DeepSeek41Target::addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const {
   const ops::StepRows &step = input.step;
   ops::requireStepRows(step);
@@ -1017,22 +1030,12 @@ void DeepSeek41Target::addVerifyInput(metal::CommandGraph &graph, const QwenVeri
   for (uint32_t table = 0; table < engramLayers; ++table) params.first_rows[table] = weights_.engramFirstRows[table];
   ops::Engram::addHash(graph, s.tokens, s.prior, weights_.engramTokenMap, weights_.engramMultipliers,
                        weights_.engramPrimes, weights_.engramOffsets, s.engramIds, params);
-  // A decode step stages a few rows a lane, most of them cached, so its
-  // host step is short and keeps the GPU awake (Qwen4Steps::addVerifyInput).
-  const uint64_t count = uint64_t{engramLayers} * rows * (d_.engramNgram - 1) * d_.engramHeads;
-  graph.host(
-      [store = weights_.streamedTable, ids = s.engramIds, slots = s.engramSlots, staging = s.engramStaging, count] {
-        const uint64_t rowBytes = store->table().rowBytes;
-        store->stage({contents<const uint32_t>(ids), count}, {contents<uint8_t>(staging), count * rowBytes},
-                     {contents<uint32_t>(slots), count}, SparseRowUse::Decode, false);
-      },
-      {}, metal::HostStepGpu::Awake);
 }
 
-// A decode step's rows, in the target's layout (addVerifyInput), from the
-// embedding of their tokens through every layer, as a prompt chunk's, each
-// lane's rows past its count attending nothing and routing no expert; the
-// final norm's rows go back to the packed layout, which the head reads.
+// 功能：编码 DeepSeek-V4.1 解码步全层前向计算；在专家常驻且未关闭开关时，利用 CommandGraph::host 的 beside 通道将每张
+//      Engram 表的 CPU/SSD 暂存与前序层 GPU 计算重叠（第 1 层表与 Embedding+mHC+第 0 层重叠，第 14 层表与第 1..13 层完全重叠）。
+// 参数：graph 计算图；chunk 解码步分块描述；kv KV 页存储。
+// 返回值：解码步末层归一化隐状态缓冲列表。
 std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph &graph,
                                                             const QwenTargetPrefillChunk &chunk,
                                                             const kv::PageStorage &kv) const {
@@ -1046,6 +1049,8 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
   const Scratch &s = *verify_;
   const uint32_t lanes = step.lanes, stride = deepSeek41LaneStride(step), rows = lanes * stride;
   const uint32_t engramLayers = static_cast<uint32_t>(std::popcount(d_.engramLayers));
+  const uint32_t perToken = (d_.engramNgram - 1) * d_.engramHeads;
+  const uint64_t perTable = uint64_t{rows} * perToken;
   std::vector<Rows> sequences;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     const QwenTargetPrefillSequence &sequence = chunk.sequences[lane];
@@ -1074,12 +1079,8 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
                             .laneRows = s.laneLayout};
   const ops::LinearScratch &linear = chunk.buffers.linearScratch;
   const metal::MetalBuffer hidden = chunk.buffers.hidden[1];
-  addEmbedding(graph, s.tokens, hidden, rows);
-  ops::ManifoldHyperConnection::addInit(graph, hidden, s.streams, mhc_, rows);
-  for (uint32_t index = 0; index < layout.layers; ++index) {
+  const auto encodeLayerBody = [&](uint32_t index) {
     const DeepSeek41LayerWeights &layer = weights_.layers[index];
-    if (layer.engram)
-      addEngram(graph, s, linear, true, index, rows, engramLayers * rows * (d_.engramNgram - 1) * d_.engramHeads);
     if (const auto slot = geometry_.captureSlot(index))
       addStreamCapture(graph, s.streams, *slot, d.capturedTargetHidden, 0, rows);
     addAttention(graph, s, linear, true, index, sequences, rows, chunk.buffers.normalized,
@@ -1096,6 +1097,72 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
     }
     ops::MoE::addRouted(graph, ffn, layer.ffn, plan);
     ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, rows);
+  };
+  std::vector<uint32_t> engramIndices;
+  engramIndices.reserve(engramLayers);
+  for (uint32_t index = 0; index < layout.layers; ++index)
+    if (weights_.layers[index].engram) engramIndices.push_back(index);
+  bool canOverlap = deepSeek41EngramOverlapEnabled() && !engramIndices.empty();
+  if (canOverlap) {
+    for (uint32_t index = 0; index < engramIndices.back(); ++index)
+      if (weights_.layers[index].ffn.stream) {
+        canOverlap = false;
+        break;
+      }
+  }
+  if (canOverlap) {
+    const auto stageTableWork = [store = weights_.streamedTable, ids = s.engramIds, slots = s.engramSlots,
+                                 staging = s.engramStaging, perTable](uint32_t table) {
+      return [store, ids, slots, staging, perTable, table] {
+        const uint64_t rowBytes = store->table().rowBytes;
+        const uint64_t offset = uint64_t{table} * perTable;
+        store->stage({contents<const uint32_t>(ids) + offset, perTable},
+                     {contents<uint8_t>(staging), perTable * rowBytes},
+                     {contents<uint32_t>(slots) + offset, perTable}, SparseRowUse::Decode, false);
+      };
+    };
+    const std::vector<metal::MetalBuffer> stageWrites{s.engramSlots, s.engramStaging};
+    graph.host(
+        stageTableWork(0), {}, metal::HostStepGpu::Awake, {},
+        [&] {
+          addEmbedding(graph, s.tokens, hidden, rows);
+          ops::ManifoldHyperConnection::addInit(graph, hidden, s.streams, mhc_, rows);
+          for (uint32_t index = 0; index < engramIndices.front(); ++index) encodeLayerBody(index);
+        },
+        stageWrites);
+    for (uint32_t table = 0; table < engramIndices.size(); ++table) {
+      const uint32_t engramLayer = engramIndices[table];
+      addEngram(graph, s, linear, true, engramLayer, rows, static_cast<uint32_t>(perTable));
+      if (table + 1 < engramIndices.size()) {
+        const uint32_t nextEngramLayer = engramIndices[table + 1];
+        graph.host(
+            stageTableWork(table + 1), {}, metal::HostStepGpu::Awake, {},
+            [&] {
+              for (uint32_t index = engramLayer; index < nextEngramLayer; ++index) encodeLayerBody(index);
+            },
+            stageWrites);
+      } else {
+        for (uint32_t index = engramLayer; index < layout.layers; ++index) encodeLayerBody(index);
+      }
+    }
+  } else {
+    if (!engramIndices.empty()) {
+      const uint64_t count = uint64_t{engramLayers} * perTable;
+      graph.host(
+          [store = weights_.streamedTable, ids = s.engramIds, slots = s.engramSlots, staging = s.engramStaging, count] {
+            const uint64_t rowBytes = store->table().rowBytes;
+            store->stage({contents<const uint32_t>(ids), count}, {contents<uint8_t>(staging), count * rowBytes},
+                         {contents<uint32_t>(slots), count}, SparseRowUse::Decode, false);
+          },
+          {}, metal::HostStepGpu::Awake);
+    }
+    addEmbedding(graph, s.tokens, hidden, rows);
+    ops::ManifoldHyperConnection::addInit(graph, hidden, s.streams, mhc_, rows);
+    for (uint32_t index = 0; index < layout.layers; ++index) {
+      if (weights_.layers[index].engram)
+        addEngram(graph, s, linear, true, index, rows, static_cast<uint32_t>(engramLayers * perTable));
+      encodeLayerBody(index);
+    }
   }
   ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.ffnMixes, weights_.finalNorm.buffer, hidden, mhc_,
                                            rows);
