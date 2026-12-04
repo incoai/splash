@@ -140,7 +140,13 @@ def read_template_file(path):
 
 # What a template that rejects one of the REASONING_EFFORTS renders instead;
 # one that rejects none renders by enable_thinking alone (render_chat_template).
-REASONING_EFFORT_ALIASES = {"high": "xhigh", "max": "xhigh", "minimal": "low"}
+# Qwen3.8's takes low, medium and xhigh; Qwen4's low, high and xhigh.
+REASONING_EFFORT_ALIASES = {
+    "medium": "high",
+    "high": "xhigh",
+    "max": "xhigh",
+    "minimal": "low",
+}
 
 
 def template_options(

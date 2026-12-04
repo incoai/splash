@@ -25,11 +25,14 @@ engine refuses with its reason; no weight file is downloaded for either. An MLX
 target's tensor shapes are checked only when the model loads; an MLX vision
 tower's weights, which must not be quantized (`VisionLoader.cpp`), once its
 files have downloaded ([Vision](#vision)) and at every load.
-`families.FAMILIES` names the draft trained for each family; repository names
-and model-card `base_model` fields play no part. Families of one model type,
-Qwen3.6-35B-A3B and Qwen3.5-122B-A10B (`qwen3_5_moe_text`, GGUF `qwen35moe`),
-are told apart by their sizes, and a fine-tune of either, such as
-Ornith-1.5-35B-A3B or Ornith-1.5-122B, is its family. A layout type
+`families.FAMILIES` names the draft trained for each family (RadixArk's
+`RadixArk/Qwen4-35B-A3B-Dflash2` for Qwen4-35B-A3B, incoai's for the others);
+repository names and model-card `base_model` fields play no part. Families of
+one model type, Qwen3.6-35B-A3B and Qwen3.5-122B-A10B (`qwen3_5_moe_text`,
+GGUF `qwen35moe`), are told apart by their sizes, and a fine-tune of either,
+such as Ornith-1.5-35B-A3B or Ornith-1.5-122B, is its family; so are
+Qwen3.8-Flash-Next and Qwen4-35B-A3B, of one architecture (GGUF `qwen4exp`;
+`qwen4_exp_text` and `qwen4_moe_text` checkpoints). A layout type
 (`Qwen3_8.hpp`, `Qwen3_6Moe.hpp`, `Qwen4Exp.hpp`, `Flint.hpp`,
 `Inkling2Loop.hpp` in `runtime/model/`) is an architecture, whose code its
 families share, and each family is a value of it in one list,
@@ -1023,7 +1026,9 @@ resolved snapshot. For GGUF, `install/gguf.py` reads the selected file's
 metadata without mapping or decoding weight tensors. Vocabulary IDs, BPE merge
 ranks, control/user-defined token types, BOS/EOS/padding IDs and template text
 come from that file; the supported profiles supply the pre-tokenization
-algorithms: `gpt2/qwen35` NFC and Qwen's split, `gpt2/flint` Flint's three
+algorithms: `gpt2/qwen35` NFC and Qwen's split, `gpt2/qwen4` Qwen's split
+without a normalizer and with `ignore_merges` (as Qwen4's tiktoken tokenizer
+and its `tokenizer-compat/tokenizer.json` encode), `gpt2/flint` Flint's three
 splits (digits in runs of up to three, runs of Han and kana, then o200k's
 pattern) without a normalizer, `gpt2/inkling2` o200k's pattern alone without a
 normalizer, its BPE taking a piece its vocabulary holds whole as that token

@@ -271,6 +271,90 @@ def split(text, size, chat_format, thinking=False, tool_calls=True):
     )
 
 
+class Qwen4ReadingTests(unittest.TestCase):
+    """Qwen4 writes Qwen3.5's tags without the blank lines between them: its
+    reasoning straight after the generation prompt's <think>, its answer
+    straight after </think>, and its calls straight after the answer and
+    one another. The Qwen format reads each turn back as its template wrote
+    it, however the output is cut into pieces."""
+
+    TEMPLATE = (
+        Path(__file__).resolve().parents[1] / "fixtures/chat_templates/qwen4.jinja"
+    ).read_text()
+
+    def output(self, message):
+        """What Qwen4's template writes of an assistant `message` after the
+        generation prompt, up to its stop token: the text a model wrote."""
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=fixtures.byte_backend({0: "hello"})
+        )
+        ask = [{"role": "user", "content": "Weather?"}]
+        prompt = tokenizer.apply_chat_template(
+            ask, chat_template=self.TEMPLATE, tokenize=False, add_generation_prompt=True
+        )
+        turn = tokenizer.apply_chat_template(
+            [*ask, message], chat_template=self.TEMPLATE, tokenize=False
+        )
+        self.assertTrue(turn.startswith(prompt))
+        return turn[len(prompt) :].removesuffix("<|im_end|>\n")
+
+    def test_reasoning_answer_and_back_to_back_calls_read_as_written(self):
+        arguments = ({"city": "Paris", "days": 3}, {})
+        message = {
+            "role": "assistant",
+            "reasoning_content": "Check two tools.",
+            "content": "Let me look.",
+            "tool_calls": [
+                {"type": "function", "function": {"name": name, "arguments": value}}
+                for name, value in zip(("weather", "time"), arguments, strict=True)
+            ],
+        }
+        text = self.output(message)
+        self.assertEqual(
+            text,
+            "Check two tools.</think>Let me look."
+            + qwen_call("weather", arguments[0])
+            + qwen_call("time", arguments[1]),
+        )
+        policy = tool_policy(SCHEMAS)
+        for size in range(1, len(text) + 1):
+            with self.subTest(size=size):
+                reasoning, answer, reasoning_open = split(
+                    text, size, QWEN, thinking=True
+                )
+                self.assertEqual(reasoning, "Check two tools.")
+                self.assertFalse(reasoning_open)
+                content, calls, _ = project(answer, policy, "x", False, size)
+                self.assertEqual(content, "Let me look.")
+                self.assertEqual(
+                    [
+                        (
+                            call["function"]["name"],
+                            json.loads(call["function"]["arguments"]),
+                        )
+                        for call in calls
+                    ],
+                    list(zip(("weather", "time"), arguments, strict=True)),
+                )
+
+    def test_an_answer_after_reasoning_keeps_its_text_and_a_call_ends_reasoning(self):
+        text = self.output(
+            {"role": "assistant", "reasoning_content": "Easy.", "content": "Sunny."}
+        )
+        self.assertEqual(text, "Easy.</think>Sunny.")
+        call = qwen_call("weather", {"city": "Oslo"})
+        for size in range(1, len(text) + len(call) + 1):
+            with self.subTest(size=size):
+                self.assertEqual(
+                    split(text, size, QWEN, thinking=True), ("Easy.", "Sunny.", False)
+                )
+                # A call the model writes without closing its reasoning ends it.
+                self.assertEqual(
+                    split("Plan." + call, size, QWEN, thinking=True)[:2],
+                    ("Plan.", call),
+                )
+
+
 class GlmArgumentReadingTests(unittest.TestCase):
     """Flint's calls read as Qwen's read: the same content and calls from the
     same calls in either layout, however the output is cut into pieces."""
