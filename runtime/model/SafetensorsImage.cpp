@@ -96,15 +96,18 @@ public:
     normWeight(name, elements, norms_ == Conversion::None ? Conversion::None : Conversion::WidenToFloat32);
   }
 
-  // The convolution taps of every channel, as stored: q and k channels, then
-  // the value channels grouped by key head. MLX stores the depthwise weight
-  // as [channels, taps, 1] and transformers as [channels, 1, taps], which
+  // The shape of a depthwise convolution's weight of `taps` taps a channel:
+  // MLX's [channels, taps, 1] or transformers' [channels, 1, taps], which
   // hold the same bytes.
+  std::vector<uint64_t> depthwise(uint64_t channels, uint64_t taps) const {
+    return names_ != ModuleNames::Transformers ? std::vector<uint64_t>{channels, taps, 1}
+                                               : std::vector<uint64_t>{channels, 1, taps};
+  }
+
+  // The GDN convolution's taps of every channel, as stored: q and k
+  // channels, then the value channels grouped by key head.
   void convolution(const std::string &name) {
-    const uint64_t channels = geometry_.convolutionDimension, taps = kGdnConvolutionTaps;
-    stored(name + ".weight", {"BF16"},
-           names_ != ModuleNames::Transformers ? std::vector<uint64_t>{channels, taps, 1}
-                                      : std::vector<uint64_t>{channels, 1, taps});
+    stored(name + ".weight", {"BF16"}, depthwise(geometry_.convolutionDimension, kGdnConvolutionTaps));
   }
 
   // The bf16 GDN time-step bias of every value head, as stored.
@@ -305,9 +308,10 @@ public:
   }
 
   // F32 values the kernels read, of a tensor's bf16 values widened (Flint's
-  // attention sinks, Qwen3.8-Flash-Next's PLE convolution [channels][taps], as
-  // MLX's [channels, taps, 1] holds it; bf16 in every checkpoint of them known:
-  // mlx-community/flint-mixed-3-4bit, Qwen3.8-Flash-Next-4bit and -OptiQ-2bit).
+  // attention sinks, the Qwen4 PLE convolution [channels][taps], as either
+  // depthwise shape holds it; bf16 in every checkpoint of them known:
+  // mlx-community/flint-mixed-3-4bit, Qwen3.8-Flash-Next-4bit and -OptiQ-2bit,
+  // RadixArk/Qwen4-35B-A3B-NVFP4).
   void floatVector(const std::string &name, std::vector<uint64_t> shape) {
     const SourceTensor &tensor = require(name, {"BF16"}, shape);
     image_.copy(rows(name, tensor, ggml::kBF16, 1, tensor.bytes), Conversion::WidenToFloat32);
@@ -867,7 +871,7 @@ template <class Walk> void layer(Walk &b, const QwenTargetDimensions &g, const s
   b.norm(ple + "norm_key", streams);
   b.norm(ple + "norm_query", streams);
   b.norm(ple + "norm_conv", streams);
-  b.floatVector(ple + "conv1d.weight", {streams, g.pleConvolutionTaps, 1});
+  b.floatVector(ple + "conv1d.weight", b.depthwise(streams, g.pleConvolutionTaps));
 }
 
 // Walks every image, each through the walker `make(name, layer, type)` makes,
