@@ -85,10 +85,12 @@ constexpr std::string_view kLargeMoeGgufConfig =
 // The descriptor inspection makes of model's assembly.
 model::ModelDescriptor inspect(const SourceModel &model) {
   const test::TemporaryDirectory root("splash-source-model");
-  std::filesystem::create_directory(root.path() / "draft");
   test::writeFile(root.path() / "model.json", model.record);
   test::writeFile(root.path() / "config.json", model.config);
-  test::writeFile(root.path() / "draft" / "config.json", model.draft);
+  if (!model.draft.empty()) {
+    std::filesystem::create_directory(root.path() / "draft");
+    test::writeFile(root.path() / "draft" / "config.json", model.draft);
+  }
   return model::inspectModelRoot(root.path());
 }
 
@@ -1302,6 +1304,100 @@ void testNextLayerMix(const std::filesystem::path &fixtures) {
           "a Qwen4-35B-A3B draft reading its last layer's next mix was accepted");
 }
 
+// A start without --kv-format stores every family's KV in INT8, as 1.7.2
+// does, but Hy4-flash's, in BF16 (QwenHybridLayout::defaultKvFormat): the
+// Qwen families, Flint and Inkling-2-Mini here, Hy4's in testHy4.
+void testDefaultKvFormats(const std::filesystem::path &fixtures) {
+  const auto gguf = [&](std::string_view family) {
+    return inspect(mlxModel(fixtures, family).with(&SourceModel::record, R"("mlx-affine")", R"("gguf")"));
+  };
+  for (const char *family : {"qwen3.8-27b", "qwen3.6-35b-a3b"})
+    require(inspect(mlxModel(fixtures, family)).defaultKvFormat() == kv::Format::Int8,
+            std::string(family) + " does not default to INT8 KV");
+  require(gguf("qwen3.8-flash-next").defaultKvFormat() == kv::Format::Int8,
+          "Qwen3.8-Flash-Next does not default to INT8 KV");
+  require(gguf("flint").defaultKvFormat() == kv::Format::Int8, "Flint does not default to INT8 KV");
+  const SourceModel inkling{
+      R"({"version":1,"model":"community/fine-tune","target_format":"gguf","vision_format":"none"})",
+      text(fixtures / "inkling-2-mini" / "config.json"), text(fixtures / "inkling-2-mini" / "draft" / "config.json")};
+  require(inspect(inkling).defaultKvFormat() == kv::Format::Int8, "Inkling-2-Mini does not default to INT8 KV");
+}
+
+void testHy4(const std::filesystem::path &fixtures) {
+  SourceModel source{
+      R"({"version":1,"model":"AngelSlim/Hy4-flash-GGUF:IQ2_AH","target_format":"gguf","vision_format":"none"})",
+      text(fixtures / "hy4-flash" / "config.json"), {}};
+  const model::ModelDescriptor descriptor = inspect(source);
+  const auto &layout = std::get<model::Hy4Layout>(descriptor.target);
+  kv::Layout int8Kv = descriptor.targetKvLayout;
+  int8Kv.format = kv::Format::Int8;
+  kv::Layout bf16Kv = descriptor.targetKvLayout;
+  bf16Kv.format = kv::Format::BFloat16;
+  require(descriptor.family() == "Hy4-flash" && !descriptor.draft.present() && !descriptor.hasVision() &&
+              layout.latentFamily() && layout.layers == 42 &&
+              layout.leadingDenseLayers == 1 && layout.hy4.nextnLayers == 1 &&
+              layout.hy4.attentionHeads[1] == 32 && layout.hy4.attentionHeads[2] == 64 &&
+              std::popcount(layout.slidingLayers) == 30 && std::popcount(layout.hy4.indexerLayers) == 12 &&
+              std::popcount(layout.hy4.engramLayers) == 4 && layout.hy4.expertLatentSize == 1536 &&
+              descriptor.stateLayout.target.auxiliaryBytes == (30 * 512 * 576 + 12 * 3 * 2 * 128) * sizeof(uint16_t) &&
+              layout.stopTokens.tokens().size() == 1 && layout.stopTokens.tokens().front() == 120025 &&
+              int8Kv.latentRows() && int8Kv.valid() && bf16Kv.valid() && !bf16Kv.latentRows() &&
+              descriptor.defaultKvFormat() == kv::Format::BFloat16 &&
+              descriptor.targetKvLayout.sharedKeyValue && descriptor.targetKvLayout.attentionLayers == 12 &&
+              descriptor.targetKvLayout.indexDimension == 128 && !descriptor.targetKvLayout.spillable() &&
+              descriptor.capabilities.maximumContextTokens == 1048576,
+          "Hy4 config did not describe the latent trunk");
+  SourceModel drafted = source;
+  drafted.draft = "{}";
+  refuses(drafted, "not a DFlash2 draft", "Hy4 accepted a DFlash2 draft");
+  // The installer records the embedded MTP block as the draft hy4-mtp, and
+  // installs a DFly2 GGUF (--draft-model) as draft/hy4-dfly.gguf, which
+  // drafts beside it, or alone on a GGUF without the block.
+  const auto drafts = [&](bool dfly, const std::string &config) {
+    const test::TemporaryDirectory root("splash-hy4-draft");
+    std::string record = source.record;
+    record.insert(record.size() - 1, dfly ? R"(,"sources":{"draft":{"repo":"/drafts/hy4-dfly.gguf","revision":null}})"
+                                          : R"(,"sources":{"draft":{"repo":"hy4-mtp","revision":null}})");
+    test::writeFile(root.path() / "model.json", record);
+    test::writeFile(root.path() / "config.json", config);
+    if (dfly) {
+      std::filesystem::create_directory(root.path() / "draft");
+      test::writeFile(root.path() / "draft" / "hy4-dfly.gguf", "GGUF");
+    }
+    return model::inspectModelRoot(root.path());
+  };
+  for (const bool dfly : {false, true}) {
+    const model::ModelDescriptor drafting = drafts(dfly, source.config);
+    const auto &hy4 = std::get<model::Hy4Layout>(drafting.target).hy4;
+    require(drafting.draft.present() && drafting.draft.kind == model::DraftKind::Mtp && hy4.mtpEnabled &&
+                hy4.dflyEnabled == dfly && drafting.draft.blockSize == (dfly ? 8u : 4u),
+            dfly ? "Hy4 did not draft with DFly2 from draft/hy4-dfly.gguf" : "Hy4 did not draft with its MTP block");
+  }
+  // A GGUF without the MTP block (AtomicChat's): DFly2 drafts alone, its
+  // states keeping the trunk's last hidden row and no MTP layer's keys; an
+  // MTP draft is refused.
+  const std::string noBlock =
+      source.with(&SourceModel::config, "\"nextn_predict_layers\": 1", "\"nextn_predict_layers\": 0").config;
+  {
+    const model::ModelDescriptor alone = drafts(true, noBlock);
+    const auto &hy4 = std::get<model::Hy4Layout>(alone.target).hy4;
+    require(alone.draft.present() && alone.draft.kind == model::DraftKind::Mtp && !hy4.mtpEnabled &&
+                hy4.dflyEnabled && alone.draft.blockSize == 8 && alone.targetKvLayout.attentionLayers == 12 &&
+                alone.stateLayout.target.auxiliaryBytes ==
+                    (30 * 512 * 576 + 12 * 3 * 2 * 128 + 3072) * sizeof(uint16_t),
+            "Hy4 without an MTP block did not draft with DFly2 alone");
+  }
+  bool refused = false;
+  try {
+    (void)drafts(false, noBlock);
+  } catch (const std::invalid_argument &) {
+    refused = true;
+  }
+  require(refused, "Hy4 without an MTP block accepted the MTP draft");
+  refuses(source.with(&SourceModel::config, "\"eos_token_id\": 120025", "\"eos_token_id\": 120008"),
+          "eos_token_id", "Hy4 accepted an incorrect EOS");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
@@ -1317,8 +1413,11 @@ int main(int argc, char **argv) {
     testInkling2(argv[1]);
     testNextLayerMix(argv[1]);
     testDraftHeads(argv[1]);
+    testDefaultKvFormats(argv[1]);
+    testHy4(argv[1]);
     std::cout << "model configuration: every family, sources, one rule per value, quantization, vision, pruned "
-                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, draft heads PASS\n";
+                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, draft heads, "
+                 "Hy4 PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

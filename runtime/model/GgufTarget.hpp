@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -54,10 +55,21 @@ public:
                    const std::vector<std::filesystem::path> &paths, const GgufTargetPlan &plan,
                    SparseRowStoreOptions table = {}, ExpertStoreOptions experts = {},
                    gguf::Float16Weights weights = gguf::Float16Weights::Published);
+  // The images `plan` makes of the GGUF at `paths` instead (Hy4's MTP block's
+  // or DFly2 draft's, gguf::planHy4MtpImages): each of `layers` layers' image,
+  // then the head's and the embedding's, every routed expert loading with its
+  // layer, each a component of `directory` of the model.
+  GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
+                   const std::vector<std::filesystem::path> &paths,
+                   const std::function<std::vector<gguf::Image>(const GgufFile &, gguf::PlanOptions)> &plan,
+                   uint32_t layers, gguf::Float16Weights weights, std::string directory);
 
   // The streamed table, its store reading the open file the metadata was
   // parsed from; none when the table loads.
   [[nodiscard]] std::optional<StreamedTable> streamTable() const;
+  // The table store's options, whose memory Hy4's Engram table in its own
+  // file streams through (Hy4.cpp).
+  using TargetImages::tableOptions;
   // The GGUF's header, for what a family reads beside its images (Flash-Next's
   // PLE hash).
   [[nodiscard]] const GgufFile &file() const noexcept { return planned_->source.file(); }
@@ -74,7 +86,7 @@ private:
   };
   GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<Planned> planned,
                    const GgufTargetPlan &plan, SparseRowStoreOptions table, ExpertStoreOptions experts,
-                   gguf::Float16Weights weights);
+                   gguf::Float16Weights weights, std::string directory = "target/");
 
   std::shared_ptr<Planned> planned_;
 };

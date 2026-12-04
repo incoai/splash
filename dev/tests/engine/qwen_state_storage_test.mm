@@ -1150,6 +1150,35 @@ void testAccountingAcrossCapturesAndRestores(metal::MetalBackend &backend) {
   }
 }
 
+void draftlessWindowPoolTest(metal::MetalBackend &backend) {
+  constexpr model::CompositeStateLayout layout{.target = {.auxiliaryBytes = 4096}};
+  uint32_t admissions = 0;
+  const auto admit = [&](uint64_t bytes, const std::function<void()> &allocate) {
+    require(bytes != 0, "empty draft buffers took a Metal admission");
+    ++admissions;
+    allocate();
+    return metal::AllocationResult{};
+  };
+  model::QwenStateStorage storage(backend, admit, layout, {});
+  require(bool(storage.tryActivateLane(0, 1)) && bool(storage.tryActivateLane(1, 2)),
+          "draftless lanes could not start");
+  storage.clearForColdStart(0);
+  word(storage.current(0).auxiliary) = 0x41d35721;
+  storage.updateLengths(0, published(32));
+  storage.releaseLane(1, 2);
+  auto snapshot = storage.snapshot(0);
+  require(snapshot && storage.idleCells() == 2 && storage.idleWindows() == 0,
+          "snapshot did not take the last pooled empty window");
+  const uint32_t beforeRestore = admissions;
+  require(bool(storage.tryActivateLane(1, 3)) && admissions == beforeRestore,
+          "draftless lane could not reuse its cells without an admission");
+  bool restored = false;
+  auto operation = storage.beginRestore(1, *snapshot, true, {}, [&] { restored = true; });
+  require(!operation && restored && !storage.window(1) &&
+              word(storage.current(1).auxiliary) == 0x41d35721,
+          "draftless prefix restore lost its auxiliary state");
+}
+
 void run(const std::string &metallib) {
   using model::QwenCompositeState;
   using model::QwenLogicalLengths;
@@ -1157,6 +1186,7 @@ void run(const std::string &metallib) {
 
   testLayoutFormulas();
   metal::MetalBackend backend(metallib);
+  draftlessWindowPoolTest(backend);
   testOffloadAllocationFailure(backend);
   testDiskRestore(backend);
   testExactCachedStatesRestoreEveryByte(backend);

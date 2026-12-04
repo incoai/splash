@@ -1087,42 +1087,22 @@ inline void simd_best_head(float value, uint token, thread float &best,
   best_token = simd_min(value == best ? token : 0xffffffffu);
 }
 
-// One of a proposal row's `shards` shards (SelectorBatchParams). Threads
-// stream their share of the shard in 16-byte vectors and keep the chunk in
-// registers. Each simdgroup then finds the 16th largest of its threads'
-// maxima by rank, 32 shuffles a thread and no barrier: at least sixteen of
-// the shard's tokens are that large, so nothing below it, nor below the
-// largest such bound of an earlier chunk, can be in the shard's top-16, and
-// the exact sorted insert only runs for the few survivors. The group then
-// pops its best sixteen in rank order. The (value desc, id asc) order is
-// total, so the partial is the same set in the same order whatever the
-// thread partition; it ranks the row's columns and writes their tokens
-// (SelectorBatchParams), whose order is theirs.
-kernel void draft_select_top16_sharded(
-    device const float *logits [[buffer(0)]],
-    device uint *partial_ids [[buffer(1)]],
-    device float *partial_values [[buffer(2)]],
-    constant SelectorBatchParams &params [[buffer(3)]],
-    uint group [[threadgroup_position_in_grid]],
-    uint thread_index [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS;
-  constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
+// The sixteen largest of a row's tokens [begin, end), the row's first at
+// row_start of `logits`, in (value desc, id asc) order: thread `rank` below
+// sixteen takes the rank-th, the empty sentinel (-inf, ~0u) past the tokens
+// (a threadgroup of 256 threads). Threads stream their share in 16-byte
+// vectors and keep the chunk in registers. Each simdgroup then finds the 16th
+// largest of its threads' maxima by rank, 32 shuffles a thread and no
+// barrier: at least sixteen of the tokens are that large, so nothing below
+// it, nor below the largest such bound of an earlier chunk, can be among the
+// sixteen, and the exact sorted insert only runs for the few survivors. The
+// group then pops its best sixteen in rank order. The order is total, so the
+// list is the same whatever the thread partition.
+inline void top16_shard(device const float *logits, ulong row_start, uint begin, uint end, uint thread_index,
+                        uint lane, uint simd_group, threadgroup float (&round_values)[2][8],
+                        threadgroup uint (&round_ids)[2][8], thread float &rank_value, thread uint &rank_id) {
   constexpr uint K = SPLASH_DRAFT_CANDIDATES;
   constexpr uint VectorTokens = 4, ChunkVectors = 16;
-  // The row's token columns, the first `columns` of its `stride`: a padded
-  // head's columns past them are never read.
-  const uint vocabulary = params.columns;
-  const uint shards = params.shards;
-  uint batch = group / (Positions * shards);
-  uint local = group % (Positions * shards);
-  uint position = local / shards;
-  uint shard = local % shards;
-  ulong row_start = (ulong(batch) * Rows + position + 1) * params.stride;
-  uint shard_tokens = (vocabulary + shards - 1) / shards;
-  uint begin = min(shard * shard_tokens, vocabulary);
-  uint end = min(begin + shard_tokens, vocabulary);
   // Vector loads require 16-byte alignment. Handle the shard's unaligned head
   // and tail with scalar inserts; the logits binding must also be aligned.
   uint head = uint((VectorTokens - (row_start + begin) % VectorTokens) %
@@ -1191,8 +1171,8 @@ kernel void draft_select_top16_sharded(
 
   // Sixteen rounds pop the group-wide best head; the simdgroup bests
   // alternate between two slots so one barrier per round suffices.
-  threadgroup float round_values[2][8];
-  threadgroup uint round_ids[2][8];
+  rank_value = -INFINITY;
+  rank_id = 0xffffffffu;
   for (uint rank = 0; rank < K; ++rank) {
     float head_value = values[0];
     uint head_id = ids[0];
@@ -1216,14 +1196,52 @@ kernel void draft_select_top16_sharded(
       }
     }
     if (thread_index == rank) {
-      // The empty sentinel stays one.
-      partial_ids[group * K + rank] = best_id < params.leading || best_id == 0xffffffffu
-                                          ? best_id
-                                          : best_id - params.leading + params.trailing;
-      partial_values[group * K + rank] = best;
+      rank_value = best;
+      rank_id = best_id;
     }
     if (head_value == best && head_id == best_id)
       top_pop<K>(values, ids);
+  }
+}
+
+// One of a proposal row's `shards` shards (SelectorBatchParams), its sixteen
+// largest (top16_shard), which rank the row's columns and write their tokens
+// (SelectorBatchParams), whose order is theirs.
+kernel void draft_select_top16_sharded(
+    device const float *logits [[buffer(0)]],
+    device uint *partial_ids [[buffer(1)]],
+    device float *partial_values [[buffer(2)]],
+    constant SelectorBatchParams &params [[buffer(3)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS;
+  constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
+  constexpr uint K = SPLASH_DRAFT_CANDIDATES;
+  // The row's token columns, the first `columns` of its `stride`: a padded
+  // head's columns past them are never read.
+  const uint vocabulary = params.columns;
+  const uint shards = params.shards;
+  uint batch = group / (Positions * shards);
+  uint local = group % (Positions * shards);
+  uint position = local / shards;
+  uint shard = local % shards;
+  ulong row_start = (ulong(batch) * Rows + position + 1) * params.stride;
+  uint shard_tokens = (vocabulary + shards - 1) / shards;
+  uint begin = min(shard * shard_tokens, vocabulary);
+  uint end = min(begin + shard_tokens, vocabulary);
+  threadgroup float round_values[2][8];
+  threadgroup uint round_ids[2][8];
+  float best;
+  uint best_id;
+  top16_shard(logits, row_start, begin, end, thread_index, lane, simd_group, round_values, round_ids, best, best_id);
+  if (thread_index < K) {
+    // The empty sentinel stays one.
+    partial_ids[group * K + thread_index] = best_id < params.leading || best_id == 0xffffffffu
+                                                ? best_id
+                                                : best_id - params.leading + params.trailing;
+    partial_values[group * K + thread_index] = best;
   }
 }
 
@@ -2132,4 +2150,130 @@ kernel void decode_accept_tree(
   accepted_count[batch] = min(accepted, kept);
   retained[batch] = kept;
   retained_rows[batch] = nodes[path[kept - 1]].ancestors;
+}
+
+// One step of a draft's chain over the whole vocabulary (ChainDrawParams),
+// first its shards' best: a group a row's shard, SPLASH_CHAIN_DRAW_SHARDS of
+// them a row, each its sixteen largest logits in the partials (top16_shard;
+// ids, and logits), SPLASH_NO_TOKEN and -inf past its selectable ones.
+constant constexpr uint kChainDrawShards = SPLASH_CHAIN_DRAW_SHARDS;
+kernel void draft_chain_top16_sharded(
+    device const float *logits [[buffer(0)]],
+    device uint *partial_ids [[buffer(1)]],
+    device float *partial_values [[buffer(2)]],
+    constant ChainDrawParams &params [[buffer(3)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  const uint row = group / kChainDrawShards, shard = group % kChainDrawShards;
+  if (row >= params.rows || !((params.sampling_mask >> row) & 1u))
+    return;
+  const uint shard_tokens = (params.vocabulary + kChainDrawShards - 1) / kChainDrawShards;
+  const uint begin = min(shard * shard_tokens, params.vocabulary);
+  const uint end = min(begin + shard_tokens, params.vocabulary);
+  threadgroup float round_values[2][8];
+  threadgroup uint round_ids[2][8];
+  float value;
+  uint id;
+  top16_shard(logits, ulong(row) * params.vocabulary, begin, end, thread_index, lane, simd_group, round_values,
+              round_ids, value, id);
+  if (thread_index < kDrawCandidates) {
+    // NaN never ranks, and -inf has no probability: past the selectable
+    // logits, which rank before it, the empty sentinel.
+    const bool selectable = id != 0xffffffffu && !unselectable_logit(value);
+    const ulong at = (ulong(row) * kChainDrawShards + shard) * kDrawCandidates + thread_index;
+    partial_ids[at] = selectable ? id : SPLASH_NO_TOKEN;
+    partial_values[at] = selectable ? value : -INFINITY;
+  }
+}
+
+// Then the draw, a simdgroup a row: the shards' lists merged (top16_merge_shards),
+// so the row's candidates are its largest selectable logits in order; the
+// first thread weighs those the lane's policy keeps and draws.
+kernel void draft_chain_draw(
+    device const uint *partial_ids [[buffer(0)]],
+    device const float *partial_values [[buffer(1)]],
+    device uint *tokens [[buffer(2)]],
+    device uint *candidates [[buffer(3)]],
+    device float *next [[buffer(4)]],
+    device uchar *draws [[buffer(5)]],
+    constant ChainDrawParams &params [[buffer(6)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+  static_assert(kChainDrawShards == SPLASH_DRAFT_SAMPLING_MOST_SHARDS, "a shard a thread of one simdgroup");
+  if (row >= params.rows || !((params.sampling_mask >> row) & 1u))
+    return;
+  float merged_value;
+  uint merged_id;
+  top16_merge_shards(partial_ids, partial_values, row, kChainDrawShards, thread_index, merged_value, merged_id);
+  uint ids[kDrawCandidates];
+  float values[kDrawCandidates];
+  for (uint round = 0; round < kDrawCandidates; ++round) {
+    ids[round] = simd_shuffle(merged_id, ushort(round));
+    values[round] = simd_shuffle(merged_value, ushort(round));
+  }
+  if (thread_index != 0)
+    return;
+  uint count = 0;
+  while (count < kDrawCandidates && ids[count] < params.vocabulary)
+    ++count;
+  // The candidates' weights at the lane's temperature, the first's 1, and
+  // those its policy keeps: a prefix, as the weights descend.
+  const float temperature = params.temperature[row];
+  float weights[kDrawCandidates];
+  uint kept = 0;
+  for (uint i = 0; i < count; ++i) {
+    weights[i] = exp((values[i] - values[0]) / temperature);
+    if (kept == i && !(weights[i] < params.min_p[row]) && weights[i] > 0.0f)
+      kept = i + 1;
+  }
+  if (params.top_k[row] && params.top_k[row] < kept)
+    kept = params.top_k[row];
+  float total = 0.0f;
+  for (uint i = 0; i < kept; ++i)
+    total += weights[i];
+  if (params.top_p[row] < 1.0f) {
+    const float nucleus = params.top_p[row] * total;
+    float cumulative = 0.0f;
+    for (uint i = 0; i < kept; ++i) {
+      cumulative += weights[i];
+      if (cumulative >= nucleus) {
+        kept = i + 1;
+        break;
+      }
+    }
+    total = 0.0f;
+    for (uint i = 0; i < kept; ++i)
+      total += weights[i];
+  }
+  const uint batch = params.lane[row];
+  device uint *out_ids = candidates + (ulong(batch) * SPLASH_DRAFT_PROPOSAL_TOKENS + params.position) * kDrawCandidates;
+  const ulong at = ulong(batch) * SPLASH_TARGET_VERIFY_ROWS + params.position;
+  device float *out_q = next + at * kDrawCandidates;
+  device uchar *out_draws = draws + at * SPLASH_TREE_CHILDREN;
+  // The draw: the first candidate whose cumulative weight passes the point;
+  // rounding may leave the point unreached, the last kept one.
+  const float point = params.uniform[row] * total;
+  float cumulative = 0.0f;
+  uint drawn = kept ? kept - 1 : 0;
+  bool found = false;
+  for (uint i = 0; i < kDrawCandidates; ++i) {
+    out_ids[i] = ids[i];
+    out_q[i] = i < kept ? weights[i] / total : 0.0f;
+    if (i < kept && !found) {
+      cumulative += weights[i];
+      if (point < cumulative) {
+        drawn = i;
+        found = true;
+      }
+    }
+  }
+  for (uint child = 0; child < SPLASH_TREE_CHILDREN; ++child)
+    out_draws[child] = kNoDraw;
+  // A row with no selectable logit draws nothing: its token stays the step's.
+  if (kept) {
+    out_draws[0] = uchar(drawn);
+    tokens[row] = ids[drawn];
+  }
 }

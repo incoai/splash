@@ -839,6 +839,13 @@ void testPromptAndImageSpanRejections() {
                      IssueCode::InvalidCount);
   const RequestFrame whole = withSpan([](ImageSpan &span) { span.contentHeight = span.contentWidth = 32; });
   CHECK(test, roundTrip(whole) == whole);
+  // In Hy4-flash's tower, whose limits say so, a 2x2 grid is two tokens with
+  // the newline token after its merged row, and never one.
+  const RequestFrame newline = withSpan([](ImageSpan &span) { span.tokens = 2; });
+  ProtocolLimits hy4 = kLimits;
+  hy4.imageRowNewlines = true;
+  CHECK(test, decodeClient(peer::serialize(newline), hy4).value.has_value());
+  expectRequestIssue(test, image, IssueCode::InvalidCount, hy4);
   expectRequestIssue(test, withSpan([](ImageSpan &span) { span.offset = 3; }),
                      IssueCode::InvalidCount);
   RequestFrame overlapping = image;

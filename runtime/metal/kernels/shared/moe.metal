@@ -34,8 +34,10 @@ inline float moe_route_scale(constant MoeRouteParams &) { return 1.0f; }
 inline float moe_route_scale(constant MoeBiasedRouteParams &params) { return params.scale; }
 // Row `group`'s selection of Slots expert slots, one per thread, biased with
 // MoeBiasedRouteParams (Params). Each kernel runs it out of line, through
-// moe_route_select or moe_route_select_biased.
-template <uint Slots, MoeRouter Router, uint Shared, bool SharedGate, class Params>
+// moe_route_select or moe_route_select_biased. Floored divides a biased
+// selection's weights by max(sum, 2^-14) (Hy4-flash's router) instead of
+// sum + 1e-20; the two agree whenever the sum is at least 2^-14.
+template <uint Slots, MoeRouter Router, uint Shared, bool SharedGate, class Params, bool Floored = false>
 __attribute__((always_inline)) inline void
 moe_route_selection(device const float *scores, device const float *bias, device bfloat *input,
                     device const float *shared_gate, device uint *selected, device float *routing_weights,
@@ -132,8 +134,9 @@ moe_route_selection(device const float *scores, device const float *bias, device
       // A biased selection's ordered holds the sigmoids.
       for (uint other = 0; other < moe_route_top_k(params); ++other)
         denominator += Biased ? ordered[other] : splash_sigmoid(ordered[other]);
-      routing_weights[row_routes + rank] = (Biased ? ordered[rank] : splash_sigmoid(ordered[rank])) /
-                                           (denominator + 1e-20f) * moe_route_scale(params);
+      const float divisor = Floored ? max(denominator, 0x1p-14f) : denominator + 1e-20f;
+      routing_weights[row_routes + rank] = (Biased ? ordered[rank] : splash_sigmoid(ordered[rank])) / divisor *
+                                           moe_route_scale(params);
     }
   }
 }
@@ -150,15 +153,14 @@ inline void moe_route_select(device const float *scores, device bfloat *input,
                                                          routing_weights, params, group, thread_index, simd_lane,
                                                          simd_group, row_scores, ordered, scalar_partials);
 }
-template <uint Slots>
+template <uint Slots, bool Floored = false>
 inline void moe_route_select_biased(device const float *scores, device const float *bias, device uint *selected,
                                     device float *routing_weights, constant MoeBiasedRouteParams &p, uint row,
                                     uint thread_index, uint simd_lane, uint simd_group,
                                     threadgroup float *row_scores, threadgroup float *ordered) {
-  moe_route_selection<Slots, MoeRouter::SigmoidNormalized, 0, false>(scores, bias, nullptr, nullptr, selected,
-                                                                     routing_weights, p, row, thread_index,
-                                                                     simd_lane, simd_group, row_scores, ordered,
-                                                                     nullptr);
+  moe_route_selection<Slots, MoeRouter::SigmoidNormalized, 0, false, MoeBiasedRouteParams, Floored>(
+      scores, bias, nullptr, nullptr, selected, routing_weights, p, row, thread_index, simd_lane, simd_group,
+      row_scores, ordered, nullptr);
 }
 
 // The router's fp32 scores (kernels/shared/gguf_float.metal) in rows of
@@ -224,6 +226,24 @@ kernel void moe_route_select_f32_sigmoid_biased_s0(device const float *scores [[
   threadgroup float ordered[SPLASH_MOE_EXPERT_SLOTS];
   moe_route_select_biased<SPLASH_MOE_EXPERT_SLOTS>(scores, bias, selected, routing_weights, p, group, thread_index,
                                                    simd_lane, simd_group, row_scores, ordered);
+}
+// And on SPLASH_MOE_WIDE_EXPERT_SLOTS slots, Hy4's 512 experts, with Hy4's
+// floored divisor: only a floored routing (ops::MoeShape::flooredRouting,
+// Hy4's alone) compiles to it.
+kernel void moe_route_select_f32_e512_sigmoid_biased_s0(device const float *scores [[buffer(0)]],
+                                                        device const float *bias [[buffer(1)]],
+                                                        device uint *selected [[buffer(2)]],
+                                                        device float *routing_weights [[buffer(3)]],
+                                                        constant MoeBiasedRouteParams &p [[buffer(4)]],
+                                                        uint group [[threadgroup_position_in_grid]],
+                                                        uint thread_index [[thread_index_in_threadgroup]],
+                                                        uint simd_lane [[thread_index_in_simdgroup]],
+                                                        uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float row_scores[SPLASH_MOE_WIDE_EXPERT_SLOTS];
+  threadgroup float ordered[SPLASH_MOE_WIDE_EXPERT_SLOTS];
+  moe_route_select_biased<SPLASH_MOE_WIDE_EXPERT_SLOTS, true>(scores, bias, selected, routing_weights, p, group,
+                                                              thread_index, simd_lane, simd_group, row_scores,
+                                                              ordered);
 }
 
 // Whether a verified grouping leaves routed route `route` out: its row lies
@@ -405,6 +425,32 @@ MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s2, SPLASH_MOE_EXPERT_SLOTS, 2)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s2, SPLASH_MOE_EXPERT_SLOTS, 2)
 MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s0, SPLASH_MOE_EXPERT_SLOTS, 0)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s0, SPLASH_MOE_EXPERT_SLOTS, 0)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_e512_s0, SPLASH_MOE_WIDE_EXPERT_SLOTS, 0)
+MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_e512_s0, SPLASH_MOE_WIDE_EXPERT_SLOTS, 0)
+// Hy4's selection (moe_route_select_f32_e512_sigmoid_biased_s0) and then its
+// grouping (moe_group_routes_e512_s0) of a one-row step in one threadgroup
+// (ops::MoE::addRouting): the selection's simdgroup writes the row's routes,
+// a device barrier hands them to the grouping, and each phase runs its own
+// kernel's body, so routes, weights and tiles are the two kernels' bit for bit.
+kernel void moe_route_group_f32_e512_sigmoid_biased_s0(
+    device const float *scores [[buffer(0)]], device const float *selection_bias [[buffer(1)]],
+    device uint *selected [[buffer(2)]], device float *routing_weights [[buffer(3)]],
+    device MoeTileDescriptor *tiles [[buffer(4)]], device MoeTileCount *tile_count [[buffer(5)]],
+    device uint *grouped_routes [[buffer(6)]], device uint *route_rows [[buffer(7)]],
+    device const uint *slots [[buffer(8)]], device uint *expert_slots [[buffer(9)]],
+    constant MoeRouteGroupParams &both [[buffer(10)]], uint thread_index [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint Slots = SPLASH_MOE_WIDE_EXPERT_SLOTS;
+  constant MoeGroupParams &params = both.group;
+  {
+    threadgroup float row_scores[Slots];
+    threadgroup float ordered[Slots];
+    moe_route_select_biased<Slots, true>(scores, selection_bias, selected, routing_weights, both.route, 0,
+                                         thread_index, simd_lane, simd_group, row_scores, ordered);
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  MOE_GROUP_ROUTES_BODY(Slots, 0, false, nullptr)
+}
 #undef MOE_GROUP_ROUTES_VERIFIED_ENTRY
 #undef MOE_GROUP_ROUTES_ENTRY
 #undef MOE_GROUP_ROUTES_BODY

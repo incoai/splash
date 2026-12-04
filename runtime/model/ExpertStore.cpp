@@ -46,7 +46,7 @@ constexpr unsigned kAheadReaders = 4;
 // cache, and 2.4-3.8% more time a token at one and two lanes and 5-6% more
 // at three and four lanes' steps of 32 rows; a step of more rows loads in
 // two rounds, 29% more GPU a step at 48 rows and 19% more at 64.
-constexpr uint32_t kCycleRows = 32;
+constexpr uint32_t kCycleRows = ExpertStore::cycleRows();
 // A load's rows are a long chunk when they route at least this many times as
 // many experts as a block has: routed evenly, that many routes leave about
 // e^-3, 5%, of the experts unrouted, so it routes nearly every expert.
@@ -152,7 +152,9 @@ struct Geometry final {
 };
 
 Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
-  if (!shape.valid() || streamed.blocks.empty()) throw std::invalid_argument("invalid expert store");
+  // A store holds the experts alone, whatever routes to them.
+  if (!shape.validExpertDimensions() || streamed.blocks.empty())
+    throw std::invalid_argument("invalid expert store");
   Geometry g;
   for (const gguf::StreamedExperts &experts : streamed.blocks) {
     const ExpertLayout layout = expertLayout(experts, shape);
@@ -1291,8 +1293,6 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
 
 ExpertStore::~ExpertStore() = default;
 
-uint32_t ExpertStore::cycleRows() noexcept { return kCycleRows; }
-
 void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
   Impl &impl = *impl_;
   Impl::Block &streamed = impl.blocks.at(block);
@@ -1351,7 +1351,7 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     const ops::MoeBuffers &step = *parts.front().buffers;
     routed = {step.lanes, step.laneRows};
     const Impl::Block &next = impl.blocks[block + 1];
-    ops::MoE::addRoutes(graph, step.input, next.router, next.scalarGate, next.selectionBias, impl.predictionScores,
+    ops::MoE::addRoutes(graph, step.routerInput ? step.routerInput : step.input, next.router, next.scalarGate, next.selectionBias, impl.predictionScores,
                         impl.predictionRoutes, impl.predictionWeights, rows, shape,
                         parts.front().plan->configuration().ggufRouterTile);
   }

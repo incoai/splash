@@ -31,7 +31,8 @@ struct Input {
 // (padding stays zero), written from one source tensor, from the two
 // temporal frames of a GGUF patch embedding, or, stacked, from several
 // tensors of rows / inputs rows each, one after another (Inkling's q, k and
-// v). A section without inputs is all zero (Inkling's absent biases).
+// v, Hy4's). A section without inputs is all zero (Inkling's absent biases,
+// Hy4's merger norm's).
 struct Section {
   // A Qwen tower's tensor's names in either source; of an Inkling tower's,
   // gguf alone, what its section holds (its mmproj tensor's name, or a label).
@@ -41,6 +42,10 @@ struct Section {
   uint64_t offset = 0;
   std::vector<Input> inputs{};
   bool stacked = false;
+  // Hy4's merger 2x2 conv, [output][channel][row][col], whose rows the
+  // writer reorders to (row, col, channel), as a merged token's block-major
+  // patches are.
+  bool merge2x2 = false;
   // A projection's matrix, which its tower reads as Q8_0 planes too
   // (ops::DenseWeights::quantized); and stored so, when its inputs are all
   // Q8_0, of whole 64-row plane tiles and unpadded columns of whole blocks.

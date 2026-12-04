@@ -2,6 +2,7 @@
 
 #include "Checked.hpp"
 #include "metal/abi/DenseAttention.h"
+#include "metal/abi/Normalization.h"
 #include "metal/abi/Vision.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/DenseAttention.hpp"
@@ -23,9 +24,14 @@ using metal::MetalBuffer;
 constexpr uint64_t kBf16Bytes = 2;
 constexpr uint64_t kFloatBytes = 4;
 
-// The one vision tower the kernels are specialized for; its projections'
+// The vision towers the kernels are specialized for; their projections'
 // sizes are DenseLinear's to check (requireWeights).
 constexpr VisionLayout kTower{};
+constexpr VisionLayout kHy4Tower = kHy4VisionLayout;
+static_assert(kHy4Tower.hiddenSize == kTower.hiddenSize && kHy4Tower.headDimension == kTower.headDimension,
+              "Hy4's tower shares the Qwen tower's kernels but its patchify, positions and merger norm");
+
+bool hy4(const VisionLayout &layout) noexcept { return layout.tower == VisionTower::Hy4; }
 // Queries and keys of the tower's heads as the dense attention reads them.
 constexpr uint32_t kQkDimension = splash_dense_attention_padded(kTower.headDimension);
 
@@ -57,13 +63,14 @@ std::array<uint64_t, 11> scratchLayout(const VisionLayout &layout,
 }
 
 void requireLayout(const VisionLayout &layout) {
-  // The targets share the same vision tower; only the language-space
-  // projection width varies with the text model.
+  // The targets of a tower share it; only the language-space projection
+  // width varies with the text model.
   VisionLayout tower = layout;
-  tower.outputHiddenSize = kTower.outputHiddenSize;
-  if (tower != kTower || !layout.outputHiddenSize) {
+  const VisionLayout &expected = hy4(layout) ? kHy4Tower : kTower;
+  tower.outputHiddenSize = expected.outputHiddenSize;
+  if (tower != expected || !layout.outputHiddenSize) {
     throw std::invalid_argument(
-        "vision kernels are specialized for the Qwen3.5 27-block tower");
+        "vision kernels are specialized for the Qwen3.5 and Hy4 27-block towers");
   }
 }
 
@@ -94,6 +101,8 @@ void requireWeights(const VisionWeights &model) {
   DenseLinear::requireWeights(model.mergerUpProjection, merged, merged, "vision merger up projection");
   DenseLinear::requireWeights(model.mergerDownProjection, layout.outputHiddenSize, merged,
                               "vision merger down projection");
+  if (hy4(layout))
+    requireBytes(model.newline, uint64_t{layout.outputHiddenSize} * kBf16Bytes, "vision newline embedding");
 }
 
 } // namespace
@@ -158,13 +167,14 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
   }
   const auto tokens = static_cast<uint32_t>(grid.patches());
   requireBytes(pixels, grid.pixelBytes(layout.patchSize), "image pixel");
-  requireBytes(embeddings, uint64_t{grid.mergedTokens()} * layout.outputHiddenSize * kBf16Bytes,
+  requireBytes(embeddings, uint64_t{embeddingRows(layout, grid)} * layout.outputHiddenSize * kBf16Bytes,
                "image embedding");
+  const bool hy4Tower = hy4(layout);
 
   const uint32_t padded = DenseAttention::paddedKeys(tokens);
   const uint32_t merged = grid.mergedTokens();
   const uint32_t hiddenSize = layout.hiddenSize;
-  const float epsilon = static_cast<float>(SPLASH_VISION_NORM_EPSILON);
+  const float epsilon = static_cast<float>(hy4Tower ? SPLASH_HY4_VISION_NORM_EPSILON : SPLASH_VISION_NORM_EPSILON);
   const VisionGridParams gridParams{grid.height, grid.width};
   const VisionQkvParams qkvParams{tokens, padded};
   // vision_qkv_prepare's per-head planes of every padded token: queries and
@@ -183,10 +193,10 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
   const MetalBuffer &qkv = scratch(Scratch::Qkv);
   const MetalBuffer &context = scratch(Scratch::Context);
 
-  graph.add("vision_patchify", {pixels, scratch(Scratch::Patches)}, gridParams,
+  graph.add(hy4Tower ? "hy4_vision_patchify" : "vision_patchify", {pixels, scratch(Scratch::Patches)}, gridParams,
             {tokens, 1, 1});
   // The positions start the residual stream the patch embedding adds to.
-  graph.add("vision_prepare_positions",
+  graph.add(hy4Tower ? "hy4_vision_prepare_positions" : "vision_prepare_positions",
             {model_.positionTable, hidden, scratch(Scratch::RopeCos),
              scratch(Scratch::RopeSin)},
             gridParams, {tokens, 1, 1});
@@ -214,12 +224,25 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
   }
 
   // The merger reads the normalized rows as (merged, 4608): four consecutive
-  // block-major patches form one merged token.
-  Normalization::addLayer(graph, hidden, model_.mergerNorm, normalized, hiddenSize, tokens, epsilon);
+  // block-major patches form one merged token. Hy4's merger norm is an
+  // RMSNorm, and its 2x2 stride-2 conv is this up projection, its weight in
+  // the image ordered (row, col, channel) as the patches of a merged token are.
+  if (hy4Tower) {
+    requireBytes(normalized, uint64_t{tokens} * hiddenSize * kBf16Bytes, "vision merger norm output");
+    graph.add("hy4_vision_rms_norm", {hidden, model_.mergerNorm.weight, normalized},
+              LayerNormParams{hiddenSize, epsilon}, {tokens, 1, 1});
+  } else {
+    Normalization::addLayer(graph, hidden, model_.mergerNorm, normalized, hiddenSize, tokens, epsilon);
+  }
   dense_.add(graph, model_.mergerUpProjection, layout.mergedHiddenSize, layout.mergedHiddenSize, normalized,
              qkv, merged, DenseEpilogue::GeluErf);
+  // Hy4's merged rows go through the normalized scratch, which the up
+  // projection has read, to be written between its newline rows.
   dense_.add(graph, model_.mergerDownProjection, layout.outputHiddenSize, layout.mergedHiddenSize, qkv,
-             embeddings, merged);
+             hy4Tower ? normalized : embeddings, merged);
+  if (hy4Tower)
+    graph.add("hy4_vision_newlines", {normalized, model_.newline, embeddings},
+              VisionNewlineParams{grid.width / 2, layout.outputHiddenSize}, {grid.tokens(true), 1, 1});
 }
 
 } // namespace splash::ops

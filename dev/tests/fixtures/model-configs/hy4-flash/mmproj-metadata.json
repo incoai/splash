@@ -1,0 +1,35 @@
+{
+  "general.architecture": "clip",
+  "general.type": "mmproj",
+  "general.sampling.top_k": -1,
+  "general.sampling.top_p": 1.0,
+  "general.sampling.temp": 0.8999999761581421,
+  "general.name": "Huggingface",
+  "general.size_label": "467M",
+  "general.file_type": 32,
+  "clip.has_vision_encoder": true,
+  "clip.vision.projection_dim": 3072,
+  "clip.vision.image_size": 2048,
+  "clip.vision.patch_size": 16,
+  "clip.vision.embedding_length": 1152,
+  "clip.vision.feed_forward_length": 4304,
+  "clip.vision.block_count": 27,
+  "clip.vision.attention.head_count": 16,
+  "clip.vision.image_mean": [
+    0.5,
+    0.5,
+    0.5
+  ],
+  "clip.vision.image_std": [
+    0.5,
+    0.5,
+    0.5
+  ],
+  "clip.projector_type": "hy_v4_flash",
+  "clip.use_gelu": true,
+  "clip.vision.attention.layer_norm_epsilon": 9.999999747378752e-06,
+  "clip.vision.spatial_merge_size": 2,
+  "clip.vision.image_min_pixels": 4096,
+  "clip.vision.image_max_pixels": 4194304,
+  "general.quantization_version": 2
+}

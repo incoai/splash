@@ -7,6 +7,7 @@
 
 #include "metal/abi/ExecutionGeometry.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -49,6 +50,17 @@ struct CommandLimits final {
   // whose reach is bounded saturates below it. Passes do not lower a layer's pairs, as a pass does not split a layer
   // and the GPU's wait limit binds each layer; fewer rows do. A planning bound; the runtime does not refuse it.
   uint64_t attentionPairs = std::numeric_limits<uint64_t>::max();
+  // The tiles of a pass whose operator adds Metal events for each tile, which the queue's command buffers bound
+  // (metal::kMaximumCommandBuffers): Hy4-flash's streamed experts alone set them (model::commandLimits); the
+  // defaults bound nothing.
+  uint32_t passTileRows = 1;
+  uint32_t maximumPassTiles = std::numeric_limits<uint32_t>::max();
+
+  [[nodiscard]] constexpr uint32_t layersPerPass(uint32_t rows) const noexcept {
+    const uint32_t tiles = rows ? 1 + (rows - 1) / passTileRows : 1;
+    return std::max(1u, maximumPassTiles / tiles);
+  }
+
   bool operator==(const CommandLimits &) const = default;
 };
 

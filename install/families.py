@@ -26,8 +26,8 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
+from server.chat_format import FLINT, HY4, INKLING2, QWEN, ChatFormat
+from server.images import HY4_IMAGES, INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
 
@@ -50,6 +50,9 @@ FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
+# What Hy4-flash's GGUF release states (general.sampling.temp, top_p, top_k):
+# temperature 0.9 over every token.
+HY4_SAMPLING = SamplingDefaults(temperature=0.9, top_p=1.0, top_k=0)
 
 
 @dataclass(frozen=True)
@@ -60,8 +63,10 @@ class ModelFamily:
     name: str
     # The repository of the DFlash2 draft released for the family, as its
     # release publishes it (config.json and BF16 safetensors). Installations
-    # follow its default branch as they follow the target's.
-    draft_repo: str
+    # follow its default branch as they follow the target's. None while no
+    # draft is released for the family: an installation decodes without one
+    # unless --draft-model names one.
+    draft_repo: str | None
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
     chat_format: ChatFormat
@@ -84,6 +89,18 @@ class ModelFamily:
     # conversions hold no tower, and which 1.7.2 served as text only. Another
     # family's such source asks for --language-only.
     text_fallback: bool = False
+    # Whether the family drafts from GGUFs (Hy4-flash): a DFly2 draft, the
+    # one hy4-dfly*.gguf file of a repository or a local file, beside the
+    # target's embedded MTP block or alone on a GGUF without one; or an MTP
+    # block alone, the target's own or another GGUF's. Its installations may
+    # start without a draft (--draft-model none). Every other family's start
+    # needs its DFlash2 draft (draft/).
+    gguf_drafts: bool = False
+    # The target KV format the engine gives the family's models without
+    # --kv-format (runtime/engine, the per-family default), which the app
+    # names as the option's default: int8, and bf16 for Hy4-flash, whose
+    # INT8 pages cost a little quality on long texts (docs/server.md).
+    kv_format: str = "int8"
 
 
 FAMILIES = (
@@ -124,6 +141,18 @@ FAMILIES = (
         projectors=("BF16", "F32", "F16", "Q8_0"),
         text_fallback=True,
     ),
+    # An installation decodes with the target's embedded MTP block, or with
+    # DFly2 beside it (or alone, on a GGUF without the block) when
+    # --draft-model names one.
+    ModelFamily(
+        "Hy4-flash",
+        None,
+        HY4,
+        HY4_SAMPLING,
+        image_format=HY4_IMAGES,
+        gguf_drafts=True,
+        kv_format="bf16",
+    ),
 )
 
 
@@ -147,8 +176,9 @@ def option_report(engine_facts):
     report holds the flags of the options that need a fact it lacks
     (ServeOption.needs, LAUNCHER_NEEDS), which act on none of its models,
     the context its models serve: their native window, and the most past
-    it, with YaRN; its models' default --activations; and the sampling a
-    request of them gets where it names none."""
+    it, with YaRN; its models' default --activations and the KV format they
+    take without --kv-format; and the sampling a request of them gets where
+    it names none."""
     needs = {
         option.flag: option.needs
         for option in serve_options.SERVE_OPTIONS
@@ -172,6 +202,7 @@ def option_report(engine_facts):
                 "top_p": family.sampling.top_p,
                 "top_k": family.sampling.top_k,
             },
+            "kv_format": family.kv_format,
         }
     return report
 

@@ -1476,7 +1476,9 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
     tool's arguments generated to its schema and any other's free. A
     required choice starts with a call and a named one is that call; under
     an auto choice text may come first. Parallel calls may be followed by
-    text and further calls, and a single call by whitespace only. Beside an
+    text and further calls, and a single call by whitespace only, but where
+    the template writes a turn's calls in one block (Hy4's), the block holds
+    the calls, after any text, and whitespace alone follows it. Beside an
     auto choice, a response schema admits its JSON answer instead of the
     calls."""
     syntax = chat_format.call_syntax
@@ -1523,6 +1525,18 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
     if not calls:
         # tool_choice "none": neither the text nor a JSON answer starts a call.
         body = text if response_schema is None else "answer"
+    elif syntax.calls_open:
+        # One block holds the calls, after any text (Hy4's); its tags are
+        # tokens, which text cannot spell, and whitespace alone follows it.
+        held = f"({call})+" if policy.parallel else call
+        block = f"{held} {_tags(syntax, syntax.calls_close)} WS"
+        if policy.required or response_schema is not None:
+            space = "" if thinking else "WS "
+            body = f"{space}{_tags(syntax, syntax.calls_open)} {block}"
+            if not policy.required:
+                body = f"(({body}) | answer)"
+        else:
+            body = f"{text} ({_tags(syntax, syntax.calls_open)} {block})?"
     elif policy.required or response_schema is not None:
         # A call comes first.
         body = f"{call} " + (f"({text} {call})* {text}" if policy.parallel else "WS")
@@ -1542,7 +1556,7 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
         [
             *calls,
             WHITESPACE_RULE,
-            _text_rule(syntax.call_tag, chat_format.think_close),
+            _text_rule(syntax.call_tag, chat_format.think_close, *syntax.block_tags),
         ]
     )
     side_grammars.insert(

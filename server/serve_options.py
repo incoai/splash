@@ -671,9 +671,13 @@ SERVE_OPTIONS = (
         "--kv-format",
         "memory",
         dict(
-            choices=("int8", "bf16"),
-            default="int8",
-            help="target KV cache storage (default: int8); bf16 uses more memory",
+            choices=("int8", "bf16", "rot8", "rot-k8v4", "rot-k5v4", "rot4"),
+            default=None,
+            help="target KV cache storage (default: the engine's for the "
+            "model's family, int8); bf16 uses twice the memory; rot8, "
+            "rot-k8v4, rot-k5v4 and rot4 rotate each head and store keys and "
+            "values in 8 bits, keys in 8 or 5 and values in 4, or both in 4 "
+            "(Hy4-flash: rot8 or rot4)",
         ),
         engine=EngineArgument("--kv-format"),
     ),

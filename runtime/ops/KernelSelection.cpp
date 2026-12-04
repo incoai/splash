@@ -1,5 +1,8 @@
 #include "ops/KernelSelection.hpp"
 
+#include "metal/abi/Hy4Forward.h"
+#include "metal/abi/LatentAttention.h"
+
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
@@ -542,6 +545,41 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     config.downPartitions = partitions(shape.hiddenSize / GGUF_TILE_COLUMNS);
   }
   return config;
+}
+
+PerHeadProjectionTile selectPerHeadProjection(const KernelCalibration &calibration, uint32_t rows) noexcept {
+  // The dot costs a pass over the weights per row; the tile amortizes it.
+  return rows >= calibration.hy4.perHeadMmaMinimumRows ? PerHeadProjectionTile::Mma : PerHeadProjectionTile::Dot;
+}
+
+LatentAttentionTile selectLatentAttention(const KernelCalibration &calibration, uint32_t rows,
+                                          bool matmulUnits) noexcept {
+  const Hy4KernelCalibration &hy4 = calibration.hy4;
+  const uint32_t matrixRows = matmulUnits ? hy4.latentMppFewRows : hy4.latentMatrixRows;
+  // A pair's threadgroup stages the keys its two rows share once and each
+  // row's own after them, so a decode step's rows, each with its own keys,
+  // wait for each other: through a decode step's most rows each row takes a
+  // threadgroup of its own, the same sums bit for bit.
+  //
+  // The units' values pass walks a row's keys a step at a time, and its
+  // scores pass a key tile's 36 steps over the width, each waiting on the
+  // one before: a decode step's few rows take as long as their longest list,
+  // most of the GPU idle. Each splits its rows' work into parts, summed in
+  // part order: a power of two a row, rows times parts at most the cores
+  // (the values pass's four threadgroups a part keep four a core) and the
+  // parts the scratch holds, at most LATENT_ATTENTION_MAX_SPLITS a row below
+  // latentMppMinimumRows rows, where the scores stay on the head-parallel
+  // pass, and the class's counts from them.
+  uint32_t matrixSplits = 1, scoreSplits = 1;
+  if (matmulUnits && rows >= matrixRows && rows <= kLatentUnpairedRows) {
+    const uint32_t parts = std::min(calibration.cores, LATENT_ATTENTION_MAX_PARTS);
+    const uint32_t mostSplits =
+        rows < hy4.latentMppMinimumRows ? LATENT_ATTENTION_MAX_SPLITS : hy4.latentMatrixSplits;
+    while (2 * matrixSplits <= mostSplits && 2 * matrixSplits * rows <= parts) matrixSplits *= 2;
+    while (2 * scoreSplits <= hy4.latentScoreSplits && 2 * scoreSplits * rows <= parts) scoreSplits *= 2;
+  }
+  return {rows >= matrixRows, std::max(LATENT_ATTENTION_MAX_SPLITS / std::max(rows, 1u), 1u),
+          rows > kLatentUnpairedRows, matrixSplits, scoreSplits};
 }
 
 } // namespace splash::ops

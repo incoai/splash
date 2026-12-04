@@ -1,6 +1,6 @@
 """Decode images and prepare them as patch-aligned uint8 RGB within the pixel
 budget, as the served family's vision tower takes them (ImageFormat): Qwen's
-resized into its grid, Inkling's padded to it.
+and Hy4-flash's resized into their grid, Inkling's padded to it.
 
 The engine handles normalization and vision inference. Grid geometry and a
 content digest identify image prefixes; a byte-budgeted cache reuses images
@@ -13,8 +13,9 @@ import io
 import math
 import struct
 import threading
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from .lru import LRUCache
 
@@ -68,11 +69,14 @@ class PreparedImage:
     # whole tokens; zero, the whole grid.
     content_height: int = 0
     content_width: int = 0
+    # Whether the tower ends each merged row with a newline token (Hy4's).
+    newline: bool = False
 
     @property
     def tokens(self) -> int:
-        """Merged language tokens the image occupies."""
-        return (self.grid_height // MERGE) * (self.grid_width // MERGE)
+        """Merged language tokens the image occupies, with a newline token
+        after each merged row for a tower that has them."""
+        return (self.grid_height // MERGE) * (self.grid_width // MERGE + self.newline)
 
 
 # What standard base64 decoding is lenient about (decode_base64): ASCII
@@ -121,23 +125,41 @@ def max_patches(max_pixels: int) -> int:
     return max_pixels // (PATCH * PATCH) // 4 * 4
 
 
-def smart_resize(height: int, width: int, max_pixels: int) -> tuple[int, int]:
+def round_to_factor(side: int) -> int:
+    """A side rounded to whole merge blocks as Qwen's processor rounds it:
+    half to even."""
+    return round(side / FACTOR) * FACTOR
+
+
+def round_half_up(side: int) -> int:
+    """A side rounded to whole merge blocks as llama.cpp's
+    calc_size_preserved_ratio rounds it: half up, to one block at least."""
+    return max(FACTOR, math.floor(side / FACTOR + 0.5) * FACTOR)
+
+
+def smart_resize(
+    height: int,
+    width: int,
+    max_pixels: int,
+    min_pixels: int = MIN_PIXELS,
+    rounding: Callable[[int], int] = round_to_factor,
+) -> tuple[int, int]:
     """Upstream Qwen2VL smart-resize: patch/merge-aligned sides inside the
-    pixel budget with the aspect ratio preserved as closely as possible."""
+    pixel budget, and at least min_pixels, with the aspect ratio preserved
+    as closely as possible; each side first rounded by `rounding`."""
     if height <= 0 or width <= 0:
         raise ImageError("image dimensions must be positive")
-    if not MIN_PIXELS <= max_pixels <= MAX_PIXELS:
+    if not min_pixels <= max_pixels <= MAX_PIXELS:
         raise ImageError("invalid image pixel budget")
     if max(height, width) / min(height, width) > MAX_ASPECT:
         raise ImageError(f"absolute aspect ratio must be at most {MAX_ASPECT}")
-    h_bar = round(height / FACTOR) * FACTOR
-    w_bar = round(width / FACTOR) * FACTOR
+    h_bar, w_bar = rounding(height), rounding(width)
     if h_bar * w_bar > max_pixels:
         beta = math.sqrt((height * width) / max_pixels)
         h_bar = max(FACTOR, math.floor(height / beta / FACTOR) * FACTOR)
         w_bar = max(FACTOR, math.floor(width / beta / FACTOR) * FACTOR)
-    elif h_bar * w_bar < MIN_PIXELS:
-        beta = math.sqrt(MIN_PIXELS / (height * width))
+    elif h_bar * w_bar < min_pixels:
+        beta = math.sqrt(min_pixels / (height * width))
         h_bar = math.ceil(height * beta / FACTOR) * FACTOR
         w_bar = math.ceil(width * beta / FACTOR) * FACTOR
     # Upscaling to the minimum can also overshoot a small serving cap after
@@ -174,15 +196,26 @@ def _digest(grid_height, grid_width, pixels, content=None):
     return struct.unpack_from("<QQ", digest.digest())
 
 
-def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
-    """Decode, convert to RGB, resize into the grid, and digest the pixels."""
+def prepare(
+    payload: bytes, max_pixels: int = MAX_PIXELS, image_format=None
+) -> PreparedImage:
+    """Decode, convert to RGB, resize into the grid as image_format states
+    (Qwen's by default: QWEN_IMAGES), and digest the pixels."""
     from PIL import Image
+
+    resize = image_format or QWEN_IMAGES
 
     try:
         with Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS) as decoded:
             if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
                 raise ImageError("source image exceeds the pixel limit")
-            height, width = smart_resize(decoded.height, decoded.width, max_pixels)
+            height, width = smart_resize(
+                decoded.height,
+                decoded.width,
+                max_pixels,
+                resize.min_pixels,
+                resize.rounding,
+            )
             if _upright(decoded):
                 height, width = width, height
             if decoded.has_transparency_data:
@@ -194,7 +227,8 @@ def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
             else:
                 image = decoded.convert("RGB")
             if (image.height, image.width) != (height, width):
-                image = image.resize((width, height), Image.Resampling.BICUBIC)
+                resample = Image.Resampling[resize.resample]
+                image = image.resize((width, height), resample)
             pixels = image.tobytes()
     except ImageError:
         raise
@@ -202,7 +236,9 @@ def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
         raise ImageError(UNPROCESSABLE) from error
     grid_height, grid_width = height // PATCH, width // PATCH
     digest_lo, digest_hi = _digest(grid_height, grid_width, pixels)
-    return PreparedImage(grid_height, grid_width, pixels, digest_lo, digest_hi)
+    return PreparedImage(
+        grid_height, grid_width, pixels, digest_lo, digest_hi, newline=resize.newline
+    )
 
 
 def inkling_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
@@ -323,20 +359,51 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
 @dataclass(frozen=True)
 class ImageFormat:
     """How a family's vision tower takes an image: the side of its grid's
-    patches in pixels (the engine's ImageSpan counts them), the preparation
-    of a payload within a pixel cap, and whether a checkpoint may leave its
+    patches in pixels (the engine's ImageSpan counts them), whether its
+    preparation pads an image at its own size (prepare_inkling) or resizes
+    it into the grid (prepare), and whether a checkpoint may leave its
     processor's configuration out (defaulted): Inkling2ImageProcessor's is its
     class's defaults alone, which an MLX conversion does not save, while a
-    Qwen processor's sizes are its checkpoint's."""
+    Qwen processor's sizes are its checkpoint's. A resized image has at least
+    min_pixels, its sides rounded by `rounding` and resampled by the PIL
+    filter named `resample`; a tower with newline ends each merged row with
+    a newline token. processor: the values its processor configuration must
+    state besides patch, merge, mean and std (upstream._validate_processor)."""
 
     name: str
     patch: int
-    prepare: Callable[[bytes, int], PreparedImage]
+    pads: bool = False
     defaulted: bool = False
+    min_pixels: int = MIN_PIXELS
+    rounding: Callable[[int], int] = round_to_factor
+    resample: str = "BICUBIC"
+    newline: bool = False
+    processor: Mapping[str, object] = field(default=MappingProxyType({}), hash=False)
+
+    def prepare(self, payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
+        """payload prepared within max_pixels as this format's tower takes it."""
+        if self.pads:
+            return prepare_inkling(payload, max_pixels)
+        return prepare(payload, max_pixels, self)
 
 
-QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare)
-INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
+QWEN_IMAGES = ImageFormat(
+    "qwen", PATCH, processor=MappingProxyType({"temporal_patch_size": 2})
+)
+# llama.cpp's hy_v4_flash preprocessing: Lanczos, at least 4,096 pixels (its
+# processor_config.json's min_pixels), sides rounded half up.
+HY4_IMAGES = ImageFormat(
+    "hy4",
+    PATCH,
+    min_pixels=4_096,
+    rounding=round_half_up,
+    resample="LANCZOS",
+    newline=True,
+    processor=MappingProxyType(
+        {"temporal_patch_size": 1, "min_pixels": 4_096, "max_pixels": MAX_PIXELS}
+    ),
+)
+INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, pads=True, defaulted=True)
 
 
 class PreparedImages(list):

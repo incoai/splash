@@ -75,6 +75,10 @@ public:
   static void addLayer(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                        const LayerNormWeights &weights, const metal::MetalBuffer &output, uint32_t width,
                        uint32_t rows, float epsilon, FloatOutput outputElement = FloatOutput::BFloat16);
+  // Unpacked FP32 activations and weights with a checkpoint's runtime epsilon.
+  static void addRmsWithEpsilon(metal::CommandGraph &graph, metal::MetalBuffer input, const NormWeights &weight,
+                               metal::MetalBuffer output, uint32_t width, uint32_t rows, float epsilon,
+                               FloatOutput destination, bool bfloat16Input = false);
   // Also writes the consumer's `layout` table into `scratch` when it is not
   // Plain, and throws when `scratch` cannot hold it; returns what the
   // scratch then describes.

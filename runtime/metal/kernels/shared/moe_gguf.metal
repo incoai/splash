@@ -89,6 +89,14 @@ template [[host_name("moe_expert_gguf_m64_down_s0")]] kernel MoeExpertGgufKernel
 struct MoeSiluGate {
   static float value(float up, float gate) { return up * splash_silu(gate); }
 };
+// silu(gate) * up with up clamped to [-Limit, Limit] and gate to at most
+// Limit first (Hy4's experts).
+template <uint Limit> struct ClampedSwiglu {
+  static float value(float up, float gate) {
+    const float limit = float(Limit);
+    return clamp(up, -limit, limit) * splash_silu(min(gate, limit));
+  }
+};
 // The input rows of a column tile's live rows: its grouped rows, or a narrow step's rows in place
 // (moe_expert_gguf_gate_up).
 struct MoeColumnRows {
@@ -313,3 +321,24 @@ template [[host_name("moe_expert_gguf_m8k2_gate_up_s0_softcap4_25")]] kernel Moe
     moe_expert_gguf_gate_up<8, 1, 0, SoftcappedSwiglu<4, 25>, 2>;
 template [[host_name("moe_expert_gguf_m8k2_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 2, 0, SoftcappedSwiglu<4, 25>, 2>;
+// A compiled routing's clamped SwiGLU (Hy4's), without a shared expert.
+template [[host_name("moe_expert_gguf_m8_gate_up_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 1, 0, ClampedSwiglu<10>, 1>;
+template [[host_name("moe_expert_gguf_m8_gate_up_mixed_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 2, 0, ClampedSwiglu<10>, 1>;
+template [[host_name("moe_expert_gguf_m16_gate_up_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<16, 1, 0, ClampedSwiglu<10>, 1>;
+template [[host_name("moe_expert_gguf_m16_gate_up_mixed_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<16, 2, 0, ClampedSwiglu<10>, 1>;
+template [[host_name("moe_expert_gguf_m32_gate_up_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 1, 0, ClampedSwiglu<10>, 1>;
+template [[host_name("moe_expert_gguf_m32_gate_up_mixed_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 2, 0, ClampedSwiglu<10>, 1>;
+template [[host_name("moe_expert_gguf_m64_gate_up_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<64, 1, 0, ClampedSwiglu<10>, 1>;
+template [[host_name("moe_expert_gguf_m64_gate_up_mixed_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<64, 2, 0, ClampedSwiglu<10>, 1>;
+template [[host_name("moe_expert_gguf_m8k2_gate_up_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 1, 0, ClampedSwiglu<10>, 2>;
+template [[host_name("moe_expert_gguf_m8k2_gate_up_mixed_s0_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 2, 0, ClampedSwiglu<10>, 2>;

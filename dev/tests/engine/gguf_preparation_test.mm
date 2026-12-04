@@ -1369,6 +1369,38 @@ void checkFloatSources(MetalBackend &backend, const std::filesystem::path &direc
   check(got == expected, "transformers RMSNorm weight read as the F32 1 + w");
 }
 
+// Rows of llama.cpp's NVFP4 decoded to F32 as the model loads, as the planner
+// copies Hy4-flash's hyper-connection mixes of it (Builder::decodedRows, which
+// AngelSlim's SPARK-4Bit-Fast stores so): NVFP4's native rows, read from the
+// block_nvfp4 rows, decode to the values llama.cpp reads, at one native block
+// of 256 elements and at six.
+void checkDecodedGgufNvfp4(MetalBackend &backend, const std::filesystem::path &directory) {
+  for (const uint32_t columns : {256u, 1536u}) {
+    constexpr uint32_t rows = 8;
+    SmallTarget target = smallTarget(false);
+    const std::vector<uint8_t> blocks = blockNvfp4Fixture(rows, columns, 47 + columns);
+    target.tensors.push_back({"blk.0.hc_attn_fn.weight", {columns, rows}, model::ggml::kNVFP4, blocks});
+    const auto path = directory / ("hc-nvfp4-" + std::to_string(columns) + ".gguf");
+    writeGguf(path, target.tensors, target.geometry);
+    model::WeightSource source(path);
+    const model::GgufFile gguf(source);
+    const model::GgufTensor &tensor = gguf.require("blk.0.hc_attn_fn.weight");
+    model::gguf::TensorRows read{tensor.name, QUANT_NVFP4_TYPE, tensor.offset, rows, rowBytes(NVFP4, columns), {},
+                                 &gguf.source(tensor.file)};
+    read.ggufNvfp4RowBytes = uint64_t{columns} / 64 * kBlockNvfp4Bytes;
+    model::gguf::Image plan;
+    plan.name = "hc.bin";
+    plan.bytes = plan.residentBytes = uint64_t{rows} * columns * sizeof(float);
+    plan.copies.push_back({0, read, model::gguf::Conversion::DequantizeToFloat32});
+    const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "hc-image");
+    model::writeGgufImage(backend, image, plan);
+    std::vector<float> got(size_t{rows} * columns);
+    std::memcpy(got.data(), image.contents(), plan.bytes);
+    check(got == blockNvfp4Values(blocks), "llama.cpp NVFP4 rows of width " + std::to_string(columns) +
+                                               " decode as they load to the F32 values llama.cpp reads");
+  }
+}
+
 // llama.cpp's NVFP4 (ggml type 40) prepares into NVFP4's native rows: a
 // token table of block_nvfp4 whose scales take every byte reads as llama.cpp
 // reads it (blockNvfp4Values), and projections made from reference native
@@ -2104,6 +2136,7 @@ int main(int argc, char **argv) {
     guarded("preparation of BF16 experts", [&] { checkFloatExperts(backend, directory.path()); });
     guarded("preparation of quantized alpha/beta", [&] { checkQuantizedAlphaBeta(backend, directory.path()); });
     guarded("llama.cpp NVFP4", [&] { checkGgufNvfp4(backend, directory.path()); });
+    guarded("llama.cpp NVFP4 decoded to F32", [&] { checkDecodedGgufNvfp4(backend, directory.path()); });
     guarded("the target loader", [&] { checkDenseTarget(backend, directory.path()); });
     guarded("MLX sources", [&] { checkMlxSources(backend, directory.path(), argv[3]); });
     guarded("NVFP4 and FP8 sources", [&] { checkFloatSources(backend, directory.path()); });

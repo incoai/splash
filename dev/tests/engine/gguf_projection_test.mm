@@ -47,6 +47,7 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Gguf.h"
 #include "model/SparseRowStore.hpp"
+#include "ops/Engram.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/KernelSelection.hpp"
@@ -2117,9 +2118,11 @@ void tokenGather(MetalBackend &backend) {
 // order, the table's first and last rows, and rows read or cached; and so at
 // Qwen3.8-Flash-Next's PLE rows of 160 values in the formats its GGUFs hold
 // them in, IQ4_NL (90-byte rows), Q8_0 (170-byte rows), BF16 and F16 (320-byte
-// rows).
+// rows). Engram's lookup (Hy4) gathers the staging the same way and
+// normalizes each of two heads' rows by that head's weights, as a weighted
+// RMS norm in fp64 does.
 void stagedGather(MetalBackend &backend) {
-  constexpr uint32_t kRows = 4096, kCount = 640;
+  constexpr uint32_t kRows = 4096, kCount = 640, kHeads = 2;
   // Rows read from memory, as from the table's file.
   class MemoryRows final : public model::RowReader {
   public:
@@ -2156,11 +2159,45 @@ void stagedGather(MetalBackend &backend) {
                   {static_cast<uint32_t *>(slots.view.contents()), kCount}, model::SparseRowUse::Prefill);
       CommandGraph graph;
       Embedding::add(graph, indices.view, table, resident.view, kCount);
-      Embedding::add(graph, slots.view, EmbeddingWeights(kCount, hidden, StoredRows(staging.view, f)), staged.view,
-                     kCount);
+      // The staged rows as Engram's lookup reads them: kCount / kHeads rows
+      // of kHeads table rows each, each head's row normalized by its own
+      // weights, none of them 1.
+      const auto weight = backend.allocateBuffer(uint64_t{kHeads} * hidden * sizeof(float),
+                                                   metal::BufferStorage::Shared, "Engram lookup scales");
+      float *const weights = static_cast<float *>(weight.contents());
+      for (uint32_t at = 0; at < kHeads * hidden; ++at)
+        weights[at] = (at < hidden ? 0.3f : 1.3f) + 0.05f * float(at % 7);
+      const Guarded normalized(backend, uint64_t{kCount} * hidden * sizeof(uint16_t), 0xFF);
+      Engram::addLookup(graph, slots.view, EmbeddingWeights(kCount, hidden, StoredRows(staging.view, f)),
+                         staged.view, weight, normalized.view, kCount / kHeads, kHeads);
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
       if (!staged.intact() || !resident.intact()) fail(name + " staged gather writes past its output");
-      if (resident.halves() != staged.halves()) fail(name + " staged gather differs from the table's");
+      const std::vector<uint16_t> gathered = staged.halves();
+      if (resident.halves() != gathered) fail(name + " staged gather differs from the table's");
+      if (!normalized.intact()) fail(name + " Engram lookup writes past its output");
+      // Each row's weighted RMS norm in fp64, with the kernel's epsilon
+      // (Engram::addLookupNorm), rounded once to bf16; the rows' RMS spans
+      // at least 1.1 times, so a row normalized by another's sum misses by
+      // more than the half bf16 step allowed (2^-9).
+      const std::vector<uint16_t> got = normalized.halves();
+      size_t differ = 0;
+      double least = INFINITY, most = 0;
+      for (uint32_t row = 0; row < kCount; ++row) {
+        const uint16_t *values = gathered.data() + size_t{row} * hidden;
+        double squares = 0;
+        for (uint32_t k = 0; k < hidden; ++k) squares += double(bf16ToFloat(values[k])) * bf16ToFloat(values[k]);
+        least = std::min(least, std::sqrt(squares / hidden));
+        most = std::max(most, std::sqrt(squares / hidden));
+        const double inverse = 1 / std::sqrt(squares / hidden + 0x1p-23);
+        const float *const scale = weights + size_t{row % kHeads} * hidden;
+        for (uint32_t k = 0; k < hidden; ++k) {
+          const double exact = bf16ToFloat(values[k]) * inverse * scale[k];
+          differ += !(std::fabs(bf16ToFloat(got[size_t{row} * hidden + k]) - exact) <=
+                      0.5 * splash::test::ulpBf16(float(exact)) * (1 + 1.0 / 256));
+        }
+      }
+      if (!(most >= 1.1 * least)) fail(name + " Engram lookup rows span " + std::to_string(most / least));
+      if (differ) fail(name + " Engram lookup: " + std::to_string(differ) + " values differ from their RMS norm");
     }
   };
   for (int fi = 0; fi < FMT_COUNT; ++fi) check(Fmt(fi), 512);
@@ -2171,7 +2208,7 @@ void stagedGather(MetalBackend &backend) {
   }
   section("staged gather: " + std::to_string(FMT_COUNT) +
           " formats, and IQ4_NL, Q8_0, BF16 and F16 PLE rows of 160 values, byte-equal to the table's gather of "
-          "the same rows");
+          "the same rows, and Engram's two heads' normalized rows their weighted RMS norm");
 }
 
 // Each buffer the token gathers reach, at its extent and one element short:
@@ -2238,12 +2275,19 @@ bool wants(const char *name) {
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    if (argc != 2) {
-      std::cerr << "usage: gguf-projection <production-and-test.metallib>\n";
+    const bool gatherOnly = argc == 3 && std::string_view(argv[2]) == "--engram-gather";
+    if (argc != 2 && !gatherOnly) {
+      std::cerr << "usage: gguf-projection <production-and-test.metallib> [--engram-gather]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
+      if (gatherOnly) {
+        tokenGather(backend);
+        stagedGather(backend);
+        gatherExtents(backend);
+        return failures ? 1 : 0;
+      }
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
       for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged}) {
         if (!wants(tile == LinearTile::GgufRegister ? "register" : "staged")) continue;

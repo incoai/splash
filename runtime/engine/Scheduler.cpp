@@ -501,19 +501,19 @@ uint64_t Scheduler::layerPairs(std::span<const model::PrefillLane> lanes) const 
 uint32_t Scheduler::passesFor(std::span<const model::PrefillLane> lanes, bool group) const {
   if (!group)
     return 1;
-  const uint32_t layers = config_.limits.maximumPasses;
   if (!measured_)
-    return layers;
-  const double scale = std::max({1.0, double(rowsOf(lanes)) / measured_->rows,
+    return config_.limits.maximumPasses;
+  const auto rows = static_cast<uint32_t>(rowsOf(lanes));
+  const double scale = std::max({1.0, double(rows) / measured_->rows,
                                  measured_->pairs ? double(layerPairs(lanes)) / double(measured_->pairs) : 1.0});
-  return passesOver(layers, measured_->layerMilliseconds * scale);
+  return passesOver(config_.limits.maximumPasses, measured_->layerMilliseconds * scale, rows);
 }
 
-uint32_t Scheduler::passesOver(uint32_t layers, double layerMilliseconds) const {
+uint32_t Scheduler::passesOver(uint32_t layers, double layerMilliseconds, uint32_t rows) const {
   // Passes split the layers evenly (model::passLayers): the largest holds
   // ceil(layers / passes) of them.
   const double fits = std::floor(config_.decodeGapMilliseconds / layerMilliseconds);
-  const auto fit = static_cast<uint32_t>(std::clamp(fits, 1.0, double(layers)));
+  const auto fit = static_cast<uint32_t>(std::clamp(fits, 1.0, double(std::min(layers, config_.limits.layersPerPass(rows)))));
   return (layers + fit - 1) / fit;
 }
 
@@ -523,7 +523,7 @@ BatchPlan Scheduler::nextPass(const BatchPlan &plan) const {
   const uint32_t layers = config_.limits.maximumPasses;
   BatchPlan next = followingPass(plan, layers);
   if (command_.timed && command_.attended)
-    next.passes = next.pass + passesOver(layers - next.layer, command_.layerMilliseconds);
+    next.passes = next.pass + passesOver(layers - next.layer, command_.layerMilliseconds, command_.rows);
   return next;
 }
 
