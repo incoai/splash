@@ -185,4 +185,10 @@ std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPage
          std::string(buildId) + " lanes ";
 }
 
+WeightMemory *startSenderTable(LoadedModel &model, metal::MetalBackend &backend, const ops::ExecutionPlans &operators) {
+  if (model.draft.layout.kind != DraftKind::DSpine) return nullptr;
+  model.senderTable = std::make_shared<DraftSenderTable>(backend, operators, model.draft, model.vocabularyProjection());
+  return model.senderTable.get();
+}
+
 } // namespace splash::model

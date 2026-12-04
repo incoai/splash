@@ -678,11 +678,7 @@ RuntimeResources::RuntimeResources(
       blockCache_(std::move(blockCache)), historyStream_(std::move(historyStream)),
       // The split serves from the start or once set up (finishAneFfn), until
       // the engine ends.
-      senderTable_(model_.draft.layout.kind == model::DraftKind::DSpine
-                       ? std::make_unique<model::DraftSenderTable>(*backend_, operators_, model_.draft,
-                                                                   model_.vocabularyProjection())
-                       : nullptr),
-      releasableMemory_({model_.images.get(), senderTable_.get(), model_.expertStore()},
+      releasableMemory_({model_.images.get(), model::startSenderTable(model_, *backend_, operators_), model_.expertStore()},
                         ReleasableMemory::Split{[this] { return aneFfn_ && aneFfn_->release(); },
                                                 [this] {
                                                   if (aneFfn_) aneFfn_->restore();

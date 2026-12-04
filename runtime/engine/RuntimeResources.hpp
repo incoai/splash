@@ -426,11 +426,7 @@ private:
   // A spill-capable target's readers of its spilled KV; none for another.
   std::unique_ptr<model::KvBlockCache> blockCache_;
   std::unique_ptr<model::KvHistoryStream> historyStream_;
-  // A DSpine draft's sender table, which reads model_'s images; none for
-  // another draft.
-  std::unique_ptr<model::DraftSenderTable> senderTable_;
-  // Over model_'s images, its draft's sender table and its expert store if it
-  // has them, and aneFfn_.
+  // Over model_'s images, its draft's sender table and expert store if any, and aneFfn_.
   ReleasableMemory releasableMemory_;
   AneFfnOutcome aneFfnOutcome_;
   // The start's split left to set up (aneFfnPending), and what its model
