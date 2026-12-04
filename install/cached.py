@@ -46,7 +46,7 @@ def candidates(name, files, suggested_models):
     """The model IDs repository name's cached files may install as, one for
     each GGUF target they hold whole: the first of its suggested IDs that
     selects it (upstream.select_gguf), or else its own if that does: its
-    split parts' folder (upstream.folder_targets), or its root target's name
+    folder (upstream.folder_targets), or its root target's name
     (upstream.root_targets) past the leading words of the repository's model
     name (without -GGUF), at least the first, which selects the same
     MODEL-VARIANT from the Hub's full listing. Without any, the repository
