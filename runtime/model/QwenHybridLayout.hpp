@@ -124,12 +124,19 @@ struct QwenTargetDimensions {
   // that layer writes; with draftReadsLayerInputs, the rows passed into that
   // layer, as the layer before wrote them (not a mix of them its norms read,
   // as Inkling 2's block residual makes), and at id `layers` the rows its
-  // head reads, its final norm's (dflash_config capture_final_norm). Their
-  // rows of their own tokens are the token table's rows as its first layer
-  // reads them, through the table's RMS norm with draftEmbeddingNorm
+  // head reads, its final norm's (dflash_config capture_final_norm). A
+  // hyper-connected target's drafts read at an id the mean of the streams
+  // that layer leaves; with draftReadsNextMix, the mix of those streams the
+  // next layer's mixer reads (its streams normalized, gated and averaged:
+  // what SGLang's DFLASH capture of a Qwen4 target records, at the next
+  // layer's attention input), so that they read no id of its last layer
+  // (dflash_config target_hidden_reduction next_layer_mix). Their rows of
+  // their own tokens are the token table's rows as its first layer reads
+  // them, through the table's RMS norm with draftEmbeddingNorm
   // (dflash_config embedding_normalization folded_rmsnorm).
   bool draftReadsLayerInputs = false;
   bool draftEmbeddingNorm = false;
+  bool draftReadsNextMix = false;
   QwenFfnKind ffnKind = QwenFfnKind::Dense;
   // The dense FFN's width.
   uint32_t intermediateSize = 0;
@@ -202,9 +209,10 @@ struct QwenTargetDimensions {
     return logitSoftcap != 0.0F || tokens() != vocabularySize;
   }
   // The target layer ids its drafts may read: its layers, and its head's
-  // with draftReadsLayerInputs.
+  // with draftReadsLayerInputs; with draftReadsNextMix all but its last,
+  // which no mixer follows.
   [[nodiscard]] constexpr uint32_t draftReadableLayers() const noexcept {
-    return layers + (draftReadsLayerInputs ? 1u : 0u);
+    return layers + (draftReadsLayerInputs ? 1u : 0u) - (draftReadsNextMix ? 1u : 0u);
   }
   // Whether layer `layer`'s FFN is a MoE block, and the block's index among
   // the target's (its ExpertStore block).

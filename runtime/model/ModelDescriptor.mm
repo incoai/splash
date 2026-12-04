@@ -814,9 +814,12 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   // How a target layer's output row becomes the hidden values the draft reads
   // of it, as the draft was trained (target_hidden_reduction): a
   // hyper-connected target's streams by their mean (Qwen4ExpTarget's
-  // capture), another's row as it is. A config without it states its
-  // target's.
-  const std::string_view reduction = target.hyperConnected() ? "stream_mean" : "none";
+  // capture) or, where its family's drafts read the next layer's mix
+  // (QwenTargetDimensions::draftReadsNextMix), the mix of them the next
+  // layer's mixer reads; another's row as it is. A config without it states
+  // its target's.
+  const std::string_view reduction =
+      !target.hyperConnected() ? "none" : target.draftReadsNextMix ? "next_layer_mix" : "stream_mean";
   if (stated(flash, @"target_hidden_reduction"))
     requireEqual(requireString(flash, @"target_hidden_reduction", "draft config target_hidden_reduction"),
                  reduction, "checkpoint", "draft config dflash_config target_hidden_reduction");
@@ -850,7 +853,10 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
     targetLayers.push_back(
         requireWhole(value, "draft config target_layer_ids " + std::to_string(targetLayers.size())));
     if (targetLayers.back() >= target.draftReadableLayers())
-      throw std::invalid_argument("draft config target_layer_ids names a layer past the target's");
+      throw std::invalid_argument(target.draftReadsNextMix
+                                      ? "draft config target_layer_ids names the target's last layer or past it, "
+                                        "which no next layer's mix follows"
+                                      : "draft config target_layer_ids names a layer past the target's");
   }
   const bool finalNorm = !targetLayers.empty() && targetLayers.back() == target.layers;
   if (stated(flash, @"capture_final_norm"))

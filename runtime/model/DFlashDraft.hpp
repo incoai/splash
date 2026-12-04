@@ -91,7 +91,8 @@ struct DFlashDraftLayout final {
   // them, as the incoai drafts were.
   bool causalAttention = false;
   // The target layer ids whose rows the draft reads, ascending, as its
-  // target's family names them (QwenTargetDimensions::draftReadsLayerInputs):
+  // target's family names them (QwenTargetDimensions::draftReadsLayerInputs,
+  // draftReadsNextMix):
   // the first targetLayerCount of targetLayers, targetHiddenSize() values a
   // row.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};

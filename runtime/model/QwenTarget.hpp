@@ -211,7 +211,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
       if (!captureLayerCount || captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
       const auto ids = captureLayers();
       return std::ranges::adjacent_find(ids, std::ranges::greater_equal{}) == ids.end() &&
-             ids.back() < draftReadableLayers();
+             ids.back() < draftReadableLayers() && (!draftReadsNextMix || hyperConnected());
     };
     const bool dense = intermediateSize && sized(gateUpProjections);
     return captured() && stateLayout.layers + kvLayout.attentionLayers == layers &&
@@ -818,8 +818,9 @@ protected:
   // their rows of `output`; nothing when it outputs every row.
   void addReadRows(const PrefillStep &step, const metal::MetalBuffer &compact, const metal::MetalBuffer &output) const;
   // The draft's capture of `rows`, a step's rows of target layer id `id`
-  // (the layer's output, or the rows passed into it where the family's
-  // drafts read layer inputs, QwenTargetDimensions::draftReadsLayerInputs),
+  // (the layer's output, the rows passed into it where the family's drafts
+  // read layer inputs, QwenTargetDimensions::draftReadsLayerInputs, or the
+  // next layer's mixer mix where they read that, draftReadsNextMix),
   // when the draft reads the id: a decode step's every row, a prompt chunk's
   // those its sequences' captures name (forEachPrefillCapture).
   void addDraftCapture(const PrefillStep &step, uint32_t id, metal::MetalBuffer rows) const;

@@ -818,6 +818,10 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
   rejects([&] { static_cast<void>(check("gguf", "none", flashConfig, flashHeaders, otherReduction)); },
           "draft config dflash_config target_hidden_reduction mismatch: checkpoint none, runtime stream_mean",
           "a draft of another reduction was accepted");
+  const std::string nextMix = flashDraftWith(R"("target_hidden_reduction": "next_layer_mix",)");
+  rejects([&] { static_cast<void>(check("gguf", "none", flashConfig, flashHeaders, nextMix)); },
+          "draft config dflash_config target_hidden_reduction mismatch: checkpoint next_layer_mix, runtime stream_mean",
+          "a Qwen3.8-Flash-Next draft reading the next layer's mix was accepted");
   // mlx-community's MLX checkpoint (its quantization trimmed to a few
   // layers' entries) is the family too, with its vision tower; the GGUF's
   // config, which holds the sizes alone, is no MLX checkpoint's.
@@ -1245,6 +1249,38 @@ void testDraftHeads(const std::filesystem::path &fixtures) {
             "RadixArk's draft config was accepted with " + std::string(refused.to));
 }
 
+// Qwen4-35B-A3B's drafts read at each id the mix the next layer's mixer
+// reads (QwenTargetDimensions::draftReadsNextMix), as RadixArk's was trained:
+// its config leaves target_hidden_reduction to the target, may state
+// next_layer_mix and is refused stating stream_mean; it reads no id of the
+// target's last layer, which no mixer follows.
+void testNextLayerMix(const std::filesystem::path &fixtures) {
+  const std::filesystem::path family = fixtures / "qwen4-35b-a3b";
+  const SourceModel source{
+      R"({"version":1,"model":"community/qwen4","target_format":"mlx-affine","vision_format":"none"})",
+      text(family / "mlx-config.json"), text(family / "draft" / "config.json")};
+  const model::ModelDescriptor radix = inspect(source);
+  require(std::visit([](const auto &layout) { return layout.family; }, radix.target) == "Qwen4-35B-A3B" &&
+              std::visit([](const auto &layout) { return layout.draftReadsNextMix; }, radix.target) &&
+              radix.draft == test::qwen4_35bDraft(),
+          "RadixArk's draft of Qwen4-35B-A3B's checkpoint did not read the next layer's mix");
+  constexpr std::string_view selector = R"("selector_top_k": 16,)";
+  static_cast<void>(inspect(source.with(&SourceModel::draft, selector,
+                                        R"("selector_top_k": 16, "target_hidden_reduction": "next_layer_mix",)")));
+  refuses(source.with(&SourceModel::draft, selector,
+                      R"("selector_top_k": 16, "target_hidden_reduction": "stream_mean",)"),
+          "draft config dflash_config target_hidden_reduction mismatch: checkpoint stream_mean, runtime next_layer_mix",
+          "a Qwen4-35B-A3B draft reading the stream mean was accepted");
+  refuses(source.with(&SourceModel::draft, R"(31,
+      35
+    ])",
+                      R"(31,
+      39
+    ])"),
+          "draft config target_layer_ids names the target's last layer or past it, which no next layer's mix follows",
+          "a Qwen4-35B-A3B draft reading its last layer's next mix was accepted");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
@@ -1258,9 +1294,10 @@ int main(int argc, char **argv) {
     testYarn(argv[1]);
     testFlint(argv[1]);
     testInkling2(argv[1]);
+    testNextLayerMix(argv[1]);
     testDraftHeads(argv[1]);
     std::cout << "model configuration: every family, sources, one rule per value, quantization, vision, pruned "
-                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini, draft heads PASS\n";
+                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, draft heads PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

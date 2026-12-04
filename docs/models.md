@@ -860,9 +860,15 @@ streaming](api.md#output-limits-and-streaming)) count the proposals a cycle veri
 The target writes the rows of the layers the draft reads, as its family names
 them, for each row it reads; Qwen3.8-Flash-Next's, whose layers carry four
 hyper-connection streams, as the streams' mean, summed in fp32 and stored as
-bf16, as the draft was trained on it. `dflash_config.target_hidden_reduction` states that reduction
-(`stream_mean` for a hyper-connected target, `none` for another); a config
-without it takes its target's, and one that names another is refused. Native
+bf16, as the draft was trained on it. Qwen4-35B-A3B's draft (RadixArk's)
+reads at each id instead the mix of those streams the next layer's mixer
+reads, its streams normalized, gated and averaged into its block input, as
+SGLang's capture of a Qwen4 target records it (it captures each id's next
+layer at its attention input), so that its draft reads no id of the target's
+last layer. `dflash_config.target_hidden_reduction` states that reduction
+(`stream_mean` for Flash-Next, `next_layer_mix` for Qwen4-35B-A3B, `none` for
+a target without hyper-connections); a config without it takes its
+target's, and one that names another is refused. Native
 loading validates the configuration against the target again and loads the draft
 like a target ([Weight loading](internals.md#weight-loading)): `DraftCheckpointLoader`
 (`DraftCheckpoint.cpp`) plans the draft's `MDGG0001` images, one per layer and

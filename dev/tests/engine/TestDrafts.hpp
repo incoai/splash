@@ -43,7 +43,8 @@ namespace splash::test {
 }
 // RadixArk's released draft of Qwen4-35B-A3B
 // (qwen4-35b-a3b/draft/config.json): 16 query heads over 2 KV heads, its
-// block rows causal, reading the target's layers 19 to 35 by fours.
+// block rows causal, reading the mixes the next layers' mixers read of the
+// target's layers 19 to 35 by fours (draftReadsNextMix).
 [[nodiscard]] inline model::DFlashDraftLayout qwen4_35bDraft() {
   constexpr model::Qwen4ExpLayout target = model::kQwen4_35BLayout;
   constexpr std::array<uint32_t, 5> targetLayers{19, 23, 27, 31, 35};
