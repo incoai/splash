@@ -190,6 +190,9 @@ public:
   [[nodiscard]] uint32_t firstStepRows(uint32_t rows) const;
   // Whether the split stopped, and why.
   [[nodiscard]] bool retired() const { return handoff_.retired(); }
+  // The split will not run again in this process: its handoff retired for a
+  // reason no cooldown undoes. A command that did not finish only pauses it.
+  [[nodiscard]] bool stopped() const noexcept { return stopped_; }
   [[nodiscard]] std::string reason() const { return handoff_.reason(); }
 
   // Starts encoding a command of `steps`, whose share its layers take; false
@@ -390,6 +393,14 @@ private:
   Served served_;
   // Whether a command committed jobs that finish() has not yet judged.
   bool unfinished_ = false;
+  // A command carrying the split's evaluations that did not finish pauses it
+  // (resumeAt_), for longer each time, and the third stops it for good.
+  static constexpr AwakeClock::duration kUnfinishedPause = std::chrono::minutes(5);
+  static constexpr uint32_t kUnfinishedStops = 3;
+  std::optional<AwakeClock::time_point> resumeAt_;
+  uint32_t unfinishedStops_ = 0;
+  bool stopped_ = false;
+  void resumeIfDue();
   // From a release() that unloaded the program until restore().
   bool released_ = false;
   bool warned_ = false;

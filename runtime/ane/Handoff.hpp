@@ -49,6 +49,10 @@ public:
   ~Handoff();
   Handoff(const Handoff &) = delete;
   Handoff &operator=(const Handoff &) = delete;
+  // A fresh handoff replaces a retired one when the split resumes: the
+  // replaced one retires and waits for its reports as its destructor would.
+  Handoff(Handoff &&) noexcept;
+  Handoff &operator=(Handoff &&);
 
   [[nodiscard]] const metal::SharedEvent &event() const noexcept;
 

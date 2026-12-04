@@ -700,9 +700,24 @@ bool AneFfn::begin(Steps steps) {
   // A command committed but never finished failed on the GPU, and the
   // evaluations it queued with it.
   if (std::exchange(unfinished_, false)) {
+    // The command that carried these evaluations did not finish (an aborted or
+    // failed GPU command). They are lost, and the handoff retires with them;
+    // that says the command failed, not that the split is unstable. Pause it
+    // for a while instead of stopping it for the life of the process, longer
+    // each time, and stop it after the third.
     handoff_.cancel("a command it split did not finish");
-    warnStopped();
+    if (++unfinishedStops_ >= kUnfinishedStops) {
+      stopped_ = true;
+      warnStopped();
+    } else {
+      const AwakeClock::duration pause = kUnfinishedPause * unfinishedStops_;
+      resumeAt_ = AwakeClock::now() + pause;
+      logWarning("Neural Engine FFN split paused (a command it split did not finish); the GPU runs the prefill FFN alone for ",
+                 std::chrono::duration_cast<std::chrono::minutes>(pause).count(), " minutes");
+    }
   }
+  if (stopped_) return false;
+  resumeIfDue();
   jobs_.clear();
   layersAdded_ = 0;
   pending_.reset();
@@ -895,7 +910,18 @@ void AneFfn::restore() noexcept {
   warnStopped();
 }
 
+void AneFfn::resumeIfDue() {
+  if (!resumeAt_ || AwakeClock::now() < *resumeAt_) return;
+  resumeAt_.reset();
+  // A fresh handoff: the cancelled one retired with the command that did not
+  // finish, and the program it queued to reloads below.
+  handoff_ = ane::Handoff(backend_, kHandoffBound);
+  released_ = false;
+  restore();
+}
+
 void AneFfn::warnStopped() {
+  stopped_ = true;
   if (std::exchange(warned_, true)) return;
   logWarning("Neural Engine FFN split stopped (", handoff_.reason(),
              "); the GPU runs the prefill FFN alone until the engine restarts.");
