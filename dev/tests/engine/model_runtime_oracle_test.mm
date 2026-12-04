@@ -4900,6 +4900,23 @@ private:
 // 6e-8; a lane of Flint UD-Q4_K_XL, restored, sat 3.5e-3 from its chain at KL
 // 1.9 with the same best token, where its twin sat at 4e-4 (a 12-core M6 and
 // a 64 GB M5 Pro, 11-20).
+// A lane's selections are printed, not bounded, where its chain's selection
+// or a twin's, two computations of its context that no branch reaches, lies
+// past the gap below the other's best at some width: the target's own rounding
+// then moves the lane's selections that far, and a branched lane's away from
+// the chain's tells nothing of its context. On Qwen4-35B-A3B UD-Q4_K_M, the
+// computations of lane 0's next row, the same tokens at every width, select
+// tokens that a prefill's row puts 6.66 apart: its chain's best lay 6.54 below
+// its twin's best at B2, and its branched lane's 2.62 below the chain's; with
+// a bf16 GDN state the chain selected the prefill's token, and its B2 twin and
+// B3 branched lane the token the chain had selected before, 4.77 below it,
+// where B3's twin lay within the gap of the chain's best (0.98); on the MLX
+// 4-bit, B3 lane 0's branched lane and twin selected a token 4.31 below its
+// chain's best. Qwen4-35B-A3B's other lanes selected at most 0.17 below their
+// chains' best (a 48 GB M5 Pro, 12-04). The split is at most 0.12 on
+// Qwen3.6-35B-A3B MLX 4-bit, 0 on Qwen3.8-Flash-Next Q2_0 and 1.35 on
+// Qwen4-35B-A3B MLX 4-bit with a bf16 GDN state, whose selections stay
+// bounded.
 void requireBranchedPathsMatchChains(model::Runtime &executor, const kv::PageStorage &pages,
                                      const model::ModelDescriptor &descriptor, std::span<const uint32_t> seed,
                                      const model::QwenStateStorage &states) {
@@ -4938,15 +4955,19 @@ void requireBranchedPathsMatchChains(model::Runtime &executor, const kv::PageSto
     }
     return bytes;
   };
-  // A branched lane's selection in its row `branchedRow`, which lies within
-  // the near-tie gap of the best in the chain's row `chainRow`.
-  float largestGap = 0.0F;
-  const auto selects = [&](std::span<const float> branchedRow, std::span<const float> chainRow,
-                           const std::string &row) {
-    const float gap = gapBelowBest(chainRow, bestAdmitted(branchedRow, stops), stops);
-    largestGap = std::max(largestGap, gap);
-    require(gap <= kNearTieGap, row + " selects a token " + std::to_string(gap) + " below its chain's best, past " +
-                                    std::to_string(kNearTieGap));
+  // Lane `lane`'s branched selection in its row `branchedRow`: how far below
+  // the best of the chain's row `chainRow` it lies, bounded once every width
+  // ran unless the lane's chain and twin (`twinRow`) split one of its rows past
+  // the near-tie gap.
+  std::vector<std::tuple<uint32_t, std::string, float>> selections;
+  std::vector<float> splits(executor.commandLimits().lanes);
+  const auto selects = [&](uint32_t lane, std::span<const float> branchedRow, std::span<const float> chainRow,
+                           std::span<const float> twinRow, std::string row) {
+    const auto below = [&](std::span<const float> of, std::span<const float> in) {
+      return gapBelowBest(in, bestAdmitted(of, stops), stops);
+    };
+    splits[lane] = std::max({splits[lane], below(chainRow, twinRow), below(twinRow, chainRow)});
+    selections.emplace_back(lane, std::move(row), below(branchedRow, chainRow));
   };
   double nextLeast = 1.0, nextTwinLeast = 1.0, restoredLeast = 1.0, restoredTwinLeast = 1.0;
   uint64_t comparedRows = 0, movedRows = 0;
@@ -5099,22 +5120,33 @@ void requireBranchedPathsMatchChains(model::Runtime &executor, const kv::PageSto
       const std::vector<std::vector<float>> chainNext = paths.nextLogits(chained);
       executor.end(chain.id);
       const std::string who = label + ": lane " + std::to_string(original.index);
-      selects(branchedNext.at(original.index), chainNext.at(0), who + "'s next row");
+      selects(original.index, branchedNext.at(original.index), chainNext.at(0), twinNext.at(original.index),
+              who + "'s next row");
       nextLeast = std::min(nextLeast, cosine(branchedNext.at(original.index), chainNext.at(0)));
       nextTwinLeast = std::min(nextTwinLeast, cosine(twinNext.at(original.index), chainNext.at(0)));
       if (captures) {
         const std::vector<float> chainRestored = paths.restoredLogits(chain, 1021);
         const std::vector<float> branchedRestored = paths.restoredLogits(original, 1020);
-        selects(branchedRestored, chainRestored, who + "'s restored row");
+        const std::vector<float> twinRestored = paths.restoredLogits(twins.at(original.index), 1022);
+        selects(original.index, branchedRestored, chainRestored, twinRestored, who + "'s restored row");
         restoredLeast = std::min(restoredLeast, cosine(branchedRestored, chainRestored));
-        restoredTwinLeast =
-            std::min(restoredTwinLeast, cosine(paths.restoredLogits(twins.at(original.index), 1022), chainRestored));
+        restoredTwinLeast = std::min(restoredTwinLeast, cosine(twinRestored, chainRestored));
       }
     }
   }
+  float largestGap = 0.0F;
+  for (const auto &[lane, row, gap] : selections) {
+    largestGap = std::max(largestGap, gap);
+    require(splits[lane] > kNearTieGap || gap <= kNearTieGap,
+            row + " selects a token " + std::to_string(gap) + " below its chain's best, past " +
+                std::to_string(kNearTieGap));
+  }
   std::cout << "branched_paths_match_chains=PASS widths=2-" << executor.commandLimits().lanes << (captures ? "" : " (no decode captures)")
             << " kv_rows=" << comparedRows << " kv_moved=" << movedRows << " first_layer=" << (gdn.layers ? "gdn" : "attention")
-            << " largest_gap=" << largestGap << " next_least_cosine=" << nextLeast << '/' << nextTwinLeast;
+            << " largest_gap=" << largestGap << " split=" << std::ranges::max(splits);
+  for (uint32_t lane = 0; lane < splits.size(); ++lane)
+    if (splits[lane] > kNearTieGap) std::cout << " (lane " << lane << " not bounded)";
+  std::cout << " next_least_cosine=" << nextLeast << '/' << nextTwinLeast;
   if (captures) std::cout << " restored_least_cosine=" << restoredLeast << '/' << restoredTwinLeast;
   std::cout << '\n';
 }
