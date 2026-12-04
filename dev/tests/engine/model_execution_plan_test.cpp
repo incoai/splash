@@ -417,7 +417,7 @@ void checkLaneScratch(const model::LoadedModel &loaded) {
 
 // A DSpine draft's decode arena holds every plan of its bridge, over each
 // lane count's rows, and of its exact-sender projections, over 16 sender rows
-// a row, in the bridge's bf16 format, at the measured core counts and an M3
+// a proposal row, in the bridge's bf16 format, at the measured core counts and an M3
 // Ultra's 80, as the draft's step binds them (addDraftBridge, DraftSelector);
 // and its sender rows' tensors hold the rows those plans store.
 void checkDSpineScratch(const model::LoadedModel &loaded) {
@@ -425,7 +425,7 @@ void checkDSpineScratch(const model::LoadedModel &loaded) {
     const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,
                                                        model::StreamedParts::loaded(loaded), runtimeLanes);
     const auto &d = geometry.draft;
-    const uint32_t rank = d.bridgeRank, senders = model::kDraftRows * SPLASH_DRAFT_CANDIDATES;
+    const uint32_t rank = d.bridgeRank, senders = model::kDraftProposalTokens * SPLASH_DRAFT_CANDIDATES;
     require(rank != 0, "a DSpine draft's geometry has no bridge");
     const auto bridge = [](uint32_t n, uint32_t k) {
       return ops::Projection(

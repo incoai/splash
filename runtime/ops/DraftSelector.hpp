@@ -129,7 +129,7 @@ struct DraftCodebooks final {
 // candidate as the sender, less its unary score (DraftSenderParams in
 // metal/abi/DraftBridge.h). `linear` runs `sender`, the code projection's
 // [p; v] rows, and `write`, the last layer's write projection, over each of
-// a lane's 8 x SPLASH_DRAFT_CANDIDATES sender rows. The last bridge's
+// a lane's SPLASH_DRAFT_PROPOSAL_TOKENS x SPLASH_DRAFT_CANDIDATES sender rows. The last bridge's
 // buffers (ops::DraftBridge): its raw rows, outputs, RMSes, packed codes and
 // messages; its codebook and gate bias; the sender table, bf16 [vocabulary]
 // [SPLASH_DRAFT_BRIDGE_RANK], each token's head row through the final norm's

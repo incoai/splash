@@ -451,7 +451,7 @@ public:
   // A step's draft layers and its logits over its vocabulary, then its
   // proposals from them, whose edges a DSpine draft scores from the step's
   // decode buffers.
-  void addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers, const DFlashDraftStep &step) const;
+  void addDecode(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, const DFlashDraftStep &step) const;
   void addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                     const DFlashDecodeBuffers &decode, const DFlashDraftStep &step) const;
   // Sets each of `lanes` lanes' mask rows of the draft input `rows` (all but

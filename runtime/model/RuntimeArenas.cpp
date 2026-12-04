@@ -283,7 +283,8 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::SelectorHidden,
       bytesFor<uint16_t>(d * geometry.draft.selectorRank));
   const uint64_t code = geometry.draft.codeSize, rank = geometry.draft.bridgeRank;
-  const uint64_t senders = d * SPLASH_DRAFT_CANDIDATES;
+  // A DSpine draft's sender rows: each proposal row's candidates'.
+  const uint64_t senders = uint64_t{kDraftProposalTokens} * SPLASH_DRAFT_CANDIDATES;
   put(DecodeTensor::DraftBridgeRms, rank ? bytesFor<float>(d) : 0);
   put(DecodeTensor::DraftBridgeCodes, bytesFor<uint16_t>(d * code));
   put(DecodeTensor::DraftBridgePacked, bytesFor<uint16_t>(d * 3 * rank));
@@ -356,7 +357,7 @@ std::vector<DraftBlockProjection> draftBlockProjections(const DFlashDraftLayout 
     const auto bridge = [](uint32_t output, uint32_t input) {
       return draftShape(output, input, quant_float16_form(GGUF_FMT_BF16, input));
     };
-    const uint32_t senders = kDraftRows * SPLASH_DRAFT_CANDIDATES;
+    const uint32_t senders = kDraftProposalTokens * SPLASH_DRAFT_CANDIDATES;
     result.insert(result.end(), {{bridge(d.codeSize, d.hiddenSize)},
                                  {bridge(3 * rank, d.codeSize)},
                                  {bridge(d.hiddenSize, rank)},

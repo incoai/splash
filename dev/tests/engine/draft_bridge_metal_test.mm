@@ -330,7 +330,10 @@ void checkSenderEdges(MetalBackend &backend, const ops::ExecutionPlans &operator
   for (const std::vector<uint32_t> &anchors : {std::vector<uint32_t>{7}, std::vector<uint32_t>{0, 63, 21}}) {
     const uint32_t lanes = static_cast<uint32_t>(anchors.size()), rows = lanes * kRows;
     const uint32_t positions = lanes * SPLASH_DRAFT_PROPOSAL_TOKENS;
-    const uint32_t senders = rows * SPLASH_DRAFT_CANDIDATES;
+    // Each proposal row's senders, stored in the rows their plans store.
+    const uint32_t senders = positions * SPLASH_DRAFT_CANDIDATES;
+    const uint64_t senderStorage = std::max(linear.storageRows(senders, weights.bridgeSender.shape()),
+                                            linear.storageRows(senders, weights.layers[last].bridgeWrite.shape()));
     const uint64_t storage = std::max<uint64_t>(64, rows);
     ops::LinearScratchSize size;
     for (const ops::ProjectionShape shape :
@@ -396,10 +399,10 @@ void checkSenderEdges(MetalBackend &backend, const ops::ExecutionPlans &operator
         .codebook = weights.bridgeCodebook,
         .gateBias = weights.bridgeGateBias,
         .senderTable = weights.senderTable,
-        .senderCodes = scratch(backend, uint64_t{senders} * kCode * 2, "sender codes"),
-        .senderValues = scratch(backend, uint64_t{senders} * 2 * kRank * 2, "sender values"),
-        .senderMessages = scratch(backend, uint64_t{senders} * kRank * 2, "sender messages"),
-        .senderWritten = scratch(backend, uint64_t{senders} * hidden * 2, "sender written")};
+        .senderCodes = scratch(backend, senderStorage * kCode * 2, "sender codes"),
+        .senderValues = scratch(backend, senderStorage * 2 * kRank * 2, "sender values"),
+        .senderMessages = scratch(backend, senderStorage * kRank * 2, "sender messages"),
+        .senderWritten = scratch(backend, senderStorage * hidden * 2, "sender written")};
     std::vector<ops::DraftTreeLane> trees;
     for (const uint32_t anchor : anchors) trees.push_back({anchor, 3, 0, 1});
     {

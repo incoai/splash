@@ -310,7 +310,7 @@ void planGeometry() {
       const auto plan = DraftAttention::plan(shape, lanes, splits);
       const auto workspace = plan.workspace();
       require(plan.lanes() == lanes && plan.shape() == shape && plan.splits() == splits &&
-                  workspace.convolutionBytes == rows * shape.hiddenSize * 2 &&
+                  workspace.convolutionBytes == (shape.dynamicSize ? rows * shape.hiddenSize * 2 : 0) &&
                   workspace.qkvBytes == rows * shape.qkvSize * 2 &&
                   workspace.groupedQueriesBytes ==
                       rows * shape.attentionSize * 2 +

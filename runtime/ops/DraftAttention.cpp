@@ -132,7 +132,8 @@ DraftAttentionWorkspace DraftAttentionPlan::workspace() const noexcept {
   const uint64_t kvBytes = rows * shape_.kvHeads * shape_.headDimension * 2;
   const uint64_t partialBytes =
       uint64_t{lanes_} * draft_query_groups(shape_.queryHeads) * splits_ * kPartialBytes;
-  return {rows * shape_.hiddenSize * 2, rows * shape_.qkvSize * 2,
+  // A draft without convolutions (DSpine's, dynamicSize 0) convolves no rows.
+  return {shape_.dynamicSize ? rows * shape_.hiddenSize * 2 : 0, rows * shape_.qkvSize * 2,
           rows * shape_.attentionSize * 2 + partialBytes, kvBytes, kvBytes};
 }
 

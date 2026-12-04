@@ -162,9 +162,8 @@ void DraftSelector::requireSenderEdges(const DraftSenderEdges &edges, uint32_t l
     throw std::invalid_argument("invalid draft sender edges");
   constexpr uint64_t code = SPLASH_DRAFT_BRIDGE_CODE, rank = SPLASH_DRAFT_BRIDGE_RANK;
   const uint64_t queryRows = uint64_t{lanes} * SPLASH_DRAFT_QUERY_ROWS;
-  // Each block row has room for its candidates' senders; an anchor row's
-  // are never written nor read.
-  const uint64_t senders = queryRows * SPLASH_DRAFT_CANDIDATES;
+  // Each proposal row's candidates' senders.
+  const uint64_t senders = uint64_t{lanes} * kPositions * SPLASH_DRAFT_CANDIDATES;
   const uint64_t hidden = edges.hidden;
   requireBytes(edges.raw, queryRows * hidden * 2, "draft bridge raw");
   requireBytes(edges.output, queryRows * hidden * 2, "draft bridge output");
@@ -182,7 +181,7 @@ void DraftSelector::requireSenderEdges(const DraftSenderEdges &edges, uint32_t l
 
 void DraftSelector::addSenderEdges(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,
                                    const DraftSenderEdges &edges, const SelectorBatchParams &params) const {
-  const uint64_t senders = uint64_t{params.lanes} * SPLASH_DRAFT_QUERY_ROWS * SPLASH_DRAFT_CANDIDATES;
+  const uint64_t senders = uint64_t{params.lanes} * kPositions * SPLASH_DRAFT_CANDIDATES;
   const DraftSenderParams sender{.lanes = params.lanes, .hidden = edges.hidden, .vocabulary = vocabulary_};
   const uint64_t rows = uint64_t{params.lanes} * kPositions;
   graph.add("draft_select_senders",

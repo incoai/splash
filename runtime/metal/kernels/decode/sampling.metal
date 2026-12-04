@@ -1262,6 +1262,38 @@ inline void top16_merge_shards(device const uint *partial_ids,
   }
 }
 
+// A proposal row's merge, of a group whose simdgroup 0 merges its candidates
+// and unary scores, which it writes (and keeps in `successors` when
+// KeepSuccessors), and whose simdgroup 1 merges the preceding row's
+// candidates into `predecessors` (the anchor alone for row 0).
+template <bool KeepSuccessors>
+inline void merge_proposal_row(device const uint *partial_ids, device const float *partial_values,
+                               device uint *candidates, device float *unary, constant SelectorBatchParams &params,
+                               uint row, uint lane, uint simd_group, threadgroup uint *successors,
+                               threadgroup uint *predecessors) {
+  constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
+  constexpr uint Candidates = SPLASH_DRAFT_CANDIDATES;
+  if (simd_group == 0) {
+    float value;
+    uint token;
+    top16_merge_shards(partial_ids, partial_values, row, params.shards, lane, value, token);
+    if (lane < Candidates) {
+      candidates[row * Candidates + lane] = token;
+      unary[row * Candidates + lane] = value;
+      if (KeepSuccessors)
+        successors[lane] = token;
+    }
+  } else if (simd_group == 1) {
+    uint token = params.anchor[row / Positions];
+    if (row % Positions > 0) {
+      float value;
+      top16_merge_shards(partial_ids, partial_values, row - 1, params.shards, lane, value, token);
+    }
+    if (lane < Candidates)
+      predecessors[lane] = token;
+  }
+}
+
 // One group per proposal row. Simdgroup 0 merges its candidates and unary
 // scores; simdgroup 1 merges the preceding row (the anchor for row 0). The
 // remaining simdgroups score the 16 x 16 predecessor/candidate edge table in
@@ -1289,24 +1321,8 @@ kernel void draft_select_edges(
   uint position = row % Positions;
   threadgroup uint successors[Candidates];
   threadgroup uint predecessors[Candidates];
-  if (simd_group == 0) {
-    float value;
-    uint token;
-    top16_merge_shards(partial_ids, partial_values, row, params.shards, lane, value, token);
-    if (lane < Candidates) {
-      candidates[row * Candidates + lane] = token;
-      unary[row * Candidates + lane] = value;
-      successors[lane] = token;
-    }
-  } else if (simd_group == 1) {
-    uint token = params.anchor[batch];
-    if (position > 0) {
-      float value;
-      top16_merge_shards(partial_ids, partial_values, row - 1, params.shards, lane, value, token);
-    }
-    if (lane < Candidates)
-      predecessors[lane] = token;
-  }
+  merge_proposal_row<true>(partial_ids, partial_values, candidates, unary, params, row, lane, simd_group, successors,
+                           predecessors);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // One task is one predecessor and eight of the sixteen candidates, so a
@@ -1354,10 +1370,10 @@ kernel void draft_select_edges(
 
 // A DSpine draft's candidates (ops::DraftSenderEdges): one group per
 // proposal row, whose simdgroup 0 merges its candidates and unary scores and
-// simdgroup 1 the preceding row's (the anchor alone for row 0), as
-// draft_select_edges does; then the group writes each predecessor
+// simdgroup 1 the preceding row's (the anchor alone for row 0)
+// (merge_proposal_row); then the group writes each predecessor
 // candidate's code, sqrt(code size) times its codebook row, at sender row
-// block row x 16 + predecessor (DraftSenderParams).
+// proposal row x 16 + predecessor (DraftSenderParams).
 kernel void draft_select_senders(
     device const uint *partial_ids [[buffer(0)]],
     device float *partial_values [[buffer(1)]],
@@ -1371,37 +1387,19 @@ kernel void draft_select_senders(
     uint threads [[threads_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
   constexpr uint Candidates = SPLASH_DRAFT_CANDIDATES;
   constexpr uint Code = SPLASH_DRAFT_BRIDGE_CODE;
-  const uint batch = row / Positions, position = row % Positions;
   threadgroup uint predecessors[Candidates];
-  if (simd_group == 0) {
-    float value;
-    uint token;
-    top16_merge_shards(partial_ids, partial_values, row, params.shards, lane, value, token);
-    if (lane < Candidates) {
-      candidates[row * Candidates + lane] = token;
-      unary[row * Candidates + lane] = value;
-    }
-  } else if (simd_group == 1) {
-    uint token = params.anchor[batch];
-    if (position > 0) {
-      float value;
-      top16_merge_shards(partial_ids, partial_values, row - 1, params.shards, lane, value, token);
-    }
-    if (lane < Candidates)
-      predecessors[lane] = token;
-  }
+  merge_proposal_row<false>(partial_ids, partial_values, candidates, unary, params, row, lane, simd_group, predecessors,
+                            predecessors);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float root = sqrt(float(Code));
-  const ulong block_row = ulong(batch) * SPLASH_DRAFT_QUERY_ROWS + position + 1;
   for (uint index = thread_index; index < Candidates * Code; index += threads) {
     const uint sender = index / Code, value = index % Code;
     // Ids are the top-k selection's, in range; the clamp only keeps a
     // corrupted id inside the codebook.
     const ulong token = min(predecessors[sender], params.vocabulary - 1u);
-    sender_codes[(block_row * Candidates + sender) * Code + value] = bfloat(root * float(codebook[token * Code + value]));
+    sender_codes[(ulong(row) * Candidates + sender) * Code + value] = bfloat(root * float(codebook[token * Code + value]));
   }
 }
 
@@ -1420,9 +1418,9 @@ kernel void draft_sender_messages(
   constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
   constexpr uint Candidates = SPLASH_DRAFT_CANDIDATES;
   constexpr uint Rank = SPLASH_DRAFT_BRIDGE_RANK;
-  const uint row = group / Candidates, sender = group % Candidates;
+  const uint row = group / Candidates;
   const ulong block_row = ulong(row / Positions) * SPLASH_DRAFT_QUERY_ROWS + row % Positions + 1;
-  const ulong sender_row = block_row * Candidates + sender;
+  const ulong sender_row = group;
   device const bfloat *own = packed + block_row * 3 * Rank;
   device const bfloat *value = sender_values + sender_row * 2 * Rank;
   for (uint i = thread_index; i < Rank; i += threads) {
@@ -1482,7 +1480,7 @@ kernel void draft_sender_edges(
     partials[simd_group] = squares;
   // Each simdgroup takes two senders' norms.
   for (uint sender = simd_group; sender < Candidates; sender += Simdgroups) {
-    device const bfloat *w = written + (block_row * Candidates + sender) * hidden;
+    device const bfloat *w = written + (ulong(row) * Candidates + sender) * hidden;
     float sum = 0.0f;
     for (uint i = lane; i < hidden; i += 32) {
       const float value = float(r[i]) + rho * float(w[i]);
@@ -1500,7 +1498,7 @@ kernel void draft_sender_edges(
   // One thread an edge.
   const uint sender = thread_index / Candidates, candidate = thread_index % Candidates;
   const ulong token = min(candidates[row * Candidates + candidate], params.vocabulary - 1u);
-  device const bfloat *m_s = messages + (block_row * Candidates + sender) * Rank;
+  device const bfloat *m_s = messages + (ulong(row) * Candidates + sender) * Rank;
   device const bfloat *m = message + block_row * Rank;
   device const bfloat *t_c = sender_table + token * Rank;
   float dot = 0.0f;

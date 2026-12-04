@@ -34,8 +34,8 @@ static_assert(sizeof(DraftBridgeParams) == 8 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
 // with ops::DraftSenderEdges), `lanes` lanes of SPLASH_DRAFT_QUERY_ROWS block
 // rows `hidden` wide: each proposal row's last write redone with each of its
 // SPLASH_DRAFT_CANDIDATES predecessor candidates (the anchor for the first),
-// whose rows the sender buffers hold at block row x SPLASH_DRAFT_CANDIDATES +
-// sender (a lane's anchor row's unused), and scored against each of its
+// whose rows the sender buffers hold at proposal row x
+// SPLASH_DRAFT_CANDIDATES + sender, and scored against each of its
 // candidates through the sender table, [vocabulary][SPLASH_DRAFT_BRIDGE_RANK].
 struct DraftSenderParams {
   uint32_t lanes;

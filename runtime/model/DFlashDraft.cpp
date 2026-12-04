@@ -315,7 +315,7 @@ void DFlashDraft::addContextKv(metal::CommandGraph &graph,
   }
 }
 
-void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
+void DFlashDraft::addDecode(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers,
                             const DFlashDraftStep &step) const {
   const std::span<const uint32_t> cacheLengths = step.cacheLengths;
   const uint32_t lanes = static_cast<uint32_t>(cacheLengths.size());
@@ -333,6 +333,19 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
 
   std::array<uint32_t, ExecutionLimits::maximumBatchWidth> anchors{};
   std::ranges::transform(step.lanes, anchors.begin(), &ops::DraftTreeLane::anchor);
+  // A layer's attention of its projected rows (proposalQkv) into
+  // buffers.attention, over its persistent keys and values.
+  const auto addAttention = [&](uint32_t layer) {
+    const DFlashDraftLayerWeights &weights = weights_.layers[layer];
+    ops::DraftAttention::addPrepare(graph,
+                                    {buffers.proposalQkv, buffers.attention, weights.queryNorm, weights.keyNorm,
+                                     buffers.ropeCos, buffers.ropeSin, buffers.queryKeys, buffers.queryValues},
+                                    attentionPlan);
+    ops::DraftAttention::addDecode(graph,
+                                   {buffers.attention, buffers.persistentKeys[layer], buffers.persistentValues[layer],
+                                    buffers.queryKeys, buffers.queryValues},
+                                   cacheLengths, attentionPlan);
+  };
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
     const uint32_t current = layer & 1;
     const uint32_t next = current ^ 1;
@@ -352,14 +365,7 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
                  {.input = buffers.normalized, .output = buffers.proposalQkv, .scratch = scratch,
                   .prepared = attentionNormalized},
                  weights.qkvProjection, qkvPlan);
-      ops::DraftAttention::addPrepare(graph,
-                                      {buffers.proposalQkv, buffers.attention, weights.queryNorm, weights.keyNorm,
-                                       buffers.ropeCos, buffers.ropeSin, buffers.queryKeys, buffers.queryValues},
-                                      attentionPlan);
-      ops::DraftAttention::addDecode(graph,
-                                     {buffers.attention, buffers.persistentKeys[layer],
-                                      buffers.persistentValues[layer], buffers.queryKeys, buffers.queryValues},
-                                     cacheLengths, attentionPlan);
+      addAttention(layer);
       linear.add(graph,
                  {.input = buffers.attention, .output = buffers.residual, .residual = buffers.hidden[current],
                   .scratch = scratch},
@@ -400,18 +406,7 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
         attentionPlan, ops::DraftConvolutionStage::Prepare);
     linear.add(graph, {.input = buffers.convolved, .output = buffers.proposalQkv, .scratch = scratch},
                weights.qkvProjection, linear.plan(weights.qkvProjection, rows));
-    ops::DraftAttention::addPrepare(
-        graph,
-        {buffers.proposalQkv, buffers.attention, weights.queryNorm,
-         weights.keyNorm, buffers.ropeCos, buffers.ropeSin, buffers.queryKeys,
-         buffers.queryValues},
-        attentionPlan);
-    ops::DraftAttention::addDecode(
-        graph,
-        {buffers.attention, buffers.persistentKeys[layer],
-         buffers.persistentValues[layer], buffers.queryKeys,
-         buffers.queryValues},
-        cacheLengths, attentionPlan);
+    addAttention(layer);
     linear.add(graph, {.input = buffers.attention, .output = buffers.projected, .scratch = scratch},
                weights.outputProjection, linear.plan(weights.outputProjection, rows));
     ops::DraftAttention::addConvolution(
