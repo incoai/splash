@@ -574,7 +574,12 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   while (lanes.front().rows > kMinimumPrefillRows && !withinPairs(lanes))
     lanes.front().rows /= 2;
   // Joiners never take a unit past its rows: a cut's, a group's or a chunk.
-  const uint32_t unitRows = cut ? cutRows(leader) : groupRows(leader);
+  const uint32_t plannedRows = cut ? cutRows(leader) : groupRows(leader);
+  // The command after one the display interrupted runs smaller rows, so the
+  // command that follows cannot hold the GPU for as long.
+  const uint32_t unitRows =
+      prefillRowCeiling_ ? std::min(plannedRows, std::max(prefillRowCeiling_, kMinimumPrefillRows))
+                         : plannedRows;
   if (unitRows < lanes.front().rows) {
     lanes.front().rows = unitRows;
     ++result.boundCuts;
@@ -677,10 +682,15 @@ void Scheduler::commit(const BatchPlan &plan, const PlanInputs &in) {
   if (prefill && !plan.pass) {
     counters_.passCommands += plan.passes > 1;
     ++counters_.prefillBatches;
+    rowsBeforeCommit_.clear();
+    rowsCountedThisCommit_ = 0;
     for (const BatchItem &item : plan.items) {
       Request &request = get(item.requestId);
       const uint32_t end = item.promptOffset + item.tokenCount;
-      counters_.prefillRows += end - std::clamp(request.rowsCounted, item.promptOffset, end);
+      const uint32_t counted = end - std::clamp(request.rowsCounted, item.promptOffset, end);
+      rowsBeforeCommit_.emplace_back(item.requestId, request.rowsCounted);
+      rowsCountedThisCommit_ += counted;
+      counters_.prefillRows += counted;
       request.rowsCounted = std::max(request.rowsCounted, end);
     }
     // What planning counted for this plan, as next() made it.
@@ -722,6 +732,31 @@ void Scheduler::commit(const BatchPlan &plan, const PlanInputs &in) {
   excluded_.assign(in.excluded.begin(), in.excluded.end());
   active_ = plan;
   lastCommittedKind_ = plan.kind;
+}
+
+void Scheduler::abandonFailed(const BatchPlan &plan) {
+  if (!active_ || active_->kind != plan.kind ||
+      active_->items.size() != plan.items.size()) {
+    throw std::logic_error("a failure does not match the active batch");
+  }
+  if (plan.kind != WorkKind::Prefill)
+    throw std::logic_error("only a prefill command is abandoned");
+  // commit()'s count and the rows it counted go back: the retry counts them.
+  ++counters_.interruptedPrefills;
+  counters_.prefillBatches -= 1;
+  counters_.prefillRows -= rowsCountedThisCommit_;
+  for (const auto &[id, before] : rowsBeforeCommit_)
+    get(id).rowsCounted = before;
+  rowsBeforeCommit_.clear();
+  rowsCountedThisCommit_ = 0;
+  active_.reset();
+  excluded_.clear();
+  command_ = {};
+  lastCommittedKind_.reset();
+}
+
+void Scheduler::setPrefillRowCeiling(uint32_t rows) noexcept {
+  prefillRowCeiling_ = rows;
 }
 
 void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> results,

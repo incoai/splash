@@ -356,7 +356,46 @@ bool Engine::tick(double now) {
       return progressed;
     Pending command = std::move(*pending_);
     pending_.reset();
-    std::vector<ModelStepResult> results = command.ticket->wait();
+    std::vector<ModelStepResult> results;
+    try {
+      results = command.ticket->wait();
+    } catch (const metal::MetalBackendError &failure) {
+      // The display interrupted it: it computed nothing, so its lanes keep
+      // their rows. Commit's count goes back and a smaller command is planned;
+      // after a few attempts the failure ends the engine as before.
+      if (failure.abortedByDisplay() && command.plan.kind == WorkKind::Prefill &&
+          !command.plan.pass && command.plan.passes == 1 &&
+          prefillAborts_ < kPrefillAbortRetries) {
+        ++prefillAborts_;
+        uint32_t rows = 0;
+        for (const BatchItem &item : command.plan.items)
+          rows = std::max(rows, item.tokenCount);
+        scheduler_.abandonFailed(command.plan);
+        // Every interruption halves the next command, every one that completes
+        // doubles it again, so a serve whose commands keep outgrowing the
+        // display settles where they fit instead of growing back to full size
+        // after each success and failing again.
+        prefillCeiling_ = rows > 2 * kPrefillAbortFloorRows ? rows / 2 : kPrefillAbortFloorRows;
+        prefillSuccesses_ = 0;
+        scheduler_.setPrefillRowCeiling(prefillCeiling_);
+        return true;
+      }
+      throw;
+    }
+    prefillAborts_ = 0;
+    // Growth waits for a run of commands that complete: under memory pressure
+    // one command in two outlives the display, and doubling after every
+    // success oscillated here through 277 interruptions in an hour.
+    if (prefillCeiling_) {
+      if (++prefillSuccesses_ >= kPrefillCeilingSuccesses) {
+        prefillSuccesses_ = 0;
+        if (prefillCeiling_ >= kPrefillCeilingResetRows * 4 / 5)
+          prefillCeiling_ = 0;
+        else
+          prefillCeiling_ = prefillCeiling_ * 5 / 4;
+        scheduler_.setPrefillRowCeiling(prefillCeiling_);
+      }
+    }
     apply(command, results, now - command.startedMilliseconds, now);
     busySinceMilliseconds_ = now;
     sweepTerminal(now);

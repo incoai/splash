@@ -650,6 +650,7 @@ void writeScheduler(json::Writer &w, const engine::EngineSnapshot &core, uint32_
         .field("terminal", scheduler.terminal)
         .field("prefill_batches", scheduler.prefillBatches)
         .field("prefill_rows", scheduler.prefillRows)
+        .field("interrupted_prefills", scheduler.interruptedPrefills)
         .field("decode_batches", scheduler.decodeBatches);
     w.object("decode_batches_by_width", [&] {
       for (uint32_t width = 1; width <= lanes; ++width)

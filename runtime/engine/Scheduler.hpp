@@ -104,6 +104,9 @@ struct SchedulerSnapshot final {
   // matrix's work); rows its lanes plan again after it was abandoned between
   // its passes count once.
   uint64_t prefillRows = 0;
+  // Prefill commands the display interrupted (commandInterruptedByDisplay):
+  // abandonFailed restored each and the engine planned it again smaller.
+  uint64_t interruptedPrefills = 0;
   uint64_t decodeBatches = 0;
   std::array<uint64_t, model::ExecutionLimits::maximumBatchWidth>
       decodeBatchesByWidth{};
@@ -228,6 +231,13 @@ public:
   // passed over, so they lose nothing to it. A later pass must be the
   // command's next.
   void commit(const BatchPlan &plan, const PlanInputs &in);
+  // The command committed last computed nothing (MetalBackendError::
+  // abortedByDisplay): commit()'s counters and rows go back so the next plan
+  // runs them again.
+  void abandonFailed(const BatchPlan &plan);
+  // Caps a prefill command's rows after an interrupted one (0 uncapped): the
+  // engine halves it per retry and lifts it once a command completes.
+  void setPrefillRowCeiling(uint32_t rows) noexcept;
   // A pass before the command's last consumes no rows and ends no lane. A
   // timed command's last pass leaves its rows' time over its passes, image
   // encodes left out, for the next commands to be sized from. A prefill
@@ -367,6 +377,12 @@ private:
   static void promptCompleted(Request &request) noexcept;
 
   SchedulerConfig config_;
+  // The rows a prefill command may take after an interrupted one, 0 without.
+  uint32_t prefillRowCeiling_ = 0;
+  // What the last commit counted, for abandonFailed: each lane's rows counted
+  // before it, and their total.
+  std::vector<std::pair<uint64_t, uint32_t>> rowsBeforeCommit_;
+  uint64_t rowsCountedThisCommit_ = 0;
   const model::PrefillWorkSource &work_;
   std::unordered_map<uint64_t, Request> requests_;
   std::optional<BatchPlan> active_;
