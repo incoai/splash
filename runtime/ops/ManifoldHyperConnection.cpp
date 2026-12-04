@@ -29,11 +29,20 @@ ManifoldHyperParams params(ManifoldHyperShape shape, uint32_t rows) {
 
 } // namespace
 
+// 功能：将输入嵌入复制初始化为 4 路流形状态；当 hidden 为 4 的倍数时启用 float4 向量核。
+// 参数：graph 计算图；embedding 嵌入缓冲；streams 目标流形状态；shape 形状参数；rows 行数。
+// 返回值：无。
 void ManifoldHyperConnection::addInit(metal::CommandGraph &graph, metal::MetalBuffer embedding,
                                       metal::MetalBuffer streams, ManifoldHyperShape shape, uint32_t rows) {
   requireShape(shape, rows);
   requireBytes(embedding, uint64_t{rows} * shape.hidden * sizeof(uint16_t), "manifold hyper-connection embedding");
   requireStreams(streams, shape, rows);
+  if (shape.hidden % 4 == 0) {
+    const uint32_t hidden4 = shape.hidden / 4;
+    graph.add("mhc_init_vec4", {std::move(embedding), std::move(streams)}, params(shape, rows),
+              {rows, (hidden4 + kThreads - 1) / kThreads, 1}, {kThreads, 1, 1});
+    return;
+  }
   graph.add("mhc_init", {std::move(embedding), std::move(streams)}, params(shape, rows),
             {rows, (shape.hidden + kThreads - 1) / kThreads, 1}, {kThreads, 1, 1});
 }
@@ -72,6 +81,9 @@ void ManifoldHyperConnection::addMix(metal::CommandGraph &graph, metal::MetalBuf
             params(shape, rows), {rows, 1, 1}, {32, 1, 1});
 }
 
+// 功能：计算流形超连接前混合与 RMSNorm；当 hidden 为 4 的倍数时启用 float4/bfloat4 向量核。
+// 参数：graph 计算图；streams 流形状态；mixes 混合权重；norm 归一化权重；output 输出缓冲；shape 形状参数；rows 行数。
+// 返回值：无。
 void ManifoldHyperConnection::addPreNorm(metal::CommandGraph &graph, metal::MetalBuffer streams,
                                          metal::MetalBuffer mixes, metal::MetalBuffer norm,
                                          metal::MetalBuffer output, ManifoldHyperShape shape, uint32_t rows) {
@@ -80,10 +92,14 @@ void ManifoldHyperConnection::addPreNorm(metal::CommandGraph &graph, metal::Meta
   requireMixes(mixes, rows);
   requireBytes(norm, uint64_t{shape.hidden} * sizeof(float), "manifold hyper-connection norm");
   requireBytes(output, uint64_t{rows} * shape.hidden * sizeof(uint16_t), "manifold hyper-connection input");
-  graph.add("mhc_pre_norm", {std::move(streams), std::move(mixes), std::move(norm), std::move(output)},
-            params(shape, rows), {rows, 1, 1}, {kThreads, 1, 1});
+  graph.add(shape.hidden % 4 == 0 ? "mhc_pre_norm_vec4" : "mhc_pre_norm",
+            {std::move(streams), std::move(mixes), std::move(norm), std::move(output)}, params(shape, rows),
+            {rows, 1, 1}, {kThreads, 1, 1});
 }
 
+// 功能：原地更新流形超连接子层后残差；当 hidden 为 4 的倍数时启用 128 线程 float4 向量核（逐比特等价标量核）。
+// 参数：graph 计算图；streams 流形状态；branch 子层输出；mixes 混合权重；shape 形状参数；rows 行数。
+// 返回值：无。
 void ManifoldHyperConnection::addPost(metal::CommandGraph &graph, metal::MetalBuffer streams,
                                       metal::MetalBuffer branch, metal::MetalBuffer mixes, ManifoldHyperShape shape,
                                       uint32_t rows) {
@@ -91,6 +107,13 @@ void ManifoldHyperConnection::addPost(metal::CommandGraph &graph, metal::MetalBu
   requireStreams(streams, shape, rows);
   requireBytes(branch, uint64_t{rows} * shape.hidden * sizeof(uint16_t), "manifold hyper-connection output");
   requireMixes(mixes, rows);
+  if (shape.hidden % 4 == 0) {
+    constexpr uint32_t kPostThreads = 128;
+    const uint32_t hidden4 = shape.hidden / 4;
+    graph.add("mhc_post_vec4", {std::move(streams), std::move(branch), std::move(mixes)}, params(shape, rows),
+              {rows, (hidden4 + kPostThreads - 1) / kPostThreads, 1}, {kPostThreads, 1, 1});
+    return;
+  }
   graph.add("mhc_post", {std::move(streams), std::move(branch), std::move(mixes)}, params(shape, rows),
             {rows, (shape.hidden + kThreads - 1) / kThreads, 1}, {kThreads, 1, 1});
 }

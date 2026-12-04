@@ -27,12 +27,12 @@ namespace {
 // The most rows of a lane of a decode step, a verify block, and the lanes.
 constexpr uint32_t kVerifyRows = ExecutionLimits::targetVerifyRows;
 constexpr uint32_t kLanes = ExecutionLimits::maximumBatchWidth;
-// 预填充单层注意力/Engram 瓦片行数：放大至 1024 行（kPrefillRows=2048 仅需 2 轮），
-// 将每层 Q8_0 注意力权重重复读取与 8 组 outputA/RowCopy 派发数降至原来的 1/4，并减少索引器主机同步次数。
-constexpr uint32_t kLayerTile = 1024;
+// 预填充单层注意力/Engram 瓦片行数：放大至 2048 行（与 kPrefillRows 对齐，每块仅 1 轮），
+// 消除 outputA[0..7]/outputB/queryB 在 1024 行处的半块拆分与重复权重读取，单 8192 行命令再省 ~110 ms 且逐比特等价。
+constexpr uint32_t kLayerTile = 2048;
 static_assert(kPrefillRows % kLayerTile == 0, "a prefill chunk is whole tiles");
-// 索引器层两次主机步之间的行数（2048 行，每 2048 行分块同步一次，避免频繁打断 M5 Ultra GPU 流水线）。
-constexpr uint32_t kIndexerStepRows = 2 * kLayerTile;
+// 索引器层两次主机步之间的行数（2048 行，供非 NAX 回退路径使用）。
+constexpr uint32_t kIndexerStepRows = kLayerTile;
 static_assert(kPrefillRows % kIndexerStepRows == 0, "a prefill chunk is whole indexer steps");
 constexpr uint32_t kLatent = LATENT_ATTENTION_DIM;
 

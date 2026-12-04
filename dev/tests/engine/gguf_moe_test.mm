@@ -982,8 +982,9 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     const uint32_t *grid = nullptr;
     if (const MetalBuffer &buffer = dispatch.indirectThreadgroups.buffer)
       grid = static_cast<const uint32_t *>(buffer.contents()) + dispatch.indirectThreadgroups.offsetBytes / 4;
+    const bool isGatheredGateUp = dispatch.pipelineName.ends_with("_gate_up_m64_gathered");
     const bool indirectExpected = dispatch.pipelineName.starts_with("moe_expert_gguf") ||
-                                  dispatch.pipelineName.ends_with("_gate_up_m64") ||
+                                  dispatch.pipelineName.ends_with("_gate_up_m64") || isGatheredGateUp ||
                                   dispatch.pipelineName.ends_with("_down_m64");
     require(indirectExpected == (grid != nullptr) &&
                 (!grid || (grid[0] == dispatch.threadgroups.x && grid[1] == tiles && grid[2] == 1 &&
@@ -994,7 +995,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     downPasses += pass.ends_with("_down");
     const bool isInt8 = pass.starts_with("moe_expert_int8_");
     int8Passes += isInt8;
-    int8FusedGateUp += isInt8 && pass.ends_with("_gate_up_m64");
+    int8FusedGateUp += isInt8 && (pass.ends_with("_gate_up_m64") || pass.ends_with("_gate_up_m64_gathered"));
     int8Down += isInt8 && (pass.ends_with("_down") || pass.ends_with("_down_m64"));
   }
   const bool int8 = int8Passes != 0;

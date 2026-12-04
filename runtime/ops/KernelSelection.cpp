@@ -539,6 +539,16 @@ bool moeInt8WideTile(const MoeShape &shape, std::span<const BlockMoeWeights *con
 // at 16 and 15-21% at the 35B's 2,048 rows (64). So the 35B and the 122B (8
 // of 256) take them from 192 rows, Flint (6 of 256) from 256 and Flash-Next
 // (10 of 512) from 308.
+// 功能：检查是否对 DeepSeek-V4.1 多路解码（rows >= 32）启用 M32 专家瓦片（默认开启，设 SPLASH_DS41_DECODE_MOE_M32=0/off/false 可退回 M8）。
+// 参数：无。
+// 返回值：启用返回 true，显式关闭返回 false。
+bool deepSeek41DecodeMoeM32Enabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_DECODE_MOE_M32");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "false" && value != "off" && value != "FALSE" && value != "OFF";
+}
+
 MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
                     const MoeShape &shape, uint32_t routerFormat, uint32_t rows) noexcept {
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
@@ -554,8 +564,15 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // 8-row tiles read them again for each further 8 routes (a block's rows
   // route alike).
   config.narrowRows = calibration.moe.narrowRows;
+  // DeepSeek-V4.1（SqrtSoftplusNormalized + 单 Q8_0 共享切片）在 Ultra 级 Apple10+ 多路解码（cores > 40 且 rows >= 32）下，
+  // 路由总量 <= 384 导致原策略退回 M8，使 Q8_0 共享专家重复读取 4–8 次；切至 M32 在 M5 Ultra 80 核实测降耗 5.5%–8.8% 且逐比特等价。
+  const bool deepSeekWideDecode =
+      step == StepKind::Decode && calibration.floatTile.neuralAccelerator && calibration.cores > 40u &&
+      shape.router == MoeRouter::SqrtSoftplusNormalized && shape.sharedSlices == 1 && rows >= 32u &&
+      deepSeek41DecodeMoeM32Enabled();
   config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
+                      : deepSeekWideDecode ? MoeExpertTile::M32
                       : routes <= shape.experts ? MoeExpertTile::M8
                       : step == StepKind::Prefill &&
                               ((!config.int8Passes && routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts) ||

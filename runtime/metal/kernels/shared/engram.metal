@@ -60,6 +60,64 @@ kernel void engram_gate(device float *streams [[buffer(0)]],
     for (uint d = tid; d < p.hidden; d += kThreads) h[s * p.hidden + d] += gates[s] * float(value[d]);
 }
 
+// 功能：四路向量化（float4 / bfloat4 合并读写）计算 Engram 门控并单趟回写 4 流，value 仅读取一次（与标量 engram_gate 数值等价）。
+// 参数：streams 流形状态；kv Engram 键值缓冲（bf16）；weights 门控权重；p 参数；row/tid/lane/sg 线程坐标。
+// 返回值：无（原地更新 streams）。
+kernel void engram_gate_vec4(device float4 *streams [[buffer(0)]],
+                             device const bfloat4 *kv [[buffer(1)]],
+                             device const float4 *weights [[buffer(2)]],
+                             constant EngramParams &p [[buffer(3)]],
+                             uint row [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partials[kSimdgroups][3 * kStreams];
+  threadgroup float gates[kStreams];
+  if (row >= p.rows) return;
+  const uint hidden4 = p.hidden >> 2;
+  device float4 *h = streams + ulong(row) * kStreams * hidden4;
+  device const bfloat4 *row_kv = kv + ulong(row) * (kStreams + 1) * hidden4;
+  float4 sums[3 * kStreams];
+  for (uint i = 0; i < 3 * kStreams; ++i) sums[i] = 0.0f;
+  for (uint s = 0; s < kStreams; ++s) {
+    device const float4 *hs = h + s * hidden4;
+    device const bfloat4 *ks = row_kv + s * hidden4;
+    device const float4 *ws = weights + s * hidden4;
+    for (uint d4 = tid; d4 < hidden4; d4 += kThreads) {
+      const float4 x = hs[d4], key = float4(ks[d4]);
+      sums[3 * s] = fma(x, x, sums[3 * s]);
+      sums[3 * s + 1] = fma(key, key, sums[3 * s + 1]);
+      sums[3 * s + 2] = fma(x * ws[d4], key, sums[3 * s + 2]);
+    }
+  }
+  for (uint i = 0; i < 3 * kStreams; ++i) {
+    const float4 sv = sums[i];
+    const float sum = simd_sum((sv.x + sv.y) + (sv.z + sv.w));
+    if (lane == 0) partials[sg][i] = sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < kStreams) {
+    float total[3] = {0.0f, 0.0f, 0.0f};
+    for (uint g = 0; g < kSimdgroups; ++g)
+      for (uint i = 0; i < 3; ++i) total[i] += partials[g][3 * tid + i];
+    const float width = float(p.hidden);
+    const float inverse = precise::divide(1.0f, precise::sqrt(total[0] / width + p.norm_epsilon)) /
+                          precise::sqrt(total[1] / width + p.norm_epsilon);
+    const float dot = total[2] * inverse * rsqrt(width);
+    gates[tid] = splash_sigmoid(sign(dot) * sqrt(max(fabs(dot), p.magnitude_floor)));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const bfloat4 *value = row_kv + kStreams * hidden4;
+  const float g0 = gates[0], g1 = gates[1], g2 = gates[2], g3 = gates[3];
+  for (uint d4 = tid; d4 < hidden4; d4 += kThreads) {
+    const float4 v = float4(value[d4]);
+    h[d4] += g0 * v;
+    h[hidden4 + d4] += g1 * v;
+    h[2u * hidden4 + d4] += g2 * v;
+    h[3u * hidden4 + d4] += g3 * v;
+  }
+}
+
 // A verify step's rows' Engram rows (EngramHashParams): a thread per row and
 // Engram layer. The products and the XOR wrap as int64 does, and a row is
 // the running XOR's modulo of the head's prime as Python's, never negative.

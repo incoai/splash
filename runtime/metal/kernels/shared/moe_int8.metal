@@ -115,7 +115,7 @@ inline float4 mxfp4_e8m0_scale4_fast(uchar4 e) {
 //      grouped_routes 分组行到原路由映射；tile 当前专家瓦片描述；p 融合门控参数；
 //      gate_scale/up_scale 专家缩放因子；group/lane/simd_group 线程坐标。
 // 返回值：无（结果写入 output[tile.first_row + ms][col]）。
-template <uint F, bool TwoFrags>
+template <uint F, bool TwoFrags, bool Gathered>
 inline void moe_int8_gate_up_m64_body(device const char *codes, device const float2 *scales, MoeGgufSegment gs,
                                       MoeGgufSegment us, device bfloat *output, device const uint *grouped_routes,
                                       MoeTileDescriptor tile, constant MoeGgufGateUpParams &p, float gate_scale,
@@ -148,14 +148,14 @@ inline void moe_int8_gate_up_m64_body(device const char *codes, device const flo
 #pragma unroll
     for (int e = 0; e < kInt8Elements; ++e) cf[i][e] = 0.0f;
 
-  // 在 K 循环前一次性缓存本线程负责的原始 token 行号，整个 K 维遍历零重复查表。
+  // 在 K 循环前一次性缓存本线程负责的行号（Gathered 路径为瓦片内连续行，非 Gathered 为原 token 行）。
   uint mt_row[TwoFrags ? 2 : 1][2];
 #pragma unroll
   for (int i = 0; i < (TwoFrags ? 2 : 1); ++i) {
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
       const uint ms = min(row_base + uint(i * 16 + r * 8 + coord.y), tile.rows - 1u);
-      mt_row[i][r] = grouped_routes[tile.first_row + ms] / p.routes_per_row;
+      mt_row[i][r] = Gathered ? (tile.first_row + ms) : (grouped_routes[tile.first_row + ms] / p.routes_per_row);
     }
   }
 
@@ -317,7 +317,7 @@ inline void moe_int8_gate_up_m64_body(device const char *codes, device const flo
 // 功能：按行数均匀派发 TwoFrags（true/false）模板分支，避免内层 K 循环中出现任何运行时条件判断。
 // 参数：F 权重格式；其余参数透传至 moe_int8_gate_up_m64_body。
 // 返回值：无。
-template <uint F>
+template <uint F, bool Gathered>
 inline void moe_int8_gate_up_m64_dispatch(device const char *codes, device const float2 *scales, MoeGgufSegment gs,
                                           MoeGgufSegment us, device bfloat *output, device const uint *grouped_routes,
                                           MoeTileDescriptor tile, constant MoeGgufGateUpParams &p, float gate_scale,
@@ -325,17 +325,17 @@ inline void moe_int8_gate_up_m64_dispatch(device const char *codes, device const
   const uint row_base = (uint(simd_group) >> 1u) * 32u;
   if (row_base >= tile.rows) return;
   if (row_base + 16u < tile.rows)
-    moe_int8_gate_up_m64_body<F, true>(codes, scales, gs, us, output, grouped_routes, tile, p, gate_scale, up_scale,
-                                       group, lane, simd_group);
+    moe_int8_gate_up_m64_body<F, true, Gathered>(codes, scales, gs, us, output, grouped_routes, tile, p, gate_scale,
+                                                 up_scale, group, lane, simd_group);
   else
-    moe_int8_gate_up_m64_body<F, false>(codes, scales, gs, us, output, grouped_routes, tile, p, gate_scale, up_scale,
-                                        group, lane, simd_group);
+    moe_int8_gate_up_m64_body<F, false, Gathered>(codes, scales, gs, us, output, grouped_routes, tile, p, gate_scale,
+                                                  up_scale, group, lane, simd_group);
 }
 
-// 功能：BM=64 融合 INT8 Gate+Up+SwiGLU 入口内核，按专家类型均匀分派路由格式或共享格式（零线程分歧）。
-// 参数：RoutedF 路由专家格式；SharedF 共享专家格式；Shared 共享切片数。
+// 功能：BM=64 融合 INT8 Gate+Up+SwiGLU 入口内核，按专家类型均匀分派路由格式或共享格式（支持就地与预聚拢两种激活布局）。
+// 参数：RoutedF 路由专家格式；SharedF 共享专家格式；Shared 共享切片数；Gathered 是否读取已聚拢的连续激活缓冲。
 // 返回值：无。
-template <uint RoutedF, uint SharedF, uint Shared>
+template <uint RoutedF, uint SharedF, uint Shared, bool Gathered>
 kernel void moe_expert_int8_gate_up_m64(device const char *codes [[buffer(0)]],
                                         device const float2 *scales [[buffer(1)]],
                                         device const MoeTileDescriptor *tiles [[buffer(2)]],
@@ -367,14 +367,14 @@ kernel void moe_expert_int8_gate_up_m64(device const char *codes [[buffer(0)]],
   const float gate_scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 0);
   const float up_scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 1);
   if constexpr (RoutedF == SharedF) {
-    moe_int8_gate_up_m64_dispatch<RoutedF>(codes, scales, gs, us, output, grouped_routes, tile, p, gate_scale, up_scale,
-                                           group, lane, simd_group);
+    moe_int8_gate_up_m64_dispatch<RoutedF, Gathered>(codes, scales, gs, us, output, grouped_routes, tile, p, gate_scale,
+                                                     up_scale, group, lane, simd_group);
   } else if (tile.expert >= p.experts) {
-    moe_int8_gate_up_m64_dispatch<SharedF>(codes, scales, gs, us, output, grouped_routes, tile, p, gate_scale, up_scale,
-                                           group, lane, simd_group);
+    moe_int8_gate_up_m64_dispatch<SharedF, Gathered>(codes, scales, gs, us, output, grouped_routes, tile, p, gate_scale,
+                                                     up_scale, group, lane, simd_group);
   } else {
-    moe_int8_gate_up_m64_dispatch<RoutedF>(codes, scales, gs, us, output, grouped_routes, tile, p, gate_scale, up_scale,
-                                           group, lane, simd_group);
+    moe_int8_gate_up_m64_dispatch<RoutedF, Gathered>(codes, scales, gs, us, output, grouped_routes, tile, p, gate_scale,
+                                                     up_scale, group, lane, simd_group);
   }
 }
 
@@ -621,9 +621,13 @@ using MoeExpertInt8GateUpM64Kernel = void(device const char *, device const floa
                                           device const uint *, device const float *, device const uint *,
                                           constant MoeGgufGateUpParams &, constant ulong *, uint2, ushort, ushort);
 template [[host_name("moe_expert_int8_mxfp4_gate_up_m64")]] kernel MoeExpertInt8GateUpM64Kernel
-    moe_expert_int8_gate_up_m64<GGUF_FMT_MXFP4, GGUF_FMT_MXFP4, 1>;
+    moe_expert_int8_gate_up_m64<GGUF_FMT_MXFP4, GGUF_FMT_MXFP4, 1, false>;
 template [[host_name("moe_expert_int8_mxfp4_q80_gate_up_m64")]] kernel MoeExpertInt8GateUpM64Kernel
-    moe_expert_int8_gate_up_m64<GGUF_FMT_MXFP4, GGUF_FMT_Q80, 1>;
+    moe_expert_int8_gate_up_m64<GGUF_FMT_MXFP4, GGUF_FMT_Q80, 1, false>;
+template [[host_name("moe_expert_int8_mxfp4_gate_up_m64_gathered")]] kernel MoeExpertInt8GateUpM64Kernel
+    moe_expert_int8_gate_up_m64<GGUF_FMT_MXFP4, GGUF_FMT_MXFP4, 1, true>;
+template [[host_name("moe_expert_int8_mxfp4_q80_gate_up_m64_gathered")]] kernel MoeExpertInt8GateUpM64Kernel
+    moe_expert_int8_gate_up_m64<GGUF_FMT_MXFP4, GGUF_FMT_Q80, 1, true>;
 template [[host_name("moe_expert_int8_mxfp4_down_m64")]] kernel MoeExpertInt8Kernel
     moe_expert_int8_down_m64<GGUF_FMT_MXFP4, GGUF_FMT_MXFP4, 1>;
 template [[host_name("moe_expert_int8_mxfp4_q80_down_m64")]] kernel MoeExpertInt8Kernel

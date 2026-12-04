@@ -27,6 +27,9 @@ void Engram::addHash(metal::CommandGraph &graph, metal::MetalBuffer tokens, meta
             params, {params.rows, params.layers, 1}, {1, 1, 1});
 }
 
+// 功能：执行 Engram 门控计算；当 hidden 为 4 的倍数时启用 float4/bfloat4 向量核并单次读取 value。
+// 参数：graph 计算图；streams 流形状态；kv 键值缓冲；weights 门控权重；hidden 隐维；normEpsilon 归一化平滑项；rows 行数。
+// 返回值：无。
 void Engram::addGate(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer kv,
                      metal::MetalBuffer weights, uint32_t hidden, float normEpsilon, uint32_t rows) {
   if (!rows || !hidden) throw std::invalid_argument("invalid Engram shape");
@@ -34,7 +37,8 @@ void Engram::addGate(metal::CommandGraph &graph, metal::MetalBuffer streams, met
   requireBytes(kv, uint64_t{rows} * (MHC_STREAMS + 1) * hidden * sizeof(uint16_t), "Engram keys and value");
   requireBytes(weights, uint64_t{MHC_STREAMS} * hidden * sizeof(float), "Engram weights");
   // engram.py's floor of |dot| under the square root.
-  graph.add("engram_gate", {std::move(streams), std::move(kv), std::move(weights)},
+  graph.add(hidden % 4 == 0 ? "engram_gate_vec4" : "engram_gate",
+            {std::move(streams), std::move(kv), std::move(weights)},
             EngramParams{rows, hidden, normEpsilon, 1e-6f}, {rows, 1, 1}, {ENGRAM_THREADS, 1, 1});
 }
 

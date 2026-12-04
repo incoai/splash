@@ -31,6 +31,16 @@ bool dsparkZeroCopyOutAEnabled() noexcept {
   return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
 }
 
+// 功能：检查 DSpark 草稿是否启用 Apple10+ Metal 4 NAX 隐注意力（默认开启，设 SPLASH_DS41_DRAFT_LATENT_NAX=0/off/false 可回退标量）。
+// 参数：无。
+// 返回值：启用返回 true，显式关闭返回 false。
+bool dsparkLatentNaxEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_DRAFT_LATENT_NAX");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
+}
+
 constexpr uint32_t kLanes = ExecutionLimits::maximumBatchWidth;
 // A lane's rows of a decode step's buffers: its block's, the rest unused.
 constexpr uint32_t kLaneRows = ExecutionLimits::draftQueryRows;
@@ -404,7 +414,8 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
                                 {latents, ring(buffers.rings[index][lane]), slots}, {latents, {}, {}},
                                 laneRows(s.keyIndices, uint64_t{s.keyStride} * 4), laneRows(s.keyCounts, 4),
                                 layer.sinks, laneRows(s.scores, uint64_t{heads} * s.keyStride * 4), s.parts,
-                                laneRows(s.out, uint64_t{heads} * kLatent * 4), heads, s.keyStride, scale, block);
+                                laneRows(s.out, uint64_t{heads} * kLatent * 4), heads, s.keyStride, scale, block,
+                                operators_.calibration().floatTile.neuralAccelerator && dsparkLatentNaxEnabled());
     }
     const bool zeroCopyOutA = dsparkZeroCopyOutAEnabled() && d.outputGroups > 1 && heads % d.outputGroups == 0;
     if (zeroCopyOutA) {

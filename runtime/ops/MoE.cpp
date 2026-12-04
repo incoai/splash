@@ -274,6 +274,19 @@ bool mxfp4Int8DownEnabled() noexcept {
   return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
 }
 
+// 功能：判断 MXFP4 融合 BM=64 INT8 Gate+Up 是否先聚拢激活（当激活缓冲超过 24 MiB 溢出 L2 缓存时默认开启，
+//      如 8192×5120=40 MiB 在 M5 Ultra 实测每层再省 1.79 ms 且逐比特等价；设 SPLASH_DS41_MOE_GATHER_INT8=0/1 可显式覆盖）。
+// 参数：rows 当前 MoE 步总行数；hidden 模型隐藏维度。
+// 返回值：启用聚拢返回 true，就地读取返回 false。
+bool mxfp4Int8GatherEnabled(uint32_t rows, uint32_t hidden) noexcept {
+  const char *env = std::getenv("SPLASH_DS41_MOE_GATHER_INT8");
+  if (env && env[0]) {
+    const std::string_view value(env);
+    return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
+  }
+  return uint64_t{rows} * hidden > (24ull << 20);
+}
+
 // 功能：执行常驻 MoE 块的 INT8 激活专家预填充通道；针对 MXFP4/MXFP4+Q8_0 单共享切片走 BM=64 融合 Gate+Up+SwiGLU（就地读激活，跳过 gather），其余格式保持原三段路径。
 // 参数：graph 计算图；buffers MoE 输入输出与暂存缓冲；weights 专家权重；plan 当前 MoE 执行计划。
 // 返回值：无。
@@ -298,17 +311,26 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
             : std::string(weights.gate.routed.name()) + "_" + weights.gate.shared.name();
     const metal::IndirectGrid gateUpGrid{scratch.tileCount, offsetof(MoeTileCount, gate_up_grid)};
     const metal::IndirectGrid downGrid{scratch.tileCount, offsetof(MoeTileCount, down_grid)};
-    // 融合 Gate+Up+SwiGLU：直接经 groupedRoutes 就地读 inputCodes/inputScales，彻底省略 moe_gather_int8 与中间结果往返。
-    graph.add("moe_expert_int8_" + formatToken + "_gate_up_m64",
-              {scratch.inputCodes, scratch.inputScales, scratch.tileDescriptors, scratch.tileCount,
+    const bool gatherInput = mxfp4Int8GatherEnabled(rows, hidden);
+    if (gatherInput) {
+      graph.add("moe_gather_int8",
+                {scratch.inputCodes, scratch.inputScales, scratch.groupedRoutes, scratch.tileDescriptors,
+                 scratch.tileCount, scratch.groupedCodes, scratch.groupedScales},
+                MoeGatherInt8Params{hidden, shape.routesPerToken(), rows, routes},
+                {plan.maximumTiles(), hidden / 256, 1});
+    }
+    // 融合 Gate+Up+SwiGLU：支持就地索引或预聚拢连续激活，零线程组内存完成 SwiGLU 写回。
+    graph.add("moe_expert_int8_" + formatToken + (gatherInput ? "_gate_up_m64_gathered" : "_gate_up_m64"),
+              {gatherInput ? scratch.groupedCodes : scratch.inputCodes,
+               gatherInput ? scratch.groupedScales : scratch.inputScales, scratch.tileDescriptors, scratch.tileCount,
                weights.gate.shared.plane0, weights.gate.shared.plane1Slot(), weights.gate.shared.meta,
                weights.up.shared.plane0, weights.up.shared.plane1Slot(), weights.up.shared.meta,
                scratch.expertIntermediate, weights.slotTable, weights.expertScales, scratch.groupedRoutes},
               MoeGgufGateUpParams{hidden, intermediate, shape.experts, weights.gate.routed.formatId,
                                   weights.gate.shared.formatId, weights.up.routed.formatId,
                                   weights.up.shared.formatId, weights.chunks.floorSlots(),
-                                  weights.chunks.chunkSlots(), MOE_TILES_ALL, rows, shape.routesPerToken(),
-                                  shape.swigluLimit, weights.chunks.slotBytes()},
+                                  weights.chunks.chunkSlots(), MOE_TILES_ALL, gatherInput ? routes : rows,
+                                  shape.routesPerToken(), shape.swigluLimit, weights.chunks.slotBytes()},
               {intermediate / GGUF_STAGED_COLUMNS, plan.maximumTiles(), 1}, gateUpGrid, {128u, 1, 1});
     graph.addresses(weights.chunks.planes());
     if (mxfp4Int8DownEnabled()) {

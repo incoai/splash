@@ -49,7 +49,18 @@ inline void latent_rotate(device const In *input, device const float *norm, devi
   const uint first = lane * n;
   const ulong base = (ulong(row) * p.vectors + vector) * p.width + first;
   float v[kMaxValues];
-  for (uint i = 0; i < n; ++i) v[i] = float(input[base + i]);
+  if ((n & 3u) == 0u) {
+    // 每通道宽度为 4 的倍数（DeepSeek-V4.1 的 128/512/1280 均满足）：按 4 元素向量化合并读取，逐比特等价标量路径。
+    for (uint i = 0; i < n; i += 4u) {
+      const float4 q = float4(*reinterpret_cast<device const vec<In, 4> *>(input + base + i));
+      v[i + 0u] = q.x;
+      v[i + 1u] = q.y;
+      v[i + 2u] = q.z;
+      v[i + 3u] = q.w;
+    }
+  } else {
+    for (uint i = 0; i < n; ++i) v[i] = float(input[base + i]);
+  }
   if (p.normalize) {
     float squares = 0.0f;
     for (uint i = 0; i < n; ++i) squares += v[i] * v[i];
@@ -97,7 +108,13 @@ inline void latent_rotate(device const In *input, device const float *norm, devi
     const uint stride = p.output_row_stride ? p.output_row_stride : p.rows;
     out_base = ((ulong(g) * stride + row) * vpg + vg) * p.width + first;
   }
-  for (uint i = 0; i < n; ++i) output[out_base + i] = bfloat(v[i]);
+  if ((n & 3u) == 0u) {
+    for (uint i = 0; i < n; i += 4u)
+      *reinterpret_cast<device bfloat4 *>(output + out_base + i) =
+          bfloat4(float4(v[i + 0u], v[i + 1u], v[i + 2u], v[i + 3u]));
+  } else {
+    for (uint i = 0; i < n; ++i) output[out_base + i] = bfloat(v[i]);
+  }
 }
 
 #define LATENT_ROTATION_ENTRY(Name, In)                                                                         \

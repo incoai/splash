@@ -214,3 +214,82 @@ kernel void mhc_post(device float *streams [[buffer(0)]],
     x[j * p.hidden] = v;
   }
 }
+
+// 功能：四路向量化（float4 / 16 字节合并读写）初始化流形四流状态（p.hidden 为 4 的倍数时启用）。
+// 参数：embedding 输入嵌入（bf16）；streams 目标流形状态（fp32）；p 形状参数；group/tid 线程坐标。
+// 返回值：无。
+kernel void mhc_init_vec4(device const bfloat4 *embedding [[buffer(0)]],
+                          device float4 *streams [[buffer(1)]],
+                          constant ManifoldHyperParams &p [[buffer(2)]],
+                          uint2 group [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+  const uint hidden4 = p.hidden >> 2;
+  const uint row = group.x, d4 = group.y * kThreads + tid;
+  if (row >= p.rows || d4 >= hidden4) return;
+  const float4 e = float4(embedding[ulong(row) * hidden4 + d4]);
+  device float4 *x = streams + ulong(row) * kStreams * hidden4 + d4;
+  for (uint s = 0; s < kStreams; ++s) x[s * hidden4] = e;
+}
+
+// 功能：四路向量化（float4 合并读取 + bfloat4 合并写出）计算流形超连接前混合与 RMSNorm，减少循环步数并拉满带宽。
+// 参数：streams 流形状态；mixes 混合权重；norm RMSNorm 权重；output 归一化输出；p 形状参数；row/tid/lane/sg 线程坐标。
+// 返回值：无。
+kernel void mhc_pre_norm_vec4(device const float4 *streams [[buffer(0)]],
+                              device const float *mixes [[buffer(1)]],
+                              device const float4 *norm [[buffer(2)]],
+                              device bfloat4 *output [[buffer(3)]],
+                              constant ManifoldHyperParams &p [[buffer(4)]],
+                              uint row [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partials[kSimdgroups];
+  if (row >= p.rows) return;
+  const uint hidden4 = p.hidden >> 2;
+  device const float4 *x = streams + ulong(row) * kStreams * hidden4;
+  device const float *pre = mixes + ulong(row) * kMixes;
+  const float p0 = pre[0], p1 = pre[1], p2 = pre[2], p3 = pre[3];
+  float4 values[MHC_MAX_HIDDEN / (4u * kThreads)];
+  float4 sq = 0.0f;
+  for (uint d4 = tid, i = 0; d4 < hidden4; d4 += kThreads, ++i) {
+    float4 v = p0 * x[d4];
+    v = fma(p1, x[hidden4 + d4], v);
+    v = fma(p2, x[2u * hidden4 + d4], v);
+    v = fma(p3, x[3u * hidden4 + d4], v);
+    values[i] = v;
+    sq = fma(v, v, sq);
+  }
+  const float squares = simd_sum((sq.x + sq.y) + (sq.z + sq.w));
+  if (lane == 0) partials[sg] = squares;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  for (uint g = 0; g < kSimdgroups; ++g) total += partials[g];
+  const float inverse = rsqrt(total / float(p.hidden) + p.norm_epsilon);
+  device bfloat4 *out = output + ulong(row) * hidden4;
+  for (uint d4 = tid, i = 0; d4 < hidden4; d4 += kThreads, ++i)
+    out[d4] = bfloat4(values[i] * inverse * norm[d4]);
+}
+
+// 功能：四路向量化（float4 / 16 字节合并读写，128 线程/组）原地更新流形超连接子层后四流残差，与标量 mhc_post 逐比特一致。
+// 参数：streams 流形状态；branch 子层输出（bf16）；mixes 混合权重；p 形状参数；group/tid 线程坐标。
+// 返回值：无。
+kernel void mhc_post_vec4(device float4 *streams [[buffer(0)]],
+                          device const bfloat4 *branch [[buffer(1)]],
+                          device const float *mixes [[buffer(2)]],
+                          constant ManifoldHyperParams &p [[buffer(3)]],
+                          uint2 group [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+  const uint hidden4 = p.hidden >> 2;
+  const uint row = group.x, d4 = group.y * 128u + tid;
+  if (row >= p.rows || d4 >= hidden4) return;
+  device float4 *x = streams + ulong(row) * kStreams * hidden4 + d4;
+  device const float *m = mixes + ulong(row) * kMixes;
+  const float4 b = float4(branch[ulong(row) * hidden4 + d4]);
+  float4 residual[kStreams];
+  for (uint s = 0; s < kStreams; ++s) residual[s] = x[s * hidden4];
+  for (uint j = 0; j < kStreams; ++j) {
+    float4 v = m[kStreams + j] * b;
+    for (uint i = 0; i < kStreams; ++i) v = fma(m[kComb + i * kStreams + j], residual[i], v);
+    x[j * hidden4] = v;
+  }
+}
