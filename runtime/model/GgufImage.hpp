@@ -126,7 +126,7 @@ struct Fill {
 // rows as stored (decodedColumns), which the GPU decodes as the format's
 // gather does (kernels/common/gguf_embedding_formats.h) and the kernels read
 // unquantized (a safetensors shared-expert gate, GDN alpha and beta of two
-// types or of F16, a GGUF's Q8_0 hyper-connection injection weights and
+// types or of F16, a GGUF's quantized hyper-connection injection weights and
 // shared-expert scalar gate and its quantized tensors of a float projection),
 // as the F32 1 + w of a BF16 RMSNorm weight w, which a checkpoint stores 1
 // below the weight the norm multiplies by (exact but where |w| < 2^-16 or

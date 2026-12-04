@@ -282,8 +282,10 @@ have it (`ffn_gate_exps.weight (Q8_1) in 40 layers`). The types it accepts:
   F16), which the float projection runs as stored (an F32 one of BF16's
   values as BF16, below), a quantized one as its native rows (as an MLX
   target's quantized router loads);
-- the shared-expert scalar gate: F32, BF16 or Q8_0, loaded as the F32 values
-  it holds;
+- the shared-expert scalar gate and a hyper-connection mix's injection
+  weights: F32, BF16 or any of the linears' formats, loaded as the F32 values
+  they hold, every type but F32 and BF16 decoded on the GPU by its format's
+  gather;
 - the projections a family runs in fp32 (the Qwen4 families' QSA indexer
   projections, Inkling 2's message gates and sink projections): F32 or BF16
   as stored (an F32 one of BF16's values as BF16, below), or any of the
@@ -458,7 +460,9 @@ F32.
 Of Unsloth's files in September 2026 that covers every file of Qwen3.8-27B and
 Qwen3.6-35B-A3B from UD-IQ1_S to UD-Q8_K_XL. llama-quantize's default type
 selection stores alpha and beta in the file type's format (Q4_K in a Q4_K_M),
-as in lmstudio-community's files, so those load too. A format's image takes
+as in lmstudio-community's files, and the Qwen4 families' `hc_*_down_inject`
+in it or another K-quant (Q4_K and Q6_K in mradermacher's Qwen4-35B-A3B
+Q4_K_M), so those load too. A format's image takes
 the bits per weight of its GGUF blocks, but for Q3_K's and Q6_K's padded meta
 units (1/16 bit more), IQ3_S's chunk words (4.06 bits for its 3.44) and BF16's
 and F16's scales (1/8 bit more, 1/2 in their 64-element form).
