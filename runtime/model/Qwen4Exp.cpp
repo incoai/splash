@@ -126,17 +126,18 @@ Qwen4PleHash readPleHash(const GgufFile &file, const Qwen4ExpLayout &layout) {
 
 // The PLE hash a safetensors checkpoint holds (checkedPleHash): its ngram
 // embedding's buffers (I64 layer_multipliers [pleNgram], ngram_heads_offsets
-// and ngram_heads_vocab_sizes [heads]), which mlx-community's Flash-Next
-// conversions keep and which equal its GGUF's metadata (the 48 GB M5 Pro); or,
-// of a table stored a module a head without them (mlx-community's
-// Qwen4-35B-A3B conversions), the heads' rows its modules hold, their
-// offsets those rows' prefix sums and the multipliers the reference derives
-// (qwen4PleMultipliers). Its table's rows are its modules'
-// (safetensors::pleTableModules), each a head's where it keeps them apart.
-// Its end-of-sequence token is the config's, which the configuration check
-// holds to the layout's (model/ModelDescriptor.mm); its image token is the
-// layout's (pleImageToken), as no buffer states one and the check reads only
-// the text config, which holds none.
+// and ngram_heads_vocab_sizes [heads]), which Qwen4's releases and the
+// checkpoints made of them keep, as mlx-community's Flash-Next conversions do
+// (theirs equal to its GGUF's metadata, the 48 GB M5 Pro); or, of a table
+// stored a module a head without them (mlx-community's Qwen4-35B-A3B
+// conversions), the heads' rows its modules hold, their offsets those rows'
+// prefix sums and the multipliers the reference derives (qwen4PleMultipliers).
+// Its table's rows are its modules' (safetensors::pleTableModules), each a
+// head's where it keeps them apart. Its end-of-sequence token is the config's,
+// which the configuration check holds to the layout's
+// (model/ModelDescriptor.mm); its image token is the layout's (pleImageToken),
+// as no buffer states one and the check reads only the text config, which
+// holds none.
 Qwen4PleHash readPleHash(const SafetensorsCheckpoint &checkpoint, const Qwen4ExpLayout &layout) {
   const std::string embedding = safetensors::layerPrefix(safetensors::moduleNames(checkpoint), layout.pleLayer) +
                                 "ple.ple_embedding.";

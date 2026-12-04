@@ -917,8 +917,10 @@ std::string layerPrefix(ModuleNames names, uint32_t layer) {
 PleTableModules pleTableModules(const SafetensorsCheckpoint &checkpoint, uint32_t layer) {
   const std::string stem = layerPrefix(moduleNames(checkpoint), layer) + "ple.ple_embedding.ngram_embedding.";
   PleTableModules table;
-  table.perHead = !checkpoint.find(stem + "shards.0.weight");
-  const std::string modules = table.perHead ? stem : stem + "shards.";
+  std::string modules = stem;
+  for (const char *shards : {"shards.", "shard_"})
+    if (checkpoint.find(stem + shards + "0.weight")) modules = stem + shards;
+  table.perHead = modules == stem;
   for (uint32_t index = 0; checkpoint.find(modules + std::to_string(index) + ".weight"); ++index)
     table.modules.push_back(modules + std::to_string(index));
   return table;
