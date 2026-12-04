@@ -730,7 +730,8 @@ def parse_args(argv=None):
         type=model_artifacts.parse_draft_model,
         metavar="DRAFT",
         help="DFlash2 draft repository or local directory to use instead of the "
-        "automatically selected one (a local directory with --model-dir)",
+        "automatically selected one (a local directory with --model-dir), or "
+        "none to decode without a draft",
     )
     model.add_argument(
         "--draft-revision",
@@ -786,6 +787,12 @@ def parse_args(argv=None):
             ):
                 if value is not None:
                     parser.error(f"{flag} cannot be used with --model-dir")
+            # Local preparation always links a draft; none is checked first,
+            # as it selects no draft even beside a directory of that name.
+            if args.draft_model == model_artifacts.NO_DRAFT:
+                parser.error(
+                    f"--draft-model {model_artifacts.NO_DRAFT} cannot be used with --model-dir"
+                )
             if args.draft_model is not None and not Path(args.draft_model).is_dir():
                 parser.error(
                     "--draft-model must be a local DFlash2 draft directory with --model-dir"
