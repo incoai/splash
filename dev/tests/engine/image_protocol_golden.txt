@@ -1,0 +1,18 @@
+# Image engine wire frames both sides must agree on, as "<name> <hex>" lines.
+#
+# The image engine speaks the video stream (video_protocol_golden.txt): its
+# magic and version, three frame types of its own, and the video stream's
+# VideoProgress, Cancel, Error and StartFailed. The client frames are what
+# server/image_protocol.py's serialize_message writes, and
+# runtime/video/protocol/ImageProtocol.cpp must decode them; the events are
+# what ImageProtocol.cpp writes, and server/image_protocol.py must decode
+# them. dev/tests/engine/image_protocol_test.cpp and
+# dev/tests/server/test_image_protocol.py build the messages;
+# runtime/video/protocol/ImageProtocol.hpp describes every layout.
+
+# Client frames.
+image_request 53504c56010008003e000000000000005c000000000000000c000008000000080000000000002a000000000000000300000000000000696d6167652d696e74382d36050000000600000007000000
+
+# Engine events.
+image_ready 53504c5601000e01180000000000000001000000008000000020000010000000002d310100000000
+image_output 53504c5601000f011f000000000000005c00000000000000020000000100000087d612000000000000000102030405
