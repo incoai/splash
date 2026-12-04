@@ -436,7 +436,7 @@ void besideACommand(metal::MetalBackend &backend, engine::MemoryGovernor &govern
   auto file = std::make_shared<SlotFile>(slotBytes, std::make_shared<DiskBudget>(2 * slotBytes));
   KvPageTier tier(pages, kv::SlotFormat(layout), {file}, readers);
   constexpr uint32_t restored = 16, demoted = 25, neighbours = 8;
-  const uint64_t data = layout.dataBytesPerLayerPage();
+  const uint64_t data = layout.keyBytesPerLayerPage();
   const uint32_t words = static_cast<uint32_t>(data / sizeof(uint32_t));
 
   // The GPU addresses of a page's key and value slabs in every layer. Page

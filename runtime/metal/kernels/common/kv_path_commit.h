@@ -13,16 +13,19 @@
 
 // Moves a lane's accepted path's K/V of one KV head of one layer region
 // (SplashKvPathCommitParams): its row at depth k from the slot of its row to
-// that of its depth, each thread one dimension of every row it moves, a
+// that of its depth, each thread one element of every row it moves (a
+// dimension, or a 4- or 5-bit tensor's two, and the first HeadDim / 32
+// threads such a tensor's group factors and 5-bit words; threads past a row's elements move none), a
 // threadgroup of HeadDim threads per (region and KV head, lane), and thread 0
-// an INT8 page's scales. Rows move in order of depth: a row's target is a
+// a quantized page's scales. Rows move in order of depth: a row's target is a
 // slot only an earlier row read (rows 0, 2, 3 move 2 to 1, then 3 to 2), as
 // every later row sits past it. A row at its depth stays: a chain's path
 // moves nothing.
 template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor>
 inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint path, uint committed,
                                      SplashKvLayer kv, uint head, uint dimension) {
-  const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, head);
+  using Addressing = SplashKvAddressing<KVHeads, HeadDim, CacheElement>;
+  const Addressing addressing(kv, head);
   for (uint depth = 0, rows = path; rows; ++depth, rows &= rows - 1) {
     const uint row = ctz(rows);
     if (row == depth)
@@ -31,11 +34,35 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
     const uint source_place = from % SplashKvPageTokens, target_place = to % SplashKvPageTokens;
     const SplashKvPageTensors<CacheElement> source = addressing.page(page_table[from / SplashKvPageTokens]);
     const SplashKvPageTensors<CacheElement> target = addressing.page(page_table[to / SplashKvPageTokens]);
-    target.keys[splash_kv_key_index<KVHeads, HeadDim>(0, 0, target_place, dimension)] =
-        source.keys[splash_kv_key_index<KVHeads, HeadDim>(0, 0, source_place, dimension)];
-    target.values[splash_kv_value_index<KVHeads, HeadDim, ValuesTokenMajor>(0, 0, target_place, dimension)] =
-        source.values[splash_kv_value_index<KVHeads, HeadDim, ValuesTokenMajor>(0, 0, source_place, dimension)];
-    if constexpr (is_same<CacheElement, int8_t>::value) {
+    if (dimension < Addressing::KeyDim)
+      target.keys[splash_kv_key_index<KVHeads, Addressing::KeyDim>(0, 0, target_place, dimension)] =
+          source.keys[splash_kv_key_index<KVHeads, Addressing::KeyDim>(0, 0, source_place, dimension)];
+    if (dimension < Addressing::ValueDim)
+      target.values[splash_kv_value_index<KVHeads, Addressing::ValueDim, ValuesTokenMajor>(0, 0, target_place,
+                                                                                            dimension)] =
+          source.values[splash_kv_value_index<KVHeads, Addressing::ValueDim, ValuesTokenMajor>(0, 0, source_place,
+                                                                                                dimension)];
+    // A 4- or 5-bit tensor's factors of the row's groups, and a 5-bit one's
+    // words of fifth bits (kv_packed.h): a thread a group.
+    using Format = SplashKvFormat<CacheElement>;
+    if constexpr (Addressing::KeySlab != Addressing::KeyDim) {
+      if (dimension < HeadDim / SplashKvCodeGroup) {
+        const uint to_group = splash_kv_packed_factor_index<HeadDim, true>(target_place, dimension * SplashKvCodeGroup);
+        const uint from_group = splash_kv_packed_factor_index<HeadDim, true>(source_place, dimension * SplashKvCodeGroup);
+        splash_kv_factors<HeadDim, Format::KeyBits>(target.keys)[to_group] =
+            splash_kv_factors<HeadDim, Format::KeyBits>(source.keys)[from_group];
+        if constexpr (Format::KeyBits == 5)
+          splash_kv_q5_highs<HeadDim>(target.keys)[to_group] = splash_kv_q5_highs<HeadDim>(source.keys)[from_group];
+      }
+    }
+    if constexpr (Addressing::ValueSlab != Addressing::ValueDim) {
+      if (dimension < HeadDim / SplashKvCodeGroup)
+        splash_kv_factors<HeadDim, Format::ValueBits>(target.values)[splash_kv_packed_factor_index<HeadDim, ValuesTokenMajor>(
+            target_place, dimension * SplashKvCodeGroup)] =
+            splash_kv_factors<HeadDim, Format::ValueBits>(source.values)[splash_kv_packed_factor_index<HeadDim, ValuesTokenMajor>(
+                source_place, dimension * SplashKvCodeGroup)];
+    }
+    if constexpr (SplashKvFormat<CacheElement>::Quantized) {
       if (dimension == 0) {
         target.key_scales[splash_q8_scale_index<KVHeads>(0, 0, target_place)] =
             source.key_scales[splash_q8_scale_index<KVHeads>(0, 0, source_place)];
@@ -62,6 +89,6 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
     splash_path_commit_phase<Heads, HeadDim, CacheElement, ValuesTokenMajor>(                                    \
         SPLASH_LANE_BINDING(lane, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7), paths[lane],              \
         params.committed_tokens[lane],                                                                           \
-        splash_kv_layer(params.extent_pages, Bytes::Data, Bytes::Scale, group.x / Heads), group.x % Heads,       \
+        splash_kv_layer(params.extent_pages, Bytes::Keys, Bytes::Values, Bytes::Scale, group.x / Heads), group.x % Heads,       \
         thread_index);                                                                                           \
   }

@@ -18,6 +18,8 @@
 // RotaryPairs pairs, the half split of the first 2 x RotaryPairs dimensions:
 // Qwen3.5's first 64, or with HeadDim / 2 pairs the whole head (NeoX's).
 // With no pairs (NoPE) the head is kept as normalized, and no table is read.
+// A rotated format (kv_rotation.h) rotates each query head as its store
+// rotates the keys, so that every score is the unrotated head's.
 // A query head is staged at the sequence's staging rows for the attention; a
 // K head's key and its V head's value go to the row's page slot through the
 // sequence's page table (`page_table`, its binding, SPLASH_LANE_BINDING), as
@@ -66,18 +68,20 @@ inline void full_qkv_storage_phase(
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // The thread's dimension of the head: a rotated pair's first or second
   // half, or the rest as normalized.
-  bfloat result = normalized[thread_index];
+  float exact = float(normalized[thread_index]);
   if constexpr (RotaryPairs != 0) {
     if (thread_index < 2 * RotaryPairs) {
       const uint pair = thread_index % RotaryPairs;
       const float first = float(normalized[pair]), second = float(normalized[pair + RotaryPairs]);
       const float cosine = rope_cos[packed * RotaryPairs + pair];
       const float sine = rope_sin[packed * RotaryPairs + pair];
-      result = thread_index < RotaryPairs ? bfloat(first * cosine - second * sine)
-                                          : bfloat(second * cosine + first * sine);
+      exact = thread_index < RotaryPairs ? first * cosine - second * sine : second * cosine + first * sine;
     }
   }
+  bfloat result = bfloat(exact);
   if (query) {
+    if constexpr (SplashKvFormat<CacheElement>::Rotated)
+      result = bfloat(splash_kv_rotate<HeadDim>(exact, splash_store_rotation<HeadDim>(maxima), thread_index));
     const uint kv_head = head_index / (QHeads / KHeads), local_head = head_index % (QHeads / KHeads);
     queries[((ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride + sequence_row) *
                  (QHeads / KHeads) +
