@@ -111,7 +111,8 @@ void requireCompiledShape(DraftAttentionShape shape) {
                                      shape.queryHeads,
                                      shape.kvHeads,
                                      SPLASH_DRAFT_HEAD_DIMENSION,
-                                     shape.causal};
+                                     shape.causal,
+                                     shape.roundsNormalized};
   if (!shape.hiddenSize || shape.hiddenSize % SPLASH_DRAFT_CONVOLUTION_GROUP ||
       !compiledHeads(shape) || shape != compiled)
     throw std::invalid_argument("unsupported compiled draft attention shape");
@@ -123,6 +124,12 @@ void requireCompiledShape(DraftAttentionShape shape) {
 std::string kernelName(std::string_view name, DraftAttentionShape shape, bool kvOnly = false) {
   const CompiledDraftHeads &compiled = *compiledHeads(shape);
   return std::string(name) + std::string(kvOnly ? compiled.kvSuffix : compiled.suffix);
+}
+
+// A kernel that weights the q/k norms, by its head pair as kernelName names
+// it, rounded first by a rounded shape's (_rounded).
+std::string normKernel(std::string_view name, DraftAttentionShape shape, bool kvOnly = false) {
+  return kernelName(name, shape, kvOnly) + (shape.roundsNormalized ? "_rounded" : "");
 }
 
 } // namespace
@@ -198,7 +205,7 @@ void DraftAttention::addPrepare(metal::CommandGraph &graph,
   const uint64_t ropeBytes = (uint64_t{lanes - 1} * kRopeRows + kRows) * SPLASH_DRAFT_ROPE_PAIRS * 4;
   requireBytes(buffers.ropeCos, ropeBytes, "draft RoPE cosine");
   requireBytes(buffers.ropeSin, ropeBytes, "draft RoPE sine");
-  graph.add(kernelName("draft_attention_qkv", shape),
+  graph.add(normKernel("draft_attention_qkv", shape),
             {std::move(buffers.qkv), std::move(buffers.groupedQueries),
              std::move(buffers.queryNorm), std::move(buffers.keyNorm),
              std::move(buffers.ropeCos), std::move(buffers.ropeSin),
@@ -255,7 +262,7 @@ void DraftAttention::addContextPrefill(
   requireBytes(keys, ringBytes(shape), "draft key ring");
   requireBytes(values, ringBytes(shape), "draft value ring");
   const DraftContextParams params{tokens, startPosition};
-  graph.add(kernelName("prefill_draft_context_kv", shape, true),
+  graph.add(normKernel("prefill_draft_context_kv", shape, true),
             {std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
              std::move(ropeSin), std::move(keys), std::move(values)},
             params, {uint64_t{tokens} * shape.kvHeads, 1, 1});
@@ -296,7 +303,7 @@ void DraftAttention::addContextCommit(
   appendLaneBindings(bindings, persistentKeys, persistentValues);
   bindings.push_back(std::move(retainedRows));
   bindings.push_back(std::move(laneRows));
-  graph.add(kernelName("draft_context_kv_commit", shape, true), std::move(bindings), params,
+  graph.add(normKernel("draft_context_kv_commit", shape, true), std::move(bindings), params,
             {uint64_t{step.laneCap} * shape.kvHeads, lanes, 1});
 }
 

@@ -21,20 +21,6 @@ constant constexpr uint kNormChunk = kNormThreads * kNormColumns;
 // 35B's MoE-input norms. Both paths give the same bits.
 constant constexpr uint kNormStreamingWidth = kNormThreads * 8;
 
-// A normalized value times its weight. A rounded norm (the _rounded entry
-// points, ops::NormWeights::roundsNormalized) rounds the normalized value to
-// bf16 before it weights it, as transformers' Qwen3RMSNorm does in bf16: a
-// normalized 0.4462890625 times 1.0546875 gives 0.470703125 so, 0.47265625
-// unrounded.
-inline float round_bf16(float x) { return float(bfloat(x)); }
-inline float4 round_bf16(float4 x) { return float4(bfloat4(x)); }
-template <bool Rounded, class T>
-inline T norm_weighted(T x, float inverse, T w) {
-#pragma clang fp reassociate(off)
-  const T normalized = x * inverse;
-  return (Rounded ? round_bf16(normalized) : normalized) * w;
-}
-
 // Columns begin + tid + 256 i of a row, zero past its end.
 template <class T>
 inline void load_norm_chunk(device const T *row, uint width, uint begin,

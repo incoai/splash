@@ -483,8 +483,14 @@ void testPersistentCacheNamespace() {
   require(persistentCacheNamespace(identity('a', "another build", kv::Format::Int8),
                                    model.stateLayout) == name,
           "the build changed the cache namespace");
-  model::CompositeStateLayout states = model.stateLayout, bfloatStates = model.stateLayout;
+  model::CompositeStateLayout states = model.stateLayout, bfloatStates = model.stateLayout,
+                              rounded = model.stateLayout;
   ++states.draft.layers;
+  // A DSpine draft's windows hold rows of its rounded hidden norm: no window
+  // of the unrounded rule's reaches it.
+  rounded.draft.roundedContext = true;
+  require(persistentCacheNamespace(identity('a', "build", kv::Format::Int8), rounded) != name,
+          "a rounded draft context shared the unrounded one's cache namespace");
   bfloatStates.target.format = ops::GdnStateFormat::BFloat16;
   require(persistentCacheNamespace(identity('c', "build", kv::Format::Int8), model.stateLayout) !=
                   name &&

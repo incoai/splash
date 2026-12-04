@@ -656,6 +656,8 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   DraftAttention::addContextCommit(commit, laneKv, keyNorm, laneCos, laneSin,
                                    laneKeys, laneValues, retainedRows, laneRows,
                                    starts, stepOf(blocks), shape);
+  require(commit.dispatches().back().pipelineName.ends_with("_rounded") == shape.roundsNormalized,
+          "the draft context commit ran the other k norm kernel");
   static_cast<void>(backend.submitCommandAsync(commit.dispatches()).wait());
   for (uint32_t lane = 0; lane < kCommitLanes; ++lane)
     check(laneKeys[lane], laneValues[lane],
@@ -1130,6 +1132,97 @@ void bufferExtents(MetalBackend &backend, DraftAttentionShape shape) {
                                });
 }
 
+// The q/k norms with non-unit weights and an identity RoPE, so a prepared
+// query or key and a context key are the weighted norm's bf16 value: a
+// rounded shape's (DSpine's) round the normalized value before they weight
+// it, an unrounded one's (DFlash2's) after. Every value is its shape's
+// reference within 0.1% (an fp32 inverse may round a value to its other
+// neighbour), and more values miss the other rule's.
+void normRounding(MetalBackend &backend, DraftAttentionShape shape) {
+  const auto plan = DraftAttention::plan(shape, 1, kSplits);
+  const auto workspace = plan.workspace();
+  Random random(0x0dd5eed + (shape.roundsNormalized ? 1 : 0));
+  auto allocate = [&](uint64_t bytes, const char *label) {
+    return backend.allocateBuffer(bytes, BufferStorage::Shared, label);
+  };
+  const auto weights = [&](const char *label) {
+    MetalBuffer buffer = allocate(kHeadDim * 2, label);
+    for (uint32_t d = 0; d < kHeadDim; ++d)
+      static_cast<uint16_t *>(buffer.contents())[d] = floatToBf16(1.0F + 0.25F * random.unit());
+    return buffer;
+  };
+  const MetalBuffer queryNorm = weights("draft query norm"), keyNorm = weights("draft key norm");
+  const auto identity = [&](uint64_t rows, float value) {
+    MetalBuffer buffer = allocate(rows * kHeadDim / 2 * sizeof(float), "draft rope");
+    std::fill_n(static_cast<float *>(buffer.contents()), rows * kHeadDim / 2, value);
+    return buffer;
+  };
+  uint64_t count = 0, missed = 0, other = 0;
+  // Counts a head's prepared values against both rules.
+  const auto tally = [&](const uint16_t *source, const uint16_t *norm, const uint16_t *got) {
+    double squares = 0;
+    for (uint32_t d = 0; d < kHeadDim; ++d)
+      squares += double(bf16ToFloat(source[d])) * bf16ToFloat(source[d]);
+    const float inverse = float(1 / std::sqrt(squares / kHeadDim + SPLASH_RMS_EPSILON));
+    for (uint32_t d = 0; d < kHeadDim; ++d) {
+      const float normalized = bf16ToFloat(source[d]) * inverse, weight = bf16ToFloat(norm[d]);
+      const uint16_t rounded = floatToBf16(bf16ToFloat(floatToBf16(normalized)) * weight);
+      const uint16_t unrounded = floatToBf16(normalized * weight);
+      const uint16_t want = shape.roundsNormalized ? rounded : unrounded;
+      const uint16_t not_ = shape.roundsNormalized ? unrounded : rounded;
+      ++count;
+      missed += got[d] != want;
+      other += got[d] != not_;
+    }
+  };
+
+  const auto qkv = randomBfloat(backend, workspace.qkvBytes / 2, random, "QKV");
+  const auto queries = allocate(workspace.groupedQueriesBytes, "draft queries");
+  const auto queryKeys = allocate(workspace.queryKeysBytes, "draft query keys");
+  const auto queryValues = allocate(workspace.queryValuesBytes, "draft query values");
+  CommandGraph prepare;
+  DraftAttention::addPrepare(prepare,
+                             {qkv, queries, queryNorm, keyNorm, identity(kRows, 1), identity(kRows, 0), queryKeys,
+                              queryValues},
+                             plan);
+  require(prepare.dispatches().back().pipelineName.ends_with("_rounded") == shape.roundsNormalized,
+          "draft prepare ran the other q/k norm kernel");
+  static_cast<void>(backend.submitCommandAsync(prepare.dispatches()).wait());
+  const uint32_t kPacked = shape.qkvSize, kAttention = shape.attentionSize, kKvHeads = shape.kvHeads;
+  const auto *packed = static_cast<const uint16_t *>(qkv.contents());
+  for (uint32_t row = 0; row < kRows; ++row)
+    for (uint32_t head = 0; head < shape.queryHeads + kKvHeads; ++head) {
+      const bool query = head < shape.queryHeads;
+      const uint32_t h = query ? head : head - shape.queryHeads;
+      tally(packed + uint64_t{row} * kPacked + (query ? 0 : kAttention) + h * kHeadDim,
+            static_cast<const uint16_t *>((query ? queryNorm : keyNorm).contents()),
+            static_cast<const uint16_t *>((query ? queries : queryKeys).contents()) +
+                (uint64_t{h} * kRows + row) * kHeadDim);
+    }
+
+  // The context writers: 16 rows from position 0, keys then values a row.
+  constexpr uint32_t kTokens = 16;
+  const uint32_t kRowWidth = 2 * kKvHeads * kHeadDim;
+  const MetalBuffer kv = randomBfloat(backend, uint64_t{kTokens} * kRowWidth, random, "draft context kv");
+  const uint64_t ringBytes = uint64_t{kKvHeads} * kWindow * kHeadDim * 2;
+  const MetalBuffer keys = allocate(ringBytes, "draft key ring"), values = allocate(ringBytes, "draft value ring");
+  CommandGraph prefill;
+  DraftAttention::addContextPrefill(prefill, kv, keyNorm, identity(kTokens, 1), identity(kTokens, 0), keys, values,
+                                    kTokens, 0, shape);
+  require(prefill.dispatches().back().pipelineName.ends_with("_rounded") == shape.roundsNormalized,
+          "the draft context prefill ran the other k norm kernel");
+  static_cast<void>(backend.submitCommandAsync(prefill.dispatches()).wait());
+  for (uint32_t row = 0; row < kTokens; ++row)
+    for (uint32_t head = 0; head < kKvHeads; ++head)
+      tally(static_cast<const uint16_t *>(kv.contents()) + uint64_t{row} * kRowWidth + head * kHeadDim,
+            static_cast<const uint16_t *>(keyNorm.contents()),
+            static_cast<const uint16_t *>(keys.contents()) + (uint64_t{head} * kWindow + row) * kHeadDim);
+  std::cout << (shape.roundsNormalized ? "rounded" : "unrounded") << " q/k norms: " << missed
+            << " off their reference, " << other << " off the other rule's, of " << count << "\n";
+  require(missed * 1000 <= count, "draft q/k norms differ from their shape's rounding rule");
+  require(other > missed, "draft q/k norms follow the other rounding rule");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1144,6 +1237,11 @@ int main(int argc, char **argv) {
         surroundingPhases(backend, shape, lanes);
       contextWriters(backend, shape);
       packedContextCommit(backend, shape);
+      // Each head pair's q/k norms, unrounded and rounded (_rounded).
+      DraftAttentionShape rounded = shape;
+      rounded.roundsNormalized = true;
+      normRounding(backend, shape);
+      normRounding(backend, rounded);
       contextWindow(backend, shape.hiddenSize);
       contextWindowCapturedInside(backend, shape.hiddenSize);
       contextWindowCommit(backend, shape.hiddenSize);
@@ -1159,8 +1257,12 @@ int main(int argc, char **argv) {
       }
     }
     // A causal draft without convolutions (DSpine's, Qwen3.8-27B's): its rows
-    // see the block rows at or before their own.
-    const DraftAttentionShape spine{5120, 0, 6144, 4096, 32, 8, 128, true};
+    // see the block rows at or before their own, and its q/k norms round
+    // before they weight.
+    const DraftAttentionShape spine{5120, 0, 6144, 4096, 32, 8, 128, true, true};
+    normRounding(backend, spine);
+    contextWriters(backend, spine);
+    packedContextCommit(backend, spine);
     for (const uint32_t splits : kSplitCounts) {
       runCase(backend, 1, spine, {0, 0, 0, 0}, splits);
       runCase(backend, 4, spine, {2046, 2049, 4095, 4096}, splits);

@@ -23,6 +23,10 @@ struct DraftAttentionShape final {
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   bool causal = false;
+  // Whether its q/k norms round a normalized value to bf16 before they
+  // weight it (the _rounded kernels), as DSpine's reference does: a layer-0
+  // query value it gives as 2.796875 comes out 2.78125 weighted unrounded.
+  bool roundsNormalized = false;
 
   bool operator==(const DraftAttentionShape &) const = default;
 };
