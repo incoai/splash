@@ -1178,6 +1178,31 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
   check(reduce(params));
 }
 
+// The compact split writes into the full split's partial slots. Compare
+// through the shared reduction so both KV heads and every split are read at
+// their original stride, including a tree across the sparse block budget.
+void checkCompactSparse(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library) {
+  const Shape shape{2, 8, Reads::SelectedBlocks};
+  const Pipelines full = makePipelines(device, library, shape);
+  const auto compact = makePipeline(device, library, full.splitName + "_r2");
+  for (const uint32_t committed : {127U, 4093U}) {
+    for (const uint32_t rows : {1U, 2U}) {
+      Case data = makeCase(device, shape, committed, rows, 32);
+      fill(data);
+      setQsaMask(data);
+      data.tree.push_back({1, SPLASH_TREE_ROOT, 0});
+      data.rowMasks.push_back(~0u);
+      if (rows == 2) {
+        data.tree.push_back({3, 0, 1});
+        data.rowMasks.push_back(~1u);
+      }
+      const Dispatch expected = dispatch(device, queue, full.split, full.reduce, data, 1);
+      const Dispatch actual = dispatch(device, queue, compact, full.reduce, data, 1);
+      require(expected.output == actual.output, "compact sparse split changed the live attention rows");
+    }
+  }
+}
+
 void run(const char *libraryPath) {
   testContract();
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -1190,6 +1215,7 @@ void run(const char *libraryPath) {
   if (!library)
     throw std::runtime_error(error.localizedDescription.UTF8String);
   id<MTLCommandQueue> queue = [device newCommandQueue];
+  checkCompactSparse(device, queue, library);
   for (const Shape shape : kShapes) {
     // The INT8-query entries share their geometry's reduce.
     if (!shape.int8Queries)

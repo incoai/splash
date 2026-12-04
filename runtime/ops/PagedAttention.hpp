@@ -230,6 +230,7 @@ private:
   uint32_t dispatchCount_ = 0;
   std::string splitPipeline_;
   std::string locatedSplitPipeline_;
+  std::string twoRowSplitPipeline_;
   std::string reducePipeline_;
 };
 

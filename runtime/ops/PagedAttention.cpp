@@ -276,6 +276,9 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
                            splitReads >= calibration.int8QueriesFromPages;
   plan.splitPipeline_ =
       kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"), suffix);
+  if (calibration.sparseTwoRowInt8 && sparse && !variant.windowTokens && layout.format == kv::Format::Int8 &&
+      layout.kvHeads == 2 && queryHeads == 16 && layout.headDimension == 256)
+    plan.twoRowSplitPipeline_ = plan.splitPipeline_ + "_r2";
   if (sparse) plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
   plan.reducePipeline_ =
       kernelName(sparse ? "sparse_reduce" : "reduce", suffix + (kernel.sinks ? "_sinks" : ""));
@@ -462,8 +465,12 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       reduce.push_back(counts);
     }
     if (plan.sinks) reduce.push_back(sinks);
-    graph.add(std::string(plan.splitPipeline(static_cast<bool>(blocks.locations))), std::move(split), params,
-              plan.splitGroups(dispatch));
+    // The compact split only writes the live rows of the standard partial
+    // slot, which the same reduce reads.
+    const bool twoRows = rows.tree && rows.rows <= 2 && dispatch.sequences == 1 && !blocks.locations &&
+                         !plan.twoRowSplitPipeline_.empty();
+    graph.add(twoRows ? plan.twoRowSplitPipeline_ : plan.splitPipeline(static_cast<bool>(blocks.locations)),
+              std::move(split), params, plan.splitGroups(dispatch));
     graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), reduceThreads(plan.layout));
     return slot;
   };
