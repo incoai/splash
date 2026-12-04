@@ -1304,5 +1304,39 @@ class SpelledTagTests(fixtures.HarnessTestCase):
                 )
 
 
+    def test_a_stop_inside_a_tag_s_token_leaves_none_of_the_tag(self):
+        # A stop the text of a tag's token holds ends the output before the
+        # tag: none of the tag is returned, after an answer or before it.
+        for family in served():
+            syntax = family.chat_format.call_syntax
+            if not family.chat_format.text_frames:
+                continue
+            stop = syntax.call_tag.strip("<|>")
+            call = self.written(
+                family,
+                syntax.call_tag
+                + syntax.function_opening("weather")
+                + syntax.json_prefix("weather")
+                + '{"city":"Paris"}}'
+                + syntax.call_close,
+            )
+            for lead, text in (
+                (self.written(family, "Sure."), "Sure."),
+                (self.answer(family, "Sure."), ""),
+            ):
+                for stream in (False, True):
+                    with self.subTest(family.name, text=text, stream=stream):
+                        self.assertEqual(
+                            self.respond(
+                                family,
+                                lead + call,
+                                "/v1/chat/completions",
+                                stream,
+                                thinking=False,
+                                stop=[stop],
+                            ),
+                            {"reasoning": "", "text": text, "call": ""},
+                        )
+
 if __name__ == "__main__":
     unittest.main()
