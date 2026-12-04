@@ -364,6 +364,11 @@ void planGeometry() {
           "an empty draft shape was accepted");
 }
 
+// The suffixes of a head pair's draft kernels (SPLASH_DRAFT_HEAD_PAIRS): none
+// for 32 query heads over 8, _q16kv2 and its context writers' _kv2 for 16 over 2.
+std::string pairSuffix(DraftAttentionShape shape) { return shape.kvHeads == 2 ? "_q16kv2" : ""; }
+std::string kvPairSuffix(DraftAttentionShape shape) { return shape.kvHeads == 2 ? "_kv2" : ""; }
+
 void fillDyadic(const MetalBuffer &buffer, uint32_t multiplier, uint32_t modulus) {
   auto *values = static_cast<uint16_t *>(buffer.contents());
   for (uint64_t i = 0; i < buffer.sizeBytes() / 2; ++i)
@@ -458,7 +463,7 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
   DraftAttention::addPrepare(graph,
       {qkv, queries, queryNorm, keyNorm, ropeCos, ropeSin, queryKeys,
        queryValues}, plan);
-  require(graph.dispatches()[0].pipelineName == "draft_attention_qkv",
+  require(graph.dispatches()[0].pipelineName == "draft_attention_qkv" + pairSuffix(shape),
           "draft prepare runs another epsilon's kernel");
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   require(std::equal(originalQkv.begin(), originalQkv.end(),
@@ -645,7 +650,7 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   CommandGraph prefill;
   DraftAttention::addContextPrefill(prefill, kv, keyNorm, ropeCos, ropeSin,
                                     keys, values, kTokens, kStart, shape);
-  require(prefill.dispatches()[0].pipelineName == "prefill_draft_context_kv",
+  require(prefill.dispatches()[0].pipelineName == "prefill_draft_context_kv" + kvPairSuffix(shape),
           "draft context prefill runs another epsilon's kernel");
   static_cast<void>(backend.submitCommandAsync(prefill.dispatches()).wait());
   check(keys, values, static_cast<const uint16_t *>(kv.contents()),
@@ -678,7 +683,7 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   DraftAttention::addContextCommit(commit, laneKv, keyNorm, laneCos, laneSin,
                                    laneKeys, laneValues, retainedRows, laneRows,
                                    starts, stepOf(blocks), shape);
-  require(commit.dispatches()[0].pipelineName == "draft_context_kv_commit",
+  require(commit.dispatches()[0].pipelineName == "draft_context_kv_commit" + kvPairSuffix(shape),
           "draft context commit runs another epsilon's kernel");
   static_cast<void>(backend.submitCommandAsync(commit.dispatches()).wait());
   for (uint32_t lane = 0; lane < kCommitLanes; ++lane)
