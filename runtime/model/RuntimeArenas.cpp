@@ -285,8 +285,9 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::SelectorHidden,
       bytesFor<uint16_t>(d * geometry.draft.selectorRank));
   const uint64_t code = geometry.draft.codeSize, rank = geometry.draft.bridgeRank;
-  // A DSpine draft's sender rows: each proposal row's candidates'.
-  const uint64_t senders = uint64_t{kDraftProposalTokens} * SPLASH_DRAFT_CANDIDATES;
+  // A DSpine draft's sender rows: each proposal row's candidates', padded as
+  // their projections store them within a lane's share (draftStepLanes).
+  const uint64_t senders = kDraftSenderRows;
   put(DecodeTensor::DraftBridgeRms, rank ? bytesFor<float>(d) : 0);
   put(DecodeTensor::DraftBridgeCodes, bytesFor<uint16_t>(d * code));
   put(DecodeTensor::DraftBridgePacked, bytesFor<uint16_t>(d * 3 * rank));
@@ -340,15 +341,18 @@ ops::ProjectionShape draftShape(uint32_t outputSize, uint32_t inputSize, uint32_
       .shape();
 }
 
-// A projection of a draft's block and the rows of a lane it runs over.
+// A projection of a draft's block, the rows of a lane it runs over and the
+// rows a lane's share of its tensors holds.
 struct DraftBlockProjection final {
   ops::ProjectionShape shape;
   uint32_t laneRows = kDraftRows;
+  uint32_t sharedRows = kDraftRows;
 };
 
 // The projections of a draft's block over kDraftRows rows a lane, and a DSpine
-// draft's sender projections over SPLASH_DRAFT_CANDIDATES senders a row
-// (ops::DraftSenderEdges); none of a size its kind has not (0).
+// draft's sender projections over SPLASH_DRAFT_CANDIDATES senders a proposal
+// row (ops::DraftSenderEdges), whose tensors hold kDraftSenderRows a lane;
+// none of a size its kind has not (0).
 std::vector<DraftBlockProjection> draftBlockProjections(const DFlashDraftLayout &d) {
   std::vector<DraftBlockProjection> result;
   for (const auto &[output, input] : {std::pair{d.dynamicSize, d.hiddenSize}, {d.qkvSize, d.hiddenSize},
@@ -363,8 +367,8 @@ std::vector<DraftBlockProjection> draftBlockProjections(const DFlashDraftLayout 
     result.insert(result.end(), {{bridge(d.codeSize, d.hiddenSize)},
                                  {bridge(3 * rank, d.codeSize)},
                                  {bridge(d.hiddenSize, rank)},
-                                 {bridge(2 * rank, d.codeSize), senders},
-                                 {bridge(d.hiddenSize, rank), senders}});
+                                 {bridge(2 * rank, d.codeSize), senders, kDraftSenderRows},
+                                 {bridge(d.hiddenSize, rank), senders, kDraftSenderRows}});
   }
   return result;
 }
@@ -379,11 +383,11 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
   for (const auto &[output, input] :
        {std::pair{d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
     storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input)));
-  // A projection over more rows a lane than kDraftRows stores them in its
-  // tensors' lanes of that many rows each.
+  // A projection stores its padded rows in its tensors' lanes of their
+  // shares' rows each.
   for (const DraftBlockProjection &p : draftBlockProjections(d)) {
     const uint32_t stored = operators.draftLinear().storageRows(lanes * p.laneRows, p.shape);
-    storage = std::max(storage, (stored + p.laneRows - 1) / p.laneRows * kDraftRows);
+    storage = std::max(storage, (stored + p.sharedRows - 1) / p.sharedRows * kDraftRows);
   }
   // The target's vocabulary head and the draft's view of its subset's rows,
   // as the target's weights give them (QwenTargetGeometry::finish).
@@ -426,8 +430,7 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
     result.include(operators.draftDecodeLinear().scratchSize(shape, geometry.target.stepRows()));
   // The draft's own block.
   for (const DraftBlockProjection &p : draftBlockProjections(d))
-    result.include(operators.draftLinear().scratchSize(ops::ProjectionShape{p.shape.outputSize, p.shape.inputSize},
-                                                       geometry.target.lanes * p.laneRows));
+    result.include(operators.draftLinear().scratchSize(p.shape, geometry.target.lanes * p.laneRows));
   return result;
 }
 

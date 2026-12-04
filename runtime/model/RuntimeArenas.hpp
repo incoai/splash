@@ -38,6 +38,12 @@ inline constexpr uint32_t kDraftRows = ExecutionLimits::draftQueryRows;
 // layout of metal/abi/Sampling.h.
 inline constexpr uint32_t kSamplingUniformCount = SPLASH_SAMPLING_UNIFORMS;
 inline constexpr uint32_t kDraftProposalTokens = ExecutionLimits::draftProposalTokens;
+// The rows a lane's share of a DSpine draft's sender tensors holds: its
+// proposal rows' SPLASH_DRAFT_CANDIDATES senders (112) and the padding
+// their projections store, as many as its block rows' senders, so that four
+// lanes' 448 rows, which a 128-row tile pads to 512, stay in four lanes'
+// shares.
+inline constexpr uint32_t kDraftSenderRows = ExecutionLimits::draftQueryRows * SPLASH_DRAFT_CANDIDATES;
 inline constexpr uint32_t kPrefillRows = ExecutionLimits::prefillTokenBudget;
 // A prefill group (QwenTarget::addPrefill): a command of up to this many
 // chunks of kPrefillRows rows, run layer by layer, so that a target whose

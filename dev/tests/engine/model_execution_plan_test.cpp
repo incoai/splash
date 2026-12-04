@@ -454,6 +454,11 @@ void checkDSpineScratch(const model::LoadedModel &loaded) {
                     "decode arena scratch below a DSpine bridge plan");
             if (laneRows != senders) continue;
             const uint64_t stored = plans.draftLinear().storageRows(rows, projection.shape());
+            // Sender padding stays in the sender tensors' lane shares, so it
+            // never adds a storage lane to the whole arena: four lanes' 448
+            // rows, padded to 512 by a 128-row tile, fit four shares of 128.
+            require(stored <= uint64_t{lanes} * model::kDraftSenderRows,
+                    "a DSpine draft's sender padding exceeds its lanes' shares");
             // The slice a step of `lanes` lanes binds (Runtime's draft step).
             const uint32_t step = model::draftStepLanes(geometry, plans, lanes);
             const auto laneBytes = [&](model::DecodeTensor tensor) {
