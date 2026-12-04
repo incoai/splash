@@ -561,81 +561,104 @@ ops::Projection senderHead(const ops::Projection &head) {
   return table;
 }
 
-// The buffers of a sender table's build, each at least 16 bytes: the
-// linear's scratch, the identity, the write's columns and the head's outputs.
+// The sizes of SenderTableBuffers, each at least 16 bytes.
 struct SenderBuildSizes final {
   ops::LinearScratchSize scratch;
   uint64_t identity = 0, columns = 0, outputs = 0;
 
-  [[nodiscard]] uint64_t bytes() const noexcept {
-    uint64_t total = 0;
-    for (const uint64_t size :
-         {scratch.input, scratch.sums, scratch.partials, scratch.counters, scratch.rotated, identity, columns, outputs})
-      total += std::max<uint64_t>(size, 16);
-    return total;
+  [[nodiscard]] std::array<uint64_t, 8> each() const noexcept {
+    std::array<uint64_t, 8> result{scratch.input, scratch.sums,   scratch.partials, scratch.counters,
+                                   scratch.rotated, identity, columns, outputs};
+    for (uint64_t &size : result) size = std::max<uint64_t>(size, 16);
+    return result;
   }
 };
 
-SenderBuildSizes senderBuildSizes(const ops::ExecutionPlans &operators, const DFlashDraftWeights &weights,
-                                  const ops::Projection &head) {
-  const DFlashDraftLayout &layout = weights.layout;
-  if (layout.kind != DraftKind::DSpine || weights.layers.empty())
-    throw std::invalid_argument("a sender table is a DSpine draft's");
+SenderBuildSizes senderBuildSizes(const ops::ExecutionPlans &operators, const DFlashDraftLayout &layout,
+                                  const ops::ProjectionShape &write, const ops::ProjectionShape &head) {
+  if (layout.kind != DraftKind::DSpine) throw std::invalid_argument("a sender table is a DSpine draft's");
   const uint32_t rank = layout.bridgeRank, hidden = layout.hiddenSize, vocabulary = layout.vocabularySize;
-  if (head.outputSize != vocabulary || head.inputSize != hidden)
-    throw std::invalid_argument("a sender table's head is its draft's vocabulary's");
-  if (weights.finalNorm.float32)
-    throw std::invalid_argument("a DSpine draft's final norm weight is bf16");
+  if (head.outputSize != vocabulary || head.inputSize != hidden || write.outputSize != hidden ||
+      write.inputSize != rank)
+    throw std::invalid_argument("a sender table's head is its draft's vocabulary's, through its last write");
   const ops::Linear &linear = operators.draftLinear();
-  SenderBuildSizes sizes{.scratch = linear.scratchSize(weights.layers.back().bridgeWrite.shape(), rank),
+  SenderBuildSizes sizes{.scratch = linear.scratchSize(write, rank),
                          .identity = uint64_t{rank} * rank * kBFloat16Bytes,
                          .columns = uint64_t{rank} * hidden * kBFloat16Bytes,
                          .outputs = uint64_t{kSenderRowsAtOnce} * vocabulary * kBFloat16Bytes};
-  sizes.scratch.include(linear.scratchSize(senderHead(head).shape(), kSenderRowsAtOnce));
+  sizes.scratch.include(linear.scratchSize(head, kSenderRowsAtOnce));
   return sizes;
 }
 
 } // namespace
 
-uint64_t senderTableBuildBytes(const ops::ExecutionPlans &operators, const DFlashDraftWeights &weights,
-                               const ops::Projection &head) {
-  return senderBuildSizes(operators, weights, head).bytes();
+ops::ProjectionShape bridgeWriteShape(const DFlashDraftLayout &layout) {
+  return ops::Projection(layout.hiddenSize, layout.bridgeRank,
+                         ops::BlockWeights{{ops::QuantizedSegment::planes(
+                             quant_float16_form(GGUF_FMT_BF16, layout.bridgeRank), layout.hiddenSize,
+                             layout.bridgeRank, {}, {}, {})}})
+      .shape();
+}
+
+uint64_t senderTableBuildBytes(const ops::ExecutionPlans &operators, const DFlashDraftLayout &layout,
+                               const ops::ProjectionShape &head) {
+  uint64_t total = 0;
+  for (const uint64_t size : senderBuildSizes(operators, layout, bridgeWriteShape(layout), head).each())
+    total += size;
+  return total;
+}
+
+SenderTableBuffers allocateSenderTableBuffers(metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
+                                              const DFlashDraftWeights &weights, const ops::Projection &head) {
+  if (weights.layers.empty()) throw std::invalid_argument("a sender table is a DSpine draft's");
+  const auto sizes =
+      senderBuildSizes(operators, weights.layout, weights.layers.back().bridgeWrite.shape(), head.shape()).each();
+  const auto allocate = [&](size_t index, const char *label) {
+    return backend.allocateBuffer(sizes[index], metal::BufferStorage::Shared, label);
+  };
+  return {.scratch = {allocate(0, "sender table input"), allocate(1, "sender table sums"),
+                      allocate(2, "sender table partials"), allocate(3, "sender table counters"),
+                      allocate(4, "sender table rotated")},
+          .identity = allocate(5, "sender table identity"),
+          .columns = allocate(6, "sender table columns"),
+          .outputs = allocate(7, "sender table head outputs")};
 }
 
 void buildSenderTable(metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
-                      const DFlashDraftWeights &weights, const ops::Projection &head) {
-  const SenderBuildSizes sizes = senderBuildSizes(operators, weights, head);
+                      const DFlashDraftWeights &weights, const ops::Projection &head,
+                      const SenderTableBuffers &buffers) {
   const DFlashDraftLayout &layout = weights.layout;
+  if (layout.kind != DraftKind::DSpine || weights.layers.empty())
+    throw std::invalid_argument("a sender table is a DSpine draft's");
+  if (weights.finalNorm.float32) throw std::invalid_argument("a DSpine draft's final norm weight is bf16");
+  const ops::Projection &write = weights.layers.back().bridgeWrite;
+  const SenderBuildSizes sizes = senderBuildSizes(operators, layout, write.shape(), head.shape());
+  const auto sized = sizes.each();
+  const std::array held{buffers.scratch.input,    buffers.scratch.sums, buffers.scratch.partials,
+                        buffers.scratch.counters, buffers.scratch.rotated, buffers.identity,
+                        buffers.columns,          buffers.outputs};
+  for (size_t i = 0; i < held.size(); ++i)
+    if (held[i].sizeBytes() < sized[i]) throw std::invalid_argument("a sender table's build buffer is short");
   const uint32_t rank = layout.bridgeRank, hidden = layout.hiddenSize, vocabulary = layout.vocabularySize;
   const ops::Linear &linear = operators.draftLinear();
-  const ops::Projection &write = weights.layers.back().bridgeWrite;
   const ops::Projection table = senderHead(head);
-  const auto allocate = [&](uint64_t bytes, const char *label) {
-    return backend.allocateBuffer(std::max<uint64_t>(bytes, 16), metal::BufferStorage::Shared, label);
-  };
-  const ops::LinearScratch scratch{allocate(sizes.scratch.input, "sender table input"),
-                                   allocate(sizes.scratch.sums, "sender table sums"),
-                                   allocate(sizes.scratch.partials, "sender table partials"),
-                                   allocate(sizes.scratch.counters, "sender table counters"),
-                                   allocate(sizes.scratch.rotated, "sender table rotated")};
-  std::memset(scratch.counters.contents(), 0, scratch.counters.sizeBytes());
+  std::memset(buffers.scratch.counters.contents(), 0, buffers.scratch.counters.sizeBytes());
   // The write's columns, one a row, are its projection of the identity.
-  const metal::MetalBuffer identity = allocate(sizes.identity, "sender table identity");
-  auto *bits = static_cast<uint16_t *>(identity.contents());
+  auto *bits = static_cast<uint16_t *>(buffers.identity.contents());
   std::fill_n(bits, uint64_t{rank} * rank, uint16_t{0});
   for (uint32_t i = 0; i < rank; ++i) bits[uint64_t{i} * rank + i] = 0x3f80;
   const uint64_t rowBytes = uint64_t{hidden} * kBFloat16Bytes;
-  const metal::MetalBuffer columns = allocate(sizes.columns, "sender table columns");
-  const metal::MetalBuffer outputs = allocate(sizes.outputs, "sender table head outputs");
   metal::CommandGraph graph;
-  linear.add(graph, {.input = identity, .output = columns, .scratch = scratch}, write, linear.plan(write, rank));
-  ops::DraftBridge::addSenderRows(graph, columns, weights.finalNorm.buffer, rank, hidden);
+  linear.add(graph, {.input = buffers.identity, .output = buffers.columns, .scratch = buffers.scratch}, write,
+             linear.plan(write, rank));
+  ops::DraftBridge::addSenderRows(graph, buffers.columns, weights.finalNorm.buffer, rank, hidden);
   for (uint32_t first = 0; first < rank; first += kSenderRowsAtOnce) {
     linear.add(graph,
-               {.input = backend.view(columns, first * rowBytes, kSenderRowsAtOnce * rowBytes), .output = outputs,
-                .scratch = scratch},
+               {.input = backend.view(buffers.columns, first * rowBytes, kSenderRowsAtOnce * rowBytes),
+                .output = buffers.outputs, .scratch = buffers.scratch},
                table, linear.plan(table, kSenderRowsAtOnce));
-    ops::DraftBridge::addSenderStore(graph, outputs, weights.senderTable, first, kSenderRowsAtOnce, vocabulary);
+    ops::DraftBridge::addSenderStore(graph, buffers.outputs, weights.senderTable, first, kSenderRowsAtOnce,
+                                     vocabulary);
   }
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
 }
@@ -643,23 +666,39 @@ void buildSenderTable(metal::MetalBackend &backend, const ops::ExecutionPlans &o
 DraftSenderTable::DraftSenderTable(metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
                                    const DFlashDraftWeights &weights, const ops::Projection &head)
     : backend_(backend), operators_(operators), weights_(weights), head_(head),
-      buildBytes_(senderTableBuildBytes(operators, weights, head)) {
-  buildSenderTable(backend, operators, weights, head);
+      buffers_(allocateSenderTableBuffers(backend, operators, weights, head)) {
+  buildSenderTable(backend, operators, weights, head, buffers_);
+}
+
+std::array<metal::MetalBuffer, 9> DraftSenderTable::memory() const {
+  return {weights_.senderTable,     buffers_.scratch.input,   buffers_.scratch.sums,
+          buffers_.scratch.partials, buffers_.scratch.counters, buffers_.scratch.rotated,
+          buffers_.identity,         buffers_.columns,          buffers_.outputs};
 }
 
 void DraftSenderTable::release() {
   if (released_) return;
-  backend_.releaseMemory(weights_.senderTable);
+  for (const metal::MetalBuffer &buffer : memory()) backend_.releaseMemory(buffer);
   released_ = true;
 }
 
 bool DraftSenderTable::restore(const metal::AllocationAdmission &admit) {
   if (!released_) throw std::logic_error("a sender table is not released");
-  // One admission holds the table and its build's buffers, which the build
-  // frees before it returns; a refused admission runs neither.
-  const metal::AllocationResult admitted = admit(weights_.senderTable.sizeBytes() + buildBytes_, [&] {
-    backend_.restoreMemory(weights_.senderTable);
-    buildSenderTable(backend_, operators_, weights_, head_);
+  // One admission takes back what release() gave: the table and its build's
+  // buffers. A build that fails gives back what it took, so the table stays
+  // released whole.
+  const std::array<metal::MetalBuffer, 9> parts = memory();
+  uint64_t bytes = 0;
+  for (const metal::MetalBuffer &buffer : parts) bytes += buffer.sizeBytes();
+  const metal::AllocationResult admitted = admit(bytes, [&] {
+    size_t restored = 0;
+    try {
+      for (; restored < parts.size(); ++restored) backend_.restoreMemory(parts[restored]);
+      buildSenderTable(backend_, operators_, weights_, head_, buffers_);
+    } catch (...) {
+      for (size_t index = 0; index < restored; ++index) backend_.releaseMemory(parts[index]);
+      throw;
+    }
   });
   if (!admitted)
     throw metal::MetalAllocationError(

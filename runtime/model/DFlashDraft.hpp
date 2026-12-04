@@ -328,27 +328,46 @@ struct DFlashBridgeBuffers final {
   ops::LinearScratch scratch{};
 };
 
+// The buffers a sender table's build takes beside the table: the draft
+// linear's scratch, the identity, the last write's columns and the head's
+// outputs of 32 of them at a time. 20.7 MiB for a 27B's draft on a 40-core
+// Apple10 GPU, 15.2 MiB of them the outputs.
+struct SenderTableBuffers final {
+  ops::LinearScratch scratch;
+  metal::MetalBuffer identity;
+  metal::MetalBuffer columns;
+  metal::MetalBuffer outputs;
+};
+// The shape of a DSpine draft's last write as its loader reads it.
+[[nodiscard]] ops::ProjectionShape bridgeWriteShape(const DFlashDraftLayout &layout);
+// SenderTableBuffers' bytes for a draft of `layout` over a head of `head`'s
+// shape, which the memory plan counts (plannedDecodeBytes).
+[[nodiscard]] uint64_t senderTableBuildBytes(const ops::ExecutionPlans &operators, const DFlashDraftLayout &layout,
+                                             const ops::ProjectionShape &head);
+[[nodiscard]] SenderTableBuffers allocateSenderTableBuffers(metal::MetalBackend &backend,
+                                                            const ops::ExecutionPlans &operators,
+                                                            const DFlashDraftWeights &weights,
+                                                            const ops::Projection &head);
+
 // Fills a DSpine draft's sender table from its target's `head`: each token's
 // head row through the final norm's weight and the last layer's write, the
 // head's projection of the write's columns scaled by that weight, on the
-// draft's plans. It waits for the GPU: 1.3 TFLOP for a 27B's draft
-// (512 x 248,320 x 5,120 multiply-adds). Its buffers, which it frees before
-// it returns, take senderTableBuildBytes, 16 MB of them the head's outputs
-// for that draft.
+// draft's plans, in `buffers`. It waits for the GPU: 1.3 TFLOP for a 27B's
+// draft (512 x 248,320 x 5,120 multiply-adds), 42 ms on a 40-core Apple10 GPU
+// over a Q8_0 head (136 ms the first time).
 void buildSenderTable(metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
-                      const DFlashDraftWeights &weights, const ops::Projection &head);
-[[nodiscard]] uint64_t senderTableBuildBytes(const ops::ExecutionPlans &operators, const DFlashDraftWeights &weights,
-                                             const ops::Projection &head);
+                      const DFlashDraftWeights &weights, const ops::Projection &head,
+                      const SenderTableBuffers &buffers);
 
 // A DSpine draft's sender table as memory the engine gives back while idle
-// (engine::ReleasableMemory): built when made, and built again from the head
-// on a restore, since the table derives from the weights; a restore comes
-// after the images' (the head's and the draft's), which it reads. Its one
-// admission takes the table and its build's buffers: the table is 254 MB for
-// a 27B's draft. Scoring the head's rows a step instead would need a
-// gather of every quantized format's planes, which no kernel has. At the
-// start it builds before the runtime's arenas, which the start's plan holds
-// and which the build's buffers fit in.
+// (engine::ReleasableMemory): the table and its build's buffers, built when
+// made, given back whole, and built again from the head on a restore, after
+// the images' (the head's and the draft's), which it reads. A restore thus
+// takes back no more than the release gave, which the engine's admission
+// funds, though its arenas and cache have grown since the start; its build
+// runs on the engine's thread (42 ms for a 27B's draft). Scoring the head's
+// rows a step instead would need a gather of every quantized format's
+// planes, which no kernel has.
 class DraftSenderTable final : public WeightMemory {
 public:
   DraftSenderTable(metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
@@ -359,11 +378,14 @@ public:
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override;
 
 private:
+  // The table, then its build's buffers.
+  [[nodiscard]] std::array<metal::MetalBuffer, 9> memory() const;
+
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
   const DFlashDraftWeights &weights_;
   const ops::Projection &head_;
-  uint64_t buildBytes_ = 0;
+  SenderTableBuffers buffers_;
   bool released_ = false;
 };
 

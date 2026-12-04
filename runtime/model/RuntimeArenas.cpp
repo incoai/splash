@@ -3,6 +3,8 @@
 #include "ops/DraftSelector.hpp"
 #include "ops/Sampling.hpp"
 
+#include <algorithm>
+#include <stdexcept>
 #include <vector>
 
 namespace splash::model {
@@ -454,9 +456,17 @@ uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, const ops::Execut
 
 uint64_t plannedDecodeBytes(const RuntimeGeometry &geometry,
                            const ops::ExecutionPlans &operators) {
-  return checkedAdd(decodeArenaBytes(geometry, operators),
-                    geometry.targetScratch.decode,
-                    "decode scratch");
+  uint64_t senderBuild = 0;
+  if (geometry.draft.kind == DraftKind::DSpine) {
+    const auto &projections = geometry.target.decodeProjections;
+    const auto head = std::ranges::find_if(projections, [&](const ops::ProjectionShape &shape) {
+      return shape.outputSize == geometry.target.vocabularySize && shape.inputSize == geometry.target.hiddenSize;
+    });
+    if (head == projections.end()) throw std::logic_error("a DSpine draft's target has no vocabulary head");
+    senderBuild = senderTableBuildBytes(operators, geometry.draft, *head);
+  }
+  return checkedAdd(checkedAdd(decodeArenaBytes(geometry, operators), geometry.targetScratch.decode, "decode scratch"),
+                    senderBuild, "decode scratch");
 }
 
 } // namespace splash::model

@@ -267,7 +267,8 @@ void checkSenderEdges(MetalBackend &backend, const ops::ExecutionPlans &operator
   const uint32_t hidden = l.hiddenSize, vocabulary = l.vocabularySize, last = l.layers - 1;
   const ops::Linear &linear = operators.draftLinear();
   const QuantizedHead quantized = quantizedHead(backend, random, vocabulary, hidden);
-  const ops::Projection &head = quantized.projection;
+  // A copy the sender table reads, which a check below breaks for a while.
+  ops::Projection head = quantized.projection;
   const std::vector<float> &headValues = quantized.values;
   weights.senderTable = scratch(backend, uint64_t{vocabulary} * kRank * 2, "sender table");
   model::DraftSenderTable senderTable(backend, operators, weights, head);
@@ -302,11 +303,17 @@ void checkSenderEdges(MetalBackend &backend, const ops::ExecutionPlans &operator
   std::cout << "sender table: within " << tableError << " bf16 steps of fp64\n";
   require(tableError <= 1.0, "the sender table is not the head through the final norm and the last write");
 
-  // Released while idle, the table gives its memory back; a restore whose
-  // admission refuses leaves it released, and one admitted for the table and
-  // its build's buffers builds it again.
+  // Released while idle, the table gives its memory back with its build's
+  // buffers; a restore whose admission refuses leaves it released, as does
+  // one whose build fails after its memory came back, which gives that memory
+  // back; and one admitted for exactly what the release gave builds it again.
+  const uint64_t held = backend.memoryStats().allocatedBytes;
   senderTable.release();
-  require(senderTable.released() && !weights.senderTable.contents(), "a released sender table kept its memory");
+  const uint64_t releasedBytes = backend.memoryStats().allocatedBytes;
+  require(senderTable.released() && !weights.senderTable.contents() &&
+              held - releasedBytes ==
+                  weights.senderTable.sizeBytes() + model::senderTableBuildBytes(operators, weights.layout, head.shape()),
+          "a released sender table kept its memory or its build's");
   bool threw = false;
   try {
     static_cast<void>(senderTable.restore([](uint64_t, const std::function<void()> &) {
@@ -316,14 +323,28 @@ void checkSenderEdges(MetalBackend &backend, const ops::ExecutionPlans &operator
     threw = true;
   }
   require(threw && senderTable.released(), "a sender table restored past a refused admission");
+  const auto admitAll = [](uint64_t, const std::function<void()> &operation) {
+    operation();
+    return splash::metal::AllocationResult{};
+  };
+  head.outputSize += 1;
+  threw = false;
+  try {
+    static_cast<void>(senderTable.restore(admitAll));
+  } catch (const std::invalid_argument &) {
+    threw = true;
+  }
+  head.outputSize -= 1;
+  require(threw && senderTable.released() && backend.memoryStats().allocatedBytes == releasedBytes,
+          "a sender table whose build failed kept the memory its restore took back");
   uint64_t admitted = 0;
   require(senderTable.restore([&](uint64_t bytes, const std::function<void()> &operation) {
     admitted += bytes;
     operation();
     return splash::metal::AllocationResult{};
   }) && !senderTable.released(), "a sender table did not come back in one restore");
-  require(admitted == weights.senderTable.sizeBytes() + model::senderTableBuildBytes(operators, weights, head),
-          "a sender table's restore did not admit the table and its build's buffers");
+  require(admitted == held - releasedBytes && backend.memoryStats().allocatedBytes == held,
+          "a sender table's restore did not take back exactly what its release gave");
   require(tableSteps() == tableError, "a restored sender table is not the one built");
 
   const ops::DraftSelector selector(vocabulary);

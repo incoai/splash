@@ -815,7 +815,9 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
 // host pages.
 [[nodiscard]] uint64_t decodeArenaBytes(const RuntimeGeometry &geometry,
                                         const ops::ExecutionPlans &operators);
-// The arena's and the target's own decode scratch (qwenTargetScratchBytes).
+// The arena's and the target's own decode scratch (qwenTargetScratchBytes),
+// and a DSpine draft's sender table's build buffers (SenderTableBuffers),
+// which it holds beside its table.
 [[nodiscard]] uint64_t plannedDecodeBytes(const RuntimeGeometry &geometry,
                                           const ops::ExecutionPlans &operators);
 // The bytes the arena's PageTable tensor takes with `pages` tables a lane
