@@ -168,12 +168,15 @@ void testFamilies(const std::filesystem::path &fixtures) {
   otherBlocks.capabilities.sparseKv->denseHistoryTokens = 4'096;
   require(!otherBlocks.valid(), "a target whose blocks are not the attention kernels' was valid");
   // Qwen4-35B-A3B, the architecture's family of Qwen3.6-35B-A3B's sizes, from
-  // its GGUF config and from its MLX config, whose model type is
-  // qwen4_moe_text: its own layout, block-sparse attention over an index of
-  // its pages, hyper-connected streams, and RadixArk's draft; Flash-Next's
-  // config still makes Flash-Next's layout.
+  // its GGUF config, from its MLX config, whose model type is qwen4_moe_text,
+  // and from RadixArk's Model Optimizer one (RadixArk/Qwen4-35B-A3B-NVFP4 at
+  // 7d83fac3c8f038eebf69d6373e332853fb5001a7: NVFP4 experts and the PLE table
+  // FP8, the rest left bf16): its own layout, block-sparse attention over an
+  // index of its pages, hyper-connected streams, and RadixArk's draft;
+  // Flash-Next's config still makes Flash-Next's layout.
   for (const auto &[file, source] : {std::pair{"config.json", model::TargetSource::Gguf},
-                                     std::pair{"mlx-config.json", model::TargetSource::Safetensors}}) {
+                                     std::pair{"mlx-config.json", model::TargetSource::Safetensors},
+                                     std::pair{"modelopt-config.json", model::TargetSource::Safetensors}}) {
     SourceModel qwen4 = mlxModel(fixtures, "qwen4-35b-a3b");
     qwen4.config = text(fixtures / "qwen4-35b-a3b" / file);
     if (source == model::TargetSource::Gguf) qwen4 = qwen4.with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
