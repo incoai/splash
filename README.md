@@ -77,6 +77,7 @@ automatically:
 | Qwen3.8-Flash-Next | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | `mlx-community/Qwen3.8-Flash-Next-4bit` |
 | Flint | `unsloth/flint-GGUF:UD-Q4_K_XL` | `mlx-community/flint-mixed-3-4bit` |
 | Inkling-2-Mini | `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | `mlx-community/Inkling-2-Mini-4bit` |
+| Muse Glimmer | `unsloth/Muse-Glimmer-30B-GGUF:UD-Q4_K_XL` | `Jundot/Muse-Glimmer-30B-oQ4e` |
 
 Unsloth GGUF variants span **1–8 bits**, including mixed-precision UD formats
 up to `UD-Q8_K_XL`, whose BF16 tensors load too. Whole-BF16 and F16 models are
@@ -128,7 +129,7 @@ window. To set your own limits or cache options, add these to `splash serve`:
 | `--idle-release off` | Keep the model in memory while idle (default: release after 10m). |
 | `--max-context 100K` | Set the context limit. Up to `1M` tokens. |
 | `--language-only` | Skip vision; serve text only. |
-| `--kv-format bf16` | Use BF16 KV cache. Default: 8-bit (INT8). |
+| `--kv-format bf16` | Use BF16 KV cache. Default: 8-bit (INT8). `rot-k8v4`, `rot-k5v4` and `rot4` rotate each head and store it in 77%, 60% or 54% of INT8's memory, at more loss. |
 | `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
 | `--cached-states exact` | Cache recurrent states unquantized. Default: 8-bit (INT8). |
 | `--activations bf16` | Use BF16 activations. Default: auto. |

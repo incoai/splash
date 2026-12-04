@@ -20,6 +20,16 @@
 // shared-expert gate, which the MoE selection reads in F32, becomes the F32
 // values of its quantization (or of its bf16 weights), and so do GDN alpha
 // and beta unless both are quantized in one format.
+//
+// A Muse Glimmer checkpoint (its config's text model type muse_glimmer_text,
+// model/MuseGlimmer.hpp) holds the sections its GGUF's images hold
+// (GgufImage.cpp MuseGlimmerGguf), from the tensors mlx-vlm's muse_glimmer
+// reads: every head's queries (q_proj), then every head's gate rows (a
+// gate_proj of its own) in their planes or, of another format, its own, the
+// q/k norms, which have no weight, as F32 vectors of
+// its q scale and ones, and every norm as F32: the 1 + w of the w its layers'
+// centered norms store, by MLX names too (mlx-vlm computes 1 + w), and its
+// final norm's w, a plain RMSNorm's.
 
 #include "model/GgufImage.hpp"
 #include "model/QwenHybridLayout.hpp"
@@ -155,5 +165,12 @@ using SectionSources = std::function<std::vector<SectionSource>(const gguf::Sect
 planTargetImages(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry, uint32_t layerImages,
                  gguf::PlanOptions options, const std::function<std::vector<gguf::Section>(uint32_t)> &layer,
                  const std::vector<gguf::Section> &head, const SectionSources &sources);
+
+// Muse Glimmer's images (model/MuseGlimmer.hpp safetensorsTargetPlan), as
+// its GGUF's lay them out: the layers', the head's and the embedding's, every
+// norm F32 (see above). The checkpoint outlives them.
+[[nodiscard]] std::vector<gguf::Image> planMuseGlimmerImages(const SafetensorsCheckpoint &checkpoint,
+                                                             const QwenTargetDimensions &geometry,
+                                                             gguf::PlanOptions options = {});
 
 } // namespace splash::model::safetensors

@@ -22,6 +22,14 @@ struct DraftAttentionShape final {
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   bool causal = false;
+  // Its q/k norms' epsilon, as ops::NormWeights::epsilon: zero for
+  // SPLASH_RMS_EPSILON, or its family's stated one.
+  float normEpsilon = 0.0F;
+
+  // The epsilon its kernels take (as NormWeights::runEpsilon).
+  [[nodiscard]] constexpr float runEpsilon() const noexcept {
+    return normEpsilon != 0.0F ? normEpsilon : float(SPLASH_RMS_EPSILON);
+  }
 
   bool operator==(const DraftAttentionShape &) const = default;
 };

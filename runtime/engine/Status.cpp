@@ -431,8 +431,8 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
     w.object("kv", [&] {
       w.field("target_model_sha256", cacheIdentity.targetModelSha256)
           .field("format", kv::formatName(kvFormat))
-          .field("quantization", kvFormat == kv::Format::Int8 ? "symmetric_int8" : "none")
-          .field("scale_type", kvFormat == kv::Format::Int8 ? "float32" : "none")
+          .field("quantization", kv::quantizationName(kvFormat))
+          .field("scale_type", kv::quantized(kvFormat) ? "float32" : "none")
           .field("key_layout", "token_major")
           .field("value_layout", cacheIdentity.kvLayout.valuesTokenMajor ? "token_major" : "dimension_major");
     });

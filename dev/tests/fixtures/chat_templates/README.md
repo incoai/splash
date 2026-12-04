@@ -32,3 +32,8 @@ not templates distributed with the runtime.
   `Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file` in
   `unsloth/Inkling-2-Mini-GGUF` (revision
   `ae9327c5fbc7333116ba32eee78bb5d2bbefae4f`) holds byte for byte.
+- `muse_glimmer_gguf.jinja`: embedded `tokenizer.chat_template` of
+  `Muse-Glimmer-30B-UD-Q4_K_XL.gguf` in `unsloth/Muse-Glimmer-30B-GGUF`,
+  file SHA-256 `82bece304887a313ece08400bc030f6066c7bff5b906b0cd40308ec8a409fd38`.
+  The Muse Glimmer chat format tests
+  (`dev/tests/server/test_chat_format_glimmer.py`) render it.

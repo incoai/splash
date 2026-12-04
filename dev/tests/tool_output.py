@@ -1,7 +1,7 @@
 """Tool-call grammars and output as a request produces them, for tests."""
 
 from server import output, tool_schema
-from server.chat_format import QWEN_XML
+from server.chat_format import QWEN_XML, THINK_END
 
 
 def argument_grammar(schema, syntax=QWEN_XML):
@@ -39,13 +39,23 @@ def put(projector, text, size=None):
 
 
 def project(
-    text, policy, request_id="test", incomplete=False, size=None, syntax=QWEN_XML
+    text,
+    policy,
+    request_id="test",
+    incomplete=False,
+    size=None,
+    syntax=QWEN_XML,
+    think_close=THINK_END,
+    framing=(),
 ):
     """Project `text` as a request does, whole or in chunks of `size`
     characters, with its calls in `syntax`'s layout (Qwen's unless a test
-    passes another), and finish it. Returns the content, the calls and the
-    events, those the finish still owed last."""
-    projector = output.StreamingToolCallProjector(policy, request_id, syntax=syntax)
+    passes another) and the format's reasoning close and other `framing`
+    dropped from its text, and finish it. Returns the content, the calls and
+    the events, those the finish still owed last."""
+    projector = output.StreamingToolCallProjector(
+        policy, request_id, syntax=syntax, think_close=think_close, framing=framing
+    )
     events = put(projector, text, size)
     content, calls, owed = projector.finish(incomplete)
     return content, calls, events + owed

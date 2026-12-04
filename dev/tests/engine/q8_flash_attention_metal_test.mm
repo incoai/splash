@@ -315,12 +315,12 @@ Case oneExtentCopy(id<MTLDevice> device, const Case &data) {
   Case result = makeCase(device, data.shape, data.params.committed_tokens,
                          data.params.row_bound, data.params.split_count, true);
   const Layout layout = data.shape.layout();
-  const uint64_t dataBytes = layout.dataBytesPerLayerPage();
-  const uint64_t scaleBytes = layout.scaleBytesPerLayerPage();
   for (uint32_t page = 0; page < data.pageTable.size(); ++page)
     for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor)
       std::memcpy(result.slab<std::byte>(tensor, page), data.slab<std::byte>(tensor, page),
-                  tensor % 2 ? scaleBytes : dataBytes);
+                  splash_kv_page_bytes(static_cast<uint32_t>(layout.keyBytesPerLayerPage()),
+                                       static_cast<uint32_t>(layout.valueBytesPerLayerPage()),
+                                       static_cast<uint32_t>(layout.scaleBytesPerLayerPage()), tensor));
   std::memcpy(result.queries.contents, data.queries.contents, data.queries.length);
   result.mask = data.mask;
   result.maskWords = data.maskWords;

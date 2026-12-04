@@ -356,8 +356,10 @@ SyntheticAccounting writeSyntheticModel(const std::filesystem::path &root, const
   uint64_t targetBytes = 0;
   for (const model::gguf::Image &image :
        [&] {
+         // The family's own plan (a Muse Glimmer checkpoint's sections are
+         // its own, model::safetensorsTargetPlan).
          const model::SafetensorsCheckpoint checkpoint(root / "target");
-         return model::safetensors::planImages(checkpoint, target, model::safetensors::normStorage(checkpoint, target));
+         return model::safetensorsTargetPlan(target).images(checkpoint, {}).images;
        }())
     targetBytes += image.bytes;
   return {targetBytes, model::draftImageBytes(root / "draft", draft), model::VisionLoader(root / "vision", model::VisionSource::Safetensors, vision).image().bytes};

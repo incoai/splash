@@ -1,6 +1,7 @@
 #include "model/QwenTarget.hpp"
 
 #include "model/Flint.hpp"
+#include "model/MuseGlimmer.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
 #include "model/WeightStore.hpp"
@@ -12,6 +13,7 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <concepts>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -74,7 +76,7 @@ QwenTarget::QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeo
 
 void QwenTarget::requireSharedAttention() const {
   if (!ops::PagedAttention::compiles(geometry_.attentionQueryHeads, geometry_.kvLayout, geometry_.attentionGate,
-                                     geometry_.rotaryPairs))
+                                     geometry_.gatesAfterQueries, geometry_.rotaryPairs))
     throw std::invalid_argument("no attention kernel for the target's output gate and RoPE");
 }
 
@@ -103,8 +105,10 @@ void QwenTarget::addEmbedding(metal::CommandGraph &graph,
                               metal::MetalBuffer tokens,
                               metal::MetalBuffer hidden,
                               uint32_t rows) const {
-  ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, std::move(hidden),
-                      rows);
+  ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, hidden, rows);
+  if (geometry_.embeddingNorm)
+    ops::Normalization::addRmsUnweighted(graph, hidden, hidden, geometry_.hiddenSize, rows,
+                                         geometry_.embeddingNormEpsilon);
 }
 
 void QwenTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
@@ -303,8 +307,10 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   if (!blocks.empty() && blocks.size() != step.sequences.size())
     throw std::invalid_argument("Qwen attention blocks do not match its sequences");
   // A layer that outputs its read rows alone adds its output to their
-  // residual rows, which it gathers.
-  if (!step.readRows.empty() && !output.residual)
+  // residual rows, which it gathers; without residual rows its caller adds
+  // them (a SandwichLayer's post norm, addReadResidual), which only a family
+  // of sandwich norms (postNormEpsilon) has.
+  if (!step.readRows.empty() && !output.residual && geometry_.postNormEpsilon == 0.0F)
     throw std::logic_error("a Qwen prefill layer that outputs its read rows alone has no residual rows");
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows{b.laneRows, step.rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
@@ -366,30 +372,46 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
        b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
       mixer.sinks);
-  // The read rows' residual rows, gathered into the normalized rows the
-  // input projection has read.
-  metal::MetalBuffer residual = std::move(output.residual);
-  if (lastRows) {
-    for (uint32_t row = 0; row < step.readRows.size(); ++row)
-      ops::RowCopy::add(step.graph, residual, {step.readRows[row], geometry_.hiddenSize, 0}, b.normalized,
-                        {row, geometry_.hiddenSize, 0}, 1, geometry_.hiddenSize);
-    residual = b.normalized;
-  }
+  const metal::MetalBuffer residual = output.residual ? addReadResidual(step, std::move(output.residual))
+                                                     : metal::MetalBuffer{};
   linear.add(step.graph,
              {.input = b.attentionHidden, .output = std::move(output.rows), .residual = std::move(residual),
               .scratch = b.linearScratch, .prepared = hidden},
              mixer.outputProjection, outputPlan);
 }
 
+// The read rows' residual rows, gathered into the normalized rows the
+// input projection has read.
+metal::MetalBuffer QwenTarget::addReadResidual(PrefillStep &step, metal::MetalBuffer residual) const {
+  if (step.readRows.empty()) return residual;
+  const metal::MetalBuffer &gathered = step.buffers.normalized;
+  for (uint32_t row = 0; row < step.readRows.size(); ++row)
+    ops::RowCopy::add(step.graph, residual, {step.readRows[row], geometry_.hiddenSize, 0}, gathered,
+                      {row, geometry_.hiddenSize, 0}, 1, geometry_.hiddenSize);
+  return gathered;
+}
+
 // The norm writes the rows as the FFN's first plan takes them (swiGluInput):
 // a decode step's and a short chunk's gate/up plan, a longer chunk's gate.
 void QwenTarget::addPrefillDenseFfn(PrefillStep &step, uint32_t index, const ops::NormWeights &norm,
                                     ops::SwiGluProjections ffn, metal::MetalBuffer residual,
-                                    metal::MetalBuffer output) const {
+                                    metal::MetalBuffer output, const ops::NormWeights *postNorm) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
   const uint32_t rows = step.outputRows();
   const ops::PrefillFfnBuffers buffers = b.ffn();
+  if (postNorm) {
+    // The down projection writes the output rows, whose post norm then adds
+    // them to the residual rows in place; such a layer takes no Neural Engine
+    // split (aneFfnLayers).
+    const ops::PreparedInput normalized =
+        ops::Normalization::addRms(step.graph, residual, norm, b.normalized, geometry_.hiddenSize, rows,
+                                   b.linearScratch, linear.swiGluInput(ffn, rows, step.rows));
+    linear.addSwiGlu(step.graph, ffn, buffers, {}, output, rows, step.rows, normalized);
+    ops::Normalization::addRmsAdd(step.graph, output, *postNorm, std::move(residual), output, geometry_.hiddenSize,
+                                  rows, geometry_.postNormEpsilon);
+    return;
+  }
   // The other step's split FFN joins once this step's mixer is encoded
   // (addPrefillLayers); read rows alone run on the GPU.
   if (step.aneFfn) step.aneFfn->join(step.graph);
@@ -487,14 +509,27 @@ template <class Buffers> metal::MetalBuffer mixerOutput(const Buffers &b, const 
   return b.attentionOutput;
 }
 
+// A layer whose mixer's and FFN's outputs each take an RMS norm of their own
+// (QwenTargetDimensions::postNormEpsilon) before they add to the rows before
+// them: Muse Glimmer's sandwich norms (model/MuseGlimmer.hpp), on layers
+// whose mixer attends and whose FFN is dense.
+template <class Layer>
+concept SandwichLayer = requires(const Layer &layer) {
+  { layer.postMixerNorm } -> std::convertible_to<const ops::NormWeights &>;
+  { layer.postFfnNorm } -> std::convertible_to<const ops::NormWeights &>;
+};
+
 // The Qwen3.5 architecture: Qwen3.8-27B (model/Qwen3_8.hpp, a dense FFN),
-// Qwen3.6-35B-A3B (model/Qwen3_6Moe.hpp, a sparse MoE) and Flint
+// Qwen3.6-35B-A3B (model/Qwen3_6Moe.hpp, a sparse MoE), Flint
 // (model/Flint.hpp: every layer attends, with its sinks, and its FFN is dense
-// on the leading layers and a MoE block on the others). Layer l reads its
-// input rows from buffers.hidden[l & 1]; its mixer and its FFN each read the
-// RMS norm of the rows before them and add their output to them, into the
-// other buffer. The layers the draft reads copy their output rows into the
-// captured rows, and the head reads the final norm of the last layer's.
+// on the leading layers and a MoE block on the others) and Muse Glimmer
+// (model/MuseGlimmer.hpp: every layer attends, its FFN is dense, and its
+// layers are SandwichLayers). Layer l reads its input rows from
+// buffers.hidden[l & 1]; its mixer and its FFN each read the RMS norm of the
+// rows before them and add their output (a SandwichLayer's the RMS norm of
+// it) to them, into the other buffer. The layers the draft reads copy their
+// output rows into the captured rows, and the head reads the final norm of
+// the last layer's.
 template <class Layout, class Layer> class Qwen3_5Target final : public QwenTarget {
 public:
   Qwen3_5Target(const QwenTargetWeights<Layout, Layer> &weights, const QwenTargetGeometry &geometry,
@@ -532,7 +567,9 @@ private:
   }
   // A layer whose output work runs on read rows alone (planOutputRows) ends
   // them over its input's first rows, which its mixer has read, and
-  // addPrefillExperts places them.
+  // addPrefillExperts places them. A SandwichLayer's projections write its
+  // mixer's and its FFN's rows alone, which their post norms then add to the
+  // rows before them, in place.
   void addPrefillLayer(PrefillStep &step, uint32_t index) const {
     const Layer &layer = weights_.layers[index];
     const QwenTargetPrefillBuffers &b = step.buffers;
@@ -543,9 +580,17 @@ private:
           const ops::PreparedInput normalized = ops::Normalization::addRms(
               step.graph, input, layer.inputNorm, b.normalized, geometry_.hiddenSize, step.rows, b.linearScratch,
               linear(step).plan(mixer.inputProjection, step.rows).input());
-          const BlockOutput block{mixerOutput(b, mixer), input};
-          addPrefillMixer(step, mixer, normalized, block);
-          return block.rows;
+          if constexpr (SandwichLayer<Layer>) {
+            const metal::MetalBuffer rows = mixerOutput(b, mixer);
+            addPrefillMixer(step, mixer, normalized, {rows, {}});
+            ops::Normalization::addRmsAdd(step.graph, rows, layer.postMixerNorm, addReadResidual(step, input), rows,
+                                          geometry_.hiddenSize, step.outputRows(), geometry_.postNormEpsilon);
+            return rows;
+          } else {
+            const BlockOutput block{mixerOutput(b, mixer), input};
+            addPrefillMixer(step, mixer, normalized, block);
+            return block.rows;
+          }
         },
         layer.mixer);
     addPrefillFfn(step, index, layer, residual, step.readRows.empty() ? b.hidden[(index & 1) ^ 1] : input);
@@ -571,6 +616,11 @@ private:
   // dense FFN, or a MoE's routing, whose routed work addPrefillExperts adds.
   void addPrefillFfn(PrefillStep &step, uint32_t index, const Layer &layer, metal::MetalBuffer residual,
                      metal::MetalBuffer output) const {
+    if constexpr (SandwichLayer<Layer>) {
+      addPrefillDenseFfn(step, index, layer.postAttentionNorm, denseFfn(layer), std::move(residual),
+                         std::move(output), &layer.postFfnNorm);
+      return;
+    }
     if (const std::optional<ops::SwiGluProjections> dense = denseFfn(layer))
       addPrefillDenseFfn(step, index, layer.postAttentionNorm, *dense, std::move(residual), std::move(output));
     else
@@ -594,6 +644,8 @@ template std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_8Weights &, cons
 template std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_6MoeWeights &, const QwenTargetGeometry &,
                                                     metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
 template std::unique_ptr<QwenTarget> makeQwenTarget(const FlintWeights &, const QwenTargetGeometry &,
+                                                    metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
+template std::unique_ptr<QwenTarget> makeQwenTarget(const MuseGlimmerWeights &, const QwenTargetGeometry &,
                                                     metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
 
 } // namespace splash::model

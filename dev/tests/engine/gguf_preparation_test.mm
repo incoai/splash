@@ -20,6 +20,7 @@
 #include "model/GgufTarget.hpp"
 #include "model/Inkling2Loop.hpp"
 #include "model/ModelSizing.hpp"
+#include "model/MuseGlimmer.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/Qwen3_8.hpp"
@@ -901,6 +902,67 @@ void checkDenseTarget(MetalBackend &backend, const std::filesystem::path &direct
             at + "attention output block projection");
       check(attention.queryNorm.float32 && attention.keyNorm.float32, at + "F32 query and key norms");
     }
+  }
+}
+
+// A muse-glimmer target read through the production loader, its attn_gate of
+// attn_q's type in layers 0 and 3 and of others in layers 1 and 2 (Q4_K and
+// Q6_K beside Q8_0, as unsloth's dynamic quants store some layers'): each
+// attention input projection the queries and their gates in one Q8_0
+// segment, or the queries' and a gate segment of its own type after them,
+// then the keys' and the values', in the layout's packed width.
+void checkGlimmerTarget(MetalBackend &backend, const std::filesystem::path &directory) {
+  model::MuseGlimmerLayout layout;
+  layout.layers = 4;
+  layout.hiddenSize = 256;
+  layout.vocabularySize = 256;
+  layout.attentionWidth = 512; // four query heads of 128
+  layout.attentionQueryHeads = 4;
+  layout.attentionKvHeads = 2;
+  layout.packedFullWidth = 1536; // queries | gates | k | v
+  layout.slidingLayers = 0b0111;
+  layout.unrotatedLayers = 0b1000;
+  layout.intermediateSize = 256;
+  const uint32_t hidden = layout.hiddenSize, width = layout.attentionWidth;
+  const uint32_t kvRows = layout.attentionKvHeads * layout.attentionHeadDimension;
+  const std::array<uint32_t, 4> gateFormats{GGUF_FMT_Q80, GGUF_FMT_Q4K, GGUF_FMT_Q6K, GGUF_FMT_Q80};
+  const auto target = directory / "glimmer";
+  std::filesystem::create_directory(target);
+  writeGguf(target / "target.gguf",
+            targetTensors(layout, {{"attn_q.weight", kQ8_0},
+                                   {"attn_gate.weight", kQ8_0},
+                                   {"blk.1.attn_gate.weight", kQ4_K},
+                                   {"blk.2.attn_gate.weight", kQ6_K},
+                                   {"attn_k.weight", kQ4_K},
+                                   {"attn_v.weight", kQ6_K},
+                                   {"attn_output.weight", kQ8_0},
+                                   {"ffn_gate.weight", kQ4_K},
+                                   {"ffn_up.weight", kQ4_K},
+                                   {"ffn_down.weight", kQ6_K},
+                                   {"output.weight", kQ6_K},
+                                   {"token_embd.weight", kQ8_0}}),
+            layout);
+  model::WeightImages images(backend, "fixture");
+  model::GgufTargetLoader files(backend, images, model::findTargetGgufs(target), model::ggufTargetPlan(layout));
+  const model::MuseGlimmerWeights weights = model::loadMuseGlimmerWeights(backend, layout, files);
+  check(weights.layers.size() == layout.layers, "Muse Glimmer target: every layer");
+  const std::array<uint32_t, 2> captured{1, layout.layers - 1};
+  check(model::qwenTargetGeometry(weights, captured).valid(), "Muse Glimmer target: a valid target geometry");
+  for (uint32_t index = 0; index < weights.layers.size(); ++index) {
+    const auto &attention = std::get<model::QwenAttentionWeights>(weights.layers[index].mixer);
+    const std::vector<ops::QuantizedSegment> &segments = attention.inputProjection.blocks().segments;
+    const std::string at = "Muse Glimmer target layer " + std::to_string(index) + ": ";
+    if (gateFormats[index] == GGUF_FMT_Q80) {
+      check(blockProjection(attention.inputProjection, layout.packedFullWidth, hidden, {2 * width, kvRows, kvRows}) &&
+                segments[0].formatId == GGUF_FMT_Q80,
+            at + "attention input segments Q8_0 queries and gates | k | v");
+      continue;
+    }
+    check(blockProjection(attention.inputProjection, layout.packedFullWidth, hidden, {width, width, kvRows, kvRows}) &&
+              segments[0].formatId == GGUF_FMT_Q80 && segments[1].formatId == gateFormats[index] &&
+              segments[2].formatId == GGUF_FMT_Q4K && segments[3].formatId == GGUF_FMT_Q6K,
+          at + "attention input segments Q8_0 queries | " + kQuantFormats[gateFormats[index]].name +
+              " gates | k | v");
   }
 }
 
@@ -2105,6 +2167,7 @@ int main(int argc, char **argv) {
     guarded("preparation of quantized alpha/beta", [&] { checkQuantizedAlphaBeta(backend, directory.path()); });
     guarded("llama.cpp NVFP4", [&] { checkGgufNvfp4(backend, directory.path()); });
     guarded("the target loader", [&] { checkDenseTarget(backend, directory.path()); });
+    guarded("the Muse Glimmer target loader", [&] { checkGlimmerTarget(backend, directory.path()); });
     guarded("MLX sources", [&] { checkMlxSources(backend, directory.path(), argv[3]); });
     guarded("NVFP4 and FP8 sources", [&] { checkFloatSources(backend, directory.path()); });
     guarded("Inkling-2-Mini's checkpoints", [&] { checkInkling2Checkpoints(backend, directory.path()); });
