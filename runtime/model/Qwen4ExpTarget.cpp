@@ -139,10 +139,19 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   const ops::HyperShape hs = hyperShape(geometry_);
   ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
                                 step.rows, combines ? h.branch : metal::MetalBuffer{});
+  // The down projection's plan runs the low step as its epilogue where its
+  // tile takes it and the up projection reads the low rows plain: the low
+  // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
+  // dispatch. Else it runs apart, into the up projection's table where that
+  // reads one.
+  const ops::LinearPlan downPlan = linear.plan(hyper.down, step.rows), upPlan = linear.plan(hyper.up, step.rows);
+  const bool lowInDown =
+      upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
   linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
-             linear.plan(hyper.down, step.rows));
-  const ops::LinearPlan upPlan = linear.plan(hyper.up, step.rows);
-  ops::PreparedInput prepared = ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input());
+             lowInDown ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
+  ops::PreparedInput prepared =
+      lowInDown ? ops::PreparedInput{}
+                : ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input());
   linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
              hyper.up, upPlan);
   return ops::HyperConnection::addMix(step.graph, h.normalized, h.gate, std::move(output), hs, step.rows, scratch,

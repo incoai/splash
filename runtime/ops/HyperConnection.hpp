@@ -46,7 +46,8 @@ struct HyperConnection final {
                       metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
                       HyperShape shape, uint32_t rows, metal::MetalBuffer branch = {});
   // silu(low / streams) in place or, with a table layout, into the table
-  // alone, leaving `low` as it was.
+  // alone, leaving `low` as it was: a mix's low step, where its down
+  // projection does not apply it (LinearEpilogue::HyperLow).
   static PreparedInput addLow(metal::CommandGraph &graph, metal::MetalBuffer low, HyperShape shape, uint32_t rows,
                               LinearScratch scratch = {}, LinearInput layout = LinearInput::Plain);
   // The block's input: the mean of the normalized streams gated by sigmoid of

@@ -215,7 +215,8 @@ HYPER_CONNECTION_NORM_WIDTHS(HYPER_NORM_KERNELS)
 #undef HYPER_NORM_KERNEL_PAIR
 #undef HYPER_NORM_ARGUMENTS
 
-// silu(low / streams) of the mix's low-rank projection, in place.
+// silu(low / streams) of the mix's low-rank projection, in place, where its
+// down projection's tile did not apply it (gguf_epilogue's EpHyperLow).
 kernel void hyper_connection_low(device bfloat *low [[buffer(0)]],
                                  constant HyperConnectionParams &p [[buffer(1)]],
                                  uint index [[thread_position_in_grid]]) {

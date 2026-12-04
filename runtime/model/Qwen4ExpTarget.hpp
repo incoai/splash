@@ -88,9 +88,10 @@ private:
   // injects, the injection weights into the step's scratch; with `combines`,
   // its norm first adds the block output before it (the step's branch, by the
   // injection weights before it) into the streams. Its projections read the
-  // tables its norm and low step write as their plans take them, and with
-  // `next`, the projection that reads `output` first takes the table the mix
-  // writes (the returned input).
+  // tables its norm and low step write as their plans take them, its down
+  // projection applying the low step itself where it can, and with `next`,
+  // the projection that reads `output` first takes the table the mix writes
+  // (the returned input).
   ops::PreparedInput addMix(PrefillStep &step, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
                             bool combines, const ops::Projection *next = nullptr) const;
   // Whether layer `index`'s FFN output joins the streams in the norm of the

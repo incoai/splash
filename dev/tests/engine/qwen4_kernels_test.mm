@@ -6,7 +6,9 @@
 //   injection weights, the low-rank gate and the stream average; the combine
 //   and the streams' start; the norm's two kernels against each other, bit
 //   for bit; a mix whose norm combines the block output before it against
-//   the combine and the norm apart, bit for bit, at 1 to 512 rows;
+//   the combine and the norm apart, bit for bit, at 1 to 512 rows; a down
+//   projection that applies the low step against the low step apart, bit for
+//   bit, at 1 to 128 rows;
 // - the PLE gate, its dilated convolution over a history, the history after
 //   a sequence's rows and after a verify step's retained rows;
 // - QSA: the indexer's normalized, rotated queries (bf16) and raw keys,
@@ -21,6 +23,7 @@
 // - each buffer the hyper-connection and PLE kernels reach, at its extent and
 //   one element short, and their refusal of norms not F32.
 #include "ChainRows.hpp"
+#include "GgufFormatReference.hpp"
 #include "../../../runtime/metal/CommandGraph.hpp"
 #include "../../../runtime/metal/MetalBackend.hpp"
 #include "../../../runtime/model/Qwen4Exp.hpp"
@@ -38,6 +41,7 @@
 #include "metal/abi/HyperConnection.h"
 #include "metal/abi/NgramEmbedding.h"
 #include "ops/LaneRows.hpp"
+#include "ops/Linear.hpp"
 
 #import <Foundation/Foundation.h>
 
@@ -454,6 +458,79 @@ void hyperCombineNormTest(MetalBackend &backend, bool exact, uint32_t hidden) {
   check(ok, std::string("hyper norm combining the block output: streams, rows and weights ") +
                 (exact ? "bit for bit" : "close to (instrumented)") + " the combine and norm apart at hidden " +
                 std::to_string(hidden));
+}
+
+// A mix's down projection that applies the low step as its epilogue
+// (ops::LinearEpilogue::HyperLow: gguf_column_l, gguf_matrix_l_m*) against its
+// plain projection and the low step apart (hyper_connection_low): the same
+// bf16 rows, bit for bit (`exact`; under shader validation as sameValues
+// compares), for both families' down projections in the formats their
+// checkpoints hold them (Q8_0 in the GGUFs, MLX's affine 4-bit), at 1 to 128
+// rows on the policy's plan where it takes the epilogue and on each tile that
+// does at every K split it takes (the matrix tile where the device's family
+// runs it).
+void hyperLowTest(MetalBackend &backend, bool exact) {
+  std::mt19937 rng(19);
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
+  const bool matrixRuns = linear.calibration().projection.matrixSplits.has_value();
+  constexpr uint32_t kMostRows = ops::kMaximumStagedRows;
+  const auto zeroed = [&](uint64_t bytes) {
+    MetalBuffer buffer = scratch(backend, std::max<uint64_t>(bytes, 16));
+    std::memset(buffer.contents(), 0, buffer.sizeBytes());
+    return buffer;
+  };
+  bool ok = true;
+  uint32_t runs = 0;
+  for (const model::Qwen4ExpLayout &layout : {model::Qwen4ExpLayout{}, model::kQwen4_35BLayout})
+    for (const uint32_t format : {uint32_t{GGUF_FMT_Q80}, uint32_t{GGUF_FMT_AF4G64}}) {
+      const uint32_t rank = layout.hyperRank, inputs = layout.streamWidth();
+      const auto f = gguf_reference::Fmt(format);
+      const gguf_reference::Packed planes =
+          gguf_reference::repack(f, gguf_reference::makeNative(f, rank, inputs, rng), rank, inputs, nullptr);
+      ops::BlockWeights blocks;
+      blocks.segments.push_back(ops::QuantizedSegment::planes(
+          format, rank, inputs, upload(backend, planes.w0),
+          kQuantFormats[format].plane1_bytes ? upload(backend, planes.w1) : MetalBuffer{},
+          upload(backend, planes.meta)));
+      const ops::Projection down(rank, inputs, std::move(blocks));
+      const ops::HyperShape shape{layout.hiddenSize, kStreams, rank};
+      const MetalBuffer input = upload(backend, bf16s(randoms(rng, uint64_t{kMostRows} * inputs, 1.0f)));
+      for (uint32_t rows = 1; rows <= kMostRows; rows += rows < 16 ? 1 : rows < 64 ? 8 : 16) {
+        std::vector<ops::LinearConfig> configs;
+        const ops::LinearPlan policy = linear.plan(down, rows);
+        if (ops::Linear::takesHyperLow(policy, down)) configs.push_back(policy.configuration());
+        for (uint32_t splits = 1;
+             splits <= ops::LinearConfig::kMaximumSplits && inputs / 32 >= splits * GGUF_COLUMN_SPLITS; splits *= 2) {
+          if (rows <= GGUF_COLUMN_ROWS) configs.push_back({.tile = ops::LinearTile::GgufColumn, .splits = splits});
+          if (matrixRuns) configs.push_back({.tile = ops::LinearTile::GgufMatrix, .splits = splits});
+        }
+        for (const ops::LinearConfig &config : configs) {
+          const ops::LinearMatrix matrix{rank, inputs};
+          const ops::LinearPlan plain =
+              ops::Linear::plan({matrix, rows, ops::LinearEpilogue::None}, config, ops::FloatOutput::BFloat16);
+          const ops::LinearPlan low =
+              ops::Linear::plan({matrix, rows, ops::LinearEpilogue::HyperLow}, config, ops::FloatOutput::BFloat16);
+          const ops::LinearScratchSize size = plain.scratchSize();
+          const ops::LinearScratch split{{}, {}, zeroed(size.partials), zeroed(size.counters)};
+          const uint64_t outputBytes = uint64_t{plain.storageRows()} * rank * 2;
+          const MetalBuffer apart = zeroed(outputBytes), applied = zeroed(outputBytes);
+          CommandGraph graph;
+          linear.add(graph, {.input = input, .output = apart, .scratch = split}, down, plain);
+          ops::HyperConnection::addLow(graph, apart, shape, rows);
+          linear.add(graph, {.input = input, .output = applied, .scratch = split}, down, low);
+          run(backend, graph);
+          ++runs;
+          if (sameValues(exact, apart, applied, uint64_t{rows} * rank * 2)) continue;
+          ok = false;
+          std::cout << "  " << kQuantFormats[format].name << " [" << rank << " x " << inputs << "] on the "
+                    << (config.tile == ops::LinearTile::GgufMatrix ? "matrix" : "column") << " tile, "
+                    << config.splits << " splits, differs at " << rows << " rows\n";
+        }
+      }
+    }
+  check(ok && runs, "hyper low applied by the down projection: rows " +
+                        std::string(exact ? "bit for bit" : "close to (instrumented)") + " the low step apart, " +
+                        std::to_string(runs) + " plans");
 }
 
 void pleTest(MetalBackend &backend) {
@@ -2356,6 +2433,7 @@ int main(int argc, const char *argv[]) {
           hyperNormKernelsTest(backend, true, hidden);
           hyperCombineNormTest(backend, true, hidden);
         }
+        hyperLowTest(backend, true);
       } else {
         hyperTest(backend, kHidden, kRank);
         hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
@@ -2364,6 +2442,7 @@ int main(int argc, const char *argv[]) {
           hyperNormKernelsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
           hyperCombineNormTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
         }
+        hyperLowTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
         pleTest(backend);
         // A chain of four, a branch off row 1 and one off the anchor,
         // committing the paths of row 6 (rows 0, 1, 5 and 6) and row 4 (a
