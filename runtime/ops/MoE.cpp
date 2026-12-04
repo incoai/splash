@@ -224,6 +224,36 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
 
 namespace {
 
+// 功能：解析环境变量 SPLASH_DS41_OEA=K0,KP,MINROWS（如 4,12,9）控制多道解码批感知专家重路由（默认关闭，仅在显式配置时启用）。
+// 参数：topK 每行路由专家数（DeepSeek-V4.1 为 6）。
+// 返回值：启用时返回有效 {k0, kp, minRows}，关闭或非法时返回全零配置。
+struct OeaConfig final {
+  uint32_t k0 = 0;
+  uint32_t kp = 0;
+  uint32_t minRows = 0;
+  [[nodiscard]] bool enabled() const noexcept { return k0 > 0; }
+};
+
+OeaConfig moeOeaConfig(uint32_t topK) noexcept {
+  const char *env = std::getenv("SPLASH_DS41_OEA");
+  if (!env || !env[0]) return {};
+  uint32_t k0 = 0, kp = 0, minRows = 0;
+  if (std::sscanf(env, "%u,%u,%u", &k0, &kp, &minRows) == 3 &&
+      k0 >= 1u && k0 < topK && kp >= topK && kp <= 16u && minRows >= 2u)
+    return {k0, kp, minRows};
+  return {};
+}
+
+// 功能：检查是否允许在单道（lanes==1）解码步启用 OEA（默认关闭，仅用于 teacher-logits 单道质量标定时设 SPLASH_DS41_OEA_SOLO=1）。
+// 参数：无。
+// 返回值：允许单道触发返回 true。
+bool moeOeaSoloEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_OEA_SOLO");
+  if (!env || !env[0]) return false;
+  const std::string_view v(env);
+  return v != "0" && v != "off" && v != "false" && v != "OFF" && v != "FALSE";
+}
+
 // 功能：判断 MXFP4 融合 BM=64 INT8 通道是否将 Gate 与 Up 拆分为两次 BN=64 宽瓦片派发（复用 down_m64 的 3 指针高占用内核，逐比特等价；
 //      M5 Ultra 实测 >=4096 行净省 1.16–2.21 ms/层，<=2048 行保持融合单趟；设 SPLASH_DS41_MOE_SPLIT_GATE_UP=0/1 可显式对照）。
 // 参数：rows 当前 MoE 步总行数。
@@ -479,6 +509,21 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
                  plan.configuration().ggufRouterTile);
+  // 批感知专家重路由（Pico OEA）：仅对多道解码（或显式单道质量标定）且满足最小行数门槛的 SqrtSoftplusNormalized 块原地重选。
+  if (shape.router == MoeRouter::SqrtSoftplusNormalized && shape.sharedSlices == 1 && shape.expertsPerToken <= 16u &&
+      (lanes >= 2u || (lanes == 1u && moeOeaSoloEnabled()))) {
+    const OeaConfig oea = moeOeaConfig(shape.expertsPerToken);
+    if (oea.enabled() && rows >= oea.minRows) {
+      const char *oeaKernel = shape.routerWidth() == SPLASH_MOE_WIDE_EXPERT_SLOTS ? "moe_route_oea_e512_sqrtsoftplus_s1"
+                                                                                  : "moe_route_oea_sqrtsoftplus_s1";
+      graph.add(oeaKernel,
+                {scratch.groupedInput, weights.selectionBias, scratch.selectedExperts, scratch.routingWeights,
+                 buffers.laneRows},
+                MoeOeaRouteParams{rows, shape.experts, shape.expertsPerToken, oea.k0, oea.kp, oea.minRows, lanes, 0u,
+                                  shape.routeScale},
+                {1, 1, 1}, {256, 1, 1});
+    }
+  }
   // The expert passes launch the live tiles alone, on grids the grouping
   // writes with the tile count: a one-lane 35B decode step fills a median of
   // 30 of the 65 tiles it could, and the idle ones' threadgroups, returning at

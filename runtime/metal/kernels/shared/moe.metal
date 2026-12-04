@@ -286,6 +286,160 @@ kernel void moe_route_select_f32_sigmoid_biased_s0(device const float *scores [[
                                                    simd_lane, simd_group, row_scores, ordered);
 }
 
+// 功能：判断指定行是否落入多道验证步的活跃行范围（与 moe_unverified_route 语义一致）。
+// 参数：lane_rows 各道活跃行区间；lanes 道数；row 待检行号。
+// 返回值：活跃返回 true，未验证返回 false。
+inline bool moe_oea_row_verified(device const SplashLaneRows *lane_rows, uint lanes, uint row) {
+  if (!lanes) return true;
+  for (uint l = 0; l < lanes; ++l)
+    if (row - lane_rows[l].first < lane_rows[l].rows) return true;
+  return false;
+}
+
+// 功能：吸收自 Pico（DSGB10_OEA=K0,KP,MINROWS）的批感知专家重路由内核主体（SqrtSoftplusNormalized + 1 共享切片）。
+//      两阶段单线程组（256 线程 = 8 simdgroup）零额外全局缓冲：先汇聚全部活跃行前 k0 专家构成批核心位图，
+//      再在各活跃行的 top-kp 候选内优先吸收核心专家并按原公式重归一化权重，共享切片路由保持不变。
+// 参数：Slots 专家槽宽（256 或 512）；scores 路由 FP32 打分；selection_bias 选择偏置；selected/routing_weights 原地读写路由输出；
+//      lane_rows 各道活跃行；p OEA 参数；tid/simd_lane/simd_group 线程坐标。
+// 返回值：无。
+template <uint Slots>
+inline void moe_route_oea_sqrtsoftplus_s1_body(device const float *scores, device const float *selection_bias,
+                                               device uint *selected, device float *routing_weights,
+                                               device const SplashLaneRows *lane_rows,
+                                               constant MoeOeaRouteParams &p, uint tid, uint simd_lane,
+                                               uint simd_group, threadgroup atomic_uint *cmask,
+                                               threadgroup atomic_uint *active_rows, threadgroup uint *core_mask) {
+  constexpr uint kMaskWords = Slots / 32u;
+  constexpr uint kExpertsPerLane = Slots / 32u;
+  constexpr uint kMaxKp = 16u;
+
+  if (tid < kMaskWords) atomic_store_explicit(&cmask[tid], 0u, memory_order_relaxed);
+  if (tid == 0u) atomic_store_explicit(active_rows, 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint routes_per_row = p.top_k + 1u;
+  for (uint row = tid; row < p.rows; row += 256u) {
+    if (!moe_oea_row_verified(lane_rows, p.lanes, row)) continue;
+    atomic_fetch_add_explicit(active_rows, 1u, memory_order_relaxed);
+    const ulong base = ulong(row) * routes_per_row;
+    for (uint k = 0; k < p.k0; ++k) {
+      const uint e = selected[base + k];
+      if (e < p.experts) atomic_fetch_or_explicit(&cmask[e >> 5], 1u << (e & 31u), memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (atomic_load_explicit(active_rows, memory_order_relaxed) < p.min_rows) return;
+  if (tid < kMaskWords) core_mask[tid] = atomic_load_explicit(&cmask[tid], memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint row = simd_group; row < p.rows; row += 8u) {
+    if (!moe_oea_row_verified(lane_rows, p.lanes, row)) continue;
+    float sc[kExpertsPerLane];
+    float key[kExpertsPerLane];
+    device const float *row_scores = scores + ulong(row) * Slots;
+    for (uint slot = 0; slot < kExpertsPerLane; ++slot) {
+      const uint e = simd_lane + 32u * slot;
+      if (e < p.experts) {
+        const float w = sqrt(moe_softplus(row_scores[e]));
+        sc[slot] = w;
+        key[slot] = w + selection_bias[e];
+      } else {
+        sc[slot] = 0.0f;
+        key[slot] = -numeric_limits<float>::infinity();
+      }
+    }
+    uint ids[kMaxKp];
+    float scs[kMaxKp];
+    for (uint rank = 0; rank < p.kp; ++rank) {
+      float best = -numeric_limits<float>::infinity();
+      uint best_slot = 0u;
+      for (uint slot = 0; slot < kExpertsPerLane; ++slot) {
+        if (key[slot] > best) {
+          best = key[slot];
+          best_slot = slot;
+        }
+      }
+      const float row_best = simd_max(best);
+      const uint candidate = best == row_best ? (simd_lane + 32u * best_slot) : 0xFFFFFFFFu;
+      const uint winner = simd_min(candidate);
+      float win_sc = 0.0f;
+      if (candidate == winner) {
+        win_sc = sc[best_slot];
+        key[best_slot] = -numeric_limits<float>::infinity();
+      }
+      ids[rank] = winner;
+      scs[rank] = simd_broadcast(win_sc, ushort(winner & 31u));
+    }
+    uint cid[kMaxKp];
+    float cs[kMaxKp];
+    uint n = 0u;
+    uint used = 0u;
+    for (uint k = 0; k < p.k0; ++k) {
+      cid[n] = ids[k];
+      cs[n] = scs[k];
+      ++n;
+      used |= 1u << k;
+    }
+    for (uint k = p.k0; k < p.kp && n < p.top_k; ++k) {
+      const uint e = ids[k];
+      if (e < p.experts && ((core_mask[e >> 5] >> (e & 31u)) & 1u)) {
+        cid[n] = e;
+        cs[n] = scs[k];
+        ++n;
+        used |= 1u << k;
+      }
+    }
+    for (uint k = p.k0; k < p.kp && n < p.top_k; ++k) {
+      if (!(used & (1u << k))) {
+        cid[n] = ids[k];
+        cs[n] = scs[k];
+        ++n;
+      }
+    }
+    float denom = 0.0f;
+    for (uint k = 0; k < p.top_k; ++k) denom += cs[k];
+    if (simd_lane < p.top_k) {
+      const ulong base = ulong(row) * routes_per_row;
+      selected[base + simd_lane] = cid[simd_lane];
+      routing_weights[base + simd_lane] = cs[simd_lane] / (denom + 1e-20f) * p.route_scale;
+    }
+  }
+}
+
+kernel void moe_route_oea_sqrtsoftplus_s1(device const float *scores [[buffer(0)]],
+                                          device const float *selection_bias [[buffer(1)]],
+                                          device uint *selected [[buffer(2)]],
+                                          device float *routing_weights [[buffer(3)]],
+                                          device const SplashLaneRows *lane_rows [[buffer(4)]],
+                                          constant MoeOeaRouteParams &p [[buffer(5)]],
+                                          uint tid [[thread_index_in_threadgroup]],
+                                          uint simd_lane [[thread_index_in_simdgroup]],
+                                          uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup atomic_uint cmask[SPLASH_MOE_EXPERT_SLOTS / 32u];
+  threadgroup atomic_uint active_rows;
+  threadgroup uint core_mask[SPLASH_MOE_EXPERT_SLOTS / 32u];
+  moe_route_oea_sqrtsoftplus_s1_body<SPLASH_MOE_EXPERT_SLOTS>(scores, selection_bias, selected, routing_weights,
+                                                              lane_rows, p, tid, simd_lane, simd_group, cmask,
+                                                              &active_rows, core_mask);
+}
+
+kernel void moe_route_oea_e512_sqrtsoftplus_s1(device const float *scores [[buffer(0)]],
+                                               device const float *selection_bias [[buffer(1)]],
+                                               device uint *selected [[buffer(2)]],
+                                               device float *routing_weights [[buffer(3)]],
+                                               device const SplashLaneRows *lane_rows [[buffer(4)]],
+                                               constant MoeOeaRouteParams &p [[buffer(5)]],
+                                               uint tid [[thread_index_in_threadgroup]],
+                                               uint simd_lane [[thread_index_in_simdgroup]],
+                                               uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup atomic_uint cmask[SPLASH_MOE_WIDE_EXPERT_SLOTS / 32u];
+  threadgroup atomic_uint active_rows;
+  threadgroup uint core_mask[SPLASH_MOE_WIDE_EXPERT_SLOTS / 32u];
+  moe_route_oea_sqrtsoftplus_s1_body<SPLASH_MOE_WIDE_EXPERT_SLOTS>(scores, selection_bias, selected, routing_weights,
+                                                                   lane_rows, p, tid, simd_lane, simd_group, cmask,
+                                                                   &active_rows, core_mask);
+}
+
 // Whether a verified grouping leaves routed route `route` out: its row lies
 // in no lane's rows, which no lane verifies (MoeGroupParams).
 template <uint Shared, bool Verified>

@@ -43,6 +43,24 @@ struct MoeBiasedRouteParams {
 static_assert(sizeof(MoeBiasedRouteParams) == 24,
               "biased MoE routing parameters are 24 bytes on both sides");
 
+// 多道解码批感知专家重路由参数（吸收自 Pico DSGB10_OEA=K0,KP,MINROWS）：
+// 每行固定保留前 k0 个自然最优专家，其余 top_k - k0 个槽位在 top-kp 候选内优先命中批核心掩码，
+// 降低多并发解码时的去重专家权重读取量；默认关闭，仅在显式配置 SPLASH_DS41_OEA 且满足多道行数门槛时启用。
+struct MoeOeaRouteParams {
+  uint32_t rows;
+  uint32_t experts;
+  uint32_t top_k;
+  uint32_t k0;
+  uint32_t kp;
+  uint32_t min_rows;
+  uint32_t lanes;
+  uint32_t reserved;
+  float route_scale;
+};
+
+static_assert(sizeof(MoeOeaRouteParams) == 36,
+              "OEA MoE routing parameters are 36 bytes on both sides");
+
 // Every row carries top_k routed experts followed by the slices of the shared
 // expert, ids `experts` on, whose routing weight is the sigmoid of the
 // block's scalar gate or 1 (ops::MoeShape). Routes are sorted by expert into
