@@ -140,13 +140,14 @@ ops::StepRows stepOf(std::span<const ops::LaneRows> lanes) {
   return {static_cast<uint32_t>(lanes.size()), static_cast<uint32_t>(splash::test::rowsEnd(lanes)), splash::test::mostRows(lanes)};
 }
 
-// Flash-Next's mix: HYPER_CONNECTION_MAXIMUM_STREAMS streams of HYPER_CONNECTION_NORM_HIDDEN
-// values, the hyper-connections' low rank of 320.
-constexpr uint32_t kHidden = HYPER_CONNECTION_NORM_HIDDEN, kStreams = HYPER_CONNECTION_MAXIMUM_STREAMS, kRank = 320;
+// Flash-Next's mix: HYPER_CONNECTION_MAXIMUM_STREAMS streams of
+// HYPER_CONNECTION_NORM_HIDDEN_FLASH_NEXT values, the hyper-connections' low rank
+// of 320; Qwen4-35B-A3B's mix is 2048 values of rank 256 (hyperTest runs both).
+constexpr uint32_t kHidden = HYPER_CONNECTION_NORM_HIDDEN_FLASH_NEXT, kStreams = HYPER_CONNECTION_MAXIMUM_STREAMS, kRank = 320;
 
-void hyperTest(MetalBackend &backend) {
+void hyperTest(MetalBackend &backend, uint32_t hidden, uint32_t rank) {
   std::mt19937 rng(7);
-  const uint32_t rows = 5, hidden = kHidden, streams = kStreams, rank = kRank, width = hidden * streams;
+  const uint32_t rows = 5, streams = kStreams, width = hidden * streams;
   const ops::HyperShape shape{hidden, streams, rank};
   const auto x = randoms(rng, rows * width, 1.5f);
   const auto norm = randoms(rng, width, 0.3f);
@@ -308,9 +309,9 @@ void hyperTableTest(MetalBackend &backend) {
 // bf16 value by its last bit; under it (`exact` false) they agree within
 // that, and test-engine-metal runs the exact comparison uninstrumented
 // (`qwen4-kernels METALLIB bitwise`).
-void hyperNormKernelsTest(MetalBackend &backend, bool exact) {
+void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
   std::mt19937 rng(13);
-  const uint32_t hidden = kHidden, streams = kStreams, rank = kRank, width = hidden * streams;
+  const uint32_t streams = kStreams, rank = kRank, width = hidden * streams;
   const ops::HyperShape shape{hidden, streams, rank};
   const uint32_t maximumRows = 512;
   auto x = randoms(rng, maximumRows * width, 1.5f);
@@ -345,7 +346,7 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact) {
   for (const uint32_t rows : {1u, 3u, 8u, 16u, 24u, 32u, 64u, 65u, 128u, 136u, 256u, 512u}) {
     // addNorm's kernel, and the other one on the same rows.
     const bool quarters = rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
-    const std::string other = quarters ? "hyper_connection_norm_loaded" : "hyper_connection_norm_quarters";
+    const std::string other = ops::hyperNormKernel(!quarters, hidden);
     const uint32_t otherThreads = quarters ? HYPER_CONNECTION_ROW_THREADS : HYPER_CONNECTION_NORM_QUARTER_THREADS;
     const HyperConnectionParams params{rows, hidden, streams, rank, 1};
     MetalBuffer normalized = zeroed(rows * width * 2), weights = zeroed(rows * streams * 4);
@@ -366,8 +367,9 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact) {
     if (!plain) std::cout << "  a mix without injection differs at " << rows << " rows\n";
   }
   const std::string how = exact ? "bit for bit" : "close to (instrumented)";
-  check(okKernels, "hyper norm: the quarters and loaded kernels' output and weights " + how);
-  check(okPlain, "hyper norm without injection: normalized rows " + how + " the injecting mix's");
+  const std::string at = " at hidden " + std::to_string(hidden);
+  check(okKernels, "hyper norm: the quarters and loaded kernels' output and weights " + how + at);
+  check(okPlain, "hyper norm without injection: normalized rows " + how + " the injecting mix's" + at);
 }
 
 void pleTest(MetalBackend &backend) {
@@ -2241,11 +2243,14 @@ int main(int argc, const char *argv[]) {
       if (bitwise) {
         // Uninstrumented: the norm's kernels alone, exact.
         if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
-        hyperNormKernelsTest(backend, true);
+        for (const uint32_t hidden : {HYPER_CONNECTION_NORM_HIDDEN_FLASH_NEXT, HYPER_CONNECTION_NORM_HIDDEN_QWEN4_35B})
+          hyperNormKernelsTest(backend, true, hidden);
       } else {
-        hyperTest(backend);
+        hyperTest(backend, kHidden, kRank);
+        hyperTest(backend, HYPER_CONNECTION_NORM_HIDDEN_QWEN4_35B, 256);
         hyperTableTest(backend);
-        hyperNormKernelsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
+        for (const uint32_t hidden : {HYPER_CONNECTION_NORM_HIDDEN_FLASH_NEXT, HYPER_CONNECTION_NORM_HIDDEN_QWEN4_35B})
+          hyperNormKernelsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
         pleTest(backend);
         // A chain of four, a branch off row 1 and one off the anchor,
         // committing the paths of row 6 (rows 0, 1, 5 and 6) and row 4 (a

@@ -64,7 +64,7 @@ void requireQwen4Layout(const Qwen4ExpLayout &layout) {
       !layout.indexerTopBlocks || !layout.indexerBlockTokens || layout.pleNgram < 2 ||
       layout.pleNgram > kPleMaximumNgram || !layout.pleHeadsPerNgram || !layout.pleHeadDimension ||
       !layout.pleConvolutionTaps || layout.pleLayer >= layout.layers || layout.isFullAttentionLayer(layout.pleLayer))
-    throw WeightStoreError("Qwen3.8-Flash-Next layout is inconsistent");
+    throw WeightStoreError("Qwen4 layout is inconsistent");
 }
 
 // The PLE hash of the multipliers, heads' offsets and sizes and table rows

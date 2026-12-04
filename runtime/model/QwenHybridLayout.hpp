@@ -291,6 +291,10 @@ struct QwenTargetDimensions {
 // kernels from it.
 struct QwenHybridLayout : QwenTargetDimensions {
   static constexpr bool flatConfig = false;
+  // The text model types its checkpoints name beside modelType, which a
+  // layout type whose families' checkpoints name others states (the Qwen4
+  // families: qwen4_exp_text and qwen4_moe_text).
+  static constexpr std::array<std::string_view, 0> otherModelTypes{};
   // The vision tower of the family's models, which an installation loads
   // unless it serves text only.
   static constexpr ops::VisionTower visionTower = ops::VisionTower::Qwen;

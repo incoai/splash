@@ -252,6 +252,12 @@ constexpr std::pair<std::string_view, std::string_view> kListedModels[]{
     {"Qwen3.5-122B-A10B", "Ornith-1.5-122B"},
 };
 
+// Whether a text config of model type `type` is of `layout`'s architecture:
+// its modelType or another its checkpoints name (otherModelTypes).
+template <class Layout> bool readsModelType(const Layout &layout, std::string_view type) {
+  return layout.modelType == type || std::ranges::find(Layout::otherModelTypes, type) != Layout::otherModelTypes.end();
+}
+
 // The refusal of a model of none of the families Splash serves: what tells it
 // from the family its config's model type names, or that it names none. Each
 // family is named, and after it the model the README lists for it where that
@@ -974,7 +980,7 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   std::optional<TargetLayout> target;
   std::optional<SizeDifference> nearest;
   forEachFamily([&](const auto &layout) {
-    if (layout.modelType != type || layout.flatConfig != flat || target) return;
+    if (!readsModelType(layout, type) || layout.flatConfig != flat || target) return;
     auto difference = sizeDifference(text, layout, targetSource);
     if (!difference) target = layout;
     else if (!nearest || difference->matched > nearest->matched) nearest = std::move(difference);

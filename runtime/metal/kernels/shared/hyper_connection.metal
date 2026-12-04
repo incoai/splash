@@ -36,17 +36,18 @@ inline void hyper_table16_write(device bfloat *table, device float *sums, uint w
 // span and row over the whole GPU). A threadgroup per row writing its row's
 // table stores two bytes at a time into a lane's eight-row tiles from one
 // core, which costs 1.5 to 5.2 us per mix more than the plain norm and that
-// preparation.
-constant constexpr uint kNormHidden = HYPER_CONNECTION_NORM_HIDDEN;
-constant constexpr uint kNormValues = kNormHidden / kRowThreads; // per thread and stream
-static_assert(kNormHidden % kRowThreads == 0, "a thread's values per stream are whole");
+// preparation. Each width kNormHidden of HYPER_CONNECTION_NORM_HIDDENS has
+// its own kernels (below), as a thread holds kNormValues of each stream.
 
 // Prefill's rows, and a mix that injects nothing: a threadgroup of
 // kRowThreads threads per row; each thread holds its values of every stream.
+template <uint kNormHidden>
 inline void hyper_norm_loaded_row(device const float *streams, device const float *norm,
                                   device const float *inject, device bfloat *normalized,
                                   device float *weights, constant HyperConnectionParams &p, uint row, uint tid,
                                   uint lane, uint sg, threadgroup float *scratch) {
+  constexpr uint kNormValues = kNormHidden / kRowThreads; // per thread and stream
+  static_assert(kNormHidden % kRowThreads == 0, "a thread's values per stream are whole");
   if (row >= p.rows) return;
   const uint width = kStreams * kNormHidden;
   device const float *x = streams + ulong(row) * width;
@@ -83,11 +84,14 @@ inline void hyper_norm_loaded_row(device const float *streams, device const floa
 // each of its threads sums its values of stream q, then runs injection dot q
 // over every stream's values in order, and writes stream q's normalized
 // values.
+template <uint kNormHidden>
 inline void hyper_norm_quarter_row(device const float *streams, device const float *norm,
                                    device const float *inject, device bfloat *normalized,
                                    device float *weights, constant HyperConnectionParams &p, uint row,
                                    uint thread_id, uint lane, uint simdgroup, threadgroup float *scratch,
                                    threadgroup float *scales) {
+  constexpr uint kNormValues = kNormHidden / kRowThreads; // per thread and stream
+  static_assert(kNormHidden % kRowThreads == 0, "a thread's values per stream are whole");
   if (row >= p.rows) return;
   const uint q = thread_id / kRowThreads, tid = thread_id % kRowThreads;
   const uint width = kStreams * kNormHidden;
@@ -149,26 +153,31 @@ inline void hyper_norm_quarter_row(device const float *streams, device const flo
       device const float *inject [[buffer(2)]], device bfloat *normalized [[buffer(3)]],                        \
       device float *weights [[buffer(4)]]
 
-kernel void hyper_connection_norm_loaded(HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(5)]],
-                                         uint row [[threadgroup_position_in_grid]],
-                                         uint tid [[thread_index_in_threadgroup]],
-                                         uint lane [[thread_index_in_simdgroup]],
-                                         uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float scratch[kSimdgroups * kStreams];
-  hyper_norm_loaded_row(streams, norm, inject, normalized, weights, p, row, tid, lane, sg, scratch);
-}
+#define HYPER_NORM_KERNELS(hidden)                                                                              \
+  kernel void hyper_connection_norm_loaded_##hidden(                                                              \
+      HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(5)]],                                      \
+      uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                        \
+      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                      \
+    threadgroup float scratch[kSimdgroups * kStreams];                                                            \
+    hyper_norm_loaded_row<hidden>(streams, norm, inject, normalized, weights, p, row, tid, lane, sg, scratch);    \
+  }                                                                                                               \
+  kernel void hyper_connection_norm_quarters_##hidden(                                                            \
+      HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(5)]],                                      \
+      uint row [[threadgroup_position_in_grid]], uint thread_id [[thread_index_in_threadgroup]],                  \
+      uint lane [[thread_index_in_simdgroup]], uint simdgroup [[simdgroup_index_in_threadgroup]]) {               \
+    threadgroup float scratch[kStreams * kSimdgroups];                                                            \
+    threadgroup float scales[kStreams];                                                                           \
+    hyper_norm_quarter_row<hidden>(streams, norm, inject, normalized, weights, p, row, thread_id, lane,           \
+                                   simdgroup, scratch, scales);                                                   \
+  }
 
-kernel void hyper_connection_norm_quarters(HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(5)]],
-                                           uint row [[threadgroup_position_in_grid]],
-                                           uint thread_id [[thread_index_in_threadgroup]],
-                                           uint lane [[thread_index_in_simdgroup]],
-                                           uint simdgroup [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float scratch[kStreams * kSimdgroups];
-  threadgroup float scales[kStreams];
-  hyper_norm_quarter_row(streams, norm, inject, normalized, weights, p, row, thread_id, lane, simdgroup, scratch,
-                         scales);
-}
+// HYPER_CONNECTION_NORM_HIDDEN_FLASH_NEXT and HYPER_CONNECTION_NORM_HIDDEN_QWEN4_35B.
+HYPER_NORM_KERNELS(2560)
+HYPER_NORM_KERNELS(2048)
+static_assert(HYPER_CONNECTION_NORM_HIDDEN_FLASH_NEXT == 2560 && HYPER_CONNECTION_NORM_HIDDEN_QWEN4_35B == 2048,
+              "a kernel pair for each compiled width");
 
+#undef HYPER_NORM_KERNELS
 #undef HYPER_NORM_ARGUMENTS
 
 // silu(low / streams) of the mix's low-rank projection, in place.
