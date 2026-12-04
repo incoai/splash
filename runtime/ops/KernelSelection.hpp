@@ -35,6 +35,8 @@ struct UnitFormats final {
   // The int8 prefill tile takes every quantized segment, of which there is
   // one at least (quant_prefill_int8_format).
   bool prefillInt8Takes = false;
+  // 是否包含 Q8_0 量化段（用于 Apple10+ Ultra 预填充回切 BF16 prefill128）。
+  bool hasQ80 = false;
   bool operator==(const UnitFormats &) const = default;
 };
 // The formats of the projections of a plan (a gate/up plan's up and gate).

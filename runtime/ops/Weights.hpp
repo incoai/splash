@@ -82,6 +82,8 @@ struct ProjectionShape final {
   // The output columns its plans are selected for, those of one of the
   // tensors side by side it holds (Projection::sideBySide); 0 for its own.
   uint32_t planOutputs = 0;
+  // 是否包含 Q8_0 量化段（用于 Apple10+ Ultra 预填充区分 Q8_0 32 组双倍折叠开销与 af4/5/8g64 64 组单折叠）。
+  bool hasQ80 = false;
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
@@ -182,7 +184,7 @@ public:
 
   [[nodiscard]] const BlockWeights &blocks() const noexcept { return weights_; }
   [[nodiscard]] ProjectionShape shape() const noexcept {
-    bool registerFormats = true, prefillInt8Formats = true, decodeInt8Formats = true;
+    bool registerFormats = true, prefillInt8Formats = true, decodeInt8Formats = true, hasQ80 = false;
     FormatClassifier classes;
     // The quantized segments' weights and the bytes of their native blocks.
     uint64_t weights = 0, bytes = 0;
@@ -191,6 +193,7 @@ public:
       if (s.isFloat()) continue;
       prefillInt8Formats &= quant_prefill_int8_format(s.formatId);
       decodeInt8Formats &= quant_decode_int8_format(s.formatId);
+      hasQ80 |= s.formatId == GGUF_FMT_Q80;
       classes.add(s.formatId);
       const uint64_t n = uint64_t{s.outputSize} * s.inputSize;
       weights += n;
@@ -204,7 +207,8 @@ public:
             weights ? uint32_t(128 * bytes / weights) : 0,
             weights && prefillInt8Formats,
             weights && decodeInt8Formats,
-            planOutputs_};
+            planOutputs_,
+            hasQ80};
   }
 
   // Two or three projections of one input, each one unrotated tensor of one

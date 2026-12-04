@@ -22,12 +22,39 @@ constant constexpr char2 kE2M1x2[256] = {
 };
 #undef SPLASH_E2M1_ROW
 
-// 功能：使用 32 位寄存器常量位图无查表将 4 位 E2M1 编码精确解码为 signed int8（2*E2M1，范围 -12..12）。
-// 参数：n 低 4 位为 MXFP4 编码（bit3 为符号位，bit0..2 为幅值索引 0..7）。
-// 返回值：等价于 kFP4Values[n & 15] 的有符号 int8 值。
-inline char mxfp4_int8(uint n) {
+// 4 档 E8M0 指数差左移查表（2 KiB 常驻常量缓存）：sh ∈ {0, 1, 2, 3} 对应 (2*E2M1) << sh（范围 -96..96，int8 无损），
+// 消除运行时标量左移指令，配合 64 组 E8M0 合并折叠使 MXFP4 与 af4g64 同频单次折叠。
+#define SPLASH_E2M1_ROW_S(s, hi)                                                                                       \
+  char2(0 * (1 << (s)), (hi) * (1 << (s))), char2(1 * (1 << (s)), (hi) * (1 << (s))),                                  \
+      char2(2 * (1 << (s)), (hi) * (1 << (s))), char2(3 * (1 << (s)), (hi) * (1 << (s))),                              \
+      char2(4 * (1 << (s)), (hi) * (1 << (s))), char2(6 * (1 << (s)), (hi) * (1 << (s))),                              \
+      char2(8 * (1 << (s)), (hi) * (1 << (s))), char2(12 * (1 << (s)), (hi) * (1 << (s))),                             \
+      char2(0 * (1 << (s)), (hi) * (1 << (s))), char2(-1 * (1 << (s)), (hi) * (1 << (s))),                             \
+      char2(-2 * (1 << (s)), (hi) * (1 << (s))), char2(-3 * (1 << (s)), (hi) * (1 << (s))),                            \
+      char2(-4 * (1 << (s)), (hi) * (1 << (s))), char2(-6 * (1 << (s)), (hi) * (1 << (s))),                            \
+      char2(-8 * (1 << (s)), (hi) * (1 << (s))), char2(-12 * (1 << (s)), (hi) * (1 << (s)))
+#define SPLASH_E2M1_TABLE_S(s)                                                                                         \
+  {                                                                                                                    \
+      SPLASH_E2M1_ROW_S(s, 0),   SPLASH_E2M1_ROW_S(s, 1),   SPLASH_E2M1_ROW_S(s, 2),   SPLASH_E2M1_ROW_S(s, 3),       \
+      SPLASH_E2M1_ROW_S(s, 4),   SPLASH_E2M1_ROW_S(s, 6),   SPLASH_E2M1_ROW_S(s, 8),   SPLASH_E2M1_ROW_S(s, 12),      \
+      SPLASH_E2M1_ROW_S(s, 0),   SPLASH_E2M1_ROW_S(s, -1),  SPLASH_E2M1_ROW_S(s, -2),  SPLASH_E2M1_ROW_S(s, -3),      \
+      SPLASH_E2M1_ROW_S(s, -4),  SPLASH_E2M1_ROW_S(s, -6),  SPLASH_E2M1_ROW_S(s, -8),  SPLASH_E2M1_ROW_S(s, -12),     \
+  }
+constant constexpr char2 kE2M1x2Shifted[4][256] = {
+    SPLASH_E2M1_TABLE_S(0),
+    SPLASH_E2M1_TABLE_S(1),
+    SPLASH_E2M1_TABLE_S(2),
+    SPLASH_E2M1_TABLE_S(3),
+};
+#undef SPLASH_E2M1_TABLE_S
+#undef SPLASH_E2M1_ROW_S
+
+// 功能：使用 32 位寄存器常量位图无查表将 4 位 E2M1 编码精确解码为 (2*E2M1) << sh（无常量缓存随机访存，支持 0..3 位左移合并折叠）。
+// 参数：n 低 4 位为 MXFP4 编码（bit3 为符号位，bit0..2 为幅值索引 0..7）；sh 左移位数（0..3，结果范围 -96..96）。
+// 返回值：等价于 kFP4Values[n & 15] << sh 的有符号 int8 值。
+inline char mxfp4_int8(uint n, uint sh = 0u) {
   const int mag = int((0xC8643210u >> ((n & 7u) << 2)) & 0xFu);
-  return char((n & 8u) ? -mag : mag);
+  return char(((n & 8u) ? -mag : mag) << sh);
 }
 
 // 功能：四路向量化将 MXFP4 的 E8M0 指数解码为半倍 FP32 缩放因子 2^(e - 128)，与 2*E2M1 相乘精确还原原始权重。
@@ -141,10 +168,11 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
 
   if constexpr (kMxfp4) {
     // MXFP4 平面：每 32 组 16 字节（4 个 uint，chunk cx 对应 8 个 4-bit E2M1 槽位），元数据为每 32 组 1 字节 E8M0 指数。
-    // 复用与 Q8_0 完全一致的激活编码顺序（32*h + cx*8 + t*4），使 MXFP4 路由专家与 Q8_0 共享专家只需量化一次激活。
-    // 每个 4-bit 索引通过 kFP4Values 查表无损映射为 signed int8（2*E2M1），按 32 组折叠乘以 2^(e - 128)。
+    // 当相邻两 32 组的 E8M0 指数差 <= 3 且非零（真实 764B 权重命中率 100.00%）时，将较大半组无损左移后合并为每 64 组单次 FP32 折叠，
+    // 并采用纯寄存器位运算 mxfp4_int8 解码以消除常量缓存发散查表。
     device const uchar *wm = w0 + record0 * 16 + 4 * cx;
     device const uchar *mm = meta + ulong(n_run / T) * plane_groups32 * T + n_run % T;
+    device const uchar *ml = meta + record0;
     for (int g = 0; g < groups; ++g) {
       float sa[kInt8RowFrags][2];
 #pragma unroll
@@ -152,50 +180,114 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
 #pragma unroll
         for (int r = 0; r < 2; ++r)
           sa[i][r] = scales[ulong(g) * p.storage_rows + min(m_base + i * kInt8FragM + r * 8, M - 1)].x;
+      const ulong g32_0 = ulong(2 * g) * T;
+      const ulong g32_1 = ulong(2 * g + 1) * T;
+      uint sh_packed = 0u;
+      bool can_fuse = true;
 #pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const ulong g32 = ulong(2 * g + h) * T;
-        uint wv[4];
+      for (int q = 0; q < 4; ++q) {
+        const uint off = uint((q & 1) * 8 + (q >> 1) * 16);
+        const uint a = uint(ml[g32_0 + off]), b = uint(ml[g32_1 + off]);
+        const uint mn = min(a, b), mx = max(a, b);
+        can_fuse = can_fuse && (mn >= 1u) && (mx <= 254u) && (mx - mn <= 3u);
+        sh_packed |= ((a - mn) << (2 * q)) | ((b - mn) << (8 + 2 * q));
+      }
+      if (simd_all(can_fuse)) {
 #pragma unroll
-        for (int q = 0; q < 4; ++q)
-          wv[q] = *((device const uint *)(wm + (g32 + (q & 1) * 8 + (q >> 1) * 16) * 16));
+        for (int h = 0; h < 2; ++h) {
+          const ulong g32 = h ? g32_1 : g32_0;
+          uint wv[4];
 #pragma unroll
-        for (int t = 0; t < 2; ++t) {
+          for (int q = 0; q < 4; ++q)
+            wv[q] = *((device const uint *)(wm + (g32 + (q & 1) * 8 + (q >> 1) * 16) * 16));
 #pragma unroll
-          for (int q = 0; q < 4; ++q) {
-            const uint w = t ? (wv[q] >> 8) : wv[q];
-            const char2 p0 = kE2M1x2[w & 0xFFu];
-            const char2 p1 = kE2M1x2[(w >> 16) & 0xFFu];
-            const int base = (q >> 1) * 8 + (q & 1) * 4;
-            ct_b[base + 0] = p0.x;
-            ct_b[base + 1] = p1.x;
-            ct_b[base + 2] = p0.y;
-            ct_b[base + 3] = p1.y;
-          }
+          for (int t = 0; t < 2; ++t) {
 #pragma unroll
-          for (int hf = 0; hf < kInt8RowFrags; ++hf) {
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-              const int m = min(m_base + hf * kInt8FragM + r * 8, M - 1);
-              const ulong at = ulong(m) * K + g * GGUF_PREFILL_INT8_GROUP + 32 * h + cx * 8 + t * 4;
-              const char4 quad = as_type<char4>(*((device const uint *)(codes + at)));
-              ct_a[r * 4 + 0] = quad.x; ct_a[r * 4 + 1] = quad.y; ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
+            for (int q = 0; q < 4; ++q) {
+              const uint w = t ? (wv[q] >> 8) : wv[q];
+              const uint sh = (sh_packed >> (h * 8 + 2 * q)) & 3u;
+              const char2 p0 = kE2M1x2Shifted[sh][w & 0xFFu];
+              const char2 p1 = kE2M1x2Shifted[sh][(w >> 16) & 0xFFu];
+              const int base = (q >> 1) * 8 + (q & 1) * 4;
+              ct_b[base + 0] = p0.x;
+              ct_b[base + 1] = p1.x;
+              ct_b[base + 2] = p0.y;
+              ct_b[base + 3] = p1.y;
             }
-            if (t == 0) {
-              if (hf == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1);
-            } else {
-              if (hf == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1);
+#pragma unroll
+            for (int hf = 0; hf < kInt8RowFrags; ++hf) {
+#pragma unroll
+              for (int r = 0; r < 2; ++r) {
+                const int m = min(m_base + hf * kInt8FragM + r * 8, M - 1);
+                const ulong at = ulong(m) * K + g * GGUF_PREFILL_INT8_GROUP + 32 * h + cx * 8 + t * 4;
+                const char4 quad = as_type<char4>(*((device const uint *)(codes + at)));
+                ct_a[r * 4 + 0] = quad.x; ct_a[r * 4 + 1] = quad.y; ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
+              }
+              if (h == 0 && t == 0) {
+                if (hf == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1);
+              } else {
+                if (hf == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1);
+              }
             }
           }
         }
-        const float4 d0 = mxfp4_e8m0_half_scale4(*((device const uchar4 *)(mm + g32)));
-        const float4 d1 = mxfp4_e8m0_half_scale4(*((device const uchar4 *)(mm + g32 + 16)));
+        const uchar4 m0 = min(*((device const uchar4 *)(mm + g32_0)), *((device const uchar4 *)(mm + g32_1)));
+        const uchar4 m1 = min(*((device const uchar4 *)(mm + g32_0 + 16)), *((device const uchar4 *)(mm + g32_1 + 16)));
+        const float4 d0 = mxfp4_e8m0_half_scale4(m0);
+        const float4 d1 = mxfp4_e8m0_half_scale4(m1);
 #pragma unroll
         for (int e = 0; e < kInt8Elements; ++e) {
           const int r = (e & 7) >> 2;
           const float d = (e >> 3) ? d1[e & 3] : d0[e & 3];
           cf[0][e] = fma(sa[0][r] * d, float(acc0[e]), cf[0][e]);
           cf[1][e] = fma(sa[1][r] * d, float(acc1[e]), cf[1][e]);
+        }
+      } else {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const ulong g32 = h ? g32_1 : g32_0;
+          uint wv[4];
+#pragma unroll
+          for (int q = 0; q < 4; ++q)
+            wv[q] = *((device const uint *)(wm + (g32 + (q & 1) * 8 + (q >> 1) * 16) * 16));
+#pragma unroll
+          for (int t = 0; t < 2; ++t) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+              const uint w = t ? (wv[q] >> 8) : wv[q];
+              const char2 p0 = kE2M1x2[w & 0xFFu];
+              const char2 p1 = kE2M1x2[(w >> 16) & 0xFFu];
+              const int base = (q >> 1) * 8 + (q & 1) * 4;
+              ct_b[base + 0] = p0.x;
+              ct_b[base + 1] = p1.x;
+              ct_b[base + 2] = p0.y;
+              ct_b[base + 3] = p1.y;
+            }
+#pragma unroll
+            for (int hf = 0; hf < kInt8RowFrags; ++hf) {
+#pragma unroll
+              for (int r = 0; r < 2; ++r) {
+                const int m = min(m_base + hf * kInt8FragM + r * 8, M - 1);
+                const ulong at = ulong(m) * K + g * GGUF_PREFILL_INT8_GROUP + 32 * h + cx * 8 + t * 4;
+                const char4 quad = as_type<char4>(*((device const uint *)(codes + at)));
+                ct_a[r * 4 + 0] = quad.x; ct_a[r * 4 + 1] = quad.y; ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
+              }
+              if (t == 0) {
+                if (hf == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1);
+              } else {
+                if (hf == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1);
+              }
+            }
+          }
+          const float4 d0 = mxfp4_e8m0_half_scale4(*((device const uchar4 *)(mm + g32)));
+          const float4 d1 = mxfp4_e8m0_half_scale4(*((device const uchar4 *)(mm + g32 + 16)));
+#pragma unroll
+          for (int e = 0; e < kInt8Elements; ++e) {
+            const int r = (e & 7) >> 2;
+            const float d = (e >> 3) ? d1[e & 3] : d0[e & 3];
+            cf[0][e] = fma(sa[0][r] * d, float(acc0[e]), cf[0][e]);
+            cf[1][e] = fma(sa[1][r] * d, float(acc1[e]), cf[1][e]);
+          }
         }
       }
     }

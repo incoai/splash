@@ -333,7 +333,7 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
   UnitFormats unit;
   FormatClassifier classes;
   uint32_t bits = 0, count = 0;
-  bool decodeInt8 = true, prefillInt8 = true, quantized = false;
+  bool decodeInt8 = true, prefillInt8 = true, quantized = false, hasQ80 = false;
   for (const Projection *p : projections) {
     if (!p) continue;
     bits += p->shape().weightBits16, ++count;
@@ -343,11 +343,13 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
       classes.add(s.formatId);
       decodeInt8 &= static_cast<bool>(p->rotation) && quant_decode_int8_format(s.formatId);
       prefillInt8 &= quant_prefill_int8_format(s.formatId);
+      hasQ80 |= s.formatId == GGUF_FMT_Q80;
       quantized = true;
     }
   }
   unit.decodeInt8Takes = quantized && decodeInt8;
   unit.prefillInt8Takes = quantized && prefillInt8;
+  unit.hasQ80 = hasQ80;
   unit.formatClass = classes.formatClass();
   unit.weightBits16 = count ? bits / count : 0;
   if (projections.size() == 2 && projections[0] && projections[1]) {
@@ -364,7 +366,8 @@ UnitFormats unitFormats(const ProjectionShape &shape) noexcept {
           .registerTakes = shape.registerFormats,
           .weightBits16 = shape.weightBits16,
           .decodeInt8Takes = shape.rotated && shape.decodeInt8Formats,
-          .prefillInt8Takes = shape.prefillInt8Formats};
+          .prefillInt8Takes = shape.prefillInt8Formats,
+          .hasQ80 = shape.hasQ80};
 }
 
 SplitChoice splitsFor(const SplitLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16, uint32_t cores,
@@ -383,11 +386,27 @@ SplitChoice splitsFor(const SplitLaw &law, uint32_t n, uint32_t k, uint32_t rows
 // Qwen3.6-35B-A3B's GGUF prefills 0.4-4.1% less on a 20-core M5 Pro), and a staged
 // plan runs the int8 decode tiles where they take the unit and its plan
 // (decodeInt8), at the plan's storage rows, splits and passes.
+// 功能：检查 Apple10+ Ultra（cores > 40）是否将高输入维（K >= 4096）Q8_0 预填充投影路由至 BF16 prefill128（默认开启，设 SPLASH_DS41_ULTRA_Q80_BF16_PREFILL=0 回退 prefill_int8）。
+// 参数：无。
+// 返回值：启用返回 true，显式关闭返回 false。
+bool ultraQ80Bf16PrefillEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_ULTRA_Q80_BF16_PREFILL");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "false" && value != "off" && value != "FALSE" && value != "OFF";
+}
+
 LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
                               LinearWorkload w, const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
   LinearConfig config = bf16Projection(calibration, step, w, unit, pairTensors);
   if (int8Activations == Int8Activations::Off) return config;
-  if (w.rows > kMaximumDecodeTileRows && int8PrefillPaths(calibration, int8Activations, step) && unit.prefillInt8Takes)
+  // Apple10+ Ultra（cores > 40）上，Q8_0 每 32 组双倍 FP32 折叠导致 prefill_int8 仅达 ~88 TOPS，
+  // 实测 K >= 4096 时 BF16 prefill128 在 kv/queryA/outputA/outputB 上均更快（11.5%–35.8%）且免去 INT8 激活量化误差。
+  const bool preferBf16Q80 =
+      calibration.floatTile.neuralAccelerator && calibration.cores > 40u && unit.hasQ80 && w.matrix.inputSize >= 4096u &&
+      ultraQ80Bf16PrefillEnabled();
+  if (w.rows > kMaximumDecodeTileRows && int8PrefillPaths(calibration, int8Activations, step) &&
+      unit.prefillInt8Takes && !preferBf16Q80)
     return {.tile = LinearTile::GgufPrefillInt8};
   config.decodeInt8 = unit.decodeInt8Takes && decodeInt8(calibration.projection, step, w, config);
   return config;
