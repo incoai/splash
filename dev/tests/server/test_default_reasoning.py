@@ -125,6 +125,32 @@ class DefaultReasoningTests(unittest.TestCase):
             self.assertEqual(harness.tokenizer.templates[-1][1], template)
             self.assert_effort(harness, effort or "none")
 
+    def test_qwen4_template_effort_overrides_the_server_default(self):
+        templates = Path(__file__).resolve().parents[1] / "fixtures/chat_templates"
+        for name in ("qwen4", "qwen4_gguf"):
+            for default, effort in (("low", "off"), ("none", "high")):
+                with self.subTest(template=name, default=default, effort=effort):
+                    harness = self.harness(
+                        default,
+                        tokenizer=fixtures.TemplateTokenizer(
+                            (templates / f"{name}.jinja").read_text()
+                        ),
+                    )
+                    body = fixtures.chat_body(
+                        chat_template_kwargs={"reasoning_effort": effort}
+                    )
+                    status, _, payload = harness.request(
+                        "POST", "/apply-template", body
+                    )
+                    self.assertEqual(status, 200, payload)
+                    self.assertIn(
+                        f"Reasoning effort is set to {effort}.",
+                        json.loads(payload)["prompt"],
+                    )
+                    job = harness.app.prepare(body, deadline=fixtures.FOREVER)
+                    self.assertEqual(job.thinking, effort != "off")
+                    self.assertEqual(job.reasoning.template, effort)
+
     def test_unset_preserves_model_template_including_thinking_off(self):
         for default in (False, True):
             tokenizer = fixtures.TemplateTokenizer(

@@ -664,9 +664,7 @@ class Frontend:
 
     def _prepare_prompt(self, body, tool_namespaces, *, deadline, without_slot):
         self.check_model(body)
-        reasoning_effort = body.get("reasoning_effort")
-        if reasoning_effort is None:
-            reasoning_effort = self.default_reasoning_effort
+        sent_effort = reasoning_effort = body.get("reasoning_effort")
         if reasoning_effort is not None and (
             not isinstance(reasoning_effort, str)
             or reasoning_effort not in REASONING_EFFORTS
@@ -722,6 +720,14 @@ class Frontend:
             tool_namespaces,
             system_tools=system_tools,
         )
+        if template_effort not in (*REASONING_EFFORTS, "off") or not (
+            self.chat_templates.select(tools).reads_effort
+        ):
+            template_effort = None
+        # A template-native effort is explicit. A default would also set
+        # enable_thinking, which can conflict with that effort.
+        if reasoning_effort is None and template_effort is None:
+            reasoning_effort = self.default_reasoning_effort
         head_count = len(tools or ()) - sum(len(message["tools"]) for message in later)
         offset = head_count
         for message in later:
@@ -747,11 +753,8 @@ class Frontend:
             preserve_thinking,
             enable_thinking,
             template_kwargs,
-            body.get("reasoning_effort"),
-            template_effort
-            if template_effort in REASONING_EFFORTS
-            and self.chat_templates.select(tools).reads_effort
-            else None,
+            sent_effort,
+            template_effort,
         )
 
     def _tokenize(self, text, **options):
