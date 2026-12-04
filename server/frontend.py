@@ -812,7 +812,26 @@ class Frontend:
             )
         remaining_request_time(deadline)
         try:
-            rendered = self._apply_chat_template(messages, source, options)
+            try:
+                rendered = self._apply_chat_template(messages, source, options)
+            except TemplateError as error:
+                # Retry a rejected template effort without the switch inferred
+                # from the server default, where it conflicts with that effort.
+                effort = prompt.template_kwargs.get("reasoning_effort")
+                if (
+                    prompt.sent_effort is not None
+                    or prompt.enable_thinking is not None
+                    or not chat_template.reads_effort
+                    or effort not in (*REASONING_EFFORTS, "off")
+                    or options.get("enable_thinking")
+                    in (None, effort not in ("none", "off"))
+                ):
+                    raise
+                del options["enable_thinking"]
+                try:
+                    rendered = self._apply_chat_template(messages, source, options)
+                except TemplateError:
+                    raise error from None
             with self.latencies.measure("tokenization"):
                 tokens = self.prompt_tokenizer.encode(rendered)
         except APIError:
