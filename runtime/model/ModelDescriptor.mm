@@ -724,12 +724,16 @@ void requireQuantization(NSDictionary *config) {
 void requireDSpineBridge(NSDictionary *draft, NSDictionary *flash, uint32_t layers) {
   const std::string label = "draft config dflash_config";
   const auto stated = [](id value) { return value && value != [NSNull null]; };
+  // A false or zero value of the first states none; any value of the last
+  // two states one, even 0 or false.
   for (NSString *key in @[
          @"selector_rank", @"selector_top_k", @"conv_kernel_size", @"conv_group_size", @"projector_type",
-         @"attention_sink_bias", @"attention_value_scale", @"selected_prefix_feature_reliability",
-         @"selected_prefix_feature_next_token_rows"
+         @"attention_sink_bias", @"selected_prefix_feature_next_token_rows", @"attention_value_scale",
+         @"selected_prefix_feature_reliability"
        ])
-    if (stated(flash[key]) && ![flash[key] isEqual:@0])
+    if (stated(flash[key]) &&
+        (![flash[key] isEqual:@0] || [key isEqual:@"attention_value_scale"] ||
+         [key isEqual:@"selected_prefix_feature_reliability"]))
       throw std::invalid_argument(label + " " + key.UTF8String + ": a DSpine draft has none");
   // An object at `key` of `object`, nil for a key absent or null.
   const auto optionalObject = [&](NSDictionary *object, NSString *key, const std::string &where) -> NSDictionary * {
