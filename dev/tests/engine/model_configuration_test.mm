@@ -1329,6 +1329,10 @@ void testHy4(const std::filesystem::path &fixtures) {
       text(fixtures / "hy4-flash" / "config.json"), {}};
   const model::ModelDescriptor descriptor = inspect(source);
   const auto &layout = std::get<model::Hy4Layout>(descriptor.target);
+  kv::Layout int8Kv = descriptor.targetKvLayout;
+  int8Kv.format = kv::Format::Int8;
+  kv::Layout bf16Kv = descriptor.targetKvLayout;
+  bf16Kv.format = kv::Format::BFloat16;
   require(descriptor.family() == "Hy4-flash" && !descriptor.draft.present() && !descriptor.hasVision() &&
               layout.latentFamily() && layout.layers == 42 &&
               layout.leadingDenseLayers == 1 && layout.hy4.nextnLayers == 1 &&
@@ -1337,8 +1341,7 @@ void testHy4(const std::filesystem::path &fixtures) {
               std::popcount(layout.hy4.engramLayers) == 4 && layout.hy4.expertLatentSize == 1536 &&
               descriptor.stateLayout.target.auxiliaryBytes == (30 * 512 * 576 + 12 * 3 * 2 * 128) * sizeof(uint16_t) &&
               layout.stopTokens.tokens().size() == 1 && layout.stopTokens.tokens().front() == 120025 &&
-              descriptor.kvLayout(kv::Format::Int8).latentRows() && descriptor.kvLayout(kv::Format::Int8).valid() &&
-              descriptor.kvLayout(kv::Format::BFloat16).valid() && !descriptor.kvLayout(kv::Format::BFloat16).latentRows() &&
+              int8Kv.latentRows() && int8Kv.valid() && bf16Kv.valid() && !bf16Kv.latentRows() &&
               descriptor.defaultKvFormat() == kv::Format::BFloat16 &&
               descriptor.targetKvLayout.sharedKeyValue && descriptor.targetKvLayout.attentionLayers == 12 &&
               descriptor.targetKvLayout.indexDimension == 128 && !descriptor.targetKvLayout.spillable() &&

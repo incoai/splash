@@ -25,14 +25,6 @@ TOOL_CALL_CLOSE = "</tool_call>"
 # The reasoning efforts a request, --reasoning-effort or
 # --default-reasoning-effort may name, least first.
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
-# What a template that rejects one of the REASONING_EFFORTS renders instead,
-# unless its format states its own (ChatFormat.effort_aliases); one that
-# rejects none renders by enable_thinking alone
-# (chat_templates.render_chat_template). Qwen3.8's takes low, medium and
-# xhigh; Qwen4's low, high and xhigh.
-REASONING_EFFORT_ALIASES = MappingProxyType(
-    {"medium": "high", "high": "xhigh", "max": "xhigh", "minimal": "low"}
-)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -269,10 +261,9 @@ class ChatFormat:
     # The template's placeholder for one image, one token, which the server
     # widens to the image's tokens; None for a template without one.
     image_pad: str | None
-    # What its template renders for an effort it rejects.
-    effort_aliases: MappingProxyType = field(
-        default=REASONING_EFFORT_ALIASES, hash=False
-    )
+    # What its template renders for an effort it rejects; None for
+    # chat_templates.REASONING_EFFORT_ALIASES.
+    effort_aliases: MappingProxyType | None = field(default=None, hash=False)
     # The template variables its template reads under another name: a
     # request's variable -> the template's.
     template_variable_aliases: MappingProxyType = field(

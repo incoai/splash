@@ -530,6 +530,7 @@ public:
 
   // The step scratch the target allocated itself (qwenTargetScratchBytes).
   [[nodiscard]] virtual QwenTargetScratchBytes allocatedScratchBytes() const noexcept;
+
   [[nodiscard]] const ops::Projection &
   vocabularyProjection() const noexcept;
   // A prefill command of one or more chunks (a prefill group), run layer by

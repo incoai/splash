@@ -618,8 +618,8 @@ void validateTextConfig(NSDictionary *text, Hy4Layout &target, TargetSource sour
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
   Hy4Dimensions &d = target.hy4;
-  d.nextnLayers = text[@"nextn_predict_layers"] ? requireWhole(text[@"nextn_predict_layers"],
-                                                              "text config nextn_predict_layers") : 0;
+  id nextn = stated(text, @"nextn_predict_layers");
+  d.nextnLayers = nextn ? requireWhole(nextn, "text config nextn_predict_layers") : 0;
   if (d.nextnLayers > 1)
     throw std::invalid_argument("Hy4-flash supports a single nextn block");
   requireNumbers(text, name, "text config",
@@ -1296,7 +1296,7 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
     // Every family but Hy4-flash decodes with its DFlash2 draft, in draft/.
     if (!std::holds_alternative<Hy4Layout>(result.target) && !std::filesystem::exists(root / "draft"))
-      throw std::invalid_argument("MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
+      throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
     NSDictionary *sources = record[@"sources"];
     NSDictionary *draftSource = [sources isKindOfClass:[NSDictionary class]] ? sources[@"draft"] : nil;
     id draftRepo = [draftSource isKindOfClass:[NSDictionary class]] ? draftSource[@"repo"] : nil;

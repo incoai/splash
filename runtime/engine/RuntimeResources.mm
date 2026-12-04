@@ -805,7 +805,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // (model::plannedTargetGeometry), so the weights load once, with the
   // stores the plan gives. It rests too on the SSD cache's room for active KV
   // and whether its KV file opened.
-  kv::Layout kvLayout = config.model.kvLayout(config.kvFormat);
+  kv::Layout kvLayout = config.model.targetKvLayout;
+  kvLayout.format = config.kvFormat;
   // How the KV tier lays a block out in its slots, a file for each of its
   // components, and so the slots' size, the parts' together a block's.
   const kv::SlotFormat kvFormat(kvLayout);

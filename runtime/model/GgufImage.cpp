@@ -96,13 +96,6 @@ bool floatRowType(uint32_t type) { return floatProjectionType(type) || type == g
 // A tensor the float projection runs (floatTensor): a float projection's
 // type, or any of a format, which decodes to F32.
 bool floatTensorType(uint32_t type) { return floatProjectionType(type) || quantizedType(type); }
-// A tensor of F32 rows of any type (decodedRows): floatRows' types, or a
-// format's rows, which decode to it.
-bool decodedRowType(uint32_t type) { return floatRowType(type) || quantizedType(type); }
-// A QSA projection (qsaProjection, Hy4's indexer's), which the float
-// projection runs in fp32 as stored: a router's types, a float projection's
-// or a quantized one's but F16, whose native rows it decodes.
-bool qsaProjectionType(uint32_t type) { return routerType(type); }
 
 // Throws unless a [rows, columns] tensor in format is whole plane tiles,
 // naming it, its shape and the unit its format's rows take.
@@ -481,20 +474,6 @@ public:
     image_.repack(std::move(repack));
   }
 
-  // Hy4's QSA indexer projection [rows, columns], which the float
-  // projection runs in fp32: F32 or BF16 rows as a float kernel runs them
-  // (floatKernelRows), or a quantized type's native rows as stored, of whose
-  // decoded values it gives the outputs bit for bit.
-  void qsaProjection(const std::string &name, uint64_t rows, uint64_t columns) {
-    const GgufTensor *tensor = find(name, qsaProjectionType);
-    if (!tensor) return;
-    if (tensor->rows() != rows || tensor->columns() != columns)
-      throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) +
-                      "] indexer projection: " + name);
-    if (floatProjectionType(tensor->type)) return floatKernelRows(*tensor);
-    copiedRows(*tensor, storedRowBytes(*tensor));
-  }
-
   // Hy4's absorbed MLA stores a native matrix for each query head.
   void latentProjection(const std::string &name, uint64_t heads, uint64_t rows, uint64_t columns) {
     const GgufTensor *tensor = find(name, alphaBetaType);
@@ -544,7 +523,7 @@ public:
   // as the model loads (Hy4-flash's hyper-connection mixes, which AngelSlim's
   // SPARK-4Bit-Fast stores as NVFP4).
   void decodedRows(const std::string &name, uint64_t rows, uint64_t columns) {
-    const GgufTensor *tensor = find(name, decodedRowType);
+    const GgufTensor *tensor = find(name, floatTensorType);
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != columns)
       throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] tensor: " + name);
@@ -747,9 +726,9 @@ void mixerImage(Builder &b, const QwenTargetDimensions &g, const std::string &p,
 }
 
 // Layer `index`'s dense FFN or sparse MoE, which every family's layers hold:
-// a MoE layer's router, its routed experts and shared expert of
-// its slices (QwenTargetDimensions::sharedExpertSlices) and, where its blocks
-// have one, the shared expert's scalar gate; a dense layer's SwiGLU.
+// a MoE layer's router, routed experts and shared expert of its slices
+// (QwenTargetDimensions::sharedExpertSlices) and, where its blocks have one,
+// the shared expert's scalar gate; a dense layer's SwiGLU.
 void ffnImage(Builder &b, const QwenTargetDimensions &g, const std::string &p, uint32_t index) {
   if (g.isMoeLayer(index)) {
     const uint64_t routed = g.experts, width = g.expertIntermediateSize;
@@ -1035,12 +1014,13 @@ struct Hy4Gguf final {
     b.floatNorm(p + "post_attention_norm.weight", hidden);
     if (mtp || (d.indexerLayers >> index & 1)) {
       const uint64_t width = d.indexerHeadDimension;
-      b.qsaProjection(p + "indexer.attn_q_b.weight", d.indexerHeads * width, d.queryRank);
-      b.qsaProjection(p + "indexer.attn_k.weight", width, hidden);
+      // The indexer's projections run in fp32 as stored, as a router does.
+      b.router(p + "indexer.attn_q_b.weight", d.indexerHeads * width, d.queryRank);
+      b.router(p + "indexer.attn_k.weight", width, hidden);
       b.floatNorm(p + "indexer.k_norm.weight", width);
-      b.qsaProjection(p + "indexer.proj.weight", d.indexerHeads, hidden);
-      b.qsaProjection(p + "indexer_compressor_value.weight", width, width);
-      b.qsaProjection(p + "indexer_compressor_gate.weight", width, width);
+      b.router(p + "indexer.proj.weight", d.indexerHeads, hidden);
+      b.router(p + "indexer_compressor_value.weight", width, width);
+      b.router(p + "indexer_compressor_gate.weight", width, width);
       b.floatRows(p + "indexer_compressor_ape.weight", d.indexerPool, width, false);
       b.floatNorm(p + "indexer_compressor_norm.weight", width);
     }

@@ -138,6 +138,17 @@ def read_template_file(path):
     return source
 
 
+# What a template that rejects one of the REASONING_EFFORTS renders instead;
+# one that rejects none renders by enable_thinking alone (render_chat_template).
+# Qwen3.8's takes low, medium and xhigh; Qwen4's low, high and xhigh.
+REASONING_EFFORT_ALIASES = {
+    "medium": "high",
+    "high": "xhigh",
+    "max": "xhigh",
+    "minimal": "low",
+}
+
+
 def template_options(
     *,
     reasoning_effort,
@@ -175,7 +186,7 @@ def render_chat_template(tokenizer, messages, options, *, chat_format=QWEN):
     renders by enable_thinking alone. A variable the template reads under
     another name (chat_format's template_variable_aliases) is passed under
     that name too."""
-    aliases = chat_format.effort_aliases
+    aliases = chat_format.effort_aliases or REASONING_EFFORT_ALIASES
     options = {
         alias: options[name]
         for name, alias in chat_format.template_variable_aliases.items()
@@ -320,7 +331,7 @@ class ChatTemplates:
                     source,
                     opens_own_message,
                     chat_format.think_close,
-                    chat_format.effort_aliases,
+                    chat_format.effort_aliases or REASONING_EFFORT_ALIASES,
                 )
         self.templates = {name: prepared[source] for name, source in named.items()}
         if override is not None:

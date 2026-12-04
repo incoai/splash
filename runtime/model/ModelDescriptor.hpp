@@ -83,13 +83,6 @@ struct ModelDescriptor final {
   [[nodiscard]] ops::Int8Activations activations() const noexcept {
     return std::visit([](const auto &layout) { return layout.activations; }, target);
   }
-  // The target's KV layout in the format the runtime stores KV in
-  // (--kv-format).
-  [[nodiscard]] kv::Layout kvLayout(kv::Format format) const noexcept {
-    kv::Layout layout = targetKvLayout;
-    layout.format = format;
-    return layout;
-  }
   // The format a start without --kv-format stores KV in: INT8, or the
   // family's own (QwenHybridLayout::defaultKvFormat, Hy4's BF16).
   [[nodiscard]] kv::Format defaultKvFormat() const noexcept {

@@ -95,9 +95,9 @@ std::string familyValues(const std::filesystem::path &fixtures) {
     if (kv.windowedLayers)
       out << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
     out << '\n';
-    // Each --kv-format's pages as the runtime stores them.
     for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
-      const kv::Layout layout = model.kvLayout(format);
+      kv::Layout layout = kv;
+      layout.format = format;
       out << "kv " << kv::formatName(format) << " page " << layout.bytesPerModelPage(kv::PageForm::Full)
           << " index-page " << layout.bytesPerModelPage(kv::PageForm::Index)
           << " alignment " << layout.extentAlignmentPages() << " extents " << layout.minimumExtentPages() << ".."
@@ -114,7 +114,8 @@ std::string familyValues(const std::filesystem::path &fixtures) {
           << states.target.cellBytes() << " lane " << states.laneBytes() << " cached " << states.cachedBytes()
           << '\n';
       for (const kv::Format kvFormat : {kv::Format::Int8, kv::Format::BFloat16}) {
-        const kv::Layout layout = model.kvLayout(kvFormat);
+        kv::Layout layout = kv;
+        layout.format = kvFormat;
         const engine::RuntimeCacheIdentity identity = engine::makeRuntimeCacheIdentity(
             std::string(64, 'a'), std::string(64, 'b'), "build", layout, model.ropeScaling);
         out << "namespace " << kv::formatName(kvFormat) << ' '

@@ -423,7 +423,7 @@ void testRefusals() {
   std::filesystem::remove_all(qwen.path() / "draft");
   require(!parse(hy4, {"auto", "auto"}).model.draft.present(), "a Hy4-flash root without draft/ drafts");
   commandRefused({"serve-native", qwen.path().string(), "auto", "auto"},
-                 "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
+                 "the model's root holds no draft/ for its DFlash2 draft");
 }
 
 } // namespace
