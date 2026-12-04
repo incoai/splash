@@ -23,3 +23,15 @@ struct RowCopyParams {
 
 static_assert(sizeof(RowCopyParams) == 32,
               "Row copy parameters are 32 bytes on both sides");
+
+// 将 [groups][group_row_stride][group_width] 分组主序 bf16 缓冲中的前 rows 行
+// 单次拼装回 [rows][groups * group_width] 行主序缓冲（ops::RowCopy::addJoinGroups）。
+struct JoinGroupsParams {
+  uint32_t groups;
+  uint32_t rows;
+  uint32_t group_row_stride;
+  uint32_t group_width;
+};
+
+static_assert(sizeof(JoinGroupsParams) == 16,
+              "Join groups parameters are 16 bytes on both sides");

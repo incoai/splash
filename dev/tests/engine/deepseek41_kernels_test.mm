@@ -68,6 +68,7 @@
 #include "../../../runtime/ops/Linear.hpp"
 #include "../../../runtime/ops/ManifoldHyperConnection.hpp"
 #include "../../../runtime/ops/MoE.hpp"
+#include "../../../runtime/ops/RowCopy.hpp"
 #include "../../../runtime/ops/Weights.hpp"
 #include "metal/abi/DSpark.h"
 #include "metal/abi/ExecutionGeometry.h"
@@ -915,6 +916,71 @@ void latentRotationTest(MetalBackend &backend, const std::string &name, const op
                                               " of the values round the other way, none by more than a step");
 }
 
+// 功能：验证分组主序逆旋转与单次向量化/标量分组拼装（RowCopy::addJoinGroups）与基线 16 次 RowCopy 逐比特一致。
+// 参数：backend Metal 后端实例。
+// 返回值：无。
+void zeroCopyOutATest(MetalBackend &backend) {
+  constexpr uint32_t kGroups = 8, kHeads = 64, kWidth = 512, kTotalWidth = kHeads * kWidth;
+  constexpr uint32_t kGroupWidth = kTotalWidth / kGroups, kStride = 128;
+  std::mt19937 rng(731);
+  const std::vector<float> freqs = ropeFrequencies(true), norm = randoms(rng, kWidth, 1.0f);
+  MetalBuffer normBuffer = upload(backend, norm), freqBuffer = upload(backend, freqs);
+  for (uint32_t rows : {7u, 64u}) {
+    std::vector<uint32_t> pos(rows);
+    for (uint32_t r = 0; r < rows; ++r) pos[r] = 4096u + r * 3u;
+    const size_t values = size_t(rows) * kTotalWidth;
+    MetalBuffer input = upload(backend, randoms(rng, values, 1.0f));
+    MetalBuffer positions = upload(backend, pos);
+    MetalBuffer refRotated = scratch(backend, uint64_t{kStride} * kTotalWidth * 2);
+    MetalBuffer gotRotated = scratch(backend, uint64_t{kStride} * kTotalWidth * 2);
+    MetalBuffer refSlice = scratch(backend, uint64_t{rows} * kGroupWidth * 2);
+    CommandGraph gRef, gGot;
+    ops::LatentRotation::add(gRef, input, true, normBuffer, freqBuffer, positions, refRotated,
+                             {kHeads, kWidth, 32, true, ops::LatentRounding::Fp8, false, 0.0f}, rows);
+    ops::LatentRotation::add(gGot, input, true, normBuffer, freqBuffer, positions, gotRotated,
+                             {kHeads, kWidth, 32, true, ops::LatentRounding::Fp8, false, 0.0f, kGroups, kStride}, rows);
+    run(backend, gRef);
+    run(backend, gGot);
+    const auto gotAll = download<uint16_t>(gotRotated, size_t(kGroups) * kStride * kGroupWidth);
+    size_t diffs = 0;
+    for (uint32_t g = 0; g < kGroups; ++g) {
+      CommandGraph gCopy;
+      ops::RowCopy::add(gCopy, refRotated, {0, kTotalWidth, g * kGroupWidth}, refSlice, {0, kGroupWidth, 0}, rows,
+                        kGroupWidth);
+      run(backend, gCopy);
+      const auto want = download<uint16_t>(refSlice, size_t(rows) * kGroupWidth);
+      const size_t base = size_t(g) * kStride * kGroupWidth;
+      for (size_t i = 0; i < want.size(); ++i) diffs += gotAll[base + i] != want[i];
+    }
+    check(diffs == 0, "zero-copy group-major output rotation (" + std::to_string(rows) + " rows): " +
+                          std::to_string(diffs) + " bit diffs");
+
+    for (uint32_t rank : {1024u, 13u}) {
+      const size_t srcValues = size_t(kGroups) * kStride * rank;
+      std::vector<uint16_t> src(srcValues);
+      for (uint16_t &v : src) v = bf16(std::normal_distribution<float>(0.0f, 1.0f)(rng));
+      MetalBuffer srcBuf = upload(backend, src);
+      MetalBuffer refJoined = scratch(backend, uint64_t{rows} * kGroups * rank * 2);
+      MetalBuffer gotJoined = scratch(backend, uint64_t{rows} * kGroups * rank * 2);
+      CommandGraph gRefJoin, gGotJoin;
+      for (uint32_t g = 0; g < kGroups; ++g) {
+        ops::RowCopy::add(gRefJoin,
+                          backend.view(srcBuf, uint64_t{g} * kStride * rank * 2, uint64_t{kStride} * rank * 2),
+                          {0, rank, 0}, refJoined, {0, kGroups * rank, g * rank}, rows, rank);
+      }
+      ops::RowCopy::addJoinGroups(gGotJoin, srcBuf, gotJoined, kGroups, rows, kStride, rank);
+      run(backend, gRefJoin);
+      run(backend, gGotJoin);
+      const auto want = download<uint16_t>(refJoined, size_t(rows) * kGroups * rank);
+      const auto got = download<uint16_t>(gotJoined, size_t(rows) * kGroups * rank);
+      size_t joinDiffs = 0;
+      for (size_t i = 0; i < want.size(); ++i) joinDiffs += got[i] != want[i];
+      check(joinDiffs == 0, "join groups bf16 (" + std::to_string(rows) + " rows, width " + std::to_string(rank) +
+                                "): " + std::to_string(joinDiffs) + " bit diffs");
+    }
+  }
+}
+
 void compressTest(MetalBackend &backend, uint32_t groups, uint32_t ratio, bool floatInput) {
   constexpr uint32_t width = 512;
   std::mt19937 rng(31 + groups);
@@ -1687,7 +1753,7 @@ void bench(MetalBackend &backend) {
     return upload(backend, v);
   };
   const auto floatBuffer = [&](size_t n, float scale) { return upload(backend, randoms(rng, n, scale)); };
-  for (uint32_t rows : {1u, 256u}) {
+  for (uint32_t rows : {1u, 6u, 8u, 16u, 64u, 256u, 1024u}) {
     const std::string at = std::to_string(rows) + (rows == 1 ? " row" : " rows");
     MetalBuffer streams = floatBuffer(size_t(rows) * kWidth, 1.0f), fn = floatBuffer(size_t(kMixes) * kWidth, 0.007f);
     MetalBuffer scale = upload(backend, std::vector<float>{0.8f, 1.3f, 0.6f}), base = floatBuffer(kMixes, 0.5f),
@@ -1709,7 +1775,11 @@ void bench(MetalBackend &backend) {
     std::cout << "mhc pre norm + post, " << at << ": " << microseconds(backend, [&](CommandGraph &g) {
       ops::ManifoldHyperConnection::addPreNorm(g, streams, mixes, norm, input, kShape, rows);
       ops::ManifoldHyperConnection::addPost(g, streams, branch, mixes, kShape, rows);
-    }) << " us\n";
+    }) << " us (pre: " << microseconds(backend, [&](CommandGraph &g) {
+      ops::ManifoldHyperConnection::addPreNorm(g, streams, mixes, norm, input, kShape, rows);
+    }) << " us, post: " << microseconds(backend, [&](CommandGraph &g) {
+      ops::ManifoldHyperConnection::addPost(g, streams, branch, mixes, kShape, rows);
+    }) << " us)\n";
     // Attention over a full window and selection.
     MetalBuffer q = bf16Buffer(size_t(rows) * kHeads * kLatent), window = bf16Buffer(size_t(kWindow) * kLatent),
                 compressed = bf16Buffer(size_t(kCompressedPool) * kLatent), sinks = floatBuffer(kHeads, 1.0f);
@@ -1754,6 +1824,30 @@ void bench(MetalBackend &backend) {
                                             {64, 512, 32, true, ops::LatentRounding::Fp8, false, 0.0f}, rows);
                  })
               << " us\n";
+    // 对比旧 16 次 RowCopy 路径与新零拷贝分组逆旋转 + 单次向量拼装路径开销。
+    if (rows == 8u || rows == 64u || rows == 1024u) {
+      constexpr uint32_t kGroups = 8, kTotalW = kHeads * kLatent, kGroupW = kTotalW / kGroups, kRank = 1024;
+      MetalBuffer groupIn = scratch(backend, uint64_t{rows} * kGroupW * 2);
+      MetalBuffer groupOut = scratch(backend, uint64_t{kGroups} * rows * kRank * 2);
+      MetalBuffer joined = scratch(backend, uint64_t{rows} * kGroups * kRank * 2);
+      const double oldUs = microseconds(backend, [&](CommandGraph &g) {
+        ops::LatentRotation::add(g, out, true, norm, freqs, positionBuffer, rotated,
+                                 {kHeads, kLatent, 32, true, ops::LatentRounding::Fp8, false, 0.0f}, rows);
+        for (uint32_t grp = 0; grp < kGroups; ++grp) {
+          ops::RowCopy::add(g, rotated, {0, kTotalW, grp * kGroupW}, groupIn, {0, kGroupW, 0}, rows, kGroupW);
+          ops::RowCopy::add(g, backend.view(groupOut, uint64_t{grp} * rows * kRank * 2, uint64_t{rows} * kRank * 2),
+                            {0, kRank, 0}, joined, {0, kGroups * kRank, grp * kRank}, rows, kRank);
+        }
+      });
+      const double newUs = microseconds(backend, [&](CommandGraph &g) {
+        ops::LatentRotation::add(g, out, true, norm, freqs, positionBuffer, rotated,
+                                 {kHeads, kLatent, 32, true, ops::LatentRounding::Fp8, false, 0.0f, kGroups, rows},
+                                 rows);
+        ops::RowCopy::addJoinGroups(g, groupOut, joined, kGroups, rows, rows, kRank);
+      });
+      std::cout << "outputA layout overhead, " << at << ": old(rot+16 RowCopy)=" << oldUs
+                << " us vs zero-copy(rot+1 join)=" << newUs << " us (" << (oldUs / newUs) << "x)\n";
+    }
     MetalBuffer kv = bf16Buffer(size_t(rows) * 5 * kHidden), weights = floatBuffer(size_t(kStreams) * kHidden, 1.0f);
     std::cout << "Engram gate, " << at << ": " << microseconds(backend, [&](CommandGraph &g) {
       ops::Engram::addGate(g, streams, kv, weights, kHidden, 1e-20f, rows);
@@ -1945,6 +2039,7 @@ int main(int argc, const char *argv[]) {
                          true, true, positions);
       latentRotationTest(backend, "query latent, normalized alone",
                          {1, 1280, 0, false, ops::LatentRounding::None, true, 1e-20f}, false, true, positions);
+      zeroCopyOutATest(backend);
     } catch (const std::exception &error) {
       std::cerr << "DeepSeek-V4.1 kernel test error: " << error.what() << '\n';
       return 1;

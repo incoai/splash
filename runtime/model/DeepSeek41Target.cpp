@@ -60,6 +60,26 @@ bool deepSeek41EngramOverlapEnabled() noexcept {
   return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
 }
 
+// 功能：检查是否在 Apple10+ NAX 索引器启用时跳过预填充逐分块空闲主机同步（默认开启，设 SPLASH_DS41_PREFILL_NO_HOST_SYNC=0/off/false 可关闭）。
+// 参数：无。
+// 返回值：启用返回 true，关闭返回 false。
+bool deepSeek41PrefillNoHostSyncEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_PREFILL_NO_HOST_SYNC");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
+}
+
+// 功能：检查是否启用零拷贝分组主序输出旋转与单次向量化拼装路径（默认开启，设 SPLASH_DS41_ZERO_COPY_OUTA=0/off/false 可回退至 16 次 RowCopy）。
+// 参数：无。
+// 返回值：启用返回 true，关闭返回 false。
+bool deepSeek41ZeroCopyOutAEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_ZERO_COPY_OUTA");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
+}
+
 // 单分块的 CED 解码层执行裁剪计划（第 20..39 层）。
 struct CedPlan final {
   bool skipDecoder = false;  // true 表示本分块在第 20 层完成全局压缩 KV 写入后完全跳过第 20..39 层
@@ -227,7 +247,7 @@ void layoutScratch(const DeepSeek41Layout &layout, const ops::ManifoldHyperShape
     s.out = allocate(tile * heads * kLatent * 4, "deepseek41/attention-out");
     s.rotatedBack = allocate(tile * width * 2, "deepseek41/rotated-back");
     s.groupInput = allocate(uint64_t{tile} * d.groupWidth(layout.attentionWidth) * 2, "deepseek41/group-input");
-    s.groupOutput = allocate(uint64_t{tile} * d.outputRank * 2, "deepseek41/group-output");
+    s.groupOutput = allocate(uint64_t{tile} * d.outputGroups * d.outputRank * 2, "deepseek41/group-output");
     s.joined = allocate(uint64_t{tile} * d.outputGroups * d.outputRank * 2, "deepseek41/joined");
     s.engramRows = allocate(uint64_t{tile} * d.engramWidth() * 2, "deepseek41/engram-rows");
     s.engramKv = allocate(tile * (MHC_STREAMS + 1) * hidden * 2, "deepseek41/engram-kv");
@@ -659,19 +679,40 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
           rowsOf<float>(s.out, at, count, heads * kLatent), heads, keyStride, scale, count,
           operators_.calibration().floatTile.neuralAccelerator);
     }
-    ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
-                             {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F}, n);
-    for (uint32_t group = 0; group < d_.outputGroups; ++group) {
-      ops::RowCopy::add(graph, s.rotatedBack, {0, width, group * groupWidth}, s.groupInput, {0, groupWidth, 0}, n,
-                        groupWidth);
-      project(graph, s.groupInput, layer.outputA[group], s.groupOutput, n, linear, decode);
-      ops::RowCopy::add(graph, s.groupOutput, {0, rank, 0}, s.joined, {0, joinedWidth, group * rank}, n, rank);
+    const uint32_t groupStride = decode ? s.rows : kLayerTile;
+    const bool zeroCopyOutA =
+        deepSeek41ZeroCopyOutAEnabled() && d_.outputGroups > 1 && heads % d_.outputGroups == 0;
+    if (zeroCopyOutA) {
+      // 零拷贝路径：逆旋转直接按 [outputGroups][groupStride][groupWidth] 分组主序写出，
+      // 消除 8 次前置 RowCopy，并将 8 次后置 RowCopy 合并为单次 16 字节向量化拼装。
+      ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
+                               {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F, d_.outputGroups,
+                                groupStride},
+                               n);
+      const uint64_t groupInBytes = uint64_t{groupStride} * groupWidth * sizeof(uint16_t);
+      const uint64_t groupOutBytes = uint64_t{groupStride} * rank * sizeof(uint16_t);
+      for (uint32_t group = 0; group < d_.outputGroups; ++group) {
+        project(graph, backend_.view(s.rotatedBack, group * groupInBytes, groupInBytes), layer.outputA[group],
+                backend_.view(s.groupOutput, group * groupOutBytes, groupOutBytes), n, linear, decode);
+      }
+      ops::RowCopy::addJoinGroups(graph, s.groupOutput, s.joined, d_.outputGroups, n, groupStride, rank);
+    } else {
+      ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
+                               {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F}, n);
+      for (uint32_t group = 0; group < d_.outputGroups; ++group) {
+        ops::RowCopy::add(graph, s.rotatedBack, {0, width, group * groupWidth}, s.groupInput, {0, groupWidth, 0}, n,
+                          groupWidth);
+        project(graph, s.groupInput, layer.outputA[group], s.groupOutput, n, linear, decode);
+        ops::RowCopy::add(graph, s.groupOutput, {0, rank, 0}, s.joined, {0, joinedWidth, group * rank}, n, rank);
+      }
     }
     project(graph, s.joined, layer.outputB, decode ? s.branch : fromRow(s.branch, begin, hidden, 2), n, linear, decode);
-    // A prefill's indexer layer waits for the host after each
-    // kIndexerStepRows of a chunk's rows: the work before a wait is a
-    // sixteenth of a command's.
-    if (!decode && layer.indexer && (begin + n) % kIndexerStepRows == 0) graph.host([] {});
+    // 标量索引器下按 kIndexerStepRows 同步主机防止命令缓冲区过长；
+    // Apple10+ NAX 索引器已提速 5.8x–18.6x，跳过逐分块空闲主机同步可消除预填充中的 GPU 管线排空。
+    const bool skipPrefillHostSync =
+        deepSeek41PrefillNoHostSyncEnabled() && operators_.calibration().floatTile.neuralAccelerator &&
+        d_.indexerHeads == LATENT_INDEX_NAX_HEADS && ops::LatentIndex::naxEnabled();
+    if (!decode && layer.indexer && (begin + n) % kIndexerStepRows == 0 && !skipPrefillHostSync) graph.host([] {});
   }
   if (!decode)
     for (const Rows &sequence : sequences) {
@@ -858,6 +899,12 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
     }
     const bool useGroupedMoe = !streams && geometry_.groupedMoePrefill && activeChunks > 1 &&
                                totalActiveRows > kPrefillRows && totalActiveRows <= prefillChunks_ * kPrefillRows;
+    // 关闭 CED 执行全 40 层大批量预填充时，在第 20 层处保留单次保持唤醒的命令缓冲区切分（约 12 us），
+    // 兼顾超长上下文下 Metal 单缓冲区时长安全与零空闲排空开销。
+    if (index == decoderStart && totalActiveRows > kLayerTile && deepSeek41PrefillNoHostSyncEnabled() &&
+        operators_.calibration().floatTile.neuralAccelerator && d_.indexerHeads == LATENT_INDEX_NAX_HEADS &&
+        ops::LatentIndex::naxEnabled())
+      graph.host([] {}, {}, metal::HostStepGpu::Awake);
     for (uint32_t c = 0; c < chunks.size(); ++c) {
       if (inDecoder && ced[c].skipDecoder) continue;
       const QwenTargetPrefillChunk &chunk = chunks[c];

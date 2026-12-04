@@ -41,7 +41,12 @@ struct LatentRotationParams {
   // Whether to RMS normalize each vector by the norm's weights first.
   uint32_t normalize;
   float norm_epsilon;
+  // 输出分组数（<= 1 按 [rows][vectors][width] 行主序写出；> 1 按
+  // [output_groups][output_row_stride][vectors/output_groups][width] 分组主序写出）。
+  uint32_t output_groups;
+  // 分组主序写出时每组的行步长（0 表示等于 rows，非 0 时需 >= rows 以匹配线性投影缓冲对齐）。
+  uint32_t output_row_stride;
 };
 
-static_assert(sizeof(LatentRotationParams) == 32,
-              "latent rotation parameters are 32 bytes on both sides");
+static_assert(sizeof(LatentRotationParams) == 40,
+              "latent rotation parameters are 40 bytes on both sides");

@@ -13,11 +13,23 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 
 namespace splash::model {
 namespace {
+
+// 功能：检查 DSpark 草稿是否启用零拷贝分组主序输出旋转与单次向量化拼装（默认开启，设 SPLASH_DS41_ZERO_COPY_OUTA=0/off/false 可关闭）。
+// 参数：无。
+// 返回值：启用返回 true，关闭返回 false。
+bool dsparkZeroCopyOutAEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_ZERO_COPY_OUTA");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
+}
 
 constexpr uint32_t kLanes = ExecutionLimits::maximumBatchWidth;
 // A lane's rows of a decode step's buffers: its block's, the rest unused.
@@ -122,7 +134,7 @@ void layoutScratch(const DSparkWeights &weights, const ops::Projection &head, co
   s.out = allocate(r * heads * kLatent * 4, "dspark/attention-out");
   s.rotatedBack = allocate(r * width * 2, "dspark/rotated-back");
   s.groupInput = allocate(r * d.groupWidth(layout.attentionWidth) * 2, "dspark/group-input");
-  s.groupOutput = allocate(r * d.outputRank * 2, "dspark/group-output");
+  s.groupOutput = allocate(r * d.outputGroups * d.outputRank * 2, "dspark/group-output");
   s.joined = allocate(r * d.outputGroups * d.outputRank * 2, "dspark/joined");
   s.branch = allocate(r * hidden * 2, "dspark/branch");
   s.zeros = allocate(r * hidden * 2, "dspark/zeros");
@@ -394,14 +406,28 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
                                 layer.sinks, laneRows(s.scores, uint64_t{heads} * s.keyStride * 4), s.parts,
                                 laneRows(s.out, uint64_t{heads} * kLatent * 4), heads, s.keyStride, scale, block);
     }
-    ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, s.frequencies, s.positions,
-                             s.rotatedBack, {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F},
-                             rows);
-    for (uint32_t group = 0; group < d.outputGroups; ++group) {
-      ops::RowCopy::add(graph, s.rotatedBack, {0, width, group * groupWidth}, s.groupInput, {0, groupWidth, 0}, rows,
-                        groupWidth);
-      project(graph, s.groupInput, layer.outputA[group], s.groupOutput, rows);
-      ops::RowCopy::add(graph, s.groupOutput, {0, rank, 0}, s.joined, {0, joinedWidth, group * rank}, rows, rank);
+    const bool zeroCopyOutA = dsparkZeroCopyOutAEnabled() && d.outputGroups > 1 && heads % d.outputGroups == 0;
+    if (zeroCopyOutA) {
+      ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, s.frequencies, s.positions, s.rotatedBack,
+                               {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F, d.outputGroups,
+                                s.rows},
+                               rows);
+      const uint64_t groupInBytes = uint64_t{s.rows} * groupWidth * sizeof(uint16_t);
+      const uint64_t groupOutBytes = uint64_t{s.rows} * rank * sizeof(uint16_t);
+      for (uint32_t group = 0; group < d.outputGroups; ++group) {
+        project(graph, backend_.view(s.rotatedBack, group * groupInBytes, groupInBytes), layer.outputA[group],
+                backend_.view(s.groupOutput, group * groupOutBytes, groupOutBytes), rows);
+      }
+      ops::RowCopy::addJoinGroups(graph, s.groupOutput, s.joined, d.outputGroups, rows, s.rows, rank);
+    } else {
+      ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, s.frequencies, s.positions, s.rotatedBack,
+                               {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F}, rows);
+      for (uint32_t group = 0; group < d.outputGroups; ++group) {
+        ops::RowCopy::add(graph, s.rotatedBack, {0, width, group * groupWidth}, s.groupInput, {0, groupWidth, 0}, rows,
+                          groupWidth);
+        project(graph, s.groupInput, layer.outputA[group], s.groupOutput, rows);
+        ops::RowCopy::add(graph, s.groupOutput, {0, rank, 0}, s.joined, {0, joinedWidth, group * rank}, rows, rank);
+      }
     }
     project(graph, s.joined, layer.outputB, s.branch, rows);
     ops::ManifoldHyperConnection::addPost(graph, s.streams, s.branch, s.attentionMixes, mhc_, rows);

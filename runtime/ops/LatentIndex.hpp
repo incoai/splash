@@ -77,6 +77,8 @@ struct LatentIndex final {
   // 将候选块紧凑空间选出的 top-K 下标原地映射回全局压缩组号。
   static void addRemapKept(metal::CommandGraph &graph, metal::MetalBuffer selected, metal::MetalBuffer kept,
                            uint32_t k, uint32_t outStride, uint32_t keptStride, uint32_t block, uint32_t rows);
+  // 是否启用 Metal 4 NAX 索引器打分路径（默认启用，受 SPLASH_DS41_INDEX_NAX 控制）。
+  [[nodiscard]] static bool naxEnabled() noexcept;
   // 是否启用候选块直算 NAX 索引器（默认启用，受 SPLASH_DS41_INDEX_NAX 与 SPLASH_DS41_INDEX_KEPT 控制）。
   [[nodiscard]] static bool keptNaxEnabled() noexcept;
 

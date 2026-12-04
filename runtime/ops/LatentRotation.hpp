@@ -32,6 +32,10 @@ struct LatentRotationShape final {
   LatentRounding rounding = LatentRounding::None;
   bool normalize = false;
   float normEpsilon = 0.0f;
+  // 输出分组数（1 为默认行主序；> 1 时直接按分组主序写出供 outputA 零拷贝读取）。
+  uint32_t outputGroups = 1;
+  // 分组主序输出时每组行步长（0 表示等于 rows）。
+  uint32_t outputRowStride = 0;
 };
 
 struct LatentRotation final {

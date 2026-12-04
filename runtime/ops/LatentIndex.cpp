@@ -144,6 +144,11 @@ void LatentIndex::addMask(metal::CommandGraph &graph, metal::MetalBuffer scores,
             {rows, (groups + LATENT_INDEX_THREADS - 1) / LATENT_INDEX_THREADS, 1}, {LATENT_INDEX_THREADS, 1, 1});
 }
 
+// 功能：检查是否启用 Metal 4 NAX 索引器打分路径（默认开启，受 SPLASH_DS41_INDEX_NAX 控制）。
+// 参数：无。
+// 返回值：启用返回 true，关闭返回 false。
+bool LatentIndex::naxEnabled() noexcept { return latentIndexNaxEnabled(); }
+
 // 功能：检查是否允许候选块直算 NAX 索引器路径（默认开启，设 SPLASH_DS41_INDEX_KEPT=0 或 SPLASH_DS41_INDEX_NAX=0 可关闭）。
 // 参数：无。
 // 返回值：启用返回 true，关闭返回 false。
