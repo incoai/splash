@@ -35,10 +35,10 @@ INKLING = families.named("Inkling-2-Mini")
 # (Inkling 2's); an MLX config.json of one is mlx-config.json.
 GGUF_CONFIGS = (FLASH_NEXT, QWEN4, FLINT, INKLING)
 MODEL = "mlx-community/Qwen3.8-27B-4bit"
-# An MLX config.json (of a GGUF_CONFIGS family, the one the installer derives
-# from its GGUF, beside its MLX mlx-config.json), a DFlash2 draft config and,
-# of Qwen3.6-35B-A3B and the GGUF_CONFIGS families, a GGUF header's
-# architecture metadata built like the
+# An MLX config.json (of a GGUF_CONFIGS family, and of Muse Glimmer, the one
+# the installer derives from its GGUF, beside its MLX mlx-config.json), a
+# DFlash2 draft config and, of Qwen3.6-35B-A3B, Muse Glimmer and the
+# GGUF_CONFIGS families, a GGUF header's architecture metadata built like the
 # family's (gguf-metadata.json) and a real GGUF's tensor table
 # (gguf-tensors.json), in the family's lower-case name. The native
 # configuration test reads the configs too.
@@ -203,6 +203,37 @@ def prepared_towers(test):
     tensors' headers, would fail: accepted until the test ends. A test of
     the check patches upstream.check_vision again, or calls it."""
     test.enterContext(mock.patch.object(upstream, "check_vision"))
+
+
+def glimmer_vision_fixture():
+    """The metadata of llama.cpp's muse-glimmer projector of Muse Glimmer's
+    tower, as its converter writes it (no spatial merge: llama.cpp's 2)."""
+    return {
+        "general.architecture": "clip",
+        "clip.projector_type": "muse-glimmer",
+        "clip.has_vision_encoder": True,
+        "clip.vision.block_count": 50,
+        "clip.vision.embedding_length": 1536,
+        "clip.vision.attention.head_count": 16,
+        "clip.vision.feed_forward_length": 8960,
+        "clip.vision.projection_dim": 6656,
+        "clip.vision.patch_size": 14,
+        "clip.vision.attention.layer_norm_epsilon": 1e-5,
+        "clip.vision.image_mean": [0.5] * 3,
+        "clip.vision.image_std": [0.5] * 3,
+    }
+
+
+def glimmer_projector_tensors():
+    """The tensors of a muse-glimmer projector its configuration reads,
+    (name, extents innermost first, GGML type): its two-frame patch
+    embedding summed into one (F32), its 32 x 32 position table and its
+    adapter's first matrix (BF16)."""
+    return [
+        ("v.patch_embd.weight", [14, 14, 3, 1536], GGML["F32"]),
+        ("v.position_embd.weight", [1536, 1024], GGML["BF16"]),
+        ("mm.0.weight", [6144, 4096], GGML["BF16"]),
+    ]
 
 
 def selection(root, model=MODEL, **options):

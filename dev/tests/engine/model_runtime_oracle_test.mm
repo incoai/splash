@@ -357,7 +357,9 @@ const OracleTokens kInklingTokens{
                        151319, 149941, 155939, 220,    68058,  13,     200010, 200001, 200008, 200010, 200001,
                        200004}};
 // The target's texts (oracleTokens), which main chooses before any check
-// runs; the Qwen families' until then.
+// runs; the Qwen families' until then. Muse Glimmer's tokenizer is neither
+// (the Qwen texts' ids run past its 202,048 tokens), and it has no texts here
+// yet: a start on it is refused rather than fed another tokenizer's ids.
 const OracleTokens *targetTokens = &kQwenTokens;
 // The target head's rows past its tokens, which its logit finish sets to -inf
 // (QwenTargetDimensions::tokens; Inkling 2's 966).
@@ -368,6 +370,8 @@ uint32_t targetPaddingRows = 0;
 uint32_t imagePatchPixels = splash::ops::kImagePatchPixels;
 [[nodiscard]] const OracleTokens &oracleTokens(const model::ModelDescriptor &descriptor) {
   if (std::holds_alternative<model::Inkling2LoopLayout>(descriptor.target)) return kInklingTokens;
+  if (std::holds_alternative<model::MuseGlimmerLayout>(descriptor.target))
+    throw std::invalid_argument("the oracle has no texts in Muse Glimmer's tokenizer");
   return std::holds_alternative<model::FlintLayout>(descriptor.target) ? kFlintTokens : kQwenTokens;
 }
 

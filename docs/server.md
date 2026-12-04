@@ -228,7 +228,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--queue-size` | `32` | Requests admitted at once, running or waiting; more get 503 with `Retry-After`. |
 | `--max-concurrent-requests` | `4` | Requests the engine runs at once, 1 to 8: its lanes, each holding a request from its start to its end, and a decode step holds a verify block of each (64 rows at four, 128 at eight). More let more clients be answered together, each a little slower, and take memory for their states and arenas. Where that streams more of the weights than four lanes would, the start logs both stores; else where it leaves less context than four would serve, with the same SSD cache staging and Neural Engine split and no more than `--max-context`, the start logs both contexts and `/status` reports four's as `memory_plan.budget.default_lanes_context_tokens` (0 otherwise). Where the planned memory holds fewer lanes' states beside one request of the context served, as at a tight `--max-memory` on a model whose lane state is large (181 MiB on Qwen3.6-35B-A3B), requests beyond those wait for a lane's memory although lanes are free: the start says how many run at once and what would hold one more (a larger `--max-memory`, a smaller `--expert-memory` where the routed experts stream, or a smaller `--max-context`), and `/status` reports it as `memory_plan.budget.concurrent_requests`. A step of more than 64 rows runs its projections on two row groups of the decode tiles: a decode step rounds no activations because other requests share it (`--activations`, below). |
 | `--decode-share` | `0.5` | Decode time owed per unit of prefill time while other requests generate. A request waiting for memory on its way back is owed it too, and the prompt's next unit waits for that memory until its last unit has ended for as long as it took, at most 500 ms. Higher keeps their output faster during a long prompt and slows that prompt; `0` alternates one command each. |
-| `--disable-ane` | Off | Prefill on the GPU alone. By default a dense model's long prompts also use the Neural Engine when that is faster. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
+| `--disable-ane` | Off | Prefill on the GPU alone. By default a dense model's long prompts also use the Neural Engine when that is faster, but Muse Glimmer's, whose FFN's post norm it cannot run. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
 | `--recalibrate-ane` | Off | Calibrate the Neural Engine's share of long prompts again at this start instead of taking the one this Mac kept, as after a start beside another client of the Neural Engine; needs the Neural Engine, which `--disable-ane` turns off. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
 | `--activations` | `auto`; Inkling-2 and Qwen4-35B-A3B: `bf16` | On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, `auto` rounds activations to int8 where that is faster and leaves the others bf16: prefill chunks of more than 64 rows through a target's MLX 4-, 5- and 8-bit weights in groups of 64 and its Q8_0 weights (a GGUF's attention and GDN projections), a resident MoE model's MLX 4- and 5-bit experts too in chunks of six or more routes an expert (192 rows on Qwen3.6-35B-A3B), rounded per row and 64 inputs, about a quarter less time to the first token on Qwen3.8-27B MLX 4-bit; a Ternary-Bonsai (rotated PQ2_0) model's decode, its vocabulary heads included, in every projection plan of 16 rows or more whatever its lanes, 13-16% less time a cycle on a 20-core M5 Pro; and attention over the INT8 KV cache where a split reads 8 pages or more, 4-7% sooner first tokens at 32K-64K (see [KV cache precision](#kv-cache-precision)). An image encode keeps every activation bf16 under either value, an Inkling 2 Q8_0 projector's too ([Vision](models.md#vision)). `bf16` is a precision opt-out for evaluations and bf16 parity: every activation stays bf16, and a [persistent cache](#persistent-cache) keeps what it computes apart from what an `auto` run computed, so neither restores the other's. What `auto` costs, as next-token KL against bf16: about 2.2e-3 for Qwen3.8-27B MLX 4-bit's prefill on the GPU alone, 2.8e-4 for Bonsai's decode, and with INT8 queries 1.37x the KL the INT8 KV cache alone gives Qwen3.8-27B. The Neural Engine split, which multiplies its part in int8 whatever this option, has its own switch, `--disable-ane`. Each start prints one line once its warmup has planned every class of chunk and step, `Runtime precision on GPU family N with C cores: …`, that names how the target's 16-bit projections loaded (`--weights`: `q8, 16-bit projections as Q8_0` or `published, as their files store them`), the KV format, the cached states' storage and the activations it runs at: under `auto`, the int8 paths this model's plans took on that GPU (prefill chunks of more than 64 rows, rotated PQ2_0 projections in decode and in prefill chunks of up to 32 rows) and whether its attention scores INT8 queries over long histories, none of them on a Mac before M5; and whether a Neural Engine split serves, which multiplies its share in int8; `/status` reports `--cached-states` and `--activations` as `identity.cache.cached_states` and `activations`, beside the KV format. See [kernel selection](internals.md#kernel-selection). Inkling-2's default is `bf16`, since `auto` takes only about 3 to 8% off its prompts, and Qwen4-35B-A3B's, since its GGUFs' int8 paths take nothing off its prompts (4K and 32K prefill within 2%) while moving its next tokens most of any precision option (median KL 7.7e-3 against bf16); `--activations auto` gives either `auto`. |
 | `--verify-rows` | `auto` | The rows decode cycles verify: `auto` gives each cycle the step of the most expected accepted tokens per cost, by the costs the Mac measured at a start and what its cycles show a long history adds to them (on a target whose experts stream, the rows whose chance of a token is worth their time by its cycles' cost line, within a step of the expert store's 32 rows), which is faster but makes greedy and seeded outputs vary from run to run; `all` verifies every row of a draft's block a lane the output limit leaves, so those outputs repeat when a request runs alone with the same cached prefixes; on a target whose experts stream, its steps of five lanes or more pass the expert store's 32 rows and load their experts in two rounds. See [drafts](models.md#drafts) and [sampling](api.md#sampling). |
@@ -447,12 +447,13 @@ On the Qwen families of a 256K native window, a `--max-context` past it, up to
 the 1,010,000 tokens Qwen validates these models to, turns on YaRN RoPE scaling,
 as Qwen describes for them: the factor is the context over the native window,
 so that the stretched window is the context asked for, such as 2 for
-`--max-context 512K` and about 3.81 for `1M`. Flint's full layers have no RoPE
-to stretch, so its native window is its most, and a longer `--max-context`
-stops its startup. Inkling 2 has no RoPE either; its own window is 1,048,576
-tokens, and it is served up to 1,010,000. Qwen4-35B-A3B's native window is
-1,048,576 tokens, the most Splash serves, so YaRN never applies to it. Without
-`--max-context`, or at 256K or less, YaRN stays off, so
+`--max-context 512K` and about 3.81 for `1M`. Flint's and Muse Glimmer's full
+layers have no RoPE to stretch, so their native windows (262,144 and 131,072
+tokens) are their most, and a longer `--max-context` stops their startup.
+Inkling 2 has no RoPE either; its own window is 1,048,576 tokens, and it is
+served up to 1,010,000. Qwen4-35B-A3B's native window is 1,048,576 tokens, the
+most Splash serves, so YaRN never applies to it. Without `--max-context`, or at
+256K or less, YaRN stays off, so
 answers and the persistent cache are the native window's. The budget must
 hold the context: about a million tokens of the 27B's int8 KV on a 64 GB Mac,
 more of the 35B's, whose KV per token is a third of the 27B's; where it does
@@ -1434,7 +1435,16 @@ Flint's template has no thinking switch: its generation prompt is
 decides each turn whether to reason. Both reach its template and change
 nothing; a reply whose output opens with `<think>` returns that block as its
 reasoning, and any other reply is all answer
-([chat formats](models.md#chat-formats)).
+([chat formats](models.md#chat-formats)). Muse Glimmer's is alike: its
+generation prompt is `<|start|>assistant`, and a reply whose first message is
+addressed to the model itself (` to=self`) returns that message as its
+reasoning. Its model decides whether to reason but takes how hard from its
+system message, `Reasoning strength: high.` by default, which its template
+writes from `reasoning_strength`: an effort, the default or a request's own,
+reaches it as that strength, `low`, `medium`, `high` or `xhigh` as named,
+`max` as `xhigh`, and `minimal` and `none`, which cannot turn its reasoning
+off, as `low`. A `reasoning_strength` among the request's `chat_template_kwargs`
+outranks its effort.
 
 Inkling 2's template tells the model the effort, `Thinking effort level: 0.9`
 unless the request names one, `0` for `none` and `enable_thinking: false`, and
@@ -1470,9 +1480,10 @@ together with `--default-reasoning-effort`, from either's flag or environment
 variable. A [thinking token budget](#thinking-token-budget), the server's or a
 request's own, still caps the thinking of a request that thinks: the effort
 says whether and how hard a request thinks, the budget for how long. A model
-that decides itself whether to reason takes no effort, so the server refuses to
-start one, such as Flint, with the option; Inkling 2's model takes the effort
-its template tells it.
+that decides itself whether to reason takes no effort unless its template names
+how hard (Muse Glimmer's strengths), so the server refuses to start one, such
+as Flint, with the option; Inkling 2's model takes the effort its template
+tells it.
 
 `/v1/models` reports, as `reasoning`, what efforts do to the model's default
 template, rendered as at startup: `thinks`, whether a request without an effort
@@ -1485,7 +1496,11 @@ an effort renders like, `--default-reasoning-effort` in place of the
 template's (`xhigh` for `high` on Qwen3.8; `high` on Qwen4). Where a request's effort decides nothing, `thinks` is `null` and
 `efforts` empty, so that a client offers none: for Flint, whose model decides,
 and under `--reasoning-effort`, where the server does, and `/status` names its
-effort as `reasoning_effort`.
+effort as `reasoning_effort`. For Muse Glimmer, whose model decides whether to
+reason but not how hard, `thinks` is `null`, `efforts` its strengths (`low`,
+`medium`, `high`, `xhigh`) and `default` the strength a request without an
+effort renders (`high`, or `--default-reasoning-effort`'s); under
+`--reasoning-effort`, `efforts` is empty and `default` that effort's strength.
 
 `/apply-template` uses the same default. Anthropic `thinking` keeps its protocol
 semantics (off when omitted) unless the request's `chat_template_kwargs` set
@@ -1585,9 +1600,9 @@ the budget keeps its share of that room, and the answer the rest, a limit past
 the budget plus the room counting as the budget plus the room: a budget of
 24,576 under a limit of 32,768 with 20,000 tokens of context left ends thinking
 at 15,000, and one of 8,192 under a limit of 2,147,483,647 with 122,072 left at
-7,676. A model that opens its thinking itself, as Flint and Inkling 2 do,
-never starts in one, and a budget caps nothing for it: the family's option
-report (`install/families.py`), which the app reads, lists
+7,676. A model that opens its thinking itself, as Flint, Inkling 2 and Muse
+Glimmer do, never starts in one, and a budget caps nothing for it: the
+family's option report (`install/families.py`), which the app reads, lists
 `--thinking-token-budget` and `--thinking-end-text` as acting on none of its
 models. Where the output may call a tool, a
 call's opening ends thinking too, so the end never lands inside a call. The

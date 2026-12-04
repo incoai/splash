@@ -10,9 +10,9 @@
 // W: the q/k norm weights' stored type (float: a GGUF's F32 norms, _f32);
 // CacheElement and ValuesTokenMajor: the layer's pages' (int8_t for q8_, and
 // token-major values for the selected blocks' readers); HeadDim, RotaryPairs
-// and Gated: full_qkv_storage_phase's. A sequence's page table is its binding
+// and Gate: full_qkv_storage_phase's. A sequence's page table is its binding
 // among the eight (SPLASH_LANE_BINDING).
-#define ATTENTION_QKV(Name, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement, ValuesTokenMajor)     \
+#define ATTENTION_QKV(Name, QHeads, KHeads, HeadDim, RotaryPairs, Gate, W, CacheElement, ValuesTokenMajor, Epsilon) \
   kernel void Name(                                                                                          \
       device const bfloat *qkv [[buffer(0)]],                                                                \
       device const W *q_norm [[buffer(1)]],                                                                  \
@@ -33,14 +33,14 @@
     threadgroup float reductions[HeadDim / 32];                                                              \
     threadgroup bfloat normalized[HeadDim];                                                                  \
     SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                              \
-    full_qkv_storage_phase<QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement, ValuesTokenMajor>(  \
+    full_qkv_storage_phase<QHeads, KHeads, HeadDim, RotaryPairs, Gate, W, CacheElement, ValuesTokenMajor>(  \
         qkv, q_norm, k_norm, rope_cos, rope_sin, queries,                                                    \
         SPLASH_LANE_BINDING(group.z, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7), layout, params,     \
-        reductions, normalized, maxima, group, thread_index, lane, simd_group);                              \
+        reductions, normalized, maxima, group, thread_index, lane, simd_group, Epsilon);                     \
   }
 
 // A layer without RoPE (NoPE) binds no tables.
-#define ATTENTION_QKV_NOPE(Name, QHeads, KHeads, HeadDim, Gated, W, CacheElement, ValuesTokenMajor)            \
+#define ATTENTION_QKV_NOPE(Name, QHeads, KHeads, HeadDim, Gate, W, CacheElement, ValuesTokenMajor, Epsilon)    \
   kernel void Name(                                                                                          \
       device const bfloat *qkv [[buffer(0)]],                                                                \
       device const W *q_norm [[buffer(1)]],                                                                  \
@@ -59,34 +59,41 @@
     threadgroup float reductions[HeadDim / 32];                                                              \
     threadgroup bfloat normalized[HeadDim];                                                                  \
     SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                              \
-    full_qkv_storage_phase<QHeads, KHeads, HeadDim, 0, Gated, W, CacheElement, ValuesTokenMajor>(            \
+    full_qkv_storage_phase<QHeads, KHeads, HeadDim, 0, Gate, W, CacheElement, ValuesTokenMajor>(            \
         qkv, q_norm, k_norm, nullptr, nullptr, queries,                                                      \
         SPLASH_LANE_BINDING(group.z, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7), layout, params,     \
-        reductions, normalized, maxima, group, thread_index, lane, simd_group);                              \
+        reductions, normalized, maxima, group, thread_index, lane, simd_group, Epsilon);                     \
   }
 // Each geometry's instances for its pages' formats and the norm types its
 // families load: bf16 (an MLX target's) and F32, or F32 alone for the Qwen4
-// families' (_kv2_g12_vt and _kv2_g8_vt, whose pages hold token-major values) and
-// Flint's (_kv4_g8_d128), whose MLX images widen their norms to the F32 their
-// GGUFs hold (model/SafetensorsImage.hpp float32Norms).
-#define ATTENTION_QKV_FORMATS(Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, ValuesTokenMajor)         \
-  ATTENTION_QKV(attention_q8_qkv##Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, int8_t,               \
-                ValuesTokenMajor)                                                                            \
-  ATTENTION_QKV(attention_bf16_qkv##Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, bfloat,             \
-                ValuesTokenMajor)
-ATTENTION_QKV_FORMATS(, 24, 4, 256, 32, true, bfloat, false)
-ATTENTION_QKV_FORMATS(_kv2_g8, 16, 2, 256, 32, true, bfloat, false)
-ATTENTION_QKV_FORMATS(_f32, 24, 4, 256, 32, true, float, false)
-ATTENTION_QKV_FORMATS(_kv2_g8_f32, 16, 2, 256, 32, true, float, false)
-ATTENTION_QKV_FORMATS(_kv2_g12_vt_f32, 24, 2, 256, 32, true, float, true)
-ATTENTION_QKV_FORMATS(_kv2_g8_vt_f32, 16, 2, 256, 32, true, float, true)
-ATTENTION_QKV_FORMATS(_kv2_g16, 32, 2, 256, 32, true, bfloat, false)
-ATTENTION_QKV_FORMATS(_kv2_g16_f32, 32, 2, 256, 32, true, float, false)
+// families' (_kv2_g12_vt and _kv2_g8_vt, whose pages hold token-major values),
+// Flint's (_kv4_g8_d128) and Muse Glimmer's (_kv2_g16_d128), whose MLX images
+// widen their norms to the F32 their GGUFs hold (model/SafetensorsImage.hpp
+// float32Norms). Muse Glimmer's run at its stated epsilon, 1e-5
+// (QwenTargetDimensions::statedNormEpsilon), the others at kRmsEpsilon.
+#define ATTENTION_QKV_FORMATS(Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gate, W, ValuesTokenMajor, Eps)    \
+  ATTENTION_QKV(attention_q8_qkv##Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gate, W, int8_t,               \
+                ValuesTokenMajor, Eps)                                                                       \
+  ATTENTION_QKV(attention_bf16_qkv##Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gate, W, bfloat,             \
+                ValuesTokenMajor, Eps)
+ATTENTION_QKV_FORMATS(, 24, 4, 256, 32, SplashGateEachHead, bfloat, false, kRmsEpsilon)
+ATTENTION_QKV_FORMATS(_kv2_g8, 16, 2, 256, 32, SplashGateEachHead, bfloat, false, kRmsEpsilon)
+ATTENTION_QKV_FORMATS(_f32, 24, 4, 256, 32, SplashGateEachHead, float, false, kRmsEpsilon)
+ATTENTION_QKV_FORMATS(_kv2_g8_f32, 16, 2, 256, 32, SplashGateEachHead, float, false, kRmsEpsilon)
+ATTENTION_QKV_FORMATS(_kv2_g12_vt_f32, 24, 2, 256, 32, SplashGateEachHead, float, true, kRmsEpsilon)
+ATTENTION_QKV_FORMATS(_kv2_g8_vt_f32, 16, 2, 256, 32, SplashGateEachHead, float, true, kRmsEpsilon)
+ATTENTION_QKV_FORMATS(_kv2_g16, 32, 2, 256, 32, SplashGateEachHead, bfloat, false, kRmsEpsilon)
+ATTENTION_QKV_FORMATS(_kv2_g16_f32, 32, 2, 256, 32, SplashGateEachHead, float, false, kRmsEpsilon)
 // Four KV heads of 128 dimensions without an output gate, their whole heads
 // rotated (64 pairs) or unrotated.
-ATTENTION_QKV_FORMATS(_kv4_g8_d128_f32, 32, 4, 128, 64, false, float, false)
-ATTENTION_QKV_NOPE(attention_q8_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, float, int8_t, false)
-ATTENTION_QKV_NOPE(attention_bf16_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, float, bfloat, false)
+ATTENTION_QKV_FORMATS(_kv4_g8_d128_f32, 32, 4, 128, 64, SplashGateNone, float, false, kRmsEpsilon)
+ATTENTION_QKV_NOPE(attention_q8_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, SplashGateNone, float, int8_t, false, kRmsEpsilon)
+ATTENTION_QKV_NOPE(attention_bf16_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, SplashGateNone, float, bfloat, false, kRmsEpsilon)
+// Two KV heads of 128 dimensions with an output gate (Muse Glimmer's) after
+// every head's queries, their whole heads rotated (64 pairs) or unrotated.
+ATTENTION_QKV_FORMATS(_kv2_g16_d128_f32, 32, 2, 128, 64, SplashGateAfterQueries, float, false, 1e-5f)
+ATTENTION_QKV_NOPE(attention_q8_qkv_kv2_g16_d128_nope_f32, 32, 2, 128, SplashGateAfterQueries, float, int8_t, false, 1e-5f)
+ATTENTION_QKV_NOPE(attention_bf16_qkv_kv2_g16_d128_nope_f32, 32, 2, 128, SplashGateAfterQueries, float, bfloat, false, 1e-5f)
 #undef ATTENTION_QKV_FORMATS
 #undef ATTENTION_QKV_NOPE
 #undef ATTENTION_QKV

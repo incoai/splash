@@ -1,8 +1,8 @@
 // Writes the tiny vision source run_vision_preparation.py writes (depth 2,
-// width 8, 2x2 patches; Inkling's of width 32) and prints its image's
-// SHA-256.
+// width 8, 2x2 patches; Inkling's of width 32; with glimmer- Muse Glimmer's
+// of width 8) and prints its image's SHA-256.
 //
-//   vision-preparation [inkling-]safetensors|[inkling-]gguf DIRECTORY EXPECTED
+//   vision-preparation [inkling-|glimmer-]safetensors|gguf DIRECTORY EXPECTED
 //   vision-preparation padding DIRECTORY
 //
 // EXPECTED is an independently serialized file the image must equal; the
@@ -65,11 +65,13 @@ int main(int argc, char **argv) {
       return 0;
     }
     if (argc != 4)
-      throw std::runtime_error(
-          "usage: vision-preparation [inkling-]safetensors|[inkling-]gguf DIRECTORY EXPECTED | padding DIRECTORY");
+      throw std::runtime_error("usage: vision-preparation [inkling-|glimmer-]safetensors|gguf DIRECTORY "
+                               "EXPECTED | padding DIRECTORY");
     std::string_view format = argv[1];
     const bool inkling = format.starts_with("inkling-");
     if (inkling) format.remove_prefix(std::string_view("inkling-").size());
+    const bool glimmer = format.starts_with("glimmer-");
+    if (glimmer) format.remove_prefix(std::string_view("glimmer-").size());
     if (format != "safetensors" && format != "gguf")
       throw std::runtime_error("invalid vision-preparation arguments");
     const auto source = format == "safetensors" ? model::VisionSource::Safetensors
@@ -104,6 +106,15 @@ int main(int argc, char **argv) {
                 .positionGridSide = 2,
                 .patchSize = 2,
                 .spatialMerge = 2};
+    // Muse Glimmer's tower at the Qwen sizes: patch rows padded to 128
+    // columns, as its 1176 are to 1280, an FFN that needs no padding and an
+    // adapter of 8.
+    if (glimmer) {
+      layout.tower = ops::VisionTower::MuseGlimmer;
+      layout.paddedPatchDimension = 128;
+      layout.paddedIntermediateSize = 10;
+      layout.projectorHiddenSize = 8;
+    }
     const model::VisionLoader loader(argv[2], source, layout);
     // The installer's check (VisionLoader::check) prepares the image as a
     // start does: it refuses what the writer refuses, in the writer's words,

@@ -5,15 +5,15 @@
 
 // One KV head of one context row at `position` of a draft of KVHeads KV
 // heads: the row's keys, then its values (KWidth each), at `source`, and its
-// RoPE rows. The keys are normalized and rotated into the ring slot of the
-// position; the values are copied there.
+// RoPE rows. The keys are normalized at `epsilon` and rotated into the ring
+// slot of the position; the values are copied there.
 template <uint KVHeads>
 inline void draft_context_kv_phase(
     device const bfloat *source, device const bfloat *k_norm,
     device const float *rope_cos, device const float *rope_sin,
     device bfloat *keys, device bfloat *values, uint position,
     uint head_index, uint thread_index, uint lane, uint simd_group,
-    threadgroup float *reductions, threadgroup bfloat *normalized) {
+    threadgroup float *reductions, threadgroup bfloat *normalized, float epsilon) {
   constexpr uint HeadDim = SPLASH_DRAFT_HEAD_DIMENSION,
                  Window = SPLASH_DRAFT_SLIDING_WINDOW;
   constexpr uint KWidth = KVHeads * HeadDim;
@@ -25,7 +25,7 @@ inline void draft_context_kv_phase(
   float element = thread_index < HeadDim ? float(source[thread_index]) : 0.0f;
   const float inverse = rms_inverse_of_sums(element * element, HeadDim,
                                             reductions, thread_index, lane,
-                                            simd_group);
+                                            simd_group, epsilon);
   if (thread_index < HeadDim) {
     normalized[thread_index] =
         bfloat(element * inverse * float(k_norm[thread_index]));

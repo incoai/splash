@@ -1,7 +1,8 @@
 #pragma once
 
-// Parameter layout of the LayerNorm (kernels/shared/normalization.metal,
-// norm_layer) and its host dispatch (ops/Normalization.hpp).
+// Parameter layouts of the LayerNorm (kernels/shared/normalization.metal,
+// norm_layer) and the RMS norms of an epsilon of their own
+// (kernels/shared/norm_epsilon.metal), shared with their host dispatch.
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 #else
@@ -9,7 +10,8 @@
 #endif
 
 // Rows of `width` values normalized over their fp32 mean and variance plus
-// `epsilon`, then scaled by the weight and offset by the bias.
+// `epsilon`, then scaled by the weight and offset by the bias. The RMS norms
+// of an epsilon of their own take the same layout (below).
 struct LayerNormParams {
   uint32_t width;
   float epsilon;
@@ -34,3 +36,11 @@ struct RmsNormEpilogueParams {
 
 static_assert(sizeof(RmsNormEpilogueParams) == 16,
               "RMS norm epilogue parameters are 16 bytes on both sides");
+
+// An RMS norm of rows of `width` values at `epsilon`, in LayerNormParams:
+// SPLASH_RMS_EPSILON or a family's stated one (ops::NormWeights::epsilon), as
+// the register and table norms take it (norm_rms, norm_rms_table16_decode),
+// and Muse Glimmer's post norms (1e-8) and embedding norm (1e-5),
+// ops::Normalization::addRmsAdd and addRmsUnweighted. Their groups are
+// SPLASH_NORM_THREADS threads a row.
+#define SPLASH_NORM_THREADS 256u

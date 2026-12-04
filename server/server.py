@@ -848,6 +848,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 job.chat_format.call_syntax,
                 job.chat_format.think_close,
                 streaming=streaming,
+                framing=job.chat_format.answer_opens,
             )
             if job.tool_policy is not None or job.reasoning is not None
             else None

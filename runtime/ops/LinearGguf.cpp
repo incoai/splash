@@ -53,11 +53,34 @@ void requireSegments(const Projection &p, LinearMatrix matrix) {
 }
 
 // Columns of the segments, which the fused kernels' grids cover.
-uint32_t segmentColumns(const Projection &p) {
+uint32_t segmentColumns(std::span<const QuantizedSegment *const> segments) {
   uint32_t columns = 0;
-  for (const QuantizedSegment &s : p.blocks().segments) columns += s.outputSize;
+  for (const QuantizedSegment *s : segments) columns += s->outputSize;
   return columns;
 }
+
+// `order` in the groups of up to kFusedSegments segments one fused dispatch
+// runs, in order: a projection of more segments than one dispatch takes
+// (Muse Glimmer's queries, their gates of another format, its keys and
+// values) runs as a dispatch per group, each segment's columns written by
+// its own group's. Every other family's fused projections are one group.
+// The groups are subspans of `order`, taken as the loop reaches them: a
+// projection encoded on every decode step allocates nothing for them.
+struct FusedGroups {
+  struct Group {
+    std::span<const QuantizedSegment *const> rest;
+    std::span<const QuantizedSegment *const> operator*() const { return rest.first(std::min(kFusedSegments, rest.size())); }
+    Group &operator++() {
+      rest = rest.subspan((**this).size());
+      return *this;
+    }
+    bool operator!=(const Group &end) const { return rest.size() != end.rest.size(); }
+  };
+  std::span<const QuantizedSegment *const> order;
+  Group begin() const { return {order}; }
+  Group end() const { return {order.last(0)}; }
+};
+FusedGroups fusedGroups(std::span<const QuantizedSegment *const> order) { return {order}; }
 
 // The kernel name suffix of an epilogue and the buffer it reads besides the
 // input (the output for a plain projection, which reads none): 'r' adds the
@@ -389,23 +412,25 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
               tileGrid(s.outputSize), {GGUF_STAGED_THREADS, 1, 1});
   };
   // A fused projection's segments in one dispatch (gguf_decode_fused_m*),
-  // in tile order (heaviestFirst).
+  // or one per group of them (fusedGroups), in tile order (heaviestFirst).
   const auto fused = [&] {
     const std::vector<const QuantizedSegment *> order = heaviestFirst(segments);
-    std::vector<metal::MetalBuffer> bindings{b.input};
-    const GgufDecodeFusedParams params = decodeFusedSegments(plan, order, bindings);
-    bindings.insert(bindings.end(), {b.output, partials, counters});
-    if (config.decodeInt8) {
-      // The int8 tiles take segments of one format, each format a kernel of its own, specialized to the dispatch's
-      // row groups (function constant 3; 0-2 are the bf16 fused pipelines' formats).
-      graph.add(std::string("gguf_decode_int8_") + segments.front().name() + "_fused_m" + std::to_string(height),
-                std::move(bindings), params, tileGrid(segmentColumns(p)), {GGUF_STAGED_THREADS, 1, 1});
-      graph.specialize(std::array<uint32_t, 4>{0, 0, 0, groups});
-      return;
+    for (const std::span<const QuantizedSegment *const> group : fusedGroups(order)) {
+      std::vector<metal::MetalBuffer> bindings{b.input};
+      const GgufDecodeFusedParams params = decodeFusedSegments(plan, group, bindings);
+      bindings.insert(bindings.end(), {b.output, partials, counters});
+      if (config.decodeInt8) {
+        // The int8 tiles take segments of one format, each format a kernel of its own, specialized to the
+        // dispatch's row groups (function constant 3; 0-2 are the bf16 fused pipelines' formats).
+        graph.add(std::string("gguf_decode_int8_") + group.front()->name() + "_fused_m" + std::to_string(height),
+                  std::move(bindings), params, tileGrid(segmentColumns(group)), {GGUF_STAGED_THREADS, 1, 1});
+        graph.specialize(std::array<uint32_t, 4>{0, 0, 0, groups});
+        continue;
+      }
+      graph.add("gguf_decode_fused_m" + std::to_string(height), std::move(bindings), params,
+                tileGrid(segmentColumns(group)), {GGUF_STAGED_THREADS, 1, 1});
+      specializeFormats(graph, group);
     }
-    graph.add("gguf_decode_fused_m" + std::to_string(height), std::move(bindings), params, tileGrid(segmentColumns(p)),
-              {GGUF_STAGED_THREADS, 1, 1});
-    specializeFormats(graph, order);
   };
   if (config.oneGateUpPass) {
     const auto [g, u] = onePassTensors(p, *gate);
@@ -455,26 +480,25 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     for (const QuantizedSegment &s : segments)
       if (std::find(formats.begin(), formats.end(), s.formatId) == formats.end()) formats.push_back(s.formatId);
     for (const uint32_t format : formats) {
-      std::vector<const QuantizedSegment *> group;
+      std::vector<const QuantizedSegment *> ofFormat;
       for (const QuantizedSegment &s : segments)
-        if (s.formatId == format) group.push_back(&s);
-      if (group.size() > kFusedSegments) throw std::invalid_argument("a block prefill takes at most three segments");
-      GgufPrefillSegmentsParams params{k, w.rows, n, {0, 0, 0}, {0, 0, 0}};
-      std::vector<metal::MetalBuffer> bindings{b.input};
-      uint32_t columns = 0;
-      for (size_t i = 0; i < kFusedSegments; ++i) {
-        // Slots past the group's last segment bind its planes, which no tile reads.
-        const QuantizedSegment &s = *group[std::min(i, group.size() - 1)];
-        if (i < group.size()) {
-          params.cols[i] = s.outputSize;
-          params.offset[i] = s.columnOffset;
-          columns += s.outputSize;
+        if (s.formatId == format) ofFormat.push_back(&s);
+      for (const std::span<const QuantizedSegment *const> group : fusedGroups(ofFormat)) {
+        GgufPrefillSegmentsParams params{k, w.rows, n, {0, 0, 0}, {0, 0, 0}};
+        std::vector<metal::MetalBuffer> bindings{b.input};
+        for (size_t i = 0; i < kFusedSegments; ++i) {
+          // Slots past the group's last segment bind its planes, which no tile reads.
+          const QuantizedSegment &s = *group[std::min(i, group.size() - 1)];
+          if (i < group.size()) {
+            params.cols[i] = s.outputSize;
+            params.offset[i] = s.columnOffset;
+          }
+          bindings.insert(bindings.end(), {s.plane0, s.plane1Slot(), s.meta});
         }
-        bindings.insert(bindings.end(), {s.plane0, s.plane1Slot(), s.meta});
+        bindings.push_back(b.output);
+        graph.add(prefillKernel(group.front()->name(), epilogue), std::move(bindings), params,
+                  {rowTiles, segmentColumns(group) / GGUF_TILE_COLUMNS, 1}, {GGUF_PREFILL_THREADS, 1, 1});
       }
-      bindings.push_back(b.output);
-      graph.add(prefillKernel(group.front()->name(), epilogue), std::move(bindings), params,
-                {rowTiles, columns / GGUF_TILE_COLUMNS, 1}, {GGUF_PREFILL_THREADS, 1, 1});
     }
     return;
   }
@@ -554,11 +578,13 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   if (segments.size() > 1 && plan.destination() == FloatOutput::BFloat16) {
     std::vector<const QuantizedSegment *> order;
     for (const QuantizedSegment &s : segments) order.push_back(&s);
-    std::vector<metal::MetalBuffer> bindings{b.scratch.input, b.scratch.sums};
-    const GgufDecodeFusedParams params = decodeFusedSegments(plan, order, bindings);
-    bindings.insert(bindings.end(), {b.output, partials, counters});
-    graph.add("gguf_decode_sg_fused" + suffix, std::move(bindings), params,
-              {segmentColumns(p) / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+    for (const std::span<const QuantizedSegment *const> group : fusedGroups(order)) {
+      std::vector<metal::MetalBuffer> bindings{b.scratch.input, b.scratch.sums};
+      const GgufDecodeFusedParams params = decodeFusedSegments(plan, group, bindings);
+      bindings.insert(bindings.end(), {b.output, partials, counters});
+      graph.add("gguf_decode_sg_fused" + suffix, std::move(bindings), params,
+                {segmentColumns(group) / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+    }
     return;
   }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
@@ -602,14 +628,18 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
     return;
   }
   if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
-    std::vector<metal::MetalBuffer> bindings{b.input};
-    const GgufColumnFusedParams params = fusedSegments(
-        GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
-        plan, heaviestFirst(segments), bindings);
-    bindings.insert(bindings.end(), {b.output, partials, counters});
-    graph.add("gguf_column_fused", std::move(bindings), params, {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1},
-              {GGUF_COLUMN_THREADS, 1, 1});
-    specializeFormats(graph, heaviestFirst(segments));
+    const std::vector<const QuantizedSegment *> order = heaviestFirst(segments);
+    for (const std::span<const QuantizedSegment *const> group : fusedGroups(order)) {
+      std::vector<metal::MetalBuffer> bindings{b.input};
+      const GgufColumnFusedParams params = fusedSegments(
+          GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0},
+                                splits},
+          plan, group, bindings);
+      bindings.insert(bindings.end(), {b.output, partials, counters});
+      graph.add("gguf_column_fused", std::move(bindings), params,
+                {segmentColumns(group) / GGUF_COLUMN_COLUMNS, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+      specializeFormats(graph, group);
+    }
     return;
   }
   for (const QuantizedSegment &s : segments) {
@@ -657,14 +687,18 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
     return;
   }
   if (w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
-    std::vector<metal::MetalBuffer> bindings{b.input};
-    const GgufColumnFusedParams params = fusedSegments(
-        GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
-        plan, heaviestFirst(segments), bindings);
-    bindings.insert(bindings.end(), {b.output, partials, counters});
-    graph.add("gguf_matrix_fused" + rows, std::move(bindings), params,
-              {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
-    specializeFormats(graph, heaviestFirst(segments));
+    const std::vector<const QuantizedSegment *> order = heaviestFirst(segments);
+    for (const std::span<const QuantizedSegment *const> group : fusedGroups(order)) {
+      std::vector<metal::MetalBuffer> bindings{b.input};
+      const GgufColumnFusedParams params = fusedSegments(
+          GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0},
+                                splits},
+          plan, group, bindings);
+      bindings.insert(bindings.end(), {b.output, partials, counters});
+      graph.add("gguf_matrix_fused" + rows, std::move(bindings), params,
+                {segmentColumns(group) / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
+      specializeFormats(graph, group);
+    }
     return;
   }
   for (const QuantizedSegment &s : segments)

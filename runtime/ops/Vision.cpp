@@ -5,6 +5,7 @@
 #include "metal/abi/Vision.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/DenseAttention.hpp"
+#include "ops/GlimmerVision.hpp"
 #include "ops/InklingVision.hpp"
 
 #include <algorithm>
@@ -101,6 +102,7 @@ void requireWeights(const VisionWeights &model) {
 // Whole pages, each tower's the sum of its tensors' (alignUp), so the arena
 // Metal allocates is as large (arenaBytes).
 uint64_t ImageEncoder::scratchBytes(const VisionLayout &layout, uint32_t maximumPatches) {
+  if (layout.tower == VisionTower::MuseGlimmer) return GlimmerVision::scratchBytes(layout, maximumPatches);
   return layout.tower == VisionTower::Inkling ? InklingVision::scratchBytes(layout, maximumPatches)
                                               : Vision::scratchBytes(layout, maximumPatches);
 }
@@ -109,6 +111,8 @@ std::shared_ptr<ImageEncoder> ImageEncoder::make(metal::MetalBackend &backend, c
                                                  uint32_t maximumPatches) {
   if (model.layout.tower == VisionTower::Inkling)
     return std::make_shared<InklingVision>(backend, model, maximumPatches);
+  if (model.layout.tower == VisionTower::MuseGlimmer)
+    return std::make_shared<GlimmerVision>(backend, model, maximumPatches);
   return std::make_shared<Vision>(backend, model, maximumPatches);
 }
 

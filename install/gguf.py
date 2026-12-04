@@ -179,7 +179,8 @@ FLINT_PATTERNS = (
 )
 # The inkling2 profile, as Inkling 2's own tokenizer.json splits text before
 # its byte-level BPE, without a normalizer: o200k's pattern alone, digits in
-# runs of up to three.
+# runs of up to three. Muse Glimmer's llama4 profile (its l4_202k
+# tokenizer.json) splits text so too, a slash kept after punctuation.
 INKLING2_PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
@@ -197,6 +198,7 @@ TOKENIZER_PROFILES = {
     "qwen4": ((QWEN35_PATTERN,), False, True),
     "flint": (FLINT_PATTERNS, False, False),
     "inkling2": ((INKLING2_PATTERN,), False, True),
+    "llama4": ((INKLING2_PATTERN,), False, False),
 }
 # The GGUF token types (llama_token_type) a byte-level BPE vocabulary uses:
 # control tokens are special added tokens, user-defined ones added tokens
@@ -212,7 +214,8 @@ def derived_files(target, vision=None):
     vision projector's (local paths)."""
     metadata = Metadata(target)
     # A projector's tensor table states what its metadata does not, such as
-    # Inkling's projector width (inkling_vision_config).
+    # Inkling's projector width (inkling_vision_config) and Muse Glimmer's
+    # position grid and adapter width (glimmer_vision_config).
     config = model_config(
         metadata, None if vision is None else Metadata(vision, tensors=True)
     )
@@ -267,7 +270,13 @@ def tokenizer_files(metadata):
         if not isinstance(merge, str) or len(parts := merge.split(" ")) != 2:
             raise ModelError("invalid GGUF BPE merge")
         pairs.append(tuple(parts))
+    # A family whose chat template writes the BOS itself (Muse Glimmer's
+    # begins with bos_token) has its header's add_bos_token for llama.cpp's
+    # raw prompts; the server tokenizes the rendered template as it is.
+    template_bos = ARCHITECTURES[text_architecture(metadata)].template_bos
     for key in ("tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"):
+        if template_bos and key.endswith("add_bos_token"):
+            continue
         if metadata.values.get(key, False) is not False:
             raise ModelError("GGUF automatic BOS/EOS insertion is unsupported: " + key)
     try:
@@ -359,8 +368,9 @@ def text_architecture(metadata):
 
 def model_config(metadata, vision=None):
     """The configuration of the target metadata describes, in the keys and
-    the shape of its family's own config.json: Qwen's and Inkling 2's text
-    model under text_config, Qwen's with its vision tower's beside it, or
+    the shape of its family's own config.json: Qwen's, Inkling 2's and Muse
+    Glimmer's text model under text_config, Qwen's and Muse Glimmer's with
+    its vision tower's beside it (and Muse Glimmer's projector's sizes), or
     Flint's flat."""
     arch = text_architecture(metadata)
     architecture = ARCHITECTURES[arch]
@@ -391,6 +401,8 @@ def model_config(metadata, vision=None):
     }
     if vision is not None:
         config["vision_config"] = vision_config(vision)
+        if projector_type(vision) == "muse-glimmer":
+            config.update(glimmer_projector_config(vision))
     return config
 
 
@@ -417,10 +429,18 @@ def dense_layers(metadata, arch):
     return dense
 
 
-def layer_pattern(metadata, arch, name):
-    """A boolean per loaded layer, the header's array `name`."""
+def layer_pattern(metadata, arch, name, period=False):
+    """A boolean per loaded layer, the header's array `name`; or, where
+    `period` allows it, a positive integer n in its place, which llama.cpp's
+    load_swa_pattern reads as layer il sliding when il % n < n - 1 (unsloth's
+    Muse Glimmer GGUFs state 4)."""
     key = f"{arch}.{name}"
     values = metadata.values.get(key)
+    if period and type(values) is int and values > 0:
+        return [
+            layer % values < values - 1
+            for layer in range(loaded_layers(metadata, arch))
+        ]
     if (
         type(values) is not list
         or len(values) != loaded_layers(metadata, arch)
@@ -643,9 +663,59 @@ def inkling2_text_config(metadata, arch):
     }
 
 
+def muse_glimmer_stop_tokens(metadata):
+    """The tokens that end a Muse Glimmer turn: the header's
+    tokenizer.ggml.eog_token_ids where it states them, else its EOS
+    (<|end_of_text|>) and its end of turn (eot_token_id, <|eot|>), as its
+    generation_config.json lists them."""
+    key = "tokenizer.ggml.eog_token_ids"
+    if key in metadata.values:
+        stops = metadata.values[key]
+        if (
+            type(stops) is not list
+            or not stops
+            or any(type(t) is not int for t in stops)
+        ):
+            raise ModelError("invalid GGUF metadata: " + key)
+        return stops
+    return [
+        metadata.require("tokenizer.ggml.eos_token_id", int),
+        metadata.require("tokenizer.ggml.eot_token_id", int),
+    ]
+
+
+def muse_glimmer_text_config(metadata, arch):
+    """What Muse Glimmer's config.json states beyond the sizes every
+    architecture's does, from its header: its FFN width, its window and the
+    layers that slide (attention.sliding_window_pattern; the others attend
+    every key without RoPE), its RMS epsilon, the scale and softcap of its
+    logits (logit_scale, final_logit_softcapping) and the tokens that end a
+    turn. The engine's model check holds each to the family's, and the GGUF
+    planner the header to them."""
+    sliding = layer_pattern(
+        metadata, arch, "attention.sliding_window_pattern", period=True
+    )
+    return {
+        "intermediate_size": metadata.positive(arch + ".feed_forward_length"),
+        "sliding_window": metadata.positive(arch + ".attention.sliding_window"),
+        "layer_types": [
+            "sliding_attention" if slides else "full_attention" for slides in sliding
+        ],
+        "rms_norm_eps": metadata.require(
+            arch + ".attention.layer_norm_rms_epsilon", float
+        ),
+        "output_multiplier": metadata.require(arch + ".logit_scale", float),
+        "final_logit_softcapping": metadata.require(
+            arch + ".final_logit_softcapping", float
+        ),
+        "eos_token_id": muse_glimmer_stop_tokens(metadata),
+    }
+
+
 def projector_type(vision):
-    """The clip projector type of a vision GGUF: Qwen's state it as
-    clip.projector_type, Inkling's as clip.vision.projector_type."""
+    """The clip projector type of a vision GGUF: Qwen's and Muse Glimmer's
+    state it as clip.projector_type, Inkling's as
+    clip.vision.projector_type."""
     if vision.require("general.architecture", str) != "clip":
         raise ModelError("unsupported GGUF vision architecture")
     kind = vision.values.get("clip.projector_type")
@@ -689,10 +759,87 @@ def inkling_vision_config(vision):
     return result
 
 
+def glimmer_merge(vision):
+    """A muse-glimmer projector's spatial merge, 2 where it states none, as
+    llama.cpp reads it."""
+    merge = vision.values.get("clip.vision.spatial_merge_size", 2)
+    if type(merge) is not int or merge <= 0:
+        raise ModelError("invalid GGUF metadata: clip.vision.spatial_merge_size")
+    return merge
+
+
+def glimmer_vision_config(vision):
+    """Muse Glimmer's vision_config (muse_glimmer_vision) from llama.cpp's
+    muse-glimmer projector: its sizes, LayerNorm epsilon and spatial merge
+    from the header and its position table's side from v.position_embd's
+    extents. The header states no RoPE theta and no attention pattern, which
+    are the tower's own: theta 1e4, and full attention in every fourth block
+    and the last, the others within their window (the engine checks both)."""
+    fields = {
+        "num_hidden_layers": "block_count",
+        "hidden_size": "embedding_length",
+        "num_attention_heads": "attention.head_count",
+        "intermediate_size": "feed_forward_length",
+        "patch_size": "patch_size",
+    }
+    result = {
+        name: vision.positive("clip.vision." + key) for name, key in fields.items()
+    }
+    positions = vision.extents.get("v.position_embd.weight")
+    if (
+        positions is None
+        or len(positions) != 2
+        or positions[0] != result["hidden_size"]
+    ):
+        raise ModelError("invalid GGUF vision position table")
+    side = math.isqrt(positions[1])
+    if side * side != positions[1]:
+        raise ModelError("invalid GGUF vision position grid")
+    depth = result["num_hidden_layers"]
+    result.update(
+        model_type="muse_glimmer_vision",
+        patch_temporal=2,
+        merge_size=glimmer_merge(vision),
+        layer_norm_eps=vision.require(
+            "clip.vision.attention.layer_norm_epsilon", float
+        ),
+        hidden_act="gelu",
+        pos_emb_height=side,
+        pos_emb_width=side,
+        max_position_embeddings=positions[1],
+        rope_parameters={"rope_theta": 10000.0, "rope_type": "default"},
+        layer_types=[
+            "full_attention"
+            if (layer + 1) % 4 == 0 or layer + 1 == depth
+            else "window_attention"
+            for layer in range(depth)
+        ],
+    )
+    return result
+
+
+def glimmer_projector_config(vision):
+    """The top-level keys of Muse Glimmer's config.json that size its
+    projector: the merged rows it reads, the adapter's width (mm.0's rows)
+    and its activation."""
+    config = glimmer_vision_config(vision)
+    adapter = vision.extents.get("mm.0.weight")
+    merged = config["hidden_size"] * config["merge_size"] ** 2
+    if adapter is None or len(adapter) != 2 or adapter[0] != merged:
+        raise ModelError("invalid GGUF vision adapter")
+    return {
+        "out_hidden_size": merged,
+        "projector_hidden_size": adapter[1],
+        "projector_hidden_act": "gelu",
+    }
+
+
 def vision_config(vision):
     kind = projector_type(vision)
     if kind == "inkling2v":
         return inkling_vision_config(vision)
+    if kind == "muse-glimmer":
+        return glimmer_vision_config(vision)
     if kind != "qwen3vl_merger" or vision.require("clip.use_gelu", bool) is not True:
         raise ModelError("unsupported GGUF vision architecture")
     fields = {
@@ -731,6 +878,9 @@ def processor_config(vision):
     if config.get("model_type") == "inkling2_vision":
         patch, temporal = config["native_patch_size"], {}
         merge = config["adapter_merge_size"]
+    elif config.get("model_type") == "muse_glimmer_vision":
+        patch, merge = config["patch_size"], config["merge_size"]
+        temporal = {"temporal_patch_size": config["patch_temporal"]}
     else:
         patch, merge = config["patch_size"], config["spatial_merge_size"]
         temporal = {"temporal_patch_size": config["temporal_patch_size"]}
@@ -816,6 +966,9 @@ class Architecture:
     # Whether its configuration is flat, the text model's at its top, as
     # Flint's is; otherwise under text_config, as Qwen's and Inkling 2's are.
     flat: bool = False
+    # Whether its chat template writes the BOS itself, so that the header's
+    # add_bos_token, which llama.cpp's raw prompts read, is not refused.
+    template_bos: bool = False
 
 
 # The GGUF text architectures Splash serves, by general.architecture.
@@ -835,5 +988,11 @@ ARCHITECTURES = {
     ),
     "inkling2": Architecture(
         "inkling2_loop_text", moe=True, text_config=inkling2_text_config
+    ),
+    "muse-glimmer": Architecture(
+        "muse_glimmer_text",
+        moe=False,
+        text_config=muse_glimmer_text_config,
+        template_bos=True,
     ),
 }

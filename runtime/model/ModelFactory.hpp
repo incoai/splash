@@ -34,7 +34,8 @@ class SsdReaders;
 class VisionLoader;
 
 using TargetWeights =
-    std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights, Inkling2LoopWeights>;
+    std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights, Inkling2LoopWeights,
+                 MuseGlimmerWeights>;
 
 // How a model loads beside its descriptor: with streamedTableBytes, the rows
 // of a table the target's GGUF holds (model/ModelSizing.hpp) stream from its
@@ -164,11 +165,12 @@ struct RuntimeContext final {
 void requireCompatibleModel(const LoadedModel &model);
 
 // The rows of a family's streamed table that a step stages and prefetches,
-// beside Qwen4Exp.hpp's: the Qwen3.5 families and Flint have no table to
-// stream.
+// beside Qwen4Exp.hpp's: the Qwen3.5 families, Flint and Muse Glimmer have
+// no table to stream.
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const Qwen3_8Layout &layout);
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const Qwen3_6MoeLayout &layout);
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const FlintLayout &layout);
+[[nodiscard]] SparseRowStoreOptions streamedTableRows(const MuseGlimmerLayout &layout);
 
 // The vision role's source, planned; null for a model without vision.
 [[nodiscard]] std::unique_ptr<VisionLoader> planVisionLoader(const std::filesystem::path &root,

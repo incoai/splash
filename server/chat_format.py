@@ -11,12 +11,14 @@ reasoning efforts that requests, templates and the CLI name. It imports only
 the standard library, as the installer reads it through families.py and the
 launcher through serve_options."""
 
+import copy
 import json
 from dataclasses import dataclass
 
 # The tags Qwen's and Flint's templates frame reasoning and calls with, each
 # one token of their tokenizers: a think block, and a call's opening and
-# close. Another format states its own (ChatFormat.think_open, think_close).
+# close. Another format states its own (ChatFormat.think_open, think_close),
+# as Muse Glimmer's frames them as messages of its own (GLIMMER, ATEM).
 THINK_START = "<think>"
 THINK_END = "</think>"
 TOOL_CALL_OPEN = "<tool_call>"
@@ -36,11 +38,14 @@ class ToolCallSyntax:
     one JSON object of the function's name and its arguments under the keys
     the syntax states, {json_name_key: NAME, json_arguments_key: ARGUMENTS},
     as the call's whole text before call_close, after the header that names
-    the function (name_close ends it). Grammars write calls that way
-    (tool_schema.py), and the projector reads them that way (output.py); a
-    syntax that lays a call out otherwise is refused where it is defined."""
+    the function (name_close ends it). A name_close may hold the name again,
+    as {name} (Muse Glimmer's addresses its message to the function, then
+    invokes it by name). Grammars write calls that way (tool_schema.py), and
+    the projector reads them that way (output.py); a syntax that lays a call
+    out otherwise is refused where it is defined."""
 
     name_open: str
+    # Where it holds {name}, the function's name again.
     name_close: str
     key_open: str
     key_close: str
@@ -48,8 +53,9 @@ class ToolCallSyntax:
     value_close: str
     arguments_close: str
     # Whether each of its tags is a token of the family's tokenizer, as
-    # call_tag and call_close are in every family's, which grammars then
-    # write as that token; otherwise they write the tags as text.
+    # call_tag and call_close are in Qwen's, Flint's and Inkling 2's, which
+    # grammars then write as that token; otherwise they write the tags as
+    # text, but for the tokens of `tokens` they hold.
     tags_are_tokens: bool
     # The tags a call opens and closes with.
     call_tag: str = TOOL_CALL_OPEN
@@ -60,6 +66,9 @@ class ToolCallSyntax:
     # (json_prefix); a "tags" call has none.
     json_name_key: str | None = None
     json_arguments_key: str | None = None
+    # The tokens of the family's tokenizer that its text tags hold, which
+    # grammars write as those tokens, as the model writes them.
+    tokens: tuple[str, ...] = (TOOL_CALL_OPEN, TOOL_CALL_CLOSE)
 
     def __post_init__(self):
         """A call's name ends at a tag after it (name_end). A "json" call
@@ -83,10 +92,20 @@ class ToolCallSyntax:
         """The text a call opens with, up to its function's name."""
         return self.call_tag + self.name_open
 
+    @property
+    def header_token(self):
+        """The token a call's header closes with where name_close opens with
+        one of `tokens` (Muse Glimmer's <|message|>), which only the model's
+        own token of it closes; None for the others."""
+        return next(
+            (token for token in self.tokens if self.name_close.startswith(token)),
+            None,
+        )
+
     def function_opening(self, name):
         """What follows call_tag in a call of tool `name`, up to its
         arguments."""
-        return f"{self.name_open}{name}{self.name_close}"
+        return self.name_open + name + self.name_close.replace("{name}", name)
 
     def json_prefix(self, name):
         """What a call of the "json" kind writes of tool `name` before its
@@ -169,6 +188,23 @@ INKLING2_JSON = ToolCallSyntax(
     json_name_key="name",
     json_arguments_key="args",
 )
+# Muse Glimmer's ATEM markup, as its template lays a call out: a message of
+# the assistant's addressed to the function, whose body invokes it by name,
+# each parameter a tag around its text, on lines of their own. Its message
+# tags (<|start|>, <|message|>) are tokens, its markup text.
+ATEM = ToolCallSyntax(
+    call_tag="<|start|>assistant to=",
+    name_open="",
+    name_close='<|message|><atem:function_calls>\n<atem:invoke name="{name}">\n',
+    key_open='<atem:parameter name="',
+    key_close='">',
+    value_open="",
+    value_close="</atem:parameter>\n",
+    arguments_close="</atem:invoke>\n",
+    call_close="</atem:function_calls>",
+    tags_are_tokens=False,
+    tokens=("<|start|>", "<|message|>"),
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -200,16 +236,18 @@ class ChatFormat:
     # answer is the text outside other blocks. The first opens an answer.
     text_frames: tuple[str, ...] = ()
     text_close: str | None = None
-    # The token of call_syntax.call_tag.
-    call_open_id: int
+    # The token of call_syntax.call_tag where that is one token (Qwen's,
+    # Flint's and Inkling 2's), which can end the reasoning
+    # (calls_end_reasoning); None where it is not (Muse Glimmer's).
+    call_open_id: int | None
     # The layout of a call.
     call_syntax: ToolCallSyntax
     # Whether a request's reasoning effort or enable_thinking reaches the
     # model: the generation prompt opens the reasoning or leaves it out
-    # (Qwen's), or the template tells the model the effort (Inkling 2's). A
-    # model told nothing decides each turn, whatever the request says
-    # (Flint's). Whether the effort turns the reasoning on and off is
-    # prompt_switches_reasoning.
+    # (Qwen's), or the template tells the model the effort (Inkling 2's) or
+    # how hard to reason (Muse Glimmer's reasoning_strengths). A model told
+    # nothing decides each turn, whatever the request says (Flint's). Whether
+    # the effort turns the reasoning on and off is prompt_switches_reasoning.
     reasoning_switch: bool
     # Whether a call's opening also ends the reasoning where a call may
     # follow. A Qwen model may call a tool in the think block its generation
@@ -238,6 +276,41 @@ class ChatFormat:
     # The template's placeholder for one image, one token, which the server
     # widens to the image's tokens; None for a template without one.
     image_pad: str | None
+    # The headers that open the answer, which the server drops (Muse
+    # Glimmer's message to the user); none for the others.
+    answer_opens: tuple[str, ...] = ()
+    # The end of the generation prompt that the model's first message
+    # continues and each later one repeats (Muse Glimmer's
+    # <|start|>assistant): the server reads the output as following it, so
+    # that every message opens alike, and a grammar's first message leaves
+    # it out. "" where nothing repeats it.
+    output_prefix: str = ""
+    # The fields its template reads from every tool's function without
+    # checking for them (Muse Glimmer's description and parameters, which it
+    # writes as JSON), each with the value a tool that leaves it out is
+    # declared with; none where the template checks.
+    function_defaults: tuple[tuple[str, object], ...] = ()
+    # How hard a model that opens its reasoning itself reasons, where its
+    # template reads that as reasoning_strength (Muse Glimmer's: low,
+    # medium, high or xhigh, written into its system message): the strength
+    # each request effort renders, and the template's own where a request
+    # names none. None turns no reasoning off there, so it renders the
+    # least; the model still decides each turn whether to reason. Empty
+    # where efforts reach the template as enable_thinking and
+    # reasoning_effort alone.
+    reasoning_strengths: tuple[tuple[str, str], ...] = ()
+    default_strength: str | None = None
+    # The content part type its template writes image_pad for: the request's
+    # own image_url (Qwen's template reads it), or "image", the type an
+    # image_url part takes for a template that reads only that (Muse
+    # Glimmer's).
+    image_part: str = "image_url"
+    # The tokens around an image's widened pads where its template writes
+    # the placeholder alone (Muse Glimmer's <|image_start|> and
+    # <|image_end|>, as its processor writes them); none where the template
+    # writes them (Qwen's <|vision_start|> and <|vision_end|>).
+    image_open: str | None = None
+    image_close: str | None = None
 
     def __post_init__(self):
         """A format frames its answer's text with a close or not at all, and
@@ -270,6 +343,48 @@ class ChatFormat:
                 "a text frame is the format's visible tags alone, one at least"
             )
         return tuple(tags)
+
+    def declared_tools(self, tools):
+        """A request's tools as its template declares them: each function
+        with the fields function_defaults names that it leaves out."""
+        if not tools or not self.function_defaults:
+            return tools
+        return [
+            tool
+            | {
+                "function": copy.deepcopy(dict(self.function_defaults))
+                | tool["function"]
+            }
+            for tool in tools
+        ]
+
+    def strength_options(self, effort, enable_thinking=None):
+        """The template variables that set a request's reasoning strength
+        (reasoning_strengths): of its effort, or of none where it turns
+        thinking off without one; none where its format has no strengths or
+        it names neither."""
+        if effort is None and enable_thinking is False:
+            effort = "none"
+        strength = dict(self.reasoning_strengths).get(effort)
+        return {} if strength is None else {"reasoning_strength": strength}
+
+    def strength_reasoning(self, effort=None, default_effort=None):
+        """What /v1/models reports of reasoning for a format with reasoning
+        strengths: the strengths a request may name and the one it gets
+        unasked, the template's own (default_strength) or that of the
+        server's default effort; only the server's effort's strength where it
+        sets every request's (effort). The model decides whether to reason:
+        thinks is None."""
+        strengths = dict(self.reasoning_strengths)
+        if effort is not None:
+            return {"thinks": None, "efforts": [], "default": strengths[effort]}
+        return {
+            "thinks": None,
+            "efforts": list(dict.fromkeys(strengths.values())),
+            "default": self.default_strength
+            if default_effort is None
+            else strengths[default_effort],
+        }
 
     @property
     def tags(self):
@@ -387,4 +502,46 @@ INKLING2 = ChatFormat(
     # placeholder one of the image's tokens, which preparation widens to all
     # of them (server/images.py prepare_inkling).
     image_pad="<|unused_200054|>",
+)
+# Muse Glimmer's: a turn of messages, each <|start|>assistant, its
+# recipient (" to=..."), <|message|> and its text, ended by <|eom|> where
+# another follows; the generation prompt is <|start|>assistant alone. The
+# model addresses its reasoning to itself (to=self), its answer to the user
+# (to=user) and each call to its function (ATEM). <|end_of_text|> and the
+# turn's end <|eot|> stop. The template tells the model the request's effort
+# as a reasoning strength in its system message.
+GLIMMER = ChatFormat(
+    stop_tokens=("<|end_of_text|>", "<|eot|>"),
+    think_open=" to=self<|message|>",
+    think_close="<|eom|>",
+    think_end_id=200007,
+    think_start_ids=(328, 19669, 200023),
+    call_open_id=None,
+    call_syntax=ATEM,
+    reasoning_switch=True,
+    calls_end_reasoning=False,
+    visible_tags=("<|start|>", "<|message|>", "<|eom|>"),
+    message_boundary="<|eot|>",
+    # A tool result is <|start|>tool NAME.
+    turn_openings=("<|start|>user", "<|start|>assistant", "<|start|>tool"),
+    image_pad="<|patch|>",
+    answer_opens=("<|start|>assistant to=user<|message|>",),
+    output_prefix="<|start|>assistant",
+    function_defaults=(
+        ("description", ""),
+        ("parameters", {"type": "object", "properties": {}}),
+    ),
+    reasoning_strengths=(
+        ("none", "low"),
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+        ("max", "xhigh"),
+    ),
+    default_strength="high",
+    image_part="image",
+    image_open="<|image_start|>",
+    image_close="<|image_end|>",
 )

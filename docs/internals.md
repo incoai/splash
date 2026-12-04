@@ -203,7 +203,7 @@ the Hub's listing too. The installer never rewrites upstream files.
 
 Every start writes a model's target, draft and vision tensors into weight
 images in memory, in the layouts the kernels read: any vision tower in the
-BF16 layout of its tower's encoder, an Inkling projector's Q8_0 projections
+BF16 layout of its tower's encoder, an Inkling or Muse Glimmer projector's Q8_0 projections
 as `MDGG0001` Q8_0 planes in it, and the target, safetensors or GGUF, and
 the DFlash2 draft in the `MDGG0001` layout of the GGUF kernels ([MLX
 targets](models.md#mlx-targets)). Each source adapter is a loader, which validates the
@@ -271,10 +271,14 @@ In the second conversion, a
 Model Optimizer or compressed-tensors target's RMSNorm weight `w`, stored 1
 below the weight the norm multiplies by, loads as
 the F32 `1 + w` ([Model Optimizer targets](models.md#model-optimizer-targets)), which
-can round where `|w| < 2^-16` or `|w| >= 2^24`. Loading rounds the draft's
+can round where `|w| < 2^-16` or `|w| >= 2^24`, and so does a Muse Glimmer MLX
+target's centered norms' ([Muse Glimmer's MLX
+checkpoints](models.md#muse-glimmers-mlx-checkpoints)). Loading rounds the draft's
 projections only as MLX's affine quantization does ([Drafts](models.md#drafts)). A
 tensor it converts to BF16 (vision tensors stored as F32 or F16, a GGUF's
-convolution taps and time-step bias) must be exactly representable in BF16;
+convolution taps and time-step bias) must be exactly representable in BF16,
+but for an mmproj's summed
+patch embedding and a Q8_0 or K-quant mmproj's matrices, which round ([Vision](models.md#vision));
 otherwise loading fails,
 naming the tensor and, for a vision tensor, its file. The hashes of the images
 written from the test fixtures, in
@@ -324,7 +328,8 @@ alignment (`general.alignment`, a power of two of 8 or more, as the GGUF spec
 requires: the repack reads blocks as words) and the rotary embedding and norm
 epsilon the kernels assume (`rope.freq_base`, `rope.dimension_count`, which a
 Flint GGUF, whose RoPE rotates whole heads, need not state,
-`attention.layer_norm_rms_epsilon`, and no `rope.scaling.type` but `none`),
+`attention.layer_norm_rms_epsilon`, the compiled 1e-6 or the epsilon a family
+states, Muse Glimmer's 1e-5, and no `rope.scaling.type` but `none`),
 and plans the `MDGG0001` layout. A Flint GGUF's family keys hold its window,
 leading dense layers, shared expert's slices, sigmoid router and normalized,
 unscaled routing weights (`expert_weights_scale` 1) and its two layer
@@ -338,7 +343,10 @@ sections each image holds, which the shared planner lays out
 gather them from rows of tensors that every layer's share
 (`Section::gathered`, one copy a part, `ImageBuilder::gather`). Inkling 2's
 (`Inkling2LoopGguf.cpp`) plans its 24 weight layers, which its steps run as 48
-applications.
+applications. A Muse Glimmer GGUF's hold its window, the
+scale and cap of its logits (`logit_scale`, `final_logit_softcapping`) and its
+sliding pattern, a flag a layer or a period `n` (layer `il` slides where
+`il % n < n - 1`), to the family's.
 `GgufPreparation` stages rows in image order on the CPU within the
 staging bound, splitting rows wider than it into column chunks, and runs the
 `gguf_repack` kernel, which writes their planes into the image. Embeddings and
@@ -445,8 +453,9 @@ every Qwen target shares: a step's checks and plans, the GDN and attention
 mixers, the FFNs of a residual of one row (a dense SwiGLU and a MoE block's
 routing and experts), the draft's captures and the normed head. The Qwen3.5
 architecture's target (`Qwen3_5Target`, `QwenTarget.cpp`), which Flint's
-layers run too, and the Qwen4 architecture's (`Qwen4ExpTarget`) each compose them into
-their own layer loop. What a family changes in a block is a value of its layout
+and Muse Glimmer's layers run too, and the Qwen4 architecture's
+(`Qwen4ExpTarget`) each compose them into their own layer loop. What a family
+changes in a block is a value of its layout
 (`QwenTargetDimensions`), read by the shared block rather than branched on: an
 attention layer's variant (`QwenTargetGeometry::attentionVariant`: rotated by
 the target's RoPE unless `unrotatedLayers` names it, over a sliding window of
@@ -531,6 +540,28 @@ head reads; its draft's own rows are the token table's through the table's
 norm (`draftEmbeddingNorm`, `QwenTarget::addDraftEmbedding`); and the
 draft's logits take the head's finish, no padding row and the softcap after
 the selector's edges (`logitSoftcap`, `vocabularyTokens`, `DFlashDraft`).
+
+Muse Glimmer (`MuseGlimmer.hpp`) has no GDN layers either: its 52 layers
+attend, 39 over a window of the 2048 keys that end at a row with RoPE over
+whole heads (theta 5e5) and 13 (3, 7, ..., 51) over every key without RoPE,
+through Qwen3.5's gated attention of 32 query heads over 2 KV heads of 128;
+every FFN is a dense SwiGLU of 19968. Its layers are sandwiched
+(`QwenTarget.cpp`, a layer type of `postMixerNorm` and `postFfnNorm`): the
+attention's output projection and the FFN's down projection write without the
+residual, and one kernel norms their rows and adds them to it in place
+(`norm_rms_add`, `ops::addRmsAdd`) at the post norms' epsilon, 1e-8. Its token
+rows take an RMS norm without weight (`norm_rms_unweighted`, `embeddingNorm`),
+and its head's logits, and its draft's, are scaled by 0.196 and capped by
+`20 tanh(x / 20)` in the head's finish (`logitScale`, `logit_finish`),
+which keeps each row's argmax. Its other norms (before the attention and the
+FFN, q/k and final) and its draft's run at the 1e-5 its config states, which
+the norm kernels take with their width (`ops::NormWeights::epsilon`); the
+other families' run at 1e-6. The Neural Engine FFN cannot run a post
+norm, so Muse Glimmer prefills its FFN on the GPU alone (`aneFfnLayers`). Its layer
+images (`MuseGlimmerGguf`, and `museGlimmerLayer` in `SafetensorsImage.cpp`
+from an MLX checkpoint) hold its four norms, its attention with each query
+head's gate rows packed after its queries, and its FFN, which
+`loadMuseGlimmerWeights` reads with the Qwen readers from either source.
 
 Every source loads into block planes: `Projection`, `BlockMoeWeights` and
 `EmbeddingWeights` (`runtime/ops/Weights.hpp`, `MoE.hpp`) hold them whatever
@@ -1065,7 +1096,10 @@ projections of one input, each one tensor of one shape and format) takes the pla
 takes alone, over all their columns (`ProjectionShape::planOutputs`, which the arena bound and
 the storage rows also follow): every tile runs a fused projection's segments at one configuration
 each as its own projection would (gguf-projection), so each tensor's columns are the bits of its
-own plan, in one dispatch where the tile fuses them.
+own plan, in one dispatch where the tile fuses them. A dispatch takes up to three segments; a
+projection of more (a Muse Glimmer layer whose gate is of another format than its queries:
+queries, gates, keys and values) runs a dispatch per three, each segment's columns its own
+group's (`fusedGroups`).
 
 Apple10's staged tile splits K across threadgroups, and runs a gate/up pair in one pass or two,
 by one wave law (`WaveLaw`, `runtime/ops/KernelSelection.cpp`), for decode steps and short
@@ -1647,7 +1681,9 @@ them.
 
 Prefill commands of a dense target split each layer's FFN by intermediate
 channel (`runtime/ops/AneFfn.cpp`), from the least rows startup finds the split
-faster at (below). The GPU runs the leading
+faster at (below). A layer whose FFN output takes a norm of its own before the
+residual (Muse Glimmer's) is not split: the ANE's part adds into the residual
+unnormed (`aneFfnLayers` in `Runtime.cpp`). The GPU runs the leading
 channels on its prefill kernels, its down projection reading a view of the
 leading inputs of down's rows (`Projection::leadingInputs`) through instances
 of the residual kernels of their own (`<kernel>_leading_inputs`), which run

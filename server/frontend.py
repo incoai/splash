@@ -326,7 +326,13 @@ class Frontend:
         the template's own, named by the listed effort it renders like; no
         efforts where a request's effort decides nothing, reaching no model
         (ChatFormat.reasoning_switch) or replaced by the server's, so that a
-        client offers none."""
+        client offers none. A model that decides whether to reason, told how
+        hard (ChatFormat.reasoning_strengths), reports its strengths
+        instead."""
+        if self.chat_format.reasoning_strengths:
+            return self.chat_format.strength_reasoning(
+                self.reasoning_effort, self.default_reasoning_effort
+            )
         if not self.chat_format.reasoning_switch or self.reasoning_effort is not None:
             return dict(NO_REASONING)
         template = self.chat_templates.select(None)
@@ -424,10 +430,20 @@ class Frontend:
         if frame_bytes > wire.MAX_FRAME_PAYLOAD_BYTES:
             raise APIError(400, "images exceed the request size limit")
 
-    @staticmethod
-    def _image_token_count(prompt_tokens, prepared):
+    def _image_frame(self):
+        """The tokens the server puts before and after an image's pads where
+        the template writes its placeholder alone (ChatFormat.image_open)."""
+        chat_format = self.chat_format
+        if chat_format.image_open is None:
+            return [], []
+        ids = self.tokenizer.convert_tokens_to_ids
+        return [ids(chat_format.image_open)], [ids(chat_format.image_close)]
+
+    def _image_token_count(self, prompt_tokens, prepared):
         """The prompt's length once each image's placeholder is widened."""
-        return len(prompt_tokens) + sum(image.tokens - 1 for image in prepared)
+        opening, closing = self._image_frame()
+        frame = len(opening) + len(closing)
+        return len(prompt_tokens) + sum(image.tokens - 1 + frame for image in prepared)
 
     def _expand_image_pads(self, prompt_tokens, prepared, positions):
         """Widens the template's single placeholder per image to the image's
@@ -442,8 +458,10 @@ class Frontend:
         )
         expanded, spans, cursor = [], [], 0
         pad_id = self.tokenizer.convert_tokens_to_ids(self.chat_format.image_pad)
+        opening, closing = self._image_frame()
         for position, image in zip(positions, prepared):
             expanded.extend(prompt_tokens[cursor:position])
+            expanded.extend(opening)
             spans.append(
                 wire.ImageSpan(
                     len(expanded),
@@ -458,6 +476,7 @@ class Frontend:
                 )
             )
             expanded.extend([pad_id] * image.tokens)
+            expanded.extend(closing)
             cursor = position + 1
         expanded.extend(prompt_tokens[cursor:])
         pixels = b"".join(image.pixels for image in prepared)
@@ -722,6 +741,7 @@ class Frontend:
             tool_namespaces,
             system_tools=system_tools,
         )
+        tools = self.chat_format.declared_tools(tools)
         head_count = len(tools or ()) - sum(len(message["tools"]) for message in later)
         offset = head_count
         for message in later:
@@ -757,6 +777,27 @@ class Frontend:
     def _tokenize(self, text, **options):
         with self.latencies.measure("tokenization"):
             return self.tokenizer(tokenizable(text), **options)
+
+    def _template_messages(self, messages):
+        """The messages as the template reads them: each image_url part of
+        the type it writes its image placeholder for (ChatFormat.image_part)."""
+        part_type = self.chat_format.image_part
+        if part_type == "image_url":
+            return messages
+        return [
+            message
+            | {
+                "content": [
+                    part | {"type": part_type}
+                    if part.get("type") == "image_url"
+                    else part
+                    for part in message["content"]
+                ]
+            }
+            if isinstance(message.get("content"), list)
+            else message
+            for message in messages
+        ]
 
     def _apply_chat_template(self, messages, source, options):
         """The prompt the template `source` renders from the request's
@@ -804,6 +845,9 @@ class Frontend:
                 add_generation_prompt=add_generation_prompt,
                 enable_thinking=prompt.enable_thinking,
             ),
+            **self.chat_format.strength_options(
+                prompt.reasoning_effort, prompt.enable_thinking
+            ),
             **prompt.template_kwargs,
         }
         with self.latencies.measure("images"):
@@ -812,7 +856,9 @@ class Frontend:
             )
         remaining_request_time(deadline)
         try:
-            rendered = self._apply_chat_template(messages, source, options)
+            rendered = self._apply_chat_template(
+                self._template_messages(messages), source, options
+            )
             with self.latencies.measure("tokenization"):
                 tokens = self.prompt_tokenizer.encode(rendered)
         except APIError:
@@ -1009,17 +1055,20 @@ class Frontend:
 
     def _call_openings(self, policy, thinking):
         """The tokens that begin each strict tool's call, after the close of
-        the reasoning the generation prompt opened. Its parameter names may
-        come next, so a tool with more of them than the parser admits fails
+        the reasoning the generation prompt opened, as the output's first
+        call writes them: without the output prefix the prompt ends with
+        (Muse Glimmer's <|start|>assistant). Its parameter names may come
+        next, so a tool with more of them than the parser admits fails
         there."""
         chat_format = self.chat_format
+        syntax = chat_format.call_syntax
         reasoning = [chat_format.think_end_id] if thinking else []
         return [
             (
                 reasoning
                 + self._tokenize(
-                    chat_format.call_syntax.call_tag
-                    + chat_format.call_syntax.function_opening(name),
+                    syntax.call_tag.removeprefix(chat_format.output_prefix)
+                    + syntax.function_opening(name),
                     add_special_tokens=False,
                 )["input_ids"],
                 f"tool {name} has too many parameters to constrain",

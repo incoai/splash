@@ -264,7 +264,10 @@ def tokenizer_reasoning(directory, chat_format):
     directory as a start loads it, but for its vocabulary, which no template
     reads and which takes the load's time (0.3 to 0.8 s of it, against
     0.05): an empty tokenizer.json stands in for its own. The installer
-    records the report for the desktop app."""
+    records the report for the desktop app. A format with reasoning
+    strengths (Muse Glimmer's) reports them (ChatFormat.strength_reasoning)."""
+    if chat_format.reasoning_strengths:
+        return chat_format.strength_reasoning()
     if not chat_format.reasoning_switch:
         return dict(NO_REASONING)
     from tokenizers import Tokenizer, models
