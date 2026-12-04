@@ -29,6 +29,7 @@
 #include "model/WeightImages.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/ExecutionPlans.hpp"
+#include "ops/Normalization.hpp"
 #include "ops/Weights.hpp"
 
 #include <algorithm>
@@ -196,7 +197,8 @@ std::vector<float> readBf16(const MetalBuffer &buffer, uint64_t count) {
   return result;
 }
 
-// The final norm's bf16 rows of `rows` rows, as the draft's norm rounds them.
+// The final norm's bf16 rows of `rows` rows, as the draft's norm rounds them:
+// each normalized value to bf16, then its product with the weight.
 std::vector<float> finalNorm(std::span<const float> rows, std::span<const float> weight, uint32_t hidden) {
   std::vector<float> result(rows.size());
   for (uint64_t r = 0; r < rows.size() / hidden; ++r) {
@@ -204,7 +206,7 @@ std::vector<float> finalNorm(std::span<const float> rows, std::span<const float>
     for (uint32_t i = 0; i < hidden; ++i) squares += double(rows[r * hidden + i]) * rows[r * hidden + i];
     const double inverse = 1.0 / std::sqrt(squares / hidden + double(SPLASH_RMS_EPSILON));
     for (uint32_t i = 0; i < hidden; ++i)
-      result[r * hidden + i] = roundBf16(rows[r * hidden + i] * inverse * weight[i]);
+      result[r * hidden + i] = roundBf16(double(roundBf16(rows[r * hidden + i] * inverse)) * weight[i]);
   }
   return result;
 }
@@ -500,10 +502,62 @@ void checkBridge(MetalBackend &backend) {
 
 } // namespace
 
+// A DSpine draft's norms round each normalized value to bf16 before they
+// weight it (ops::NormWeights::roundsNormalized), on each path of addRms: the
+// staged rows, the streamed and chunked rows, and the rows that also write a
+// table. With a weight of 1.0546875 every value is the rounded reference's,
+// up to a tie the fp32 reduction breaks the other way (at most 1 in 1,000),
+// while some differ from the unrounded one's.
+void checkRoundedNorm(MetalBackend &backend) {
+  std::mt19937 random(11);
+  struct Case final {
+    uint32_t rows, width;
+    ops::LinearInput layout;
+  };
+  for (const Case c : {Case{8, 64, ops::LinearInput::Plain}, Case{128, 256, ops::LinearInput::Plain},
+                       Case{8, 5120, ops::LinearInput::Plain}, Case{8, 5120, ops::LinearInput::Table16}}) {
+    const uint64_t count = uint64_t{c.rows} * c.width;
+    const Values input = randomValues(random, count, 2.0F);
+    const std::vector<float> weight(c.width, 1.0546875F);
+    ops::NormWeights norm{upload(backend, weight, "norm weight")};
+    norm.roundsNormalized = true;
+    const MetalBuffer rows = upload(backend, input.values, "norm input");
+    const MetalBuffer output = scratch(backend, count * 2, "norm output");
+    ops::LinearScratch tables{};
+    if (c.layout != ops::LinearInput::Plain) {
+      tables.input = scratch(backend, ops::tableBytes(c.width, uint64_t{ops::tableTiles(c.rows)} * GGUF_TABLE16_ROWS),
+                             "norm table");
+      tables.sums = scratch(backend, ops::tableSumsBytes(c.layout, c.width, c.rows), "norm table sums");
+    }
+    CommandGraph graph;
+    static_cast<void>(ops::Normalization::addRms(graph, rows, norm, output, c.width, c.rows, tables, c.layout));
+    require(graph.dispatches().back().pipelineName.ends_with("_rounded"), "a rounded norm ran an unrounded kernel");
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const std::vector<float> got = readBf16(output, count);
+    uint64_t missed = 0, unrounded = 0;
+    for (uint32_t r = 0; r < c.rows; ++r) {
+      double squares = 0.0;
+      for (uint32_t i = 0; i < c.width; ++i) squares += double(input.values[uint64_t{r} * c.width + i]) * input.values[uint64_t{r} * c.width + i];
+      const double inverse = 1.0 / std::sqrt(squares / c.width + double(SPLASH_RMS_EPSILON));
+      for (uint32_t i = 0; i < c.width; ++i) {
+        const uint64_t at = uint64_t{r} * c.width + i;
+        const double normalized = input.values[at] * inverse;
+        missed += got[at] != roundBf16(double(roundBf16(normalized)) * weight[i]);
+        unrounded += got[at] != roundBf16(normalized * weight[i]);
+      }
+    }
+    std::cout << "rounded norm " << c.rows << " x " << c.width << ": " << missed << " off the rounded reference, "
+              << unrounded << " off the unrounded one, of " << count << "\n";
+    require(missed * 1000 <= count, "a rounded norm weighted its values before it rounded them");
+    require(unrounded > missed, "a rounded norm's values are the unrounded norm's");
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: draft-bridge METALLIB");
     MetalBackend backend(argv[1]);
+    checkRoundedNorm(backend);
     checkBridge(backend);
     std::cout << "draft_bridge_metal_test: PASS\n";
     return 0;

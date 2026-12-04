@@ -692,10 +692,17 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
       "draft head norm bytes");
 
   const bool dspine = layout.kind == DraftKind::DSpine;
+  // A DSpine draft's norms round before they weight, as its release's
+  // reference does (ops::NormWeights::roundsNormalized).
+  const auto readHiddenNorm = [&](WeightFile &file, std::string_view label) {
+    ops::NormWeights norm = readNorm(file, layout.hiddenSize, false, label);
+    norm.roundsNormalized = dspine;
+    return norm;
+  };
   for (uint32_t layerIndex = 0; layerIndex < layout.layers; ++layerIndex) {
     WeightFile file = files.layer(layerIndex);
     DFlashDraftLayerWeights layer;
-    layer.inputNorm = readNorm(file, layout.hiddenSize, false, "input-norm");
+    layer.inputNorm = readHiddenNorm(file, "input-norm");
     if (!dspine) {
       layer.attentionConvolution = file.section(convolutionBytes, "attention-convolution");
       layer.attentionDynamic = readBlockProjection(file, layout.dynamicSize, layout.hiddenSize, "attention-dynamic");
@@ -707,8 +714,7 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
     layer.outputProjection = readBlockProjection(
         file, layout.hiddenSize, layout.attentionSize,
         "attention-output");
-    layer.postAttentionNorm =
-        readNorm(file, layout.hiddenSize, false, "post-attention-norm");
+    layer.postAttentionNorm = readHiddenNorm(file, "post-attention-norm");
     if (!dspine) {
       layer.mlpConvolution = file.section(convolutionBytes, "mlp-convolution");
       layer.mlpDynamic = readBlockProjection(file, layout.dynamicSize, layout.hiddenSize, "mlp-dynamic");
@@ -733,8 +739,8 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
     result.contextProjection = readBlockProjection(
         file, layout.hiddenSize, layout.targetHiddenSize(),
         "context-projection");
-    result.hiddenNorm = readNorm(file, layout.hiddenSize, false, "hidden-norm");
-    result.finalNorm = readNorm(file, layout.hiddenSize, false, "final-norm");
+    result.hiddenNorm = readHiddenNorm(file, "hidden-norm");
+    result.finalNorm = readHiddenNorm(file, "final-norm");
     const auto codebookBytes = [&](uint32_t width) {
       return checkedMultiply<WeightStoreError>(
           checkedMultiply<WeightStoreError>(layout.vocabularySize, width, "draft codebook elements"), kBFloat16Bytes,
