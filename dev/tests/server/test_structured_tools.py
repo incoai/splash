@@ -4,7 +4,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
-from llguidance import LLMatcher
+from llguidance import LLMatcher, LLTokenizer
 
 from dev.tests.server_fixtures import (
     FOREVER,
@@ -29,7 +29,7 @@ from server import backend as backend_api
 from server import output as model_output
 from server import server as api
 from server import tool_schema
-from server.chat_format import QWEN, QWEN_XML, TOOL_CALL_OPEN
+from server.chat_format import INKLING2, QWEN, QWEN_XML, TOOL_CALL_OPEN
 
 TOOLS = [
     {
@@ -69,6 +69,108 @@ def strict_tools(*tools):
         {"type": "function", "function": {**tool["function"], "strict": True}}
         for tool in tools
     ]
+
+
+class InklingDirectToolGrammarTest(unittest.TestCase):
+    def test_direct_tool_request_preserves_the_rendered_prompt(self):
+        factory = FakeConstraintFactory()
+        frontend = make_frontend(
+            FakeTokenizer(),
+            None,
+            "test-model",
+            4096,
+            10,
+            4,
+            vision=False,
+            constraint_factory=factory,
+            chat_format=INKLING2,
+        )
+        body = chat_body(
+            tools=TOOLS,
+            tool_choice="required",
+            parallel_tool_calls=False,
+            reasoning_effort="none",
+        )
+        regular = frontend.prepare(body, deadline=FOREVER)
+        direct = frontend.prepare({**body, "direct_tool_call": True}, deadline=FOREVER)
+        self.assertEqual(regular.prompt_tokens, direct.prompt_tokens)
+        self.assertEqual(regular.tools_signature, direct.tools_signature)
+        self.assertIn("start: think?", factory.grammars[-2])
+        self.assertNotIn("start: think?", factory.grammars[-1])
+
+    def test_direct_tool_validates_the_request(self):
+        def frontend(chat_format):
+            return make_frontend(
+                FakeTokenizer(),
+                None,
+                "test-model",
+                4096,
+                10,
+                4,
+                vision=False,
+                chat_format=chat_format,
+            )
+
+        body = chat_body(
+            tools=TOOLS,
+            tool_choice="required",
+            parallel_tool_calls=False,
+            reasoning_effort="none",
+            direct_tool_call=True,
+        )
+        for chat_format, overrides, error in (
+            (QWEN, {}, "requires Inkling"),
+            (INKLING2, {"direct_tool_call": "true"}, "must be a boolean"),
+            (INKLING2, {"parallel_tool_calls": True}, "one required tool call"),
+            (INKLING2, {"tool_choice": "auto"}, "one required tool call"),
+            (
+                INKLING2,
+                {"response_format": {"type": "json_object"}},
+                "no response schema",
+            ),
+        ):
+            with self.subTest(chat_format=chat_format, overrides=overrides):
+                with self.assertRaisesRegex(tool_schema.APIError, error):
+                    frontend(chat_format).prepare(
+                        {**body, **overrides}, deadline=FOREVER
+                    )
+
+    def test_direct_tool_uses_the_named_call_and_skips_optional_reasoning(self):
+        tokenizer, _ = grammar_tokenizers()
+        tokenizer.add_special_tokens(list(INKLING2.visible_tags))
+        chat_format = replace(
+            INKLING2,
+            think_start_ids=tuple(tokenizer.encode(INKLING2.think_open).ids),
+            think_end_id=tokenizer.token_to_id(INKLING2.think_close),
+        )
+        guidance = LLTokenizer(
+            tokenizer.to_str(), eos_token=tokenizer.token_to_id("<eos>")
+        )
+        named = {"type": "function", "function": {"name": "finish"}}
+        selected = policy(choice=named)
+        call = '<|message_model|>finish<|content_invoke_tool_json|>{"name":"finish","args":{}}<|end_message|>'
+        think = "<|message_model|><|content_thinking|>analysis<|end_message|>"
+
+        for direct in (False, True):
+            grammar = tool_schema.tool_grammar(
+                selected, False, chat_format=chat_format, direct_first_tool=direct
+            )
+            self.assertFalse(LLMatcher.validate_grammar(grammar, guidance))
+            for response, expected in (
+                (call, True),
+                (think + call, not direct),
+                (call.replace("finish", "lookup"), False),
+                (call + call, False),
+            ):
+                with self.subTest(direct=direct, response=response):
+                    matcher = LLMatcher(guidance, grammar)
+                    tokens = tokenizer.encode(response).ids
+                    accepted = (
+                        matcher.validate_tokens(tokens) == len(tokens)
+                        and matcher.consume_tokens(tokens)
+                        and matcher.is_accepting()
+                    )
+                    self.assertEqual(accepted, expected)
 
 
 class StructuredToolGrammarTest(unittest.TestCase):
