@@ -208,7 +208,6 @@ namespace gguf_float_na {
 
 constant constexpr ushort kRowsPerSimdgroup = 16;   // the accelerator's row unit
 constant constexpr ushort kSimdgroups = 4;
-constant constexpr ushort kRows = kRowsPerSimdgroup * kSimdgroups;
 constant constexpr ushort kColumns = 32;
 constant constexpr ushort kStep = 32;   // inputs per stage
 constant constexpr ushort kPerThread = kColumns * kStep / (kSimdgroups * 32);
@@ -230,24 +229,28 @@ inline ushort3 split(float w) {
   return ushort3(ushort(hi >> 16), ushort(mid >> 16), ushort(as_type<uint>(lo) >> 16));
 }
 
-// One threadgroup: kColumns output columns of kRows rows, kRowsPerSimdgroup per simdgroup. Every thread splits
+// One threadgroup: kColumns output columns of (kSimdgroups * RowsPerSG) rows, RowsPerSG per simdgroup. Every thread splits
 // kPerThread weights of a K step into the stage's bf16 planes [part][column][input] (columns past the output stay
 // zero); after the barrier each simdgroup with live rows runs a matmul per part, and one past the rows only stages. A
-// simdgroup whose rows cross p.rows computes the 16 rows ending at p.rows instead and stores its own, so no row past
-// the input is read (p.rows >= 16).
-template <typename W, typename T>
+// simdgroup whose rows cross p.rows computes the RowsPerSG rows ending at p.rows instead and stores its own, so no row past
+// the input is read (p.rows >= RowsPerSG).
+// 功能：Metal 4 NAX 浮点投影核心（模板化 RowsPerSG=16/32，在 >=128 行预填充时以 32×32×32 NAX 瓦片复用共享权重分片，减半权重读与拆分开销）。
+// 参数：W 权重类型；T 输出类型；RowsPerSG 每 simdgroup 行数（16 或 32）；input/projection/p/y/sg/lane/stage 算子缓冲与线程坐标。
+// 返回值：无。
+template <typename W, typename T, ushort RowsPerSG = kRowsPerSimdgroup>
 inline void project(device bfloat *input, FloatProjection<T> projection, constant GgufFloatParams &p, uint y,
                     ushort sg, ushort lane, threadgroup bfloat *stage) {
   constexpr ushort Parts = kParts<W>;
   constexpr uint Buffer = kBuffer<W>;
+  constexpr ushort kTileRows = RowsPerSG * kSimdgroups;
   const uint K = p.input_size, steps = K / kStep;
-  const uint row0 = y * kRows + sg * kRowsPerSimdgroup, first_row = min(row0, p.rows - kRowsPerSimdgroup);
+  const uint row0 = y * kTileRows + sg * RowsPerSG, first_row = min(row0, p.rows - RowsPerSG);
   const uint col0 = projection.tile * kColumns;
   const ushort t = sg * 32 + lane, column = t / (kStep / kPerThread), first = t % (kStep / kPerThread) * kPerThread;
   const bool live_column = col0 + column < projection.output_size;
   device const uchar *w = float_row<W>(projection.weights, live_column ? col0 + column : 0, K);
-  auto a = tensor(input + ulong(first_row) * K, dextents<int, 2>{int(K), kRowsPerSimdgroup}, array<int, 2>{1, int(K)});
-  constexpr auto descriptor = matmul2d_descriptor(kRowsPerSimdgroup, kColumns, kStep, false, true, false,
+  auto a = tensor(input + ulong(first_row) * K, dextents<int, 2>{int(K), RowsPerSG}, array<int, 2>{1, int(K)});
+  constexpr auto descriptor = matmul2d_descriptor(RowsPerSG, kColumns, kStep, false, true, false,
                                                   matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroups<1>> operation;
   const auto plane = [&](uint buffer, uint part) {
@@ -259,7 +262,7 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
   // never reach `low`, which keeps the +0 that the F32 tensor of its values sums from its zero parts.
   constexpr uint mid = Parts == 3 ? 1 : 0, lo = Parts == 3 ? 2 : 0;
   auto h0 = plane(0, 0), m0 = plane(0, mid), l0 = plane(0, lo), h1 = plane(1, 0), m1 = plane(1, mid), l1 = plane(1, lo);
-  auto a0 = a.template slice<kStep, kRowsPerSimdgroup>(0, 0);
+  auto a0 = a.template slice<kStep, RowsPerSG>(0, 0);
   auto high = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(h0), float>();
   auto low = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(h0), float>();
 #pragma unroll
@@ -286,7 +289,7 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
     if (step + 1 < steps && live_column) next = Eight<W>::load(w, (step + 1) * kStep + first, true);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (owns_rows) {
-      auto slice = a.template slice<kStep, kRowsPerSimdgroup>(step * kStep, 0);
+      auto slice = a.template slice<kStep, RowsPerSG>(step * kStep, 0);
       if (step & 1) {
         operation.run(slice, h1, high);
         if constexpr (Parts == 3) {
@@ -317,26 +320,31 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
 
 static_assert(gguf_float_na::kStep % gguf_float_na::kPerThread == 0, "a thread stages whole runs of one column");
 
-// Grid (the projections' ceil(output_size / 32) summed, ceil(rows / 64)), 128 threads; rows >= 16, input_size a
-// multiple of 32; named by the weights' and the output's types.
-#define GGUF_FLOAT_NA_KERNEL(Name, W, T)                                                                       \
+// Grid (the projections' ceil(output_size / 32) summed, ceil(rows / (4 * RowsPerSG))), 128 threads; rows >= RowsPerSG,
+// input_size a multiple of 32; named by the weights' and the output's types.
+#define GGUF_FLOAT_NA_KERNEL_ROWS(Name, W, T, RowsPerSG)                                                       \
   kernel void Name(device bfloat *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],            \
                    device T *output0 [[buffer(2)]], device const uchar *weights1 [[buffer(3)]],               \
                    device T *output1 [[buffer(4)]], constant GgufFloatParams &p [[buffer(5)]],                \
                    uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],   \
                    ushort lane [[thread_index_in_simdgroup]]) {                                               \
     threadgroup bfloat stage[2 * gguf_float_na::kBuffer<W>];                                                   \
-    gguf_float_na::project<W, T>(input,                                                                       \
-                                 float_projection(p, tg.x, gguf_float_na::kColumns, weights0, output0,        \
-                                                  weights1, output1),                                         \
-                                 p, tg.y, sg, lane, stage);                                                   \
+    gguf_float_na::project<W, T, RowsPerSG>(                                                                   \
+        input, float_projection(p, tg.x, gguf_float_na::kColumns, weights0, output0, weights1, output1), p,    \
+        tg.y, sg, lane, stage);                                                                                \
   }
+#define GGUF_FLOAT_NA_KERNEL(Name, W, T) GGUF_FLOAT_NA_KERNEL_ROWS(Name, W, T, 16)
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32_bf16, float, bfloat)
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32_f32, float, float)
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_bf16_bf16, bfloat, bfloat)
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_bf16_f32, bfloat, float)
+GGUF_FLOAT_NA_KERNEL_ROWS(gguf_float_na128_f32_bf16, float, bfloat, 32)
+GGUF_FLOAT_NA_KERNEL_ROWS(gguf_float_na128_f32_f32, float, float, 32)
+GGUF_FLOAT_NA_KERNEL_ROWS(gguf_float_na128_bf16_bf16, bfloat, bfloat, 32)
+GGUF_FLOAT_NA_KERNEL_ROWS(gguf_float_na128_bf16_f32, bfloat, float, 32)
 // A quantized format's rows into fp32: gguf_float_na_<token>_f32.
 #define GGUF_FLOAT_NA_NATIVE(f, F) GGUF_FLOAT_NA_KERNEL(gguf_float_na_##f##_f32, Native<F>, float)
 GGUF_QUANTIZED_EMBEDDING_FORMATS(GGUF_FLOAT_NA_NATIVE)
 #undef GGUF_FLOAT_NA_NATIVE
 #undef GGUF_FLOAT_NA_KERNEL
+#undef GGUF_FLOAT_NA_KERNEL_ROWS

@@ -737,7 +737,24 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
            projections[first + count].tile == lead.tile)
       ++count;
     const bool accelerator = lead.tile == FloatTile::NeuralAccelerator;
-    const uint32_t columns = accelerator ? 32 : 8, tileRows = accelerator ? 64 : 32;
+    const auto useNa128 = [&]() noexcept -> bool {
+      if (!accelerator) return false;
+      const uint32_t fmt = lead.weights->formatId;
+      // M5 Ultra 实测：BF16 在 >=128 行提速 20%（0.173 -> 0.138 ms）；F32 因三段拆分寄存器压力仅在 >=4096 行（8K 分组路由）净胜 8.2%。
+      if (fmt == GGUF_FMT_BF16) {
+        if (rows < 128) return false;
+      } else if (fmt == QuantizedSegment::kFloat32) {
+        if (rows < 4096) return false;
+      } else {
+        return false;
+      }
+      const char *env = std::getenv("SPLASH_DS41_FLOAT_NA128");
+      if (!env || !env[0]) return true;
+      const std::string_view v(env);
+      return v != "0" && v != "off" && v != "false" && v != "OFF" && v != "FALSE";
+    };
+    const bool na128 = useNa128();
+    const uint32_t columns = accelerator ? 32 : 8, tileRows = na128 ? 128 : (accelerator ? 64 : 32);
     GgufFloatParams params{rows, k, {}, {}, {}};
     std::vector<metal::MetalBuffer> bindings{input};
     uint32_t tiles = 0;
@@ -750,7 +767,8 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
       params.out_offset[slot] = p.outOffset;
       tiles += (p.weights->outputSize + columns - 1) / columns;
     }
-    graph.add(std::string(accelerator ? "gguf_float_na_" : "gguf_float_") + lead.weights->name() + "_" +
+    const char *prefix = na128 ? "gguf_float_na128_" : (accelerator ? "gguf_float_na_" : "gguf_float_");
+    graph.add(std::string(prefix) + lead.weights->name() + "_" +
                   (type == FloatOutput::Float32 ? "f32" : "bf16"),
               std::move(bindings), params, {tiles, (rows + tileRows - 1) / tileRows, 1},
               {accelerator ? 128u : 256u, 1, 1});

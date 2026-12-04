@@ -224,16 +224,43 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
 
 namespace {
 
+// 功能：判断 MXFP4 融合 BM=64 INT8 通道是否将 Gate 与 Up 拆分为两次 BN=64 宽瓦片派发（复用 down_m64 的 3 指针高占用内核，逐比特等价；
+//      M5 Ultra 实测 >=4096 行净省 1.16–2.21 ms/层，<=2048 行保持融合单趟；设 SPLASH_DS41_MOE_SPLIT_GATE_UP=0/1 可显式对照）。
+// 参数：rows 当前 MoE 步总行数。
+// 返回值：启用拆分返回 true，融合单趟返回 false。
+bool mxfp4Int8SplitGateUpEnabled(uint32_t rows) noexcept {
+  const char *env = std::getenv("SPLASH_DS41_MOE_SPLIT_GATE_UP");
+  if (env && env[0]) {
+    const std::string_view value(env);
+    return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
+  }
+  return rows >= 4096u;
+}
+
+// 功能：判断给定权重与计划是否命中单共享切片 MXFP4 / MXFP4+Q8_0 BM=64 INT8 通道。
+// 参数：shape MoE 形状；weights 专家权重；plan 执行计划。
+// 返回值：命中返回 true。
+bool isFusedMxfp4Int8(MoeShape shape, const BlockMoeWeights &weights, const MoePlan &plan) noexcept {
+  return plan.configuration().int8Passes && !weights.stream && shape.sharedSlices == 1 &&
+         weights.gate.routed.formatId == GGUF_FMT_MXFP4 && weights.up.routed.formatId == GGUF_FMT_MXFP4 &&
+         weights.down.routed.formatId == GGUF_FMT_MXFP4 &&
+         weights.gate.shared.formatId == weights.up.shared.formatId &&
+         weights.gate.shared.formatId == weights.down.shared.formatId &&
+         (weights.gate.shared.formatId == GGUF_FMT_MXFP4 || weights.gate.shared.formatId == GGUF_FMT_Q80);
+}
+
 // A step's grouping into tiles, which its expert passes read: the gate/up
-// pass's column tiles are its staged columns. A streamed block's grouping is
-// that of a step whose passes run around its load (MoE::add).
+// pass's column tiles are its staged columns (or full GGUF_TILE_COLUMNS when
+// the BM=64 INT8 path splits gate and up into two N=64 dispatches).
 MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) {
   const MoeShape shape = plan.shape();
+  const bool splitM64 = isFusedMxfp4Int8(shape, weights, plan) && mxfp4Int8SplitGateUpEnabled(plan.rows());
+  const uint32_t gateUpColTile = splitM64 ? GGUF_TILE_COLUMNS : GGUF_STAGED_COLUMNS;
   return {plan.rows(),
           shape.expertsPerToken,
           plan.tileRows(),
           shape.experts,
-          shape.expertIntermediateSize / GGUF_STAGED_COLUMNS,
+          shape.expertIntermediateSize / gateUpColTile,
           shape.hiddenSize / GGUF_TILE_COLUMNS,
           weights.stream != nullptr,
           0};
@@ -311,7 +338,8 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
             : std::string(weights.gate.routed.name()) + "_" + weights.gate.shared.name();
     const metal::IndirectGrid gateUpGrid{scratch.tileCount, offsetof(MoeTileCount, gate_up_grid)};
     const metal::IndirectGrid downGrid{scratch.tileCount, offsetof(MoeTileCount, down_grid)};
-    const bool gatherInput = mxfp4Int8GatherEnabled(rows, hidden);
+    const bool splitGateUp = mxfp4Int8SplitGateUpEnabled(rows);
+    const bool gatherInput = splitGateUp || mxfp4Int8GatherEnabled(rows, hidden);
     if (gatherInput) {
       graph.add("moe_gather_int8",
                 {scratch.inputCodes, scratch.inputScales, scratch.groupedRoutes, scratch.tileDescriptors,
@@ -319,20 +347,37 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
                 MoeGatherInt8Params{hidden, shape.routesPerToken(), rows, routes},
                 {plan.maximumTiles(), hidden / 256, 1});
     }
-    // 融合 Gate+Up+SwiGLU：支持就地索引或预聚拢连续激活，零线程组内存完成 SwiGLU 写回。
-    graph.add("moe_expert_int8_" + formatToken + (gatherInput ? "_gate_up_m64_gathered" : "_gate_up_m64"),
-              {gatherInput ? scratch.groupedCodes : scratch.inputCodes,
-               gatherInput ? scratch.groupedScales : scratch.inputScales, scratch.tileDescriptors, scratch.tileCount,
-               weights.gate.shared.plane0, weights.gate.shared.plane1Slot(), weights.gate.shared.meta,
-               weights.up.shared.plane0, weights.up.shared.plane1Slot(), weights.up.shared.meta,
-               scratch.expertIntermediate, weights.slotTable, weights.expertScales, scratch.groupedRoutes},
-              MoeGgufGateUpParams{hidden, intermediate, shape.experts, weights.gate.routed.formatId,
-                                  weights.gate.shared.formatId, weights.up.routed.formatId,
-                                  weights.up.shared.formatId, weights.chunks.floorSlots(),
-                                  weights.chunks.chunkSlots(), MOE_TILES_ALL, gatherInput ? routes : rows,
-                                  shape.routesPerToken(), shape.swigluLimit, weights.chunks.slotBytes()},
-              {intermediate / GGUF_STAGED_COLUMNS, plan.maximumTiles(), 1}, gateUpGrid, {128u, 1, 1});
-    graph.addresses(weights.chunks.planes());
+    if (splitGateUp) {
+      // 拆分为两次 BN=64 宽瓦片（gate_m64 + 原地 SwiGLU up_m64），复用高占用 3 指针内核，逐比特等价。
+      const auto gateUpPass = [&](const char *passName, const BlockExpertProjection &proj) {
+        graph.add("moe_expert_int8_" + formatToken + "_" + passName + "_m64",
+                  {scratch.groupedCodes, scratch.groupedScales, scratch.tileDescriptors, scratch.tileCount,
+                   proj.shared.plane0, proj.shared.plane1Slot(), proj.shared.meta, scratch.expertIntermediate,
+                   weights.slotTable, weights.expertScales},
+                  MoeInt8ExpertParams{hidden, intermediate, shape.experts, proj.routed.formatId, proj.shared.formatId,
+                                      weights.chunks.floorSlots(), weights.chunks.chunkSlots(), MOE_TILES_ALL, routes,
+                                      shape.swigluLimit, weights.chunks.slotBytes()},
+                  {intermediate / GGUF_TILE_COLUMNS, plan.maximumTiles(), 1}, gateUpGrid, {128u, 1, 1});
+        graph.addresses(weights.chunks.planes());
+      };
+      gateUpPass("gate", weights.gate);
+      gateUpPass("up", weights.up);
+    } else {
+      // 融合 Gate+Up+SwiGLU：支持就地索引或预聚拢连续激活，零线程组内存完成 SwiGLU 写回。
+      graph.add("moe_expert_int8_" + formatToken + (gatherInput ? "_gate_up_m64_gathered" : "_gate_up_m64"),
+                {gatherInput ? scratch.groupedCodes : scratch.inputCodes,
+                 gatherInput ? scratch.groupedScales : scratch.inputScales, scratch.tileDescriptors, scratch.tileCount,
+                 weights.gate.shared.plane0, weights.gate.shared.plane1Slot(), weights.gate.shared.meta,
+                 weights.up.shared.plane0, weights.up.shared.plane1Slot(), weights.up.shared.meta,
+                 scratch.expertIntermediate, weights.slotTable, weights.expertScales, scratch.groupedRoutes},
+                MoeGgufGateUpParams{hidden, intermediate, shape.experts, weights.gate.routed.formatId,
+                                    weights.gate.shared.formatId, weights.up.routed.formatId,
+                                    weights.up.shared.formatId, weights.chunks.floorSlots(),
+                                    weights.chunks.chunkSlots(), MOE_TILES_ALL, gatherInput ? routes : rows,
+                                    shape.routesPerToken(), shape.swigluLimit, weights.chunks.slotBytes()},
+                {intermediate / GGUF_STAGED_COLUMNS, plan.maximumTiles(), 1}, gateUpGrid, {128u, 1, 1});
+      graph.addresses(weights.chunks.planes());
+    }
     if (mxfp4Int8DownEnabled()) {
       addGgufPrefillInt8Quantize(graph, scratch.expertIntermediate, scratch.groupedCodes, scratch.groupedScales,
                                  intermediate, routes, routes);

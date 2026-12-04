@@ -977,14 +977,15 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   // Each expert pass runs the live tiles of its column tiles; gate and up run
   // in one pass (_gate_up, _gate_up_mixed where their formats differ), then
   // down.
-  uint32_t gateUpPasses = 0, downPasses = 0, int8Passes = 0, int8FusedGateUp = 0, int8Down = 0;
+  uint32_t gateUpPasses = 0, downPasses = 0, int8Passes = 0, int8FusedGateUp = 0, int8SplitGateUp = 0, int8Down = 0;
   for (const ComputeDispatch &dispatch : graph.dispatches()) {
     const uint32_t *grid = nullptr;
     if (const MetalBuffer &buffer = dispatch.indirectThreadgroups.buffer)
       grid = static_cast<const uint32_t *>(buffer.contents()) + dispatch.indirectThreadgroups.offsetBytes / 4;
     const bool isGatheredGateUp = dispatch.pipelineName.ends_with("_gate_up_m64_gathered");
+    const bool isSplitM64 = dispatch.pipelineName.ends_with("_gate_m64") || dispatch.pipelineName.ends_with("_up_m64");
     const bool indirectExpected = dispatch.pipelineName.starts_with("moe_expert_gguf") ||
-                                  dispatch.pipelineName.ends_with("_gate_up_m64") || isGatheredGateUp ||
+                                  dispatch.pipelineName.ends_with("_gate_up_m64") || isGatheredGateUp || isSplitM64 ||
                                   dispatch.pipelineName.ends_with("_down_m64");
     require(indirectExpected == (grid != nullptr) &&
                 (!grid || (grid[0] == dispatch.threadgroups.x && grid[1] == tiles && grid[2] == 1 &&
@@ -996,11 +997,13 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     const bool isInt8 = pass.starts_with("moe_expert_int8_");
     int8Passes += isInt8;
     int8FusedGateUp += isInt8 && (pass.ends_with("_gate_up_m64") || pass.ends_with("_gate_up_m64_gathered"));
+    int8SplitGateUp += isInt8 && (pass.ends_with("_gate_m64") || pass.ends_with("_up_m64"));
     int8Down += isInt8 && (pass.ends_with("_down") || pass.ends_with("_down_m64"));
   }
   const bool int8 = int8Passes != 0;
   const bool validInt8 = (int8Passes == 3 && downPasses == 1 && gateUpPasses == 0) ||
-                         (int8FusedGateUp == 1 && (int8Down == 1 || downPasses == 1));
+                         (int8FusedGateUp == 1 && (int8Down == 1 || downPasses == 1)) ||
+                         (int8SplitGateUp == 2 && (int8Down == 1 || downPasses == 1));
   require(int8 ? validInt8 : gateUpPasses == 1 && downPasses == 1,
           label + (int8 ? ": the int8 passes are not gate/up and down" :
                           ": gate and up do not run in one pass before down"));

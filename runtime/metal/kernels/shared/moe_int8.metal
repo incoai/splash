@@ -454,11 +454,11 @@ kernel void moe_expert_int8_gate_up_m64(device const char *codes [[buffer(0)]],
   }
 }
 
-// 功能：单瓦片 BM=64 INT8 Down 投影内核主体（模板化 TwoFrags 消除内层分支，4 simdgroup = 128 线程，使用 kE2M1x2 查找表与单指令 E8M0 解码）。
-// 参数：F 权重格式（MXFP4 或 Q8_0）；TwoFrags 是否执行第二组 16 行片段；codes/scales 分组中间激活编码与缩放；
-//      s 下投影权重段；output 专家输出缓冲；tile 当前瓦片描述；p 参数结构；expert_scale 专家缩放因子；group/lane/simd_group 线程坐标。
+// 功能：单瓦片 BM=64×BN=64 INT8 专家投影内核主体（模板化 TwoFrags 与尾声 Ep，统一支撑 gate/up+SwiGLU/down，4 simdgroup = 128 线程）。
+// 参数：F 权重格式（MXFP4 或 Q8_0）；TwoFrags 是否执行第二组 16 行片段；Ep 尾声类型（EpNone 写结果，EpUpWithGate 原地融合 SwiGLU）；
+//      codes/scales 分组激活编码与缩放；s 投影权重段；output 专家输出/中间缓冲；tile 瓦片描述；p 参数结构；expert_scale 专家缩放因子；group/lane/simd_group 线程坐标。
 // 返回值：无。
-template <uint F, bool TwoFrags>
+template <uint F, bool TwoFrags, GgufEpilogue Ep = EpNone>
 inline void moe_int8_down_m64_body(device const char *codes, device const float2 *scales, MoeGgufSegment s,
                                    device bfloat *output, MoeTileDescriptor tile, constant MoeInt8ExpertParams &p,
                                    float expert_scale, uint2 group, ushort lane, ushort simd_group) {
@@ -711,30 +711,37 @@ inline void moe_int8_down_m64_body(device const char *codes, device const float2
       const uint ms = row_base + uint(i * 16 + ((e & 7) >> 2) * 8 + coord.y);
       if (ms >= tile.rows) continue;
       const uint col = n_run + uint(e & 3) + 16u * uint(e >> 3);
-      output[out_base + ulong(ms) * p.output_size + col] = bfloat(cf[i][e] * final_scale);
+      const ulong at = out_base + ulong(ms) * p.output_size + col;
+      const bfloat val = bfloat(cf[i][e] * final_scale);
+      if constexpr (Ep == EpUpWithGate) {
+        const float gval = float(output[at]);
+        output[at] = bfloat(splash_swiglu(float(val), gval, p.swiglu_limit));
+      } else {
+        output[at] = val;
+      }
     }
   }
 }
 
-// 功能：按行数均匀派发 Down 投影的 TwoFrags（true/false）模板分支。
-// 参数：F 权重格式；其余参数透传至 moe_int8_down_m64_body。
+// 功能：按行数均匀派发 BM=64×BN=64 INT8 专家投影的 TwoFrags（true/false）模板分支。
+// 参数：F 权重格式；Ep 尾声类型；其余参数透传至 moe_int8_down_m64_body。
 // 返回值：无。
-template <uint F>
+template <uint F, GgufEpilogue Ep = EpNone>
 inline void moe_int8_down_m64_dispatch(device const char *codes, device const float2 *scales, MoeGgufSegment s,
                                        device bfloat *output, MoeTileDescriptor tile, constant MoeInt8ExpertParams &p,
                                        float expert_scale, uint2 group, ushort lane, ushort simd_group) {
   const uint row_base = (uint(simd_group) >> 1u) * 32u;
   if (row_base >= tile.rows) return;
   if (row_base + 16u < tile.rows)
-    moe_int8_down_m64_body<F, true>(codes, scales, s, output, tile, p, expert_scale, group, lane, simd_group);
+    moe_int8_down_m64_body<F, true, Ep>(codes, scales, s, output, tile, p, expert_scale, group, lane, simd_group);
   else
-    moe_int8_down_m64_body<F, false>(codes, scales, s, output, tile, p, expert_scale, group, lane, simd_group);
+    moe_int8_down_m64_body<F, false, Ep>(codes, scales, s, output, tile, p, expert_scale, group, lane, simd_group);
 }
 
-// 功能：BM=64 INT8 Down 投影入口内核，支持同构 MXFP4 与异构 MXFP4+Q8_0 专家。
-// 参数：RoutedF 路由专家格式；SharedF 共享专家格式；Shared 共享切片数。
+// 功能：BM=64×BN=64 INT8 专家投影入口内核（支持 gate/up+SwiGLU/down 与同构/异构 MXFP4+Q8_0）。
+// 参数：RoutedF 路由专家格式；SharedF 共享专家格式；Shared 共享切片数；Projection 投影索引（0=gate,1=up,2=down）；Ep 尾声类型。
 // 返回值：无。
-template <uint RoutedF, uint SharedF, uint Shared>
+template <uint RoutedF, uint SharedF, uint Shared, uint Projection = 2, GgufEpilogue Ep = EpNone>
 kernel void moe_expert_int8_down_m64(device const char *codes [[buffer(0)]],
                                      device const float2 *scales [[buffer(1)]],
                                      device const MoeTileDescriptor *tiles [[buffer(2)]],
@@ -754,14 +761,15 @@ kernel void moe_expert_int8_down_m64(device const char *codes [[buffer(0)]],
   const MoeTileDescriptor tile = tiles[t];
   const MoeGgufSegment s =
       moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
-                               p.routed_slot_bytes, slots, chunks, p.floor_slots, p.chunk_slots, 2, sw0, sw1, smeta);
-  const float expert_scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 2);
+                               p.routed_slot_bytes, slots, chunks, p.floor_slots, p.chunk_slots, Projection, sw0, sw1,
+                               smeta);
+  const float expert_scale = moe_expert_scale(expert_scales, tile.expert, p.experts, Projection);
   if constexpr (RoutedF == SharedF) {
-    moe_int8_down_m64_dispatch<RoutedF>(codes, scales, s, output, tile, p, expert_scale, group, lane, simd_group);
+    moe_int8_down_m64_dispatch<RoutedF, Ep>(codes, scales, s, output, tile, p, expert_scale, group, lane, simd_group);
   } else if (tile.expert >= p.experts) {
-    moe_int8_down_m64_dispatch<SharedF>(codes, scales, s, output, tile, p, expert_scale, group, lane, simd_group);
+    moe_int8_down_m64_dispatch<SharedF, Ep>(codes, scales, s, output, tile, p, expert_scale, group, lane, simd_group);
   } else {
-    moe_int8_down_m64_dispatch<RoutedF>(codes, scales, s, output, tile, p, expert_scale, group, lane, simd_group);
+    moe_int8_down_m64_dispatch<RoutedF, Ep>(codes, scales, s, output, tile, p, expert_scale, group, lane, simd_group);
   }
 }
 
@@ -778,7 +786,15 @@ template [[host_name("moe_expert_int8_mxfp4_gate_up_m64_gathered")]] kernel MoeE
     moe_expert_int8_gate_up_m64<GGUF_FMT_MXFP4, GGUF_FMT_MXFP4, 1, true>;
 template [[host_name("moe_expert_int8_mxfp4_q80_gate_up_m64_gathered")]] kernel MoeExpertInt8GateUpM64Kernel
     moe_expert_int8_gate_up_m64<GGUF_FMT_MXFP4, GGUF_FMT_Q80, 1, true>;
+template [[host_name("moe_expert_int8_mxfp4_gate_m64")]] kernel MoeExpertInt8Kernel
+    moe_expert_int8_down_m64<GGUF_FMT_MXFP4, GGUF_FMT_MXFP4, 1, 0, EpNone>;
+template [[host_name("moe_expert_int8_mxfp4_q80_gate_m64")]] kernel MoeExpertInt8Kernel
+    moe_expert_int8_down_m64<GGUF_FMT_MXFP4, GGUF_FMT_Q80, 1, 0, EpNone>;
+template [[host_name("moe_expert_int8_mxfp4_up_m64")]] kernel MoeExpertInt8Kernel
+    moe_expert_int8_down_m64<GGUF_FMT_MXFP4, GGUF_FMT_MXFP4, 1, 1, EpUpWithGate>;
+template [[host_name("moe_expert_int8_mxfp4_q80_up_m64")]] kernel MoeExpertInt8Kernel
+    moe_expert_int8_down_m64<GGUF_FMT_MXFP4, GGUF_FMT_Q80, 1, 1, EpUpWithGate>;
 template [[host_name("moe_expert_int8_mxfp4_down_m64")]] kernel MoeExpertInt8Kernel
-    moe_expert_int8_down_m64<GGUF_FMT_MXFP4, GGUF_FMT_MXFP4, 1>;
+    moe_expert_int8_down_m64<GGUF_FMT_MXFP4, GGUF_FMT_MXFP4, 1, 2, EpNone>;
 template [[host_name("moe_expert_int8_mxfp4_q80_down_m64")]] kernel MoeExpertInt8Kernel
-    moe_expert_int8_down_m64<GGUF_FMT_MXFP4, GGUF_FMT_Q80, 1>;
+    moe_expert_int8_down_m64<GGUF_FMT_MXFP4, GGUF_FMT_Q80, 1, 2, EpNone>;

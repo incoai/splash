@@ -177,10 +177,48 @@ void writeDraftLattice(const model::Runtime &executor, const std::string &path, 
   require(static_cast<bool>(file), "cannot write " + path);
 }
 
-// One window on state lane 0, which the request leaves free.
+// 缓存一致性三臂对照模式：cold 为正常冷预填充；split 为在边界处额外切块但保持同一状态道；
+// restore 为在边界处执行 snapshot + end + beginColdRequest + beginRestore 完整状态恢复后再续跑后缀。
+enum class RestoreMode { Cold, Split, Restore };
+
+// 功能：解析命令行 --restore-mode 参数（cold / split / restore）。
+// 参数：value 命令行字符串。
+// 返回值：对应的 RestoreMode 枚举值。
+RestoreMode parseRestoreMode(std::string_view value) {
+  if (value == "cold") return RestoreMode::Cold;
+  if (value == "split") return RestoreMode::Split;
+  if (value == "restore") return RestoreMode::Restore;
+  throw std::invalid_argument("--restore-mode takes cold, split, or restore");
+}
+
+// 功能：按给定偏移区间分块执行预填充，并在到达提示末尾时校验首个强制 token。
+// 参数：executor 运行时实例；id 请求 ID；prompt 完整提示 token；pages/windowTables KV 页表；
+//      begin/end 本段预填充起止位置；start 提示总长度；firstForced 提示末尾首个强制目标 token。
+// 返回值：无（失败时抛异常）。
+void prefillRange(model::Runtime &executor, uint64_t id, std::span<const uint32_t> prompt,
+                  std::span<const uint32_t> pages, std::span<const std::vector<uint32_t>> windowTables,
+                  uint32_t begin, uint32_t end, uint32_t start, uint32_t firstForced) {
+  const uint32_t chunk = executor.commandLimits().commandRows;
+  for (uint32_t offset = begin; offset < end;) {
+    const uint32_t count = std::min(chunk, end - offset);
+    BatchPlan plan{.kind = WorkKind::Prefill, .items = {{id, count, offset}}, .decodeStage = DecodeStage::Regular};
+    ModelBatchItem item{id, offset, count, pages, 1};
+    item.windowTables = windowTables;
+    item.inputTokens = prompt.subspan(offset, count);
+    const std::vector<ModelStepResult> results = executor.prefill(plan, std::span(&item, 1));
+    require(results.size() == 1 && results[0].failure.empty() && results[0].consumedPromptTokens == count,
+            "prefill failed: " + (results.empty() ? std::string("no result") : results[0].failure));
+    offset += count;
+    if (offset == start)
+      require(results[0].firstToken == firstForced, "the prefill did not select the first forced id");
+  }
+}
+
+// One window on state lane 0 (or restoredLane when testing cross-lane restore), which the request leaves free.
 void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Window window, uint64_t id,
                std::span<const uint32_t> pages, std::span<const std::vector<uint32_t>> windowTables,
-               uint32_t vocabulary, const std::string &output, uint32_t captureWidth, bool draft) {
+               uint32_t vocabulary, const std::string &output, uint32_t captureWidth, bool draft,
+               RestoreMode restoreMode, uint32_t restoreBoundary, uint32_t restoreLane) {
   const uint32_t start = window.end - window.rows;
   const std::span<const uint32_t> prompt = tokens.first(start);
   const std::span<const uint32_t> forced = tokens.subspan(start, window.rows + 1);
@@ -200,18 +238,26 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
   WindowLogits logits(window.rows + 1, vocabulary);
   const auto started = std::chrono::steady_clock::now();
   const uint32_t chunk = executor.commandLimits().commandRows;
-  for (uint32_t offset = 0; offset < start;) {
-    const uint32_t count = std::min(chunk, start - offset);
-    BatchPlan plan{.kind = WorkKind::Prefill, .items = {{id, count, offset}}, .decodeStage = DecodeStage::Regular};
-    ModelBatchItem item{id, offset, count, pages, 1};
-    item.windowTables = windowTables;
-    item.inputTokens = prompt.subspan(offset, count);
-    const std::vector<ModelStepResult> results = executor.prefill(plan, std::span(&item, 1));
-    require(results.size() == 1 && results[0].failure.empty() && results[0].consumedPromptTokens == count,
-            "prefill failed: " + (results.empty() ? std::string("no result") : results[0].failure));
-    offset += count;
-    if (offset == start)
-      require(results[0].firstToken == forced[0], "the prefill did not select the first forced id");
+  uint32_t activeLane = 0;
+  if (restoreMode == RestoreMode::Cold) {
+    prefillRange(executor, id, prompt, pages, windowTables, 0, start, start, forced[0]);
+  } else {
+    require(restoreBoundary > 0 && restoreBoundary < start && restoreBoundary % kv::kPageTokens == 0,
+            "--restore-boundary must be a positive multiple of page tokens strictly below window start");
+    const std::array<uint32_t, 1> boundaries{restoreBoundary};
+    executor.setDraftContextPlan(id, planDraftContext(0, start, boundaries));
+    prefillRange(executor, id, prompt, pages, windowTables, 0, restoreBoundary, start, forced[0]);
+    if (restoreMode == RestoreMode::Restore) {
+      std::shared_ptr<const CompositeState> cachedState = executor.snapshot(id);
+      require(static_cast<bool>(cachedState), "snapshot at restore boundary returned null");
+      executor.end(id);
+      activeLane = restoreLane;
+      executor.beginColdRequest(request.modelView(), activeLane);
+      require(!executor.beginRestore(id, restoreBoundary, cachedState, true, {}),
+              "resident state restore unexpectedly returned an async read");
+      executor.setDraftContextPlan(id, planDraftContext(restoreBoundary, start, {}));
+    }
+    prefillRange(executor, id, prompt, pages, windowTables, restoreBoundary, start, start, forced[0]);
   }
   if (captureWidth) {
     require(start <= chunk, "--captures takes a window whose prefill is one command");
@@ -281,6 +327,9 @@ int main(int argc, char **argv) {
       kv::Format format = kv::Format::Int8;
       ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
       model::ModelLoadOptions loadOptions;
+      RestoreMode restoreMode = RestoreMode::Cold;
+      uint32_t restoreBoundary = 0;
+      uint32_t restoreLane = 0;
       for (int index = 5; index < argc; index += 2) {
         const std::string_view option(argv[index]);
         if (index + 1 >= argc)
@@ -290,7 +339,15 @@ int main(int argc, char **argv) {
           windows.push_back(parseWindow(value));
         else if (option == "--captured-rows")
           capturedRows = value;
-        else if (option == "--captures" || option == "--draft") {
+        else if (option == "--restore-mode")
+          restoreMode = parseRestoreMode(value);
+        else if (option == "--restore-boundary")
+          restoreBoundary = static_cast<uint32_t>(parseNumber(value, "--restore-boundary"));
+        else if (option == "--restore-lane") {
+          if (value != "0" && value != "1")
+            throw std::invalid_argument("--restore-lane takes 0 or 1");
+          restoreLane = value == "1" ? 1u : 0u;
+        } else if (option == "--captures" || option == "--draft") {
           if (value != "yes")
             throw std::invalid_argument(std::string(option) + " takes yes");
           (option == "--captures" ? captures : draft) = true;
@@ -386,7 +443,7 @@ int main(int argc, char **argv) {
       model::RuntimeInstrumentation::replaceCapturedRows(executor, replacedRows);
       for (size_t index = 0; index < windows.size(); ++index)
         runWindow(executor, tokens, windows[index], index + 1, pageTable, windowTables, vocabulary, argv[4],
-                  captures ? rowWidth : 0, draft);
+                  captures ? rowWidth : 0, draft, restoreMode, restoreBoundary, restoreLane);
       return 0;
     } catch (const std::exception &error) {
       std::cerr << "teacher-logits: " << error.what() << '\n';
