@@ -715,7 +715,7 @@ class GgufMetadataTests(unittest.TestCase):
     def test_a_family_without_a_released_draft_is_refused_before_downloads(self):
         # Only Hy4-flash starts without a draft (test_gguf_hy4).
         repo = "someone/Flash-Next-GGUF"
-        fake = self.flash_next_repository(repo)
+        fake = self.qwen4exp_repository(repo, FLASH_NEXT)
         unreleased = dataclasses.replace(FLASH_NEXT, draft_repo=None)
         chosen = selection(self.root, repo + ":Q2_0")
         with (

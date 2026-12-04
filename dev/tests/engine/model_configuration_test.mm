@@ -1302,6 +1302,7 @@ void testNextLayerMix(const std::filesystem::path &fixtures) {
     ])"),
           "draft config target_layer_ids names the target's last layer or past it, which no next layer's mix follows",
           "a Qwen4-35B-A3B draft reading its last layer's next mix was accepted");
+}
 
 // A start without --kv-format stores every family's KV in INT8, as 1.7.2
 // does, but Hy4-flash's, in BF16 (QwenHybridLayout::defaultKvFormat): the
