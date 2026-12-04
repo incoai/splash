@@ -207,12 +207,19 @@ def validate_status(status: dict, kv_format: str | None = None) -> None:
     identity = status.get("identity", {})
     kv = kv_identity(identity)
     actual = kv.get("format")
-    require(actual in ("int8", "bf16"), "unknown KV format")
+    quantizations = {
+        "int8": "symmetric_int8",
+        "bf16": "none",
+        "rot8": "rotated_symmetric_int8",
+        "rot-k8v4": "rotated_symmetric_int8_keys_4bit_group32_values",
+        "rot-k5v4": "rotated_symmetric_5bit_group32_keys_4bit_group32_values",
+        "rot4": "rotated_symmetric_4bit_group32",
+    }
+    require(actual in quantizations, "unknown KV format")
     if kv_format is not None:
         require(actual == kv_format, "runtime KV format differs from requested format")
-    quantization, scale_type = (
-        ("symmetric_int8", "float32") if actual == "int8" else ("none", "none")
-    )
+    quantization = quantizations[actual]
+    scale_type = "none" if actual == "bf16" else "float32"
     require(kv.get("quantization") == quantization, "wrong KV quantization")
     require(kv.get("scale_type") == scale_type, "wrong KV scale type")
 
@@ -1827,7 +1834,11 @@ def add_server_arguments(parser):
         "--max-concurrent-requests)",
     )
     parser.add_argument("--max-image-pixels", type=int)
-    parser.add_argument("--kv-format", choices=("int8", "bf16"), default="int8")
+    parser.add_argument(
+        "--kv-format",
+        choices=("int8", "bf16", "rot8", "rot-k8v4", "rot-k5v4", "rot4"),
+        default="int8",
+    )
     parser.add_argument(
         "--cached-states",
         choices=("int8", "exact"),

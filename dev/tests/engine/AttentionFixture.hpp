@@ -380,7 +380,7 @@ private:
 };
 
 // Moves one block of SPLASH_ATTENTION_BLOCK_TOKENS tokens of layer `layer`,
-// every KV head's keys, values and, for INT8, their scales, from place
+// every KV head's keys, values and a quantized format's scales, from place
 // fromPlace of page fromPage of `from` to place toPlace of page toPage of
 // `to`: extents of `layout`, whose values are token-major, so that a head's
 // block is one run of each tensor. As a page whose blocks a spilled request
@@ -392,23 +392,30 @@ inline void moveBlock(kv::Layout layout, uint32_t layer, const HostKvExtents &fr
   if (!layout.valuesTokenMajor)
     throw std::invalid_argument("a block of values in dimension order is not one run");
   constexpr uint32_t tokens = SPLASH_ATTENTION_BLOCK_TOKENS;
-  const uint64_t elementBytes = layout.format == kv::Format::Int8 ? 1 : 2;
   const auto move = [&](uint32_t tensor, uint64_t source, uint64_t target, uint64_t bytes) {
     std::byte *moved = from.slab<std::byte>(layer, tensor, fromPage) + source;
     std::copy_n(moved, bytes, to.slab<std::byte>(layer, tensor, toPage) + target);
     std::for_each_n(moved, bytes, [](std::byte &byte) { byte = ~byte; });
   };
-  for (uint32_t head = 0; head < layout.kvHeads; ++head) {
-    // Token-major values sit where keys do (HostKvExtents::valueElement).
-    for (const uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_VALUES})
-      move(tensor, splash_kv_key_element(head, fromPlace * tokens, 0, layout.headDimension) * elementBytes,
-           splash_kv_key_element(head, toPlace * tokens, 0, layout.headDimension) * elementBytes,
-           uint64_t{tokens} * layout.headDimension * elementBytes);
-    if (layout.format == kv::Format::Int8)
-      for (const uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
-        move(tensor, splash_kv_scale_element(head, fromPlace * tokens) * sizeof(float),
-             splash_kv_scale_element(head, toPlace * tokens) * sizeof(float), tokens * sizeof(float));
-  }
+  // Each tensor's slab is [head][token][bytes a token]: a format's codes,
+  // values token-major as keys (HostKvExtents::valueElement), and scales; a
+  // 4- or 5-bit tensor's head holds its parts one after another, each so
+  // (kv::tokenParts).
+  const std::array<std::array<uint64_t, 3>, 4> parts{
+      kv::tokenParts(kv::keyBits(layout.format), layout.headDimension),
+      std::array<uint64_t, 3>{layout.scaleBytesPerLayerPage() / layout.kvHeads / kv::kPageTokens, 0, 0},
+      kv::tokenParts(kv::valueBits(layout.format), layout.headDimension),
+      std::array<uint64_t, 3>{layout.scaleBytesPerLayerPage() / layout.kvHeads / kv::kPageTokens, 0, 0}};
+  for (uint32_t head = 0; head < layout.kvHeads; ++head)
+    for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
+      uint64_t headBytes = 0;
+      for (const uint64_t part : parts[tensor]) headBytes += part * kv::kPageTokens;
+      for (uint64_t offset = head * headBytes; const uint64_t part : parts[tensor]) {
+        if (part)
+          move(tensor, offset + fromPlace * tokens * part, offset + toPlace * tokens * part, tokens * part);
+        offset += part * kv::kPageTokens;
+      }
+    }
 }
 
 } // namespace splash::test

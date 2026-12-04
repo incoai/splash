@@ -42,7 +42,7 @@ inline void splash_test_staged_store(device const SplashLaneRows *layout, device
                    uint thread_index [[thread_index_in_threadgroup]],                                            \
                    uint simd_lane [[thread_index_in_simdgroup]],                                                 \
                    uint simd_group [[simdgroup_index_in_threadgroup]]) {                                         \
-    SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                                  \
+    SPLASH_STORE_MAXIMA(CacheElement, HeadDim)                                                                   \
     splash_test_staged_store<Heads, HeadDim, CacheElement, ValuesTokenMajor>(                                    \
         layout, keys, values, SPLASH_LANE_BINDING(group.z, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7), \
         params, maxima, group, thread_index, simd_lane, simd_group);                                             \
@@ -58,4 +58,15 @@ TEST_STAGED_KV_STORE(test_staged_kv_store_q8_kv2_d128, 2, 128, int8_t, false)
 TEST_STAGED_KV_STORE(test_staged_kv_store_bf16_kv2_d128, 2, 128, bfloat, false)
 TEST_STAGED_KV_STORE(test_staged_kv_store_q8_kv2_vt, 2, 256, int8_t, true)
 TEST_STAGED_KV_STORE(test_staged_kv_store_bf16_kv2_vt, 2, 256, bfloat, true)
+// The rotated formats', of every layout above.
+#define TEST_STAGED_ROTATED_KV_STORES(Format, CacheElement)                                                     \
+  TEST_STAGED_KV_STORE(test_staged_kv_store_##Format, 4, 256, CacheElement, false)                              \
+  TEST_STAGED_KV_STORE(test_staged_kv_store_##Format##_kv2_g8, 2, 256, CacheElement, false)                     \
+  TEST_STAGED_KV_STORE(test_staged_kv_store_##Format##_kv4_d128, 4, 128, CacheElement, false)                   \
+  TEST_STAGED_KV_STORE(test_staged_kv_store_##Format##_kv2_vt, 2, 256, CacheElement, true)
+TEST_STAGED_ROTATED_KV_STORES(r8, SplashKvR8)
+TEST_STAGED_ROTATED_KV_STORES(r4, SplashKvR4)
+TEST_STAGED_ROTATED_KV_STORES(rk8v4, SplashKvRK8V4)
+TEST_STAGED_ROTATED_KV_STORES(rk5v4, SplashKvRK5V4)
+#undef TEST_STAGED_ROTATED_KV_STORES
 #undef TEST_STAGED_KV_STORE
