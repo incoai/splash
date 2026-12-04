@@ -451,8 +451,95 @@ void latentAttentionTest(MetalBackend &backend, const std::vector<uint32_t> &key
   }
   std::string shape;
   for (uint32_t count : keyCounts) shape += (shape.empty() ? "" : ", ") + std::to_string(count);
-  check(worst < 1e-4, "latent attention, keys per row " + shape + ": each head within 1e-4 of fp64 (" +
-                          scientific(worst) + ")");
+  const double limit = (neuralAccelerator && ops::LatentAttention::valuesFp16Enabled()) ? 6e-4 : 1e-4;
+  check(worst < limit, "latent attention, keys per row " + shape + ": each head within " + scientific(limit) +
+                           " of fp64 (" + scientific(worst) + ")");
+}
+
+// 功能：校验多道合并 Metal 4 NAX 隐注意力（含非零偏移 ring 视图与零键填充行）与逐道串行调用的逐比特一致性。
+// 参数：backend Metal 后端。
+// 返回值：无（若存在差异记入全局 failures）。
+void batchedLatentAttentionTest(MetalBackend &backend) {
+  if (backend.capabilities().appleGpuFamily < 10) return;
+  constexpr uint32_t kLanes = 8, kLaneRows = 8, kRows = kLanes * kLaneRows;
+  std::mt19937 rng(20261204);
+  const auto bf16Vec = [&](size_t n, float scale) {
+    std::vector<uint16_t> out(n);
+    for (uint16_t &v : out) v = bf16(std::normal_distribution<float>(0.0f, scale)(rng));
+    return out;
+  };
+  const std::vector<uint16_t> q = bf16Vec(size_t(kRows) * kHeads * kLatent, 0.5f);
+  const std::vector<uint16_t> step = bf16Vec(size_t(kRows) * kLatent, 1.0f);
+  const std::vector<uint16_t> ringsAll = bf16Vec(size_t(kLanes) * kWindow * kLatent, 1.0f);
+  const std::vector<float> sinks = randoms(rng, kHeads, 1.5f);
+  std::vector<MetalBuffer> pools;
+  std::vector<MetalBuffer> rings;
+  MetalBuffer ringsBuf = upload(backend, ringsAll);
+  for (uint32_t l = 0; l < kLanes; ++l) {
+    rings.push_back(backend.view(ringsBuf, uint64_t{l} * kWindow * kLatent * 2, uint64_t{kWindow} * kLatent * 2));
+    pools.push_back(upload(backend, bf16Vec(size_t(kCompressedPool) * kLatent, 1.0f)));
+  }
+  std::vector<uint32_t> indices(size_t(kRows) * kKeyStride, 0xFFFFFFFFu), counts(kRows, 0);
+  for (uint32_t l = 0; l < kLanes; ++l) {
+    for (uint32_t r = 0; r < kLaneRows; ++r) {
+      const uint32_t row = l * kLaneRows + r;
+      const uint32_t count = (r == kLaneRows - 1 && (l & 1)) ? 0u : (r == 0 ? 1u : (l * 73u + r * 57u) % kKeyStride + 1u);
+      counts[row] = count;
+      for (uint32_t k = 0; k < count; ++k) {
+        if (k < kWindow) {
+          const uint32_t slot = (k < kWindow - 4) ? k : (kWindow + (k % kLaneRows));
+          indices[size_t(row) * kKeyStride + k] = slot | LATENT_ATTENTION_WINDOW_KEY;
+        } else {
+          indices[size_t(row) * kKeyStride + k] = (l * 197u + k * 3u) % kCompressedPool;
+        }
+      }
+    }
+  }
+  const float scale = 1.0f / std::sqrt(float(kLatent));
+  MetalBuffer qBuf = upload(backend, q), stepBuf = upload(backend, step), idxBuf = upload(backend, indices),
+              cntBuf = upload(backend, counts), sinkBuf = upload(backend, sinks);
+  MetalBuffer scoresSerial = scratch(backend, uint64_t{kRows} * kHeads * kKeyStride * 4),
+              scoresBatch = scratch(backend, uint64_t{kRows} * kHeads * kKeyStride * 4);
+  MetalBuffer outSerial = scratch(backend, uint64_t{kRows} * kHeads * kLatent * 4),
+              outBatch = scratch(backend, uint64_t{kRows} * kHeads * kLatent * 4);
+  MetalBuffer parts = scratch(backend, ops::LatentAttention::partBytes(kHeads, kLaneRows));
+  for (int fp16Mode : {0, 1}) {
+    setenv("SPLASH_DS41_LATENT_VALUES_FP16", fp16Mode ? "1" : "0", 1);
+    CommandGraph gSerial;
+    for (uint32_t l = 0; l < kLanes; ++l) {
+      const uint64_t rowOff = uint64_t{l} * kLaneRows;
+      ops::LatentAttention::add(
+          gSerial, backend.view(qBuf, rowOff * kHeads * kLatent * 2, uint64_t{kLaneRows} * kHeads * kLatent * 2),
+          {backend.view(stepBuf, rowOff * kLatent * 2, uint64_t{kLaneRows} * kLatent * 2), rings[l], kWindow},
+          {pools[l], {}, {}},
+          backend.view(idxBuf, rowOff * kKeyStride * 4, uint64_t{kLaneRows} * kKeyStride * 4),
+          backend.view(cntBuf, rowOff * 4, uint64_t{kLaneRows} * 4), sinkBuf,
+          backend.view(scoresSerial, rowOff * kHeads * kKeyStride * 4, uint64_t{kLaneRows} * kHeads * kKeyStride * 4),
+          parts, backend.view(outSerial, rowOff * kHeads * kLatent * 4, uint64_t{kLaneRows} * kHeads * kLatent * 4),
+          kHeads, kKeyStride, scale, kLaneRows, true);
+    }
+    run(backend, gSerial);
+    CommandGraph gBatch;
+    ops::LatentAttention::addBatched(
+        gBatch, qBuf,
+        {.step = stepBuf,
+         .rings = rings,
+         .compressed = pools,
+         .ringSlots = kWindow,
+         .laneRows = kLaneRows,
+         .paged = false,
+         .kv = {}},
+        idxBuf, cntBuf, sinkBuf, scoresBatch, outBatch, kHeads, kKeyStride, scale);
+    run(backend, gBatch);
+    const std::vector<float> a = download<float>(outSerial, size_t(kRows) * kHeads * kLatent);
+    const std::vector<float> b = download<float>(outBatch, size_t(kRows) * kHeads * kLatent);
+    uint64_t diffs = 0;
+    for (size_t i = 0; i < a.size(); ++i)
+      if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) ++diffs;
+    check(diffs == 0, std::string("batched 8-lane NAX latent attention (fp16=") + (fp16Mode ? "1" : "0") +
+                          "): bit-exact against 8 serial calls (" + std::to_string(diffs) + " diffs)");
+  }
+  unsetenv("SPLASH_DS41_LATENT_VALUES_FP16");
 }
 
 // DeepSeek-V4.1-Flash's rotary frequencies of 32 pairs: those of theta 10000
@@ -1953,6 +2040,86 @@ void bench(MetalBackend &backend) {
       std::cout << "decode latent_attention 640k rows=" << rows << ": scalar=" << scalarUs
                 << " us, nax=" << naxUs << " us (" << (scalarUs / naxUs) << "x)\n";
     }
+    // 单遍 FP16 值加权（K=32 与 K=64）vs 双 BF16 残差值加权及 8 道合并 vs 8×8 串行对照。
+    for (uint32_t rows : {8u, 64u, 1024u, 2048u}) {
+      MetalBuffer q = bf16Buffer(size_t(rows) * kHeads * kLatent), window = bf16Buffer(size_t(kWindow) * kLatent),
+                  compressed = bf16Buffer(size_t(kCompressedPool) * kLatent), sinks = floatBuffer(kHeads, 1.0f);
+      std::vector<uint32_t> indices(size_t(rows) * kKeyStride), counts(rows, kKeyStride);
+      for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t k = 0; k < kKeyStride; ++k)
+          indices[size_t(r) * kKeyStride + k] = k < kWindow ? (k | LATENT_ATTENTION_WINDOW_KEY) : (k * 3u) % kCompressedPool;
+      MetalBuffer indexBuffer = upload(backend, indices), countBuffer = upload(backend, counts),
+                  scores = scratch(backend, uint64_t{rows} * kHeads * kKeyStride * 4),
+                  out = scratch(backend, uint64_t{rows} * kHeads * kLatent * 4);
+      const LatentAttentionParams params{rows, kHeads, kKeyStride, 1.0f / std::sqrt(512.0f), 1, 0, {}};
+      const double scoresUs = microseconds(backend, [&](CommandGraph &g) {
+        g.add("latent_attention_scores_nax", {q, window, compressed, indexBuffer, countBuffer, scores, window}, params,
+              {rows, (kKeyStride + LATENT_ATTENTION_NAX_SCORE_KEYS - 1) / LATENT_ATTENTION_NAX_SCORE_KEYS, 1},
+              {LATENT_ATTENTION_NAX_SCORE_THREADS, 1, 1});
+      });
+      const double softmaxUs = microseconds(backend, [&](CommandGraph &g) {
+        g.add("latent_attention_softmax", {scores, countBuffer, sinks}, params, {rows, kHeads, 1}, {32, 1, 1});
+      });
+      const double softmaxF16Us = microseconds(backend, [&](CommandGraph &g) {
+        g.add("latent_attention_softmax_f16", {scores, countBuffer, sinks}, params, {rows, kHeads, 1}, {32, 1, 1});
+      });
+      const double valBf16Us = microseconds(backend, [&](CommandGraph &g) {
+        g.add("latent_attention_values_nax", {scores, window, compressed, indexBuffer, countBuffer, out, window}, params,
+              {rows, LATENT_ATTENTION_DIM / LATENT_ATTENTION_NAX_VALUE_DIM, 1},
+              {LATENT_ATTENTION_NAX_VALUE_THREADS, 1, 1});
+      });
+      const double valF16K64Us = microseconds(backend, [&](CommandGraph &g) {
+        g.add("latent_attention_values_nax_f16", {scores, window, compressed, indexBuffer, countBuffer, out, window},
+              params, {rows, LATENT_ATTENTION_DIM / LATENT_ATTENTION_NAX_VALUE_DIM, 1},
+              {LATENT_ATTENTION_NAX_VALUE_THREADS, 1, 1});
+      });
+      std::cout << "nax_breakdown 640k rows=" << rows << ": scores=" << scoresUs << " us, softmax_f32=" << softmaxUs
+                << " us, softmax_f16=" << softmaxF16Us << " us, val_bf16=" << valBf16Us
+                << " us, val_f16_k64=" << valF16K64Us << " us (" << (valBf16Us / valF16K64Us) << "x)\n";
+    }
+    // 8 道 × 8 行串行 vs 单次合并 64 行 NAX 对照（FP16 值加权）。
+    {
+      constexpr uint32_t kLanes = 8, kLaneRows = 8, kRows = kLanes * kLaneRows;
+      MetalBuffer q = bf16Buffer(size_t(kRows) * kHeads * kLatent), step = bf16Buffer(size_t(kRows) * kLatent),
+                  ringsAll = bf16Buffer(size_t(kLanes) * kWindow * kLatent), sinks = floatBuffer(kHeads, 1.0f);
+      std::vector<MetalBuffer> rings, pools;
+      for (uint32_t l = 0; l < kLanes; ++l) {
+        rings.push_back(backend.view(ringsAll, uint64_t{l} * kWindow * kLatent * 2, uint64_t{kWindow} * kLatent * 2));
+        pools.push_back(bf16Buffer(size_t(kCompressedPool) * kLatent));
+      }
+      std::vector<uint32_t> indices(size_t(kRows) * kKeyStride), counts(kRows, kKeyStride);
+      for (uint32_t r = 0; r < kRows; ++r)
+        for (uint32_t k = 0; k < kKeyStride; ++k)
+          indices[size_t(r) * kKeyStride + k] = k < kWindow ? (k | LATENT_ATTENTION_WINDOW_KEY) : (k * 3u) % kCompressedPool;
+      MetalBuffer idxBuf = upload(backend, indices), cntBuf = upload(backend, counts),
+                  scores = scratch(backend, uint64_t{kRows} * kHeads * kKeyStride * 4),
+                  out = scratch(backend, uint64_t{kRows} * kHeads * kLatent * 4),
+                  parts = scratch(backend, ops::LatentAttention::partBytes(kHeads, kLaneRows));
+      const float scale = 1.0f / std::sqrt(512.0f);
+      const double serialUs = microseconds(backend, [&](CommandGraph &g) {
+        for (uint32_t l = 0; l < kLanes; ++l) {
+          const uint64_t off = uint64_t{l} * kLaneRows;
+          ops::LatentAttention::add(
+              g, backend.view(q, off * kHeads * kLatent * 2, uint64_t{kLaneRows} * kHeads * kLatent * 2),
+              {backend.view(step, off * kLatent * 2, uint64_t{kLaneRows} * kLatent * 2), rings[l], kWindow},
+              {pools[l], {}, {}}, backend.view(idxBuf, off * kKeyStride * 4, uint64_t{kLaneRows} * kKeyStride * 4),
+              backend.view(cntBuf, off * 4, uint64_t{kLaneRows} * 4), sinks,
+              backend.view(scores, off * kHeads * kKeyStride * 4, uint64_t{kLaneRows} * kHeads * kKeyStride * 4), parts,
+              backend.view(out, off * kHeads * kLatent * 4, uint64_t{kLaneRows} * kHeads * kLatent * 4), kHeads,
+              kKeyStride, scale, kLaneRows, true);
+        }
+      });
+      const double batchedUs = microseconds(backend, [&](CommandGraph &g) {
+        ops::LatentAttention::addBatched(
+            g, q,
+            {.step = step, .rings = rings, .compressed = pools, .ringSlots = kWindow, .laneRows = kLaneRows,
+             .paged = false, .kv = {}},
+            idxBuf, cntBuf, sinks, scores, out, kHeads, kKeyStride, scale);
+      });
+      std::cout << "decode 8x8 latent_attention 640k: 8x_serial=" << serialUs << " us, batched_64=" << batchedUs
+                << " us (" << (serialUs / batchedUs) << "x, save=" << (serialUs - batchedUs) * 40.0 / 1000.0
+                << " ms/40L)\n";
+    }
   }
 }
 
@@ -1981,7 +2148,12 @@ int main(int argc, const char *argv[]) {
       const std::vector<uint32_t> prefillCounts{1, 2, 7, 8, 9, 31, 32, 33, 63, 64, 65, 127, 128, 129, 200, 255, 256,
                                                 257, 300, 511, 512, 513, 600, kKeyStride};
       latentAttentionTest(backend, prefillCounts, false);
+      setenv("SPLASH_DS41_LATENT_VALUES_FP16", "0", 1);
       latentAttentionTest(backend, prefillCounts, true);
+      setenv("SPLASH_DS41_LATENT_VALUES_FP16", "1", 1);
+      latentAttentionTest(backend, prefillCounts, true);
+      unsetenv("SPLASH_DS41_LATENT_VALUES_FP16");
+      batchedLatentAttentionTest(backend);
       keyListTest(backend);
       streamInitTest(backend);
       streamMeanTest(backend);

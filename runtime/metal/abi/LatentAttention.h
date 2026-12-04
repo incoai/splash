@@ -39,13 +39,15 @@
 #define LATENT_ATTENTION_MMA_VALUES 64u
 // Metal 4 NAX 大瓦片隐注意力分块常量：
 // - scores_nax：64 头 × 64 键 × 128 隐维步进，128 线程（4 simdgroups），16 KiB 共享内存（4 轮完成 512 维）；
-// - values_nax：64 头 × 128 输出维 × 32 键步进，256 线程（8 simdgroups），16 KiB 共享内存，双 BF16 残差保持 < 1e-4 精度。
+// - values_nax：64 头 × 128 输出维 × 32 键步进，256 线程（8 simdgroups），16 KiB 共享内存，双 BF16 残差保持 < 1e-4 精度；
+// - values_nax_f16：单遍 FP16 权重×值加权（10 位尾数，高于后置 FP8 E4M3 量化 7 个保护位），支持 32/64 键步进。
 #define LATENT_ATTENTION_NAX_HEADS 64u
 #define LATENT_ATTENTION_NAX_SCORE_KEYS 64u
 #define LATENT_ATTENTION_NAX_SCORE_K 128u
 #define LATENT_ATTENTION_NAX_SCORE_THREADS 128u
 #define LATENT_ATTENTION_NAX_VALUE_DIM 128u
 #define LATENT_ATTENTION_NAX_VALUE_KEYS 32u
+#define LATENT_ATTENTION_NAX_VALUE_F16_KEYS 64u
 #define LATENT_ATTENTION_NAX_VALUE_THREADS 256u
 // The most parts a values pass splits a row's keys into, so that a decode's
 // few rows fill the GPU: each part's sums apart, then added in part order
@@ -73,6 +75,17 @@ struct LatentAttentionParams {
 
 static_assert(sizeof(LatentAttentionParams) == 32,
               "latent attention parameters are 32 bytes on both sides");
+
+// 多道合并解码 Metal 4 NAX 隐注意力参数：将所有活跃道的 q/indices/counts/scores/out 合并单次派发，
+// 通过地址表 lane_addrs[0..lanes-1] 与 lane_addrs[lanes..2*lanes-1] 按 lane = row / lane_rows 索引各道窗口环与页表/压缩池。
+struct LatentAttentionBatchedParams {
+  LatentAttentionParams base;
+  uint32_t lane_rows;
+  uint32_t lanes;
+};
+
+static_assert(sizeof(LatentAttentionBatchedParams) == 40,
+              "batched latent attention parameters are 40 bytes on both sides");
 
 // A step's key lists (latent_attention_keys): each row's window, the
 // `window` positions that end at its own, then its selected groups, the

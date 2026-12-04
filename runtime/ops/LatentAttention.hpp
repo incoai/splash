@@ -53,6 +53,32 @@ struct LatentAttention final {
                   metal::MetalBuffer sinks, metal::MetalBuffer scores, metal::MetalBuffer parts,
                   metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows,
                   bool neuralAccelerator = false);
+  // 多道合并解码 Metal 4 NAX 隐注意力输入：各道步内隐向量按 [lane * laneRows][512] 连续存放，
+  // rings 与 compressed（分页页表或压缩池）按道号数组传入地址表，单次派发覆盖全部活跃道。
+  struct BatchedLanes final {
+    metal::MetalBuffer step;
+    std::span<const metal::MetalBuffer> rings;
+    std::span<const metal::MetalBuffer> compressed;
+    uint32_t ringSlots = 0;
+    uint32_t laneRows = 0;
+    bool paged = false;
+    SplashKvLayer kv{};
+  };
+  // 功能：将多道解码步的隐注意力合并为单次 Metal 4 NAX 分数/Softmax/值加权派发，消除串行小网格调度与核闲置。
+  // 参数：graph 计算图；q 全道查询；lanes 多道窗口环与压缩键描述；indices/counts/sinks/scores/out 全道缓冲；heads/keyStride/scale 形状与缩放。
+  // 返回值：无。
+  static void addBatched(metal::CommandGraph &graph, metal::MetalBuffer q, const BatchedLanes &lanes,
+                         metal::MetalBuffer indices, metal::MetalBuffer counts, metal::MetalBuffer sinks,
+                         metal::MetalBuffer scores, metal::MetalBuffer out, uint32_t heads, uint32_t keyStride,
+                         float scale);
+  // 功能：查询是否启用 Metal 4 NAX 单遍 FP16 值加权路径（默认开启，设 SPLASH_DS41_LATENT_VALUES_FP16=0/off/false 可退回双 BF16 残差）。
+  // 参数：无。
+  // 返回值：启用返回 true，显式关闭返回 false。
+  [[nodiscard]] static bool valuesFp16Enabled() noexcept;
+  // 功能：查询是否允许使用 Metal 4 NAX 隐注意力路径（未设置 SPLASH_DS41_LATENT_MMA=1 强制回退时为 true）。
+  // 参数：无。
+  // 返回值：允许使用 NAX 路径返回 true，否则返回 false。
+  [[nodiscard]] static bool naxEnabled() noexcept;
   // A step's key lists for add: indices (uint32 [rows][keyStride]) and
   // counts (uint32 [rows]) of each row's `window` window keys that end at
   // positions[row] (uint32 [rows]), as slots of a pool of `ring` latents

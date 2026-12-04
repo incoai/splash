@@ -80,6 +80,26 @@ bool deepSeek41ZeroCopyOutAEnabled() noexcept {
   return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
 }
 
+// 功能：检查多序列/多道步是否外提索引器查询投影、旋转与权重投影为整批单次派发（默认开启，设 SPLASH_DS41_HOIST_INDEXER=0 可回退逐道派发）。
+// 参数：无。
+// 返回值：启用返回 true，关闭返回 false。
+bool deepSeek41HoistIndexerEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_HOIST_INDEXER");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
+}
+
+// 功能：检查多道解码步是否合并隐注意力为单次 Metal 4 NAX 派发（默认开启，设 SPLASH_DS41_BATCH_DECODE_ATTN=0 可回退逐道派发）。
+// 参数：无。
+// 返回值：启用返回 true，关闭返回 false。
+bool deepSeek41BatchDecodeAttnEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_BATCH_DECODE_ATTN");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
+}
+
 // 单分块的 CED 解码层执行裁剪计划（第 20..39 层）。
 struct CedPlan final {
   bool skipDecoder = false;  // true 表示本分块在第 20 层完成全局压缩 KV 写入后完全跳过第 20..39 层
@@ -536,15 +556,15 @@ void DeepSeek41Target::addSourceGroups(metal::CommandGraph &graph, const Scratch
 // layer `index`: each row's top groups of its KV source, among the
 // candidate blocks after the candidate layer, into s.selected; in pieces of
 // rows whose scores of every group fit the scratch.
-// 功能：执行单层索引器打分、候选块筛选与 top-K 压缩组选择（支持 CED 子视图行缓冲，以及后续层候选块直算 NAX 快速路径）。
+// 功能：执行单层索引器打分、候选块筛选与 top-K 压缩组选择（支持 CED 子视图行缓冲、外提整批查询/权重投影，以及后续层候选块直算 NAX 快速路径）。
 // 参数：graph 计算图；s 临时缓冲；index 层号；sequence 序列信息；begin/first/count 块与行范围；
-//      normalized/positionsAll/selectedAll/keptAll 当前行段视图；kvLayers KV 页层信息。
+//      normalized/positionsAll/selectedAll/keptAll 当前行段视图；kvLayers KV 页层信息；hoisted 是否已提前完成整批索引查询与权重投影。
 // 返回值：无。
 void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, uint32_t index, const Rows &sequence,
                                   uint32_t begin, uint32_t first, uint32_t count,
                                   const metal::MetalBuffer &normalized, const metal::MetalBuffer &positionsAll,
                                   const metal::MetalBuffer &selectedAll, const metal::MetalBuffer &keptAll,
-                                  std::span<const SplashKvLayer> kvLayers) const {
+                                  std::span<const SplashKvLayer> kvLayers, bool hoisted) const {
   const DeepSeek41IndexerWeights &indexer = *weights_.layers[index].indexer;
   const uint32_t source = sourceOf(index), ratio = ratioOf(source), pairs = weights_.layout.rotaryPairs;
   const uint32_t groups = (sequence.committed + sequence.rows) / ratio;
@@ -559,30 +579,38 @@ void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, 
   const uint32_t scoreGroups = useKept ? keptGroups : groups;
   const uint32_t piece = ops::LatentIndex::pieceRows(scoreGroups, count);
   const float scale = 1.0F / std::sqrt(float(dim)) / std::sqrt(float(heads));
+  const uint32_t indexWidth = heads * dim;
   for (uint32_t at = 0; at < count; at += piece) {
     const uint32_t m = std::min(piece, count - at), row = first + at;
     const metal::MetalBuffer positions = rowsOf<uint32_t>(positionsAll, row, m, 1);
-    addFloatProjection(graph, rowsOf<uint16_t>(s.qr, row - begin, m, d_.queryRank), indexer.query, s.indexQueries, m,
-                       operators_.linear());
-    ops::LatentRotation::add(graph, s.indexQueries, true, weights_.layers[index].queryNorm.buffer, frequencies_[1],
-                             positions, s.indexRotated,
-                             {heads, dim, pairs, false, ops::LatentRounding::Fp4Pow2Scale, false, 0.0F}, m);
-    // 索引器头权重投影：按行数与硬件能力自动在 NAX 浮点瓦片与 Simdgroup 间切换。
-    const ops::QuantizedSegment &weightSeg = indexer.weights.blocks().segments.front();
-    ops::addGgufFloat(graph, rowsOf<uint16_t>(normalized, row, m, weights_.layout.hiddenSize), weightSeg,
-                      s.indexWeights, m, heads, 0, ops::FloatOutput::Float32,
-                      operators_.linear().ggufFloatTile(m, heads, weightSeg.formatId));
+    metal::MetalBuffer rotated = s.indexRotated;
+    metal::MetalBuffer idxWeights = s.indexWeights;
+    if (hoisted) {
+      rotated = rowsOf<uint16_t>(s.indexRotated, row - begin, m, indexWidth);
+      idxWeights = rowsOf<float>(s.indexWeights, row - begin, m, heads);
+    } else {
+      addFloatProjection(graph, rowsOf<uint16_t>(s.qr, row - begin, m, d_.queryRank), indexer.query, s.indexQueries, m,
+                         operators_.linear());
+      ops::LatentRotation::add(graph, s.indexQueries, true, weights_.layers[index].queryNorm.buffer, frequencies_[1],
+                               positions, s.indexRotated,
+                               {heads, dim, pairs, false, ops::LatentRounding::Fp4Pow2Scale, false, 0.0F}, m);
+      // 索引器头权重投影：按行数与硬件能力自动在 NAX 浮点瓦片与 Simdgroup 间切换。
+      const ops::QuantizedSegment &weightSeg = indexer.weights.blocks().segments.front();
+      ops::addGgufFloat(graph, rowsOf<uint16_t>(normalized, row, m, weights_.layout.hiddenSize), weightSeg,
+                        s.indexWeights, m, heads, 0, ops::FloatOutput::Float32,
+                        operators_.linear().ggufFloatTile(m, heads, weightSeg.formatId));
+    }
     const metal::MetalBuffer kept = rowsOf<uint32_t>(keptAll, row, m, keptStride);
     const metal::MetalBuffer selected = rowsOf<uint32_t>(selectedAll, row, m, topK);
     if (useKept) {
-      ops::LatentIndex::addScoresKept(graph, s.indexRotated, s.indexWeights, {sequence.pageTable, kvLayers[source]},
+      ops::LatentIndex::addScoresKept(graph, rotated, idxWeights, {sequence.pageTable, kvLayers[source]},
                                       positions, kept, s.indexScores, heads, groups, keptStride, block, keptGroups,
                                       ratio, scale, m);
       ops::LatentIndex::addSelect(graph, s.indexScores, selected, keptGroups, topK, keptGroups, topK, m);
       ops::LatentIndex::addRemapKept(graph, selected, kept, topK, topK, keptStride, block, m);
       continue;
     }
-    ops::LatentIndex::addScores(graph, s.indexRotated, s.indexWeights, {sequence.pageTable, kvLayers[source]},
+    ops::LatentIndex::addScores(graph, rotated, idxWeights, {sequence.pageTable, kvLayers[source]},
                                 positions, s.indexScores, heads, groups, groups, ratio, scale, m,
                                 operators_.calibration().floatTile.neuralAccelerator);
     if (index == d_.candidateLayer) {
@@ -650,6 +678,41 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
     project(graph, s.qr, layer.queryB, s.q, n, linear, decode);
     ops::LatentRotation::add(graph, s.q, false, layer.queryNorm.buffer, freqs, positions, s.qRotated,
                              {heads, kLatent, pairs, false, ops::LatentRounding::None, false, 0.0F}, n);
+    // 多序列/多道步下，将与序列页表无关的索引器查询投影、旋转与权重投影外提为整批单次派发（8 道 64 行即可走 NAX，省 7 次权重重读）。
+    bool hoistedIndexer = false;
+    if (layer.indexer && sequences.size() > 1 && deepSeek41HoistIndexerEnabled()) {
+      for (const Rows &sequence : sequences) {
+        const uint32_t first = std::max(sequence.rowBegin, begin);
+        const uint32_t end = std::min(sequence.rowBegin + sequence.rows, begin + n);
+        if (first < end && compressed && (sequence.committed + sequence.rows) / ratioOf(source) > 0) {
+          hoistedIndexer = true;
+          break;
+        }
+      }
+    }
+    if (hoistedIndexer) {
+      const DeepSeek41IndexerWeights &indexer = *layer.indexer;
+      const uint32_t idxHeads = d_.indexerHeads, idxDim = d_.indexerHeadDimension;
+      addFloatProjection(graph, s.qr, indexer.query, s.indexQueries, n, operators_.linear());
+      ops::LatentRotation::add(graph, s.indexQueries, true, layer.queryNorm.buffer, frequencies_[1], positions,
+                               s.indexRotated,
+                               {idxHeads, idxDim, pairs, false, ops::LatentRounding::Fp4Pow2Scale, false, 0.0F}, n);
+      const ops::QuantizedSegment &weightSeg = indexer.weights.blocks().segments.front();
+      ops::addGgufFloat(graph, decode ? normalized : fromRow(normalized, begin, hidden, 2), weightSeg, s.indexWeights,
+                        n, idxHeads, 0, ops::FloatOutput::Float32,
+                        operators_.linear().ggufFloatTile(n, idxHeads, weightSeg.formatId));
+    }
+    // 多道解码步下若各道行步幅一致且支持 Metal 4 NAX，将 8 次串行隐注意力合并为单次全道 NAX 派发，消除 GPU 核闲置。
+    bool batchDecodeAttn =
+        decode && sequences.size() > 1 && sequences.size() <= kLanes && begin == 0 && n == rows &&
+        operators_.calibration().floatTile.neuralAccelerator && heads == LATENT_ATTENTION_NAX_HEADS &&
+        ops::LatentAttention::naxEnabled() && deepSeek41BatchDecodeAttnEnabled();
+    const uint32_t laneStride = batchDecodeAttn ? sequences.front().rows : 0;
+    if (batchDecodeAttn) {
+      if (!laneStride || sequences.size() * laneStride != rows) batchDecodeAttn = false;
+      for (uint32_t i = 0; batchDecodeAttn && i < sequences.size(); ++i)
+        if (sequences[i].rowBegin != i * laneStride || sequences[i].rows != laneStride) batchDecodeAttn = false;
+    }
     for (const Rows &sequence : sequences) {
       const uint32_t first = std::max(sequence.rowBegin, begin);
       const uint32_t end = std::min(sequence.rowBegin + sequence.rows, begin + n);
@@ -660,7 +723,7 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
       const uint32_t groups = compressed ? (sequence.committed + sequence.rows) / ratioOf(source) : 0;
       if (layer.indexer && groups)
         addIndexer(graph, s, index, sequence, begin, first, count, normalized, positionsAll, selectedAll, keptAll,
-                   kvLayers);
+                   kvLayers, hoistedIndexer);
       const uint32_t selectedStride = groups ? topK : 0;
       const metal::MetalBuffer keyIndices = rowsOf<uint32_t>(s.keyIndices, at, count, keyStride);
       const metal::MetalBuffer keyCounts = rowsOf<uint32_t>(s.keyCounts, at, count, 1);
@@ -671,13 +734,37 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
           {window, window, sequence.committed, groups ? ratioOf(source) : 0, sequence.verifyRows, sequence.lane,
            sequence.windowFloor},
           selectedStride, keyStride, count);
-      ops::LatentAttention::add(
-          graph, rowsOf<uint16_t>(s.qRotated, at, count, width),
-          {rowsOf<uint16_t>(latents, sequence.rowBegin, sequence.rows, kLatent), ring(sequence.stateIn, index), window},
-          {{}, sequence.pageTable, kvLayers[source]}, keyIndices, keyCounts, layer.sinks,
-          rowsOf<float>(s.scores, at, count, heads * keyStride), s.parts,
-          rowsOf<float>(s.out, at, count, heads * kLatent), heads, keyStride, scale, count,
-          operators_.calibration().floatTile.neuralAccelerator);
+      if (!batchDecodeAttn) {
+        ops::LatentAttention::add(
+            graph, rowsOf<uint16_t>(s.qRotated, at, count, width),
+            {rowsOf<uint16_t>(latents, sequence.rowBegin, sequence.rows, kLatent), ring(sequence.stateIn, index),
+             window},
+            {{}, sequence.pageTable, kvLayers[source]}, keyIndices, keyCounts, layer.sinks,
+            rowsOf<float>(s.scores, at, count, heads * keyStride), s.parts,
+            rowsOf<float>(s.out, at, count, heads * kLatent), heads, keyStride, scale, count,
+            operators_.calibration().floatTile.neuralAccelerator);
+      }
+    }
+    if (batchDecodeAttn) {
+      std::array<metal::MetalBuffer, kLanes> laneRings;
+      std::array<metal::MetalBuffer, kLanes> lanePages;
+      const auto laneCount = static_cast<uint32_t>(sequences.size());
+      for (uint32_t i = 0; i < laneCount; ++i) {
+        laneRings[i] = ring(sequences[i].stateIn, index);
+        lanePages[i] = sequences[i].pageTable;
+      }
+      ops::LatentAttention::addBatched(
+          graph, rowsOf<uint16_t>(s.qRotated, 0, rows, width),
+          {.step = rowsOf<uint16_t>(latents, 0, rows, kLatent),
+           .rings = std::span(laneRings).first(laneCount),
+           .compressed = std::span(lanePages).first(laneCount),
+           .ringSlots = window,
+           .laneRows = laneStride,
+           .paged = true,
+           .kv = kvLayers[source]},
+          rowsOf<uint32_t>(s.keyIndices, 0, rows, keyStride), rowsOf<uint32_t>(s.keyCounts, 0, rows, 1), layer.sinks,
+          rowsOf<float>(s.scores, 0, rows, heads * keyStride), rowsOf<float>(s.out, 0, rows, heads * kLatent), heads,
+          keyStride, scale);
     }
     const uint32_t groupStride = decode ? s.rows : kLayerTile;
     const bool zeroCopyOutA =

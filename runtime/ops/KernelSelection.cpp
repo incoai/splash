@@ -243,6 +243,16 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
   return config;
 }
 
+// 功能：检查 Apple10+ Ultra（cores > 40）在 R64 宽输出解码（queryB/logits 等）下是否改走 staged 瓦片（默认开启，设 SPLASH_DS41_ULTRA_WIDE_STAGED=0 回退 matrix）。
+// 参数：无。
+// 返回值：启用返回 true，显式关闭返回 false。
+bool deepSeek41UltraWideStagedEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_ULTRA_WIDE_STAGED");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "false" && value != "off" && value != "FALSE" && value != "OFF";
+}
+
 // A dense GGUF projection's configuration in bf16 activations. A plan of
 // more rows than `step`'s decode tiles hold (decodeTileRows) runs the
 // prefill tile unsplit. On the decode tiles, a plan runs the column tile at up
@@ -269,10 +279,16 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
     return {.tile = LinearTile::GgufColumn,
             .splits = columnSplits(p.columnSplits, n, k, unit.weightBits16, cores),
             .oneGateUpPass = gateUp};
+  // Apple10+ Ultra（cores > 40）在 R64（49..64 行）宽输出解码（>= 4*cores 个 64 列瓦片，如 queryB 32768 与 logits 129280）时，
+  // matrix _m64 寄存器压力偏高且滞留率下降；M5 Ultra 实测 staged S1 在 queryB 快 2.11x（0.1216 -> 0.0575 ms）、logits 快 18.4%（1.1657 -> 0.9510 ms）。
+  const bool ultraWideR64 =
+      step == StepKind::Decode && calibration.floatTile.neuralAccelerator && cores > 40u && w.rows > 48u &&
+      w.rows <= kMaximumDecodeTileRows && uint64_t{n / GGUF_TILE_COLUMNS} >= uint64_t{4u} * cores && !gateUp &&
+      deepSeek41UltraWideStagedEnabled();
   // A unit the int8 decode tiles take (rotated PQ2_0) keeps the staged and
   // register tiles, which host those tiles, in either activations: the matrix
   // tile runs bf16 activations alone, unmeasured against them.
-  if (p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes)
+  if (p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes && !ultraWideR64)
     return {.tile = LinearTile::GgufMatrix,
             .splits = matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond)};
   return stagedProjection(calibration, step, w, unit, pairTensors);

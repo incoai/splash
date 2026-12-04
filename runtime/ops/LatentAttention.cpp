@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -17,16 +18,24 @@ namespace {
 // 参数：无。
 // 返回值：强制回退返回 true，默认走 Metal 4 NAX 大瓦片核返回 false。
 bool latentLegacyMmaEnabled() noexcept {
-  static const bool enabled = [] {
-    const char *env = std::getenv("SPLASH_DS41_LATENT_MMA");
-    if (!env || !env[0]) return false;
-    const std::string_view value(env);
-    return value == "1" || value == "true" || value == "on" || value == "TRUE" || value == "ON";
-  }();
-  return enabled;
+  const char *env = std::getenv("SPLASH_DS41_LATENT_MMA");
+  if (!env || !env[0]) return false;
+  const std::string_view value(env);
+  return value == "1" || value == "true" || value == "on" || value == "TRUE" || value == "ON";
 }
 
 } // namespace
+
+bool LatentAttention::valuesFp16Enabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_LATENT_VALUES_FP16");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "false" && value != "off" && value != "FALSE" && value != "OFF";
+}
+
+bool LatentAttention::naxEnabled() noexcept {
+  return !latentLegacyMmaEnabled();
+}
 
 uint32_t LatentAttention::splits(uint32_t rows) noexcept {
   // A decode row's 8 head blocks in 16 parts take 128 threadgroups.
@@ -114,18 +123,29 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, cons
   const metal::MetalBuffer ring = window.ringSlots ? window.ring : window.step;
   const metal::MetalBuffer keys = paged ? compressed.pageTable : compressed.pool;
   // 在支持 Metal 4 NAX 的芯片（Apple10+ M5/M6）且头数为 64 时，全行数（含单路 1–16 行长上下文解码）统一走
-  // Metal 4 NAX 大瓦片隐注意力（64x64x128 Q@K^T + softmax + 64x128x32 双 BF16 P@V）；
+  // Metal 4 NAX 大瓦片隐注意力（64x64x128 Q@K^T + softmax + 单遍 FP16 或双 BF16 残差 P@V）；
   // 在 Apple8/9、头数非 64 或显式设置 SPLASH_DS41_LATENT_MMA=1 时回退至原有 sgmatrix/标量路径。
   if (neuralAccelerator && heads == LATENT_ATTENTION_NAX_HEADS && !latentLegacyMmaEnabled()) {
+    const bool useFp16Values = valuesFp16Enabled();
     graph.add(paged ? "latent_attention_scores_nax_paged" : "latent_attention_scores_nax",
               {std::move(q), window.step, keys, indices, counts, scores, ring}, params,
               {rows, (keyStride + LATENT_ATTENTION_NAX_SCORE_KEYS - 1) / LATENT_ATTENTION_NAX_SCORE_KEYS, 1},
               {LATENT_ATTENTION_NAX_SCORE_THREADS, 1, 1});
-    graph.add("latent_attention_softmax", {scores, counts, std::move(sinks)}, params, {rows, heads, 1}, {32, 1, 1});
-    graph.add(paged ? "latent_attention_values_nax_paged" : "latent_attention_values_nax",
+    graph.alternate(paged ? "latent_attention_scores_nax_batched_paged" : "latent_attention_scores_nax_batched");
+    graph.add(useFp16Values ? "latent_attention_softmax_f16" : "latent_attention_softmax",
+              {scores, counts, std::move(sinks)}, params, {rows, heads, 1}, {32, 1, 1});
+    const char *valuesKernel = useFp16Values
+                                   ? (paged ? "latent_attention_values_nax_f16_paged" : "latent_attention_values_nax_f16")
+                                   : (paged ? "latent_attention_values_nax_paged" : "latent_attention_values_nax");
+    const char *batchedValuesKernel =
+        useFp16Values ? (paged ? "latent_attention_values_nax_f16_batched_paged"
+                               : "latent_attention_values_nax_f16_batched")
+                      : (paged ? "latent_attention_values_nax_batched_paged" : "latent_attention_values_nax_batched");
+    graph.add(valuesKernel,
               {std::move(scores), window.step, keys, std::move(indices), std::move(counts), std::move(out), ring},
               params, {rows, LATENT_ATTENTION_DIM / LATENT_ATTENTION_NAX_VALUE_DIM, 1},
               {LATENT_ATTENTION_NAX_VALUE_THREADS, 1, 1});
+    graph.alternate(batchedValuesKernel);
     return;
   }
   if (rows > LATENT_ATTENTION_MAX_SPLITS) {
@@ -154,6 +174,53 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, cons
     graph.add("latent_attention_sum", {std::move(parts), std::move(out)}, params,
               {rows, (heads * dim / 4 + LATENT_ATTENTION_THREADS - 1) / LATENT_ATTENTION_THREADS, 1},
               {LATENT_ATTENTION_THREADS, 1, 1});
+}
+
+void LatentAttention::addBatched(metal::CommandGraph &graph, metal::MetalBuffer q, const BatchedLanes &lanes,
+                                 metal::MetalBuffer indices, metal::MetalBuffer counts, metal::MetalBuffer sinks,
+                                 metal::MetalBuffer scores, metal::MetalBuffer out, uint32_t heads, uint32_t keyStride,
+                                 float scale) {
+  const auto laneCount = static_cast<uint32_t>(lanes.rings.size());
+  if (!laneCount || laneCount > SPLASH_MAXIMUM_BATCH_WIDTH || lanes.compressed.size() != laneCount ||
+      !lanes.laneRows || heads != LATENT_ATTENTION_NAX_HEADS || !keyStride || !lanes.step || !lanes.ringSlots)
+    throw std::invalid_argument("invalid batched latent attention shape");
+  const uint32_t rows = laneCount * lanes.laneRows;
+  constexpr uint64_t dim = LATENT_ATTENTION_DIM;
+  requireBytes(q, uint64_t{rows} * heads * dim * sizeof(uint16_t), "batched latent attention queries");
+  requireBytes(lanes.step, uint64_t{rows} * dim * sizeof(uint16_t), "batched latent attention step latents");
+  requireBytes(indices, uint64_t{rows} * keyStride * sizeof(uint32_t), "batched latent attention key indices");
+  requireBytes(counts, uint64_t{rows} * sizeof(uint32_t), "batched latent attention key counts");
+  requireBytes(sinks, uint64_t{heads} * sizeof(float), "batched latent attention sinks");
+  requireBytes(scores, uint64_t{rows} * heads * keyStride * sizeof(float), "batched latent attention scores");
+  requireBytes(out, uint64_t{rows} * heads * dim * sizeof(float), "batched latent attention output");
+  auto laneAddresses = std::make_shared<std::vector<metal::MetalBuffer>>();
+  laneAddresses->reserve(size_t(laneCount) * 2);
+  for (uint32_t lane = 0; lane < laneCount; ++lane) {
+    if (!lanes.rings[lane]) throw std::invalid_argument("batched latent attention ring is empty");
+    laneAddresses->push_back(lanes.rings[lane]);
+  }
+  for (uint32_t lane = 0; lane < laneCount; ++lane) {
+    if (!lanes.compressed[lane]) throw std::invalid_argument("batched latent attention compressed buffer is empty");
+    laneAddresses->push_back(lanes.compressed[lane]);
+  }
+  const LatentAttentionParams base{rows, heads, keyStride, scale, 1u, lanes.ringSlots, lanes.kv};
+  const LatentAttentionBatchedParams batched{base, lanes.laneRows, laneCount};
+  const bool useFp16Values = valuesFp16Enabled();
+  graph.add(lanes.paged ? "latent_attention_scores_nax_batched_paged" : "latent_attention_scores_nax_batched",
+            {std::move(q), lanes.step, indices, counts, scores}, batched,
+            {rows, (keyStride + LATENT_ATTENTION_NAX_SCORE_KEYS - 1) / LATENT_ATTENTION_NAX_SCORE_KEYS, 1},
+            {LATENT_ATTENTION_NAX_SCORE_THREADS, 1, 1});
+  graph.addresses(laneAddresses);
+  graph.add(useFp16Values ? "latent_attention_softmax_f16" : "latent_attention_softmax",
+            {scores, counts, std::move(sinks)}, base, {rows, heads, 1}, {32, 1, 1});
+  const char *valuesKernel =
+      useFp16Values
+          ? (lanes.paged ? "latent_attention_values_nax_f16_batched_paged" : "latent_attention_values_nax_f16_batched")
+          : (lanes.paged ? "latent_attention_values_nax_batched_paged" : "latent_attention_values_nax_batched");
+  graph.add(valuesKernel, {std::move(scores), lanes.step, std::move(indices), std::move(counts), std::move(out)},
+            batched, {rows, LATENT_ATTENTION_DIM / LATENT_ATTENTION_NAX_VALUE_DIM, 1},
+            {LATENT_ATTENTION_NAX_VALUE_THREADS, 1, 1});
+  graph.addresses(std::move(laneAddresses));
 }
 
 void LatentAttention::addRingUpdate(metal::CommandGraph &graph, metal::MetalBuffer ringIn, metal::MetalBuffer step,

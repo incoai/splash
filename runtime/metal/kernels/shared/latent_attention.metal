@@ -150,12 +150,14 @@ kernel void latent_attention_keys(device const uint *positions [[buffer(0)]],
 // A head's scores of a row in place by their softmax beside its sink: exp(s -
 // peak) over their sum plus exp(sink - peak), peak the largest of them and
 // the sink. A simdgroup per row and head.
-kernel void latent_attention_softmax(device float *scores [[buffer(0)]],
-                                     device const uint *counts [[buffer(1)]],
-                                     device const float *sinks [[buffer(2)]],
-                                     constant LatentAttentionParams &p [[buffer(3)]],
-                                     uint2 group [[threadgroup_position_in_grid]],
-                                     uint lane [[thread_index_in_simdgroup]]) {
+// 功能：执行单行单头的隐注意力 Softmax 归一化（支持 FP32 原地写回或单遍 FP16 值加权所需的 half 原地写回）。
+//      保持 32 线程连续 128 字节合并访存与极低寄存器占用（最大化并发驻留度，2.5 KiB 头分数常驻 L1），
+//      WriteF16=true 时将结果原地写入本头槽位前部（带宽减半；仅首轮 0..31 需 simdgroup_barrier，后续 2*k < 4*k 天然无重叠）。
+// 参数：WriteF16 为 true 时写入 half 权重，false 时写回 float；scores/counts/sinks/p/group/lane 同核入口。
+// 返回值：无（归一化权重写回 scores 对应头槽位）。
+template <bool WriteF16>
+inline void latent_softmax_impl(device float *scores, device const uint *counts, device const float *sinks,
+                                constant LatentAttentionParams &p, uint2 group, uint lane) {
   const uint row = group.x, h = group.y;
   if (row >= p.rows || h >= p.heads) return;
   const uint count = counts[row];
@@ -168,7 +170,41 @@ kernel void latent_attention_softmax(device float *scores [[buffer(0)]],
   for (uint k = lane; k < count; k += 32) sum += exp(s[k] - peak);
   sum = simd_sum(sum) + exp(sink - peak);
   const float inverse = 1.0f / sum;
-  for (uint k = lane; k < count; k += 32) s[k] = exp(s[k] - peak) * inverse;
+  if constexpr (WriteF16) {
+    device half *sh = reinterpret_cast<device half *>(s);
+    if (count > 0u) {
+      const float w0 = lane < count ? exp(s[lane] - peak) * inverse : 0.0f;
+      simdgroup_barrier(mem_flags::mem_device);
+      if (lane < count) sh[lane] = half(w0);
+    }
+    for (uint k = 32u + lane; k < count; k += 32u) sh[k] = half(exp(s[k] - peak) * inverse);
+  } else {
+    for (uint k = lane; k < count; k += 32) s[k] = exp(s[k] - peak) * inverse;
+  }
+}
+
+// 功能：隐注意力 Softmax 核入口（FP32 权重原地写回，供双 BF16/标量值加权使用）。
+// 参数：scores/counts/sinks/p/group/lane 见 latent_softmax_impl。
+// 返回值：无。
+kernel void latent_attention_softmax(device float *scores [[buffer(0)]],
+                                     device const uint *counts [[buffer(1)]],
+                                     device const float *sinks [[buffer(2)]],
+                                     constant LatentAttentionParams &p [[buffer(3)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+  latent_softmax_impl<false>(scores, counts, sinks, p, group, lane);
+}
+
+// 功能：隐注意力 Softmax 核入口（FP16 权重原地写入各头槽位前部，供单遍 FP16 NAX 值加权零转换半带宽直读）。
+// 参数：scores/counts/sinks/p/group/lane 见 latent_softmax_impl。
+// 返回值：无。
+kernel void latent_attention_softmax_f16(device float *scores [[buffer(0)]],
+                                         device const uint *counts [[buffer(1)]],
+                                         device const float *sinks [[buffer(2)]],
+                                         constant LatentAttentionParams &p [[buffer(3)]],
+                                         uint2 group [[threadgroup_position_in_grid]],
+                                         uint lane [[thread_index_in_simdgroup]]) {
+  latent_softmax_impl<true>(scores, counts, sinks, p, group, lane);
 }
 
 // Each head's output of a row: its keys summed by its weights, fp32; with
@@ -519,6 +555,52 @@ kernel void latent_attention_scores_nax_paged(device bfloat *q [[buffer(0)]],
   latent_scores_nax<PagedKeys>(q, window, pages, indices, counts, scores, p, ring, group, tid, keys_stage);
 }
 
+// 功能：多道合并 Metal 4 NAX 隐注意力分数核入口（池化压缩键，按 lane = row / lane_rows 索引各道窗口环与压缩池）。
+// 参数：q/window/indices/counts/scores 合并后的全道张量；bp 多道参数；lane_addrs 地址表（前 lanes 项为 ring，后 lanes 项为 pool）。
+// 返回值：无。
+kernel void latent_attention_scores_nax_batched(device bfloat *q [[buffer(0)]],
+                                                device const bfloat *window [[buffer(1)]],
+                                                device const uint *indices [[buffer(2)]],
+                                                device const uint *counts [[buffer(3)]],
+                                                device float *scores [[buffer(4)]],
+                                                constant LatentAttentionBatchedParams &bp [[buffer(5)]],
+                                                constant ulong *lane_addrs [[buffer(6)]],
+                                                uint2 group [[threadgroup_position_in_grid]],
+                                                uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = group.x;
+  if (row >= bp.base.rows || bp.base.heads != kNaxHeads) return;
+  const uint lane = row / bp.lane_rows;
+  device const bfloat *lane_window = window + ulong(lane) * bp.lane_rows * kDim;
+  device const bfloat *lane_ring = reinterpret_cast<device const bfloat *>(lane_addrs[lane]);
+  device const bfloat *lane_pool = reinterpret_cast<device const bfloat *>(lane_addrs[bp.lanes + lane]);
+  alignas(16) threadgroup bfloat keys_stage[kNaxScoreKeys * kNaxScoreK];
+  latent_scores_nax<PooledKeys>(q, lane_window, lane_pool, indices, counts, scores, bp.base, lane_ring, group, tid,
+                                keys_stage);
+}
+
+// 功能：多道合并 Metal 4 NAX 隐注意力分数核入口（分页 KV 压缩键，按 lane = row / lane_rows 索引各道窗口环与页表）。
+// 参数：q/window/indices/counts/scores 合并后的全道张量；bp 多道参数；lane_addrs 地址表（前 lanes 项为 ring，后 lanes 项为 pageTable）。
+// 返回值：无。
+kernel void latent_attention_scores_nax_batched_paged(device bfloat *q [[buffer(0)]],
+                                                      device const bfloat *window [[buffer(1)]],
+                                                      device const uint *indices [[buffer(2)]],
+                                                      device const uint *counts [[buffer(3)]],
+                                                      device float *scores [[buffer(4)]],
+                                                      constant LatentAttentionBatchedParams &bp [[buffer(5)]],
+                                                      constant ulong *lane_addrs [[buffer(6)]],
+                                                      uint2 group [[threadgroup_position_in_grid]],
+                                                      uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = group.x;
+  if (row >= bp.base.rows || bp.base.heads != kNaxHeads) return;
+  const uint lane = row / bp.lane_rows;
+  device const bfloat *lane_window = window + ulong(lane) * bp.lane_rows * kDim;
+  device const bfloat *lane_ring = reinterpret_cast<device const bfloat *>(lane_addrs[lane]);
+  device const SplashKvPage *lane_pages = reinterpret_cast<device const SplashKvPage *>(lane_addrs[bp.lanes + lane]);
+  alignas(16) threadgroup bfloat keys_stage[kNaxScoreKeys * kNaxScoreK];
+  latent_scores_nax<PagedKeys>(q, lane_window, lane_pages, indices, counts, scores, bp.base, lane_ring, group, tid,
+                               keys_stage);
+}
+
 // Metal 4 NAX 值加权阶段线程组共享内存布局（16 KiB：vals 8 KiB + w_hi 4 KiB + w_lo 4 KiB）。
 struct LatentValuesNaxScratch {
   alignas(16) bfloat vals[kNaxValKeys * kNaxValDim];
@@ -633,6 +715,218 @@ kernel void latent_attention_values_nax_paged(device const float *weights [[buff
                                               uint tid [[thread_index_in_threadgroup]]) {
   threadgroup LatentValuesNaxScratch scratch;
   latent_values_nax<PagedKeys>(weights, window, pages, indices, counts, out, p, ring, group, tid, scratch);
+}
+
+// 功能：多道合并 Metal 4 NAX 隐注意力双 BF16 残差值加权核入口（池化压缩键）。
+// 参数：weights/window/indices/counts/out 全道合并张量；bp 多道参数；lane_addrs 地址表。
+// 返回值：无。
+kernel void latent_attention_values_nax_batched(device const float *weights [[buffer(0)]],
+                                                device const bfloat *window [[buffer(1)]],
+                                                device const uint *indices [[buffer(2)]],
+                                                device const uint *counts [[buffer(3)]],
+                                                device float *out [[buffer(4)]],
+                                                constant LatentAttentionBatchedParams &bp [[buffer(5)]],
+                                                constant ulong *lane_addrs [[buffer(6)]],
+                                                uint2 group [[threadgroup_position_in_grid]],
+                                                uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = group.x;
+  if (row >= bp.base.rows || bp.base.heads != kNaxHeads) return;
+  const uint lane = row / bp.lane_rows;
+  device const bfloat *lane_window = window + ulong(lane) * bp.lane_rows * kDim;
+  device const bfloat *lane_ring = reinterpret_cast<device const bfloat *>(lane_addrs[lane]);
+  device const bfloat *lane_pool = reinterpret_cast<device const bfloat *>(lane_addrs[bp.lanes + lane]);
+  threadgroup LatentValuesNaxScratch scratch;
+  latent_values_nax<PooledKeys>(weights, lane_window, lane_pool, indices, counts, out, bp.base, lane_ring, group, tid,
+                                scratch);
+}
+
+// 功能：多道合并 Metal 4 NAX 隐注意力双 BF16 残差值加权核入口（分页 KV 压缩键）。
+// 参数：weights/window/indices/counts/out 全道合并张量；bp 多道参数；lane_addrs 地址表。
+// 返回值：无。
+kernel void latent_attention_values_nax_batched_paged(device const float *weights [[buffer(0)]],
+                                                      device const bfloat *window [[buffer(1)]],
+                                                      device const uint *indices [[buffer(2)]],
+                                                      device const uint *counts [[buffer(3)]],
+                                                      device float *out [[buffer(4)]],
+                                                      constant LatentAttentionBatchedParams &bp [[buffer(5)]],
+                                                      constant ulong *lane_addrs [[buffer(6)]],
+                                                      uint2 group [[threadgroup_position_in_grid]],
+                                                      uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = group.x;
+  if (row >= bp.base.rows || bp.base.heads != kNaxHeads) return;
+  const uint lane = row / bp.lane_rows;
+  device const bfloat *lane_window = window + ulong(lane) * bp.lane_rows * kDim;
+  device const bfloat *lane_ring = reinterpret_cast<device const bfloat *>(lane_addrs[lane]);
+  device const SplashKvPage *lane_pages = reinterpret_cast<device const SplashKvPage *>(lane_addrs[bp.lanes + lane]);
+  threadgroup LatentValuesNaxScratch scratch;
+  latent_values_nax<PagedKeys>(weights, lane_window, lane_pages, indices, counts, out, bp.base, lane_ring, group, tid,
+                               scratch);
+}
+
+// Metal 4 NAX 单遍 FP16 值加权共享内存布局（ValKeys=32 时 12 KiB，ValKeys=64 时 24 KiB）。
+template <ushort ValKeys>
+struct LatentValuesNaxF16Scratch {
+  alignas(16) half vals[ValKeys * kNaxValDim];
+  alignas(16) half w[kNaxHeads * ValKeys];
+};
+
+// 功能：使用 Metal 4 NAX 单遍 FP16 matmul2d(64, 128, ValKeys) 计算加权值输出并 FP32 累加。
+//      隐向量源自 FP8 E4M3（幅值 <= 448）转 half 无损，Softmax 权重 [0, 1] 保留 10 位尾数（较后续 FP8 量化多 7 位保护），
+//      较双 BF16 残差路径减半 NAX 乘加次数并减少线程组同步开销。
+// 参数：Keys 键存储策略；ValKeys 单轮处理的键块宽度（32 或 64）；weights/window/compressed/indices/counts/out/p/ring/group/tid/scratch 同 latent_values_nax。
+// 返回值：无（FP32 结果直接写入 out）。
+template <class Keys, ushort ValKeys>
+inline void latent_values_nax_f16(device const float *weights, device const bfloat *window,
+                                  typename Keys::Source compressed, device const uint *indices,
+                                  device const uint *counts, device float *out, constant LatentAttentionParams &p,
+                                  device const bfloat *ring, uint2 group, uint tid,
+                                  threadgroup LatentValuesNaxF16Scratch<ValKeys> &scratch) {
+  using namespace mpp::tensor_ops;
+  static_assert(kNaxValThreads % ValKeys == 0 && ValKeys % 4u == 0, "FP16 值加权键块必须整除线程数且为 4 的倍数");
+  const uint row = group.x, first_dim = group.y * kNaxValDim;
+  if (row >= p.rows || p.heads != kNaxHeads || first_dim >= kDim) return;
+  const uint count = counts[row];
+
+  device const uint *row_indices = indices + ulong(row) * p.key_stride;
+  device const float *row_weights = weights + ulong(row) * kNaxHeads * p.key_stride;
+  device float *row_out = out + ulong(row) * kNaxHeads * kDim + first_dim;
+
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> vt(
+      scratch.vals, dextents<int, 2>{int(kNaxValDim), int(ValKeys)}, array<int, 2>{1, int(kNaxValDim)});
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> wt(
+      scratch.w, dextents<int, 2>{int(ValKeys), int(kNaxHeads)}, array<int, 2>{1, int(ValKeys)});
+  auto v0 = vt.template slice<kNaxValDim, ValKeys>(0, 0);
+  auto w0 = wt.template slice<ValKeys, kNaxHeads>(0, 0);
+
+  constexpr auto desc_pv = matmul2d_descriptor(kNaxHeads, kNaxValDim, ValKeys, false, false, false,
+                                               matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_pv, execution_simdgroups<kNaxValThreads / 32>> pv;
+  auto acc = pv.template get_destination_cooperative_tensor<decltype(w0), decltype(v0), float>();
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i)
+    if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+  constexpr uint kThreadsPerKey = kNaxValThreads / ValKeys;
+  constexpr uint kValElemsPerThread = kNaxValDim / kThreadsPerKey;
+  constexpr uint kWeightElemsPerThread = ValKeys / 4u;
+  const uint vk_idx = tid / kThreadsPerKey, vd_off = (tid % kThreadsPerKey) * kValElemsPerThread;
+  const uint wh_idx = tid / 4u, wk_off = (tid % 4u) * kWeightElemsPerThread;
+  // Softmax_f16 将各头的 FP16 权重原地写入该头原有 FP32 槽位前部（步幅仍为 key_stride * 4 字节），
+  // 值加权阶段直接按 half4 读取，将权重 DRAM 流量减半且无需运行时 float->half 转换。
+  device const half *head_weights = reinterpret_cast<device const half *>(row_weights + ulong(wh_idx) * p.key_stride);
+
+  for (uint block = 0; block < count; block += ValKeys) {
+    const uint gk = block + vk_idx;
+    device const bfloat *key_ptr =
+        gk < count ? latent_key<Keys>(window, ring, compressed, p, row_indices[gk]) : nullptr;
+#pragma unroll
+    for (uint i = 0; i < kValElemsPerThread; i += 4) {
+      const bfloat4 bv =
+          key_ptr ? *reinterpret_cast<device const bfloat4 *>(key_ptr + first_dim + vd_off + i) : bfloat4(bfloat(0.0f));
+      *reinterpret_cast<threadgroup half4 *>(scratch.vals + vk_idx * kNaxValDim + vd_off + i) = half4(float4(bv));
+    }
+#pragma unroll
+    for (uint i = 0; i < kWeightElemsPerThread; i += 4) {
+      const uint k = block + wk_off + i;
+      half4 wh;
+      if (k + 4 <= count) {
+        wh = *reinterpret_cast<device const half4 *>(head_weights + k);
+      } else {
+        wh = half4(k < count ? head_weights[k] : half(0.0f), k + 1 < count ? head_weights[k + 1] : half(0.0f),
+                   k + 2 < count ? head_weights[k + 2] : half(0.0f), k + 3 < count ? head_weights[k + 3] : half(0.0f));
+      }
+      *reinterpret_cast<threadgroup half4 *>(scratch.w + wh_idx * ValKeys + wk_off + i) = wh;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    pv.run(w0, v0, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  auto ot = tensor(row_out, dextents<int, 2>{int(kNaxValDim), int(kNaxHeads)}, array<int, 2>{1, int(kDim)});
+  acc.store(ot);
+}
+
+constant constexpr ushort kNaxValF16Keys = LATENT_ATTENTION_NAX_VALUE_F16_KEYS;
+
+// 功能：Metal 4 NAX 单遍 FP16 值加权核入口（池化压缩键，默认键块宽度 kNaxValF16Keys）。
+// 参数：weights/window/compressed/indices/counts/out/ring/p/group/tid 见 latent_values_nax_f16。
+// 返回值：无。
+kernel void latent_attention_values_nax_f16(device const float *weights [[buffer(0)]],
+                                            device const bfloat *window [[buffer(1)]],
+                                            device const bfloat *compressed [[buffer(2)]],
+                                            device const uint *indices [[buffer(3)]],
+                                            device const uint *counts [[buffer(4)]], device float *out [[buffer(5)]],
+                                            device const bfloat *ring [[buffer(6)]],
+                                            constant LatentAttentionParams &p [[buffer(7)]],
+                                            uint2 group [[threadgroup_position_in_grid]],
+                                            uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup LatentValuesNaxF16Scratch<kNaxValF16Keys> scratch;
+  latent_values_nax_f16<PooledKeys, kNaxValF16Keys>(weights, window, compressed, indices, counts, out, p, ring, group,
+                                                    tid, scratch);
+}
+
+// 功能：Metal 4 NAX 单遍 FP16 值加权核入口（分页 KV 压缩键）。
+// 参数：weights/window/pages/indices/counts/out/ring/p/group/tid 见 latent_values_nax_f16。
+// 返回值：无。
+kernel void latent_attention_values_nax_f16_paged(device const float *weights [[buffer(0)]],
+                                                  device const bfloat *window [[buffer(1)]],
+                                                  device const SplashKvPage *pages [[buffer(2)]],
+                                                  device const uint *indices [[buffer(3)]],
+                                                  device const uint *counts [[buffer(4)]],
+                                                  device float *out [[buffer(5)]],
+                                                  device const bfloat *ring [[buffer(6)]],
+                                                  constant LatentAttentionParams &p [[buffer(7)]],
+                                                  uint2 group [[threadgroup_position_in_grid]],
+                                                  uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup LatentValuesNaxF16Scratch<kNaxValF16Keys> scratch;
+  latent_values_nax_f16<PagedKeys, kNaxValF16Keys>(weights, window, pages, indices, counts, out, p, ring, group, tid,
+                                                   scratch);
+}
+
+// 功能：多道合并 Metal 4 NAX 单遍 FP16 值加权核入口（池化压缩键）。
+// 参数：weights/window/indices/counts/out 全道合并张量；bp 多道参数；lane_addrs 地址表。
+// 返回值：无。
+kernel void latent_attention_values_nax_f16_batched(device const float *weights [[buffer(0)]],
+                                                    device const bfloat *window [[buffer(1)]],
+                                                    device const uint *indices [[buffer(2)]],
+                                                    device const uint *counts [[buffer(3)]],
+                                                    device float *out [[buffer(4)]],
+                                                    constant LatentAttentionBatchedParams &bp [[buffer(5)]],
+                                                    constant ulong *lane_addrs [[buffer(6)]],
+                                                    uint2 group [[threadgroup_position_in_grid]],
+                                                    uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = group.x;
+  if (row >= bp.base.rows || bp.base.heads != kNaxHeads) return;
+  const uint lane = row / bp.lane_rows;
+  device const bfloat *lane_window = window + ulong(lane) * bp.lane_rows * kDim;
+  device const bfloat *lane_ring = reinterpret_cast<device const bfloat *>(lane_addrs[lane]);
+  device const bfloat *lane_pool = reinterpret_cast<device const bfloat *>(lane_addrs[bp.lanes + lane]);
+  threadgroup LatentValuesNaxF16Scratch<kNaxValF16Keys> scratch;
+  latent_values_nax_f16<PooledKeys, kNaxValF16Keys>(weights, lane_window, lane_pool, indices, counts, out, bp.base,
+                                                    lane_ring, group, tid, scratch);
+}
+
+// 功能：多道合并 Metal 4 NAX 单遍 FP16 值加权核入口（分页 KV 压缩键）。
+// 参数：weights/window/indices/counts/out 全道合并张量；bp 多道参数；lane_addrs 地址表。
+// 返回值：无。
+kernel void latent_attention_values_nax_f16_batched_paged(device const float *weights [[buffer(0)]],
+                                                          device const bfloat *window [[buffer(1)]],
+                                                          device const uint *indices [[buffer(2)]],
+                                                          device const uint *counts [[buffer(3)]],
+                                                          device float *out [[buffer(4)]],
+                                                          constant LatentAttentionBatchedParams &bp [[buffer(5)]],
+                                                          constant ulong *lane_addrs [[buffer(6)]],
+                                                          uint2 group [[threadgroup_position_in_grid]],
+                                                          uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = group.x;
+  if (row >= bp.base.rows || bp.base.heads != kNaxHeads) return;
+  const uint lane = row / bp.lane_rows;
+  device const bfloat *lane_window = window + ulong(lane) * bp.lane_rows * kDim;
+  device const bfloat *lane_ring = reinterpret_cast<device const bfloat *>(lane_addrs[lane]);
+  device const SplashKvPage *lane_pages = reinterpret_cast<device const SplashKvPage *>(lane_addrs[bp.lanes + lane]);
+  threadgroup LatentValuesNaxF16Scratch<kNaxValF16Keys> scratch;
+  latent_values_nax_f16<PagedKeys, kNaxValF16Keys>(weights, lane_window, lane_pages, indices, counts, out, bp.base,
+                                                   lane_ring, group, tid, scratch);
 }
 
 // Each head's output of a row from the values pass's parts, parts [rows]

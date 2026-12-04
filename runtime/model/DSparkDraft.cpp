@@ -12,6 +12,7 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -36,6 +37,16 @@ bool dsparkZeroCopyOutAEnabled() noexcept {
 // 返回值：启用返回 true，显式关闭返回 false。
 bool dsparkLatentNaxEnabled() noexcept {
   const char *env = std::getenv("SPLASH_DS41_DRAFT_LATENT_NAX");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
+}
+
+// 功能：检查 DSpark 草稿多道解码是否合并隐注意力为单次 Metal 4 NAX 派发（默认开启，设 SPLASH_DS41_BATCH_DECODE_ATTN=0 可关闭）。
+// 参数：无。
+// 返回值：启用返回 true，显式关闭返回 false。
+bool dsparkBatchDecodeAttnEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_BATCH_DECODE_ATTN");
   if (!env || !env[0]) return true;
   const std::string_view value(env);
   return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
@@ -381,6 +392,7 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
         keys[filled + other] = (slots + other) | LATENT_ATTENTION_WINDOW_KEY;
       counts[row] = filled + block;
     }
+    for (uint32_t row = lane * kLaneRows + block; row < (lane + 1) * kLaneRows; ++row) counts[row] = 0;
   }
   const ops::MoePlan plan = operators_.moe(moeShape_, moeRouterFormat_, rows, ops::StepKind::Decode);
   const ops::MoeBuffers ffn{
@@ -402,20 +414,46 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
     project(graph, s.x, layer.kv, s.raw, rows);
     ops::LatentRotation::add(graph, s.raw, false, layer.kvNorm.buffer, s.frequencies, s.positions, s.block,
                              {1, kLatent, pairs, false, ops::LatentRounding::Fp8, true, d.normEpsilon}, rows);
-    for (uint32_t lane = 0; lane < lanes; ++lane) {
-      const uint32_t first = lane * kLaneRows;
-      const auto laneRows = [&](const metal::MetalBuffer &buffer, uint64_t rowBytes) {
-        return backend_.view(buffer, first * rowBytes, block * rowBytes);
-      };
-      // Its keys are the window's alone: the block's latents stand as the
-      // pool of compressed ones, which no key names.
-      const metal::MetalBuffer latents = laneRows(s.block, kLatent * 2);
-      ops::LatentAttention::add(graph, laneRows(s.qRotated, uint64_t{width} * 2),
-                                {latents, ring(buffers.rings[index][lane]), slots}, {latents, {}, {}},
-                                laneRows(s.keyIndices, uint64_t{s.keyStride} * 4), laneRows(s.keyCounts, 4),
-                                layer.sinks, laneRows(s.scores, uint64_t{heads} * s.keyStride * 4), s.parts,
-                                laneRows(s.out, uint64_t{heads} * kLatent * 4), heads, s.keyStride, scale, block,
-                                operators_.calibration().floatTile.neuralAccelerator && dsparkLatentNaxEnabled());
+    const bool useBatchedDraftAttn = lanes > 1 && lanes <= kLanes &&
+                                     operators_.calibration().floatTile.neuralAccelerator &&
+                                     heads == LATENT_ATTENTION_NAX_HEADS && ops::LatentAttention::naxEnabled() &&
+                                     dsparkLatentNaxEnabled() && dsparkBatchDecodeAttnEnabled();
+    if (useBatchedDraftAttn) {
+      std::array<metal::MetalBuffer, kLanes> laneRings;
+      std::array<metal::MetalBuffer, kLanes> lanePools;
+      for (uint32_t lane = 0; lane < lanes; ++lane) {
+        laneRings[lane] = ring(buffers.rings[index][lane]);
+        lanePools[lane] = s.block;
+      }
+      ops::LatentAttention::addBatched(
+          graph, backend_.view(s.qRotated, 0, uint64_t{rows} * width * 2),
+          {.step = backend_.view(s.block, 0, uint64_t{rows} * kLatent * 2),
+           .rings = std::span(laneRings).first(lanes),
+           .compressed = std::span(lanePools).first(lanes),
+           .ringSlots = slots,
+           .laneRows = kLaneRows,
+           .paged = false,
+           .kv = {}},
+          backend_.view(s.keyIndices, 0, uint64_t{rows} * s.keyStride * 4),
+          backend_.view(s.keyCounts, 0, uint64_t{rows} * 4), layer.sinks,
+          backend_.view(s.scores, 0, uint64_t{rows} * heads * s.keyStride * 4),
+          backend_.view(s.out, 0, uint64_t{rows} * heads * kLatent * 4), heads, s.keyStride, scale);
+    } else {
+      for (uint32_t lane = 0; lane < lanes; ++lane) {
+        const uint32_t first = lane * kLaneRows;
+        const auto laneRows = [&](const metal::MetalBuffer &buffer, uint64_t rowBytes) {
+          return backend_.view(buffer, first * rowBytes, block * rowBytes);
+        };
+        // Its keys are the window's alone: the block's latents stand as the
+        // pool of compressed ones, which no key names.
+        const metal::MetalBuffer latents = laneRows(s.block, kLatent * 2);
+        ops::LatentAttention::add(graph, laneRows(s.qRotated, uint64_t{width} * 2),
+                                  {latents, ring(buffers.rings[index][lane]), slots}, {latents, {}, {}},
+                                  laneRows(s.keyIndices, uint64_t{s.keyStride} * 4), laneRows(s.keyCounts, 4),
+                                  layer.sinks, laneRows(s.scores, uint64_t{heads} * s.keyStride * 4), s.parts,
+                                  laneRows(s.out, uint64_t{heads} * kLatent * 4), heads, s.keyStride, scale, block,
+                                  operators_.calibration().floatTile.neuralAccelerator && dsparkLatentNaxEnabled());
+      }
     }
     const bool zeroCopyOutA = dsparkZeroCopyOutAEnabled() && d.outputGroups > 1 && heads % d.outputGroups == 0;
     if (zeroCopyOutA) {
