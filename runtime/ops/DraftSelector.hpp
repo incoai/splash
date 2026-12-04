@@ -134,7 +134,9 @@ struct DraftCodebooks final {
 // messages; its codebook and gate bias; the sender table, bf16 [vocabulary]
 // [SPLASH_DRAFT_BRIDGE_RANK], each token's head row through the final norm's
 // weight and the last write; and the sender rows' bf16 codes, [p; v],
-// messages and written rows.
+// messages and written rows. The scores build on the unary scores, the
+// head's logits of bf16 rows, so two candidates closer than that rounding
+// may rank the other way than the reference's fp32 scores (draft_sender_edges).
 struct DraftSenderEdges final {
   const Linear *linear = nullptr;
   LinearScratch scratch{};

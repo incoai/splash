@@ -1302,7 +1302,7 @@ void testNextLayerMix(const std::filesystem::path &fixtures) {
           "a Qwen4-35B-A3B draft reading its last layer's next mix was accepted");
 }
 
-// Qwen3.8-27B's DSpine draft (tencent/Qwen3.8-27B-DSpine-b16's config) makes
+// Qwen3.8-27B's DSpine draft (the fixture of Qwen3.8-27B-DSpine-b16's config) makes
 // its descriptor's draft through --draft-model alone: its architecture names
 // its kind, and its layout is DSpine's, its target layers its own. Its
 // 8192-token window and 16-row block are at least the kernels'. A config of

@@ -1439,8 +1439,11 @@ kernel void draft_sender_messages(
 // output is r + rho W m_s (W m_s the sender written rows), of norm n_s, and
 // its score of c is (n_o u_c + rho (m_s - m) . T_c) / n_s, T_c the sender
 // table's row of c, the head's row of c through the final norm's weight
-// and W. The table follows room for the most shards' partials in the
-// partial values, as draft_select_edges writes it.
+// and W. u_c is the head's logit of the final norm's bf16 rows, as every
+// draft score is, where the release's reference scores the unrounded rows in
+// fp32: candidates closer than that rounding may rank the other way, 58 of
+// 53,760 pairs in draft-bridge's check. The table follows room for the most
+// shards' partials in the partial values, as draft_select_edges writes it.
 kernel void draft_sender_edges(
     device const uint *candidates [[buffer(0)]],
     device const float *unary [[buffer(1)]],

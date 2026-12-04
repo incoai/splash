@@ -1,17 +1,20 @@
 // A DSpine draft's code bridge (model::addDraftBridge, ops::DraftBridge)
-// against a CPU port of the release's reference (dspine_mlx bridge.py), from
-// a synthetic DSpine checkpoint of random bridge weights loaded as Splash
-// loads a release: each layer's write of each block row's output, from its
-// predecessor's code, and the messages the write projects. A reference that
-// read another layer's read or write weights, or the code projection's
-// three parts in another order, misses by far more than the tolerance.
+// against a CPU port of its release's reference, from a synthetic DSpine
+// checkpoint of random bridge weights loaded as Splash loads a release: each
+// layer's write of each block row's output, from its predecessor's code, and
+// the messages the write projects. A reference that read another layer's
+// read or write weights, or the code projection's three parts in another
+// order, misses by far more than the tolerance.
 //
-// Then, on the same draft and a random bf16 head, its sender table
-// (model::buildSenderTable) and the exact-sender edges of its proposals
-// (ops::DraftSelector with ops::DraftSenderEdges) against a CPU port of the
-// reference's sampled table (propose.py RefinementTail.sampled_table): the
-// score of each candidate after the last write redone with each predecessor
-// candidate, less its unary score.
+// Then, on the same draft and a random Q8_0 head, a target's quantized head,
+// its sender table (model::DraftSenderTable), released and restored as the
+// engine does while idle, and the exact-sender edges of its proposals
+// (ops::DraftSelector with ops::DraftSenderEdges) over the head's logits as
+// a draft step computes them, against the reference's scores: each
+// candidate's score after the last write redone with each predecessor
+// candidate, in fp64, less its unary score. Two candidates closer than the
+// head's bf16 activations rank as those activations do (checkCloseRanking),
+// and the draft's norms round before they weight (checkRoundedNorm).
 //
 //   draft-bridge METALLIB
 #include "LinearNumerics.hpp"
@@ -112,8 +115,8 @@ std::vector<float> project(std::span<const float> rows, const float *weight, uin
   return result;
 }
 
-// The reference's write after layer `layer` (bridge.py DSpineCodeBridge),
-// its rounding points the reference's: the messages and the output rows.
+// The reference's write after layer `layer`, its rounding points the
+// reference's: the messages and the output rows.
 struct Written final {
   std::vector<float> message, output;
 };
@@ -175,6 +178,63 @@ MetalBuffer scratch(MetalBackend &backend, uint64_t bytes, const char *label) {
   return backend.allocateBuffer(std::max<uint64_t>(bytes, 16), BufferStorage::Shared, label);
 }
 
+// A random Q8_0 head of `outputs` x `inputs`, a target's quantized head as
+// its GGUF image stores it (an F16 scale of 2^-10 to 2^-9 and 32 int8 codes
+// a block), and its values, each exact in fp32.
+struct QuantizedHead final {
+  ops::Projection projection;
+  std::vector<float> values;
+};
+QuantizedHead quantizedHead(MetalBackend &backend, std::mt19937 &random, uint32_t outputs, uint32_t inputs) {
+  const uint32_t groups = inputs / 32;
+  MetalBuffer plane0 = scratch(backend, uint64_t{outputs} * inputs, "head codes");
+  MetalBuffer meta = scratch(backend, uint64_t{outputs} * groups * 2, "head scales");
+  std::uniform_int_distribution<int> code(-127, 127);
+  std::uniform_real_distribution<float> exponent(-10.0F, -9.0F);
+  std::vector<float> values(uint64_t{outputs} * inputs);
+  for (uint32_t n = 0; n < outputs; ++n)
+    for (uint32_t g = 0; g < groups; ++g) {
+      const _Float16 d = static_cast<_Float16>(std::exp2(exponent(random)));
+      const uint64_t record = quant_tile_index(n, g, groups);
+      std::memcpy(static_cast<uint8_t *>(meta.contents()) + record * 2, &d, 2);
+      for (uint32_t e = 0; e < 32; ++e) {
+        const int q = code(random);
+        static_cast<int8_t *>(plane0.contents())[record * 32 + quant_slot(e)] = static_cast<int8_t>(q);
+        values[uint64_t{n} * inputs + g * 32 + e] = static_cast<float>(d) * static_cast<float>(q);
+      }
+    }
+  ops::Projection projection(outputs, inputs,
+                             ops::BlockWeights{{ops::QuantizedSegment::planes(GGUF_FMT_Q80, outputs, inputs, plane0,
+                                                                              {}, meta)}});
+  projection.destination = ops::FloatOutput::Float32;
+  return {std::move(projection), std::move(values)};
+}
+
+// The head's fp32 logits of `rows` rows of `hidden` through the final norm,
+// as a draft step computes them (DFlashDraft::addDecode): the norm on the
+// draft's weights, then the head on the target's decode plans.
+MetalBuffer headLogits(MetalBackend &backend, const ops::ExecutionPlans &operators, const ops::NormWeights &norm,
+                       const ops::Projection &head, const MetalBuffer &hidden, uint32_t rows) {
+  const ops::Linear &target = operators.decodeLinear();
+  const ops::LinearPlan plan = target.plan(head, rows);
+  const ops::LinearScratchSize size = target.scratchSize(head.shape(), rows);
+  const ops::LinearScratch headScratch{scratch(backend, size.input, "head input"), scratch(backend, size.sums, "head sums"),
+                                       scratch(backend, size.partials, "head partials"),
+                                       scratch(backend, size.counters, "head counters"),
+                                       scratch(backend, size.rotated, "head rotated")};
+  std::memset(headScratch.counters.contents(), 0, headScratch.counters.sizeBytes());
+  const uint64_t storage = std::max<uint64_t>(64, rows);
+  const MetalBuffer normalized = scratch(backend, storage * head.inputSize * 2, "final hidden");
+  const MetalBuffer logits = scratch(backend, storage * head.outputSize * 4, "logits");
+  CommandGraph graph;
+  const ops::PreparedInput prepared = ops::Normalization::addRms(graph, hidden, norm, normalized, head.inputSize, rows,
+                                                                 headScratch, plan.input());
+  static_cast<void>(target.add(
+      graph, {.input = normalized, .output = logits, .scratch = headScratch, .prepared = prepared}, head, plan));
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  return logits;
+}
+
 // The largest difference of `actual` (bf16) from `expected`, relative to the
 // RMS of expected's difference from `base` (none: from zero), so that an
 // output is measured against what the bridge wrote into it.
@@ -197,20 +257,6 @@ std::vector<float> readBf16(const MetalBuffer &buffer, uint64_t count) {
   return result;
 }
 
-// The final norm's bf16 rows of `rows` rows, as the draft's norm rounds them:
-// each normalized value to bf16, then its product with the weight.
-std::vector<float> finalNorm(std::span<const float> rows, std::span<const float> weight, uint32_t hidden) {
-  std::vector<float> result(rows.size());
-  for (uint64_t r = 0; r < rows.size() / hidden; ++r) {
-    double squares = 0.0;
-    for (uint32_t i = 0; i < hidden; ++i) squares += double(rows[r * hidden + i]) * rows[r * hidden + i];
-    const double inverse = 1.0 / std::sqrt(squares / hidden + double(SPLASH_RMS_EPSILON));
-    for (uint32_t i = 0; i < hidden; ++i)
-      result[r * hidden + i] = roundBf16(double(roundBf16(rows[r * hidden + i] * inverse)) * weight[i]);
-  }
-  return result;
-}
-
 // The sender table, against each token's head row through the final norm's
 // weight and the last write, and the exact-sender edges of each proposal row
 // of a step of `anchors`, against the reference's scores of the candidates
@@ -220,25 +266,41 @@ void checkSenderEdges(MetalBackend &backend, const ops::ExecutionPlans &operator
   const model::DFlashDraftLayout &l = weights.layout;
   const uint32_t hidden = l.hiddenSize, vocabulary = l.vocabularySize, last = l.layers - 1;
   const ops::Linear &linear = operators.draftLinear();
-  const Values headValues = randomValues(random, uint64_t{vocabulary} * hidden, 0.2F);
-  const ops::Projection head(vocabulary, hidden,
-                             ops::BlockWeights{{ops::QuantizedSegment::rows(
-                                 GGUF_FMT_BF16, vocabulary, hidden, upload(backend, headValues.values, "head"))}});
+  const QuantizedHead quantized = quantizedHead(backend, random, vocabulary, hidden);
+  const ops::Projection &head = quantized.projection;
+  const std::vector<float> &headValues = quantized.values;
   weights.senderTable = scratch(backend, uint64_t{vocabulary} * kRank * 2, "sender table");
   model::DraftSenderTable senderTable(backend, operators, weights, head);
   const float *write = w.writeOf(last, hidden);
-  std::vector<float> table(uint64_t{vocabulary} * kRank);
+  // Each entry is its fp64 sum rounded to bf16, within a step of bf16 of
+  // its magnitude and what the Q8_0 head's half activations move it: each
+  // term by at most 2^-11 of its magnitude.
+  std::vector<double> table(uint64_t{vocabulary} * kRank), magnitudes(table.size());
   for (uint32_t token = 0; token < vocabulary; ++token)
     for (uint32_t j = 0; j < kRank; ++j) {
-      double sum = 0.0;
-      for (uint32_t i = 0; i < hidden; ++i)
-        sum += double(roundBf16(double(write[uint64_t{i} * kRank + j]) * norm[i])) *
-               headValues.values[uint64_t{token} * hidden + i];
-      table[uint64_t{token} * kRank + j] = roundBf16(sum);
+      double sum = 0.0, magnitude = 0.0;
+      for (uint32_t i = 0; i < hidden; ++i) {
+        const double term = double(roundBf16(double(write[uint64_t{i} * kRank + j]) * norm[i])) *
+                            headValues[uint64_t{token} * hidden + i];
+        sum += term;
+        magnitude += std::fabs(term);
+      }
+      table[uint64_t{token} * kRank + j] = sum;
+      magnitudes[uint64_t{token} * kRank + j] = magnitude;
     }
-  const double tableError = relativeError(weights.senderTable, table);
-  std::cout << "sender table: " << tableError << " of its RMS\n";
-  require(tableError <= 0.02, "the sender table is not the head through the final norm and the last write");
+  const auto tableSteps = [&] {
+    const std::vector<float> got = readBf16(weights.senderTable, table.size());
+    double steps = 0.0;
+    for (size_t i = 0; i < table.size(); ++i) {
+      const double step = std::ldexp(1.0, std::ilogb(std::max(std::fabs(table[i]), 1e-30)) - 7) +
+                          std::ldexp(magnitudes[i], -11);
+      steps = std::max(steps, std::fabs(got[i] - table[i]) / step);
+    }
+    return steps;
+  };
+  const double tableError = tableSteps();
+  std::cout << "sender table: within " << tableError << " bf16 steps of fp64\n";
+  require(tableError <= 1.0, "the sender table is not the head through the final norm and the last write");
 
   // Released while idle, the table gives its memory back; a restore whose
   // admission refuses leaves it released, and one admitted for the table and
@@ -262,7 +324,7 @@ void checkSenderEdges(MetalBackend &backend, const ops::ExecutionPlans &operator
   }) && !senderTable.released(), "a sender table did not come back in one restore");
   require(admitted == weights.senderTable.sizeBytes() + model::senderTableBuildBytes(operators, weights, head),
           "a sender table's restore did not admit the table and its build's buffers");
-  require(relativeError(weights.senderTable, table) == tableError, "a restored sender table is not the one built");
+  require(tableSteps() == tableError, "a restored sender table is not the one built");
 
   const ops::DraftSelector selector(vocabulary);
   for (const std::vector<uint32_t> &anchors : {std::vector<uint32_t>{7}, std::vector<uint32_t>{0, 63, 21}}) {
@@ -298,18 +360,9 @@ void checkSenderEdges(MetalBackend &backend, const ops::ExecutionPlans &operator
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     }
     // The unary scores: the head's logits of the bridge's outputs through
-    // the final norm.
-    const std::vector<float> normalized = finalNorm(readBf16(bridge.output, uint64_t{rows} * hidden), norm, hidden);
-    std::vector<float> logits(uint64_t{rows} * vocabulary);
-    for (uint32_t r = 0; r < rows; ++r)
-      for (uint32_t token = 0; token < vocabulary; ++token) {
-        double sum = 0.0;
-        for (uint32_t i = 0; i < hidden; ++i)
-          sum += double(normalized[uint64_t{r} * hidden + i]) * headValues.values[uint64_t{token} * hidden + i];
-        logits[uint64_t{r} * vocabulary + token] = static_cast<float>(sum);
-      }
-    MetalBuffer logitsBuffer = scratch(backend, logits.size() * sizeof(float), "logits");
-    std::memcpy(logitsBuffer.contents(), logits.data(), logits.size() * sizeof(float));
+    // the final norm, as a draft step computes them.
+    const MetalBuffer logitsBuffer = headLogits(backend, operators, weights.finalNorm, head, bridge.output, rows);
+    const auto *logits = static_cast<const float *>(logitsBuffer.contents());
     const ops::DraftSelectorWorkspace workspace = ops::DraftSelector::workspace(positions);
     const uint64_t block = uint64_t{lanes} * SPLASH_TARGET_VERIFY_ROWS;
     const ops::DraftSelectorBuffers buffers{
@@ -360,7 +413,8 @@ void checkSenderEdges(MetalBackend &backend, const ops::ExecutionPlans &operator
                              uint64_t{positions} * SPLASH_DRAFT_SAMPLING_MOST_SHARDS * SPLASH_DRAFT_CANDIDATES;
     const std::vector<float> packed = readBf16(bridge.packed, uint64_t{rows} * 3 * kRank);
     const double root = std::sqrt(double(kCode));
-    double worst = 0.0, squares = 0.0;
+    double worst = 0.0, squares = 0.0, widestFlip = 0.0;
+    uint64_t pairs = 0, flips = 0;
     for (uint32_t row = 0; row < positions; ++row) {
       const uint32_t lane = row / SPLASH_DRAFT_PROPOSAL_TOKENS, position = row % SPLASH_DRAFT_PROPOSAL_TOKENS;
       const uint32_t blockRow = lane * kRows + position + 1;
@@ -391,6 +445,7 @@ void checkSenderEdges(MetalBackend &backend, const ops::ExecutionPlans &operator
           refinedSquares += refined[i] * refined[i];
         }
         const double n = std::sqrt(refinedSquares / hidden + double(SPLASH_RMS_EPSILON));
+        std::array<double, SPLASH_DRAFT_CANDIDATES> splashScores{}, referenceScores{};
         for (uint32_t c = 0; c < SPLASH_DRAFT_CANDIDATES; ++c) {
           const uint32_t candidate = candidates[row * SPLASH_DRAFT_CANDIDATES + c];
           require(candidate < vocabulary &&
@@ -398,19 +453,65 @@ void checkSenderEdges(MetalBackend &backend, const ops::ExecutionPlans &operator
                   "a DSpine candidate's unary score is not its logit");
           double score = 0.0;
           for (uint32_t i = 0; i < hidden; ++i)
-            score += refined[i] / n * norm[i] * headValues.values[uint64_t{candidate} * hidden + i];
+            score += refined[i] / n * norm[i] * headValues[uint64_t{candidate} * hidden + i];
           const double expected = score - logits[uint64_t{blockRow} * vocabulary + candidate];
           const double actual = edgeTable[(uint64_t{row} * SPLASH_DRAFT_CANDIDATES + sender) * SPLASH_DRAFT_CANDIDATES + c];
           require(std::isfinite(actual), "a DSpine edge is not finite");
           worst = std::max(worst, std::fabs(actual - expected));
           squares += expected * expected;
+          splashScores[c] = logits[uint64_t{blockRow} * vocabulary + candidate] + actual;
+          referenceScores[c] = score;
         }
+        // The pairs of candidates whose scores rank the other way than the
+        // reference's, and the widest of their reference gaps.
+        for (uint32_t a = 0; a < SPLASH_DRAFT_CANDIDATES; ++a)
+          for (uint32_t b = a + 1; b < SPLASH_DRAFT_CANDIDATES; ++b) {
+            ++pairs;
+            const double gap = referenceScores[a] - referenceScores[b];
+            if ((splashScores[a] - splashScores[b]) * gap >= 0.0) continue;
+            ++flips;
+            widestFlip = std::max(widestFlip, std::fabs(gap));
+          }
       }
     }
-    const double error = worst / std::sqrt(squares / (double(positions) * 256) + 1e-30);
-    std::cout << "lanes " << lanes << ": edges " << error << " of their RMS\n";
+    const double rms = std::sqrt(squares / (double(positions) * 256) + 1e-30), error = worst / rms;
+    std::cout << "lanes " << lanes << ": edges " << error << " of their RMS; " << flips << " of " << pairs
+              << " candidate pairs rank the other way, the widest " << widestFlip / rms << " of the edges' RMS apart\n";
     require(error <= 0.1, "the DSpine edges are not the reference's sampled table less the unary scores");
+    require(flips * 100 <= pairs && widestFlip <= 0.2 * rms,
+            "DSpine candidates ranked the other way than the reference's more often, or farther apart, than measured");
   }
+}
+
+// Two candidates closer than the head's bf16 activations can tell apart rank
+// on the head's logits of the final norm's bf16 rows, as every draft score
+// does, where the reference's sampled table scores the unrounded rows in
+// fp32. With a zero write the edges are zero, so a score is its logit: rows
+// of [1, 3] repeated normalize to 0.4472136 and 1.3416408, 0.447265625 and
+// 1.34375 in bf16, and head rows [3, 0, 1/512, 0, ...] and [0, 1, 0, ...]
+// score 1.342670 and 1.343750 here against the reference's 1.342514 and
+// 1.341641, the other order.
+void checkCloseRanking(MetalBackend &backend, const ops::ExecutionPlans &operators) {
+  constexpr uint32_t width = 64, tokens = 64;
+  std::vector<float> rows(width), weight(width, 1.0F), head(uint64_t{tokens} * width, 0.0F);
+  for (uint32_t i = 0; i < width; ++i) rows[i] = i % 2 ? 3.0F : 1.0F;
+  head[0] = 3.0F;
+  head[2] = 1.0F / 512.0F;
+  head[width + 1] = 1.0F;
+  ops::NormWeights norm{upload(backend, weight, "norm weight")};
+  norm.roundsNormalized = true;
+  ops::Projection projection(
+      tokens, width,
+      ops::BlockWeights{{ops::QuantizedSegment::rows(GGUF_FMT_BF16, tokens, width, upload(backend, head, "head"))}});
+  projection.destination = ops::FloatOutput::Float32;
+  const MetalBuffer logits = headLogits(backend, operators, norm, projection, upload(backend, rows, "rows"), 1);
+  const auto *scores = static_cast<const float *>(logits.contents());
+  const double inverse = 1.0 / std::sqrt(5.0 + double(SPLASH_RMS_EPSILON));
+  const double first = 3.0 * inverse + inverse / 512.0, second = 3.0 * inverse;
+  std::cout << "close candidates: " << scores[0] << " < " << scores[1] << " here, " << first << " > " << second
+            << " in the reference\n";
+  require(std::fabs(scores[0] - 1.34267044) < 1e-6 && scores[1] == 1.34375F && first > second,
+          "two close candidates did not score on the head's bf16 activations");
 }
 
 void checkBridge(MetalBackend &backend) {
@@ -498,6 +599,7 @@ void checkBridge(MetalBackend &backend) {
     }
   }
   checkSenderEdges(backend, operators, weights, w, norm.values, random);
+  checkCloseRanking(backend, operators);
 }
 
 } // namespace
