@@ -504,6 +504,6 @@ DEEPSEEK = ChatFormat(
     calls_end_reasoning=False,
     message_boundary="<｜Assistant｜>",
     turn_openings=("<｜User｜>", "<｜Assistant｜>"),
-    image_pad=None,
+    image_pad=DEEPSEEK_IMAGE,
     refused_placeholder=DEEPSEEK_IMAGE,
 )

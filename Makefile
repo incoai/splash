@@ -258,6 +258,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/AneFfn.cpp \
 	runtime/ops/AneFfnCalibration.cpp \
 	runtime/ops/AneFfnMeasurement.cpp \
+	runtime/ops/DeepSeek41Vision.cpp \
 	runtime/ops/DenseAttention.cpp \
 	runtime/ops/DenseLinear.cpp \
 	runtime/ops/DraftAttention.cpp \
@@ -323,7 +324,9 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/WeightStore.cpp \
 	runtime/model/GgufFile.cpp \
 	runtime/model/DeepSeek41.cpp \
+	runtime/model/DeepSeek41Safetensors.cpp \
 	runtime/model/DeepSeek41Target.cpp \
+	runtime/model/DeepSeek41Vision.cpp \
 	runtime/model/DeepSeek41RemotePrefill.cpp \
 	runtime/model/PrefillHelperWire.cpp \
 	runtime/model/PrefillHelperSession.cpp \

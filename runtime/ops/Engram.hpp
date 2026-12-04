@@ -20,7 +20,8 @@ struct Engram final {
   // `weights` (fp32 [MHC_STREAMS][hidden], engram_gate, the product of
   // DeepSeek's gate query and key), over both RMS norms and sqrt(hidden).
   static void addGate(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer kv,
-                      metal::MetalBuffer weights, uint32_t hidden, float normEpsilon, uint32_t rows);
+                      metal::MetalBuffer weights, uint32_t hidden, float normEpsilon, uint32_t rows,
+                      metal::MetalBuffer visualMask = {});
   // The table rows of a verify step's rows (EngramHashParams), into `rows`
   // (uint32 [layers][rows][(ngram - 1) * heads]): of their tokens (uint32
   // [rows]) and each lane's prior tokens (uint32 [lanes][ngram - 1], the one

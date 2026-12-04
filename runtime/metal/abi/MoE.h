@@ -162,6 +162,10 @@ static_assert(sizeof(MoeTileCount) == 80,
 #define MOE_TILES_ALL 0u
 #define MOE_TILES_RESIDENT 1u
 #define MOE_TILES_LOADED 2u
+// 仅运行路由专家瓦片（expert < experts）或仅运行共享专家瓦片（expert >= experts），
+// 用于 MXFP4(BM=64 INT8 路由) + 真 FP8(BF16 无损共享) 混合预填充通道。
+#define MOE_TILES_ROUTED 3u
+#define MOE_TILES_SHARED 4u
 // A branch, not a select: the other ranges' tile loads do not wait for a
 // load of the count.
 template <typename Count>

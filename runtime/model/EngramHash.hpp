@@ -27,19 +27,30 @@ struct EngramHashTables final {
   uint32_t ngram = 0;
   uint32_t heads = 0;
   uint32_t padToken = 0;
+  // 图像占位 token（如 DeepSeek-V4.1 的 129264）：充当 DEAD 屏障，不参与 n-gram 且阻断回看。
+  uint32_t imageToken = UINT32_MAX;
   [[nodiscard]] constexpr uint32_t rowsPerLayer() const noexcept { return (ngram - 1) * heads; }
 };
 
-// out[layer * rowsPerLayer() + (n - 2) * heads + h]: the row head h of the
-// n-gram ending at tokens[position] reads in Engram layer `layer`, for n = 2
-// to ngram. tokens holds the sequence from its start to position at least.
+// 功能：计算序列 tokens 在 position 处各 Engram 层与各头对应的查表行号（兼容 DEAD 图像 token 屏蔽）。
+// 参数：t Engram 哈希表参数；tokens 序列 token 视图；position 目标位置；out 输出行号数组。
+// 返回值：无（结果写入 out）。
 inline void engramRows(const EngramHashTables &t, std::span<const uint32_t> tokens, uint64_t position,
                        uint32_t *out) {
   const uint32_t rows = t.rowsPerLayer();
   for (uint32_t layer = 0; layer < t.layers; ++layer) {
     uint64_t rolling = 0;
+    bool blocked = false;
     for (uint32_t n = 0; n < t.ngram; ++n) {
-      const int64_t id = t.tokenMap[position >= n ? tokens[position - n] : t.padToken];
+      uint32_t token = t.padToken;
+      if (!blocked && position >= n) {
+        const uint32_t raw = tokens[position - n];
+        if (raw == t.imageToken) blocked = true;
+        else token = raw;
+      } else {
+        blocked = true;
+      }
+      const int64_t id = t.tokenMap[token];
       const uint64_t product = uint64_t(id) * uint64_t(t.multipliers[layer * t.ngram + n]);
       rolling = n == 0 ? product : rolling ^ product;
       if (n == 0) continue;

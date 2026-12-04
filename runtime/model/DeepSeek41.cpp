@@ -2,6 +2,7 @@
 
 #include "model/GgufTarget.hpp"
 #include "model/QwenTargetLoader.hpp"
+#include "model/SafetensorsTarget.hpp"
 #include "model/WeightSource.hpp"
 
 #include <algorithm>
@@ -90,6 +91,8 @@ DeepSeek41LayerWeights readDeepSeek41Layer(WeightFile &file, const BlockTargetFo
   layer.ffnMix = readMix(file, layout, "ffn-mix");
   layer.ffnNorm = format.norm(file, hidden, "ffn-norm");
   layer.ffn = readMoeBlock(file, layout, experts, index);
+  layer.ffn.visualSelectionBias =
+      file.section(uint64_t{layout.experts} * kFloat32Bytes, "router-bias-vl");
   return layer;
 }
 
@@ -282,52 +285,62 @@ EngramHashTables DeepSeek41Weights::engramHash() const noexcept {
           .layers = static_cast<uint32_t>(std::popcount(d.engramLayers)),
           .ngram = d.engramNgram,
           .heads = d.engramHeads,
-          .padToken = d.engramPadToken};
+          .padToken = d.engramPadToken,
+          .imageToken = DeepSeek41Layout::kImageTokenId};
 }
 
+// 功能：加载 DeepSeek-V4.1 目标模型权重（同时支持 GGUF 与原生 FP8+MXFP4 safetensors 两种来源）。
+// 参数：backend Metal 后端；layout 模型布局；files 权重加载器（GGUF 或 Safetensors）。
+// 返回值：完整加载的 DeepSeek41Weights 结构（含层权重、头/词表嵌入、路由专家与 Engram 流式表）。
 DeepSeek41Weights loadDeepSeek41Weights(metal::MetalBackend &backend, DeepSeek41Layout layout,
                                         const QwenTargetFiles &files) {
   requireDeepSeek41Layout(layout);
-  const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files);
-  if (!gguf) throw WeightStoreError(std::string(layout.family) + " loads from a GGUF only");
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   const MoeExperts experts = openMoeExperts(backend, files, layout);
   const BlockTargetFormat format;
-  GgufTargetLoader &loader = gguf->get();
   DeepSeek41Weights result;
   result.layout = layout;
   result.layers.reserve(layout.layers);
-  for (uint32_t index = 0; index < layout.layers; ++index) {
-    WeightFile file = loader.layer(index);
-    result.layers.push_back(readDeepSeek41Layer(file, format, layout, experts, index));
-    file.finish();
-    result.files.push_back(file.record());
-  }
-  {
-    WeightFile file = loader.head();
-    result.finalNorm = format.norm(file, layout.hiddenSize, "final-norm");
-    // fp32 logits, as every target's (readQwenTargetHead).
-    result.logitsProjection = floatProjection(file, format, layout.vocabularySize, layout.hiddenSize, "logits");
-    file.finish();
-    result.files.push_back(file.record());
-  }
-  {
-    WeightFile file = loader.embedding();
-    result.tokenEmbedding = format.embedding(file, layout.vocabularySize, layout.hiddenSize);
-    file.finish();
-    result.files.push_back(file.record());
-  }
-  result.experts = experts.store;
-  // The Engram's hash comes from the metadata; its tables stream from the
-  // target's part that holds them through the table's row store, where the
-  // loader's options give it memory.
-  const DeepSeek41EngramTables tables = deepSeek41EngramTables(loader.file(), layout);
-  readDeepSeek41EngramHash(backend, loader.file(), tables.table.rows, result);
-  if (const SparseRowStoreOptions &rows = loader.tableOptions(); rows.cacheBytes) {
-    const auto source = std::make_shared<WeightSource>(loader.file().source(tables.file).path());
-    result.streamedTable = std::make_shared<SparseRowStore>(tables.table, openRowReader(source), rows);
-    result.engramFormat = tables.format;
-    result.engramE4m3 = tables.e4m3;
+  const auto loadCore = [&](auto &loader) {
+    for (uint32_t index = 0; index < layout.layers; ++index) {
+      WeightFile file = loader.layer(index);
+      result.layers.push_back(readDeepSeek41Layer(file, format, layout, experts, index));
+      file.finish();
+      result.files.push_back(file.record());
+    }
+    {
+      WeightFile file = loader.head();
+      result.finalNorm = format.norm(file, layout.hiddenSize, "final-norm");
+      // fp32 logits, as every target's (readQwenTargetHead).
+      result.logitsProjection = floatProjection(file, format, layout.vocabularySize, layout.hiddenSize, "logits");
+      file.finish();
+      result.files.push_back(file.record());
+    }
+    {
+      WeightFile file = loader.embedding();
+      result.tokenEmbedding = format.embedding(file, layout.vocabularySize, layout.hiddenSize);
+      file.finish();
+      result.files.push_back(file.record());
+    }
+    result.experts = experts.store;
+  };
+  if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files)) {
+    GgufTargetLoader &loader = gguf->get();
+    loadCore(loader);
+    const DeepSeek41EngramTables tables = deepSeek41EngramTables(loader.file(), layout);
+    readDeepSeek41EngramHash(backend, loader.file(), tables.table.rows, result);
+    if (const SparseRowStoreOptions &rows = loader.tableOptions(); rows.cacheBytes) {
+      const auto source = std::make_shared<WeightSource>(loader.file().source(tables.file).path());
+      result.streamedTable = std::make_shared<SparseRowStore>(tables.table, openRowReader(source), rows);
+      result.engramFormat = tables.format;
+      result.engramE4m3 = tables.e4m3;
+    }
+  } else if (const auto *st = std::get_if<std::reference_wrapper<SafetensorsTargetLoader>>(&files)) {
+    SafetensorsTargetLoader &loader = st->get();
+    loadCore(loader);
+    loadDeepSeek41SafetensorsEngram(backend, loader, result);
+  } else {
+    throw WeightStoreError(std::string(layout.family) + " has an unsupported weight loader");
   }
   result.manifestFingerprintSha256 = weightManifestFingerprint(result.files);
   result.actualAllocatedBytes = metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);

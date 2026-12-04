@@ -32,7 +32,7 @@ public:
 // the NVFP4 format's native rows (model/GgufImage.cpp, imageFormat).
 namespace ggml {
 inline constexpr uint32_t kF32 = 0, kF16 = 1, kQ8_0 = 8, kIQ4_NL = 20, kI8 = 24, kI32 = 26, kI64 = 27, kBF16 = 30,
-                          kNVFP4 = 40, kPQ2_0 = 142;
+                          kMXFP4 = 39, kNVFP4 = 40, kPQ2_0 = 142;
 }
 
 struct GgmlTypeTraits {

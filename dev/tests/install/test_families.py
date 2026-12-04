@@ -57,13 +57,11 @@ UNUSABLE = {
         "--thinking-end-text",
     },
     "DeepSeek-V4.1-Flash": {
-        "--language-only",
         "--state-format",
         "--cached-states",
         "--sparse-kv-memory",
         "--disable-ane",
         "--recalibrate-ane",
-        "--max-image-pixels",
     },
 }
 # The context each family's models serve: their native window, and the most

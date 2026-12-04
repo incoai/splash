@@ -1101,7 +1101,12 @@ struct DeepSeek41Gguf final {
     mixImage(b, p + "hc_ffn", streams);
     b.floatNorm(p + "ffn_norm.weight", g.hiddenSize);
     ffnImage(b, g, p, index);
-    b.notServed(p + "exp_probs_b_vl.bias");
+    // DeepSeek-V4.1 视觉 token 专用 MoE 路由偏置（缺少该张量的旧文本 GGUF 回退至文本路由偏置）。
+    if (b.hasTensor(p + "exp_probs_b_vl.bias")) {
+      b.floatNorm(p + "exp_probs_b_vl.bias", g.experts);
+    } else {
+      b.floatNorm(p + "exp_probs_b.bias", g.experts);
+    }
   }
 
   static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
@@ -1339,7 +1344,7 @@ uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_
     if (sourceBytes % source.rowBytes) throw GgufError("decoded bytes are not whole rows: " + source.name);
     return sourceBytes / source.rowBytes * columns * sizeof(float);
   }
-  case Conversion::MultiplyFloat32:
+  case Conversion::MultiplyFloat32: return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
   case Conversion::None: break;
   }
   return sourceBytes;
@@ -1389,7 +1394,7 @@ void ImageBuilder::copyAt(uint64_t destination, TensorRows source, Conversion co
 // 参数：left 左操作数源行；right 右操作数源行。
 // 返回值：无。
 void ImageBuilder::copyProduct(TensorRows left, TensorRows right) {
-  const uint64_t bytes = left.rows * left.imageRowBytes();
+  const uint64_t bytes = convertedBytes(left, Conversion::MultiplyFloat32, left.rows * left.imageRowBytes());
   image_.copies.push_back({section(bytes), std::move(left), Conversion::MultiplyFloat32, std::move(right)});
 }
 

@@ -1012,8 +1012,13 @@ struct Runtime::Impl {
   // Qwen3.5 M-RoPE: text rows advance one counter shared by all three axes;
   // an image's rows spread over (t, h, w) from the counter at the image start
   // and the counter then advances by max(merged height, merged width).
-  static std::array<uint32_t, 3> ropePosition(const Request &entry,
-                                              uint64_t logical) {
+  // 非 Qwen 家族（如 DeepSeek-V4.1）使用 1D 线性 RoPE 位置。
+  std::array<uint32_t, 3> ropePosition(const Request &entry,
+                                       uint64_t logical) const {
+    if (model.descriptor.vision.tower != ops::VisionTower::Qwen) {
+      const auto position = static_cast<uint32_t>(logical);
+      return {position, position, position};
+    }
     int64_t delta = 0;
     for (const ImageState &image : entry.images) {
       const ImageSpan &span = image.span;
@@ -1037,7 +1042,7 @@ struct Runtime::Impl {
   }
 
   uint64_t embeddingBytes(const ImageSpan &span) const {
-    return uint64_t{span.grid().mergedTokens()} *
+    return uint64_t{span.grid().tokensFor(model.descriptor.vision.patchSize)} *
            geometry.target.hiddenSize * sizeof(uint16_t);
   }
 
@@ -2096,8 +2101,8 @@ struct Runtime::Impl {
 
   // A request as the target reads it beyond a step's rows: its tokens, a
   // prefill's its prompt, and their RoPE positions.
-  static QwenTargetRequest targetRequest(const Request &entry) {
-    return {entry.tokens, [&entry](uint64_t logical) { return ropePosition(entry, logical); }};
+  QwenTargetRequest targetRequest(const Request &entry) const {
+    return {entry.tokens, [this, &entry](uint64_t logical) { return ropePosition(entry, logical); }};
   }
 
   // The states a sequence of `rows` rows captures inside them, in their
@@ -2747,8 +2752,8 @@ struct Runtime::Impl {
   // Each lane's anchor's RoPE position, from which the target rotates its
   // verify rows by their depths in its tree (encodeBatchVerifyInput): its
   // pending token's, a text row after any image, whose three axes are one.
-  static std::array<uint32_t, kLaneCount> anchorPositions(std::span<Request *const> entries,
-                                                         std::span<const ModelBatchItem> items) {
+  std::array<uint32_t, kLaneCount> anchorPositions(std::span<Request *const> entries,
+                                                   std::span<const ModelBatchItem> items) const {
     std::array<uint32_t, kLaneCount> anchors{};
     for (size_t lane = 0; lane < entries.size(); ++lane)
       anchors[lane] = ropePosition(*entries[lane], items[lane].logicalPosition)[0];
@@ -3788,7 +3793,7 @@ struct Runtime::Impl {
         CommandGraph target = impl_.newGraph(GraphSite::VerifyForward);
         const uint32_t width = static_cast<uint32_t>(lanes_.size());
         impl_.encodeBatchVerifyInput(target, step_,
-                                     anchorPositions(std::span(entries).first(lanes_.size()), items_));
+                                     impl_.anchorPositions(std::span(entries).first(lanes_.size()), items_));
         impl_.encodeBatchEmbedding(target, DecodeTensor::InputTokens,
                                    impl_.decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step_.rows);
         impl_.encodeTargetDecodeForward(target, {entries.data(), lanes_.size()}, items_, step_, *reads_);
@@ -4661,7 +4666,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // rows of the decode arena and nothing a lane keeps.
   CommandGraph target = impl_->newGraph(Impl::GraphSite::DecodeTarget);
   const auto targetPart = [&] {
-    impl_->encodeBatchVerifyInput(target, step, Impl::anchorPositions(entries, items));
+    impl_->encodeBatchVerifyInput(target, step, impl_->anchorPositions(entries, items));
     impl_->encodeBatchEmbedding(target, DecodeTensor::InputTokens,
                                 impl_->decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step.rows);
     impl_->encodeTargetDecodeForward(target, entries, items, step, *reads);

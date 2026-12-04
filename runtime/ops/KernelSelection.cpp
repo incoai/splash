@@ -484,7 +484,7 @@ bool mxfp4MoeInt8Enabled() noexcept {
   return value != "0" && value != "false" && value != "off" && value != "FALSE" && value != "OFF";
 }
 
-// 功能：判断模型全部 MoE 块是否为单共享切片 MXFP4 同构或 MXFP4+Q8_0 混合布局（匹配融合 BM=64 INT8 内核）。
+// 功能：判断模型全部 MoE 块是否为单共享切片 MXFP4 同构、MXFP4+Q8_0 或 MXFP4+MXFP8 混合布局（匹配融合 BM=64 INT8 内核）。
 // 参数：shape MoE 形状定义；blocks 所有层的 MoE 权重块指针切片。
 // 返回值：满足条件返回 true，否则返回 false。
 bool isFusedMxfp4MoeBlocks(const MoeShape &shape, std::span<const BlockMoeWeights *const> blocks) noexcept {
@@ -492,7 +492,8 @@ bool isFusedMxfp4MoeBlocks(const MoeShape &shape, std::span<const BlockMoeWeight
   if (!routing || routing->sharedSlices != 1 || !routing->activationSuffix.empty() || blocks.empty()) return false;
   const auto takes = [](const BlockExpertProjection &p) {
     return p.routed.formatId == GGUF_FMT_MXFP4 &&
-           (p.shared.formatId == GGUF_FMT_MXFP4 || p.shared.formatId == GGUF_FMT_Q80);
+           (p.shared.formatId == GGUF_FMT_MXFP4 || p.shared.formatId == GGUF_FMT_Q80 ||
+            p.shared.formatId == GGUF_FMT_MXFP8);
   };
   return std::ranges::all_of(blocks, [&](const BlockMoeWeights *block) {
     return takes(block->gate) && takes(block->up) && takes(block->down) &&

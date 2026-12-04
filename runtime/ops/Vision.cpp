@@ -4,6 +4,7 @@
 #include "metal/abi/DenseAttention.h"
 #include "metal/abi/Vision.h"
 #include "ops/BufferExtent.hpp"
+#include "ops/DeepSeek41Vision.hpp"
 #include "ops/DenseAttention.hpp"
 #include "ops/InklingVision.hpp"
 
@@ -101,14 +102,17 @@ void requireWeights(const VisionWeights &model) {
 // Whole pages, each tower's the sum of its tensors' (alignUp), so the arena
 // Metal allocates is as large (arenaBytes).
 uint64_t ImageEncoder::scratchBytes(const VisionLayout &layout, uint32_t maximumPatches) {
-  return layout.tower == VisionTower::Inkling ? InklingVision::scratchBytes(layout, maximumPatches)
-                                              : Vision::scratchBytes(layout, maximumPatches);
+  if (layout.tower == VisionTower::Inkling) return InklingVision::scratchBytes(layout, maximumPatches);
+  if (layout.tower == VisionTower::DeepSeek41) return DeepSeek41Vision::scratchBytes(layout, maximumPatches);
+  return Vision::scratchBytes(layout, maximumPatches);
 }
 
 std::shared_ptr<ImageEncoder> ImageEncoder::make(metal::MetalBackend &backend, const VisionWeights &model,
                                                  uint32_t maximumPatches) {
   if (model.layout.tower == VisionTower::Inkling)
     return std::make_shared<InklingVision>(backend, model, maximumPatches);
+  if (model.layout.tower == VisionTower::DeepSeek41)
+    return std::make_shared<DeepSeek41Vision>(backend, model, maximumPatches);
   return std::make_shared<Vision>(backend, model, maximumPatches);
 }
 

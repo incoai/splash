@@ -27,7 +27,12 @@ if __name__ == "__main__" and not __package__:
 
 from server import serve_options
 from server.chat_format import DEEPSEEK, FLINT, INKLING2, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
+from server.images import (
+    DEEPSEEK41_IMAGES,
+    INKLING_IMAGES,
+    QWEN_IMAGES,
+    ImageFormat,
+)
 
 from . import models
 
@@ -125,15 +130,17 @@ FAMILIES = (
         projectors=("BF16", "F32", "F16", "Q8_0"),
         text_fallback=True,
     ),
-    # Splash serves its text alone, and an installation decodes without its
-    # DSpark drafter unless --draft-model names one (its 8 GB of weights
-    # beside the target's).
+    # DeepSeek-V4.1-Flash：支持原生 FP8+MXFP4 safetensors 与视觉编码器（无视觉塔的纯文本 GGUF 自动退回纯文本）；
+    # 可通过 --draft-model 挂载 8 GB DSpark GGUF 草稿模型。
     ModelFamily(
         "DeepSeek-V4.1-Flash",
         None,
         DEEPSEEK,
         DEEPSEEK_SAMPLING,
-        vision=False,
+        vision=True,
+        image_format=DEEPSEEK41_IMAGES,
+        projectors=("BF16", "F32", "F16"),
+        text_fallback=True,
         dspark=True,
     ),
 )

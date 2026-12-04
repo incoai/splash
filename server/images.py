@@ -24,6 +24,12 @@ FACTOR = PATCH * MERGE
 # Inkling 2's tower: 20-pixel patches, merged 2x2 into one token of 40x40.
 INKLING_PATCH = 20
 INKLING_FACTOR = INKLING_PATCH * MERGE
+# DeepSeek-V4.1 视觉编码器参数：14 像素分块，3x3 对齐器下采样，每张图最多 1024 个语言 token。
+DEEPSEEK41_PATCH = 14
+DEEPSEEK41_DOWNSAMPLE = 3
+DEEPSEEK41_MAX_TOKENS = 1024
+DEEPSEEK41_MIN_PIXELS = 295_936
+DEEPSEEK41_PAD_COLOR = (127, 127, 127)
 # The 8-pixel checkerboard of light and darker grey Inkling's preprocessing
 # composites a transparent image onto (transformers' Inkling2ImageProcessor).
 CHECKERBOARD = 8
@@ -71,7 +77,11 @@ class PreparedImage:
 
     @property
     def tokens(self) -> int:
-        """Merged language tokens the image occupies."""
+        """计算预处理后的图像在语言模型中占用的 token 总数（兼容 Qwen/Inkling 与 DeepSeek-V4.1）。"""
+        if self.patch == DEEPSEEK41_PATCH:
+            llm_h = math.ceil(self.grid_height / DEEPSEEK41_DOWNSAMPLE)
+            llm_w = math.ceil(self.grid_width / DEEPSEEK41_DOWNSAMPLE)
+            return llm_h * (llm_w + 1) + 2
         return (self.grid_height // MERGE) * (self.grid_width // MERGE)
 
 
@@ -320,6 +330,121 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
     )
 
 
+def _deepseek41_solve_resize_ratio(
+    height: int, width: int, patch: int, downsample: int, max_tokens: int
+) -> tuple[int, int]:
+    """在保持纵横比的前提下，求解不超过 max_tokens 的最大 14 像素对齐输出尺寸（与官方 image_processor.py 一致）。
+
+    参数：
+        height: 放缩前的图像高度（像素）。
+        width: 放缩前的图像宽度（像素）。
+        patch: 视觉分块边长（14）。
+        downsample: 对齐器空间下采样倍率（3）。
+        max_tokens: 单图允许的最大 LLM token 数。
+    返回值：
+        (best_height, best_width) 像素尺寸元组（均为 patch 的正整数倍）。
+    """
+    ratio = height / width
+    max_w_float = math.sqrt((max_tokens - 2) / ratio + 0.25) - 0.5
+    max_h_float = max_w_float * ratio
+    cell = patch * downsample
+    if max_w_float < 1.0:
+        return max(cell, (max_tokens - 2) // 2 * cell), cell
+    if max_h_float < 1.0:
+        return cell, max(cell, (max_tokens - 3) * cell)
+    beta = min(
+        math.floor(max_w_float) * cell / width,
+        math.floor(max_h_float) * cell / height,
+    )
+    return (
+        max(patch, math.floor(height * beta / patch) * patch),
+        max(patch, math.floor(width * beta / patch) * patch),
+    )
+
+
+def deepseek41_grid(height: int, width: int, max_pixels: int = MAX_PIXELS) -> tuple[int, int]:
+    """规划 DeepSeek-V4.1 视觉输入像素尺寸（对齐 14 像素，严格匹配官方 plan_image_grid + safe_resize）。
+
+    参数：
+        height: 原图高度（像素）。
+        width: 原图宽度（像素）。
+        max_pixels: 服务侧像素预算上限。
+    返回值：
+        (best_height, best_width) 像素尺寸元组（均为 14 的倍数）。
+    """
+    if height <= 0 or width <= 0:
+        raise ImageError("image dimensions must be positive")
+    if not MIN_PIXELS <= max_pixels <= MAX_PIXELS:
+        raise ImageError("invalid image pixel budget")
+    p = DEEPSEEK41_PATCH
+    d = DEEPSEEK41_DOWNSAMPLE
+    # 默认预算（4M 像素）允许满额 1024 token；更小的服务预算按对齐单元等比缩减 token 上限。
+    if max_pixels >= MAX_PIXELS:
+        max_tokens = DEEPSEEK41_MAX_TOKENS
+    else:
+        max_tokens = min(
+            DEEPSEEK41_MAX_TOKENS, max(4, max_pixels // ((p * d) * (p * d)))
+        )
+    w, h = width, height
+    if 0 < w * h < DEEPSEEK41_MIN_PIXELS:
+        scale = (DEEPSEEK41_MIN_PIXELS / (w * h)) ** 0.5
+        w = max(1, int(w * scale))
+        h = max(1, int(h * scale))
+    best_w = math.ceil(w / p) * p
+    best_h = math.ceil(h / p) * p
+    llm_h = math.ceil((best_h // p) / d)
+    llm_w = math.ceil((best_w // p) / d)
+    if llm_h * (llm_w + 1) + 2 > max_tokens:
+        best_h, best_w = _deepseek41_solve_resize_ratio(h, w, p, d, max_tokens)
+    return best_h, best_w
+
+
+def prepare_deepseek41(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
+    """按 DeepSeek-V4.1 官方预处理管线解码、扶正、等比填充至 (127, 127, 127) 并计算摘要。
+
+    参数：
+        payload: 原始压缩图像字节（JPEG/PNG/WEBP/GIF）。
+        max_pixels: 服务侧像素预算上限。
+    返回值：
+        对齐到 14 像素网格的 PreparedImage 对象。
+    """
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS) as decoded:
+            if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
+                raise ImageError("source image exceeds the pixel limit")
+            _upright(decoded)
+            if decoded.has_transparency_data:
+                rgba = decoded.convert("RGBA")
+                image = Image.new("RGB", rgba.size, (255, 255, 255))
+                image.paste(rgba, mask=rgba)
+            else:
+                image = decoded.convert("RGB")
+            best_height, best_width = deepseek41_grid(
+                image.height, image.width, max_pixels
+            )
+            image = ImageOps.pad(
+                image, (best_width, best_height), color=DEEPSEEK41_PAD_COLOR
+            )
+            pixels = image.tobytes()
+    except ImageError:
+        raise
+    except Exception as error:
+        raise ImageError(UNPROCESSABLE) from error
+    grid_height = best_height // DEEPSEEK41_PATCH
+    grid_width = best_width // DEEPSEEK41_PATCH
+    digest_lo, digest_hi = _digest(grid_height, grid_width, pixels)
+    return PreparedImage(
+        grid_height,
+        grid_width,
+        pixels,
+        digest_lo,
+        digest_hi,
+        DEEPSEEK41_PATCH,
+    )
+
+
 @dataclass(frozen=True)
 class ImageFormat:
     """How a family's vision tower takes an image: the side of its grid's
@@ -337,6 +462,9 @@ class ImageFormat:
 
 QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare)
 INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
+DEEPSEEK41_IMAGES = ImageFormat(
+    "deepseek41", DEEPSEEK41_PATCH, prepare_deepseek41, defaulted=True
+)
 
 
 class PreparedImages(list):

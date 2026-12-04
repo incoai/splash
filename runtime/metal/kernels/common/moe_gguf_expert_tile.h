@@ -63,6 +63,7 @@ inline void moe_gguf_expert_tile(device bfloat *input, device const MoeTileDescr
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
+  if (p.tiles == MOE_TILES_SHARED && tile.expert < p.experts) return;
   const MoeGgufSegment s =
       moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
                                p.routed_slot_bytes, slots, chunks, p.floor_slots, p.chunk_slots, Projection, sw0, sw1,

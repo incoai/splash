@@ -131,35 +131,59 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
   if (column % block || span % block)
     throw GgufError("quantized safetensors rows are read by whole blocks: " + rows.name);
   // One read of each tensor per run of rows when they are read whole, else per row.
+  const uint32_t scaleDiv = std::max<uint32_t>(rows.safetensors.scaleRowDivisor, 1u);
   const uint64_t perRead = span == rows.rowBytes ? count : 1, spanBlocks = span / block;
-  std::vector<uint8_t> codeBytes(perRead * spanBlocks * codes), scales(perRead * spanBlocks * scaleBytes),
+  std::vector<uint8_t> codeBytes(perRead * spanBlocks * codes), scales,
       biases(affine ? perRead * spanBlocks * 2 : 0);
   const std::vector<float> g = tensorScales(rows, start, count);
   for (uint64_t row = 0; row < count; row += perRead) {
     const uint64_t at = (start + row) * groups + column / block;
     rows.safetensors.codes->read(at * codes, codeBytes);
-    if (scaleBytes) rows.safetensors.scales->read(at * scaleBytes, scales);
+    uint64_t firstScaleRow = 0;
+    if (scaleBytes) {
+      if (scaleDiv == 1) {
+        scales.resize(perRead * spanBlocks * scaleBytes);
+        rows.safetensors.scales->read(at * scaleBytes, scales);
+      } else {
+        firstScaleRow = (start + row) / scaleDiv;
+        const uint64_t lastScaleRow = (start + row + perRead - 1) / scaleDiv;
+        const uint64_t scaleRows = lastScaleRow - firstScaleRow + 1;
+        scales.resize(scaleRows * spanBlocks * scaleBytes);
+        if (span == rows.rowBytes) {
+          rows.safetensors.scales->read((firstScaleRow * groups + column / block) * scaleBytes, scales);
+        } else {
+          for (uint64_t sr = 0; sr < scaleRows; ++sr) {
+            rows.safetensors.scales->read(((firstScaleRow + sr) * groups + column / block) * scaleBytes,
+                                          {scales.data() + sr * spanBlocks * scaleBytes, spanBlocks * scaleBytes});
+          }
+        }
+      }
+    }
     if (affine) rows.safetensors.biases->read(at * 2, biases);
     for (uint64_t b = 0; b < perRead * spanBlocks; ++b) {
       uint8_t *out = to + row * span + b * block;
       const uint8_t *in = codeBytes.data() + b * codes;
-      const float scale = g[row + b / spanBlocks];
+      const uint64_t localRow = b / spanBlocks;
+      const uint64_t localBlock = b % spanBlocks;
+      const uint64_t sb =
+          scaleDiv == 1 ? b : (((start + row + localRow) / scaleDiv - firstScaleRow) * spanBlocks + localBlock);
+      const float scale = g[row + localRow];
       if (affine) {
-        std::memcpy(out, scales.data() + 2 * b, 2);
+        std::memcpy(out, scales.data() + 2 * sb, 2);
         std::memcpy(out + 2, biases.data() + 2 * b, 2);
         std::memcpy(out + 4, in, codes);
       } else if (id == GGUF_FMT_NVFP4 || id == GGUF_FMT_NVFP464) {
-        std::memcpy(out, scales.data() + scaleBytes * b, scaleBytes);
+        std::memcpy(out, scales.data() + scaleBytes * sb, scaleBytes);
         std::memcpy(out + scaleBytes, &scale, 4);
         std::memcpy(out + scaleBytes + 4, in, codes);
       } else if (id == GGUF_FMT_FP8) {
         std::memcpy(out, &scale, 4);
         std::memcpy(out + QUANT_FP8_VALUES, in, codes);
       } else if (id == GGUF_FMT_MXFP8) {
-        out[0] = scales[b];
+        out[0] = scales[sb];
         std::memcpy(out + 1, in, codes);
       } else {
-        out[0] = scales[b];
+        out[0] = scales[sb];
         for (uint64_t j = 0; j < 16; ++j)
           out[1 + j] = uint8_t(((in[j / 2] >> (4 * (j % 2))) & 15) | ((in[8 + j / 2] >> (4 * (j % 2))) & 15) << 4);
       }
@@ -503,11 +527,22 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
           if (!copy.factor) throw GgufError("missing factor tensor for MultiplyFloat32: " + rows.name);
           std::vector<uint8_t> rhs(count * width);
           readRows(*copy.factor, first, count, column, width, rhs.data());
-          const uint64_t values = count * width / sizeof(float);
+          const bool bfloat16 = rows.type == ggml::kBF16;
+          if (bfloat16 != (copy.factor->type == ggml::kBF16))
+            throw GgufError("mismatched MultiplyFloat32 factor dtype: " + rows.name);
+          const uint64_t values = count * width / (bfloat16 ? sizeof(uint16_t) : sizeof(float));
           for (uint64_t i = 0; i < values; ++i) {
             float a = 0.0F, b = 0.0F;
-            std::memcpy(&a, staging.data() + 4 * i, 4);
-            std::memcpy(&b, rhs.data() + 4 * i, 4);
+            if (bfloat16) {
+              uint16_t ab = 0, bb = 0;
+              std::memcpy(&ab, staging.data() + 2 * i, 2);
+              std::memcpy(&bb, rhs.data() + 2 * i, 2);
+              a = widenBfloat16(ab);
+              b = widenBfloat16(bb);
+            } else {
+              std::memcpy(&a, staging.data() + 4 * i, 4);
+              std::memcpy(&b, rhs.data() + 4 * i, 4);
+            }
             const float product = a * b;
             std::memcpy(to + 4 * i, &product, 4);
           }
@@ -817,6 +852,7 @@ std::optional<std::array<PlaneRows, 3>> storedPlanes(const gguf::Repack &repack)
   const uint32_t id = gguf_format_of(rows.type);
   if (rowReader(rows) != RowReader::Safetensors ||
       !(quant_affine_format(id) || id == GGUF_FMT_MXFP4 || id == GGUF_FMT_MXFP8) ||
+      rows.safetensors.scaleRowDivisor != 1 ||
       rows.order.from != UINT64_MAX ||
       rows.windows != 1 || rows.rows != repack.rows ||
       rows.rowBytes != ggufRowBytes(kQuantFormats[repack.format], repack.columns))

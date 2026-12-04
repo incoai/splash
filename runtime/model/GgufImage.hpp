@@ -55,6 +55,8 @@ struct RowOrder {
 struct SafetensorsSource {
   const SourceTensor *codes = nullptr, *scales = nullptr, *biases = nullptr;
   const SourceTensor *bfloat16 = nullptr;
+  // 每组块缩放共享的输出行数（1 表示逐行 MXFP8/MXFP4；32 表示 DeepSeek-V4.1 32x32 块 FP8 的 UE8M0 缩放）。
+  uint32_t scaleRowDivisor = 1;
 };
 // Whether a quantized safetensors tensor may be in a format: MLX affine,
 // mxfp4, mxfp8, nvfp4 or fp8.

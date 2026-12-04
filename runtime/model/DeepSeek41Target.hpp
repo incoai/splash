@@ -132,7 +132,7 @@ private:
   // A chunk's or a decode step's rows through a layer's Engram and attention
   // (the FFN's mix, routing and experts are addPrefill's and addDecode's).
   void addEngram(metal::CommandGraph &graph, const Scratch &s, const ops::LinearScratch &linear, bool decode,
-                 uint32_t index, uint32_t rows, uint32_t staged) const;
+                 uint32_t index, uint32_t rows, uint32_t staged, bool hasVisual = false) const;
   void addAttention(metal::CommandGraph &graph, const Scratch &s, const ops::LinearScratch &linear, bool decode,
                     uint32_t index, std::span<const Rows> sequences, uint32_t rows,
                     const metal::MetalBuffer &normalized, const metal::MetalBuffer &previousMixes,
@@ -197,6 +197,8 @@ private:
   // The scratch of each prefill chunk and of the decode step, and the lanes'
   // positions a decode step was prepared for.
   std::vector<Scratch> prefill_;
+  // 记录各预填充子分块当前批次是否包含视觉 token，跨多层分段预填充保持一致。
+  std::vector<uint8_t> chunkHasVisual_;
   // 跨分块合并 MoE（最多 prefillChunks_ * kPrefillRows 行）共用的输入、输出及专家暂存缓冲。
   metal::MetalBuffer groupedMoeInput_, groupedMoeOutput_;
   ops::MoeScratch groupedMoeScratch_{};

@@ -23,6 +23,8 @@ public:
   [[nodiscard]] const SourceTensor &require(std::string_view name) const;
   // The names of its tensors that start with prefix, in order.
   [[nodiscard]] std::vector<std::string> names(std::string_view prefix) const;
+  // 返回当前 safetensors 检查点所在目录路径。
+  [[nodiscard]] const std::filesystem::path &directory() const noexcept;
   void checkUnchanged() const;
 private:
   struct Impl;

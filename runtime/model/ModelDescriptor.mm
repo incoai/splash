@@ -541,6 +541,7 @@ void validateTextConfig(NSDictionary *text, const DeepSeek41Layout &target, Targ
                   {"o_groups", d.outputGroups},
                   {"qk_rope_head_dim", 2 * target.rotaryPairs},
                   {"moe_intermediate_size", target.expertIntermediateSize},
+                  {"n_routed_experts", target.experts},
                   {"n_shared_experts", target.sharedExpertSlices},
                   {"num_experts_per_tok", target.expertsPerToken},
                   {"sliding_window", target.slidingWindow},
@@ -750,10 +751,21 @@ void requireCompressedTensorsQuantization(NSDictionary *quantization) {
   }
 }
 
+// 功能：校验 DeepSeek-V4.1 原生 FP8+MXFP4 检查点的 quantization_config 字段（32x32 UE8M0 FP8 稠密 + FP4 专家）。
+// 参数：quantization config.json 中的 quantization_config 字典。
+// 返回值：无；不匹配时抛出 std::invalid_argument。
+void requireDeepSeekFp8Quantization(NSDictionary *quantization) {
+  requireEqual(requireString(quantization, @"scale_fmt", "quantization_config scale_fmt"), "ue8m0", "checkpoint",
+               "quantization_config scale_fmt");
+  requireEqual(requireString(quantization, @"expert_dtype", "quantization_config expert_dtype"), "fp4", "checkpoint",
+               "quantization_config expert_dtype");
+  NSArray *block = requireArray(quantization, @"weight_block_size", "quantization_config weight_block_size");
+  const std::array<uint32_t, 2> expectedBlock{32, 32};
+  requireWholes(block, expectedBlock, "checkpoint", "quantization_config weight_block_size");
+}
+
 // A safetensors target's quantization: MLX's "quantization" object, or the
-// quantization_config of Model Optimizer or compressed-tensors. A checkpoint
-// with none of them holds BF16 weights, or another method's that a
-// transformers quantization_config states (GPTQ, AWQ, ...).
+// quantization_config of Model Optimizer, compressed-tensors or DeepSeek FP8+MXFP4.
 void requireQuantization(NSDictionary *config) {
   NSDictionary *mlxQuantization = config[@"quantization"];
   if ([mlxQuantization isKindOfClass:[NSDictionary class]]) return requireMlxQuantization(mlxQuantization);
@@ -762,11 +774,12 @@ void requireQuantization(NSDictionary *config) {
     if ([quantization[@"quant_method"] isEqual:@"modelopt"]) return requireModelOptimizerQuantization(quantization);
     if ([quantization[@"quant_method"] isEqual:@"compressed-tensors"])
       return requireCompressedTensorsQuantization(quantization);
+    if ([quantization[@"quant_method"] isEqual:@"fp8"]) return requireDeepSeekFp8Quantization(quantization);
   }
   throw std::invalid_argument("this model requires an MLX checkpoint (" + std::string(safetensors::kMlxAffineFormats) +
                               ", " + std::string(safetensors::kMlxFloatFormats) +
-                              "), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, or a supported "
-                              "GGUF");
+                              "), an NVFP4 or FP8 checkpoint of Model Optimizer, compressed-tensors or DeepSeek FP8, "
+                              "or a supported GGUF");
 }
 
 // A DFlash2 checkpoint's config: the draft's layout. Its attention widths,
@@ -900,6 +913,21 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
 // without biases, of the exact GELU transformers' default activation is.
 void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
                           TargetSource source) {
+  if (layout.tower == ops::VisionTower::DeepSeek41) {
+    if (vision[@"model_type"])
+      requireEqual(requireString(vision, @"model_type", "vision config model_type"), "deepseek_v41_vision",
+                   sourceName(source), "vision config model_type");
+    requireNumbers(vision, sourceName(source), "vision config",
+                   {{"num_hidden_layers", layout.depth},
+                    {"hidden_size", layout.hiddenSize},
+                    {"num_attention_heads", layout.heads},
+                    {"intermediate_size", layout.intermediateSize},
+                    {"patch_size", layout.patchSize},
+                    {"rope_theta", 10000.0},
+                    {"downsample_ratio", layout.spatialMerge},
+                    {"max_image_tokens", ops::kDeepSeek41MaxImageTokens}});
+    return;
+  }
   if (layout.tower == ops::VisionTower::Inkling) {
     // Its model type and the width it projects into, its text model's, where
     // it states them: a vision config that names neither is its checkpoint's

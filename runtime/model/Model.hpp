@@ -205,10 +205,10 @@ imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
   uint64_t gridPixelBytes = 0;
   for (const ImageSpan &span : spans) {
     const ops::ImageGrid grid = span.grid();
-    if (!grid.valid() || grid.patches() > ops::kMaximumImagePatches)
-      return "image grid must be even-sided and within the patch limit";
-    if (span.tokens != grid.mergedTokens())
-      return "image span tokens must equal the merged grid size";
+    if (!grid.validFor(patchPixels))
+      return "image grid is invalid or exceeds the patch limit";
+    if (span.tokens != grid.tokensFor(patchPixels))
+      return "image span tokens must equal the image token count";
     if (uint64_t{span.contentHeight} > uint64_t{span.gridHeight} * patchPixels ||
         uint64_t{span.contentWidth} > uint64_t{span.gridWidth} * patchPixels)
       return "image content must lie inside its grid";

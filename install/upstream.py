@@ -16,6 +16,7 @@ new commit cannot be installed. local.py does the same from local files.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -25,7 +26,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import assembly, families, gguf, hub, models
+from . import assembly, engram_hash, families, gguf, hub, models
 
 # The tokenizer files an MLX target may supply, linked when present.
 TOKENIZER_FILES = (
@@ -39,9 +40,17 @@ TOKENIZER_FILES = (
 )
 # The name prefixes of a safetensors checkpoint's vision tower tensors: MLX's,
 # transformers' (as NVIDIA's Model Optimizer keeps them, and Inkling 2's
-# release its own), and transformers' Inkling 2 (as its MLX conversions keep
-# them).
-VISION_TOWER = ("vision_tower.", "model.visual.", "model.vision_tower.")
+# release its own), transformers' Inkling 2, and DeepSeek-V4.1's.
+VISION_TOWER = (
+    "vision_tower.",
+    "model.visual.",
+    "model.vision_tower.",
+    "vision.",
+    "aligner.",
+    "image_start",
+    "image_newline",
+    "image_end",
+)
 # Where an MLX repository keeps its image processor's configuration: a file of
 # its own, or the image_processor object of processor_config.json, where newer
 # Transformers releases save it.
@@ -711,6 +720,9 @@ def _validate_processor(config, family):
     token's side instead, its patches' merged 2x2, and a value it leaves out
     is its class's default, which a checkpoint without one keeps throughout
     (ImageFormat.defaulted)."""
+    if family.image_format.name == "deepseek41":
+        # DeepSeek-V4.1 视觉预处理参数由 config.json 的 vision_config 固定约定。
+        return
     if family.image_format.name == "inkling":
         # Its class's values, and a GGUF projector's patch and merge (as
         # gguf.processor_config states them); a value left out is the
@@ -1308,6 +1320,14 @@ def publish(models_root, link, record, files, *, keep_tower=False):
             )
             files = files | derived
             records |= _file_records(previous, derived.values())
+        elif (
+            record["target_format"] == "mlx-affine"
+            and record["family"] == "DeepSeek-V4.1-Flash"
+        ):
+            extras = _deepseek41_safetensors_extras(models_root, files, records)
+            if extras:
+                files = files | extras
+                records |= _file_records(previous, extras.values())
         record["quantizable_weights"] = _weights_auto_changes(
             record["target_format"], files
         )
@@ -1333,6 +1353,57 @@ def publish(models_root, link, record, files, *, keep_tower=False):
         hub.retire_other_pins(pins, replaced)
         assembly.collect_garbage(models_root, updating=True)
     return published
+
+
+def _deepseek41_safetensors_extras(models_root, files, records):
+    """为 DeepSeek-V4.1 原生 safetensors 装配补充 engram_hash.bin、可选 engram-fp8.bin 及默认聊天模板。
+
+    参数：
+        models_root: 模型安装根目录（用于存放内容寻址的派生 engram_hash.bin）。
+        files: 当前装配路径到源文件路径的映射字典。
+        records: 源文件元数据记录字典（包含各源文件的字节数与摘要）。
+    返回值：
+        需要追加并入装配的 {assembly_path: Path} 字典。
+    """
+    extras = {}
+    config_path = Path(files["config.json"])
+    source_dir = config_path.parent
+    if "target/engram_hash.bin" not in files:
+        local_hash = source_dir / engram_hash.ENGRAM_HASH_FILENAME
+        if local_hash.is_file():
+            extras["target/engram_hash.bin"] = local_hash
+        else:
+            tokenizer_path = Path(files["tokenizer/tokenizer.json"])
+            key_material = models.json_bytes(
+                {
+                    "kind": "deepseek41-engram-hash-v1",
+                    "config": records[files["config.json"]]["digest"],
+                    "tokenizer": records[files["tokenizer/tokenizer.json"]]["digest"],
+                    "generator": models.sha256(Path(engram_hash.__file__)),
+                }
+            )
+            key = hashlib.sha256(key_material).hexdigest()
+            derived_hash = (
+                models_root / ".metadata" / key / engram_hash.ENGRAM_HASH_FILENAME
+            )
+            if not derived_hash.is_file():
+                engram_hash.write_engram_hash_file(
+                    config_path, tokenizer_path, derived_hash
+                )
+            extras["target/engram_hash.bin"] = derived_hash
+    packed_engram = source_dir / "engram-fp8.bin"
+    if "target/engram-fp8.bin" not in files and packed_engram.is_file():
+        extras["target/engram-fp8.bin"] = packed_engram
+    if "tokenizer/chat_template.jinja" not in files:
+        has_inline_template = False
+        if "tokenizer/tokenizer_config.json" in files:
+            tc = models.read_json(Path(files["tokenizer/tokenizer_config.json"]))
+            has_inline_template = bool(tc.get("chat_template"))
+        if not has_inline_template:
+            extras["tokenizer/chat_template.jinja"] = (
+                Path(__file__).with_name("deepseek41.jinja").resolve()
+            )
+    return extras
 
 
 def _file_records(previous, paths, known=None):

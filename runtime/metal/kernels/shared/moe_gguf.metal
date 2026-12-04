@@ -154,6 +154,7 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
+  if (p.tiles == MOE_TILES_SHARED && tile.expert < p.experts) return;
   const bool up = simd_group % 2 == 1;
   const uint partition = simd_group / 2;
   const MoeGgufSegment gs = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size,

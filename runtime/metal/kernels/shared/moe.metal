@@ -257,6 +257,26 @@ inline void moe_route_select_biased(device const float *scores, device const flo
     MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, false, nullptr, nullptr,      \
                           selection_bias, row_weights)                         \
   }
+// 支持逐行视觉掩码切换偏置（bias_vl）的 SqrtSoftplus 路由选择入口。
+#define MOE_ROUTE_SELECT_BIASED_VL_ENTRY(Name, Slots, Router, Shared)          \
+  kernel void Name(                                                            \
+      device const float *scores [[buffer(0)]],                                \
+      device const float *selection_bias [[buffer(1)]],                        \
+      device const float *visual_bias [[buffer(2)]],                           \
+      device const uchar *visual_mask [[buffer(3)]],                           \
+      device uint *selected [[buffer(4)]],                                     \
+      device float *routing_weights [[buffer(5)]],                             \
+      constant MoeRouteParams &params [[buffer(6)]],                           \
+      uint group [[threadgroup_position_in_grid]],                             \
+      uint thread_index [[thread_index_in_threadgroup]],                       \
+      uint simd_lane [[thread_index_in_simdgroup]],                            \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
+    threadgroup float row_weights[Slots];                                      \
+    device const float *bias =                                                 \
+        (group < params.rows && visual_mask[group]) ? visual_bias : selection_bias; \
+    MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, false, nullptr, nullptr,      \
+                          bias, row_weights)                                   \
+  }
 MOE_ROUTE_SELECT_ENTRY(moe_route_select_f32, SPLASH_MOE_EXPERT_SLOTS, MoeRouter::Softmax, 1)
 MOE_ROUTE_SELECT_ENTRY(moe_route_select_f32_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, MoeRouter::Softmax, 1)
 MOE_ROUTE_SELECT_UNGATED_ENTRY(moe_route_select_f32_sigmoid_s2, SPLASH_MOE_EXPERT_SLOTS,
@@ -265,6 +285,11 @@ MOE_ROUTE_SELECT_BIASED_ENTRY(moe_route_select_f32_sqrtsoftplus_s1, SPLASH_MOE_E
                               MoeRouter::SqrtSoftplusNormalized, 1)
 MOE_ROUTE_SELECT_BIASED_ENTRY(moe_route_select_f32_e512_sqrtsoftplus_s1, SPLASH_MOE_WIDE_EXPERT_SLOTS,
                               MoeRouter::SqrtSoftplusNormalized, 1)
+MOE_ROUTE_SELECT_BIASED_VL_ENTRY(moe_route_select_f32_sqrtsoftplus_s1_vl, SPLASH_MOE_EXPERT_SLOTS,
+                                 MoeRouter::SqrtSoftplusNormalized, 1)
+MOE_ROUTE_SELECT_BIASED_VL_ENTRY(moe_route_select_f32_e512_sqrtsoftplus_s1_vl, SPLASH_MOE_WIDE_EXPERT_SLOTS,
+                                 MoeRouter::SqrtSoftplusNormalized, 1)
+#undef MOE_ROUTE_SELECT_BIASED_VL_ENTRY
 #undef MOE_ROUTE_SELECT_BIASED_ENTRY
 #undef MOE_ROUTE_SELECT_UNGATED_ENTRY
 #undef MOE_ROUTE_SELECT_ENTRY
@@ -638,6 +663,33 @@ kernel void moe_gather_rows(device const bfloat *input [[buffer(0)]],
   if (group.x >= *tile_count)
     return;
   const MoeTileDescriptor tile = tiles[group.x];
+  const uint column = group.y * 256 + (thread_index % 32) * 8;
+  for (uint row = tile.first_row + thread_index / 32; row < tile.first_row + tile.rows; row += 8) {
+    const uint route = grouped_routes[row];
+    *reinterpret_cast<device uint4 *>(grouped_input + ulong(row) * params.input_size + column) =
+        *reinterpret_cast<device const uint4 *>(input + ulong(route / params.routes_per_row) * params.input_size +
+                                                column);
+  }
+}
+
+// 功能：仅将单共享切片专家（route % routes_per_row == routes_per_row - 1）对应的输入行聚拢到 grouped_input，
+//      供 MXFP4(INT8 路由) + MXFP8(BF16 共享) 混合预填充路径跳过路由专家的 BF16 拷贝。
+// 参数：input 输入隐状态；grouped_routes 分组路由表；tiles 瓦片描述；tile_count 活跃瓦片数；
+//      grouped_input 分组输出缓冲；params 聚拢参数；group/thread_index 线程坐标。
+// 返回值：无。
+kernel void moe_gather_shared_rows(device const bfloat *input [[buffer(0)]],
+                                   device const uint *grouped_routes [[buffer(1)]],
+                                   device const MoeTileDescriptor *tiles [[buffer(2)]],
+                                   device const uint *tile_count [[buffer(3)]],
+                                   device bfloat *grouped_input [[buffer(4)]],
+                                   constant MoeGatherParams &params [[buffer(5)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint thread_index [[thread_index_in_threadgroup]]) {
+  if (group.x >= *tile_count)
+    return;
+  const MoeTileDescriptor tile = tiles[group.x];
+  if (tile.rows == 0 || grouped_routes[tile.first_row] % params.routes_per_row != params.routes_per_row - 1)
+    return;
   const uint column = group.y * 256 + (thread_index % 32) * 8;
   for (uint row = tile.first_row + thread_index / 32; row < tile.first_row + tile.rows; row += 8) {
     const uint route = grouped_routes[row];

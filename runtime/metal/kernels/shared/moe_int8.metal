@@ -432,6 +432,7 @@ kernel void moe_expert_int8_gate_up_m64(device const char *codes [[buffer(0)]],
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
+  if (p.tiles == MOE_TILES_ROUTED && tile.expert >= p.experts) return;
   const MoeGgufSegment gs =
       moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.gate_routed_format,
                                p.gate_shared_format, p.routed_slot_bytes, slots, chunks, p.floor_slots, p.chunk_slots,
@@ -759,6 +760,7 @@ kernel void moe_expert_int8_down_m64(device const char *codes [[buffer(0)]],
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
+  if (p.tiles == MOE_TILES_ROUTED && tile.expert >= p.experts) return;
   const MoeGgufSegment s =
       moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
                                p.routed_slot_bytes, slots, chunks, p.floor_slots, p.chunk_slots, Projection, sw0, sw1,

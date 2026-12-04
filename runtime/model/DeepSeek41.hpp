@@ -72,11 +72,14 @@ consteval uint64_t layerRange(uint32_t first, uint32_t end) {
 }
 
 struct DeepSeek41Layout final : QwenHybridLayout {
-  // Its config's text model type and its GGUFs' architecture; no safetensors
-  // checkpoint of it loads.
+  // Its config's text model type and its GGUFs' architecture; supports both
+  // GGUF and native FP8+MXFP4 safetensors checkpoints, with DeepSeek-V4.1 vision.
   static constexpr std::string_view modelType = "deepseek_v41_text";
   static constexpr std::string_view ggufArchitecture = "deepseek41";
-  static constexpr bool loadsSafetensors = false;
+  static constexpr bool loadsSafetensors = true;
+  static constexpr ops::VisionTower visionTower = ops::VisionTower::DeepSeek41;
+  // DeepSeek-V4.1 图像占位符词元 ID（<｜deepseek_image｜>），用于 Engram 屏蔽与视觉路由。
+  static constexpr uint32_t kImageTokenId = 129264u;
 
   // DeepSeek-V4.1-Flash's, its first family (kFamilies). Its native window is
   // YaRN's already (DeepSeek41Dimensions), which servedFor does not stretch.
@@ -90,6 +93,7 @@ struct DeepSeek41Layout final : QwenHybridLayout {
                           .attentionKvHeads = 1,
                           .attentionHeadDimension = 512,
                           .attentionGate = false,
+                          .attentionNormMean = 1.0F,
                           .rotaryPairs = 32,
                           .rotaryTheta = 10'000.0F,
                           .slidingWindow = 128,
@@ -261,7 +265,20 @@ void readDeepSeek41EngramHash(metal::MetalBackend &backend, const GgufFile &targ
 
 struct BlockTargetFormat;
 struct MoeExperts;
+struct SafetensorsTargetPlan;
+class SafetensorsTargetLoader;
 class WeightFile;
+
+// 功能：构造 DeepSeek-V4.1 原生 FP8+MXFP4 safetensors 检查点的权重镜像规划（零 Q8_0 降级）。
+// 参数：layout DeepSeek-V4.1 模型布局。
+// 返回值：SafetensorsTargetPlan 镜像规划回调结构。
+[[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const DeepSeek41Layout &layout);
+
+// 功能：为 DeepSeek-V4.1 safetensors 检查点装载 Engram 哈希表（engram_hash.bin）与真 FP8 流式查表（E4M3+E8M0 264 字节行）。
+// 参数：backend Metal 后端；loader safetensors 加载器；weights 待填充的 DeepSeek41Weights 权重结构。
+// 返回值：无；哈希表或 Engram 张量缺失/维度不匹配时抛出 WeightStoreError。
+void loadDeepSeek41SafetensorsEngram(metal::MetalBackend &backend, const SafetensorsTargetLoader &loader,
+                                     DeepSeek41Weights &weights);
 
 // A layer of `layout` from its image (GgufImage.cpp DeepSeek41Gguf::layer):
 // the target's, or a DSpark draft's (model/DSpark.hpp), whose layers are the

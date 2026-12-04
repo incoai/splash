@@ -665,7 +665,7 @@ class UpstreamTest(unittest.TestCase):
         required = (
             r"this model requires an MLX checkpoint \(affine 2, 3, 4, 5, 6 or 8 bits "
             r"in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4 or FP8 "
-            r"checkpoint of Model Optimizer or compressed-tensors, or a supported GGUF"
+            r"checkpoint of Model Optimizer, compressed-tensors or DeepSeek FP8, or a supported GGUF"
         )
         formats = (
             r"; MLX weights load as affine 2, 3, 4, 5, 6 or 8 bits in groups of 32, "
@@ -852,7 +852,7 @@ class UpstreamTest(unittest.TestCase):
                 transformers_release,
                 r"this model requires an MLX checkpoint \(affine 2, 3, 4, 5, 6 or 8 "
                 r"bits in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4 or "
-                r"FP8 checkpoint of Model Optimizer or compressed-tensors, or a "
+                r"FP8 checkpoint of Model Optimizer, compressed-tensors or DeepSeek FP8, or a "
                 r"supported GGUF",
             ),
             (

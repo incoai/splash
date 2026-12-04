@@ -267,7 +267,7 @@ bool mxfp4Int8SplitGateUpEnabled(uint32_t rows) noexcept {
   return rows >= 4096u;
 }
 
-// 功能：判断给定权重与计划是否命中单共享切片 MXFP4 / MXFP4+Q8_0 BM=64 INT8 通道。
+// 功能：判断给定权重与计划是否命中单共享切片 MXFP4 / MXFP4+Q8_0 / MXFP4+MXFP8 BM=64 INT8 通道。
 // 参数：shape MoE 形状；weights 专家权重；plan 执行计划。
 // 返回值：命中返回 true。
 bool isFusedMxfp4Int8(MoeShape shape, const BlockMoeWeights &weights, const MoePlan &plan) noexcept {
@@ -276,7 +276,8 @@ bool isFusedMxfp4Int8(MoeShape shape, const BlockMoeWeights &weights, const MoeP
          weights.down.routed.formatId == GGUF_FMT_MXFP4 &&
          weights.gate.shared.formatId == weights.up.shared.formatId &&
          weights.gate.shared.formatId == weights.down.shared.formatId &&
-         (weights.gate.shared.formatId == GGUF_FMT_MXFP4 || weights.gate.shared.formatId == GGUF_FMT_Q80);
+         (weights.gate.shared.formatId == GGUF_FMT_MXFP4 || weights.gate.shared.formatId == GGUF_FMT_Q80 ||
+          weights.gate.shared.formatId == GGUF_FMT_MXFP8);
 }
 
 // A step's grouping into tiles, which its expert passes read: the gate/up
@@ -344,7 +345,8 @@ bool mxfp4Int8GatherEnabled(uint32_t rows, uint32_t hidden) noexcept {
   return uint64_t{rows} * hidden > (24ull << 20);
 }
 
-// 功能：执行常驻 MoE 块的 INT8 激活专家预填充通道；针对 MXFP4/MXFP4+Q8_0 单共享切片走 BM=64 融合 Gate+Up+SwiGLU（就地读激活，跳过 gather），其余格式保持原三段路径。
+// 功能：执行常驻 MoE 块的 INT8 激活专家预填充通道；针对 MXFP4/MXFP4+Q8_0 单共享切片走 BM=64 融合 Gate+Up+SwiGLU（就地读激活，跳过 gather），
+//      针对 MXFP4+MXFP8 混合块以 BM=64 INT8 执行路由专家，并以无损 BF16×MXFP8 分期核执行共享专家；其余格式保持原三段路径。
 // 参数：graph 计算图；buffers MoE 输入输出与暂存缓冲；weights 专家权重；plan 当前 MoE 执行计划。
 // 返回值：无。
 void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
@@ -354,16 +356,11 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
   const uint32_t rows = plan.rows(), hidden = shape.hiddenSize, intermediate = shape.expertIntermediateSize;
   const uint32_t routes = rows * shape.routesPerToken();
   addGgufPrefillInt8Quantize(graph, buffers.input, scratch.inputCodes, scratch.inputScales, hidden, rows, rows);
-  const bool fusedMxfp4 = shape.sharedSlices == 1 && weights.gate.routed.formatId == GGUF_FMT_MXFP4 &&
-                          weights.up.routed.formatId == GGUF_FMT_MXFP4 &&
-                          weights.down.routed.formatId == GGUF_FMT_MXFP4 &&
-                          weights.gate.shared.formatId == weights.up.shared.formatId &&
-                          weights.gate.shared.formatId == weights.down.shared.formatId &&
-                          (weights.gate.shared.formatId == GGUF_FMT_MXFP4 ||
-                           weights.gate.shared.formatId == GGUF_FMT_Q80);
-  if (fusedMxfp4) {
+  if (isFusedMxfp4Int8(shape, weights, plan)) {
+    const bool mxfp8Shared = weights.gate.shared.formatId == GGUF_FMT_MXFP8;
+    const uint32_t routedRange = mxfp8Shared ? MOE_TILES_ROUTED : MOE_TILES_ALL;
     const std::string formatToken =
-        weights.gate.routed.formatId == weights.gate.shared.formatId
+        mxfp8Shared || weights.gate.routed.formatId == weights.gate.shared.formatId
             ? std::string(weights.gate.routed.name())
             : std::string(weights.gate.routed.name()) + "_" + weights.gate.shared.name();
     const metal::IndirectGrid gateUpGrid{scratch.tileCount, offsetof(MoeTileCount, gate_up_grid)};
@@ -385,7 +382,7 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
                    proj.shared.plane0, proj.shared.plane1Slot(), proj.shared.meta, scratch.expertIntermediate,
                    weights.slotTable, weights.expertScales},
                   MoeInt8ExpertParams{hidden, intermediate, shape.experts, proj.routed.formatId, proj.shared.formatId,
-                                      weights.chunks.floorSlots(), weights.chunks.chunkSlots(), MOE_TILES_ALL, routes,
+                                      weights.chunks.floorSlots(), weights.chunks.chunkSlots(), routedRange, routes,
                                       shape.swigluLimit, weights.chunks.slotBytes()},
                   {intermediate / GGUF_TILE_COLUMNS, plan.maximumTiles(), 1}, gateUpGrid, {128u, 1, 1});
         graph.addresses(weights.chunks.planes());
@@ -403,9 +400,52 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
                 MoeGgufGateUpParams{hidden, intermediate, shape.experts, weights.gate.routed.formatId,
                                     weights.gate.shared.formatId, weights.up.routed.formatId,
                                     weights.up.shared.formatId, weights.chunks.floorSlots(),
-                                    weights.chunks.chunkSlots(), MOE_TILES_ALL, gatherInput ? routes : rows,
+                                    weights.chunks.chunkSlots(), routedRange, gatherInput ? routes : rows,
                                     shape.routesPerToken(), shape.swigluLimit, weights.chunks.slotBytes()},
                 {intermediate / GGUF_STAGED_COLUMNS, plan.maximumTiles(), 1}, gateUpGrid, {128u, 1, 1});
+      graph.addresses(weights.chunks.planes());
+    }
+    if (mxfp8Shared) {
+      // 真 FP8 共享专家保持无损 BF16×MXFP8 分期通道，仅聚拢共享专家输入行。
+      if (!plan.narrow()) {
+        graph.add("moe_gather_shared_rows",
+                  {buffers.input, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount,
+                   scratch.groupedInput},
+                  MoeGatherParams{hidden, shape.routesPerToken()}, {plan.maximumTiles(), hidden / 256, 1});
+      }
+      const std::string sharedGateUp = "moe_expert_gguf_m" + std::to_string(plan.tileRows()) + "_gate_up";
+      const MoeGgufGateUpParams sharedParams{hidden,
+                                             intermediate,
+                                             shape.experts,
+                                             weights.gate.routed.formatId,
+                                             weights.gate.shared.formatId,
+                                             weights.up.routed.formatId,
+                                             weights.up.shared.formatId,
+                                             weights.chunks.floorSlots(),
+                                             weights.chunks.chunkSlots(),
+                                             MOE_TILES_SHARED,
+                                             plan.narrow() ? rows : 0,
+                                             shape.routesPerToken(),
+                                             shape.swigluLimit,
+                                             weights.chunks.slotBytes()};
+      if (splitGateUp) {
+        graph.add(sharedGateUp,
+                  {plan.narrow() ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
+                   weights.gate.shared.plane0, weights.gate.shared.plane1Slot(), weights.gate.shared.meta,
+                   weights.up.shared.plane0, weights.up.shared.plane1Slot(), weights.up.shared.meta,
+                   scratch.expertIntermediate, weights.slotTable, weights.expertScales, scratch.groupedRoutes},
+                  sharedParams, {intermediate / GGUF_STAGED_COLUMNS, plan.maximumTiles(), 1},
+                  {GGUF_STAGED_THREADS, 1, 1});
+      } else {
+        graph.add(sharedGateUp,
+                  {plan.narrow() ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
+                   weights.gate.shared.plane0, weights.gate.shared.plane1Slot(), weights.gate.shared.meta,
+                   weights.up.shared.plane0, weights.up.shared.plane1Slot(), weights.up.shared.meta,
+                   scratch.expertIntermediate, weights.slotTable, weights.expertScales, scratch.groupedRoutes},
+                  sharedParams, {intermediate / GGUF_STAGED_COLUMNS, plan.maximumTiles(), 1}, gateUpGrid,
+                  {GGUF_STAGED_THREADS, 1, 1});
+      }
+      graph.specialize(passFormats<4>({GGUF_FMT_MXFP8, GGUF_FMT_MXFP8, GGUF_FMT_MXFP8, GGUF_FMT_MXFP8}));
       graph.addresses(weights.chunks.planes());
     }
     if (mxfp4Int8DownEnabled()) {
@@ -417,10 +457,23 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
                  scratch.expertOutput, weights.slotTable, weights.expertScales},
                 MoeInt8ExpertParams{intermediate, hidden, shape.experts, weights.down.routed.formatId,
                                     weights.down.shared.formatId, weights.chunks.floorSlots(),
-                                    weights.chunks.chunkSlots(), MOE_TILES_ALL, routes, shape.swigluLimit,
+                                    weights.chunks.chunkSlots(), routedRange, routes, shape.swigluLimit,
                                     weights.chunks.slotBytes()},
                 {hidden / GGUF_TILE_COLUMNS, plan.maximumTiles(), 1}, downGrid, {128u, 1, 1});
       graph.addresses(weights.chunks.planes());
+      if (mxfp8Shared) {
+        const BlockExpertProjection &down = weights.down;
+        graph.add("moe_expert_gguf_m" + std::to_string(plan.tileRows()) + "_down",
+                  {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
+                   down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, weights.slotTable,
+                   weights.expertScales},
+                  MoeGgufExpertParams{intermediate, hidden, shape.experts, down.routed.formatId, down.shared.formatId,
+                                      weights.chunks.floorSlots(), weights.chunks.chunkSlots(), MOE_TILES_SHARED, 0.0f,
+                                      weights.chunks.slotBytes()},
+                  {hidden / GGUF_TILE_COLUMNS, plan.maximumTiles(), 1}, downGrid, {GGUF_STAGED_THREADS, 1, 1});
+        graph.specialize(passFormats<2>({GGUF_FMT_MXFP8, GGUF_FMT_MXFP8}));
+        graph.addresses(weights.chunks.planes());
+      }
     } else {
       const BlockExpertProjection &down = weights.down;
       graph.add("moe_expert_gguf_m" + std::to_string(plan.tileRows()) + "_down",
@@ -508,7 +561,7 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   group.lanes = lanes;
   MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
-                 plan.configuration().ggufRouterTile);
+                 plan.configuration().ggufRouterTile, weights.visualSelectionBias, buffers.visualMask);
   // 批感知专家重路由（Pico OEA）：仅对多道解码（或显式单道质量标定）且满足最小行数门槛的 SqrtSoftplusNormalized 块原地重选。
   if (shape.router == MoeRouter::SqrtSoftplusNormalized && shape.sharedSlices == 1 && shape.expertsPerToken <= 16u &&
       (lanes >= 2u || (lanes == 1u && moeOeaSoloEnabled()))) {
@@ -592,11 +645,17 @@ void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &co
             {MOE_COMBINE_CONVOLUTION_CHANNELS, c.rows.bound, 1});
 }
 
+// 功能：执行 MoE 路由器打分与专家 Top-K 选路；当视觉掩码与视觉偏置均提供时对图像行切换 bias_vl。
+// 参数：graph 计算图；input 隐状态输入；router/sharedScalarGate 路由与共享门权重；selectionBias 文本偏置；
+//      scores/selected/routingWeights 路由暂存与输出；rows 行数；shape MoE 形状；routerTile 浮点瓦片；
+//      visualSelectionBias 视觉偏置（可选）；visualMask 逐行视觉掩码（可选）。
+// 返回值：无。
 void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                     const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                     const metal::MetalBuffer &scores,
                     const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                    MoeShape shape, FloatTile routerTile) {
+                    MoeShape shape, FloatTile routerTile, const metal::MetalBuffer &visualSelectionBias,
+                    const metal::MetalBuffer &visualMask) {
   // The router's fp32 scores, in the format its checkpoint holds it
   // (BlockMoeWeights), in rows of routerWidth() expert slots, as the select
   // kernel of that width reads, which weights gated shared slices by the
@@ -604,7 +663,7 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
   const uint32_t width = shape.routerWidth();
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerTile);
   const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken, shape.routeScale};
-  const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
+  std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
   if (shape.selectionBias) {
     graph.add(select, {scores, selectionBias, selected, routingWeights}, MoeBiasedRouteParams{route, shape.routedScale},
               {rows, 1, 1}, {width, 1, 1});
@@ -615,6 +674,13 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
   if (shape.router == MoeRouter::SqrtSoftplusNormalized) {
     requireBytes(selectionBias, uint64_t{shape.experts} * sizeof(float), "MoE selection bias");
     bindings.push_back(selectionBias);
+    if (visualSelectionBias && visualMask) {
+      requireBytes(visualSelectionBias, uint64_t{shape.experts} * sizeof(float), "MoE visual selection bias");
+      requireBytes(visualMask, uint64_t{rows}, "MoE visual mask");
+      bindings.push_back(visualSelectionBias);
+      bindings.push_back(visualMask);
+      select += "_vl";
+    }
   }
   bindings.insert(bindings.end(), {selected, routingWeights});
   graph.add(select, std::move(bindings), route, {rows, 1, 1}, {width, 1, 1});

@@ -36,6 +36,50 @@ struct InklingPatchifyParams {
 static_assert(sizeof(InklingPatchifyParams) == 16,
               "Inkling patchify parameters are 16 bytes on both sides");
 
+// DeepSeek-V4.1 视觉编码器 RMSNorm 平滑项与 2D RoPE 频基（vision.py 常量）。
+#define SPLASH_DEEPSEEK41_VISION_NORM_EPSILON 1e-6f
+#define SPLASH_DEEPSEEK41_VISION_ROPE_THETA 10000.0f
+
+struct DeepSeek41VisionRmsParams {
+  uint32_t rows;
+  uint32_t padded_rows;
+  uint32_t width;
+  float epsilon;
+};
+
+static_assert(sizeof(DeepSeek41VisionRmsParams) == 16,
+              "DeepSeek-V4.1 vision RMSNorm parameters are 16 bytes on both sides");
+
+struct DeepSeek41VisionSwigluParams {
+  uint32_t rows;
+  uint32_t padded_rows;
+  uint32_t inter_dim;
+  uint32_t reserved;
+};
+
+static_assert(sizeof(DeepSeek41VisionSwigluParams) == 16,
+              "DeepSeek-V4.1 vision SwiGLU parameters are 16 bytes on both sides");
+
+struct DeepSeek41VisionUnfoldParams {
+  uint32_t grid_height;
+  uint32_t grid_width;
+  uint32_t out_rows;
+  uint32_t padded_out_rows;
+};
+
+static_assert(sizeof(DeepSeek41VisionUnfoldParams) == 16,
+              "DeepSeek-V4.1 vision unfold parameters are 16 bytes on both sides");
+
+struct DeepSeek41VisionAssembleParams {
+  uint32_t llm_height;
+  uint32_t llm_width;
+  uint32_t hidden_size;
+  uint32_t reserved;
+};
+
+static_assert(sizeof(DeepSeek41VisionAssembleParams) == 16,
+              "DeepSeek-V4.1 vision assemble parameters are 16 bytes on both sides");
+
 struct VisionQkvParams {
   uint32_t tokens;
   uint32_t padded_tokens;

@@ -78,6 +78,7 @@ public:
   [[nodiscard]] const SafetensorsCheckpoint &checkpoint() const noexcept { return planned_->checkpoint; }
   // Whether its images hold F32 norms (safetensors::float32Norms).
   [[nodiscard]] bool float32Norms() const noexcept { return float32Norms_; }
+  using TargetImages::tableOptions;
 
 private:
   // The checkpoint and its images, which their writers share.

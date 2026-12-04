@@ -280,6 +280,8 @@ struct BlockMoeWeights final {
   QuantizedSegment sharedScalarGate; // [1][hidden]
   // A biased selection's or SqrtSoftplusNormalized router's selection bias, F32 [experts].
   metal::MetalBuffer selectionBias = {};
+  // DeepSeek-V4.1 视觉 token 专用路由偏置（F32 [experts]，缺失时为空缓冲并回退至 selectionBias）。
+  metal::MetalBuffer visualSelectionBias = {};
   BlockExpertProjection gate;
   BlockExpertProjection up;
   BlockExpertProjection down;
@@ -502,6 +504,8 @@ struct MoeBuffers final {
   // prompt chunk has no lanes: every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
+  // 预填充步逐行视觉掩码（uint8 [rows]，非零行选用 visualSelectionBias；纯文本与解码步为空）。
+  metal::MetalBuffer visualMask = {};
 };
 
 // What a MoE block's combine reads (kernels/shared/moe.metal moe_combine):
@@ -591,7 +595,8 @@ struct MoE final {
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatTile routerTile);
+                        MoeShape shape, FloatTile routerTile, const metal::MetalBuffer &visualSelectionBias = {},
+                        const metal::MetalBuffer &visualMask = {});
   // A streamed experts' load (MoeExpertStream::addLoad): the gate, up and
   // down projections of up to `jobs` experts, job j's projection z staged in
   // `staging` as native rows or as the planes its checkpoint stores, plane s
