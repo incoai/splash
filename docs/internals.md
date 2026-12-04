@@ -45,7 +45,8 @@ standard library, since the launcher parses them before `.venv` exists.
 
 The two hyper-connection norm kernels of each compiled width
 (`HYPER_CONNECTION_NORM_WIDTHS`, the Qwen4 families' hidden sizes), which split
-a mix's rows between them, must write the same bits, which only an uninstrumented run of
+a mix's rows between them, must write the same bits, and so must their combining
+pair and the combine and norm it stands for, which only an uninstrumented run of
 the production metallib on the release GPU and toolchain shows
 (`build/engine-tests/qwen4-kernels build/splash.metallib bitwise`, which
 `make test-engine-metal` runs). Shader validation is a separate bounds and

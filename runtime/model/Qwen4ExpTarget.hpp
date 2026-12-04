@@ -85,12 +85,22 @@ private:
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;
 
   // A step's mix of the streams through `hyper` into `output` and, when it
-  // injects, the injection weights into the step's scratch. Its projections
-  // read the tables its norm and low step write as their plans take them,
-  // and with `next`, the projection that reads `output` first takes the
-  // table the mix writes (the returned input).
+  // injects, the injection weights into the step's scratch; with `combines`,
+  // its norm first adds the block output before it (the step's branch, by the
+  // injection weights before it) into the streams. Its projections read the
+  // tables its norm and low step write as their plans take them, and with
+  // `next`, the projection that reads `output` first takes the table the mix
+  // writes (the returned input).
   ops::PreparedInput addMix(PrefillStep &step, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
-                            const ops::Projection *next = nullptr) const;
+                            bool combines, const ops::Projection *next = nullptr) const;
+  // Whether layer `index`'s FFN output joins the streams in the norm of the
+  // mix after it (addMix's `combines`), as a mixer's always does, rather than
+  // in a combine of its own: in a decode step, unless something reads the
+  // streams before that mix (the next layer's PLE gate, the draft's capture
+  // of the layer's stream mean). A prefill group's chunks share the branch
+  // (Qwen4Steps), which the next chunk's experts overwrite before the layer
+  // after reads it.
+  [[nodiscard]] bool defersCombine(const PrefillStep &step, uint32_t index) const;
   // The QSA of the attention layer the step reaches next: the indexer's
   // projections of the step's rows; a prompt sequence's blocks its rows
   // complete into its index and its pending keys after them, or a verify
