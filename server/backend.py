@@ -21,7 +21,7 @@ from .diagnostics import print_status
 from .errors import APIError, CapacityError, ConstraintError
 from .latency import RequestLatency
 from .metrics import metrics_dict
-from .output import StopSearch, mark_spelled_tags
+from .output import SPELLED_TAG_MARK, StopSearch, mark_spelled_tags
 from .tool_schema import ToolPolicy
 
 # Engine outcomes whose message the engine words from its own limits and
@@ -288,8 +288,14 @@ class CallbackStreamer:
             return
         self.emitted.append(text)
         if tag or not self.spelled:
-            # A tag's token ends any spelling of one before it.
-            text, self.unmarked = self.unmarked + text, ""
+            # A tag's token ends any spelling of one before it. The end held
+            # for a tag it might have begun is sent marked: text after the
+            # tag, which a reader may join to it where it drops the tag (a
+            # frame of the answer's text), cannot complete it.
+            held, self.unmarked = self.unmarked, ""
+            if held:
+                held = held[0] + SPELLED_TAG_MARK + held[1:]
+            text = held + text
         else:
             text, self.unmarked = mark_spelled_tags(self.unmarked + text, self.spelled)
         if text:
