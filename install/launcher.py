@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -126,9 +127,25 @@ def _base_url(port):
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "0.0.0.0")
 
 
+def _origin(url):
+    parts = urllib.parse.urlsplit(url)
+    port = parts.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(parts.scheme)
+    return parts.scheme, parts.hostname, port
+
+
+class _DiscoveryRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and _origin(req.full_url) != _origin(redirected.full_url):
+            redirected.remove_header("Authorization")
+        return redirected
+
+
 # The server is on this Mac's loopback: requests to it connect directly, so
 # no proxy, the environment's or the system's, receives the server's key.
-_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _DiscoveryRedirect())
 
 
 def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT):
