@@ -69,6 +69,8 @@ class DownloadTest(unittest.TestCase):
         self.snapshot = repository / "snapshots" / COMMIT
         self.stdout = Stdout()
         self.downloads = []
+        # The max_workers of each snapshot_download.
+        self.workers = []
         # Called with the bytes downloaded so far after each chunk.
         self.after_chunk = lambda done: None
         # Whether files come as Xet brings them: chunks counted on the network
@@ -83,6 +85,8 @@ class DownloadTest(unittest.TestCase):
         self.addCleanup(enable_progress_bars)
         for name, replacement in (
             ("huggingface_hub.constants.HF_HUB_CACHE", str(self.cache)),
+            # Downloads use Xet, and one that fails turns it off.
+            ("huggingface_hub.constants.HF_HUB_DISABLE_XET", False),
             ("huggingface_hub.snapshot_download", self.snapshot_download),
             ("install.hub.PROGRESS_INTERVAL", 0.001),
         ):
@@ -100,6 +104,7 @@ class DownloadTest(unittest.TestCase):
         from huggingface_hub.utils.tqdm import _create_progress_bar
 
         self.downloads.append(sorted(allow_patterns))
+        self.workers.append(max_workers)
         # As huggingface_hub makes it, with the caller's class.
         network = _create_progress_bar(
             cls=tqdm_class or tqdm,
@@ -126,7 +131,8 @@ class DownloadTest(unittest.TestCase):
                         file.write(FILES[name])
                 partial.rename(target)
             self.snapshot.mkdir(parents=True, exist_ok=True)
-            (self.snapshot / name).symlink_to(target)
+            if not (self.snapshot / name).is_symlink():
+                (self.snapshot / name).symlink_to(target)
         return str(self.snapshot)
 
     @staticmethod
@@ -375,6 +381,64 @@ class DownloadTest(unittest.TestCase):
             self.download(), {name: self.snapshot / name for name in WEIGHTS}
         )
         self.assertNotIn(threading.current_thread(), downloading)
+
+    def test_xet_downloads_one_file_at_a_time_and_https_four(self):
+        # hf_xet fetches each file over many connections of its own.
+        self.download()
+        from huggingface_hub import constants
+
+        (self.blobs / blob("model-1.safetensors")).unlink()
+        with mock.patch.object(constants, "HF_HUB_DISABLE_XET", True):
+            self.download()
+        self.assertEqual(self.workers, [1, 4])
+
+    def test_a_failed_xet_download_starts_again_over_https(self):
+        from huggingface_hub import constants
+
+        # hf_xet's partial file of the file it was fetching when refused.
+        left = self.blobs / f"{blob('model-2.safetensors')}.cafef00d.incomplete"
+        again = []
+
+        def refuse(done):
+            if len(self.downloads) == 2:
+                again.append(left.exists())
+            elif done > len(FILES["model-1.safetensors"]):
+                left.write_bytes(b"2" * CHUNK)
+                raise RuntimeError(
+                    "Task error: File reconstruction error: CAS Client Error: "
+                    "HTTP status client error (429 Too Many Requests)"
+                )
+
+        self.after_chunk = refuse
+        self.assertEqual(
+            self.download(), {name: self.snapshot / name for name in WEIGHTS}
+        )
+        # Over HTTPS, four files at a time, without the partial file: only
+        # model-2's two chunks, model-1 being finished under Xet.
+        self.assertEqual(self.workers, [1, 4])
+        self.assertEqual(again, [False, False])
+        self.assertTrue(constants.HF_HUB_DISABLE_XET)
+        self.assertIn(
+            f"Xet download from {REPO} failed (Task error: File reconstruction "
+            "error: CAS Client Error: HTTP status client error (429 Too Many "
+            "Requests)); downloading over HTTPS.",
+            self.stdout.getvalue(),
+        )
+        self.assertEqual(self.events()[-1]["done"], self.events()[-1]["total"])
+
+    def test_a_failed_https_download_is_not_started_again(self):
+        from huggingface_hub import constants
+
+        def refuse(done):
+            raise RuntimeError("refused")
+
+        self.after_chunk = refuse
+        with (
+            mock.patch.object(constants, "HF_HUB_DISABLE_XET", True),
+            self.assertRaisesRegex(RuntimeError, "refused"),
+        ):
+            self.download()
+        self.assertEqual(self.workers, [4])
 
     def test_ctrl_c_stops_the_wait_for_a_download_at_once(self):
         # Interrupted, huggingface_hub would first wait for each thread of its
