@@ -478,6 +478,9 @@ def serve(args):
     if args.offline:
         # The installer and the server both read it.
         os.environ["HF_HUB_OFFLINE"] = "1"
+    if args.offline or args.model_dir is not None:
+        # make install-environment can invoke pip when its requirements change.
+        os.environ["PIP_NO_INDEX"] = "1"
     if sys.dont_write_bytecode:
         # A child inherits the environment, not -B: every Python program
         # serve starts writes no bytecode either (the server's PDF workers,
@@ -762,7 +765,7 @@ def parse_args(argv=None):
     model.add_argument(
         "--offline",
         action="store_true",
-        help="start the installed model without contacting the Hugging Face Hub (as HF_HUB_OFFLINE=1)",
+        help="start without contacting the Hugging Face Hub or a Python package index",
     )
     _add_port(
         groups["network"],
