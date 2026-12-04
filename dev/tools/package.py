@@ -32,6 +32,12 @@ INSTALL_FILES = (
     "local.py",
     "cached.py",
     "gguf.py",
+    "video.py",
+    "conversion.py",
+    "h3.py",
+    "fasth3.py",
+    "image.py",
+    "image_recipe.py",
     "requirements.txt",
     "suggested-models.tsv",
 )
@@ -75,7 +81,13 @@ SERVER_FILES = (
     "crash_trace.py",
     "supervision.py",
     "serve_record.py",
+    "videos.py",
+    "video_protocol.py",
+    "image_protocol.py",
+    "image_generation.py",
+    "references.py",
     "chat.html",
+    "video.html",
     "favicon.svg",
 )
 # How each API dialect answers (server/dialects).
