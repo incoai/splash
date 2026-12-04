@@ -245,13 +245,20 @@ the same values, the images are the same bytes (`gguf-preparation`).
 target for that variant (`upstream.select_gguf`). A target is a root-level
 `.gguf` file (a lower-case extension, as the native loader requires), the
 parts of a split GGUF at the root named by their model
-(`MODEL-00001-of-0000N.gguf ...`, `upstream.root_targets`), or the parts of a
-split GGUF in a folder, as repositories publish files too large for one
-(`VARIANT/MODEL-VARIANT-00001-of-0000N.gguf`, `upstream.folder_targets`). The
-variant names, in this order: the root target named with the model name the
-root targets share, then `-UD-Q4_K_M`; the folder named `UD-Q4_K_M`, in any
-case; the only root target whose name ends in `-UD-Q4_K_M`, which the
-installer reports when the repository holds several targets. A whole file
+(`MODEL-00001-of-0000N.gguf ...`, `upstream.root_targets`), or a folder's
+GGUF: the parts of a split GGUF, as repositories publish files too large for
+one (`VARIANT/MODEL-VARIANT-00001-of-0000N.gguf`), or one whole file
+(`VARIANT/MODEL.VARIANT.gguf`, as DevQuasar publishes theirs;
+`upstream.folder_targets`). Vision projectors (named `mmproj`), MTP heads
+(`mtp-*.gguf`) and importance matrices (`imatrix*.gguf`, `*-imatrix.gguf`
+and `*.imatrix.gguf`) are never targets, at the root or in a folder
+(`upstream.companion_named`), so a repository of an importance matrix alone
+holds none. The variant names, in this order: the root target named with the
+model name the root targets share, then `-UD-Q4_K_M`; the folder named
+`UD-Q4_K_M`, in any case; the only root target whose name ends in
+`-UD-Q4_K_M`, or, if none does, in `.UD-Q4_K_M` (as `:Q4_K_M` selects
+mradermacher's `MODEL.Q4_K_M.gguf`), which the installer reports when the
+repository holds several targets. A whole file
 beside split parts of its name, such as their merge, is a target of its own,
 which the name selects before the parts, by the variant or, as a repository's
 or a local directory's only name, without one (`upstream.named_target`).
