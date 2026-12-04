@@ -219,6 +219,8 @@ std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPage
   };
   const ExpertStoreStats experts = model.expertStore() ? model.expertStore()->stats() : ExpertStoreStats{};
   const SparseRowStore *table = model.streamedTable();
+  const char *oeaEnv = std::getenv("SPLASH_DS41_OEA");
+  const std::string oeaTag = (oeaEnv && oeaEnv[0]) ? (" oea " + std::string(oeaEnv)) : std::string();
   return "verify budget step costs models " + model.manifestFingerprintSha256 + " kv " +
          std::string(kv::formatName(kvPages.layout().format)) + " state " +
          std::string(ops::formatName(stateStorage.layout().target.format)) + " int8 activations " +
@@ -226,7 +228,7 @@ std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPage
          std::to_string(experts.capBytes) + " floor " + std::to_string(experts.floorBytes) + " table " +
          std::to_string(table ? table->committedBytes() : 0) + " device " + backend.capabilities().deviceName +
          " macos " + kernel("kern.osproductversion") + " " + kernel("kern.osversion") + " build " +
-         std::string(buildId) + " lanes ";
+         std::string(buildId) + oeaTag + " lanes ";
 }
 
 } // namespace splash::model
