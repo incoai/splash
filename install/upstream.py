@@ -27,7 +27,8 @@ from pathlib import Path
 
 from . import assembly, families, gguf, hub, models
 
-# The tokenizer files an MLX target may supply, linked when present.
+# The tokenizer files an MLX target may supply, linked when present, from
+# its root or, where only it holds a tokenizer.json, from TOKENIZER_COMPAT.
 TOKENIZER_FILES = (
     "tokenizer.json",
     "tokenizer_config.json",
@@ -37,6 +38,10 @@ TOKENIZER_FILES = (
     "added_tokens.json",
     "special_tokens_map.json",
 )
+# Where Qwen4's release, and the checkpoints made of it, keep a transformers
+# tokenizer whole beside the tiktoken one at their root (tiktoken.model and
+# its remote code, which Splash does not run).
+TOKENIZER_COMPAT = "tokenizer-compat/"
 # The name prefixes of a safetensors checkpoint's vision tower tensors: MLX's,
 # transformers' (as NVIDIA's Model Optimizer keeps them, and Inkling 2's
 # release its own), and transformers' Inkling 2 (as its MLX conversions keep
@@ -531,8 +536,18 @@ def gguf_target(repo, names, scratch, *, projector=None):
 
 def mlx_target(repo, language_only):
     """The MLX target in repo, which serves images unless language_only or
-    its family has no vision tower (family.vision), as _gguf_target's."""
-    required = {"config.json", "tokenizer.json", "tokenizer_config.json"}
+    its family has no vision tower (family.vision), as _gguf_target's. Its
+    tokenizer files are all its root's or, where only TOKENIZER_COMPAT holds
+    a tokenizer.json, all that directory's: one tokenizer's files."""
+    compat = TOKENIZER_COMPAT + "tokenizer.json" in repo.files
+    tokenizer = (
+        TOKENIZER_COMPAT if compat and "tokenizer.json" not in repo.files else ""
+    )
+    required = {
+        "config.json",
+        tokenizer + "tokenizer.json",
+        tokenizer + "tokenizer_config.json",
+    }
     missing = sorted(required - repo.files)
     processor = any(n in repo.files for n in PROCESSOR_FILES)
 
@@ -557,7 +572,11 @@ def mlx_target(repo, language_only):
         # A checkpoint that lacks only the processor can serve text.
         refuse(models.VisionError, [" or ".join(PROCESSOR_FILES)])
     files = {path: "config.json" for path in ("config.json", "tokenizer/config.json")}
-    files |= {"tokenizer/" + n: n for n in TOKENIZER_FILES if n in repo.files}
+    files |= {
+        "tokenizer/" + n: tokenizer + n
+        for n in TOKENIZER_FILES
+        if tokenizer + n in repo.files
+    }
     # The target's shards: those holding a tensor other than the tower's. A
     # tower in a shard of its own is not the target's (an OptiQ checkpoint
     # keeps it in a subdirectory).
