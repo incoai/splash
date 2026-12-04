@@ -724,6 +724,215 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
           "equal to each one's projection at its splits, rows past the live ones unread and unwritten");
 }
 
+// A projection on the column tile beside float projections of the same input in one dispatch (Linear::addColumnFloats),
+// at K 2048 and 3072, one and two live rows, with each format and the two after it as tensors [192 | 64 | 320, K]:
+// - a packed projection [192 | 64] and a projection [320], each at its policy's K split and one and two partitions,
+//   beside one or two float projections of one type (BF16 or F32, [16, K] and [136, K]), written as fp32 or bf16, the
+//   second at column 8 of rows 16 wider (Inkling-2-Mini's taps beside its key or value);
+// - a projection [192 | 64 | 16 | 136] whose last two segments are float rows of one type, through Linear::add (a GDN
+//   input's alpha/beta, Inkling-2-Mini's sink projection), whose float segments then run in its column dispatch.
+// Every output is bit for bit what the projection's own plan and addGgufFloat's dispatch write, rows and columns past
+// the written ones and guard bands untouched, split counters reset; three live rows, a residual, a fourth segment, and
+// floats of two types or on the neural accelerator's tile add nothing.
+void columnFloats(MetalBackend &backend, const Linear &linear) {
+  const std::vector<Fmt> formats = tileFormats(LinearTile::GgufStaged);
+  constexpr uint32_t kWidths[] = {192, 64, 320};
+  constexpr uint32_t kFloatWidths[] = {16, 136};
+  const auto floatTensor = [&](uint32_t formatId, uint32_t N, uint32_t K, uint32_t seed) {
+    const std::vector<float> w = activations(seed % 2 ? Inputs::Sparse : Inputs::Dense, N, K);
+    MetalBuffer buffer;
+    if (formatId == GGUF_FMT_BF16) {
+      buffer = test::sharedBuffer(backend, uint64_t{N} * K * 2);
+      auto *out = static_cast<uint16_t *>(buffer.contents());
+      for (uint64_t i = 0; i < uint64_t{N} * K; ++i) out[i] = floatToBf16(w[i] * 0.25f);
+    } else {
+      buffer = test::sharedBuffer(backend, uint64_t{N} * K * 4);
+      auto *out = static_cast<float *>(buffer.contents());
+      for (uint64_t i = 0; i < uint64_t{N} * K; ++i) out[i] = w[i] * 0.25f;
+    }
+    return QuantizedSegment::rows(formatId, N, K, std::move(buffer));
+  };
+  const auto same = [&](const std::string &label, const std::string &what, const Guarded &got, const Guarded &want) {
+    if (!got.intact()) fail(label + ": writes past the " + what + " output");
+    if (got.bytes != want.bytes || std::memcmp(got.view.contents(), want.view.contents(), got.bytes))
+      fail(label + ": " + what + " differs from its own dispatch");
+  };
+  const auto submit = [&](const CommandGraph &graph) {
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  };
+  const auto oneDispatch = [&](const std::string &label, const CommandGraph &graph, const std::string &name) {
+    if (graph.dispatches().size() != 1 || graph.dispatches().front().pipelineName != name)
+      fail(label + ": not one " + name + " dispatch");
+  };
+  const auto unwrittenPast = [&](const std::string &label, const Guarded &out, uint64_t written) {
+    const std::vector<uint16_t> values = out.halves();
+    if (std::any_of(values.begin() + written, values.end(), [](uint16_t v) { return v != kUnwritten; }))
+      fail(label + ": writes a row past the live ones");
+  };
+  for (const uint32_t K : {2048u, 3072u})
+    for (size_t i = 0; i < formats.size(); ++i) {
+      std::vector<Tensor> tensors;
+      for (uint32_t t = 0; t < 3; ++t) {
+        const Fmt f = formats[(i + t) % formats.size()];
+        if (K % quant_column_unit(kQuantFormats[f].block_elements)) break;
+        tensors.push_back(tensor(backend, f, kWidths[t], K));
+      }
+      if (tensors.size() < 3) continue;
+      const Projection packed = projection({&tensors[0], &tensors[1]}, 256), single = projection({&tensors[2]}, 320);
+      const std::vector<float> x = activations(Inputs::Dense, GGUF_COLUMN_ROWS, K);
+      for (const uint32_t weightType : {uint32_t{GGUF_FMT_BF16}, QuantizedSegment::kFloat32}) {
+        const std::array<QuantizedSegment, 2> floats{floatTensor(weightType, kFloatWidths[0], K, 1),
+                                                     floatTensor(weightType, kFloatWidths[1], K, 2)};
+        const std::string w = weightType == GGUF_FMT_BF16 ? "bf16" : "f32";
+        for (uint32_t live = 1; live <= GGUF_COLUMN_ROWS; ++live) {
+          const std::vector<uint16_t> rows = storageRows(x, K, live, kLaneRows);
+          const Guarded input = bfloats(backend, rows);
+          for (const auto &[p, name] : {std::pair{&packed, "packed"}, std::pair{&single, "single"}}) {
+            const LinearWorkload wl{{p->outputSize, K}, live, LinearEpilogue::None};
+            const LinearConfig policy = linear.plan(*p, live).configuration();
+            std::vector<uint32_t> splits{policy.splits};
+            for (const uint32_t s : {1u, 2u})
+              if (s != policy.splits && K / 32 >= s * GGUF_COLUMN_SPLITS) splits.push_back(s);
+            for (const uint32_t split : splits)
+              for (const FloatOutput type : {FloatOutput::Float32, FloatOutput::BFloat16})
+                for (const uint32_t count : {1u, 2u}) {
+                  LinearConfig config = policy;
+                  config.splits = split;
+                  const LinearPlan plan = Linear::plan(wl, config, FloatOutput::BFloat16);
+                  const std::string t = type == FloatOutput::Float32 ? "f32" : "bf16";
+                  const std::string label = std::string("column+float ") + name + " " + fmtName(tensors[0].format) +
+                                            "|" + fmtName(tensors[1].format) + "," + fmtName(tensors[2].format) +
+                                            " " + w + "->" + t + " K=" + std::to_string(K) + " S=" +
+                                            std::to_string(split) + " floats=" + std::to_string(count) +
+                                            " live=" + std::to_string(live);
+                  const uint64_t bytes = elementBytes(type);
+                  const Scratch scratch(backend, plan.scratchSize()), reference(backend, plan.scratchSize());
+                  const Guarded out(backend, uint64_t{kLaneRows} * p->outputSize * 2, 0xFF),
+                      want(backend, uint64_t{kLaneRows} * p->outputSize * 2, 0xFF);
+                  std::vector<Guarded> floatOut, floatWant;
+                  std::vector<FloatProjection> fused, alone;
+                  for (uint32_t f = 0; f < count; ++f) {
+                    const uint32_t N = kFloatWidths[f], stride = f ? N + 16 : N;
+                    floatOut.emplace_back(backend, uint64_t{kLaneRows} * stride * bytes, 0xFF);
+                    floatWant.emplace_back(backend, uint64_t{kLaneRows} * stride * bytes, 0xFF);
+                  }
+                  for (uint32_t f = 0; f < count; ++f) {
+                    const uint32_t N = kFloatWidths[f], stride = f ? N + 16 : N, offset = f ? 8 : 0;
+                    fused.push_back({&floats[f], floatOut[f].view, stride, offset, FloatTile::Simdgroup});
+                    alone.push_back({&floats[f], floatWant[f].view, stride, offset, FloatTile::Simdgroup});
+                  }
+                  CommandGraph graph, expected;
+                  if (!linear.addColumnFloats(graph,
+                                              {.input = input.view, .output = out.view, .scratch = scratch.bindings()},
+                                              *p, plan, fused, type)) {
+                    fail(label + ": the column tile does not take the projection with its float projections");
+                    continue;
+                  }
+                  oneDispatch(label, graph, "gguf_column_fused_float_" + w + "_" + t);
+                  static_cast<void>(linear.add(
+                      expected, {.input = input.view, .output = want.view, .scratch = reference.bindings()}, *p, plan));
+                  addGgufFloat(expected, input.view, alone, live, type);
+                  if (expected.dispatches().size() != 2) fail(label + ": the reference is not two dispatches");
+                  submit(graph);
+                  submit(expected);
+                  if (!input.intact() || !scratch.intact()) fail(label + ": a counter is not reset or a write past");
+                  same(label, name, out, want);
+                  unwrittenPast(label, out, uint64_t{live} * p->outputSize);
+                  for (uint32_t f = 0; f < count; ++f) {
+                    same(label, "float " + std::to_string(f), floatOut[f], floatWant[f]);
+                    const uint32_t N = kFloatWidths[f], stride = f ? N + 16 : N, offset = f ? 8 : 0;
+                    const auto *got = static_cast<const uint8_t *>(floatOut[f].view.contents());
+                    for (uint64_t r = 0; r < kLaneRows; ++r)
+                      for (uint32_t c = 0; c < stride; ++c) {
+                        const bool written = r < live && c >= offset && c < offset + N;
+                        const uint8_t *e = got + (r * stride + c) * bytes;
+                        if (!written && std::any_of(e, e + bytes, [](uint8_t b) { return b != 0xFF; })) {
+                          fail(label + ": float " + std::to_string(f) + " writes past its rows or columns");
+                          r = kLaneRows;
+                          break;
+                        }
+                      }
+                  }
+                }
+          }
+          // A projection whose float segments follow its quantized ones, through Linear::add: one dispatch on the
+          // column tile, bit for bit its float segments' dispatches and its quantized segments' column plan.
+          BlockWeights blocks = packed.blocks();
+          uint32_t offset = 256;
+          for (const QuantizedSegment &f : floats) {
+            blocks.segments.push_back(f);
+            blocks.segments.back().columnOffset = offset;
+            offset += f.outputSize;
+          }
+          // Its rows whole 64-column tiles wide (Linear's matrices), the last columns no segment's.
+          const uint32_t width = (offset + 63) / 64 * 64;
+          const Projection mixed(width, K, std::move(blocks));
+          const LinearPlan plan = linear.plan(mixed, live);
+          const std::string label = std::string("packed+float ") + fmtName(tensors[0].format) + "|" +
+                                    fmtName(tensors[1].format) + "|" + w + " K=" + std::to_string(K) +
+                                    " S=" + std::to_string(plan.configuration().splits) + " live=" + std::to_string(live);
+          const Scratch scratch(backend, plan.scratchSize()), reference(backend, plan.scratchSize());
+          const Guarded out(backend, uint64_t{kLaneRows} * width * 2, 0xFF),
+              want(backend, uint64_t{kLaneRows} * width * 2, 0xFF);
+          CommandGraph graph, expected;
+          static_cast<void>(
+              linear.add(graph, {.input = input.view, .output = out.view, .scratch = scratch.bindings()}, mixed, plan));
+          oneDispatch(label, graph, "gguf_column_fused_float_" + w + "_bf16");
+          for (const QuantizedSegment &s : mixed.blocks().segments)
+            if (s.isFloat())
+              addGgufFloat(expected, input.view, s, want.view, live, width, s.columnOffset, FloatOutput::BFloat16,
+                           FloatTile::Simdgroup);
+          const Projection quantized(width, K, packed.blocks());
+          static_cast<void>(linear.add(
+              expected, {.input = input.view, .output = want.view, .scratch = reference.bindings()}, quantized, plan));
+          if (expected.dispatches().size() != 3) fail(label + ": the reference is not three dispatches");
+          submit(graph);
+          submit(expected);
+          if (!scratch.intact()) fail(label + ": a counter is not reset or a write past");
+          same(label, "projection", out, want);
+          unwrittenPast(label, out, uint64_t{live} * width);
+        }
+      }
+      // Not fused: three live rows, a residual, a fourth segment, floats of two types, a float projection on the
+      // neural accelerator's tile, a view of the projection's leading inputs (its planes' rows are wider than the
+      // column tile reads), a descriptor without weights.
+      const Guarded input = bfloats(backend, storageRows(x, K, GGUF_COLUMN_ROWS, kLaneRows));
+      const Guarded output(backend, uint64_t{kLaneRows} * 576 * 2, 0xFF),
+          floatOutput(backend, uint64_t{kLaneRows} * 136 * 4, 0xFF);
+      const QuantizedSegment bfloatRows = floatTensor(GGUF_FMT_BF16, 16, K, 1),
+                             floatRows = floatTensor(QuantizedSegment::kFloat32, 136, K, 2),
+                             leadingRows = floatTensor(QuantizedSegment::kFloat32, 136, K / 2, 2);
+      const Tensor fourth = tensor(backend, tensors[0].format, 64, K);
+      const Projection four = projection({&tensors[0], &tensors[1], &tensors[2], &fourth}, 640),
+                       one = projection({&tensors[0]}, 192);
+      const std::array<FloatProjection, 1> simdgroup{{{&floatRows, floatOutput.view, 136, 0, FloatTile::Simdgroup}}},
+          accelerator{{{&floatRows, floatOutput.view, 136, 0, FloatTile::NeuralAccelerator}}};
+      const std::array<FloatProjection, 2> mixedTypes{{{&bfloatRows, floatOutput.view, 136, 0, FloatTile::Simdgroup},
+                                                       {&floatRows, floatOutput.view, 136, 0, FloatTile::Simdgroup}}};
+      const std::array<FloatProjection, 1> leading{{{&leadingRows, floatOutput.view, 136, 0, FloatTile::Simdgroup}}},
+          unset{{FloatProjection{}}};
+      // The view on the whole projection's column plan.
+      const Projection view = one.leadingInputs(K / 2);
+      const LinearPlan viewPlan = Linear::plan({{view.outputSize, K / 2}, 1, LinearEpilogue::None},
+                                               linear.plan(one, 1).configuration(), FloatOutput::BFloat16);
+      const LinearBuffers b{.input = input.view, .output = output.view};
+      CommandGraph graph;
+      if (linear.addColumnFloats(graph, b, one, linear.plan(one, GGUF_COLUMN_ROWS + 1), simdgroup, FloatOutput::Float32) ||
+          linear.addColumnFloats(graph, b, one, linear.plan(one, 1, LinearEpilogue::Residual), simdgroup,
+                                 FloatOutput::Float32) ||
+          linear.addColumnFloats(graph, b, four, linear.plan(four, 1), simdgroup, FloatOutput::Float32) ||
+          linear.addColumnFloats(graph, b, one, linear.plan(one, 1), mixedTypes, FloatOutput::Float32) ||
+          linear.addColumnFloats(graph, b, one, linear.plan(one, 1), accelerator, FloatOutput::Float32) ||
+          linear.addColumnFloats(graph, b, view, viewPlan, leading, FloatOutput::Float32) ||
+          linear.addColumnFloats(graph, b, one, linear.plan(one, 1), unset, FloatOutput::Float32) || !graph.empty())
+        fail("column+float: takes a plan or float projection off the fused tiles");
+    }
+  section("column with float projections: a packed and a plain projection in every format at the policy's K split "
+          "and one and two partitions beside one or two BF16 or F32 float projections into fp32 or bf16, and a "
+          "projection with float segments through Linear::add, K 2048 and 3072, one and two live rows, every output "
+          "bitwise its own dispatches', rows and columns past the written ones untouched");
+}
+
 // One fused projection of three segments of different formats ([512 | 256 | 256, K]) on one tile and walk, each format
 // it takes with the formats three and five further on of those: at every lane count and K split the tile takes in
 // all three, within fp64 and equal to the projections of each segment alone; one lane on the staged 16-row tile equal
@@ -2265,7 +2474,10 @@ int main(int argc, char **argv) {
                    tileFormats(LinearTile::GgufStaged));
         fusedDecode(backend, linear, LinearTile::GgufStaged, true);
       }
-      if (wants("column")) columnTile(backend, linear);
+      if (wants("column")) {
+        columnTile(backend, linear);
+        columnFloats(backend, linear);
+      }
       if (wants("side-by-side")) sideBySidePlans(backend);
       if (wants("one-pass"))
         for (const bool spread : {false, true}) oneGateUpPass(backend, linear, spread);

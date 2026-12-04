@@ -328,6 +328,31 @@ void Inkling2LoopTarget::addGates(const PrefillStep &step, uint32_t application,
                         std::span(inputs).first(gates.size()), hidden, step.rows);
 }
 
+// A full layer's key or value projection (or its key/value pair) of `input`
+// and the taps projections of the same rows in one column-tile dispatch
+// (Linear::addColumnFloats), each output the bits of its own dispatch,
+// where it takes them: a step of one or two rows, the taps single float
+// segments of one type and destination.
+bool Inkling2LoopTarget::addTapped(PrefillStep &step, const metal::MetalBuffer &input,
+                                   const ops::Projection &projection, const metal::MetalBuffer &output,
+                                   std::span<const ops::Projection *const> taps,
+                                   std::span<const metal::MetalBuffer> tapOutputs) const {
+  const ops::Linear &linear = this->linear(step);
+  std::array<ops::FloatProjection, 2> floats{};
+  if (taps.empty() || taps.size() > floats.size() || taps.size() != tapOutputs.size()) return false;
+  for (size_t i = 0; i < taps.size(); ++i) {
+    const ops::Projection &p = *taps[i];
+    const std::vector<ops::QuantizedSegment> &segments = p.blocks().segments;
+    if (segments.size() != 1 || !segments.front().isFloat() || p.rotation || p.destination != taps[0]->destination)
+      return false;
+    floats[i] = {&segments.front(), tapOutputs[i], p.outputSize, 0,
+                 linear.ggufFloatTile(step.rows, p.outputSize, segments.front().formatId)};
+  }
+  return linear.addColumnFloats(step.graph, {.input = input, .output = output, .scratch = step.buffers.linearScratch},
+                                projection, linear.plan(projection, step.rows), std::span(floats).first(taps.size()),
+                                taps[0]->destination);
+}
+
 // A prompt sequence's history through the command's reads of spilled K/V
 // (QwenTarget::addPrefillMixer), attended by the prepare, split and reduce; a
 // decode lane's from its pages, which this target's dense layout never
@@ -352,27 +377,41 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
   ops::ShortConvBuffers keys{.input = s.keys, .taps = mixer.keyConvolution, .output = s.convolvedKeys};
   ops::ShortConvBuffers values{.input = s.values, .taps = mixer.valueConvolution, .output = s.convolvedValues};
   const std::optional<ops::Projection> &keyValues = keyValues_[weightLayer];
+  const Inkling2LoopFullInputs *taps =
+      full ? &std::get<Inkling2LoopFullInputs>(weights_.layers[weightLayer].inputs) : nullptr;
   // Side by side on a decode step alone: it was measured on decode steps'
   // rows (fewer dispatches, and one table on the register tile), not on a
-  // prompt chunk's, whose scratch holds no rows of the pair (keyValues).
+  // prompt chunk's, whose scratch holds no rows of the pair (keyValues). On
+  // the column tile a full layer's taps projections run in the dispatch of
+  // the projection that reads the same rows where it takes them (addTapped).
+  bool keyTapped = false, valueTapped = false;
   if (step.decode && keyValues && inputs[1].sameView(inputs[2])) {
-    linear.addProjection(step.graph, inputs[1], *keyValues, s.keyValues, rows, b.linearScratch);
+    if (taps)
+      keyTapped = valueTapped = addTapped(step, inputs[1], *keyValues, s.keyValues,
+                                          std::array{&taps->keyTaps, &taps->valueTaps},
+                                          std::array{s.keyTaps, s.valueTaps});
+    if (!keyTapped) linear.addProjection(step.graph, inputs[1], *keyValues, s.keyValues, rows, b.linearScratch);
     keys.input = values.input = s.keyValues;
     keys.inputStride = values.inputStride = 2 * kvWidth;
     values.inputColumn = kvWidth;
   } else {
-    linear.addProjection(step.graph, inputs[1], mixer.key, s.keys, rows, b.linearScratch);
-    linear.addProjection(step.graph, inputs[2], mixer.value, s.values, rows, b.linearScratch);
+    if (taps) {
+      keyTapped = addTapped(step, inputs[1], mixer.key, s.keys, std::array{&taps->keyTaps}, std::array{s.keyTaps});
+      valueTapped =
+          addTapped(step, inputs[2], mixer.value, s.values, std::array{&taps->valueTaps}, std::array{s.valueTaps});
+    }
+    if (!keyTapped) linear.addProjection(step.graph, inputs[1], mixer.key, s.keys, rows, b.linearScratch);
+    if (!valueTapped) linear.addProjection(step.graph, inputs[2], mixer.value, s.values, rows, b.linearScratch);
   }
   const ops::ShortConvShape kv{.channels = kvWidth, .dynamicHeads = full ? geometry_.attentionKvHeads : 0};
-  if (full) {
-    const auto &taps = std::get<Inkling2LoopFullInputs>(weights_.layers[weightLayer].inputs);
-    linear.addProjection(step.graph, inputs[1], taps.keyTaps, s.keyTaps, rows, b.linearScratch);
-    linear.addProjection(step.graph, inputs[2], taps.valueTaps, s.valueTaps, rows, b.linearScratch);
+  if (taps) {
+    if (!keyTapped) linear.addProjection(step.graph, inputs[1], taps->keyTaps, s.keyTaps, rows, b.linearScratch);
+    if (!valueTapped)
+      linear.addProjection(step.graph, inputs[2], taps->valueTaps, s.valueTaps, rows, b.linearScratch);
     keys.dynamicTaps = s.keyTaps;
     values.dynamicTaps = s.valueTaps;
     // The taps projections' rows, whole tiles wide (Inkling2LoopFullInputs).
-    keys.dynamicStride = values.dynamicStride = taps.keyTaps.outputSize;
+    keys.dynamicStride = values.dynamicStride = taps->keyTaps.outputSize;
   }
   if (const QwenTargetDecodeBuffers *d = step.decode) {
     std::vector<metal::MetalBuffer> stateIn;
