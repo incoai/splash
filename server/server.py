@@ -14,6 +14,7 @@ import secrets
 import select
 import signal
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -1112,6 +1113,7 @@ class FrontendServer(HTTPServer):
         webui=True,
         max_request_bytes=serve_options.DEFAULT_MAX_REQUEST_BYTES,
         allowed_origins=(),
+        tls_context=None,
     ):
         if (
             isinstance(max_request_bytes, bool)
@@ -1120,6 +1122,7 @@ class FrontendServer(HTTPServer):
         ):
             raise ValueError("max_request_bytes must be a positive integer")
         self.max_request_bytes = max_request_bytes
+        self.tls_context = tls_context
         self.request_bodies = HttpAdmission(
             max(DEFAULT_REQUEST_BODY_BUDGET, 2 * max_request_bytes)
         )
@@ -1154,6 +1157,7 @@ class FrontendServer(HTTPServer):
             self._serve_connection,
             self.answered_connection_capacity,
             ANSWERED_LINGER_SECONDS,
+            tls=tls_context is not None,
         )
         super().__init__(address, FrontendHandler, bind_and_activate)
         self.app = app
@@ -1233,6 +1237,19 @@ class FrontendServer(HTTPServer):
     def _serve_connection(self, request, client_address):
         """Serve the connection `request`, ready for its thread, on a
         connection worker, as ThreadingMixIn's thread for a request does."""
+        if self.tls_context is not None:
+            try:
+                request.settimeout(HTTP_IO_TIMEOUT)
+                connection = self.tls_context.wrap_socket(request, server_side=True)
+            except OSError:
+                # No TLS handshake, so no HTTP request to answer.
+                self.connections.release(request)
+                request.close()
+                return
+            if not self.connections.replace(request, connection):
+                connection.close()
+                return
+            request = connection
         try:
             self.finish_request(request, client_address)
         except Exception:
@@ -1377,12 +1394,24 @@ def _drain(server, backend, seconds):
     server.serve_forever()
 
 
+def tls_context(cert, key):
+    """The TLS context serving with the certificate chain in `cert` and the
+    private key in `key`, both PEM files."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    # The server speaks HTTP/1.1 alone; a client that offers HTTP/2 takes
+    # this instead of failing its handshake.
+    context.set_alpn_protocols(["http/1.1"])
+    # An encrypted key fails the start rather than prompting on a terminal.
+    context.load_cert_chain(cert, key, password=b"")
+    return context
+
+
 class ListenError(Exception):
     """The HTTP server cannot listen at its address."""
 
 
 class OptionError(Exception):
-    """An option the served model's family cannot follow."""
+    """An option the server cannot follow."""
 
 
 def _start_failed(error):
@@ -1422,6 +1451,14 @@ def main():
         if app := os.environ.get("SPLASH_APP_PID"):
             _stop_with(int(app))
         _raise_descriptor_limit()
+        tls = None
+        if args.tls_cert is not None:
+            try:
+                tls = tls_context(args.tls_cert, args.tls_key)
+            except (OSError, ValueError) as error:
+                raise OptionError(
+                    f"cannot load the TLS certificate chain or private key: {error}"
+                ) from None
         # Bind before loading the tokenizer or model so duplicates fail early.
         # Activate only after the runtime is ready, keeping a partially started
         # service from receiving requests.
@@ -1435,6 +1472,7 @@ def main():
             webui=not args.no_webui,
             max_request_bytes=args.max_request_size,
             allowed_origins=args.allowed_origin,
+            tls_context=tls,
         )
         try:
             server.server_bind()
@@ -1605,7 +1643,8 @@ def main():
         address = (
             server.host
             if server.address_family == socket.AF_UNIX
-            else f"http://{args.host}:{server.server_port}"
+            else f"{'https' if tls is not None else 'http'}://"
+            f"{args.host}:{server.server_port}"
         )
         tokens = served.max_context_tokens
         context = f"{tokens // 1024}K" if tokens % 1024 == 0 else f"{tokens:,}"

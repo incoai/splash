@@ -101,6 +101,18 @@ def _ready(connection):
     return b"\n\n" in sent or b"\n\r\n" in sent
 
 
+def _tls_ready(connection):
+    """Whether a client has begun its TLS handshake, which carries the request
+    the server cannot read before it. Its worker finishes the handshake."""
+    try:
+        return bool(connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT))
+    except BlockingIOError:
+        return False
+    except OSError:
+        # Reset, or closed once it gave its slot away.
+        return True
+
+
 def _drain(connection):
     """Read and drop what the client of `connection` has sent; False once it
     has closed."""
@@ -166,10 +178,12 @@ class WaitingConnections:
     answered ones, until their clients close.
 
     One given a slot is looked at, left unread for its thread, as it is
-    handed over and on each arrival kqueue reports. Once _ready, it keeps its
+    handed over and on each arrival kqueue reports. Once ready, it keeps its
     slot (`slots.arrived`) and goes to `dispatch(connection, address)`; one
     not ready by its accept deadline is closed without a response; one that
-    gives its slot away comes back here answered.
+    gives its slot away comes back here answered. A TLS connection is ready
+    once its handshake has begun: the server reads its request on the
+    connection's thread, after the handshake.
 
     Closing a connection with request bytes unread resets it, which can
     destroy the answer before the client reads it: a request refused unread,
@@ -185,11 +199,12 @@ class WaitingConnections:
     # The most events the thread takes at once.
     EVENTS = 64
 
-    def __init__(self, slots, dispatch, capacity, linger):
+    def __init__(self, slots, dispatch, capacity, linger, ready=_ready):
         self.slots = slots
         self.dispatch = dispatch
         self.capacity = capacity
         self.linger = linger
+        self.ready = ready
         self.lock = threading.Lock()
         # Connections the thread has yet to take: given a slot, as
         # (connection, address, deadline), and answered, as (connection,
@@ -292,7 +307,7 @@ class WaitingConnections:
                 return
             for connection, address, deadline in given:
                 descriptor = connection.fileno()
-                if _ready(connection):
+                if self.ready(connection):
                     self._serve(events, connection, address)
                 else:
                     waiting[descriptor] = [connection, address, deadline]
@@ -324,7 +339,7 @@ class WaitingConnections:
                         pass
                 elif descriptor in waiting:
                     connection, address, _ = waiting[descriptor]
-                    if event.flags & select.KQ_EV_EOF or _ready(connection):
+                    if event.flags & select.KQ_EV_EOF or self.ready(connection):
                         del waiting[descriptor]
                         self._serve(events, connection, address, descriptor)
                 elif descriptor in lingering:
@@ -360,11 +375,12 @@ class ConnectionSlots:
     """The connections the server holds for requests, at most `capacity`.
 
     A connection waits for its request without a thread, held by `waiting`,
-    until the head of its request has arrived; it then keeps its slot, and
-    one of `workers`, a thread per slot started with the server, serves it
-    with `serve(connection, address)`. No thread starts while connections
-    arrive, so they are taken before the kernel's queue overflows, and a
-    client that sends nothing, or part of a head, ties up no thread.
+    until the head of its request has arrived (or, under TLS, its handshake
+    has begun); it then keeps its slot, and one of `workers`, a thread per
+    slot started with the server, serves it with `serve(connection, address)`.
+    No thread starts while connections arrive, so they are taken before the
+    kernel's queue overflows, and a client that sends nothing, or part of a
+    head, ties up no thread.
 
     When no slot is free, one still awaiting its head, or draining an upload
     refused unread, gives its slot to the new connection, the longest
@@ -386,7 +402,7 @@ class ConnectionSlots:
     SERVING = "serving"
     DRAINING = "draining"
 
-    def __init__(self, capacity, serve, answered_capacity, linger):
+    def __init__(self, capacity, serve, answered_capacity, linger, tls=False):
         self.capacity = capacity
         # Each connection with a slot, mapped to what it is doing; those that
         # wait on their client in the order they began to.
@@ -395,9 +411,15 @@ class ConnectionSlots:
         self.idle = threading.Event()
         self.idle.set()
         self.workers = Workers(capacity, serve)
+        self.tls = tls
+        self.refuse_response = not tls
         self.waiting = WaitingConnections(
-            self, self.workers.put, answered_capacity, linger
+            self, self.workers.put, answered_capacity, linger, self.ready
         )
+
+    def ready(self, connection):
+        """Whether `connection` is ready for its thread (WaitingConnections)."""
+        return _tls_ready(connection) if self.tls else _ready(connection)
 
     def admit(self, connection, address, deadline):
         """Give `connection` a slot, to wait for its request, whose head is
@@ -412,7 +434,7 @@ class ConnectionSlots:
                         held
                         for held, state in self.holders.items()
                         if state == self.DRAINING
-                        or (state == self.WAITING and not _ready(held))
+                        or (state == self.WAITING and not self.ready(held))
                     ),
                     None,
                 )
@@ -436,8 +458,9 @@ class ConnectionSlots:
     def refuse(self, connection):
         """Answer `connection`, which has no slot, with
         CONNECTION_OVERLOADED_RESPONSE, and close it without reading its
-        request."""
-        refuse_connection(connection)
+        request. A TLS connection gets no plaintext response."""
+        if self.refuse_response:
+            refuse_connection(connection)
         self.waiting.close(connection)
 
     def arrived(self, connection):
@@ -448,6 +471,15 @@ class ConnectionSlots:
             if connection not in self.holders:
                 return False
             self.holders[connection] = self.SERVING
+            return True
+
+    def replace(self, connection, replacement):
+        """Serve `replacement`, the TLS socket around `connection`, in its
+        slot; False once it has given its slot away."""
+        with self.lock:
+            if connection not in self.holders:
+                return False
+            self.holders[replacement] = self.holders.pop(connection)
             return True
 
     def expire(self, connection):

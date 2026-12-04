@@ -275,6 +275,30 @@ class ServerMainTests(unittest.TestCase):
                     status.call_args_list,
                 )
 
+    def test_main_serves_https_with_a_certificate_and_key(self):
+        args = main_args(tls_cert=Path("/tls/cert.pem"), tls_key=Path("/tls/key.pem"))
+        runtime = mock.Mock()
+        runtime.capabilities = engine_ready(131072)
+        server = mock.Mock(server_port=8000)
+        tls = object()
+        with contextlib.ExitStack() as stack:
+            for patch in self.main_starting(args, runtime):
+                stack.enter_context(patch)
+            load = stack.enter_context(
+                mock.patch.object(api, "tls_context", return_value=tls)
+            )
+            stack.enter_context(mock.patch.object(api, "check_capabilities"))
+            status = stack.enter_context(mock.patch.object(api, "print_status"))
+            frontend = stack.enter_context(
+                mock.patch.object(api, "FrontendServer", return_value=server)
+            )
+            api.main()
+        load.assert_called_once_with(Path("/tls/cert.pem"), Path("/tls/key.pem"))
+        self.assertIs(frontend.call_args.kwargs["tls_context"], tls)
+        status.assert_any_call(
+            "Ready · test-model · context 128K · text only · https://127.0.0.1:8000"
+        )
+
     def main_starting(self, args, runtime, tokenizer=None, family="Qwen3.8-27B"):
         """main() over a runtime stand-in, serving a model of `family`, its
         prints captured: its patches."""
@@ -398,6 +422,36 @@ class ServerMainTests(unittest.TestCase):
                     json.loads(record.read_text()),
                     {"pid": 4242, "phase": "failed", "failure": written},
                 )
+
+    def test_a_tls_file_that_cannot_be_read_fails_the_start_as_configuration(self):
+        record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.json"
+        args = main_args(
+            serve_record=record,
+            tls_cert=Path("/tls/cert.pem"),
+            tls_key=Path("/tls/key.pem"),
+        )
+        with contextlib.ExitStack() as stack:
+            for patch in self.main_starting(args, mock.Mock()):
+                stack.enter_context(patch)
+            stack.enter_context(
+                mock.patch.object(api, "tls_context", side_effect=OSError("missing"))
+            )
+            stack.enter_context(mock.patch.object(api, "print_status"))
+            with self.assertRaises(SystemExit) as ended:
+                api.main()
+        self.assertEqual(ended.exception.code, 1)
+        self.assertEqual(
+            json.loads(record.read_text()),
+            {
+                "pid": 4242,
+                "phase": "failed",
+                "failure": {
+                    "kind": "configuration",
+                    "message": "cannot load the TLS certificate chain or private "
+                    "key: missing",
+                },
+            },
+        )
 
     def test_a_start_writes_its_serve_record(self):
         """The record says the server is loading while the engine starts,

@@ -292,6 +292,40 @@ OPTIONS = {
         {"secret-key": "secret-key"},
         ("", "two words", "key\n", "非ASCII"),
     ),
+    # The certificate chain and its key are given together: neither serves
+    # without the other.
+    "--tls-cert": (
+        [
+            (
+                ["--tls-cert=/srv/cert.pem", "--tls-key=/srv/key.pem"],
+                Path("/srv/cert.pem"),
+            ),
+            (
+                ["--tls-cert=~/cert.pem", "--tls-key=~/key.pem"],
+                Path.home() / "cert.pem",
+            ),
+        ],
+        [
+            ["--tls-cert=/srv/cert.pem"],
+            ["--tls-cert=", "--tls-key=/srv/key.pem"],
+        ],
+    ),
+    "--tls-key": (
+        [
+            (
+                ["--tls-key=/srv/key.pem", "--tls-cert=/srv/cert.pem"],
+                Path("/srv/key.pem"),
+            ),
+            (
+                ["--tls-key=~/key.pem", "--tls-cert=~/cert.pem"],
+                Path.home() / "key.pem",
+            ),
+        ],
+        [
+            ["--tls-key=/srv/key.pem"],
+            ["--tls-key=", "--tls-cert=/srv/cert.pem"],
+        ],
+    ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
 }
@@ -442,10 +476,12 @@ class ServeOptionsTests(unittest.TestCase):
     def test_launcher_forwards_exactly_what_the_server_parses(self):
         # Every option at once, but that options refused together each travel
         # without the other: the effort of every request and the default
-        # effort, and --recalibrate-ane and --disable-ane.
+        # effort, --recalibrate-ane and --disable-ane, and --tls-cert and
+        # --tls-key.
         for left_out in (
             ("--default-reasoning-effort", "--disable-ane"),
             ("--reasoning-effort", "--recalibrate-ane"),
+            ("--tls-cert", "--tls-key", "--default-reasoning-effort", "--disable-ane"),
         ):
             with self.subTest(left_out=left_out):
                 self.forward_all_but(left_out)
