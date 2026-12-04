@@ -1291,6 +1291,44 @@ class UpstreamTest(unittest.TestCase):
         )
         self.assertFalse((chosen.link / "vision").exists())
 
+    def test_an_mlx_target_takes_its_tokenizer_from_tokenizer_compat(self):
+        # Qwen4's release, and the checkpoints made of it such as
+        # RadixArk/Qwen4-35B-A3B-NVFP4, keep the tiktoken tokenizer at their
+        # root and a transformers one, whole, in tokenizer-compat/: with no
+        # tokenizer.json at the root, every tokenizer file comes from there,
+        # the root's tokenizer_config.json too, and the tiktoken files stay
+        # behind.
+        fake = FakeHub(self, self.cache)
+
+        def release(root):
+            mlx_target(root, DENSE)
+            compat = root / "tokenizer-compat"
+            compat.mkdir()
+            for name in ("tokenizer.json", "tokenizer_config.json"):
+                (root / name).rename(compat / name)
+            (compat / "chat_template.jinja").write_text("{{ messages }}")
+            (root / "tokenizer_config.json").write_text('{"auto_map": {}}')
+            (root / "tiktoken.model").write_text("tiktoken")
+
+        fake.publish(MODEL, "a" * 40, release)
+        fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        snapshot = fake.snapshot(MODEL, "a" * 40)
+        self.assertEqual(
+            {p.name: p.readlink() for p in (chosen.link / "tokenizer").iterdir()},
+            {
+                "config.json": snapshot / "config.json",
+                "tokenizer.json": snapshot / "tokenizer-compat/tokenizer.json",
+                "tokenizer_config.json": snapshot
+                / "tokenizer-compat/tokenizer_config.json",
+                "chat_template.jinja": snapshot
+                / "tokenizer-compat/chat_template.jinja",
+            },
+        )
+        self.assertNotIn(f"{MODEL}/tiktoken.model", fake.downloads)
+        self.assertNotIn(f"{MODEL}/tokenizer_config.json", fake.downloads)
+
     def test_a_cached_file_is_read_from_the_cache(self):
         fake = FakeHub(self, self.cache)
         fake.publish(MODEL, "a" * 40, lambda p: mlx_target(p, DENSE))

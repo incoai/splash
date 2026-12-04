@@ -1039,7 +1039,11 @@ launchers configure OpenCode, Hermes and Pi without attachments.
 ## Tokenizer and chat templates
 
 An MLX target's configuration, tokenizer files and chat template come from its
-resolved snapshot. For GGUF, `install/gguf.py` reads the selected file's
+resolved snapshot: its tokenizer files all from its root, or, where only
+`tokenizer-compat/` holds a `tokenizer.json`, all from there, as Qwen4's
+release and the checkpoints made of it keep a transformers tokenizer beside
+the tiktoken one at their root, whose remote code Splash does not run. For
+GGUF, `install/gguf.py` reads the selected file's
 metadata without mapping or decoding weight tensors. Vocabulary IDs, BPE merge
 ranks, control/user-defined token types, BOS/EOS/padding IDs and template text
 come from that file; the supported profiles supply the pre-tokenization
