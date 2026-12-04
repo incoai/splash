@@ -206,6 +206,26 @@ kernel void ngram_embedding_commit(device const bfloat *input [[buffer(0)]],
                      popcount(path), path, group.xy, tid);
 }
 
+// The cached auxiliary cell holds the PLE history followed by all QSA
+// pending keys. Write both, including when a previously used cell is recycled.
+kernel void ngram_embedding_page_fold(device const bfloat *input [[buffer(0)]],
+                                      device const bfloat *history [[buffer(1)]], device bfloat *cell [[buffer(2)]],
+                                      device const uint *mask [[buffer(3)]], device const SplashLaneRows *layout [[buffer(4)]],
+                                      constant NgramPageFoldParams &p [[buffer(5)]],
+                                      uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const SplashLaneRows lane = layout[0];
+  const uint path = mask[0], width = p.shape.hidden * p.shape.streams;
+  if (ulong(lane.first) + lane.rows > p.shape.rows || p.path_rows > popcount(path)) return;
+  const uint history_rows = (p.shape.taps - 1) * p.shape.dilation;
+  if (group.x < history_rows) {
+    ngram_history_rows(input + ulong(lane.first) * width, history, cell, p.shape,
+                       p.path_rows, path, group, tid);
+  } else {
+    const uint c = group.y * kRowThreads + tid;
+    if (c < p.pending_values) cell[ulong(history_rows) * width + c] = bfloat(0);
+  }
+}
+
 // The table rows of each lane's rows of a verify step (model/Qwen4Steps.cpp
 // qwen4PleRows on the CPU): heads of the 2- to ngram-gram hashes of the row's
 // token and those before it on its path, cut at EOS or the sequence's start.

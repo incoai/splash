@@ -3199,11 +3199,10 @@ only once the next is published, beside which its cycle holds that next state's
 reservation, so once the lanes end the pool holds those reservations' cached
 cells beside the lanes' cells (`state.idle_cached_cells` 2 beside
 `idle_gdn_cells` 8 after four lanes' 300-token replies at a 22 GB limit, where
-1.6.2 leaves 8 cells), which a claim takes first (step 1 above). A target
-whose state commit alone writes auxiliary state after its retained rows
-(Qwen3.8-Flash-Next's PLE history and its indexer's pending keys) folds none
-and captures none in decode (`Model::capturesInDecode`), and its decode writes
-the rings alone. A target without GDN layers or auxiliary state keeps no
+1.6.2 leaves 8 cells), which a claim takes first (step 1 above). The Qwen4 architecture captures its GDN state and folds the accepted
+path's convolution inputs into the page's PLE history. A page ends on a
+complete QSA block, so the fold clears the entire pending-key region of the
+cached cell, including cells reused from an earlier request. A target without GDN layers or auxiliary state keeps no
 state in its cells: they have no bytes, every lane and state shares one empty cell
 that holds no memory, so a lane holds the draft's rings and window and a
 cached state the window alone, and `state.idle_gdn_cells` and
