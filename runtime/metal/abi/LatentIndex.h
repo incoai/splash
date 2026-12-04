@@ -18,6 +18,11 @@
 // The indexer's queries a threadgroup keeps: heads of LATENT_INDEX_DIM values.
 #define LATENT_INDEX_MAX_HEADS 32u
 #define LATENT_INDEX_DIM 128u
+// Metal 4 NAX 多行共享 K 索引器打分分块常量：32 头 × 64 压缩组 × 128 维，每线程组复用于 16 行查询以压缩分页 KV 读取带宽。
+#define LATENT_INDEX_NAX_HEADS 32u
+#define LATENT_INDEX_NAX_GROUPS 64u
+#define LATENT_INDEX_NAX_ROWS 16u
+#define LATENT_INDEX_NAX_THREADS 128u
 // The most rows a compressed group sums.
 #define LATENT_COMPRESS_MAX_RATIO 8u
 

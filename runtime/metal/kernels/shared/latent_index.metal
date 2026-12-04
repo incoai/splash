@@ -1,6 +1,7 @@
 #include "metal/abi/LatentIndex.h"
 #include "metal/kernels/common/kv_extent.h"
 
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 
 using namespace metal;
@@ -117,6 +118,125 @@ kernel void latent_index_scores_paged(device const bfloat *q [[buffer(0)]], devi
   threadgroup float row_q[kMaxHeads * kDim];
   threadgroup float row_weights[kMaxHeads];
   latent_index_row_scores<PagedIndexKeys>(q, weights, pages, positions, scores, p, group, tid, row_q, row_weights);
+}
+
+// Metal 4 NAX 索引器线程组共享内存（约 24.1 KiB）：64×128 BF16 键缓存（16 KiB）+ 32×64 FP32 临时点积（8 KiB）+ 32 头权重（128 B）。
+struct LatentIndexNaxScratch {
+  alignas(16) bfloat keys[LATENT_INDEX_NAX_GROUPS * LATENT_INDEX_DIM];
+  alignas(16) float dots[LATENT_INDEX_NAX_HEADS * LATENT_INDEX_NAX_GROUPS];
+  float weights[LATENT_INDEX_NAX_HEADS];
+};
+
+// 功能：使用 Metal 4 NAX matmul2d(32, 64, 128) 与多行共享键瓦片计算索引器分数，融合 ReLU 加权求和与因果掩码。
+// 参数：q 查询矩阵 [rows][32][128]；weights 头权重 [rows][32]；keys 池化或分页压缩键；positions 行位置；
+//      scores 输出分数 [rows][stride]；p 索引器参数；group/tid 线程组与线程索引；scratch 24 KiB 共享内存。
+// 返回值：无（每个可达组的 ReLU 加权和写入 scores，不可达组写 -inf）。
+template <class Keys>
+inline void latent_index_scores_nax_body(device bfloat *q, device const float *weights, typename Keys::Source keys,
+                                         device const uint *positions, device float *scores,
+                                         constant LatentIndexParams &p, uint2 group, uint tid,
+                                         threadgroup LatentIndexNaxScratch &scratch) {
+  using namespace mpp::tensor_ops;
+  constexpr uint kNaxHeads = LATENT_INDEX_NAX_HEADS;
+  constexpr uint kNaxGroups = LATENT_INDEX_NAX_GROUPS;
+  constexpr uint kNaxRows = LATENT_INDEX_NAX_ROWS;
+  constexpr uint kNaxThreads = LATENT_INDEX_NAX_THREADS;
+  static_assert(kNaxHeads == 32u && kNaxGroups == 64u && kDim == 128u && kNaxThreads == 128u,
+                "Metal 4 NAX 索引器分块常量必须匹配 32x64x128 瓦片");
+
+  const uint row0 = group.x * kNaxRows;
+  const uint first_g = group.y * kNaxGroups;
+  if (row0 >= p.rows || first_g >= p.stride || p.heads != kNaxHeads) return;
+  const uint row_end = min(row0 + kNaxRows, p.rows);
+  const float neg_inf = -numeric_limits<float>::infinity();
+
+  // 先统计本行块的最大可达组号，因果上三角完全不可达块直接写 -inf 并跳过全部键读取与 NAX 计算。
+  uint max_reachable = 0u;
+  for (uint r = row0; r < row_end; ++r) max_reachable = max(max_reachable, min(p.groups, (positions[r] + 1u) / p.ratio));
+  if (first_g >= max_reachable) {
+    if (tid < kNaxGroups && first_g + tid < p.stride) {
+      for (uint r = row0; r < row_end; ++r) scores[ulong(r) * p.stride + first_g + tid] = neg_inf;
+    }
+    return;
+  }
+
+  // 128 线程协作一次性加载 64×128 BF16 键瓦片（2 线程/组，每线程 16 个 bfloat4），复用于全部 row_end-row0 行查询。
+  const uint key_idx = tid / 2u;
+  const uint d_part = (tid % 2u) * 64u;
+  const uint g_abs = first_g + key_idx;
+  device const bfloat *key_ptr = g_abs < max_reachable ? Keys::at(keys, p, g_abs) : nullptr;
+#pragma unroll
+  for (uint i = 0u; i < 64u; i += 4u) {
+    *reinterpret_cast<threadgroup bfloat4 *>(scratch.keys + key_idx * kDim + d_part + i) =
+        key_ptr ? *reinterpret_cast<device const bfloat4 *>(key_ptr + d_part + i) : bfloat4(bfloat(0.0f));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> kt(
+      scratch.keys, dextents<int, 2>{int(kDim), int(kNaxGroups)}, array<int, 2>{1, int(kDim)});
+  auto k0 = kt.template slice<kDim, kNaxGroups>(0, 0);
+  tensor<threadgroup float, dextents<int, 2>, tensor_inline> st(
+      scratch.dots, dextents<int, 2>{int(kNaxGroups), int(kNaxHeads)}, array<int, 2>{1, int(kNaxGroups)});
+
+  constexpr auto desc_mul = matmul2d_descriptor(kNaxHeads, kNaxGroups, kDim, false, true, false,
+                                                matmul2d_descriptor::mode::multiply);
+  matmul2d<desc_mul, execution_simdgroups<kNaxThreads / 32u>> op_mul;
+
+  for (uint r = row0; r < row_end; ++r) {
+    const uint reachable = min(p.groups, (positions[r] + 1u) / p.ratio);
+    if (first_g >= reachable) {
+      if (tid < kNaxGroups && first_g + tid < p.stride) scores[ulong(r) * p.stride + first_g + tid] = neg_inf;
+      continue;
+    }
+    if (tid < kNaxHeads) scratch.weights[tid] = weights[ulong(r) * kNaxHeads + tid] * p.weight_scale;
+    device bfloat *row_q = q + ulong(r) * kNaxHeads * kDim;
+    auto qt = tensor(row_q, dextents<int, 2>{int(kDim), int(kNaxHeads)}, array<int, 2>{1, int(kDim)});
+    auto q0 = qt.template slice<kDim, kNaxHeads>(0, 0);
+    auto acc = op_mul.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+    op_mul.run(q0, k0, acc);
+    acc.store(st);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < kNaxGroups) {
+      const uint g = first_g + tid;
+      if (g < p.stride) {
+        if (g < reachable) {
+          float sum = 0.0f;
+#pragma unroll
+          for (uint h = 0u; h < kNaxHeads; ++h) sum = fma(max(scratch.dots[h * kNaxGroups + tid], 0.0f), scratch.weights[h], sum);
+          scores[ulong(r) * p.stride + g] = sum;
+        } else {
+          scores[ulong(r) * p.stride + g] = neg_inf;
+        }
+      }
+    }
+    if (r + 1u < row_end) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// 功能：Metal 4 NAX 池化键索引器打分入口。
+// 参数：q/weights/keys/positions/scores/p/group/tid 见 latent_index_scores_nax_body。
+// 返回值：无。
+kernel void latent_index_scores_nax(device bfloat *q [[buffer(0)]], device const float *weights [[buffer(1)]],
+                                    device const bfloat *keys [[buffer(2)]], device const uint *positions [[buffer(3)]],
+                                    device float *scores [[buffer(4)]], constant LatentIndexParams &p [[buffer(5)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup LatentIndexNaxScratch scratch;
+  latent_index_scores_nax_body<PooledIndexKeys>(q, weights, keys, positions, scores, p, group, tid, scratch);
+}
+
+// 功能：Metal 4 NAX 分页 KV 键索引器打分入口。
+// 参数：q/weights/pages/positions/scores/p/group/tid 见 latent_index_scores_nax_body。
+// 返回值：无。
+kernel void latent_index_scores_nax_paged(device bfloat *q [[buffer(0)]], device const float *weights [[buffer(1)]],
+                                          device const SplashKvPage *pages [[buffer(2)]],
+                                          device const uint *positions [[buffer(3)]],
+                                          device float *scores [[buffer(4)]], constant LatentIndexParams &p [[buffer(5)]],
+                                          uint2 group [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup LatentIndexNaxScratch scratch;
+  latent_index_scores_nax_body<PagedIndexKeys>(q, weights, pages, positions, scores, p, group, tid, scratch);
 }
 
 // A KV source's compressed groups into a sequence's pages (LatentStoreParams):

@@ -36,7 +36,8 @@ struct LatentIndex final {
   };
   static void addScores(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer weights, PagedKeys keys,
                         metal::MetalBuffer positions, metal::MetalBuffer scores, uint32_t heads, uint32_t groups,
-                        uint32_t stride, uint32_t ratio, float weightScale, uint32_t rows);
+                        uint32_t stride, uint32_t ratio, float weightScale, uint32_t rows,
+                        bool neuralAccelerator = false);
   // Groups `first` to first + groups - 1 of a KV source into a sequence's
   // pages (LatentStoreParams): their latents (bf16 [groups][512]) and index
   // keys (bf16 [groups][LATENT_INDEX_DIM]).
@@ -45,7 +46,7 @@ struct LatentIndex final {
   static void addScores(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer weights,
                         metal::MetalBuffer keys, metal::MetalBuffer positions, metal::MetalBuffer scores,
                         uint32_t heads, uint32_t groups, uint32_t stride, uint32_t ratio, float weightScale,
-                        uint32_t rows);
+                        uint32_t rows, bool neuralAccelerator = false);
   // selected = uint32 [rows][outStride]: each row's top k of the first
   // `count` scores of its line (fp32 [rows][stride]), every one above the
   // k-th highest and of those equal to it the lowest, ascending, then

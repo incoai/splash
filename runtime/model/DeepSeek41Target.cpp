@@ -537,7 +537,8 @@ void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, 
                       s.indexWeights, m, heads, 0, ops::FloatOutput::Float32,
                       operators_.linear().ggufFloatTile(m, heads, weightSeg.formatId));
     ops::LatentIndex::addScores(graph, s.indexRotated, s.indexWeights, {sequence.pageTable, kvLayers[source]},
-                                positions, s.indexScores, heads, groups, groups, ratio, scale, m);
+                                positions, s.indexScores, heads, groups, groups, ratio, scale, m,
+                                operators_.calibration().floatTile.neuralAccelerator);
     const metal::MetalBuffer kept = rowsOf<uint32_t>(keptAll, row, m, keptStride);
     if (index == d_.candidateLayer) {
       ops::LatentIndex::addBlocks(graph, s.indexScores, positions, s.blockScores, groups, groups, block, ratio, m);

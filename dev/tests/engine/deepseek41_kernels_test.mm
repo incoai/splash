@@ -955,10 +955,13 @@ void compressTest(MetalBackend &backend, uint32_t groups, uint32_t ratio, bool f
                           " rows: the gate's softmax weights within 1e-6 (" + scientific(worst) + ")");
 }
 
-void indexScoresTest(MetalBackend &backend, uint32_t ratio) {
-  constexpr uint32_t heads = 32, dim = LATENT_INDEX_DIM, groups = 600, stride = 640;
+// 功能：验证索引器打分内核（标量 FP32 与 Metal 4 NAX 路径）相对 fp64 参考值的相对误差与因果 -inf 掩码。
+// 参数：backend Metal 后端；ratio 压缩步长（1 或 2）；neuralAccelerator 是否走 Metal 4 NAX 内核。
+// 返回值：无（不满足精度阈值时抛出检查失败）。
+void indexScoresTest(MetalBackend &backend, uint32_t ratio, bool neuralAccelerator = false) {
+  constexpr uint32_t heads = 32, dim = LATENT_INDEX_DIM, groups = 600, stride = 620;
   constexpr float weightScale = 1.0f / 64;   // 128^-0.5 * 32^-0.5
-  const std::vector<uint32_t> positions{0, 1, 99, 1001, 1199};
+  const std::vector<uint32_t> positions{0, 1, 99, 1001, 1199, 2, 17, 130, 255, 256, 300, 411, 512, 600, 777, 888, 999, 1150, 1198};
   const uint32_t rows = uint32_t(positions.size());
   std::mt19937 rng(37 + ratio);
   std::vector<uint16_t> q(size_t(rows) * heads * dim), keys(size_t(groups) * dim);
@@ -970,7 +973,7 @@ void indexScoresTest(MetalBackend &backend, uint32_t ratio) {
   MetalBuffer scores = scratch(backend, uint64_t{rows} * stride * sizeof(float));
   CommandGraph graph;
   ops::LatentIndex::addScores(graph, qBuffer, weightBuffer, keyBuffer, positionBuffer, scores, heads, groups, stride,
-                              ratio, weightScale, rows);
+                              ratio, weightScale, rows, neuralAccelerator);
   run(backend, graph);
   const std::vector<float> got = download<float>(scores, size_t(rows) * stride);
   double worst = 0.0;
@@ -998,7 +1001,8 @@ void indexScoresTest(MetalBackend &backend, uint32_t ratio) {
       worst = std::max(worst, std::fabs(value - want) / (magnitude + 1e-30));
     }
   }
-  const std::string at = "indexer scores, ratio " + std::to_string(ratio) + ": ";
+  const std::string at = std::string("indexer scores") + (neuralAccelerator ? " (NAX)" : "") + ", ratio " +
+                         std::to_string(ratio) + ": ";
   check(worst < 1e-6, at + "each reached group within 1e-6 of its terms (" + scientific(worst) + ")");
   check(masked, at + "-inf past the groups each row reaches");
 }
@@ -1074,12 +1078,22 @@ void pagedLatentTest(MetalBackend &backend, uint32_t rows) {
     MetalBuffer fromPages = scratch(backend, uint64_t{rows} * groups * 4), fromPool = scratch(backend, uint64_t{rows} * groups * 4);
     CommandGraph graph;
     ops::LatentIndex::addScores(graph, qBuffer, weightBuffer, paged, positionBuffer, fromPages, indexHeads, groups,
-                                groups, ratio, 1.0f / 64, rows);
+                                groups, ratio, 1.0f / 64, rows, false);
     ops::LatentIndex::addScores(graph, qBuffer, weightBuffer, indexKeyBuffer, positionBuffer, fromPool, indexHeads,
-                                groups, groups, ratio, 1.0f / 64, rows);
+                                groups, groups, ratio, 1.0f / 64, rows, false);
     run(backend, graph);
     check(std::memcmp(fromPages.contents(), fromPool.contents(), uint64_t{rows} * groups * 4) == 0,
           at + "indexer scores bitwise a pool's of the same keys");
+    if (backend.capabilities().appleGpuFamily >= 10) {
+      CommandGraph naxGraph;
+      ops::LatentIndex::addScores(naxGraph, qBuffer, weightBuffer, paged, positionBuffer, fromPages, indexHeads, groups,
+                                  groups, ratio, 1.0f / 64, rows, true);
+      ops::LatentIndex::addScores(naxGraph, qBuffer, weightBuffer, indexKeyBuffer, positionBuffer, fromPool, indexHeads,
+                                  groups, groups, ratio, 1.0f / 64, rows, true);
+      run(backend, naxGraph);
+      check(std::memcmp(fromPages.contents(), fromPool.contents(), uint64_t{rows} * groups * 4) == 0,
+            at + "indexer scores (NAX) bitwise a pool's of the same keys");
+    }
   }
 
   // The step's key lists: its window, of the ring before it and its own
@@ -1603,21 +1617,63 @@ void bench(MetalBackend &backend) {
       ops::Engram::addGate(g, streams, kv, weights, kHidden, 1e-20f, rows);
     }) << " us\n";
   }
-  // The indexer and the selection of a decode row at long contexts.
-  for (uint32_t context : {8192u, 32768u, 131072u}) {
+  // The indexer and the selection of decode & prefill rows at long contexts (scalar vs Metal 4 NAX).
+  const bool hasNax = backend.capabilities().appleGpuFamily >= 10;
+  for (uint32_t context : {8192u, 32768u, 53248u, 131072u}) {
     for (uint32_t ratio : {2u, 1u}) {
       const uint32_t groups = context / ratio, stride = groups;
-      MetalBuffer q = bf16Buffer(size_t(32) * LATENT_INDEX_DIM), weights = floatBuffer(32, 1.0f),
-                  keys = bf16Buffer(size_t(groups) * LATENT_INDEX_DIM),
-                  positions = upload(backend, std::vector<uint32_t>{context - 1}),
-                  scores = scratch(backend, uint64_t{stride} * 4), selected = scratch(backend, 512 * 4);
-      const std::string at = std::to_string(context / 1024) + "K tokens, ratio " + std::to_string(ratio);
-      std::cout << "indexer scores, " << at << ": " << microseconds(backend, [&](CommandGraph &g) {
-        ops::LatentIndex::addScores(g, q, weights, keys, positions, scores, 32, groups, stride, ratio, 1.0f / 64, 1);
-      }) << " us\n";
-      std::cout << "top-512 selection, " << at << ": " << microseconds(backend, [&](CommandGraph &g) {
-        ops::LatentIndex::addSelect(g, scores, selected, groups, 512, stride, 512, 1);
-      }) << " us\n";
+      for (uint32_t rows : {1u, 8u, 64u, 256u}) {
+        if (uint64_t{rows} * stride * 4 > ops::LatentIndex::kScoreBytes) continue;
+        MetalBuffer q = bf16Buffer(size_t(rows) * 32 * LATENT_INDEX_DIM), weights = floatBuffer(size_t(rows) * 32, 1.0f),
+                    keys = bf16Buffer(size_t(groups) * LATENT_INDEX_DIM),
+                    scores = scratch(backend, uint64_t{rows} * stride * 4);
+        std::vector<uint32_t> pos(rows);
+        for (uint32_t r = 0; r < rows; ++r) pos[r] = context - rows + r;
+        MetalBuffer positions = upload(backend, pos);
+        const double scalarUs = microseconds(backend, [&](CommandGraph &g) {
+          ops::LatentIndex::addScores(g, q, weights, keys, positions, scores, 32, groups, stride, ratio, 1.0f / 64, rows,
+                                      false);
+        });
+        const double naxUs = hasNax ? microseconds(backend, [&](CommandGraph &g) {
+          ops::LatentIndex::addScores(g, q, weights, keys, positions, scores, 32, groups, stride, ratio, 1.0f / 64, rows,
+                                      true);
+        }) : 0.0;
+        std::cout << "indexer " << (context / 1024) << "K r" << ratio << " rows=" << rows
+                  << ": scalar=" << scalarUs << " us, nax=" << naxUs << " us"
+                  << (naxUs > 0 ? " (" + std::to_string(scalarUs / naxUs) + "x)" : "") << "\n";
+      }
+    }
+  }
+  // 解码短行数（1/6/8/16 行）隐注意力 640 键：标量路径 vs NAX 直接路径对照。
+  if (hasNax) {
+    for (uint32_t rows : {1u, 6u, 8u, 16u}) {
+      MetalBuffer q = bf16Buffer(size_t(rows) * kHeads * kLatent), window = bf16Buffer(size_t(kWindow) * kLatent),
+                  compressed = bf16Buffer(size_t(kCompressedPool) * kLatent), sinks = floatBuffer(kHeads, 1.0f);
+      std::vector<uint32_t> indices(size_t(rows) * kKeyStride), counts(rows, kKeyStride);
+      for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t k = 0; k < kKeyStride; ++k)
+          indices[size_t(r) * kKeyStride + k] = k < kWindow ? (k | LATENT_ATTENTION_WINDOW_KEY) : k * 3;
+      MetalBuffer indexBuffer = upload(backend, indices), countBuffer = upload(backend, counts),
+                  scores = scratch(backend, uint64_t{rows} * kHeads * kKeyStride * 4),
+                  out = scratch(backend, uint64_t{rows} * kHeads * kLatent * 4);
+      const uint32_t splits = ops::LatentAttention::splits(rows);
+      MetalBuffer parts = splits > 1 ? scratch(backend, ops::LatentAttention::partBytes(kHeads, rows)) : out;
+      const double scalarUs = microseconds(backend, [&](CommandGraph &g) {
+        ops::LatentAttention::add(g, q, window, compressed, indexBuffer, countBuffer, sinks, scores, parts, out, kHeads,
+                                  kKeyStride, 1.0f / std::sqrt(512.0f), rows, false);
+      });
+      const LatentAttentionParams params{rows, kHeads, kKeyStride, 1.0f / std::sqrt(512.0f), 1, 0, {}};
+      const double naxUs = microseconds(backend, [&](CommandGraph &g) {
+        g.add("latent_attention_scores_nax", {q, window, compressed, indexBuffer, countBuffer, scores, window}, params,
+              {rows, (kKeyStride + LATENT_ATTENTION_NAX_SCORE_KEYS - 1) / LATENT_ATTENTION_NAX_SCORE_KEYS, 1},
+              {LATENT_ATTENTION_NAX_SCORE_THREADS, 1, 1});
+        g.add("latent_attention_softmax", {scores, countBuffer, sinks}, params, {rows, kHeads, 1}, {32, 1, 1});
+        g.add("latent_attention_values_nax", {scores, window, compressed, indexBuffer, countBuffer, out, window}, params,
+              {rows, LATENT_ATTENTION_DIM / LATENT_ATTENTION_NAX_VALUE_DIM, 1},
+              {LATENT_ATTENTION_NAX_VALUE_THREADS, 1, 1});
+      });
+      std::cout << "decode latent_attention 640k rows=" << rows << ": scalar=" << scalarUs
+                << " us, nax=" << naxUs << " us (" << (scalarUs / naxUs) << "x)\n";
     }
   }
 }
@@ -1660,8 +1716,12 @@ int main(int argc, const char *argv[]) {
       compressTest(backend, 37, 2, false);
       compressTest(backend, 5, 1, false);
       compressTest(backend, 37, 2, true);
-      indexScoresTest(backend, 2);
-      indexScoresTest(backend, 1);
+      indexScoresTest(backend, 2, false);
+      indexScoresTest(backend, 1, false);
+      if (backend.capabilities().appleGpuFamily >= 10) {
+        indexScoresTest(backend, 2, true);
+        indexScoresTest(backend, 1, true);
+      }
       // A verify step's rows, and a prefill's, whose attention multiplies in
       // simdgroup matrices.
       pagedLatentTest(backend, 5);
