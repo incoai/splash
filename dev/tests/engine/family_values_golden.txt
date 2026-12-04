@@ -75,7 +75,7 @@ state bf16 cell 59179008 lane 146472960 cached 35586048
 namespace int8 bf16 c1558e67db3c3430234d2d25815bf17f
 namespace bf16 bf16 8325839c2ceddbcfc4bed783e2c8078b
 family Qwen4-35B-A3B
-facts experts 1 recurrent-state 1 ple-table 1 sparse-kv 1 dense-ffn 0 context 1048576..1048576 activations auto
+facts experts 1 recurrent-state 1 ple-table 1 sparse-kv 1 dense-ffn 0 context 1048576..1048576 activations bf16
 kv layers 10 heads 2 dimension 256 index 128 values-token-major
 kv int8 page 353280 index-page 20480 alignment 256 extents 256..512
 kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:256 257:256 511:256 512:256 1000:256 4095:256 4096:256 10000:256 65535:256 65536:256 100000:256 262144:256 1000000:256

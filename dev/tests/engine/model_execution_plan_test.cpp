@@ -15,6 +15,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -320,7 +321,7 @@ void checkPrefillInt8Scratch() {
 }
 
 // Where a start gives no --activations its model's family gives the default (ModelDescriptor::activations):
-// bf16 for Inkling-2, auto's int8 paths for every other family. So on a GPU with int8-activation paths (Apple10,
+// bf16 for Inkling-2 and Qwen4-35B-A3B, auto's int8 paths for every other family. So on a GPU with int8-activation paths (Apple10,
 // Apple11) Inkling-2's plans by default run an af4g64 projection's 2048-row chunk on the bf16 prefill tile and score
 // no INT8 queries after 32K tokens, --activations auto gives it both as it gives every family, and a Qwen
 // target's default takes both as it did.
@@ -329,8 +330,9 @@ void checkFamilyActivations() {
   model::forEachFamily([&](const auto &layout) {
     model::ModelDescriptor descriptor;
     descriptor.target = layout;
-    const bool inkling = std::is_same_v<std::decay_t<decltype(layout)>, model::Inkling2LoopLayout>;
-    require(descriptor.activations() == (inkling ? ops::Int8Activations::Off : ops::Int8Activations::On),
+    const bool bf16 = std::is_same_v<std::decay_t<decltype(layout)>, model::Inkling2LoopLayout> ||
+                      std::string_view(layout.family) == std::string_view(model::kQwen4_35BLayout.family);
+    require(descriptor.activations() == (bf16 ? ops::Int8Activations::Off : ops::Int8Activations::On),
             std::string(layout.family) + " has another default of --activations than its family's");
     ++families;
   });

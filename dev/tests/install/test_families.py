@@ -89,7 +89,10 @@ class OptionReportTests(unittest.TestCase):
         # Each family's default --activations, which the app's menu names.
         self.assertEqual(
             {name: family["activations"] for name, family in report.items()},
-            {name: "bf16" if name == "Inkling-2-Mini" else "auto" for name in UNUSABLE},
+            {
+                name: "bf16" if name in {"Inkling-2-Mini", "Qwen4-35B-A3B"} else "auto"
+                for name in UNUSABLE
+            },
         )
         # The sampling a request gets unless it names its own, which the
         # app's sampling fields show.
