@@ -5162,10 +5162,13 @@ uint32_t RuntimeInstrumentation::lastRetainedRows(const Runtime &runtime, uint32
   return *contents<uint32_t>(runtime.impl_->decodeArena->get(lane, DecodeTensor::RetainedRows), "retained rows");
 }
 
-void RuntimeInstrumentation::forceStepRows(Runtime &runtime, std::optional<uint32_t> rows, float floor) {
+void RuntimeInstrumentation::forceStepRows(Runtime &runtime, std::optional<uint32_t> rows, float floor,
+                                           std::optional<uint32_t> laneCap) {
+  if (laneCap && *laneCap != StepCosts::kNarrowCap && *laneCap != StepCosts::kWideCap)
+    throw std::invalid_argument("a forced step's lane cap is not one the measured points take");
   runtime.impl_->forcedStep.reset();
   if (rows)
-    runtime.impl_->forcedStep = Runtime::Impl::ForcedStep{.rows = *rows, .laneCap = std::nullopt, .floor = floor};
+    runtime.impl_->forcedStep = Runtime::Impl::ForcedStep{.rows = *rows, .laneCap = laneCap, .floor = floor};
 }
 
 void RuntimeInstrumentation::skipDraft(Runtime &runtime, std::optional<uint32_t> laneRows) {
