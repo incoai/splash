@@ -39,7 +39,7 @@ from dev.tests.server.test_partial_tool_output import (
 )
 from install import assembly, paths
 from install.models import ModelError
-from server import chat_templates
+from server import chat_templates, images
 from server.chat_format import FLINT, HY4, INKLING2, QWEN, ChatFormat
 from server.chat_templates import template_options
 from server.dialects import scoring
@@ -135,6 +135,9 @@ class Served:
     tokenizer: object
     chat_format: ChatFormat
     vision: bool
+    # The family's image preparation (ModelFamily.image_format): Hy4-flash's
+    # tower merges its patches and ends each row with a newline token.
+    image_format: images.ImageFormat = images.QWEN_IMAGES
 
     @functools.cached_property
     def app(self):
@@ -150,6 +153,7 @@ class Served:
             2,
             vision=self.vision,
             chat_format=self.chat_format,
+            image_format=self.image_format,
             chat_templates=chat_templates.ChatTemplates(
                 self.tokenizer,
                 opens_own_message=self.chat_format.opens_own_message,
@@ -278,6 +282,7 @@ def installations():
                 ),
                 family.chat_format,
                 family.vision and record["vision_format"] != "none",
+                family.image_format,
             )
         )
     return served, broken
