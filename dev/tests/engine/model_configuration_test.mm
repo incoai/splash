@@ -1307,7 +1307,8 @@ void testNextLayerMix(const std::filesystem::path &fixtures) {
 // its kind, and its layout is DSpine's, its target layers its own. Its
 // 8192-token window and 16-row block are at least the kernels'. A config of
 // another bridge, refinement or write order is refused naming the value, as
-// is one that names a DFlash2 selector or block rows that attend both ways.
+// is one that names a DFlash2 selector, block rows that attend both ways, or
+// an option the kernels do not run; a null key is an absent one.
 void testDSpine(const std::filesystem::path &fixtures) {
   SourceModel dspine = mlxModel(fixtures, "qwen3.8-27b");
   dspine.draft = text(fixtures / "qwen3.8-27b" / "dspine-draft" / "config.json");
@@ -1315,6 +1316,18 @@ void testDSpine(const std::filesystem::path &fixtures) {
   require(inspect(dspine).draft ==
               model::draftLayout(5120, 248320, 5, 17408, 1e7F, ids, model::DraftKind::DSpine),
           "a DSpine draft config did not make a DSpine draft of its own layers");
+  // A null refinement beside the other, or a null option, states nothing.
+  for (const auto &[from, to] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+           {R"("code_bridge_second_pass": {
+    "first_exact": 4,
+    "head_topk": 16,
+    "mode": "serial_table"
+  },)",
+            R"("code_bridge_second_pass": null,)"},
+           {R"("mask_token_id": 248070)", R"("mask_token_id": 248070, "attention_value_scale": null)"},
+       })
+    require(inspect(dspine.with(&SourceModel::draft, from, to)).draft == inspect(dspine).draft,
+            "a DSpine draft config with " + std::string(to) + " did not read as one without it");
   struct Refused final {
     std::string_view from, to, error;
   };
@@ -1340,6 +1353,18 @@ void testDSpine(const std::filesystem::path &fixtures) {
             "draft config dflash_config selected_prefix_terminal must be false"},
            {R"("mask_token_id": 248070)", R"("mask_token_id": 248070, "selector_rank": 256)",
             "draft config dflash_config selector_rank: a DSpine draft has none"},
+           {R"("mask_token_id": 248070)", R"("mask_token_id": 248070, "attention_value_scale": 2)",
+            "draft config dflash_config attention_value_scale is unsupported"},
+           {R"("mask_token_id": 248070)", R"("mask_token_id": 248070, "selected_prefix_feature_next_token_rows": true)",
+            "draft config dflash_config selected_prefix_feature_next_token_rows: a DSpine draft has none"},
+           {R"("weight": 1.0)", R"("weight": 0.5)",
+            "draft config dflash_config selected_prefix_last_write_refine weight mismatch: checkpoint 0.5, runtime 1"},
+           {R"("weight": 1.0)", R"("weight": 1.0, "temperature": 2)",
+            "draft config dflash_config selected_prefix_last_write_refine temperature: not an option the draft runs"},
+           {R"("mode": "serial_table")", R"("mode": "serial_table", "rows": 2)",
+            "draft config code_bridge_second_pass rows: not an option the draft runs"},
+           {R"("selected_prefix_last_write_refine": {)", R"("selected_prefix_last_write_refine": [], "x": {)",
+            "draft config dflash_config selected_prefix_last_write_refine must be an object"},
            {R"("sliding_window": 8192)", R"("sliding_window": 1024)",
             "draft config sliding_window is less than the 2048 tokens a draft attends"},
            {R"("block_size": 16)", R"("block_size": 4)", "draft config block_size is less than the 8 rows"},

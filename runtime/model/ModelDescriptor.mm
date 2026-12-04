@@ -717,12 +717,33 @@ void requireQuantization(NSDictionary *config) {
 // (selected_prefix_terminal), its proposals serial, its block causal, and its
 // last write redone with each predecessor candidate of the kernels' 16
 // (selected_prefix_last_write_refine exact_sender, or code_bridge_second_pass
-// serial_table from the last layer). A DFlash2 selector's keys it has none of.
+// serial_table from the last layer). A DFlash2 selector's keys it has none of,
+// nor options the kernels do not run: a scale of the attention's values, a
+// reliability of the writes, writes of the next token's rows, an attention
+// sink or a projector. A JSON null states nothing, as an absent key.
 void requireDSpineBridge(NSDictionary *draft, NSDictionary *flash, uint32_t layers) {
   const std::string label = "draft config dflash_config";
-  for (NSString *key in @[ @"selector_rank", @"selector_top_k", @"conv_kernel_size", @"conv_group_size" ])
-    if (flash[key] && ![flash[key] isEqual:@0])
+  const auto stated = [](id value) { return value && value != [NSNull null]; };
+  for (NSString *key in @[
+         @"selector_rank", @"selector_top_k", @"conv_kernel_size", @"conv_group_size", @"projector_type",
+         @"attention_sink_bias", @"attention_value_scale", @"selected_prefix_feature_reliability",
+         @"selected_prefix_feature_next_token_rows"
+       ])
+    if (stated(flash[key]) && ![flash[key] isEqual:@0])
       throw std::invalid_argument(label + " " + key.UTF8String + ": a DSpine draft has none");
+  // An object at `key` of `object`, nil for a key absent or null.
+  const auto optionalObject = [&](NSDictionary *object, NSString *key, const std::string &where) -> NSDictionary * {
+    id value = object[key];
+    if (!stated(value)) return nil;
+    if (![value isKindOfClass:[NSDictionary class]]) throw std::invalid_argument(where + " must be an object");
+    return static_cast<NSDictionary *>(value);
+  };
+  // Only the keys `known` of `object`.
+  const auto requireKeys = [](NSDictionary *object, NSSet<NSString *> *known, const std::string &where) {
+    for (NSString *key in object)
+      if (![known containsObject:key])
+        throw std::invalid_argument(where + " " + key.UTF8String + ": not an option the draft runs");
+  };
   requireBooleans(flash, label,
                   {{"draft_block_causal", true},
                    {"selected_prefix_feature_writes", true},
@@ -742,17 +763,25 @@ void requireDSpineBridge(NSDictionary *draft, NSDictionary *flash, uint32_t laye
     everyLayer = requireWhole(writes[index], label + " selected_prefix_feature_layers") == index + 1;
   if (!everyLayer)
     throw std::invalid_argument(label + " selected_prefix_feature_layers: a DSpine draft writes after every layer");
-  NSDictionary *refine = flash[@"selected_prefix_last_write_refine"];
-  NSDictionary *second = draft[@"code_bridge_second_pass"];
+  NSDictionary *refine =
+      optionalObject(flash, @"selected_prefix_last_write_refine", label + " selected_prefix_last_write_refine");
+  NSDictionary *second = optionalObject(draft, @"code_bridge_second_pass", "draft config code_bridge_second_pass");
   if (!refine && !second)
     throw std::invalid_argument(label + " names no refinement of the last write");
   if (refine) {
+    requireKeys(refine, [NSSet setWithArray:@[ @"kind", @"version", @"head_topk", @"weight" ]],
+                label + " selected_prefix_last_write_refine");
     requireEqual(requireString(refine, @"kind", label + " selected_prefix_last_write_refine kind"), "exact_sender",
                  "checkpoint", label + " selected_prefix_last_write_refine kind");
     requireNumbers(refine, "checkpoint", label + " selected_prefix_last_write_refine",
                    {{"version", 1}, {"head_topk", SPLASH_DRAFT_CANDIDATES}});
+    // The edges count once (weight 1), as the selector adds them.
+    if (stated(refine[@"weight"]))
+      requireNumbers(refine, "checkpoint", label + " selected_prefix_last_write_refine", {{"weight", 1}});
   }
   if (second) {
+    requireKeys(second, [NSSet setWithArray:@[ @"mode", @"first_exact", @"head_topk" ]],
+                "draft config code_bridge_second_pass");
     requireEqual(requireString(second, @"mode", "draft config code_bridge_second_pass mode"), "serial_table",
                  "checkpoint", "draft config code_bridge_second_pass mode");
     requireNumbers(second, "checkpoint", "draft config code_bridge_second_pass",
