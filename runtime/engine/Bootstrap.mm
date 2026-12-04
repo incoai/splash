@@ -558,21 +558,21 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
         // Wider batches and cache memory grow on demand after Ready.
         ActualMemoryReport report = resourcesPointer->actualMemoryReport(
             modelPointer->actualRuntimeMemory());
-        // Keep what the first request starts from: one lane's state buffers
-        // and one empty KV extent. No cache data is evicted.
+        // Keep what the first requests start from: the lane starts the state
+        // pool keeps (keptForStart) and one empty KV extent. No cache data goes.
         while (modelPointer->releaseIdleBuffer(true)) {
         }
         static_cast<void>(resourcesPointer->cache().releaseEmptyExtents(true));
         // The last check of the host's reserve before Ready weighs what the
-        // engine serves with, not the lanes the optional warmups left idle.
-        const auto deadline = AwakeClock::now() + kMemoryReleaseWait;
+        // engine serves with; after each settle refused, a kept start goes.
+        auto deadline = AwakeClock::now() + kMemoryReleaseWait;
         for (;;) {
           try {
             resourcesPointer->backend().checkOperation();
             break;
           } catch (const metal::MetalAllocationError &) {
             if (AwakeClock::now() >= deadline)
-              throw;
+              deadline = modelPointer->releaseKeptStart() ? AwakeClock::now() + kMemoryReleaseWait : throw;
           }
           std::this_thread::sleep_for(kMemoryReleasePoll);
         }

@@ -980,11 +980,11 @@ public:
   // The bytes releaseIdleBuffer(keepLane), called until it gives none,
   // releases once the cache has let go of `evictedStates` more cached states,
   // whose buffers return to the pool: the pooled buffers, beyond those the
-  // next lane starts from with keepLane (none beside a lane in service, whose
-  // own it takes once that ends), at the sizes their layout declares,
-  // which no allocation falls short of. With `afterStart`, of the pool a
-  // lane's start leaves (startStateBytes): the evicted states refill the
-  // buffers it took from it before any of theirs frees memory. Zero where
+  // next lanes start from with keepLane (QwenStateStorage::keptForStart),
+  // at the sizes their layout declares, which no allocation falls short
+  // of. With `afterStart`, of the pool a lane's start leaves
+  // (startStateBytes): the evicted states refill the buffers it took from
+  // it before any of theirs frees memory. Zero where
   // the model does not describe its pool, which counts on no more than it
   // releases.
   [[nodiscard]] virtual uint64_t idleBufferBytes(uint32_t evictedStates, bool afterStart,
@@ -1024,10 +1024,16 @@ public:
     return work;
   }
   // Releases one pooled state buffer no lane holds (keepLane keeps those the
-  // next lane starts from) and returns its bytes; zero when none is idle. One
-  // buffer a call, so a denied allocation that retries between calls frees
-  // only what it needs. The model's other idle memory goes through pools().
+  // next lanes start from, QwenStateStorage::keptForStart) and returns its
+  // bytes; zero when none is idle. One buffer a call, so a denied
+  // allocation that retries between calls frees only what it needs. The
+  // model's other idle memory goes through pools().
   [[nodiscard]] virtual uint64_t releaseIdleBuffer(bool keepLane) noexcept = 0;
+  // Keeps one lane start fewer from now on, down to one, and releases the
+  // buffers keepLane kept for it: their bytes, zero once one is left. A
+  // start the host's reserve refuses at its last check gives up the starts
+  // past the first this way before it fails.
+  [[nodiscard]] virtual uint64_t releaseKeptStart() noexcept { return 0; }
   // The model's elastic memories, stable for its lifetime; none by default.
   [[nodiscard]] virtual std::span<ElasticPool *const> pools() noexcept { return {}; }
   // Why this request's mask is unusable, or nothing when the model took it:

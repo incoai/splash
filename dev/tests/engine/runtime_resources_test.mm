@@ -971,28 +971,68 @@ void testStartGrowsThroughHostPressure(const char *metallibPath) {
   }
 }
 
+// The engine's limit a start takes, in its lanes' starts' shares
+// (QwenStateStorage::kStartShare): short of two, so that one start stays;
+// short of three, two starts, under a host that refuses two checks as macOS
+// lags (Transient), or until a kept start more goes (FewerForTheHost); and
+// the most lanes a step serves, every lane's start where the Mac's working
+// set holds it.
+enum class KeptStarts { One, Transient, FewerForTheHost, Every };
+
 // A start checks the host's reserve one last time before Ready, with what
-// the engine serves with. Its decode warmups past one lane leave their
-// lanes' state idle, which goes back to macOS before Ready, and macOS counts
-// it as available only a moment later: a check that still counted it, or
-// that did not wait for that moment, would refuse a start the host has room
-// for (#572).
-void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
+// the engine serves with (#572). The state pool keeps a start for each lane
+// it serves where they take a kStartShare-th of the engine's limit or less
+// together (QwenStateStorage::keptForStart), and one where they take more,
+// by the limit the Mac resolves (at most its working set), against which the
+// test checks the count. Where fewer than every lane's start stay, the decode
+// warmups past them leave their lanes' state idle, which goes back to macOS
+// before Ready, and macOS counts it as available only a moment later: a
+// check that still counted it, or that did not wait for that moment, would
+// refuse a start the host has room for. With every lane's start kept,
+// nothing of the state goes back, and the last check counts exactly those
+// starts. A refusal within the settle that macOS's count takes keeps every
+// start; a host still short after it takes the starts past the first, one a
+// settle (releaseKeptStart), and the start still reaches Ready. The two-start
+// cases need a working set of 512 lanes' bytes, 18 GB for this model's lane;
+// a Mac with less skips them. The pool's own test
+// (testKeptLaneStartsUnderALimit) takes each count on every Mac.
+void startChecksTheReserve(const char *metallibPath, KeptStarts starts) {
   const test::TemporaryDirectory root("splash-start-reserve");
   RuntimeBootstrapConfig config;
   config.resources = loadableConfig(metallibPath, root.path(), "start-reserve-test");
+  const uint64_t lane = config.resources.model.stateLayout.laneBytes();
+  const uint64_t share = model::QwenStateStorage::kStartShare;
+  // One start: short of two starts' share. Two: short of three. Every
+  // lane's: the share of the most lanes a step serves, which a Mac with a
+  // smaller working set caps to fewer.
+  const bool twoStarts = starts == KeptStarts::Transient || starts == KeptStarts::FewerForTheHost;
+  const uint64_t shared = starts == KeptStarts::Every ? model::ExecutionLimits::maximumBatchWidth
+                          : twoStarts                 ? 3
+                                                      : 2;
+  config.resources.maximumMemoryBytes = shared * share * lane - (starts == KeptStarts::Every ? 0 : 1);
   // The process's Metal memory at the last check of the host. Once the start
   // has given back a lane's state, the host refuses its next two checks, as
-  // macOS would before it counts what Metal freed.
+  // macOS would before it counts what Metal freed; for FewerForTheHost, every
+  // check until a lane's state more has left Metal's count.
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-  const uint64_t lane = config.resources.model.stateLayout.laneBytes();
+  // A working set short of two starts' share keeps one start under any
+  // limit: there is no second for the host to take.
+  if (twoStarts &&
+      std::min<uint64_t>(config.resources.maximumMemoryBytes, device.recommendedMaxWorkingSetSize) / share < 2 * lane) {
+    std::cout << "two kept starts under a host short of its reserve: skipped, this Mac's working set holds one "
+                 "start's share\n";
+    return;
+  }
   uint64_t checked = 0;
   uint64_t peak = 0;
+  std::optional<uint64_t> givenBack;
   int refused = 0;
   config.resources.hostMemory = [&, host = config.resources.hostMemory] {
     checked = device.currentAllocatedSize;
     peak = std::max(peak, checked);
-    if (checked + lane <= peak && refused < 2) {
+    if (checked + lane <= peak && !givenBack)
+      givenBack = checked;
+    if (givenBack && (starts == KeptStarts::FewerForTheHost ? checked + lane > *givenBack : refused < 2)) {
       ++refused;
       return std::optional<HostMemory>(HostMemory{0, 0});
     }
@@ -1016,13 +1056,46 @@ void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
                            at) != std::string::npos &&
               started.find(" (--activations)", at) != std::string::npos,
           "a start did not name the precision it runs at after its warmup:\n" + started);
-  require(refused == 2, "the start checked the host before it gave back its warmups' idle state");
-  // The warmups leave three lanes' state idle beside the lane the engine
-  // keeps. Under shader validation (MTL_SHADER_VALIDATION), less than a lane
-  // of it leaves Metal's count only a moment later, which the last check may
-  // still see.
-  require(checked < device.currentAllocatedSize + 2 * lane,
-          "the start's last check of the host counted the lanes' state its warmups left idle");
+  const model::RuntimeContext context = bootstrap->resources().modelContext();
+  const model::QwenStateStorage &states = context.stateStorage;
+  const uint32_t lanes = context.lanes;
+  // The starts the pool keeps under the limit the Mac resolved, and those
+  // that stay once a host short of its reserve took all but one.
+  const uint64_t limitShare = bootstrap->resources().memoryPlan().breakdown().hardBudgetBytes / share;
+  const auto planned = static_cast<uint32_t>(std::clamp<uint64_t>(limitShare / lane, 1, lanes));
+  const uint32_t kept = starts == KeptStarts::FewerForTheHost ? 1 : planned;
+  require(lanes > (twoStarts ? 2u : 1u) && (starts != KeptStarts::One || planned == 1) && (!twoStarts || planned == 2),
+          "the limit's share of starts, " + std::to_string(limitShare) + " bytes, does not hold the test's starts: " +
+              std::to_string(lanes) + " lanes of " + std::to_string(lane) + " bytes");
+  require(states.idleCells() == 2 * kept && states.idleRings() == kept && states.idleWindows() == kept,
+          "the start kept other than " + std::to_string(kept) + " lanes' starts through Ready");
+  if (starts == KeptStarts::FewerForTheHost) {
+    // The host refused the start's last check through the settle, then until
+    // the start gave up its second kept start.
+    require(refused > 2, "the start gave up a kept start before the settle, or the host never refused it");
+  } else if (kept < lanes) {
+    require(refused == 2, "the start checked the host before it gave back its warmups' idle state");
+    // The warmups leave the other lanes' state idle beside the starts the
+    // engine keeps. Under shader validation (MTL_SHADER_VALIDATION), less
+    // than a lane of it leaves Metal's count only a moment later, which the
+    // last check may still see.
+    require(checked < device.currentAllocatedSize + 2 * lane,
+            "the start's last check of the host counted the lanes' state its warmups left idle");
+  } else {
+    // Every start the warmups left stays: the last check counts them, and
+    // no lane's state left Metal's count after it.
+    require(states.actualAllocatedBytes() >= kept * lane && checked >= states.actualAllocatedBytes() &&
+                checked + lane > device.currentAllocatedSize && device.currentAllocatedSize + lane > checked,
+            "the start's last check did not count the lanes' starts it keeps");
+  }
+  // The engine's first unit of a claim is the pool's idle bytes
+  // (Engine::EngineVictims), which keep the starts: idle, every one kept; for
+  // a request's start (afterStart), the others, so that a host pass while it
+  // runs leaves the next requests theirs.
+  const model::RuntimeModel &runtime = bootstrap->modelRuntime();
+  require(runtime.idleBufferBytes(0, false, true) == 0 && runtime.idleBufferBytes(0, false, false) == kept * lane &&
+              runtime.idleBufferBytes(0, true, true) == 0,
+          "a claim beside a lane in service would take the starts kept for the next requests");
   // The runtime answers its loop's status requests itself.
   require(bootstrap->nativeLoop().receive(protocol::peer::serialize(protocol::StatusRequestFrame{1})),
           "the loop refused a status request");
@@ -1033,6 +1106,13 @@ void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
   require(status.find("\"memory_limited_steps\":[]") != std::string::npos &&
               status.find("\"memory_audit\":{\"scope\":\"startup_warmup\",\"valid\":true,") != std::string::npos,
           "the start did not warm every decode width, or its loop did not answer with its status: " + status);
+}
+
+void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
+  startChecksTheReserve(metallibPath, KeptStarts::One);
+  startChecksTheReserve(metallibPath, KeptStarts::Transient);
+  startChecksTheReserve(metallibPath, KeptStarts::FewerForTheHost);
+  startChecksTheReserve(metallibPath, KeptStarts::Every);
 }
 
 // A model served with YaRN starts and runs as any other, with YaRN all the
