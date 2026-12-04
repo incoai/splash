@@ -253,21 +253,30 @@ public:
     floatRows(module, rows, columns, image_.section(rows * columns * sizeof(float)));
   }
 
-  // A table of `columns` values a row stored as the quantized `modules`, each
-  // its rows' share in order (pleTableModules), as their format's native rows,
-  // back to back after their descriptor; with `stream`, rows that stream from
-  // the checkpoint instead (gguf::Image::streamedRows), the copies naming
-  // where each module's are.
-  void table(const std::vector<std::string> &modules, uint64_t columns, bool stream) {
+  // A table of `columns` values a row stored as `modules`, each its rows'
+  // share in order (pleTableModules), back to back after their descriptor,
+  // and the scale the checkpoint may state for every value of it (`scale`,
+  // one F32 or BF16 value; none is 1): quantized modules as their format's
+  // native rows, which the gather reads as stored, so the scale must be 1
+  // (unitScale); or modules of E4M3 values, Model Optimizer's FP8 table of
+  // that per-tensor scale g (RadixArk's Qwen4-35B-A3B checkpoint's, of 128
+  // values a row, which no FP8 row of whole 256-value blocks holds), as the
+  // BF16 rows of g e4m3 that the gather of FP8 rows rounds them to, in BF16's
+  // form of 64-element blocks (TensorRows::float8RowBytes). With `stream`,
+  // rows that stream from the checkpoint instead (gguf::Image::streamedRows),
+  // the copies naming where each module's are.
+  void table(const std::vector<std::string> &modules, const std::string &scale, uint64_t columns, bool stream) {
     if (modules.empty()) throw WeightStoreError("the checkpoint holds no table modules");
     std::vector<TensorRows> parts;
     for (const std::string &module : modules) {
       const SourceTensor &codes = checkpoint_.require(module + ".weight");
       if (codes.shape.empty()) throw WeightStoreError("source tensor type or shape does not match: " + module);
-      parts.push_back(requireQuantized(module, codes.shape.front(), columns));
+      parts.push_back(codes.dtype == "F8_E4M3" ? scaledFloat8Rows(module, codes.shape.front(), columns, scale)
+                                               : requireQuantized(module, codes.shape.front(), columns));
       if (parts.back().type != parts.front().type)
         throw WeightStoreError(module + " is in another format than the table's first module");
     }
+    if (!parts.front().float8RowBytes) unitScale(scale);
     uint64_t rows = 0;
     for (const TensorRows &part : parts) rows += part.rows;
     const uint64_t rowBytes = parts.front().rowBytes;
@@ -282,10 +291,28 @@ public:
                                          gguf_format_of(parts.front().type)};
   }
 
-  // A scale a checkpoint states for every value of a table (`name`, one F32
-  // or BF16 value: Qwen's FP8 release's ngram_embedding.weight_scale, which
-  // mlx-community's oQ conversions keep, at 1), which must be 1: the gather
-  // reads the table's rows as stored. None is 1.
+  // A table module's E4M3 values [rows, columns] as the BF16 rows the writer
+  // builds of them, each value g e4m3 for the F32 or BF16 g `scale` holds (of
+  // shape [] or [1]; none is 1).
+  TensorRows scaledFloat8Rows(const std::string &module, uint64_t rows, uint64_t columns,
+                              const std::string &scale) const {
+    const SourceTensor &values = require(module + ".weight", {"F8_E4M3"}, {rows, columns});
+    requireWholeBlocks(module, GGUF_FMT_BF1664, columns);
+    const QuantFormat &format = kQuantFormats[GGUF_FMT_BF1664];
+    TensorRows result = this->rows(module, values, format.ggml_type, rows, ggufRowBytes(format, columns));
+    result.float8RowBytes = columns;
+    if (checkpoint_.find(scale)) {
+      const SourceTensor &g = scalar(scale, {"F32", "BF16"});
+      result.scale = {g.file, g.offset, g.bytes, rows, g.dtype == "BF16", false};
+    }
+    return result;
+  }
+
+  // A scale a checkpoint states for every value of a table of quantized
+  // modules (`name`, one F32 or BF16 value: Qwen's FP8 release's
+  // ngram_embedding.weight_scale, which mlx-community's oQ conversions keep,
+  // at 1), which must be 1: the gather reads the table's rows as stored. None
+  // is 1.
   void unitScale(const std::string &name) const {
     if (!checkpoint_.find(name)) return;
     const SourceTensor &tensor = scalar(name, {"F32", "BF16"});
@@ -895,8 +922,7 @@ void walkImages(const QwenTargetDimensions &g, ModuleNames names, const std::vec
   auto table = make("ple.bin", g.pleLayer, gguf::kTableImageType);
   const std::string ple = layerPrefix(names, g.pleLayer) + "ple.ple_embedding.";
   if (pleTable.empty()) throw WeightStoreError("missing source tensor: " + ple + "ngram_embedding.shards.0.weight");
-  table.unitScale(ple + "ngram_embedding.weight_scale");
-  table.table(pleTable, g.pleHeadDimension, streamTable);
+  table.table(pleTable, ple + "ngram_embedding.weight_scale", g.pleHeadDimension, streamTable);
   done(table);
 }
 

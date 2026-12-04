@@ -12,9 +12,10 @@
 // it: Q8_0's, quantized from its values as the reference GGUF quantization of
 // Q8_0 rounds them, or with --weights original its own format's, its values
 // as stored (experts exactly MXFP8's take MXFP8's, lossless); an unquantized
-// token table is copied as its bf16 rows. Norms are bf16 as stored, or the
-// F32 1 + w of a w stored 1 below, or widened (float32Norms); the convolution and
-// dt_bias are copied as stored, and the GDN decay is
+// token table is copied as its bf16 rows, and a PLE table of E4M3 values
+// takes the bf16 rows of their products by its scale. Norms are bf16 as
+// stored, or the F32 1 + w of a w stored 1 below, or widened (float32Norms);
+// the convolution and dt_bias are copied as stored, and the GDN decay is
 // float(-exp(double(A_log))). The MoE router keeps the format it is stored
 // in, as native rows when quantized, which the float projection decodes; the
 // shared-expert gate, which the MoE selection reads in F32, becomes the F32
