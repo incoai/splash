@@ -85,6 +85,21 @@ public:
                              std::to_string(version));
   }
 
+  // A BF16 tensor of `shape` the draft does not read, which must be zeros
+  // (each value +0 or -0), so that a release whose tensor would act is
+  // refused.
+  void requireZeros(const std::string &name, const std::vector<uint64_t> &shape) const {
+    const SourceTensor &tensor = require(name, shape);
+    std::vector<uint8_t> chunk(1 << 20);
+    for (uint64_t at = 0; at < tensor.bytes; at += chunk.size()) {
+      const uint64_t count = std::min<uint64_t>(chunk.size(), tensor.bytes - at);
+      tensor.read(at, {chunk.data(), count});
+      for (uint64_t i = 0; i < count; i += 2)
+        if (chunk[i] || (chunk[i + 1] & 0x7f))
+          throw WeightStoreError("a DSpine draft's " + name + " is not zeros, so the draft would not run as released");
+    }
+  }
+
   [[nodiscard]] gguf::Image finish() { return image_.finish(); }
 
 private:
@@ -151,7 +166,8 @@ gguf::Image layerImage(const SafetensorsCheckpoint &checkpoint, const DFlashDraf
 // of its anchor codes. A DSpine release's version scalars must be those this
 // draft reads: block-causal (draft_block_causal_version), its last write
 // redone with each predecessor (last_write_refine_version), independent
-// writes and no terminal write (whose projection, out, it leaves unread).
+// writes and no terminal write, whose projection (out) it leaves unread and
+// which must be zeros of its shape (1024 x 512 for the release).
 gguf::Image modelImage(const SafetensorsCheckpoint &checkpoint, const DFlashDraftLayout &layout) {
   Builder b(checkpoint, "model.bin", layout.layers, 1);
   const uint64_t hidden = layout.hiddenSize;
@@ -171,6 +187,7 @@ gguf::Image modelImage(const SafetensorsCheckpoint &checkpoint, const DFlashDraf
                         code);
     b.stored(bridge + "gate.bias", {rank});
     b.stored(bridge + "codebook", {layout.vocabularySize, code});
+    b.requireZeros(bridge + "out.weight", {code, rank});
   } else {
     const std::string selector = "candidate_selector.";
     b.projection({{selector + "hidden_projection", layout.selectorRank}}, hidden);

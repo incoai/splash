@@ -194,7 +194,7 @@ model::DFlashDraftLayout tinyDSpineLayout() {
 // projection, whose last two rows the sender view reads) in their BF16
 // values, its sender table allocated for the table its target's head makes.
 // A version scalar other than 1 is refused by name, as is a release missing
-// its bridge.
+// its bridge or whose terminal projection is not zeros of its shape.
 void checkDSpineDraft(MetalBackend &backend) {
   const model::DFlashDraftLayout layout = tinyDSpineLayout();
   const splash::test::TemporaryDirectory directory("splash-dspine-draft");
@@ -228,6 +228,19 @@ void checkDSpineDraft(MetalBackend &backend) {
   const std::string missing = draftRefusal(layout, {"selected_prefix_bridge.codebook", "BF16", {1}});
   check(missing.find("selected_prefix_bridge.codebook") != std::string::npos,
         "a DSpine release without its bridge's codebook is refused by name: " + missing);
+  // Its terminal projection, which it leaves unread, must be zeros of its
+  // shape: a -0 is zero, a value of 2^-133 (bf16 0x0001) is not.
+  const std::string out = "selected_prefix_bridge.out.weight";
+  const uint64_t outBytes = uint64_t{code} * rank * 2;
+  std::vector<uint8_t> negativeZeros(outBytes, 0), nonzero(outBytes, 0);
+  for (uint64_t i = 1; i < outBytes; i += 2) negativeZeros[i] = 0x80;
+  nonzero[outBytes - 2] = 1;
+  check(draftRefusal(layout, {out, "BF16", {code, rank}, negativeZeros}).empty(),
+        "a DSpine release whose terminal projection is -0 was refused");
+  for (const std::string &refusal :
+       {draftRefusal(layout, {out, "BF16", {code, rank}, nonzero}), draftRefusal(layout, {out, "BF16", {rank, code}})})
+    check(refusal.find(out) != std::string::npos,
+          "a DSpine release whose terminal projection is not zeros of its shape is refused by name: " + refusal);
 }
 
 } // namespace
