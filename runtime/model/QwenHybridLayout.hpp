@@ -52,7 +52,7 @@ struct QwenTargetDimensions {
   uint32_t gdnKeyHeads = 0;
   uint32_t gdnValueHeads = 0;
   uint32_t gdnHeadDimension = 0;
-  // Whether the GDN output gate is sigmoid(z) (Qwen3.8-Flash-Next) rather
+  // Whether the GDN output gate is sigmoid(z) (the Qwen4 families') rather
   // than silu(z).
   bool gdnSigmoidGate = false;
   uint32_t attentionWidth = 0;
@@ -67,8 +67,8 @@ struct QwenTargetDimensions {
   // its reduce adds (Flint's).
   bool attentionSinks = false;
   // Whether the norm kernels of its geometry are compiled for F32 norms alone
-  // (ops::CompiledAttention, ops::CompiledGdn: Flint's and
-  // Qwen3.8-Flash-Next's), so that its images widen norms a checkpoint stores
+  // (ops::CompiledAttention, ops::CompiledGdn: Flint's and the Qwen4
+  // families'), so that its images widen norms a checkpoint stores
   // bf16; else they take bf16 norms as stored too.
   bool float32NormsOnly = false;
   // The mean of the multipliers its attention q and k norms hold, over every
@@ -124,12 +124,19 @@ struct QwenTargetDimensions {
   // that layer writes; with draftReadsLayerInputs, the rows passed into that
   // layer, as the layer before wrote them (not a mix of them its norms read,
   // as Inkling 2's block residual makes), and at id `layers` the rows its
-  // head reads, its final norm's (dflash_config capture_final_norm). Their
-  // rows of their own tokens are the token table's rows as its first layer
-  // reads them, through the table's RMS norm with draftEmbeddingNorm
+  // head reads, its final norm's (dflash_config capture_final_norm). A
+  // hyper-connected target's drafts read at an id the mean of the streams
+  // that layer leaves; with draftReadsNextMix, the mix of those streams the
+  // next layer's mixer reads (its streams normalized, gated and averaged:
+  // what SGLang's DFLASH capture of a Qwen4 target records, at the next
+  // layer's attention input), so that they read no id of its last layer
+  // (dflash_config target_hidden_reduction next_layer_mix). Their rows of
+  // their own tokens are the token table's rows as its first layer reads
+  // them, through the table's RMS norm with draftEmbeddingNorm
   // (dflash_config embedding_normalization folded_rmsnorm).
   bool draftReadsLayerInputs = false;
   bool draftEmbeddingNorm = false;
+  bool draftReadsNextMix = false;
   QwenFfnKind ffnKind = QwenFfnKind::Dense;
   // The dense FFN's width.
   uint32_t intermediateSize = 0;
@@ -156,16 +163,16 @@ struct QwenTargetDimensions {
   // intermediateSize instead (a config's mlp_only_layers); its MoE blocks
   // are those of the layers after them, in layer order.
   uint32_t leadingDenseLayers = 0;
-  // Qwen3.8-Flash-Next's additions (model/Qwen4Exp.hpp), which its family
-  // takes together and the Qwen3.5 families leave zero: hyper-connected
-  // streams (hyperConnected), the residual's streams and the mixes' low rank;
-  // a QSA indexer (hasIndexer), its heads of indexerHeadDimension values, past
-  // indexerTopBlocks blocks of indexerBlockTokens tokens of which a row
-  // attends sparsely; and a PLE n-gram embedding, its layer, n-gram size,
-  // heads per n-gram, head width and convolution taps. Shared code reads them
-  // only where zero means none: the KV pages' index region, a state cell's
-  // PLE history and QSA pending keys, and the rows a mixer adds to (kvLayout,
-  // gdnStateLayout, QwenTargetGeometry::mixersAddToHidden).
+  // The Qwen4 architecture's additions (model/Qwen4Exp.hpp), which its families
+  // take together and the Qwen3.5 families leave zero: hyper-connected streams
+  // (hyperConnected), the residual's streams and the mixes' low rank; a QSA
+  // indexer (hasIndexer), its heads of indexerHeadDimension values, past
+  // indexerTopBlocks blocks of indexerBlockTokens tokens of which a row attends
+  // sparsely; and a PLE n-gram embedding, its layer, n-gram size, heads per
+  // n-gram, head width and convolution taps. Shared code reads them only where
+  // zero means none: the KV pages' index region, a state cell's PLE history and
+  // QSA pending keys, and the rows a mixer adds to (kvLayout, gdnStateLayout,
+  // QwenTargetGeometry::mixersAddToHidden).
   uint32_t hyperConnections = 0;
   uint32_t hyperRank = 0;
   uint32_t indexerHeads = 0;
@@ -202,9 +209,10 @@ struct QwenTargetDimensions {
     return logitSoftcap != 0.0F || tokens() != vocabularySize;
   }
   // The target layer ids its drafts may read: its layers, and its head's
-  // with draftReadsLayerInputs.
+  // with draftReadsLayerInputs; with draftReadsNextMix all but its last,
+  // which no mixer follows.
   [[nodiscard]] constexpr uint32_t draftReadableLayers() const noexcept {
-    return layers + (draftReadsLayerInputs ? 1u : 0u);
+    return layers + (draftReadsLayerInputs ? 1u : 0u) - (draftReadsNextMix ? 1u : 0u);
   }
   // Whether layer `layer`'s FFN is a MoE block, and the block's index among
   // the target's (its ExpertStore block).
@@ -291,6 +299,10 @@ struct QwenTargetDimensions {
 // kernels from it.
 struct QwenHybridLayout : QwenTargetDimensions {
   static constexpr bool flatConfig = false;
+  // The text model types its checkpoints name beside modelType, which a
+  // layout type whose families' checkpoints name others states (the Qwen4
+  // families: qwen4_exp_text and qwen4_moe_text).
+  static constexpr std::array<std::string_view, 0> otherModelTypes{};
   // The vision tower of the family's models, which an installation loads
   // unless it serves text only.
   static constexpr ops::VisionTower visionTower = ops::VisionTower::Qwen;

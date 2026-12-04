@@ -6,6 +6,8 @@
 # among the models, the same for every variant of a name. The app offers, per
 # name, the variant with the most MEMORY that the Mac has; README.md's Models
 # table must list only these IDs.
+unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M	Qwen4-35B-A3B	24	37	Newest, 1M-token context
+mlx-community/Qwen4-35B-A3B-4bit	Qwen4-35B-A3B	24	33	Newest, 1M-token context
 unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M	Qwen3.6-35B-A3B	36	24	Fast all-rounder
 mlx-community/Qwen3.6-35B-A3B-4bit	Qwen3.6-35B-A3B	36	21	Fast all-rounder
 unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL	Qwen3.6-35B-A3B	24	14	Fast all-rounder

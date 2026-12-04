@@ -204,9 +204,9 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--kv-format` | `int8` | Target KV storage: `int8` or `bf16`. See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | Recurrent state storage: `fp32` or `bf16`. See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
-| `--ple-memory` | Auto | Qwen3.8-Flash-Next: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
+| `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
-| `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor, which auto keeps. See [KV on the SSD](#kv-on-the-ssd). |
+| `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor; auto takes the memory the history staging already sets aside. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights and the cache. See [weight loading](internals.md#weight-loading). |
 | `--max-cache-disk` | `auto` | SSD quota for cached KV pages and states: `auto` follows the volume, a quarter of its free space beyond a floor of 10 GiB (5% of a volume under 200 GiB), at most 32 GiB; a size such as `16G` is held as given while the volume keeps that floor; `0` turns the cache off. Kept for the session, or across restarts with `--persistent-cache`. See [SSD cache](#ssd-cache). |
 | `--max-cache-disk-writes` | `0` (no limit) | The most the SSD cache writes a day, e.g. `200G`. See [SSD cache](#ssd-cache). |
@@ -230,7 +230,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--decode-share` | `0.5` | Decode time owed per unit of prefill time while other requests generate. A request waiting for memory on its way back is owed it too, and the prompt's next unit waits for that memory until its last unit has ended for as long as it took, at most 500 ms. Higher keeps their output faster during a long prompt and slows that prompt; `0` alternates one command each. |
 | `--disable-ane` | Off | Prefill on the GPU alone. By default a dense model's long prompts also use the Neural Engine when that is faster. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
 | `--recalibrate-ane` | Off | Calibrate the Neural Engine's share of long prompts again at this start instead of taking the one this Mac kept, as after a start beside another client of the Neural Engine; needs the Neural Engine, which `--disable-ane` turns off. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
-| `--activations` | `auto`; Inkling-2: `bf16` | On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, `auto` rounds activations to int8 where that is faster and leaves the others bf16: prefill chunks of more than 64 rows through a target's MLX 4-, 5- and 8-bit weights in groups of 64 and its Q8_0 weights (a GGUF's attention and GDN projections), a resident MoE model's MLX 4- and 5-bit experts too in chunks of six or more routes an expert (192 rows on Qwen3.6-35B-A3B), rounded per row and 64 inputs, about a quarter less time to the first token on Qwen3.8-27B MLX 4-bit; a Ternary-Bonsai (rotated PQ2_0) model's decode, its vocabulary heads included, in every projection plan of 16 rows or more whatever its lanes, 13-16% less time a cycle on a 20-core M5 Pro; and attention over the INT8 KV cache where a split reads 8 pages or more, 4-7% sooner first tokens at 32K-64K (see [KV cache precision](#kv-cache-precision)). An image encode keeps every activation bf16 under either value, an Inkling 2 Q8_0 projector's too ([Vision](models.md#vision)). `bf16` is a precision opt-out for evaluations and bf16 parity: every activation stays bf16, and a [persistent cache](#persistent-cache) keeps what it computes apart from what an `auto` run computed, so neither restores the other's. What `auto` costs, as next-token KL against bf16: about 2.2e-3 for Qwen3.8-27B MLX 4-bit's prefill on the GPU alone, 2.8e-4 for Bonsai's decode, and with INT8 queries 1.37x the KL the INT8 KV cache alone gives Qwen3.8-27B. The Neural Engine split, which multiplies its part in int8 whatever this option, has its own switch, `--disable-ane`. Each start prints one line once its warmup has planned every class of chunk and step, `Runtime precision on GPU family N with C cores: …`, that names how the target's 16-bit projections loaded (`--weights`: `q8, 16-bit projections as Q8_0` or `published, as their files store them`), the KV format, the cached states' storage and the activations it runs at: under `auto`, the int8 paths this model's plans took on that GPU (prefill chunks of more than 64 rows, rotated PQ2_0 projections in decode and in prefill chunks of up to 32 rows) and whether its attention scores INT8 queries over long histories, none of them on a Mac before M5; and whether a Neural Engine split serves, which multiplies its share in int8; `/status` reports `--cached-states` and `--activations` as `identity.cache.cached_states` and `activations`, beside the KV format. See [kernel selection](internals.md#kernel-selection). Inkling-2's default is `bf16`, since `auto` takes only about 3 to 8% off its prompts; `--activations auto` gives it `auto`. |
+| `--activations` | `auto`; Inkling-2 and Qwen4-35B-A3B: `bf16` | On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, `auto` rounds activations to int8 where that is faster and leaves the others bf16: prefill chunks of more than 64 rows through a target's MLX 4-, 5- and 8-bit weights in groups of 64 and its Q8_0 weights (a GGUF's attention and GDN projections), a resident MoE model's MLX 4- and 5-bit experts too in chunks of six or more routes an expert (192 rows on Qwen3.6-35B-A3B), rounded per row and 64 inputs, about a quarter less time to the first token on Qwen3.8-27B MLX 4-bit; a Ternary-Bonsai (rotated PQ2_0) model's decode, its vocabulary heads included, in every projection plan of 16 rows or more whatever its lanes, 13-16% less time a cycle on a 20-core M5 Pro; and attention over the INT8 KV cache where a split reads 8 pages or more, 4-7% sooner first tokens at 32K-64K (see [KV cache precision](#kv-cache-precision)). An image encode keeps every activation bf16 under either value, an Inkling 2 Q8_0 projector's too ([Vision](models.md#vision)). `bf16` is a precision opt-out for evaluations and bf16 parity: every activation stays bf16, and a [persistent cache](#persistent-cache) keeps what it computes apart from what an `auto` run computed, so neither restores the other's. What `auto` costs, as next-token KL against bf16: about 2.2e-3 for Qwen3.8-27B MLX 4-bit's prefill on the GPU alone, 2.8e-4 for Bonsai's decode, and with INT8 queries 1.37x the KL the INT8 KV cache alone gives Qwen3.8-27B. The Neural Engine split, which multiplies its part in int8 whatever this option, has its own switch, `--disable-ane`. Each start prints one line once its warmup has planned every class of chunk and step, `Runtime precision on GPU family N with C cores: …`, that names how the target's 16-bit projections loaded (`--weights`: `q8, 16-bit projections as Q8_0` or `published, as their files store them`), the KV format, the cached states' storage and the activations it runs at: under `auto`, the int8 paths this model's plans took on that GPU (prefill chunks of more than 64 rows, rotated PQ2_0 projections in decode and in prefill chunks of up to 32 rows) and whether its attention scores INT8 queries over long histories, none of them on a Mac before M5; and whether a Neural Engine split serves, which multiplies its share in int8; `/status` reports `--cached-states` and `--activations` as `identity.cache.cached_states` and `activations`, beside the KV format. See [kernel selection](internals.md#kernel-selection). Inkling-2's default is `bf16`, since `auto` takes only about 3 to 8% off its prompts, and Qwen4-35B-A3B's, since its GGUFs' int8 paths take nothing off its prompts (4K and 32K prefill within 2%) while moving its next tokens most of any precision option (median KL 7.7e-3 against bf16); `--activations auto` gives either `auto`. |
 | `--verify-rows` | `auto` | The rows decode cycles verify: `auto` gives each cycle the step of the most expected accepted tokens per cost, by the costs the Mac measured at a start and what its cycles show a long history adds to them (on a target whose experts stream, the rows whose chance of a token is worth their time by its cycles' cost line, within a step of the expert store's 32 rows), which is faster but makes greedy and seeded outputs vary from run to run; `all` verifies every row of a draft's block a lane the output limit leaves, so those outputs repeat when a request runs alone with the same cached prefixes; on a target whose experts stream, its steps of five lanes or more pass the expert store's 32 rows and load their experts in two rounds. See [drafts](models.md#drafts) and [sampling](api.md#sampling). |
 | `--allow-idle-sleep` | Off | Let the Mac sleep automatically while requests run; by default it stays awake until they finish (the display may still sleep). |
 
@@ -357,8 +357,9 @@ than the host's memory leaves the engine when it starts (below); on a Mac that
 also runs other applications, `--max-memory` leaves them room whatever they hold
 later: the automatic expert store and PLE row cache are planned smaller with it.
 The budget caps Metal allocations, not combined process RSS. The context limit
-is the model's native window, 256K tokens for the Qwen families and Flint and
-1,010,000 for Inkling 2, when the budget holds it beside the weights and,
+is the model's native window, 256K tokens for the Qwen families and Flint,
+1,048,576 for Qwen4-35B-A3B and 1,010,000 for Inkling 2, when the budget holds
+it beside the weights and,
 unless `--disable-ane`, the largest
 [Neural Engine split](internals.md#neural-engine-prefill) a dense model could
 take (none once the Neural Engine refused this Mac's split twice), and
@@ -442,14 +443,15 @@ opens however little room the volume has, and each request's commitment
 checks the room as it starts. The plans that size the streamed stores take
 the room the volume leaves when the start begins, before the weights load.
 
-On the Qwen families, a `--max-context` past the native window, up to the
-1,010,000 tokens Qwen validates these models to, turns on YaRN RoPE scaling,
+On the Qwen families of a 256K native window, a `--max-context` past it, up to
+the 1,010,000 tokens Qwen validates these models to, turns on YaRN RoPE scaling,
 as Qwen describes for them: the factor is the context over the native window,
 so that the stretched window is the context asked for, such as 2 for
 `--max-context 512K` and about 3.81 for `1M`. Flint's full layers have no RoPE
 to stretch, so its native window is its most, and a longer `--max-context`
 stops its startup. Inkling 2 has no RoPE either; its own window is 1,048,576
-tokens, and it is served up to Splash's ceiling of 1,010,000. Without
+tokens, and it is served up to 1,010,000. Qwen4-35B-A3B's native window is
+1,048,576 tokens, the most Splash serves, so YaRN never applies to it. Without
 `--max-context`, or at 256K or less, YaRN stays off, so
 answers and the persistent cache are the native window's. The budget must
 hold the context: about a million tokens of the 27B's int8 KV on a 64 GB Mac,
@@ -509,8 +511,10 @@ memory a lone request lacks.
 
 ### PLE table streaming
 
-Qwen3.8-Flash-Next's PLE n-gram table (`per_layer_token_embd.weight`, 320M rows
-of 160 values, 28.8 GB in IQ4_NL; other row widths come from GGUF metadata;
+The PLE n-gram table of Qwen3.8-Flash-Next and Qwen4-35B-A3B
+(`per_layer_token_embd.weight`: Flash-Next's 320M rows of 160 values, 28.8 GB
+in IQ4_NL, and Qwen4-35B-A3B's 160M rows of 128 values, 11.5 GB in IQ4_NL;
+other row widths come from GGUF metadata;
 an MLX checkpoint's is its shards `ple.ple_embedding.ngram_embedding.shards.N`
 of quantized rows, each row read as its codes, scales and biases)
 is read by a handful of rows per token: 16 per position, eight heads each of
@@ -1144,7 +1148,7 @@ this under `disk` (`persistent`, `taken_back`).
 
 ### KV on the SSD
 
-Qwen3.8-Flash-Next attends only the blocks its index selects
+Qwen3.8-Flash-Next and Qwen4-35B-A3B attend only the blocks their index selects
 ([sparse attention](internals.md#sparse-attention)), so the KV of a long request can stay
 on the SSD cache while memory keeps each page's index and the blocks decode
 steps read. No option turns this on: it needs only the
@@ -1235,7 +1239,9 @@ what memory holds, as a dense target's is.
   for one, taken
   whole as a request some of whose pages gave their memory back starts decoding,
   by the same release as its first pages give memory back, whichever request's
-  claim it was for; `--sparse-kv-memory` raises its target, toward which it
+  claim it was for; its target is, under auto, the readers' memory the history
+  staging below sets aside, up to the most its lanes' floors take, as it holds
+  nothing from the stores there, and `--sparse-kv-memory` sets it; toward it it
   grows only while a request holds a floor. A decoding request's floor goes only
   with the request. While no request reads above the floor, the cache's memory,
   up to 1,755 MiB after the last spilling request ends, is among the first to go
@@ -1299,7 +1305,9 @@ or why long requests keep their KV in memory.
 ## Model storage
 
 Allow space for the target and BF16 draft downloads: up to about 21 GB for the
-Qwen3.8-27B 4-bit examples and 24 GB for Qwen3.6-35B-A3B. Other variants have
+Qwen3.8-27B 4-bit examples, 24 GB for Qwen3.6-35B-A3B, and 37 GB for
+`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`, the desktop app's recommended model,
+its 11.5 GB PLE table, vision projector and draft included. Other variants have
 different sizes. Downloads use the Hugging Face cache, and `brew upgrade splash`
 keeps the installed models. Splash keeps no other copy of the weights on disk.
 Agents keep their sessions in their own homes
@@ -1412,8 +1420,11 @@ environment. Unset, the model's template default is unchanged. An effort, the
 default or a request's own, reaches the template as `enable_thinking`, false
 for `none`, and as `reasoning_effort`, not as a token budget, so a template that
 switches reasoning by either follows it. A template that rejects an effort
-renders an alias: `xhigh` for `high` and `max`, `low` for `minimal`; one that
-rejects `none` renders by `enable_thinking` alone while thinking is off. A
+renders an alias: `high` for `medium`, `xhigh` for `high` and `max`, `low` for
+`minimal`; one that rejects `none` renders by `enable_thinking` alone while
+thinking is off. Qwen4's templates take `xhigh`, `high`, `low` and `off` alone,
+so on Qwen4 `medium` renders as `high`, `max` as `xhigh`, `minimal` as `low`
+and `none` as `off`. A
 template that cannot give the thinking a request asks for, one that always or
 never thinks, renders as it can, and the request reasons as its prompt does. A
 template that refuses a request's messages returns 400 with its reason.
@@ -1467,11 +1478,11 @@ its template tells it.
 template, rendered as at startup: `thinks`, whether a request without an effort
 reasons; `efforts`, the efforts besides `none` that the template renders, and
 differently, each named by the one of those rendering alike that no alias
-stands in for (`low`, `medium` and `xhigh` for Qwen3.8; none for Qwen3.6, whose
-template switches reasoning on and off alike at every effort); and `default`,
-the one of them a request without an effort renders like,
-`--default-reasoning-effort` in place of the template's (`xhigh` for `high` on
-Qwen3.8). Where a request's effort decides nothing, `thinks` is `null` and
+stands in for (`low`, `medium` and `xhigh` for Qwen3.8; `low`, `high` and
+`xhigh` for Qwen4; none for Qwen3.6, whose template switches reasoning on and
+off alike at every effort); and `default`, the one of them a request without
+an effort renders like, `--default-reasoning-effort` in place of the
+template's (`xhigh` for `high` on Qwen3.8; `high` on Qwen4). Where a request's effort decides nothing, `thinks` is `null` and
 `efforts` empty, so that a client offers none: for Flint, whose model decides,
 and under `--reasoning-effort`, where the server does, and `/status` names its
 effort as `reasoning_effort`.

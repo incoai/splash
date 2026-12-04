@@ -25,11 +25,14 @@ engine refuses with its reason; no weight file is downloaded for either. An MLX
 target's tensor shapes are checked only when the model loads; an MLX vision
 tower's weights, which must not be quantized (`VisionLoader.cpp`), once its
 files have downloaded ([Vision](#vision)) and at every load.
-`families.FAMILIES` names the draft trained for each family; repository names
-and model-card `base_model` fields play no part. Families of one model type,
-Qwen3.6-35B-A3B and Qwen3.5-122B-A10B (`qwen3_5_moe_text`, GGUF `qwen35moe`),
-are told apart by their sizes, and a fine-tune of either, such as
-Ornith-1.5-35B-A3B or Ornith-1.5-122B, is its family. A layout type
+`families.FAMILIES` names the draft trained for each family (RadixArk's
+`RadixArk/Qwen4-35B-A3B-Dflash2` for Qwen4-35B-A3B, incoai's for the others);
+repository names and model-card `base_model` fields play no part. Families of
+one model type, Qwen3.6-35B-A3B and Qwen3.5-122B-A10B (`qwen3_5_moe_text`,
+GGUF `qwen35moe`), are told apart by their sizes, and a fine-tune of either,
+such as Ornith-1.5-35B-A3B or Ornith-1.5-122B, is its family; so are
+Qwen3.8-Flash-Next and Qwen4-35B-A3B, of one architecture (GGUF `qwen4exp`;
+`qwen4_exp_text` and `qwen4_moe_text` checkpoints). A layout type
 (`Qwen3_8.hpp`, `Qwen3_6Moe.hpp`, `Qwen4Exp.hpp`, `Flint.hpp`,
 `Inkling2Loop.hpp` in `runtime/model/`) is an architecture, whose code its
 families share, and each family is a value of it in one list,
@@ -63,8 +66,9 @@ the shared attention, in the two variants its layout states, a full layer's
 and a sliding layer's (a layout's `relativeAttention`, none for a family of
 the shared attention): its target plans them, the start warms their kernels
 and the kernel tests take them from it, and the tests' shared-attention
-shapes leave it out. It is served up to Splash's serving ceiling,
-1,010,000 tokens, below its own window of 1,048,576. It loads from a GGUF or
+shapes leave it out. It is served up to 1,010,000 tokens, below its own
+window of 1,048,576, which is Splash's serving ceiling, the native window
+Qwen4-35B-A3B serves whole. It loads from a GGUF or
 from its release's checkpoint or an MLX conversion of it ([Inkling 2's
 checkpoints](#inkling-2s-checkpoints)); its configuration, under
 `text_config`, is held to its values key by key (its weight layers, its own
@@ -273,7 +277,7 @@ have it (`ffn_gate_exps.weight (Q8_1) in 40 layers`). The types it accepts:
   target's quantized router loads);
 - the shared-expert scalar gate: F32, BF16 or Q8_0, loaded as the F32 values
   it holds;
-- the projections a family runs in fp32 (Qwen3.8-Flash-Next's QSA indexer
+- the projections a family runs in fp32 (the Qwen4 families' QSA indexer
   projections, Inkling 2's message gates and sink projections): F32 or BF16
   as stored (an F32 one of BF16's values as BF16, below), or any of the
   linears' formats, loaded as the F32 values it
@@ -294,6 +298,16 @@ have it (`ffn_gate_exps.weight (Q8_1) in 40 layers`). The types it accepts:
   BF16 alpha and beta need, and leaves the GDN input projection on Apple9's
   register tile, which takes no F16;
 - Flint's attention sinks: F32, as llama.cpp writes them.
+
+A hybrid layer's projections may come fused, each tensor the first part's
+rows then the second's, as current llama.cpp writes them: `attn_qkv_gate`
+(`attn_qkv` and `attn_gate`), `ssm_beta_alpha` (`ssm_beta` and `ssm_alpha`)
+and a hyper-connection mix's `hc_*_down_inject` (`hc_*_down`, then the
+injection rows `hc_*_inject`). The planner reads each part as a row range of
+the fused tensor, of the types above for that part (the injection rows decode
+to the F32 values they hold), which makes the image the separate tensors
+make; a fused tensor beside one of its parts is refused as unused, and one of
+another shape by name.
 
 Flint's GGUFs (`flint`, as llama.cpp writes them from release b11803) differ
 from Qwen's beyond their tensor types: every layer attends, its norm before the
@@ -630,9 +644,13 @@ target's (Flint's vocabulary keeps no mask token: a Flint draft chooses one of
 its reserved special tokens, 150019 to 150143, as its
 `dflash_config.mask_token_id`, which the target's layout then holds,
 `QwenTargetDimensions::firstDraftMaskToken`), and its attention (32 query and
-8 KV heads of 128), selector (rank 256, 16 candidates) and 2048-token window
-in every layer (its `layer_types` all `sliding_attention`) are
-those the kernels are built for, and its block at least their 8 rows, of which a
+8 KV heads of 128, as the incoai drafts have, or 16 and 2, as RadixArk's
+Qwen4-35B-A3B draft has), selector (rank 256, 16 candidates) and 2048-token
+window in every layer (its `layer_types` all `sliding_attention`) are
+those the kernels are built for. Its block rows see each other, or, where its
+`is_causal` is true (RadixArk's), each only those up to its own; either way
+every row sees the window of context it reaches. A key its config states as
+`null` reads as absent. Its block is at least the kernels' 8 rows, of which a
 cycle drafts the first (the Qwen3.5-122B-A10B draft was trained to fill 16;
 `readDraftLayout` in `ModelDescriptor.mm`); the kernels take any hidden width of
 whole 16-channel convolution groups. How a draft reads its target is its
@@ -853,9 +871,15 @@ streaming](api.md#output-limits-and-streaming)) count the proposals a cycle veri
 The target writes the rows of the layers the draft reads, as its family names
 them, for each row it reads; Qwen3.8-Flash-Next's, whose layers carry four
 hyper-connection streams, as the streams' mean, summed in fp32 and stored as
-bf16, as the draft was trained on it. `dflash_config.target_hidden_reduction` states that reduction
-(`stream_mean` for a hyper-connected target, `none` for another); a config
-without it takes its target's, and one that names another is refused. Native
+bf16, as the draft was trained on it. Qwen4-35B-A3B's draft (RadixArk's)
+reads at each id instead the mix of those streams the next layer's mixer
+reads, its streams normalized, gated and averaged into its block input, as
+SGLang's capture of a Qwen4 target records it (it captures each id's next
+layer at its attention input), so that its draft reads no id of the target's
+last layer. `dflash_config.target_hidden_reduction` states that reduction
+(`stream_mean` for Flash-Next, `next_layer_mix` for Qwen4-35B-A3B, `none` for
+a target without hyper-connections); a config without it takes its
+target's, and one that names another is refused. Native
 loading validates the configuration against the target again and loads the draft
 like a target ([Weight loading](internals.md#weight-loading)): `DraftCheckpointLoader`
 (`DraftCheckpoint.cpp`) plans the draft's `MDGG0001` images, one per layer and
@@ -1019,7 +1043,9 @@ resolved snapshot. For GGUF, `install/gguf.py` reads the selected file's
 metadata without mapping or decoding weight tensors. Vocabulary IDs, BPE merge
 ranks, control/user-defined token types, BOS/EOS/padding IDs and template text
 come from that file; the supported profiles supply the pre-tokenization
-algorithms: `gpt2/qwen35` NFC and Qwen's split, `gpt2/flint` Flint's three
+algorithms: `gpt2/qwen35` NFC and Qwen's split, `gpt2/qwen4` Qwen's split
+without a normalizer and with `ignore_merges` (as Qwen4's tiktoken tokenizer
+and its `tokenizer-compat/tokenizer.json` encode), `gpt2/flint` Flint's three
 splits (digits in runs of up to three, runs of Han and kana, then o200k's
 pattern) without a normalizer, `gpt2/inkling2` o200k's pattern alone without a
 normalizer, its BPE taking a piece its vocabulary holds whole as that token

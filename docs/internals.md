@@ -43,8 +43,9 @@ PEP 366 header. `serve_options.py` defines the options
 help and help group, and how the launcher passes it on; it imports only the
 standard library, since the launcher parses them before `.venv` exists.
 
-Flash-Next's two hyper-connection norm kernels, which split a mix's rows
-between them, must write the same bits, which only an uninstrumented run of
+The two hyper-connection norm kernels of each compiled width
+(`HYPER_CONNECTION_NORM_WIDTHS`, the Qwen4 families' hidden sizes), which split
+a mix's rows between them, must write the same bits, which only an uninstrumented run of
 the production metallib on the release GPU and toolchain shows
 (`build/engine-tests/qwen4-kernels build/splash.metallib bitwise`, which
 `make test-engine-metal` runs). Shader validation is a separate bounds and
@@ -444,7 +445,7 @@ every Qwen target shares: a step's checks and plans, the GDN and attention
 mixers, the FFNs of a residual of one row (a dense SwiGLU and a MoE block's
 routing and experts), the draft's captures and the normed head. The Qwen3.5
 architecture's target (`Qwen3_5Target`, `QwenTarget.cpp`), which Flint's
-layers run too, and Flash-Next's (`Qwen4ExpTarget`) each compose them into
+layers run too, and the Qwen4 architecture's (`Qwen4ExpTarget`) each compose them into
 their own layer loop. What a family changes in a block is a value of its layout
 (`QwenTargetDimensions`), read by the shared block rather than branched on: an
 attention layer's variant (`QwenTargetGeometry::attentionVariant`: rotated by
@@ -588,11 +589,11 @@ token selection and its penalties and thinking cutoffs, acceptance and the
 draft's context commit read the layout on the GPU and take a lane's rows; the
 first token after a prompt is selected from, and written at, the lane's one
 row, whose layout its selection writes first (`decode_sample_first_rows`), and
-Qwen3.8-Flash-Next's n-gram hash reads it too, hashing a row's n-grams along
+the Qwen4 families' n-gram hash reads it too, hashing a row's n-grams along
 its path and a row of no lane's as lane 0's anchor's, so that the PLE gathers
 valid table rows for it, which a streamed table stages already; so do the GDN
 decode, the target's attention (`ops::AttentionRows`),
-Qwen3.8-Flash-Next's block indexer (its projection, pool, selection and
+the Qwen4 families' block indexer (its projection, pool, selection and
 commit) and PLE convolution and commit, one dispatch for every lane on grids
 up to the lane cap (`ops::LayoutRows`), a prompt chunk's projection and
 convolution by the layout its host writes, and a MoE step's verified routing
@@ -1583,7 +1584,9 @@ values token-major (`kv::valuesTokenMajorFor`, `kv::Layout::valid`), the
 storage order whose blocks are contiguous, while the dense page loop reads
 every page of dimension-major ones. Only such a reader's layout holds a block
 index, and only its pages can spill (`kv::Layout::spillable`). It runs
-kernels compiled for 24 query heads over two KV heads (Qwen3.8-Flash-Next's):
+kernels compiled for 24 and for 16 query heads over two KV heads
+(Qwen3.8-Flash-Next's `_kv2_g12_vt` and Qwen4-35B-A3B's `_kv2_g8_vt`, named
+`_vt` for their token-major values as their pages' commit is):
 a query row attends only to the blocks of 4 tokens its block mask names
 within its causal history, the mask a bitmap per row over the history's
 blocks (`metal/abi/PagedAttention.h`). The rows of a tile (8 of a verify lane's,

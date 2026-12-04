@@ -59,6 +59,19 @@ enum class ModuleNames : uint8_t { Mlx, MlxLm, Transformers };
 // and the like), for what a family reads beside its images.
 [[nodiscard]] std::string layerPrefix(ModuleNames names, uint32_t layer);
 
+// The modules that hold the rows of layer `layer`'s PLE n-gram table, in the
+// table's order, as the checkpoint names them: mlx-vlm's split_ngram_parts
+// shards (ple.ple_embedding.ngram_embedding.shards.S, equal shares of the
+// rows: Qwen3.8-Flash-Next's MLX conversions), or a module a head
+// (ngram_embedding.H, each head's rows: mlx-community's and unsloth's
+// Qwen4-35B-A3B conversions, perHead). The table is their rows back to back
+// either way, the heads' in head order. None where it holds neither.
+struct PleTableModules final {
+  std::vector<std::string> modules;
+  bool perHead = false;
+};
+[[nodiscard]] PleTableModules pleTableModules(const SafetensorsCheckpoint &checkpoint, uint32_t layer);
+
 // How a checkpoint stores its RMSNorm weights: as the multipliers the norms
 // multiply by, or 1 below them, as transformers does (Qwen3.5 and later). No
 // metadata records it and no naming decides it: mlx-vlm keeps

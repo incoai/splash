@@ -170,7 +170,7 @@ Layout layout(const QwenTargetGeometry &g, uint64_t pleRowBytes, uint32_t chunks
 }
 
 template <class T> T *contents(const metal::MetalBuffer &buffer) {
-  if (!buffer.contents()) throw std::logic_error("Qwen3.8-Flash-Next's step scratch is not CPU-visible");
+  if (!buffer.contents()) throw std::logic_error("Qwen4's step scratch is not CPU-visible");
   return static_cast<T *>(buffer.contents());
 }
 
@@ -199,7 +199,7 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
       pleRowBytes_(pleRowBytes(weights)) {
   // The hash keeps at most NGRAM_EMBEDDING_MAXIMUM_NGRAM tokens of a row's n-grams.
   if (!prefillChunks_ || geometry_.pleNgram < 2 || geometry_.pleNgram > NGRAM_EMBEDDING_MAXIMUM_NGRAM)
-    throw std::invalid_argument("invalid Qwen3.8-Flash-Next step geometry");
+    throw std::invalid_argument("invalid Qwen4 step geometry");
   const Layout bytes = layout(geometry_, pleRowBytes_, prefillChunks_);
   prefill_ = backend_.allocateBuffer(bytes.prefillBytes, metal::BufferStorage::Shared, "qwen4-prefill-scratch");
   decode_ = backend_.allocateBuffer(bytes.decodeBytes, metal::BufferStorage::Shared, "qwen4-decode-scratch");
@@ -233,7 +233,7 @@ QwenTargetScratchBytes Qwen4Steps::allocatedBytes() const noexcept {
 }
 
 Qwen4Scratch Qwen4Steps::prefillScratch(uint32_t index) const {
-  if (index >= prefillChunks_) throw std::out_of_range("Qwen3.8-Flash-Next prefill chunk");
+  if (index >= prefillChunks_) throw std::out_of_range("Qwen4 prefill chunk");
   Qwen4Scratch scratch{.scoreRows = prefillScoreRows(geometry_),
                        .scoreStride = scoreStride(geometry_),
                        .maskWords = maskWords(geometry_),
@@ -247,7 +247,7 @@ Qwen4Scratch Qwen4Steps::prefillScratch(uint32_t index) const {
 }
 
 std::vector<Qwen4Blocks> Qwen4Steps::prefillBlocks(uint32_t index, const QwenTargetPrefillChunk &chunk) const {
-  if (index >= prefillChunks_) throw std::out_of_range("Qwen3.8-Flash-Next prefill chunk");
+  if (index >= prefillChunks_) throw std::out_of_range("Qwen4 prefill chunk");
   const metal::MetalBuffer records =
       backend_.view(prefill_, prefillBlocksOffset_ + index * alignUp(chunkBlockBytes(geometry_)),
                     chunkBlockBytes(geometry_));
@@ -258,7 +258,7 @@ std::vector<Qwen4Blocks> Qwen4Steps::prefillBlocks(uint32_t index, const QwenTar
     const uint64_t bytes = count * sizeof(BlockIndexerBlock);
     if (sequence.tokens.size() != sequence.rows || uint64_t{sequence.rowBegin} + sequence.rows > chunk.rows ||
         written + bytes > chunkBlockBytes(geometry_))
-      throw std::invalid_argument("invalid Qwen3.8-Flash-Next prefill sequence");
+      throw std::invalid_argument("invalid Qwen4 prefill sequence");
     blocks.push_back(count ? Qwen4Blocks{backend_.view(records, written, bytes), count} : Qwen4Blocks{});
     written += bytes;
   }
@@ -289,7 +289,7 @@ void Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChunk> chunks) {
   std::array<const QwenTargetPrefillSequence *, kLanes> last{};
   for (const QwenTargetPrefillChunk &chunk : chunks)
     for (const QwenTargetPrefillSequence &sequence : chunk.sequences) {
-      if (sequence.lane >= geometry_.lanes) throw std::invalid_argument("invalid Qwen3.8-Flash-Next prefill lane");
+      if (sequence.lane >= geometry_.lanes) throw std::invalid_argument("invalid Qwen4 prefill lane");
       last[sequence.lane] = &sequence;
     }
   const uint32_t heads = geometry_.pleHeads();
@@ -312,7 +312,7 @@ void Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChunk> chunks) {
 }
 
 Qwen4Scratch Qwen4Steps::verifyScratch(uint32_t rows) const {
-  if (!rows || rows > decodeStorageRows(geometry_.lanes)) throw std::out_of_range("Qwen3.8-Flash-Next verify rows");
+  if (!rows || rows > decodeStorageRows(geometry_.lanes)) throw std::out_of_range("Qwen4 verify rows");
   Qwen4Scratch scratch{.scoreRows = geometry_.stepRows(),
                        .scoreStride = scoreStride(geometry_),
                        .maskWords = maskWords(geometry_),
@@ -324,9 +324,9 @@ Qwen4Scratch Qwen4Steps::verifyScratch(uint32_t rows) const {
 }
 
 void Qwen4Steps::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request) {
-  if (lane >= geometry_.lanes) throw std::invalid_argument("invalid Qwen3.8-Flash-Next verify lane");
+  if (lane >= geometry_.lanes) throw std::invalid_argument("invalid Qwen4 verify lane");
   if (request.tokens.size() < position)
-    throw std::logic_error("Qwen3.8-Flash-Next verify history is shorter than its position");
+    throw std::logic_error("Qwen4 verify history is shorter than its position");
   const uint32_t prior = priorCount(geometry_);
   uint32_t *before = contents<uint32_t>(priorTokens()) + lane * prior;
   // None before the sequence's start.
@@ -341,20 +341,20 @@ void Qwen4Steps::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenT
 
 Qwen4LaneBlocks Qwen4Steps::verifyBlocks(std::span<const uint32_t> positions) const {
   if (positions.empty() || positions.size() > geometry_.lanes)
-    throw std::invalid_argument("invalid Qwen3.8-Flash-Next lanes");
+    throw std::invalid_argument("invalid Qwen4 lanes");
   Qwen4LaneBlocks blocks{.records = backend_.view(decode_, decodeBlocksOffset_, geometry_.lanes * kLaneBlockBytes),
                          .counts = {},
                          .laneRecords = kLaneBlockBytes / sizeof(BlockIndexerBlock)};
   for (uint32_t lane = 0; lane < positions.size(); ++lane) {
     if (preparedPositions_[lane] != positions[lane])
-      throw std::logic_error("a Qwen3.8-Flash-Next verify lane's inputs were prepared for another position");
+      throw std::logic_error("a Qwen4 verify lane's inputs were prepared for another position");
     blocks.counts[lane] = blockCount(positions[lane], kBlockRows);
   }
   return blocks;
 }
 
 std::array<uint32_t, ExecutionLimits::maximumBatchWidth> Qwen4Steps::verifyPositions(uint32_t lanes) const {
-  if (!lanes || lanes > geometry_.lanes) throw std::invalid_argument("invalid Qwen3.8-Flash-Next lanes");
+  if (!lanes || lanes > geometry_.lanes) throw std::invalid_argument("invalid Qwen4 lanes");
   std::array<uint32_t, kLanes> positions{};
   for (uint32_t lane = 0; lane < lanes; ++lane) positions[lane] = static_cast<uint32_t>(preparedPositions_[lane]);
   return positions;
@@ -363,7 +363,7 @@ std::array<uint32_t, ExecutionLimits::maximumBatchWidth> Qwen4Steps::verifyPosit
 metal::MetalBuffer Qwen4Steps::qsaPending(const metal::MetalBuffer &auxiliary, uint32_t layer, uint32_t layers) const {
   const uint64_t layerBytes = geometry_.indexerPendingBytes() / geometry_.attentionLayerCount();
   if (!layers || layer + layers > geometry_.attentionLayerCount())
-    throw std::out_of_range("Qwen3.8-Flash-Next QSA pending layers");
+    throw std::out_of_range("Qwen4 QSA pending layers");
   return backend_.view(auxiliary, geometry_.pleHistoryBytes() + layer * layerBytes, layers * layerBytes);
 }
 
@@ -399,7 +399,7 @@ void Qwen4Steps::addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInpu
 }
 
 std::vector<uint32_t> Qwen4Steps::verifyPleRows(const ops::LaneRows &rows) const {
-  if (uint64_t{rows.first} + rows.rows > geometry_.stepRows()) throw std::out_of_range("Qwen3.8-Flash-Next verify rows");
+  if (uint64_t{rows.first} + rows.rows > geometry_.stepRows()) throw std::out_of_range("Qwen4 verify rows");
   const uint32_t heads = geometry_.pleHeads();
   const auto *indices = contents<const uint32_t>(verifyScratch(geometry_.stepRows()).pleIndices);
   return {indices + uint64_t{rows.first} * heads, indices + (uint64_t{rows.first} + rows.rows) * heads};
@@ -413,7 +413,7 @@ void qwen4PleRows(const Qwen4ExpWeights &weights, uint64_t position, std::span<c
   const Qwen4ExpLayout &layout = weights.layout;
   const Qwen4PleHash &hash = weights.pleHash;
   const uint32_t eos = layout.pleEosToken;
-  if (history.size() < position) throw std::logic_error("Qwen3.8-Flash-Next PLE history is shorter than its position");
+  if (history.size() < position) throw std::logic_error("Qwen4 PLE history is shorter than its position");
   const auto token = [&](uint64_t at) { return at >= position ? tokens[at - position] : history[at]; };
   for (uint32_t row = 0; row < tokens.size(); ++row) {
     std::array<uint64_t, NGRAM_EMBEDDING_MAXIMUM_NGRAM> context{tokens[row]};

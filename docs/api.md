@@ -450,8 +450,9 @@ reasoning or a text the model generated as tokens the text does not encode to
 (`Any` `where` for `Anywhere`), resumes from the state before the generation
 prompt. A response cancelled, failed or ended by a `stop` sequence keeps the
 state at the last boundary its generation crossed, which a next prompt that
-renders back the text up to it resumes from. Qwen3.8-Flash-Next keeps no such
-state ([internals](internals.md#replay-points-and-checkpoints)).
+renders back the text up to it resumes from. The Qwen4 architecture,
+Qwen3.8-Flash-Next and Qwen4-35B-A3B alike, keeps no such state
+([internals](internals.md#replay-points-and-checkpoints)).
 
 Such a state is opportunistic: memory that runs short drops it first, and the
 SSD cache never writes it, so a client that never sends a reply back as it came

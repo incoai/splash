@@ -161,6 +161,10 @@ QWEN35_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
     r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+# The qwen4 profile: Qwen3.5's vocabulary, merges and pattern, as Qwen4's
+# tiktoken tokenizer splits and merges text and its tokenizer-compat
+# tokenizer.json states: no normalizer, and a piece the vocabulary holds whole
+# taken as that token (ignore_merges).
 # The flint profile, as Flint's own tokenizer.json splits text before its
 # byte-level BPE, without a normalizer: digits in runs of up to three, runs
 # of Han, hiragana and katakana, then o200k's pattern.
@@ -190,6 +194,7 @@ INKLING2_PATTERN = (
 # (ignore_merges), as o200k's does and Inkling 2's tokenizer.json states.
 TOKENIZER_PROFILES = {
     "qwen35": ((QWEN35_PATTERN,), True, False),
+    "qwen4": ((QWEN35_PATTERN,), False, True),
     "flint": (FLINT_PATTERNS, False, False),
     "inkling2": ((INKLING2_PATTERN,), False, True),
 }

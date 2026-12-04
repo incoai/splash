@@ -517,7 +517,7 @@ inline void gdn_decode_gate(threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
     const uint dim = 32 * g + lane;
     const bfloat normalized = bfloat((value[g] * inverse) * float(weight[g]));
     const float z = float(gate[g]);
-    // Qwen3.5 gates by silu(z), Qwen3.8-Flash-Next by sigmoid(z).
+    // Qwen3.5 gates by silu(z), the Qwen4 architecture by sigmoid(z).
     const bfloat gated = bfloat((float(normalized) * (sigmoid_gate ? 1.0f : z)) /
                                 (1.0f + fast::exp2(-1.44269504089f * z)));
     hidden[hidden_base + dim] = gated;

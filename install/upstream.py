@@ -98,6 +98,14 @@ def projector_named(name):
     return "mmproj" in Path(name).stem.lower()
 
 
+def companion_named(name):
+    """Whether a root GGUF is named as a file published beside a model rather
+    than a model: an MTP head (mtp-*.gguf, as ggml-org publishes one for each
+    quant) or an importance matrix (imatrix*.gguf). Neither is a target."""
+    stem = Path(name).stem.lower()
+    return stem.startswith(("mtp-", "imatrix"))
+
+
 SPLIT_NAME = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 
@@ -143,11 +151,11 @@ class GgufTarget:
 
 def root_targets(files):
     """The GGUF targets at a repository's root (target_of), in name order, a
-    whole file before the split GGUF of its name. Vision projectors are never
-    targets."""
+    whole file before the split GGUF of its name. Vision projectors, MTP heads
+    and importance matrices are never targets (companion_named)."""
     targets = {}
     for name in root_ggufs(files):
-        if not projector_named(name):
+        if not projector_named(name) and not companion_named(name):
             targets.setdefault(target_of(name), []).append(name)
     return [
         GgufTarget(model, split, tuple(names))
