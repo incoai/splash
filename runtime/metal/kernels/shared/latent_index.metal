@@ -56,11 +56,13 @@ LATENT_COMPRESS_ENTRY(latent_compress_f32, float)
 // position (g + 1) * ratio - 1, through the sequence's page table.
 struct PooledIndexKeys {
   using Source = device const bfloat *;
-  static device const bfloat *at(Source keys, constant LatentIndexParams &, uint g) { return keys + ulong(g) * kDim; }
+  template <class Params>
+  static device const bfloat *at(Source keys, constant Params &, uint g) { return keys + ulong(g) * kDim; }
 };
 struct PagedIndexKeys {
   using Source = device const SplashKvPage *;
-  static device const bfloat *at(Source pages, constant LatentIndexParams &p, uint g) {
+  template <class Params>
+  static device const bfloat *at(Source pages, constant Params &p, uint g) {
     const uint position = (g + 1) * p.ratio - 1;
     const SplashKvPage entry = pages[position / SplashKvPageTokens];
     const uint page = splash_kv_page_index(entry);
@@ -237,6 +239,138 @@ kernel void latent_index_scores_nax_paged(device bfloat *q [[buffer(0)]], device
                                           uint tid [[thread_index_in_threadgroup]]) {
   threadgroup LatentIndexNaxScratch scratch;
   latent_index_scores_nax_body<PagedIndexKeys>(q, weights, pages, positions, scores, p, group, tid, scratch);
+}
+
+// 候选块直算 NAX 共享内存：在基础 24.1 KiB 暂存区上增加 64 字节有效标志位，避免无效/越界槽位参与加权写入。
+struct LatentIndexKeptNaxScratch {
+  alignas(16) bfloat keys[LATENT_INDEX_NAX_GROUPS * LATENT_INDEX_DIM];
+  alignas(16) float dots[LATENT_INDEX_NAX_HEADS * LATENT_INDEX_NAX_GROUPS];
+  float weights[LATENT_INDEX_NAX_HEADS];
+  uchar valid[LATENT_INDEX_NAX_GROUPS];
+};
+
+// 功能：仅针对候选块列表 kept 命中的压缩组执行 Metal 4 NAX 32×64×128 索引器打分，直接输出紧凑分数行以跳过 addMask 与全量扫描。
+// 参数：q 查询矩阵 [rows][32][128]；weights 头权重 [rows][32]；keys 池化或分页键源；positions 行位置 [rows]；
+//      kept 升序候选块列表 [rows][kept_stride]；scores 紧凑输出 [rows][score_stride]；p 候选打分参数；
+//      group=(row, tile) 线程组索引；tid 线程索引；scratch 24.2 KiB 共享内存。
+// 返回值：无（结果写入 scores，空块与不可达组写 -inf）。
+template <class Keys>
+inline void latent_index_scores_kept_nax_body(device bfloat *q, device const float *weights, typename Keys::Source keys,
+                                              device const uint *positions, device const uint *kept,
+                                              device float *scores, constant LatentIndexKeptParams &p, uint2 group,
+                                              uint tid, threadgroup LatentIndexKeptNaxScratch &scratch) {
+  using namespace mpp::tensor_ops;
+  constexpr uint kNaxHeads = LATENT_INDEX_NAX_HEADS;
+  constexpr uint kNaxGroups = LATENT_INDEX_NAX_GROUPS;
+  constexpr uint kNaxThreads = LATENT_INDEX_NAX_THREADS;
+  static_assert(kNaxHeads == 32u && kNaxGroups == 64u && kDim == 128u && kNaxThreads == 128u,
+                "Metal 4 NAX 候选块索引器分块常量必须匹配 32x64x128 瓦片");
+
+  const uint row = group.x;
+  const uint c0 = group.y * kNaxGroups;
+  if (row >= p.rows || c0 >= p.score_stride || p.heads != kNaxHeads) return;
+  const float neg_inf = -numeric_limits<float>::infinity();
+  device const uint *row_kept = kept + ulong(row) * p.kept_stride;
+
+  // kept 升序排列且尾部填 LATENT_INDEX_NONE：若本瓦片首个候选槽位已为空，则整片全空，直接写 -inf 跳过读取与 NAX。
+  const uint first_slot = c0 / p.block;
+  if (first_slot >= p.kept_stride || row_kept[first_slot] == LATENT_INDEX_NONE) {
+    if (tid < kNaxGroups && c0 + tid < p.score_stride) scores[ulong(row) * p.score_stride + c0 + tid] = neg_inf;
+    return;
+  }
+
+  const uint reachable = min(p.groups, (positions[row] + 1u) / p.ratio);
+  const uint key_idx = tid / 2u;
+  const uint d_part = (tid % 2u) * 64u;
+  const uint c = c0 + key_idx;
+  const uint k_slot = c / p.block;
+  const uint in_block = c % p.block;
+  const uint blk = (c < p.score_stride && k_slot < p.kept_stride) ? row_kept[k_slot] : LATENT_INDEX_NONE;
+  const uint g_abs = blk != LATENT_INDEX_NONE ? (blk * p.block + in_block) : LATENT_INDEX_NONE;
+  const bool is_valid = (blk != LATENT_INDEX_NONE) && (g_abs < reachable);
+  if ((tid & 1u) == 0u) scratch.valid[key_idx] = is_valid ? uchar(1u) : uchar(0u);
+  if (tid < kNaxHeads) scratch.weights[tid] = weights[ulong(row) * kNaxHeads + tid] * p.weight_scale;
+
+  device const bfloat *key_ptr = is_valid ? Keys::at(keys, p, g_abs) : nullptr;
+#pragma unroll
+  for (uint i = 0u; i < 64u; i += 4u) {
+    *reinterpret_cast<threadgroup bfloat4 *>(scratch.keys + key_idx * kDim + d_part + i) =
+        key_ptr ? *reinterpret_cast<device const bfloat4 *>(key_ptr + d_part + i) : bfloat4(bfloat(0.0f));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> kt(
+      scratch.keys, dextents<int, 2>{int(kDim), int(kNaxGroups)}, array<int, 2>{1, int(kDim)});
+  auto k0 = kt.template slice<kDim, kNaxGroups>(0, 0);
+  tensor<threadgroup float, dextents<int, 2>, tensor_inline> st(
+      scratch.dots, dextents<int, 2>{int(kNaxGroups), int(kNaxHeads)}, array<int, 2>{1, int(kNaxGroups)});
+
+  constexpr auto desc_mul = matmul2d_descriptor(kNaxHeads, kNaxGroups, kDim, false, true, false,
+                                                matmul2d_descriptor::mode::multiply);
+  matmul2d<desc_mul, execution_simdgroups<kNaxThreads / 32u>> op_mul;
+
+  device bfloat *row_q = q + ulong(row) * kNaxHeads * kDim;
+  auto qt = tensor(row_q, dextents<int, 2>{int(kDim), int(kNaxHeads)}, array<int, 2>{1, int(kDim)});
+  auto q0 = qt.template slice<kDim, kNaxHeads>(0, 0);
+  auto acc = op_mul.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+  op_mul.run(q0, k0, acc);
+  acc.store(st);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid < kNaxGroups && c0 + tid < p.score_stride) {
+    if (scratch.valid[tid]) {
+      float sum = 0.0f;
+#pragma unroll
+      for (uint h = 0u; h < kNaxHeads; ++h) sum = fma(max(scratch.dots[h * kNaxGroups + tid], 0.0f), scratch.weights[h], sum);
+      scores[ulong(row) * p.score_stride + c0 + tid] = sum;
+    } else {
+      scores[ulong(row) * p.score_stride + c0 + tid] = neg_inf;
+    }
+  }
+}
+
+// 功能：Metal 4 NAX 池化键候选块直算打分入口。
+// 参数：q/weights/keys/positions/kept/scores/p/group/tid 见 latent_index_scores_kept_nax_body。
+// 返回值：无。
+kernel void latent_index_scores_kept_nax(device bfloat *q [[buffer(0)]], device const float *weights [[buffer(1)]],
+                                         device const bfloat *keys [[buffer(2)]],
+                                         device const uint *positions [[buffer(3)]],
+                                         device const uint *kept [[buffer(4)]], device float *scores [[buffer(5)]],
+                                         constant LatentIndexKeptParams &p [[buffer(6)]],
+                                         uint2 group [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup LatentIndexKeptNaxScratch scratch;
+  latent_index_scores_kept_nax_body<PooledIndexKeys>(q, weights, keys, positions, kept, scores, p, group, tid, scratch);
+}
+
+// 功能：Metal 4 NAX 分页 KV 键候选块直算打分入口。
+// 参数：q/weights/pages/positions/kept/scores/p/group/tid 见 latent_index_scores_kept_nax_body。
+// 返回值：无。
+kernel void latent_index_scores_kept_nax_paged(device bfloat *q [[buffer(0)]], device const float *weights [[buffer(1)]],
+                                               device const SplashKvPage *pages [[buffer(2)]],
+                                               device const uint *positions [[buffer(3)]],
+                                               device const uint *kept [[buffer(4)]], device float *scores [[buffer(5)]],
+                                               constant LatentIndexKeptParams &p [[buffer(6)]],
+                                               uint2 group [[threadgroup_position_in_grid]],
+                                               uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup LatentIndexKeptNaxScratch scratch;
+  latent_index_scores_kept_nax_body<PagedIndexKeys>(q, weights, pages, positions, kept, scores, p, group, tid, scratch);
+}
+
+// 功能：将候选块紧凑空间 top-K 选中下标原地映射回全局压缩组号（保持升序与平局顺序严格一致）。
+// 参数：selected 原地输入/输出 [rows][out_stride]；kept 候选块列表 [rows][kept_stride]；p 映射参数；group/tid 线程坐标。
+// 返回值：无。
+kernel void latent_index_remap_kept(device uint *selected [[buffer(0)]], device const uint *kept [[buffer(1)]],
+                                    constant LatentRemapKeptParams &p [[buffer(2)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = group.x, j = group.y * kThreads + tid;
+  if (row >= p.rows || j >= p.k) return;
+  const ulong at = ulong(row) * p.out_stride + j;
+  const uint c = selected[at];
+  if (c == LATENT_INDEX_NONE) return;
+  const uint blk = kept[ulong(row) * p.kept_stride + c / p.block];
+  selected[at] = blk * p.block + (c % p.block);
 }
 
 // A KV source's compressed groups into a sequence's pages (LatentStoreParams):

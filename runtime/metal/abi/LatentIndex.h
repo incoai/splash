@@ -107,3 +107,32 @@ struct LatentBlockParams {
 
 static_assert(sizeof(LatentBlockParams) == 28,
               "latent block parameters are 28 bytes on both sides");
+
+// 候选块直算 NAX 索引器参数（latent_index_scores_kept_nax[_paged]）：
+// 仅对候选层（如第 20 层）选出的 kept_stride 个块（每块 block 组）计算得分，避免在长上下文后续层扫描全部 groups。
+struct LatentIndexKeptParams {
+  uint32_t rows;
+  uint32_t heads;
+  uint32_t groups;
+  uint32_t kept_stride;
+  uint32_t block;
+  uint32_t score_stride;
+  uint32_t ratio;
+  float weight_scale;
+  SplashKvLayer kv;
+};
+
+static_assert(sizeof(LatentIndexKeptParams) == 40,
+              "latent index kept parameters are 40 bytes on both sides");
+
+// 候选块紧凑索引回映参数（latent_index_remap_kept）：将紧凑区间 [0, kept_stride * block) 的 top-K 索引原地还原为全局组号。
+struct LatentRemapKeptParams {
+  uint32_t rows;
+  uint32_t k;
+  uint32_t out_stride;
+  uint32_t kept_stride;
+  uint32_t block;
+};
+
+static_assert(sizeof(LatentRemapKeptParams) == 20,
+              "latent remap kept parameters are 20 bytes on both sides");

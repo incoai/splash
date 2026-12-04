@@ -516,7 +516,7 @@ void DeepSeek41Target::addSourceGroups(metal::CommandGraph &graph, const Scratch
 // layer `index`: each row's top groups of its KV source, among the
 // candidate blocks after the candidate layer, into s.selected; in pieces of
 // rows whose scores of every group fit the scratch.
-// 功能：执行单层索引器打分、候选块筛选与 top-K 压缩组选择（支持 CED 子视图行缓冲）。
+// 功能：执行单层索引器打分、候选块筛选与 top-K 压缩组选择（支持 CED 子视图行缓冲，以及后续层候选块直算 NAX 快速路径）。
 // 参数：graph 计算图；s 临时缓冲；index 层号；sequence 序列信息；begin/first/count 块与行范围；
 //      normalized/positionsAll/selectedAll/keptAll 当前行段视图；kvLayers KV 页层信息。
 // 返回值：无。
@@ -531,7 +531,13 @@ void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, 
   const uint32_t heads = d_.indexerHeads, dim = d_.indexerHeadDimension, topK = d_.indexerTopGroups;
   const uint32_t block = d_.candidateBlockGroups, keptStride = d_.candidateTopBlocks;
   const uint32_t blocks = (groups + block - 1) / block;
-  const uint32_t piece = ops::LatentIndex::pieceRows(groups, count);
+  const bool hasKept =
+      index > d_.candidateLayer && (sequence.committed + sequence.rows) / ratioOf(sourceOf(d_.candidateLayer));
+  const uint32_t keptGroups = keptStride * block;
+  const bool useKept = hasKept && groups > keptGroups && operators_.calibration().floatTile.neuralAccelerator &&
+                       heads == LATENT_INDEX_NAX_HEADS && ops::LatentIndex::keptNaxEnabled();
+  const uint32_t scoreGroups = useKept ? keptGroups : groups;
+  const uint32_t piece = ops::LatentIndex::pieceRows(scoreGroups, count);
   const float scale = 1.0F / std::sqrt(float(dim)) / std::sqrt(float(heads));
   for (uint32_t at = 0; at < count; at += piece) {
     const uint32_t m = std::min(piece, count - at), row = first + at;
@@ -546,21 +552,28 @@ void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, 
     ops::addGgufFloat(graph, rowsOf<uint16_t>(normalized, row, m, weights_.layout.hiddenSize), weightSeg,
                       s.indexWeights, m, heads, 0, ops::FloatOutput::Float32,
                       operators_.linear().ggufFloatTile(m, heads, weightSeg.formatId));
+    const metal::MetalBuffer kept = rowsOf<uint32_t>(keptAll, row, m, keptStride);
+    const metal::MetalBuffer selected = rowsOf<uint32_t>(selectedAll, row, m, topK);
+    if (useKept) {
+      ops::LatentIndex::addScoresKept(graph, s.indexRotated, s.indexWeights, {sequence.pageTable, kvLayers[source]},
+                                      positions, kept, s.indexScores, heads, groups, keptStride, block, keptGroups,
+                                      ratio, scale, m);
+      ops::LatentIndex::addSelect(graph, s.indexScores, selected, keptGroups, topK, keptGroups, topK, m);
+      ops::LatentIndex::addRemapKept(graph, selected, kept, topK, topK, keptStride, block, m);
+      continue;
+    }
     ops::LatentIndex::addScores(graph, s.indexRotated, s.indexWeights, {sequence.pageTable, kvLayers[source]},
                                 positions, s.indexScores, heads, groups, groups, ratio, scale, m,
                                 operators_.calibration().floatTile.neuralAccelerator);
-    const metal::MetalBuffer kept = rowsOf<uint32_t>(keptAll, row, m, keptStride);
     if (index == d_.candidateLayer) {
       ops::LatentIndex::addBlocks(graph, s.indexScores, positions, s.blockScores, groups, groups, block, ratio, m);
       ops::LatentIndex::addSelect(graph, s.blockScores, kept, blocks, keptStride, blocks, keptStride, m);
-    } else if (index > d_.candidateLayer &&
-               (sequence.committed + sequence.rows) / ratioOf(sourceOf(d_.candidateLayer))) {
+    } else if (hasKept) {
       // A later layer keeps to the blocks the candidate layer chose, which a
       // sequence too short for its groups left it none of.
       ops::LatentIndex::addMask(graph, s.indexScores, kept, groups, groups, block, keptStride, m);
     }
-    ops::LatentIndex::addSelect(graph, s.indexScores, rowsOf<uint32_t>(selectedAll, row, m, topK), groups, topK,
-                                groups, topK, m);
+    ops::LatentIndex::addSelect(graph, s.indexScores, selected, groups, topK, groups, topK, m);
   }
 }
 

@@ -144,6 +144,84 @@ void LatentIndex::addMask(metal::CommandGraph &graph, metal::MetalBuffer scores,
             {rows, (groups + LATENT_INDEX_THREADS - 1) / LATENT_INDEX_THREADS, 1}, {LATENT_INDEX_THREADS, 1, 1});
 }
 
+// 功能：检查是否允许候选块直算 NAX 索引器路径（默认开启，设 SPLASH_DS41_INDEX_KEPT=0 或 SPLASH_DS41_INDEX_NAX=0 可关闭）。
+// 参数：无。
+// 返回值：启用返回 true，关闭返回 false。
+bool LatentIndex::keptNaxEnabled() noexcept {
+  static const bool enabled = [] {
+    if (!latentIndexNaxEnabled()) return false;
+    const char *env = std::getenv("SPLASH_DS41_INDEX_KEPT");
+    if (!env || !env[0]) return true;
+    const std::string_view value(env);
+    return value != "0" && value != "false" && value != "off" && value != "FALSE" && value != "OFF";
+  }();
+  return enabled;
+}
+
+// 功能：向计算图追加池化键候选块直算 NAX 索引器打分派发。
+// 参数：graph 计算图；q 查询；weights 权重；keys 池化压缩键；positions 位置；kept 候选块表；scores 紧凑输出；
+//      heads/groups/keptStride/block/scoreStride/ratio/weightScale/rows 形状与参数。
+// 返回值：无。
+void LatentIndex::addScoresKept(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer weights,
+                                metal::MetalBuffer keys, metal::MetalBuffer positions, metal::MetalBuffer kept,
+                                metal::MetalBuffer scores, uint32_t heads, uint32_t groups, uint32_t keptStride,
+                                uint32_t block, uint32_t scoreStride, uint32_t ratio, float weightScale,
+                                uint32_t rows) {
+  if (!rows || heads != LATENT_INDEX_NAX_HEADS || !groups || !keptStride || !block || !scoreStride || !ratio)
+    throw std::invalid_argument("invalid latent index kept shape");
+  requireBytes(q, uint64_t{rows} * heads * LATENT_INDEX_DIM * sizeof(uint16_t), "latent index queries");
+  requireBytes(weights, uint64_t{rows} * heads * sizeof(float), "latent index weights");
+  requireBytes(keys, uint64_t{groups} * LATENT_INDEX_DIM * sizeof(uint16_t), "latent index keys");
+  requireBytes(positions, uint64_t{rows} * sizeof(uint32_t), "latent index positions");
+  requireBytes(kept, uint64_t{rows} * keptStride * sizeof(uint32_t), "latent kept blocks");
+  requireBytes(scores, uint64_t{rows} * scoreStride * sizeof(float), "latent kept scores");
+  graph.add("latent_index_scores_kept_nax",
+            {std::move(q), std::move(weights), std::move(keys), std::move(positions), std::move(kept),
+             std::move(scores)},
+            LatentIndexKeptParams{rows, heads, groups, keptStride, block, scoreStride, ratio, weightScale, {}},
+            {rows, (scoreStride + LATENT_INDEX_NAX_GROUPS - 1) / LATENT_INDEX_NAX_GROUPS, 1},
+            {LATENT_INDEX_NAX_THREADS, 1, 1});
+}
+
+// 功能：向计算图追加分页 KV 键候选块直算 NAX 索引器打分派发。
+// 参数：graph 计算图；q 查询；weights 权重；keys 分页 KV 键描述；positions 位置；kept 候选块表；scores 紧凑输出；
+//      heads/groups/keptStride/block/scoreStride/ratio/weightScale/rows 形状与参数。
+// 返回值：无。
+void LatentIndex::addScoresKept(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer weights,
+                                PagedKeys keys, metal::MetalBuffer positions, metal::MetalBuffer kept,
+                                metal::MetalBuffer scores, uint32_t heads, uint32_t groups, uint32_t keptStride,
+                                uint32_t block, uint32_t scoreStride, uint32_t ratio, float weightScale,
+                                uint32_t rows) {
+  if (!rows || heads != LATENT_INDEX_NAX_HEADS || !groups || !keptStride || !block || !scoreStride || !ratio ||
+      !keys.pageTable || !keys.kv.extent_pages)
+    throw std::invalid_argument("invalid latent index kept shape");
+  requireBytes(q, uint64_t{rows} * heads * LATENT_INDEX_DIM * sizeof(uint16_t), "latent index queries");
+  requireBytes(weights, uint64_t{rows} * heads * sizeof(float), "latent index weights");
+  requireBytes(positions, uint64_t{rows} * sizeof(uint32_t), "latent index positions");
+  requireBytes(kept, uint64_t{rows} * keptStride * sizeof(uint32_t), "latent kept blocks");
+  requireBytes(scores, uint64_t{rows} * scoreStride * sizeof(float), "latent kept scores");
+  graph.add("latent_index_scores_kept_nax_paged",
+            {std::move(q), std::move(weights), std::move(keys.pageTable), std::move(positions), std::move(kept),
+             std::move(scores)},
+            LatentIndexKeptParams{rows, heads, groups, keptStride, block, scoreStride, ratio, weightScale, keys.kv},
+            {rows, (scoreStride + LATENT_INDEX_NAX_GROUPS - 1) / LATENT_INDEX_NAX_GROUPS, 1},
+            {LATENT_INDEX_NAX_THREADS, 1, 1});
+}
+
+// 功能：向计算图追加候选块紧凑选中结果回映派发，将紧凑索引原地转换为全局压缩组号。
+// 参数：graph 计算图；selected 选中组输出 [rows][outStride]；kept 候选块表 [rows][keptStride]；
+//      k/outStride/keptStride/block/rows 形状参数。
+// 返回值：无。
+void LatentIndex::addRemapKept(metal::CommandGraph &graph, metal::MetalBuffer selected, metal::MetalBuffer kept,
+                               uint32_t k, uint32_t outStride, uint32_t keptStride, uint32_t block, uint32_t rows) {
+  if (!rows || !k || k > outStride || !keptStride || !block) throw std::invalid_argument("invalid latent remap kept");
+  requireBytes(selected, uint64_t{rows} * outStride * sizeof(uint32_t), "latent remap selected");
+  requireBytes(kept, uint64_t{rows} * keptStride * sizeof(uint32_t), "latent remap kept");
+  graph.add("latent_index_remap_kept", {std::move(selected), std::move(kept)},
+            LatentRemapKeptParams{rows, k, outStride, keptStride, block},
+            {rows, (k + LATENT_INDEX_THREADS - 1) / LATENT_INDEX_THREADS, 1}, {LATENT_INDEX_THREADS, 1, 1});
+}
+
 uint32_t LatentIndex::pieceRows(uint32_t groups, uint32_t rows) {
   if (!groups || !rows) throw std::invalid_argument("invalid latent index piece");
   return static_cast<uint32_t>(std::clamp<uint64_t>(kScoreBytes / (uint64_t{groups} * sizeof(float)), 1, rows));

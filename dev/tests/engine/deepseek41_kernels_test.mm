@@ -1436,6 +1436,62 @@ void engramHashTest() {
   check(same, "Engram hash: each token's 48 rows the reference's, from the sequence's start on");
 }
 
+// 功能：校验候选块直算 NAX 索引器 + 紧凑选优 + 回映（addScoresKept + addSelect + addRemapKept）与全量 NAX 打分 +
+//      addMask + addSelect 在含平局、因果截断及尾部 LATENT_INDEX_NONE 场景下的结果完全位级一致。
+// 参数：backend 已初始化的 Metal 后端。
+// 返回值：无（通过 check() 汇报结果）。
+void keptIndexScoresTest(MetalBackend &backend) {
+  constexpr uint32_t kRows = 6, kHeads = 32, kGroups = 2048, kBlock = 8, kKeptStride = 40, kTopK = 64, kRatio = 1;
+  constexpr uint32_t kKeptGroups = kKeptStride * kBlock;
+  std::mt19937 rng(707);
+  std::vector<uint16_t> q(size_t(kRows) * kHeads * LATENT_INDEX_DIM);
+  std::vector<float> weights(size_t(kRows) * kHeads);
+  std::vector<uint16_t> keys(size_t(kGroups) * LATENT_INDEX_DIM);
+  for (uint16_t &v : q) v = bf16(std::normal_distribution<float>(0.0f, 1.0f)(rng));
+  for (float &v : weights) v = std::uniform_real_distribution<float>(0.1f, 2.0f)(rng);
+  for (uint16_t &v : keys) v = bf16(std::normal_distribution<float>(0.0f, 1.0f)(rng));
+  // 故意复制若干组键以构造精确平局，校验平局下标打破顺序一致。
+  for (uint32_t d = 0; d < LATENT_INDEX_DIM; ++d) {
+    keys[size_t(35) * LATENT_INDEX_DIM + d] = keys[size_t(34) * LATENT_INDEX_DIM + d];
+    keys[size_t(120) * LATENT_INDEX_DIM + d] = keys[size_t(34) * LATENT_INDEX_DIM + d];
+  }
+  const std::vector<uint32_t> positions{0u, 15u, 130u, 900u, 1500u, 2047u};
+  std::vector<uint32_t> kept(size_t(kRows) * kKeptStride, LATENT_INDEX_NONE);
+  for (uint32_t r = 0; r < kRows; ++r) {
+    const uint32_t maxBlocks = (std::min(kGroups, positions[r] + 1u) + kBlock - 1u) / kBlock;
+    const uint32_t count = std::min(maxBlocks, r == 1 ? 2u : kKeptStride);
+    std::vector<uint32_t> pool(maxBlocks);
+    std::iota(pool.begin(), pool.end(), 0u);
+    std::shuffle(pool.begin(), pool.end(), rng);
+    pool.resize(count);
+    std::sort(pool.begin(), pool.end());
+    for (uint32_t i = 0; i < count; ++i) kept[size_t(r) * kKeptStride + i] = pool[i];
+  }
+  const float scale = 1.0f / std::sqrt(float(LATENT_INDEX_DIM)) / std::sqrt(float(kHeads));
+  MetalBuffer qBuf = upload(backend, q), wBuf = upload(backend, weights), kBuf = upload(backend, keys),
+              posBuf = upload(backend, positions), keptBuf = upload(backend, kept);
+  MetalBuffer refScores = scratch(backend, uint64_t{kRows} * kGroups * sizeof(float));
+  MetalBuffer refSel = scratch(backend, uint64_t{kRows} * kTopK * sizeof(uint32_t));
+  MetalBuffer keptScores = scratch(backend, uint64_t{kRows} * kKeptGroups * sizeof(float));
+  MetalBuffer keptSel = scratch(backend, uint64_t{kRows} * kTopK * sizeof(uint32_t));
+  CommandGraph refGraph;
+  ops::LatentIndex::addScores(refGraph, qBuf, wBuf, kBuf, posBuf, refScores, kHeads, kGroups, kGroups, kRatio, scale,
+                              kRows, true);
+  ops::LatentIndex::addMask(refGraph, refScores, keptBuf, kGroups, kGroups, kBlock, kKeptStride, kRows);
+  ops::LatentIndex::addSelect(refGraph, refScores, refSel, kGroups, kTopK, kGroups, kTopK, kRows);
+  run(backend, refGraph);
+  CommandGraph keptGraph;
+  ops::LatentIndex::addScoresKept(keptGraph, qBuf, wBuf, kBuf, posBuf, keptBuf, keptScores, kHeads, kGroups,
+                                  kKeptStride, kBlock, kKeptGroups, kRatio, scale, kRows);
+  ops::LatentIndex::addSelect(keptGraph, keptScores, keptSel, kKeptGroups, kTopK, kKeptGroups, kTopK, kRows);
+  ops::LatentIndex::addRemapKept(keptGraph, keptSel, keptBuf, kTopK, kTopK, kKeptStride, kBlock, kRows);
+  run(backend, keptGraph);
+  const auto gotRef = download<uint32_t>(refSel, size_t(kRows) * kTopK);
+  const auto gotKept = download<uint32_t>(keptSel, size_t(kRows) * kTopK);
+  check(gotRef == gotKept,
+        "kept-block NAX indexer + select + remap: bitwise identical top-K groups to full NAX + mask + select");
+}
+
 // 功能：穷举校验 ds4 E4M3+E8M0 264 字节 Engram 查表核函数的全部 256*256 (scale, code) 编码对，确认与 ds4_engram.c 位级一致。
 // 参数：backend 已初始化的 Metal 后端。
 // 返回值：无（通过 check() 汇报结果）。
@@ -1730,6 +1786,48 @@ void bench(MetalBackend &backend) {
       }
     }
   }
+  // 后续层（> candidateLayer）全量 NAX+Mask+Select 与候选块直算 NAX+Select+Remap 端到端对照微基准。
+  if (hasNax) {
+    constexpr uint32_t kBlock = 8, kKeptStride = 2048, kKeptGroups = kKeptStride * kBlock, kTopK = 512;
+    for (uint32_t context : {32768u, 53248u, 131072u, 262144u}) {
+      const uint32_t groups = context;
+      for (uint32_t rows : {1u, 6u, 8u, 16u, 64u, 256u}) {
+        if (uint64_t{rows} * groups * 4 > ops::LatentIndex::kScoreBytes) continue;
+        MetalBuffer q = bf16Buffer(size_t(rows) * 32 * LATENT_INDEX_DIM), weights = floatBuffer(size_t(rows) * 32, 1.0f),
+                    keys = bf16Buffer(size_t(groups) * LATENT_INDEX_DIM),
+                    scores = scratch(backend, uint64_t{rows} * groups * 4),
+                    keptScores = scratch(backend, uint64_t{rows} * kKeptGroups * 4),
+                    selected = scratch(backend, uint64_t{rows} * kTopK * 4);
+        std::vector<uint32_t> pos(rows);
+        std::vector<uint32_t> kept(size_t(rows) * kKeptStride);
+        const uint32_t blocks = groups / kBlock;
+        for (uint32_t r = 0; r < rows; ++r) {
+          pos[r] = context - rows + r;
+          // 模拟相邻 token 间约 95% 候选块重叠：每行微移起点，覆盖真实序列局部性。
+          const uint32_t strideStep = std::max(1u, blocks / kKeptStride);
+          const uint32_t shift = (r / 4u) % strideStep;
+          for (uint32_t b = 0; b < kKeptStride; ++b)
+            kept[size_t(r) * kKeptStride + b] = std::min(blocks - 1u, b * strideStep + shift);
+        }
+        MetalBuffer positions = upload(backend, pos), keptBuf = upload(backend, kept);
+        const double fullUs = microseconds(backend, [&](CommandGraph &g) {
+          ops::LatentIndex::addScores(g, q, weights, keys, positions, scores, 32, groups, groups, 1, 1.0f / 64, rows,
+                                      true);
+          ops::LatentIndex::addMask(g, scores, keptBuf, groups, groups, kBlock, kKeptStride, rows);
+          ops::LatentIndex::addSelect(g, scores, selected, groups, kTopK, groups, kTopK, rows);
+        });
+        const double keptUs = microseconds(backend, [&](CommandGraph &g) {
+          ops::LatentIndex::addScoresKept(g, q, weights, keys, positions, keptBuf, keptScores, 32, groups, kKeptStride,
+                                          kBlock, kKeptGroups, 1, 1.0f / 64, rows);
+          ops::LatentIndex::addSelect(g, keptScores, selected, kKeptGroups, kTopK, kKeptGroups, kTopK, rows);
+          ops::LatentIndex::addRemapKept(g, selected, keptBuf, kTopK, kTopK, kKeptStride, kBlock, rows);
+        });
+        std::cout << "later-layer indexer " << (context / 1024) << "K rows=" << rows
+                  << ": full_nax+mask+sel=" << fullUs << " us, kept_nax+sel+remap=" << keptUs << " us ("
+                  << (fullUs / keptUs) << "x)\n";
+      }
+    }
+  }
   // 解码短行数（1/6/8/16 行）隐注意力 640 键：标量路径 vs NAX 直接路径对照。
   if (hasNax) {
     for (uint32_t rows : {1u, 6u, 8u, 16u}) {
@@ -1807,6 +1905,7 @@ int main(int argc, const char *argv[]) {
       if (backend.capabilities().appleGpuFamily >= 10) {
         indexScoresTest(backend, 2, true);
         indexScoresTest(backend, 1, true);
+        keptIndexScoresTest(backend);
       }
       // A verify step's rows, and a prefill's, whose attention multiplies in
       // simdgroup matrices.

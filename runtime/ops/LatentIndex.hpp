@@ -64,6 +64,21 @@ struct LatentIndex final {
   // [listStride], addSelect's) names.
   static void addMask(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer kept,
                       uint32_t groups, uint32_t stride, uint32_t block, uint32_t listStride, uint32_t rows);
+  // 候选块直算 NAX 索引器打分（池化键版本）：仅对 kept 列表内候选块打分并写入紧凑 scores [rows][scoreStride]。
+  static void addScoresKept(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer weights,
+                            metal::MetalBuffer keys, metal::MetalBuffer positions, metal::MetalBuffer kept,
+                            metal::MetalBuffer scores, uint32_t heads, uint32_t groups, uint32_t keptStride,
+                            uint32_t block, uint32_t scoreStride, uint32_t ratio, float weightScale, uint32_t rows);
+  // 候选块直算 NAX 索引器打分（分页 KV 版本）：跳过全量扫描与 addMask，将后续层索引器计算量固定在 O(keptStride*block)。
+  static void addScoresKept(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer weights,
+                            PagedKeys keys, metal::MetalBuffer positions, metal::MetalBuffer kept,
+                            metal::MetalBuffer scores, uint32_t heads, uint32_t groups, uint32_t keptStride,
+                            uint32_t block, uint32_t scoreStride, uint32_t ratio, float weightScale, uint32_t rows);
+  // 将候选块紧凑空间选出的 top-K 下标原地映射回全局压缩组号。
+  static void addRemapKept(metal::CommandGraph &graph, metal::MetalBuffer selected, metal::MetalBuffer kept,
+                           uint32_t k, uint32_t outStride, uint32_t keptStride, uint32_t block, uint32_t rows);
+  // 是否启用候选块直算 NAX 索引器（默认启用，受 SPLASH_DS41_INDEX_NAX 与 SPLASH_DS41_INDEX_KEPT 控制）。
+  [[nodiscard]] static bool keptNaxEnabled() noexcept;
 
   // An indexer scores `rows` rows of `groups` groups in pieces of pieceRows
   // rows: as many as their scores of every group fit kScoreBytes, at least
