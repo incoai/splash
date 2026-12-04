@@ -442,6 +442,17 @@ void Qwen4ExpTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommit
                                        std::span(buffers.indexTables).first(lanes), buffers.indexLayerBytes});
 }
 
+void Qwen4ExpTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers buffers, uint32_t rows,
+                                  const ops::StepRows &step) const {
+  static_assert(SPLASH_TARGET_KV_BLOCK_TOKENS % BLOCK_INDEXER_BLOCK == 0);
+  QwenTarget::addStateFold(graph, buffers, rows, step);
+  const auto shape = ngramShape(geometry_);
+  const auto scratch = steps_.verifyScratch(step.rows);
+  ops::NgramEmbedding::addPageFold(graph, scratch.pleConvolution, buffers.auxiliaryIn, buffers.foldAuxiliary,
+                                   buffers.retainedRows, buffers.laneRows, shape, step.rows, rows,
+                                   geometry_.indexerPendingBytes() / sizeof(uint16_t));
+}
+
 void Qwen4ExpTarget::addPleGather(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t count) const {
   if (!weights_.streamedTable) {
     ops::Embedding::add(graph, scratch.pleIndices, weights_.pleTable, scratch.pleRows, count);

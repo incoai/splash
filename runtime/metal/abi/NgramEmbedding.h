@@ -44,6 +44,14 @@ struct NgramEmbeddingParams {
 static_assert(sizeof(NgramEmbeddingParams) == 32,
               "n-gram embedding parameters are 32 bytes on both sides");
 
+// Capturing a page boundary inside a retained verify path. The QSA
+// index has no partial block at this position.
+struct NgramPageFoldParams {
+  NgramEmbeddingParams shape;
+  uint32_t path_rows;
+  uint32_t pending_values;
+};
+
 // The table rows (the n-gram hash, model/Qwen4Steps.hpp qwen4PleRows) of each
 // of `lanes` lanes' rows of a verify step on the GPU (ngram_embedding_hash):
 // lane l's rows as the step's proposer lays them out (SplashLaneRows,
