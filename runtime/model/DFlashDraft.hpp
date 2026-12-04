@@ -341,7 +341,7 @@ struct SenderTableBuffers final {
 // The shape of a DSpine draft's last write as its loader reads it.
 [[nodiscard]] ops::ProjectionShape bridgeWriteShape(const DFlashDraftLayout &layout);
 // SenderTableBuffers' bytes for a draft of `layout` over a head of `head`'s
-// shape, which the memory plan counts (plannedDecodeBytes).
+// shape, which the draft holds as weights (plannedDraftBytes).
 [[nodiscard]] uint64_t senderTableBuildBytes(const ops::ExecutionPlans &operators, const DFlashDraftLayout &layout,
                                              const ops::ProjectionShape &head);
 [[nodiscard]] SenderTableBuffers allocateSenderTableBuffers(metal::MetalBackend &backend,

@@ -1087,7 +1087,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         stagingBytes, aneFfnBytes);
     ModelMemoryFootprint footprint{
         loaded.targetActualAllocatedBytes(),
-        loaded.draft.actualAllocatedBytes,
+        model::plannedDraftBytes(loaded, operators),
         loaded.vision.actualAllocatedBytes,
         streamed.plan && streamed.plan->spill.enabled ? spillModelMemoryPlan : modelMemoryPlan,
         stagingBytes,

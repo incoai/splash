@@ -122,6 +122,10 @@ struct LoadedModel final {
 // and returns it as memory the engine gives back with the images; null for
 // another draft.
 WeightMemory *startSenderTable(LoadedModel &model, metal::MetalBackend &backend, const ops::ExecutionPlans &operators);
+// The bytes `model`'s draft holds once it has started: its weights, and a
+// DSpine draft's sender table build buffers (20.7 MiB for Qwen3.8-27B),
+// which startSenderTable adds to them.
+[[nodiscard]] uint64_t plannedDraftBytes(const LoadedModel &model, const ops::ExecutionPlans &operators);
 
 // How a decode cycle chooses its rows (--verify-rows), never past a lane's
 // retention limit: the tokens its output budget leaves, at most a verify

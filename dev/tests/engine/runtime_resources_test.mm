@@ -2003,6 +2003,56 @@ void testTwoLaunchesGetOneFloor(const RuntimeResourcesConfig &config) {
 // A start of `resources` as the server makes one, asked for `maxContext`
 // tokens (--max-context, zero for the automatic context), whose log it keeps
 // in `log`.
+// The synthetic DSpine model under root (dspineConfig): its draft's layout,
+// and its head's bias of row c in every group of 64 columns, in
+// {-2, -1, 0, 1, 2} / 16 by c mod 5.
+model::DFlashDraftLayout dspineDraft() {
+  const PlannedModel planned = plannedModel();
+  constexpr std::array<uint32_t, 2> reads{1, 3};
+  return model::draftLayout(planned.target.hiddenSize, planned.target.vocabularySize, 2, 1024, 10'000'000.0F, reads,
+                            model::DraftKind::DSpine);
+}
+float dspineHeadBias(uint32_t c) { return float(int(c % 5) - 2) / 16.0F; }
+
+// A loadable model with a DSpine draft whose sender table and edges are not
+// zero: its head's biases (dspineHeadBias), its final norm (1) and its
+// bridge's tensors but its zero terminal projection and gate bias.
+RuntimeResourcesConfig dspineConfig(const char *metallibPath, const std::filesystem::path &root,
+                                    const std::string &name) {
+  const PlannedModel planned = plannedModel();
+  const model::DFlashDraftLayout draft = dspineDraft();
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root, name, draft);
+  const uint32_t vocabulary = planned.target.vocabularySize, hidden = draft.hiddenSize;
+  const auto bytesOf = [](uint64_t count, const auto &value) {
+    std::vector<uint8_t> data(count * 2);
+    for (uint64_t i = 0; i < count; ++i) {
+      const uint16_t bits = test::floatToBf16(value(i));
+      data[2 * i] = uint8_t(bits), data[2 * i + 1] = uint8_t(bits >> 8);
+    }
+    return data;
+  };
+  std::vector<test::SyntheticTensor> target = test::mlxTargetTensors(planned.target, [](const std::string &module) {
+    return module.ends_with(".gate") || module.ends_with("shared_expert_gate") ? std::pair{8u, 64u}
+                                                                                : std::pair{4u, 64u};
+  });
+  for (test::SyntheticTensor &tensor : target)
+    if (tensor.name == "language_model.lm_head.biases")
+      tensor.data = bytesOf(uint64_t{vocabulary} * (hidden / 64),
+                            [&](uint64_t i) { return dspineHeadBias(uint32_t(i / (hidden / 64))); });
+  test::writeSyntheticShard(root / "target" / "model.safetensors", target);
+  std::vector<test::SyntheticTensor> tensors = test::draftTensors(draft);
+  for (test::SyntheticTensor &tensor : tensors) {
+    uint64_t count = 1;
+    for (const uint64_t extent : tensor.shape) count *= extent;
+    if (tensor.name == "norm.weight") tensor.data = bytesOf(count, [](uint64_t) { return 1.0F; });
+    if (tensor.name.starts_with("selected_prefix_bridge.") && tensor.dtype == "BF16" &&
+        !tensor.name.ends_with("out.weight") && !tensor.name.ends_with("gate.bias"))
+      tensor.data = bytesOf(count, [](uint64_t i) { return float(int(i * 7 % 13) - 6) / 64.0F; });
+  }
+  test::writeSyntheticShard(root / "draft" / "model.safetensors", tensors);
+  return config;
+}
+
 std::unique_ptr<ServingRuntime> bootstrapOf(const RuntimeResourcesConfig &resources, std::string &log,
                                             uint32_t maxContext = 0) {
   RuntimeBootstrapConfig config;
@@ -2028,17 +2078,25 @@ const MemoryAccountSnapshot *accountOf(const MemoryGovernorSnapshot &memory, std
 // one request's KV lacks: the decode arena's scratch counted short of its
 // whole pages left Qwen3.8-Flash-Next's context at --max-memory 9.4G a KV
 // extent more than one request could use.
+// A DSpine draft's sender table build buffers are its draft's weights, in
+// the plan and in what the start holds, and no arena's.
 void testThePlanCountsEveryBuffer(const char *metallibPath) {
-  const test::TemporaryDirectory root("splash-plan-buffers");
-  std::string log;
-  const std::unique_ptr<ServingRuntime> bootstrap =
-      bootstrapOf(loadableConfig(metallibPath, root.path(), "plan-buffers"), log);
-  RuntimeResources &resources = bootstrap->resources();
-  const MemoryAuditResult audit = auditActualMemory(
-      resources.memoryPlan(), resources.actualMemoryReport(bootstrap->modelRuntime().actualRuntimeMemory()));
-  require(audit.valid && !audit.backendUnclassifiedBytes,
-          "the backend holds " + std::to_string(audit.backendUnclassifiedBytes) +
-              " bytes of buffers the memory plan does not count");
+  for (const bool dspine : {false, true}) {
+    const test::TemporaryDirectory root("splash-plan-buffers");
+    const RuntimeResourcesConfig config = dspine ? dspineConfig(metallibPath, root.path(), "plan-buffers-dspine")
+                                                 : loadableConfig(metallibPath, root.path(), "plan-buffers");
+    std::string log;
+    const std::unique_ptr<ServingRuntime> bootstrap = bootstrapOf(config, log);
+    RuntimeResources &resources = bootstrap->resources();
+    const ActualMemoryReport actual = resources.actualMemoryReport(bootstrap->modelRuntime().actualRuntimeMemory());
+    const MemoryAuditResult audit = auditActualMemory(resources.memoryPlan(), actual);
+    require(audit.valid && !audit.backendUnclassifiedBytes,
+            "the backend holds " + std::to_string(audit.backendUnclassifiedBytes) +
+                " bytes of buffers the memory plan does not count");
+    const EngineMemoryBreakdown &plan = resources.memoryPlan().breakdown();
+    require(actual.draftWeightsBytes == plan.draftWeightsBytes && actual.sharedDecodeBytes <= plan.sharedDecodeBytes,
+            "the draft's weights or the decode arena differ from their plan");
+  }
 }
 
 // The decode arena holds a step of four lanes of a verify block's 16 rows,
@@ -2298,44 +2356,10 @@ std::vector<ModelStepResult> prefillInPasses(model::Runtime &runtime, uint64_t i
 // a runtime refuses a DSpine model whose table no start built.
 void testDSpineStartsItsSenderTable(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-dspine-start");
-  const PlannedModel planned = plannedModel();
-  constexpr std::array<uint32_t, 2> reads{1, 3};
-  const model::DFlashDraftLayout draft =
-      model::draftLayout(planned.target.hiddenSize, planned.target.vocabularySize, 2, 1024, 10'000'000.0F, reads,
-                         model::DraftKind::DSpine);
-  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "dspine-start-test", draft);
-  const uint32_t vocabulary = planned.target.vocabularySize, rank = draft.bridgeRank, hidden = draft.hiddenSize;
-  // b(c) in {-2, -1, 0, 1, 2} / 16, by c mod 5.
-  const auto bias = [](uint32_t c) { return float(int(c % 5) - 2) / 16.0F; };
-  const auto bytesOf = [](uint64_t count, const auto &value) {
-    std::vector<uint8_t> data(count * 2);
-    for (uint64_t i = 0; i < count; ++i) {
-      const uint16_t bits = test::floatToBf16(value(i));
-      data[2 * i] = uint8_t(bits), data[2 * i + 1] = uint8_t(bits >> 8);
-    }
-    return data;
-  };
-  std::vector<test::SyntheticTensor> target = test::mlxTargetTensors(planned.target, [](const std::string &module) {
-    return module.ends_with(".gate") || module.ends_with("shared_expert_gate") ? std::pair{8u, 64u}
-                                                                                : std::pair{4u, 64u};
-  });
-  for (test::SyntheticTensor &tensor : target)
-    if (tensor.name == "language_model.lm_head.biases")
-      tensor.data = bytesOf(uint64_t{vocabulary} * (hidden / 64), [&](uint64_t i) { return bias(i / (hidden / 64)); });
-  test::writeSyntheticShard(root.path() / "target" / "model.safetensors", target);
-  std::vector<test::SyntheticTensor> tensors = test::draftTensors(draft);
-  // The bridge's tensors but its zero terminal projection and gate bias, so
-  // that senders' messages, and with them their edges, are not zero.
-  for (test::SyntheticTensor &tensor : tensors) {
-    uint64_t count = 1;
-    for (const uint64_t extent : tensor.shape) count *= extent;
-    if (tensor.name == "norm.weight") tensor.data = bytesOf(count, [](uint64_t) { return 1.0F; });
-    if (tensor.name.starts_with("selected_prefix_bridge.") && tensor.dtype == "BF16" &&
-        !tensor.name.ends_with("out.weight") && !tensor.name.ends_with("gate.bias"))
-      tensor.data = bytesOf(count, [](uint64_t i) { return float(int(i * 7 % 13) - 6) / 64.0F; });
-  }
-  test::writeSyntheticShard(root.path() / "draft" / "model.safetensors", tensors);
-
+  const RuntimeResourcesConfig config = dspineConfig(metallibPath, root.path(), "dspine-start-test");
+  const model::DFlashDraftLayout draft = dspineDraft();
+  const uint32_t vocabulary = plannedModel().target.vocabularySize, rank = draft.bridgeRank;
+  const auto bias = dspineHeadBias;
   std::unique_ptr<RuntimeResources> resources;
   static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
   const model::RuntimeContext context = resources->modelContext();
