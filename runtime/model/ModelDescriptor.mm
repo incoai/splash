@@ -777,11 +777,10 @@ void requireDSpineBridge(NSDictionary *draft, NSDictionary *flash, uint32_t laye
                 label + " selected_prefix_last_write_refine");
     requireEqual(requireString(refine, @"kind", label + " selected_prefix_last_write_refine kind"), "exact_sender",
                  "checkpoint", label + " selected_prefix_last_write_refine kind");
+    // The edges count once (weight 1), as the selector adds them; the
+    // release states it, as its reference requires.
     requireNumbers(refine, "checkpoint", label + " selected_prefix_last_write_refine",
-                   {{"version", 1}, {"head_topk", SPLASH_DRAFT_CANDIDATES}});
-    // The edges count once (weight 1), as the selector adds them.
-    if (stated(refine[@"weight"]))
-      requireNumbers(refine, "checkpoint", label + " selected_prefix_last_write_refine", {{"weight", 1}});
+                   {{"version", 1}, {"head_topk", SPLASH_DRAFT_CANDIDATES}, {"weight", 1}});
   }
   if (second) {
     requireKeys(second, [NSSet setWithArray:@[ @"mode", @"first_exact", @"head_topk" ]],

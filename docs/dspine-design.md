@@ -74,9 +74,11 @@ state with its DFlash2 draft.
   later): every score is built from bf16 rows where the reference's sampled
   table works on unrounded fp32 ones. u_c is the head's logit of the final
   norm's bf16 rows, as every draft score is. The bridge's output is rounded
-  too: the last bridge writes its output row and each sender's redone row
-  (h + W_last . m_s) as bf16, so n_o, n_s and the table term are taken from
-  rounded rows. Two candidates closer than that rounding may rank the other
+  too: the last bridge writes its raw and output rows and each sender's
+  write W_last . m_s as bf16. n_o is the norm of the bf16 output row; a
+  sender's row is not stored but summed in fp32 from bf16 inputs (raw +
+  rms . write) as n_s is taken, and the table term reads bf16 messages.
+  Two candidates closer than that rounding may rank the other
   way: 58 of 53,760 candidate pairs in `draft-bridge`, the widest flipped gap
   0.0075 of the edges' RMS, with a case of its own (1.342670 < 1.343750
   here, 1.342514 > 1.341641 in the reference).
