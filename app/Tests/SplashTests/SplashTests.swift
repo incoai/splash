@@ -234,9 +234,11 @@ struct ServeSettingsTests {
     @Test func theKVCacheMenuNamesTheFamilysOwnDefault() throws {
         let kv = try #require(LaunchOption.all.first { $0.flag == "--kv-format" })
         let hy4 = ModelFamily(kvFormat: "bf16")
-        #expect(kv.standard(for: hy4) == "16-bit" && kv.choices(for: hy4).map { $0.value } == ["int8"])
+        // The rotated formats follow either default (#924).
+        let rotated = ["rot8", "rot-k8v4", "rot-k5v4", "rot4"]
+        #expect(kv.standard(for: hy4) == "16-bit" && kv.choices(for: hy4).map { $0.value } == ["int8"] + rotated)
         for family in [ModelFamily(kvFormat: "int8"), Self.moe, .unknown] {
-            #expect(kv.standard(for: family) == "8-bit" && kv.choices(for: family).map { $0.value } == ["bf16"])
+            #expect(kv.standard(for: family) == "8-bit" && kv.choices(for: family).map { $0.value } == ["bf16"] + rotated)
         }
         #expect(kv.accepts("int8") && kv.accepts("bf16"))
         let reported = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "kv_format": "bf16"}"#.utf8))
