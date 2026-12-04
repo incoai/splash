@@ -424,12 +424,10 @@ void reportStreamedStores(const model::LoadedModel &loaded, const model::Streama
 
 // The rows the target's decode cycles verify (--verify-rows), and why: those
 // its cycles' cost line's floor passes where its experts stream
-// (model::CostLine); a model installed without a draft verifies its anchors
-// alone, whatever --verify-rows says.
+// (model::CostLine); without a draft, the anchor alone whatever --verify-rows says.
 void reportVerifyRows(const model::LoadedModel &loaded, model::VerifyRows rows, bool streamed) {
   if (!loaded.descriptor.draft.present())
-    logLine("Decode cycles select one token each: ", loaded.name(),
-            " was installed without a draft (--draft-model none).");
+    logLine("Decode cycles select one token each: ", loaded.name(), " has no draft (--draft-model none).");
   else if (rows == model::VerifyRows::All)
     logLine("Decode cycles verify every row of the draft's block (--verify-rows all).");
   else
