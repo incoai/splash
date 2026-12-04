@@ -38,7 +38,7 @@ Qwen4HyperWeights readHyper(WeightFile &file, const BlockTargetFormat &format, c
 
 // The indexer's projections are float segments (Qwen4ExpTarget.cpp
 // addIndexerProjections): a GGUF's F32 or BF16 values, an MLX checkpoint's
-// native rows.
+// native rows, a transformers checkpoint's BF16 values.
 Qwen4IndexerWeights readIndexer(WeightFile &file, const BlockTargetFormat &format, const Qwen4ExpLayout &layout) {
   const auto floatProjection = [&](uint32_t outputSize, std::string_view label) {
     ops::QuantizedSegment segment = readFloatSegment(file, label);

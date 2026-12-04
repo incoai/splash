@@ -199,19 +199,27 @@ public:
     floatRows(alpha, heads, hidden, destination + heads * rowBytes);
   }
 
-  // The MoE router [rows, columns], which the float projection runs in the
-  // format the checkpoint holds it (ops::QuantizedSegment): a quantized
-  // tensor's native rows, or its bf16 or F32 values, as a float kernel runs
-  // them (floatKernelRows).
-  void router(const std::string &module, uint64_t rows, uint64_t columns) {
-    if (const std::optional<TensorRows> source = quantized(module, rows, columns)) {
+  // Rows [first, first + rows) of an [allRows, columns] module, which the
+  // float projection runs in the format the checkpoint holds it
+  // (ops::QuantizedSegment), after their descriptor: a quantized module's
+  // native rows, or its bf16 or F32 values, as a float kernel runs them
+  // (floatKernelRows). The MoE router whole, and the Qwen4 QSA indexer's
+  // queries and key, whose rows one module index_qk_proj holds (quantized in
+  // MLX's conversions, bf16 in transformers' checkpoints).
+  void floatSegment(const std::string &module, uint64_t allRows, uint64_t first, uint64_t rows, uint64_t columns) {
+    if (std::optional<TensorRows> source = quantized(module, allRows, columns)) {
+      source->first = first;
+      source->rows = rows;
       image_.descriptor(source->type, rows, columns, {}, {rows * source->rowBytes, 0, 0}, module);
-      image_.copy(*source);
+      image_.copy(std::move(*source));
       return;
     }
-    const SourceTensor &weight = require(module + ".weight", {"BF16", "F32"}, {rows, columns});
-    const uint32_t type = weight.dtype == "BF16" ? ggml::kBF16 : ggml::kF32;
-    floatKernelRows(weight, this->rows(module, weight, type, rows, weight.bytes / rows), rows, columns, module);
+    const SourceTensor &weight = require(module + ".weight", {"BF16", "F32"}, {allRows, columns});
+    TensorRows part =
+        this->rows(module, weight, weight.dtype == "BF16" ? ggml::kBF16 : ggml::kF32, allRows, weight.bytes / allRows);
+    part.first = first;
+    part.rows = rows;
+    floatKernelRows(weight, part, rows, columns, module);
   }
 
   // The rows `part` of tensor `tensor`, F32 or BF16, of a [rows, columns]
@@ -243,19 +251,6 @@ public:
   // weights, which their mix reads as rows).
   void floatValues(const Source &module, uint64_t rows, uint64_t columns) {
     floatRows(module, rows, columns, image_.section(rows * columns * sizeof(float)));
-  }
-
-  // Rows [first, first + rows) of a quantized [allRows, columns] module as
-  // their native rows after their descriptor, which the float projection
-  // decodes in fp32 (Qwen3.8-Flash-Next's QSA indexer, which runs float
-  // segments: its queries' and key's rows, which one module index_qk_proj
-  // holds).
-  void nativeRows(const std::string &module, uint64_t allRows, uint64_t first, uint64_t rows, uint64_t columns) {
-    TensorRows source = requireQuantized(module, allRows, columns);
-    source.first = first;
-    source.rows = rows;
-    image_.descriptor(source.type, rows, columns, {}, {rows * source.rowBytes, 0, 0}, module);
-    image_.copy(std::move(source));
   }
 
   // A table of `columns` values a row stored as the quantized `modules`, each
@@ -354,7 +349,7 @@ public:
                     : sectionSmallProjection(source, section.rows, section.columns);
     case Kind::Router:
       return tensor ? sectionFloatTensor(source, section.rows, section.columns)
-                    : router(source.name, section.rows, section.columns);
+                    : floatSegment(source.name, section.rows, 0, section.rows, section.columns);
     case Kind::RoutedExperts: return sectionExperts(sources, section.rows, section.columns);
     }
   }
@@ -806,7 +801,7 @@ template <class Walk> void ffn(Walk &b, const QwenTargetDimensions &g, const std
   const std::string mlp = prefix + "mlp.";
   if (g.isMoeLayer(index)) {
     const uint64_t width = g.expertIntermediateSize, shared = uint64_t{g.sharedExpertSlices} * width;
-    b.router(mlp + "gate", g.experts, g.hiddenSize);
+    b.floatSegment(mlp + "gate", g.experts, 0, g.experts, g.hiddenSize);
     b.experts(mlp, "gate_proj", width, g.hiddenSize);
     b.experts(mlp, "up_proj", width, g.hiddenSize);
     b.experts(mlp, "down_proj", g.hiddenSize, width);
@@ -842,8 +837,8 @@ template <class Walk> void hyper(Walk &b, const QwenTargetDimensions &g, const s
 // (Qwen3.8-Flash-Next's); after the mixer its attention's learned sinks
 // (attentionSinks: Flint's self_attn.softmax_offset, one per query head,
 // widened to the F32 the GGUF's attn_sinks hold) and a full-attention layer's
-// QSA indexer (hasIndexer: its queries and key as the native rows of
-// index_qk_proj, which its float projection runs, and their norms); after the
+// QSA indexer (hasIndexer: its queries and key, rows of index_qk_proj, as
+// float segments, which its float projection runs, and their norms); after the
 // FFN, the PLE layer's projections, norms and convolution.
 template <class Walk> void layer(Walk &b, const QwenTargetDimensions &g, const std::string &p, uint32_t index) {
   const bool full = g.isFullAttentionLayer(index);
@@ -854,9 +849,9 @@ template <class Walk> void layer(Walk &b, const QwenTargetDimensions &g, const s
   if (full && g.hasIndexer()) {
     const std::string indexer = p + "self_attn.indexer.";
     const uint64_t queries = uint64_t{g.indexerHeads} * g.indexerHeadDimension;
-    b.nativeRows(indexer + "index_qk_proj", queries + g.indexerHeadDimension, 0, queries, g.hiddenSize);
-    b.nativeRows(indexer + "index_qk_proj", queries + g.indexerHeadDimension, queries, g.indexerHeadDimension,
-                 g.hiddenSize);
+    b.floatSegment(indexer + "index_qk_proj", queries + g.indexerHeadDimension, 0, queries, g.hiddenSize);
+    b.floatSegment(indexer + "index_qk_proj", queries + g.indexerHeadDimension, queries, g.indexerHeadDimension,
+                   g.hiddenSize);
     b.norm(indexer + "q_layernorm", g.indexerHeadDimension);
     b.norm(indexer + "k_layernorm", g.indexerHeadDimension);
   }
