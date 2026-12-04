@@ -178,6 +178,27 @@ widened to F32). Their unquantized tensors (GDN alpha and beta, the router,
 the shared-expert gate, the bf16 token table) load as an MLX target's do, and
 their MTP modules are not read.
 
+Qwen4-35B-A3B's checkpoints in this layout, such as
+`RadixArk/Qwen4-35B-A3B-NVFP4` (NVFP4 routed experts, everything else but
+its PLE table left bf16), keep the architecture's own modules under
+transformers' names as Qwen4's release does: the hyper-connection mixes with
+their injection weights in `block_inject_weight`, the depthwise convolutions
+(GDN and PLE) as `[channels, 1, taps]`, the same bytes as MLX's
+`[channels, taps, 1]`, and the PLE hash's buffers beside its table. The QSA
+indexer's `index_qk_proj`, which the indexer's float projection runs, loads
+as its queries' and key's bf16 rows, as a GGUF's bf16 indexer does. The PLE
+table is its 128 `split_ngram_parts` shards back to back
+(`ngram_embedding.shard_<s>`, which mlx-vlm names `shards.<s>`), and
+RadixArk's quantizes it as one FP8 layer: E4M3 values under one
+`ngram_embedding.weight_scale` (0.005126953125). Its rows of 128 values are
+no whole 256-value FP8 block, so the table loads as the bf16 rows of `g *
+e4m3` (in BF16's form of 64-element blocks), the values the gather of FP8 rows
+would round them to, built from the checkpoint's bytes as they load or
+stream: 41.0 GB of rows for its 20.5 GB of FP8, which `splash serve` streams
+from the SSD by default ([PLE table streaming](server.md#ple-table-streaming)).
+A table of quantized modules, whose rows the gather reads as stored, takes a
+`weight_scale` of 1 alone.
+
 ## Compressed-tensors targets
 
 llm-compressor's checkpoints (`quantization_config` with `quant_method`
@@ -540,10 +561,12 @@ experts whose values are exactly MXFP8's load as MXFP8, lossless at half the
 bytes ([GGUF targets](#gguf-targets)), a stack of them or each expert's
 module of its own alike, and every other tensor loads as it always does:
 norms, Flint's sinks, the token and PLE tables and GDN alpha and beta keep
-their stored values (widened to F32 where the kernels read F32). The tensors
+their stored values (widened to F32 where the kernels read F32; an FP8 PLE
+table its scaled values in bf16, [Model Optimizer
+targets](#model-optimizer-targets)). The tensors
 the float kernels read stay as stored under either mode too: routers, the
 shared-expert gate, Inkling 2's message gates and sink and tap projections,
-and Qwen3.8-Flash-Next's QSA indexer projections; under either, an F32
+and the Qwen4 families' QSA indexer projections; under either, an F32
 router, message gate, sink, tap or indexer projection, or GDN alpha and beta,
 whose every value is a BF16 value loads as BF16, the same values in half the
 bytes ([GGUF targets](#gguf-targets)). Routers and the indexer
