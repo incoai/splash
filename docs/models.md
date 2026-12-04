@@ -66,8 +66,9 @@ the shared attention, in the two variants its layout states, a full layer's
 and a sliding layer's (a layout's `relativeAttention`, none for a family of
 the shared attention): its target plans them, the start warms their kernels
 and the kernel tests take them from it, and the tests' shared-attention
-shapes leave it out. It is served up to Splash's serving ceiling,
-1,010,000 tokens, below its own window of 1,048,576. It loads from a GGUF or
+shapes leave it out. It is served up to 1,010,000 tokens, below its own
+window of 1,048,576, which is Splash's serving ceiling, the native window
+Qwen4-35B-A3B serves whole. It loads from a GGUF or
 from its release's checkpoint or an MLX conversion of it ([Inkling 2's
 checkpoints](#inkling-2s-checkpoints)); its configuration, under
 `text_config`, is held to its values key by key (its weight layers, its own

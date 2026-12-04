@@ -90,7 +90,9 @@ from its release, `thinkingmachines/Inkling-2-Mini`. Pass
 affine 2–8-bit, including mixed precision, mxfp4, mxfp8 or nvfp4. NVIDIA's and
 unsloth's NVFP4 checkpoints and NVFP4 GGUFs also load. Smaller Qwen3.8-27B,
 Qwen3.6-35B-A3B and Inkling-2-Mini variants run on
-[24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs).
+[24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs), and so does
+Qwen4-35B-A3B UD-Q4_K_M, with its routed experts and PLE table streamed from
+the SSD, more slowly than on a Mac of 36 GB or more.
 [27B variants](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) ·
 [35B variants](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) ·
 [Ornith-1.5-122B variants](https://huggingface.co/unsloth/Ornith-1.5-122B-GGUF/tree/main) ·

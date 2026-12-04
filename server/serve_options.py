@@ -611,8 +611,9 @@ SERVE_OPTIONS = (
             metavar="SIZE",
             help="RAM row cache of the PLE n-gram table of a model that has one "
             "(Qwen3.8-Flash-Next, Qwen4-35B-A3B), e.g. 2G, which streams the "
-            "rest from the SSD; off loads the "
-            "whole table, tens of GB (default: auto, a cache of at most the "
+            "rest from the SSD; off loads the whole table, 28.8 GB of "
+            "Flash-Next's IQ4_NL GGUF, 11.5 GB of Qwen4-35B-A3B's "
+            "(default: auto, a cache of at most the "
             "rows of a 128K-token prompt, less where memory is short)",
         ),
         engine=EngineArgument("--ple-memory"),

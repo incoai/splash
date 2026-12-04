@@ -324,8 +324,9 @@ QWEN = ChatFormat(
     reasoning_switch=True,
     calls_end_reasoning=True,
     message_boundary="<|im_end|>",
-    # A tool result is a user turn.
-    turn_openings=("<|im_start|>user", "<|im_start|>assistant"),
+    # Qwen3.x's templates render a tool result in a user turn, Qwen4's in a
+    # turn of its own.
+    turn_openings=("<|im_start|>user", "<|im_start|>assistant", "<|im_start|>tool"),
     image_pad="<|image_pad|>",
 )
 # Flint's: <|end_of_text|> and the role tokens <|user|>, <|observation|> and

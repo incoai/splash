@@ -204,7 +204,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--kv-format` | `int8` | Target KV storage: `int8` or `bf16`. See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | Recurrent state storage: `fp32` or `bf16`. See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
-| `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
+| `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor; auto takes the memory the history staging already sets aside. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights and the cache. See [weight loading](internals.md#weight-loading). |
@@ -1305,7 +1305,9 @@ or why long requests keep their KV in memory.
 ## Model storage
 
 Allow space for the target and BF16 draft downloads: up to about 21 GB for the
-Qwen3.8-27B 4-bit examples and 24 GB for Qwen3.6-35B-A3B. Other variants have
+Qwen3.8-27B 4-bit examples, 24 GB for Qwen3.6-35B-A3B, and 37 GB for
+`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`, the desktop app's recommended model,
+its 11.5 GB PLE table, vision projector and draft included. Other variants have
 different sizes. Downloads use the Hugging Face cache, and `brew upgrade splash`
 keeps the installed models. Splash keeps no other copy of the weights on disk.
 Agents keep their sessions in their own homes
@@ -1418,8 +1420,11 @@ environment. Unset, the model's template default is unchanged. An effort, the
 default or a request's own, reaches the template as `enable_thinking`, false
 for `none`, and as `reasoning_effort`, not as a token budget, so a template that
 switches reasoning by either follows it. A template that rejects an effort
-renders an alias: `xhigh` for `high` and `max`, `low` for `minimal`; one that
-rejects `none` renders by `enable_thinking` alone while thinking is off. A
+renders an alias: `high` for `medium`, `xhigh` for `high` and `max`, `low` for
+`minimal`; one that rejects `none` renders by `enable_thinking` alone while
+thinking is off. Qwen4's templates take `xhigh`, `high`, `low` and `off` alone,
+so on Qwen4 `medium` renders as `high`, `max` as `xhigh`, `minimal` as `low`
+and `none` as `off`. A
 template that cannot give the thinking a request asks for, one that always or
 never thinks, renders as it can, and the request reasons as its prompt does. A
 template that refuses a request's messages returns 400 with its reason.
@@ -1473,11 +1478,11 @@ its template tells it.
 template, rendered as at startup: `thinks`, whether a request without an effort
 reasons; `efforts`, the efforts besides `none` that the template renders, and
 differently, each named by the one of those rendering alike that no alias
-stands in for (`low`, `medium` and `xhigh` for Qwen3.8; none for Qwen3.6, whose
-template switches reasoning on and off alike at every effort); and `default`,
-the one of them a request without an effort renders like,
-`--default-reasoning-effort` in place of the template's (`xhigh` for `high` on
-Qwen3.8). Where a request's effort decides nothing, `thinks` is `null` and
+stands in for (`low`, `medium` and `xhigh` for Qwen3.8; `low`, `high` and
+`xhigh` for Qwen4; none for Qwen3.6, whose template switches reasoning on and
+off alike at every effort); and `default`, the one of them a request without
+an effort renders like, `--default-reasoning-effort` in place of the
+template's (`xhigh` for `high` on Qwen3.8; `high` on Qwen4). Where a request's effort decides nothing, `thinks` is `null` and
 `efforts` empty, so that a client offers none: for Flint, whose model decides,
 and under `--reasoning-effort`, where the server does, and `/status` names its
 effort as `reasoning_effort`.
