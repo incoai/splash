@@ -200,6 +200,21 @@ void requireStatedBooleans(NSDictionary *object, std::string_view where,
       requireBooleans(object, where, {{key, expected}});
 }
 
+// The numbers object states at keys, where it states them (stated): each
+// value's F32 rounding the one expected (a family's float values, as a
+// config writes their decimals).
+void requireStatedFloats(NSDictionary *object, std::string_view source, std::string_view where,
+                         std::initializer_list<std::pair<const char *, float>> fields) {
+  for (const auto &[key, expected] : fields) {
+    if (!stated(object, @(key))) continue;
+    const std::string label = std::string(where) + " " + key;
+    NSNumber *number = requireNumber(object[@(key)], label);
+    if (static_cast<float>(number.doubleValue) != expected)
+      throw std::invalid_argument(label + " mismatch: " + std::string(source) + " " + number.description.UTF8String +
+                                  ", runtime " + @(expected).description.UTF8String);
+  }
+}
+
 // Each of `layers` layers' type in a layer_types array, the one
 // `expected(layer)` names, asked in layer order.
 template <class Expected>
@@ -329,7 +344,7 @@ std::optional<SizeDifference> sizeDifference(NSDictionary *text, const Inkling2L
 // holds the rest of what the kernels compute; a GGUF's is what the installer
 // derived from the GGUF's metadata, which the GGUF planner checks
 // (gguf::planImages).
-void validateTextConfig(NSDictionary *, NSDictionary *text, const QwenHybridLayout &target, TargetSource source,
+void validateTextConfig(NSDictionary *text, const QwenHybridLayout &target, TargetSource source,
                         bool statesAttentionGate = true) {
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
@@ -402,8 +417,8 @@ void requireWholes(NSArray *values, std::span<const uint32_t> expected, std::str
 // its blocks select), its PLE n-gram embedding (n-grams, heads, convolution,
 // width, its layer by its 1-based id), and the end-of-sequence token its
 // hash reads (Qwen4ExpLayout::pleEosToken).
-void validateTextConfig(NSDictionary *config, NSDictionary *text, const Qwen4ExpLayout &target, TargetSource source) {
-  validateTextConfig(config, text, static_cast<const QwenHybridLayout &>(target), source, false);
+void validateTextConfig(NSDictionary *text, const Qwen4ExpLayout &target, TargetSource source) {
+  validateTextConfig(text, static_cast<const QwenHybridLayout &>(target), source, false);
   if (source != TargetSource::Safetensors) return;
   requireNumbers(text, sourceName(source), "text config",
                  {{"hc_count", target.hyperConnections},
@@ -444,7 +459,7 @@ std::vector<uint32_t> layersOf(uint64_t mask, uint32_t layers) {
 // holds them; where a config states them too (the release's config.json
 // does), its learned sinks, RoPE base, RMS epsilon, activation, bias-free
 // attention and untied head.
-void validateTextConfig(NSDictionary *, NSDictionary *text, const FlintLayout &target, TargetSource source) {
+void validateTextConfig(NSDictionary *text, const FlintLayout &target, TargetSource source) {
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
   requireNumbers(text, name, "text config",
@@ -491,7 +506,7 @@ void validateTextConfig(NSDictionary *, NSDictionary *text, const FlintLayout &t
 // residual, softcaps, router bias and scale, shared experts (none), stop
 // token, RMS epsilon and bias-free attention; its clip and log-scaling alpha
 // are held as the layout's F32 values, the nearest F32 of the config's.
-void validateTextConfig(NSDictionary *, NSDictionary *text, const Inkling2LoopLayout &target, TargetSource source) {
+void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, TargetSource source) {
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
   requireNumbers(text, name, "text config",
@@ -544,21 +559,6 @@ void validateTextConfig(NSDictionary *, NSDictionary *text, const Inkling2LoopLa
     if (text[@(key)]) requireBooleans(text, "text config", {{key, expected}});
 }
 
-// The numbers of `fields` an object holds, each the value's F32 rounding
-// (a family's float values, as a config writes their decimals); a key it
-// leaves out is not checked.
-void requireStatedFloats(NSDictionary *object, std::string_view source, std::string_view where,
-                         std::initializer_list<std::pair<const char *, float>> fields) {
-  for (const auto &[key, expected] : fields) {
-    if (!object[@(key)]) continue;
-    const std::string label = std::string(where) + " " + key;
-    NSNumber *number = requireNumber(object[@(key)], label);
-    if (static_cast<float>(number.doubleValue) != expected)
-      throw std::invalid_argument(label + " mismatch: " + std::string(source) + " " + number.description.UTF8String +
-                                  ", runtime " + @(expected).description.UTF8String);
-  }
-}
-
 // Muse Glimmer's text configuration, under text_config of config: the sizes
 // every family's holds (sizeDifference), its FFN width, its window, the
 // layers that slide (layer_types) and its stop tokens, which a config the
@@ -579,7 +579,7 @@ void validateTextConfig(NSDictionary *config, NSDictionary *text, const MuseGlim
   requireLayerTypes(requireArray(text, @"layer_types", "text config layer_types"), target, name,
                     "text config layer_types");
   const std::span<const uint32_t> stops = target.stopTokens.tokens();
-  if ([text[@"eos_token_id"] isKindOfClass:[NSArray class]] || !text[@"eos_token_id"]) {
+  if ([text[@"eos_token_id"] isKindOfClass:[NSArray class]] || !stated(text, @"eos_token_id")) {
     requireWholes(requireArray(text, @"eos_token_id", "text config eos_token_id"), stops, name,
                   "text config eos_token_id");
   } else {
@@ -600,11 +600,11 @@ void validateTextConfig(NSDictionary *config, NSDictionary *text, const MuseGlim
   if (NSDictionary *rope = release ? requireObject(text, @"rope_parameters", "text config rope_parameters")
                                    : text[@"rope_parameters"]) {
     requireStatedFloats(rope, name, "text config rope_parameters", {{"rope_theta", target.rotaryTheta}});
-    if (rope[@"rope_type"])
+    if (stated(rope, @"rope_type"))
       requireEqual(requireString(rope, @"rope_type", "text config rope_parameters rope_type"), "default", name,
                    "text config rope_parameters rope_type");
   }
-  if (release || text[@"layer_rope_theta"]) {
+  if (release || stated(text, @"layer_rope_theta")) {
     NSArray *thetas = requireArray(text, @"layer_rope_theta", "text config layer_rope_theta");
     if (thetas.count != target.layers)
       throw std::invalid_argument("text config layer_rope_theta count mismatch: " + std::string(name) + " " +
@@ -620,13 +620,13 @@ void validateTextConfig(NSDictionary *config, NSDictionary *text, const MuseGlim
   }
   bool activation = false;
   for (NSString *key in @[ @"hidden_act", @"hidden_activation" ])
-    if (text[key]) {
+    if (stated(text, key)) {
       requireEqual(requireString(text, key, "text config activation"), "silu", name, "text config activation");
       activation = true;
     }
   if (release && !activation) throw std::invalid_argument("text config hidden_activation must be a string");
   for (const char *key : {"attention_bias", "tie_word_embeddings"})
-    if (release || text[@(key)]) requireBooleans(text, "text config", {{key, false}});
+    if (release || stated(text, @(key))) requireBooleans(text, "text config", {{key, false}});
 }
 
 // The mask token a DFlash2 draft of a family whose drafts choose theirs
@@ -1158,7 +1158,10 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   std::visit([&](auto &layout) {
     // Muse Glimmer's check reads the config's stop tokens beside its text
     // config's.
-    validateTextConfig(config, text, layout, targetSource);
+    if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, MuseGlimmerLayout>)
+      validateTextConfig(config, text, layout, targetSource);
+    else
+      validateTextConfig(text, layout, targetSource);
     if (targetSource == TargetSource::Safetensors) requireQuantization(config);
     if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe)
       layout.experts = ggufRoutedExperts(text, layout);

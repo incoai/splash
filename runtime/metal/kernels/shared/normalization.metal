@@ -7,7 +7,7 @@
 // target's and the draft's, float for a GGUF's F32 norms (the _f32 entry
 // points). Both widen to fp32 exactly, so W changes only the loads. The
 // register and table norms take their epsilon with their width
-// (NormEpsilonParams): SPLASH_RMS_EPSILON, or a family's stated one, as Muse
+// (LayerNormParams): SPLASH_RMS_EPSILON, or a family's stated one, as Muse
 // Glimmer's 1e-5.
 //
 // Wide decode norms hold their row in registers, kNormChunk columns at a time:
@@ -96,7 +96,7 @@ inline void norm_rms_row(device const bfloat *input, device const W *weight,
 #define NORM_RMS(Name, W) \
   kernel void Name(device const bfloat *input [[buffer(0)]], \
       device const W *weight [[buffer(1)]], device bfloat *output [[buffer(2)]], \
-      constant NormEpsilonParams &params [[buffer(3)]], uint row [[threadgroup_position_in_grid]], \
+      constant LayerNormParams &params [[buffer(3)]], uint row [[threadgroup_position_in_grid]], \
       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
       uint sg [[simdgroup_index_in_threadgroup]]) { \
     threadgroup float reductions[8]; \
@@ -286,7 +286,7 @@ inline void norm_rms_table(device const bfloat *input, device const W *weight,
   kernel void Name(device const bfloat *input [[buffer(0)]], \
       device const W *weight [[buffer(1)]], device bfloat *output [[buffer(2)]], \
       device bfloat *table [[buffer(3)]], device float *sums [[buffer(4)]], \
-      constant NormEpsilonParams &params [[buffer(5)]], uint row [[threadgroup_position_in_grid]], \
+      constant LayerNormParams &params [[buffer(5)]], uint row [[threadgroup_position_in_grid]], \
       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
       uint sg [[simdgroup_index_in_threadgroup]]) { \
     threadgroup float reductions[8]; \

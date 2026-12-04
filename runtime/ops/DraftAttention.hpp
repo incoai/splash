@@ -26,6 +26,11 @@ struct DraftAttentionShape final {
   // SPLASH_RMS_EPSILON, or its family's stated one.
   float normEpsilon = 0.0F;
 
+  // The epsilon its kernels take (as NormWeights::runEpsilon).
+  [[nodiscard]] constexpr float runEpsilon() const noexcept {
+    return normEpsilon != 0.0F ? normEpsilon : float(SPLASH_RMS_EPSILON);
+  }
+
   bool operator==(const DraftAttentionShape &) const = default;
 };
 

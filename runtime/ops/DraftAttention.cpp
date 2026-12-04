@@ -4,7 +4,6 @@
 #include "metal/abi/RoPE.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/LaneBindings.hpp"
-#include "ops/Normalization.hpp"
 
 #include <algorithm>
 #include <array>
@@ -197,13 +196,12 @@ void DraftAttention::addPrepare(metal::CommandGraph &graph,
   const uint64_t ropeBytes = (uint64_t{lanes - 1} * kRopeRows + kRows) * SPLASH_DRAFT_ROPE_PAIRS * 4;
   requireBytes(buffers.ropeCos, ropeBytes, "draft RoPE cosine");
   requireBytes(buffers.ropeSin, ropeBytes, "draft RoPE sine");
-  const NormWeights norm{buffers.keyNorm, false, shape.normEpsilon};
   graph.add(kernelName("draft_attention_qkv", shape),
             {std::move(buffers.qkv), std::move(buffers.groupedQueries),
              std::move(buffers.queryNorm), std::move(buffers.keyNorm),
              std::move(buffers.ropeCos), std::move(buffers.ropeSin),
              std::move(buffers.queryKeys), std::move(buffers.queryValues)},
-            norm.runEpsilon(), {groups, lanes, 1});
+            shape.runEpsilon(), {groups, lanes, 1});
 }
 
 void DraftAttention::addDecode(
@@ -254,7 +252,7 @@ void DraftAttention::addContextPrefill(
   requireContextInputs(contextKv, keyNorm, ropeCos, ropeSin, tokens, tokens, shape);
   requireBytes(keys, ringBytes(shape), "draft key ring");
   requireBytes(values, ringBytes(shape), "draft value ring");
-  const DraftContextParams params{tokens, startPosition, NormWeights{keyNorm, false, shape.normEpsilon}.runEpsilon()};
+  const DraftContextParams params{tokens, startPosition, shape.runEpsilon()};
   graph.add(kernelName("prefill_draft_context_kv", shape, true),
             {std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
              std::move(ropeSin), std::move(keys), std::move(values)},
@@ -290,7 +288,7 @@ void DraftAttention::addContextCommit(
   DraftContextBatchParams params{};
   std::copy(startPositions.begin(), startPositions.end(),
             std::begin(params.start_position));
-  params.epsilon = NormWeights{keyNorm, false, shape.normEpsilon}.runEpsilon();
+  params.epsilon = shape.runEpsilon();
   metal::BufferList bindings{
       std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
       std::move(ropeSin)};

@@ -101,7 +101,7 @@ struct DraftContextParams {
 };
 
 static_assert(sizeof(DraftContextParams) == 12,
-              "Draft context prefill parameters are 8 bytes on both sides");
+              "Draft context prefill parameters are 12 bytes on both sides");
 
 // The context commit of each lane's retained rows (the mask acceptance
 // writes, AcceptBatchParams) of its lane rows (SplashLaneRows): the context

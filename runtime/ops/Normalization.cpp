@@ -57,7 +57,7 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph,
     requireTableScratch(scratch, layout, width, rows);
     graph.add(normKernel(std::string("norm_rms") + tableSuffix(layout) + "_decode", weight, width, true),
               {input, weight.buffer, output, scratch.input, scratch.sums},
-              NormEpsilonParams{width, weight.runEpsilon()}, {rows, 1, 1});
+              LayerNormParams{width, weight.runEpsilon()}, {rows, 1, 1});
     return {std::move(output), layout};
   }
   // The staged norm runs at SPLASH_RMS_EPSILON alone.
@@ -66,13 +66,13 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph,
               width, {rows, 1, 1}, {SPLASH_STAGED_NORM_THREADS, 1, 1});
   else
     graph.add(normKernel("norm_rms", weight, width, true), {std::move(input), weight.buffer, output},
-              NormEpsilonParams{width, weight.runEpsilon()}, {rows, 1, 1});
+              LayerNormParams{width, weight.runEpsilon()}, {rows, 1, 1});
   return {};
 }
 
 namespace {
 
-NormEpsilonParams epsilonParams(uint32_t width, float epsilon) {
+LayerNormParams epsilonParams(uint32_t width, float epsilon) {
   if (!width || !(epsilon >= 0.0F)) throw std::invalid_argument("an epsilon norm needs a width and an epsilon");
   return {width, epsilon};
 }

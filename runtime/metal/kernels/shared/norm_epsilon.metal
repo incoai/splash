@@ -2,7 +2,7 @@
 #include "metal/abi/Normalization.h"
 #include "metal/kernels/common/rms_inverse.h"
 
-// RMS norms of an epsilon of their own (NormEpsilonParams), for Muse
+// RMS norms of an epsilon of their own (LayerNormParams), for Muse
 // Glimmer's (model/MuseGlimmer.hpp): its post norms, whose output adds to the
 // rows before the mixer or the FFN (norm_rms_add), and the norm without
 // weight its token rows take (norm_rms_unweighted). One group of
@@ -15,7 +15,7 @@
 template <class W>
 inline void norm_rms_add_row(device const bfloat *input, device const W *weight,
                              device const bfloat *residual, device bfloat *output,
-                             NormEpsilonParams params, uint row, uint tid, uint lane, uint sg,
+                             LayerNormParams params, uint row, uint tid, uint lane, uint sg,
                              threadgroup float *reductions) {
 #pragma clang fp reassociate(off)
   const ulong base = ulong(row) * params.width;
@@ -29,7 +29,7 @@ inline void norm_rms_add_row(device const bfloat *input, device const W *weight,
 #define NORM_RMS_ADD(Name, W) \
   kernel void Name(device const bfloat *input [[buffer(0)]], \
       device const W *weight [[buffer(1)]], device const bfloat *residual [[buffer(2)]], \
-      device bfloat *output [[buffer(3)]], constant NormEpsilonParams &params [[buffer(4)]], \
+      device bfloat *output [[buffer(3)]], constant LayerNormParams &params [[buffer(4)]], \
       uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
     threadgroup float reductions[SPLASH_NORM_THREADS / 32]; \
@@ -42,7 +42,7 @@ NORM_RMS_ADD(norm_rms_add_f32, float)
 // output = rms(input), without weight.
 kernel void norm_rms_unweighted(device const bfloat *input [[buffer(0)]],
                                 device bfloat *output [[buffer(1)]],
-                                constant NormEpsilonParams &params [[buffer(2)]],
+                                constant LayerNormParams &params [[buffer(2)]],
                                 uint row [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]],
