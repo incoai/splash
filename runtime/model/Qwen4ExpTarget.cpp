@@ -447,6 +447,9 @@ void Qwen4ExpTarget::addPleGather(metal::CommandGraph &graph, const Qwen4Scratch
     ops::Embedding::add(graph, scratch.pleIndices, weights_.pleTable, scratch.pleRows, count);
     return;
   }
+  // A decode step's stage, whose beside dispatches end here
+  // (Qwen4Steps::addVerifyInput).
+  graph.joinHost();
   // At most `count` distinct rows, each slot below it: the gather of the
   // table's rows with the staging as a table of `count` rows, so a row's
   // values are computed exactly as from the table.

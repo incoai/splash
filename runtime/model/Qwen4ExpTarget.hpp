@@ -40,8 +40,8 @@ public:
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
                     metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
   // The GPU hashes the verify rows' PLE rows, and when the table streams a
-  // host step of the command stages them, between the hash and the verify
-  // that gathers them.
+  // host step of the command stages them, after the hash and beside the
+  // verify's work up to the gather that reads them.
   void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const override;
   // Each lane's PLE history and QSA pending keys after its accepted path, and
   // in every attention layer the blocks the path completes into the lane's

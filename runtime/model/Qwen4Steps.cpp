@@ -391,11 +391,15 @@ void Qwen4Steps::addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInpu
                                params, input.step, heads);
   // A verify step stages a few rows per lane, most of them already in the
   // cache, so its host step is short and keeps the GPU awake
-  // (metal::HostStepGpu::Awake).
+  // (metal::HostStepGpu::Awake). The work after it that reads no staged row
+  // runs beside it, up to their gather (Qwen4ExpTarget::addPleGather): the
+  // step's RoPE tables and embedding, the streams' start and the layers
+  // before the PLE layer, about 0.55 ms of a 16-row stage's 0.9 ms on a
+  // 16-core M5 Pro, which the GPU spun through.
   if (weights_.streamedTable)
-    graph.host([store = weights_.streamedTable, rowBytes = pleRowBytes_, scratch,
-                count = rows * heads] { stage(*store, rowBytes, scratch, count, false); },
-               {}, metal::HostStepGpu::Awake);
+    graph.hostBeside([store = weights_.streamedTable, rowBytes = pleRowBytes_, scratch,
+                      count = rows * heads] { stage(*store, rowBytes, scratch, count, false); },
+                     metal::HostStepGpu::Awake, {scratch.pleSlots, scratch.pleStaging});
 }
 
 std::vector<uint32_t> Qwen4Steps::verifyPleRows(const ops::LaneRows &rows) const {
