@@ -49,6 +49,12 @@ public:
   // The draft's plans of a decode step's rows (its context projections over the
   // step's rows, DFlashDraft::addContextCommit): draftLinear's in a decode step.
   [[nodiscard]] const Linear &draftDecodeLinear() const noexcept { return draftDecodeLinear_; }
+  // A score request's prefill chunk's plans (POST /v1/score): split-free in
+  // bf16 activations (Linear::splitFree), so its logits do not depend on the
+  // rows that share its ragged prefill or where the prefix cache resumes it.
+  // Its plans bind the chunk's prefill buffers, which hold the prefill
+  // budget's rows, and no split partials or table.
+  [[nodiscard]] const Linear &scoreLinear() const noexcept { return scoreLinear_; }
   [[nodiscard]] const KernelCalibration &calibration() const noexcept { return linear_.calibration(); }
   // What the target's plans round to int8 activations, as the start's
   // precision line names it: `bf16` with int8 activations off; else `auto`
@@ -102,10 +108,11 @@ public:
                                                        DecodeRowKernels kernels = {}, uint32_t lanes = 1) const;
 
   // The attention of a command's sequences (PagedAttention::plan) whose
-  // dispatches fit `capacity`, the workspace bound to it.
+  // dispatches fit `capacity`, the workspace bound to it; `splitFree`, a
+  // score request's chunk's, with one history split a sequence.
   [[nodiscard]] AttentionPlan attention(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                         kv::Layout layout, AttentionWorkspace capacity,
-                                        AttentionVariant variant = {}) const;
+                                        AttentionVariant variant = {}, bool splitFree = false) const;
   [[nodiscard]] DraftAttentionPlan draftAttention(
       DraftAttentionShape shape, uint32_t lanes) const;
   // The shards of each proposal row's top-16 in a draft step of `lanes`
@@ -113,8 +120,10 @@ public:
   [[nodiscard]] uint32_t draftSelectorShards(uint32_t lanes) const;
   // The plan of `rows` rows of `step`'s work through a MoE target's blocks,
   // whose routers are in `routerFormat` (moeRouterFormat).
+  // `splitFree`, a score request's chunk's: staged expert tiles and no int8
+  // passes (MoeConfig::stagedTiles), as its projections take no int8 tile.
   [[nodiscard]] MoePlan moe(MoeShape shape, uint32_t routerFormat, uint32_t rows,
-                            StepKind step) const;
+                            StepKind step, bool splitFree = false) const;
 
   // The attention workspace that holds any one sequence's partials, a
   // prompt chunk's; and a decode lane's, the most split slots a lane of up to
@@ -142,6 +151,7 @@ private:
   Linear decodeLinear_;
   Linear draftLinear_;
   Linear draftDecodeLinear_;
+  Linear scoreLinear_;
 };
 
 } // namespace splash::ops

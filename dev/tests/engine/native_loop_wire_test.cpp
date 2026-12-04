@@ -945,9 +945,9 @@ void testScoreRequestCompletesAfterFullPrompt() {
       require(done->completionTokens == 0, "score done emitted completion");
       require(done->decodeMicros == 0, "score done reported decode time");
       require(done->promptTokens == 3000, "score done prompt count mismatch");
-      require(done->optionLogits.size() == 3, "score done logit count mismatch");
-      require(done->optionLogits[0] == 0.5f && done->optionLogits[1] == 1.5f &&
-                  done->optionLogits[2] == 2.5f,
+      require(done->score.optionLogits.size() == 3, "score done logit count mismatch");
+      require(done->score.optionLogits[0] == 0.5f && done->score.optionLogits[1] == 1.5f &&
+                  done->score.optionLogits[2] == 2.5f,
               "score done logits are not in request order");
       require(done->reason == EngineFinishReason::Stop,
               "score done reason is not stop");
@@ -980,7 +980,7 @@ void testCancelledScoreReturnsEmptyLogits() {
       ++doneCount;
       require(done->reason == EngineFinishReason::Cancelled,
               "cancelled score did not report Cancelled");
-      require(done->optionLogits.empty(),
+      require(done->score.optionLogits.empty(),
               "cancelled score returned logits");
       require(done->completionTokens == 0, "cancelled score emitted tokens");
     }

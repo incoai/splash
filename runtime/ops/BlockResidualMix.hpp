@@ -69,9 +69,12 @@ struct BlockResidualMix final {
   // Whether a call of `rows` rows runs the _rows kernels, a threadgroup a
   // row, past BLOCK_RESIDUAL_MIX_QUERY_ROWS rows; else a threadgroup a row
   // and query (ExecutionPlans::decodeRowClasses splits a target's decode
-  // classes there).
-  [[nodiscard]] static constexpr bool rowKernels(uint32_t rows) noexcept {
-    return rows > BLOCK_RESIDUAL_MIX_QUERY_ROWS;
+  // classes there). A `splitFree` call (a score request's chunk) runs them at
+  // any rows, so a row's bits do not depend on how many rows its command
+  // holds: Inkling-2-Mini's cached tail of 11-121 rows against its cold
+  // 2,048-row chunk moved a label's logprob by up to 0.44, with the gates'.
+  [[nodiscard]] static constexpr bool rowKernels(uint32_t rows, bool splitFree = false) noexcept {
+    return splitFree || rows > BLOCK_RESIDUAL_MIX_QUERY_ROWS;
   }
   // Whether a mix of `rows` rows may run its current rows' convolution itself
   // (BlockResidualStates::convolution): where a threadgroup mixes a row and
@@ -92,7 +95,8 @@ struct BlockResidualMix final {
   // current rows) of `rows` rows into its output, in one dispatch: mixes that
   // read nothing another writes (a gated application's messages and its
   // mixer's inputs) run side by side.
-  static void addMix(metal::CommandGraph &graph, std::span<const BlockResidualMixInput> mixes, uint32_t rows);
+  static void addMix(metal::CommandGraph &graph, std::span<const BlockResidualMixInput> mixes, uint32_t rows,
+                     bool splitFree = false);
   // Each query's output through its own weighted RMS norm (F32, as a GGUF
   // stores norms) into its own bf16 rows [rows][hidden], one norm and output
   // a query (at most BLOCK_RESIDUAL_MIX_MAXIMUM_NORMS). The projections
@@ -100,7 +104,7 @@ struct BlockResidualMix final {
   static PreparedInput addMixNorm(metal::CommandGraph &graph, const BlockResidualStates &states,
                                   metal::MetalBuffer queries, std::span<const NormWeights> norms,
                                   std::span<const metal::MetalBuffer> outputs, BlockResidualShape shape,
-                                  uint32_t rows);
+                                  uint32_t rows, bool splitFree = false);
 };
 
 } // namespace splash::ops
