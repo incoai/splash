@@ -59,6 +59,26 @@ struct AttentionGeometry final {
   return row;
 }
 
+// The history splits of each tile of a sequence of `rows` rows after
+// `history` tokens (ops::PagedAttention's rule, written out): one tile, a
+// split per 16 pages it reads, between 32 and 128; more tiles, a whole split
+// per `pagesPerSplit` pages they read, at least 32 shared out over them and
+// at most 32, nor 256 over them; with a window, the pages a window reads at
+// most, a split each. A sparse sequence of more than one tile reads its
+// lists, the shared splits alone.
+[[nodiscard]] constexpr uint32_t attentionSplits(uint32_t rows, uint32_t history, bool sparse,
+                                                 uint32_t windowTokens = 0, uint32_t pagesPerSplit = 32) noexcept {
+  const uint32_t tiles = (rows + 7) / 8;
+  const uint32_t windowPages = (windowTokens + 7 + 31) / 32 + 1;
+  uint64_t pages = sparse && tiles > 1 ? 0 : (uint64_t{history} + rows + 31) / 32;
+  if (windowTokens) pages = std::min<uint64_t>(pages, windowPages);
+  const uint32_t fewest = std::clamp(32U / tiles, 1U, 32U);
+  const uint32_t most = std::clamp(256U / tiles, fewest, 32U);
+  const auto splits = static_cast<uint32_t>(tiles == 1 ? std::clamp<uint64_t>((pages + 15) / 16, 32, 128)
+                                                       : std::clamp<uint64_t>(pages / pagesPerSplit, fewest, most));
+  return windowTokens ? std::min(splits, windowPages) : splits;
+}
+
 // A family's attention geometry.
 template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const Family &family) {
   const kv::Layout layout = family.kvLayout();
@@ -73,7 +93,7 @@ template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const 
   std::vector<AttentionGeometry> geometries;
   model::forEachFamily([&](const auto &family) {
     const AttentionGeometry geometry = attentionGeometry(family);
-    if (geometry.headDimension != SPLASH_KV_HEAD_DIMENSION) return;
+    if (!family.relativeAttention().empty() || geometry.headDimension != SPLASH_KV_HEAD_DIMENSION) return;
     if (std::find(geometries.begin(), geometries.end(), geometry) == geometries.end())
       geometries.push_back(geometry);
   });
@@ -81,22 +101,27 @@ template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const 
 }
 
 // The norms the families that `runs` takes store, as ops::NormWeights::float32
-// values: bf16 first where one of them loads safetensors, whose MLX
-// checkpoints store bf16 norms, then F32, as every family's GGUFs store them.
-// The kernels of a shape that only GGUF-only families run (Qwen3.8-Flash-Next's
-// and Flint's) are compiled for F32 norms alone.
+// values: bf16 first where one of them loads an MLX checkpoint whose images
+// keep its bf16 norms (a family whose kernels do not read F32 norms alone,
+// float32NormsOnly), then F32, as every family's GGUFs store them.
+// The kernels of a shape that only families of F32 norms run
+// (Qwen3.8-Flash-Next's, and Flint's) are compiled for F32 norms alone.
 template <class Runs> [[nodiscard]] std::vector<bool> normsOfFamilies(Runs runs) {
   bool bfloat16 = false;
-  model::forEachFamily([&](const auto &family) { bfloat16 = bfloat16 || (family.loadsSafetensors && runs(family)); });
+  model::forEachFamily([&](const auto &family) {
+    if (runs(family)) bfloat16 = bfloat16 || !family.float32NormsOnly;
+  });
   return bfloat16 ? std::vector<bool>{false, true} : std::vector<bool>{true};
 }
 // The norms the families of a GDN shape store.
 [[nodiscard]] inline std::vector<bool> familyNorms(const ops::GdnShape &shape) {
   return normsOfFamilies([&](const auto &family) { return family.gdnLayerCount() && gdnShape(family) == shape; });
 }
-// The norms the families of an attention geometry store.
+// The norms the families of an attention geometry store, of those whose
+// layers attend through the shared attention.
 [[nodiscard]] inline std::vector<bool> familyNorms(const AttentionGeometry &geometry) {
-  return normsOfFamilies([&](const auto &family) { return attentionGeometry(family) == geometry; });
+  return normsOfFamilies(
+      [&](const auto &family) { return family.relativeAttention().empty() && attentionGeometry(family) == geometry; });
 }
 
 } // namespace splash::test

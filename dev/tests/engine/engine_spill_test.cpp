@@ -97,8 +97,8 @@ void testAdmissionSpillsWhatMemoryCannotHold() {
   require(modes == std::vector<KvMode>{KvMode::Resident, KvMode::Spill, KvMode::Resident} &&
               counts.resident == 2 && counts.spill == 1,
           "admission did not keep in memory exactly the requests whose projection memory holds");
-  spill.engine.cancel(1);
-  spill.engine.cancel(2);
+  spill.engine.cancel(1, 0.0);
+  spill.engine.cancel(2, 0.0);
   spill.runUntilIdle();
   require(spill.committedSlots() == 0, "a request kept its commitment");
 }
@@ -177,7 +177,7 @@ void testConversionSpillsAHistoryWithCopies() {
     static_cast<void>(spill.engine.tick(spill.now++));
     spill.tier.complete();
   }
-  spill.engine.cancel(1);
+  spill.engine.cancel(1, 0.0);
   spill.runUntilIdle();
   require(spill.engine.snapshot().spill.spill == 1 && spill.tier.writes.size() >= 10,
           "the first turn did not spill its prompt's pages");
@@ -192,6 +192,142 @@ void testConversionSpillsAHistoryWithCopies() {
   require(counts.converted == 1 && counts.lengthEnds == 0 && spill.events.usage.contains(2) &&
               spill.events.usage.at(2).second == 120 && spill.committedSlots() == 0,
           "the lane whose history had copies did not spill them when it converted");
+}
+
+// The same lane runs in the command it converts for: its pages whose copies landed release in its conversion's
+// take, so its command leaves the tick in flight. Left to its claim's next retry, the lane sat that command out, and
+// beside a prefill in passes the next pass ran first: a decode gap of 1,066 ms against the 838 ms of a pass and a
+// decode command in engine-sim's churn.
+void testAConversionWithCopiesRunsInTheCommandItConvertsFor() {
+  Spilling spill(400, false, 2'000, 0, {4}, {}, {.limitBytes = 2'000});
+  spill.engine.submit(Spilling::prompt(1, 1, 10, 4'096));
+  spill.runUntil([&] { return spill.events.outputs.contains(1); }, "the first turn did not decode");
+  for (int step = 0; step < 50; ++step) {
+    static_cast<void>(spill.engine.tick(spill.now++));
+    spill.tier.complete();
+  }
+  spill.engine.cancel(1, 0.0);
+  spill.runUntilIdle();
+  spill.storage.budgetPages = 14;
+  spill.engine.submit(Spilling::prompt(2, 1, 10, 120));
+  // Checked after each tick, the one in which the lane converted.
+  std::optional<bool> ran;
+  spill.runUntil(
+      [&] {
+        if (spill.engine.snapshot().spill.converted == 1)
+          ran = spill.engine.commandInFlight();
+        return ran.has_value();
+      },
+      "the lane did not convert at the wall");
+  require(*ran, "the lane that converted did not run in the command it converted for");
+  spill.runUntilIdle();
+  require(spill.events.usage.contains(2) && spill.events.usage.at(2).second == 120,
+          "the converted lane did not decode its whole output");
+}
+
+// Decoder 1 beside prompt 2, each command 10 ms: the decoder's step right after a unit of the prompt meets the
+// memory wall, where it converts to Spill owing its copies, none of which lands, so the prompt's next unit waits for
+// them (Scheduler::waitsUntil) up to the 10 ms the unit took. Returns the time of the tick that converted it.
+double convertBesideAPrompt(Spilling &spill) {
+  // Each decode step commits a page of tokens, so each after the first needs a page more.
+  spill.model.decodeTokens = KvCache::pageTokens;
+  spill.model.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
+    return test::CommandTimes{.wallMilliseconds = 10.0};
+  };
+  EngineRequest decoder = request(1, std::vector<uint32_t>(7 * KvCache::pageTokens + 25, 1));
+  decoder.maxNewTokens = 4'000;
+  decoder.deadlineMilliseconds = 1e9;
+  EngineRequest prompt = request(2, std::vector<uint32_t>(512 + 12 * 2048, 2));
+  prompt.deadlineMilliseconds = 1e9;
+  spill.engine.submit(std::move(decoder));
+  spill.engine.submit(std::move(prompt));
+  // The wall stands once a unit of the prompt is in flight, its pages allocated, and no Full page is free.
+  double converted = 0.0;
+  uint64_t units = 0;
+  for (uint32_t step = 0; step < 200 && !spill.engine.snapshot().spill.converted; ++step) {
+    converted = spill.now;
+    static_cast<void>(spill.engine.tick(spill.now++));
+    const uint64_t planned = spill.engine.snapshot().scheduler.prefillBatches;
+    if (planned > units && planned >= 2 && spill.engine.commandInFlight() &&
+        !spill.pool.freePageCount(kv::PageForm::Full))
+      spill.storage.budgetPages =
+          static_cast<uint32_t>(spill.storage.allocatedBytes() / spill.storage.bytesPerPage(kv::PageForm::Full));
+    units = planned;
+  }
+  const std::optional<double> wakeup = spill.engine.nextWakeupMilliseconds();
+  require(spill.engine.snapshot().spill.converted == 1 && !spill.engine.commandInFlight() && wakeup &&
+              *wakeup > converted && *wakeup <= converted + 10.0,
+          "the prompt's next unit did not wait, for at most the 10 ms its last one took, for the decoder that "
+          "converted owing its copies");
+  return converted;
+}
+
+// The wait of a prompt's unit for a decoder whose memory lands ends with the lanes it was for: both cancelled during
+// it, the idle engine asks for no wakeup. It asked for the wait's end, a time in the past, until the next command
+// committed, so its loop polled with no timeout for as long as it stayed idle.
+void testAUnitsWaitEndsWithItsLanes() {
+  Spilling spill(400, false, 1'000'000, 0, {4}, {}, {}, false, {.count = 2048});
+  static_cast<void>(convertBesideAPrompt(spill));
+  spill.engine.cancel(1, 0.0);
+  spill.engine.cancel(2, 0.0);
+  static_cast<void>(spill.engine.tick(spill.now));
+  std::optional<double> wakeup = spill.engine.nextWakeupMilliseconds();
+  require(!wakeup || *wakeup > spill.now, "the wait's end outlived its lanes: the engine asks to be woken at once");
+  spill.runUntilIdle();
+  for (uint32_t step = 0; step < 50; ++step) {
+    static_cast<void>(spill.engine.tick(spill.now++));
+    spill.tier.complete();
+  }
+  wakeup = spill.engine.nextWakeupMilliseconds();
+  require(idle(spill.engine) && !wakeup,
+          "an idle engine asks to be woken at " + std::to_string(wakeup.value_or(0.0)) + " ms, now " +
+              std::to_string(spill.now));
+}
+
+// The wait runs out with the copies still on their way, and its unit, refused its pages at the wall, cannot run
+// either: the engine asks for no wakeup at a time already past while it waits for the copies, 200 ms here. It asked
+// for the wait's end after 89 of the 98 ticks that did nothing, until the decoder's retry committed a command.
+void testAUnitsWaitRunsOutWithoutACommand() {
+  Spilling spill(400, false, 1'000'000, 0, {4}, {}, {}, false, {.count = 2048});
+  static_cast<void>(convertBesideAPrompt(spill));
+  uint32_t idleTicks = 0, past = 0;
+  for (uint32_t step = 0; step < 200; ++step) {
+    const bool progressed = spill.engine.tick(spill.now);
+    const std::optional<double> wakeup = spill.engine.nextWakeupMilliseconds();
+    const bool nothing = !progressed && !spill.engine.commandInFlight();
+    idleTicks += nothing;
+    past += nothing && wakeup && *wakeup <= spill.now;
+    spill.now += 1.0;
+  }
+  require(idleTicks > 50 && !past,
+          "after " + std::to_string(past) + " of " + std::to_string(idleTicks) +
+              " ticks that did nothing the engine asked to be woken at a time already past");
+  // The wall goes and the copies land: the decoder goes on.
+  spill.storage.budgetPages = 4'096;
+  spill.engine.cancel(2, 0.0);
+  spill.runUntil([&] { return spill.events.outputs[1].size() >= 400; },
+                 "the decoder did not go on once its copies landed");
+  spill.engine.cancel(1, 0.0);
+  spill.runUntilIdle();
+}
+
+// The prompt's TTFT shows its unit's wait for the decoder whose memory lands (TtftPart::UnitWait), all of it, which
+// it counted as the rest's idle time.
+void testAUnitsWaitCountsInItsPromptsTtft() {
+  Spilling spill(400, false, 1'000'000, 0, {4}, {}, {}, false, {.count = 2048});
+  const double converted = convertBesideAPrompt(spill);
+  const double waitEnd = *spill.engine.nextWakeupMilliseconds();
+  for (; spill.now <= waitEnd; spill.now += 1.0)
+    static_cast<void>(spill.engine.tick(spill.now));
+  spill.storage.budgetPages = 4'096;
+  spill.runUntil([&] { return !spill.events.outputs[2].empty(); }, "the prompt did not answer once the wall went");
+  const double counted = spill.events.ttftParts.at(2)[static_cast<size_t>(TtftPart::UnitWait)];
+  require(counted >= waitEnd - converted,
+          "the prompt's TTFT counted " + std::to_string(counted) + " ms of its unit's " +
+              std::to_string(waitEnd - converted) + " ms wait for the decoder");
+  spill.engine.cancel(1, 0.0);
+  spill.engine.cancel(2, 0.0);
+  spill.runUntilIdle();
 }
 
 // A converted lane preempted and resumed stays Spill under its output limit when the quota holds its
@@ -281,9 +417,9 @@ KvMode kvMode(const Spilling &spill, uint64_t id) {
 }
 
 // Flash-Next's proportions: 256-page extents, 423,936 B Full and 24,576 B Index pages, a 390 MiB hot
-// block floor, and a dense history and tail window of a page each. Its page ids hold every extent the
-// lanes reach, so memory limits the pool and never the ids, as production's hold every extent the limit
-// could hold of Index pages: 8,192 held 32 extents, and the runway's refill failed for ids.
+// block floor (its 8-row lanes'), and a dense history and tail window of a page each. Its page ids hold
+// every extent the lanes reach, so memory limits the pool and never the ids, as production's hold every
+// extent the limit could hold of Index pages: 8,192 held 32 extents, and the runway's refill failed for ids.
 struct FlashNextLanes {
   static constexpr Spilling::Pages kPages{.count = 65'536, .fullBytes = 423'936, .indexBytes = 24'576};
   Spilling spill{16'384, false, 0, 200'000, Spilling::Extent{256}, {}, {}, false, kPages};
@@ -667,7 +803,8 @@ bool namesTheMemoryShortfall(const std::string &message) {
 // A start alone that cannot spill and whose prompt memory does not hold now is refused at its start,
 // naming what memory and the SSD cache have for it, rather than start Resident and fail partway through
 // its prefill: kv_disk_quota for a short quota, capacity_exhausted for a closed tier, kv_write_budget
-// with the 6 hours until the budget covers what spilling requests were promised for a spent one.
+// with the 6 hours until the budget covers what spilling requests were promised for a spent one. The two
+// that cannot fit even alone say what they lacked and that fewer prompt tokens than its 65,473 fit.
 void testALoneStartMemoryCannotHoldIsRefusedAtItsStart() {
   for (const Unspillable way : kUnspillable) {
     ShortOfBoth both(400ULL << 20);
@@ -679,9 +816,15 @@ void testALoneStartMemoryCannotHoldIsRefusedAtItsStart() {
     const std::string code = way == Unspillable::Quota    ? "kv_disk_quota"
                              : way == Unspillable::Closed ? "capacity_exhausted"
                                                           : "kv_write_budget";
+    const CapacityLimit limit = way == Unspillable::Quota    ? CapacityLimit::DiskQuota
+                                : way == Unspillable::Closed ? CapacityLimit::ClosedDisk
+                                                             : CapacityLimit::None;
+    const CapacityShortfall capacity =
+        spill.events.capacities.empty() ? CapacityShortfall{} : spill.events.capacities.front();
     require(spill.events.failures == std::vector<std::string>{code} && spill.model.prefillChunks[1] == 0 &&
                 spill.events.retryAfters == std::vector<uint32_t>{way == Unspillable::WriteBudget ? 21'600U : 0U} &&
-                namesTheMemoryShortfall(message),
+                namesTheMemoryShortfall(message) && capacity.limit == limit &&
+                capacity.fitsTokens < (limit == CapacityLimit::None ? 1U : 65'473U),
             "a start alone that neither memory nor the SSD cache holds was not refused at its start naming both" +
                 unspillable(way) + failureDetail(spill.events));
   }
@@ -690,7 +833,7 @@ void testALoneStartMemoryCannotHoldIsRefusedAtItsStart() {
 // A start alone that cannot spill, whose prompt memory holds but not its projection, starts Resident
 // under the bound of the KV memory holds, as the quota bounds a Spill start's output, and ends at it with
 // Length: memory holds eight Full extents, 2,048 pages, of the 2,056 the 64K prompt and its 300 tokens of
-// output project, and so 56 tokens of output with the 7 rows past them its last decode step verifies.
+// output project, and so 48 tokens of output with the 15 rows past them its last decode step may verify.
 // The parent refused it at its start.
 void testALoneStartTakesMemorysBound() {
   for (const Unspillable way : kUnspillable) {
@@ -702,7 +845,7 @@ void testALoneStartTakesMemorysBound() {
     const SpillRequestsSnapshot counts = spill.engine.snapshot().spill;
     require(spill.events.completedCount == 1 && spill.events.failures.empty() && counts.resident == 1 &&
                 counts.spill == 0 && counts.bounded == 1 && counts.lengthEnds == 1 &&
-                spill.model.outputLimits.at(1) == 56 && spill.events.usage.at(1).second == 56 &&
+                spill.model.outputLimits.at(1) == 48 && spill.events.usage.at(1).second == 48 &&
                 spill.events.boundedIds == std::vector<uint64_t>{1},
             "a start alone whose prompt memory holds did not start Resident and end at memory's bound" +
                 unspillable(way) + failureDetail(spill.events));
@@ -719,7 +862,7 @@ void testAResumeKeepsMemorysBound() {
   background.priority = RequestPriority::Background;
   spill.engine.submit(std::move(background));
   spill.runUntil([&] { return spill.events.outputs[1].size() >= 10; }, "the request did not decode");
-  require(spill.model.outputLimits.at(1) == 56, "the request did not start under memory's bound");
+  require(spill.model.outputLimits.at(1) == 48, "the request did not start under memory's bound");
   // A Normal start is refused memory while it is resident, which suspends it.
   spill.model.beginGrowthBlocked = [&] {
     return spill.model.lastBeginId == 2 && spill.model.requests.at(1).resident;
@@ -731,7 +874,7 @@ void testAResumeKeepsMemorysBound() {
   spill.model.resumeDenied = false;
   spill.runUntilIdle();
   require(spill.model.resumptions == 1 && spill.events.completedCount == 2 && spill.events.failures.empty() &&
-              spill.model.outputLimits.at(1) == 56 && spill.events.usage.at(1).second == 56 &&
+              spill.model.outputLimits.at(1) == 48 && spill.events.usage.at(1).second == 48 &&
               spill.events.boundedIds == std::vector<uint64_t>{1},
           "a resume lost the bound memory set at its start: limit " +
               std::to_string(spill.model.outputLimits.at(1)) + failureDetail(spill.events));
@@ -769,7 +912,7 @@ void testALoneStartMemoryCannotHoldTakesTheQuotasBound() {
 }
 
 // A start alone within the context the memory plan advertises starts. At the resident bound
-// (ContextBounds::resident: 65,529 tokens, eight of Flash-Next's Full extents), in the room the plan
+// (ContextBounds::resident: 65,521 tokens, eight of Flash-Next's Full extents), in the room the plan
 // leaves those extents past its lane's buffers, which a warmup left pooled, and its Index runway, and in
 // that room and up to an extent less a byte more, a prompt with 32 tokens of output that fills it and
 // cannot spill (its quota short, its tier closed or its write budget spent) starts Resident and decodes
@@ -781,7 +924,7 @@ void testALoneStartWithinTheResidentContextStarts() {
   constexpr uint64_t extent = 256 * FlashNextLanes::kPages.fullBytes, lane = 276'496'384;
   for (const uint64_t slack : {uint64_t{0}, extent / 2, extent - 1})
     for (const Unspillable way : kUnspillable) {
-      Spilling spill{1'000, false, 0, 65'529, Spilling::Extent{256}, {}, {}, true, FlashNextLanes::kPages};
+      Spilling spill{1'000, false, 0, 65'521, Spilling::Extent{256}, {}, {}, true, FlashNextLanes::kPages};
       spill.model.laneFootprintBytes = lane;
       spill.host.memory.hold("states", lane);
       spill.model.heldStateBytes = lane;
@@ -789,7 +932,7 @@ void testALoneStartWithinTheResidentContextStarts() {
       const uint64_t limit = test::GovernorLimits{}.limitBytes;
       spill.host.memory.hold("limit", limit - std::min(limit, spill.host.memory.total() + 8 * extent + slack));
       cannotSpill(spill, way);
-      EngineRequest alone = request(1, std::vector<uint32_t>(65'497, 1));
+      EngineRequest alone = request(1, std::vector<uint32_t>(65'489, 1));
       alone.maxNewTokens = 32;
       spill.engine.submit(std::move(alone));
       spill.runUntilIdle();
@@ -870,6 +1013,36 @@ void testAStartMemoryCannotHoldBesideALowerLaneMakesItYield() {
               spill.events.usage.at(1).second == 100,
           "a start memory could not hold prefilled beside a lower priority's lane before that lane yielded to "
           "it, or the two did not decode");
+}
+
+// A Background lane yields to a Normal start memory cannot hold beside it: it is suspended and stays
+// suspended while the start prefills in full chunks, so the start's first token comes before the lane's
+// third. Both then decode in full.
+void testABackgroundLaneYieldsToANormalStartMemoryCannotHoldBesideIt() {
+  ShortOfBoth both(1'200ULL << 20);
+  Spilling &spill = both.spill;
+  EngineRequest background = Spilling::prompt(1, 1, 1'000, 100);
+  background.priority = RequestPriority::Background;
+  background.deadlineMilliseconds = 1e9;
+  spill.engine.submit(std::move(background));
+  spill.runUntil([&] { return spill.events.outputs.contains(1); }, "the Background lane did not decode");
+  EngineRequest normal = Spilling::prompt(2, 2, 2'046, 50);
+  normal.priority = RequestPriority::Normal;
+  normal.deadlineMilliseconds = 1e9;
+  spill.engine.submit(std::move(normal));
+  size_t laneTokensBeforeStart = 0;
+  spill.runUntil(
+      [&] {
+        if (!spill.events.outputs.contains(2))
+          laneTokensBeforeStart = spill.events.outputs.at(1).size();
+        return idle(spill.engine);
+      },
+      "the requests did not end");
+  require(spill.engine.snapshot().prioritySuspensions == 1 && laneTokensBeforeStart <= 2 &&
+              spill.events.completedCount == 2 && spill.events.failures.empty() &&
+              spill.events.usage.at(2).second == 50 && spill.events.usage.at(1).second == 100,
+          "a Background lane did not yield to a Normal start memory could not hold beside it, or the two "
+          "did not decode");
 }
 
 // Beside a Foreground lane whose KV and projected growth keep memory from holding it, a Foreground start
@@ -1106,8 +1279,8 @@ void testADeclinedQuotaRefusalKeepsItsScope() {
   // retry gets the quota.
   std::vector<uint64_t> tried;
   spill.model.beginObserver = [&] { tried.push_back(spill.model.lastBeginId); };
-  spill.engine.cancel(5);
-  spill.engine.cancel(1);
+  spill.engine.cancel(5, 0.0);
+  spill.engine.cancel(1, 0.0);
   spill.runUntil([&] { return !tried.empty(); }, "nothing started once the higher priority ended");
   require(tried == std::vector<uint64_t>{2, 3} && spill.events.failedCount == 0,
           "a declined quota refusal held back a Resident start, or let a Spill start be tried");
@@ -1115,11 +1288,14 @@ void testADeclinedQuotaRefusalKeepsItsScope() {
 
 // A Resident start submitted after a start refused the SSD cache's quota, holding none of the
 // quota, does not keep that start's wait open though admitted ahead of it: the wait expires at its
-// limit while the Resident start still works.
+// limit while the Resident start still works. The limit is 5 s here, inside the 10 s the quota's
+// holder waits behind the higher priority before it is promoted and works again
+// (Scheduler::promoteStarved), which would keep the wait open.
 void testAResidentStartDoesNotHoldAQuotaWaitOpen() {
   // As in testAQuotaWaitHoldsBackOnlyStartsCompetingForIt: the first
   // request commits the whole quota and the second waits for it.
-  Spilling spill(10, false, 0, KvCache::pageTokens, {4}, {}, {.limitBytes = 20 * 100});
+  constexpr double kLimit = 5'000.0;
+  Spilling spill(10, false, 0, KvCache::pageTokens, {4}, {}, {.limitBytes = 20 * 100}, false, {}, kLimit);
   const auto submit = [&](uint64_t id, uint32_t tokens, uint32_t output, RequestPriority priority) {
     EngineRequest value = request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
     value.maxNewTokens = output;
@@ -1138,14 +1314,14 @@ void testAResidentStartDoesNotHoldAQuotaWaitOpen() {
   };
   // The quota's holder runs below the others' priority: it does not run
   // while they do.
-  submit(1, 33, 4000, RequestPriority::Background);
+  submit(1, 33, 4000, RequestPriority::Normal);
   run([&] { return spill.events.outputs.contains(1); }, "the first request did not decode");
-  submit(2, 8, 4000, RequestPriority::Normal);
+  submit(2, 8, 4000, RequestPriority::Foreground);
   run([&] { return spill.engine.resourceWaitSnapshot(spill.now).diskQuota == 1; },
       "the second request did not wait for the quota");
   // A shorter Resident prompt leads the waiting one and starts beside it; it
   // decodes for twice the wait's limit.
-  submit(3, 1, KvCache::pageTokens - 1, RequestPriority::Normal);
+  submit(3, 1, KvCache::pageTokens - 1, RequestPriority::Foreground);
   run([&] { return spill.events.outputs.contains(3); }, "the Resident start did not decode");
   const double startedAt = spill.now;
   const size_t held = spill.events.outputs.at(1).size();
@@ -1155,11 +1331,11 @@ void testAResidentStartDoesNotHoldAQuotaWaitOpen() {
               spill.events.failureDetails.back().first.find("SSD cache's room for active KV") != std::string::npos &&
               spill.events.failureDetails.back().second,
           "a wait for the quota outlived its limit while a Resident start admitted beside it worked");
-  require(spill.now <= startedAt + kResourceWaitTimeoutMilliseconds && !spill.events.usage.contains(3) &&
+  require(spill.now <= startedAt + kLimit && !spill.events.usage.contains(3) &&
               spill.events.outputs.at(1).size() == held,
           "the wait did not expire at its limit, or the quota's holder ran meanwhile");
-  spill.engine.cancel(1);
-  spill.engine.cancel(3);
+  spill.engine.cancel(1, 0.0);
+  spill.engine.cancel(3, 0.0);
   spill.runUntilIdle();
   require(spill.committedSlots() == 0, "the quota was not returned");
 }
@@ -1209,7 +1385,7 @@ void testALaneHoldingCopiesHoldsAQuotaWaitOpen() {
           "a quota wait expired while a lane holding copies of active KV worked");
   require(spill.events.startIds == std::vector<uint64_t>{1, 3, 2} && mode(2) == KvMode::Spill,
           "the Spill start did not run once the lane holding the copies ended");
-  spill.engine.cancel(2);
+  spill.engine.cancel(2, 0.0);
   spill.runUntilIdle();
   require(spill.committedSlots() == 0, "the quota was not returned");
 }
@@ -1274,8 +1450,8 @@ void testAQuotaRefusalHoldsBackAStartRestoringUnheldCopies() {
   spill.cache.checkInvariants();
   require(started(2) < started(3) && spill.events.failedCount == 0,
           "the start held back did not start after the Spill start");
-  spill.engine.cancel(4);
-  spill.engine.cancel(2);
+  spill.engine.cancel(4, 0.0);
+  spill.engine.cancel(2, 0.0);
   spill.runUntilIdle();
   require(spill.events.failedCount == 0 && spill.committedSlots() == 0, "the quota was not returned");
 }
@@ -1320,7 +1496,7 @@ void testAStartRestoringHeldCopiesStartsBesideAQuotaRefusal() {
               spill.cache.spillSnapshot().heldBytes == 1'000,
           "a quota refusal held back a start whose chain's copies lanes hold already");
   for (const uint64_t id : {2, 3})
-    spill.engine.cancel(id);
+    spill.engine.cancel(id, 0.0);
   spill.runUntilIdle();
   require(spill.events.failedCount == 0 && spill.committedSlots() == 0, "the quota was not returned");
 }
@@ -1409,7 +1585,7 @@ void testAQuotaRefusalReadsOnlyTheChainAStartKeeps() {
           "the starts did not wait on beside a chain the cache took");
   spill.model.beginGrowthBlocked = {};
   for (const uint64_t id : {1, 2, 3})
-    spill.engine.cancel(id);
+    spill.engine.cancel(id, 0.0);
   spill.runUntilIdle();
   require(spill.committedSlots() == 0, "the quota was not returned");
 }
@@ -1516,7 +1692,7 @@ void testWriteBudgetRefusalSaysWhenToRetry() {
               spill.events.retryAfters == std::vector<uint32_t>{21'600} &&
               spill.engine.snapshot().spill.refusedWriteBudget == 1,
           "the write budget's refusal did not say when a retry may succeed");
-  spill.engine.cancel(1);
+  spill.engine.cancel(1, 0.0);
   spill.runUntilIdle();
   require(spill.committedSlots() == 0, "the first request kept its commitment");
 }
@@ -1569,7 +1745,7 @@ void testALaneThatTakesSpilledBlocksAsItPrefillsRunsPrefillGroups() {
   require(counts.resident == 1 && counts.spill == 1 && spill.events.starts.back() == 0 &&
               spill.model.prefillChunks.at(2) == 2,
           "a Resident lane that took spilled blocks as it prefilled ran the rest a chunk a command");
-  spill.engine.cancel(1);
+  spill.engine.cancel(1, 0.0);
   spill.runUntilIdle();
 }
 
@@ -2211,7 +2387,7 @@ void testALoneLaneWaitsForTheChainANeighbourLeft() {
     if (restored)
       spill.model.decodeFinishes = true;
     else
-      spill.engine.cancel(2);
+      spill.engine.cancel(2, 0.0);
     spill.runUntilIdle();
     require(spill.events.failedCount == 0 && spill.events.outputs.contains(3),
             restored ? "a lone lane refused its floor failed while a finished neighbour's chain was written"
@@ -2578,7 +2754,7 @@ void testAJoinerHeldBackLeavesACommandItsPasses() {
                 std::to_string(passesOf(3, 0)) + " times");
     if (cancelled) {
       step();
-      spill.engine.cancel(3);
+      spill.engine.cancel(3, 0.0);
       require(spill.engine.snapshot().cancelled == 1, "a command's only lane cancelled between its passes stayed");
       for (uint32_t tick = 0; tick < 8; ++tick)
         step();
@@ -2792,7 +2968,7 @@ void testAPageWaitingForItsCopyHoldsBackNoneAfterIt() {
   require(held && spill.pool.form(*held) == kv::PageForm::Full &&
               spill.cache.spillSnapshot().spilledPages >= 9,
           "a page whose copy had not landed held back the pages after it");
-  spill.engine.cancel(1);
+  spill.engine.cancel(1, 0.0);
   for (uint32_t step = 0; step < 2000 && !idle(spill.engine); ++step) {
     static_cast<void>(spill.engine.tick(spill.now++));
     spill.tier.complete();
@@ -3661,7 +3837,7 @@ void testNoReleaseOfAPageALaneBetweenItsPassesHolds() {
   lanes.startSpill(Spilling::prompt(1, 1, 2'046, 4'096));
   lanes.decode(1, 4);
   // Lane 2's prompt is lane 1's and 2,048 pages more: it holds lane 1's pages and prefills the rest in passes. Lane 1
-  // then decodes eight tokens a step, its verify rows', so its growth meets the wall within four steps.
+  // then decodes sixteen tokens a step, its verify block's most, so its growth meets the wall within two steps.
   lanes.startSpill(Spilling::prompt(2, 1, 4'094, 8));
   spill.model.decodeTokens = model::ExecutionLimits::targetVerifyRows;
   spill.runUntil([&] { return between() && !spill.engine.commandInFlight(); },
@@ -4474,7 +4650,7 @@ void testPlacementCountsTheChainItRestoresInMemory() {
     else
       require(counts.resident == 0 && counts.spill == 1, "a prompt with nothing cached started Resident beside room "
                                                           "for less than its projection");
-    spill.engine.cancel(2);
+    spill.engine.cancel(2, 0.0);
     spill.runUntilIdle();
   }
   {
@@ -4502,7 +4678,7 @@ void testPlacementCountsTheChainItRestoresInMemory() {
     const SpillRequestsSnapshot counts = spill.engine.snapshot().spill;
     require(counts.resident == 1 && counts.spill == 1 && counts.converted == 0,
             "a follow-up turn started Resident on the room its own chain's copies would free");
-    spill.engine.cancel(2);
+    spill.engine.cancel(2, 0.0);
     spill.runUntilIdle();
   }
 }
@@ -4526,6 +4702,11 @@ std::span<const test::TestCase> spillTests() {
       {"testSpillCommitmentCoversTheChainWithoutCopies", testSpillCommitmentCoversTheChainWithoutCopies},
       {"testConversionCommitsTheHistoryWithoutCopies", testConversionCommitsTheHistoryWithoutCopies},
       {"testConversionSpillsAHistoryWithCopies", testConversionSpillsAHistoryWithCopies},
+      {"testAConversionWithCopiesRunsInTheCommandItConvertsFor",
+       testAConversionWithCopiesRunsInTheCommandItConvertsFor},
+      {"testAUnitsWaitEndsWithItsLanes", testAUnitsWaitEndsWithItsLanes},
+      {"testAUnitsWaitRunsOutWithoutACommand", testAUnitsWaitRunsOutWithoutACommand},
+      {"testAUnitsWaitCountsInItsPromptsTtft", testAUnitsWaitCountsInItsPromptsTtft},
       {"testAConvertedLaneResumesUnderTheSpillRules", testAConvertedLaneResumesUnderTheSpillRules},
       {"testAConvertedLanesMovesReleaseTheExtentsTheyEmpty", testAConvertedLanesMovesReleaseTheExtentsTheyEmpty},
       {"testALongDecodingLaneConvertsItselfAtTheWall", testALongDecodingLaneConvertsItselfAtTheWall},
@@ -4547,6 +4728,8 @@ std::span<const test::TestCase> spillTests() {
       {"testAStartMemoryNeverHoldsIsDecidedOnceTheLaneEnds", testAStartMemoryNeverHoldsIsDecidedOnceTheLaneEnds},
       {"testAStartMemoryCannotHoldBesideALowerLaneMakesItYield",
        testAStartMemoryCannotHoldBesideALowerLaneMakesItYield},
+      {"testABackgroundLaneYieldsToANormalStartMemoryCannotHoldBesideIt",
+       testABackgroundLaneYieldsToANormalStartMemoryCannotHoldBesideIt},
       {"testALanesGrowthConvertsNoOtherLane", testALanesGrowthConvertsNoOtherLane},
       {"testAStartWaitingForALaneOfItsPriorityLeavesLowerLanesRunning",
        testAStartWaitingForALaneOfItsPriorityLeavesLowerLanesRunning},

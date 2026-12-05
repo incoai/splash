@@ -72,6 +72,9 @@ struct EngineRequest final {
   // reusable state is kept before them. Zero when unknown; it must leave at
   // least one prompt token.
   uint32_t generationPromptTokens = 0;
+  // Where the prompt's head ends, its system prompt and tools before any other message, which other conversations may
+  // share: a state is kept there on first use (Engine::configureDraftStatePlan). Zero when there is none.
+  uint32_t headTokens = 0;
   std::vector<ImageSpan> images;
   std::vector<uint8_t> imagePixels;
   uint32_t maxNewTokens = 0;
@@ -161,18 +164,63 @@ laneOutcomeWire(LaneOutcome outcome) noexcept {
   }
 }
 
+// What a request that cannot fit even alone (CapacityExhausted, KvDiskQuota)
+// lacked: memory, memory beside its images, an SSD cache that takes no
+// writes, or the SSD cache's quota of active KV. The values are on the wire
+// (Error), by which the server answers it as a prompt over the context.
+enum class CapacityLimit : uint8_t { None = 0, Memory = 1, ImageMemory = 2, ClosedDisk = 3, DiskQuota = 4 };
+
+// A capacity failure's limit, and the most prompt tokens that limit holds
+// this request alone now, with its first output token: 0 where the engine
+// cannot say.
+struct CapacityShortfall {
+  CapacityLimit limit = CapacityLimit::None;
+  uint32_t fitsTokens = 0;
+
+  bool operator==(const CapacityShortfall &) const = default;
+};
+
 inline constexpr std::string_view kDeadlineExceededMessage =
     "request deadline exceeded";
 
 // What held a request before its first token, in
 // milliseconds, each interval counted once by precedence: a command in
 // flight that carries its prompt's rows, its memory claim waiting, a decode
-// command, another request's prefill command, and the rest (the host,
-// admission, idle). The engine measures the first four between its ticks;
-// the rest is the time to the first token less them.
-enum class TtftPart : uint8_t { OwnPrefill, ClaimWait, Decode, OtherPrefill, Rest };
-inline constexpr size_t kTtftParts = 5;
+// command, another request's prefill command, the next prefill unit waiting
+// for a decoder whose memory lands (Scheduler::waitsUntil), and the rest
+// (the host, admission, idle). The engine measures the first five between
+// its ticks; the rest is the time to the first token less them.
+enum class TtftPart : uint8_t { OwnPrefill, ClaimWait, Decode, OtherPrefill, UnitWait, Rest };
+inline constexpr size_t kTtftParts = 6;
 using TtftParts = std::array<double, kTtftParts>;
+
+// Where the state a request resumes from was: none for a cold start, a RAM
+// copy, or the SSD cache's copy alone. The values are on the wire (Start).
+enum class StateSource : uint8_t { None = 0, Memory = 1, Disk = 2 };
+
+// Why a start's reuse stopped where it did, from its final lookup: no block
+// of its prompt matched; the prompt parts from the cache at the matched KV's
+// end, every matched token reused; KV matched past the state it resumed from,
+// read again; or a read from the SSD failed on an earlier attempt, which then
+// matched less. The values are on the wire (Start).
+enum class ReuseEnd : uint8_t { NothingMatched = 0, PrefixEnd = 1, KvWithoutState = 2, DiskReadFailed = 3 };
+inline constexpr size_t kReuseEnds = 4;
+
+// What a request's start found in the cache: the tokens of the state it
+// resumes from, zero for a cold start; the prompt's tokens whose KV the cache
+// matched, the state's included; where that state was; whether a matched
+// block past the state once held a state that is gone from both tiers; and
+// why its reuse stopped, with that end's tokens: the matched KV's end at a
+// prefix end, the KV past the state read again, the tokens the failed read
+// would have restored, none where nothing matched.
+struct StartFound {
+  uint32_t matchedPromptTokens = 0;
+  uint32_t prefixTokens = 0;
+  StateSource stateSource = StateSource::None;
+  bool lostState = false;
+  ReuseEnd reuseEnd = ReuseEnd::NothingMatched;
+  uint32_t reuseEndTokens = 0;
+};
 
 class EngineEventSink {
 public:
@@ -183,15 +231,14 @@ public:
   // own retirement.
   virtual void batchCompleted(WorkKind, uint32_t, uint32_t, uint32_t,
                               uint32_t, uint32_t, double, double) = 0;
-  virtual void started(uint64_t requestId, uint32_t matchedTokens,
+  virtual void started(uint64_t requestId, const StartFound &found,
                        uint32_t lane) = 0;
   virtual void promptProgress(uint64_t, uint32_t) {}
   // Before a request's first tokens: what held it until then, the rest not
   // counted (TtftPart::Rest is 0).
   virtual void firstTokenParts(uint64_t, const TtftParts &) {}
   virtual void tokens(uint64_t requestId, std::span<const uint32_t> tokens) = 0;
-  virtual void maskRequested(uint64_t requestId,
-                             std::span<const uint32_t> simulationTokens) = 0;
+  virtual void maskRequested(const ModelMaskRequest &request) = 0;
   // bounded: a Length end short of the request's maxNewTokens, at a bound
   // of the engine's own (the SSD cache's quota, or the memory a lone lane
   // could not grow past), which ends the response as its context would.
@@ -205,9 +252,11 @@ public:
                          std::span<const float> optionLogits,
                          const SpeculativeCounts &speculation) = 0;
   // retryAfterSeconds: for a retryable outcome, when a retry may succeed;
-  // 0 for at once.
+  // 0 for at once. capacity: for a request that cannot fit even alone, what
+  // it lacked and what fits.
   virtual void failed(uint64_t requestId, LaneOutcome outcome,
-                      std::string message, uint32_t retryAfterSeconds) = 0;
+                      std::string message, uint32_t retryAfterSeconds,
+                      CapacityShortfall capacity) = 0;
 };
 
 } // namespace splash::engine

@@ -9,7 +9,7 @@
 
 using namespace metal;
 
-// Hyper-connections (metal/abi/HyperConnection.h, Qwen3.8-Flash-Next's:
+// Hyper-connections (metal/abi/HyperConnection.h, the Qwen4 architecture's:
 // model/Qwen4Exp.hpp). The residual streams are fp32 [rows][streams][hidden];
 // the projections between these kernels read and write bf16 rows.
 
@@ -24,29 +24,30 @@ inline void hyper_table16_write(device bfloat *table, device float *sums, uint w
 }
 
 // The first mix step of a row: each stream's RMS norm times the mix's norm
-// weights (the GGUF stores 1 + w) into bf16 rows of streams * hidden, and,
-// when it injects, the injection weights 2 sigmoid(inject(normalized) /
-// streams) of the block's output into each stream. Its kernels are compiled
-// for Flash-Next's shape, kStreams streams of kNormHidden values. Each takes
-// every load of a pass before the pass's arithmetic: at decode's few rows, a
-// threadgroup per row that waits on each load in turn runs latency-bound.
-// The two sum alike, so a row's output and weights are bit for bit the same
-// whichever of them runs it. They write no table: a register-tile down
-// projection prepares its own (decode_linear_gguf_prepare, a simdgroup per
+// weights (the GGUF stores 1 + w) into bf16 rows of streams * hidden, and, when
+// it injects, the injection weights 2 sigmoid(inject(normalized) / streams) of
+// the block's output into each stream. Its kernels are compiled for kStreams
+// streams of kNormHidden values, a kernel pair for each width of
+// HYPER_CONNECTION_NORM_WIDTHS, as a thread holds kNormValues of each stream.
+// Each takes every load of a pass before the pass's arithmetic: at decode's few
+// rows, a threadgroup per row that waits on each load in turn runs
+// latency-bound. The two sum alike, so a row's output and weights are bit for
+// bit the same whichever of them runs it. They write no table: a register-tile
+// down projection prepares its own (decode_linear_gguf_prepare, a simdgroup per
 // span and row over the whole GPU). A threadgroup per row writing its row's
-// table stores two bytes at a time into a lane's eight-row tiles from one
-// core, which costs 1.5 to 5.2 us per mix more than the plain norm and that
+// table stores two bytes at a time into a lane's eight-row tiles from one core,
+// which costs 1.5 to 5.2 us per mix more than the plain norm and that
 // preparation.
-constant constexpr uint kNormHidden = HYPER_CONNECTION_NORM_HIDDEN;
-constant constexpr uint kNormValues = kNormHidden / kRowThreads; // per thread and stream
-static_assert(kNormHidden % kRowThreads == 0, "a thread's values per stream are whole");
 
 // Prefill's rows, and a mix that injects nothing: a threadgroup of
 // kRowThreads threads per row; each thread holds its values of every stream.
+template <uint kNormHidden>
 inline void hyper_norm_loaded_row(device const float *streams, device const float *norm,
                                   device const float *inject, device bfloat *normalized,
                                   device float *weights, constant HyperConnectionParams &p, uint row, uint tid,
                                   uint lane, uint sg, threadgroup float *scratch) {
+  constexpr uint kNormValues = kNormHidden / kRowThreads; // per thread and stream
+  static_assert(kNormHidden % kRowThreads == 0, "a thread's values per stream are whole");
   if (row >= p.rows) return;
   const uint width = kStreams * kNormHidden;
   device const float *x = streams + ulong(row) * width;
@@ -83,11 +84,14 @@ inline void hyper_norm_loaded_row(device const float *streams, device const floa
 // each of its threads sums its values of stream q, then runs injection dot q
 // over every stream's values in order, and writes stream q's normalized
 // values.
+template <uint kNormHidden>
 inline void hyper_norm_quarter_row(device const float *streams, device const float *norm,
                                    device const float *inject, device bfloat *normalized,
                                    device float *weights, constant HyperConnectionParams &p, uint row,
                                    uint thread_id, uint lane, uint simdgroup, threadgroup float *scratch,
                                    threadgroup float *scales) {
+  constexpr uint kNormValues = kNormHidden / kRowThreads; // per thread and stream
+  static_assert(kNormHidden % kRowThreads == 0, "a thread's values per stream are whole");
   if (row >= p.rows) return;
   const uint q = thread_id / kRowThreads, tid = thread_id % kRowThreads;
   const uint width = kStreams * kNormHidden;
@@ -149,26 +153,27 @@ inline void hyper_norm_quarter_row(device const float *streams, device const flo
       device const float *inject [[buffer(2)]], device bfloat *normalized [[buffer(3)]],                        \
       device float *weights [[buffer(4)]]
 
-kernel void hyper_connection_norm_loaded(HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(5)]],
-                                         uint row [[threadgroup_position_in_grid]],
-                                         uint tid [[thread_index_in_threadgroup]],
-                                         uint lane [[thread_index_in_simdgroup]],
-                                         uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float scratch[kSimdgroups * kStreams];
-  hyper_norm_loaded_row(streams, norm, inject, normalized, weights, p, row, tid, lane, sg, scratch);
-}
+#define HYPER_NORM_KERNELS(hidden)                                                                              \
+  kernel void hyper_connection_norm_loaded_##hidden(                                                              \
+      HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(5)]],                                      \
+      uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                        \
+      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                      \
+    threadgroup float scratch[kSimdgroups * kStreams];                                                            \
+    hyper_norm_loaded_row<hidden>(streams, norm, inject, normalized, weights, p, row, tid, lane, sg, scratch);    \
+  }                                                                                                               \
+  kernel void hyper_connection_norm_quarters_##hidden(                                                            \
+      HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(5)]],                                      \
+      uint row [[threadgroup_position_in_grid]], uint thread_id [[thread_index_in_threadgroup]],                  \
+      uint lane [[thread_index_in_simdgroup]], uint simdgroup [[simdgroup_index_in_threadgroup]]) {               \
+    threadgroup float scratch[kStreams * kSimdgroups];                                                            \
+    threadgroup float scales[kStreams];                                                                           \
+    hyper_norm_quarter_row<hidden>(streams, norm, inject, normalized, weights, p, row, thread_id, lane,           \
+                                   simdgroup, scratch, scales);                                                   \
+  }
 
-kernel void hyper_connection_norm_quarters(HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(5)]],
-                                           uint row [[threadgroup_position_in_grid]],
-                                           uint thread_id [[thread_index_in_threadgroup]],
-                                           uint lane [[thread_index_in_simdgroup]],
-                                           uint simdgroup [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float scratch[kStreams * kSimdgroups];
-  threadgroup float scales[kStreams];
-  hyper_norm_quarter_row(streams, norm, inject, normalized, weights, p, row, thread_id, lane, simdgroup, scratch,
-                         scales);
-}
+HYPER_CONNECTION_NORM_WIDTHS(HYPER_NORM_KERNELS)
 
+#undef HYPER_NORM_KERNELS
 #undef HYPER_NORM_ARGUMENTS
 
 // silu(low / streams) of the mix's low-rank projection, in place.

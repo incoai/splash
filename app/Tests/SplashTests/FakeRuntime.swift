@@ -10,6 +10,7 @@ struct FakeRuntime {
     let port: Int
 
     init(_ name: String, launcher fake: String) throws {
+        Runtime.keepTestsData()
         let script = try #require(Bundle.module.url(forResource: fake, withExtension: "py", subdirectory: "Fakes"))
         let root = FileManager.default.temporaryDirectory.appending(path: "\(name)-\(UUID().uuidString)")
         let manager = FileManager.default
@@ -51,9 +52,10 @@ struct FakeRuntime {
     /// The folder of the chats of `state`.
     var chats: URL { root.appending(path: "chats") }
 
-    /// An app's state on this runtime, its logs and defaults in the runtime's folder.
-    @MainActor func state(keychain: Keychain) -> AppState {
-        AppState(runtime: Runtime(root: root), folders: .init(logs: root, chats: chats), keychain: keychain,
+    /// An app's state on this runtime, its logs and defaults in the runtime's folder, its API key in
+    /// a Keychain service of its own (`Keychain.forTests`).
+    @MainActor func state() -> AppState {
+        AppState(runtime: Runtime(root: root), folders: .init(logs: root, chats: chats), keychain: .forTests(),
                  defaults: .kept(in: root), shell: { .bare })
     }
 }
