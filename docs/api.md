@@ -64,8 +64,11 @@ Completions, text completions, Responses and Messages share these fields:
 - `timeout`: the seconds a request may take from its arrival; it can only
   shorten `--request-timeout`. A request that runs out returns 504
   `request_timeout`.
-- `seed`: a 64-bit integer, random when omitted or `-1`; another negative seed
-  is taken as its 64 bits ([sampling](#sampling)).
+- `seed`: a 64-bit integer, random when omitted (or `--default-seed` /
+  `SPLASH_DEFAULT_SEED` if configured) or `-1`; another negative seed is taken
+  as its 64 bits. Requests with an explicit deterministic seed (other than
+  `-1`) or `--default-seed` derive stable tool-call IDs
+  `call_<sha256(f"{seed}:{call_index}")[:16]>` ([sampling](#sampling)).
 - `stop`: a string or up to four strings, OpenAI's limit. Messages takes
   `stop_sequences`, an array of strings that each hold a character other than
   whitespace, as Anthropic requires; Anthropic sets no count, and Splash takes

@@ -451,6 +451,19 @@ def parse_thinking_token_budget(value):
     return tokens
 
 
+def parse_default_seed(value):
+    """A 64-bit integer default seed, other than -1 (omitted = random)."""
+    try:
+        seed = int(value)
+    except ValueError:
+        seed = None
+    if seed is None or not -(2**63) <= seed < 2**64 or seed == -1:
+        raise argparse.ArgumentTypeError(
+            "must be a 64-bit integer other than -1 (omit for random)"
+        )
+    return seed % 2**64
+
+
 # The help's option groups, in the order `splash serve --help` lists them:
 # each group's key and title. The launcher's own model options and --port
 # join "model" and "network".
@@ -831,6 +844,17 @@ SERVE_OPTIONS = (
             "logits unchanged)",
         ),
         text=lambda item: f"{item[0]}={item[1]}",
+    ),
+    ServeOption(
+        "--default-seed",
+        "api",
+        dict(
+            type=parse_default_seed,
+            metavar="SEED",
+            help="64-bit integer seed for requests that set none (default: "
+            "SPLASH_DEFAULT_SEED, else random per request)",
+        ),
+        environment="SPLASH_DEFAULT_SEED",
     ),
     ServeOption(
         "--reasoning-effort",

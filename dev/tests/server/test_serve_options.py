@@ -84,6 +84,16 @@ OPTIONS = {
         ("temperature", "nope=1", "top_k=1.5", "top_p=x"),
         repeatable=True,
     ),
+    "--default-seed": values(
+        "--default-seed",
+        {
+            "0": 0,
+            "42": 42,
+            "-2": 2**64 - 2,
+            str(2**64 - 1): 2**64 - 1,
+        },
+        ("-1", str(2**64), str(-(2**63) - 1), "1.5", "bad", ""),
+    ),
     "--announce-served-name": (
         [(["--announce-served-name", "--served-model-name=local"], True)],
         [["--announce-served-name"]],
@@ -328,6 +338,7 @@ class ServeOptionsTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ))
         for name in (
             "SPLASH_API_KEY",
+            "SPLASH_DEFAULT_SEED",
             "SPLASH_REASONING_EFFORT",
             "SPLASH_DEFAULT_REASONING_EFFORT",
             "SPLASH_THINKING_TOKEN_BUDGET",
@@ -391,6 +402,7 @@ class ServeOptionsTests(unittest.TestCase):
 
     def test_both_parsers_check_defaults_from_the_environment(self):
         for name, value, parsed, flag in (
+            ("SPLASH_DEFAULT_SEED", "42", 42, "--default-seed"),
             ("SPLASH_REASONING_EFFORT", "none", "none", "--reasoning-effort"),
             (
                 "SPLASH_DEFAULT_REASONING_EFFORT",

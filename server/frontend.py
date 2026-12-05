@@ -181,6 +181,7 @@ class GenerationOptions:
     # The thinking tokens of a request that thinks, after which its thinking
     # closes; None for no cap.
     thinking_token_budget: int | None
+    seeded: bool = False
 
 
 class Frontend:
@@ -204,6 +205,7 @@ class Frontend:
         default_reasoning_effort=None,
         default_thinking_token_budget=None,
         sampling_defaults=None,
+        default_seed=None,
     ):
         # What the engine serves, from its Ready (backend.runtime.capabilities):
         # the context follows the latest engine (max_context); its lanes are
@@ -259,6 +261,13 @@ class Frontend:
         ):
             raise ValueError("invalid default_thinking_token_budget")
         self.default_thinking_token_budget = default_thinking_token_budget
+        if default_seed is not None and (
+            not isinstance(default_seed, int)
+            or isinstance(default_seed, bool)
+            or not 0 <= default_seed < 2**64
+        ):
+            raise ValueError("invalid default_seed")
+        self.default_seed = default_seed
         # The served family's published sampling, by field: what a request
         # gets for each of these it leaves out. Each is a value a request may
         # send, so a request that leaves it out is never refused for it.
@@ -1098,16 +1107,25 @@ class Frontend:
         ignore_eos = body.get("ignore_eos", False)
         if not isinstance(ignore_eos, bool):
             raise APIError(400, "ignore_eos must be a boolean")
-        seed = body.get("seed", -1)
-        if (
-            not isinstance(seed, int)
-            or isinstance(seed, bool)
-            or not -(2**63) <= seed < 2**64
-        ):
-            raise APIError(400, "seed must be a 64-bit integer")
-        # -1 asks for a random seed, and another negative one is taken as
-        # its 64 bits.
-        seed = secrets.randbits(64) if seed == -1 else seed % 2**64
+        seed = body.get("seed")
+        if seed is None:
+            if self.default_seed is not None:
+                seed, seeded = self.default_seed, True
+            else:
+                seed, seeded = secrets.randbits(64), False
+        else:
+            if (
+                not isinstance(seed, int)
+                or isinstance(seed, bool)
+                or not -(2**63) <= seed < 2**64
+            ):
+                raise APIError(400, "seed must be a 64-bit integer")
+            # -1 asks for a random seed, and another negative one is taken as
+            # its 64 bits.
+            if seed == -1:
+                seed, seeded = secrets.randbits(64), False
+            else:
+                seed, seeded = seed % 2**64, True
         # -1 sets no cap; an absent or null budget takes the server's.
         budget = body.get("thinking_token_budget")
         if budget is None:
@@ -1127,6 +1145,7 @@ class Frontend:
             request_fields.priority(body),
             request_fields.cache_salt(body),
             budget,
+            seeded,
         )
 
     def _output_budget(self, requested, prompt_tokens, field):
@@ -1158,6 +1177,7 @@ class Frontend:
             deadline=deadline,
             priority=options.priority,
             cache_salt=options.cache_salt,
+            seeded=options.seeded,
             stop_sequences=options.stop_sequences,
             flags=flags,
             public_id=secrets.token_hex(16),

@@ -950,6 +950,7 @@ def main_args(**overrides):
             "announce_served_name": False,
             "reasoning_effort": None,
             "sampling_default": [],
+            "default_seed": None,
             "default_reasoning_effort": None,
             "thinking_token_budget": None,
             "thinking_end_text": None,

@@ -2,6 +2,7 @@
 validation."""
 
 import functools
+import hashlib
 import re
 import threading
 from dataclasses import dataclass
@@ -409,6 +410,7 @@ class StreamingToolCallProjector:
         syntax=None,
         think_close=THINK_END,
         streaming=False,
+        call_seed=None,
     ):
         # The types of the tools its calls name, read as they name them.
         self.tool_types = ParameterTypes(policy) if policy is not None else None
@@ -436,6 +438,7 @@ class StreamingToolCallProjector:
         self.arguments_read = False
         self.cut_call = None
         self.request_id = request_id
+        self.call_seed = call_seed
         # The layout its calls are read in, which a tool policy needs.
         self.syntax = syntax
         # The close of the chat format's reasoning, dropped where text holds it.
@@ -559,7 +562,13 @@ class StreamingToolCallProjector:
         self.written_name = written or ""
         name = self.policy.declared_name(self.written_name) or self.written_name
         self.function_name = name
-        self.call_id = f"call_{self.request_id}_{self.call_index}"
+        if self.call_seed is not None:
+            digest = hashlib.sha256(
+                f"{self.call_seed}:{self.call_index}".encode()
+            ).hexdigest()[:16]
+            self.call_id = f"call_{digest}"
+        else:
+            self.call_id = f"call_{self.request_id}_{self.call_index}"
         self.parameter_types, self.other_types = self.tool_types.of(name)
         self.arguments_read = False
         if self.streaming and self.syntax.arguments != "json":
