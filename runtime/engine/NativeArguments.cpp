@@ -1,4 +1,5 @@
 #include "engine/NativeArguments.hpp"
+#include "ops/HyperConnection.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -104,10 +105,12 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
 // The model `root` holds (model::inspectModelRoot), with its loop adapter
 // (model::withLoopAdapter), whose refusal is the root's.
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
-                                    const std::optional<std::filesystem::path> &loopAdapter) {
+                                    const std::optional<std::filesystem::path> &loopAdapter,
+                                    std::optional<double> loopCdOmega,
+                                    std::optional<model::LoopCdRef> loopCdRef) {
   try {
     model::ModelDescriptor model = model::inspectModelRoot(root);
-    return loopAdapter ? model::withLoopAdapter(std::move(model), *loopAdapter) : model;
+    return loopAdapter ? model::withLoopAdapter(std::move(model), *loopAdapter, loopCdOmega, loopCdRef) : model;
   } catch (const std::exception &error) {
     throw ModelRootError(error.what());
   }
@@ -122,6 +125,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
+  std::optional<double> loopCdOmega;
+  std::optional<model::LoopCdRef> loopCdRef;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -213,6 +218,18 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {
       loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--loop-cd-omega") {
+      double omega = 0.0;
+      if (!parseFinite(value, omega) || omega < 0.0 || omega > ops::HyperConnection::kMaximumLoopCdOmega)
+        throw UsageError("--loop-cd-omega requires a number in [0, " +
+                         std::to_string(static_cast<int>(ops::HyperConnection::kMaximumLoopCdOmega)) + "]");
+      if (omega != 0.0 && static_cast<float>(omega) == 0.0F)
+        throw UsageError("--loop-cd-omega is too small for fp32 without becoming 0");
+      loopCdOmega = omega;
+    } else if (option == "--loop-cd-ref") {
+      if (value != "first" && value != "prev")
+        throw UsageError("--loop-cd-ref requires first or prev");
+      loopCdRef = value == "first" ? model::LoopCdRef::First : model::LoopCdRef::Prev;
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }
@@ -226,8 +243,12 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
+  if (loopCdOmega && !loopAdapter)
+    throw UsageError("--loop-cd-omega requires --loop-adapter");
+  if (loopCdRef && !loopAdapter)
+    throw UsageError("--loop-cd-ref requires --loop-adapter");
   result.modelRoot = requireModelRoot(argv[2]);
-  model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter);
+  model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter, loopCdOmega, loopCdRef);
   result.maxContext = parseMaxContext(argv[3]);
   try {
     result.model = model::servedFor(std::move(inspected), result.maxContext);

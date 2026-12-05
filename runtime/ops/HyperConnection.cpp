@@ -3,6 +3,7 @@
 #include "metal/abi/HyperConnection.h"
 #include "ops/BufferExtent.hpp"
 
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -169,6 +170,21 @@ void HyperConnection::addLoopMixer(metal::CommandGraph &graph, metal::MetalBuffe
   graph.add("loop_adapter_mixer_" + std::to_string(shape.hidden),
             {std::move(streams), std::move(delta), std::move(kappa), std::move(gamma)}, hyperParams(shape, rows),
             {rows, 1, 1}, {kThreads, 1, 1});
+}
+
+void HyperConnection::addLoopCd(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer reference,
+                                HyperShape shape, uint32_t rows, float omega) {
+  requireLoopShape(shape);
+  if (!rows) throw std::invalid_argument("invalid loop CD rows");
+  if (!std::isfinite(omega) || omega < 0.0F || omega > kMaximumLoopCdOmega) {
+    throw std::invalid_argument("loop CD omega must be finite in [0, " +
+                                std::to_string(static_cast<int>(kMaximumLoopCdOmega)) + "]");
+  }
+  requireBytes(streams, streamBytes(shape, rows), "loop CD streams");
+  requireBytes(reference, streamBytes(shape, rows), "loop CD reference");
+  if (omega == 0.0F) return;
+  graph.add("loop_adapter_cd_" + std::to_string(shape.hidden), {std::move(streams), std::move(reference)},
+            HyperLoopCdParams{rows, omega}, {rows, 1, 1}, {kThreads, 1, 1});
 }
 
 } // namespace splash::ops

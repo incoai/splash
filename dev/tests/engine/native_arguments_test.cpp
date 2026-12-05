@@ -30,17 +30,17 @@ using splash::test::require;
 std::filesystem::path modelConfigs;
 
 // A model directory the engine accepts: the target and draft directories and
-// the assembly's record and configurations of an MLX Qwen3.8-27B.
+// the assembly's record and configurations of `family`.
 class ModelDirectory final {
 public:
-  ModelDirectory() {
+  explicit ModelDirectory(std::string_view family = "qwen3.8-27b", std::string_view configName = "config.json") {
     for (const char *directory : {"target", "draft"})
       std::filesystem::create_directory(path() / directory);
     test::writeFile(path() / "model.json",
-                    R"({"version":1,"model":"mlx-community/Qwen3.8-27B-4bit",)"
-                    R"("target_format":"mlx-affine","vision_format":"none"})");
-    const std::filesystem::path configs = modelConfigs / "qwen3.8-27b";
-    std::filesystem::copy_file(configs / "config.json", path() / "config.json");
+                    "{\"version\":1,\"model\":\"community/" + std::string(family) + "\","
+                    "\"target_format\":\"mlx-affine\",\"vision_format\":\"none\"}");
+    const std::filesystem::path configs = modelConfigs / family;
+    std::filesystem::copy_file(configs / configName, path() / "config.json");
     std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
   }
 
@@ -331,6 +331,15 @@ void testRefusals() {
     refuses({"auto", "auto", "--sparse-kv-memory", size}, "--sparse-kv-memory requires a positive byte count or auto");
   for (const char *spill : {"never", "auto", ""})
     refuses({"auto", "auto", "--kv-spill", spill}, "--kv-spill requires always");
+  refuses({"auto", "auto", "--loop-cd-omega", "0.15"}, "--loop-cd-omega requires --loop-adapter");
+  refuses({"auto", "auto", "--loop-cd-ref", "first"}, "--loop-cd-ref requires --loop-adapter");
+  for (const char *omega : {"-0.1", "4.1", "nan", "inf", "omega", ""})
+    refuses({"auto", "auto", "--loop-cd-omega", omega}, "--loop-cd-omega requires a number in [0, 4]");
+  refuses({"auto", "auto", "--loop-cd-omega", "1e-50"}, "--loop-cd-omega is too small for fp32 without becoming 0");
+  refuses({"auto", "auto", "--loop-cd-omega"}, "--loop-cd-omega requires a number in [0, 4]");
+  for (const char *ref : {"middle", "FIRST", ""})
+    refuses({"auto", "auto", "--loop-cd-ref", ref}, "--loop-cd-ref requires first or prev");
+  refuses({"auto", "auto", "--loop-cd-ref"}, "--loop-cd-ref requires first or prev");
   refuses({"auto", "auto", "--kv-window-trim", "off"}, "unexpected argument --kv-window-trim");
   refuses({"auto", "auto", "--persistent-cache", "yes"}, "--persistent-cache requires on or off");
   refuses({"auto", "auto", "0", "--persistent-cache", "on"},
@@ -425,6 +434,36 @@ void testARelaunchKeepsItsFirstEnginesMaxContext() {
           "a relaunch of a --max-context within the native window lost it, or was served with YaRN");
 }
 
+void testLoopCdOverrides() {
+  const ModelDirectory qwen4("qwen4-35b-a3b", "mlx-config.json");
+  const test::TemporaryDirectory adapter("splash-native-args-loop-cd");
+  test::writeFile(
+      adapter.path() / "loop_adapter_mlx.json",
+      R"({"format": "mlx_serve_looped_qwen4_exp_v1", "num_passes": 3, "core_start": 12, "core_end": 28,)"
+      R"( "hc_count": 4, "hidden_size": 2048, "mixer_layers": [15, 19, 23, 27], "mixer_source": "core_exit",)"
+      R"( "s_hat_mode": "rms_match", "delta_rms_match": true, "sushi_compat": false, "strip_zero_loras": true,)"
+      R"( "max_trained_passes": 3, "coda_lora_layers": 0, "gate_lora_rank": 16, "loop_cd_omega": 0.0,)"
+      R"( "loop_cd_ref": "first", "has_dflash_bridges": false, "dtype": "bfloat16", "tensor_count": 54})");
+  test::writeFile(adapter.path() / "loop_adapter_mlx.safetensors", "weights");
+  const std::string dir = adapter.path().string();
+  const NativeArguments base = parse(qwen4, {"auto", "auto", "--loop-adapter", dir});
+  const NativeArguments cd =
+      parse(qwen4, {"auto", "auto", "--loop-adapter", dir, "--loop-cd-omega", "0.15", "--loop-cd-ref", "prev"});
+  const NativeArguments maxCd =
+      parse(qwen4, {"auto", "auto", "--loop-adapter", dir, "--loop-cd-omega", "4", "--loop-cd-ref", "first"});
+  const NativeArguments negZero =
+      parse(qwen4, {"auto", "auto", "--loop-adapter", dir, "--loop-cd-omega", "-0.0"});
+  const auto &baseLayout = std::get<model::Qwen4ExpLayout>(base.model.target);
+  const auto &cdLayout = std::get<model::Qwen4ExpLayout>(cd.model.target);
+  const auto &maxLayout = std::get<model::Qwen4ExpLayout>(maxCd.model.target);
+  require(!baseLayout.loopCd() && cdLayout.loopCd() && static_cast<float>(cdLayout.loopCdOmega) == 0.15F &&
+              cdLayout.loopCdRef == model::LoopCdRef::Prev && !cdLayout.loopCdSavesFirst() &&
+              maxLayout.loopCd() && maxLayout.loopCdOmega == 4.0 && maxLayout.loopCdRef == model::LoopCdRef::First &&
+              maxLayout.loopCdSavesFirst() && cd.model.sourceIdentity != base.model.sourceIdentity &&
+              negZero.model.sourceIdentity == base.model.sourceIdentity,
+          "--loop-cd-omega / --loop-cd-ref were not forwarded into Qwen4ExpLayout or sourceIdentity");
+}
+
 int main(int argc, char **argv) {
   if (argc != 3) {
     std::cerr << "usage: " << argv[0] << " native_command_golden.txt MODEL_CONFIGS\n";
@@ -439,6 +478,7 @@ int main(int argc, char **argv) {
     testStreamedMemoryAndSpill();
     testRefusals();
     testARelaunchKeepsItsFirstEnginesMaxContext();
+    testLoopCdOverrides();
     std::cout << "native arguments tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {

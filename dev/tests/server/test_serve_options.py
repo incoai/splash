@@ -126,6 +126,35 @@ OPTIONS = {
         {str(LOOP_ADAPTER): LOOP_ADAPTER},
         ("", str(LOOP_ADAPTER.parent)),
     ),
+    "--loop-cd-omega": (
+        [
+            ([f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-omega=0"], 0.0),
+            ([f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-omega=-0.0"], 0.0),
+            ([f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-omega=0.15"], 0.15),
+            ([f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-omega=4"], 4.0),
+        ],
+        [
+            ["--loop-cd-omega=0.15"],
+            [f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-omega=-0.1"],
+            [f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-omega=4.1"],
+            [f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-omega=nan"],
+            [f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-omega=inf"],
+            [f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-omega=1e-50"],
+            [f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-omega=omega"],
+        ],
+    ),
+    "--loop-cd-ref": (
+        [
+            ([f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-ref=first"], "first"),
+            ([f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-ref=prev"], "prev"),
+        ],
+        [
+            ["--loop-cd-ref=first"],
+            [f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-ref="],
+            [f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-ref=last"],
+            [f"--loop-adapter={LOOP_ADAPTER}", "--loop-cd-ref=FIRST"],
+        ],
+    ),
     "--weights": values(
         "--weights",
         {"original": "original", "auto": "auto"},
@@ -599,6 +628,48 @@ class ServeOptionsTests(unittest.TestCase):
                 "auto",
                 "--relaunch-context",
                 "1000000",
+            ],
+        )
+
+    def test_loop_cd_omega_error_messages(self):
+        with self.assertRaisesRegex(
+            api.serve_options.argparse.ArgumentTypeError,
+            r"requires a number in \[0, 4\]",
+        ):
+            api.serve_options.parse_loop_cd_omega("4.1")
+        with self.assertRaisesRegex(
+            api.serve_options.argparse.ArgumentTypeError,
+            r"is too small for fp32 without becoming 0",
+        ):
+            api.serve_options.parse_loop_cd_omega("1e-50")
+
+    def test_loop_cd_options_reach_native_command(self):
+        model = "community/custom-splash"
+        package = api.ROOT / "install/models" / model
+        args = api.parse_args(
+            [
+                str(package),
+                "--model",
+                model,
+                f"--loop-adapter={LOOP_ADAPTER}",
+                "--loop-cd-omega=0.15",
+                "--loop-cd-ref=prev",
+            ]
+        )
+        self.assertEqual(
+            api._native_command(args, args.model_root),
+            [
+                args.binary,
+                "serve-native",
+                args.model_root,
+                "auto",
+                "auto",
+                "--loop-adapter",
+                str(LOOP_ADAPTER),
+                "--loop-cd-omega",
+                "0.15",
+                "--loop-cd-ref",
+                "prev",
             ],
         )
 

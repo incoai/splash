@@ -983,13 +983,20 @@ gives the base model's tokens exactly, three passes and all. The adapter's files
 count in the model's identity, so neither the base model nor another adapter
 reuses its cached prefixes.
 
-Splash runs the release's open-channel recurrence alone: a manifest with
-`loop_cd_omega` other than 0 (LoopCD), `mixer_source` other than `core_exit`,
-`s_hat_mode` other than `rms_match`, `delta_rms_match` false, `sushi_compat`
-true (the release's `sushi` folders), LoRA layers or DFlash bridges, or a loop that is not whole periods of the attention layers
-after the PLE layer, is refused, as is any tensor the steps do not read and a
-target of another family. Without `--loop-adapter` nothing of the loop runs or
-is allocated: Qwen4-35B-A3B serves as before.
+Splash runs the release's open-channel recurrence with optional 4-stream FP32
+LoopCD-Hidden (`--loop-cd-omega`, `--loop-cd-ref`, or `loop_cd_omega` in
+`[0, 4]` and `loop_cd_ref` `"first"` or `"prev"` in the manifest): at the final
+pass's exit before the coda, `cd = f + omega * (f - ref)` is matched per stream
+to the RMS of `f` (`eps = 1e-6`), leaving `omega = 0` with zero extra dispatch
+or reference buffer; a non-zero LoopCD setting counts in the model's identity
+so its cached prefixes stay apart. A manifest with `loop_cd_omega` outside
+`[0, 4]`, `loop_cd_rms_mode` other than `per_stream`, `loop_cd_rms_match`
+false, `mixer_source` other than `core_exit`, `s_hat_mode` other than
+`rms_match`, `delta_rms_match` false, `sushi_compat` true (the release's `sushi`
+folders), LoRA layers or DFlash bridges, or a loop that is not whole periods of
+the attention layers after the PLE layer, is refused, as is any tensor the
+steps do not read and a target of another family. Without `--loop-adapter`
+nothing of the loop runs or is allocated: Qwen4-35B-A3B serves as before.
 
 ## Vision
 

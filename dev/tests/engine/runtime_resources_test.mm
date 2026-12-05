@@ -2712,6 +2712,165 @@ void testLoopRankNotDivisibleBy32Prefill(const char *metallibPath) {
   require(whole.size() >= 3 && whole == split, "40-token rank-16 loop prefill failed or split prefill diverged");
 }
 
+// LoopCD-Hidden across model loading, namespace/step-costs isolation, scratch
+// accounting (loopCdSavesFirst only for T>=3 + First), multi-pass prefill,
+// decode with defersCombine, and cold-vs-warm prefix-cache restore at token 32
+// on a synthetic 12-layer Qwen4Exp GGUF at Qwen4-35B-A3B kernel dimensions.
+void testLoopCdCachesCostsAndEndToEnd(const char *metallibPath) {
+  const SyntheticLoopFixture fixture;
+  const std::filesystem::path dirT3 = fixture.writeAdapter("adapter-t3", 3, 16);
+  const std::filesystem::path dirT2 = fixture.writeAdapter("adapter-t2", 2, 16);
+  metal::MetalBackend backend(metallibPath);
+  const ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+
+  const model::ModelDescriptor descZero = model::withLoopAdapter(fixture.baseDesc, dirT3, 0.0);
+  const model::ModelDescriptor descNegZero = model::withLoopAdapter(fixture.baseDesc, dirT3, -0.0);
+  const model::ModelDescriptor descFirst = model::withLoopAdapter(fixture.baseDesc, dirT3, 0.25, model::LoopCdRef::First);
+  const model::ModelDescriptor descPrev = model::withLoopAdapter(fixture.baseDesc, dirT3, 0.25, model::LoopCdRef::Prev);
+  const model::ModelDescriptor descOther = model::withLoopAdapter(fixture.baseDesc, dirT3, 0.5, model::LoopCdRef::First);
+  const model::ModelDescriptor descT2Zero = model::withLoopAdapter(fixture.baseDesc, dirT2, 0.0);
+  const model::ModelDescriptor descT2First = model::withLoopAdapter(fixture.baseDesc, dirT2, 0.25, model::LoopCdRef::First);
+
+  const model::LoadedModel mZero = model::loadModel(backend, fixture.modelDir(), descZero);
+  const model::LoadedModel mNegZero = model::loadModel(backend, fixture.modelDir(), descNegZero);
+  const model::LoadedModel mFirst = model::loadModel(backend, fixture.modelDir(), descFirst);
+  const model::LoadedModel mPrev = model::loadModel(backend, fixture.modelDir(), descPrev);
+  const model::LoadedModel mOther = model::loadModel(backend, fixture.modelDir(), descOther);
+  const model::LoadedModel mT2Zero = model::loadModel(backend, fixture.modelDir(), descT2Zero);
+  const model::LoadedModel mT2First = model::loadModel(backend, fixture.modelDir(), descT2First);
+
+  const auto scratchOf = [&](const model::LoadedModel &m) {
+    return model::qwenTargetScratchBytes(
+        std::get<model::Qwen4ExpLayout>(m.descriptor.target),
+        model::RuntimeGeometry::from(m, kv::Format::BFloat16, ops::GdnStateFormat::Float32).target, 1, 0);
+  };
+  const model::QwenTargetScratchBytes sZero = scratchOf(mZero), sFirst = scratchOf(mFirst),
+                                      sPrev = scratchOf(mPrev), sT2Zero = scratchOf(mT2Zero),
+                                      sT2 = scratchOf(mT2First);
+  require(sZero.prefill == sPrev.prefill && sZero.decode == sPrev.decode &&
+              sT2Zero.prefill == sT2.prefill && sT2Zero.decode == sT2.decode &&
+              sFirst.prefill > sZero.prefill && sFirst.decode > sZero.decode,
+          "LoopCD scratch accounting did not allocate loopCdRef solely for T >= 3 with First");
+
+  MemoryGovernor gov(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                     []() -> std::optional<HostMemory> { return HostMemory{64 * kGiB, 64 * kGiB}; }, 0);
+  const splash::test::ClaimScope claim(gov, ClaimClass::Floor);
+  const auto keyAndNs = [&](const model::LoadedModel &m) {
+    const kv::Layout kvLayout = m.targetKvLayout(kv::Format::BFloat16);
+    kv::PageStorage kvPages(backend, gov.allocationAdmission(), kvLayout, kvLayout.maximumExtentPages(),
+                            kvLayout.maximumExtentPages());
+    model::QwenStateStorage states(backend, gov.allocationAdmission(), m.stateLayout(ops::GdnStateFormat::Float32),
+                                   nullptr);
+    const std::string key = model::stepCostsKey(m, kvPages, states, operators, backend, "test-build");
+    const std::string ns = persistentCacheNamespace(
+        makeRuntimeCacheIdentity(m.manifestFingerprintSha256, std::string(64, 'b'), "test-build", kvLayout, {}),
+        m.descriptor.stateLayout);
+    return std::pair{key, ns};
+  };
+  const auto [keyZero, nsZero] = keyAndNs(mZero);
+  const auto [keyNegZero, nsNegZero] = keyAndNs(mNegZero);
+  const auto [keyFirst, nsFirst] = keyAndNs(mFirst);
+  const auto [keyPrev, nsPrev] = keyAndNs(mPrev);
+  const auto [keyOther, nsOther] = keyAndNs(mOther);
+  require(keyZero == keyNegZero && nsZero == nsNegZero && keyZero != keyFirst && keyFirst != keyPrev &&
+              keyZero != keyPrev && keyFirst != keyOther && nsZero != nsFirst && nsFirst != nsPrev &&
+              nsZero != nsPrev && nsFirst != nsOther,
+          "LoopCD did not separate persistentCacheNamespace and stepCostsKey across non-zero settings");
+
+  std::vector<uint32_t> prompt(40);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<uint32_t>((i * 29 + 7) % 240);
+  for (const model::LoadedModel *m : {&mZero, &mFirst, &mPrev, &mT2First}) {
+    const auto whole = SyntheticLoopFixture::runPrompt(backend, gov, *m, operators, prompt, 0, 2);
+    const auto split = SyntheticLoopFixture::runPrompt(backend, gov, *m, operators, prompt, 16, 2);
+    require(whole == split, "LoopCD split prefill + decode diverged from single-command prefill");
+  }
+
+  // Cold vs warm prefix-cache determinism at page boundary 32 for T=3 First and Prev.
+  for (const model::LoadedModel *m : {&mFirst, &mPrev}) {
+    const kv::Layout kvLayout = m->targetKvLayout(kv::Format::BFloat16);
+    const uint32_t extent = kvLayout.maximumExtentPages();
+    const uint32_t pageCount = ((4u) + extent - 1) / extent * extent;
+    const auto makePages = [&] {
+      auto p = std::make_unique<kv::PageStorage>(backend, gov.allocationAdmission(), kvLayout, pageCount, extent);
+      for (uint32_t e = 0; e < pageCount / extent; ++e)
+        require(static_cast<bool>(p->allocateExtent(e)), "could not allocate KV extent for cache restore test");
+      return p;
+    };
+    auto coldPages = makePages(), warmPages = makePages();
+    model::QwenStateStorage coldStates(backend, gov.allocationAdmission(),
+                                       m->stateLayout(ops::GdnStateFormat::Float32), nullptr);
+    model::QwenStateStorage warmStates(backend, gov.allocationAdmission(),
+                                       m->stateLayout(ops::GdnStateFormat::Float32), nullptr);
+    std::vector<uint32_t> pageTable{0, 1, 2, 3};
+    model::RuntimeContext coldCtx{backend, *m, *coldPages, coldStates, operators, nullptr, nullptr, nullptr,
+                                  model::VerifyRows::All, {}, {}, {}, 1};
+    model::Runtime coldRuntime(coldCtx);
+    EngineRequest coldReq;
+    coldReq.id = 10;
+    coldReq.prompt = prompt;
+    coldReq.maxNewTokens = 5;
+    coldReq.sampling.temperature = 0.0F;
+    coldRuntime.beginColdRequest(coldReq.modelView(), 0);
+    const std::array<uint32_t, 1> boundary{32};
+    coldRuntime.setDraftContextPlan(coldReq.id, planDraftContext(0, 40, boundary));
+    metal::AllocationFailure refusal;
+    std::shared_ptr<StateReservation> res = coldRuntime.reserveState(coldReq.id, 32, refusal);
+    require(res != nullptr, "cold prefix reservation refused under LoopCD");
+    std::vector<StateCapture> captures{{32, std::move(res)}};
+    BatchPlan p1Plan{.kind = WorkKind::Prefill, .items = {{coldReq.id, 32, 0}}, .decodeStage = DecodeStage::Regular};
+    ModelBatchItem p1Item{coldReq.id, 0, 32, pageTable, 1};
+    p1Item.inputTokens = std::span(prompt).first(32);
+    p1Item.stateCaptures = captures;
+    const auto p1Res = coldRuntime.prefill(p1Plan, std::span(&p1Item, 1));
+    require(p1Res.size() == 1 && p1Res[0].failure.empty() && p1Res[0].capturedStates.size() == 1 &&
+                p1Res[0].capturedStates[0] != nullptr,
+            "cold prefix seal at token 32 failed under LoopCD");
+    std::shared_ptr<const CompositeState> cached = p1Res[0].capturedStates[0];
+    const auto coldSpans = coldPages->spans(0), warmSpans = warmPages->spans(0);
+    require(coldSpans.size() == warmSpans.size(), "KV page span count mismatch");
+    for (size_t s = 0; s < coldSpans.size(); ++s) {
+      require(coldSpans[s].size() == warmSpans[s].size(), "KV page span size mismatch");
+      std::memcpy(warmSpans[s].data(), coldSpans[s].data(), coldSpans[s].size());
+    }
+    const auto finish = [&](model::Runtime &rt, uint64_t id) {
+      BatchPlan p2Plan{.kind = WorkKind::Prefill, .items = {{id, 8, 0}}, .decodeStage = DecodeStage::Regular};
+      ModelBatchItem p2Item{id, 32, 8, pageTable, 1};
+      p2Item.inputTokens = std::span(prompt).subspan(32);
+      const auto p2Res = rt.prefill(p2Plan, std::span(&p2Item, 1));
+      require(p2Res.size() == 1 && p2Res[0].failure.empty() && p2Res[0].firstToken.has_value(),
+              "suffix prefill failed under LoopCD");
+      std::vector<uint32_t> out{*p2Res[0].firstToken};
+      uint64_t pos = prompt.size();
+      for (int d = 0; d < 2; ++d) {
+        BatchPlan dp{.kind = WorkKind::Decode, .items = {{id, 0}}, .decodeStage = DecodeStage::Regular};
+        ModelBatchItem di{id, pos, 0, pageTable, 1};
+        const auto dr = rt.decode(dp, std::span(&di, 1));
+        require(dr.size() == 1 && dr[0].failure.empty(), "decode failed under LoopCD");
+        for (uint32_t tok : dr[0].outputTokens) out.push_back(tok);
+        pos += dr[0].outputTokens.size();
+      }
+      return out;
+    };
+    const auto coldOut = finish(coldRuntime, coldReq.id);
+    model::RuntimeContext warmCtx{backend, *m, *warmPages, warmStates, operators, nullptr, nullptr, nullptr,
+                                  model::VerifyRows::All, {}, {}, {}, 1};
+    model::Runtime warmRuntime(warmCtx);
+    EngineRequest warmReq;
+    warmReq.id = 20;
+    warmReq.prompt = prompt;
+    warmReq.maxNewTokens = 5;
+    warmReq.sampling.temperature = 0.0F;
+    warmRuntime.beginColdRequest(warmReq.modelView(), 0);
+    require(!warmRuntime.beginRestore(warmReq.id, 32, cached, true, {}),
+            "warm restore unexpectedly requested an async disk read");
+    warmRuntime.setDraftContextPlan(warmReq.id, planDraftContext(32, 40, {}));
+    const auto warmOut = finish(warmRuntime, warmReq.id);
+    require(coldOut == warmOut, "cold vs warm prefix-cache restore diverged under LoopCD");
+    coldRuntime.end(coldReq.id);
+    warmRuntime.end(warmReq.id);
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2760,6 +2919,7 @@ int main(int argc, char **argv) {
       testSpilledRuntimeBoundary(argv[1]);
       testThePlanCountsTheSpilledKvReadersTables(argv[1]);
       testLoopRankNotDivisibleBy32Prefill(argv[1]);
+      testLoopCdCachesCostsAndEndToEnd(argv[1]);
       {
         const test::TemporaryDirectory root("splash-moe");
         const RuntimeResourcesConfig moe = moeConfig(argv[1], root.path());

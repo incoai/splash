@@ -45,6 +45,7 @@ struct HyperLoopEntry final {
 };
 
 struct HyperConnection final {
+  static constexpr float kMaximumLoopCdOmega = 4.0F;
   // streams[r] = rows of fp32 [streams][hidden], each a copy of embedding[r].
   static void addInit(metal::CommandGraph &graph, metal::MetalBuffer embedding, metal::MetalBuffer streams,
                       HyperShape shape, uint32_t rows);
@@ -82,6 +83,11 @@ struct HyperConnection final {
   static void addLoopEntry(metal::CommandGraph &graph, const HyperLoopEntry &entry, HyperShape shape, uint32_t rows);
   static void addLoopMixer(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer delta,
                            metal::MetalBuffer kappa, metal::MetalBuffer gamma, HyperShape shape, uint32_t rows);
+  // 4-stream FP32 LoopCD-Hidden: updates `streams` in place against `reference`
+  // with weight `omega` in [0, kMaximumLoopCdOmega] and per-stream RMS matching;
+  // dispatches nothing when `omega == 0`.
+  static void addLoopCd(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer reference,
+                        HyperShape shape, uint32_t rows, float omega);
 };
 
 } // namespace splash::ops

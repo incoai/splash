@@ -10,6 +10,7 @@ import copy
 import math
 import os
 import re
+import struct
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
@@ -33,6 +34,7 @@ _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
 # (Cache::kSparseHistoryFloorTokens), as the engine reads it.
 DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
+MAX_LOOP_CD_OMEGA = 4
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 DEFAULT_QUEUE_SIZE = 32
 # The requests the engine decodes at once unless --max-concurrent-requests
@@ -233,6 +235,20 @@ def parse_loop_adapter(value):
             "must name a folder holding loop_adapter_mlx.json"
         )
     return path
+
+
+def parse_loop_cd_omega(value):
+    try:
+        omega = float(value)
+    except ValueError:
+        omega = math.nan
+    if not math.isfinite(omega) or not 0 <= omega <= MAX_LOOP_CD_OMEGA:
+        raise argparse.ArgumentTypeError(
+            f"requires a number in [0, {MAX_LOOP_CD_OMEGA}]"
+        )
+    if omega != 0.0 and struct.unpack("<f", struct.pack("<f", omega))[0] == 0.0:
+        raise argparse.ArgumentTypeError("is too small for fp32 without becoming 0")
+    return 0.0 if omega == 0 else omega
 
 
 def parse_chat_template_file(value):
@@ -1050,6 +1066,31 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--loop-adapter"),
     ),
     ServeOption(
+        "--loop-cd-omega",
+        "requests",
+        dict(
+            type=parse_loop_cd_omega,
+            default=None,
+            metavar="OMEGA",
+            help=f"weight of LoopCD-Hidden at the final pass exit in [0, {MAX_LOOP_CD_OMEGA}], "
+            "with --loop-adapter; 0 turns it off (default: manifest "
+            "loop_cd_omega, else 0)",
+        ),
+        engine=EngineArgument("--loop-cd-omega"),
+    ),
+    ServeOption(
+        "--loop-cd-ref",
+        "requests",
+        dict(
+            choices=("first", "prev"),
+            default=None,
+            help="reference pass exit for LoopCD-Hidden, with --loop-adapter: "
+            "first (pass 0) or prev (pass T - 2) (default: manifest "
+            "loop_cd_ref, else first)",
+        ),
+        engine=EngineArgument("--loop-cd-ref"),
+    ),
+    ServeOption(
         "--verify-rows",
         "requests",
         dict(
@@ -1125,6 +1166,10 @@ def check_serve_arguments(parser, args):
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
         )
+    if args.loop_cd_omega is not None and args.loop_adapter is None:
+        parser.error("--loop-cd-omega needs --loop-adapter")
+    if args.loop_cd_ref is not None and args.loop_adapter is None:
+        parser.error("--loop-cd-ref needs --loop-adapter")
     if args.reasoning_effort is not None and args.default_reasoning_effort is not None:
         parser.error(
             "--default-reasoning-effort (SPLASH_DEFAULT_REASONING_EFFORT) sets "

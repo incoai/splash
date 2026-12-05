@@ -39,6 +39,10 @@ struct Qwen4ExpLayout;
 inline constexpr std::string_view kLoopAdapterManifest = "loop_adapter_mlx.json";
 inline constexpr std::string_view kLoopAdapterWeights = "loop_adapter_mlx.safetensors";
 
+// Which pass's core exit streams LoopCD-Hidden contrasts the final pass's
+// exit streams against: pass 0 (First) or pass T - 2 (Prev).
+enum class LoopCdRef : uint8_t { First, Prev };
+
 // Two gate vectors of a step, fp32 [streams][hidden]: an entry's state and
 // mix gates, a mixer's kappa and gamma.
 struct Qwen4LoopGates final {

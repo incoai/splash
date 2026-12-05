@@ -176,9 +176,15 @@ bool Qwen4ExpTarget::attends(uint32_t index) const {
   return std::holds_alternative<QwenAttentionWeights>(applications_[index]->mixer);
 }
 
+bool Qwen4ExpTarget::endsLoopCd(uint32_t index) const {
+  if (!weights_.layout.loopCd()) return false;
+  const LayerLoop loop = weights_.layout.loop();
+  return index == loop.first + loop.passes * loop.loopLayers() - 1;
+}
+
 bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
   const bool next = index + 1 < applications_.size();
-  const bool readsStreams = next && (applications_[index + 1]->ple || loops(index + 1));
+  const bool readsStreams = endsLoopCd(index) || (next && (applications_[index + 1]->ple || loops(index + 1)));
   return step.decode && !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
 }
 
@@ -273,6 +279,8 @@ void Qwen4ExpTarget::addLoop(PrefillStep &step, uint32_t index) const {
   }
   const Qwen4LoopPass &gates = adapter.passes[pass - 1];
   if (layer == loop.first) {
+    if (pass == 1 && weights_.layout.loopCdSavesFirst())
+      ops::RowCopy::add(step.graph, h.streams, {0, 2 * width, 0}, h.loopCdRef, {0, 2 * width, 0}, rows, 2 * width);
     // The entry's projection input: the exit's norm, then the anchor's.
     ops::HyperConnection::addNorm(step.graph, h.streams, adapter.exitNorm, {}, h.normalized, {}, hs, rows);
     ops::RowCopy::add(step.graph, h.normalized, {0, width, 0}, h.loopInput, {0, 2 * width, 0}, rows, width);
@@ -320,6 +328,11 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   ops::MoE::addRouted(step.graph, step.ffn, applications_[index]->ffn, *step.moe);
   if (!defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
+  if (endsLoopCd(index)) {
+    const metal::MetalBuffer &reference = weights_.layout.loopCdSavesFirst() ? h.loopCdRef : h.loopExit;
+    ops::HyperConnection::addLoopCd(step.graph, h.streams, reference, hyperShape(geometry_), step.rows,
+                                    weights_.layout.loopCdOmega);
+  }
   // The draft reads a decode step's every row of the layers it captures: the
   // mean of their streams, unless it reads the next layer's mix
   // (addPrefillLayer).
@@ -609,7 +622,7 @@ std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen4ExpWeights &weights, const
 
 QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen4ExpLayout &layout, const QwenTargetGeometry &geometry,
                                               uint32_t prefillChunks, uint64_t tableRowBytes) {
-  return Qwen4Steps::scratchBytes(geometry, tableRowBytes, prefillChunks, layout.looped());
+  return Qwen4Steps::scratchBytes(geometry, tableRowBytes, prefillChunks, layout.looped(), layout.loopCdSavesFirst());
 }
 
 // A stage takes a prefill chunk's table rows, pleHeads() for each of its

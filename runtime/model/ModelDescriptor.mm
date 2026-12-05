@@ -9,6 +9,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/PagedAttention.h"
 #include "metal/abi/Vision.h"
+#include "ops/HyperConnection.hpp"
 #include "ops/MoE.hpp"
 
 #import <Foundation/Foundation.h>
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <numeric>
 #include <optional>
@@ -32,6 +34,21 @@ namespace {
 // A model's records and configurations are kilobytes of JSON: a file past
 // this is not one and is not read.
 constexpr uint64_t kMaximumJsonBytes = 1 << 20;
+
+// Validate LoopCD omega in [0, kMaximumLoopCdOmega], canonicalizing ±0.0 to 0.0F
+// and rejecting non-zero FP64 inputs that underflow to 0.0F.
+float validateLoopCdOmega(double raw, std::string_view label) {
+  if (!std::isfinite(raw) || raw < 0.0 || raw > ops::HyperConnection::kMaximumLoopCdOmega) {
+    throw std::invalid_argument(std::string(label) + " must be in [0, " +
+                                std::to_string(static_cast<int>(ops::HyperConnection::kMaximumLoopCdOmega)) + "]");
+  }
+  if (raw == 0.0)
+    return 0.0F;
+  const float omega = static_cast<float>(raw);
+  if (omega == 0.0F)
+    throw std::invalid_argument(std::string(label) + " is too small for fp32 without becoming 0");
+  return omega;
+}
 
 // The bytes of the file at `path`, which errors name as `label`.
 NSData *readFile(const std::filesystem::path &path, std::string_view label) {
@@ -1076,6 +1093,10 @@ bool ModelDescriptor::valid() const noexcept {
   // A loop adapter's folder exactly with a looped target (withLoopAdapter).
   const auto *qwen4 = std::get_if<Qwen4ExpLayout>(&target);
   if (loopAdapter.has_value() != (qwen4 && qwen4->looped())) return false;
+  if (qwen4 && (!std::isfinite(qwen4->loopCdOmega) || qwen4->loopCdOmega < 0.0F ||
+                qwen4->loopCdOmega > ops::HyperConnection::kMaximumLoopCdOmega ||
+                (!qwen4->looped() && qwen4->loopCdOmega != 0.0F)))
+    return false;
   if (name.empty() || targetSource == TargetSource{} || visionSource == VisionSource{} ||
       !capabilities.vocabularySize ||
       !capabilities.maximumContextTokens ||
@@ -1129,7 +1150,8 @@ ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens) {
   return model;
 }
 
-ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
+ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter,
+                                std::optional<double> loopCdOmega, std::optional<LoopCdRef> loopCdRef) {
   @autoreleasepool {
     const auto *target = std::get_if<Qwen4ExpLayout>(&model.target);
     if (!target || !target->hyperConnected())
@@ -1139,14 +1161,33 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
     const std::string weightsDigest = fileDigest(adapter / kLoopAdapterWeights, "loop adapter weights");
     // The open-channel recurrence the target's loop steps run
     // (model/Qwen4Loop.hpp): each pass's entry from the pass before's exit
-    // and the loop's anchor, matched in RMS, and its mixers from that exit;
-    // no contrast after the loop, no LoRA and no draft bridges.
+    // and the loop's anchor, matched in RMS, its mixers from that exit, and
+    // per-stream RMS-matched LoopCD-Hidden; no LoRA and no draft bridges.
     const std::string_view where = "loop adapter";
     requireEqual(requireString(manifest, @"format", "loop adapter format"), "mlx_serve_looped_qwen4_exp_v1",
                  "adapter", "loop adapter format");
     requireNumbers(manifest, "adapter", where,
                    {{"hc_count", target->hyperConnections}, {"hidden_size", target->hiddenSize},
-                    {"loop_cd_omega", 0}, {"coda_lora_layers", 0}});
+                    {"coda_lora_layers", 0}});
+    float manifestOmega = 0.0F;
+    if (id omegaValue = stated(manifest, @"loop_cd_omega")) {
+      manifestOmega = validateLoopCdOmega(
+          requireNumber(omegaValue, "loop adapter loop_cd_omega").doubleValue, "loop adapter loop_cd_omega");
+    }
+    LoopCdRef manifestRef = LoopCdRef::First;
+    if (stated(manifest, @"loop_cd_ref")) {
+      const std::string ref = requireString(manifest, @"loop_cd_ref", "loop adapter loop_cd_ref");
+      if (ref == "first") manifestRef = LoopCdRef::First;
+      else if (ref == "prev") manifestRef = LoopCdRef::Prev;
+      else throw std::invalid_argument("loop adapter loop_cd_ref must be first or prev: " + ref);
+    }
+    if (stated(manifest, @"loop_cd_rms_mode"))
+      requireEqual(requireString(manifest, @"loop_cd_rms_mode", "loop adapter loop_cd_rms_mode"), "per_stream",
+                   "adapter", "loop adapter loop_cd_rms_mode");
+    requireStatedBooleans(manifest, where, {{"loop_cd_rms_match", true}});
+    const float effectiveOmega =
+        loopCdOmega ? validateLoopCdOmega(*loopCdOmega, "loop_cd_omega") : manifestOmega;
+    const LoopCdRef effectiveRef = loopCdRef.value_or(manifestRef);
     requireEqual(requireString(manifest, @"mixer_source", "loop adapter mixer_source"), "core_exit", "adapter",
                  "loop adapter mixer_source");
     requireEqual(requireString(manifest, @"s_hat_mode", "loop adapter s_hat_mode"), "rms_match", "adapter",
@@ -1166,14 +1207,21 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
       throw std::invalid_argument("the loop adapter's loop does not fit " + std::string(target->family) +
                                   ": whole periods of its attention layers after its PLE layer, its mixers inside, "
                                   "at least two passes");
-    const Qwen4ExpLayout looped = target->withLoop(first, end, passes, mixers);
+    const Qwen4ExpLayout looped = target->withLoop(first, end, passes, mixers, effectiveOmega, effectiveRef);
     // The draft reads each layer's last pass, whose rows the layers after it read.
     for (uint32_t index = 0; index < model.draft.targetLayerCount; ++index)
       model.draft.targetLayers[index] = looped.loop().lastApplication(model.draft.targetLayers[index]);
     model.target = looped;
     model.targetKvLayout = looped.kvLayout();
     model.stateLayout.target = looped.gdnStateLayout();
-    model.sourceIdentity = weightDigest(model.sourceIdentity + "\n" + manifestDigest + "\n" + weightsDigest);
+    std::string identity = model.sourceIdentity + "\n" + manifestDigest + "\n" + weightsDigest;
+    if (effectiveOmega != 0.0F || manifestOmega != 0.0F) {
+      uint32_t omegaBits = 0;
+      std::memcpy(&omegaBits, &effectiveOmega, sizeof(omegaBits));
+      identity += "\nloop-cd " + std::to_string(omegaBits) + " " +
+                  (effectiveRef == LoopCdRef::First ? "first" : "prev");
+    }
+    model.sourceIdentity = weightDigest(identity);
     model.loopAdapter = adapter;
     if (!model.valid()) throw std::invalid_argument("the looped model is invalid");
     return model;

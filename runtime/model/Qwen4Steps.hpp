@@ -65,11 +65,13 @@ struct Qwen4Scratch final {
   metal::MetalBuffer qsaRowMasks;
   // A looped layout's adapter steps' (Qwen4ExpTarget::addLoop): the streams
   // entering the loop's first pass and the pass before's exit, each a row's
-  // through the loop, and the entry's projection input and a step's delta.
+  // through the loop, the entry's projection input, a step's delta, and
+  // pass 0's exit streams when LoopCD-Hidden contrasts against First at T >= 3.
   metal::MetalBuffer loopAnchor;
   metal::MetalBuffer loopExit;
   metal::MetalBuffer loopInput;
   metal::MetalBuffer loopDelta;
+  metal::MetalBuffer loopCdRef;
   uint32_t scoreRows = 0;
   uint32_t scoreStride = 0;
   uint32_t maskWords = 0;
@@ -107,9 +109,10 @@ public:
   Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
              uint32_t prefillChunks);
   // The scratch of a target whose streamed table's rows are `tableRowBytes`
-  // each (zero: the table loads), and with a loop adapter's when `looped`.
+  // each (zero: the table loads), and with a loop adapter's when `looped`
+  // (plus pass 0's exit reference when `loopCdRef`).
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,
-                                                           uint32_t prefillChunks, bool looped);
+                                                           uint32_t prefillChunks, bool looped, bool loopCdRef = false);
   // What the constructor allocated, scratchBytes' of its geometry.
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
 
@@ -179,6 +182,7 @@ private:
   // for a table in memory.
   uint64_t pleRowBytes_ = 0;
   bool looped_ = false;
+  bool loopCdRef_ = false;
   // The prefill scratch: its tensors, a carried one's per chunk, then each
   // chunk's QSA blocks from byte prefillBlocksOffset_. The decode scratch:
   // its tensors for a step's most rows, then each lane's QSA blocks from byte

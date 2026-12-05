@@ -80,6 +80,39 @@ inline void loop_mixer_row(device float *streams, device const float *delta, dev
   }
 }
 
+// streams = cd * rms(streams) / rms(cd), per stream, where
+// cd = streams + omega * (streams - reference) and rms(x) = sqrt(mean(x^2) + eps).
+// Both RMS terms include kRmsEpsilon so exact cancellation stays finite.
+template <uint Hidden>
+inline void loop_cd_row(device float *streams, device const float *reference, float omega, uint row, uint tid,
+                        uint lane, uint sg, threadgroup float *scratch) {
+  constexpr uint kValues = Hidden / kRowThreads;
+  const ulong base = ulong(row) * kStreams * Hidden;
+  float final_squares[kStreams] = {}, cd_squares[kStreams] = {};
+  float cd_values[kStreams][kValues];
+  for (uint s = 0; s < kStreams; ++s)
+    for (uint i = 0; i < kValues; ++i) {
+      const uint c = s * Hidden + tid + i * kRowThreads;
+      const float f = streams[base + c], r = reference[base + c];
+      const float cd = f + omega * (f - r);
+      cd_values[s][i] = cd;
+      final_squares[s] += f * f;
+      cd_squares[s] += cd * cd;
+    }
+  reduce_streams(final_squares, kStreams, scratch, lane, sg);
+  reduce_streams(cd_squares, kStreams, scratch, lane, sg);
+  for (uint s = 0; s < kStreams; ++s) {
+    // Exact equality guard prevents fast-math sqrt(x) / sqrt(x) != 1.0f at fixed points (f == r).
+    const float scale = final_squares[s] == cd_squares[s]
+                            ? 1.0f
+                            : sqrt(final_squares[s] / Hidden + kRmsEpsilon) / sqrt(cd_squares[s] / Hidden + kRmsEpsilon);
+    for (uint i = 0; i < kValues; ++i) {
+      const uint c = s * Hidden + tid + i * kRowThreads;
+      streams[base + c] = cd_values[s][i] * scale;
+    }
+  }
+}
+
 #define LOOP_ADAPTER_KERNELS(hidden)                                                                            \
   kernel void loop_adapter_entry_##hidden(                                                                       \
       device float *streams [[buffer(0)]], device float *exits [[buffer(1)]],                                    \
@@ -102,6 +135,15 @@ inline void loop_mixer_row(device float *streams, device const float *delta, dev
     threadgroup float scratch[kSimdgroups * kStreams];                                                           \
     if (row >= p.rows) return;                                                                                   \
     loop_mixer_row<hidden>(streams, delta, kappa, gamma, row, tid, lane, sg, scratch);                           \
+  }                                                                                                              \
+  kernel void loop_adapter_cd_##hidden(                                                                          \
+      device float *streams [[buffer(0)]], device const float *reference [[buffer(1)]],                          \
+      constant HyperLoopCdParams &p [[buffer(2)]], uint row [[threadgroup_position_in_grid]],                    \
+      uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],                         \
+      uint sg [[simdgroup_index_in_threadgroup]]) {                                                              \
+    threadgroup float scratch[kSimdgroups * kStreams];                                                           \
+    if (row >= p.rows) return;                                                                                   \
+    loop_cd_row<hidden>(streams, reference, p.omega, row, tid, lane, sg, scratch);                               \
   }
 
 HYPER_CONNECTION_NORM_WIDTHS(LOOP_ADAPTER_KERNELS)
