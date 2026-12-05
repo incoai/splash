@@ -266,11 +266,16 @@ public:
   // on, the plan's queries score as INT8 against INT8 pages (the dense
   // kernels' q8q entries) where some tile's splits read at least the
   // device's `int8QueriesFromPages` pages each: a command's sequences share
-  // the choice, as a decode step's lanes do.
+  // the choice, as a decode step's lanes do. A `splitFree` command's (a
+  // score request's) sequences take one split each, so a row sums its history
+  // in one order however its prompt is cut: attentionSplits picks by the
+  // tiles a sequence holds in the command, a cold prompt's last chunk many and
+  // its cached tail few (with the other causes fixed, a label's logprob
+  // still moved by up to 0.41 on Qwen3.6-35B-A3B).
   [[nodiscard]] static AttentionPlan plan(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                           kv::Layout layout, const AttentionCalibration &calibration,
                                           Int8Activations int8Activations, AttentionWorkspace capacity,
-                                          AttentionVariant variant = {});
+                                          AttentionVariant variant = {}, bool splitFree = false);
   // `plan`'s sequences from the tile that holds each one's last row: their
   // kernels and splits, so each tile computes what it does in `plan`.
   [[nodiscard]] static AttentionPlan lastTiles(const AttentionPlan &plan);

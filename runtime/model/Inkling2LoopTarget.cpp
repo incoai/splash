@@ -102,14 +102,15 @@ std::vector<metal::MetalBuffer> Inkling2LoopTarget::addPrefill(metal::CommandGra
 void Inkling2LoopTarget::planRelativeAttention(PrefillStep &step) const {
   const ops::AttentionWorkspace workspace{step.buffers.attentionPartials.sizeBytes(),
                                           step.buffers.attentionStatistics.sizeBytes()};
-  const ops::Linear &linear = this->linear(step);
+  // A score request's chunk plans on the split-free plans (int8 off), as its projections do.
+  const ops::Linear &linear = *step.linear;
   // A decode step's lanes run the tile of its most rows a lane (ops::RelativeAttention::decodeLaneRows).
   const uint32_t laneRows = step.decode ? ops::RelativeAttention::decodeLaneRows(step.decode->step) : 0;
   const auto plan = [&](ops::RelativeAttentionVariant variant) {
     return ops::RelativeAttention::plan(step.attentionSequences(), geometry_.kvLayout,
                                         operators_.calibration().attention, linear.int8Activations(), workspace,
                                         variant, step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill,
-                                        laneRows);
+                                        laneRows, step.buffers.splitFree);
   };
   // The full layers' variant and the sliding layers', as its layout states
   // them (Inkling2LoopLayout::relativeAttention).
@@ -217,13 +218,14 @@ void Inkling2LoopTarget::addPrefillLayer(PrefillStep &step, uint32_t application
         .queries = layer.ffnQuery,
         .shape = shape,
         .output = s.mixed,
-        .normalized = ops::MessageGate::readsNormalized(step.rows) ? s.normalizedMixed : metal::MetalBuffer{}};
-    ops::BlockResidualMix::addMix(step.graph, std::span(&mix, 1), step.rows);
+        .normalized = ops::MessageGate::readsNormalized(step.rows, step.buffers.splitFree) ? s.normalizedMixed
+                                                                                           : metal::MetalBuffer{}};
+    ops::BlockResidualMix::addMix(step.graph, std::span(&mix, 1), step.rows, step.buffers.splitFree);
     const Gate gate{.message = 3, .column = 0, .norm = layer.ffnNorm, .output = b.normalized};
     addGates(step, application, 1, std::span(&gate, 1));
   } else {
     ops::BlockResidualMix::addMixNorm(step.graph, states, layer.ffnQuery, std::span(&layer.ffnNorm, 1),
-                                      std::span(&b.normalized, 1), shape, step.rows);
+                                      std::span(&b.normalized, 1), shape, step.rows, step.buffers.splitFree);
   }
   // The MoE's weighted sum alone (added to zero rows), into the rows its
   // convolution reads after the layer's load, or a decode step's straight
@@ -267,7 +269,7 @@ std::array<metal::MetalBuffer, 3> Inkling2LoopTarget::addMixerInputs(PrefillStep
     // mix's current rows; the gates read both mixes' rows normalized where the
     // mixes write them.
     const uint32_t planes = schedule_.previousPlanes();
-    const bool normalize = ops::MessageGate::readsNormalized(step.rows);
+    const bool normalize = ops::MessageGate::readsNormalized(step.rows, step.buffers.splitFree);
     const std::array<ops::BlockResidualMixInput, 2> mixes{
         {{.states = {.stack = s.previous,
                      .planeRows = s.planeRows,
@@ -281,7 +283,7 @@ std::array<metal::MetalBuffer, 3> Inkling2LoopTarget::addMixerInputs(PrefillStep
           .shape = shape,
           .output = s.mixed,
           .normalized = normalize ? s.normalizedMixed : metal::MetalBuffer{}}}};
-    ops::BlockResidualMix::addMix(step.graph, mixes, step.rows);
+    ops::BlockResidualMix::addMix(step.graph, mixes, step.rows, step.buffers.splitFree);
     std::array<Gate, 3> gates;
     for (uint32_t index = 0; index < 3; ++index)
       gates[index] = {.message = index, .column = full ? index : 0, .norm = norms[index], .output = separate[index]};
@@ -293,7 +295,8 @@ std::array<metal::MetalBuffer, 3> Inkling2LoopTarget::addMixerInputs(PrefillStep
     return shared;
   }
   ops::BlockResidualMix::addMixNorm(step.graph, states, layer.mixerQueries, std::span(norms).first(queries),
-                                    std::span(separate).first(queries), shape, step.rows);
+                                    std::span(separate).first(queries), shape, step.rows,
+                                    step.buffers.splitFree);
   return full ? separate : shared;
 }
 
@@ -312,7 +315,7 @@ void Inkling2LoopTarget::addGates(const PrefillStep &step, uint32_t application,
                      .messageColumn = gate.message * hidden,
                      .output = gate.output};
   }
-  const bool normalized = ops::MessageGate::readsNormalized(step.rows);
+  const bool normalized = ops::MessageGate::readsNormalized(step.rows, step.buffers.splitFree);
   ops::MessageGate::add(step.graph,
                         {.x = s.mixed,
                          .xStride = queries * hidden,
@@ -325,7 +328,7 @@ void Inkling2LoopTarget::addGates(const PrefillStep &step, uint32_t application,
                          .forget = s.gateForget,
                          .gain = s.gateGain,
                          .counters = s.gateCounters},
-                        std::span(inputs).first(gates.size()), hidden, step.rows);
+                        std::span(inputs).first(gates.size()), hidden, step.rows, step.buffers.splitFree);
 }
 
 // A prompt sequence's history through the command's reads of spilled K/V
@@ -345,7 +348,7 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
   const Inkling2LoopAttentionWeights &mixer = weights_.layers[weightLayer].mixer;
   const QwenTargetPrefillBuffers &b = step.buffers;
   const Inkling2LoopScratch &s = step.scratch;
-  const ops::Linear &linear = this->linear(step);
+  const ops::Linear &linear = *step.linear;
   const bool full = schedule_.full(application);
   const uint32_t rows = step.rows, kvLayer = step.attentionLayer++, kvWidth = schedule_.shape.kvWidth;
   linear.addProjection(step.graph, inputs[0], mixer.inputProjection, b.fullPacked, rows, b.linearScratch);
@@ -499,7 +502,8 @@ metal::MetalBuffer Inkling2LoopTarget::addPrefillEnd(PrefillStep &step) const {
   ops::BlockResidualMix::addMixNorm(
       step.graph, {.stack = s.stack, .planeRows = s.planeRows, .current = last},
       weights_.outputQuery, std::span(&weights_.finalNorm, 1), std::span(&output, 1),
-      {.hidden = geometry_.hiddenSize, .stack = schedule_.headStates(), .queries = 1}, step.rows);
+      {.hidden = geometry_.hiddenSize, .stack = schedule_.headStates(), .queries = 1}, step.rows,
+      step.buffers.splitFree);
   addDraftCapture(step, schedule_.applications(), output);
   if (const QwenTargetDecodeBuffers *d = step.decode)
     addHead(step.graph, linear(step), d->finalHidden, d->logits, step.rows, step.buffers.linearScratch, {});
@@ -507,8 +511,10 @@ metal::MetalBuffer Inkling2LoopTarget::addPrefillEnd(PrefillStep &step) const {
 }
 
 void Inkling2LoopTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,
-                                      metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const {
-  addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {});
+                                      metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                                      bool splitFree) const {
+  addHead(graph, splitFree ? operators_.scoreLinear() : operators_.linear(), std::move(hidden), std::move(logits),
+          rows, scratch, {});
 }
 
 void Inkling2LoopTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,

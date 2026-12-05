@@ -208,10 +208,16 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
               params, {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
               {SPLASH_GDN_SCAN_THREADS, 1, 1});
     if (index < captures.size() && captures[index].tokens == end) {
-      if (codes)
+      if (codes) {
+        // The run continues from the state as cached, its codes decoded, as a
+        // bf16 state continues from its rounding: so a prompt's rows past a
+        // capture read the same state cold as a request restored from it
+        // does (alone, a label's logprob moved by up to 0.32 on Qwen3.6-35B-A3B).
         StateCodec::addQuantize(graph, recurrentOut, captures[index].recurrent, codec);
-      else
+        StateCodec::addDequantize(graph, captures[index].recurrent, recurrentOut, codec);
+      } else {
         StateCodec::addCopy(graph, recurrentOut, captures[index].recurrent, codec);
+      }
     }
     convolution = convolutionOut;
     recurrent = recurrentOut;

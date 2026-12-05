@@ -231,9 +231,21 @@ EngineEvent decodeEvent(FrameType type, Reader &in) {
     event.wallMicros = in.u64();
     event.deduplicatedTokens = in.u32();
     event.speculation = {in.u32(), in.u32(), in.u32()};
-    event.optionLogits.resize(in.u32());
-    for (float &logit : event.optionLogits)
+    ScoreReadout &score = event.score;
+    score.optionLogits.resize(in.u32());
+    for (float &logit : score.optionLogits)
       logit = in.f32();
+    if (!score.optionLogits.empty()) {
+      // The score readout: normalizer, top count, ids, logits.
+      score.logNormalizer = std::bit_cast<double>(in.u64());
+      const uint32_t top = in.u32();
+      score.topIds.resize(top);
+      for (uint32_t &token : score.topIds)
+        token = in.u32();
+      score.topLogits.resize(top);
+      for (float &logit : score.topLogits)
+        logit = in.f32();
+    }
     return event;
   }
   case FrameType::Error: {

@@ -20,7 +20,8 @@ ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations
     : taken_(std::make_shared<Int8PathsTaken>()), linear_(device, int8Activations, StepKind::Prefill, taken_),
       decodeLinear_(device, int8Activations, StepKind::Decode, taken_),
       draftLinear_(device, Int8Activations::Off, StepKind::Prefill),
-      draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode) {}
+      draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode),
+      scoreLinear_(device, Int8Activations::Off, StepKind::Prefill, {}, true) {}
 
 std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t queryHeads, uint32_t contextTokens,
                                                    std::span<const AttentionVariant> paged,
@@ -197,9 +198,10 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
 
 AttentionPlan ExecutionPlans::attention(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                         kv::Layout layout, AttentionWorkspace capacity,
-                                        AttentionVariant variant) const {
-  return PagedAttention::plan(sequences, queryHeads, layout, calibration().attention, linear_.int8Activations(),
-                              capacity, variant);
+                                        AttentionVariant variant, bool splitFree) const {
+  return PagedAttention::plan(sequences, queryHeads, layout, calibration().attention,
+                              splitFree ? Int8Activations::Off : linear_.int8Activations(), capacity, variant,
+                              splitFree);
 }
 
 // The draft's ring attention splits each (lane, KV head) four ways, 1.7.4's
@@ -216,8 +218,11 @@ uint32_t ExecutionPlans::draftSelectorShards(uint32_t lanes) const {
   return DraftSelector::shards(lanes, calibration().cores, calibration().draft.topThreadgroupsPerFourCores);
 }
 
-MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step) const {
-  const MoeConfig config = selectMoe(calibration(), linear_.int8Activations(), step, shape, routerFormat, rows);
+MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step,
+                            bool splitFree) const {
+  MoeConfig config = selectMoe(calibration(), splitFree ? Int8Activations::Off : linear_.int8Activations(), step,
+                               shape, routerFormat, rows);
+  config.stagedTiles = splitFree;
   if (config.int8Passes) Int8PathsTaken::mark(taken_->prefillTile);
   return MoE::plan(shape, rows, config);
 }
@@ -240,12 +245,15 @@ DraftAttentionWorkspace ExecutionPlans::draftAttentionWorkspacePerLane(
 MoeWorkspace ExecutionPlans::moeWorkspace(MoeShape shape, uint32_t routerFormat, uint32_t maximumRows,
                                           StepKind step) const {
   // Validate the bound before iterating; every row is included even if a
-  // future grouped layout's largest field is not monotone in row count.
+  // future grouped layout's largest field is not monotone in row count. A
+  // score request's chunk plans split-free, without the int8 passes: their
+  // 32-row tiles' rows run 64-row tiles there, whose grouped rows are 32 more.
   MoeWorkspace bound = moe(shape, routerFormat, maximumRows, step).workspace();
-  for (uint32_t rows = 1; rows <= maximumRows; ++rows) {
-    const MoeWorkspace required = moe(shape, routerFormat, rows, step).workspace();
-    for (const auto field : kMoeWorkspaceFields) bound.*field = std::max(bound.*field, required.*field);
-  }
+  for (uint32_t rows = 1; rows <= maximumRows; ++rows)
+    for (const bool splitFree : {false, true}) {
+      const MoeWorkspace required = moe(shape, routerFormat, rows, step, splitFree).workspace();
+      for (const auto field : kMoeWorkspaceFields) bound.*field = std::max(bound.*field, required.*field);
+    }
   return bound;
 }
 
