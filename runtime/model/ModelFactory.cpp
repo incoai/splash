@@ -185,4 +185,20 @@ std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPage
          std::string(buildId) + " lanes ";
 }
 
+WeightMemory *startSenderTable(LoadedModel &model, metal::MetalBackend &backend, const ops::ExecutionPlans &operators) {
+  if (model.draft.layout.kind != DraftKind::DSpine) return nullptr;
+  const uint64_t before = backend.memoryStats().allocatedBytes;
+  model.senderTable = std::make_shared<DraftSenderTable>(backend, operators, model.draft, model.vocabularyProjection());
+  // Its build's buffers are the draft's weights, given back and restored
+  // with the table.
+  model.draft.actualAllocatedBytes += metal::allocationDelta(before, backend.memoryStats().allocatedBytes);
+  return model.senderTable.get();
+}
+
+uint64_t plannedDraftBytes(const LoadedModel &model, const ops::ExecutionPlans &operators) {
+  if (model.draft.layout.kind != DraftKind::DSpine || model.senderTable) return model.draft.actualAllocatedBytes;
+  return model.draft.actualAllocatedBytes +
+         senderTableBuildBytes(operators, model.draft.layout, model.vocabularyProjection().shape());
+}
+
 } // namespace splash::model

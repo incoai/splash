@@ -57,7 +57,8 @@ inline constexpr std::string_view kDraftMaskEmbedding = "mask_embedding";
 [[nodiscard]] std::vector<gguf::Image> planDraftImages(const SafetensorsCheckpoint &checkpoint,
                                                        const DFlashDraftLayout &layout);
 
-// The bytes of every image of the draft checkpoint in directory.
-[[nodiscard]] uint64_t draftImageBytes(const std::filesystem::path &directory, const DFlashDraftLayout &layout);
+// The bytes the draft checkpoint in directory loads: every image's, and a
+// DSpine draft's sender table (DFlashDraftWeights::senderTable).
+[[nodiscard]] uint64_t draftLoadedBytes(const std::filesystem::path &directory, const DFlashDraftLayout &layout);
 
 } // namespace splash::model

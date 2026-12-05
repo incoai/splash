@@ -18,6 +18,11 @@ namespace splash::ops {
 struct NormWeights final {
   metal::MetalBuffer buffer;
   bool float32 = false;
+  // The norm rounds its normalized values to bf16 before it weights them, as
+  // its release's reference does (transformers' Qwen3RMSNorm in bf16, a
+  // DSpine draft's): a normalized 0.4462890625 times 1.0546875 is
+  // 0.470703125 so, 0.47265625 unrounded. Its weights are bf16.
+  bool roundsNormalized = false;
 
   [[nodiscard]] constexpr uint64_t bytes(uint32_t width) const noexcept {
     return uint64_t{width} * (float32 ? 4 : 2);
@@ -25,7 +30,9 @@ struct NormWeights final {
 };
 
 // The variant of kernel `name` that loads `weights`: `name` for bf16,
-// `name`_f32 for F32. Throws unless the buffer holds `width` multipliers.
+// `name`_f32 for F32, `name`_rounded for a norm that rounds its normalized
+// values (roundsNormalized), of which only addRms's kernels have one.
+// Throws unless the buffer holds `width` multipliers.
 [[nodiscard]] std::string normKernel(std::string_view name, const NormWeights &weights,
                                      uint32_t width);
 

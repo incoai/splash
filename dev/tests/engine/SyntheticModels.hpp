@@ -68,11 +68,13 @@ inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
 
 // A model under root whose weights load, which nothing but the host
 // refuses: `name` names its descriptor and build, and its draft's attention
-// heads are `draftHeads`.
+// heads are `draftHeads`; its draft is `draft`, or the planned model's.
 inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, const std::filesystem::path &root,
                                                      const std::string &name,
-                                                     model::DraftAttentionHeads draftHeads = {}) {
-  const PlannedModel planned = plannedModel(draftHeads);
+                                                     model::DraftAttentionHeads draftHeads = {},
+                                                     std::optional<model::DFlashDraftLayout> draft = {}) {
+  PlannedModel planned = plannedModel(draftHeads);
+  if (draft) planned.draft = *draft;
   static_cast<void>(test::writeSyntheticModel(root, planned.target, planned.draft, planned.vision));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;
@@ -93,6 +95,12 @@ inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, c
   // borrowed just before the KV runway.
   config.aneFfn.enabled = false;
   return config;
+}
+
+// The loadable model of loadableConfig whose draft is `draft`.
+inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, const std::filesystem::path &root,
+                                                     const std::string &name, const model::DFlashDraftLayout &draft) {
+  return loadableConfig(metallibPath, root, name, {}, draft);
 }
 
 // A local volume of 1000 GiB with `availableBytes` free, which leaves the

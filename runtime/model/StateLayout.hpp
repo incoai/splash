@@ -112,6 +112,11 @@ struct DraftStateLayout final {
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   uint32_t contextWidth = 0;
+  // Whether its context rows come from a hidden norm that rounds before it
+  // weights (DSpine's, ops::NormWeights::roundsNormalized). A persistent
+  // cache's namespace names it, so a window a build wrote under the other
+  // rule (one row value in four may differ by a bf16 step) feeds no draft.
+  bool roundedContext = false;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     return layers && kvHeads && headDimension && contextWidth &&

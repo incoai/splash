@@ -348,6 +348,8 @@ int main(int argc, char **argv) {
       model::QwenStateStorage states(backend, governor.allocationAdmission(), model.stateLayout(stateFormat),
                                      nullptr);
       // Every cycle verifies, and so retains, every row of its block.
+      // A DSpine draft's sender table, built as a start builds it.
+      static_cast<void>(model::startSenderTable(model, backend, operators));
       model::RuntimeContext context{backend, model, pages, states, operators};
       context.verifyRows = model::VerifyRows::All;
       model::Runtime executor(context);

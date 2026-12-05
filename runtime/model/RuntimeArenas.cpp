@@ -3,6 +3,8 @@
 #include "ops/DraftSelector.hpp"
 #include "ops/Sampling.hpp"
 
+#include <vector>
+
 namespace splash::model {
 
 std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeometry &target, const TargetRows &shape) {
@@ -280,6 +282,18 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
       bytesFor<uint16_t>(d * geometry.draft.hiddenSize));
   put(DecodeTensor::SelectorHidden,
       bytesFor<uint16_t>(d * geometry.draft.selectorRank));
+  const uint64_t code = geometry.draft.codeSize, rank = geometry.draft.bridgeRank;
+  // A DSpine draft's sender rows: each proposal row's candidates', padded as
+  // their projections store them within a lane's share (draftStepLanes).
+  const uint64_t senders = kDraftSenderRows;
+  put(DecodeTensor::DraftBridgeRms, rank ? bytesFor<float>(d) : 0);
+  put(DecodeTensor::DraftBridgeCodes, bytesFor<uint16_t>(d * code));
+  put(DecodeTensor::DraftBridgePacked, bytesFor<uint16_t>(d * 3 * rank));
+  put(DecodeTensor::DraftBridgeMessage, bytesFor<uint16_t>(d * rank));
+  put(DecodeTensor::DraftSenderCodes, bytesFor<uint16_t>(senders * code));
+  put(DecodeTensor::DraftSenderValues, bytesFor<uint16_t>(senders * 2 * rank));
+  put(DecodeTensor::DraftSenderMessages, bytesFor<uint16_t>(senders * rank));
+  put(DecodeTensor::DraftSenderWritten, rank ? bytesFor<uint16_t>(senders * geometry.draft.hiddenSize) : 0);
   put(DecodeTensor::Candidates, selectorWorkspace.candidatesBytes);
   put(DecodeTensor::Unary, selectorWorkspace.unaryBytes);
   put(DecodeTensor::TopPartialIds, selectorWorkspace.partialIdsBytes);
@@ -317,12 +331,44 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
 namespace {
 
 // A draft projection of `outputSize` by `inputSize` as its checkpoint stores
-// it: af4g64 planes (DraftCheckpoint).
-ops::ProjectionShape draftShape(uint32_t outputSize, uint32_t inputSize) {
+// it (DraftCheckpoint): af4g64 planes, but a DSpine bridge's bf16 planes.
+ops::ProjectionShape draftShape(uint32_t outputSize, uint32_t inputSize, uint32_t format = GGUF_FMT_AF4G64) {
   return ops::Projection(outputSize, inputSize,
-                         ops::BlockWeights{{ops::QuantizedSegment::planes(GGUF_FMT_AF4G64, outputSize, inputSize, {},
+                         ops::BlockWeights{{ops::QuantizedSegment::planes(format, outputSize, inputSize, {},
                                                                           {}, {})}})
       .shape();
+}
+
+// A projection of a draft's block, the rows of a lane it runs over and the
+// rows a lane's share of its tensors holds.
+struct DraftBlockProjection final {
+  ops::ProjectionShape shape;
+  uint32_t laneRows = kDraftRows;
+  uint32_t sharedRows = kDraftRows;
+};
+
+// The projections of a draft's block over kDraftRows rows a lane, and a DSpine
+// draft's sender projections over SPLASH_DRAFT_CANDIDATES senders a proposal
+// row (ops::DraftSenderEdges), whose tensors hold kDraftSenderRows a lane;
+// none of a size its kind has not (0).
+std::vector<DraftBlockProjection> draftBlockProjections(const DFlashDraftLayout &d) {
+  std::vector<DraftBlockProjection> result;
+  for (const auto &[output, input] : {std::pair{d.dynamicSize, d.hiddenSize}, {d.qkvSize, d.hiddenSize},
+                                      {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
+                                      {d.hiddenSize, d.intermediateSize}, {d.selectorRank, d.hiddenSize}})
+    if (output) result.push_back({draftShape(output, input)});
+  if (const uint32_t rank = d.bridgeRank) {
+    const auto bridge = [](uint32_t output, uint32_t input) {
+      return draftShape(output, input, quant_float16_form(GGUF_FMT_BF16, input));
+    };
+    const uint32_t senders = kDraftProposalTokens * SPLASH_DRAFT_CANDIDATES;
+    result.insert(result.end(), {{bridge(d.codeSize, d.hiddenSize)},
+                                 {bridge(3 * rank, d.codeSize)},
+                                 {bridge(d.hiddenSize, rank)},
+                                 {bridge(2 * rank, d.codeSize), senders, kDraftSenderRows},
+                                 {bridge(d.hiddenSize, rank), senders, kDraftSenderRows}});
+  }
+  return result;
 }
 
 } // namespace
@@ -332,11 +378,15 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
   const auto &t = geometry.target;
   const uint32_t rows = lanes * kDraftRows;
   uint32_t storage = rows;
-  for (const auto &[output, input] : {std::pair{d.dynamicSize, d.hiddenSize}, {d.qkvSize, d.hiddenSize},
-                                      {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
-                                      {d.hiddenSize, d.intermediateSize}, {d.selectorRank, d.hiddenSize},
-                                      {d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
+  for (const auto &[output, input] :
+       {std::pair{d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
     storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input)));
+  // A projection stores its padded rows in its tensors' lanes of their
+  // shares' rows each.
+  for (const DraftBlockProjection &p : draftBlockProjections(d)) {
+    const uint32_t stored = operators.draftLinear().storageRows(lanes * p.laneRows, p.shape);
+    storage = std::max(storage, (stored + p.sharedRows - 1) / p.sharedRows * kDraftRows);
+  }
   // The target's vocabulary head and the draft's view of its subset's rows,
   // as the target's weights give them (QwenTargetGeometry::finish).
   for (const ops::ProjectionShape &shape : t.decodeProjections)
@@ -376,12 +426,9 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
   for (const ops::ProjectionShape shape :
        {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
     result.include(operators.draftDecodeLinear().scratchSize(shape, geometry.target.stepRows()));
-  // The draft's own block, kDraftRows a lane.
-  for (const ops::ProjectionShape shape : {ops::ProjectionShape{d.dynamicSize, d.hiddenSize},
-       {d.qkvSize, d.hiddenSize}, {d.hiddenSize, d.attentionSize},
-       {d.intermediateSize, d.hiddenSize}, {d.hiddenSize, d.intermediateSize},
-       {d.selectorRank, d.hiddenSize}})
-    result.include(operators.draftLinear().scratchSize(shape, geometry.target.lanes * kDraftRows));
+  // The draft's own block.
+  for (const DraftBlockProjection &p : draftBlockProjections(d))
+    result.include(operators.draftLinear().scratchSize(p.shape, geometry.target.lanes * p.laneRows));
   return result;
 }
 
@@ -410,9 +457,7 @@ uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, const ops::Execut
 
 uint64_t plannedDecodeBytes(const RuntimeGeometry &geometry,
                            const ops::ExecutionPlans &operators) {
-  return checkedAdd(decodeArenaBytes(geometry, operators),
-                    geometry.targetScratch.decode,
-                    "decode scratch");
+  return checkedAdd(decodeArenaBytes(geometry, operators), geometry.targetScratch.decode, "decode scratch");
 }
 
 } // namespace splash::model

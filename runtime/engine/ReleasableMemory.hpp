@@ -12,8 +12,8 @@
 namespace splash::engine {
 
 // What the engine gives back while idle (EngineConfig::weights): the weight
-// memory's parts in the order they come back (the weights' images, then any
-// store of streamed weights, model::ExpertStore) and, when the prefill FFN
+// memory's parts in the order they come back (the images, then a draft's sender table
+// that reads them, then any store of streamed weights, model::ExpertStore) and, when the prefill FFN
 // splits with the Neural Engine, the split's program in the ANE service
 // (ops::AneFfn::release). release() releases every part, then the program.
 // restore() takes back the first part released, a call at a time as the part

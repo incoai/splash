@@ -56,7 +56,7 @@ inline float rms_inverse_of(thread const bfloat (&first)[kNormColumns],
   return rms_inverse_of_sums(sum, width, reductions, tid, lane, sg);
 }
 
-template <class W>
+template <bool Rounded, class W>
 inline void norm_rms_row(device const bfloat *input, device const W *weight,
                          device bfloat *output, uint width, uint row,
                          uint thread_index, uint lane, uint simd_group,
@@ -67,7 +67,7 @@ inline void norm_rms_row(device const bfloat *input, device const W *weight,
                                       thread_index, lane, simd_group);
     for (uint column = thread_index; column < width; column += kNormThreads)
       output[row * width + column] =
-          bfloat((float(input[row * width + column]) * inverse) * float(weight[column]));
+          bfloat(norm_weighted<Rounded>(float(input[row * width + column]), inverse, float(weight[column])));
     return;
   }
   device const bfloat *row_input = input + row * width;
@@ -86,21 +86,22 @@ inline void norm_rms_row(device const bfloat *input, device const W *weight,
       const uint column = begin + thread_index + kNormThreads * i;
       if (column < width)
         output[row * width + column] =
-            bfloat((float(x[i]) * inverse_rms) * float(w[i]));
+            bfloat(norm_weighted<Rounded>(float(x[i]), inverse_rms, float(w[i])));
     }
   }
 }
-#define NORM_RMS(Name, W) \
+#define NORM_RMS(Name, W, Rounded) \
   kernel void Name(device const bfloat *input [[buffer(0)]], \
       device const W *weight [[buffer(1)]], device bfloat *output [[buffer(2)]], \
       constant uint &width [[buffer(3)]], uint row [[threadgroup_position_in_grid]], \
       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
       uint sg [[simdgroup_index_in_threadgroup]]) { \
     threadgroup float reductions[8]; \
-    norm_rms_row(input, weight, output, width, row, tid, lane, sg, reductions); \
+    norm_rms_row<Rounded>(input, weight, output, width, row, tid, lane, sg, reductions); \
   }
-NORM_RMS(norm_rms, bfloat)
-NORM_RMS(norm_rms_f32, float)
+NORM_RMS(norm_rms, bfloat, false)
+NORM_RMS(norm_rms_f32, float, false)
+NORM_RMS(norm_rms_rounded, bfloat, true)
 #undef NORM_RMS
 
 // LayerNorm with bias of an fp32 row, a tower's residual stream
@@ -190,7 +191,7 @@ NORM_LAYER(norm_layer_f32, float)
 // no more than scalar alignment.
 static_assert(SPLASH_STAGED_NORM_WIDTH % 4 == 0, "the staged row is a whole number of vectors");
 static_assert(SPLASH_STAGED_NORM_THREADS % 256 == 0, "rms_inverse's 256 threads are whole simdgroups");
-template <class WV>
+template <bool Rounded, class WV>
 inline void norm_rms_staged_row(device const bfloat4 *input, device const WV *weight,
                                 device bfloat4 *output, uint width, uint row, uint tid,
                                 uint lane, uint sg, threadgroup bfloat4 *stage,
@@ -205,9 +206,10 @@ inline void norm_rms_staged_row(device const bfloat4 *input, device const WV *we
   const float sum = tid < 256 ? row_squares((threadgroup const bfloat *)stage, width, tid) : 0.0f;
   const float inverse = rms_inverse_of_sums(sum, width, reductions, tid, lane, sg);
   for (uint column = tid; column < vectors; column += SPLASH_STAGED_NORM_THREADS)
-    output[row * vectors + column] = bfloat4((float4(stage[column]) * inverse) * float4(weight[column]));
+    output[row * vectors + column] =
+        bfloat4(norm_weighted<Rounded>(float4(stage[column]), inverse, float4(weight[column])));
 }
-#define NORM_RMS_STAGED(Name, WV) \
+#define NORM_RMS_STAGED(Name, WV, Rounded) \
   kernel void Name(device const bfloat4 *input [[buffer(0)]], \
       device const WV *weight [[buffer(1)]], device bfloat4 *output [[buffer(2)]], \
       constant uint &width [[buffer(3)]], uint row [[threadgroup_position_in_grid]], \
@@ -215,10 +217,11 @@ inline void norm_rms_staged_row(device const bfloat4 *input, device const WV *we
       uint sg [[simdgroup_index_in_threadgroup]]) { \
     threadgroup bfloat4 stage[SPLASH_STAGED_NORM_WIDTH / 4]; \
     threadgroup float reductions[SPLASH_STAGED_NORM_THREADS / 32]; \
-    norm_rms_staged_row(input, weight, output, width, row, tid, lane, sg, stage, reductions); \
+    norm_rms_staged_row<Rounded>(input, weight, output, width, row, tid, lane, sg, stage, reductions); \
   }
-NORM_RMS_STAGED(norm_rms_staged, bfloat4)
-NORM_RMS_STAGED(norm_rms_staged_f32, packed_float4)
+NORM_RMS_STAGED(norm_rms_staged, bfloat4, false)
+NORM_RMS_STAGED(norm_rms_staged_f32, packed_float4, false)
+NORM_RMS_STAGED(norm_rms_staged_rounded, bfloat4, true)
 #undef NORM_RMS_STAGED
 
 // Keep the ordinary output for non-matrix consumers, and emit the consumer's
@@ -226,7 +229,7 @@ NORM_RMS_STAGED(norm_rms_staged_f32, packed_float4)
 // values. No additional dispatch is needed. The table takes a simdgroup per
 // 64-column span, so the first chunk's span pairs are loaded (L2-hot input,
 // weights) alongside the reduction's columns.
-template <class Table, class W>
+template <class Table, bool Rounded, class W>
 inline void norm_rms_table(device const bfloat *input, device const W *weight,
                            device bfloat *output, device bfloat *table, device float *sums,
                            uint width, uint row, uint tid, uint lane, uint sg,
@@ -237,8 +240,8 @@ inline void norm_rms_table(device const bfloat *input, device const W *weight,
     const float inverse = rms_inverse(row_input, width, reductions, tid, lane, sg);
     for (uint g = sg; g < width / 64; g += 8) {
       const uint k = g * 64 + lane * 2;
-      const bfloat a = bfloat((float(row_input[k]) * inverse) * float(weight[k]));
-      const bfloat b = bfloat((float(row_input[k + 1]) * inverse) * float(weight[k + 1]));
+      const bfloat a = bfloat(norm_weighted<Rounded>(float(row_input[k]), inverse, float(weight[k])));
+      const bfloat b = bfloat(norm_weighted<Rounded>(float(row_input[k + 1]), inverse, float(weight[k + 1])));
       output[row * width + k] = a;
       output[row * width + k + 1] = b;
       Table::write(table + ulong(row / 8) * width * 8,
@@ -269,8 +272,8 @@ inline void norm_rms_table(device const bfloat *input, device const W *weight,
       const uint k = begin + (sg + 8 * j) * 64 + lane * 2;
       if (k >= width)
         break;
-      const bfloat a = bfloat((float(in[j].x) * inverse) * float(w[j].x));
-      const bfloat b = bfloat((float(in[j].y) * inverse) * float(w[j].y));
+      const bfloat a = bfloat(norm_weighted<Rounded>(float(in[j].x), inverse, float(w[j].x)));
+      const bfloat b = bfloat(norm_weighted<Rounded>(float(in[j].y), inverse, float(w[j].y)));
       output[row * width + k] = a;
       output[row * width + k + 1] = b;
       Table::write(table + ulong(row / 8) * width * 8,
@@ -279,7 +282,7 @@ inline void norm_rms_table(device const bfloat *input, device const W *weight,
     }
   }
 }
-#define NORM_RMS_TABLE(Name, Table, W) \
+#define NORM_RMS_TABLE(Name, Table, W, Rounded) \
   kernel void Name(device const bfloat *input [[buffer(0)]], \
       device const W *weight [[buffer(1)]], device bfloat *output [[buffer(2)]], \
       device bfloat *table [[buffer(3)]], device float *sums [[buffer(4)]], \
@@ -287,10 +290,11 @@ inline void norm_rms_table(device const bfloat *input, device const W *weight,
       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
       uint sg [[simdgroup_index_in_threadgroup]]) { \
     threadgroup float reductions[8]; \
-    norm_rms_table<Table>(input, weight, output, table, sums, width, row, tid, lane, sg, reductions); \
+    norm_rms_table<Table, Rounded>(input, weight, output, table, sums, width, row, tid, lane, sg, reductions); \
   }
 // Table16 feeds the register-tile projections, from a GGUF target's F32 norms and from an MLX target's and the
 // draft's bf16 norms.
-NORM_RMS_TABLE(norm_rms_table16_decode, gguf_sg::Table16, bfloat)
-NORM_RMS_TABLE(norm_rms_table16_decode_f32, gguf_sg::Table16, float)
+NORM_RMS_TABLE(norm_rms_table16_decode, gguf_sg::Table16, bfloat, false)
+NORM_RMS_TABLE(norm_rms_table16_decode_f32, gguf_sg::Table16, float, false)
+NORM_RMS_TABLE(norm_rms_table16_decode_rounded, gguf_sg::Table16, bfloat, true)
 #undef NORM_RMS_TABLE

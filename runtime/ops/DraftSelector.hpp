@@ -4,12 +4,14 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Sampling.h"
 #include "ops/LaneRows.hpp"
+#include "ops/Linear.hpp"
 #include "ops/StopTokens.hpp"
 #include "ops/Weights.hpp"
 
 #include <array>
 #include <cstdint>
 #include <span>
+#include <variant>
 
 namespace splash::ops {
 
@@ -121,6 +123,35 @@ struct DraftCodebooks final {
   metal::MetalBuffer successor;
 };
 
+// A DSpine draft's exact-sender edges (draft_select_senders and
+// draft_sender_* in metal/kernels/decode/sampling.metal): the score of each
+// candidate after its row's last bridge write redone with each predecessor
+// candidate as the sender, less its unary score (DraftSenderParams in
+// metal/abi/DraftBridge.h). `linear` runs `sender`, the code projection's
+// [p; v] rows, and `write`, the last layer's write projection, over each of
+// a lane's SPLASH_DRAFT_PROPOSAL_TOKENS x SPLASH_DRAFT_CANDIDATES sender rows. The last bridge's
+// buffers (ops::DraftBridge): its raw rows, outputs, RMSes, packed codes and
+// messages; its codebook and gate bias; the sender table, bf16 [vocabulary]
+// [SPLASH_DRAFT_BRIDGE_RANK], each token's head row through the final norm's
+// weight and the last write; and the sender rows' bf16 codes, [p; v],
+// messages and written rows. The scores build on the unary scores, the
+// head's logits of bf16 rows, so two candidates closer than that rounding
+// may rank the other way than the reference's fp32 scores (draft_sender_edges).
+struct DraftSenderEdges final {
+  const Linear *linear = nullptr;
+  LinearScratch scratch{};
+  Projection sender{};
+  Projection write{};
+  uint32_t hidden = 0;
+  metal::MetalBuffer raw, output, rms, packed, message;
+  metal::MetalBuffer codebook, gateBias, senderTable;
+  metal::MetalBuffer senderCodes, senderValues, senderMessages, senderWritten;
+};
+
+// How a draft scores the edge from a proposal position's predecessor
+// candidate to each of its candidates.
+using DraftEdges = std::variant<DraftCodebooks, DraftSenderEdges>;
+
 // The DFlash draft's proposal policy (draft_select_* in
 // metal/kernels/decode/sampling.metal): each lane keeps the
 // SPLASH_DRAFT_CANDIDATES most likely draft tokens of every proposal
@@ -150,9 +181,9 @@ public:
   // Proposals from `vocabulary`'s tokens, whose logits rows buffers.logits
   // holds `stride` floats apart (the head's outputs; a padded head's columns
   // past the tokens are never read), each row's top-16 over `shards` shards
-  // of them (shards), each candidate's score after its edge softcapped at
+  // of them (shards), each candidate's score after its edge (`edges`) softcapped at
   // `softcap` (DraftTreeParams; 0: none).
-  void add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers, const DraftCodebooks &codebooks,
+  void add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers, const DraftEdges &edges,
            DraftVocabulary vocabulary, uint32_t stride, std::span<const DraftTreeLane> lanes, uint32_t shards,
            float softcap = 0.0F) const;
   // After add: the rows of a decode step of `step.lanes` lanes
@@ -163,6 +194,10 @@ public:
                             float floor = 0.0F);
 
 private:
+  void requireSenderEdges(const DraftSenderEdges &edges, uint32_t lanes) const;
+  void addSenderEdges(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers, const DraftSenderEdges &edges,
+                      const SelectorBatchParams &params) const;
+
   uint32_t vocabulary_ = 0;
   StopTokens stopTokens_;
 };

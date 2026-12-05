@@ -923,6 +923,8 @@ int main(int argc, char **argv) {
       model::QwenStateStorage states(backend,
                                       governor.allocationAdmission(),
                                       model.stateLayout(stateFormat), nullptr);
+      // A DSpine draft's sender table, built as a start builds it.
+      static_cast<void>(model::startSenderTable(model, backend, operators));
       model::RuntimeContext context{backend, model, pages, states, operators};
       context.verifyRows = verifyRows;
       // The lanes a start runs that profiles its widths: the default's, or

@@ -1,5 +1,6 @@
 #include "ops/DraftSelector.hpp"
 
+#include "metal/abi/DraftBridge.h"
 #include "metal/abi/Sampling.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelCalibration.hpp"
@@ -17,6 +18,9 @@ constexpr uint32_t kPositions = SPLASH_DRAFT_PROPOSAL_TOKENS;
 // simdgroup task; eight simdgroups balance the seven-group B1 dispatch
 // against the 28 groups of B4 (wider groups speed up B1 and slow down B4).
 constexpr uint32_t kEdgeThreads = 256;
+// A sender's message takes one thread of a 128-thread group per value of
+// its SPLASH_DRAFT_BRIDGE_RANK (512): four values a thread.
+constexpr uint32_t kSenderThreads = 128;
 
 } // namespace
 
@@ -55,7 +59,7 @@ uint32_t DraftSelector::shards(uint32_t lanes, uint32_t cores, uint32_t threadgr
 }
 
 void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,
-                        const DraftCodebooks &codebooks, DraftVocabulary vocabulary, uint32_t stride,
+                        const DraftEdges &edges, DraftVocabulary vocabulary, uint32_t stride,
                         std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap) const {
   if (lanes.empty() || lanes.size() > SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("invalid draft selector batch");
@@ -107,16 +111,20 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   // logits and the selector hidden rows; its tree takes a verify block's rows.
   const DraftSelectorWorkspace workspace = DraftSelector::workspace(count * kPositions);
   const uint64_t queryRows = uint64_t{count} * SPLASH_DRAFT_QUERY_ROWS;
-  const uint64_t codebook = uint64_t{vocabulary_} * SPLASH_DRAFT_SELECTOR_RANK * 2;
   const uint64_t treeRows = uint64_t{count} * SPLASH_TARGET_VERIFY_ROWS;
   requireBytes(buffers.logits, queryRows * stride * sizeof(float), "draft logits");
   requireBytes(buffers.partialIds, workspace.partialIdsBytes, "draft selector partial id");
   requireBytes(buffers.partialValues, workspace.partialValuesBytes, "draft selector partial value");
   requireBytes(buffers.candidates, workspace.candidatesBytes, "draft candidate");
   requireBytes(buffers.unary, workspace.unaryBytes, "draft candidate score");
-  requireBytes(buffers.selectorHidden, queryRows * SPLASH_DRAFT_SELECTOR_RANK * 2, "draft selector hidden");
-  requireBytes(codebooks.predecessor, codebook, "draft predecessor codebook");
-  requireBytes(codebooks.successor, codebook, "draft successor codebook");
+  if (const auto *codebooks = std::get_if<DraftCodebooks>(&edges)) {
+    const uint64_t codebook = uint64_t{vocabulary_} * SPLASH_DRAFT_SELECTOR_RANK * 2;
+    requireBytes(buffers.selectorHidden, queryRows * SPLASH_DRAFT_SELECTOR_RANK * 2, "draft selector hidden");
+    requireBytes(codebooks->predecessor, codebook, "draft predecessor codebook");
+    requireBytes(codebooks->successor, codebook, "draft successor codebook");
+  } else {
+    requireSenderEdges(std::get<DraftSenderEdges>(edges), count);
+  }
   requireBytes(buffers.chainTokens, uint64_t{count} * SPLASH_TREE_CHAIN_TOKENS * sizeof(uint32_t),
                "draft tree chain token");
   requireBytes(buffers.chainRates,
@@ -132,12 +140,14 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   graph.add("draft_select_top16_sharded",
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             params, {uint64_t{count} * kPositions * shards, 1, 1});
-  graph.add("draft_select_edges",
-            {buffers.partialIds, buffers.partialValues, buffers.candidates,
-             buffers.unary, buffers.selectorHidden, codebooks.predecessor,
-             codebooks.successor},
-            params, {uint64_t{count} * kPositions, 1, 1},
-            {kEdgeThreads, 1, 1});
+  if (const auto *codebooks = std::get_if<DraftCodebooks>(&edges)) {
+    graph.add("draft_select_edges",
+              {buffers.partialIds, buffers.partialValues, buffers.candidates, buffers.unary, buffers.selectorHidden,
+               codebooks->predecessor, codebooks->successor},
+              params, {uint64_t{count} * kPositions, 1, 1}, {kEdgeThreads, 1, 1});
+  } else {
+    addSenderEdges(graph, buffers, std::get<DraftSenderEdges>(edges), params);
+  }
   // A group's threads take the lattice's rows, one a position and
   // predecessor, before its first thread grows the tree.
   graph.add("draft_select_tree",
@@ -145,6 +155,52 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
              buffers.treeTokens, buffers.trees, buffers.treeScores, buffers.treeSizes, buffers.treeDraws,
              buffers.treeNext, buffers.treeCaps},
             tree, {count, 1, 1}, {kPositions * SPLASH_DRAFT_CANDIDATES, 1, 1});
+}
+
+void DraftSelector::requireSenderEdges(const DraftSenderEdges &edges, uint32_t lanes) const {
+  if (!edges.linear || !edges.hidden)
+    throw std::invalid_argument("invalid draft sender edges");
+  constexpr uint64_t code = SPLASH_DRAFT_BRIDGE_CODE, rank = SPLASH_DRAFT_BRIDGE_RANK;
+  const uint64_t queryRows = uint64_t{lanes} * SPLASH_DRAFT_QUERY_ROWS;
+  // Each proposal row's candidates' senders.
+  const uint64_t senders = uint64_t{lanes} * kPositions * SPLASH_DRAFT_CANDIDATES;
+  const uint64_t hidden = edges.hidden;
+  requireBytes(edges.raw, queryRows * hidden * 2, "draft bridge raw");
+  requireBytes(edges.output, queryRows * hidden * 2, "draft bridge output");
+  requireBytes(edges.rms, queryRows * sizeof(float), "draft bridge rms");
+  requireBytes(edges.packed, queryRows * 3 * rank * 2, "draft bridge packed code");
+  requireBytes(edges.message, queryRows * rank * 2, "draft bridge message");
+  requireBytes(edges.codebook, uint64_t{vocabulary_} * code * 2, "draft bridge codebook");
+  requireBytes(edges.gateBias, rank * 2, "draft bridge gate bias");
+  requireBytes(edges.senderTable, uint64_t{vocabulary_} * rank * 2, "draft sender table");
+  requireBytes(edges.senderCodes, senders * code * 2, "draft sender code");
+  requireBytes(edges.senderValues, senders * 2 * rank * 2, "draft sender value");
+  requireBytes(edges.senderMessages, senders * rank * 2, "draft sender message");
+  requireBytes(edges.senderWritten, senders * hidden * 2, "draft sender write");
+}
+
+void DraftSelector::addSenderEdges(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,
+                                   const DraftSenderEdges &edges, const SelectorBatchParams &params) const {
+  const uint64_t senders = uint64_t{params.lanes} * kPositions * SPLASH_DRAFT_CANDIDATES;
+  const DraftSenderParams sender{.lanes = params.lanes, .hidden = edges.hidden, .vocabulary = vocabulary_};
+  const uint64_t rows = uint64_t{params.lanes} * kPositions;
+  graph.add("draft_select_senders",
+            {buffers.partialIds, buffers.partialValues, buffers.candidates, buffers.unary, edges.codebook,
+             edges.senderCodes},
+            params, {rows, 1, 1}, {kEdgeThreads, 1, 1});
+  const auto project = [&](const metal::MetalBuffer &input, const Projection &projection,
+                           const metal::MetalBuffer &output) {
+    edges.linear->add(graph, {.input = input, .output = output, .scratch = edges.scratch}, projection,
+                      edges.linear->plan(projection, static_cast<uint32_t>(senders)));
+  };
+  project(edges.senderCodes, edges.sender, edges.senderValues);
+  graph.add("draft_sender_messages", {edges.senderValues, edges.packed, edges.gateBias, edges.senderMessages},
+            sender, {rows * SPLASH_DRAFT_CANDIDATES, 1, 1}, {kSenderThreads, 1, 1});
+  project(edges.senderMessages, edges.write, edges.senderWritten);
+  graph.add("draft_sender_edges",
+            {buffers.candidates, buffers.unary, buffers.partialValues, edges.senderMessages, edges.senderWritten,
+             edges.raw, edges.output, edges.rms, edges.message, edges.senderTable},
+            sender, {rows, 1, 1}, {SPLASH_DRAFT_CANDIDATES * SPLASH_DRAFT_CANDIDATES, 1, 1});
 }
 
 void DraftSelector::addVerifyRows(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,

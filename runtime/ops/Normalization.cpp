@@ -11,7 +11,9 @@ namespace splash::ops {
 
 std::string normKernel(std::string_view name, const NormWeights &weights, uint32_t width) {
   requireBytes(weights.buffer, weights.bytes(width), "norm weight");
-  return std::string(name) + (weights.float32 ? "_f32" : "");
+  if (weights.float32 && weights.roundsNormalized)
+    throw std::invalid_argument("a norm that rounds its normalized values has bf16 weights");
+  return std::string(name) + (weights.float32 ? "_f32" : weights.roundsNormalized ? "_rounded" : "");
 }
 
 void Normalization::requireLayer(const LayerNormWeights &weights, uint32_t width, const std::string &name) {
@@ -33,6 +35,7 @@ RmsNormEpilogueParams RmsNormEpilogue::params(uint32_t rows, uint32_t width, uin
   if (!rows || rows > RMS_NORM_EPILOGUE_MAXIMUM_ROWS || !width || width % 4 || !tiles)
     throw std::invalid_argument("invalid RMS norm epilogue");
   requireBytes(weights.buffer, weights.bytes(width), "RMS norm epilogue weights");
+  if (weights.roundsNormalized) throw std::invalid_argument("an RMS norm epilogue weights its values unrounded");
   requireBytes(output, uint64_t{rows} * width * sizeof(uint16_t), "RMS norm epilogue output");
   requireBytes(partials, partialsBytes(tiles, rows), "RMS norm epilogue partials");
   requireBytes(counter, kCounterBytes, "RMS norm epilogue counter");

@@ -7231,6 +7231,8 @@ int main(int argc, char **argv) {
     if (loadOptions.streamedTableBytes)
       std::cout << "ple_memory=" << (model.streamedTable() ? "streamed" : "ignored") << '\n';
     ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::On);
+    // A DSpine draft's sender table, built as a start builds it.
+    static_cast<void>(model::startSenderTable(model, backend, operators));
     model::ModelMemoryPlan executorPlan = model::plannedRuntimeMemory(model, operators, format, stateFormat,
                                                                       model::StreamedParts::loaded(model), lanes);
     // The memory plan with `aneFfnBytes` set aside for the prefill FFN's

@@ -619,7 +619,7 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   if (gdn.auxiliaryBytes) canonical << " auxiliary " << gdn.auxiliaryBytes;
   canonical << '\n'
             << "draft " << draft.layers << ' ' << draft.kvHeads << ' ' << draft.headDimension << ' '
-            << SPLASH_DRAFT_SLIDING_WINDOW << '\n'
+            << SPLASH_DRAFT_SLIDING_WINDOW << (draft.roundedContext ? " rounded-context" : "") << '\n'
             << "context " << draft.contextWidth << " q4 " << SPLASH_DRAFT_CONTEXT_GROUP << '\n';
   // Without YaRN the line is left out, so the caches written before it
   // existed stay valid. The factor takes the digits that read back as the
@@ -678,7 +678,7 @@ RuntimeResources::RuntimeResources(
       blockCache_(std::move(blockCache)), historyStream_(std::move(historyStream)),
       // The split serves from the start or once set up (finishAneFfn), until
       // the engine ends.
-      releasableMemory_({model_.images.get(), model_.expertStore()},
+      releasableMemory_({model_.images.get(), model::startSenderTable(model_, *backend_, operators_), model_.expertStore()},
                         ReleasableMemory::Split{[this] { return aneFfn_ && aneFfn_->release(); },
                                                 [this] {
                                                   if (aneFfn_) aneFfn_->restore();
@@ -1087,7 +1087,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         stagingBytes, aneFfnBytes);
     ModelMemoryFootprint footprint{
         loaded.targetActualAllocatedBytes(),
-        loaded.draft.actualAllocatedBytes,
+        model::plannedDraftBytes(loaded, operators),
         loaded.vision.actualAllocatedBytes,
         streamed.plan && streamed.plan->spill.enabled ? spillModelMemoryPlan : modelMemoryPlan,
         stagingBytes,

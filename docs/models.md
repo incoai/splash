@@ -637,6 +637,20 @@ holds them. A checkpoint is installed only when the engine accepts its
 configuration with the target's (its `model-check`), so a draft of another
 architecture never replaces one that loads.
 
+A draft's `architectures` names its kind, so `--draft-model` takes either
+with no flag: `DFlash2DraftModel`, or `DSpineDraftModel` (Tencent's DSpine,
+such as `tencent/Qwen3.8-27B-DSpine-b16`), whose layers take no convolutions,
+whose block rows attend causally (`is_causal`), and whose code bridge after
+each layer passes each block row's code to the next (`selected_prefix_bridge`,
+code 1024 and rank 512, the sizes the kernels are built for). A DSpine
+draft's selector scores the edge from each predecessor candidate by redoing
+its row's last bridge write with that candidate (`ops::DraftSenderEdges`),
+through a table of each token's head row built at the start (512 BF16 values
+a token, 254 MB for Qwen3.8's vocabulary), which the engine gives back with
+the weights while idle and builds again on the restore. Its window is served at the kernels'
+2048 tokens (`sliding_window` at least that); its config's version scalars
+must be 1, the versions the loader reads.
+
 A draft's `config.json` states its layers, intermediate size, rotary base and
 the target layers whose rows it reads (`dflash_config.target_layer_ids`,
 ascending, at most eight); its hidden size, vocabulary and mask token are its
