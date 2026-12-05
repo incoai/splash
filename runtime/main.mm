@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <limits.h>
@@ -204,6 +205,7 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " families");
 #if !defined(__APPLE__)
   writeStderrLine("       " + command + " vulkan-check SPIRV_MODULE");
+  writeStderrLine("       " + command + " vulkan-matmul SPIRV_MODULE [ROWS K OUTPUTS]");
 #endif
 }
 
@@ -545,6 +547,90 @@ int checkVulkan(int argc, char **argv) {
               timing.wallSeconds * 1000.0, backend.capabilities().deviceName.c_str());
   return 0;
 }
+// Packs a bf16 pair (dense_linear.comp's operand layout): element 2i the
+// word's low half, element 2i+1 its high half.
+uint32_t bf16Pair(float lo, float hi) {
+  const auto half = [](float f) {
+    const uint32_t bits = [](float v) { uint32_t b; std::memcpy(&b, &v, 4); return b; }(f);
+    return (bits + 0x8000u) >> 16;
+  };
+  return half(lo) | (half(hi) << 16);
+}
+
+// The dense bf16 projection's Linux check: a real matmul dispatch
+// (kernels/dense_linear.comp) of output[r][n] = sum_k in[r][k] w[n][k] +
+// bias[n] against the host's fp32 reference.
+int checkVulkanMatmul(int argc, char **argv) {
+  if (argc < 3 || argc > 6)
+    throw engine::UsageError("vulkan-matmul takes the SPIR-V module and optional ROWS K OUTPUTS");
+  const uint32_t rows = argc > 3 ? std::stoul(argv[3]) : 64;
+  const uint32_t inputSize = argc > 4 ? std::stoul(argv[4]) : 512;
+  const uint32_t outputSize = argc > 5 ? std::stoul(argv[5]) : 256;
+  if (!rows || !outputSize || !inputSize || (inputSize & 1))
+    throw engine::UsageError("vulkan-matmul takes nonzero sizes and an even K");
+  // Deterministic contents in bf16's exact range, so host and device sums
+  // agree bit-tightly: input[r][k] = ((r*3 + k*5) % 97 - 48) / 64.
+  const auto value = [](uint32_t a, uint32_t b, uint32_t salt) {
+    return float(int(a * 3 + b * 5 + salt) % 97 - 48) / 64.0f;
+  };
+  const auto pack = [&](uint32_t count, uint32_t salt) {
+    std::vector<uint32_t> words(count / 2 + count % 2);
+    for (uint32_t i = 0; i + 1 < count; i += 2)
+      words[i / 2] = bf16Pair(value(i, i / 7, salt), value(i + 1, (i + 1) / 7, salt));
+    return words;
+  };
+  const std::vector<uint32_t> input = pack(rows * inputSize, 0);
+  const std::vector<uint32_t> weights = pack(outputSize * inputSize, 11);
+  const std::vector<uint32_t> bias = pack(outputSize, 23);
+  const auto halfOf = [](uint32_t word, uint32_t element) {
+    const uint32_t bits = (word >> ((element & 1) * 16) & 0xffffu) << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+  };
+  std::vector<float> reference(rows * outputSize);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t n = 0; n < outputSize; ++n) {
+      float sum = 0;
+      for (uint32_t k = 0; k < inputSize; ++k)
+        sum += halfOf(input[(r * inputSize + k) / 2], k) *
+               halfOf(weights[(n * inputSize + k) / 2], k);
+      reference[r * outputSize + n] = sum + halfOf(bias[n / 2], n);
+    }
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 30.0);
+  const auto buffer = [&](const std::vector<uint32_t> &data) {
+    metal::MetalBuffer b =
+        backend.allocateBuffer(data.size() * sizeof(uint32_t), metal::BufferStorage::Shared,
+                               "vulkan-matmul");
+    std::memcpy(b.contents(), data.data(), data.size() * sizeof(uint32_t));
+    return b;
+  };
+  metal::MetalBuffer in = buffer(input), w = buffer(weights), biasB = buffer(bias);
+  metal::MetalBuffer out = backend.allocateBuffer(
+      reference.size() * sizeof(float), metal::BufferStorage::Shared, "vulkan-matmul");
+  const uint32_t params[] = {rows, outputSize, inputSize, 0};
+  metal::ComputeDispatch dispatch;
+  dispatch.pipelineName = "main";
+  dispatch.buffers = {{.index = 0, .buffer = in},
+                      {.index = 1, .buffer = w},
+                      {.index = 2, .buffer = biasB},
+                      {.index = 3, .buffer = out}};
+  dispatch.bytes = {{.index = 4, .data = params, .sizeBytes = sizeof(params)}};
+  const uint32_t items = rows * outputSize;
+  dispatch.threadgroups = {(items + 255) / 256, 1, 1};
+  dispatch.threadsPerThreadgroup = {256, 1, 1};
+  const metal::CommandTiming timing = backend.submit(dispatch);
+  const auto *values = static_cast<const float *>(out.contents());
+  double worst = 0;
+  for (uint32_t i = 0; i < items; ++i)
+    worst = std::max(worst, double(std::fabs(values[i] - reference[i])));
+  if (worst > 0.02)
+    throw metal::MetalBackendError("vulkan-matmul worst error " + std::to_string(worst));
+  std::printf("vulkan-matmul: %ux%ux%u verified (%.2f GFLOP/s, %.3f ms on %s)\n", rows, inputSize,
+              outputSize, 2.0 * rows * outputSize * inputSize / timing.wallSeconds / 1e9,
+              timing.wallSeconds * 1000.0, backend.capabilities().deviceName.c_str());
+  return 0;
+}
 #endif
 
 // What each family's layout gives the options a start takes
@@ -591,6 +677,8 @@ int main(int argc, char **argv) {
 #if !defined(__APPLE__)
       if (command == "vulkan-check")
         return splash::checkVulkan(argc, argv);
+      if (command == "vulkan-matmul")
+        return splash::checkVulkanMatmul(argc, argv);
 #endif
       if (command == "serve-native")
         return splash::serveNative(argc, argv);

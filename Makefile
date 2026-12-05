@@ -487,8 +487,8 @@ $(ENGINE_LIBRARY): $(ENGINE_OBJECTS)
 # glslc is installed; the check names the module it dispatches.
 ifeq ($(SYSTEM_NAME),Linux)
 ifneq ($(shell command -v glslc 2>/dev/null),)
-SMOKE_SPV := $(ENGINE_BUILD)/smoke.spv
-$(SMOKE_SPV): runtime/metal/kernels/smoke.comp
+SMOKE_SPV := $(ENGINE_BUILD)/smoke.spv $(ENGINE_BUILD)/dense_linear.spv
+$(ENGINE_BUILD)/%.spv: runtime/metal/kernels/%.comp
 	@mkdir -p $(dir $@)
 	glslc -o $@ $<
 .PHONY: smoke
