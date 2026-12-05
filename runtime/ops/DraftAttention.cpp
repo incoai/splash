@@ -6,21 +6,26 @@
 #include "ops/LaneBindings.hpp"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
-#include <vector>
 
 namespace splash::ops {
 namespace {
 
 constexpr uint32_t kMaximumLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
 constexpr uint32_t kRows = SPLASH_DRAFT_QUERY_ROWS;
+// A lane's RoPE rows hold its verify block's positions: its draft's rows take
+// the first kRows, and its context commit one per row it retains.
+constexpr uint32_t kRopeRows = SPLASH_TARGET_VERIFY_ROWS;
 constexpr uint32_t kWindow = SPLASH_DRAFT_SLIDING_WINDOW;
 constexpr uint32_t kThreads = metal::CommandGraph::kDefaultThreads;
 constexpr uint32_t kWindowThreads = SPLASH_DRAFT_CONTEXT_SIMDGROUPS * 32;
 // Each split leaves a partial of its attention rows x (head dimensions + max
 // + sum) fp32 values behind the grouped queries.
-constexpr uint32_t kSplits = SPLASH_DRAFT_ATTENTION_SPLITS;
+constexpr uint32_t kMostSplits = SPLASH_DRAFT_ATTENTION_MOST_SPLITS;
 constexpr uint64_t kPartialBytes = uint64_t{SPLASH_DRAFT_ATTENTION_ROWS} *
                                    (SPLASH_DRAFT_HEAD_DIMENSION + 2) * sizeof(float);
 
@@ -42,16 +47,17 @@ uint64_t ringBytes(DraftAttentionShape shape) {
   return uint64_t{shape.kvHeads} * kWindow * shape.headDimension * 2;
 }
 
-// What the context writers read for `rows` rows: the key and value rows,
-// the key norm and the rows' RoPE tables (kernels/common/draft_context_kv.h).
+// What the context writers read: the key and value rows up to `rows`, the
+// key norm and the rows' RoPE tables up to `ropeRows`
+// (kernels/common/draft_context_kv.h).
 void requireContextInputs(const metal::MetalBuffer &contextKv,
                           const metal::MetalBuffer &keyNorm,
                           const metal::MetalBuffer &ropeCos,
                           const metal::MetalBuffer &ropeSin, uint64_t rows,
-                          DraftAttentionShape shape) {
+                          uint64_t ropeRows, DraftAttentionShape shape) {
   requireBytes(contextKv, rows * (shape.qkvSize - shape.attentionSize) * 2, "draft context K/V");
   requireBytes(keyNorm, uint64_t{shape.headDimension} * 2, "draft key norm");
-  const uint64_t ropeBytes = rows * SPLASH_DRAFT_ROPE_PAIRS * 4;
+  const uint64_t ropeBytes = ropeRows * SPLASH_DRAFT_ROPE_PAIRS * 4;
   requireBytes(ropeCos, ropeBytes, "draft RoPE cosine");
   requireBytes(ropeSin, ropeBytes, "draft RoPE sine");
 }
@@ -74,18 +80,48 @@ void requireLanes(uint32_t lanes) {
     throw std::invalid_argument("invalid draft batch width");
 }
 
-// The draft attention the kernels are built for (metal/abi/DraftAttention.h),
-// over a hidden state of any whole number of convolution groups.
+// A draft attention the kernels are built for (metal/abi/DraftAttention.h):
+// one of their head pairs, causal or not, over a hidden state of any whole
+// number of convolution groups.
+// The head pairs the draft kernels are compiled for (SPLASH_DRAFT_HEAD_PAIRS)
+// and their kernels' name suffixes: a pair's, and its context writers', which
+// read the KV heads alone.
+struct CompiledDraftHeads final {
+  uint32_t queryHeads;
+  uint32_t kvHeads;
+  std::string_view suffix;
+  std::string_view kvSuffix;
+};
+#define SPLASH_COMPILED_DRAFT_HEADS(q, kv, suffix, kv_suffix) CompiledDraftHeads{q, kv, #suffix, #kv_suffix},
+constexpr std::array kCompiledDraftHeads{SPLASH_DRAFT_HEAD_PAIRS(SPLASH_COMPILED_DRAFT_HEADS)};
+#undef SPLASH_COMPILED_DRAFT_HEADS
+
+const CompiledDraftHeads *compiledHeads(DraftAttentionShape shape) {
+  for (const CompiledDraftHeads &compiled : kCompiledDraftHeads)
+    if (compiled.queryHeads == shape.queryHeads && compiled.kvHeads == shape.kvHeads) return &compiled;
+  return nullptr;
+}
+
 void requireCompiledShape(DraftAttentionShape shape) {
   const DraftAttentionShape compiled{shape.hiddenSize,
                                      draft_dynamic_width(shape.hiddenSize),
-                                     SPLASH_DRAFT_QKV_WIDTH,
-                                     SPLASH_DRAFT_ATTENTION_WIDTH,
-                                     SPLASH_DRAFT_QUERY_HEADS,
-                                     SPLASH_DRAFT_KV_HEADS,
-                                     SPLASH_DRAFT_HEAD_DIMENSION};
-  if (!shape.hiddenSize || shape.hiddenSize % SPLASH_DRAFT_CONVOLUTION_GROUP || shape != compiled)
+                                     draft_qkv_width(shape.queryHeads, shape.kvHeads),
+                                     draft_attention_width(shape.queryHeads),
+                                     shape.queryHeads,
+                                     shape.kvHeads,
+                                     SPLASH_DRAFT_HEAD_DIMENSION,
+                                     shape.causal};
+  if (!shape.hiddenSize || shape.hiddenSize % SPLASH_DRAFT_CONVOLUTION_GROUP ||
+      !compiledHeads(shape) || shape != compiled)
     throw std::invalid_argument("unsupported compiled draft attention shape");
+}
+
+// A draft kernel's name for the shape: its head pair's suffix, or its KV
+// suffix for a context writer (kvOnly); a causal attention core's split adds
+// _causal (metal/abi/DraftAttention.h).
+std::string kernelName(std::string_view name, DraftAttentionShape shape, bool kvOnly = false) {
+  const CompiledDraftHeads &compiled = *compiledHeads(shape);
+  return std::string(name) + std::string(kvOnly ? compiled.kvSuffix : compiled.suffix);
 }
 
 } // namespace
@@ -94,16 +130,17 @@ DraftAttentionWorkspace DraftAttentionPlan::workspace() const noexcept {
   const uint64_t rows = uint64_t{lanes_} * kRows;
   const uint64_t kvBytes = rows * shape_.kvHeads * shape_.headDimension * 2;
   const uint64_t partialBytes =
-      uint64_t{lanes_} * shape_.kvHeads * kSplits * kPartialBytes;
+      uint64_t{lanes_} * draft_query_groups(shape_.queryHeads) * splits_ * kPartialBytes;
   return {rows * shape_.hiddenSize * 2, rows * shape_.qkvSize * 2,
           rows * shape_.attentionSize * 2 + partialBytes, kvBytes, kvBytes};
 }
 
-DraftAttentionPlan DraftAttention::plan(DraftAttentionShape shape,
-                                        uint32_t lanes) {
+DraftAttentionPlan DraftAttention::plan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits) {
   requireLanes(lanes);
   requireCompiledShape(shape);
-  return {shape, lanes};
+  if (!splits || splits > kMostSplits)
+    throw std::invalid_argument("a draft attention plan splits a ring into 1 to its tiles");
+  return {shape, lanes, splits};
 }
 
 void DraftAttention::addConvolution(metal::CommandGraph &graph,
@@ -155,10 +192,10 @@ void DraftAttention::addPrepare(metal::CommandGraph &graph,
   requireBytes(buffers.queryValues, workspace.queryValuesBytes, "draft query values");
   requireBytes(buffers.queryNorm, uint64_t{shape.headDimension} * 2, "draft query norm");
   requireBytes(buffers.keyNorm, uint64_t{shape.headDimension} * 2, "draft key norm");
-  const uint64_t ropeBytes = uint64_t{lanes} * kRows * SPLASH_DRAFT_ROPE_PAIRS * 4;
+  const uint64_t ropeBytes = (uint64_t{lanes - 1} * kRopeRows + kRows) * SPLASH_DRAFT_ROPE_PAIRS * 4;
   requireBytes(buffers.ropeCos, ropeBytes, "draft RoPE cosine");
   requireBytes(buffers.ropeSin, ropeBytes, "draft RoPE sine");
-  graph.add("draft_attention_qkv",
+  graph.add(kernelName("draft_attention_qkv", shape),
             {std::move(buffers.qkv), std::move(buffers.groupedQueries),
              std::move(buffers.queryNorm), std::move(buffers.keyNorm),
              std::move(buffers.ropeCos), std::move(buffers.ropeSin),
@@ -185,32 +222,20 @@ void DraftAttention::addDecode(
     requireBytes(buffers.persistentKeys[lane], ringBytes(shape), "draft key ring");
     requireBytes(buffers.persistentValues[lane], ringBytes(shape), "draft value ring");
   }
-  DraftAttentionBatchParams params{kWindow, lanes, {}};
+  DraftAttentionBatchParams params{kWindow, lanes, plan.splits(), {}};
   std::copy(cacheLengths.begin(), cacheLengths.end(),
             std::begin(params.cache_length));
-  std::vector<metal::MetalBuffer> bindings{buffers.groupedQueries};
-  bindings.reserve(2 * kMaximumLanes + 3);
+  metal::BufferList bindings{buffers.groupedQueries};
   appendLaneBindings(bindings, buffers.persistentKeys,
                      buffers.persistentValues);
   bindings.push_back(buffers.queryKeys);
   bindings.push_back(buffers.queryValues);
-  graph.add("draft_attention_bf16_split", std::move(bindings), params,
-            {shape.kvHeads, lanes, kSplits});
-  graph.add("draft_attention_bf16_reduce", {buffers.groupedQueries}, params,
-            {shape.kvHeads, lanes, 1});
-}
-
-void DraftAttention::addReorder(metal::CommandGraph &graph,
-                                metal::MetalBuffer grouped,
-                                metal::MetalBuffer rowMajor,
-                                const DraftAttentionPlan &plan) {
-  const auto shape = plan.shape();
-  const uint32_t groups =
-      phaseGroups(uint64_t{kRows} * shape.queryHeads * shape.headDimension);
-  const uint32_t lanes = plan.lanes();
-  requireBytes(grouped, queryRowsBytes(plan), "draft grouped attention");
-  requireBytes(rowMajor, queryRowsBytes(plan), "draft attention");
-  graph.add("draft_attention_reorder", {std::move(grouped), std::move(rowMajor)},
+  // A grid of the query groups, each four query heads of one KV head.
+  const uint32_t groups = draft_query_groups(shape.queryHeads);
+  graph.add(kernelName("draft_attention_bf16_split", shape) + (shape.causal ? "_causal" : ""), std::move(bindings),
+            params,
+            {groups, lanes, plan.splits()});
+  graph.add(kernelName("draft_attention_bf16_reduce", shape), {buffers.groupedQueries}, params,
             {groups, lanes, 1});
 }
 
@@ -223,11 +248,11 @@ void DraftAttention::addContextPrefill(
   requireCompiledShape(shape);
   if (!tokens)
     throw std::invalid_argument("invalid draft context prefill geometry");
-  requireContextInputs(contextKv, keyNorm, ropeCos, ropeSin, tokens, shape);
+  requireContextInputs(contextKv, keyNorm, ropeCos, ropeSin, tokens, tokens, shape);
   requireBytes(keys, ringBytes(shape), "draft key ring");
   requireBytes(values, ringBytes(shape), "draft value ring");
   const DraftContextParams params{tokens, startPosition};
-  graph.add("prefill_draft_context_kv",
+  graph.add(kernelName("prefill_draft_context_kv", shape, true),
             {std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
              std::move(ropeSin), std::move(keys), std::move(values)},
             params, {uint64_t{tokens} * shape.kvHeads, 1, 1});
@@ -239,18 +264,22 @@ void DraftAttention::addContextCommit(
     metal::MetalBuffer ropeSin,
     std::span<const metal::MetalBuffer> persistentKeys,
     std::span<const metal::MetalBuffer> persistentValues,
-    metal::MetalBuffer retainedCounts,
-    std::span<const uint32_t> startPositions, DraftAttentionShape shape) {
+    metal::MetalBuffer retainedRows, metal::MetalBuffer laneRows,
+    std::span<const uint32_t> startPositions, const StepRows &step,
+    DraftAttentionShape shape) {
   const auto lanes = static_cast<uint32_t>(startPositions.size());
   requireLanes(lanes);
   requireCompiledShape(shape);
+  requireStepRows(step);
   if (persistentKeys.size() != kMaximumLanes ||
-      persistentValues.size() != kMaximumLanes)
+      persistentValues.size() != kMaximumLanes || step.lanes != lanes)
     throw std::invalid_argument("invalid draft context commit geometry");
-  // Each lane commits up to its eight verify rows.
-  requireContextInputs(contextKv, keyNorm, ropeCos, ropeSin,
-                       uint64_t{lanes} * SPLASH_TARGET_VERIFY_ROWS, shape);
-  requireBytes(retainedCounts, uint64_t{lanes} * sizeof(uint32_t), "draft retained counts");
+  // Each lane commits up to its rows of the step, at most a verify block's:
+  // its context rows among the step's, its RoPE rows from its lane's first.
+  const uint64_t ropeRows = uint64_t{lanes - 1} * kRopeRows + step.laneCap;
+  requireContextInputs(contextKv, keyNorm, ropeCos, ropeSin, step.rows, ropeRows, shape);
+  requireBytes(retainedRows, uint64_t{lanes} * sizeof(uint32_t), "draft retained rows");
+  requireBytes(laneRows, uint64_t{lanes} * sizeof(LaneRows), "draft lane rows");
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     requireBytes(persistentKeys[lane], ringBytes(shape), "draft key ring");
     requireBytes(persistentValues[lane], ringBytes(shape), "draft value ring");
@@ -258,15 +287,14 @@ void DraftAttention::addContextCommit(
   DraftContextBatchParams params{};
   std::copy(startPositions.begin(), startPositions.end(),
             std::begin(params.start_position));
-  std::vector<metal::MetalBuffer> bindings{
+  metal::BufferList bindings{
       std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
       std::move(ropeSin)};
-  bindings.reserve(2 * kMaximumLanes + 5);
   appendLaneBindings(bindings, persistentKeys, persistentValues);
-  bindings.push_back(std::move(retainedCounts));
-  graph.add("draft_context_kv_commit", std::move(bindings), params,
-            {uint64_t{lanes} * SPLASH_TARGET_VERIFY_ROWS * shape.kvHeads, 1,
-             1});
+  bindings.push_back(std::move(retainedRows));
+  bindings.push_back(std::move(laneRows));
+  graph.add(kernelName("draft_context_kv_commit", shape, true), std::move(bindings), params,
+            {uint64_t{step.laneCap} * shape.kvHeads, lanes, 1});
 }
 
 uint64_t DraftAttention::contextWindowBytes(uint32_t width) {
@@ -281,6 +309,25 @@ void DraftAttention::addWindowStore(metal::CommandGraph &graph,
                                     uint32_t startPosition, uint32_t width) {
   const metal::DispatchSize groups = windowGroups(context, window, rows, width);
   graph.add("prefill_draft_context_store", {std::move(context), std::move(window)},
+            DraftContextWindowParams{rows, startPosition, width}, groups, {kWindowThreads, 1, 1});
+}
+
+void DraftAttention::addWindowCommit(metal::CommandGraph &graph,
+                                     metal::MetalBuffer context,
+                                     metal::MetalBuffer window,
+                                     metal::MetalBuffer retained,
+                                     metal::MetalBuffer laneRows,
+                                     uint32_t contextRows, uint32_t rows,
+                                     uint32_t startPosition, uint32_t width) {
+  // A grid of the rows it stores, of a lane's rows of the step.
+  if (!rows || rows > SPLASH_TARGET_VERIFY_ROWS || rows > contextRows)
+    throw std::invalid_argument("invalid draft context window commit");
+  requireBytes(context, uint64_t{contextRows} * width * 2, "draft context rows");
+  const metal::DispatchSize groups = windowGroups(context, window, rows, width);
+  requireBytes(retained, sizeof(uint32_t), "draft retained rows");
+  requireBytes(laneRows, sizeof(LaneRows), "draft lane rows");
+  graph.add("draft_context_window_commit",
+            {std::move(context), std::move(window), std::move(retained), std::move(laneRows)},
             DraftContextWindowParams{rows, startPosition, width}, groups, {kWindowThreads, 1, 1});
 }
 

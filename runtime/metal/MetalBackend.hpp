@@ -3,6 +3,7 @@
 #include "Supervision.hpp"
 #include "metal/Allocation.hpp"
 #include "metal/DeviceCapabilities.hpp"
+#include "metal/InlineVector.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -136,6 +137,14 @@ struct IndirectGrid {
   uint64_t offsetBytes = 0;
 };
 
+// Dispatches up to these binding counts keep their bindings inline, so
+// encoding one allocates nothing; a dispatch past them moves to the heap. 28
+// buffers covers the widest production dispatches of eight lanes: the batched
+// GDN decode (two inputs, a current and a next state per lane, its tensors and
+// scratch), the short convolution and the block indexer commit.
+inline constexpr size_t kInlineBufferBindings = 28;
+// Production dispatches bind at most one parameter struct.
+inline constexpr size_t kInlineBytesBindings = 1;
 // Buffers a dispatch reaches through their GPU addresses: the backend writes
 // each one's address at encode time, in order, as a constant ulong table at
 // `index` (setBytes, so at most 512 of them), and makes their memory resident
@@ -155,8 +164,8 @@ struct AddressTable {
 
 struct ComputeDispatch {
   std::string pipelineName;
-  std::vector<BufferBinding> buffers;
-  std::vector<BytesBinding> bytes;
+  InlineVector<BufferBinding, kInlineBufferBindings> buffers;
+  InlineVector<BytesBinding, kInlineBytesBindings> bytes;
   // With a buffer in indirectThreadgroups the dispatch runs the grid it
   // holds, which its writer keeps within threadgroups.
   DispatchSize threadgroups;
@@ -288,6 +297,13 @@ struct CommandTiming {
   // time its later buffers wait for the other agent or its host steps.
   double gpuSeconds = 0.0;
   double wallSeconds = 0.0;
+  // Of gpuSeconds, the image encodes' a prefill command ran after
+  // (Runtime.cpp), which the command reports with its own.
+  double encodeGpuSeconds = 0.0;
+  // Of a command split at event signals, its longest buffer and its buffers'
+  // median, each from its GPU start to its end: a buffer's wait for the other
+  // agent counts in it.
+  double longestBufferSeconds = 0.0, medianBufferSeconds = 0.0;
 };
 
 // Move-only ownership of one submitted Metal command. Completion is signalled
@@ -480,6 +496,28 @@ public:
   [[nodiscard]] CommandTicket
   submitCommandAsync(std::span<const ComputeDispatch> dispatches,
                      CommandCompletion completion = {});
+  // A command in two parts, of a caller whose first work can go before the
+  // rest is built: `first`, which has no event steps, is encoded into a
+  // command buffer and committed, and then `rest` gives the command's other
+  // part, which is prepared and encoded after it as a command's is, so the
+  // GPU runs the first part while the host builds, validates and encodes the
+  // second. It is one command to the gate, the watchdog and its ticket, whose
+  // GPU time runs from the first part's start to the second's end, and
+  // whose wall time holds the building of the second. `rest` runs once, on
+  // the submitting thread, while the GPU may run the first part: it reads
+  // nothing that part writes, writes no 128-byte line of a buffer that part
+  // uses (the GPU's cache line, as a host step's work beside its dispatches,
+  // EventStep), and submits nothing; what its command points at stays until
+  // this returns. Where `rest` throws, or its command is refused as a
+  // command is before any of it is encoded, the command is its first part
+  // alone: this waits for that part to end and then throws the reason, the
+  // completion not notified and nothing left in flight, so a caller's
+  // mistake in the second part costs the backend no more than in a command
+  // built whole. An encoding that fails later is any command's (the backend
+  // is then unhealthy).
+  [[nodiscard]] CommandTicket
+  submitCommandPartsAsync(const Command &first, const std::function<Command()> &rest,
+                          CommandCompletion completion = {});
 
   // Startup: compiles now the pipelines a later submission of these
   // dispatches would compile. Validates them as submission does and throws
