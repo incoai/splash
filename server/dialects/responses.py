@@ -232,13 +232,19 @@ def normalize_input(instructions, items):
         messages.append({"role": "system", "content": instructions})
 
     def assistant():
+        """The assistant message consecutive items make, its content and
+        reasoning lists of their texts until flush joins each once: adding
+        each item's text would copy the text so far again."""
         nonlocal pending
-        pending = pending or {"role": "assistant", "content": ""}
+        pending = pending or {"role": "assistant", "content": []}
         return pending
 
     def flush():
         nonlocal pending
         if pending is not None:
+            pending["content"] = "".join(pending["content"])
+            if "reasoning_content" in pending:
+                pending["reasoning_content"] = "".join(pending["reasoning_content"])
             messages.append(pending)
             pending = None
 
@@ -259,7 +265,7 @@ def normalize_input(instructions, items):
                 flush()
                 messages.append({"role": "system", "content": text})
             elif role == "assistant":
-                assistant()["content"] += text
+                assistant()["content"].append(text)
             else:
                 raise APIError(400, f"unsupported message role: {role}")
         elif kind == "reasoning":
@@ -271,10 +277,7 @@ def normalize_input(instructions, items):
             )
             text = text or _text(item.get("summary", []), ("summary_text",))
             if text:
-                current = assistant()
-                current["reasoning_content"] = (
-                    current.get("reasoning_content", "") + text
-                )
+                assistant().setdefault("reasoning_content", []).append(text)
         elif kind == "function_call":
             call_id, name, arguments = (
                 item.get("call_id"),

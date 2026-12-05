@@ -125,9 +125,9 @@ def normalize_messages(messages, *, vision):
     normalized = []
     has_user = False
     # Whether a message of another role has come, and until then the system
-    # message the others lead with.
+    # message the others lead with and the texts it joins once one comes.
     begun = False
-    leading = None
+    leading, texts = None, []
     for message in messages:
         if not isinstance(message, dict):
             raise APIError(400, "each message must be an object")
@@ -142,16 +142,17 @@ def normalize_messages(messages, *, vision):
             if leading is not None:
                 # Responses instructions and developer items, or an Anthropic
                 # system and a system message, lead as one system message.
-                leading["content"] = "\n\n".join(
-                    part for part in (leading["content"], text) if part
-                )
+                texts.append(text)
             elif text or not tools:
                 normalized.append({"role": "system", "content": text})
                 if not begun:
-                    leading = normalized[-1]
+                    leading, texts = normalized[-1], [text]
             continue
         if role not in ("user", "assistant", "tool"):
             raise APIError(400, f"unsupported message role: {role}")
+        if leading is not None:
+            # Joined once: a join per message copies the text so far again.
+            leading["content"] = "\n\n".join(text for text in texts if text)
         begun, leading = True, None
         has_user |= role == "user"
         content = message.get("content")

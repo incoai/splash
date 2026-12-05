@@ -1191,8 +1191,11 @@ class NativeBackend:
         finally:
             # The frame, the request's last copy of its pixels, is written
             # or refused: the pixels and their charge end here, not with the
-            # response, which may decode for minutes.
+            # response, which may decode for minutes, nor with the batch,
+            # which a reference cycle through the request's frames can hold.
             job.image_pixels = b""
+            if job.image_owner is not None:
+                job.image_owner.release()
             job.image_owner = None
 
     def _admit(self, state, request):
