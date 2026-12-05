@@ -1663,7 +1663,9 @@ class NativeBackendRetryTests(unittest.TestCase):
         def deliver_late(state, event):
             if isinstance(event, wire.PromptProgressEvent):
                 taken.set()
-                deadline = time.monotonic() + 0.5
+                # Were the progress published outside the lock that parks the
+                # run, the run would be parked within milliseconds.
+                deadline = time.monotonic() + 0.05
                 while retry not in self.records and time.monotonic() < deadline:
                     time.sleep(0.001)
                 retried_first.append(retry in self.records)
