@@ -81,6 +81,10 @@ struct ModelDescriptor final {
   [[nodiscard]] ops::Int8Activations activations() const noexcept {
     return std::visit([](const auto &layout) { return layout.activations; }, target);
   }
+  // Why the target's KV cannot be stored in `format` (kv::Layout::valid),
+  // naming it and the formats the family's layout holds; nothing for one it
+  // holds. A start refuses it before the engine loads.
+  [[nodiscard]] std::optional<std::string> kvFormatRefusal(kv::Format format) const;
   [[nodiscard]] bool valid() const noexcept;
 };
 
