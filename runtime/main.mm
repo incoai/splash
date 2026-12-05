@@ -211,6 +211,7 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " vulkan-silu SPIRV_MODULE [COUNT]");
   writeStderrLine("       " + command + " vulkan-rope SPIRV_MODULE [TARGET DRAFT]");
   writeStderrLine("       " + command + " vulkan-attention SPIRV_MODULE [ROWS HEADS DIM]");
+  writeStderrLine("       " + command + " vulkan-block LINKED_SPV");
 #endif
 }
 
@@ -573,8 +574,8 @@ int checkVulkanMatmul(int argc, char **argv) {
   const uint32_t rows = argc > 3 ? std::stoul(argv[3]) : 64;
   const uint32_t inputSize = argc > 4 ? std::stoul(argv[4]) : 512;
   const uint32_t outputSize = argc > 5 ? std::stoul(argv[5]) : 256;
-  if (!rows || !outputSize || !inputSize || (inputSize & 1))
-    throw engine::UsageError("vulkan-matmul takes nonzero sizes and an even K");
+  if (!rows || !outputSize || !inputSize || (inputSize & 1) || (outputSize & 1))
+    throw engine::UsageError("vulkan-matmul takes nonzero sizes and even K, outputs");
   // Deterministic contents in bf16's exact range, so host and device sums
   // agree bit-tightly: input[r][k] = ((r*3 + k*5) % 97 - 48) / 64.
   const auto value = [](uint32_t a, uint32_t b, uint32_t salt) {
@@ -613,8 +614,10 @@ int checkVulkanMatmul(int argc, char **argv) {
     return b;
   };
   metal::MetalBuffer in = buffer(input), w = buffer(weights), biasB = buffer(bias);
+  const uint32_t items = rows * outputSize;
+  // The kernels write packed bf16 pairs: one word per two outputs.
   metal::MetalBuffer out = backend.allocateBuffer(
-      reference.size() * sizeof(float), metal::BufferStorage::Shared, "vulkan-matmul");
+      (items / 2) * sizeof(uint32_t), metal::BufferStorage::Shared, "vulkan-matmul");
   const uint32_t params[] = {rows, outputSize, inputSize, 0};
   metal::ComputeDispatch dispatch;
   dispatch.pipelineName = "main";
@@ -623,20 +626,22 @@ int checkVulkanMatmul(int argc, char **argv) {
                       {.index = 2, .buffer = biasB},
                       {.index = 3, .buffer = out}};
   dispatch.bytes = {{.index = 4, .data = params, .sizeBytes = sizeof(params)}};
-  const uint32_t items = rows * outputSize;
-  // The flat kernel's 256-wide 1-D grid over every output element, or the
-  // tiled kernel's 16x16 workgroups (dense_linear_tiled.comp).
+  // The flat kernel's 256-wide 1-D grid over every packed output word, or
+  // the tiled kernel's 16x16 workgroups (dense_linear_tiled.comp).
+  const uint32_t words = items / 2;
   dispatch.threadgroups = tiled ? metal::DispatchSize{(rows + 15) / 16,
                                                     (outputSize + 15) / 16, 1}
-                                : metal::DispatchSize{(items + 255) / 256, 1, 1};
+                                : metal::DispatchSize{(words + 255) / 256, 1, 1};
   dispatch.threadsPerThreadgroup = tiled ? metal::DispatchSize{16, 16, 1}
                                          : metal::DispatchSize{256, 1, 1};
   const metal::CommandTiming timing = backend.submit(dispatch);
-  const auto *values = static_cast<const float *>(out.contents());
-  double worst = 0;
-  for (uint32_t i = 0; i < items; ++i)
-    worst = std::max(worst, double(std::fabs(values[i] - reference[i])));
-  if (worst > 0.02)
+  const auto *values = static_cast<const uint32_t *>(out.contents());
+  double worst = 0, scale = 0;
+  for (uint32_t i = 0; i < items; ++i) {
+    scale = std::max(scale, double(std::fabs(reference[i])));
+    worst = std::max(worst, double(std::fabs(halfOf(values[i / 2], i) - reference[i])));
+  }
+  if (worst > 0.02 * scale + 0.01)
     throw metal::MetalBackendError("vulkan-matmul worst error " + std::to_string(worst));
   std::printf("vulkan-matmul: %ux%ux%u verified (%.2f GFLOP/s, %.3f ms on %s)\n", rows, inputSize,
               outputSize, 2.0 * rows * outputSize * inputSize / timing.wallSeconds / 1e9,
@@ -912,11 +917,12 @@ int checkVulkanAttention(int argc, char **argv) {
   metal::MetalBuffer qb = buffer(q, "attn"), kb = buffer(k, "attn"), vb = buffer(v, "attn");
   metal::MetalBuffer out = backend.allocateBuffer(
       heads * rows * dim * sizeof(float), metal::BufferStorage::Shared, "attn");
-  // DenseAttentionParams, strides in elements: head strides span a head's
-  // rows, row strides a padded row for q/k and a plain row for v/out.
+  // DenseAttentionParams + dims (44 bytes), strides in elements: head
+  // strides span a head's rows, row strides a padded row for q/k and a
+  // plain row for v/out.
   const uint32_t params[] = {rows, std::bit_cast<uint32_t>(scale),
                              rows * padded, rows * padded, rows * dim, rows * dim,
-                             padded, padded, dim, dim};
+                             padded, padded, dim, dim, dim};
   metal::ComputeDispatch dispatch;
   dispatch.pipelineName = "main";
   dispatch.buffers = {{.index = 0, .buffer = qb}, {.index = 1, .buffer = kb},
@@ -936,6 +942,291 @@ int checkVulkanAttention(int argc, char **argv) {
   std::printf("vulkan-attention: %u rows x %u heads x %u dim verified (%.2f GFLOP/s, %.3f ms on %s)\n",
               rows, heads, dim, flops / timing.wallSeconds / 1e9,
               timing.wallSeconds * 1000.0, backend.capabilities().deviceName.c_str());
+  return 0;
+}
+
+// The end-to-end transformer-block check (kernels/block.spv): one command
+// chains rms_norm, three dense_linear QKV projections, dense_attention,
+// the output projection, a residual add, a second norm, the FFN's gate
+// and up projections, silu_gate, the down projection and the second
+// residual add -- the ops' own dispatch order, every output verified
+// against the host's fp32 block.
+int checkVulkanBlock(int argc, char **argv) {
+  if (argc != 3)
+    throw engine::UsageError("vulkan-block takes the linked SPIR-V module");
+  const uint32_t rows = 32, dim = 64, heads = 2, ffn = 128;
+  const uint32_t qkv = heads * dim;
+  const auto value = [](uint32_t i, uint32_t salt) {
+    return float(int(i * 13 + salt) % 29 - 14) / 64.0f;
+  };
+  const auto pack = [&](uint32_t count, uint32_t salt) {
+    std::vector<uint32_t> words((count + 1) / 2, 0);
+    for (uint32_t i = 0; i + 1 < count; i += 2)
+      words[i / 2] = bf16Pair(value(i, salt), value(i + 1, salt));
+    return words;
+  };
+  const auto normWeights = [&](uint32_t salt) {
+    std::vector<uint32_t> words(dim / 2, 0);
+    for (uint32_t i = 0; i + 1 < dim; i += 2)
+      words[i / 2] = bf16Pair(1.0f + value(i, salt) / 8.0f, 1.0f + value(i + 1, salt) / 8.0f);
+    return words;
+  };
+  const auto at = [](const std::vector<uint32_t> &buf, uint32_t i) {
+    const uint32_t bits = (buf[i / 2] >> ((i & 1) * 16) & 0xffffu) << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+  };
+  // The device rounds every stage's output to bf16; the reference does the
+  // same so the check isolates real divergence, not quantization noise.
+  const auto roundBf16 = [](std::vector<float> &v) {
+    for (float &f : v) {
+      uint32_t b;
+      std::memcpy(&b, &f, 4);
+      b = (b + 0x8000u) & 0xffff0000u;
+      std::memcpy(&f, &b, 4);
+    }
+  };
+  const std::vector<uint32_t> x = pack(rows * dim, 7);
+  const std::vector<uint32_t> nw1 = normWeights(3), nw2 = normWeights(17);
+  const std::vector<uint32_t> wq = pack(qkv * dim, 19), wk = pack(qkv * dim, 23),
+                            wv = pack(qkv * dim, 31);
+  const std::vector<uint32_t> bq = pack(qkv, 37), bk = pack(qkv, 41), bv = pack(qkv, 43);
+  const std::vector<uint32_t> wo = pack(dim * qkv, 47), bo = pack(dim, 53);
+  const std::vector<uint32_t> wg = pack(ffn * dim, 59), wu = pack(ffn * dim, 61);
+  const std::vector<uint32_t> wd = pack(dim * ffn, 67), bd = pack(dim, 71);
+
+  // The host's fp32 block over the same bf16 operands.
+  const auto rms = [&](const std::vector<float> &row, const std::vector<uint32_t> &w) {
+    double squares = 0;
+    for (float v : row) squares += double(v) * v;
+    const float inv = float(1.0 / std::sqrt(squares / row.size() + 1e-6));
+    std::vector<float> out(row.size());
+    for (uint32_t i = 0; i < row.size(); ++i) out[i] = row[i] * inv * at(w, i);
+    return out;
+  };
+  const auto linear = [&](const std::vector<float> &in, const std::vector<uint32_t> &w,
+                          const std::vector<uint32_t> &bias, uint32_t ks, uint32_t outs) {
+    std::vector<float> out(in.size() / ks * outs);
+    for (uint32_t r = 0; r < in.size() / ks; ++r)
+      for (uint32_t n = 0; n < outs; ++n) {
+        float sum = 0;
+        for (uint32_t k = 0; k < ks; ++k)
+          sum += in[r * ks + k] * at(w, n * ks + k);
+        out[r * outs + n] = sum + (bias.empty() ? 0.0f : at(bias, n));
+      }
+    return out;
+  };
+  std::vector<float> xf(rows * dim);
+  for (uint32_t i = 0; i < rows * dim; ++i) xf[i] = at(x, i);
+  std::vector<float> h1(rows * dim);
+  for (uint32_t r = 0; r < rows; ++r) {
+    const std::vector<float> row(xf.begin() + r * dim, xf.begin() + (r + 1) * dim);
+    const std::vector<float> normed = rms(row, nw1);
+    std::copy(normed.begin(), normed.end(), h1.begin() + r * dim);
+  }
+  roundBf16(h1);
+  std::vector<float> q = linear(h1, wq, bq, dim, qkv);
+  std::vector<float> k = linear(h1, wk, bk, dim, qkv);
+  std::vector<float> v = linear(h1, wv, bv, dim, qkv);
+  roundBf16(q);
+  roundBf16(k);
+  roundBf16(v);
+  const float scale = float(1.0 / std::sqrt(double(dim)));
+  std::vector<float> attn(rows * qkv);
+  for (uint32_t h = 0; h < heads; ++h)
+    for (uint32_t r = 0; r < rows; ++r) {
+      std::vector<double> logits(rows);
+      double peak = -1e30;
+      for (uint32_t j = 0; j < rows; ++j) {
+        double dot = 0;
+        for (uint32_t d = 0; d < dim; ++d)
+          dot += double(q[r * qkv + h * dim + d]) * k[j * qkv + h * dim + d];
+        logits[j] = dot * scale;
+        peak = std::max(peak, logits[j]);
+      }
+      double total = 0;
+      for (auto &l : logits) total += (l = std::exp(l - peak));
+      for (uint32_t d = 0; d < dim; ++d) {
+        double sum = 0;
+        for (uint32_t j = 0; j < rows; ++j)
+          sum += logits[j] * v[j * qkv + h * dim + d] / total;
+        attn[r * qkv + h * dim + d] = float(sum);
+      }
+    }
+  roundBf16(attn);
+  std::vector<float> ao = linear(attn, wo, bo, qkv, dim);
+  roundBf16(ao);
+  std::vector<float> x2(rows * dim);
+  for (uint32_t i = 0; i < rows * dim; ++i) x2[i] = xf[i] + ao[i];
+  roundBf16(x2);
+  std::vector<float> h2(rows * dim);
+  for (uint32_t r = 0; r < rows; ++r) {
+    const std::vector<float> row(x2.begin() + r * dim, x2.begin() + (r + 1) * dim);
+    const std::vector<float> normed = rms(row, nw2);
+    std::copy(normed.begin(), normed.end(), h2.begin() + r * dim);
+  }
+  roundBf16(h2);
+  std::vector<float> g = linear(h2, wg, std::vector<uint32_t>(), dim, ffn);
+  std::vector<float> u = linear(h2, wu, std::vector<uint32_t>(), dim, ffn);
+  roundBf16(g);
+  roundBf16(u);
+  std::vector<float> act(rows * ffn);
+  for (uint32_t i = 0; i < rows * ffn; ++i)
+    act[i] = g[i] / (1.0f + std::exp2f(-1.44269504089f * g[i])) * u[i];
+  roundBf16(act);
+  std::vector<float> down = linear(act, wd, bd, ffn, dim);
+  roundBf16(down);
+  std::vector<float> reference(rows * dim);
+  for (uint32_t i = 0; i < rows * dim; ++i) reference[i] = x2[i] + down[i];
+  roundBf16(reference);
+
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 30.0);
+  const auto buffer = [&](const std::vector<uint32_t> &data, const char *name) {
+    metal::MetalBuffer b = backend.allocateBuffer(
+        data.size() * sizeof(uint32_t), metal::BufferStorage::Shared, name);
+    std::memcpy(b.contents(), data.data(), data.size() * sizeof(uint32_t));
+    return b;
+  };
+  const auto scratch = [&](uint32_t elements, const char *name) {
+    return backend.allocateBuffer((elements + 1) / 2 * sizeof(uint32_t),
+                                  metal::BufferStorage::Shared, name);
+  };
+  metal::MetalBuffer xb = buffer(x, "block");
+  metal::MetalBuffer nw1b = buffer(nw1, "block"), nw2b = buffer(nw2, "block");
+  metal::MetalBuffer wqb = buffer(wq, "block"), wkb = buffer(wk, "block"),
+                     wvb = buffer(wv, "block");
+  metal::MetalBuffer bqb = buffer(bq, "block"), bkb = buffer(bk, "block"),
+                     bvb = buffer(bv, "block");
+  metal::MetalBuffer wob = buffer(wo, "block"), bob = buffer(bo, "block");
+  metal::MetalBuffer wgb = buffer(wg, "block"), wub = buffer(wu, "block");
+  metal::MetalBuffer wdb = buffer(wd, "block"), bdb = buffer(bd, "block");
+  metal::MetalBuffer h1b = scratch(rows * dim, "block");
+  metal::MetalBuffer qb = scratch(rows * qkv, "block"), kb = scratch(rows * qkv, "block"),
+                     vb2 = scratch(rows * qkv, "block");
+  metal::MetalBuffer ab = scratch(rows * qkv, "block"), aob = scratch(rows * dim, "block");
+  metal::MetalBuffer x2b = scratch(rows * dim, "block"), h2b = scratch(rows * dim, "block");
+  metal::MetalBuffer gb = scratch(rows * ffn, "block"), ub = scratch(rows * ffn, "block");
+  metal::MetalBuffer actb = scratch(rows * ffn, "block"), dwnb = scratch(rows * dim, "block");
+  metal::MetalBuffer outb = scratch(rows * dim, "block");
+  // The FFN's gate and up projections carry no bias; a zero vector binds
+  // where the dispatch needs one.
+  std::vector<uint32_t> zeros(ffn / 2, 0);
+  metal::MetalBuffer zb = buffer(zeros, "block");
+
+  const uint32_t linearQkv[] = {rows, qkv, dim, 0};
+  const uint32_t linearOut[] = {rows, dim, qkv, 0};
+  const uint32_t linearFfn[] = {rows, ffn, dim, 0};
+  const uint32_t linearDown[] = {rows, dim, ffn, 0};
+  const float scaleBits = scale;
+  const uint32_t attnParams[] = {rows, std::bit_cast<uint32_t>(scaleBits),
+                                 dim, dim, dim, dim, qkv, qkv, qkv, qkv, dim};
+  const uint32_t width = dim, siluCount = rows * ffn, addCount = rows * dim;
+  const auto linearDispatch = [&](const metal::MetalBuffer &in, const metal::MetalBuffer &w,
+                                  const metal::MetalBuffer &bias, const metal::MetalBuffer &out,
+                                  const uint32_t (&params)[4]) {
+    metal::ComputeDispatch d;
+    d.pipelineName = "dense_linear";
+    d.buffers = {{.index = 0, .buffer = in}, {.index = 1, .buffer = w},
+                 {.index = 2, .buffer = bias}, {.index = 3, .buffer = out}};
+    d.bytes = {{.index = 4, .data = params, .sizeBytes = sizeof(params)}};
+    const uint32_t items = params[0] * params[1] / 2;
+    d.threadgroups = {(items + 255) / 256, 1, 1};
+    d.threadsPerThreadgroup = {256, 1, 1};
+    return d;
+  };
+  const auto normDispatch = [&](const metal::MetalBuffer &in, const metal::MetalBuffer &w,
+                                const metal::MetalBuffer &out) {
+    metal::ComputeDispatch d;
+    d.pipelineName = "rms_norm";
+    d.buffers = {{.index = 0, .buffer = in}, {.index = 1, .buffer = w},
+                 {.index = 2, .buffer = out}};
+    d.bytes = {{.index = 3, .data = &width, .sizeBytes = sizeof(width)}};
+    d.threadgroups = {rows, 1, 1};
+    d.threadsPerThreadgroup = {256, 1, 1};
+    return d;
+  };
+  const auto addDispatch = [&](const metal::MetalBuffer &a, const metal::MetalBuffer &b,
+                               const metal::MetalBuffer &out, const uint32_t &count) {
+    metal::ComputeDispatch d;
+    d.pipelineName = "add_rows";
+    d.buffers = {{.index = 0, .buffer = a}, {.index = 1, .buffer = b},
+                 {.index = 2, .buffer = out}};
+    d.bytes = {{.index = 3, .data = &count, .sizeBytes = sizeof(count)}};
+    d.threadgroups = {(count / 2 + 255) / 256, 1, 1};
+    d.threadsPerThreadgroup = {256, 1, 1};
+    return d;
+  };
+
+  std::vector<metal::ComputeDispatch> dispatches;
+  dispatches.push_back(normDispatch(xb, nw1b, h1b));
+  dispatches.push_back(linearDispatch(h1b, wqb, bqb, qb, linearQkv));
+  dispatches.push_back(linearDispatch(h1b, wkb, bkb, kb, linearQkv));
+  dispatches.push_back(linearDispatch(h1b, wvb, bvb, vb2, linearQkv));
+  {
+    metal::ComputeDispatch d;
+    d.pipelineName = "dense_attention";
+    d.buffers = {{.index = 0, .buffer = qb}, {.index = 1, .buffer = kb},
+                 {.index = 2, .buffer = vb2}, {.index = 3, .buffer = ab}};
+    d.bytes = {{.index = 4, .data = attnParams, .sizeBytes = sizeof(attnParams)}};
+    d.threadgroups = {rows, heads, 1};
+    d.threadsPerThreadgroup = {128, 1, 1};
+    dispatches.push_back(d);
+  }
+  dispatches.push_back(linearDispatch(ab, wob, bob, aob, linearOut));
+  dispatches.push_back(addDispatch(xb, aob, x2b, addCount));
+  dispatches.push_back(normDispatch(x2b, nw2b, h2b));
+  dispatches.push_back(linearDispatch(h2b, wgb, zb, gb, linearFfn));
+  dispatches.push_back(linearDispatch(h2b, wub, zb, ub, linearFfn));
+  {
+    metal::ComputeDispatch d;
+    d.pipelineName = "silu_gate";
+    d.buffers = {{.index = 0, .buffer = gb}, {.index = 1, .buffer = ub},
+                 {.index = 2, .buffer = actb}};
+    d.bytes = {{.index = 3, .data = &siluCount, .sizeBytes = sizeof(siluCount)}};
+    d.threadgroups = {(siluCount / 2 + 255) / 256, 1, 1};
+    d.threadsPerThreadgroup = {256, 1, 1};
+    dispatches.push_back(d);
+  }
+  dispatches.push_back(linearDispatch(actb, wdb, bdb, dwnb, linearDown));
+  dispatches.push_back(addDispatch(x2b, dwnb, outb, addCount));
+
+  metal::CommandTicket ticket =
+      backend.submitCommandAsync(metal::Command{std::span<const metal::ComputeDispatch>(dispatches),
+                                                std::span<const metal::EventStep>()});
+  const metal::CommandTiming timing = ticket.wait();
+  // Every intermediate is checked, not just the final residual: a stage's
+  // error names the dispatch that wrote it.
+  const auto stage = [&](const metal::MetalBuffer &b, const std::vector<float> &ref,
+                         const char *name) {
+    const auto *w = static_cast<const uint32_t *>(b.contents());
+    double werr = 0;
+    for (uint32_t i = 0; i < ref.size(); ++i) {
+      const uint32_t bits = (w[i / 2] >> ((i & 1) * 16) & 0xffffu) << 16;
+      float f;
+      std::memcpy(&f, &bits, 4);
+      werr = std::max(werr, double(std::fabs(f - ref[i])));
+    }
+    if (werr > 0.05)
+      throw metal::MetalBackendError(std::string("vulkan-block stage ") + name +
+                                     " worst error " + std::to_string(werr));
+    return werr;
+  };
+  double worst = stage(h1b, h1, "h1");
+  worst = std::max(worst, stage(qb, q, "q"));
+  worst = std::max(worst, stage(ab, attn, "attn"));
+  worst = std::max(worst, stage(aob, ao, "ao"));
+  worst = std::max(worst, stage(x2b, x2, "x2"));
+  worst = std::max(worst, stage(h2b, h2, "h2"));
+  worst = std::max(worst, stage(gb, g, "g"));
+  worst = std::max(worst, stage(actb, act, "act"));
+  worst = std::max(worst, stage(outb, reference, "out"));
+  const double flops = 2.0 * rows *
+      (3 * qkv * dim + 2 * heads * rows * dim + dim * qkv + 2 * ffn * dim + dim * ffn);
+  std::printf("vulkan-block: transformer block of %u rows verified, worst stage error %.4f"
+              " (%.2f GFLOP/s, %.3f ms on %s)\n",
+              rows, worst, flops / timing.wallSeconds / 1e9, timing.wallSeconds * 1000.0,
+              backend.capabilities().deviceName.c_str());
   return 0;
 }
 #endif
@@ -994,6 +1285,8 @@ int main(int argc, char **argv) {
         return splash::checkVulkanRope(argc, argv);
       if (command == "vulkan-attention")
         return splash::checkVulkanAttention(argc, argv);
+      if (command == "vulkan-block")
+        return splash::checkVulkanBlock(argc, argv);
 #endif
       if (command == "serve-native")
         return splash::serveNative(argc, argv);

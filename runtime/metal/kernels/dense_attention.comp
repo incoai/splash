@@ -25,6 +25,10 @@ layout(set = 0, binding = 4, std140) uniform Params {
   uint k_row_stride;
   uint v_row_stride;
   uint out_row_stride;
+  // The head's dimension count; the Metal ABI derives padding from it
+  // (splash_dense_attention_padded). Strides alone cannot carry it: a
+  // head-interleaved layout's value row stride spans every head.
+  uint dims;
 };
 
 // A head dimension limit the check keeps (lanes >= dims always).
@@ -47,9 +51,6 @@ void main() {
   const uint head = gl_WorkGroupID.y;
   const uint row = gl_WorkGroupID.x;
   const uint lane = gl_LocalInvocationID.x;
-  // The head dimension is the value row's stride for the compact layout
-  // the check passes; the padded q/k width follows the ABI rule.
-  const uint dims = v_row_stride;
   const uint dims_padded = (dims + 15u) & ~15u;
 
   const uint qBase = (head * q_head_stride + row * q_row_stride) / 2u;

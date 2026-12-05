@@ -497,8 +497,20 @@ SMOKE_SPV := $(ENGINE_BUILD)/smoke.spv $(ENGINE_BUILD)/dense_linear.spv $(ENGINE
 $(ENGINE_BUILD)/%.spv: runtime/metal/kernels/%.comp
 	@mkdir -p $(dir $@)
 	glslc -o $@ $<
-.PHONY: smoke
+# The multi-kernel block module: every kernel recompiled at SPIR-V 1.3 with
+# its entry renamed (one "main" per module cannot link five), then linked
+# into one library the checks select by pipelineName.
+BLOCK_KERNELS := rms_norm dense_linear silu_gate rope_tables dense_attention add_rows
+BLOCK_PARTS := $(foreach k,$(BLOCK_KERNELS),$(ENGINE_BUILD)/block/$(k).entry.spv)
+$(ENGINE_BUILD)/block/%.entry.spv: runtime/metal/kernels/%.comp
+	@mkdir -p $(dir $@)
+	glslc --target-env=vulkan1.1 -o $(ENGINE_BUILD)/block/$*.raw.spv $<
+	spirv-dis $(ENGINE_BUILD)/block/$*.raw.spv | sed 's/%main/%$*/g; s/"main"/"$*"/g' | spirv-as --target-env spv1.3 -o $@ -
+$(ENGINE_BUILD)/block.spv: $(BLOCK_PARTS)
+	spirv-link --target-env vulkan1.1 $(BLOCK_PARTS) -o $@
+.PHONY: smoke block
 smoke: $(SMOKE_SPV)
+block: $(ENGINE_BUILD)/block.spv
 endif
 endif
 
