@@ -33,15 +33,8 @@ namespace {
 // this is not one and is not read.
 constexpr uint64_t kMaximumJsonBytes = 1 << 20;
 
-// The JSON object of the file at path; with sha256, the SHA-256 of its bytes
-// too.
-NSDictionary *readObject(const std::filesystem::path &path,
-                         std::string_view label, std::string *sha256 = nullptr) {
-  std::error_code sizeError;
-  const uintmax_t bytes = std::filesystem::file_size(path, sizeError);
-  if (!sizeError && bytes > kMaximumJsonBytes)
-    throw std::invalid_argument(std::string(label) + " exceeds " +
-                                std::to_string(kMaximumJsonBytes) + " bytes");
+// The bytes of the file at `path`, which errors name as `label`.
+NSData *readFile(const std::filesystem::path &path, std::string_view label) {
   NSString *nativePath = [NSString stringWithUTF8String:path.c_str()];
   if (!nativePath)
     throw std::invalid_argument(std::string(label) +
@@ -57,6 +50,25 @@ NSDictionary *readObject(const std::filesystem::path &path,
                                 (description ? description
                                              : "unknown read error"));
   }
+  return data;
+}
+
+// The SHA-256 of the file at `path` (weightDigest).
+std::string fileDigest(const std::filesystem::path &path, std::string_view label) {
+  NSData *data = readFile(path, label);
+  return weightDigest(std::span<const uint8_t>(static_cast<const uint8_t *>(data.bytes), data.length));
+}
+
+// The JSON object of the file at path; with sha256, the SHA-256 of its bytes
+// too.
+NSDictionary *readObject(const std::filesystem::path &path,
+                         std::string_view label, std::string *sha256 = nullptr) {
+  std::error_code sizeError;
+  const uintmax_t bytes = std::filesystem::file_size(path, sizeError);
+  if (!sizeError && bytes > kMaximumJsonBytes)
+    throw std::invalid_argument(std::string(label) + " exceeds " +
+                                std::to_string(kMaximumJsonBytes) + " bytes");
+  NSData *data = readFile(path, label);
   if (sha256)
     *sha256 = weightDigest(std::span<const uint8_t>(static_cast<const uint8_t *>(data.bytes), data.length));
   NSError *parseError = nil;
@@ -1061,6 +1073,9 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
 }
 
 bool ModelDescriptor::valid() const noexcept {
+  // A loop adapter's folder exactly with a looped target (withLoopAdapter).
+  const auto *qwen4 = std::get_if<Qwen4ExpLayout>(&target);
+  if (loopAdapter.has_value() != (qwen4 && qwen4->looped())) return false;
   if (name.empty() || targetSource == TargetSource{} || visionSource == VisionSource{} ||
       !capabilities.vocabularySize ||
       !capabilities.maximumContextTokens ||
@@ -1112,6 +1127,57 @@ ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens) {
       },
       model.target);
   return model;
+}
+
+ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
+  @autoreleasepool {
+    const auto *target = std::get_if<Qwen4ExpLayout>(&model.target);
+    if (!target || !target->hyperConnected())
+      throw std::invalid_argument("a loop adapter runs on a Qwen4 target alone");
+    std::string manifestDigest;
+    NSDictionary *manifest = readObject(adapter / kLoopAdapterManifest, "loop adapter manifest", &manifestDigest);
+    const std::string weightsDigest = fileDigest(adapter / kLoopAdapterWeights, "loop adapter weights");
+    // The open-channel recurrence the target's loop steps run
+    // (model/Qwen4Loop.hpp): each pass's entry from the pass before's exit
+    // and the loop's anchor, matched in RMS, and its mixers from that exit;
+    // no contrast after the loop, no LoRA and no draft bridges.
+    const std::string_view where = "loop adapter";
+    requireEqual(requireString(manifest, @"format", "loop adapter format"), "mlx_serve_looped_qwen4_exp_v1",
+                 "adapter", "loop adapter format");
+    requireNumbers(manifest, "adapter", where,
+                   {{"hc_count", target->hyperConnections}, {"hidden_size", target->hiddenSize},
+                    {"loop_cd_omega", 0}, {"coda_lora_layers", 0}});
+    requireEqual(requireString(manifest, @"mixer_source", "loop adapter mixer_source"), "core_exit", "adapter",
+                 "loop adapter mixer_source");
+    requireEqual(requireString(manifest, @"s_hat_mode", "loop adapter s_hat_mode"), "rms_match", "adapter",
+                 "loop adapter s_hat_mode");
+    requireBooleans(manifest, where, {{"delta_rms_match", true}});
+    requireStatedBooleans(manifest, where, {{"sushi_compat", false}, {"has_dflash_bridges", false}});
+    const uint32_t first = requireWhole(manifest[@"core_start"], "loop adapter core_start");
+    const uint32_t end = requireWhole(manifest[@"core_end"], "loop adapter core_end");
+    const uint32_t passes = requireWhole(manifest[@"num_passes"], "loop adapter num_passes");
+    uint64_t mixers = 0;
+    for (id value : requireArray(manifest, @"mixer_layers", "loop adapter mixer_layers")) {
+      const uint32_t layer = requireWhole(value, "loop adapter mixer_layers");
+      if (layer >= 64) throw std::invalid_argument("loop adapter mixer layer past 63");
+      mixers |= uint64_t{1} << layer;
+    }
+    if (!target->loopFits(first, end, passes, mixers))
+      throw std::invalid_argument("the loop adapter's loop does not fit " + std::string(target->family) +
+                                  ": whole periods of its attention layers after its PLE layer, its mixers inside, "
+                                  "at least two passes");
+    const Qwen4ExpLayout looped = target->withLoop(first, end, passes, mixers);
+    // The draft reads each layer's last pass, whose rows the layers after it read.
+    for (uint32_t index = 0; index < model.draft.targetLayerCount; ++index)
+      model.draft.targetLayers[index] = looped.loop().lastApplication(model.draft.targetLayers[index]);
+    model.target = looped;
+    model.targetKvLayout = looped.kvLayout();
+    model.stateLayout.target = looped.gdnStateLayout();
+    model.sourceIdentity = weightDigest(model.sourceIdentity + "\n" + manifestDigest + "\n" + weightsDigest);
+    model.loopAdapter = adapter;
+    if (!model.valid()) throw std::invalid_argument("the looped model is invalid");
+    return model;
+  }
 }
 
 std::vector<FamilyFacts> familyFacts() {

@@ -67,6 +67,9 @@ struct ModelDescriptor final {
   // The target's RoPE scaling (servedFor), which stretches the window
   // capabilities states beyond the layout's native one.
   RopeScaling ropeScaling;
+  // The folder of a looped Qwen4's adapter (withLoopAdapter), whose loop its
+  // target's layout runs.
+  std::optional<std::filesystem::path> loopAdapter;
 
   // A model installed with --language-only has no vision tower: it loads no
   // vision weights and serves no image requests.
@@ -101,6 +104,13 @@ inspectModelRoot(const std::filesystem::path &root);
 // the family's YaRN window, or the native one of a family YaRN does not
 // serve, or for a model that is already scaled.
 [[nodiscard]] ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens);
+// `model` with the loop adapter in `adapter` (model/Qwen4Loop.hpp): its
+// manifest's loop over the target's layers (Qwen4ExpLayout::withLoop), the
+// KV and state of every layer application, the draft reading the last pass's
+// rows of each layer it reads, and a source identity of the adapter's files
+// too. std::invalid_argument for a target other than a Qwen4 one, or a
+// manifest whose loop or steps Splash does not run.
+[[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
 
 // What a family's layout gives the options a start takes, which the
 // installer reports to the app (the engine's families command): whether its

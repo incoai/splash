@@ -101,11 +101,13 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
   return root;
 }
 
-// The model `root` holds (model::inspectModelRoot), whose refusal is the
-// root's.
-model::ModelDescriptor inspectModel(const std::filesystem::path &root) {
+// The model `root` holds (model::inspectModelRoot), with its loop adapter
+// (model::withLoopAdapter), whose refusal is the root's.
+model::ModelDescriptor inspectModel(const std::filesystem::path &root,
+                                    const std::optional<std::filesystem::path> &loopAdapter) {
   try {
-    return model::inspectModelRoot(root);
+    model::ModelDescriptor model = model::inspectModelRoot(root);
+    return loopAdapter ? model::withLoopAdapter(std::move(model), *loopAdapter) : model;
   } catch (const std::exception &error) {
     throw ModelRootError(error.what());
   }
@@ -119,6 +121,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   NativeArguments result;
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
+  std::optional<std::filesystem::path> loopAdapter;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -208,6 +211,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
                          std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
     } else if (option == "--relaunch-context") {
       relaunchContext = value;
+    } else if (option == "--loop-adapter") {
+      loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }
@@ -222,7 +227,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
   result.modelRoot = requireModelRoot(argv[2]);
-  model::ModelDescriptor inspected = inspectModel(result.modelRoot);
+  model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter);
   result.maxContext = parseMaxContext(argv[3]);
   try {
     result.model = model::servedFor(std::move(inspected), result.maxContext);
