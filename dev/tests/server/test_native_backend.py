@@ -1463,6 +1463,63 @@ class NativeBackendRetryTests(unittest.TestCase):
             ],
         )
 
+    def test_reruns_are_fitted_to_a_relaunch_serving_less_context(self):
+        """A relaunch whose plan holds less context serves less, and refuses a
+        request past it: a request waiting for its re-run is fitted to it as
+        a new one is, its output and its thinking's share of it to the room
+        its prompt leaves, and one whose prompt no longer fits ends as a new
+        one would, never sent."""
+        generation = dataclasses.replace(
+            make_job(101),
+            chat_format=QWEN,
+            thinking_token_budget=32,
+            requested_max_new_tokens=37,
+        )
+        outgrown = dataclasses.replace(make_job(102), prompt_tokens=[11] * 20)
+        scoring = dataclasses.replace(
+            make_job(103), prompt_tokens=[12] * 20, max_new_tokens=0, score_tokens=(5,)
+        )
+        for job in (generation, outgrown, scoring):
+            self.transport.submit(job)
+        failed = list(self.native.calls)
+        self.native.fail()
+        for call in failed:
+            call.complete(error=runtime.EngineUnhealthy("native protocol reached EOF"))
+            self.wait_for_retry(call)
+        self.assertFalse(generation.output_clamped_to_context)
+        self.native.capabilities = dataclasses.replace(READY, max_context_tokens=20)
+        self.relaunch()
+        first, _, scored = (request.frame for request in self.native.requests[:3])
+        # The generation's 37 tokens of output, its whole limit, become the
+        # 16 its 4-token prompt leaves, the context now ending it, and its
+        # thinking takes a new request's share of them,
+        # 32 * 16 // min(37, 32 + 16), not the 32 of 37; the scoring job's
+        # prompt fills the context, which it may.
+        self.assertEqual(first.thinking_budget.tokens, 32)
+        self.assertEqual(
+            [request.frame for request in self.native.requests[3:]],
+            [
+                dataclasses.replace(
+                    first,
+                    logical_max_output_tokens=16,
+                    thinking_budget=dataclasses.replace(
+                        first.thinking_budget, tokens=13
+                    ),
+                ),
+                scored,
+            ],
+        )
+        self.assertTrue(generation.output_clamped_to_context)
+        error = self.assert_error(outgrown, 400, "context_length_exceeded")
+        self.assertEqual(
+            error.message,
+            "prompt exceeds the context window: 20 tokens > 19 maximum input tokens",
+        )
+        self.assertEqual(
+            (self.records[-1]["request_id"], self.records[-1]["error_code"]),
+            (failed[1].request_id, "context_length_exceeded"),
+        )
+
     def test_failed_runs_late_tokens_never_reach_the_client(self):
         # A failure found off the reader thread (a status timeout) can end the
         # run while the reader still delivers its last events: they reach the
