@@ -22,6 +22,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <limits.h>
@@ -201,6 +202,9 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT");
   writeStderrLine("       " + command + " device-check");
   writeStderrLine("       " + command + " families");
+#if !defined(__APPLE__)
+  writeStderrLine("       " + command + " vulkan-check SPIRV_MODULE");
+#endif
 }
 
 // Reports the exception in flight on stderr, as every command ends on one,
@@ -508,6 +512,41 @@ int checkVision(int argc, char **argv) {
   return 0;
 }
 
+#if !defined(__APPLE__)
+// The Vulkan backend's smoke dispatch (metal/VulkanBackend.hpp): SPV is a
+// SPIR-V module whose "main" entry point (kernels/smoke.comp) writes
+// base + i*scale + ADD at index i; this verifies a dispatch, a storage
+// buffer binding, a bytes binding and a specialization constant.
+int checkVulkan(int argc, char **argv) {
+  if (argc != 3)
+    throw engine::UsageError("vulkan-check takes the SPIR-V module the smoke kernel is compiled to");
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 30.0);
+  constexpr uint32_t lanes = 64, base = 7, scale = 3, add = 11;
+  metal::MetalBuffer out =
+      backend.allocateBuffer(lanes * sizeof(uint32_t), metal::BufferStorage::Shared, "vulkan-check");
+
+  std::memset(out.contents(), 0xAB, lanes * sizeof(uint32_t));
+  const uint32_t params[] = {base, scale};
+  metal::ComputeDispatch dispatch;
+  dispatch.pipelineName = "main";
+  dispatch.buffers.push_back({.index = 0, .buffer = out});
+  dispatch.bytes.push_back({.index = 1, .data = params, .sizeBytes = sizeof(params)});
+  dispatch.constants = {add};
+  dispatch.threadgroups = {1, 1, 1};
+  dispatch.threadsPerThreadgroup = {lanes, 1, 1};
+  const metal::CommandTiming timing = backend.submit(dispatch);
+  const auto *values = static_cast<const uint32_t *>(out.contents());
+  for (uint32_t i = 0; i < lanes; ++i)
+    if (values[i] != base + i * scale + add)
+      throw metal::MetalBackendError("vulkan-check read back " + std::to_string(values[i]) + " at index " +
+                              std::to_string(i) + ", expected " +
+                              std::to_string(base + i * scale + add));
+  std::printf("vulkan-check: dispatch verified (%u values, %.3f ms on %s)\n", lanes,
+              timing.wallSeconds * 1000.0, backend.capabilities().deviceName.c_str());
+  return 0;
+}
+#endif
+
 // What each family's layout gives the options a start takes
 // (model::familyFacts), as JSON by family, which the installer reports to the
 // app (install/families.py).
@@ -549,6 +588,10 @@ int main(int argc, char **argv) {
         return splash::checkVision(argc, argv);
       if (command == "families")
         return splash::printFamilies(argc);
+#if !defined(__APPLE__)
+      if (command == "vulkan-check")
+        return splash::checkVulkan(argc, argv);
+#endif
       if (command == "serve-native")
         return splash::serveNative(argc, argv);
       throw splash::engine::UsageError(command.empty() ? std::string("expected a command")

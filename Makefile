@@ -334,6 +334,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/StateCodec.cpp \
 	runtime/ops/Vision.cpp \
 	runtime/metal/DeviceCapabilities.cpp \
+	runtime/metal/VulkanBackend.cpp \
 	runtime/engine/MemoryPlan.cpp \
 	runtime/engine/StreamedMemoryPlan.cpp \
 	runtime/engine/AneFfnStartup.cpp \
@@ -481,6 +482,19 @@ $(ENGINE_LIBRARY): $(ENGINE_OBJECTS)
 	@mkdir -p $(dir $@)
 	$(RM) $@
 	$(RUN_CONFIGURED) $(AR) rcs $@ $(BUILD_INPUTS)
+
+# The Vulkan backend's smoke kernel (vulkan-check), SPIR-V from GLSL where
+# glslc is installed; the check names the module it dispatches.
+ifeq ($(SYSTEM_NAME),Linux)
+ifneq ($(shell command -v glslc 2>/dev/null),)
+SMOKE_SPV := $(ENGINE_BUILD)/smoke.spv
+$(SMOKE_SPV): runtime/metal/kernels/smoke.comp
+	@mkdir -p $(dir $@)
+	glslc -o $@ $<
+.PHONY: smoke
+smoke: $(SMOKE_SPV)
+endif
+endif
 
 # The Metal libraries the engine binary loads join its link on macOS; Linux
 # has none to record.
