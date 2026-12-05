@@ -661,23 +661,24 @@ class QuotedTokenTests(unittest.TestCase):
                     body = {"messages": messages, **options}
                     effort = options.get("reasoning_effort")
                     # As the tokenizer itself renders and encodes it, in the
-                    # template the server chose at startup, by the effort's
-                    # alias where the template rejects the effort, as
-                    # DeepSeek's rejects none.
+                    # template the server chose at startup, through the
+                    # server's rendering (an effort a template rejects renders
+                    # as its alias, as Qwen4's renders "none" as off and
+                    # DeepSeek's rejects none).
                     expected = chat_templates.render_chat_template(
                         family.tokenizer,
                         messages,
                         {
-                            "tokenize": False,
-                            "chat_template": family.app.chat_templates.select(
-                                options.get("tools")
-                            ).source,
                             **template_options(
                                 reasoning_effort=effort,
                                 preserve_thinking=options.get("preserve_thinking"),
                                 tools=options.get("tools"),
                                 add_generation_prompt=True,
                             ),
+                            "tokenize": False,
+                            "chat_template": family.app.chat_templates.select(
+                                options.get("tools")
+                            ).source,
                         },
                     )
                     self.assertEqual(family.text(body), expected)

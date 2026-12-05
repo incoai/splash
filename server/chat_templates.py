@@ -140,12 +140,13 @@ def read_template_file(path):
 
 # What a template that rejects one of the REASONING_EFFORTS renders instead;
 # one that rejects none renders by enable_thinking alone (render_chat_template).
-# DeepSeek-V4.1's knows low, high (its default) and max alone.
+# Qwen3.8's takes low, medium and xhigh; Qwen4's low, high and xhigh;
+# DeepSeek-V4.1's low, high (its default) and max alone.
 REASONING_EFFORT_ALIASES = {
+    "medium": "high",
     "high": "xhigh",
     "max": "xhigh",
     "minimal": "low",
-    "medium": "high",
     "xhigh": "max",
 }
 

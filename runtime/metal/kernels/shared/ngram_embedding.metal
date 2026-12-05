@@ -10,8 +10,8 @@
 
 using namespace metal;
 
-// The n-gram embedding (metal/abi/NgramEmbedding.h), Qwen3.8-Flash-Next's PLE
-// (model/Qwen4Exp.hpp), over a row's fp32 hyper-connected streams
+// The n-gram embedding (metal/abi/NgramEmbedding.h), the Qwen4 architecture's
+// PLE (model/Qwen4Exp.hpp), over a row's fp32 hyper-connected streams
 // [rows][streams][hidden].
 
 // The gate of a row: per stream the scaled dot product of the normalized

@@ -3,6 +3,7 @@
 #include "Model.hpp"
 #include "StateLayout.hpp"
 #include "WeightStore.hpp"
+#include "metal/abi/DraftAttention.h"
 #include "ops/DraftAttention.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/ExecutionPlans.hpp"
@@ -74,13 +75,14 @@ private:
 enum class DraftKind : uint8_t { DFlash2, DSpark };
 
 // The dimensions of a DFlash2 draft, as its checkpoint's config.json gives
-// them (ModelDescriptor.mm readDraftLayout): every draft's attention widths
-// and selector are those the kernels are built for; its layers, intermediate
-// size, rotary base and the target layers it reads are its own, and its
-// hidden size and vocabulary its target's. A DSpark's (dsparkDraftLayout)
-// states what the runtime sizes it by alone: its layers, the target's widths
-// and vocabulary, its latent as its one KV head, the target layers it reads,
-// its rotary base and its block; its DFlash2 sizes are zero.
+// them (ModelDescriptor.mm readDraftLayout): its attention heads one of the
+// pairs the kernels are built for, causal or not, and its selector theirs;
+// its layers, intermediate size, rotary base and the target layers it reads
+// are its own, and its hidden size and vocabulary its target's. A DSpark's
+// (dsparkDraftLayout) states what the runtime sizes it by alone: its layers,
+// the target's widths and vocabulary, its latent as its one KV head, the
+// target layers it reads, its rotary base and its block; its DFlash2 sizes
+// are zero.
 struct DFlashDraftLayout final {
   DraftKind kind = DraftKind::DFlash2;
   uint32_t layers = 0;
@@ -94,8 +96,13 @@ struct DFlashDraftLayout final {
   float rotaryTheta = 0.0F;
   uint32_t selectorRank = 0;
   uint32_t kvHeads = 0;
+  // Whether a block row attends only the block rows up to its own
+  // (is_causal), as RadixArk's Qwen4-35B-A3B draft was trained, or all of
+  // them, as the incoai drafts were.
+  bool causalAttention = false;
   // The target layer ids whose rows the draft reads, ascending, as its
-  // target's family names them (QwenTargetDimensions::draftReadsLayerInputs):
+  // target's family names them (QwenTargetDimensions::draftReadsLayerInputs,
+  // draftReadsNextMix):
   // the first targetLayerCount of targetLayers, targetHiddenSize() values a
   // row.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
@@ -120,7 +127,7 @@ struct DFlashDraftLayout final {
   [[nodiscard]] constexpr ops::DraftAttentionShape attentionShape() const noexcept {
     return {hiddenSize, dynamicSize, qkvSize, attentionSize,
             attentionSize / attentionHeadDimension, kvHeads,
-            attentionHeadDimension};
+            attentionHeadDimension, causalAttention};
   }
   // The key and value columns of the fused QKV projection, all the context
   // writers read.
@@ -131,15 +138,25 @@ struct DFlashDraftLayout final {
   bool operator==(const DFlashDraftLayout &) const = default;
 };
 
+// A DFlash2 draft's attention heads, as its config states them
+// (num_attention_heads, num_key_value_heads, is_causal): by default the draft
+// kernels' first pair, every block row seeing every other.
+struct DraftAttentionHeads final {
+  uint32_t query = SPLASH_DRAFT_QUERY_HEADS;
+  uint32_t kv = SPLASH_DRAFT_KV_HEADS;
+  bool causal = false;
+};
+
 // The layout of a DFlash2 draft of a target of `hiddenSize` and
 // `vocabularySize` with `layers` (at least one) layers of `intermediateSize`
 // (a positive multiple of 64), rotary base `rotaryTheta` (positive), reading
 // the target's layers `targetLayers` (ascending, 1 to
-// ExecutionLimits::maximumDraftTargetLayers): its attention widths and
-// selector are those the kernels are built for.
+// ExecutionLimits::maximumDraftTargetLayers), with attention `heads` (a pair
+// the kernels are built for); its selector is the kernels'.
 [[nodiscard]] DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
                                             uint32_t intermediateSize, float rotaryTheta,
-                                            std::span<const uint32_t> targetLayers);
+                                            std::span<const uint32_t> targetLayers,
+                                            DraftAttentionHeads heads = {});
 
 struct DFlashDecodeBuffers final {
   ops::LinearScratch linearScratch{};

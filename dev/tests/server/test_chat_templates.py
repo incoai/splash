@@ -267,6 +267,8 @@ class ChatTemplateProbeTests(unittest.TestCase):
             ("qwen36_gguf", "\n</think>"),
             ("qwen38", "\n</think>"),
             ("qwen38_gguf", "\n</think>"),
+            ("qwen4", "</think>"),
+            ("qwen4_gguf", "</think>"),
             ("flint", "</think>"),
         ):
             with self.subTest(name=name):
@@ -541,7 +543,8 @@ class ChatTemplateProbeTests(unittest.TestCase):
 
     def test_reasoning_names_the_efforts_a_template_tells_apart(self):
         """Qwen3.8's templates tell three efforts apart, the others rendering
-        as their aliases, and reason at xhigh by default; Qwen3.6's reason or
+        as their aliases, and reason at xhigh by default; Qwen4's tell low,
+        high and xhigh apart and reason at high; Qwen3.6's reason or
         not, at any effort; a template without reasoning tells none apart,
         and one that rejects an effort without an alias it renders leaves
         that effort out. The server's own default effort stands in for the
@@ -552,11 +555,14 @@ class ChatTemplateProbeTests(unittest.TestCase):
             "default": "xhigh",
         }
         switch = {"thinks": True, "efforts": [], "default": None}
+        qwen4 = {"thinks": True, "efforts": ["low", "high", "xhigh"], "default": "high"}
         for name, reasoning in (
             ("qwen36", switch),
             ("qwen36_gguf", switch),
             ("qwen38", levels),
             ("qwen38_gguf", levels),
+            ("qwen4", qwen4),
+            ("qwen4_gguf", qwen4),
         ):
             with self.subTest(name=name):
                 template = ChatTemplates(tokenizer(source(name))).select(None)
@@ -599,6 +605,71 @@ class ChatTemplateProbeTests(unittest.TestCase):
                     default_reasoning_effort=effort,
                 )
                 self.assertEqual(frontend.reasoning, reasoning)
+
+    def test_every_effort_renders_on_qwen4_s_templates(self):
+        """Qwen4's templates take low, high, xhigh and off alone, and refuse
+        thinking off with any other effort: each effort a request may name
+        renders as the alias the template takes, none as off, while
+        Qwen3.8's still render its own medium."""
+        told = {
+            "none": "off",
+            "minimal": "low",
+            "low": "low",
+            "medium": "high",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "xhigh",
+        }
+        self.assertEqual(set(told), set(REASONING_EFFORTS))
+        ask = [{"role": "user", "content": "Hi"}]
+
+        def rendered(name, effort):
+            options = template_options(
+                reasoning_effort=effort,
+                preserve_thinking=None,
+                tools=None,
+                add_generation_prompt=True,
+            )
+            return chat_templates.render_chat_template(
+                tokenizer(source(name)), ask, {**options, "tokenize": False}
+            )
+
+        for name in ("qwen4", "qwen4_gguf"):
+            for effort, level in told.items():
+                with self.subTest(name=name, effort=effort):
+                    text = rendered(name, effort)
+                    self.assertIn(f"Reasoning effort is set to {level}.", text)
+                    self.assertTrue(
+                        text.endswith(
+                            "<|im_start|>assistant\n<think>"
+                            + ("</think>" if level == "off" else "")
+                        )
+                    )
+        self.assertNotEqual(rendered("qwen38", "medium"), rendered("qwen38", "high"))
+
+    def test_qwen4_renders_later_system_messages_and_tool_results_in_place(self):
+        """Qwen4's templates render a later system message where it occurs,
+        unpatched, and a tool's result in a tool turn of its own; the copy
+        mlx-community ships, with CRLF line ends, renders the same."""
+        for name in ("qwen4", "qwen4_gguf"):
+            with self.subTest(name=name):
+                templates = ChatTemplates(tokenizer(source(name)))
+                self.assertEqual(
+                    templates.status(),
+                    {"later_system": NATIVE, "later_tools": TOP_LEVEL},
+                )
+                rendered = render(tokenizer(source(name)), AGENT_TURNS)
+                self.assertIn(
+                    "<|im_start|>tool\ndef test(): ...\n<|im_end|>\n"
+                    "<|im_start|>system\nApproval mode changed: never ask.<|im_end|>\n"
+                    "<|im_start|>user\nContinue<|im_end|>",
+                    rendered,
+                )
+        crlf = source("qwen4").replace("\n", "\r\n")
+        self.assertEqual(
+            render(tokenizer(crlf), AGENT_TURNS),
+            render(tokenizer(source("qwen4")), AGENT_TURNS),
+        )
 
     def test_named_templates_are_probed_and_selected_like_the_tokenizer(self):
         native = (

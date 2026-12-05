@@ -20,6 +20,8 @@
 #include "ops/Embedding.hpp"
 
 #include <algorithm>
+#include <memory>
+#include <optional>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1567,6 +1569,197 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
     }
 }
 
+// The tensors of an MLX Qwen3.8-Flash-Next (flashNextTensors) whose
+// hyper-connection down projections and injection weights hold random codes
+// and finite scales and biases, which the loads compare.
+std::vector<SyntheticTensor> randomHyperTensors(const Qwen4ExpLayout &g) {
+    std::vector<SyntheticTensor> tensors = flashNextTensors(g);
+    uint32_t seed = 9000;
+    const auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+    for (SyntheticTensor &tensor : tensors) {
+        if (tensor.name.find("input_mix_weight_down.") == std::string::npos &&
+            tensor.name.find("block_inject_weight.") == std::string::npos)
+            continue;
+        uint64_t bytes = tensor.dtype == "U32" ? 4 : 2;
+        for (const uint64_t size : tensor.shape) bytes *= size;
+        tensor.data.resize(bytes);
+        for (uint64_t at = 0; at < bytes; at += 2) {
+            const uint32_t value = next();
+            // Codes any bits; a scale or bias a bf16 of magnitude below 2^-6.
+            tensor.data[at] = static_cast<uint8_t>(value >> 24);
+            tensor.data[at + 1] = tensor.dtype == "U32" ? static_cast<uint8_t>(value >> 16)
+                                                        : static_cast<uint8_t>(0x38 | (value >> 31 << 7) | (value >> 20 & 3));
+        }
+    }
+    return tensors;
+}
+
+// The same tensors as mlx-community's and unsloth's Qwen4-35B-A3B MLX
+// conversions lay them out: mlx-lm's names (model.*, lm_head); each
+// injecting mix's injection rows after its down projection's in
+// input_mix_weight_down, without block_inject_weight; the PLE table a module a
+// head (ngram_embedding.H) of the rows the hash names, without its buffers;
+// the router in bf16; and, with `scale`, the table's weight_scale (oQ's).
+std::vector<SyntheticTensor> mlxCommunityQwen4Tensors(const std::vector<SyntheticTensor> &mlxVlm, const Qwen4ExpLayout &g,
+                                                       std::optional<uint16_t> scale = std::nullopt) {
+    const auto find = [&](const std::string &name) -> const SyntheticTensor & {
+        const auto it = std::find_if(mlxVlm.begin(), mlxVlm.end(), [&](const SyntheticTensor &t) { return t.name == name; });
+        if (it == mlxVlm.end()) throw std::runtime_error("no synthetic tensor " + name);
+        return *it;
+    };
+    const auto bytesOf = [](const SyntheticTensor &t) {
+        uint64_t bytes = t.dtype == "U32" ? 4 : t.dtype == "I64" ? 8 : 2;
+        for (const uint64_t size : t.shape) bytes *= size;
+        return bytes;
+    };
+    const auto rename = [](std::string name) {
+        for (const auto &[from, to] : {std::pair<std::string, std::string>{"language_model.model.", "model."},
+                                       {"language_model.lm_head", "lm_head"}})
+            if (name.starts_with(from)) return to + name.substr(from.size());
+        return name;
+    };
+    const std::string table = "language_model.model.layers." + std::to_string(g.pleLayer) + ".ple.ple_embedding.";
+    std::vector<SyntheticTensor> result;
+    for (const SyntheticTensor &tensor : mlxVlm) {
+        if (tensor.name.find("block_inject_weight.") != std::string::npos || tensor.name.starts_with(table)) continue;
+        SyntheticTensor renamed = tensor;
+        renamed.name = rename(tensor.name);
+        const size_t down = tensor.name.find("input_mix_weight_down.");
+        const std::string inject = tensor.name.substr(0, down == std::string::npos ? 0 : down) + "block_inject_weight." +
+                                   (down == std::string::npos ? "" : tensor.name.substr(down + 22));
+        if (down != std::string::npos && std::any_of(mlxVlm.begin(), mlxVlm.end(),
+                                                     [&](const SyntheticTensor &t) { return t.name == inject; })) {
+            const SyntheticTensor &rows = find(inject);
+            renamed.data.resize(bytesOf(tensor));
+            std::vector<uint8_t> injected = rows.data;
+            injected.resize(bytesOf(rows));
+            renamed.data.insert(renamed.data.end(), injected.begin(), injected.end());
+            renamed.shape.front() += g.hyperConnections;
+        }
+        if (tensor.name.ends_with("mlp.gate.weight")) {
+            renamed = {rename(tensor.name), "BF16", {g.experts, g.hiddenSize}};
+        } else if (tensor.name.ends_with("mlp.gate.scales") || tensor.name.ends_with("mlp.gate.biases")) {
+            continue;
+        }
+        result.push_back(std::move(renamed));
+    }
+    // The heads' rows, from the shards' rows back to back.
+    for (const char *part : {".weight", ".scales", ".biases"}) {
+        std::vector<uint8_t> rows;
+        uint64_t rowBytes = 0, columns = 0;
+        for (uint32_t shard = 0; shard < kPleShards; ++shard) {
+            const SyntheticTensor &t = find(table + "ngram_embedding.shards." + std::to_string(shard) + part);
+            rows.insert(rows.end(), t.data.begin(), t.data.end());
+            columns = t.shape.back();
+            rowBytes = bytesOf(t) / t.shape.front();
+        }
+        uint64_t offset = 0;
+        for (uint32_t head = 0; head < g.pleHeads(); ++head) {
+            const uint64_t headRows = 47; // the hash's ngram_heads_vocab_sizes
+            const std::string dtype = std::string(part) == ".weight" ? "U32" : "BF16";
+            result.push_back({rename(table) + "ngram_embedding." + std::to_string(head) + part, dtype,
+                              {headRows, columns},
+                              std::vector<uint8_t>(rows.begin() + offset * rowBytes,
+                                                   rows.begin() + (offset + headRows) * rowBytes)});
+            offset += headRows;
+        }
+    }
+    if (scale) result.push_back({rename(table) + "ngram_embedding.weight_scale", "BF16", {1},
+                                 {static_cast<uint8_t>(*scale), static_cast<uint8_t>(*scale >> 8)}});
+    return result;
+}
+
+// mlx-community's Qwen4-35B-A3B MLX layout loads as the mlx-vlm one of the
+// same values does: each mix's down projection the first hyperRank rows of
+// input_mix_weight_down, its injection weights the F32 values of the rows
+// after them, byte for byte; the PLE table the heads' modules back to back,
+// its hash their rows, offsets and the multipliers the reference derives;
+// the router in bf16; a table weight_scale of 1 read, of 2 refused. The
+// multipliers equal those every Qwen4 GGUF states.
+void testSyntheticQwen4MlxCommunity(MetalBackend &backend, const std::filesystem::path &root) {
+    const std::vector<uint64_t> released{23703573157769ULL, 20109073645365ULL, 8052911324071ULL};
+    require(splash::model::qwen4PleMultipliers(splash::model::kQwen4_35BLayout) == released &&
+                splash::model::qwen4PleMultipliers(Qwen4ExpLayout{}) == released,
+            "the derived PLE multipliers are not those the Qwen4 GGUFs state");
+    const Qwen4ExpLayout target = syntheticFlashNext();
+    const std::vector<SyntheticTensor> mlxVlm = randomHyperTensors(target);
+    const auto load = [&](const std::filesystem::path &at, const std::vector<SyntheticTensor> &tensors) {
+        splash::test::writeSyntheticShard(at / "target" / "model.safetensors", tensors);
+        auto images = std::make_unique<splash::model::WeightImages>(backend, "sources");
+        splash::model::SafetensorsTargetLoader loader(backend, *images, at / "target",
+                                                      splash::model::safetensorsTargetPlan(target));
+        return splash::model::loadQwen4ExpWeights(backend, target, splash::model::QwenTargetFiles{std::ref(loader)});
+    };
+    const Qwen4ExpWeights reference = load(root / "mlx-vlm", mlxVlm);
+    const std::vector<SyntheticTensor> communityTensors = mlxCommunityQwen4Tensors(mlxVlm, target, 0x3F80);
+    const Qwen4ExpWeights community = load(root / "mlx-community", communityTensors);
+    const auto same = [](const splash::metal::MetalBuffer &a, const splash::metal::MetalBuffer &b) {
+        return a.sizeBytes() == b.sizeBytes() && std::memcmp(a.contents(), b.contents(), a.sizeBytes()) == 0;
+    };
+    const auto sameProjection = [&](const splash::ops::Projection &a, const splash::ops::Projection &b) {
+        const auto &x = a.blocks().segments, &y = b.blocks().segments;
+        return x.size() == 1 && y.size() == 1 && x[0].formatId == y[0].formatId && same(x[0].plane0, y[0].plane0) &&
+               (!x[0].plane1 || same(x[0].plane1, y[0].plane1)) && (!x[0].meta || same(x[0].meta, y[0].meta));
+    };
+    for (uint32_t layer = 0; layer < target.layers; ++layer)
+        for (const auto &[a, b] : {std::pair{&reference.layers[layer].mixerHyper, &community.layers[layer].mixerHyper},
+                                   std::pair{&reference.layers[layer].ffnHyper, &community.layers[layer].ffnHyper}})
+            require(sameProjection(a->down, b->down) && same(a->inject, b->inject),
+                    "mlx-community's fused input_mix_weight_down of layer " + std::to_string(layer) +
+                        " is not the down projection and injection weights of mlx-vlm's two modules");
+    require(sameProjection(reference.finalHyper.down, community.finalHyper.down),
+            "mlx-community's final mix is not mlx-vlm's");
+    require(community.pleHash.headOffsets == std::vector<uint32_t>{0, 47, 94, 141} &&
+                community.pleHash.headVocabularies == std::vector<uint32_t>(4, 47) &&
+                community.pleHash.tableRows == 4 * 47 &&
+                std::vector<uint64_t>(community.pleHash.multipliers.begin(),
+                                      community.pleHash.multipliers.begin() + target.pleNgram) ==
+                    splash::model::qwen4PleMultipliers(target),
+            "mlx-community's PLE hash is not its heads' rows and the derived multipliers");
+    const auto &a = reference.pleTable.rows(), &b = community.pleTable.rows();
+    const uint64_t headRowsBytes = 4 * 47 * splash::ops::QuantizedSegment::rowBytes(b.formatId, target.pleHeadDimension);
+    require(a.formatId == b.formatId && b.rows.sizeBytes() >= headRowsBytes &&
+                std::memcmp(a.rows.contents(), b.rows.contents(), headRowsBytes) == 0,
+            "mlx-community's per-head PLE table is not the heads' rows of mlx-vlm's shards");
+    // Streamed from the SSD, rows across the heads' modules: each row its
+    // head's module's codes, scales and biases, addressed through the heads'
+    // modules as they are, with no table written.
+    splash::model::WeightImages streamedImages(backend, "sources");
+    splash::model::SafetensorsTargetLoader streaming(
+        backend, streamedImages, root / "mlx-community" / "target", splash::model::safetensorsTargetPlan(target),
+        {.cacheBytes = 1 << 20, .readers = std::make_shared<splash::model::SsdReaders>(splash::model::kSsdReaders)});
+    const Qwen4ExpWeights streamed =
+        splash::model::loadQwen4ExpWeights(backend, target, splash::model::QwenTargetFiles{std::ref(streaming)});
+    require(streamed.streamedTable && streamed.pleHash.headOffsets == community.pleHash.headOffsets,
+            "mlx-community's per-head PLE table did not stream");
+    const uint32_t streamedRowBytes = streamed.streamedTable->table().rowBytes;
+    const std::vector<uint32_t> ids{0, 46, 47, 93, 94, 187, 120};
+    std::vector<uint8_t> streamedRows(ids.size() * streamedRowBytes);
+    std::vector<uint32_t> slots(ids.size());
+    streamed.streamedTable->stage(ids, streamedRows, slots, splash::model::SparseRowUse::Decode);
+    for (size_t index = 0; index < ids.size(); ++index) {
+        const uint32_t head = ids[index] / 47, row = ids[index] % 47;
+        const std::vector<uint8_t> expected =
+            af4g32Row(communityTensors, "model.layers.0.ple.ple_embedding.ngram_embedding." + std::to_string(head), row,
+                      target.pleHeadDimension);
+        require(expected.size() == streamedRowBytes &&
+                    std::equal(expected.begin(), expected.end(),
+                               streamedRows.begin() + uint64_t{slots[index]} * streamedRowBytes),
+                "mlx-community's streamed PLE row " + std::to_string(ids[index]) + " is not its head's module's row");
+    }
+    require(community.layers[0].ffn.router.isFloat() && !community.layers[0].ffn.router.quantizedRows() &&
+                community.layers[0].ffn.router.outputSize == target.experts,
+            "mlx-community's bf16 router did not load as a float segment");
+    // oQ's table scale: 1 reads, anything else is refused by name.
+    bool refused = false;
+    try {
+        load(root / "scaled", mlxCommunityQwen4Tensors(mlxVlm, target, 0x4000));
+    } catch (const std::exception &error) {
+        refused = std::string(error.what()).find("ngram_embedding.weight_scale") != std::string::npos;
+    }
+    require(refused, "a PLE table scaled by 2 was not refused by its weight_scale");
+}
+
 int main(int argc, const char *argv[]) {
     if (argc != 3) {
         std::cerr << "usage: model_loading_test <test.metallib> <splash.metallib>\n";
@@ -1588,6 +1781,7 @@ int main(int argc, const char *argv[]) {
         testSyntheticBlockMoeModel(production, temporary.path() / "block-moe-model");
         testSyntheticFlintModel(production, temporary.path() / "flint-model");
         testSyntheticFlashNext(production, temporary.path() / "flash-next");
+        testSyntheticQwen4MlxCommunity(production, temporary.path() / "qwen4-mlx-community");
         for (const auto checkpoint : {splash::test::FloatCheckpoint::ModelOptimizer,
                                       splash::test::FloatCheckpoint::CompressedTensors}) {
             const std::string at = checkpoint == splash::test::FloatCheckpoint::ModelOptimizer ? "model-optimizer"
