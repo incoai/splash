@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest import mock
 
-from tokenizers import Tokenizer, models, pre_tokenizers, processors
+from tokenizers import Tokenizer, models, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
 from dev.tests.server_fixtures import FOREVER, FakeRuntime, Harness, serve_context
@@ -73,30 +73,25 @@ class PromptToolsTests(unittest.TestCase):
         self.post("/apply-template", body)
 
     def setUp(self):
-        vocabulary = {
-            token: index
-            for index, token in enumerate(
-                [
-                    "[UNK]",
-                    "[BOS]",
-                    "[EOS]",
-                    "<think>",
-                    "</think>",
-                    "user",
-                    "assistant",
-                    "hello",
-                    "world",
-                ]
-            )
-        }
-        tokenizer = Tokenizer(models.WordLevel(vocabulary, unk_token="[UNK]"))
-        tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+        # Byte-level BPE, as the served families' tokenizers are, with a BOS
+        # the tokenizer adds itself.
+        tokenizer = Tokenizer(models.BPE())
+        tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tokenizer.train_from_iterator(
+            ["hello world user assistant"],
+            trainers.BpeTrainer(
+                vocab_size=300,
+                initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+                show_progress=False,
+            ),
+        )
+        tokenizer.add_special_tokens(["[BOS]", "[EOS]"])
         tokenizer.post_processor = processors.TemplateProcessing(
-            single="[BOS] $A", special_tokens=[("[BOS]", 1)]
+            single="[BOS] $A",
+            special_tokens=[("[BOS]", tokenizer.token_to_id("[BOS]"))],
         )
         self.tokenizer = PreTrainedTokenizerFast(
             tokenizer_object=tokenizer,
-            unk_token="[UNK]",
             bos_token="[BOS]",
             eos_token="[EOS]",
             additional_special_tokens=["<think>", "</think>"],
@@ -150,6 +145,24 @@ class PromptToolsTests(unittest.TestCase):
                 self.assertEqual(tokens, job.prompt_tokens)
                 self.assertEqual("<think>" in rendered, effort != "none")
         self.assertFalse(self.runtime.requests)
+
+    def test_message_tools_join_the_top_level_tools_where_none_render_in_place(self):
+        # This template declares tools after the conversation, where no
+        # declaration can follow the turns before a later one: its tools
+        # render with the top-level tools, as the count of the prompt's
+        # tokens does.
+        ask = {"role": "user", "content": "hello"}
+        weather = {"type": "function", "function": {"name": "weather"}}
+        time = {"type": "function", "function": {"name": "time"}}
+        late = {
+            "messages": [ask, {"role": "system", "tools": [weather]}, ask],
+            "tools": [time],
+        }
+        top_level = {"messages": [ask, ask], "tools": [time, weather]}
+        for path in ("/apply-template", "/v1/chat/completions/count_tokens"):
+            with self.subTest(path=path):
+                self.assertEqual(self.post(path, late), self.post(path, top_level))
+        self.assertIn('"name": "weather"', self.post("/apply-template", late)["prompt"])
 
     def test_template_without_generation_prefix_and_with_tools(self):
         body = {

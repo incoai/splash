@@ -1,5 +1,7 @@
 #include "Checked.hpp"
 #include "TestChecks.hpp"
+#include "TestFiles.hpp"
+#include "TestStderr.hpp"
 #include "model/Crc32c.hpp"
 #include "model/SlotFile.hpp"
 #include "model/SsdReaders.hpp"
@@ -10,6 +12,7 @@
 #include <cmath>
 #include <future>
 #include <csignal>
+#include <cstdarg>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/resource.h>
@@ -45,10 +48,35 @@ extern "C" ssize_t pwrite(int descriptor, const void *data, size_t bytes, off_t 
   return next(descriptor, data, bytes, offset);
 }
 
+// While set, this test's files find a volume that returns no blocks, as HFS+
+// and exFAT refuse a punch: the slot file's fcntl is this one in the test
+// binary, which otherwise passes the call and its argument on.
+static std::atomic<bool> refusingPunches{false};
+// While set, each punch takes this long first, as on slow storage.
+static std::atomic<int> punchMilliseconds{0};
+
+extern "C" int fcntl(int descriptor, int command, ...) {
+  if (command == F_PUNCHHOLE && refusingPunches.load()) {
+    errno = ENOTTY;
+    return -1;
+  }
+  if (command == F_PUNCHHOLE)
+    std::this_thread::sleep_for(std::chrono::milliseconds(punchMilliseconds.load()));
+  va_list arguments;
+  va_start(arguments, command);
+  void *const argument = va_arg(arguments, void *);
+  va_end(arguments);
+  using Control = int (*)(int, int, ...);
+  static const auto next = reinterpret_cast<Control>(::dlsym(RTLD_NEXT, "fcntl"));
+  return next(descriptor, command, argument);
+}
+
+using splash::AwakeClock;
 using splash::kHostPageBytes;
 using splash::model::DiskBudget;
 using splash::model::SlotFile;
 using splash::model::SlotRecord;
+using splash::model::slotFileDamage;
 using splash::model::SsdReaders;
 
 // A slot is its payload rounded up to whole host pages, as uncached IO wants.
@@ -56,6 +84,8 @@ static_assert(SlotFile::slotBytesFor(1) == kHostPageBytes &&
               SlotFile::slotBytesFor(kHostPageBytes) == kHostPageBytes &&
               SlotFile::slotBytesFor(kHostPageBytes + 1) == 2 * kHostPageBytes);
 
+using splash::test::capturedStderr;
+using splash::test::dataBytes;
 using splash::test::rejects;
 using splash::test::require;
 
@@ -71,8 +101,8 @@ static void testFailedWriteStopsWriting() {
       signal(SIGXFSZ, SIG_DFL);
       auto budget = std::make_shared<DiskBudget>(2 * size);
       SlotFile file(size, budget);
-      auto complete = file.acquire();
-      auto partial = file.acquire();
+      auto complete = file.acquire(size);
+      auto partial = file.acquire(size);
       std::vector<std::byte> source(size, std::byte{1}), output(size);
       require(file.write(complete, {source}, {})->wait(), "initial write failed");
       struct rlimit original;
@@ -116,7 +146,7 @@ static void testScatteredSpans() {
   constexpr size_t size = (2 << 20) + 3 * kHostPageBytes;
   auto budget = std::make_shared<DiskBudget>(size);
   SlotFile file(size, budget);
-  auto slot = file.acquire();
+  auto slot = file.acquire(size);
   std::vector<std::byte> source(size);
   for (size_t index = 0; index < source.size(); ++index)
     source[index] = static_cast<std::byte>(index * 131 + 7);
@@ -187,7 +217,7 @@ static void testAlignedRunsMoveDirectly() {
   constexpr size_t size = 3 * chunk;
   auto budget = std::make_shared<DiskBudget>(size);
   SlotFile file(size, budget);
-  auto slot = file.acquire();
+  auto slot = file.acquire(size);
   const std::vector<Shape> shapes{
       // Two chunks straight, and the run's last half chunk through the buffer.
       {{5 * chunk / 2, true}},
@@ -236,7 +266,7 @@ static void testAlignedRunsMoveDirectly() {
 static void testCancelledDirectWrite() {
   constexpr size_t size = 3 << 20;
   SlotFile file(size, std::make_shared<DiskBudget>(size));
-  auto slot = file.acquire();
+  auto slot = file.acquire(size);
   std::vector<std::byte> memory;
   const auto source = placeSpans(memory, {{size, true}}).front();
   require(file.write(slot, {source}, {})->wait(), "the first write of aligned runs failed");
@@ -263,7 +293,7 @@ static void testFreedSlotsReturnTheirBlocks() {
   const auto fill = [&](SlotFile &file) {
     std::vector<std::shared_ptr<SlotFile::Slot>> slots;
     for (int index = 0; index < 4; ++index) {
-      slots.push_back(file.acquire());
+      slots.push_back(file.acquire(size));
       require(slots.back() && file.write(slots.back(), {source}, {})->wait(),
               "a slot of the quota could not be written");
     }
@@ -273,7 +303,7 @@ static void testFreedSlotsReturnTheirBlocks() {
   require(budget->fileBytes() == 4 * size, "written slots were not counted on disk");
   slots.clear();
   // A read of an unwritten slot completes behind the punches queued before it.
-  require(!first.read(first.acquire(), {output}, {})->wait() && budget->fileBytes() == 0,
+  require(!first.read(first.acquire(size), {output}, {})->wait() && budget->fileBytes() == 0,
           "freed slots kept their blocks");
   slots = fill(second);
   require(budget->fileBytes() == 4 * size,
@@ -286,9 +316,9 @@ static void testPunchedSlotIsReusable() {
   auto budget = std::make_shared<DiskBudget>(size);
   SlotFile file(size, budget);
   std::vector<std::byte> first(size, std::byte{1}), second(size / 2, std::byte{2});
-  require(file.write(file.acquire(), {first}, {})->wait(), "the first write failed");
+  require(file.write(file.acquire(size), {first}, {})->wait(), "the first write failed");
   // The quota holds one slot, so this is the same one.
-  auto slot = file.acquire();
+  auto slot = file.acquire(size);
   std::vector<std::byte> output(second.size());
   require(slot && file.write(slot, {second}, {})->wait() &&
               file.read(slot, {output}, {})->wait() && output == second &&
@@ -357,8 +387,8 @@ static void testPersistentSlotsComeBack() {
     SlotFile file(size, budget, directory.persistence());
     require(file.persistent() && file.records().empty(), "a new persistent file listed records");
     file.finishAdoption();
-    auto first = file.acquire(), second = file.acquire(), third = file.acquire(),
-         unlabelled = file.acquire();
+    auto first = file.acquire(size), second = file.acquire(size), third = file.acquire(size),
+         unlabelled = file.acquire(size);
     require(file.write(first, {one}, {})->wait() && file.write(second, {two}, {})->wait() &&
                 file.write(third, {three}, {})->wait() &&
                 file.write(unlabelled, {three}, {})->wait(),
@@ -409,7 +439,7 @@ static void testShortPayloadEndsTheFile() {
     auto budget = std::make_shared<DiskBudget>(size);
     SlotFile file(size, budget, directory.persistence());
     file.finishAdoption();
-    auto slot = file.acquire();
+    auto slot = file.acquire(size);
     require(file.write(slot, {payload}, {})->wait() && budget->writtenBytes() == kHostPageBytes &&
                 sizeOf(directory.slots()) == kHostPageBytes,
             "a short payload's write stored more than its page");
@@ -426,7 +456,8 @@ static void testShortPayloadEndsTheFile() {
   require(file.read(slot, {output}, {})->wait() && output == payload, "a short adopted payload did not read back");
 }
 
-// An adopted slot's first read checks its payload against the record; damage fails only that slot.
+// An adopted slot's first read checks its payload against the record; damage fails only that slot, which the log
+// says once, naming the file, and /status counts.
 static void testAdoptedSlotsCheckTheirFirstRead() {
   constexpr size_t size = kHostPageBytes;
   Directory directory;
@@ -438,7 +469,7 @@ static void testAdoptedSlotsCheckTheirFirstRead() {
         {&four, 4}, {&five, 5}, {&five, 6}};
     std::vector<std::shared_ptr<SlotFile::Slot>> kept;
     for (const auto &[payload, label] : payloads) {
-      kept.push_back(file.acquire());
+      kept.push_back(file.acquire(size));
       require(file.write(kept.back(), {*payload}, {})->wait(), "persistent write failed");
       file.label(kept.back(), labelOf(label));
     }
@@ -453,16 +484,92 @@ static void testAdoptedSlotsCheckTheirFirstRead() {
   auto intact = file.adopt(records[1]);
   auto partial = file.adopt(records[2]);
   file.finishAdoption();
-  require(!file.read(damaged, {output}, {})->wait(), "a damaged slot read back");
+  const uint64_t failures = slotFileDamage().checksumFailures;
+  const std::string log = capturedStderr([&] {
+    require(!file.read(damaged, {output}, {})->wait(), "a damaged slot read back");
+    require(!file.read(damaged, {output}, {})->wait(), "a damaged slot read back the second time");
+  });
+  require(log.find("Persistent cache file " + directory.slots().string() +
+                   ": the copy in slot 0 fails its checksum; the server gives it up, and the request that needed it "
+                   "recomputes what it held.") != std::string::npos &&
+              log.find("fails its checksum", log.find("fails its checksum") + 1) == std::string::npos &&
+              slotFileDamage().checksumFailures == failures + 1,
+          "a damaged copy was not said once in the log, naming its file, and counted: " + log);
   require(file.read(intact, {output}, {})->wait() && output == five &&
               file.read(intact, {output}, {})->wait(),
           "an intact adopted slot did not read back");
   std::vector<std::byte> half(size / 2);
   require(!file.read(partial, {half}, {})->wait(),
           "an adopted slot passed a read that did not cover its payload");
-  auto fresh = file.acquire();
+  auto fresh = file.acquire(size);
   require(file.write(fresh, {four}, {})->wait() && file.read(fresh, {half}, {})->wait(),
           "a slot this process wrote was checked against a record");
+}
+
+// A persistent file cut short leaves behind the records past its end, keeps those within it, and says how short it is
+// and how many it left behind (SlotFile::cutShort), which /status counts.
+static void testAFileCutShortSaysWhatItLeftBehind() {
+  constexpr size_t size = kHostPageBytes;
+  Directory directory;
+  const std::vector<std::byte> payload(size, std::byte{7});
+  {
+    SlotFile file(size, std::make_shared<DiskBudget>(3 * size), directory.persistence());
+    require(!file.cutShort(), "a new file was cut short");
+    file.finishAdoption();
+    std::vector<std::shared_ptr<SlotFile::Slot>> kept;
+    for (uint64_t label = 1; label <= 3; ++label) {
+      kept.push_back(file.acquire(size));
+      require(file.write(kept.back(), {payload}, {})->wait(), "persistent write failed");
+      file.label(kept.back(), labelOf(label));
+    }
+    require(file.synchronize({})->wait(), "a persistent file did not synchronize");
+    file.seal();
+  }
+  require(::truncate(directory.slots().c_str(), static_cast<off_t>(size + size / 2)) == 0,
+          "the slot file could not be cut short");
+  const uint64_t cutCopies = slotFileDamage().cutCopies;
+  SlotFile file(size, std::make_shared<DiskBudget>(3 * size), directory.persistence());
+  const std::optional<SlotFile::CutShort> &cut = file.cutShort();
+  require(file.records().size() == 1 && cut && cut->path == directory.slots().string() &&
+              cut->fileBytes == size + size / 2 && cut->reachBytes == 3 * size && cut->records == 3 &&
+              cut->cut == 2 && slotFileDamage().cutCopies == cutCopies + 2,
+          "a file cut short did not say what it left behind: records " + std::to_string(file.records().size()) +
+              (cut ? ", file " + std::to_string(cut->fileBytes) + ", reach " + std::to_string(cut->reachBytes) +
+                         ", records " + std::to_string(cut->records) + ", cut " + std::to_string(cut->cut)
+                   : std::string(", none cut")));
+}
+
+// A slot an earlier process wrote checks the whole segment a read touches, so its first bytes need a buffer that
+// holds the segment: one of their own size reads them in the process that wrote the slot and not in the next, and
+// one of the slot's size reads them in both.
+static void testAnAdoptedSlotsFirstBytesNeedTheSegmentsRoom() {
+  constexpr size_t size = 4 * kHostPageBytes, prefix = kHostPageBytes;
+  Directory directory;
+  const std::vector<std::byte> payload(size, std::byte{7});
+  const auto firstBytes = [&](SlotFile &file, const SlotFile::Slot &slot, size_t room) {
+    auto *bytes = static_cast<std::byte *>(::operator new(room, std::align_val_t{splash::kSlotReadAlignmentBytes}));
+    const auto read = file.readAt(slot, 0, prefix, {bytes, room});
+    const bool whole = read && read->size() == prefix && (*read)[prefix - 1] == std::byte{7};
+    ::operator delete(bytes, std::align_val_t{splash::kSlotReadAlignmentBytes});
+    return whole;
+  };
+  {
+    SlotFile file(size, std::make_shared<DiskBudget>(2 * size), directory.persistence());
+    file.finishAdoption();
+    auto slot = file.acquire(size);
+    require(file.write(slot, {payload}, {})->wait(), "persistent write failed");
+    file.label(slot, labelOf(1));
+    require(firstBytes(file, *slot, prefix + splash::kSlotReadAlignmentBytes),
+            "the process that wrote the slot did not read its first bytes into a buffer of their size");
+    require(file.synchronize({})->wait(), "a persistent file did not synchronize");
+    file.seal();
+  }
+  SlotFile file(size, std::make_shared<DiskBudget>(2 * size), directory.persistence());
+  require(file.records().size() == 1, "the written slot's record did not come back");
+  auto slot = file.adopt(file.records()[0]);
+  file.finishAdoption();
+  require(!firstBytes(file, *slot, prefix + splash::kSlotReadAlignmentBytes) && firstBytes(file, *slot, size),
+          "an adopted slot's first bytes were read without its segment's room, or not with it");
 }
 
 // A file written for another tag empties when it opens; so does a record
@@ -476,7 +583,7 @@ static void testForeignFilesAndDamagedRecordsAreDropped() {
     file.finishAdoption();
     std::vector<std::shared_ptr<SlotFile::Slot>> kept;
     for (int index = 0; index < slots; ++index) {
-      kept.push_back(file.acquire());
+      kept.push_back(file.acquire(size));
       require(file.write(kept.back(), {payload}, {})->wait(), "persistent write failed");
       file.label(kept.back(), labelOf(static_cast<uint64_t>(index)));
     }
@@ -507,7 +614,7 @@ static void testAdoptionCountsPastTheQuota() {
     file.finishAdoption();
     std::vector<std::shared_ptr<SlotFile::Slot>> kept;
     for (int index = 0; index < 3; ++index) {
-      kept.push_back(file.acquire());
+      kept.push_back(file.acquire(size));
       require(file.write(kept.back(), {payload}, {})->wait(), "persistent write failed");
       file.label(kept.back(), labelOf(static_cast<uint64_t>(index)));
     }
@@ -516,7 +623,7 @@ static void testAdoptionCountsPastTheQuota() {
   }
   auto budget = std::make_shared<DiskBudget>(size);
   SlotFile file(size, budget, directory.persistence());
-  rejects([&] { static_cast<void>(file.acquire()); },
+  rejects([&] { static_cast<void>(file.acquire(size)); },
           "a persistent slot file acquires slots only after adoption",
           "a persistent file acquired a slot before adoption finished");
   rejects([&] { static_cast<void>(file.synchronize({})); },
@@ -526,102 +633,13 @@ static void testAdoptionCountsPastTheQuota() {
   for (const SlotRecord &record : file.records())
     adopted.push_back(file.adopt(record));
   file.finishAdoption();
-  require(budget->usedBytes() == 3 * size && !file.acquire(),
+  require(budget->usedBytes() == 3 * size && !file.acquire(size),
           "adoption did not count past the quota, or a slot was granted beyond it");
   adopted.pop_back();
   adopted.pop_back();
-  require(budget->usedBytes() == size && !file.acquire(), "a full quota granted a slot");
+  require(budget->usedBytes() == size && !file.acquire(size), "a full quota granted a slot");
   adopted.pop_back();
-  require(file.acquire() != nullptr, "the quota did not return once adoption gave it up");
-}
-
-// The limit bounds live slots below the quota; a limit below a slot takes no write at all.
-static void testTheLimitBoundsLiveSlots() {
-  constexpr size_t size = kHostPageBytes;
-  auto budget = std::make_shared<DiskBudget>(4 * size);
-  SlotFile file(size, budget);
-  budget->setLimitBytes(8 * size);
-  require(budget->limitBytes() == 4 * size, "the limit passed the quota");
-  budget->setLimitBytes(2 * size);
-  auto first = file.acquire(), second = file.acquire();
-  require(first && second && !file.acquire(), "the limit did not bound live slots");
-  budget->setLimitBytes(size - 1);
-  require(!file.takesWrite(false) && !file.takesWrite(true),
-          "a file took a write under a limit that holds no slot");
-  budget->setLimitBytes(size);
-  require(file.takesWrite(true), "a file took no write under a limit that holds a slot");
-  first.reset();
-  require(!file.acquire(), "a slot was granted while more than the limit was live");
-  second.reset();
-  first = file.acquire();
-  require(first != nullptr, "the limit granted nothing once enough was freed");
-  const std::vector<std::byte> payload(size, std::byte{3});
-  require(file.write(first, {payload}, {})->wait() && file.allocatedBytes() >= size,
-          "a written file did not measure its blocks");
-}
-
-// Writes draw their host pages from the write budget; overdrawn, it holds back writes not in use
-// until it refills.
-static void testWritesDrawOnTheWriteBudget() {
-  constexpr size_t size = kHostPageBytes;
-  constexpr double kDay = 86'400'000.0;
-  double now = 0.0;
-  auto budget = std::make_shared<DiskBudget>(16 * size, [&now] { return now; });
-  SlotFile file(2 * size, budget);
-  require(file.takesWrite(false) && !budget->admitsAgainAt() && !budget->writeBudgetBytes(),
-          "a budget without a write budget held a write back");
-  // Four pages a day, one at once.
-  budget->setWriteBudget(4 * size);
-  require(budget->writeBudgetBytes() == static_cast<int64_t>(size) && file.takesWrite(false),
-          "a new write budget did not start full");
-  const std::vector<std::byte> half(size / 2, std::byte{1});
-  std::vector<std::shared_ptr<SlotFile::Slot>> slots;
-  const auto write = [&] {
-    slots.push_back(file.acquire());
-    require(file.write(slots.back(), {half}, {})->wait(), "a slot write failed");
-  };
-  write();
-  require(!budget->writeBudgetBytes() && file.takesWrite(false),
-          "half a page's payload did not take its page");
-  write();
-  const auto again = budget->admitsAgainAt();
-  require(!file.takesWrite(false) && file.takesWrite(true) && again &&
-              std::abs(*again - kDay / 4) < 1.0,
-          "an overdrawn budget did not hold back what is not in use alone, or say until when");
-  write();
-  require(std::abs(*budget->admitsAgainAt() - kDay / 2) < 1.0,
-          "a copy in use was not counted");
-  now = kDay / 2 + 1.0;
-  require(file.takesWrite(false) && !budget->admitsAgainAt(),
-          "the budget did not refill at its rate");
-  now = 10 * kDay;
-  require(budget->writeBudgetBytes() == static_cast<int64_t>(size),
-          "the budget refilled past a quarter of a day's");
-  write();
-  write();
-  budget->lift();
-  require(file.takesWrite(false) && !budget->admitsAgainAt(), "a lifted budget held a write back");
-}
-
-// A write that hits a full volume (ENOSPC, EDQUOT) only reports it; the file keeps taking writes.
-static void testFullVolumeIsReported() {
-  constexpr size_t size = kHostPageBytes;
-  auto budget = std::make_shared<DiskBudget>(4 * size);
-  SlotFile file(size, budget);
-  const std::vector<std::byte> payload(size, std::byte{5});
-  std::vector<std::byte> output(size);
-  for (const int error : {ENOSPC, EDQUOT}) {
-    auto slot = file.acquire();
-    failingWrites = error;
-    const bool written = file.write(slot, {payload}, {})->wait();
-    failingWrites = 0;
-    require(!written && budget->takeFullReport() && file.writable() && !budget->writesStopped() &&
-                !file.read(slot, {output}, {})->wait(),
-            "a write that found the volume full was not reported, or stopped the file");
-    require(file.write(slot, {payload}, {})->wait() && file.read(slot, {output}, {})->wait() &&
-                output == payload && !budget->fullReported(),
-            "the file took no write after its volume was full");
-  }
+  require(file.acquire(size) != nullptr, "the quota did not return once adoption gave it up");
 }
 
 // Bytes that differ from one place and seed to the next.
@@ -633,6 +651,557 @@ static std::vector<std::byte> patterned(size_t size, uint32_t seed) {
     value = static_cast<std::byte>(state >> 24);
   }
   return bytes;
+}
+
+// A slot counts the host pages of the payload it was acquired for: a quota holds as many shorter
+// payloads as its bytes allow beside whole ones, through release and reuse by a payload of
+// another size, and the file keeps no more on the volume than the quota counts.
+static void testSlotsCountTheirPayloads() {
+  constexpr size_t page = kHostPageBytes, size = 4 * page;
+  Directory directory;
+  auto budget = std::make_shared<DiskBudget>(4 * size);
+  SlotFile file(size, budget, directory.persistence());
+  file.finishAdoption();
+  require(file.quotaBytesFor(1) == page && file.quotaBytesFor(page + 1) == 2 * page &&
+              file.quotaBytesFor(size) == size,
+          "a slot does not count its payload's host pages");
+  std::vector<std::pair<std::shared_ptr<SlotFile::Slot>, std::vector<std::byte>>> held;
+  uint32_t seed = 0;
+  const auto store = [&](size_t bytes) {
+    auto slot = file.acquire(bytes);
+    if (!slot)
+      return false;
+    held.emplace_back(std::move(slot), patterned(bytes, ++seed));
+    require(file.write(held.back().first, {held.back().second}, {})->wait(), "a slot write failed");
+    return true;
+  };
+  const auto intact = [&] {
+    for (const auto &[slot, payload] : held) {
+      std::vector<std::byte> output(payload.size());
+      if (!file.read(slot, {output}, {})->wait() || output != payload)
+        return false;
+    }
+    return true;
+  };
+  // Two whole payloads and eight of a page fill the sixteen pages of the
+  // quota, where four slots counted whole would.
+  require(store(size) && store(size), "a whole payload was refused");
+  for (int index = 0; index < 8; ++index)
+    require(store(page - 5), "a quota with room for a page refused a payload of one");
+  require(budget->usedBytes() == 4 * size && budget->fileBytes() == 4 * size && !store(1) && intact(),
+          "the quota did not hold the payloads its bytes allow, or held more");
+  require(file.synchronize({})->wait() && dataBytes(directory.slots()) <= budget->usedBytes(),
+          "the file kept more on its volume than the quota counts");
+  rejects([&] { static_cast<void>(file.write(held.back().first, {held.front().second}, {})); },
+          "slot write does not match this file's slots", "a slot took a payload of more pages than it counts");
+  // A payload of a page gives its room to another of one, not to a whole
+  // one; a whole one gives its room to four of a page, the first in its slot.
+  held.pop_back();
+  require(budget->usedBytes() == 4 * size - page && !store(size) && store(page) && !store(1),
+          "a released payload's pages did not return, or more than they did");
+  held.erase(held.begin());
+  for (int index = 0; index < 4; ++index)
+    require(store(page), "a released whole slot's pages did not hold payloads of a page");
+  require(budget->usedBytes() == 4 * size && !store(1) && intact(), "payloads in a reused slot lost their bytes");
+  // Four payloads of a page give their room to a whole one, in a slot that
+  // last held one page.
+  held.erase(held.end() - 4, held.end());
+  require(store(size) && budget->usedBytes() == 4 * size && budget->fileBytes() == 4 * size && intact(),
+          "a slot reused for a larger payload did not hold it");
+  require(file.synchronize({})->wait() && dataBytes(directory.slots()) <= budget->usedBytes(),
+          "reused slots kept more on the volume than the quota counts");
+  held.clear();
+  require(file.synchronize({})->wait() && budget->usedBytes() == 0 && budget->fileBytes() == 0 &&
+              dataBytes(directory.slots()) == 0,
+          "released slots kept quota or blocks");
+  file.seal();
+}
+
+// A clean stop seals the KV file with an end to its punches (RuntimeResources::closePersistentCache,
+// supervision::kDrain): on storage that takes 10 ms a punch, the punches of 200 freed slots take 2 s,
+// and the sync after them waits past an end 0.1 s away for one punch and itself; the slots whose punch
+// had not started keep their records, which the next process frees. Punches that start by the end
+// land.
+static void testSealedPunchesStopAtTheirEnd() {
+  using namespace std::chrono_literals;
+  constexpr size_t size = kHostPageBytes;
+  constexpr uint32_t count = 200;
+  Directory directory;
+  const std::vector<std::byte> payload = patterned(size, 4);
+  // A file of `slots` labelled slots, freed and sealed with punches until `end` from then, each
+  // punch taking `punch`: how long the sync after them took.
+  const auto close = [&](uint32_t slots, std::chrono::milliseconds punch, AwakeClock::duration end) {
+    auto budget = std::make_shared<DiskBudget>(count * size);
+    SlotFile file(size, budget, directory.persistence());
+    file.finishAdoption();
+    std::vector<std::shared_ptr<SlotFile::Slot>> held;
+    for (uint32_t index = 0; index < slots; ++index) {
+      held.push_back(file.acquire(size));
+      require(file.write(held.back(), {payload}, {})->wait(), "a slot write failed");
+      file.label(held.back(), labelOf(index));
+    }
+    require(file.synchronize({})->wait(), "the slots did not reach the drive");
+    punchMilliseconds = static_cast<int>(punch.count());
+    const AwakeClock::time_point start = AwakeClock::now();
+    held.clear();
+    file.seal(start + end);
+    require(file.synchronize({})->wait(), "the sync after the punches failed");
+    punchMilliseconds = 0;
+    return AwakeClock::now() - start;
+  };
+  const auto took = close(count, 10ms, 100ms);
+  require(took < 1s, "the sync after a sealed file's punches waited " +
+                         std::to_string(std::chrono::duration<double>(took).count()) + " s, past their end");
+  {
+    auto budget = std::make_shared<DiskBudget>(count * size);
+    SlotFile file(size, budget, directory.persistence());
+    require(!file.records().empty(), "the slots whose punch had not started by the end lost their records");
+    file.finishAdoption();
+    require(file.synchronize({})->wait() && budget->usedBytes() == 0 && dataBytes(directory.slots()) == 0,
+            "the next process did not free the slots the punches left");
+    file.seal();
+  }
+  static_cast<void>(close(20, 10ms, 60s));
+  auto budget = std::make_shared<DiskBudget>(count * size);
+  SlotFile file(size, budget, directory.persistence());
+  require(file.records().empty(), "a punch that started before the end did not land");
+  file.finishAdoption();
+  file.seal();
+}
+
+// The file ends where the highest slot that holds blocks does: slots freed at its end leave no
+// hole there, which the volume would fill whole under a shorter payload written into it.
+static void testTheFileEndsWithItsLastSlot() {
+  constexpr size_t page = kHostPageBytes, size = 4 * page;
+  Directory directory;
+  auto budget = std::make_shared<DiskBudget>(8 * size);
+  SlotFile file(size, budget, directory.persistence());
+  file.finishAdoption();
+  const std::vector<std::byte> whole = patterned(size, 1), small = patterned(page, 2);
+  std::vector<std::byte> output(size);
+  std::vector<std::shared_ptr<SlotFile::Slot>> slots;
+  for (int index = 0; index < 3; ++index) {
+    slots.push_back(file.acquire(size));
+    require(file.write(slots.back(), {whole}, {})->wait(), "a slot write failed");
+  }
+  require(file.synchronize({})->wait() && sizeOf(directory.slots()) == 3 * size,
+          "three whole payloads did not make a file of three slots");
+  slots.pop_back();
+  slots.pop_back();
+  // A synchronization completes behind the punches queued before it.
+  require(file.synchronize({})->wait() && sizeOf(directory.slots()) == size && dataBytes(directory.slots()) == size,
+          "the file did not end with the last slot that holds blocks");
+  // The slots come back with a page each, the lower one first.
+  for (int index = 1; index < 3; ++index) {
+    slots.push_back(file.acquire(page));
+    require(file.write(slots.back(), {small}, {})->wait() && file.synchronize({})->wait() &&
+                sizeOf(directory.slots()) == index * size + page &&
+                dataBytes(directory.slots()) == budget->usedBytes(),
+            "a shorter payload in a slot freed at the file's end kept more than its pages");
+  }
+  require(file.read(slots.front(), {output}, {})->wait() && output == whole, "the slot below lost its payload");
+  file.seal();
+}
+
+// On a volume that returns no blocks a slot keeps whatever was stored in it, so it counts whole:
+// the quota bounds the file as it bounds the slots. A punch that fails later counts the slots
+// after it whole too.
+static void testVolumeWithoutHolesCountsWholeSlots() {
+  constexpr size_t page = kHostPageBytes, size = 4 * page;
+  const std::vector<std::byte> payload = patterned(page, 3);
+  std::vector<std::byte> output(page);
+  {
+    Directory directory;
+    refusingPunches = true;
+    auto budget = std::make_shared<DiskBudget>(4 * size);
+    SlotFile file(size, budget, directory.persistence());
+    file.finishAdoption();
+    require(file.quotaBytesFor(page) == size, "a slot on a volume without holes did not count whole");
+    std::vector<std::shared_ptr<SlotFile::Slot>> slots;
+    for (int round = 0; round < 3; ++round) {
+      for (int index = 0; index < 4; ++index) {
+        slots.push_back(file.acquire(page));
+        require(slots.back() && file.write(slots.back(), {payload}, {})->wait(), "a slot write failed");
+      }
+      require(budget->usedBytes() == 4 * size && !file.acquire(page) && sizeOf(directory.slots()) <= 4 * size,
+              "the quota did not bound a file whose volume keeps whole slots");
+      slots.clear();
+    }
+    // The freed slots keep their blocks, which the budget goes on counting.
+    require(!file.read(file.acquire(page), {output}, {})->wait() && budget->fileBytes() == 4 * size,
+            "slots a volume keeps the blocks of stopped counting on disk");
+    refusingPunches = false;
+    file.seal();
+  }
+  auto budget = std::make_shared<DiskBudget>(4 * size);
+  SlotFile file(size, budget);
+  auto first = file.acquire(page), second = file.acquire(page);
+  require(first && second && budget->usedBytes() == 2 * page && file.write(first, {payload}, {})->wait(),
+          "slots on a volume that returns blocks did not count their pages");
+  refusingPunches = true;
+  first.reset();
+  // A read completes behind the punch queued before it.
+  require(!file.read(second, {output}, {})->wait() && file.quotaBytesFor(page) == size,
+          "a file whose punch failed went on counting pages");
+  auto third = file.acquire(page);
+  require(third && budget->usedBytes() == page + size && budget->fileBytes() == page,
+          "a slot acquired after a punch failed did not count whole, or the kept blocks stopped counting");
+  refusingPunches = false;
+}
+
+// A punch that fails leaves its slot's blocks in the file, which goes on counting them, and what
+// is written there next counts with them, the larger of the two: a larger payload stays whole
+// when the file ends below it and when the file grows again, a smaller one leaves the blocks
+// under it counted, and the punch that succeeds returns all of them.
+static void testAFailedPunchLeavesItsBlocksCounted() {
+  constexpr size_t page = kHostPageBytes, size = 4 * page;
+  const std::vector<std::byte> small = patterned(page, 1), whole = patterned(size, 2), other = patterned(size, 3);
+  std::vector<std::byte> output(size), piece(page);
+  {
+    // A page in the lower slot, whose punch fails, then a whole payload there.
+    Directory directory;
+    auto budget = std::make_shared<DiskBudget>(4 * size);
+    SlotFile file(size, budget, directory.persistence());
+    file.finishAdoption();
+    auto lower = file.acquire(page), upper = file.acquire(size);
+    require(file.write(lower, {small}, {})->wait() && file.write(upper, {whole}, {})->wait(), "a slot write failed");
+    refusingPunches = true;
+    lower.reset();
+    // A synchronization completes behind the punch queued before it.
+    const bool refused = file.synchronize({})->wait();
+    refusingPunches = false;
+    require(refused && budget->fileBytes() == page + size, "a slot whose punch failed stopped counting on disk");
+    lower = file.acquire(size);
+    require(lower && file.write(lower, {other}, {})->wait() && budget->fileBytes() == 2 * size &&
+                dataBytes(directory.slots()) == 2 * size,
+            "a payload over what a failed punch left did not count what it holds");
+    // The slot above goes, and the file ends with the whole payload below it.
+    upper.reset();
+    require(file.synchronize({})->wait() && sizeOf(directory.slots()) == size && budget->fileBytes() == size &&
+                file.read(lower, {output}, {})->wait() && output == other,
+            "the file ended short of a payload written over what a failed punch left");
+    // A write past the file's end returns the hole before it, and no more.
+    upper = file.acquire(size);
+    require(upper && file.write(upper, {whole}, {})->wait() && file.read(lower, {output}, {})->wait() &&
+                output == other,
+            "a write past the file's end returned blocks of a payload written over what a failed punch left");
+    file.seal();
+  }
+  // A whole payload in the lower slot, whose punch fails once a page is on its way there: the
+  // page's slot was acquired while the volume returned blocks, so it takes a page of the quota,
+  // and the file goes on counting the whole payload's blocks, which it holds.
+  Directory directory;
+  auto budget = std::make_shared<DiskBudget>(4 * size);
+  SlotFile file(size, budget, directory.persistence());
+  file.finishAdoption();
+  auto lower = file.acquire(size), upper = file.acquire(page);
+  require(file.write(lower, {whole}, {})->wait() && file.write(upper, {small}, {})->wait(), "a slot write failed");
+  // Park the worker in a completion, so the punch runs once the page's write is queued behind it.
+  std::promise<void> reached, release;
+  auto released = release.get_future().share();
+  auto parked = file.synchronize([&] { reached.set_value(); released.wait(); });
+  reached.get_future().wait();
+  lower.reset();
+  lower = file.acquire(page);
+  auto written = file.write(lower, {small}, {});
+  refusingPunches = true;
+  release.set_value();
+  const bool landed = written->wait();
+  refusingPunches = false;
+  require(parked->wait() && landed && budget->usedBytes() == 2 * page && budget->fileBytes() == size + page &&
+              dataBytes(directory.slots()) == size + page && file.read(lower, {piece}, {})->wait() && piece == small,
+          "a smaller payload over what a failed punch left did not read back, or the blocks under it stopped counting");
+  // The punch that succeeds returns the page and what the failed one left under it.
+  lower.reset();
+  require(file.synchronize({})->wait() && budget->fileBytes() == page && dataBytes(directory.slots()) == page &&
+              file.read(upper, {piece}, {})->wait() && piece == small,
+          "a punch after one that failed left blocks counted or on the volume");
+  file.seal();
+}
+
+// A write past the file's end whose hole's punch fails leaves the hole's blocks in the file, which
+// counts each slot's range the hole lies in whole until a punch of that slot returns it.
+static void testAFailedPunchOfAHoleLeavesItsBlocksCounted() {
+  constexpr size_t page = kHostPageBytes, size = 4 * page;
+  const std::vector<std::byte> whole = patterned(size, 1), small = patterned(page, 2);
+  auto budget = std::make_shared<DiskBudget>(4 * size);
+  SlotFile file(size, budget);
+  // A page in the lowest slot; the next one's range is the hole before a whole payload above it.
+  auto lowest = file.acquire(page), middle = file.acquire(page), upper = file.acquire(size);
+  require(file.write(lowest, {small}, {})->wait(), "a slot write failed");
+  refusingPunches = true;
+  const bool landed = file.write(upper, {whole}, {})->wait();
+  refusingPunches = false;
+  require(landed && budget->fileBytes() == 3 * size,
+          "the hole a failed punch left before a write past the file's end was not counted");
+  // A page written in the middle slot adds nothing; its punch returns the hole's blocks with it.
+  require(file.write(middle, {small}, {})->wait() && budget->fileBytes() == 3 * size,
+          "a payload over a hole a failed punch left counted again");
+  middle.reset();
+  std::vector<std::byte> output(page);
+  require(file.read(lowest, {output}, {})->wait() && output == small && budget->fileBytes() == 2 * size,
+          "a punch of a slot a hole a failed punch left lay in did not return it");
+}
+
+// A file whose earlier process kept every slot whole on the volume, as one that returned no hole
+// around a shorter payload left it: its records and payloads are what this process writes, so the
+// next one takes them back as they are, counts each by its payload's pages, and returns the rest.
+static void testAdoptionReturnsTheHolesAnEarlierProcessKept() {
+  constexpr size_t page = kHostPageBytes, size = 4 * page;
+  Directory directory;
+  // Slot by slot: the payloads, of which the fourth is not taken back.
+  const std::vector<std::vector<std::byte>> payloads{patterned(page - 3, 1), patterned(size, 2), patterned(2 * page, 3),
+                                                     patterned(page, 4), patterned(page + 1, 5)};
+  {
+    SlotFile file(size, std::make_shared<DiskBudget>(8 * size), directory.persistence());
+    file.finishAdoption();
+    std::vector<std::shared_ptr<SlotFile::Slot>> kept;
+    for (uint64_t index = 0; index < payloads.size(); ++index) {
+      kept.push_back(file.acquire(payloads[index].size()));
+      require(file.write(kept.back(), {payloads[index]}, {})->wait(), "persistent write failed");
+      file.label(kept.back(), labelOf(index));
+    }
+    require(file.synchronize({})->wait(), "a persistent file did not synchronize");
+    file.seal();
+  }
+  // That process's volume filled every slot to its end: zeros past each
+  // payload's pages, which no record covers.
+  {
+    const int descriptor = ::open(directory.slots().c_str(), O_WRONLY);
+    require(descriptor >= 0, "slot file could not be opened");
+    const std::vector<std::byte> zeros(size);
+    for (uint64_t index = 0; index < payloads.size(); ++index) {
+      const uint64_t stored = SlotFile::slotBytesFor(payloads[index].size());
+      require(stored == size || ::pwrite(descriptor, zeros.data(), size - stored,
+                                         static_cast<off_t>(index * size + stored)) ==
+                                    static_cast<ssize_t>(size - stored),
+              "a slot could not be filled");
+    }
+    require(::fsync(descriptor) == 0, "slot file did not synchronize");
+    ::close(descriptor);
+  }
+  require(dataBytes(directory.slots()) == payloads.size() * size,
+          "the earlier process's file does not hold whole slots");
+  auto budget = std::make_shared<DiskBudget>(8 * size);
+  SlotFile file(size, budget, directory.persistence());
+  const std::vector<SlotRecord> records = file.records();
+  require(records.size() == payloads.size(), "the earlier process's records did not come back");
+  std::vector<std::shared_ptr<SlotFile::Slot>> adopted;
+  for (const SlotRecord &record : records)
+    if (record.index != 3)
+      adopted.push_back(file.adopt(record));
+  file.finishAdoption();
+  // One page, four, two and two.
+  require(budget->usedBytes() == 9 * page && budget->fileBytes() == 9 * page &&
+              adopted[0]->bytes() == page && adopted[1]->bytes() == size && adopted[3]->bytes() == 2 * page,
+          "adopted slots did not count their payloads' pages");
+  require(file.synchronize({})->wait() && sizeOf(directory.slots()) == 4 * size + 2 * page &&
+              dataBytes(directory.slots()) <= budget->usedBytes(),
+          "adoption left the holes an earlier process kept on the volume");
+  for (size_t index = 0; index < adopted.size(); ++index) {
+    const std::vector<std::byte> &payload = payloads[index < 3 ? index : index + 1];
+    std::vector<std::byte> output(payload.size());
+    require(file.read(adopted[index], {output}, {})->wait() && output == payload,
+            "an adopted payload did not read back after its holes went");
+  }
+  // The slot not taken back is free, for a payload of any size.
+  auto fresh = file.acquire(size);
+  std::vector<std::byte> output(size);
+  require(fresh && file.write(fresh, {payloads[1]}, {})->wait() && file.read(fresh, {output}, {})->wait() &&
+              output == payloads[1] && budget->usedBytes() == 13 * page,
+          "the slot adoption freed did not take a whole payload");
+  file.seal();
+}
+
+// The limit bounds live slots below the quota; a limit below a slot takes no write at all.
+static void testTheLimitBoundsLiveSlots() {
+  constexpr size_t size = kHostPageBytes;
+  auto budget = std::make_shared<DiskBudget>(4 * size);
+  SlotFile file(size, budget);
+  budget->setLimitBytes(8 * size);
+  require(budget->limitBytes() == 4 * size, "the limit passed the quota");
+  budget->setLimitBytes(2 * size);
+  auto first = file.acquire(size), second = file.acquire(size);
+  require(first && second && !file.acquire(size), "the limit did not bound live slots");
+  budget->setLimitBytes(size - 1);
+  require(!file.takesWrite(), "a file took a write under a limit that holds no slot");
+  budget->setLimitBytes(size);
+  require(file.takesWrite(), "a file took no write under a limit that holds a slot");
+  first.reset();
+  require(!file.acquire(size), "a slot was granted while more than the limit was live");
+  second.reset();
+  first = file.acquire(size);
+  require(first != nullptr, "the limit granted nothing once enough was freed");
+  const std::vector<std::byte> payload(size, std::byte{3});
+  require(file.write(first, {payload}, {})->wait() && file.allocatedBytes() >= size,
+          "a written file did not measure its blocks");
+}
+
+// Writes draw their host pages from the write budget; overdrawn, it holds back every cache write
+// until it refills.
+static void testWritesDrawOnTheWriteBudget() {
+  constexpr size_t size = kHostPageBytes;
+  constexpr double kDay = 86'400'000.0;
+  double now = 0.0;
+  auto budget = std::make_shared<DiskBudget>(16 * size, [&now] { return now; });
+  SlotFile file(2 * size, budget);
+  require(file.takesWrite() && !budget->admitsAgainAt() && !budget->writeBudgetBytes(),
+          "a budget without a write budget held a write back");
+  // Four pages a day, one at once.
+  budget->setWriteBudget(4 * size);
+  require(budget->writeBudgetBytes() == static_cast<int64_t>(size) && file.takesWrite(),
+          "a new write budget did not start full");
+  const std::vector<std::byte> half(size / 2, std::byte{1});
+  std::vector<std::shared_ptr<SlotFile::Slot>> slots;
+  const auto write = [&] {
+    slots.push_back(file.acquire(size));
+    require(file.write(slots.back(), {half}, {})->wait(), "a slot write failed");
+  };
+  write();
+  require(!budget->writeBudgetBytes() && file.takesWrite(),
+          "half a page's payload did not take its page");
+  write();
+  // Overdrawn by a page, it reopens once it holds an eighth of its burst again: 9/32 of a day.
+  const auto again = budget->admitsAgainAt();
+  require(!file.takesWrite() && again && std::abs(*again - 9 * kDay / 32) < 1.0 &&
+              budget->writeBudgetBytes() == -static_cast<int64_t>(size + size / 8),
+          "an overdrawn budget took a write, or did not say until when");
+  now = 9 * kDay / 32 + 1.0;
+  require(file.takesWrite() && !budget->admitsAgainAt(), "the budget did not refill at its rate");
+  now = 10 * kDay;
+  require(budget->writeBudgetBytes() == static_cast<int64_t>(size),
+          "the budget refilled past a quarter of a day's");
+}
+
+// A spent budget is a read-only spell: back at a balance of zero it takes no write, one write at a time, but stays
+// closed until it holds an eighth of its burst, and then takes writes until it is overdrawn again.
+static void testASpentBudgetStaysClosedUntilItHasRefilled() {
+  constexpr size_t size = kHostPageBytes;
+  constexpr double kDay = 86'400'000.0;
+  double now = 0.0;
+  auto budget = std::make_shared<DiskBudget>(1024 * size, [&now] { return now; });
+  SlotFile file(size, budget);
+  // 256 pages a day, 64 at once; it reopens at 8.
+  budget->setWriteBudget(256 * size);
+  const std::vector<std::byte> page(size, std::byte{2});
+  std::vector<std::shared_ptr<SlotFile::Slot>> slots;
+  const auto writes = [&] {
+    uint32_t count = 0;
+    for (; file.takesWrite(); ++count) {
+      slots.push_back(file.acquire(size));
+      require(file.write(slots.back(), {page}, {})->wait(), "a slot write failed");
+    }
+    slots.clear();
+    return count;
+  };
+  require(writes() == 65, "a full budget did not take its burst and one write");
+  // A page's refill brings the balance back to zero: the old gate took one write there.
+  now += kDay / 256 + 1.0;
+  require(budget->writeBudgetBytes() < -7 * static_cast<int64_t>(size) && !writes(),
+          "a spent budget took a write at a balance of zero");
+  now += 8 * kDay / 256 - 2.0;
+  require(!writes(), "a spent budget took a write short of its reopen level");
+  now += 2.0;
+  const uint32_t reopened = writes();
+  require(reopened == 9, "a refilled budget did not take what it reopened with and one write: " + std::to_string(reopened));
+  now += kDay / 256 + 1.0;
+  require(!writes(), "a budget overdrawn again took a write before it refilled");
+}
+
+// Over days of a writer that writes whenever it may, the cache never writes more than the burst, the refill and one
+// write, and each spell reopens with at least an eighth of the burst.
+static void testTheCapHoldsAcrossSpells() {
+  constexpr size_t size = kHostPageBytes;
+  constexpr double kDay = 86'400'000.0;
+  double now = 0.0;
+  auto budget = std::make_shared<DiskBudget>(1024 * size, [&now] { return now; });
+  SlotFile file(size, budget);
+  budget->setWriteBudget(256 * size);
+  const std::vector<std::byte> page(size, std::byte{3});
+  uint64_t written = 0;
+  uint32_t spells = 0, spellWrites = 0, fewest = UINT32_MAX;
+  bool open = true;
+  for (; now < 3 * kDay; now += kDay / 2048) {
+    const bool takes = file.takesWrite();
+    if (takes && !open) {
+      ++spells;
+      spellWrites = 0;
+    }
+    if (!takes && open && spells)
+      fewest = std::min(fewest, spellWrites);
+    open = takes;
+    while (file.takesWrite()) {
+      require(file.write(file.acquire(size), {page}, {})->wait(), "a slot write failed");
+      written += size;
+      ++spellWrites;
+    }
+    const double cap = 64.0 * size + 256.0 * size * now / kDay + size;
+    require(static_cast<double>(written) <= cap, "the cache wrote past its write budget");
+  }
+  require(spells >= 20 && fewest >= 8, "the budget did not reopen in spells of an eighth of its burst: " +
+                                           std::to_string(spells) + " spells, fewest writes " + std::to_string(fewest));
+}
+
+// The write rate counts what every write took, with a write budget or without, over the last hour
+// and the last day of the budget's clock.
+static void testWritesCountOverTheLastHourAndDay() {
+  constexpr size_t size = kHostPageBytes;
+  constexpr double kMinute = 60'000.0, kHour = 60 * kMinute, kDay = 24 * kHour;
+  // A clock that has run for days, as the awake clock has when an engine starts.
+  double now = 3 * kDay + 17 * kMinute;
+  auto budget = std::make_shared<DiskBudget>(64 * size, [&now] { return now; });
+  SlotFile file(size, budget);
+  const std::vector<std::byte> half(size / 2, std::byte{1});
+  const auto rate = [&] { return budget->writeRate(); };
+  const auto write = [&] { require(file.write(file.acquire(half.size()), {half}, {})->wait(), "a slot write failed"); };
+  require(!rate().hourBytes && !rate().dayBytes, "a tier that wrote nothing had a write rate");
+  write();
+  require(rate().hourBytes == size && rate().dayBytes == size,
+          "half a page's payload did not count as the page its write stores");
+  now += 30 * kMinute;
+  write();
+  write();
+  require(rate().hourBytes == 3 * size && rate().dayBytes == 3 * size, "the last hour lost a write");
+  now += 45 * kMinute;
+  require(rate().hourBytes == 2 * size && rate().dayBytes == 3 * size,
+          "a write 75 minutes old still counted in the last hour, or left the last day");
+  now += 30 * kMinute;
+  require(!rate().hourBytes && rate().dayBytes == 3 * size, "an idle hour had a write rate");
+  // A day and a minute after the first write, while the day still holds the others.
+  now += kDay - 105 * kMinute + kMinute;
+  require(rate().dayBytes == 2 * size, "a write more than a day old still counted in the last day");
+  write();
+  require(rate().hourBytes == size && rate().dayBytes == 3 * size,
+          "a write a day after the first did not count beside those the day still holds");
+  now += 5 * kDay;
+  require(!rate().hourBytes && !rate().dayBytes, "writes days old still counted");
+  write();
+  require(rate().hourBytes == size && rate().dayBytes == size,
+          "a write after idle days counted those of the days before");
+  budget->setWriteBudget(4 * size);
+  write();
+  require(rate().hourBytes == 2 * size, "a write budget changed what the write rate counts");
+}
+
+// A write that hits a full volume (ENOSPC, EDQUOT) only reports it; the file keeps taking writes.
+static void testFullVolumeIsReported() {
+  constexpr size_t size = kHostPageBytes;
+  auto budget = std::make_shared<DiskBudget>(4 * size);
+  SlotFile file(size, budget);
+  const std::vector<std::byte> payload(size, std::byte{5});
+  std::vector<std::byte> output(size);
+  for (const int error : {ENOSPC, EDQUOT}) {
+    auto slot = file.acquire(size);
+    failingWrites = error;
+    const bool written = file.write(slot, {payload}, {})->wait();
+    failingWrites = 0;
+    require(!written && budget->takeFullReport() && file.writable() && !budget->writesStopped() &&
+                !file.read(slot, {output}, {})->wait(),
+            "a write that found the volume full was not reported, or stopped the file");
+    require(file.write(slot, {payload}, {})->wait() && file.read(slot, {output}, {})->wait() &&
+                output == payload && !budget->fullReported(),
+            "the file took no write after its volume was full");
+  }
 }
 
 // Memory aligned for reads beside the worker (SlotFile::readAt).
@@ -677,7 +1246,7 @@ static void testReadAtReadsAlignedUnits() {
   constexpr uint64_t unit = splash::kSlotReadAlignmentBytes;
   auto budget = std::make_shared<DiskBudget>(4 * size);
   SlotFile file(size, budget), other(size, budget);
-  auto slot = file.acquire(), unwritten = file.acquire(), foreign = other.acquire();
+  auto slot = file.acquire(size), unwritten = file.acquire(size), foreign = other.acquire(size);
   const std::vector<std::byte> payload = patterned(size - 1000, 3);
   require(file.write(slot, {payload}, {})->wait() && other.write(foreign, {payload}, {})->wait(),
           "slot writes failed");
@@ -708,7 +1277,7 @@ static void testReadAtBesideTheWorker() {
   SlotFile file(size, budget);
   const AlignedBytes buffer(size);
   const std::vector<std::byte> first = patterned(size, 1), second = patterned(size, 2);
-  auto written = file.acquire();
+  auto written = file.acquire(size);
   require(file.write(written, {first}, {})->wait(), "slot write failed");
   std::promise<void> reached, release;
   auto released = release.get_future().share();
@@ -718,7 +1287,7 @@ static void testReadAtBesideTheWorker() {
     released.wait();
   });
   reached.get_future().wait();
-  auto queued = file.acquire();
+  auto queued = file.acquire(size);
   auto write = file.write(queued, {second}, {});
   require(!file.readAt(*queued, 0, size, buffer.span()), "a slot read back before its write landed");
   release.set_value();
@@ -741,7 +1310,7 @@ static void testReadAtBesideTheWorker() {
   }
   for (uint32_t round = 0; round < 64; ++round) {
     const std::vector<std::byte> payload = patterned(size, round);
-    auto other = file.acquire();
+    auto other = file.acquire(size);
     require(other && file.write(other, {payload}, {})->wait(), "a write beside reads failed");
   }
   stop = true;
@@ -758,7 +1327,7 @@ static void testOneSegmentKeepsVersionOneRecords() {
     {
       SlotFile file(size, std::make_shared<DiskBudget>(2 * size), directory.persistence("tag"), options);
       file.finishAdoption();
-      auto slot = file.acquire();
+      auto slot = file.acquire(size);
       require(file.write(slot, {payload}, {})->wait(), "persistent write failed");
       file.label(slot, labelOf(9));
       require(file.synchronize({})->wait(), "a persistent file did not synchronize");
@@ -792,7 +1361,7 @@ static void testSegmentedRecords() {
   const auto fill = [&](const SlotFile::Options &with, size_t bytes) {
     SlotFile file(size, std::make_shared<DiskBudget>(2 * size), directory.persistence("tag"), with);
     file.finishAdoption();
-    auto slot = file.acquire();
+    auto slot = file.acquire(size);
     require(file.write(slot, {std::span(payload).first(bytes)}, {})->wait(), "persistent write failed");
     file.label(slot, labelOf(4));
     require(file.synchronize({})->wait(), "a persistent file did not synchronize");
@@ -832,7 +1401,7 @@ static void testSegmentedRecords() {
     rejects([&] { static_cast<void>(file.adopt({0, payload.size(), {checksums.front()}, labelOf(4)})); },
             "adopted slot is not one of this file's records", "a record of other segments was adopted");
     file.finishAdoption();
-    auto slot = file.acquire();
+    auto slot = file.acquire(size);
     rejects([&] { static_cast<void>(file.write(slot, {std::span(payload).first(100)}, {})); },
             "slot write does not match this file's slots", "a payload of other than the segments was written");
     file.seal();
@@ -865,7 +1434,7 @@ static void testAdoptedReadsCheckTheirSegments() {
     file.finishAdoption();
     std::vector<std::shared_ptr<SlotFile::Slot>> kept;
     for (uint64_t label = 0; label < 3; ++label) {
-      kept.push_back(file.acquire());
+      kept.push_back(file.acquire(size));
       require(file.write(kept.back(), {payload}, {})->wait(), "persistent write failed");
       file.label(kept.back(), labelOf(label));
     }
@@ -902,7 +1471,7 @@ static void testAdoptedReadsCheckTheirSegments() {
   before = budget->readBytes();
   require(reads(*whole, 8192 + 100, 50) && budget->readBytes() - before == unit,
           "an adopted slot a read beside the worker checked whole was not trusted");
-  auto fresh = file.acquire();
+  auto fresh = file.acquire(size);
   require(file.write(fresh, {payload}, {})->wait() && reads(*fresh, 8192 + 4160 + 5, 1),
           "a slot this process wrote was checked against a record");
 }
@@ -922,24 +1491,24 @@ static void testCommitmentsDrawWithinTheActiveLimit() {
               budget->commit(size, 3 * size) && budget->committedBytes() == 5 * size,
           "a commitment passed the active limit beside what is held and committed");
   budget->uncommit(size);
-  std::vector<std::shared_ptr<SlotFile::Slot>> slots{file.acquire(), file.acquire()};
-  require(slots[0] && slots[1] && !file.acquire(), "cached copies passed the limit");
+  std::vector<std::shared_ptr<SlotFile::Slot>> slots{file.acquire(size), file.acquire(size)};
+  require(slots[0] && slots[1] && !file.acquire(size), "cached copies passed the limit");
   for (int page = 0; page < 4; ++page) {
-    slots.push_back(file.acquire(DiskBudget::Draw::Commitment));
+    slots.push_back(file.acquire(size, DiskBudget::Draw::Commitment));
     require(slots.back() && budget->committedBytes() == (3 - page) * size,
             "a committed page did not draw its slot from the commitment within the active limit");
   }
-  require(!file.acquire(DiskBudget::Draw::Commitment) && budget->usedBytes() == 6 * size,
+  require(!file.acquire(size, DiskBudget::Draw::Commitment) && budget->usedBytes() == 6 * size,
           "a draw took more than was committed");
   require(budget->commit(3 * size, 0), "a commitment beside nothing held was refused");
   for (int page = 0; page < 2; ++page) {
-    slots.push_back(file.acquire(DiskBudget::Draw::Commitment));
+    slots.push_back(file.acquire(size, DiskBudget::Draw::Commitment));
     require(slots.back() != nullptr, "a committed page did not draw its slot within the active limit");
   }
-  require(!file.acquire(DiskBudget::Draw::Commitment) && budget->committedBytes() == size,
+  require(!file.acquire(size, DiskBudget::Draw::Commitment) && budget->committedBytes() == size,
           "a committed draw passed what the files hold under the active limit");
   slots.pop_back();
-  require(file.acquire(DiskBudget::Draw::Commitment) && !budget->committedBytes(),
+  require(file.acquire(size, DiskBudget::Draw::Commitment) && !budget->committedBytes(),
           "a freed slot's room did not take the committed draw");
 }
 
@@ -955,7 +1524,7 @@ static void testSpillsWithinTheWriteBudget() {
   require(budget->admitsSpill(size) && !budget->admitsSpill(size + 1),
           "a write budget did not cover exactly its balance of committed writes");
   SlotFile file(size, budget);
-  auto slot = file.acquire();
+  auto slot = file.acquire(size);
   const std::vector<std::byte> payload(size, std::byte{2});
   require(file.write(slot, {payload}, {})->wait(), "slot write failed");
   require(budget->admitsSpill(0) && !budget->admitsSpill(1), "a spent write budget covered a committed write");
@@ -966,8 +1535,6 @@ static void testSpillsWithinTheWriteBudget() {
           "the write budget did not say when it covers committed writes again");
   now = 86'400'000.0 / 8;
   require(budget->admitsSpill(size / 2) && !budget->admitsSpill(size), "the write budget did not refill");
-  budget->lift();
-  require(budget->admitsSpill(uint64_t{1} << 50), "a lifted write budget refused a spill");
 }
 
 // While reads a step waits for run, write chunks defer to them; without such reads, or with a read
@@ -982,7 +1549,7 @@ static void testWritesDeferToReads() {
                                  ++asked;
                                  return reading.load();
                                }});
-  auto slot = file.acquire();
+  auto slot = file.acquire(size);
   const std::vector<std::byte> payload = patterned(size, 11);
   require(file.write(slot, {payload}, {})->wait(), "a deferred write failed");
   const uint64_t deferred = budget->writesDeferredMicroseconds();
@@ -1027,7 +1594,7 @@ static void testSlotsKeepNoReaders() {
   std::promise<void> began, release;
   auto batch = readers->start(
       1,
-      [slot = file->acquire(), &began, released = release.get_future().share()](size_t) {
+      [slot = file->acquire(size), &began, released = release.get_future().share()](size_t) {
         began.set_value();
         released.wait();
       },
@@ -1055,16 +1622,28 @@ int main() {
     testPersistentSlotsComeBack();
     testShortPayloadEndsTheFile();
     testAdoptedSlotsCheckTheirFirstRead();
+    testAFileCutShortSaysWhatItLeftBehind();
     testForeignFilesAndDamagedRecordsAreDropped();
     testAdoptionCountsPastTheQuota();
+    testSlotsCountTheirPayloads();
+    testTheFileEndsWithItsLastSlot();
+    testSealedPunchesStopAtTheirEnd();
+    testVolumeWithoutHolesCountsWholeSlots();
+    testAFailedPunchLeavesItsBlocksCounted();
+    testAFailedPunchOfAHoleLeavesItsBlocksCounted();
+    testAdoptionReturnsTheHolesAnEarlierProcessKept();
     testTheLimitBoundsLiveSlots();
     testWritesDrawOnTheWriteBudget();
+    testASpentBudgetStaysClosedUntilItHasRefilled();
+    testTheCapHoldsAcrossSpells();
+    testWritesCountOverTheLastHourAndDay();
     testFullVolumeIsReported();
     testReadAtReadsAlignedUnits();
     testReadAtBesideTheWorker();
     testOneSegmentKeepsVersionOneRecords();
     testSegmentedRecords();
     testAdoptedReadsCheckTheirSegments();
+    testAnAdoptedSlotsFirstBytesNeedTheSegmentsRoom();
     testCommitmentsDrawWithinTheActiveLimit();
     testSpillsWithinTheWriteBudget();
     testWritesDeferToReads();
@@ -1074,9 +1653,9 @@ int main() {
     SlotFile file(size, budget);
     require(file.slotBytes() == size && budget->usedBytes() == 0,
             "file did not report its slot size or took quota");
-    auto first = file.acquire();
-    auto second = file.acquire();
-    require(first && second && budget->usedBytes() == size * 2 && !file.acquire(),
+    auto first = file.acquire(size);
+    auto second = file.acquire(size);
+    require(first && second && budget->usedBytes() == size * 2 && !file.acquire(size),
             "a partial slot of the quota was granted");
     std::vector<std::byte> source(size, std::byte{0xa5}), restored(size);
     auto write = file.write(first, {std::span(source).first(128), std::span(source).subspan(128)}, {});
@@ -1124,9 +1703,9 @@ int main() {
             "the worker did not survive a throwing completion");
     first.reset();
     second.reset();
-    auto reused = file.acquire();
-    second = file.acquire();
-    require(reused && second && !file.acquire(), "released quota was not reusable");
+    auto reused = file.acquire(size);
+    second = file.acquire(size);
+    require(reused && second && !file.acquire(size), "released quota was not reusable");
     rejects([&] { SlotFile(size, std::make_shared<DiskBudget>(size - 1)); },
             "slot file quota holds no slot", "quota below one slot was accepted");
     rejects([&] { SlotFile(size + 1, std::make_shared<DiskBudget>(4 * size)); },
@@ -1147,20 +1726,20 @@ int main() {
       auto shared = std::make_shared<DiskBudget>(4 * size);
       SlotFile small(size, shared);
       SlotFile large(2 * size, shared);
-      auto one = large.acquire();
-      auto two = small.acquire();
-      require(one && two && shared->usedBytes() == 3 * size && !large.acquire(),
+      auto one = large.acquire(2 * size);
+      auto two = small.acquire(size);
+      require(one && two && shared->usedBytes() == 3 * size && !large.acquire(2 * size),
               "the shared budget did not bound the second file");
       std::vector<std::byte> largePayload(2 * size, std::byte{3});
       require(large.write(one, {largePayload}, {})->wait() &&
                   small.write(two, {source}, {})->wait(), "shared IO writes failed");
       require(shared->writtenBytes() == 3 * size,
               "shared IO counters did not include both slot files");
-      auto three = small.acquire();
-      require(three && !small.acquire() && shared->usedBytes() == 4 * size,
+      auto three = small.acquire(size);
+      require(three && !small.acquire(size) && shared->usedBytes() == 4 * size,
               "the last slot of the budget was not granted exactly once");
       one.reset();
-      require(shared->usedBytes() == 2 * size && large.acquire() && !small.acquire(),
+      require(shared->usedBytes() == 2 * size && large.acquire(2 * size) && !small.acquire(size),
               "a released slot did not return its bytes to the budget");
       rejects([&] { SlotFile(8 * size, shared); }, "slot file quota holds no slot",
               "a file whose slot exceeds the shared budget was accepted");

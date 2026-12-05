@@ -35,7 +35,7 @@ from dev.tests.server_fixtures import NATIVE_CONTEXT
 from install import assembly, families, gguf, local, models, upstream
 from server import constraints
 from server.chat_format import FLINT
-from server.chat_templates import NATIVE, ChatTemplates
+from server.chat_templates import IN_PLACE, NATIVE, ChatTemplates
 from server.tokenization import PromptTokenizer
 
 FIXTURES = CONFIGS / "flint"
@@ -333,6 +333,7 @@ class FlintGgufTests(unittest.TestCase):
         self.assertEqual(files["tokenizer/chat_template.jinja"].decode(), TEMPLATE)
         template = ChatTemplates(tokenizer).select(None)
         self.assertEqual(template.later_system, NATIVE)
+        self.assertEqual(template.later_tools, IN_PLACE)
         self.assertEqual(
             set(template.generation_prompts.values()), {("<|assistant|>", (150004,))}
         )
