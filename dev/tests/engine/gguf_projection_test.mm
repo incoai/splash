@@ -144,6 +144,7 @@ const char *epilogueName(LinearEpilogue e) {
     case LinearEpilogue::GateUp: return "gate/up";
     case LinearEpilogue::UpWithGate: return "up-with-gate";
     case LinearEpilogue::HyperLow: return "hyper-low";
+    case LinearEpilogue::HyperMix: return "hyper-mix";
   }
   return "?";
 }
@@ -457,6 +458,7 @@ void checkValues(const Outcome &out, const Want &want, const Want &gate, const s
           break;
         case LinearEpilogue::UpWithGate: check("the output", i, out.output[i], withGate(p, bf16ToFloat(aux[i]))); break;
         case LinearEpilogue::HyperLow: check("the output", i, out.output[i], withLow(p)); break;
+        case LinearEpilogue::HyperMix: break;
         case LinearEpilogue::GateUp:
           check("the gate", i, out.gate[i], gate(i));
           check("the output", i, out.output[i], withGate(p, bf16ToFloat(out.gate[i])));

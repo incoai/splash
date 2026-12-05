@@ -161,10 +161,18 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   ops::PreparedInput prepared =
       lowInDown ? ops::PreparedInput{}
                 : ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input());
+  const ops::LinearInput nextInput = next ? linear.plan(*next, step.rows).input() : ops::LinearInput::Plain;
+  if (nextInput == ops::LinearInput::Plain && ops::Linear::takesHyperMix(upPlan, hyper.up)) {
+    linear.add(step.graph,
+               {.input = h.low, .output = std::move(output), .residual = h.normalized, .scratch = scratch,
+                .prepared = std::move(prepared)},
+               hyper.up, linear.plan(hyper.up, step.rows, ops::LinearEpilogue::HyperMix));
+    return {};
+  }
   linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
              hyper.up, upPlan);
   return ops::HyperConnection::addMix(step.graph, h.normalized, h.gate, std::move(output), hs, step.rows, scratch,
-                                      next ? linear.plan(*next, step.rows).input() : ops::LinearInput::Plain);
+                                      nextInput);
 }
 
 void Qwen4ExpTarget::addPrefillBegin(PrefillStep &step) const {
