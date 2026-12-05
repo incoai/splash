@@ -1674,7 +1674,9 @@ class NativeBackendRetryTests(unittest.TestCase):
         )
         reader = threading.Thread(
             target=call.emit,
-            args=(wire.PromptProgressEvent(call.request_id, 2, len(job.prompt_tokens)),),
+            args=(
+                wire.PromptProgressEvent(call.request_id, 2, len(job.prompt_tokens)),
+            ),
         )
         reader.start()
         self.assertTrue(taken.wait(2))
