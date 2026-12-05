@@ -11,7 +11,9 @@
 #include "metal/abi/Vision.h"
 #include "ops/MoE.hpp"
 
+#if defined(__APPLE__)
 #import <Foundation/Foundation.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -29,6 +31,7 @@
 namespace splash::model {
 namespace {
 
+#if defined(__APPLE__)
 // A model's records and configurations are kilobytes of JSON: a file past
 // this is not one and is not read.
 constexpr uint64_t kMaximumJsonBytes = 1 << 20;
@@ -1022,6 +1025,7 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
                          result.targetSource);
   return result;
 }
+#endif
 
 // The attention of a target whose full-attention layers select blocks (a
 // block indexer): a verify row attends its top blocks, and a row whose
@@ -1131,6 +1135,7 @@ std::vector<FamilyFacts> familyFacts() {
 }
 
 ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
+#if defined(__APPLE__)
   @autoreleasepool {
     std::string sourceIdentity;
     NSDictionary *record = readObject(root / "model.json", "resolved model", &sourceIdentity);
@@ -1148,6 +1153,11 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     return result;
   }
+#else
+  (void)root;
+  throw std::invalid_argument(
+      "model.json and config.json parsing is available only on macOS");
+#endif
 }
 
 std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::string_view visionFormat,
@@ -1155,6 +1165,7 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
                                             const std::optional<std::filesystem::path> &targetHeaders,
                                             const std::optional<std::filesystem::path> &draft,
                                             std::optional<bool> *quantizableWeights) {
+#if defined(__APPLE__)
   @autoreleasepool {
     NSDictionary *target = readObject(config, "upstream model config");
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
@@ -1189,10 +1200,17 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
     }
     return descriptor.family();
   }
+#else
+  (void)targetFormat; (void)visionFormat; (void)config; (void)targetHeaders;
+  (void)draft; (void)quantizableWeights;
+  throw std::invalid_argument(
+      "upstream source configuration parsing is available only on macOS");
+#endif
 }
 
 void checkVisionSource(std::string_view targetFormat, std::string_view visionFormat,
                        const std::filesystem::path &config, const std::filesystem::path &root) {
+#if defined(__APPLE__)
   @autoreleasepool {
     const ModelDescriptor descriptor =
         describeSourceModel({}, targetFormat, visionFormat, readObject(config, "upstream model config"), nil);
@@ -1200,6 +1218,10 @@ void checkVisionSource(std::string_view targetFormat, std::string_view visionFor
       throw std::invalid_argument("a vision check needs a vision source");
     VisionLoader(root / "vision", descriptor.visionSource, descriptor.vision).check();
   }
+#else
+  (void)targetFormat; (void)visionFormat; (void)config; (void)root;
+  throw std::invalid_argument("vision source checks are available only on macOS");
+#endif
 }
 
 } // namespace splash::model

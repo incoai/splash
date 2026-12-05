@@ -2,7 +2,9 @@
 
 #include "model/Bfloat16.hpp"
 
+#if defined(__APPLE__)
 #include <dispatch/dispatch.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -117,10 +119,9 @@ void parallelFor(size_t count, const std::function<void(size_t index, unsigned t
     std::mutex failureMutex;
     std::exception_ptr failure;
   } work(task, count);
-  // Each worker takes indices until none is left; libdispatch runs the
-  // workers on its own threads.
-  dispatch_apply_f(std::min<size_t>(count, loadThreads()), DISPATCH_APPLY_AUTO, &work, [](void *context, size_t thread) {
-    auto &work = *static_cast<Work *>(context);
+  // Each worker takes indices until none is left; the workers run on their
+  // own threads (libdispatch's pool on Apple systems, plain ones elsewhere).
+  const auto worker = [](Work &work, size_t thread) {
     for (size_t index; !work.failed.load(std::memory_order_relaxed) && (index = work.next++) < work.count;) {
       try {
         work.task(index, static_cast<unsigned>(thread));
@@ -130,7 +131,19 @@ void parallelFor(size_t count, const std::function<void(size_t index, unsigned t
         work.failed = true;
       }
     }
-  });
+  };
+#if defined(__APPLE__)
+  dispatch_apply_f(std::min<size_t>(count, loadThreads()), DISPATCH_APPLY_AUTO, &work,
+                   [&worker](void *context, size_t thread) { worker(*static_cast<Work *>(context), thread); });
+#else
+  std::vector<std::thread> workers;
+  const size_t threads = std::min<size_t>(count, loadThreads());
+  workers.reserve(threads);
+  for (size_t thread = 0; thread < threads; ++thread)
+    workers.emplace_back([&work, &worker, thread] { worker(work, thread); });
+  for (std::thread &each : workers)
+    each.join();
+#endif
   if (work.failure) std::rethrow_exception(work.failure);
 }
 

@@ -191,6 +191,16 @@ namespace {
 constexpr size_t kChunkBytes = 1 << 20;
 static_assert(kChunkBytes % kHostPageBytes == 0);
 
+// A sync that asks the drive to flush its cache: F_FULLFSYNC on Darwin,
+// what fsync already is on Linux.
+[[nodiscard]] bool fullSync(int descriptor) noexcept {
+#if defined(__APPLE__)
+  return ::fcntl(descriptor, F_FULLFSYNC) == 0;
+#else
+  return ::fsync(descriptor) == 0;
+#endif
+}
+
 off_t slotOffset(uint64_t index, uint64_t slotBytes) {
   return static_cast<off_t>(index * slotBytes);
 }
@@ -538,8 +548,13 @@ bool SlotFile::Backing::store(std::span<const std::byte> chunk, off_t offset) co
 }
 
 bool SlotFile::Backing::returnBlocks(uint64_t offset, uint64_t bytes) noexcept {
+#if defined(__APPLE__)
   fpunchhole_t hole{0, 0, static_cast<off_t>(offset), static_cast<off_t>(bytes)};
   if (::fcntl(descriptor, F_PUNCHHOLE, &hole) == 0)
+#else
+  if (::fallocate(descriptor, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                  static_cast<off_t>(offset), static_cast<off_t>(bytes)) == 0)
+#endif
     return true;
   const int error = errno;
   volumeReturnsBlocks.store(false, std::memory_order_relaxed);
@@ -612,8 +627,13 @@ void SlotFile::prepare(uint64_t slotBytes, std::shared_ptr<DiskBudget> budget, c
 void SlotFile::uncache() {
   // Avoid turning the cold tier into another long-lived RAM copy. Host VM
   // pressure accounting still covers any transient kernel IO memory.
-  if (::fcntl(backing_->descriptor, F_NOCACHE, 1) < 0)
-    throw std::system_error(errno, std::generic_category(), "uncached slot file");
+#if defined(__APPLE__)
+  const int error = ::fcntl(backing_->descriptor, F_NOCACHE, 1) < 0 ? errno : 0;
+#else
+  const int error = ::posix_fadvise(backing_->descriptor, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+  if (error)
+    throw std::system_error(error, std::generic_category(), "uncached slot file");
 }
 
 void SlotFile::askVolume() {
@@ -883,7 +903,7 @@ std::shared_ptr<SlotFile::Operation> SlotFile::synchronize(std::function<void()>
         // Both files' metadata first; F_FULLFSYNC then asks the drive to
         // flush its cache, which holds the slots' uncached writes too.
         return !backing->persistent ||
-               (::fsync(backing->descriptor) == 0 && ::fcntl(backing->records, F_FULLFSYNC) == 0);
+               (::fsync(backing->descriptor) == 0 && fullSync(backing->records));
       },
       std::move(completion));
 }

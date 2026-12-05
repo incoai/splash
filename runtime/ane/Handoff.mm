@@ -1,6 +1,10 @@
-#import "ane/Handoff.hpp"
+#include "ane/Handoff.hpp"
 
+#if defined(__APPLE__)
 #include <dispatch/dispatch.h>
+#else
+#include <thread>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -67,11 +71,19 @@ struct Handoff::State final {
     }
     // dispatch_time(DISPATCH_TIME_NOW, ...) counts mach absolute time, which
     // stops while the Mac sleeps, as AwakeClock's CLOCK_UPTIME_RAW does.
+#if defined(__APPLE__)
     const auto bound = std::chrono::duration_cast<std::chrono::nanoseconds>(state->bound).count();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, bound), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                    ^{
                      expired(state, id);
                    });
+#else
+    // A detached thread on the same awake clock keeps the bound's semantics.
+    std::thread([state, id] {
+      std::this_thread::sleep_until(AwakeClock::now() + state->bound);
+      expired(state, id);
+    }).detach();
+#endif
   }
   // Job `id`'s bound passed.
   static void expired(const std::shared_ptr<State> &state, uint64_t id) noexcept {

@@ -1,19 +1,33 @@
+SYSTEM_NAME := $(shell uname -s)
+SYSTEM_ARCH := $(shell uname -m)
+ifeq ($(SYSTEM_NAME),Darwin)
 XCRUN := xcrun
 CXX := $(XCRUN) -sdk macosx clang++
 METAL := $(XCRUN) -sdk macosx metal
 METALLIB := $(XCRUN) -sdk macosx metallib
 AR := $(XCRUN) -sdk macosx ar
-SYSTEM_NAME := $(shell uname -s)
-SYSTEM_ARCH := $(shell uname -m)
+# .mm files compile as Objective-C++; .cpp and .mm carry the platform parts.
+MM_LANGUAGE_FLAG :=
+# lockf waits silently for the environment lock; each wait is announced.
+INSTALL_LOCK = $(VENV).install.lock
+ANNOUNCE_INSTALL_WAIT = /usr/bin/lockf -s -k -t 0 "$(INSTALL_LOCK)" true \
+	|| echo "Another setup of $(VENV) is running; waiting..."
+INSTALL_WITH_LOCK = /usr/bin/lockf -k
+else
+# Linux builds the engine's portable source only: no Metal toolchain, and
+# g++ over the C++20 the .mm files compile as (-x c++).
+CXX := g++
+AR := ar
+MM_LANGUAGE_FLAG := -x c++
+INSTALL_LOCK = $(VENV).install.lock
+ANNOUNCE_INSTALL_WAIT = flock -n "$(INSTALL_LOCK)" true \
+	|| echo "Another setup of $(VENV) is running; waiting..."
+INSTALL_WITH_LOCK = flock
+endif
 VENV := .venv
 PYTHON = $(VENV)/bin/python
 # Holds the hash of the requirements the environment was last installed from.
 VENV_STAMP = $(VENV)/.requirements-installed
-# Held while the environment is set up. lockf waits for it without a word, so
-# each wait for it is announced first.
-INSTALL_LOCK = $(VENV).install.lock
-ANNOUNCE_INSTALL_WAIT = /usr/bin/lockf -s -k -t 0 "$(INSTALL_LOCK)" true \
-	|| echo "Another setup of $(VENV) is running; waiting..."
 REQUIREMENTS := install/requirements.txt
 PYTHON_CANDIDATES ?= python3.13 python3 python3.12 python3.14
 BUILD_ID_PYTHON ?= python3
@@ -60,12 +74,33 @@ KERNEL_HEADERS := $(sort $(wildcard runtime/metal/abi/*.h \
 # startup, and every binary and metallib records it. The MPP kernels need
 # macOS 26.2 or newer, and MPP chooses its code path by this target.
 MACOS_MIN_VERSION := 26.4
+ifeq ($(SYSTEM_NAME),Darwin)
 MACOS_TARGET_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
+else
+MACOS_TARGET_FLAG :=
+endif
 PROD_METALFLAGS := -std=metal4.0 -O3 -Wall -Wextra -Werror -Iruntime \
 	$(MACOS_TARGET_FLAG)
 ENGINE_CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -Iruntime \
 	$(MACOS_TARGET_FLAG)
+ifeq ($(SYSTEM_NAME),Darwin)
 ENGINE_OBJCXXFLAGS := $(ENGINE_CXXFLAGS) -fobjc-arc
+else
+# CRC32C has a hardware path: SSE4.2 on x86_64, ARMv8 CRC on aarch64.
+ifeq ($(SYSTEM_ARCH),x86_64)
+ENGINE_CXXFLAGS += -msse4.2
+endif
+ifeq ($(SYSTEM_ARCH),aarch64)
+ENGINE_CXXFLAGS += -march=armv8-a+crc
+endif
+# GCC warns where a designated initializer names only some members, which
+# Apple clang accepts and the sources use throughout; and GCC 12 fires
+# -Wrestrict/-Wmaybe-uninitialized false positives inside libstdc++'s
+# std::string and std::optional (fixed in GCC 13).
+ENGINE_CXXFLAGS += -Wno-missing-field-initializers -Wno-restrict \
+	-Wno-maybe-uninitialized
+ENGINE_OBJCXXFLAGS := $(ENGINE_CXXFLAGS)
+endif
 LIB := $(BUILD)/splash.metallib
 # The spin of awake host steps reaches a memory scope through Metal's internals
 # (#pragma METAL internals), which a later Metal compiler may refuse. It builds
@@ -97,7 +132,8 @@ model-selection:
 	esac
 
 platform-check:
-	@test "$(SYSTEM_NAME)" = Darwin && test "$(SYSTEM_ARCH)" = arm64 || { \
+ifeq ($(SYSTEM_NAME),Darwin)
+	@test "$(SYSTEM_ARCH)" = arm64 || { \
 		echo "error: Splash requires an Apple Silicon Mac" >&2; \
 		exit 1; \
 	}
@@ -111,10 +147,16 @@ platform-check:
 			exit 1; \
 		}; \
 	done
+else
+	@command -v "$(CXX)" >/dev/null 2>&1 || { \
+		echo "error: Splash's engine builds with g++ (missing $(CXX))" >&2; \
+		exit 1; \
+	}
+endif
 
 install-environment:
 	@$(ANNOUNCE_INSTALL_WAIT)
-	@/usr/bin/lockf -k "$(INSTALL_LOCK)" $(MAKE) --no-print-directory \
+	@$(INSTALL_WITH_LOCK) "$(INSTALL_LOCK)" $(MAKE) --no-print-directory \
 		-f "$(SPLASH_MAKEFILE)" _install-environment
 
 # The environment is created from the interpreter under the candidate's
@@ -206,8 +248,12 @@ $(HOST_STEP_LIB): $(HOST_STEP_SOURCE) | $(BUILD)
 
 ENGINE_BUILD := $(BUILD)/engine
 ENGINE_LIBRARY := $(ENGINE_BUILD)/libsplash.a
+ifeq ($(SYSTEM_NAME),Darwin)
 ENGINE_LINKFLAGS := -framework Foundation -framework Metal -framework IOKit \
 	-framework IOSurface
+else
+ENGINE_LINKFLAGS := -lpthread -ldl
+endif
 ENGINE_DEPFLAGS := -MMD -MP
 # Configuration belongs to each successful output, not to a shared timestamp:
 # macOS make can treat a new stamp and an old binary in the same second as equal.
@@ -400,20 +446,24 @@ $(ENGINE_BUILD)/%.o: runtime/%.cpp
 
 $(ENGINE_BUILD)/%.o: runtime/%.mm
 	@mkdir -p $(dir $@)
-	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+	$(RUN_CONFIGURED) $(CXX) $(MM_LANGUAGE_FLAG) $(ENGINE_OBJCXXFLAGS) \
+		$(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_METAL_RUNTIME_OBJECT): runtime/metal/MetalBackend.mm
 	@mkdir -p $(dir $@)
-	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+	$(RUN_CONFIGURED) $(CXX) $(MM_LANGUAGE_FLAG) $(ENGINE_OBJCXXFLAGS) \
+		$(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_INSTRUMENTED_METAL_OBJECT): runtime/metal/MetalBackend.mm
 	@mkdir -p $(dir $@)
-	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) \
+	$(RUN_CONFIGURED) $(CXX) $(MM_LANGUAGE_FLAG) $(ENGINE_OBJCXXFLAGS) \
+		$(ENGINE_DEPFLAGS) \
 		-DSPLASH_BACKEND_INSTRUMENTATION=1 -c $< -o $@
 
 $(ENGINE_INSTRUMENTED_ANE_OBJECT): runtime/ane/Program.mm
 	@mkdir -p $(dir $@)
-	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) \
+	$(RUN_CONFIGURED) $(CXX) $(MM_LANGUAGE_FLAG) $(ENGINE_OBJCXXFLAGS) \
+		$(ENGINE_DEPFLAGS) \
 		-DSPLASH_ANE_INSTRUMENTATION=1 -c $< -o $@
 
 $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT): runtime/model/Runtime.cpp
@@ -423,7 +473,8 @@ $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT): runtime/model/Runtime.cpp
 
 $(ENGINE_MAIN_OBJECT): runtime/main.mm $(BUILD_ID_HEADER)
 	@mkdir -p $(dir $@)
-	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) \
+	$(RUN_CONFIGURED) $(CXX) $(MM_LANGUAGE_FLAG) $(ENGINE_OBJCXXFLAGS) \
+		$(ENGINE_DEPFLAGS) \
 		-include $(BUILD_ID_HEADER) -c $< -o $@
 
 $(ENGINE_LIBRARY): $(ENGINE_OBJECTS)
@@ -431,8 +482,18 @@ $(ENGINE_LIBRARY): $(ENGINE_OBJECTS)
 	$(RM) $@
 	$(RUN_CONFIGURED) $(AR) rcs $@ $(BUILD_INPUTS)
 
-$(TARGET): $(ENGINE_MAIN_OBJECT) $(ENGINE_LIBRARY) $(LIB) \
-		| $(BUILD) $(HOST_STEP_LIB)
+# The Metal libraries the engine binary loads join its link on macOS; Linux
+# has none to record.
+ifeq ($(SYSTEM_NAME),Darwin)
+TARGET_METALLIBS := $(LIB)
+TARGET_ORDER_ONLY := $(BUILD) $(HOST_STEP_LIB)
+else
+TARGET_METALLIBS :=
+TARGET_ORDER_ONLY := $(BUILD)
+endif
+
+$(TARGET): $(ENGINE_MAIN_OBJECT) $(ENGINE_LIBRARY) $(TARGET_METALLIBS) \
+		| $(TARGET_ORDER_ONLY)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_MAIN_OBJECT) $(ENGINE_LIBRARY) \
 		$(ENGINE_LINKFLAGS) -o $@
 

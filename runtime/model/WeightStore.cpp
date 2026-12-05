@@ -6,7 +6,11 @@
 #include "model/GgufImage.hpp"
 #include "model/GgufImageLayout.hpp"
 
+#if defined(__APPLE__)
 #include <CommonCrypto/CommonDigest.h>
+#else
+#include "Sha256.hpp"
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -230,6 +234,7 @@ std::string weightManifestFingerprint(
 }
 
 std::string weightDigest(std::span<const uint8_t> bytes) {
+#if defined(__APPLE__)
     CC_SHA256_CTX context;
     CC_SHA256_Init(&context);
     // CommonCrypto takes 32-bit lengths.
@@ -240,6 +245,10 @@ std::string weightDigest(std::span<const uint8_t> bytes) {
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &context);
     return digestHex(digest);
+#else
+    Sha256 context;
+    return digestHex(context.update(bytes).digest());
+#endif
 }
 
 std::string weightDigest(std::string_view text) {

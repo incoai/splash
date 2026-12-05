@@ -2522,7 +2522,7 @@ struct Runtime::Impl {
           selections[selectionCount++] = *selection;
         outputs.lastRows[lane] = lastRow;
       }
-      for (const auto [partChunk, partSequence] : parts[lane]) {
+      for (const auto &[partChunk, partSequence] : parts[lane]) {
         const PrefillSequence &part = chunks[partChunk].sequences[partSequence];
         outputs.captures[lane].insert(outputs.captures[lane].end(), part.captures.begin(), part.captures.end());
         outputs.stateCaptures[lane].insert(outputs.stateCaptures[lane].end(), part.stateCaptures.begin(),

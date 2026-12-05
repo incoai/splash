@@ -2,7 +2,9 @@
 #include "Checked.hpp"
 #include "model/WeightStore.hpp"
 
+#if defined(__APPLE__)
 #import <Foundation/Foundation.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +15,9 @@
 namespace splash::model {
 namespace {
 
+using TensorIndex = std::map<std::string, SourceTensor, std::less<>>;
+
+#if defined(__APPLE__)
 uint64_t number(id value) {
   if (![value isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID())
     throw WeightStoreError("safetensors metadata requires an integer");
@@ -32,8 +37,6 @@ uint32_t elementBytes(const std::string &type) {
   if (type == "BOOL" || type == "I8" || type == "U8" || type == "F8_E4M3") return 1;
   throw WeightStoreError("unsupported safetensors dtype: " + type);
 }
-
-using TensorIndex = std::map<std::string, SourceTensor, std::less<>>;
 
 // A shard's tensor record: its dtype, shape and bytes [begin, end) of the
 // file's dataBytes of tensor data.
@@ -115,6 +118,7 @@ std::vector<std::filesystem::path> shardPaths(const std::filesystem::path &direc
   std::sort(paths.begin(), paths.end());
   return paths;
 }
+#endif
 
 } // namespace
 
@@ -125,6 +129,7 @@ struct SafetensorsCheckpoint::Impl {
 
 SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &directory)
     : impl_(std::make_unique<Impl>()) {
+#if defined(__APPLE__)
   @autoreleasepool {
     uint64_t metadataBytes = 0;
     for (const auto &path : shardPaths(directory)) {
@@ -135,6 +140,10 @@ SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &direct
       }
     }
   }
+#else
+  (void)directory;
+  throw WeightStoreError("safetensors checkpoints are available only on macOS");
+#endif
 }
 SafetensorsCheckpoint::~SafetensorsCheckpoint() = default;
 

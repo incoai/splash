@@ -233,9 +233,16 @@ void quantizeRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, 
 // The values of a block_q8_0.
 constexpr uint32_t kQ8_0BlockValues = kQuantFormats[GGUF_FMT_Q80].block_elements;
 
+// IEEE binary16, the compiler's native half type on each target.
+#if defined(__ARM_FP) || defined(__aarch64__)
+using Float16 = __fp16;
+#else
+using Float16 = _Float16;
+#endif
+
 // The float the bits of a BF16 or, with float16, an F16 value hold.
 float widenFloat16(uint16_t bits, bool float16) {
-  return float16 ? static_cast<float>(std::bit_cast<__fp16>(bits)) : widenBfloat16(bits);
+  return float16 ? static_cast<float>(std::bit_cast<Float16>(bits)) : widenBfloat16(bits);
 }
 
 // A block's values as the reference quantize_row_q8_0_ref writes them into a
@@ -251,7 +258,7 @@ void quantizeQ8_0Block(const float *values, uint8_t *block, const std::string &n
     maximum = std::max(maximum, std::fabs(values[i]));
   }
   const float d = maximum / 127, inverse = d != 0.0F ? 1.0F / d : 0.0F;
-  const __fp16 scale = static_cast<__fp16>(d);
+  const Float16 scale = static_cast<Float16>(d);
   if (!finite || !std::isfinite(static_cast<float>(scale)))
     throw GgufError(name + " holds a value Q8_0 cannot hold");
   std::memcpy(block, &scale, 2);

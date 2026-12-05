@@ -193,7 +193,9 @@ public:
   void f32(float value) { u32(std::bit_cast<uint32_t>(value)); }
 
   void raw(std::span<const uint8_t> bytes) {
-    bytes_.insert(bytes_.end(), bytes.begin(), bytes.end());
+    const size_t at = bytes_.size();
+    bytes_.resize(at + bytes.size());
+    std::memcpy(bytes_.data() + at, bytes.data(), bytes.size());
   }
 
   void text(std::string_view value) {

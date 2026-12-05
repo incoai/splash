@@ -1,11 +1,14 @@
-#import "MetalBackend.hpp"
+#include "MetalBackend.hpp"
 #include "AwakeClock.hpp"
-#include "CommandWatchdog.hpp"
-#include "Residency.hpp"
-#include "StderrLine.hpp"
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
 #include "BackendInstrumentation.hpp"
 #endif
+
+#if defined(__APPLE__)
+
+#include "CommandWatchdog.hpp"
+#include "Residency.hpp"
+#include "StderrLine.hpp"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -2875,3 +2878,102 @@ std::optional<bool> BackendInstrumentation::hostStepSpinDecision(const MetalBack
 #endif
 
 }  // namespace splash::metal
+
+#else
+
+#include <memory>
+#include <stdexcept>
+#include <utility>
+
+namespace splash::metal {
+
+namespace {
+// Every API on a platform without a compute backend reports the same thing;
+// construction fails first, so these are only link-complete definitions.
+[[noreturn]] void noBackend() {
+  throw std::runtime_error("no compute backend is available on this platform (Metal requires macOS)");
+}
+} // namespace
+
+struct MetalBuffer::Impl {};
+
+MetalBuffer::MetalBuffer() = default;
+MetalBuffer::~MetalBuffer() = default;
+MetalBuffer::MetalBuffer(const MetalBuffer &) = default;
+MetalBuffer &MetalBuffer::operator=(const MetalBuffer &) = default;
+MetalBuffer::MetalBuffer(MetalBuffer &&) noexcept = default;
+MetalBuffer &MetalBuffer::operator=(MetalBuffer &&) noexcept = default;
+MetalBuffer::MetalBuffer(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
+MetalBuffer::operator bool() const noexcept { return impl_ != nullptr; }
+uint64_t MetalBuffer::sizeBytes() const noexcept { return 0; }
+uint64_t MetalBuffer::allocatedBytes() const noexcept { return 0; }
+BufferStorage MetalBuffer::storage() const noexcept { return BufferStorage::Shared; }
+void *MetalBuffer::contents() const noexcept { return nullptr; }
+uint64_t MetalBuffer::gpuAddress() const { return 0; }
+bool MetalBuffer::sameView(const MetalBuffer &other) const noexcept { return impl_ == other.impl_; }
+
+struct SharedEvent::Impl {};
+
+SharedEvent::SharedEvent() = default;
+SharedEvent::~SharedEvent() = default;
+SharedEvent::SharedEvent(const SharedEvent &) = default;
+SharedEvent &SharedEvent::operator=(const SharedEvent &) = default;
+SharedEvent::SharedEvent(SharedEvent &&) noexcept = default;
+SharedEvent &SharedEvent::operator=(SharedEvent &&) noexcept = default;
+SharedEvent::SharedEvent(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
+SharedEvent::operator bool() const noexcept { return impl_ != nullptr; }
+void *SharedEvent::nativeHandle() const noexcept { return nullptr; }
+void SharedEvent::signal(uint64_t) const noexcept {}
+void SharedEvent::notify(uint64_t, std::function<void()> callback) const { callback(); }
+
+struct CommandTicket::State {};
+
+CommandTicket::CommandTicket() = default;
+CommandTicket::~CommandTicket() = default;
+CommandTicket::CommandTicket(CommandTicket &&) noexcept = default;
+CommandTicket &CommandTicket::operator=(CommandTicket &&) noexcept = default;
+CommandTicket::CommandTicket(std::shared_ptr<State> state) : state_(std::move(state)) {}
+bool CommandTicket::ready() const noexcept { return true; }
+CommandTiming CommandTicket::wait() { noBackend(); }
+
+struct MetalBackend::Impl {};
+
+MetalBackend::MetalBackend(std::string, double, double) { noBackend(); }
+MetalBackend::~MetalBackend() = default;
+void MetalBackend::setOperationGuard(std::function<void()>) { noBackend(); }
+void MetalBackend::setWaitInterrupt(std::function<bool()>) { noBackend(); }
+void MetalBackend::checkOperation() const { noBackend(); }
+void MetalBackend::stop() noexcept {}
+const DeviceCapabilities &MetalBackend::capabilities() const noexcept {
+  static const DeviceCapabilities none;
+  return none;
+}
+MetalBuffer MetalBackend::allocateBuffer(uint64_t, BufferStorage, std::string_view, BufferReach) { noBackend(); }
+MetalBuffer MetalBackend::reserveBuffer(uint64_t, BufferStorage, std::string_view, BufferReach) { noBackend(); }
+MetalBuffer MetalBackend::wrapSharedMemory(void *, uint64_t, std::shared_ptr<void>, std::string_view) { noBackend(); }
+MetalBuffer MetalBackend::view(const MetalBuffer &, uint64_t, uint64_t) const { noBackend(); }
+SharedEvent MetalBackend::newSharedEvent() { noBackend(); }
+void MetalBackend::releaseMemory(const MetalBuffer &) { noBackend(); }
+void MetalBackend::restoreMemory(const MetalBuffer &) { noBackend(); }
+void MetalBackend::setTableReach(const MetalBuffer &, std::span<const MetalBuffer>) { noBackend(); }
+CommandTiming MetalBackend::submit(const ComputeDispatch &) { noBackend(); }
+CommandTicket MetalBackend::submitCommandAsync(const Command &, CommandCompletion) { noBackend(); }
+CommandTicket MetalBackend::submitCommandAsync(std::span<const ComputeDispatch>, CommandCompletion) { noBackend(); }
+CommandTicket MetalBackend::submitCommandPartsAsync(const Command &, const std::function<Command()> &,
+                                                    CommandCompletion) { noBackend(); }
+void MetalBackend::preparePipelines(std::span<const ComputeDispatch>) { noBackend(); }
+void MetalBackend::beginServing() noexcept {}
+uint64_t MetalBackend::pipelinesCreatedWhileServing() const noexcept { return 0; }
+MetalMemoryStats MetalBackend::memoryStats() const noexcept { return {}; }
+MetalMemoryStats MetalBackend::refreshMemoryStats() const noexcept { return {}; }
+void MetalBackend::restartPeaks() noexcept {}
+bool MetalBackend::commandInFlight() const noexcept { return false; }
+bool MetalBackend::healthy() const noexcept { return false; }
+void MetalBackend::checkHealth() { noBackend(); }
+std::string MetalBackend::unhealthyReason() const { return "no compute backend on this platform"; }
+
+DeviceCapabilities probeDeviceCapabilities() { return {}; }
+
+} // namespace splash::metal
+
+#endif
