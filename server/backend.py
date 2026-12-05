@@ -312,11 +312,20 @@ class CallbackStreamer:
         if text:
             self.callback(text)
 
-    def _send_pending(self, length):
+    def _send_pending(self, length, stop=False):
         """Send the first `length` characters of the text held for the stop
-        sequences, each piece as a tag's or not as it came."""
+        sequences, each piece as a tag's or not as it came. At a stop
+        (`stop`), a tag the stop begins inside is not sent: the text ends
+        after the last whole tag before it, as no reader can take part of a
+        tag's token as a tag or as text."""
         while length > 0 and self.pending:
             text, tag = self.pending[0]
+            if len(text) > length and tag and stop:
+                text = text[: self._whole_tags(text, length)]
+                self.pending.clear()
+                self.pending_length = 0
+                self._send(text, tag)
+                return
             if len(text) > length:
                 self.pending[0] = (text[length:], tag)
                 text = text[:length]
@@ -325,6 +334,17 @@ class CallbackStreamer:
             self.pending_length -= len(text)
             self._send(text, tag)
             length -= len(text)
+
+    def _whole_tags(self, text, length):
+        """The length of the whole tags `text`, a run of tags, begins with
+        within its first `length` characters."""
+        at = 0
+        while at < length:
+            tag = next((tag for tag in self.visible.values() if text.startswith(tag, at)), None)
+            if tag is None or at + len(tag) > length:
+                break
+            at += len(tag)
+        return at
 
     def _emit(self, text, tag=False):
         if not text or self.stop_sequence is not None:
@@ -342,7 +362,7 @@ class CallbackStreamer:
         found = self.stops.search(text)
         if found is not None:
             self.stop_sequence, back = found
-            self._send_pending(self.pending_length - back)
+            self._send_pending(self.pending_length - back, stop=True)
             self.pending.clear()
             self.pending_length = 0
             self._flush()
