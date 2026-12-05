@@ -5,6 +5,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -79,6 +80,7 @@ class CompletionTests(unittest.TestCase):
         }
         self.env.pop("BASH_ENV", None)
         self.env.pop("ENV", None)
+        self.env.pop("SPLASH_DATA_DIR", None)
         self.addCleanup(self.assert_no_runtime)
 
     def assert_no_runtime(self):
@@ -146,10 +148,11 @@ class CompletionTests(unittest.TestCase):
             (path / "model.json").write_text("{}")
         return root, directory
 
-    def run_helper(self, directory, prefix=""):
+    def run_helper(self, directory, prefix="", cwd=None):
         result = subprocess.run(
             [str(directory / "models"), prefix],
             env=self.env,
+            cwd=cwd,
             capture_output=True,
             text=True,
             timeout=10,
@@ -236,6 +239,78 @@ class CompletionTests(unittest.TestCase):
                 self.assertEqual(self.run_helper(directory, "community/l"), [LOCAL[1]])
                 self.assertEqual(self.run_helper(directory, "community/*"), [])
                 self.assertEqual(self.run_helper(directory, "["), [])
+
+    def paths_data_directory(self, value, cwd):
+        """The data directory install/paths.py takes SPLASH_DATA_DIR `value`
+        for, run as the helper runs (this test's HOME, in `cwd`); None where
+        paths.py refuses it."""
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "from install.paths import data_directory; "
+                "print(data_directory(sys.argv[2]))",
+                str(REPO),
+                value,
+            ],
+            env=self.env,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+        )
+        return Path(result.stdout.strip()) if result.returncode == 0 else None
+
+    def test_model_helper_lists_the_models_of_the_data_directory(self):
+        # SPLASH_DATA_DIR as install/paths.py reads it, which the expected
+        # listings come from: ~ and ~USER expanded, and only an absolute path.
+        # A value paths.py refuses lists no model, neither one of the working
+        # directory's nor of a directory the shell's own tilde forms name.
+        data = self.root / "data"
+        working = self.root / "working"
+        for root in (data, self.home / "data", working / "data"):
+            model_root = root / "models/community/data-only"
+            model_root.mkdir(parents=True)
+            (model_root / "model.json").write_text("{}")
+        for literal in ("~nobody", "~0", "~-", "~+"):
+            model_root = working / literal / "data/models/community/data-only"
+            model_root.mkdir(parents=True)
+            (model_root / "model.json").write_text("{}")
+        for release in (False, True):
+            _, directory = self.layout(f"data-{release}", release=release)
+            installed = self.run_helper(directory, "community/")
+            for data_dir in (
+                str(data),
+                "~/data",
+                "~nobody/data",
+                "~0/data",
+                "~-/data",
+                "~+/data",
+                "data",
+                "",
+            ):
+                named = self.paths_data_directory(data_dir, working)
+                if not data_dir:
+                    listed = installed
+                elif named and (named / "models/community/data-only").is_dir():
+                    listed = ["community/data-only"]
+                else:
+                    listed = []
+                with self.subTest(release=release, data_dir=data_dir):
+                    self.env["SPLASH_DATA_DIR"] = data_dir
+                    try:
+                        self.assertEqual(
+                            self.run_helper(directory, "community/", cwd=working),
+                            listed,
+                        )
+                    finally:
+                        self.env.pop("SPLASH_DATA_DIR", None)
+        # The cases above cover what paths.py takes and what it refuses.
+        self.assertEqual(
+            self.paths_data_directory("~/data", working), self.home / "data"
+        )
+        self.assertIsNone(self.paths_data_directory("~0/data", working))
 
     def test_actual_bash_completion(self):
         _, directory = self.layout()
