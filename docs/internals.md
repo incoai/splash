@@ -130,7 +130,11 @@ until a link is gone, and a failure to free files after that is a warning.
 
 `hub.Repository.download` first removes the partial files
 (`<blob>.<random>.incomplete`) killed downloads left in the repository's blobs
-folder, of any blob, each under huggingface_hub's lock on its blob. Front ends
+folder, of any blob, each under huggingface_hub's lock on its blob, and
+`install/cached.py`, which the desktop app runs as it launches, removes them in
+every repository's: the app's Cancel and Quit kill a download, of a model that
+may never download again, whose finished files stay for its next download to
+go on from. Front ends
 such as the desktop app run `install/models.py --model ID prepare
 --json-progress`, with which each download also reports its progress as JSON
 lines on stdout, `{"event": "download", "repo": REPO, "done": BYTES, "total":
@@ -148,8 +152,8 @@ its own (`hub._interruptible`) and Ctrl+C or SIGTERM stops the installer
 within a fraction of a second: it unwinds its temporary files, its
 `splash-target-*` folder in `$TMPDIR` among them, and ends without waiting
 for those threads (a launcher that takes the stop passes it on as SIGTERM and
-kills an installer still running 2 s later), and the repository's next download removes the partial
-files they leave. A launcher run without writing bytecode (`-B` or
+kills an installer still running 2 s later), and the repository's next download, or the desktop app's
+next launch, removes the partial files they leave. A launcher run without writing bytecode (`-B` or
 `PYTHONDONTWRITEBYTECODE`) sets `PYTHONDONTWRITEBYTECODE=1` in its environment
 before `serve` starts anything, so the installer and the server write none
 either, nor do the server's PDF workers, which start with `-B` and no
