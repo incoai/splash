@@ -3,10 +3,11 @@
 #include "ops/Vision.hpp"
 #include "DFlashDraft.hpp"
 #include "ExpertChunkLayout.hpp"
+#include "GgufImage.hpp"
 #include "ModelDescriptor.hpp"
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
-#include "QwenVision.hpp"
+#include "VisionLoader.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/ExecutionPlans.hpp"
 
@@ -14,7 +15,9 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -30,7 +33,8 @@ class QwenStateStorage;
 class SsdReaders;
 class VisionLoader;
 
-using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights>;
+using TargetWeights =
+    std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights, Inkling2LoopWeights>;
 
 // How a model loads beside its descriptor: with streamedTableBytes, the rows
 // of a table the target's GGUF holds (model/ModelSizing.hpp) stream from its
@@ -42,13 +46,15 @@ using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWe
 // slots, the share the model's plan sets (model/ExpertStore.hpp,
 // ExpertStoreOptions, --expert-memory). Other models load as without them.
 // Streamed weights read on `readers`, the engine's one pool of SSD readers,
-// which KV reads share.
+// which KV reads share. The target's 16-bit projections load as `weights`
+// says (gguf::float16Planes, --weights).
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
   uint64_t expertMemoryBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
+  gguf::Float16Weights weights = gguf::Float16Weights::Published;
 };
 
 struct LoadedModel final {
@@ -57,7 +63,7 @@ struct LoadedModel final {
   std::shared_ptr<WeightImages> images;
   TargetWeights target;
   DFlashDraftWeights draft;
-  QwenVisionWeights vision;
+  VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
 
   [[nodiscard]] const std::string &name() const noexcept {
@@ -68,9 +74,10 @@ struct LoadedModel final {
     layout.format = format;
     return layout;
   }
-  [[nodiscard]] CompositeStateLayout stateLayout(ops::GdnStateFormat format) const noexcept {
+  [[nodiscard]] CompositeStateLayout stateLayout(ops::GdnStateFormat format, bool cachedCodes = true) const noexcept {
     auto layout = descriptor.stateLayout;
     layout.target.format = format;
+    layout.target.cachedCodes = cachedCodes;
     return layout;
   }
   [[nodiscard]] uint32_t maximumContextTokens() const noexcept {
@@ -102,22 +109,17 @@ struct LoadedModel final {
   }
 };
 
-// How a decode cycle chooses the rows of the draft's block the target
-// verifies for each lane (--verify-rows), never past the lane's retention
-// limit: the tokens its output budget leaves, at most the block's rows.
+// How a decode cycle chooses its rows (--verify-rows), never past a lane's
+// retention limit: the tokens its output budget leaves, at most a verify
+// block's rows.
 enum class VerifyRows : uint8_t {
-  // The verify budget's rows on a MoE target, every row on a dense one.
+  // The step costs': a step's rows by the costs the start measures
+  // (StepCosts::choose), every row of which a lane holds verified.
   Auto,
-  // Every row, so that a greedy or seeded request repeats its output.
+  // Every row of a draft's block a lane, so that a greedy or seeded request
+  // repeats its output.
   All,
 };
-
-// Whether the decode cycles of `model` verify the rows the verify budget
-// chooses (model::VerifyBudget, ops::DraftSelector::addVerifyRows) under
-// `rows`. Each row a MoE target verifies routes its own experts, which a
-// rejected row reads for nothing; a dense target reads its weights once for
-// all of a cycle's rows.
-[[nodiscard]] bool budgetsVerifyRows(const LoadedModel &model, VerifyRows rows) noexcept;
 
 // Model execution resources, which the engine assembles. What a request's
 // start allocates is admitted through the state storage.
@@ -135,7 +137,27 @@ struct RuntimeContext final {
   KvBlockCache *blockCache = nullptr;
   KvHistoryStream *historyStream = nullptr;
   VerifyRows verifyRows = VerifyRows::Auto;
+  // What a start keeps of the step costs its decode warmups measure on this
+  // Mac (Runtime::warmupDecodeBatch, StepCosts::text): the line a lane
+  // count's were remembered as, if any, which the runtime reads when it is
+  // made, remembering one and forgetting one; none where every start
+  // measures them.
+  std::function<std::optional<std::string>(uint32_t lanes)> recallStepCosts{};
+  std::function<void(uint32_t lanes, std::string_view line)> rememberStepCosts{};
+  std::function<void(uint32_t lanes)> forgetStepCosts{};
+  // The lanes its arenas hold, the most requests it runs at once, as its
+  // start chose them (QwenTargetGeometry::lanes).
+  uint32_t lanes = ExecutionLimits::defaultLanes;
 };
+
+// What the step costs a start's decode warmups measure follow
+// (RuntimeContext::recallStepCosts), a key to keep them under but for their
+// lane count: the Mac and its macOS, the build `buildId`, the models'
+// manifests, the KV and state formats, the activations, the expert store's
+// cap and floor, and the bytes of a streamed table's row cache.
+[[nodiscard]] std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPages,
+                                       const QwenStateStorage &stateStorage, const ops::ExecutionPlans &operators,
+                                       const metal::MetalBackend &backend, std::string_view buildId);
 
 // Validates only the interface between independently defined target and draft
 // architectures. Each architecture validates its own tensor and state layout.
@@ -153,8 +175,8 @@ void requireCompatibleModel(const LoadedModel &model);
                                                              const ModelDescriptor &descriptor);
 // The vision role written by `loader`; empty weights for a model without
 // vision (no loader).
-[[nodiscard]] QwenVisionWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
-                                                  const VisionLoader *loader);
+[[nodiscard]] VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
+                                                   const VisionLoader *loader);
 
 // Production loading is selected by the validated descriptor. There
 // is one shared engine and DFlash controller; only model execution differs.
@@ -163,6 +185,22 @@ loadModel(metal::MetalBackend &backend,
                  const std::filesystem::path &root,
                  const ModelDescriptor &descriptor,
                  const ModelLoadOptions &options = {});
+// The geometry of the target in `root` (qwenTargetGeometry) as its files'
+// headers give it, before any weight loads: the target's loader reads its
+// images reserved, of no memory and unwritten (WeightImages loaded while
+// released), so every projection has its formats and sizes as a load gives
+// them. Its routed experts read with their layers' images, which make no
+// store and stay far below the largest buffer, which a reservation is held
+// to too (Flash-Next Q2_0's largest, 743 MiB, of an M5 Max's 21 GiB); with
+// `streamedTableBytes`, its table streams through a row cache of that many
+// bytes on `readers`, as its whole image may exceed that buffer (Flash-Next's
+// 27,466 MiB). Its 16-bit projections plan as `weights` says.
+[[nodiscard]] QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend,
+                                                       const std::filesystem::path &root,
+                                                       const ModelDescriptor &descriptor,
+                                                       uint64_t streamedTableBytes,
+                                                       std::shared_ptr<SsdReaders> readers,
+                                                       gguf::Float16Weights weights);
 
 // The FFN layers of a target whose every layer's FFN is dense (denseFfn),
 // which the prefill FFN's Neural Engine split (ops::AneFfn) may take; none
@@ -189,12 +227,21 @@ struct StreamedParts final {
   [[nodiscard]] static StreamedParts loaded(const LoadedModel &model, bool kv = false) noexcept;
 };
 // The lane state and arenas of `model`'s geometry with `parts` streaming,
-// whatever streams of it as it loaded: one load plans them for every part
-// that may stream (engine::planStreamedMemory).
+// whatever streams of it as it loaded, of a runtime of `lanes` lanes
+// (QwenTargetGeometry::lanes).
 [[nodiscard]] ModelMemoryPlan
 plannedRuntimeMemory(const LoadedModel &model,
                      const ops::ExecutionPlans &operators,
-                     kv::Format kvFormat, ops::GdnStateFormat stateFormat, StreamedParts parts);
+                     kv::Format kvFormat, ops::GdnStateFormat stateFormat, StreamedParts parts,
+                     uint32_t lanes = ExecutionLimits::defaultLanes);
+// Those of a model of `descriptor` whose target's files give `target`
+// (plannedTargetGeometry) with `parts` streaming, before it loads: they plan
+// the stores of every part that may stream (engine::planStreamedMemory).
+[[nodiscard]] ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor,
+                                                   const QwenTargetGeometry &target,
+                                                   const ops::ExecutionPlans &operators, kv::Format kvFormat,
+                                                   ops::GdnStateFormat stateFormat, StreamedParts parts,
+                                                   uint32_t lanes = ExecutionLimits::defaultLanes);
 [[nodiscard]] std::unique_ptr<RuntimeModel>
 createRuntime(RuntimeContext context);
 

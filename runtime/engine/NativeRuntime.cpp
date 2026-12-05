@@ -114,6 +114,9 @@ bool NativeRuntime::flushRestorePoints() {
   if (!engineHealthy_)
     return false;
   try {
+    if (const uint32_t held = core_.restorePointsHeldByBudget())
+      logLine("Persistent cache: ", held, " restore points not written at the stop, as the write budget "
+              "(--max-cache-disk-writes) is spent; the next start takes back what reached the disk before.");
     return core_.flushRestorePoints();
   } catch (...) {
     executionFailed(std::current_exception());
@@ -198,8 +201,10 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
                         protocol::IssueCode::InvalidRequestId,
                         request.requestId, "request id is already active"});
   }
-  const uint64_t nowUnix = config_.unixMicros();
+  // The awake clock first: the deadline then never follows the server's,
+  // which reads its wall clock first (a cancel at it is a timeout).
   const double nowMonotonic = config_.monotonicMilliseconds();
+  const uint64_t nowUnix = config_.unixMicros();
   const uint64_t remaining =
       request.absoluteDeadlineUnixMicros > nowUnix
           ? std::min(request.absoluteDeadlineUnixMicros - nowUnix,
@@ -222,6 +227,7 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.priority = request.priority;
     engineRequest.prompt = std::move(request.promptTokens);
     engineRequest.generationPromptTokens = request.generationPromptTokens;
+    engineRequest.headTokens = request.headTokens;
     engineRequest.images = std::move(request.imageSpans);
     engineRequest.imagePixels = std::move(request.imagePixels);
     engineRequest.maxNewTokens = request.logicalMaxOutputTokens;
@@ -250,7 +256,7 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
 bool NativeRuntime::handleCancel(const protocol::CancelFrame &cancel) {
   // Cancel can arrive after the terminal event; it is then a no-op.
   if (telemetry_.contains(cancel.requestId))
-    core_.cancel(cancel.requestId);
+    core_.cancel(cancel.requestId, config_.monotonicMilliseconds());
   return true;
 }
 
@@ -277,7 +283,7 @@ bool NativeRuntime::handleMask(const protocol::MaskResponseFrame &mask) {
   // Erased before the engine reads the mask: unusable contents fail the
   // request there, and its failure event erases the same entry.
   pendingMasks_.erase(found);
-  core_.provideMask(mask.requestId, mask.maskWords);
+  core_.provideMask(mask.requestId, mask.maskWords, mask.forcedTokens);
   return true;
 }
 
@@ -333,10 +339,11 @@ bool NativeRuntime::handleIssue(protocol::ProtocolIssue issue) {
 
 void NativeRuntime::requestError(uint64_t requestId, std::string code,
                                  std::string message, bool retryable,
-                                 uint32_t retryAfterSeconds) {
+                                 uint32_t retryAfterSeconds,
+                                 CapacityShortfall capacity) {
   send(protocol::ErrorEvent{protocol::FailureClass::RequestError, requestId,
                             retryable, std::move(code), std::move(message),
-                            retryAfterSeconds});
+                            retryAfterSeconds, capacity});
 }
 
 void NativeRuntime::engineError(std::string code, std::string message) {
@@ -397,11 +404,12 @@ void NativeRuntime::batchCompleted(WorkKind kind, uint32_t width,
                                   wallMilliseconds, cycleMilliseconds);
 }
 
-void NativeRuntime::started(uint64_t requestId, uint32_t matchedTokens,
+void NativeRuntime::started(uint64_t requestId, const engine::StartFound &found,
                             uint32_t lane) {
   RequestTelemetry &telemetry = telemetry_.at(requestId);
   telemetry.startedMilliseconds = config_.monotonicMilliseconds();
-  send(protocol::StartEvent{requestId, lane, matchedTokens});
+  send(protocol::StartEvent{requestId, lane, found.matchedPromptTokens, found.prefixTokens,
+                            found.stateSource, found.lostState, found.reuseEnd, found.reuseEndTokens});
 }
 
 void NativeRuntime::promptProgress(uint64_t requestId,
@@ -443,7 +451,7 @@ void NativeRuntime::tokens(uint64_t requestId,
     parts[static_cast<size_t>(TtftPart::Rest)] = std::max(0.0, ttft - counted);
     metrics_.ttftParts(parts);
     logLine("TTFT of request ", requestId, ": ", ttft, " ms: own prefill ", parts[0], ", claim wait ", parts[1],
-            ", decode ", parts[2], ", other prefill ", parts[3], ", rest ", parts[4]);
+            ", decode ", parts[2], ", other prefill ", parts[3], ", unit wait ", parts[4], ", rest ", parts[5]);
   }
   uint32_t offset = telemetry.emittedTokens;
   telemetry.emittedTokens += static_cast<uint32_t>(values.size());
@@ -455,8 +463,8 @@ void NativeRuntime::tokens(uint64_t requestId,
       requestId, offset, std::vector<uint32_t>(values.begin(), values.end())});
 }
 
-void NativeRuntime::maskRequested(uint64_t requestId,
-                                  std::span<const uint32_t> simulationTokens) {
+void NativeRuntime::maskRequested(const ModelMaskRequest &request) {
+  const uint64_t requestId = request.requestId;
   if (pendingMasks_.contains(requestId)) {
     throw std::logic_error("request already has a pending token mask");
   }
@@ -465,15 +473,14 @@ void NativeRuntime::maskRequested(uint64_t requestId,
     maskRequestId = nextMaskRequestId_++;
   const uint32_t wordsPerToken =
       model::maskWordsPerToken(config_.engine.vocabularySize);
-  uint64_t maskRows = uint64_t(simulationTokens.size()) + 1;
+  uint64_t maskRows = uint64_t(request.simulationTokens.size()) + 1;
   uint64_t expectedWords = uint64_t(wordsPerToken) * maskRows;
   if (!expectedWords || expectedWords > limits_.maxMaskWords) {
     throw std::length_error("token mask dimensions exceed wire limits");
   }
   pendingMasks_.emplace(requestId, PendingMask{maskRequestId, expectedWords});
-  send(protocol::MaskRequestEvent{
-      requestId, maskRequestId, wordsPerToken,
-      std::vector<uint32_t>(simulationTokens.begin(), simulationTokens.end())});
+  send(protocol::MaskRequestEvent{requestId, maskRequestId, wordsPerToken, request.simulationTokens,
+                                  request.parents});
 }
 
 void NativeRuntime::completed(uint64_t requestId, EngineFinishReason reason, bool bounded,
@@ -498,12 +505,13 @@ void NativeRuntime::completed(uint64_t requestId, EngineFinishReason reason, boo
 }
 
 void NativeRuntime::failed(uint64_t requestId, LaneOutcome outcome,
-                           std::string message, uint32_t retryAfterSeconds) {
+                           std::string message, uint32_t retryAfterSeconds,
+                           CapacityShortfall capacity) {
   const LaneOutcomeWire wire = laneOutcomeWire(outcome);
   if (outcome == LaneOutcome::CapacityExhausted)
     metrics_.capacityFailed();
   requestError(requestId, std::string(wire.code), std::move(message),
-               wire.retryable, retryAfterSeconds);
+               wire.retryable, retryAfterSeconds, capacity);
   ended(requestId);
 }
 

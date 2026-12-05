@@ -14,10 +14,12 @@ constexpr uint32_t kMinimumPrefillRows = 64;
 // where more (the Neural Engine FFN split's least chunk): smaller cuts lose
 // prefill throughput (17% fewer rows a second on an M6 below 512 rows).
 constexpr uint32_t kFloorRows = 512;
-// A request yields to later arrivals of its priority at most this many
-// prefill commands in a row: the other lanes of a full batch, each finishing
-// one short prompt.
-constexpr uint32_t kMaximumOvertakes = model::ExecutionLimits::maximumBatchWidth - 1;
+// How long a request waits unserved behind a higher priority before it is
+// scheduled one priority up (promoteStarved). Each promotion buys one command
+// of the work above, the time it takes: a Normal and a Background request
+// starved beside steady Foreground traffic cost its decode 16% on the M6's
+// Flash-Next, whose commands in passes take seconds (engine-sim).
+constexpr double kStarvationMilliseconds = 10'000.0;
 
 // A command excludes at most the lanes of a full batch: a linear search.
 bool listed(std::span<const uint64_t> ids, uint64_t id) noexcept {
@@ -74,8 +76,34 @@ Scheduler::Scheduler(SchedulerConfig config, const model::PrefillWorkSource &wor
 void Scheduler::submit(RequestSpec request) {
   Request state;
   state.spec = std::move(request);
+  state.own = state.spec.priority;
   state.order = ++order_;
   requests_.emplace(state.spec.id, std::move(state));
+}
+
+void Scheduler::promoteStarved(double now) {
+  // A request starved for one span behind Foreground work is still below it
+  // at Normal: a Background one reaches Foreground after a second span. Work
+  // above that waits for its mask, as each constrained prompt's first token
+  // does, is in service; a tick that finds none adds nothing, erases nothing.
+  const double elapsed = now - starvationTick_.value_or(now);
+  starvationTick_ = now;
+  std::optional<RequestPriority> served;
+  for (const auto &[_, request] : requests_)
+    if ((request.phase == Phase::Prefill || request.phase == Phase::Decode || request.phase == Phase::WaitingMask) &&
+        (!served || request.spec.priority < *served))
+      served = request.spec.priority;
+  for (auto &[id, request] : requests_) {
+    if (terminal(request.phase) || (active_ && holds(active_->items, id)))
+      continue;
+    const bool below = served && *served < request.spec.priority;
+    request.starved = request.starved ? *request.starved + (below ? elapsed : 0.0) : 0.0;
+    if (*request.starved < kStarvationMilliseconds)
+      continue;
+    request.spec.priority = static_cast<RequestPriority>(static_cast<uint8_t>(request.spec.priority) - 1);
+    request.overtaken = 0;
+    request.starved = 0.0;
+  }
 }
 
 void Scheduler::resourcesReady(uint64_t id, uint32_t processed) {
@@ -333,8 +361,8 @@ std::optional<RequestPriority> Scheduler::highestRunnablePriority() const noexce
   return result;
 }
 
-bool Scheduler::yieldsTo(RequestPriority priority, const PlanInputs &in) const {
-  return in.passes && priority < get(in.passes->plan.items.front().requestId).spec.priority;
+bool Scheduler::yieldsTo(uint64_t id, const PlanInputs &in) const {
+  return in.passes && get(id).spec.priority < get(in.passes->plan.items.front().requestId).spec.priority;
 }
 
 bool Scheduler::abandonsPasses(const BatchPlan &plan, const PlanInputs &in) const {
@@ -347,7 +375,7 @@ std::optional<BatchPlan> Scheduler::next(const PlanInputs &in) const {
   auto decode = nextDecode(in.excluded);
   auto prefill = nextPrefill(in);
   if (!decode)
-    return prefill;
+    return prefill && waitsForDecoders(*prefill, in) ? std::nullopt : prefill;
   if (!prefill)
     return decode;
 
@@ -370,6 +398,42 @@ std::optional<BatchPlan> Scheduler::next(const PlanInputs &in) const {
                                                  : std::move(decode);
 }
 
+std::optional<double> Scheduler::waitsUntil(const PlanInputs &in) const {
+  if (active_ || nextDecode(in.excluded))
+    return std::nullopt;
+  const std::optional<BatchPlan> prefill = nextPrefill(in);
+  return prefill ? waitsForDecoders(*prefill, in) : std::nullopt;
+}
+
+std::optional<double> Scheduler::waitsForDecoders(const BatchPlan &prefill, const PlanInputs &in) const {
+  // A decoder whose memory is on its way back, its own copies after its
+  // conversion to Spill, is a decoder still: the decode share protects its
+  // gap as it does a ready one's. Run instead, the next unit put a second
+  // pass into its gap where the copies its release needed landed in 94 ms,
+  // 1,063 ms against the 838 ms of a pass and a decode command (engine-sim's
+  // Studio churn); waiting, 686 ms. Memory that lands during a unit waits
+  // for its end, so a wait as long as the last unit moves the decoder's next
+  // decode by a unit it would have waited out anyway, where a shorter wait
+  // the memory outlasts adds itself to the gap: with copies ten times slower,
+  // waits of the 235 ms the pass owed made the longest gap 1,780 ms, 1,543
+  // without them or with waits of the pass's 471. The wait ends at a time the
+  // last unit set as it ended (complete): it lasts once for that unit,
+  // whatever commits meanwhile, and nothing has to end it.
+  if (!(decodeDebtMilliseconds_ > 0.0) || !(in.now < waitEndMilliseconds_))
+    return std::nullopt;
+  const RequestPriority priority = get(prefill.items.front().requestId).spec.priority;
+  const bool owed = std::ranges::any_of(in.landing, [&](uint64_t id) {
+    const auto found = requests_.find(id);
+    return found != requests_.end() && found->second.phase == Phase::Decode &&
+           found->second.spec.priority <= priority && found->second.lastDecodeDispatch <= prefillDispatchOrder_;
+  });
+  return owed ? std::optional(waitEndMilliseconds_) : std::nullopt;
+}
+
+void Scheduler::waited(double milliseconds) noexcept {
+  decodeDebtMilliseconds_ = std::max(0.0, decodeDebtMilliseconds_ - std::max(0.0, milliseconds));
+}
+
 std::optional<BatchPlan> Scheduler::nextPrefill(const PlanInputs &in) const {
   std::optional<Planned> planned = planPrefill(readyLanes(in));
   // Its commit counts what planning it counted.
@@ -378,7 +442,7 @@ std::optional<BatchPlan> Scheduler::nextPrefill(const PlanInputs &in) const {
   // rows would take the model's prefill memory its rows' work is in, but one
   // of a higher priority. One of its priority waits for its end: abandoning
   // it would run its passes again for the rows it started.
-  if (!in.passes || (planned && yieldsTo(get(planned->plan.items.front().requestId).spec.priority, in)))
+  if (!in.passes || (planned && yieldsTo(planned->plan.items.front().requestId, in)))
     return planned ? std::optional(std::move(planned->plan)) : std::nullopt;
   for (const BatchItem &item : in.passes->plan.items)
     if (listed(in.excluded, item.requestId))
@@ -396,7 +460,7 @@ Scheduler::Lane Scheduler::lane(const Request &request, uint32_t processed, cons
   return {.request = &request,
           .processed = processed,
           .shape = shapeOf(request.spec.id, in),
-          .overdue = request.overtaken >= kMaximumOvertakes};
+          .overdue = request.overtaken >= overtakes()};
 }
 
 std::vector<model::PrefillLane> Scheduler::prefillLanes(std::span<const BatchItem> items,
@@ -525,7 +589,7 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   };
   std::vector<Lane> members{leader};
   for (auto view = ready.begin() + 1; view != ready.end(); ++view) {
-    if (view->request->spec.priority != tier || lanes.size() == model::ExecutionLimits::maximumBatchWidth)
+    if (view->request->spec.priority != tier || lanes.size() == config_.limits.lanes)
       break;
     // A lane that runs in passes joins only a command that does.
     if (groups(*view) && !group)
@@ -581,7 +645,7 @@ std::optional<BatchPlan> Scheduler::nextDecode(std::span<const uint64_t> exclude
         request->decodeStage != decodeStage)
       continue;
     plan.items.push_back({request->spec.id, 0, 0});
-    if (plan.width() == model::ExecutionLimits::maximumBatchWidth)
+    if (plan.width() == config_.limits.lanes)
       break;
   }
   return plan;
@@ -589,7 +653,7 @@ std::optional<BatchPlan> Scheduler::nextDecode(std::span<const uint64_t> exclude
 
 void Scheduler::commit(const BatchPlan &plan, const PlanInputs &in) {
   if (active_ || plan.empty() ||
-      plan.width() > model::ExecutionLimits::maximumBatchWidth) {
+      plan.width() > config_.limits.lanes) {
     throw std::logic_error("invalid scheduler commit");
   }
   const bool prefill = plan.kind == WorkKind::Prefill;
@@ -608,6 +672,8 @@ void Scheduler::commit(const BatchPlan &plan, const PlanInputs &in) {
                 : plan.pass || (plan.passes > 1 && !prefill))
     throw std::logic_error("batch no longer matches scheduler state");
   const RequestPriority priority = get(plan.items.front().requestId).spec.priority;
+  if (prefill)
+    prefillDispatchOrder_ = decodeDispatchOrder_;
   if (prefill && !plan.pass) {
     counters_.passCommands += plan.passes > 1;
     ++counters_.prefillBatches;
@@ -625,9 +691,8 @@ void Scheduler::commit(const BatchPlan &plan, const PlanInputs &in) {
     // A command, its passes one, serves its lanes, joiners too: each starts
     // its count again. It overtakes the other requests of its priority
     // submitted before a lane it serves, with a lane or waiting for one: one
-    // overtaken kMaximumOvertakes times in a row is overdue until a command
-    // serves it. Lanes the command is planned without are blocked, not
-    // passed over.
+    // overtaken overtakes() times in a row is overdue until a command serves
+    // it. Lanes the command is planned without are blocked, not passed over.
     uint64_t youngestServed = 0;
     for (const BatchItem &item : plan.items)
       youngestServed = std::max(youngestServed, get(item.requestId).order);
@@ -638,7 +703,7 @@ void Scheduler::commit(const BatchPlan &plan, const PlanInputs &in) {
         continue;
       if (holds(plan.items, id))
         request.overtaken = 0;
-      else if (request.order < youngestServed && request.overtaken < kMaximumOvertakes)
+      else if (request.order < youngestServed && request.overtaken < overtakes())
         ++request.overtaken;
     }
   } else if (!prefill) {
@@ -660,7 +725,7 @@ void Scheduler::commit(const BatchPlan &plan, const PlanInputs &in) {
 }
 
 void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> results,
-                         const model::CommandSample &sample) {
+                         const model::CommandSample &sample, double now) {
   if (!active_ || active_->kind != plan.kind ||
       active_->items.size() != plan.items.size() ||
       results.size() != plan.items.size()) {
@@ -750,6 +815,27 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
       decodeDebtMilliseconds_ += decodeShare_ * wallMilliseconds;
     }
   }
+  // The next unit waits for decoders whose memory lands (waitsForDecoders)
+  // until this one has ended for as long as it took, at most the decode gap
+  // target: a unit beside a decoder is sized to that, where the command that
+  // ended a decoder's own prompt ran whole (in ragged-scheduler's case 5,000
+  // ms for 2,048 rows, where the unit after it, cut to 512, takes 1,250). A
+  // unit that ran while the decoder was left out sets it too, though it owes
+  // nothing more: it is the unit in that decoder's gap. An untimed one leaves
+  // no wait.
+  if (prefill)
+    waitEndMilliseconds_ = now + (timed ? std::min(wallMilliseconds, config_.decodeGapMilliseconds) : 0.0);
+  // The command served its lanes. One that committed its rows or a decode
+  // step goes back to its own priority; one between its command's passes
+  // keeps the command's, which a prompt of a higher one would abandon.
+  for (const BatchItem &item : plan.items) {
+    Request &request = get(item.requestId);
+    request.starved = 0.0;
+    if ((!prefill || plan.pass + 1 == plan.passes) && request.spec.priority != request.own) {
+      request.spec.priority = request.own;
+      request.overtaken = 0;
+    }
+  }
   dropStaleDecodeDebt();
   excluded_.clear();
   active_.reset();
@@ -777,6 +863,8 @@ void Scheduler::dropStaleDecodeDebt() noexcept {
 }
 
 Phase Scheduler::phase(uint64_t id) const { return get(id).phase; }
+
+RequestPriority Scheduler::priority(uint64_t id) const { return get(id).spec.priority; }
 
 DecodeStage Scheduler::decodeStage(uint64_t id) const { return get(id).decodeStage; }
 

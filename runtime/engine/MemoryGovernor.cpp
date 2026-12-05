@@ -400,7 +400,7 @@ Need MemoryGovernor::need(ClaimId claim, const std::optional<Need> &inPlace) con
   return need;
 }
 
-std::array<uint32_t, 3> MemoryGovernor::heldPages(ClaimId claim) const {
+std::array<uint32_t, kv::kPageForms> MemoryGovernor::heldPages(ClaimId claim) const {
   const std::optional<HostMemory> host = sampleHost();
   const uint64_t headroom = hostHeadroomBytes(host, reservedBytes_ + unseenGrowthBytes(host));
   const uint64_t hostRoom =
@@ -439,8 +439,8 @@ bool MemoryGovernor::claimWaiting() const noexcept { return ledger_.claimWaiting
 // idle state buffers) first either way. A pass that freed nothing now or
 // later waits (Pending) while memory lands if its rights wait for writes,
 // else is Short: it found nothing to take.
-FreeResult MemoryGovernor::hostPass(uint64_t target) {
-  const ClaimSpec spec{.cls = ClaimClass::Host};
+FreeResult MemoryGovernor::hostPass(uint64_t target, bool takesReuse) {
+  const ClaimSpec spec{.cls = ClaimClass::Host, .takesReuse = takesReuse};
   const Need need{.bytes = target};
   const MemoryPressure pressure = hostRule_.level();
   const uint64_t found = ledger_.available(spec, need, 0, pressure);
@@ -500,11 +500,19 @@ bool MemoryGovernor::controlPass(double nowMilliseconds) {
       // One sized claim per settled second, resampled while critical
       // pressure lasts: the margin and what the host refused, in the one
       // order, the store down to its floor at most.
-      pass = hostPass(kHostMarginBytes + refused);
+      pass = hostPass(kHostMarginBytes + refused, refused != 0);
       nextHostPassMilliseconds_ = nowMilliseconds + kHostSettleMilliseconds;
     } else if (const uint64_t deficit = hostRule_.deficitBytes(refused, ledger_.returning().landingBytes)) {
-      pass = hostPass(std::min(kHostMarginBytes, deficit));
+      pass = hostPass(std::min(kHostMarginBytes, deficit), refused != 0);
     }
+  }
+  // A released engine keeps nothing for a next turn, which waits for its weights longer than an SSD cache restore
+  // (8.5 s for Qwen3.8-27B at Q8_0): it owes the host the whole cache, certain reuse too, and the pass reruns as
+  // soon as what lands changes, not a settled second later, so the drain goes at the writes' pace.
+  if (const uint64_t landing = ledger_.returning().landingBytes;
+      !pass && released_ && (nowMilliseconds >= nextHostPassMilliseconds_ || landing != releasedLanding_)) {
+    pass = hostPass(std::numeric_limits<uint64_t>::max(), true);
+    releasedLanding_ = ledger_.returning().landingBytes;
   }
   // After the host's claim: growth goes only where the host admits it, so
   // it never competes with what the host takes.
