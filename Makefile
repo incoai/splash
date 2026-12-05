@@ -493,7 +493,7 @@ $(ENGINE_LIBRARY): $(ENGINE_OBJECTS)
 # glslc is installed; the check names the module it dispatches.
 ifeq ($(SYSTEM_NAME),Linux)
 ifneq ($(shell command -v glslc 2>/dev/null),)
-SMOKE_SPV := $(ENGINE_BUILD)/smoke.spv $(ENGINE_BUILD)/dense_linear.spv $(ENGINE_BUILD)/rms_norm.spv $(ENGINE_BUILD)/dense_linear_tiled.spv $(ENGINE_BUILD)/silu_gate.spv $(ENGINE_BUILD)/rope_tables.spv $(ENGINE_BUILD)/dense_attention.spv
+SMOKE_SPV := $(ENGINE_BUILD)/smoke.spv $(ENGINE_BUILD)/dense_linear.spv $(ENGINE_BUILD)/rms_norm.spv $(ENGINE_BUILD)/dense_linear_tiled.spv $(ENGINE_BUILD)/silu_gate.spv $(ENGINE_BUILD)/rope_tables.spv $(ENGINE_BUILD)/dense_attention.spv $(ENGINE_BUILD)/gguf_linear.spv
 $(ENGINE_BUILD)/%.spv: runtime/metal/kernels/%.comp
 	@mkdir -p $(dir $@)
 	glslc -o $@ $<
@@ -508,9 +508,15 @@ $(ENGINE_BUILD)/block/%.entry.spv: runtime/metal/kernels/%.comp
 	spirv-dis $(ENGINE_BUILD)/block/$*.raw.spv | sed 's/%main/%$*/g; s/"main"/"$*"/g' | spirv-as --target-env spv1.3 -o $@ -
 $(ENGINE_BUILD)/block.spv: $(BLOCK_PARTS)
 	spirv-link --target-env vulkan1.1 $(BLOCK_PARTS) -o $@
-.PHONY: smoke block
+# The two-entry MoE module (expert pass + partial reduce), same link path.
+MOE_KERNELS := moe_gguf moe_reduce
+MOE_PARTS := $(foreach k,$(MOE_KERNELS),$(ENGINE_BUILD)/block/$(k).entry.spv)
+$(ENGINE_BUILD)/moe.spv: $(MOE_PARTS)
+	spirv-link --target-env vulkan1.1 $(MOE_PARTS) -o $@
+.PHONY: smoke block moe
 smoke: $(SMOKE_SPV)
 block: $(ENGINE_BUILD)/block.spv
+moe: $(ENGINE_BUILD)/moe.spv
 endif
 endif
 

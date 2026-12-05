@@ -207,6 +207,9 @@ void printUsage(std::string_view executable) {
 #if !defined(__APPLE__)
   writeStderrLine("       " + command + " vulkan-check SPIRV_MODULE");
   writeStderrLine("       " + command + " vulkan-matmul SPIRV_MODULE [ROWS K OUTPUTS] [tiled]");
+  writeStderrLine("       " + command + " vulkan-gguf SPIRV_MODULE [ROWS K OUTPUTS]");
+  writeStderrLine("       " + command +
+                  " vulkan-moe SPIRV_MODULE [ROWS TOP_K HIDDEN INTER EXPERTS]");
   writeStderrLine("       " + command + " vulkan-rms SPIRV_MODULE [ROWS WIDTH]");
   writeStderrLine("       " + command + " vulkan-silu SPIRV_MODULE [COUNT]");
   writeStderrLine("       " + command + " vulkan-rope SPIRV_MODULE [TARGET DRAFT]");
@@ -645,6 +648,314 @@ int checkVulkanMatmul(int argc, char **argv) {
     throw metal::MetalBackendError("vulkan-matmul worst error " + std::to_string(worst));
   std::printf("vulkan-matmul: %ux%ux%u verified (%.2f GFLOP/s, %.3f ms on %s)\n", rows, inputSize,
               outputSize, 2.0 * rows * outputSize * inputSize / timing.wallSeconds / 1e9,
+              timing.wallSeconds * 1000.0, backend.capabilities().deviceName.c_str());
+  return 0;
+}
+
+// The af4g64 GGUF linear's Linux check (kernels/gguf_linear.comp, the
+// column tile of linear_gguf_column.metal): Splash's tiled planes
+// (metal/abi/QuantFormat.h) against the host's fp32 dequant reference in
+// the kernel's pair order.
+int checkVulkanGguf(int argc, char **argv) {
+  if (argc < 3 || argc > 6)
+    throw engine::UsageError("vulkan-gguf takes the SPIR-V module and optional ROWS K OUTPUTS");
+  const uint32_t rows = argc > 3 ? std::stoul(argv[3]) : 2;
+  const uint32_t inputSize = argc > 4 ? std::stoul(argv[4]) : 2048;
+  const uint32_t outputSize = argc > 5 ? std::stoul(argv[5]) : 512;
+  constexpr uint32_t T = 64; // QUANT_TILE_ROWS
+  if (!rows || !outputSize || !inputSize || inputSize % 64 || outputSize % T)
+    throw engine::UsageError("vulkan-gguf takes K a multiple of 64 and outputs of 64");
+  const uint32_t groups = inputSize / 32, units = groups / 2;
+  // Deterministic codes and bf16 meta: scale, bias in bf16's exact range.
+  const auto metaOf = [](uint32_t n, uint32_t unit) {
+    const float scale = float(int(n * 3 + unit * 7) % 33 - 16) / 128.0f + 0.5f;
+    const float bias = float(int(n * 11 + unit * 5) % 41 - 20) / 64.0f;
+    const auto half = [](float f) {
+      uint32_t b;
+      std::memcpy(&b, &f, 4);
+      return (b + 0x8000u) >> 16;
+    };
+    return half(scale) | (half(bias) << 16);
+  };
+  const auto codeOf = [](uint32_t n, uint32_t g, uint32_t slot) {
+    return (n * 13 + g * 29 + slot * 7) & 0xfu;
+  };
+  // plane0 [N/T][G][T][4 words]: word c's pair p holds element e0 at bits
+  // 4p, e1 = e0 + 1 at bits 16 + 4p (the Q4_K nibble order).
+  std::vector<uint32_t> plane0(size_t(outputSize / T) * groups * T * 4, 0);
+  std::vector<uint32_t> meta(size_t(outputSize / T) * units * T, 0);
+  for (uint32_t n = 0; n < outputSize; ++n) {
+    const uint32_t tile = n / T, row = n % T;
+    for (uint32_t u = 0; u < units; ++u)
+      meta[(size_t(tile) * units + u) * T + row] = metaOf(n, u);
+    for (uint32_t g = 0; g < groups; ++g) {
+      for (uint32_t c = 0; c < 4; ++c) {
+        uint32_t word = 0;
+        for (uint32_t p = 0; p < 4; ++p) {
+          word |= codeOf(n, g, 8 * c + 2 * p) << (4 * p);
+          word |= codeOf(n, g, 8 * c + 2 * p + 1) << (16 + 4 * p);
+        }
+        plane0[(size_t(tile) * groups + g) * T * 4 + row * 4 + c] = word;
+      }
+    }
+  }
+  const auto value = [](uint32_t i) { return float(int(i * 7) % 97 - 48) / 64.0f; };
+  std::vector<uint32_t> input(size_t(rows) * inputSize / 2);
+  for (uint32_t i = 0; i + 1 < rows * inputSize; i += 2)
+    input[i / 2] = bf16Pair(value(i), value(i + 1));
+  const auto halfOf = [](uint32_t word, uint32_t element) {
+    const uint32_t bits = (word >> ((element & 1) * 16) & 0xffffu) << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+  };
+  const auto bf16f = [](uint32_t bits) {
+    float f;
+    const uint32_t b = bits << 16;
+    std::memcpy(&f, &b, 4);
+    return f;
+  };
+  // The kernel's accumulation order: per group, chunks c then pairs p.
+  std::vector<float> reference(size_t(rows) * outputSize);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t n = 0; n < outputSize; ++n) {
+      const uint32_t tile = n / T, row = n % T;
+      float sum = 0;
+      for (uint32_t g = 0; g < groups; ++g) {
+        const uint32_t mu = meta[(size_t(tile) * units + g / 2) * T + row];
+        const float s = bf16f(mu & 0xffffu), z = bf16f(mu >> 16);
+        for (uint32_t c = 0; c < 4; ++c) {
+          const uint32_t w = plane0[(size_t(tile) * groups + g) * T * 4 + row * 4 + c];
+          for (uint32_t p = 0; p < 4; ++p) {
+            const uint32_t e0 = 16 * (p >> 1) + 4 * c + 2 * (p & 1);
+            const uint32_t xw = input[(size_t(r) * inputSize + g * 32 + e0) / 2];
+            sum += (float((w >> (4 * p)) & 0xfu) * s + z) * halfOf(xw, 0);
+            sum += (float((w >> (16 + 4 * p)) & 0xfu) * s + z) * halfOf(xw, 1);
+          }
+        }
+      }
+      reference[size_t(r) * outputSize + n] = sum;
+    }
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 30.0);
+  const auto buffer = [&](const std::vector<uint32_t> &data, const char *label) {
+    metal::MetalBuffer b =
+        backend.allocateBuffer(data.size() * sizeof(uint32_t), metal::BufferStorage::Shared, label);
+    std::memcpy(b.contents(), data.data(), data.size() * sizeof(uint32_t));
+    return b;
+  };
+  metal::MetalBuffer in = buffer(input, "vulkan-gguf"), p0 = buffer(plane0, "vulkan-gguf"),
+                       mt = buffer(meta, "vulkan-gguf");
+  metal::MetalBuffer out = backend.allocateBuffer(
+      size_t(rows) * outputSize / 2 * sizeof(uint32_t), metal::BufferStorage::Shared, "vulkan-gguf");
+  const uint32_t params[] = {rows, outputSize, inputSize, 26 /* GGUF_FMT_AF4G64 */};
+  metal::ComputeDispatch dispatch;
+  dispatch.pipelineName = "main";
+  dispatch.buffers = {{.index = 0, .buffer = in},
+                      {.index = 1, .buffer = p0},
+                      {.index = 2, .buffer = mt},
+                      {.index = 3, .buffer = out}};
+  dispatch.bytes = {{.index = 4, .data = params, .sizeBytes = sizeof(params)}};
+  const uint32_t words = rows * outputSize / 2;
+  dispatch.threadgroups = metal::DispatchSize{(words + 255) / 256, 1, 1};
+  dispatch.threadsPerThreadgroup = metal::DispatchSize{256, 1, 1};
+  const metal::CommandTiming timing = backend.submit(dispatch);
+  const auto *values = static_cast<const uint32_t *>(out.contents());
+  double worst = 0, scale = 0;
+  for (uint32_t i = 0; i < rows * outputSize; ++i) {
+    scale = std::max(scale, double(std::fabs(reference[i])));
+    worst = std::max(worst, double(std::fabs(halfOf(values[i / 2], i) - reference[i])));
+  }
+  if (worst > 0.01 * scale + 0.005)
+    throw metal::MetalBackendError("vulkan-gguf worst error " + std::to_string(worst));
+  std::printf("vulkan-gguf: %ux%ux%u af4g64 verified (%.2f GFLOP/s, %.3f ms on %s)\n", rows,
+              inputSize, outputSize, 2.0 * rows * outputSize * inputSize / timing.wallSeconds / 1e9,
+              timing.wallSeconds * 1000.0, backend.capabilities().deviceName.c_str());
+  return 0;
+}
+
+// The af4g64 MoE expert path's Linux check (kernels/moe_gguf.comp +
+// moe_reduce.comp in the linked moe.spv, moe_gguf.metal's expert passes):
+// rows of bf16 input through routed gate/up (silu-gated) and down expert
+// projections against the host's fp32 dequant reference.
+int checkVulkanMoe(int argc, char **argv) {
+  if (argc < 3 || argc > 8)
+    throw engine::UsageError(
+        "vulkan-moe takes the linked SPIR-V module and optional ROWS TOP_K HIDDEN INTER EXPERTS");
+  const uint32_t rows = argc > 3 ? std::stoul(argv[3]) : 2;
+  const uint32_t topK = argc > 4 ? std::stoul(argv[4]) : 3;
+  const uint32_t hidden = argc > 5 ? std::stoul(argv[5]) : 128;
+  const uint32_t inter = argc > 6 ? std::stoul(argv[6]) : 128;
+  const uint32_t experts = argc > 7 ? std::stoul(argv[7]) : 8;
+  constexpr uint32_t T = 64; // QUANT_TILE_ROWS
+  if (!rows || !topK || topK > experts || hidden % T || inter % T)
+    throw engine::UsageError("vulkan-moe takes hidden, inter multiples of 64 and top_k <= experts");
+  if (inter > 4096) throw engine::UsageError("vulkan-moe inter fits the kernel's stage of 4096");
+  const auto halfBits = [](float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    return (b + 0x8000u) >> 16;
+  };
+  const auto bf16f = [](uint32_t bits) {
+    float f;
+    const uint32_t b = bits << 16;
+    std::memcpy(&f, &b, 4);
+    return f;
+  };
+  const auto halfOf = [](uint32_t word, uint32_t element) {
+    const uint32_t bits = (word >> ((element & 1) * 16) & 0xffffu) << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+  };
+  // One expert's af4g64 planes of a [columns, k] tensor: plane0
+  // [cols/T][k/32][T][16B], meta [cols/T][k/64][T][4B] — stacked over
+  // experts, so expert e's bases are e * the plane's word counts.
+  struct Af4Planes {
+    std::vector<uint32_t> p0, meta;
+    uint32_t columns, k;
+  };
+  const auto buildPlanes = [&](uint32_t columns, uint32_t k, uint32_t salt) {
+    Af4Planes planes;
+    planes.columns = columns;
+    planes.k = k;
+    const uint32_t groups = k / 32, units = groups / 2;
+    planes.p0.assign(size_t(experts) * (columns / T) * groups * T * 4, 0);
+    planes.meta.assign(size_t(experts) * (columns / T) * units * T, 0);
+    for (uint32_t e = 0; e < experts; ++e)
+      for (uint32_t n = 0; n < columns; ++n) {
+        const uint32_t tile = n / T, row = n % T;
+        for (uint32_t u = 0; u < units; ++u) {
+          const float s = float(int(e * 17 + n * 3 + u * 7 + salt) % 33 - 16) / 128.0f + 0.5f;
+          const float z = float(int(e * 5 + n * 11 + u * 13 + salt) % 41 - 20) / 64.0f;
+          planes.meta[(size_t(e) * (columns / T) + tile) * units * T + u * T + row] =
+              halfBits(s) | (halfBits(z) << 16);
+        }
+        for (uint32_t g = 0; g < groups; ++g)
+          for (uint32_t c = 0; c < 4; ++c) {
+            uint32_t word = 0;
+            for (uint32_t p = 0; p < 4; ++p) {
+              word |= ((e * 31 + n * 13 + g * 29 + (8 * c + 2 * p) * 7 + salt) & 0xfu) << (4 * p);
+              word |= ((e * 31 + n * 13 + g * 29 + (8 * c + 2 * p + 1) * 7 + salt) & 0xfu)
+                      << (16 + 4 * p);
+            }
+            planes.p0[(size_t(e) * (columns / T) + tile) * groups * T * 4 + g * T * 4 + row * 4 +
+                      c] = word;
+          }
+      }
+    return planes;
+  };
+  // A column dot of an expert's af4g64 tensor over fp32 x values, in the
+  // kernel's pair order (g, c, p).
+  const auto columnDot = [&](const Af4Planes &planes, uint32_t e, uint32_t n,
+                             const float *x) {
+    const uint32_t groups = planes.k / 32, units = groups / 2;
+    const uint32_t tile = n / T, row = n % T;
+    const size_t p0Base =
+        (size_t(e) * (planes.columns / T) + tile) * groups * T * 4 + row * 4;
+    const size_t mtBase = (size_t(e) * (planes.columns / T) + tile) * units * T + row;
+    float sum = 0;
+    for (uint32_t g = 0; g < groups; ++g) {
+      const uint32_t mu = planes.meta[mtBase + (g / 2) * T];
+      const float s = bf16f(mu & 0xffffu), z = bf16f(mu >> 16);
+      for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t w = planes.p0[p0Base + g * T * 4 + c];
+        for (uint32_t p = 0; p < 4; ++p) {
+          const uint32_t e0 = 16 * (p >> 1) + 4 * c + 2 * (p & 1);
+          sum += (float((w >> (4 * p)) & 0xfu) * s + z) * x[g * 32 + e0];
+          sum += (float((w >> (16 + 4 * p)) & 0xfu) * s + z) * x[g * 32 + e0 + 1];
+        }
+      }
+    }
+    return sum;
+  };
+  const Af4Planes gatePlanes = buildPlanes(inter, hidden, 0),
+                  upPlanes = buildPlanes(inter, hidden, 3),
+                  downPlanes = buildPlanes(hidden, inter, 7);
+  const auto value = [](uint32_t i) { return float(int(i * 7) % 97 - 48) / 64.0f; };
+  std::vector<uint32_t> input(size_t(rows) * hidden / 2);
+  for (uint32_t i = 0; i + 1 < rows * hidden; i += 2)
+    input[i / 2] = bf16Pair(value(i), value(i + 1));
+  // Deterministic routes: row r's slot s expert (r*2 + s*3) % experts, and
+  // its scale; a real router would softmax, the dispatch does not care.
+  std::vector<uint32_t> routes(rows * topK);
+  std::vector<float> scales(rows * topK);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t s = 0; s < topK; ++s) {
+      routes[r * topK + s] = (r * 2 + s * 3) % experts;
+      scales[r * topK + s] = 0.5f + float(int(r + s) % 4) / 8.0f;
+    }
+  const auto silu = [](float x) { return x / (1.0f + exp2f(-x * 1.4426950408889634f)); };
+  // The host reference: partials then the slot-order reduce, as the device.
+  std::vector<float> x(rows * hidden), reference(rows * hidden, 0);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t k = 0; k < hidden; ++k)
+      x[size_t(r) * hidden + k] = halfOf(input[(size_t(r) * hidden + k) / 2], k);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t s = 0; s < topK; ++s) {
+      const uint32_t e = routes[r * topK + s];
+      std::vector<float> stage(inter);
+      for (uint32_t i = 0; i < inter; ++i)
+        stage[i] = silu(columnDot(gatePlanes, e, i, x.data() + size_t(r) * hidden)) *
+                   columnDot(upPlanes, e, i, x.data() + size_t(r) * hidden);
+      for (uint32_t d = 0; d < hidden; ++d)
+        reference[size_t(r) * hidden + d] +=
+            scales[r * topK + s] * columnDot(downPlanes, e, d, stage.data());
+    }
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 30.0);
+  const auto buffer = [&](const void *data, size_t bytes, const char *label) {
+    metal::MetalBuffer b = backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
+    std::memcpy(b.contents(), data, bytes);
+    return b;
+  };
+  metal::MetalBuffer in = buffer(input.data(), input.size() * 4, "vulkan-moe"),
+                       rt = buffer(routes.data(), routes.size() * 4, "vulkan-moe"),
+                       sc = buffer(scales.data(), scales.size() * 4, "vulkan-moe"),
+                       gp = buffer(gatePlanes.p0.data(), gatePlanes.p0.size() * 4, "vulkan-moe"),
+                       gm = buffer(gatePlanes.meta.data(), gatePlanes.meta.size() * 4, "vulkan-moe"),
+                       ub = buffer(upPlanes.p0.data(), upPlanes.p0.size() * 4, "vulkan-moe"),
+                       um = buffer(upPlanes.meta.data(), upPlanes.meta.size() * 4, "vulkan-moe"),
+                       dp = buffer(downPlanes.p0.data(), downPlanes.p0.size() * 4, "vulkan-moe"),
+                       dm = buffer(downPlanes.meta.data(), downPlanes.meta.size() * 4, "vulkan-moe");
+  metal::MetalBuffer partials = backend.allocateBuffer(
+      size_t(rows) * topK * hidden * 4, metal::BufferStorage::Shared, "vulkan-moe");
+  metal::MetalBuffer out = backend.allocateBuffer(
+      size_t(rows) * hidden / 2 * 4, metal::BufferStorage::Shared, "vulkan-moe");
+  const uint32_t params[] = {rows, topK, hidden, inter};
+  metal::ComputeDispatch pass;
+  pass.pipelineName = "moe_gguf";
+  pass.buffers = {{.index = 0, .buffer = in},    {.index = 1, .buffer = rt},
+                  {.index = 2, .buffer = sc},    {.index = 3, .buffer = gp},
+                  {.index = 4, .buffer = gm},    {.index = 5, .buffer = ub},
+                  {.index = 6, .buffer = um},    {.index = 7, .buffer = dp},
+                  {.index = 8, .buffer = dm},    {.index = 9, .buffer = partials}};
+  pass.bytes = {{.index = 10, .data = params, .sizeBytes = sizeof(params)}};
+  pass.threadgroups = metal::DispatchSize{rows, topK, 1};
+  pass.threadsPerThreadgroup = metal::DispatchSize{256, 1, 1};
+  const uint32_t reduceParams[] = {rows, topK, hidden, 0};
+  metal::ComputeDispatch reduce;
+  reduce.pipelineName = "moe_reduce";
+  reduce.buffers = {{.index = 0, .buffer = partials}, {.index = 1, .buffer = out}};
+  reduce.bytes = {{.index = 2, .data = reduceParams, .sizeBytes = sizeof(reduceParams)}};
+  const uint32_t words = rows * hidden / 2;
+  reduce.threadgroups = metal::DispatchSize{(words + 255) / 256, 1, 1};
+  reduce.threadsPerThreadgroup = metal::DispatchSize{256, 1, 1};
+  const metal::ComputeDispatch dispatches[] = {pass, reduce};
+  metal::CommandTicket ticket =
+      backend.submitCommandAsync(metal::Command{std::span<const metal::ComputeDispatch>(dispatches),
+                                                std::span<const metal::EventStep>()});
+  const metal::CommandTiming timing = ticket.wait();
+  const auto *values = static_cast<const uint32_t *>(out.contents());
+  double worst = 0, scaleMax = 0;
+  for (uint32_t i = 0; i < rows * hidden; ++i) {
+    scaleMax = std::max(scaleMax, double(std::fabs(reference[i])));
+    worst = std::max(worst, double(std::fabs(halfOf(values[i / 2], i) - reference[i])));
+  }
+  if (worst > 0.02 * scaleMax + 0.01)
+    throw metal::MetalBackendError("vulkan-moe worst error " + std::to_string(worst));
+  const double flops = rows * topK * (2.0 * hidden * inter * 2 + 2.0 * inter * hidden);
+  std::printf("vulkan-moe: %u rows x %u of %u experts %ux%u af4g64 verified (%.2f GFLOP/s, "
+              "%.3f ms on %s)\n",
+              rows, topK, experts, hidden, inter, flops / timing.wallSeconds / 1e9,
               timing.wallSeconds * 1000.0, backend.capabilities().deviceName.c_str());
   return 0;
 }
@@ -1277,6 +1588,10 @@ int main(int argc, char **argv) {
         return splash::checkVulkan(argc, argv);
       if (command == "vulkan-matmul")
         return splash::checkVulkanMatmul(argc, argv);
+      if (command == "vulkan-gguf")
+        return splash::checkVulkanGguf(argc, argv);
+      if (command == "vulkan-moe")
+        return splash::checkVulkanMoe(argc, argv);
       if (command == "vulkan-rms")
         return splash::checkVulkanRms(argc, argv);
       if (command == "vulkan-silu")
