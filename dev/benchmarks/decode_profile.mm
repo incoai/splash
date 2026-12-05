@@ -5,6 +5,10 @@
 //                  [--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--attribute on|off]
 //                  [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] [--chat-tokens FILE]
 //                  [--warmups on|off] [--warmup-widths N] [--serving-check on|off]
+//                  [--draft-dump FILE --prompt-file TOKENS --width 1..4]
+//                  [--presence-penalty P] [--restore-prefix N | --materialize-prefix N] [--capture-hidden yes|no] [--verify-budget all|auto] [--budget-learning live|frozen]
+// --draft-dump captures only ordinary greedy cycles, without profiling replay.
+// TOKENS is a nonempty file of little-endian uint32 ids, already chat formatted.
 //   decode-profile METALLIB MODEL_ROOT --images HxW[,HxW...] [--cycles K]
 //
 // Drives the real model runtime with Metal dispatch profiling enabled, so
@@ -62,6 +66,7 @@
 // x width in patches), fused and then attributed.
 
 #include "engine/Types.hpp"
+#include "engine/Json.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
 #include "ops/PageStorage.hpp"
@@ -77,6 +82,7 @@
 #include "model/WeightImages.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "model/QwenState.hpp"
+#include "model/WeightStore.hpp"
 #include "tools/LoadOptions.hpp"
 
 #import <Foundation/Foundation.h>
@@ -85,11 +91,16 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <span>
@@ -576,13 +587,15 @@ struct Answer final {
 };
 
 void prefill(model::Runtime &executor, Lane &lane,
-             std::span<const uint32_t> prompt, const Answer &answer) {
+             std::span<const uint32_t> prompt, const Answer &answer,
+             float presencePenalty = 0.0F, uint32_t restorePrefix = 0, uint32_t materializePrefix = 0) {
   EngineRequest request;
   request.id = lane.id;
   request.prompt.assign(prompt.begin(), prompt.end());
   request.maxNewTokens = answer.tokens;
   lane.budget = answer.tokens;
   request.sampling = answer.sampling;
+  if (presencePenalty != 0.0F) request.sampling.presencePenalty = presencePenalty;
   request.thinkingBudget = answer.thinking;
   lane.answered = 0;
   lane.answerCycles = 0;
@@ -595,11 +608,15 @@ void prefill(model::Runtime &executor, Lane &lane,
     lane.firstChanged = 0;
   }
   executor.beginColdRequest(request.modelView(), lane.stateLane);
+  const uint32_t boundary = restorePrefix ? restorePrefix : materializePrefix;
+  if (boundary) {
+    const std::array<uint32_t, 1> boundaries{boundary};
+    executor.setDraftContextPlan(lane.id, planDraftContext(0, prompt.size(), boundaries));
+  }
   uint32_t offset = 0;
   while (offset < prompt.size()) {
-    const uint32_t count = std::min<uint32_t>(
-        model::ExecutionLimits::prefillTokenBudget,
-        static_cast<uint32_t>(prompt.size()) - offset);
+    const uint32_t end = boundary && offset < boundary ? boundary : static_cast<uint32_t>(prompt.size());
+    const uint32_t count = std::min<uint32_t>(model::ExecutionLimits::prefillTokenBudget, end - offset);
     BatchPlan plan{.kind = WorkKind::Prefill,
                    .items = {{lane.id, count, offset}},
                    .decodeStage = DecodeStage::Regular};
@@ -617,6 +634,17 @@ void prefill(model::Runtime &executor, Lane &lane,
     if (!results[0].failure.empty())
       throw std::runtime_error(results[0].failure);
     offset += count;
+    if (restorePrefix && offset == restorePrefix) {
+      auto snapshot = executor.snapshot(lane.id);
+      if (!snapshot) throw std::runtime_error("could not allocate context snapshot");
+      executor.end(lane.id);
+      // Move to another state lane to exercise ownership and ring rebuilding.
+      const uint32_t movedLane = (lane.stateLane + 1) % 4;
+      executor.beginColdRequest(request.modelView(), movedLane);
+      if (executor.beginRestore(lane.id, restorePrefix, snapshot, true, {}))
+        throw std::logic_error("resident snapshot unexpectedly requires disk I/O");
+      executor.setDraftContextPlan(lane.id, planDraftContext(restorePrefix, prompt.size(), {}));
+    }
   }
   lane.position = prompt.size();
 }
@@ -628,6 +656,99 @@ struct CycleTiming final {
   uint64_t tokens = 0;
 };
 
+std::vector<uint32_t> readPrompt(const std::string &name) {
+  std::ifstream file(name, std::ios::binary);
+  if (!file) throw std::runtime_error("cannot open " + name);
+  const std::vector<char> bytes{std::istreambuf_iterator<char>(file), {}};
+  if (file.bad() || bytes.empty() || bytes.size() % sizeof(uint32_t) ||
+      bytes.size() / sizeof(uint32_t) > std::numeric_limits<uint32_t>::max())
+    throw std::invalid_argument("--prompt-file must contain uint32 token ids");
+  std::vector<uint32_t> tokens(bytes.size() / sizeof(uint32_t));
+  std::memcpy(tokens.data(), bytes.data(), bytes.size());
+  return tokens;
+}
+
+std::string jsonString(std::string_view text) {
+  return json::Writer().value(text).str();
+}
+
+template <class T> void jsonArray(std::ostream &file, std::span<const T> values) {
+  file << '[';
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (!std::isfinite(static_cast<double>(values[i])))
+      throw std::runtime_error("nonfinite draft capture value");
+    if (i) file << ',';
+    file << values[i];
+  }
+  file << ']';
+}
+
+// Read only after decode() has waited. Edges of position zero have just one
+// valid predecessor row; never serialize the other, unwritten scratch rows.
+void captureDraft(model::Runtime &executor, std::span<Lane> lanes,
+                  uint32_t cycles, std::ostream &file, std::span<const uint32_t> prompt, bool hiddenCapture, bool frozenBudget) {
+  std::vector<std::vector<uint32_t>> histories(lanes.size(), std::vector<uint32_t>(prompt.begin(), prompt.end()));
+  uint64_t records = 0;
+  for (uint32_t cycle = 0; cycle < cycles; ++cycle) {
+    BatchPlan plan;
+    plan.kind = WorkKind::Decode;
+    std::vector<ModelBatchItem> items;
+    for (const Lane &lane : lanes) {
+      plan.items.push_back({lane.id, 0, 0});
+      items.push_back({lane.id, lane.position, 0, lane.pages, lane.pageTableRevision});
+    }
+    if (frozenBudget) model::RuntimeInstrumentation::resetVerifyBudget(executor);
+    const auto results = executor.decode(plan, items);
+    if (results.size() != lanes.size()) throw std::runtime_error("capture width changed");
+    for (const auto &result : results)
+      if (!result.failure.empty()) throw std::runtime_error(result.failure);
+    // A request can end before the requested cycle count. A terminal-only
+    // step has no fresh selector scratch; finish at the preceding batch.
+    if (std::ranges::any_of(results, [](const auto &result) { return !result.draftedTokens; })) break;
+    for (uint32_t lane = 0; lane < lanes.size(); ++lane) {
+      const auto &result = results[lane];
+      const auto draft = model::RuntimeInstrumentation::lastDraftSelection(executor, lane, lanes.size());
+      file << "{\"kind\":\"cycle\",\"request_id\":" << lanes[lane].id
+           << ",\"cycle\":" << cycle << ",\"lane\":" << lane
+           << ",\"position\":" << lanes[lane].position
+           << ",\"accepted\":" << draft.accepted << ",\"retained\":" << draft.retained
+           << ",\"verify_rows\":" << draft.verifyRows << ",\"proposed\":";
+      jsonArray(file, draft.proposed);
+      file << ",\"candidates\":";
+      jsonArray(file, draft.candidates);
+      file << ",\"unary\":";
+      jsonArray(file, draft.unary);
+      file << ",\"edges\":[";
+      for (uint32_t position = 0; position < SPLASH_DRAFT_PROPOSAL_TOKENS; ++position) {
+        if (position) file << ',';
+        const uint32_t count = position ? SPLASH_DRAFT_CANDIDATES * SPLASH_DRAFT_CANDIDATES : SPLASH_DRAFT_CANDIDATES;
+        jsonArray(file, draft.edges.subspan(position * SPLASH_DRAFT_CANDIDATES * SPLASH_DRAFT_CANDIDATES, count));
+      }
+      file << "],\"confidence\":";
+      jsonArray(file, draft.confidence);
+      file << ",\"target_tokens\":";
+      jsonArray(file, draft.targetTokens.first(draft.retained));
+      file << ",\"output_tokens\":";
+      jsonArray(file, std::span<const uint32_t>(result.outputTokens));
+      auto context = histories[lane];
+      if (!result.outputTokens.empty()) context.push_back(result.outputTokens.front());
+      file << ",\"context_sha256\":" << jsonString(model::weightDigest(std::span<const uint8_t>(
+          reinterpret_cast<const uint8_t *>(context.data()), context.size() * sizeof(uint32_t))));
+      if (hiddenCapture) {
+        file << ",\"draft_hidden_bf16\":";
+        jsonArray(file, model::RuntimeInstrumentation::lastDraftHidden(executor, lane));
+      }
+      file << "}\n";
+      histories[lane].insert(histories[lane].end(), result.outputTokens.begin(), result.outputTokens.end());
+      ++records;
+      lanes[lane].position += result.outputTokens.size() - result.outputTokensWithoutKv;
+    }
+    if (std::ranges::any_of(results, [](const auto &result) { return result.finished; })) break;
+  }
+  file << "{\"kind\":\"end\",\"records\":" << records << "}\n";
+  file.flush();
+  if (!file) throw std::runtime_error("could not finish draft capture");
+}
 // Each answer's first two cycles, a lane's: its place among the active lanes,
 // the cycle of its answer, the rows it verified and the tokens it retained
 // (decode-profile --step-log on), until profileWidth prints them.
@@ -699,6 +820,7 @@ int main(int argc, char **argv) {
                      "[--step-log on|off] "
                      "[--block-plans on|off] "
                      "[--temperature T [--seed S]] [--thinking-budget TOKENS] [--answer-tokens N]\n"
+                     "       --draft-dump FILE [--prompt-file TOKENS] [--width 1..4] [--presence-penalty P] [--restore-prefix N | --materialize-prefix N] [--capture-hidden yes|no] [--verify-budget all|auto] [--budget-learning live|frozen]\n"
                      "       decode-profile METALLIB MODEL_ROOT "
                      "--images HxW[,HxW...] [--cycles K]\n";
         return 2;
@@ -714,6 +836,12 @@ int main(int argc, char **argv) {
       model::ModelLoadOptions loadOptions;
       bool textOptions = false;
       std::string dispatchList;
+      std::string draftDump, promptFile;
+      uint32_t captureWidth = 1, restorePrefix = 0, materializePrefix = 0;
+      bool hiddenCapture = false, frozenBudget = false;
+      model::VerifyRows captureVerifyRows = model::VerifyRows::All;
+      float presencePenalty = 0.0F;
+      bool captureOptions = false;
       model::VerifyRows verifyRows = model::VerifyRows::Auto;
       std::optional<uint32_t> stepRows;
       // Rows a lane every step takes at every width (--lane-rows), in place
@@ -867,7 +995,44 @@ int main(int argc, char **argv) {
         } else if (option == "--dispatch-list") {
           dispatchList = argv[index + 1];
           textOptions = true;
-
+        } else if (option == "--draft-dump") {
+          draftDump = argv[index + 1];
+          textOptions = true;
+        } else if (option == "--prompt-file") {
+          promptFile = argv[index + 1];
+          captureOptions = textOptions = true;
+        } else if (option == "--width") {
+          captureWidth = parseCount(argv[index + 1], "--width");
+          if (captureWidth > 4) throw std::invalid_argument("--width takes 1..4");
+          captureOptions = textOptions = true;
+        } else if (option == "--budget-learning") {
+          const std::string_view value(argv[index + 1]);
+          if (value != "live" && value != "frozen") throw std::invalid_argument("--budget-learning takes live or frozen");
+          frozenBudget = value == "frozen";
+          captureOptions = textOptions = true;
+        } else if (option == "--verify-budget") {
+          const std::string_view value(argv[index + 1]);
+          if (value != "all" && value != "auto") throw std::invalid_argument("--verify-budget takes all or auto");
+          captureVerifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
+          captureOptions = textOptions = true;
+        } else if (option == "--materialize-prefix") {
+          materializePrefix = parseCount(argv[index + 1], "--materialize-prefix");
+          captureOptions = textOptions = true;
+        } else if (option == "--restore-prefix") {
+          restorePrefix = parseCount(argv[index + 1], "--restore-prefix");
+          captureOptions = textOptions = true;
+        } else if (option == "--capture-hidden") {
+          const std::string_view value(argv[index + 1]);
+          if (value != "yes" && value != "no") throw std::invalid_argument("--capture-hidden takes yes or no");
+          hiddenCapture = value == "yes";
+          captureOptions = textOptions = true;
+        } else if (option == "--presence-penalty") {
+          const std::string_view value(argv[index + 1]);
+          const auto parsed = std::from_chars(value.data(), value.data() + value.size(), presencePenalty);
+          if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+              !std::isfinite(presencePenalty) || std::fabs(presencePenalty) > 2.0F)
+            throw std::invalid_argument("--presence-penalty takes a finite number in [-2,2]");
+          captureOptions = textOptions = true;
         } else if (option == "--images")
           grids = parseGrids(argv[index + 1]);
         else
@@ -875,6 +1040,22 @@ int main(int argc, char **argv) {
       }
       if (!grids.empty() && textOptions)
         throw std::invalid_argument("--images takes no other option than --cycles");
+      if (captureOptions && draftDump.empty())
+        throw std::invalid_argument("capture options require --draft-dump");
+      if (!draftDump.empty() && !dispatchList.empty())
+        throw std::invalid_argument("--draft-dump and --dispatch-list are separate modes");
+      if (!draftDump.empty() && cycles > 1000000)
+        throw std::invalid_argument("--cycles exceeds 1000000");
+      std::vector<uint32_t> capturePrompt = promptFile.empty() ? std::vector<uint32_t>{} : readPrompt(promptFile);
+      if (!capturePrompt.empty()) promptTokens = static_cast<uint32_t>(capturePrompt.size());
+      if (restorePrefix && materializePrefix && restorePrefix != materializePrefix)
+        throw std::invalid_argument("restore and materialize boundaries must match");
+      materializePrefix = restorePrefix ? restorePrefix : materializePrefix;
+      if (materializePrefix && (materializePrefix >= promptTokens || materializePrefix % kv::kPageTokens || captureWidth != 1))
+        throw std::invalid_argument("--restore-prefix requires B1 and a page-aligned boundary before the prompt end");
+      const uint32_t outputBudget = draftDump.empty() ? 256 : cycles * model::ExecutionLimits::targetVerifyRows + 2;
+      if (uint64_t{promptTokens} + outputBudget + 16 > std::numeric_limits<uint32_t>::max())
+        throw std::invalid_argument("prompt and output budget are too large");
       if (servingCheck && (!warmups || plainRows || stepRows || laneRows))
         throw std::invalid_argument("--serving-check takes --warmups on and forces its own steps");
 
@@ -895,11 +1076,14 @@ int main(int argc, char **argv) {
       loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
       model::LoadedModel model =
           model::loadModel(backend, root, descriptor, loadOptions);
+      if (prompt.empty()) prompt = chatPrompt(model.descriptor, promptTokens);
+      if (!draftDump.empty() && uint64_t{promptTokens} + outputBudget > model.maximumContextTokens())
+        throw std::invalid_argument("capture prompt and output budget exceed the model context");
       ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
 
       // Enough Page32 pages for each width's lanes of prompt plus generated rows.
       const uint32_t pagesPerLane =
-          (promptTokens + std::max(answer.tokens, kAnswerTokens) + model::ExecutionLimits::targetVerifyRows) /
+          (promptTokens + std::max(answer.tokens, outputBudget) + model::ExecutionLimits::targetVerifyRows) /
               kv::kPageTokens +
           2;
       // Whole extents of the largest size the pool rule picks, as a large
@@ -924,7 +1108,7 @@ int main(int argc, char **argv) {
                                       governor.allocationAdmission(),
                                       model.stateLayout(stateFormat), nullptr);
       model::RuntimeContext context{backend, model, pages, states, operators};
-      context.verifyRows = verifyRows;
+      context.verifyRows = draftDump.empty() ? verifyRows : captureVerifyRows;
       // The lanes a start runs that profiles its widths: the default's, or
       // more as --max-concurrent-requests asks.
       context.lanes = std::max(widths, model::ExecutionLimits::defaultLanes);
@@ -1030,6 +1214,38 @@ int main(int argc, char **argv) {
                     static_cast<unsigned long long>(created), widths, created ? ": FAIL" : "");
         for (uint32_t index = 0; index < widths; ++index) executor.end(lanes[index].id);
         return created ? 1 : 0;
+      }
+      if (!draftDump.empty()) {
+        const std::vector<uint32_t> &captureTokens = capturePrompt.empty() ? prompt : capturePrompt;
+        for (const uint32_t token : captureTokens)
+          if (token >= model.draft.layout.vocabularySize)
+            throw std::invalid_argument("prompt token outside the target vocabulary");
+        std::ofstream file(draftDump);
+        if (!file) throw std::runtime_error("cannot write " + draftDump);
+        file << std::setprecision(std::numeric_limits<float>::max_digits10);
+        file << "{\"kind\":\"metadata\",\"schema\":1,\"model_root\":" << jsonString(root.string())
+             << ",\"device\":" << jsonString(backend.capabilities().deviceName)
+             << ",\"width\":" << captureWidth << ",\"positions\":" << SPLASH_DRAFT_PROPOSAL_TOKENS
+             << ",\"candidates\":" << SPLASH_DRAFT_CANDIDATES << ",\"sampling\":false,\"verify_rows\":"
+             << jsonString(captureVerifyRows == model::VerifyRows::All ? "all" : "auto")
+             << ",\"presence_penalty\":" << presencePenalty
+             << ",\"model_fingerprint\":" << jsonString(model.manifestFingerprintSha256)
+             << ",\"kv_format\":" << jsonString(format == kv::Format::Int8 ? "int8" : "bf16")
+             << ",\"state_format\":" << jsonString(std::string(ops::formatName(stateFormat)))
+             << ",\"budget_learning\":" << jsonString(frozenBudget ? "frozen" : "live")
+             << ",\"materialize_prefix\":" << materializePrefix
+             << ",\"restore_prefix\":" << restorePrefix
+             << ",\"capture_hidden\":" << (hiddenCapture ? "true" : "false")
+             << ",\"prompt_sha256\":" << jsonString(model::weightDigest(std::span<const uint8_t>(
+                  reinterpret_cast<const uint8_t *>(captureTokens.data()), captureTokens.size() * sizeof(uint32_t))))
+             << ",\"prompt_tokens\":" << promptTokens << "}\n";
+        Answer captureAnswer;
+        captureAnswer.tokens = outputBudget;
+        for (uint32_t lane = 0; lane < captureWidth; ++lane)
+          prefill(executor, lanes[lane], captureTokens, captureAnswer, presencePenalty, restorePrefix, materializePrefix);
+        captureDraft(executor, std::span<Lane>(lanes.data(), captureWidth), cycles, file, captureTokens, hiddenCapture, frozenBudget);
+        for (uint32_t lane = 0; lane < captureWidth; ++lane) executor.end(lanes[lane].id);
+        return 0;
       }
 
       // Warm prefill and B1 decode with real work before measuring.
