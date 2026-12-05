@@ -1,0 +1,43 @@
+// The RoPE cosine/sine table build (rope.metal's rope_build_tables): a
+// target row's pair takes its position's (t, h, w) axis pair % 3 scaled by
+// YaRN's attention factor; a draft row's pair takes the row's scalar
+// position times the pair's inverse frequency. One work item per element.
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer TargetPos { uint values[]; } targetPositions;
+layout(set = 0, binding = 1, std430) readonly buffer DraftPos { uint values[]; } draftPositions;
+layout(set = 0, binding = 2, std430) readonly buffer TargetFreq { float values[]; } targetFreqs;
+layout(set = 0, binding = 3, std430) readonly buffer DraftFreq { float values[]; } draftFreqs;
+layout(set = 0, binding = 4, std430) writeonly buffer TargetCos { float values[]; } targetCos;
+layout(set = 0, binding = 5, std430) writeonly buffer TargetSin { float values[]; } targetSin;
+layout(set = 0, binding = 6, std430) writeonly buffer DraftCos { float values[]; } draftCos;
+layout(set = 0, binding = 7, std430) writeonly buffer DraftSin { float values[]; } draftSin;
+// RopeTableParams (metal/abi/RoPE.h), a bytes binding.
+layout(set = 0, binding = 8, std140) uniform Params {
+  uint target_rows;
+  uint draft_rows;
+  float target_scale;
+};
+
+// A target row rotates 32 pairs (SPLASH_TARGET_ROPE_PAIRS), a draft row 64
+// (SPLASH_DRAFT_HEAD_DIMENSION / 2).
+void main() {
+  const uint index = gl_GlobalInvocationID.x;
+  const uint target_elements = target_rows * 32u;
+  const uint draft_elements = draft_rows * 64u;
+  if (index < target_elements) {
+    const uint row = index / 32u, pair = index % 32u;
+    const uint axis = pair % 3u;
+    const float angle = float(targetPositions.values[row * 3u + axis]) *
+                        targetFreqs.values[pair];
+    targetCos.values[index] = cos(angle) * target_scale;
+    targetSin.values[index] = sin(angle) * target_scale;
+    return;
+  }
+  const uint draft_index = index - target_elements;
+  if (draft_index >= draft_elements) return;
+  const uint row = draft_index / 64u, dim = draft_index % 64u;
+  const float angle = float(draftPositions.values[row]) * draftFreqs.values[dim];
+  draftCos.values[draft_index] = cos(angle);
+  draftSin.values[draft_index] = sin(angle);
+}

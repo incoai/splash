@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -207,6 +208,9 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " vulkan-check SPIRV_MODULE");
   writeStderrLine("       " + command + " vulkan-matmul SPIRV_MODULE [ROWS K OUTPUTS] [tiled]");
   writeStderrLine("       " + command + " vulkan-rms SPIRV_MODULE [ROWS WIDTH]");
+  writeStderrLine("       " + command + " vulkan-silu SPIRV_MODULE [COUNT]");
+  writeStderrLine("       " + command + " vulkan-rope SPIRV_MODULE [TARGET DRAFT]");
+  writeStderrLine("       " + command + " vulkan-attention SPIRV_MODULE [ROWS HEADS DIM]");
 #endif
 }
 
@@ -711,6 +715,226 @@ int checkVulkanRms(int argc, char **argv) {
               timing.wallSeconds * 1000.0, backend.capabilities().deviceName.c_str());
   return 0;
 }
+
+// The gated SiLU's Linux check (kernels/silu_gate.comp): out = silu(g) * u,
+// every element against the host's fp32 silu.
+int checkVulkanSilu(int argc, char **argv) {
+  if (argc < 3 || argc > 4)
+    throw engine::UsageError("vulkan-silu takes the SPIR-V module and optional COUNT");
+  const uint32_t count = argc > 3 ? std::stoul(argv[3]) : 8192;
+  if (!count || (count & 1)) throw engine::UsageError("vulkan-silu takes a nonzero even count");
+  const auto value = [](uint32_t i, uint32_t salt) {
+    return float(int(i * 11 + salt) % 61 - 30) / 8.0f;
+  };
+  const auto pack = [&](uint32_t salt) {
+    std::vector<uint32_t> words(count / 2);
+    for (uint32_t i = 0; i < count; i += 2)
+      words[i / 2] = bf16Pair(value(i, salt), value(i + 1, salt));
+    return words;
+  };
+  const std::vector<uint32_t> gate = pack(3), up = pack(41);
+  const auto halfOf = [](uint32_t word, uint32_t element) {
+    const uint32_t bits = (word >> ((element & 1) * 16) & 0xffffu) << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+  };
+  std::vector<float> reference(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    const float g = halfOf(gate[i / 2], i);
+    reference[i] = g / (1.0f + std::exp2f(-1.44269504089f * g)) * halfOf(up[i / 2], i);
+  }
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 30.0);
+  const auto buffer = [&](const std::vector<uint32_t> &data, const char *name) {
+    metal::MetalBuffer b = backend.allocateBuffer(
+        data.size() * sizeof(uint32_t), metal::BufferStorage::Shared, name);
+    std::memcpy(b.contents(), data.data(), data.size() * sizeof(uint32_t));
+    return b;
+  };
+  metal::MetalBuffer g = buffer(gate, "silu"), u = buffer(up, "silu");
+  metal::MetalBuffer out = buffer(gate, "silu");  // sized like the inputs; zeroed below
+  std::memset(out.contents(), 0, gate.size() * sizeof(uint32_t));
+  metal::ComputeDispatch dispatch;
+  dispatch.pipelineName = "main";
+  dispatch.buffers = {{.index = 0, .buffer = g},
+                      {.index = 1, .buffer = u},
+                      {.index = 2, .buffer = out}};
+  dispatch.bytes = {{.index = 3, .data = &count, .sizeBytes = sizeof(count)}};
+  dispatch.threadgroups = {(count / 2 + 255) / 256, 1, 1};
+  dispatch.threadsPerThreadgroup = {256, 1, 1};
+  const metal::CommandTiming timing = backend.submit(dispatch);
+  const auto *words = static_cast<const uint32_t *>(out.contents());
+  double worst = 0;
+  for (uint32_t i = 0; i < count; ++i)
+    worst = std::max(worst, double(std::fabs(halfOf(words[i / 2], i) - reference[i])));
+  if (worst > 0.02)
+    throw metal::MetalBackendError("vulkan-silu worst error " + std::to_string(worst));
+  std::printf("vulkan-silu: %u verified (%.3f ms on %s)\n", count,
+              timing.wallSeconds * 1000.0, backend.capabilities().deviceName.c_str());
+  return 0;
+}
+
+// The RoPE table build's Linux check (kernels/rope_tables.comp): target rows
+// of (t, h, w) positions and draft rows of scalar positions against the
+// host's angles.
+int checkVulkanRope(int argc, char **argv) {
+  if (argc < 3 || argc > 5)
+    throw engine::UsageError("vulkan-rope takes the SPIR-V module and optional TARGET DRAFT");
+  const uint32_t targetRows = argc > 3 ? std::stoul(argv[3]) : 16;
+  const uint32_t draftRows = argc > 4 ? std::stoul(argv[4]) : 16;
+  if (!targetRows || !draftRows)
+    throw engine::UsageError("vulkan-rope takes nonzero row counts");
+  std::vector<uint32_t> targetPositions(targetRows * 3);
+  for (uint32_t r = 0; r < targetRows; ++r)
+    for (uint32_t a = 0; a < 3; ++a)
+      targetPositions[r * 3 + a] = r * 17 + a * 53 + 11;
+  std::vector<uint32_t> draftPositions(draftRows);
+  for (uint32_t r = 0; r < draftRows; ++r) draftPositions[r] = r * 29 + 7;
+  std::vector<float> targetFreqs(32), draftFreqs(64);
+  for (uint32_t i = 0; i < 32; ++i) targetFreqs[i] = std::exp2f(-float(i) / 8.0f);
+  for (uint32_t i = 0; i < 64; ++i) draftFreqs[i] = std::exp2f(-float(i) / 16.0f);
+  const float targetScale = 1.0f;
+  const uint32_t targetElements = targetRows * 32, draftElements = draftRows * 64;
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 30.0);
+  const auto buffer = [&](const void *data, size_t size, const char *name) {
+    metal::MetalBuffer b = backend.allocateBuffer(size, metal::BufferStorage::Shared, name);
+    std::memcpy(b.contents(), data, size);
+    return b;
+  };
+  metal::MetalBuffer tp = buffer(targetPositions.data(), targetPositions.size() * 4, "rope");
+  metal::MetalBuffer dp = buffer(draftPositions.data(), draftPositions.size() * 4, "rope");
+  metal::MetalBuffer tf = buffer(targetFreqs.data(), targetFreqs.size() * 4, "rope");
+  metal::MetalBuffer df = buffer(draftFreqs.data(), draftFreqs.size() * 4, "rope");
+  metal::MetalBuffer tc = backend.allocateBuffer(targetElements * 4, metal::BufferStorage::Shared, "rope");
+  metal::MetalBuffer ts = backend.allocateBuffer(targetElements * 4, metal::BufferStorage::Shared, "rope");
+  metal::MetalBuffer dc = backend.allocateBuffer(draftElements * 4, metal::BufferStorage::Shared, "rope");
+  metal::MetalBuffer ds = backend.allocateBuffer(draftElements * 4, metal::BufferStorage::Shared, "rope");
+  const uint32_t params[] = {targetRows, draftRows,
+                             std::bit_cast<uint32_t>(targetScale)};
+  metal::ComputeDispatch dispatch;
+  dispatch.pipelineName = "main";
+  dispatch.buffers = {{.index = 0, .buffer = tp}, {.index = 1, .buffer = dp},
+                      {.index = 2, .buffer = tf}, {.index = 3, .buffer = df},
+                      {.index = 4, .buffer = tc}, {.index = 5, .buffer = ts},
+                      {.index = 6, .buffer = dc}, {.index = 7, .buffer = ds}};
+  dispatch.bytes = {{.index = 8, .data = params, .sizeBytes = sizeof(params)}};
+  const uint32_t elements = targetElements + draftElements;
+  dispatch.threadgroups = {(elements + 255) / 256, 1, 1};
+  dispatch.threadsPerThreadgroup = {256, 1, 1};
+  const metal::CommandTiming timing = backend.submit(dispatch);
+  double worst = 0;
+  const auto *tcos = static_cast<const float *>(tc.contents());
+  const auto *tsin = static_cast<const float *>(ts.contents());
+  const auto *dcos = static_cast<const float *>(dc.contents());
+  const auto *dsin = static_cast<const float *>(ds.contents());
+  for (uint32_t i = 0; i < targetElements; ++i) {
+    const uint32_t row = i / 32, pair = i % 32;
+    const float angle = float(targetPositions[row * 3 + pair % 3]) * targetFreqs[pair];
+    worst = std::max(worst, double(std::fabs(tcos[i] - std::cos(angle) * targetScale)));
+    worst = std::max(worst, double(std::fabs(tsin[i] - std::sin(angle) * targetScale)));
+  }
+  for (uint32_t i = 0; i < draftElements; ++i) {
+    const float angle = float(draftPositions[i / 64]) * draftFreqs[i % 64];
+    worst = std::max(worst, double(std::fabs(dcos[i] - std::cos(angle))));
+    worst = std::max(worst, double(std::fabs(dsin[i] - std::sin(angle))));
+  }
+  if (worst > 1e-4)
+    throw metal::MetalBackendError("vulkan-rope worst error " + std::to_string(worst));
+  std::printf("vulkan-rope: %u target + %u draft rows verified (%.3f ms on %s)\n",
+              targetRows, draftRows, timing.wallSeconds * 1000.0,
+              backend.capabilities().deviceName.c_str());
+  return 0;
+}
+
+// The dense self-attention's Linux check (kernels/dense_attention.comp):
+// heads of `dim` dimensions, every row over every key of the sequence, bf16
+// packed operands, fp32 softmax, against the host's reference.
+int checkVulkanAttention(int argc, char **argv) {
+  if (argc < 3 || argc > 6)
+    throw engine::UsageError("vulkan-attention takes the SPIR-V module and optional ROWS HEADS DIM");
+  const uint32_t rows = argc > 3 ? std::stoul(argv[3]) : 64;
+  const uint32_t heads = argc > 4 ? std::stoul(argv[4]) : 8;
+  const uint32_t dim = argc > 5 ? std::stoul(argv[5]) : 64;
+  if (!rows || !heads || !dim || dim > 128 || (dim & 1))
+    throw engine::UsageError("vulkan-attention takes nonzero sizes, even DIM <= 128");
+  const uint32_t padded = (dim + 15) / 16 * 16;
+  const auto value = [](uint32_t i, uint32_t salt) {
+    return float(int(i * 7 + salt) % 33 - 16) / 16.0f;
+  };
+  const auto pack = [&](uint32_t count, uint32_t salt) {
+    std::vector<uint32_t> words((count + 1) / 2, 0);
+    for (uint32_t i = 0; i + 1 < count; i += 2)
+      words[i / 2] = bf16Pair(value(i, salt), value(i + 1, salt));
+    return words;
+  };
+  const std::vector<uint32_t> q = pack(heads * rows * padded, 5);
+  const std::vector<uint32_t> k = pack(heads * rows * padded, 13);
+  const std::vector<uint32_t> v = pack(heads * rows * dim, 29);
+  const auto halfOf = [](uint32_t word, uint32_t element) {
+    const uint32_t bits = (word >> ((element & 1) * 16) & 0xffffu) << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+  };
+  const float scale = float(1.0 / std::sqrt(double(dim)));
+  std::vector<float> reference(heads * rows * dim);
+  for (uint32_t h = 0; h < heads; ++h)
+    for (uint32_t r = 0; r < rows; ++r) {
+      std::vector<double> logits(rows);
+      double peak = -1e30;
+      for (uint32_t j = 0; j < rows; ++j) {
+        double dot = 0;
+        for (uint32_t d = 0; d < dim; ++d)
+          dot += double(halfOf(q[(h * rows + r) * padded / 2 + d / 2], d)) *
+                 halfOf(k[(h * rows + j) * padded / 2 + d / 2], d);
+        logits[j] = dot * scale;
+        peak = std::max(peak, logits[j]);
+      }
+      double total = 0;
+      for (auto &l : logits) total += (l = std::exp(l - peak));
+      for (uint32_t d = 0; d < dim; ++d) {
+        double sum = 0;
+        for (uint32_t j = 0; j < rows; ++j)
+          sum += logits[j] * halfOf(v[(h * rows + j) * dim / 2 + d / 2], d) / total;
+        reference[(h * rows + r) * dim + d] = float(sum);
+      }
+    }
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 30.0);
+  const auto buffer = [&](const std::vector<uint32_t> &data, const char *name) {
+    metal::MetalBuffer b = backend.allocateBuffer(
+        data.size() * sizeof(uint32_t), metal::BufferStorage::Shared, name);
+    std::memcpy(b.contents(), data.data(), data.size() * sizeof(uint32_t));
+    return b;
+  };
+  metal::MetalBuffer qb = buffer(q, "attn"), kb = buffer(k, "attn"), vb = buffer(v, "attn");
+  metal::MetalBuffer out = backend.allocateBuffer(
+      heads * rows * dim * sizeof(float), metal::BufferStorage::Shared, "attn");
+  // DenseAttentionParams, strides in elements: head strides span a head's
+  // rows, row strides a padded row for q/k and a plain row for v/out.
+  const uint32_t params[] = {rows, std::bit_cast<uint32_t>(scale),
+                             rows * padded, rows * padded, rows * dim, rows * dim,
+                             padded, padded, dim, dim};
+  metal::ComputeDispatch dispatch;
+  dispatch.pipelineName = "main";
+  dispatch.buffers = {{.index = 0, .buffer = qb}, {.index = 1, .buffer = kb},
+                      {.index = 2, .buffer = vb}, {.index = 3, .buffer = out}};
+  dispatch.bytes = {{.index = 4, .data = params, .sizeBytes = sizeof(params)}};
+  dispatch.threadgroups = {rows, heads, 1};
+  dispatch.threadsPerThreadgroup = {128, 1, 1};
+  const metal::CommandTiming timing = backend.submit(dispatch);
+  // The output is written as packed bf16 rows of `dim`.
+  const auto *words = static_cast<const uint32_t *>(out.contents());
+  double worst = 0;
+  for (uint32_t i = 0; i < heads * rows * dim; ++i)
+    worst = std::max(worst, double(std::fabs(halfOf(words[i / 2], i) - reference[i])));
+  if (worst > 0.02)
+    throw metal::MetalBackendError("vulkan-attention worst error " + std::to_string(worst));
+  const double flops = 2.0 * heads * rows * rows * dim * 2;
+  std::printf("vulkan-attention: %u rows x %u heads x %u dim verified (%.2f GFLOP/s, %.3f ms on %s)\n",
+              rows, heads, dim, flops / timing.wallSeconds / 1e9,
+              timing.wallSeconds * 1000.0, backend.capabilities().deviceName.c_str());
+  return 0;
+}
 #endif
 
 // What each family's layout gives the options a start takes
@@ -761,6 +985,12 @@ int main(int argc, char **argv) {
         return splash::checkVulkanMatmul(argc, argv);
       if (command == "vulkan-rms")
         return splash::checkVulkanRms(argc, argv);
+      if (command == "vulkan-silu")
+        return splash::checkVulkanSilu(argc, argv);
+      if (command == "vulkan-rope")
+        return splash::checkVulkanRope(argc, argv);
+      if (command == "vulkan-attention")
+        return splash::checkVulkanAttention(argc, argv);
 #endif
       if (command == "serve-native")
         return splash::serveNative(argc, argv);

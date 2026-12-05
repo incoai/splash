@@ -1,0 +1,30 @@
+// The gated SiLU elementwise (activation.h's splash_silu product):
+// out[i] = (g[i] / (1 + e^-g[i])) * u[i], e^-x through exp2 as the Metal
+// kernels take it. Operands and output bf16 packed two to a word; one
+// work item per packed word.
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Gate { uint words[]; } gate;
+layout(set = 0, binding = 1, std430) readonly buffer Up { uint words[]; } up;
+layout(set = 0, binding = 2, std430) buffer Out { uint words[]; } outBuf;
+layout(set = 0, binding = 3, std140) uniform Params { uint count; };
+
+float bf16Of(uint word, uint element) {
+  const uint half_ = (word >> ((element & 1u) * 16u)) & 0xffffu;
+  return uintBitsToFloat(half_ << 16u);
+}
+
+float silu(float x) {
+  return x / (1.0 + exp2(-1.44269504089 * x));
+}
+
+void main() {
+  const uint i = gl_GlobalInvocationID.x * 2u;
+  if (i >= count) return;
+  float lo = silu(bf16Of(gate.words[i >> 1], i)) * bf16Of(up.words[i >> 1], i);
+  float hi = 0.0;
+  if (i + 1u < count)
+    hi = silu(bf16Of(gate.words[i >> 1], i + 1u)) * bf16Of(up.words[i >> 1], i + 1u);
+  outBuf.words[i >> 1] = ((floatBitsToUint(lo) + 0x8000u) >> 16u) |
+                         ((floatBitsToUint(hi) + 0x8000u) >> 16u << 16u);
+}
