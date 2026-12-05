@@ -519,7 +519,11 @@ The PLE n-gram table of Qwen3.8-Flash-Next and Qwen4-35B-A3B
 in IQ4_NL, and Qwen4-35B-A3B's 160M rows of 128 values, 11.5 GB in IQ4_NL;
 other row widths come from GGUF metadata;
 an MLX checkpoint's is its shards `ple.ple_embedding.ngram_embedding.shards.N`
-of quantized rows, each row read as its codes, scales and biases)
+of quantized rows, each row read as its codes, scales and biases; a Model
+Optimizer checkpoint's, such as RadixArk's, its shards
+`ple.ple_embedding.ngram_embedding.shard_N` of E4M3 values, each row built
+as it is read into the bf16 of its values times the table's `weight_scale`,
+256 bytes a row)
 is read by a handful of rows per token: 16 per position, eight heads each of
 the 2- and 3-gram hashes of the token and the tokens before it. With
 `--ple-memory auto`, the default ([memory and context](#memory-and-context)),

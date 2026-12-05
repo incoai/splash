@@ -85,11 +85,15 @@ struct TensorScale {
 // format's native rows, which the writer builds from a quantized safetensors
 // tensor's tensors (safetensors.codes or safetensors.bfloat16 set), from
 // llama.cpp's NVFP4 rows (ggufNvfp4RowBytes set: rows of block_nvfp4 that long
-// from `offset` on) or by building a tensor of BF16 or F16 values, a GGUF's
+// from `offset` on), by building a tensor of BF16 or F16 values, a GGUF's
 // or a safetensors checkpoint's, into Q8_0 or, exactly, MXFP8 (float16Planes;
 // float16RowBytes set: rows of float16Type values that long from `offset`
-// on). An image row is column window `window` of `windows` equal windows of
-// such a row, whole native blocks: its imageRowBytes() bytes from
+// on), or by building E4M3 values into BF16's (float8RowBytes set: rows of
+// E4M3 values that long from `offset` on, each value its product by the rows'
+// tensor scale rounded once to bf16, as the gather of FP8 rows rounds its
+// decode: a Model Optimizer FP8 table's rows, too narrow for FP8's 256-value
+// blocks). An image row is column window `window` of `windows` equal windows
+// of such a row, whole native blocks: its imageRowBytes() bytes from
 // window * imageRowBytes() on (a shared expert's down projection split into
 // slices of the routed experts' width, ops::MoeShape::sharedSlices). One
 // window is the whole row.
@@ -106,6 +110,7 @@ struct TensorRows {
   uint64_t ggufNvfp4RowBytes = 0;
   uint32_t float16Type = 0;
   uint64_t float16RowBytes = 0;
+  uint64_t float8RowBytes = 0;
   uint64_t first = 0; // the source row of image row 0
   uint32_t windows = 1;
   uint32_t window = 0;
