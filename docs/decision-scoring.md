@@ -189,7 +189,9 @@ Fields:
 - `assistant_prefix`: optional text after the assistant turn's opening (after
   the empty think block for a model that opens its reasoning itself).
 - `labels`: two or more labels, each one token in that position, or
-  `label_token_ids`, which overrides the text labels.
+  `label_token_ids`, which overrides the text labels. A request without both
+  is a read: it prefills its prompt only and answers usage and timing
+  (Reading a prompt, below).
 - `temperature`: optional, default 1. It divides only the label logits used
   for `prob`.
 - `return_top_k`: optional, 0 to 20.
@@ -229,6 +231,35 @@ curl -s http://127.0.0.1:8001/v1/score -H "Authorization: Bearer $SPLASH_API_KEY
 }'
 ```
 
+### Reading a prompt
+
+A request without `labels` and without `label_token_ids` only reads its prompt:
+the rule underneath is that a request that asks for no output tokens reads its
+prompt, and score tokens, when it has them, add the readout at its end. A read
+renders and prefills its prompt exactly as a score would, leaves its state in
+the prefix cache as a score does, and answers with `usage` and `timing` only.
+It runs the normal plan, not split-free: it reads no logits out, so nothing of
+it depends on the requests beside it. `temperature` and `return_top_k` shape a
+score's answer, so a read with either gets a 400.
+
+A client reads ahead with it: it sends the turn it is about to send, such as
+the draft a user is typing, and the real request finds that prompt cached and
+reads only what changed. A batch may mix reads and scores.
+
+```bash
+curl -s http://127.0.0.1:8001/v1/score -H "Authorization: Bearer $SPLASH_API_KEY" \
+  -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Draft the reply: my flight is delayed again"}],
+  "reasoning_effort": "none"
+}'
+```
+
+```json
+{"object": "score", "model": "unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL",
+ "usage": {"prompt_tokens": 42, "cached_tokens": 0},
+ "timing": {"queue_ms": 0.3, "prefill_ms": 18.2, "total_ms": 18.5}}
+```
+
 ### Choice by letter
 
 ```bash
@@ -259,7 +290,9 @@ top-level `model`, `priority` and `cache_salt` apply to every item. All jobs are
 together. Prompts that share their beginning, such as our product against
 1–3 candidates, are prefilled once up to the shared boundary: the engine lets
 later requests wait for the first one's state there (`waiting_prefix`). The
-response is `{"object": "list", "data": [ ...one score result per request ]}`.
+response is `{"object": "list", "data": [ ...one score result per request ]}`;
+items may mix reads and scores, and a read's entry holds its `usage` and
+`timing` only.
 
 ### `POST /v1/decisions`
 

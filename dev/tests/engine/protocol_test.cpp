@@ -533,6 +533,20 @@ void testScoreRequestAndDoneLogits() {
   expectEventIssue(test, lengthScored, IssueCode::InvalidCount);
 }
 
+// A request that asks for no output tokens only reads its prompt: valid
+// with or without score tokens, which add its readout at the prompt's end.
+// One score token stays invalid: a score needs at least two options.
+void testZeroOutputRequestReadsItsPrompt() {
+  constexpr std::string_view test = "zero-output read request";
+  RequestFrame read = exampleScoreRequest();
+  read.scoreTokens.clear();
+  CHECK(test, roundTrip(read) == read);
+
+  RequestFrame oneOption = exampleScoreRequest();
+  oneOption.scoreTokens = {101};
+  expectRequestIssue(test, oneOption, IssueCode::InvalidCount);
+}
+
 // Client frames arrive one after another on one stream; the engine's events
 // leave the same way.
 void testClientAndEventStreams() {
@@ -1344,6 +1358,7 @@ int main(int argc, char **argv) {
     testGoldenVectors(argv[1]);
     testRequestRoundTrip();
     testScoreRequestAndDoneLogits();
+    testZeroOutputRequestReadsItsPrompt();
     testClientAndEventStreams();
     testOneByteIncrementalParsing();
     testLargeIncrementalFrameHasNoGeometricCapacitySlack();

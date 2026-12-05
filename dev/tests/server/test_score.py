@@ -95,6 +95,88 @@ class ScoreTests(HarnessTestCase):
         self.assertEqual(score["score_cached_tokens"], 5)
         self.assertEqual(score["score_prompt_tokens"], len(request.prompt_tokens))
 
+    def test_score_read_prefills_the_prompt_and_answers_usage_only(self):
+        # A request without labels and label_token_ids is a read: it renders
+        # and prefills its prompt exactly as a score does, and answers usage
+        # and timing, with none of the score's answer fields. /status counts
+        # it as a score request; no new counters.
+        runtime = FakeRuntime(
+            Plan(matched_tokens=5),
+            Plan(logits=(1.0, 0.0), normalizer=2.0, matched_tokens=5),
+        )
+        harness = self.harness(
+            runtime, tokenizer=self.ScoreTokenizer(), max_context=8192
+        )
+        read = self.score_body()
+        read.pop("labels")
+        status, _, payload = harness.request("POST", "/v1/score", read)
+        self.assertEqual(status, 200, payload)
+        response = json.loads(payload)
+        self.assertEqual(response["object"], "score")
+        for field in ("labels", "label_mass", "argmax", "top_k"):
+            self.assertNotIn(field, response)
+        self.assertEqual(set(response["usage"]), {"prompt_tokens", "cached_tokens"})
+        self.assertEqual(response["usage"]["cached_tokens"], 5)
+        self.assertEqual(
+            set(response["timing"]), {"queue_ms", "prefill_ms", "total_ms"}
+        )
+        frame = runtime.requests[0].frame
+        # The native frame carries no score tokens and no output tokens.
+        self.assertEqual(frame.score_tokens, ())
+        self.assertEqual(frame.logical_max_output_tokens, 0)
+        text = harness.tokenizer.decode(frame.prompt_tokens)
+        self.assertTrue(text.endswith('</think>\n\n{"same":'), text)
+        status, _, payload = harness.request("GET", "/status")
+        score = json.loads(payload)["score"]
+        self.assertEqual(score["score_requests"], 1)
+        self.assertEqual(score["score_cached_tokens"], 5)
+        # The read renders the prompt exactly as the score of the same body.
+        status, _, payload = harness.request("POST", "/v1/score", self.score_body())
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            list(runtime.requests[1].frame.prompt_tokens),
+            list(frame.prompt_tokens),
+        )
+
+    def test_score_read_refuses_the_fields_that_shape_an_answer(self):
+        # temperature and return_top_k only shape a score's answer: on a read
+        # they are refused with a 400 that says why, not ignored.
+        runtime = FakeRuntime()
+        harness = self.harness(
+            runtime, tokenizer=self.ScoreTokenizer(), max_context=8192
+        )
+        for field, value in (("temperature", 2.0), ("return_top_k", 5)):
+            with self.subTest(field=field):
+                read = self.score_body(**{field: value})
+                read.pop("labels")
+                status, _, payload = harness.request("POST", "/v1/score", read)
+                self.assertEqual(status, 400, payload)
+                message = json.loads(payload)["error"]["message"]
+                self.assertIn(field, message)
+                self.assertIn("only reads its prompt", message)
+        self.assertEqual(runtime.requests, [])
+
+    def test_score_batch_mixes_a_read_and_a_score(self):
+        runtime = FakeRuntime(Plan(), Plan(logits=(1.0, 0.0), normalizer=2.0))
+        harness = self.harness(
+            runtime, tokenizer=self.ScoreTokenizer(), max_context=8192
+        )
+        read = self.score_body()
+        read.pop("labels")
+        status, _, payload = harness.request(
+            "POST", "/v1/score", {"requests": [read, self.score_body()]}
+        )
+        self.assertEqual(status, 200, payload)
+        data = json.loads(payload)["data"]
+        self.assertEqual(len(data), 2)
+        self.assertEqual(data[0]["object"], "score")
+        self.assertNotIn("labels", data[0])
+        self.assertNotIn("argmax", data[0])
+        self.assertIn("usage", data[0])
+        self.assertEqual(data[1]["argmax"], "T")
+        self.assertEqual(runtime.requests[0].frame.score_tokens, ())
+        self.assertEqual(runtime.requests[1].frame.score_tokens, (ord("T"), ord("F")))
+
     def test_score_renders_tools_as_chat_does(self):
         # The template receives a score request's tools as it receives
         # Chat's, so a score request with an agent's system prompt and tools
@@ -192,7 +274,6 @@ class ScoreTests(HarnessTestCase):
         for overrides, fragment in (
             ({"labels": ["T"]}, "at least two"),
             ({"labels": ["T", "T"]}, "distinct"),
-            ({"labels": None}, "labels or label_token_ids"),
             ({"temperature": 0}, "temperature"),
             ({"return_top_k": 21}, "return_top_k"),
             ({"stream": True}, "unsupported fields"),

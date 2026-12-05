@@ -9,6 +9,10 @@ no decoding. The native result also carries the position's log-sum-exp over
 the whole vocabulary and its highest logits, from which full-vocabulary log
 probabilities, the labels' probability mass and the top tokens follow.
 
+A request without `labels` and without `label_token_ids` is a read: it
+prefills the prompt only, running the normal plan, and answers with usage
+and timing — a client warms the prefix cache with what it is about to send.
+
 See docs/decision-scoring.md for the design and the API.
 """
 
@@ -106,7 +110,15 @@ def validate_options(body, *, index=None):
                 f"{where}labels must be an array of nonempty strings"
             )
     elif ids is None:
-        raise ScoreRequestError(f"{where}labels or label_token_ids is required")
+        # No labels and no label_token_ids is a read: the request only
+        # prefills its prompt. The fields that shape a score's answer mean
+        # nothing there, so they are refused, not ignored.
+        for field in ("temperature", "return_top_k"):
+            if field in body:
+                raise ScoreRequestError(
+                    f"{where}{field} shapes a score's answer; a request "
+                    "without labels and label_token_ids only reads its prompt"
+                )
     if labels is not None and ids is None:
         if len(labels) < 2:
             raise ScoreRequestError(f"{where}labels must contain at least two labels")
@@ -233,6 +245,13 @@ def score_response(
         "label_mass": min(1.0, sum(math.exp(value) for value in full)),
         "argmax": labels[best],
         "top_k": top,
+        **_usage_timing(result, cached_tokens, queue_ms),
+    }
+
+
+def _usage_timing(result, cached_tokens, queue_ms):
+    """The usage and timing a score and a read both answer with."""
+    return {
         "usage": {
             "prompt_tokens": result.prompt_tokens,
             "cached_tokens": cached_tokens,
@@ -242,6 +261,16 @@ def score_response(
             "prefill_ms": result.start_to_first_token_ms,
             "total_ms": result.request_wall_ms,
         },
+    }
+
+
+def read_response(model, result, *, cached_tokens, queue_ms):
+    """The /v1/score result of a read: a score's envelope without the answer
+    fields its labels would fill."""
+    return {
+        "object": "score",
+        "model": model,
+        **_usage_timing(result, cached_tokens, queue_ms),
     }
 
 

@@ -768,6 +768,50 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(result.reason, wire.FinishReason.CANCELLED)
         self.assertEqual(result.option_logits, ())
 
+    def test_read_done_checks_no_decoding_and_no_logits(self):
+        # A request that produces no output and carries no score tokens is a
+        # read: its frame passes validation with 0 output tokens, and its
+        # Done reports no decoding, ends in STOP and returns no option logits.
+        for logits, decode_micros, fatal in (
+            ((), 0, False),
+            ((1.5,), 0, True),
+            ((), 1, True),
+        ):
+            with self.subTest(logits=logits, decode_micros=decode_micros):
+                factory = FakeFactory()
+                runtime = engine_runtime.MultiplexedRuntime(
+                    process_factory=factory, eager_start=True
+                )
+                process = factory.processes[0]
+                call = runtime.submit(request(10, logical_max_output_tokens=0))
+                frame = process.stdin.wait_for(wire.RequestFrame)[0]
+                self.assertEqual(frame.score_tokens, ())
+                self.assertEqual(frame.logical_max_output_tokens, 0)
+                try:
+                    process.send(wire.StartEvent(call.request_id, 0, 0))
+                    process.send(
+                        wire.DoneEvent(
+                            call.request_id,
+                            wire.FinishReason.STOP,
+                            2,
+                            0,
+                            100,
+                            decode_micros,
+                            350,
+                            logits,
+                        )
+                    )
+                    if fatal:
+                        with self.assertRaises(engine_runtime.ProtocolFatal):
+                            call.result(1.0)
+                        self.assertFalse(runtime.ready)
+                    else:
+                        result = call.result(1.0)
+                        self.assertEqual(result.completion_tokens, 0)
+                        self.assertEqual(result.option_logits, ())
+                finally:
+                    runtime.close()
+
     def test_generate_is_the_blocking_convenience_over_direct_submit(self):
         def handler(process, message):
             if not isinstance(message, wire.RequestFrame):

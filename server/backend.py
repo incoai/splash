@@ -218,7 +218,8 @@ class Job:
     # conversation a stored Responses answer is stored with, charged to the
     # request body budget until the job is released (retain_for).
     retained_input: list | None = None
-    # Option token ids for score-only jobs; empty means ordinary generation.
+    # Option token ids of a /v1/score job's labels; empty on ordinary
+    # generation and on a read, which produces no output either.
     score_tokens: tuple = ()
     # Trailing prompt tokens of the chat template's generation prompt; zero
     # when unknown.

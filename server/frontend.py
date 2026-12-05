@@ -636,7 +636,8 @@ class Frontend:
         request's effort leaves reasoning, would open it where the generation
         prompt ends: there an empty think block in its format's own marks
         (think_open, think_close) comes first, after which it answers, unless
-        the prefix opens the think block itself."""
+        the prefix opens the think block itself. Without labels and
+        label_token_ids it is a read, which resolves no label tokens."""
         try:
             options = scoring.validate_options(body, index=index)
         except scoring.ScoreRequestError as error:
@@ -675,18 +676,25 @@ class Frontend:
                 ids = extended
             prefix_tokens = len(ids) - len(rendered.tokens)
             remaining_request_time(deadline)
-            try:
-                with self.latencies.measure("tokenization"):
-                    labels, token_ids = scoring.resolve_labels(
-                        self.tokenizer,
-                        lambda text: self.prompt_tokenizer.encode(text, cache_salt),
-                        text,
-                        ids,
-                        options,
-                        len(self.tokenizer),
-                    )
-            except scoring.ScoreRequestError as error:
-                raise APIError(400, str(error), details=error.details) from error
+            if options.labels is None and options.label_token_ids is None:
+                # A read resolves no label tokens: its job carries no score
+                # tokens and no answer metadata, and only warms the prompt.
+                token_ids = ()
+                score_meta = None
+            else:
+                try:
+                    with self.latencies.measure("tokenization"):
+                        labels, token_ids = scoring.resolve_labels(
+                            self.tokenizer,
+                            lambda text: self.prompt_tokenizer.encode(text, cache_salt),
+                            text,
+                            ids,
+                            options,
+                            len(self.tokenizer),
+                        )
+                except scoring.ScoreRequestError as error:
+                    raise APIError(400, str(error), details=error.details) from error
+                score_meta = {"labels": labels, "options": options}
             image_spans, image_pixels = (), b""
             if rendered.images:
                 ids, image_spans, image_pixels = self._expand_image_pads(
@@ -714,7 +722,7 @@ class Frontend:
                     else 0
                 ),
                 public_id=secrets.token_hex(16),
-                score_meta={"labels": labels, "options": options},
+                score_meta=score_meta,
                 cache_salt=cache_salt,
             )
         return job

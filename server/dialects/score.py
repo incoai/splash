@@ -72,8 +72,17 @@ def run_scores(exchange, bodies, deadline, *, indexed):
         cached = job.cache.matched_tokens
         prefill = result.start_to_first_token_ms
         total = result.request_wall_ms
-        responses.append(
-            scoring.score_response(
+        if job.score_meta is None:
+            # A read: usage and timing only, without the answer fields a
+            # score's labels would fill.
+            response = scoring.read_response(
+                app.response_model,
+                result,
+                cached_tokens=cached,
+                queue_ms=max(0.0, total - prefill),
+            )
+        else:
+            response = scoring.score_response(
                 app.response_model,
                 job.score_meta["labels"],
                 job.score_tokens,
@@ -83,7 +92,7 @@ def run_scores(exchange, bodies, deadline, *, indexed):
                 cached_tokens=cached,
                 queue_ms=max(0.0, total - prefill),
             )
-        )
+        responses.append(response)
         app.record_score(result.prompt_tokens, cached, total / 1000.0)
     return responses
 
