@@ -427,8 +427,11 @@ class RuntimeCall:
                     f"expected {'fewer than ' if done.bounded else ''}logical "
                     f"maximum {logical_max}"
                 )
+            # A request that asks for no output tokens, a score or a read,
+            # decodes nothing and ends in STOP or CANCELLED; a STOP carries one
+            # option logit for each score token, none for a read.
             expected_scores = self._score_tokens
-            if expected_scores:
+            if self._logical_max == 0:
                 if done.decode_micros:
                     raise ProtocolFatal(
                         "score DoneEvent reported autoregressive decoding"

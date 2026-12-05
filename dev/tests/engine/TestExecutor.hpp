@@ -373,12 +373,14 @@ public:
         captures.push_back({item.requestId, capture.tokens, end});
         captured.push_back(seal(static_cast<Reservation &>(*capture.reservation)));
       }
-      // The step that completes the prompt selects its first token; a replay
-      // never does again. A constrained prompt's end waits for the first
-      // mask instead, and a score request's returns its option logits.
+      // A request that produces no output ends at its prompt's end, its
+      // score tokens adding the readout there; a constrained prompt's end
+      // waits for the first mask instead, and a generating prompt's step
+      // selects its first token. A replay never does again.
       const bool last = !state.replaying &&
                         state.position == prompts.at(item.requestId).size();
-      const bool awaitsMask = state.constrained && last;
+      const bool readsOnly = last && outputLimits.at(item.requestId) == 0;
+      const bool awaitsMask = state.constrained && last && !readsOnly;
       // The wait outlives a suspension, as the host continuation keeps it.
       state.awaitingMask = state.awaitingMask || awaitsMask;
       if (last && !awaitsMask)
@@ -387,13 +389,17 @@ public:
                            awaitsMask ? DecodeStage::ApplyInitialMask
                                       : DecodeStage::Regular,
                            0, 0};
-      if (last && !state.scoreTokens.empty()) {
+      if (readsOnly) {
+        // Its score tokens, when it has them, add the readout at the final
+        // prompt position; a read has nothing to read out.
         step.finished = true;
-        if (invalidScores.contains(item.requestId))
-          step.failure = "score logit is not finite";
-        for (size_t index = 0; step.failure.empty() && index < state.scoreTokens.size();
-             ++index)
-          step.score.optionLogits.push_back(static_cast<float>(index) + 0.5f);
+        if (!state.scoreTokens.empty()) {
+          if (invalidScores.contains(item.requestId))
+            step.failure = "score logit is not finite";
+          for (size_t index = 0;
+               step.failure.empty() && index < state.scoreTokens.size(); ++index)
+            step.score.optionLogits.push_back(static_cast<float>(index) + 0.5f);
+        }
       } else if (last && prefillAnchor) {
         // Prefill selected a stop token or the last budgeted token: emitted
         // now, without a KV row, and the request never decodes.

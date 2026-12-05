@@ -56,13 +56,14 @@ public:
   }
   void completed(uint64_t id, engine::EngineFinishReason reason, bool bounded, uint32_t prompt,
                  uint32_t completion, uint32_t deduplicated,
-                 const ScoreReadout &, const engine::SpeculativeCounts &speculation) override {
+                 const ScoreReadout &score, const engine::SpeculativeCounts &speculation) override {
     ++completedCount;
     reasons[id] = reason;
     if (bounded)
       boundedIds.push_back(id);
     usage[id] = {prompt, completion};
     deduplicatedTokens[id] = deduplicated;
+    scores[id] = score;
     speculativeCounts[id] = speculation;
   }
   void failed(uint64_t, engine::LaneOutcome outcome, std::string message,
@@ -94,6 +95,9 @@ public:
   // The requests that ended at a bound of the engine's own.
   std::vector<uint64_t> boundedIds;
   std::unordered_map<uint64_t, uint32_t> deduplicatedTokens;
+  // Each completed request's score readout, as its Done event carries it:
+  // empty for a generation or a read, a score's logits at its completion.
+  std::unordered_map<uint64_t, ScoreReadout> scores;
   std::unordered_map<uint64_t, engine::SpeculativeCounts> speculativeCounts;
   std::vector<std::string> failures;
   std::vector<std::pair<std::string, bool>> failureDetails;

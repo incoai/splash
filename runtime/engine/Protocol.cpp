@@ -315,14 +315,14 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
     return invalid(IssueCode::InvalidDeadline,
                    "absolute and remaining deadlines must be non-zero");
   }
+  // A request with no output tokens reads its prompt; score tokens add a readout.
   const bool scoring = !request.scoreTokens.empty();
   if (scoring) {
     if (request.logicalMaxOutputTokens != 0) {
       return invalid(IssueCode::InvalidCount,
                      "score requests must not produce output tokens");
     }
-  } else if (!request.logicalMaxOutputTokens ||
-             request.logicalMaxOutputTokens > limits.maxLogicalOutputTokens) {
+  } else if (request.logicalMaxOutputTokens > limits.maxLogicalOutputTokens) {
     return invalid(IssueCode::LimitExceeded,
                    "logical max output token count exceeds its limit");
   }

@@ -2018,29 +2018,29 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
     }
     const uint64_t completionTokens =
         active.exactTokens.size() - active.promptTokens;
-    const bool scoring = !active.request.scoreTokens.empty();
-    if (scoring && !result.outputTokens.empty()) {
-      throw std::logic_error("score request produced output tokens");
+    const bool readsOnly = active.request.maxNewTokens == 0;
+    if (readsOnly && !result.outputTokens.empty()) {
+      throw std::logic_error("a request without output produced output tokens");
     }
     if (!result.score.optionLogits.empty()) {
-      if (!scoring ||
+      if (active.request.scoreTokens.empty() ||
           result.score.optionLogits.size() != active.request.scoreTokens.size()) {
         throw std::logic_error("model returned mismatched score logits");
       }
       active.score = result.score;
     }
-    // Score requests carry maxNewTokens == 0; only the model's finished flag
-    // on the final prompt chunk completes them. A request whose output the
-    // SSD cache's quota or memory bounded ends at that bound.
+    // Only the model's finished flag on the final prompt chunk completes a
+    // read or a score. A request whose output the SSD cache's quota or memory
+    // bounded ends at that bound.
     const bool complete =
-        result.finished || (!scoring && completionTokens >= active.outputLimit);
+        result.finished || (!readsOnly && completionTokens >= active.outputLimit);
     const bool boundEnd = complete && !result.finished && active.outputLimit < active.request.maxNewTokens;
     counters_.spill.lengthEnds += boundEnd;
     counters_.spill.convertedLengthEnds += boundEnd && active.converted;
-    if (scoring && complete &&
+    if (readsOnly && complete &&
         item.promptOffset + result.consumedPromptTokens !=
             active.promptTokens) {
-      throw std::logic_error("score request finished before the prompt ended");
+      throw std::logic_error("a request without output finished before the prompt ended");
     }
     if (result.outputTokensWithoutKv && !complete) {
       throw std::logic_error("model emitted an uncommitted token and continued");

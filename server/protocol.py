@@ -305,9 +305,10 @@ class RequestFrame:
     # concatenated in span order; both empty for text-only requests.
     image_spans: tuple[ImageSpan, ...]
     image_pixels: bytes
-    # Option token ids for score-only requests; empty means ordinary
-    # generation. Score tokens serialize after the image pixel bytes, and a
-    # thinking budget's end tokens after them.
+    # Option token ids of a /v1/score request's labels; empty means ordinary
+    # generation or a read, which produces no output tokens either. Score
+    # tokens serialize after the image pixel bytes, and a thinking budget's
+    # end tokens after them.
     score_tokens: tuple[int, ...]
     # Trailing prompt tokens of the chat template's generation prompt; zero
     # when unknown. It must leave at least one prompt token.
@@ -894,7 +895,9 @@ def _validated_request(
                     "score requests must not generate output tokens",
                     request_id,
                 )
-        elif not output_tokens or output_tokens > MAX_LOGICAL_OUTPUT_TOKENS:
+        # A request that asks for no output tokens only reads its prompt:
+        # valid with or without score tokens, which add its readout.
+        elif output_tokens > MAX_LOGICAL_OUTPUT_TOKENS:
             raise ValueError("logical max output token count exceeds its limit")
         if not prompt or len(prompt) > MAX_PROMPT_TOKENS:
             raise ValueError("prompt token count exceeds its limit")

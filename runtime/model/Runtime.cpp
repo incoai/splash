@@ -1717,8 +1717,8 @@ struct Runtime::Impl {
   }
 
   // A lane of an initial selection, whose final prompt row is at its lane's
-  // row of Hidden0: one that selects its first token, or a score lane, which
-  // needs only the logits.
+  // row of Hidden0: one that selects its first token, or one that produces no
+  // output, which selects none (a score lane reads its logits, a read nothing).
   struct InitialSelection final {
     Request *entry = nullptr;
     uint32_t lane = 0;
@@ -2358,8 +2358,9 @@ struct Runtime::Impl {
   // A constrained lane's completion captures that row into finalTargetHidden
   // (captureFinalHidden), which holds it until the first mask. The others
   // share one head: a score lane reads raw logits at the final prompt
-  // position, and a policy lane selects its first token; their selection is
-  // returned.
+  // position, a policy lane selects its first token, and a lane that
+  // produces no output and carries no score tokens selects nothing; their
+  // selection is returned.
   std::optional<InitialSelection> finishPrompt(CommandGraph &graph, Request &entry, const ModelBatchItem &item,
                                                const MetalBuffer &lastRow, uint32_t lane) {
     if (entry.replayingGeneration || item.logicalPosition + item.tokenCount != entry.promptTokens)
@@ -2369,9 +2370,11 @@ struct Runtime::Impl {
                       decodeArena->rows(TargetTensor::Hidden0, {lane, 1}), {0, hidden, 0}, 1,
                       hidden);
     if (entry.constraint != ConstraintMode::None) return std::nullopt;
-    const bool scoring = !entry.scoreTokens.empty();
-    if (!scoring && samplingEnabled(entry)) uploadInitialUniform(entry, lane);
-    return InitialSelection{&entry, lane, !scoring};
+    // A request that produces no output reads its prompt only: no sampling
+    // upload and no selection, with or without its score tokens' readout.
+    const bool readsOnly = entry.maxNewTokens == 0;
+    if (!readsOnly && samplingEnabled(entry)) uploadInitialUniform(entry, lane);
+    return InitialSelection{&entry, lane, !readsOnly};
   }
 
   // A prefill command (preparePrefill), or the pass of it that runs
@@ -4003,10 +4006,11 @@ Runtime::prefillAsync(const BatchPlan &plan,
                            .failure = "target prefill row is not finite"});
         continue;
       }
-      // The anchor this chunk selects when it completes a generation prompt.
+      // The anchor this chunk selects when it completes a prompt: only a
+      // request that produces output selects one.
       std::optional<uint32_t> selected;
       if (nextLength == entry.promptTokens && !entry.replayingGeneration &&
-          entry.scoreTokens.empty() && entry.constraint == ConstraintMode::None) {
+          entry.maxNewTokens > 0 && entry.constraint == ConstraintMode::None) {
         selected = impl->initialToken(lane);
         if (std::string failure = impl->invalidSelection({&*selected, 1}, lane, 1);
             !failure.empty()) {
@@ -4043,9 +4047,11 @@ Runtime::prefillAsync(const BatchPlan &plan,
                              DecodeStage::Regular, 0, 0};
       if (entry.promptComplete && !entry.replayingGeneration) {
         entry.pendingToken.reset();
-        if (!entry.scoreTokens.empty()) {
-          // Score-only: read the raw fp32 logits at the final prompt position
-          // (the lane's row) in requested order.
+        // A request that produces no output ends at the prompt's end. Its
+        // score tokens, when it has them, read the raw fp32 logits at the final
+        // prompt position (the lane's row) in requested order; a read has none,
+        // so it reads nothing out.
+        if (entry.maxNewTokens == 0) {
           const float *row =
               contents<float>(impl->decodeArena->rows(DecodeTensor::Logits, {lane, 1}), "score logits");
           result.score.optionLogits.reserve(entry.scoreTokens.size());
