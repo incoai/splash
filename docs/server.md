@@ -216,7 +216,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--served-model-name` | None | Additional model name the API accepts; repeatable. See [API model aliases](#api-model-aliases). |
 | `--announce-served-name` | Off | Report the first `--served-model-name` in responses; needs `--served-model-name`. |
 | `--sampling-default` | None (the served family's published `temperature`, `top_p` and `top_k`; the neutral value for the rest) | Value of a sampling field that a request leaves out; repeatable, e.g. `temperature=0.6`. See [sampling](api.md#sampling). |
-| `--reasoning-effort` | `SPLASH_REASONING_EFFORT` or each request's own | Effort of every Chat, Responses and Messages request, whatever the request asks; `none` turns thinking off. See [default reasoning effort](#default-reasoning-effort). |
+| `--reasoning-effort` | `SPLASH_REASONING_EFFORT` or each request's own | Effort of every Chat, Responses and Messages request, whatever the request asks; `none` (or `off`) turns thinking off. See [default reasoning effort](#default-reasoning-effort). |
 | `--default-reasoning-effort` | `SPLASH_DEFAULT_REASONING_EFFORT` or the template's | Effort of Chat and Responses requests that set none. See [default reasoning effort](#default-reasoning-effort). The desktop app's Thinking menu offers the efforts the installed model's own chat template tells apart, with its default named, as its installation recorded them (`reasoning` in its `model.json`, what `/v1/models` reports). |
 | `--thinking-token-budget` | `SPLASH_THINKING_TOKEN_BUDGET` or none | Thinking tokens of a request that sets no budget. See [thinking token budget](#thinking-token-budget). |
 | `--thinking-end-text` | `SPLASH_THINKING_END_TEXT` or the template's close | Text that ends thinking where a budget runs out, `</think>` its last token; unset, the close the chat template writes after a reasoning. See [thinking token budget](#thinking-token-budget). |
@@ -1415,7 +1415,8 @@ or empty, `.` or `..` path segments. This keeps model discovery URLs unambiguous
 `--default-reasoning-effort` (or `SPLASH_DEFAULT_REASONING_EFFORT`) sets the
 fallback for Chat `reasoning_effort` and Responses `reasoning.effort` when absent
 or null. Accepted values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
-`max`. An explicit request value wins; the CLI flag takes precedence over the
+`max`; `off` is the same as `none`, as Qwen4's template and SGLang name it. An
+explicit request value wins; the CLI flag takes precedence over the
 environment. Unset, the model's template default is unchanged. An effort, the
 default or a request's own, reaches the template as `enable_thinking`, false
 for `none`, and as `reasoning_effort`, not as a token budget, so a template that

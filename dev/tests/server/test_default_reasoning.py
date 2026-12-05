@@ -208,7 +208,7 @@ class DefaultReasoningTests(unittest.TestCase):
         self.assertEqual(jobs, [jobs[0]] * 3)
 
     def test_invalid_server_defaults_fail_before_startup(self):
-        for value in ("", "off", "None", "HIGH", " low"):
+        for value in ("", "OFF", "None", "HIGH", " low"):
             for parse, args in (
                 (api.parse_args, SERVER_ARGS),
                 (launcher.parse_args, ["serve", "--model", "owner/repo"]),

@@ -15,7 +15,7 @@ from . import images as image_input
 from . import protocol as wire
 from . import request_fields
 from .backend import Job, ReasoningRequest
-from .chat_format import REASONING_EFFORTS
+from .chat_format import REASONING_EFFORTS, named_effort
 from .chat_messages import normalize_messages, template_messages
 from .chat_templates import (
     LATER_SYSTEM_UNSUPPORTED,
@@ -664,14 +664,17 @@ class Frontend:
 
     def _prepare_prompt(self, body, tool_namespaces, *, deadline, without_slot):
         self.check_model(body)
-        reasoning_effort = body.get("reasoning_effort")
+        # Every API's effort enters here; everything after reads it as the
+        # effort it names (named_effort), as the default and the server's
+        # effort already are.
+        sent_effort = body.get("reasoning_effort")
+        if sent_effort is not None:
+            sent_effort = named_effort(sent_effort)
+            if sent_effort is None:
+                raise APIError(400, "invalid reasoning_effort")
+        reasoning_effort = sent_effort
         if reasoning_effort is None:
             reasoning_effort = self.default_reasoning_effort
-        if reasoning_effort is not None and (
-            not isinstance(reasoning_effort, str)
-            or reasoning_effort not in REASONING_EFFORTS
-        ):
-            raise APIError(400, "invalid reasoning_effort")
         preserve_thinking = body.get("preserve_thinking")
         if preserve_thinking is not None and not isinstance(preserve_thinking, bool):
             raise APIError(400, "preserve_thinking must be a boolean")
@@ -747,7 +750,7 @@ class Frontend:
             preserve_thinking,
             enable_thinking,
             template_kwargs,
-            body.get("reasoning_effort"),
+            sent_effort,
             template_effort
             if template_effort in REASONING_EFFORTS
             and self.chat_templates.select(tools).reads_effort

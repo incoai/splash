@@ -87,8 +87,10 @@ Completions, text completions, Responses and Messages share these fields:
 Chat Completions also takes `messages`, whose system and developer messages may
 carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`
 ([tool calls](#tool-calls)), `response_format`
-([structured output](#structured-output)), `reasoning_effort` and
-`chat_template_kwargs` ([default reasoning effort](server.md#default-reasoning-effort)),
+([structured output](#structured-output)), `reasoning_effort` (`none`,
+`minimal`, `low`, `medium`, `high`, `xhigh` or `max`; `off` is the same as
+`none`, as Qwen4's template and SGLang name it) and `chat_template_kwargs`
+([default reasoning effort](server.md#default-reasoning-effort)),
 `enable_thinking`, which is `chat_template_kwargs`' `enable_thinking` sent at
 the top level (the two may not differ),
 `thinking_token_budget` ([thinking token budget](server.md#thinking-token-budget)),
@@ -129,7 +131,8 @@ below, `seed`, `stop`, `priority`, `timeout` and `stream` with
 
 Responses takes `input` and `instructions`, function `tools` and `namespace`
 groups of them, custom (freeform) `tools`, `tool_choice`,
-`parallel_tool_calls`, `reasoning.effort`, `thinking_token_budget`,
+`parallel_tool_calls`, `reasoning.effort` (Chat's `reasoning_effort` values),
+`thinking_token_budget`,
 `text.format` for structured output, `max_output_tokens`, the sampling fields,
 Chat's `ignore_eos`, `chat_template_kwargs` and `preserve_thinking`, and `store`
 and `previous_response_id` ([Responses state](#responses-state)). Reasoning

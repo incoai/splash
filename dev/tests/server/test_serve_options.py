@@ -85,10 +85,12 @@ OPTIONS = {
         [["--announce-served-name"]],
     ),
     "--reasoning-effort": (
-        [([f"--reasoning-effort={effort}"], effort) for effort in REASONING_EFFORTS],
+        [([f"--reasoning-effort={effort}"], effort) for effort in REASONING_EFFORTS]
+        # Qwen4's template's and SGLang's name for none.
+        + [(["--reasoning-effort=off"], "none")],
         [
             ["--reasoning-effort="],
-            ["--reasoning-effort=off"],
+            ["--reasoning-effort=OFF"],
             ["--reasoning-effort=XHIGH"],
             # It leaves no request for a default effort to set.
             ["--reasoning-effort=none", "--default-reasoning-effort=low"],
@@ -96,7 +98,7 @@ OPTIONS = {
     ),
     "--default-reasoning-effort": values(
         "--default-reasoning-effort",
-        {effort: effort for effort in REASONING_EFFORTS},
+        {**{effort: effort for effort in REASONING_EFFORTS}, "off": "none"},
         ("", "turbo", "XHIGH"),
     ),
     "--thinking-token-budget": values(
@@ -385,6 +387,12 @@ class ServeOptionsTests(unittest.TestCase):
                 "SPLASH_DEFAULT_REASONING_EFFORT",
                 "low",
                 "low",
+                "--default-reasoning-effort",
+            ),
+            (
+                "SPLASH_DEFAULT_REASONING_EFFORT",
+                "off",
+                "none",
                 "--default-reasoning-effort",
             ),
             ("SPLASH_THINKING_TOKEN_BUDGET", "4096", 4096, "--thinking-token-budget"),
