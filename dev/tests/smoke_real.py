@@ -132,11 +132,17 @@ class RealServer:
             command.extend(("--expert-memory", arguments.expert_memory))
         if arguments.verify_rows is not None:
             command.extend(("--verify-rows", arguments.verify_rows))
+        if arguments.max_concurrent_requests is not None:
+            command.extend(
+                ("--max-concurrent-requests", str(arguments.max_concurrent_requests))
+            )
         if cache_dir is not None:
             command.extend(("--persistent-cache", "--cache-dir", str(cache_dir)))
         if arguments.max_image_pixels is not None:
             command.extend(("--max-image-pixels", str(arguments.max_image_pixels)))
         command.extend(("--kv-format", arguments.kv_format))
+        if arguments.cached_states is not None:
+            command.extend(("--cached-states", arguments.cached_states))
         self.process = subprocess.Popen(
             command,
             cwd=ROOT,
@@ -286,7 +292,7 @@ def answer_text(chat: dict) -> str:
     ).lower()
 
 
-def run_images(port: int, model: str, nonce: str) -> None:
+def run_images(port: int, model: str, nonce: str, switch: bool = True) -> None:
     # More than a block of tokens follows the image, so the replay point a
     # repeat restores lies past it.
     question = (
@@ -294,13 +300,17 @@ def run_images(port: int, model: str, nonce: str) -> None:
         "word naming the color, with no punctuation, explanation or other words. "
         f"Request {nonce}."
     )
+    # Room for the reasoning of a model that reasons whatever it is asked.
+    limit = output_limit(32, switch)
     code, start = request(port, "GET", "/status")
     require(code == 200 and "images" in start, "status lacks image telemetry")
     code, red = request(
         port,
         "POST",
         "/v1/chat/completions",
-        image_chat_body(model, question, image_data_url("red")),
+        image_chat_body(
+            model, question, image_data_url("red"), max_completion_tokens=limit
+        ),
     )
     require(code == 200, f"image Chat failed with HTTP {code}: {red!r}")
     require("red" in answer_text(red), f"red image was not described as red: {red!r}")
@@ -329,7 +339,9 @@ def run_images(port: int, model: str, nonce: str) -> None:
         port,
         "POST",
         "/v1/chat/completions",
-        image_chat_body(model, question, image_data_url("red")),
+        image_chat_body(
+            model, question, image_data_url("red"), max_completion_tokens=limit
+        ),
     )
     require(
         code == 200 and "red" in answer_text(repeat), "repeated image request failed"
@@ -348,7 +360,9 @@ def run_images(port: int, model: str, nonce: str) -> None:
         f"a prefix covering the image used its rows: {before['images']} -> "
         f"{after['images']}",
     )
-    body = image_chat_body(model, question, image_data_url("red"))
+    body = image_chat_body(
+        model, question, image_data_url("red"), max_completion_tokens=limit
+    )
     body["messages"].insert(
         0, {"role": "system", "content": "You describe images for a test."}
     )
@@ -376,7 +390,9 @@ def run_images(port: int, model: str, nonce: str) -> None:
         port,
         "POST",
         "/v1/chat/completions",
-        image_chat_body(model, question, image_data_url("blue")),
+        image_chat_body(
+            model, question, image_data_url("blue"), max_completion_tokens=limit
+        ),
     )
     require(code == 200, f"blue image Chat failed with HTTP {code}")
     require(
@@ -423,7 +439,7 @@ def run_images(port: int, model: str, nonce: str) -> None:
                     ],
                 }
             ],
-            "max_tokens": 32,
+            "max_tokens": limit,
             "temperature": 0,
             "thinking": {"type": "disabled"},
         },
@@ -455,7 +471,7 @@ def run_images(port: int, model: str, nonce: str) -> None:
             ],
             # Responses requests reason by default, and the thinking before
             # the one-word answer can take more than 256 tokens.
-            "max_output_tokens": 1024,
+            "max_output_tokens": output_limit(1024, switch),
             "temperature": 0,
             "store": False,
         },
@@ -723,11 +739,13 @@ def run_text_only(port: int, model: str, nonce: str) -> None:
     print("text-only media refusal: PASS", flush=True)
 
 
-# A tool whose only valid call is {"value": "ok"}.
+# A tool whose only valid call is {"value": "ok"}. Strict, so that its
+# arguments are generated to its schema.
 PROBE_TOOL = {
     "type": "function",
     "function": {
         "name": "record_probe",
+        "strict": True,
         "description": "Record the fixed smoke-test value.",
         "parameters": {
             "type": "object",
@@ -806,7 +824,7 @@ def run(port: int, model: str) -> None:
     require(calls[0].get("function", {}).get("name") == "record_probe", "wrong tool")
     require(
         json.loads(calls[0]["function"]["arguments"]) == {"value": "ok"},
-        "wrong tool arguments",
+        f"wrong strict tool arguments: {calls!r}",
     )
     print("tool protocol: PASS", flush=True)
 
@@ -912,7 +930,7 @@ def run(port: int, model: str) -> None:
     run_sampling(port, model, switch)
     vision = "image" in modalities
     if vision:
-        run_images(port, model, nonce)
+        run_images(port, model, nonce, switch)
     else:
         run_text_only(port, model, nonce)
     run_protocol_extensions(port, model, vision, switch)
@@ -996,9 +1014,9 @@ def run_sampling(port: int, model: str, switch: bool = True) -> None:
     penalized greedy, sampled and constrained requests finish side by side with
     an unpenalized one and with sampled ones whose top_k keeps every token or
     which min_p cuts. Greedy output repeats only where decode cycles verify
-    every row (/status verify_rows all), so on a MoE target, whose rows the
-    verify budget chooses unless it serves with --verify-rows all, the two
-    greedy comparisons are left out."""
+    every row of a draft's block a lane (/status verify_rows all): where the
+    measured costs choose their rows, unless the server serves with
+    --verify-rows all, the two greedy comparisons are left out."""
     repeats = runtime_status(port)["verify_rows"] == "all"
     prompt = "Name the days of the week, three times over, separated by commas."
     penalized = chat_body(
@@ -1423,19 +1441,17 @@ def wait_for_timeout_cleanup(port: int, before: dict) -> None:
         )
         delta = {
             key: after["requests"][key] - before["requests"][key]
-            for key in ("submitted", "completed", "cancelled", "failed")
+            for key in ("submitted", "completed", "cancelled", "timed_out", "failed")
         }
+        # Whether the frontend's cancel or the native deadline finishes it, the
+        # engine counts a request its deadline ended timed out, and only so.
         require(
-            delta["submitted"] == 1 and delta["completed"] == 0,
-            f"unexpected scoring timeout outcome: {delta!r}",
+            delta["submitted"] == 1
+            and delta["completed"] == delta["cancelled"] == delta["failed"] == 0
+            and delta["timed_out"] in (0, 1),
+            f"score did not end timed out exactly once: {delta!r}",
         )
-        terminal = (delta["cancelled"], delta["failed"])
-        require(
-            terminal in ((0, 0), (1, 0), (0, 1)),
-            f"score did not terminate exactly once: {delta!r}",
-        )
-        # Frontend cancellation or the native deadline can finish first.
-        if terminal != (0, 0) and after["transport"]["pending"] == 0:
+        if delta["timed_out"] and after["transport"]["pending"] == 0:
             return
         require(time.monotonic() < limit, "scoring timeout cleanup did not finish")
         time.sleep(0.5)
@@ -1643,10 +1659,13 @@ def run_judgments(port: int, model: str, nonce: str) -> None:
 
 
 # What a persistent cache keeps under its --cache-dir, one directory per
-# namespace (runtime/engine/CacheDirectory.cpp): the tier's files, the lock,
-# and while a process serves or a start is on probation, a mark of that.
+# namespace (runtime/engine/CacheDirectory.cpp): the tier's files, and of a
+# model with sliding-window layers (Inkling-2-Mini, Flint) the KV pages'
+# window parts in a pair of their own, the lock, and while a process serves
+# or a start is on probation, a mark of that.
 CACHE_NAMESPACE = re.compile(r"[0-9a-f]{1,64}")
 CACHE_FILES = {"kv.slots", "kv.records", "state.slots", "state.records"}
+WINDOW_FILES = {"kv-window.slots", "kv-window.records"}
 
 
 @contextlib.contextmanager
@@ -1668,8 +1687,9 @@ def serving(arguments, **options):
 
 def require_closed_cache(root: Path) -> None:
     """The one cache under root is as a clean close leaves it: a 0700
-    namespace directory of the tier's files and a lock nobody holds, without
-    a mark of serving or probation."""
+    namespace directory of the tier's files, a windowed model's window pair
+    whole or not at all, and a lock nobody holds, without a mark of serving
+    or probation."""
     entries = sorted(root.iterdir())
     require(
         len(entries) == 1
@@ -1681,7 +1701,11 @@ def require_closed_cache(root: Path) -> None:
     mode = stat.S_IMODE(directory.stat().st_mode)
     require(mode == 0o700, f"the cache namespace has mode {mode:o}")
     names = {path.name for path in directory.iterdir()}
-    require(names == CACHE_FILES | {"lock"}, f"the closed cache holds {sorted(names)}")
+    require(
+        names - WINDOW_FILES == CACHE_FILES | {"lock"}
+        and names & WINDOW_FILES in (set(), WINDOW_FILES),
+        f"the closed cache holds {sorted(names)}",
+    )
     with (directory / "lock").open("rb") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1752,6 +1776,12 @@ def run_persistent_cache(arguments) -> None:
             )
             reused = after["cache"]["reused_tokens"] - before["cache"]["reused_tokens"]
             require(states >= 1, "the next turn restored no state from disk")
+            # Its usage says so: the state it resumed from was the SSD cache's.
+            details = reply["usage"]["prompt_tokens_details"]
+            require(
+                details["state_source"] == "disk" and not details["lost_state"],
+                f"the next turn's usage said {details!r}",
+            )
             # The tail past the restore point's block boundary is recomputed.
             require(
                 min(restored, reused) * 10 >= prompt_tokens * 9,
@@ -1796,8 +1826,20 @@ def add_server_arguments(parser):
         help="the rows of each draft block decode verifies (splash serve "
         "--verify-rows); a MoE model's greedy output repeats only with all",
     )
+    parser.add_argument(
+        "--max-concurrent-requests",
+        type=int,
+        help="the requests the engine runs at once (splash serve "
+        "--max-concurrent-requests)",
+    )
     parser.add_argument("--max-image-pixels", type=int)
     parser.add_argument("--kv-format", choices=("int8", "bf16"), default="int8")
+    parser.add_argument(
+        "--cached-states",
+        choices=("int8", "exact"),
+        help="the format of cached recurrent states (splash serve "
+        "--cached-states); exact restores a state as it ran",
+    )
     parser.add_argument("--startup-timeout", type=float, default=1800)
 
 
