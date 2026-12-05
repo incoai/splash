@@ -2345,6 +2345,45 @@ class UpstreamTest(unittest.TestCase):
         self.prepare(chosen)
         self.assertEqual(sorted(p.name for p in earlier.iterdir()), files)
 
+    def test_an_update_a_server_defers_leaves_a_shared_snapshot_whole(self):
+        # The assemblies updates replaced while servers held them go at the
+        # next collection, here the removal of a GGUF repository's :Q8_0, as
+        # the updates would have left them: whole where another tool
+        # downloaded into their snapshot, and gone where nothing else uses
+        # it, as :Q4_K_M of the removal's own commit. The removal's own
+        # files go first; left, they would pass for another tool's download.
+        fake = fake_hub(self, self.cache)
+        fake.publish(
+            MODEL,
+            "a" * 40,
+            lambda p: (mlx_target(p, DENSE) / "README.md").write_text("notes"),
+        )
+        fake.publish("owner/model", "a" * 40, gguf_variants)
+        chosen = selection(self.root)
+        served = selection(self.root, "owner/model:Q4_K_M")
+        other = selection(self.root, "owner/model:Q8_0")
+        for each in (chosen, served, other):
+            self.prepare(each)
+        fake.hf_hub_download(MODEL, "README.md", revision="a" * 40)
+        earlier = fake.snapshot(MODEL, "a" * 40)
+        files = listing(earlier)
+        servers = [assembly.hold(each.link)[1] for each in (chosen, served)]
+        for server in servers:
+            self.addCleanup(server.close)
+        fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))
+        fake.publish("owner/model", "b" * 40, gguf_variants)
+        self.prepare(chosen)
+        self.prepare(served)
+        for server in servers:
+            server.close()
+        self.remove(other)
+        self.assertEqual(
+            sorted((chosen.models_root / ".resolved").iterdir()),
+            sorted([chosen.link.resolve(), served.link.resolve()]),
+        )
+        self.assertEqual(listing(earlier), files)
+        self.assertFalse(fake.snapshot("owner/model", "a" * 40).exists())
+
     def test_a_commit_removed_leaves_no_reference_to_it(self):
         # The Hub's cache scan refuses a repository with a reference to a
         # missing commit, which would hide the commit that stays.

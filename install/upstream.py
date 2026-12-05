@@ -858,7 +858,9 @@ def remove(selection):
         if models.installation_kind(selection.link) != models.ASSEMBLY:
             raise models.ModelError(f"{selection.model} is not installed in {root}")
         links = _selections_of(selection)
-        if any(assembly.is_held(link.resolve()) for link in links):
+        # The assemblies they name, which go as a deletion asks.
+        removed = {link.resolve() for link in links}
+        if any(assembly.is_held(path) for path in removed):
             raise models.ModelError(
                 f"{selection.model} is being served: stop it, then remove it"
             )
@@ -870,7 +872,7 @@ def remove(selection):
             for path, _ in assembly.pins(record) if record else ():
                 with models.freeing():
                     hub.unpin(hub.pinned(path, link))
-        return assembly.collect_garbage(root)
+        return assembly.collect_garbage(root, removed=removed)
 
 
 def _selections_of(selection):
@@ -1255,7 +1257,7 @@ def bring_records_current(models_root, first=None):
                 files = {n: Path(e["path"]) for n, e in installed["files"].items()}
                 published = assembly.build(models_root, installed | said, files)
                 models.link_selection(link, published)
-                assembly.collect_garbage(models_root, updating=True)
+                assembly.collect_garbage(models_root)
 
 
 def publish(models_root, link, record, files, *, keep_tower=False):
@@ -1320,7 +1322,7 @@ def publish(models_root, link, record, files, *, keep_tower=False):
         hub.retire_other_pins(
             pins, [hub.pinned(snapshot, link) for snapshot, _ in replaced]
         )
-        assembly.collect_garbage(models_root, updating=True)
+        assembly.collect_garbage(models_root)
     return published
 
 
