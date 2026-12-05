@@ -6719,13 +6719,14 @@ struct SpillRecord final {
 // prefill command that streams it, which commits nothing and gives the same
 // step on a retry, while the staging stays the prompt's until it ends; a
 // decode lane that resolves blocks of copies that cannot be read fails
-// alone, its state kept, its retry giving the same step; a request that
-// ends with its streamed prompt, or is suspended once its next command
-// reserved the staging, gives the staging back, and one that leaves while
-// another lane's command runs gives it back before the next command; a
-// command in passes keeps its staging until its last pass, whatever another
-// prompt reserved between them; and a verify over Index pages without block
-// lists, of rows that read their page table, is refused.
+// alone, its tokens and target state kept, and its request run again gives
+// the same steps; a request that ends with its streamed prompt, or is
+// suspended once its next command reserved the staging, gives the staging
+// back, and one that leaves while another lane's command runs gives it back
+// before the next command; a command in passes keeps its staging until its
+// last pass, whatever another prompt reserved between them; and a verify
+// over Index pages without block lists, of rows that read their page table,
+// is refused.
 void requireSpilledKvMatchesResident(metal::MetalBackend &backend, const model::LoadedModel &model,
                                       const std::filesystem::path &modelRoot, const ops::ExecutionPlans &operators,
                                       const metal::AllocationAdmission &admission, const MemoryGovernor &governor,
@@ -6892,8 +6893,9 @@ void requireSpilledKvMatchesResident(metal::MetalBackend &backend, const model::
           "an idle reclaim did not give back the hot block cache above its floors");
 
   // A copy that cannot be read fails the command that reads it, for its lane
-  // alone and as no failure of the model, and nothing of the lane is
-  // committed: a retry gives the step it gives without the failure.
+  // alone and as no failure of the model, and the lane commits none of its
+  // tokens or target state: a prefill command retried gives the step it gives
+  // without the failure.
   SpillRequest streamed{.id = 4021, .stateLane = 0, .spills = true, .prompt = prompts[0]};
   SpillRequest healthy{.id = 4022, .stateLane = 1, .spills = false, .prompt = prompts[1]};
   spill.begin(streamed);
@@ -6941,18 +6943,29 @@ void requireSpilledKvMatchesResident(metal::MetalBackend &backend, const model::
   for (const uint32_t end : ends[1]) static_cast<void>(spill.prefill(healthy, end));
   for (const auto &copy : streamed.copies)
     if (copy) copy->failAll = true;
-  const uint64_t committedTokens = spill.states().metadata(streamed.stateLane).lengths.targetTokens;
+  const model::QwenLaneMetadata before = spill.states().metadata(streamed.stateLane);
   const std::vector<SpillStep> mixed = spill.decode(std::array{&streamed, &healthy});
   const std::vector<ModelStepResult> &decoded = spill.lastResults();
+  const model::QwenLaneMetadata &after = spill.states().metadata(streamed.stateLane);
   require(!decoded[0].unreadableKvBlocks.empty() && decoded[0].failure.empty() && decoded[0].outputTokens.empty() &&
-              spill.states().metadata(streamed.stateLane).lengths.targetTokens == committedTokens &&
+              after.lengths == before.lengths && after.activeParity == before.activeParity &&
               decoded[1].unreadableKvBlocks.empty() && decoded[1].failure.empty() && !mixed[1].outputTokens.empty(),
           "a decode lane whose blocks could not be read did not fail alone, keeping its state");
-  for (const auto &copy : streamed.copies)
-    if (copy) copy->failAll = false;
-  require(spill.decode(std::array{&streamed}) == resident.steps[prompts.size()],
-          "a decode lane retried after its blocks could not be read gave another step");
+  // The lane does not go on. Its cycle's command also committed the draft's
+  // context: the rows the cycle retained went into the lane's draft rings,
+  // and in rings its tokens outgrew, each after the first took the place of
+  // a row that the window of the lane's next cycle reads. The engine ends
+  // the request (engine::LaneOutcome::KvUnreadable), and the request run
+  // again gives the steps it gives without the failure.
   spill.end(streamed);
+  SpillRequest again{.id = 4020, .stateLane = 0, .spills = true, .prompt = prompts[0]};
+  spill.begin(again);
+  for (size_t command = 0; command < ends[0].size(); ++command)
+    require(spill.prefill(again, ends[0][command]) == resident.steps[0][command],
+            "a request run again after its decode's blocks could not be read gave another prompt step");
+  require(spill.decode(std::array{&again}) == resident.steps[prompts.size()],
+          "a request run again after its decode's blocks could not be read gave another step");
+  spill.end(again);
   spill.end(healthy);
   require(backend.healthy(), "reads of spilled K/V that failed made the backend unhealthy");
 
@@ -8565,6 +8578,7 @@ int main(int argc, char **argv) {
     const auto raggedRequest = [&](uint64_t id, uint32_t lane) {
       const bool sampled = lane % 2;
       auto value = makeRequest(id, raggedPrompts[lane], 16);
+      value.flags = RequestIgnoreEndOfSequence;
       value.sampling = {.temperature = sampled ? 0.8F : 0.0F,
                         .topP = 0.95F,
                         .topK = 20,
