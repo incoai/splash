@@ -19,6 +19,8 @@
 //    which gate a value added to every stream through a dilated convolution.
 // Its weights load from a GGUF or an MLX checkpoint (model/SafetensorsImage.hpp).
 
+#include "LayerLoop.hpp"
+#include "Qwen4Loop.hpp"
 #include "QwenHybridLayout.hpp"
 #include "QwenTarget.hpp"
 #include "QwenTargetFiles.hpp"
@@ -38,6 +40,8 @@
 
 namespace splash::model {
 
+struct GgufTargetPlan;
+struct SafetensorsTargetPlan;
 struct SparseRowStoreOptions;
 
 struct Qwen4ExpLayout final : QwenHybridLayout {
@@ -57,6 +61,17 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
   // reference's config seed, whose default (1234) every release keeps and no
   // config.json states.
   uint64_t pleSeed = 1234;
+  // A loop adapter's loop (model/Qwen4Loop.hpp, withLoop): layers
+  // loopFirstLayer to loopEndLayer - 1 run loopPasses times a token, and in
+  // every pass after the first its mixers adjust the inputs of the weight
+  // layers loopMixerLayers names (a bit each). Without one a single pass,
+  // whose `layers` are its weight layers; with one, `layers` are its layer
+  // applications (loop()), which the runtime's KV and state follow, while
+  // its weights load as weightLayout()'s.
+  uint32_t loopFirstLayer = 0;
+  uint32_t loopEndLayer = 0;
+  uint32_t loopPasses = 1;
+  uint64_t loopMixerLayers = 0;
 
   // Qwen3.8-Flash-Next's, its first family (kFamilies).
   constexpr Qwen4ExpLayout()
@@ -104,6 +119,45 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
   // A family of the architecture.
   constexpr explicit Qwen4ExpLayout(const QwenHybridLayout &family) : QwenHybridLayout(family) {}
   bool operator==(const Qwen4ExpLayout &) const = default;
+
+  [[nodiscard]] constexpr bool looped() const noexcept { return loopPasses > 1; }
+  [[nodiscard]] constexpr uint32_t weightLayers() const noexcept {
+    return layers - (loopPasses - 1) * (loopEndLayer - loopFirstLayer);
+  }
+  [[nodiscard]] constexpr LayerLoop loop() const noexcept {
+    return {weightLayers(), loopFirstLayer, loopEndLayer, loopPasses};
+  }
+  // Whether a loop of layers first to end - 1 over `passes` passes, with
+  // mixers before `mixers`, fits a layout without one: whole periods of
+  // attention layers, so that every application attends as its weight layer
+  // does; after the PLE layer, whose history a pass would advance again; and
+  // its mixers inside it.
+  [[nodiscard]] constexpr bool loopFits(uint32_t first, uint32_t end, uint32_t passes,
+                                        uint64_t mixers) const noexcept {
+    const uint64_t below = [](uint32_t n) { return n >= 64 ? ~uint64_t{0} : (uint64_t{1} << n) - 1; }(end);
+    const uint64_t inside = first >= 64 ? 0 : below & ~((uint64_t{1} << first) - 1);
+    return !looped() && passes >= 2 && first < end && end <= layers && first < 64 && fullAttentionPeriod &&
+           (end - first) % fullAttentionPeriod == 0 && (!pleNgram || pleLayer < first) && (mixers & ~inside) == 0;
+  }
+  [[nodiscard]] constexpr Qwen4ExpLayout withLoop(uint32_t first, uint32_t end, uint32_t passes,
+                                                  uint64_t mixers) const noexcept {
+    Qwen4ExpLayout looped = *this;
+    looped.layers = layers + (passes - 1) * (end - first);
+    looped.loopFirstLayer = first;
+    looped.loopEndLayer = end;
+    looped.loopPasses = passes;
+    looped.loopMixerLayers = mixers;
+    return looped;
+  }
+  // The layout its weights load as: its own without the loop.
+  [[nodiscard]] constexpr Qwen4ExpLayout weightLayout() const noexcept {
+    Qwen4ExpLayout base = *this;
+    base.layers = weightLayers();
+    base.loopFirstLayer = base.loopEndLayer = 0;
+    base.loopPasses = 1;
+    base.loopMixerLayers = 0;
+    return base;
+  }
 };
 
 // Qwen4-35B-A3B: Qwen3.6-35B-A3B's sizes in the Qwen4 architecture, whose
@@ -172,6 +226,22 @@ constexpr bool compiledForQwen4Kernels(const Qwen4ExpLayout &layout) {
 }
 static_assert(compiledForQwen4Kernels(Qwen4ExpLayout{}) && compiledForQwen4Kernels(kQwen4_35BLayout),
               "the hyper-connection, n-gram and QSA kernels are compiled for each Qwen4 family's shape");
+
+// Looped-Qwen4-35B-A3B's loop: layers 12-27 three times a token, 72
+// applications whose last pass's outputs the layers after read, attending
+// as their weight layers do; its weights Qwen4-35B-A3B's.
+static_assert([] {
+  constexpr uint64_t mixers = uint64_t{1} << 15 | uint64_t{1} << 19 | uint64_t{1} << 23 | uint64_t{1} << 27;
+  static_assert(kQwen4_35BLayout.loopFits(12, 28, 3, mixers) && kQwen4_35BLayout.loop().applications() == 40);
+  constexpr Qwen4ExpLayout looped = kQwen4_35BLayout.withLoop(12, 28, 3, mixers);
+  constexpr LayerLoop loop = looped.loop();
+  for (uint32_t application = 0; application < looped.layers; ++application)
+    if (looped.isFullAttentionLayer(application) != looped.isFullAttentionLayer(loop.weightLayer(application)))
+      return false;
+  return looped.layers == 72 && looped.weightLayout() == kQwen4_35BLayout && loop.weightLayer(28) == 12 &&
+         loop.pass(59) == 2 && loop.weightLayer(60) == 28 && loop.lastApplication(19) == 51 &&
+         loop.lastApplication(35) == 67 && looped.attentionLayerCount() == 18 && !looped.loopFits(12, 28, 3, mixers);
+}());
 
 // The longest n-gram the PLE hash mixes (metal/abi/NgramEmbedding.h).
 inline constexpr uint32_t kPleMaximumNgram = NGRAM_EMBEDDING_MAXIMUM_NGRAM;
@@ -251,10 +321,17 @@ struct Qwen4ExpWeights final : QwenTargetWeightsBase {
   ops::EmbeddingWeights pleTable;
   uint32_t pleFormat = 0;
   Qwen4PleHash pleHash;
+  // A looped layout's adapter (model/Qwen4Loop.hpp).
+  std::optional<Qwen4LoopWeights> loop;
 };
 
+// With a looped layout, its adapter's weights too, from `adapter`.
 [[nodiscard]] Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout layout,
-                                                  const QwenTargetFiles &files);
+                                                  const QwenTargetFiles &files, Qwen4LoopFiles *adapter = nullptr);
+// Its GGUF and checkpoint plans: its weight layers' (weightLayout()), whatever
+// loop an adapter runs over them.
+[[nodiscard]] GgufTargetPlan ggufTargetPlan(const Qwen4ExpLayout &layout);
+[[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const Qwen4ExpLayout &layout);
 
 // The family's target (model/Qwen4ExpTarget.hpp), whose prefill commands run
 // up to `prefillChunks` chunks; the step scratch a target of its layout keeps

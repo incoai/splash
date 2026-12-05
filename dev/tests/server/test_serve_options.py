@@ -21,6 +21,10 @@ LAUNCHER_ARGS = ["serve", "--model", "owner/repo"]
 PARSERS = ((api.parse_args, SERVER_ARGS), (launcher.parse_args, LAUNCHER_ARGS))
 
 
+# Looped-Qwen4-35B-A3B's adapter manifest (mlx/default_t3), as released.
+LOOP_ADAPTER = Path(__file__).resolve().parents[1] / "fixtures" / "loop-adapter"
+
+
 def values(flag, accepted, refused, repeatable=False):
     """Arguments that give `flag` each accepted value, with the value both
     parsers parse it to, and arguments that give it each refused value."""
@@ -114,6 +118,11 @@ OPTIONS = {
             "~/template.jinja": Path.home() / "template.jinja",
         },
         ("", " "),
+    ),
+    "--loop-adapter": values(
+        "--loop-adapter",
+        {str(LOOP_ADAPTER): LOOP_ADAPTER},
+        ("", str(LOOP_ADAPTER.parent)),
     ),
     "--weights": values(
         "--weights",
