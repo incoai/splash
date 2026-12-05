@@ -10,18 +10,18 @@ TEST_METALFLAGS := $(filter-out -O3,$(PROD_METALFLAGS))
 # configuration; those built with the production C++ flags record no more
 # (PRODUCTION_FLAG_TOOLS).
 NATIVE_CONFIG_DIGEST := $(shell printf '%s\0' $(CONFIG_DIGEST) \
-	"$$(shasum -a 256 dev/native.mk)" | shasum -a 256 | cut -c1-16)
+	"$$($(SHA256) dev/native.mk)" | $(SHA256) | cut -c1-16)
 # Test kernels build with METAL and METALLIB, and four with PROD_METALFLAGS
 # (above), so the production Metal configuration is part of theirs.
 TEST_CONFIG_DIGEST := $(shell printf '%s\0' $(NATIVE_CONFIG_DIGEST) \
 	$(METAL_CONFIG_DIGEST) $(call shell-quote,$(ENGINE_TEST_CXXFLAGS)) \
-	$(call shell-quote,$(TEST_METALFLAGS)) | shasum -a 256 | cut -c1-16)
+	$(call shell-quote,$(TEST_METALFLAGS)) | $(SHA256) | cut -c1-16)
 ENGINE_SANITIZER_BUILD := $(BUILD)/sanitizers
 ENGINE_SANITIZER_CXXFLAGS := -std=c++20 -O1 -g -fno-omit-frame-pointer \
 	-Wall -Wextra -Werror -Iruntime -Idev $(MACOS_TARGET_FLAG)
 SANITIZER_CONFIG_DIGEST := $(shell printf '%s\0' $(NATIVE_CONFIG_DIGEST) \
 	$(call shell-quote,$(ENGINE_SANITIZER_CXXFLAGS)) \
-	| shasum -a 256 | cut -c1-16)
+	| $(SHA256) | cut -c1-16)
 # Control-plane tests compile the runtime sources they check: their sanitizer
 # builds cannot use the unsanitized engine library, and none links a framework.
 CACHE_SOURCES := \

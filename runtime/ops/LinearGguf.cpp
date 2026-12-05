@@ -13,6 +13,8 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -107,9 +109,17 @@ GgufDecodeFusedParams decodeFusedSegments(const LinearPlan &plan, std::span<cons
 // once, ascending, the last repeated to three, so the dispatches of one format
 // set share a pipeline, which builds and holds registers for those alone.
 void specializeFormats(metal::CommandGraph &graph, std::span<const QuantizedSegment *const> segments) {
+  if (segments.size() > kFusedSegments)
+    throw std::invalid_argument("a fused projection runs at most " +
+                              std::to_string(kFusedSegments) + " segments");
   std::array<uint32_t, kFusedSegments> formats{};
   for (size_t i = 0; i < segments.size(); ++i) formats[i] = segments[i]->formatId;
-  std::sort(formats.begin(), formats.begin() + segments.size());
+  // An insertion sort: at most kFusedSegments elements, and a prefix of a
+  // fixed array's iterators draws -Warray-bounds false positives in GCC 16's
+  // introsort inlining.
+  for (size_t i = 1; i < segments.size(); ++i)
+    for (size_t j = i; j && formats[j - 1] > formats[j]; --j)
+      std::swap(formats[j], formats[j - 1]);
   const auto distinct = std::unique(formats.begin(), formats.begin() + segments.size());
   std::fill(distinct, formats.end(), distinct[-1]);
   graph.specialize(formats);

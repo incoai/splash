@@ -879,6 +879,7 @@ void forget(std::string_view key) noexcept {
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <unistd.h>
 #include <vector>
 
 namespace splash::ane {
