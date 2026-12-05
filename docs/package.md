@@ -40,8 +40,13 @@ bottle on a supported Mac without developer tools; building from the source tree
 is not an installation check.
 
 The runtime package allowlists engine, Python, server and launcher files; tests,
-benchmarks and developer documents are excluded. User model links survive
-upgrades; downloads remain in the Hugging Face cache.
+benchmarks and developer documents are excluded. It ships its modules'
+bytecode, compiled at the build, as the runtime writes none and each process
+would otherwise compile what it imports (a one-shot `splash --version` starts
+in 47 ms instead of 170, the server's imports take 0.53 s instead of 1.14); it
+is checked by no time stamp, as the signed runtime's sources never change, and
+each build writes the same bytes. User model links survive upgrades; downloads
+remain in the Hugging Face cache.
 
 ## Desktop app
 
@@ -69,7 +74,13 @@ job, with its output appended to a log in `~/Library/Logs/Splash`:
 `install/models.py --model ID prepare --json-progress` downloads a model, and
 `splash serve --model ID --port PORT --offline` serves an installed one, with
 the launch options picked in the app that differ from the server's defaults,
-ready once that process's serve record says it is; while the engine warms up,
+ready once that process's [serve record](server.md#serve-record) says it is,
+which the app reads in its own home's Application Support, the account's
+whatever `HOME` says, and so runs the runtime's commands with that home as
+their `HOME`, where a packaged runtime keeps its locks and serve records
+(`install/paths.py`), whatever data directory `SPLASH_DATA_DIR` names,
+or that it already starts a failed engine again, which the Server shows as
+recovering; while the engine warms up,
 the record counts its steps, and the Server shows them with why the first
 start after an update takes a couple of minutes
 ([Warmup and pipelines](internals.md#warmup-and-pipelines)); stopping
@@ -87,17 +98,21 @@ sizes are labeled as downloads. Empty chats offer examples that fill the
 draft for editing, preserve existing text and attachments, and leave Send to
 the user. Models, locks and downloads are the ones a packaged `splash` uses,
 in `~/Library/Application
-Support/Splash` and the Hugging Face cache, where the user's login shell has it:
-as it launches, the app reads that shell's Hugging Face variables, the cache's
-and the token's among them, for every program it runs. The app offers
+Support/Splash`, its models in the data directory `SPLASH_DATA_DIR` names where
+it names one, and the Hugging Face cache, where the user's login shell has
+them: as it launches, the app reads that shell's `SPLASH_DATA_DIR` and Hugging
+Face variables, the cache's and the token's among them, for every program it
+runs, and stops, saying why, where `SPLASH_DATA_DIR` names no absolute path,
+which every program of the runtime refuses. The app offers
 `install/suggested-models.tsv`, per model the variant meant for the Mac's
 memory with its download size and a few words about the model, and starts
 coding agents with `splash AGENT --port PORT`, typed into a new terminal of the
 window's drawer in the folder the agents work in, the last one chosen, whose
 environment holds the running server's API key. Its launch options are every option `splash serve` takes but the
-ones of one model (`--revision`, `--draft-model`, `--mmproj`) and the ones it
-sets itself, from one table (`LaunchOption.all`) the tests hold to `splash
-serve --help`. It offers a model only those its family can use, and passes
+ones of one model (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`,
+`--chat-template-file`), the ones it
+sets itself and `--reasoning-effort`, which it leaves to the command line,
+from one table (`LaunchOption.all`) the tests hold to `splash serve --help`. It offers a model only those its family can use, and passes
 no other: at launch it runs `install/families.py`, which reports for each
 family it serves, from the engine's `families` command and the options' own
 needs (`ServeOption.needs`), the options none of its models can use and the
@@ -123,7 +138,11 @@ the user adds with `splash serve --model local/NAME
 name, with the `--mmproj` and `--draft-model` their row's menu chooses, and at
 launch it runs `install/cached.py`. Since it starts models `--offline`, an
 installed model's menu checks it for updates, which `prepare` installs, and
-deletes it with `install/models.py remove`. While a model runs, the Server
+deletes it with `install/models.py remove`. The Server offers that check as
+Update for an installation that serves text only though its family serves
+images and its record gives no reason (`vision_unavailable`), as an
+Inkling-2-Mini installation from 1.7.2 does: only a start that reaches the Hub
+takes its tower in ([Vision](models.md#vision)). While a model runs, the Server
 shows its context limit, from `/v1/models`, and its `/status`, asked every 2 s,
 or every 10 s while neither the window nor the menu bar's panel is open: requests,
 answering and prompt speed, time to first token, the tokens generated, read and
@@ -131,7 +150,9 @@ taken from the cache, and the Metal memory it holds, with a row for each
 request, folded: from the server's line that starts it or the status that has it
 first, how far it has read its prompt or answered, or why it waits, back too
 where the engine suspends it, until the line that ends it, which names it by
-the same id, or a status no longer has it. A start that fails
+the same id, or a status no longer has it; a run whose engine failed before
+its first token ends as run again, and the restarted engine's run of the
+request is a row of its own. A start that fails
 says why, as its serve record
 has it, the log keeping the starts before it; one that failed for want of
 memory offers the start that would fit, under a memory limit that holds the
@@ -141,8 +162,23 @@ model or with the context length on Auto. Its chat is its own, not the chat page
 own in that folder's `Attachments`, so a conversation outlives a switch of
 models. A message attaches images and PDFs, a PDF shown by its name and pages,
 where the model takes them, and is held back where the limits `/v1/models`
-gives leave them out; one the server refuses goes back to the composer, with
-why. A chat takes the title the model sums its first exchange up
+gives leave them out. Each chat keeps its own draft, the new chat too, kept in
+that folder's `Drafts.plist` a second after the typing pauses and as the app
+quits, so that the drafts come back as the app opens again; New Chat
+takes along a draft the open chat's context cannot hold, as the composer says to
+start a new chat for it, unless the new chat holds a draft of its own. A
+message is its chat's once the server takes it, which
+it does by starting its response: until then the chat's file and its place in
+the list stay as they were, and a new chat is no conversation yet, listed,
+written and opened only once the server has taken its first message, which
+stays in the new chat's composer meanwhile as it was sent, Stop in Send's place.
+A message the server refuses, that never reaches it or that is stopped before
+it is taken changes no chat, and is in its chat's draft again, or still, with
+why unless it was stopped, never joined to another chat's, its chat open again
+where another was opened meanwhile. A quit keeps
+a later message in its chat, its answer stopped. One that fails
+after stays in its chat, its answer saying why. A chat
+takes the title the model sums its first exchange up
 in, asked in the background without thinking. The list puts the pinned chats
 first, the last pinned at the top, then the others by day; a chat's menu, at
 its row's end or its title in the toolbar, pins, renames and deletes it, and
@@ -157,8 +193,8 @@ a terminal runs; one from a script, the system as it logs out, a signal or an
 update quits at once. Its icon is `app/AppIcon.icon`, an Icon Composer document
 `actool` compiles, which needs the full Xcode; its mark, three arcs of water
 springing from a rippled surface, is the menu bar's too (`SplashMark`), and the
-chat page's (`server/favicon.svg`). `swift test --package-path app` runs its
-tests; with `SPLASH_RUNTIME` naming a packaged runtime and `SPLASH_APP_MODELS`
+chat page's (`server/favicon.svg`). `make check-app` runs its tests, one at a
+time; with `SPLASH_RUNTIME` naming a packaged runtime and `SPLASH_APP_MODELS`
 installed models, they also drive the app end to end and, with
 `SPLASH_APP_SNAPSHOTS`, render its windows to that folder.
 

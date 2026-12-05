@@ -1,6 +1,7 @@
 """Hidden reasoning a client carries between turns as an encrypted signature,
-under a key file every server of this user shares (load_thinking_key), so that
-a signature stays readable after a restart or by another of its servers."""
+under a key file in the data directory, which every server of this user that
+keeps its data there shares (load_thinking_key), so that a signature stays
+readable after a restart or by another of those servers."""
 
 import os
 import stat
@@ -8,6 +9,8 @@ import tempfile
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
+
+from install import paths
 
 from .errors import APIError
 
@@ -40,11 +43,7 @@ def _read_key(path):
 
 
 def load_thinking_key(path=None):
-    path = (
-        Path.home() / "Library/Application Support/Splash/thinking.key"
-        if path is None
-        else Path(path)
-    )
+    path = paths.DATA / "thinking.key" if path is None else Path(path)
     try:
         try:
             return _read_key(path)

@@ -4,7 +4,32 @@ set -eu
 
 completion_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)
 root=$(CDPATH= cd -P "$completion_dir/../.." && pwd -P)
-if [ -f "$root/release.json" ]; then
+# The data directory as install/paths.py reads SPLASH_DATA_DIR: ~ and ~USER
+# expanded, USER's home as the user database names it, and only an absolute
+# path; paths.py refuses the rest, under which nothing is installed.
+data_dir=${SPLASH_DATA_DIR-}
+case $data_dir in
+    '~'*)
+        user=${data_dir%%/*}
+        rest=${data_dir#"$user"}
+        user=${user#\~}
+        case $user in
+            '') data_dir=$HOME$rest ;;
+            # A name the shell can look up without reading it as code, nor
+            # as one of its own tilde forms (~0 or ~- name a directory of
+            # the shell's, ~+ its working one): a user name starts with a
+            # letter or an underscore. Any other stays as written, relative.
+            [!A-Za-z_]* | *[!A-Za-z0-9._-]*) ;;
+            *) eval "home=~$user" && data_dir=$home$rest ;;
+        esac
+        ;;
+esac
+if [ -n "$data_dir" ]; then
+    case $data_dir in
+        /*) models_dir="$data_dir/models" ;;
+        *) models_dir= ;;
+    esac
+elif [ -f "$root/release.json" ]; then
     models_dir="$HOME/Library/Application Support/Splash/models"
 else
     models_dir="$root/install/models"
@@ -17,13 +42,15 @@ fi
     fi
     # The record models.installation_kind reads, an assembly's model.json; a
     # GGUF selection's link is repo:VARIANT.
-    for record in "$models_dir"/*/*/model.json; do
-        [ -f "$record" ] || continue
-        directory=${record%/*}
-        repository=${directory##*/}
-        owner_directory=${directory%/*}
-        printf '%s/%s\n' "${owner_directory##*/}" "$repository"
-    done
+    if [ -n "$models_dir" ]; then
+        for record in "$models_dir"/*/*/model.json; do
+            [ -f "$record" ] || continue
+            directory=${record%/*}
+            repository=${directory##*/}
+            owner_directory=${directory%/*}
+            printf '%s/%s\n' "${owner_directory##*/}" "$repository"
+        done
+    fi
 } | SPLASH_COMPLETION_PREFIX=${1-} LC_ALL=C awk '
     BEGIN {
         prefix = ENVIRON["SPLASH_COMPLETION_PREFIX"]
