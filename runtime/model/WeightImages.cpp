@@ -1,5 +1,6 @@
 #include "model/WeightImages.hpp"
 
+#include "StderrLine.hpp"
 #include "model/Bfloat16.hpp"
 
 #include <dispatch/dispatch.h>
@@ -26,7 +27,8 @@ WeightFile WeightImages::load(ImagePlan image) {
   WeightFile file(*backend_, buffer, image.component, image.magic, image.layer, image.type,
                   image.declaredBytes ? image.declaredBytes : buffer.sizeBytes(), contentIdentity_,
                   std::move(image.planned), std::move(image.formats));
-  images_.push_back({std::move(image.component), std::move(buffer), std::move(image.write)});
+  images_.push_back({std::move(image.component), std::move(buffer), std::move(image.write),
+                     std::move(image.validateSource)});
   return file;
 }
 
@@ -40,15 +42,31 @@ std::exception_ptr WeightImages::endWrite() {
   return failure;
 }
 
-void WeightImages::release() {
-  // The next restore writes the image again, so its write's failure, if
-  // any, no longer matters.
+void WeightImages::release(WeightRelease how) {
+  // A partially restored set may still have a writer or unvalidated images.
+  const bool offer = how == WeightRelease::Idle && reuseIdleImages_ && !released_;
   static_cast<void>(endWrite());
-  // During a restore, only the images it took back hold memory.
+  discardIdleCopies();
   const size_t held = released_ ? restored_ : images_.size();
-  for (size_t index = 0; index < held; ++index) backend_->releaseMemory(images_[index].buffer);
+  for (size_t index = 0; index < held; ++index) {
+    const Image &image = images_[index];
+    if (offer && image.validateSource) {
+      backend_->offerIdleBuffer(image.buffer);
+      offered_ = true;
+    } else {
+      backend_->releaseMemory(image.buffer);
+    }
+  }
   released_ = true;
   restored_ = 0;
+  reused_ = 0;
+}
+
+void WeightImages::discardIdleCopies() {
+  if (!offered_) return;
+  for (auto &image : images_) backend_->discardIdleBuffer(image.buffer);
+  offered_ = false;
+  reused_ = 0;
 }
 
 bool WeightImages::writing() const noexcept {
@@ -64,35 +82,56 @@ bool WeightImages::restore(const metal::AllocationAdmission &admit) {
     } catch (const metal::MetalAllocationError &) {
       // A writer refused memory of its own leaves the image released too.
       backend_->releaseMemory(images_[--restored_].buffer);
+      discardIdleCopies();
       throw;
     }
   }
   if (restored_ < images_.size()) {
     Image &image = images_[restored_];
-    const metal::AllocationResult admitted =
-        admit(image.buffer.sizeBytes(), [&] { backend_->restoreMemory(image.buffer); });
-    if (!admitted)
+    bool intact = false;
+    const metal::AllocationResult admitted = admit(image.buffer.sizeBytes(), [&] {
+      if (offered_) intact = backend_->recoverIdleBuffer(image.buffer);
+      else backend_->restoreMemory(image.buffer);
+    });
+    if (!admitted) {
+      // The driver can count volatile allocations against the next admission.
+      discardIdleCopies();
       throw metal::MetalAllocationError("unable to restore " + image.component + ": " +
                                             metal::allocationFailureName(admitted.failure),
                                         admitted.failure);
-    ++restored_;
-    // The image stays in place: load(), the only call that adds one, refuses
-    // a restore under way.
-    auto writing = std::make_unique<Writing>();
-    writing->thread = std::thread([&image, &state = *writing, written = written_] {
+    }
+    if (intact) {
       try {
-        image.write(contentsOf(image.buffer), image.buffer);
+        image.validateSource();
       } catch (...) {
-        state.failure = std::current_exception();
+        backend_->releaseMemory(image.buffer);
+        throw;
       }
-      // Ended before the loop wakes, so that the restore() it wakes for finds
-      // the write over.
-      state.ended.store(true, std::memory_order_release);
-      if (written) written();
-    });
-    writing_ = std::move(writing);
+      ++reused_;
+    } else {
+      // The image stays in place: load(), the only call that adds one, refuses
+      // a restore under way.
+      auto writing = std::make_unique<Writing>();
+      writing->thread = std::thread([&image, &state = *writing, written = written_] {
+        try {
+          image.write(contentsOf(image.buffer), image.buffer);
+        } catch (...) {
+          state.failure = std::current_exception();
+        }
+        // Ended before the loop wakes, so that the restore() it wakes for finds
+        // the write over.
+        state.ended.store(true, std::memory_order_release);
+        if (written) written();
+      });
+      writing_ = std::move(writing);
+    }
+    ++restored_;
   }
   released_ = restored_ < images_.size() || writing_ != nullptr;
+  if (!released_ && offered_) {
+    logLine("Idle weight images reused: ", reused_, "/", images_.size());
+    offered_ = false;
+  }
   return !released_;
 }
 

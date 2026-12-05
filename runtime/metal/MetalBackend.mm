@@ -406,6 +406,7 @@ struct TableReach {
 struct MetalAllocation {
     // Nil while the memory is released (MetalBackend::releaseMemory).
     __strong id<MTLBuffer> buffer = nil;
+    __strong id<MTLBuffer> idleBuffer = nil;
     std::shared_ptr<AllocationAccounting> accounting;
     // What the buffer adds to the accounting: its allocated size, or zero
     // while released.
@@ -2585,11 +2586,47 @@ void MetalBackend::releaseMemory(const MetalBuffer &buffer) {
     impl_->sampleDeviceMemory();
 }
 
+void MetalBackend::offerIdleBuffer(const MetalBuffer &buffer) {
+    MetalAllocation &allocation = impl_->baseAllocation(buffer);
+    id<MTLBuffer> candidate = allocation.buffer;
+    releaseMemory(buffer);
+    [candidate setPurgeableState:MTLPurgeableStateVolatile];
+    allocation.idleBuffer = candidate;
+}
+
+void MetalBackend::discardIdleBuffer(const MetalBuffer &buffer) {
+    impl_->baseAllocation(buffer).idleBuffer = nil;
+}
+
+bool MetalBackend::recoverIdleBuffer(const MetalBuffer &buffer) {
+    checkOperation();
+    MetalAllocation &allocation = impl_->baseAllocation(buffer);
+    if (allocation.buffer) throw MetalBackendError("idle buffer is already attached");
+    id<MTLBuffer> candidate = allocation.idleBuffer;
+    if (!candidate) {
+        restoreMemory(buffer);
+        return false;
+    }
+    // A purged resource contains undefined bytes. Let the original allocator
+    // make a new resource and let the image writer fill every byte.
+    auto previous = [candidate setPurgeableState:MTLPurgeableStateNonVolatile];
+    allocation.idleBuffer = nil;
+    if (previous != MTLPurgeableStateVolatile) {
+        candidate = nil;
+        restoreMemory(buffer);
+        return false;
+    }
+    allocation.attach(candidate);
+    impl_->sampleDeviceMemory();
+    return true;
+}
+
 void MetalBackend::restoreMemory(const MetalBuffer &buffer) {
     checkOperation();
     MetalAllocation &allocation = impl_->baseAllocation(buffer);
     if (allocation.buffer)
         throw MetalBackendError("Metal buffer memory is not released");
+    allocation.idleBuffer = nil;
     allocation.attach(impl_->newBuffer(allocation.length, allocation.storage,
                                        allocation.label));
     impl_->sampleDeviceMemory();
@@ -2792,6 +2829,12 @@ std::string MetalBackend::unhealthyReason() const {
 }
 
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
+void BackendInstrumentation::purgeIdleBuffer(MetalBackend &backend, const MetalBuffer &buffer) {
+    id<MTLBuffer> candidate = backend.impl_->baseAllocation(buffer).idleBuffer;
+    if (!candidate) throw MetalBackendError("no idle buffer to purge");
+    [candidate setPurgeableState:MTLPurgeableStateEmpty];
+}
+
 uint64_t BackendInstrumentation::submittedCommands(
     const MetalBackend &backend) {
     std::lock_guard lock(backend.impl_->asyncState->gateMutex);
