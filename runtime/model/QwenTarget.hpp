@@ -299,6 +299,10 @@ struct QwenTargetPrefillSequence final {
 struct QwenTargetPrefillBuffers final {
   // Split projections of the chunks the staged tile runs (LinearGguf.cpp).
   ops::LinearScratch linearScratch{};
+  // Run the chunk's projections split-free (ops::LinearWorkload::splitFree):
+  // set when it prefills a score request, whose final-position logits must
+  // not depend on the rows that share its ragged prefill.
+  bool splitFree = false;
   std::array<metal::MetalBuffer, 2> hidden;
   metal::MetalBuffer normalized;
   metal::MetalBuffer captured;
@@ -551,10 +555,14 @@ public:
   // The head over `rows` rows of the last layer's output: one sweep of the
   // vocabulary projection, over the rows of the first tokens after prompts
   // (Runtime's initial selections), not a decode step's, whose forward ends
-  // in a head of its own (addPrefill with a decode chunk).
+  // in a head of its own (addPrefill with a decode chunk). `splitFree`, where
+  // a score request reads one of the rows, runs it on the split-free plans
+  // (ExecutionPlans::scoreLinear), so a row's logits do not depend on how
+  // many rows the batch holds: a label's logprob moved by up to 0.0006 on
+  // Qwen3.6-35B-A3B between a request alone and beside 3 others.
   virtual void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
                             metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
-                            uint32_t rows, ops::LinearScratch scratch) const = 0;
+                            uint32_t rows, ops::LinearScratch scratch, bool splitFree) const = 0;
   // The inputs the target makes itself of a step's verify input, which the
   // draft's selector writes and addEmbedding gathers: none, but a family's
   // that reads them itself.
@@ -645,6 +653,10 @@ protected:
     std::vector<uint32_t> readRows{};
     // A decode step's own buffers; none for a prompt chunk.
     const QwenTargetDecodeBuffers *decode = nullptr;
+    // The plans of the step's projections and of what their producers write:
+    // ExecutionPlans::scoreLinear for a chunk that prefills a score request
+    // (QwenTargetPrefillBuffers::splitFree), linear(step) otherwise.
+    const ops::Linear *linear = nullptr;
     [[nodiscard]] uint32_t outputRows() const noexcept {
       return readRows.empty() ? rows : static_cast<uint32_t>(readRows.size());
     }

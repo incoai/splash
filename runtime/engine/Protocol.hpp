@@ -351,9 +351,9 @@ struct DoneEvent {
   uint64_t prefillMicros = 0;
   uint64_t decodeMicros = 0;
   uint64_t wallMicros = 0;
-  // Raw final-prompt-position logits at the request's scoreTokens, in
-  // requested order. Empty for generation and for cancelled/failed scoring.
-  std::vector<float> optionLogits{};
+  // A score request's option logits and full-vocabulary readout
+  // (ScoreReadout). Empty for generation and for cancelled/failed scoring.
+  ScoreReadout score{};
   // Tokens whose KV the request read from cached blocks another request
   // computed, past the cached prefix it started from
   // (engine::EngineEventSink::completed).

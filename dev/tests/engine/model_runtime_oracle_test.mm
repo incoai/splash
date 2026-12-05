@@ -1578,7 +1578,7 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const metal::
   const auto [capturing, capturingSplit] = prefill(402, split, shorter.subspan(split), capturingPages, capturedAt);
   const std::vector<uint8_t> after = bytesOf(states.window(1));
   if (!bfloatState && plainSplit == capturingSplit) {
-    require(capturing.scoreLogits == plain.scoreLogits, "capturing states changed the command's logits");
+    require(capturing.score.optionLogits == plain.score.optionLogits, "capturing states changed the command's logits");
     for (uint32_t page = 0; page < 51; ++page) {
       const auto left = pages.spans(15 + page), right = pages.spans(66 + page);
       for (size_t tensor = 0; tensor < left.size(); ++tensor)
@@ -1664,8 +1664,8 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const metal::
           .first;
   const auto [convolution, recurrent] = similar(0, 2);
   SimilarityAccumulator logits;
-  for (size_t option = 0; option < resumed.scoreLogits.size(); ++option)
-    logits.add(resumed.scoreLogits[option], fromEnded.scoreLogits[option]);
+  for (size_t option = 0; option < resumed.score.optionLogits.size(); ++option)
+    logits.add(resumed.score.optionLogits[option], fromEnded.score.optionLogits[option]);
   std::cout << "captured_state_partition captured_conv_cos=" << capturedConvolution << " captured_recurrent_cos=" << capturedRecurrent
             << " continued_conv_cos=" << convolution << " continued_recurrent_cos=" << recurrent
             << " logits_cos=" << logits.result().cosine << " split=" << capturingSplit << '/' << plainSplit << '/'
@@ -1775,7 +1775,7 @@ void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::Pag
     executor.end(chunks);
     start(grouped, image);
     const ModelStepResult group = prefill(grouped, 0, rows);
-    require(group.scoreLogits == last.scoreLogits, which + ": its score logits differ from its chunks'");
+    require(group.score.optionLogits == last.score.optionLogits, which + ": its score logits differ from its chunks'");
     require(kvBytes() == chunkedKv, which + ": its KV differs from its chunks'");
     require(states.metadata(0).lengths == chunkedLengths && bytesOf(states.current(0).stateBase) == chunkedCell,
             which + ": its GDN cell, PLE history or lengths differ from its chunks'");
@@ -1868,15 +1868,15 @@ void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::Pag
   const std::array<Part, 1> secondChunk{{{1, chunk - firstRows, secondRows}}};
   const std::vector<ModelStepResult> firstCommand = command({511, 512}, firstChunk);
   const std::vector<ModelStepResult> secondCommand = command({511, 512}, secondChunk);
-  const std::array<LaneState, 2> chunkedLanes{laneState(0, firstCommand[0].scoreLogits),
-                                              laneState(1, secondCommand[0].scoreLogits)};
+  const std::array<LaneState, 2> chunkedLanes{laneState(0, firstCommand[0].score.optionLogits),
+                                              laneState(1, secondCommand[0].score.optionLogits)};
   executor.end(511);
   executor.end(512);
   startLanes({521, 522});
   const std::array<Part, 2> together{{{0, 0, firstRows}, {1, 0, secondRows}}};
   const std::vector<ModelStepResult> grouped = command({521, 522}, together);
   for (uint32_t lane = 0; lane < 2; ++lane) {
-    const LaneState state = laneState(lane, grouped[lane].scoreLogits);
+    const LaneState state = laneState(lane, grouped[lane].score.optionLogits);
     const LaneState &chunked = chunkedLanes[lane];
     const std::string which = "lane " + std::to_string(lane) + " of a two-lane prefill group";
     require(!state.scores.empty() && state.scores == chunked.scores,
@@ -1969,7 +1969,7 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
                 "a prefill command's pass failed");
         if (pass + 1 < split)
           require(!results[0].consumedPromptTokens && results[0].capturedStates.empty() &&
-                      results[0].scoreLogits.empty() && !results[0].finished,
+                      results[0].score.optionLogits.empty() && !results[0].finished,
                   "a pass before a command's last committed something");
         else
           last = std::move(results[0]);
@@ -1977,7 +1977,7 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
     }
     require(last.consumedPromptTokens == rows && last.capturedStates.size() == capturedAt.size(),
             "a command's last pass did not commit its rows and states");
-    Run result{last.scoreLogits, {}, states.metadata(0).lengths, bytesOf(states.current(0).stateBase),
+    Run result{last.score.optionLogits, {}, states.metadata(0).lengths, bytesOf(states.current(0).stateBase),
                committedState(executor, states, 0).rings, bytesOf(states.window(0)), {}};
     for (const uint32_t page : pageTable)
       for (const auto &tensor : pages.spans(page)) {
@@ -2062,7 +2062,7 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
         require(std::ranges::all_of(results,
                                     [](const ModelStepResult &result) {
                                       return !result.consumedPromptTokens && result.capturedStates.empty() &&
-                                             result.scoreLogits.empty() && !result.finished;
+                                             result.score.optionLogits.empty() && !result.finished;
                                     }),
                 "a pass before a two-lane command's last committed something");
       else
@@ -2075,7 +2075,7 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
                   last[lane].capturedStates.size() == laneCaptures[lane].size(),
               "a two-lane command's last pass did not commit a lane's rows and states");
       LaneRun &run = runs[lane];
-      run.scores = last[lane].scoreLogits;
+      run.scores = last[lane].score.optionLogits;
       for (const uint32_t page : lanePages[lane])
         for (const auto &tensor : pages.spans(page)) {
           const auto *data = reinterpret_cast<const uint8_t *>(tensor.data());
@@ -4051,10 +4051,10 @@ void requirePromptEndsShareOneHead(model::Runtime &executor, std::span<const uin
                   which + " selected another first token than lane 0");
           continue;
         }
-        require(result.scoreLogits.size() == options.size(), which + " returned no score logits");
+        require(result.score.optionLogits.size() == options.size(), which + " returned no score logits");
         for (size_t option = 0; option < options.size(); ++option)
-          require(std::fabs(result.scoreLogits[option] - first.scoreLogits[option]) <=
-                      1e-3F * std::max(1.0F, std::fabs(first.scoreLogits[option])),
+          require(std::fabs(result.score.optionLogits[option] - first.score.optionLogits[option]) <=
+                      1e-3F * std::max(1.0F, std::fabs(first.score.optionLogits[option])),
                   which + " read other score logits than lane 0");
       }
       for (const ModelBatchItem &item : items) executor.end(item.requestId);
@@ -7842,12 +7842,12 @@ int main(int argc, char **argv) {
       ModelStepResult scoredResult =
           prefillChunk(executor, 99, 0, prompt128, pageTable);
       require(scoredResult.finished && scoredResult.outputTokens.empty() &&
-                  scoredResult.scoreLogits.size() == 3,
+                  scoredResult.score.optionLogits.size() == 3,
               "score prefill did not return ordered logits without tokens");
-      for (float logit : scoredResult.scoreLogits)
+      for (float logit : scoredResult.score.optionLogits)
         require(std::isfinite(logit), "score logit is not finite");
-      require(scoredResult.scoreLogits[0] >= scoredResult.scoreLogits[1] &&
-                  scoredResult.scoreLogits[0] >= scoredResult.scoreLogits[2],
+      require(scoredResult.score.optionLogits[0] >= scoredResult.score.optionLogits[1] &&
+                  scoredResult.score.optionLogits[0] >= scoredResult.score.optionLogits[2],
               "greedy decode token is not the maximum scored logit");
       rejects([&] { decodeOne(executor, 99, 128, pageTable); },
               "decode request has no current anchor", "score request allowed a decode step");
@@ -8977,12 +8977,13 @@ int main(int argc, char **argv) {
       // the larger of 1 and the logit.
       const auto scoreDifference = [](const ModelStepResult &left,
                                       const ModelStepResult &right) {
-        require(left.scoreLogits.size() == 3 && right.scoreLogits.size() == 3,
+        require(left.score.optionLogits.size() == 3 && right.score.optionLogits.size() == 3,
                 "the score lane of a shared head returned no logits");
+        const std::vector<float> &leftLogits = left.score.optionLogits, &rightLogits = right.score.optionLogits;
         float difference = 0.0F;
         for (uint32_t option = 0; option < 3; ++option)
-          difference = std::max(difference, std::fabs(left.scoreLogits[option] - right.scoreLogits[option]) /
-                                                std::max(1.0F, std::fabs(right.scoreLogits[option])));
+          difference = std::max(difference, std::fabs(leftLogits[option] - rightLogits[option]) /
+                                                std::max(1.0F, std::fabs(rightLogits[option])));
         return difference;
       };
       const auto sameScores = [&](const ModelStepResult &left,
@@ -9017,8 +9018,9 @@ int main(int argc, char **argv) {
         const Similarity recurrent = gdnLayout.format == ops::GdnStateFormat::BFloat16
                                          ? compareBfloatBytes(othersState.second, inOrderState.second)
                                          : compareFloatBytes(othersState.second, inOrderState.second);
-        const std::vector<float> &shared = inOrder[kScoredRow].scoreLogits, &moved = others[kScoredRow].scoreLogits;
-        const std::vector<float> alone = scoreAlone().scoreLogits;
+        const std::vector<float> &shared = inOrder[kScoredRow].score.optionLogits,
+                                 &moved = others[kScoredRow].score.optionLogits;
+        const std::vector<float> alone = scoreAlone().score.optionLogits;
         require(alone.size() == shared.size(), "a lone score lane returned no logits");
         float rounding = 0.0F;
         for (size_t option = 0; option < shared.size(); ++option)

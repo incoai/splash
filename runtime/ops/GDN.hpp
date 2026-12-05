@@ -172,7 +172,8 @@ public:
   // every capture inside them, follows the last run. The scan is sequential,
   // so with an fp32 state the runs compute what one run does, and a bf16
   // state is rounded at each capture as a prefill ending there rounds it.
-  // Without `codes` a capture holds the state as it is.
+  // Without `codes` a capture holds the state as it is; with them, the run
+  // after a capture continues from its codes decoded, as a restore does.
   static void addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                          GdnStateFormat state, GdnHeadOrder order,
