@@ -1765,6 +1765,60 @@ void wrappedMemory(const std::string &metallibPath) {
     std::cout << "PASS wrapped memory\n";
 }
 
+// A capped backend (BackendInstrumentation::capAllocations) refuses an
+// allocation, a restore or a wrap that would take what its buffers hold past
+// the cap, before it allocates and with its accounting as it was, and takes
+// one that fits; a released buffer's bytes no longer count, a buffer Metal
+// rounds past the cap does not count, and zero lifts the cap.
+void allocationCap(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    const uint64_t page = static_cast<uint64_t>(getpagesize());
+    const uint64_t before = backend.memoryStats().allocatedBytes;
+    MetalBuffer first = sharedBuffer(backend, page);
+    const uint64_t held = backend.memoryStats().allocatedBytes, unit = held - before;
+    require(unit >= page, "a page's buffer holds less than a page");
+    // Room for one more page's buffer.
+    BackendInstrumentation::capAllocations(backend, held + unit);
+    rejects([&] { (void)sharedBuffer(backend, unit + page); }, "allocation cap",
+            "an allocation past the cap was made");
+    MetalBuffer reserved = backend.reserveBuffer(unit + page, BufferStorage::Shared, "capped pages");
+    rejects([&] { backend.restoreMemory(reserved); }, "allocation cap", "a restore past the cap was made");
+    void *memory = nullptr;
+    require(posix_memalign(&memory, page, unit + page) == 0, "could not allocate the wrapped pages");
+    std::shared_ptr<void> owner(memory, std::free);
+    rejects([&] { (void)backend.wrapSharedMemory(memory, unit + page, owner, ""); }, "allocation cap",
+            "a wrap past the cap was made");
+    require(backend.memoryStats().allocatedBytes == held && !reserved.contents(),
+            "a refused allocation changed the accounting");
+    MetalBuffer second = sharedBuffer(backend, page);
+    require(backend.memoryStats().allocatedBytes == held + unit, "an allocation within the cap was refused");
+    backend.releaseMemory(first);
+    backend.releaseMemory(second);
+    // The cap's room is two pages' buffers, the reserved buffer's pages once
+    // the released buffers no longer count.
+    backend.restoreMemory(reserved);
+    require(reserved.contents() && backend.memoryStats().allocatedBytes == before + reserved.allocatedBytes(),
+            "a restore within the cap, the released buffers not counted, was refused");
+    // A length that fits the room but whose buffer Metal rounds past it
+    // (allocatedSize, which the accounting charges): refused with the
+    // accounting as it was, or taken within the cap.
+    const uint64_t boundary = backend.memoryStats().allocatedBytes;
+    BackendInstrumentation::capAllocations(backend, boundary + page + 1);
+    try {
+        const MetalBuffer rounded = sharedBuffer(backend, page + 1);
+        require(backend.memoryStats().allocatedBytes <= boundary + page + 1,
+                "an allocation within the cap by its length took the accounting past the cap");
+    } catch (const MetalAllocationError &error) {
+        require(std::string(error.what()).find("allocation cap") != std::string::npos &&
+                    backend.memoryStats().allocatedBytes == boundary,
+                "a refused rounded allocation changed the accounting");
+    }
+    BackendInstrumentation::capAllocations(backend, 0);
+    const MetalBuffer uncapped = sharedBuffer(backend, unit + page);
+    require(uncapped.contents() != nullptr, "a lifted cap still refused an allocation");
+    std::cout << "PASS allocation cap\n";
+}
+
 // notify() calls back once, when the event reaches its value, and promptly
 // for a value already reached, never on the thread that asked; a signal below
 // the event's value leaves it as it is.
@@ -3605,6 +3659,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"releasedMemory", [] { releasedMemory(metallib); }},
         {"reservedMemory", [] { reservedMemory(metallib); }},
         {"wrappedMemory", [] { wrappedMemory(metallib); }},
+        {"allocationCap", [] { allocationCap(metallib); }},
         {"sharedEventNotifies", [] { sharedEventNotifies(metallib); }},
         {"eventSteps", [] { eventSteps(metallib); }},
         {"eventPairsRunInOrder", [] { eventPairsRunInOrder(metallib); }},
