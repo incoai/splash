@@ -140,7 +140,7 @@ public:
                                               uint32_t layers = 1) const;
   // The GPU's PLE rows of a verify step's rows, each from its token and the
   // tokens before it on its path, and, when the table streams, the host step
-  // that stages them.
+  // that stages them, beside the work after it up to their gather.
   void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const;
   // The PLE rows of a lane's rows of the last step (`rows`), each row's
   // heads' in order.

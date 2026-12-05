@@ -564,8 +564,10 @@ size with a warning.
 - A prefill knows its rows on the CPU and stages them before its command is
   submitted. A decode cycle's rows are those of the draft's proposals, which
   only the GPU has: the verify hashes them on the GPU, and a host step of the
-  same command stages them between the hash and the gather, keeping the GPU
-  awake through it ([Streamed experts](#streamed-experts)).
+  same command stages them between the hash and the gather while the GPU runs
+  the cycle's work before the PLE layer (its RoPE tables and embedding, the
+  streams' start and layer 0), keeping the GPU awake through the stage
+  ([Streamed experts](#streamed-experts)).
 - A prefill command reads ahead the rows of the prompt tokens that follow its
   rows, as many as a command holds, while it runs; the next command's first
   stage finds them cached or finishes what is still in flight. A read ahead

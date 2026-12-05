@@ -3,7 +3,8 @@
 // Hyper-connections (kernels/shared/hyper_connection.metal): a residual of
 // several parallel fp32 streams per row, which a mix (norm, low, mix) joins
 // into a block's input in place of a norm, and to which the block's output
-// is added back, scaled by each stream's injection weight (combine).
+// is added back, scaled by each stream's injection weight (combine, or the
+// next mix's norm).
 // The Qwen4 architecture's target (model/Qwen4ExpTarget.cpp) composes them
 // with the mixes' projections, which run through ops::Linear.
 
@@ -26,8 +27,10 @@ struct HyperShape final {
 };
 
 // The mix norm kernel addNorm runs for `hidden` values per stream: the
-// quarters kernel (an injecting mix of decode's few rows) or the loaded one.
-[[nodiscard]] std::string hyperNormKernel(bool quarters, uint32_t hidden);
+// quarters kernel (an injecting mix of decode's few rows) or the loaded one,
+// of the pair that first combines a block's output into the streams or the
+// other.
+[[nodiscard]] std::string hyperNormKernel(bool quarters, uint32_t hidden, bool combines = false);
 
 struct HyperConnection final {
   // streams[r] = rows of fp32 [streams][hidden], each a copy of embedding[r].
@@ -35,13 +38,16 @@ struct HyperConnection final {
                       HyperShape shape, uint32_t rows);
   // The normalized streams (bf16) and, with inject, the injection weights
   // (fp32 [rows][streams]), of a shape its kernels are compiled for
-  // (hyper_connection_norm_compiled). A register-tile projection reading the
-  // output prepares its own table.
+  // (hyper_connection_norm_compiled). With `branch`, the streams first take
+  // the block output `branch` by the injection weights `weights` holds, as
+  // addCombine adds it, in the same dispatch. A register-tile projection
+  // reading the output prepares its own table.
   static void addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                       metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
-                      HyperShape shape, uint32_t rows);
+                      HyperShape shape, uint32_t rows, metal::MetalBuffer branch = {});
   // silu(low / streams) in place or, with a table layout, into the table
-  // alone, leaving `low` as it was.
+  // alone, leaving `low` as it was: a mix's low step, where its down
+  // projection does not apply it (LinearEpilogue::HyperLow).
   static PreparedInput addLow(metal::CommandGraph &graph, metal::MetalBuffer low, HyperShape shape, uint32_t rows,
                               LinearScratch scratch = {}, LinearInput layout = LinearInput::Plain);
   // The block's input: the mean of the normalized streams gated by sigmoid of
