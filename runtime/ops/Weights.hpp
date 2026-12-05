@@ -124,8 +124,8 @@ struct QuantizedSegment final {
   [[nodiscard]] static QuantizedSegment planes(uint32_t formatId, uint32_t outputSize, uint32_t inputSize,
                                                metal::MetalBuffer plane0, metal::MetalBuffer plane1,
                                                metal::MetalBuffer meta);
-  // Rows of F32 or BF16 values or of a quantized format's native blocks,
-  // whole ones each (rowBytes); throws for F16 and any other formatId.
+  // Rows of F32, BF16, F16 values or of a quantized format's native blocks,
+  // whole ones each (rowBytes).
   [[nodiscard]] static QuantizedSegment rows(uint32_t formatId, uint32_t outputSize, uint32_t inputSize,
                                              metal::MetalBuffer rows);
   // Rows of F32 values.
@@ -148,7 +148,7 @@ struct QuantizedSegment final {
   [[nodiscard]] bool isFloat() const noexcept { return layout == Layout::Rows; }
   // Rows of a quantized format, which the float projection decodes.
   [[nodiscard]] bool quantizedRows() const noexcept {
-    return isFloat() && formatId != kFloat32 && formatId != GGUF_FMT_BF16;
+    return isFloat() && formatId != kFloat32 && formatId != GGUF_FMT_BF16 && formatId != GGUF_FMT_F16;
   }
   // The plane geometry or native block of a GGUF_FMT_* format.
   [[nodiscard]] const QuantFormat &format() const noexcept;

@@ -265,9 +265,11 @@ void layoutScratch(const DeepSeek41Layout &layout, const ops::ManifoldHyperShape
     s.keyIndices = allocate(tile * keyStride * 4, "deepseek41/keys");
     s.keyCounts = allocate(uint64_t{tile} * 4, "deepseek41/key-counts");
     s.scores = allocate(tile * heads * keyStride * 4, "deepseek41/scores");
-    // A values pass over few rows splits their keys into at most
-    // LATENT_ATTENTION_MAX_SPLITS parts of all of them (LatentAttention::splits).
-    s.parts = allocate(uint64_t{LATENT_ATTENTION_MAX_SPLITS} * heads * kLatent * 4, "deepseek41/parts");
+    // A values pass over few rows splits their keys into parts of all of them
+    // (LatentAttention::splits / NAX Split-K: 64 行槽仅占 8 MiB，保证 M5 Ultra 低行解码 80 核满载).
+    s.parts = allocate(uint64_t{std::max(LATENT_ATTENTION_MAX_SPLITS, LATENT_ATTENTION_NAX_PART_SLOTS)} * heads *
+                           kLatent * 4,
+                       "deepseek41/parts");
     s.out = allocate(tile * heads * kLatent * 4, "deepseek41/attention-out");
     s.rotatedBack = allocate(tile * width * 2, "deepseek41/rotated-back");
     s.groupInput = allocate(uint64_t{tile} * d.groupWidth(layout.attentionWidth) * 2, "deepseek41/group-input");
@@ -1235,25 +1237,28 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
            .kv = kvLayers[source]},
           rowsOf<uint32_t>(s.keyIndices, 0, rows, keyStride), rowsOf<uint32_t>(s.keyCounts, 0, rows, 1), layer.sinks,
           rowsOf<float>(s.scores, 0, rows, heads * keyStride), rowsOf<float>(s.out, 0, rows, heads * kLatent), heads,
-          keyStride, scale);
+          keyStride, scale, s.parts);
     }
     const uint32_t groupStride = decode ? s.rows : kLayerTile;
     const bool zeroCopyOutA =
         deepSeek41ZeroCopyOutAEnabled() && d_.outputGroups > 1 && heads % d_.outputGroups == 0;
     if (zeroCopyOutA) {
-      // 零拷贝路径：逆旋转直接按 [outputGroups][groupStride][groupWidth] 分组主序写出，
-      // 消除 8 次前置 RowCopy，并将 8 次后置 RowCopy 合并为单次 16 字节向量化拼装。
+      // 零拷贝路径：逆旋转直接按 [outputGroups][groupStride][groupWidth] 分组主序写出；
+      // 优先以单次分组投影核直写行主序 s.joined（消除 8 次小网格派发与后置 RowCopy::addJoinGroups），不满足时回退逐组派发。
       ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
                                {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F, d_.outputGroups,
                                 groupStride},
                                n);
-      const uint64_t groupInBytes = uint64_t{groupStride} * groupWidth * sizeof(uint16_t);
-      const uint64_t groupOutBytes = uint64_t{groupStride} * rank * sizeof(uint16_t);
-      for (uint32_t group = 0; group < d_.outputGroups; ++group) {
-        project(graph, backend_.view(s.rotatedBack, group * groupInBytes, groupInBytes), layer.outputA[group],
-                backend_.view(s.groupOutput, group * groupOutBytes, groupOutBytes), n, linear, decode);
+      const ops::Linear &linOp = decode ? operators_.decodeLinear() : operators_.linear();
+      if (!linOp.addGroupedProjection(graph, s.rotatedBack, layer.outputA, s.joined, n, groupStride, linear)) {
+        const uint64_t groupInBytes = uint64_t{groupStride} * groupWidth * sizeof(uint16_t);
+        const uint64_t groupOutBytes = uint64_t{groupStride} * rank * sizeof(uint16_t);
+        for (uint32_t group = 0; group < d_.outputGroups; ++group) {
+          project(graph, backend_.view(s.rotatedBack, group * groupInBytes, groupInBytes), layer.outputA[group],
+                  backend_.view(s.groupOutput, group * groupOutBytes, groupOutBytes), n, linear, decode);
+        }
+        ops::RowCopy::addJoinGroups(graph, s.groupOutput, s.joined, d_.outputGroups, n, groupStride, rank);
       }
-      ops::RowCopy::addJoinGroups(graph, s.groupOutput, s.joined, d_.outputGroups, n, groupStride, rank);
     } else {
       ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
                                {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F}, n);

@@ -53,6 +53,8 @@
 // few rows fill the GPU: each part's sums apart, then added in part order
 // (latent_attention_sum).
 #define LATENT_ATTENTION_MAX_SPLITS 16u
+// Metal 4 NAX 低行解码 Split-K 暂存槽位数（rows * splits <= 64，仅占 8 MiB，保证 R1..R32 满载 M5 Ultra 80 核）。
+#define LATENT_ATTENTION_NAX_PART_SLOTS 64u
 // The most heads a row has: a scores lane holds two of them.
 #define LATENT_ATTENTION_MAX_HEADS 64u
 

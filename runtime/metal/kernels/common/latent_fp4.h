@@ -44,34 +44,40 @@ inline uchar latent_fp4_encode(float q) {
   return sign | mag;
 }
 
+// 功能：纯寄存器 ALU 四路向量化将 4 个 FP4 E2M1 半字节解码为 IEEE FP32（与 kLatentFp4Lut[0..15] 含 -0.0 逐比特完全一致，零常量表访存）。
+// 参数：c4 四个 4 位 E2M1 码字向量（每个分量 0..15）。
+// 返回值：解码后的 4 维 FP32 向量。
+inline float4 latent_fp4_decode4_f32(uint4 c4) {
+  const uint4 sign = (c4 & 8u) << 28;
+  const uint4 mag = c4 & 7u;
+  const uint4 bits = select(uint4(0u), 0x3F000000u + select(uint4(0u), mag << 22, mag >= 2u), mag != 0u);
+  return as_type<float4>(sign | bits);
+}
+
 // 功能：将连续 2 个打包字节（4 个 FP4 码字）乘以块缩放因子无损解压为 bfloat4。
 // 参数：b0/b1 连续打包字节（低半字节为偶维、高半字节为奇维）；scale 块缩放因子（FP32）。
 // 返回值：解压后的 4 维 bfloat4 向量。
 inline bfloat4 latent_fp4_unpack4_bf16(uchar b0, uchar b1, float scale) {
-  return bfloat4(bfloat(kLatentFp4Lut[b0 & 0xFu] * scale), bfloat(kLatentFp4Lut[b0 >> 4] * scale),
-                 bfloat(kLatentFp4Lut[b1 & 0xFu] * scale), bfloat(kLatentFp4Lut[b1 >> 4] * scale));
+  const uint4 c4 = uint4(b0 & 0xFu, b0 >> 4, b1 & 0xFu, b1 >> 4);
+  return bfloat4(latent_fp4_decode4_f32(c4) * scale);
 }
 
 // 功能：将 1 个 32 位打包字（8 个 FP4 码字，对应半个 16 维块）按同一块缩放因子解压并写入两个 bfloat4。
 // 参数：word 32 位打包字（按小端字节序存放 8 个 4 位码字）；scale 块缩放因子；dst 线程组目标 bfloat 指针（8 元素对齐）。
 // 返回值：无。
 inline void latent_fp4_unpack8_to_tg_bf16(uint word, float scale, threadgroup bfloat *dst) {
-  const uchar b0 = uchar(word & 0xFFu);
-  const uchar b1 = uchar((word >> 8) & 0xFFu);
-  const uchar b2 = uchar((word >> 16) & 0xFFu);
-  const uchar b3 = uchar(word >> 24);
-  *reinterpret_cast<threadgroup bfloat4 *>(dst) = latent_fp4_unpack4_bf16(b0, b1, scale);
-  *reinterpret_cast<threadgroup bfloat4 *>(dst + 4u) = latent_fp4_unpack4_bf16(b2, b3, scale);
+  const uint4 lo4 = (uint4(word) >> uint4(0u, 4u, 8u, 12u)) & 0xFu;
+  const uint4 hi4 = (uint4(word) >> uint4(16u, 20u, 24u, 28u)) & 0xFu;
+  *reinterpret_cast<threadgroup bfloat4 *>(dst) = bfloat4(latent_fp4_decode4_f32(lo4) * scale);
+  *reinterpret_cast<threadgroup bfloat4 *>(dst + 4u) = bfloat4(latent_fp4_decode4_f32(hi4) * scale);
 }
 
 // 功能：将 1 个 32 位打包字（8 个 FP4 码字）按同一块缩放因子解压为 FP16 并写入线程组目标（经 bfloat 保证与 BF16 路径逐比特等价）。
 // 参数：word 32 位打包字；scale 块缩放因子；dst 线程组目标 half 指针（8 元素对齐）。
 // 返回值：无。
 inline void latent_fp4_unpack8_to_tg_half(uint word, float scale, threadgroup half *dst) {
-  const uchar b0 = uchar(word & 0xFFu);
-  const uchar b1 = uchar((word >> 8) & 0xFFu);
-  const uchar b2 = uchar((word >> 16) & 0xFFu);
-  const uchar b3 = uchar(word >> 24);
-  *reinterpret_cast<threadgroup half4 *>(dst) = half4(float4(latent_fp4_unpack4_bf16(b0, b1, scale)));
-  *reinterpret_cast<threadgroup half4 *>(dst + 4u) = half4(float4(latent_fp4_unpack4_bf16(b2, b3, scale)));
+  const uint4 lo4 = (uint4(word) >> uint4(0u, 4u, 8u, 12u)) & 0xFu;
+  const uint4 hi4 = (uint4(word) >> uint4(16u, 20u, 24u, 28u)) & 0xFu;
+  *reinterpret_cast<threadgroup half4 *>(dst) = half4(float4(bfloat4(latent_fp4_decode4_f32(lo4) * scale)));
+  *reinterpret_cast<threadgroup half4 *>(dst + 4u) = half4(float4(bfloat4(latent_fp4_decode4_f32(hi4) * scale)));
 }

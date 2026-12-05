@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -671,6 +673,121 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
     tensor(s, epilogueSuffix(w.epilogue), b.output, epilogueInput(b, w.epilogue));
 }
 
+// 功能：检查是否启用多分组独立投影（attn.wo_a）单次合并派发与直写拼装输出（默认开启，设 SPLASH_DS41_GROUPED_OUTA=0 可回退逐组）。
+// 参数：无。
+// 返回值：启用返回 true，显式关闭返回 false。
+static bool groupedOutAEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_GROUPED_OUTA");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "false" && value != "off" && value != "FALSE" && value != "OFF";
+}
+
+bool Linear::addGroupedProjection(metal::CommandGraph &graph, metal::MetalBuffer input,
+                                  std::span<const Projection> projections, metal::MetalBuffer output, uint32_t rows,
+                                  uint32_t groupRowStride, LinearScratch scratch) const {
+  if (!groupedOutAEnabled() || projections.size() < 2 || !rows || groupRowStride < rows) return false;
+  const auto groups = static_cast<uint32_t>(projections.size());
+  const Projection &first = projections.front();
+  if (first.destination != FloatOutput::BFloat16 || first.rotation || first.blocks().segments.size() != 1) return false;
+  const QuantizedSegment &seg0 = first.blocks().segments.front();
+  if (seg0.isFloat() || seg0.columnOffset != 0 || first.outputSize % GGUF_TILE_COLUMNS != 0 ||
+      first.inputSize % 32u != 0 || first.planeInputs() != 0)
+    return false;
+  const uint32_t n = first.outputSize, k = first.inputSize, fmt = seg0.formatId;
+  for (const Projection &p : projections) {
+    if (p.outputSize != n || p.inputSize != k || p.destination != FloatOutput::BFloat16 || p.rotation ||
+        p.planeInputs() != 0 || p.blocks().segments.size() != 1)
+      return false;
+    const QuantizedSegment &s = p.blocks().segments.front();
+    if (s.isFloat() || s.formatId != fmt || s.outputSize != n || s.columnOffset != 0) return false;
+  }
+  const uint32_t outStride = groups * n;
+  const uint64_t inGroupElems = uint64_t{groupRowStride} * k;
+  if (inGroupElems > UINT32_MAX) return false;
+
+  // 以合并总列数判断最优瓦片与 K 切分：8 组 1024 列等价 8192 列，避免单组小网格被迫多路 split 原子归约。
+  const LinearPlan singlePlan = plan(first, rows);
+  const LinearTile tile = singlePlan.configuration().tile;
+  auto addrs = std::make_shared<std::vector<metal::MetalBuffer>>();
+  addrs->reserve(size_t(groups) * 3u);
+  for (const Projection &p : projections) {
+    const QuantizedSegment &s = p.blocks().segments.front();
+    addrs->push_back(s.plane0);
+    addrs->push_back(s.plane1Slot());
+    addrs->push_back(s.meta);
+  }
+
+  if (tile == LinearTile::GgufPrefill) {
+    if (fmt != GGUF_FMT_MXFP8 && fmt != GGUF_FMT_Q80 && fmt != GGUF_FMT_BF16) return false;
+    const uint32_t storage = singlePlan.storageRows();
+    if (groupRowStride < storage) return false;
+    if (input.sizeBytes() < (uint64_t{groups - 1} * groupRowStride + storage) * k * sizeof(uint16_t)) return false;
+    if (output.sizeBytes() < uint64_t{storage} * outStride * sizeof(uint16_t)) return false;
+    graph.add(std::string("gguf_prefill_grouped_") + seg0.name(), {std::move(input), std::move(output)},
+              GgufGroupedPrefillParams{k, rows, static_cast<uint32_t>(inGroupElems), n, outStride, groups},
+              {(rows + GGUF_PREFILL_ROWS - 1u) / GGUF_PREFILL_ROWS, n / GGUF_TILE_COLUMNS, groups},
+              {GGUF_PREFILL_THREADS, 1, 1});
+    graph.addresses(std::move(addrs));
+    return true;
+  }
+
+  if (tile == LinearTile::GgufColumn) {
+    if (input.sizeBytes() < (uint64_t{groups - 1} * groupRowStride + rows) * k * sizeof(uint16_t)) return false;
+    if (output.sizeBytes() < uint64_t{rows} * outStride * sizeof(uint16_t)) return false;
+    const UnitFormats uf = unitFormats(first.shape());
+    uint32_t splits =
+        selectProjection(calibration_, int8Activations_, step_, {{outStride, k}, rows, LinearEpilogue::None}, uf, {})
+            .splits;
+    if (splits > 1u) {
+      const uint64_t needPart = uint64_t{splits} * rows * outStride * sizeof(float);
+      const uint64_t needCnt = uint64_t{outStride / GGUF_COLUMN_COLUMNS} * sizeof(uint32_t);
+      if (!scratch.partials || scratch.partials.sizeBytes() < needPart || !scratch.counters ||
+          scratch.counters.sizeBytes() < needCnt)
+        splits = 1u;
+    }
+    const metal::MetalBuffer partials = splits > 1u ? scratch.partials : output;
+    const metal::MetalBuffer counters = splits > 1u ? scratch.counters : output;
+    graph.add("gguf_column_grouped", {std::move(input), std::move(output), partials, counters},
+              GgufGroupedDecodeParams{rows, k, static_cast<uint32_t>(inGroupElems), n, outStride, fmt, splits, groups,
+                                      1u},
+              {n / GGUF_COLUMN_COLUMNS, splits, groups}, {GGUF_COLUMN_THREADS, 1, 1});
+    specializeFormats(graph, std::array{&seg0});
+    graph.addresses(std::move(addrs));
+    return true;
+  }
+
+  if (tile == LinearTile::GgufMatrix && calibration_.projection.matrixSplits) {
+    const uint32_t storage = matrixStorageRows(rows);
+    if (groupRowStride < storage) return false;
+    if (input.sizeBytes() < (uint64_t{groups - 1} * groupRowStride + storage) * k * sizeof(uint16_t)) return false;
+    if (output.sizeBytes() < uint64_t{rows} * outStride * sizeof(uint16_t)) return false;
+    const MatrixRowGroups rg = matrixRowGroups(rows);
+    const UnitFormats uf = unitFormats(first.shape());
+    uint32_t splits =
+        selectProjection(calibration_, int8Activations_, step_, {{outStride, k}, rows, LinearEpilogue::None}, uf, {})
+            .splits;
+    if (splits > 1u) {
+      const uint64_t needPart = uint64_t{splits} * rows * outStride * sizeof(float);
+      const uint64_t needCnt = uint64_t{rg.groups} * (outStride / GGUF_COLUMN_COLUMNS) * sizeof(uint32_t);
+      if (!scratch.partials || scratch.partials.sizeBytes() < needPart || !scratch.counters ||
+          scratch.counters.sizeBytes() < needCnt)
+        splits = 1u;
+    }
+    const metal::MetalBuffer partials = splits > 1u ? scratch.partials : output;
+    const metal::MetalBuffer counters = splits > 1u ? scratch.counters : output;
+    graph.add("gguf_matrix_grouped_m" + std::to_string(rg.rows),
+              {std::move(input), std::move(output), partials, counters},
+              GgufGroupedDecodeParams{rows, k, static_cast<uint32_t>(inGroupElems), n, outStride, fmt, splits, groups,
+                                      rg.groups},
+              {n / GGUF_COLUMN_COLUMNS, splits, groups * rg.groups}, {GGUF_COLUMN_THREADS, 1, 1});
+    specializeFormats(graph, std::array{&seg0});
+    graph.addresses(std::move(addrs));
+    return true;
+  }
+  return false;
+}
+
 // Float segments of a projection (QuantizedSegment::isFloat): a float projection
 // over the step's rows, whatever the rows of the plan's tiles.
 void Linear::addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffers &b,
@@ -812,14 +929,15 @@ QuantizedSegment QuantizedSegment::planes(uint32_t formatId, uint32_t outputSize
 QuantizedSegment QuantizedSegment::rows(uint32_t formatId, uint32_t outputSize, uint32_t inputSize,
                                         metal::MetalBuffer rows) {
   if (!rowBytes(formatId, inputSize))
-    throw std::invalid_argument("rows take F32 or BF16 values or whole native blocks of a quantized GGUF format");
+    throw std::invalid_argument("rows take F32, BF16, F16 values or whole native blocks of a quantized GGUF format");
   return {std::move(rows), {}, {}, outputSize, inputSize, 0, formatId, Layout::Rows};
 }
-// F32 values each their own, any other format's rows as stored; none of
-// F16, which the float projection does not run.
+// 功能：计算指定格式浮点行段单行所占字节数（支持 F32、BF16、F16 及量化原生块）。
+// 参数：formatId 格式标识（kFloat32 或 GGUF_FMT_*）；inputSize 输入维度 K。
+// 返回值：单行字节数；格式不支持或未对齐原生块时返回 0。
 uint64_t QuantizedSegment::rowBytes(uint32_t formatId, uint32_t inputSize) noexcept {
   if (formatId == kFloat32) return uint64_t{inputSize} * sizeof(float);
-  return formatId == GGUF_FMT_F16 ? 0 : quant_stored_row_bytes(formatId, inputSize);
+  return quant_stored_row_bytes(formatId, inputSize);
 }
 const QuantFormat &QuantizedSegment::format() const noexcept { return kQuantFormats[formatId]; }
 const char *QuantizedSegment::name() const noexcept { return formatId == kFloat32 ? "f32" : format().name; }

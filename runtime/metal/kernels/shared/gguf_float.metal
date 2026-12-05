@@ -69,6 +69,17 @@ template <> struct Eight<bfloat> {
   float operator[](uint i) const { return float(as_type<bfloat2>(pairs[i / 2])[i % 2]); }
   Eight values() const { return *this; }
 };
+// 功能：以 16 字节向量加载 8 个连续原生 FP16 权重并按需无损展宽为 FP32（与展宽后的 F32 权重逐比特等价）。
+// 参数：row 行首字节指针；k 起始元素偏移；inside 是否处于有效列范围内。
+// 返回值：包含 8 个 FP16 权重的 Eight<half> 结构。
+template <> struct Eight<half> {
+  uint4 pairs;
+  static Eight load(device const uchar *row, uint k, bool inside) {
+    return {inside ? *reinterpret_cast<device const uint4 *>(row + ulong(k) * 2) : uint4(0)};
+  }
+  float operator[](uint i) const { return float(as_type<half2>(pairs[i / 2])[i % 2]); }
+  Eight values() const { return *this; }
+};
 template <> struct Eight<float> {
   float4 low, high;
   static Eight load(device const uchar *row, uint k, bool inside) {
@@ -141,7 +152,8 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
 #pragma unroll
   for (uint f = 0; f < kFragments; ++f) acc[f][0] = acc[f][1] = float2(0);
   Eight<W> next[2];
-  load(first, next);
+  // 仅非空分片预取首步，避免小 K（如 markovHead K=256 时 steps=4 < kSplits=8）空闲 simdgroup 重复读 DRAM。
+  if (first < last) load(first, next);
   for (uint step = first; step < last; ++step) {
     const auto b0 = next[0].values(), b1 = next[1].values();
     if (step + 1 < last) load(step + 1, next);
@@ -194,6 +206,8 @@ GGUF_FLOAT_KERNEL(gguf_float_f32_bf16, float, bfloat)
 GGUF_FLOAT_KERNEL(gguf_float_f32_f32, float, float)
 GGUF_FLOAT_KERNEL(gguf_float_bf16_bf16, bfloat, bfloat)
 GGUF_FLOAT_KERNEL(gguf_float_bf16_f32, bfloat, float)
+GGUF_FLOAT_KERNEL(gguf_float_f16_bf16, half, bfloat)
+GGUF_FLOAT_KERNEL(gguf_float_f16_f32, half, float)
 // A quantized format's rows into fp32 (the MoE router's scores), by its kQuantFormats token: gguf_float_<token>_f32.
 #define GGUF_FLOAT_NATIVE(f, F) GGUF_FLOAT_KERNEL(gguf_float_##f##_f32, Native<F>, float)
 GGUF_QUANTIZED_EMBEDDING_FORMATS(GGUF_FLOAT_NATIVE)
@@ -356,6 +370,8 @@ GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32_bf16, float, bfloat)
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32_f32, float, float)
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_bf16_bf16, bfloat, bfloat)
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_bf16_f32, bfloat, float)
+GGUF_FLOAT_NA_KERNEL(gguf_float_na_f16_bf16, half, bfloat)
+GGUF_FLOAT_NA_KERNEL(gguf_float_na_f16_f32, half, float)
 GGUF_FLOAT_NA_KERNEL_ROWS(gguf_float_na128_f32_bf16, float, bfloat, 32)
 GGUF_FLOAT_NA_KERNEL_ROWS(gguf_float_na128_f32_f32, float, float, 32)
 GGUF_FLOAT_NA_KERNEL_ROWS(gguf_float_na128_bf16_bf16, bfloat, bfloat, 32)

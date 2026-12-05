@@ -74,8 +74,8 @@ static_assert(sizeof(LatentStoreParams) == 20,
 // A row's top `k` of `count` scores (latent_index_select): every score above
 // the k-th highest, and of those equal to it the lowest, ascending, then
 // LATENT_INDEX_NONE where fewer than k scores are above -inf. A threadgroup of
-// LATENT_INDEX_SELECT_THREADS threads per row.
-#define LATENT_INDEX_SELECT_THREADS 1024u
+// LATENT_INDEX_SELECT_THREADS threads per row (256 线程支持高并发驻留与 <=4096 单趟寄存器选择).
+#define LATENT_INDEX_SELECT_THREADS 256u
 #define LATENT_INDEX_NONE 0xFFFFFFFFu
 
 struct LatentSelectParams {

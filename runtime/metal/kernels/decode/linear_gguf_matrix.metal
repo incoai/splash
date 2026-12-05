@@ -142,17 +142,36 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
     gguf_matrix::project<EpNone, F, bfloat>(input, {w0, w1, meta}, input, output, partials, counters, segment, \
                                             local, group.y, group.z, sg, lane, shared);                        \
   }
+// 功能：多分组独立线性投影单次矩阵瓦片解码核（grid=(N_g/32, splits, groups * row_groups)，消除 8 次小网格派发与后置拼装）。
+// 参数：input 分组主序输入；output 行主序拼装输出；partials/counters 切分暂存；p 分组解码参数；addrs 各组平面地址表；group/sg/lane 线程坐标。
+// 返回值：无。
+#define GGUF_MATRIX_GROUPED(Name, F)                                                                             \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device bfloat *output [[buffer(1)]],                \
+                   GGUF_MATRIX_SPLIT_ARGS(2), constant GgufGroupedDecodeParams &p [[buffer(4)]],                 \
+                   constant ulong *addrs [[buffer(5)]], GGUF_MATRIX_THREAD_ARGS) {                               \
+    const uint g = group.z / p.row_groups, rg = group.z % p.row_groups;                                          \
+    if (g >= p.groups) return;                                                                                   \
+    threadgroup gguf_matrix::Shared shared;                                                                      \
+    device uchar *w0 = reinterpret_cast<device uchar *>(addrs[3u * g + 0u]);                                     \
+    device uchar *w1 = reinterpret_cast<device uchar *>(addrs[3u * g + 1u]);                                     \
+    device uchar *meta = reinterpret_cast<device uchar *>(addrs[3u * g + 2u]);                                   \
+    const GgufColumnParams seg{p.rows, p.input_size, p.out_stride, g * p.group_output_size, p.format, p.splits}; \
+    gguf_matrix::project<EpNone, F, bfloat>(input + ulong(g) * p.in_group_stride, {w0, w1, meta}, input, output, \
+                                            partials, counters, seg, group.x, group.y, rg, sg, lane, shared);    \
+  }
 #define GGUF_MATRIX_ROWS(F, R)                                                                                 \
   GGUF_MATRIX_PLAIN(gguf_matrix_a_m##R, bfloat, F)                                                             \
   GGUF_MATRIX_PLAIN(gguf_matrix_a_f32_m##R, float, F)                                                          \
   GGUF_MATRIX_AUX(gguf_matrix_r_m##R, EpResidual, F)                                                           \
   GGUF_MATRIX_AUX(gguf_matrix_g_m##R, EpUpWithGate, F)                                                         \
-  GGUF_MATRIX_FUSED(gguf_matrix_fused_m##R, F)
+  GGUF_MATRIX_FUSED(gguf_matrix_fused_m##R, F)                                                                 \
+  GGUF_MATRIX_GROUPED(gguf_matrix_grouped_m##R, F)
 GGUF_MATRIX_ROWS(1, 16)
 GGUF_MATRIX_ROWS(2, 32)
 GGUF_MATRIX_ROWS(3, 48)
 GGUF_MATRIX_ROWS(4, 64)
 #undef GGUF_MATRIX_ROWS
+#undef GGUF_MATRIX_GROUPED
 #undef GGUF_MATRIX_FUSED
 #undef GGUF_MATRIX_AUX
 #undef GGUF_MATRIX_PLAIN

@@ -505,6 +505,8 @@ void batchedLatentAttentionTest(MetalBackend &backend) {
   MetalBuffer parts = scratch(backend, ops::LatentAttention::partBytes(kHeads, kLaneRows));
   for (int fp16Mode : {0, 1}) {
     setenv("SPLASH_DS41_LATENT_VALUES_FP16", fp16Mode ? "1" : "0", 1);
+    // 串行 8 行走 Split-K 而合并 64 行不切分，先关闭 Split-K 校验串行与合并零比特差，再单独校验 Split-K 精度。
+    setenv("SPLASH_DS41_LATENT_VALUE_SPLIT", "0", 1);
     CommandGraph gSerial;
     for (uint32_t l = 0; l < kLanes; ++l) {
       const uint64_t rowOff = uint64_t{l} * kLaneRows;
@@ -538,7 +540,29 @@ void batchedLatentAttentionTest(MetalBackend &backend) {
       if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) ++diffs;
     check(diffs == 0, std::string("batched 8-lane NAX latent attention (fp16=") + (fp16Mode ? "1" : "0") +
                           "): bit-exact against 8 serial calls (" + std::to_string(diffs) + " diffs)");
+    // 开启 Split-K 验证低行（8 行）串行切分与未切分结果误差 < 1e-5。
+    setenv("SPLASH_DS41_LATENT_VALUE_SPLIT", "1", 1);
+    CommandGraph gSplit;
+    for (uint32_t l = 0; l < kLanes; ++l) {
+      const uint64_t rowOff = uint64_t{l} * kLaneRows;
+      ops::LatentAttention::add(
+          gSplit, backend.view(qBuf, rowOff * kHeads * kLatent * 2, uint64_t{kLaneRows} * kHeads * kLatent * 2),
+          {backend.view(stepBuf, rowOff * kLatent * 2, uint64_t{kLaneRows} * kLatent * 2), rings[l], kWindow},
+          {pools[l], {}, {}},
+          backend.view(idxBuf, rowOff * kKeyStride * 4, uint64_t{kLaneRows} * kKeyStride * 4),
+          backend.view(cntBuf, rowOff * 4, uint64_t{kLaneRows} * 4), sinkBuf,
+          backend.view(scoresSerial, rowOff * kHeads * kKeyStride * 4, uint64_t{kLaneRows} * kHeads * kKeyStride * 4),
+          parts, backend.view(outSerial, rowOff * kHeads * kLatent * 4, uint64_t{kLaneRows} * kHeads * kLatent * 4),
+          kHeads, kKeyStride, scale, kLaneRows, true);
+    }
+    run(backend, gSplit);
+    const std::vector<float> c = download<float>(outSerial, size_t(kRows) * kHeads * kLatent);
+    double maxSplitErr = 0.0;
+    for (size_t i = 0; i < c.size(); ++i) maxSplitErr = std::max(maxSplitErr, std::fabs(double(c[i]) - double(b[i])));
+    check(maxSplitErr < 1e-5, std::string("split-K NAX latent attention (fp16=") + (fp16Mode ? "1" : "0") +
+                                  "): within 1e-5 of unsplit (" + scientific(maxSplitErr) + ")");
   }
+  unsetenv("SPLASH_DS41_LATENT_VALUE_SPLIT");
   unsetenv("SPLASH_DS41_LATENT_VALUES_FP16");
 }
 
@@ -1579,8 +1603,9 @@ void pagedFp4LatentTest(MetalBackend &backend, uint32_t rows) {
       cnt2.insert(cnt2.end(), cnt2.begin(), cnt2.end());
       MetalBuffer q2Buf = upload(backend, q2), step2Buf = upload(backend, step2), idx2Buf = upload(backend, idx2),
                   cnt2Buf = upload(backend, cnt2);
-      MetalBuffer outBatched = scratch(backend, outBytes * 2), outRef = scratch(backend, outBytes);
-      std::array<MetalBuffer, 2> rings{ringBuffer, ringBuffer}, tables{table, table};
+      MetalBuffer outBatched = scratch(backend, outBytes * 2), outRef = scratch(backend, outBytes * 2);
+      MetalBuffer batchParts = scratch(backend, uint64_t{LATENT_ATTENTION_NAX_PART_SLOTS} * kHeads * kLatent * 4);
+      std::array<MetalBuffer, 2> rings{ringBuffer, ringBuffer}, tables{table, table}, pools2{poolBuffer, poolBuffer};
       CommandGraph graph;
       ops::LatentAttention::addBatched(
           graph, q2Buf,
@@ -1593,16 +1618,22 @@ void pagedFp4LatentTest(MetalBackend &backend, uint32_t rows) {
            .packedFp4 = true,
            .kv = extents.layer(1)},
           idx2Buf, cnt2Buf, sinkBuffer, scratch(backend, uint64_t{rows * 2} * kHeads * keyStride * 4), outBatched,
-          kHeads, keyStride, scale);
-      ops::LatentAttention::add(graph, qBuffer, windowBuffer, poolBuffer, indices, counts, sinkBuffer,
-                                scratch(backend, uint64_t{rows} * kHeads * keyStride * 4),
-                                partBytes ? scratch(backend, partBytes) : MetalBuffer{}, outRef, kHeads, keyStride,
-                                scale, rows, true);
+          kHeads, keyStride, scale, batchParts);
+      ops::LatentAttention::addBatched(
+          graph, q2Buf,
+          {.step = step2Buf,
+           .rings = rings,
+           .compressed = pools2,
+           .ringSlots = kWindow,
+           .laneRows = rows,
+           .paged = false,
+           .packedFp4 = false,
+           .kv = {}},
+          idx2Buf, cnt2Buf, sinkBuffer, scratch(backend, uint64_t{rows * 2} * kHeads * keyStride * 4), outRef,
+          kHeads, keyStride, scale, batchParts);
       run(backend, graph);
       unsetenv("SPLASH_DS41_LATENT_VALUES_FP16");
-      const auto *batchedBytes = static_cast<const uint8_t *>(outBatched.contents());
-      const bool ok = std::memcmp(batchedBytes, outRef.contents(), outBytes) == 0 &&
-                      std::memcmp(batchedBytes + outBytes, outRef.contents(), outBytes) == 0;
+      const bool ok = std::memcmp(outBatched.contents(), outRef.contents(), outBytes * 2) == 0;
       check(ok, at + std::string("batched NAX ") + (fp16 ? "fp16" : "dual-bf16") + " bitwise identical to BF16 pool");
     }
   }
@@ -1867,6 +1898,33 @@ void keptIndexScoresTest(MetalBackend &backend) {
   const auto gotKept = download<uint32_t>(keptSel, size_t(kRows) * kTopK);
   check(gotRef == gotKept,
         "kept-block NAX indexer + select + remap: bitwise identical top-K groups to full NAX + mask + select");
+}
+
+// Two half-ULP head contributions round away separately, but change the selected key when added first.
+void indexScoresHeadOrderTest(MetalBackend &backend) {
+  constexpr uint32_t heads = LATENT_INDEX_NAX_HEADS, dim = LATENT_INDEX_DIM, groups = 2;
+  std::vector<uint16_t> q(heads * dim), keys(groups * dim);
+  q[0] = q[16 * dim + 1] = q[17 * dim + 1] = bf16(1.0f);
+  keys[0] = keys[dim] = keys[dim + 1] = bf16(1.0f);
+  std::vector<float> weights(heads);
+  weights[0] = 1.0f;
+  weights[16] = weights[17] = 0x1p-24f;
+  const auto query = upload(backend, q), key = upload(backend, keys), weight = upload(backend, weights);
+  const auto positions = upload(backend, std::vector<uint32_t>{groups - 1});
+  const auto kept = upload(backend, std::vector<uint32_t>{0});
+  const auto fullScores = scratch(backend, groups * sizeof(float));
+  const auto keptScores = scratch(backend, groups * sizeof(float));
+  const auto selection = scratch(backend, sizeof(uint32_t));
+  CommandGraph graph;
+  ops::LatentIndex::addScores(graph, query, weight, key, positions, fullScores, heads, groups, groups, 1, 1.0f, 1, true);
+  ops::LatentIndex::addScoresKept(graph, query, weight, key, positions, kept, keptScores, heads, groups, 1, groups,
+                                 groups, 1, 1.0f, 1);
+  ops::LatentIndex::addSelect(graph, keptScores, selection, groups, 1, groups, 1, 1);
+  run(backend, graph);
+  const std::vector<float> expected{1.0f, 1.0f};
+  check(download<float>(fullScores, groups) == expected, "full NAX indexer preserves sequential head rounding");
+  check(download<float>(keptScores, groups) == expected, "kept NAX indexer preserves sequential head rounding");
+  check(download<uint32_t>(selection, 1).front() == 0, "NAX indexer keeps the lower key when head rounding ties");
 }
 
 // 功能：穷举校验 ds4 E4M3+E8M0 264 字节 Engram 查表核函数的全部 256*256 (scale, code) 编码对，确认与 ds4_engram.c 位级一致。
@@ -2396,6 +2454,7 @@ int main(int argc, const char *argv[]) {
         indexScoresTest(backend, 2, true);
         indexScoresTest(backend, 1, true);
         keptIndexScoresTest(backend);
+        indexScoresHeadOrderTest(backend);
       }
       // A verify step's rows, and a prefill's, whose attention multiplies in
       // simdgroup matrices.

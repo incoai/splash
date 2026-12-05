@@ -66,13 +66,15 @@ struct LatentAttention final {
     bool packedFp4 = false;
     SplashKvLayer kv{};
   };
-  // 功能：将多道解码步的隐注意力合并为单次 Metal 4 NAX 分数/Softmax/值加权派发，消除串行小网格调度与核闲置。
-  // 参数：graph 计算图；q 全道查询；lanes 多道窗口环与压缩键描述；indices/counts/sinks/scores/out 全道缓冲；heads/keyStride/scale 形状与缩放。
+  // 功能：将多道解码步的隐注意力合并为单次 Metal 4 NAX 分数/Softmax/值加权派发，消除串行小网格调度与核闲置；
+  //      当传入 parts 缓冲且总行数偏低时自动启用沿键维 Split-K 饱和多核。
+  // 参数：graph 计算图；q 全道查询；lanes 多道窗口环与压缩键描述；indices/counts/sinks/scores/out 全道缓冲；
+  //      heads/keyStride/scale 形状与缩放；parts 可选 Split-K 部分和暂存缓冲。
   // 返回值：无。
   static void addBatched(metal::CommandGraph &graph, metal::MetalBuffer q, const BatchedLanes &lanes,
                          metal::MetalBuffer indices, metal::MetalBuffer counts, metal::MetalBuffer sinks,
                          metal::MetalBuffer scores, metal::MetalBuffer out, uint32_t heads, uint32_t keyStride,
-                         float scale);
+                         float scale, metal::MetalBuffer parts = {});
   // 功能：查询是否启用 Metal 4 NAX 单遍 FP16 值加权路径（默认开启，设 SPLASH_DS41_LATENT_VALUES_FP16=0/off/false 可退回双 BF16 残差）。
   // 参数：无。
   // 返回值：启用返回 true，显式关闭返回 false。

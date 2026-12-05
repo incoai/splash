@@ -159,9 +159,9 @@ ops::QuantizedSegment readFloatRows(WeightFile &file, const GgufTensorDescriptor
 
 ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view label) {
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
-    // F32 or BF16 values as stored, which no meta unit describes (a GGUF's F32
-    // alpha/beta, its QSA indexer); a repacked BF16 tensor has planes.
-    if (d.type == ggml::kF32 || (d.type == ggml::kBF16 && !d.metaGroups)) return readFloatRows(file, d, label);
+    // F32、BF16 或原生 F16 浮点行段（无元分组描述）；重排后的平面张量带有 metaGroups。
+    if (d.type == ggml::kF32 || ((d.type == ggml::kBF16 || d.type == ggml::kF16) && !d.metaGroups))
+        return readFloatRows(file, d, label);
     const uint32_t format = gguf_format_of(d.type);
     if (format == GGUF_FMT_COUNT)
         throw WeightStoreError("unsupported GGUF tensor type " + std::to_string(d.type));

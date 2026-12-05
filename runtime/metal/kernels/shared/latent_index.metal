@@ -274,17 +274,17 @@ inline void latent_index_scores_nax_body(device bfloat *q, device const float *w
     acc.store(st);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid < kNaxGroups) {
-      const uint g = first_g + tid;
-      if (g < p.stride) {
-        if (g < reachable) {
-          float sum = 0.0f;
+    // Preserve head-order rounding so near-tied groups keep their previous ranking.
+    const uint g = first_g + tid;
+    if (tid < kNaxGroups && g < p.stride) {
+      if (g < reachable) {
+        float sum = 0.0f;
 #pragma unroll
-          for (uint h = 0u; h < kNaxHeads; ++h) sum = fma(max(scratch.dots[h * kNaxGroups + tid], 0.0f), scratch.weights[h], sum);
-          scores[ulong(r) * p.stride + g] = sum;
-        } else {
-          scores[ulong(r) * p.stride + g] = neg_inf;
-        }
+        for (uint h = 0u; h < kNaxHeads; ++h)
+          sum = fma(max(scratch.dots[h * kNaxGroups + tid], 0.0f), scratch.weights[h], sum);
+        scores[ulong(r) * p.stride + g] = sum;
+      } else {
+        scores[ulong(r) * p.stride + g] = neg_inf;
       }
     }
     if (r + 1u < row_end) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -330,18 +330,21 @@ kernel void latent_index_scores_nax_paged_fp4(device bfloat *q [[buffer(0)]], de
   latent_index_scores_nax_body<PagedFp4IndexKeys>(q, weights, pages, positions, scores, p, group, tid, scratch);
 }
 
-// 候选块直算 NAX 共享内存：在基础 24.1 KiB 暂存区上增加 64 字节有效标志位，避免无效/越界槽位参与加权写入。
-struct LatentIndexKeptNaxScratch {
+// Reuse the 16 KiB key tile for the dot products, head weights, and valid-key flags after matmul.
+union LatentIndexKeptNaxScratch {
   alignas(16) bfloat keys[LATENT_INDEX_NAX_GROUPS * LATENT_INDEX_DIM];
-  alignas(16) float dots[LATENT_INDEX_NAX_HEADS * LATENT_INDEX_NAX_GROUPS];
-  float weights[LATENT_INDEX_NAX_HEADS];
-  uchar valid[LATENT_INDEX_NAX_GROUPS];
+  struct {
+    alignas(16) float dots[LATENT_INDEX_NAX_HEADS * LATENT_INDEX_NAX_GROUPS];
+    float weights[LATENT_INDEX_NAX_HEADS];
+    uchar valid[LATENT_INDEX_NAX_GROUPS];
+  } post;
 };
+static_assert(sizeof(LatentIndexKeptNaxScratch) == 16u * 1024u, "kept index scratch must fit in 16 KiB");
 
 // 功能：仅针对候选块列表 kept 命中的压缩组执行 Metal 4 NAX 32×64×128 索引器打分，直接输出紧凑分数行以跳过 addMask 与全量扫描。
 // 参数：q 查询矩阵 [rows][32][128]；weights 头权重 [rows][32]；keys 池化或分页键源；positions 行位置 [rows]；
 //      kept 升序候选块列表 [rows][kept_stride]；scores 紧凑输出 [rows][score_stride]；p 候选打分参数；
-//      group=(row, tile) 线程组索引；tid 线程索引；scratch 24.2 KiB 共享内存。
+//      group=(row, tile) 线程组索引；tid 线程索引；scratch 16.0 KiB 复用共享内存。
 // 返回值：无（结果写入 scores，空块与不可达组写 -inf）。
 template <class Keys>
 inline void latent_index_scores_kept_nax_body(device bfloat *q, device const float *weights, typename Keys::Source keys,
@@ -369,16 +372,15 @@ inline void latent_index_scores_kept_nax_body(device bfloat *q, device const flo
   }
 
   const uint reachable = min(p.groups, (positions[row] + 1u) / p.ratio);
-  const uint key_idx = tid / 2u;
-  const uint d_part = (tid % 2u) * 64u;
+  const uint key_idx = tid >> 1;
+  const uint d_part = (tid & 1u) * 64u;
   const uint c = c0 + key_idx;
   const uint k_slot = c / p.block;
   const uint in_block = c % p.block;
   const uint blk = (c < p.score_stride && k_slot < p.kept_stride) ? row_kept[k_slot] : LATENT_INDEX_NONE;
   const uint g_abs = blk != LATENT_INDEX_NONE ? (blk * p.block + in_block) : LATENT_INDEX_NONE;
   const bool is_valid = (blk != LATENT_INDEX_NONE) && (g_abs < reachable);
-  if ((tid & 1u) == 0u) scratch.valid[key_idx] = is_valid ? uchar(1u) : uchar(0u);
-  if (tid < kNaxHeads) scratch.weights[tid] = weights[ulong(row) * kNaxHeads + tid] * p.weight_scale;
+  const float my_weight = tid < kNaxHeads ? weights[ulong(row) * kNaxHeads + tid] * p.weight_scale : 0.0f;
 
   typename Keys::Handle key_ptr = is_valid ? Keys::at(keys, p, g_abs) : Keys::none();
   Keys::load64(key_ptr, scratch.keys + key_idx * kDim + d_part, d_part);
@@ -388,7 +390,7 @@ inline void latent_index_scores_kept_nax_body(device bfloat *q, device const flo
       scratch.keys, dextents<int, 2>{int(kDim), int(kNaxGroups)}, array<int, 2>{1, int(kDim)});
   auto k0 = kt.template slice<kDim, kNaxGroups>(0, 0);
   tensor<threadgroup float, dextents<int, 2>, tensor_inline> st(
-      scratch.dots, dextents<int, 2>{int(kNaxGroups), int(kNaxHeads)}, array<int, 2>{1, int(kNaxGroups)});
+      scratch.post.dots, dextents<int, 2>{int(kNaxGroups), int(kNaxHeads)}, array<int, 2>{1, int(kNaxGroups)});
 
   constexpr auto desc_mul = matmul2d_descriptor(kNaxHeads, kNaxGroups, kDim, false, true, false,
                                                 matmul2d_descriptor::mode::multiply);
@@ -399,17 +401,23 @@ inline void latent_index_scores_kept_nax_body(device bfloat *q, device const flo
   auto q0 = qt.template slice<kDim, kNaxHeads>(0, 0);
   auto acc = op_mul.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
   op_mul.run(q0, k0, acc);
+  // All SIMD groups must finish reading the key tile before reusing its storage.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   acc.store(st);
+  if (tid < kNaxHeads) scratch.post.weights[tid] = my_weight;
+  if ((tid & 1u) == 0u) scratch.post.valid[key_idx] = is_valid;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if (tid < kNaxGroups && c0 + tid < p.score_stride) {
-    if (scratch.valid[tid]) {
+  const uint scoreSlot = c0 + tid;
+  if (tid < kNaxGroups && scoreSlot < p.score_stride) {
+    if (scratch.post.valid[tid]) {
       float sum = 0.0f;
 #pragma unroll
-      for (uint h = 0u; h < kNaxHeads; ++h) sum = fma(max(scratch.dots[h * kNaxGroups + tid], 0.0f), scratch.weights[h], sum);
-      scores[ulong(row) * p.score_stride + c0 + tid] = sum;
+      for (uint h = 0u; h < kNaxHeads; ++h)
+        sum = fma(max(scratch.post.dots[h * kNaxGroups + tid], 0.0f), scratch.post.weights[h], sum);
+      scores[ulong(row) * p.score_stride + scoreSlot] = sum;
     } else {
-      scores[ulong(row) * p.score_stride + c0 + tid] = neg_inf;
+      scores[ulong(row) * p.score_stride + scoreSlot] = neg_inf;
     }
   }
 }
@@ -608,10 +616,12 @@ inline uint latent_select_scan(uint value, threadgroup uint *partials, uint lane
   return result;
 }
 
-// A row's top k scores (metal/abi/LatentIndex.h LatentSelectParams): the
-// k-th highest key by an 8-bit radix select over the keys of the scores
-// above -inf, then the scores above it and as many equal to it as k leaves,
-// the lowest first, written in ascending order.
+// 功能：256 线程单遍寄存器驻留（count <= 4096）+ 并行 256 桶后缀和的 Top-K 索引选择核（与原 1024 线程 6 遍核逐比特完全一致）。
+//      - count <= 4096（覆盖全部 19 层候选块直算及 <=8K 上下文）：每线程仅 1 次 float4 合并读入寄存器（16 元素/线程），
+//        4 轮基数选择与最终升序压实全在寄存器内完成，消除 5 遍重复 DRAM 扫描与 1024 线程原子争抢；
+//      - count > 4096：将活跃计数融合进首轮 8 位直方图（减免 1 遍 DRAM 读），全路径采用 float4 向量化读取与 O(1) 并行桶扫描。
+// 参数：scores 行分数 [rows][stride]；selected 升序选中索引 [rows][out_stride]；p 选择参数；row/tid/lane/sg 线程坐标。
+// 返回值：无（不足 k 项尾部填 LATENT_INDEX_NONE）。
 kernel void latent_index_select(device const float *scores [[buffer(0)]],
                                 device uint *selected [[buffer(1)]],
                                 constant LatentSelectParams &p [[buffer(2)]],
@@ -619,6 +629,7 @@ kernel void latent_index_select(device const float *scores [[buffer(0)]],
                                 uint tid [[thread_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]],
                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+  static_assert(kSelectThreads == 256u, "latent_index_select 要求 256 线程以支持并行 256 桶扫描");
   threadgroup atomic_uint histogram[256];
   threadgroup uint partials[2 * kSelectSimdgroups + 1];
   threadgroup uint state[3];
@@ -626,59 +637,245 @@ kernel void latent_index_select(device const float *scores [[buffer(0)]],
   device const float *line = scores + ulong(row) * p.stride;
   device uint *out = selected + ulong(row) * p.out_stride;
   const float none = -numeric_limits<float>::infinity();
-  // The scores above -inf.
-  uint live = 0;
-  for (uint i = tid; i < p.count; i += kSelectThreads) live += line[i] > none;
+  const bool aligned4 = (p.stride & 3u) == 0u;
+
+  // 并行 256 桶降序后缀和辅助：每线程负责 bin = 255 - tid，定位 remaining 落点并顺手清零 histogram 供下轮零屏障复用。
+  const auto find_radix_bin = [&](uint shift, uint prefix_cur, uint mask_cur, uint rem_cur,
+                                  thread uint &next_prefix, thread uint &next_mask, thread uint &next_rem) {
+    const uint bin = 255u - tid;
+    const uint n = atomic_load_explicit(&histogram[bin], memory_order_relaxed);
+    atomic_store_explicit(&histogram[bin], 0u, memory_order_relaxed);
+    uint total_bins;
+    const uint above = latent_select_scan(n, partials, lane, sg, total_bins);
+    if (above < rem_cur && above + n >= rem_cur) {
+      state[0] = prefix_cur | (bin << shift);
+      state[1] = mask_cur | (0xFFu << shift);
+      state[2] = rem_cur - above;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    next_prefix = state[0];
+    next_mask = state[1];
+    next_rem = state[2];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  };
+
+  atomic_store_explicit(&histogram[tid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 快路径（count <= 4096）：仅读 1 遍 DRAM 至线程寄存器（4 块 × 4 连续元素），后续所有轮次零 DRAM 读取。
+  if (p.count <= 4096u) {
+    uint keys[4][4];
+    uchar alive_masks[4];
+    uint live = 0u;
+#pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+      const uint base = c * 1024u + tid * 4u;
+      uchar am = 0u;
+      if (aligned4 && base + 4u <= p.count) {
+        const float4 sv = *reinterpret_cast<device const float4 *>(line + base);
+        if (sv.x > none) { const uint k = latent_score_key(sv.x); keys[c][0] = k; am |= 1u; ++live; atomic_fetch_add_explicit(&histogram[k >> 24], 1u, memory_order_relaxed); }
+        if (sv.y > none) { const uint k = latent_score_key(sv.y); keys[c][1] = k; am |= 2u; ++live; atomic_fetch_add_explicit(&histogram[k >> 24], 1u, memory_order_relaxed); }
+        if (sv.z > none) { const uint k = latent_score_key(sv.z); keys[c][2] = k; am |= 4u; ++live; atomic_fetch_add_explicit(&histogram[k >> 24], 1u, memory_order_relaxed); }
+        if (sv.w > none) { const uint k = latent_score_key(sv.w); keys[c][3] = k; am |= 8u; ++live; atomic_fetch_add_explicit(&histogram[k >> 24], 1u, memory_order_relaxed); }
+      } else if (base < p.count) {
+#pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+          if (base + j < p.count) {
+            const float s = line[base + j];
+            if (s > none) {
+              const uint k = latent_score_key(s);
+              keys[c][j] = k;
+              am |= uchar(1u << j);
+              ++live;
+              atomic_fetch_add_explicit(&histogram[k >> 24], 1u, memory_order_relaxed);
+            }
+          }
+        }
+      }
+      alive_masks[c] = am;
+    }
+    uint total;
+    latent_select_scan(live, partials, lane, sg, total);
+    const bool all = total <= p.k;
+    uint prefix = 0u, mask = 0u, remaining = p.k;
+    if (!all) {
+      find_radix_bin(24u, prefix, mask, remaining, prefix, mask, remaining);
+      for (int shift = 16; shift >= 0; shift -= 8) {
+#pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+          const uchar am = alive_masks[c];
+          if (!am) continue;
+#pragma unroll
+          for (uint j = 0u; j < 4u; ++j) {
+            if ((am & (1u << j)) && ((keys[c][j] & mask) == prefix))
+              atomic_fetch_add_explicit(&histogram[(keys[c][j] >> uint(shift)) & 0xFFu], 1u, memory_order_relaxed);
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        find_radix_bin(uint(shift), prefix, mask, remaining, prefix, mask, remaining);
+      }
+    }
+    // 升序压实写出（每块 1024 连续元素，每线程 4 个严格相邻升序元素）。
+    uint ties = 0u, written = 0u;
+#pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+      const uint base = c * 1024u + tid * 4u;
+      if (c * 1024u >= p.count) break;
+      const uchar am = alive_masks[c];
+      uchar take_mask = 0u;
+      if (all) {
+        take_mask = am;
+      } else {
+        uchar eq_mask = 0u;
+        uint eq_cnt = 0u;
+        if (am) {
+#pragma unroll
+          for (uint j = 0u; j < 4u; ++j) {
+            if ((am & (1u << j)) && keys[c][j] == prefix) {
+              eq_mask |= uchar(1u << j);
+              ++eq_cnt;
+            }
+          }
+        }
+        uint chunk_ties;
+        const uint tie_base = ties + latent_select_scan(eq_cnt, partials, lane, sg, chunk_ties);
+        if (am) {
+          uint seen_eq = 0u;
+#pragma unroll
+          for (uint j = 0u; j < 4u; ++j) {
+            if (!(am & (1u << j))) continue;
+            const bool is_eq = (eq_mask & (1u << j)) != 0u;
+            const uint rank = tie_base + seen_eq;
+            if (is_eq) ++seen_eq;
+            if (keys[c][j] > prefix || (is_eq && rank < remaining)) take_mask |= uchar(1u << j);
+          }
+        }
+        ties += chunk_ties;
+      }
+      const uint take_cnt = uint(popcount(take_mask));
+      uint chunk_taken;
+      uint at = written + latent_select_scan(take_cnt, partials, lane, sg, chunk_taken);
+      if (take_mask) {
+#pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+          if (take_mask & (1u << j)) {
+            if (at < p.k) out[at] = base + j;
+            ++at;
+          }
+        }
+      }
+      written += chunk_taken;
+    }
+    for (uint at = min(written, p.k) + tid; at < p.k; at += kSelectThreads) out[at] = LATENT_INDEX_NONE;
+    return;
+  }
+
+  // 通用大表路径（count > 4096，如 16K..64K 全量索引）：融合 live 统计与首轮高 8 位直方图 + float4 向量化扫描。
+  uint live = 0u;
+  for (uint first = 0u; first < p.count; first += 1024u) {
+    const uint base = first + tid * 4u;
+    if (aligned4 && base + 4u <= p.count) {
+      const float4 sv = *reinterpret_cast<device const float4 *>(line + base);
+      if (sv.x > none) { ++live; atomic_fetch_add_explicit(&histogram[latent_score_key(sv.x) >> 24], 1u, memory_order_relaxed); }
+      if (sv.y > none) { ++live; atomic_fetch_add_explicit(&histogram[latent_score_key(sv.y) >> 24], 1u, memory_order_relaxed); }
+      if (sv.z > none) { ++live; atomic_fetch_add_explicit(&histogram[latent_score_key(sv.z) >> 24], 1u, memory_order_relaxed); }
+      if (sv.w > none) { ++live; atomic_fetch_add_explicit(&histogram[latent_score_key(sv.w) >> 24], 1u, memory_order_relaxed); }
+    } else if (base < p.count) {
+      for (uint j = 0u; j < 4u && base + j < p.count; ++j) {
+        const float s = line[base + j];
+        if (s > none) { ++live; atomic_fetch_add_explicit(&histogram[latent_score_key(s) >> 24], 1u, memory_order_relaxed); }
+      }
+    }
+  }
   uint total;
   latent_select_scan(live, partials, lane, sg, total);
   const bool all = total <= p.k;
-  uint prefix = 0, mask = 0, remaining = p.k;
-  for (int shift = 24; !all && shift >= 0; shift -= 8) {
-    for (uint b = tid; b < 256; b += kSelectThreads) atomic_store_explicit(&histogram[b], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < p.count; i += kSelectThreads) {
-      const float s = line[i];
-      if (!(s > none)) continue;
-      const uint key = latent_score_key(s);
-      if ((key & mask) == prefix)
-        atomic_fetch_add_explicit(&histogram[(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-      // The bin the k-th highest key falls in, from the highest bin down.
-      uint above = 0, bin = 255;
-      for (;; --bin) {
-        const uint n = atomic_load_explicit(&histogram[bin], memory_order_relaxed);
-        if (above + n >= remaining || bin == 0) break;
-        above += n;
+  uint prefix = 0u, mask = 0u, remaining = p.k;
+  if (!all) {
+    find_radix_bin(24u, prefix, mask, remaining, prefix, mask, remaining);
+    for (int shift = 16; shift >= 0; shift -= 8) {
+      for (uint first = 0u; first < p.count; first += 1024u) {
+        const uint base = first + tid * 4u;
+        if (aligned4 && base + 4u <= p.count) {
+          const float4 sv = *reinterpret_cast<device const float4 *>(line + base);
+          if (sv.x > none) { const uint k = latent_score_key(sv.x); if ((k & mask) == prefix) atomic_fetch_add_explicit(&histogram[(k >> uint(shift)) & 0xFFu], 1u, memory_order_relaxed); }
+          if (sv.y > none) { const uint k = latent_score_key(sv.y); if ((k & mask) == prefix) atomic_fetch_add_explicit(&histogram[(k >> uint(shift)) & 0xFFu], 1u, memory_order_relaxed); }
+          if (sv.z > none) { const uint k = latent_score_key(sv.z); if ((k & mask) == prefix) atomic_fetch_add_explicit(&histogram[(k >> uint(shift)) & 0xFFu], 1u, memory_order_relaxed); }
+          if (sv.w > none) { const uint k = latent_score_key(sv.w); if ((k & mask) == prefix) atomic_fetch_add_explicit(&histogram[(k >> uint(shift)) & 0xFFu], 1u, memory_order_relaxed); }
+        } else if (base < p.count) {
+          for (uint j = 0u; j < 4u && base + j < p.count; ++j) {
+            const float s = line[base + j];
+            if (s > none) {
+              const uint k = latent_score_key(s);
+              if ((k & mask) == prefix) atomic_fetch_add_explicit(&histogram[(k >> uint(shift)) & 0xFFu], 1u, memory_order_relaxed);
+            }
+          }
+        }
       }
-      state[0] = prefix | (bin << shift);
-      state[1] = mask | (0xFFu << shift);
-      state[2] = remaining - above;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      find_radix_bin(uint(shift), prefix, mask, remaining, prefix, mask, remaining);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    prefix = state[0];
-    mask = state[1];
-    remaining = state[2];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  // In index order, chunk by chunk: the keys above the threshold and the first
-  // `remaining` equal to it.
-  uint ties = 0, written = 0;
-  for (uint first = 0; first < p.count; first += kSelectThreads) {
-    const uint i = first + tid;
-    const float s = i < p.count ? line[i] : none;
-    const bool alive = s > none;
-    const uint key = alive ? latent_score_key(s) : 0u;
-    const bool equal = !all && alive && key == prefix;
-    uint chunkTies;
-    const uint tieRank = ties + latent_select_scan(equal ? 1u : 0u, partials, lane, sg, chunkTies);
-    const bool take = alive && (all || key > prefix || (equal && tieRank < remaining));
-    uint chunkTaken;
-    const uint at = written + latent_select_scan(take ? 1u : 0u, partials, lane, sg, chunkTaken);
-    if (take && at < p.k) out[at] = i;
-    ties += chunkTies;
-    written += chunkTaken;
+  uint ties = 0u, written = 0u;
+  for (uint first = 0u; first < p.count; first += 1024u) {
+    const uint base = first + tid * 4u;
+    uint k4[4];
+    uchar am = 0u;
+    if (aligned4 && base + 4u <= p.count) {
+      const float4 sv = *reinterpret_cast<device const float4 *>(line + base);
+      if (sv.x > none) { k4[0] = latent_score_key(sv.x); am |= 1u; }
+      if (sv.y > none) { k4[1] = latent_score_key(sv.y); am |= 2u; }
+      if (sv.z > none) { k4[2] = latent_score_key(sv.z); am |= 4u; }
+      if (sv.w > none) { k4[3] = latent_score_key(sv.w); am |= 8u; }
+    } else if (base < p.count) {
+      for (uint j = 0u; j < 4u && base + j < p.count; ++j) {
+        const float s = line[base + j];
+        if (s > none) { k4[j] = latent_score_key(s); am |= uchar(1u << j); }
+      }
+    }
+    uchar take_mask = 0u;
+    if (all) {
+      take_mask = am;
+    } else {
+      uchar eq_mask = 0u;
+      uint eq_cnt = 0u;
+      if (am) {
+#pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+          if ((am & (1u << j)) && k4[j] == prefix) {
+            eq_mask |= uchar(1u << j);
+            ++eq_cnt;
+          }
+        }
+      }
+      uint chunk_ties;
+      const uint tie_base = ties + latent_select_scan(eq_cnt, partials, lane, sg, chunk_ties);
+      if (am) {
+        uint seen_eq = 0u;
+#pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+          if (!(am & (1u << j))) continue;
+          const bool is_eq = (eq_mask & (1u << j)) != 0u;
+          const uint rank = tie_base + seen_eq;
+          if (is_eq) ++seen_eq;
+          if (k4[j] > prefix || (is_eq && rank < remaining)) take_mask |= uchar(1u << j);
+        }
+      }
+      ties += chunk_ties;
+    }
+    const uint take_cnt = uint(popcount(take_mask));
+    uint chunk_taken;
+    uint at = written + latent_select_scan(take_cnt, partials, lane, sg, chunk_taken);
+    if (take_mask) {
+#pragma unroll
+      for (uint j = 0u; j < 4u; ++j) {
+        if (take_mask & (1u << j)) {
+          if (at < p.k) out[at] = base + j;
+          ++at;
+        }
+      }
+    }
+    written += chunk_taken;
   }
   for (uint at = min(written, p.k) + tid; at < p.k; at += kSelectThreads) out[at] = LATENT_INDEX_NONE;
 }

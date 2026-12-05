@@ -398,11 +398,17 @@ public:
   // another type's (a GGUF that quantizes them, as AtomicChat's Q8_0 gates) as
   // the F32 values the GPU decodes them to, as the format's gather does.
   // widened, a BF16 one's widen to F32 exactly, and an F32 one stays F32.
-  void floatTensor(const std::string &name, uint64_t rows, uint64_t columns, bool widened = false) {
+  // 功能：规划由浮点投影内核在 FP32 下执行的张量 [rows, columns]；当 keepFloat16 为 true 且源类型为 F16 时保留无损原生 F16 行段（减半显存与读取带宽）。
+  // 参数：name 张量名；rows 输出行数；columns 输入列数；widened 是否强制展宽 BF16 为 F32；keepFloat16 是否保留原生 F16 行段。
+  // 返回值：无。
+  void floatTensor(const std::string &name, uint64_t rows, uint64_t columns, bool widened = false,
+                   bool keepFloat16 = false) {
     const GgufTensor *tensor = find(name, floatTensorType);
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != columns)
       throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] tensor: " + name);
+    if (keepFloat16 && !widened && tensor->type == ggml::kF16)
+      return copiedRows(*tensor, storedRowBytes(*tensor));
     const bool widen = tensor->type == ggml::kF16 || (widened && tensor->type == ggml::kBF16);
     if (floatProjectionType(tensor->type) && !widen) return floatKernelRows(*tensor, !widened);
     image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, name);
@@ -1637,7 +1643,7 @@ std::vector<Image> planDSparkImages(const GgufFile &file, const QwenTargetDimens
     head.floatNorm("mtp.0.main_norm.weight", g.hiddenSize);
     head.quantized("mtp.0.main_proj.weight", g.hiddenSize, uint64_t{mainLayers} * g.hiddenSize);
     head.floatNorm(last + "norm.weight", g.hiddenSize);
-    head.floatTensor(last + "markov_head.markov_w2.weight", g.vocabularySize, markovRank);
+    head.floatTensor(last + "markov_head.markov_w2.weight", g.vocabularySize, markovRank, false, true);
     head.floatNorm(last + "confidence_head.proj.weight", uint64_t{g.hiddenSize} + markovRank);
     images.push_back(head.finish());
     Builder markov(file, g, problems, "dspark-markov.bin", g.vocabularySize, markovRank);
@@ -1708,7 +1714,7 @@ std::vector<Image> planDSparkImages(const GgufFile &file, const QwenTargetDimens
   head.floatNorm("enc.output_norm.weight", g.hiddenSize);
   head.quantized("fc.weight", g.hiddenSize, uint64_t{mainLayers} * g.hiddenSize);
   head.floatNorm("output_norm.weight", g.hiddenSize);
-  head.floatTensor("markov_w2.weight", g.vocabularySize, markovRank);
+  head.floatTensor("markov_w2.weight", g.vocabularySize, markovRank, false, true);
   head.floatNorm("conf_proj.weight", uint64_t{g.hiddenSize} + markovRank);
   images.push_back(head.finish());
   Builder markov(file, g, problems, "dspark-markov.bin", g.vocabularySize, markovRank);

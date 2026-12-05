@@ -24,6 +24,33 @@ bool latentLegacyMmaEnabled() noexcept {
   return value == "1" || value == "true" || value == "on" || value == "TRUE" || value == "ON";
 }
 
+// 功能：检查是否启用 Metal 4 NAX 低行解码值加权 Split-K（默认开启，设 SPLASH_DS41_LATENT_VALUE_SPLIT=0 可关闭对照）。
+// 参数：无。
+// 返回值：启用返回 true，显式关闭返回 false。
+bool latentNaxValueSplitEnabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_LATENT_VALUE_SPLIT");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "false" && value != "off" && value != "FALSE" && value != "OFF";
+}
+
+// 功能：根据当前行数、键步长及调用方提供的 parts 暂存字节数，计算 Metal 4 NAX 值加权的最优键维切分数（最高 20 份，避免 M5 Ultra 80 核低行闲置）。
+// 参数：rows 行数；keyStride 单行最大键数；heads 注意力头数；valKeys 单块键宽（64 或 32）；partsBytes 可用部分和缓冲字节数。
+// 返回值：键维切分数（1 表示不切分直接写 out）。
+uint32_t naxValueSplits(uint32_t rows, uint32_t keyStride, uint32_t heads, uint32_t valKeys,
+                        uint64_t partsBytes) noexcept {
+  // M5 Ultra 80 核实测：R1/5/8/16 提速 4.15x/2.61x/1.69x/1.23x，R>=17 起网格已达 68..128 瓦片不再需要切分与额外 sum 派发。
+  if (!latentNaxValueSplitEnabled() || !rows || rows > 16u || keyStride <= valKeys || !partsBytes) return 1u;
+  const uint64_t rowBytes = uint64_t{heads} * LATENT_ATTENTION_DIM * sizeof(float);
+  const uint32_t capSplits = static_cast<uint32_t>(partsBytes / (uint64_t{rows} * rowBytes));
+  if (capSplits <= 1u) return 1u;
+  const uint32_t maxBlocks = (keyStride + valKeys - 1u) / valKeys;
+  if (maxBlocks <= 1u) return 1u;
+  // 目标至少凑满 160–240 个线程组（每行 4 个输出维瓦片），按可用槽位与块数取整。
+  const uint32_t desired = std::clamp<uint32_t>((64u + rows - 1u) / rows, 1u, 20u);
+  return std::min({desired, capSplits, maxBlocks});
+}
+
 } // namespace
 
 bool LatentAttention::valuesFp16Enabled() noexcept {
@@ -128,18 +155,21 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, cons
   // 在 Apple8/9、头数非 64 或显式设置 SPLASH_DS41_LATENT_MMA=1 时回退至原有 sgmatrix/标量路径。
   if (neuralAccelerator && heads == LATENT_ATTENTION_NAX_HEADS && !latentLegacyMmaEnabled()) {
     const bool useFp16Values = valuesFp16Enabled();
+    const uint32_t valKeys = useFp16Values ? LATENT_ATTENTION_NAX_VALUE_F16_KEYS : LATENT_ATTENTION_NAX_VALUE_KEYS;
+    const uint32_t valSplits = naxValueSplits(rows, keyStride, heads, valKeys, parts ? parts.sizeBytes() : 0u);
+    const LatentAttentionParams naxParams{rows, heads, keyStride, scale, valSplits, window.ringSlots, compressed.kv};
     const char *scoresKernel =
         fp4 ? "latent_attention_scores_nax_paged_fp4"
             : (paged ? "latent_attention_scores_nax_paged" : "latent_attention_scores_nax");
     const char *batchedScoresKernel =
         fp4 ? "latent_attention_scores_nax_batched_paged_fp4"
             : (paged ? "latent_attention_scores_nax_batched_paged" : "latent_attention_scores_nax_batched");
-    graph.add(scoresKernel, {std::move(q), window.step, keys, indices, counts, scores, ring}, params,
+    graph.add(scoresKernel, {std::move(q), window.step, keys, indices, counts, scores, ring}, naxParams,
               {rows, (keyStride + LATENT_ATTENTION_NAX_SCORE_KEYS - 1) / LATENT_ATTENTION_NAX_SCORE_KEYS, 1},
               {LATENT_ATTENTION_NAX_SCORE_THREADS, 1, 1});
     graph.alternate(batchedScoresKernel);
     graph.add(useFp16Values ? "latent_attention_softmax_f16_v4" : "latent_attention_softmax_v4",
-              {scores, counts, std::move(sinks)}, params, {rows, heads, 1}, {256, 1, 1});
+              {scores, counts, std::move(sinks)}, naxParams, {rows, heads, 1}, {256, 1, 1});
     const char *valuesKernel =
         useFp16Values
             ? (fp4 ? "latent_attention_values_nax_f16_paged_fp4"
@@ -154,10 +184,18 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, cons
             : (fp4 ? "latent_attention_values_nax_batched_paged_fp4"
                    : (paged ? "latent_attention_values_nax_batched_paged" : "latent_attention_values_nax_batched"));
     graph.add(valuesKernel,
-              {std::move(scores), window.step, keys, std::move(indices), std::move(counts), std::move(out), ring},
-              params, {rows, LATENT_ATTENTION_DIM / LATENT_ATTENTION_NAX_VALUE_DIM, 1},
+              {std::move(scores), window.step, keys, std::move(indices), std::move(counts),
+               valSplits > 1u ? parts : out, ring},
+              naxParams, {rows, LATENT_ATTENTION_DIM / LATENT_ATTENTION_NAX_VALUE_DIM, valSplits},
               {LATENT_ATTENTION_NAX_VALUE_THREADS, 1, 1});
     graph.alternate(batchedValuesKernel);
+    if (valSplits > 1u) {
+      graph.add("latent_attention_sum", {std::move(parts), std::move(out)}, naxParams,
+                {rows, (heads * dim / 4 + LATENT_ATTENTION_THREADS - 1) / LATENT_ATTENTION_THREADS, 1},
+                {LATENT_ATTENTION_THREADS, 1, 1});
+    } else {
+      graph.alternate("latent_attention_sum");
+    }
     return;
   }
   if (rows > LATENT_ATTENTION_MAX_SPLITS) {
@@ -195,7 +233,7 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, cons
 void LatentAttention::addBatched(metal::CommandGraph &graph, metal::MetalBuffer q, const BatchedLanes &lanes,
                                  metal::MetalBuffer indices, metal::MetalBuffer counts, metal::MetalBuffer sinks,
                                  metal::MetalBuffer scores, metal::MetalBuffer out, uint32_t heads, uint32_t keyStride,
-                                 float scale) {
+                                 float scale, metal::MetalBuffer parts) {
   const auto laneCount = static_cast<uint32_t>(lanes.rings.size());
   if (!laneCount || laneCount > SPLASH_MAXIMUM_BATCH_WIDTH || lanes.compressed.size() != laneCount ||
       !lanes.laneRows || heads != LATENT_ATTENTION_NAX_HEADS || !keyStride || !lanes.step || !lanes.ringSlots)
@@ -219,9 +257,11 @@ void LatentAttention::addBatched(metal::CommandGraph &graph, metal::MetalBuffer 
     if (!lanes.compressed[lane]) throw std::invalid_argument("batched latent attention compressed buffer is empty");
     laneAddresses->push_back(lanes.compressed[lane]);
   }
-  const LatentAttentionParams base{rows, heads, keyStride, scale, 1u, lanes.ringSlots, lanes.kv};
-  const LatentAttentionBatchedParams batched{base, lanes.laneRows, laneCount};
   const bool useFp16Values = valuesFp16Enabled();
+  const uint32_t valKeys = useFp16Values ? LATENT_ATTENTION_NAX_VALUE_F16_KEYS : LATENT_ATTENTION_NAX_VALUE_KEYS;
+  const uint32_t valSplits = naxValueSplits(rows, keyStride, heads, valKeys, parts ? parts.sizeBytes() : 0u);
+  const LatentAttentionParams base{rows, heads, keyStride, scale, valSplits, lanes.ringSlots, lanes.kv};
+  const LatentAttentionBatchedParams batched{base, lanes.laneRows, laneCount};
   const bool fp4 = lanes.paged && lanes.packedFp4;
   graph.add(fp4 ? "latent_attention_scores_nax_batched_paged_fp4"
                 : (lanes.paged ? "latent_attention_scores_nax_batched_paged" : "latent_attention_scores_nax_batched"),
@@ -238,10 +278,16 @@ void LatentAttention::addBatched(metal::CommandGraph &graph, metal::MetalBuffer 
                                 : "latent_attention_values_nax_f16_batched"))
           : (fp4 ? "latent_attention_values_nax_batched_paged_fp4"
                  : (lanes.paged ? "latent_attention_values_nax_batched_paged" : "latent_attention_values_nax_batched"));
-  graph.add(valuesKernel, {std::move(scores), lanes.step, std::move(indices), std::move(counts), std::move(out)},
-            batched, {rows, LATENT_ATTENTION_DIM / LATENT_ATTENTION_NAX_VALUE_DIM, 1},
+  graph.add(valuesKernel,
+            {std::move(scores), lanes.step, std::move(indices), std::move(counts), valSplits > 1u ? parts : out},
+            batched, {rows, LATENT_ATTENTION_DIM / LATENT_ATTENTION_NAX_VALUE_DIM, valSplits},
             {LATENT_ATTENTION_NAX_VALUE_THREADS, 1, 1});
   graph.addresses(std::move(laneAddresses));
+  if (valSplits > 1u) {
+    graph.add("latent_attention_sum", {std::move(parts), std::move(out)}, base,
+              {rows, (heads * dim / 4 + LATENT_ATTENTION_THREADS - 1) / LATENT_ATTENTION_THREADS, 1},
+              {LATENT_ATTENTION_THREADS, 1, 1});
+  }
 }
 
 void LatentAttention::addRingUpdate(metal::CommandGraph &graph, metal::MetalBuffer ringIn, metal::MetalBuffer step,

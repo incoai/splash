@@ -461,13 +461,16 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
                                {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F, d.outputGroups,
                                 s.rows},
                                rows);
-      const uint64_t groupInBytes = uint64_t{s.rows} * groupWidth * sizeof(uint16_t);
-      const uint64_t groupOutBytes = uint64_t{s.rows} * rank * sizeof(uint16_t);
-      for (uint32_t group = 0; group < d.outputGroups; ++group) {
-        project(graph, backend_.view(s.rotatedBack, group * groupInBytes, groupInBytes), layer.outputA[group],
-                backend_.view(s.groupOutput, group * groupOutBytes, groupOutBytes), rows);
+      if (!operators_.decodeLinear().addGroupedProjection(graph, s.rotatedBack, layer.outputA, s.joined, rows, s.rows,
+                                                          s.decodeLinear)) {
+        const uint64_t groupInBytes = uint64_t{s.rows} * groupWidth * sizeof(uint16_t);
+        const uint64_t groupOutBytes = uint64_t{s.rows} * rank * sizeof(uint16_t);
+        for (uint32_t group = 0; group < d.outputGroups; ++group) {
+          project(graph, backend_.view(s.rotatedBack, group * groupInBytes, groupInBytes), layer.outputA[group],
+                  backend_.view(s.groupOutput, group * groupOutBytes, groupOutBytes), rows);
+        }
+        ops::RowCopy::addJoinGroups(graph, s.groupOutput, s.joined, d.outputGroups, rows, s.rows, rank);
       }
-      ops::RowCopy::addJoinGroups(graph, s.groupOutput, s.joined, d.outputGroups, rows, s.rows, rank);
     } else {
       ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, s.frequencies, s.positions, s.rotatedBack,
                                {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F}, rows);

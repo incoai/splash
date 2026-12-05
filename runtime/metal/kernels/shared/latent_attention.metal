@@ -408,7 +408,9 @@ inline void latent_softmax_v4_impl(device float *scores, device const uint *coun
     }
     peak = simd_max(peak);
     if (lane == 0u) partials[sg] = peak;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // WriteF16 将原地把 half 权重写回 scores 前半段（与其它 simdgroup 刚读取的 float 区间别名重叠），
+    // 必须带 mem_device 栅栏确保全线程组对 scores 的读取彻底完成后才允许写回，避免大张量下 L1/L2 写读竞态。
+    threadgroup_barrier(WriteF16 ? (mem_flags::mem_threadgroup | mem_flags::mem_device) : mem_flags::mem_threadgroup);
     float gmax = partials[0];
 #pragma unroll
     for (uint g = 1u; g < kSoftSgs; ++g) gmax = max(gmax, partials[g]);
@@ -432,11 +434,12 @@ inline void latent_softmax_v4_impl(device float *scores, device const uint *coun
       }
     }
     sum = simd_sum(sum);
-    if (lane == 0u) partials[sg] = sum;
+    // 使用独立的 partials[8..15] 槽位存放分片和，彻底消除与 partials[0..7] 峰值读取之间的写后读（WAR）竞态。
+    if (lane == 0u) partials[kSoftSgs + sg] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float gsum = fast::exp2((sink - peak) * kLog2E);
 #pragma unroll
-    for (uint g = 0u; g < kSoftSgs; ++g) gsum += partials[g];
+    for (uint g = 0u; g < kSoftSgs; ++g) gsum += partials[kSoftSgs + g];
     const float inverse = 1.0f / gsum;
 
     if constexpr (WriteF16) {
@@ -486,11 +489,11 @@ inline void latent_softmax_v4_impl(device float *scores, device const uint *coun
   float sum = 0.0f;
   for (uint k = tid; k < count; k += kSoftThreads) sum += fast::exp2((s[k] - peak) * kLog2E);
   sum = simd_sum(sum);
-  if (lane == 0u) partials[sg] = sum;
+  if (lane == 0u) partials[kSoftSgs + sg] = sum;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float gsum = fast::exp2((sink - peak) * kLog2E);
 #pragma unroll
-  for (uint g = 0u; g < kSoftSgs; ++g) gsum += partials[g];
+  for (uint g = 0u; g < kSoftSgs; ++g) gsum += partials[kSoftSgs + g];
   const float inverse = 1.0f / gsum;
 
   if constexpr (WriteF16) {
@@ -517,7 +520,7 @@ kernel void latent_attention_softmax_v4(device float *scores [[buffer(0)]],
                                         uint tid [[thread_index_in_threadgroup]],
                                         uint lane [[thread_index_in_simdgroup]],
                                         uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float partials[8];
+  threadgroup float partials[16];
   latent_softmax_v4_impl<false>(scores, counts, sinks, p, group, tid, lane, sg, partials);
 }
 
@@ -532,7 +535,7 @@ kernel void latent_attention_softmax_f16_v4(device float *scores [[buffer(0)]],
                                             uint tid [[thread_index_in_threadgroup]],
                                             uint lane [[thread_index_in_simdgroup]],
                                             uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float partials[8];
+  threadgroup float partials[16];
   latent_softmax_v4_impl<true>(scores, counts, sinks, p, group, tid, lane, sg, partials);
 }
 
@@ -1026,24 +1029,31 @@ struct LatentValuesNaxScratch {
   alignas(16) bfloat w_lo[kNaxHeads * kNaxValKeys];
 };
 
-// 功能：使用 Metal 4 NAX matmul2d(64, 128, 32) 与双 BF16 权重残差拆分计算单行 64 头 128 维加权值输出。
+// 功能：使用 Metal 4 NAX matmul2d(64, 128, 32) 与双 BF16 权重残差拆分计算单行 64 头 128 维加权值输出（支持沿键维 Split-K）。
 // 参数：weights Softmax 权重 [rows][64][key_stride]；window/ring 局部窗口隐向量；compressed 压缩键池或页表；
-//      indices/counts 键索引与键数；out 输出缓冲 [rows][64][512] FP32；p 隐注意力参数；
-//      group/tid 线程组与线程索引；scratch 16 KiB 线程组共享内存。
-// 返回值：无（FP32 结果直接写入 out）。
+//      indices/counts 键索引与键数；out 输出缓冲（splits==1 为 [rows][64][512]，splits>1 为 [rows][splits][64][512]）；
+//      p 隐注意力参数；group=(row, dim_tile, split)；tid 线程索引；scratch 16 KiB 线程组共享内存。
+// 返回值：无（FP32 结果写入 out）。
 template <class Keys>
 inline void latent_values_nax(device const float *weights, device const bfloat *window,
                               typename Keys::Source compressed, device const uint *indices, device const uint *counts,
                               device float *out, constant LatentAttentionParams &p, device const bfloat *ring,
-                              uint2 group, uint tid, threadgroup LatentValuesNaxScratch &scratch) {
+                              uint3 group, uint tid, threadgroup LatentValuesNaxScratch &scratch) {
   using namespace mpp::tensor_ops;
-  const uint row = group.x, first_dim = group.y * kNaxValDim;
-  if (row >= p.rows || p.heads != kNaxHeads || first_dim >= kDim) return;
+  const uint row = group.x, first_dim = group.y * kNaxValDim, split = group.z;
+  const uint splits = max(p.splits, 1u);
+  if (row >= p.rows || p.heads != kNaxHeads || first_dim >= kDim || split >= splits) return;
   const uint count = counts[row];
+  const uint total_blocks = (count + kNaxValKeys - 1u) / kNaxValKeys;
+  const uint b0 = splits > 1u ? (split * total_blocks) / splits : 0u;
+  const uint b1 = splits > 1u ? ((split + 1u) * total_blocks) / splits : total_blocks;
+  const uint block_begin = b0 * kNaxValKeys;
+  const uint block_end = min(b1 * kNaxValKeys, count);
 
   device const uint *row_indices = indices + ulong(row) * p.key_stride;
   device const float *row_weights = weights + ulong(row) * kNaxHeads * p.key_stride;
-  device float *row_out = out + ulong(row) * kNaxHeads * kDim + first_dim;
+  device float *row_out =
+      out + (splits > 1u ? (ulong(row) * splits + split) : ulong(row)) * kNaxHeads * kDim + first_dim;
 
   tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> vt(
       scratch.vals, dextents<int, 2>{int(kNaxValDim), int(kNaxValKeys)}, array<int, 2>{1, int(kNaxValDim)});
@@ -1068,7 +1078,7 @@ inline void latent_values_nax(device const float *weights, device const bfloat *
   const uint wh_idx = tid / 4, wk_off = (tid % 4) * 8;
   device const float *head_weights = row_weights + ulong(wh_idx) * p.key_stride;
 
-  for (uint block = 0; block < count; block += kNaxValKeys) {
+  for (uint block = block_begin; block < block_end; block += kNaxValKeys) {
     const uint gk = block + vk_idx;
     const typename Keys::Ref key_ptr =
         gk < count ? Keys::resolve(window, ring, compressed, p, row_indices[gk]) : Keys::none();
@@ -1108,7 +1118,7 @@ kernel void latent_attention_values_nax(device const float *weights [[buffer(0)]
                                         device const uint *counts [[buffer(4)]], device float *out [[buffer(5)]],
                                         device const bfloat *ring [[buffer(6)]],
                                         constant LatentAttentionParams &p [[buffer(7)]],
-                                        uint2 group [[threadgroup_position_in_grid]],
+                                        uint3 group [[threadgroup_position_in_grid]],
                                         uint tid [[thread_index_in_threadgroup]]) {
   threadgroup LatentValuesNaxScratch scratch;
   latent_values_nax<PooledKeys>(weights, window, compressed, indices, counts, out, p, ring, group, tid, scratch);
@@ -1125,7 +1135,7 @@ kernel void latent_attention_values_nax_paged(device const float *weights [[buff
                                               device float *out [[buffer(5)]],
                                               device const bfloat *ring [[buffer(6)]],
                                               constant LatentAttentionParams &p [[buffer(7)]],
-                                              uint2 group [[threadgroup_position_in_grid]],
+                                              uint3 group [[threadgroup_position_in_grid]],
                                               uint tid [[thread_index_in_threadgroup]]) {
   threadgroup LatentValuesNaxScratch scratch;
   latent_values_nax<PagedKeys>(weights, window, pages, indices, counts, out, p, ring, group, tid, scratch);
@@ -1142,7 +1152,7 @@ kernel void latent_attention_values_nax_paged_fp4(device const float *weights [[
                                                   device float *out [[buffer(5)]],
                                                   device const bfloat *ring [[buffer(6)]],
                                                   constant LatentAttentionParams &p [[buffer(7)]],
-                                                  uint2 group [[threadgroup_position_in_grid]],
+                                                  uint3 group [[threadgroup_position_in_grid]],
                                                   uint tid [[thread_index_in_threadgroup]]) {
   threadgroup LatentValuesNaxScratch scratch;
   latent_values_nax<PagedFp4Keys>(weights, window, pages, indices, counts, out, p, ring, group, tid, scratch);
@@ -1158,7 +1168,7 @@ kernel void latent_attention_values_nax_batched(device const float *weights [[bu
                                                 device float *out [[buffer(4)]],
                                                 constant LatentAttentionBatchedParams &bp [[buffer(5)]],
                                                 constant ulong *lane_addrs [[buffer(6)]],
-                                                uint2 group [[threadgroup_position_in_grid]],
+                                                uint3 group [[threadgroup_position_in_grid]],
                                                 uint tid [[thread_index_in_threadgroup]]) {
   const uint row = group.x;
   if (row >= bp.base.rows || bp.base.heads != kNaxHeads) return;
@@ -1181,7 +1191,7 @@ kernel void latent_attention_values_nax_batched_paged(device const float *weight
                                                       device float *out [[buffer(4)]],
                                                       constant LatentAttentionBatchedParams &bp [[buffer(5)]],
                                                       constant ulong *lane_addrs [[buffer(6)]],
-                                                      uint2 group [[threadgroup_position_in_grid]],
+                                                      uint3 group [[threadgroup_position_in_grid]],
                                                       uint tid [[thread_index_in_threadgroup]]) {
   const uint row = group.x;
   if (row >= bp.base.rows || bp.base.heads != kNaxHeads) return;
@@ -1204,7 +1214,7 @@ kernel void latent_attention_values_nax_batched_paged_fp4(device const float *we
                                                           device float *out [[buffer(4)]],
                                                           constant LatentAttentionBatchedParams &bp [[buffer(5)]],
                                                           constant ulong *lane_addrs [[buffer(6)]],
-                                                          uint2 group [[threadgroup_position_in_grid]],
+                                                          uint3 group [[threadgroup_position_in_grid]],
                                                           uint tid [[thread_index_in_threadgroup]]) {
   const uint row = group.x;
   if (row >= bp.base.rows || bp.base.heads != kNaxHeads) return;
@@ -1224,26 +1234,33 @@ struct LatentValuesNaxF16Scratch {
   alignas(16) half w[kNaxHeads * ValKeys];
 };
 
-// 功能：使用 Metal 4 NAX 单遍 FP16 matmul2d(64, 128, ValKeys) 计算加权值输出并 FP32 累加。
+// 功能：使用 Metal 4 NAX 单遍 FP16 matmul2d(64, 128, ValKeys) 计算加权值输出并 FP32 累加，支持低行解码沿键维 Split-K 饱和多核。
 //      隐向量源自 FP8 E4M3（幅值 <= 448）转 half 无损，Softmax 权重 [0, 1] 保留 10 位尾数（较后续 FP8 量化多 7 位保护），
-//      较双 BF16 残差路径减半 NAX 乘加次数并减少线程组同步开销。
+//      当 p.splits > 1 时按 ValKeys 对齐切分键块写入 parts[row][split][64][512]，供 latent_attention_sum 归约合并。
 // 参数：Keys 键存储策略；ValKeys 单轮处理的键块宽度（32 或 64）；weights/window/compressed/indices/counts/out/p/ring/group/tid/scratch 同 latent_values_nax。
-// 返回值：无（FP32 结果直接写入 out）。
+// 返回值：无（FP32 结果写入 out）。
 template <class Keys, ushort ValKeys>
 inline void latent_values_nax_f16(device const float *weights, device const bfloat *window,
                                   typename Keys::Source compressed, device const uint *indices,
                                   device const uint *counts, device float *out, constant LatentAttentionParams &p,
-                                  device const bfloat *ring, uint2 group, uint tid,
+                                  device const bfloat *ring, uint3 group, uint tid,
                                   threadgroup LatentValuesNaxF16Scratch<ValKeys> &scratch) {
   using namespace mpp::tensor_ops;
   static_assert(kNaxValThreads % ValKeys == 0 && ValKeys % 4u == 0, "FP16 值加权键块必须整除线程数且为 4 的倍数");
-  const uint row = group.x, first_dim = group.y * kNaxValDim;
-  if (row >= p.rows || p.heads != kNaxHeads || first_dim >= kDim) return;
+  const uint row = group.x, first_dim = group.y * kNaxValDim, split = group.z;
+  const uint splits = max(p.splits, 1u);
+  if (row >= p.rows || p.heads != kNaxHeads || first_dim >= kDim || split >= splits) return;
   const uint count = counts[row];
+  const uint total_blocks = (count + ValKeys - 1u) / ValKeys;
+  const uint b0 = splits > 1u ? (split * total_blocks) / splits : 0u;
+  const uint b1 = splits > 1u ? ((split + 1u) * total_blocks) / splits : total_blocks;
+  const uint block_begin = b0 * ValKeys;
+  const uint block_end = min(b1 * ValKeys, count);
 
   device const uint *row_indices = indices + ulong(row) * p.key_stride;
   device const float *row_weights = weights + ulong(row) * kNaxHeads * p.key_stride;
-  device float *row_out = out + ulong(row) * kNaxHeads * kDim + first_dim;
+  device float *row_out =
+      out + (splits > 1u ? (ulong(row) * splits + split) : ulong(row)) * kNaxHeads * kDim + first_dim;
 
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> vt(
       scratch.vals, dextents<int, 2>{int(kNaxValDim), int(ValKeys)}, array<int, 2>{1, int(kNaxValDim)});
@@ -1269,7 +1286,7 @@ inline void latent_values_nax_f16(device const float *weights, device const bflo
   // 值加权阶段直接按 half4 读取，将权重 DRAM 流量减半且无需运行时 float->half 转换。
   device const half *head_weights = reinterpret_cast<device const half *>(row_weights + ulong(wh_idx) * p.key_stride);
 
-  for (uint block = 0; block < count; block += ValKeys) {
+  for (uint block = block_begin; block < block_end; block += ValKeys) {
     const uint gk = block + vk_idx;
     const typename Keys::Ref key_ptr =
         gk < count ? Keys::resolve(window, ring, compressed, p, row_indices[gk]) : Keys::none();
@@ -1308,7 +1325,7 @@ kernel void latent_attention_values_nax_f16(device const float *weights [[buffer
                                             device const uint *counts [[buffer(4)]], device float *out [[buffer(5)]],
                                             device const bfloat *ring [[buffer(6)]],
                                             constant LatentAttentionParams &p [[buffer(7)]],
-                                            uint2 group [[threadgroup_position_in_grid]],
+                                            uint3 group [[threadgroup_position_in_grid]],
                                             uint tid [[thread_index_in_threadgroup]]) {
   threadgroup LatentValuesNaxF16Scratch<kNaxValF16Keys> scratch;
   latent_values_nax_f16<PooledKeys, kNaxValF16Keys>(weights, window, compressed, indices, counts, out, p, ring, group,
@@ -1326,7 +1343,7 @@ kernel void latent_attention_values_nax_f16_paged(device const float *weights [[
                                                   device float *out [[buffer(5)]],
                                                   device const bfloat *ring [[buffer(6)]],
                                                   constant LatentAttentionParams &p [[buffer(7)]],
-                                                  uint2 group [[threadgroup_position_in_grid]],
+                                                  uint3 group [[threadgroup_position_in_grid]],
                                                   uint tid [[thread_index_in_threadgroup]]) {
   threadgroup LatentValuesNaxF16Scratch<kNaxValF16Keys> scratch;
   latent_values_nax_f16<PagedKeys, kNaxValF16Keys>(weights, window, pages, indices, counts, out, p, ring, group, tid,
@@ -1344,7 +1361,7 @@ kernel void latent_attention_values_nax_f16_paged_fp4(device const float *weight
                                                       device float *out [[buffer(5)]],
                                                       device const bfloat *ring [[buffer(6)]],
                                                       constant LatentAttentionParams &p [[buffer(7)]],
-                                                      uint2 group [[threadgroup_position_in_grid]],
+                                                      uint3 group [[threadgroup_position_in_grid]],
                                                       uint tid [[thread_index_in_threadgroup]]) {
   threadgroup LatentValuesNaxF16Scratch<kNaxValF16Keys> scratch;
   latent_values_nax_f16<PagedFp4Keys, kNaxValF16Keys>(weights, window, pages, indices, counts, out, p, ring, group, tid,
@@ -1361,7 +1378,7 @@ kernel void latent_attention_values_nax_f16_batched(device const float *weights 
                                                     device float *out [[buffer(4)]],
                                                     constant LatentAttentionBatchedParams &bp [[buffer(5)]],
                                                     constant ulong *lane_addrs [[buffer(6)]],
-                                                    uint2 group [[threadgroup_position_in_grid]],
+                                                    uint3 group [[threadgroup_position_in_grid]],
                                                     uint tid [[thread_index_in_threadgroup]]) {
   const uint row = group.x;
   if (row >= bp.base.rows || bp.base.heads != kNaxHeads) return;
@@ -1384,7 +1401,7 @@ kernel void latent_attention_values_nax_f16_batched_paged(device const float *we
                                                           device float *out [[buffer(4)]],
                                                           constant LatentAttentionBatchedParams &bp [[buffer(5)]],
                                                           constant ulong *lane_addrs [[buffer(6)]],
-                                                          uint2 group [[threadgroup_position_in_grid]],
+                                                          uint3 group [[threadgroup_position_in_grid]],
                                                           uint tid [[thread_index_in_threadgroup]]) {
   const uint row = group.x;
   if (row >= bp.base.rows || bp.base.heads != kNaxHeads) return;
@@ -1407,7 +1424,7 @@ kernel void latent_attention_values_nax_f16_batched_paged_fp4(device const float
                                                               device float *out [[buffer(4)]],
                                                               constant LatentAttentionBatchedParams &bp [[buffer(5)]],
                                                               constant ulong *lane_addrs [[buffer(6)]],
-                                                              uint2 group [[threadgroup_position_in_grid]],
+                                                              uint3 group [[threadgroup_position_in_grid]],
                                                               uint tid [[thread_index_in_threadgroup]]) {
   const uint row = group.x;
   if (row >= bp.base.rows || bp.base.heads != kNaxHeads) return;

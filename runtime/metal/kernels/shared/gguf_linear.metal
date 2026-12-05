@@ -310,6 +310,35 @@ GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUS
 QUANT_FORMATS(GGUF_PREFILL_FORMAT)
 #undef GGUF_PREFILL_FORMAT
 
+// 功能：多分组独立线性投影单次预填充核（grid=(ceil(rows/128), N_g/64, groups)，复用标准 128x64x64 瓦片，
+//      直接写出至拼装行主序 output[row][g * N_g + col]，消除 8 次串行小网格派发与后置 RowCopy::addJoinGroups）。
+// 参数：input 分组主序输入；output 行主序拼装输出；p 分组预填充参数；addrs 各组 (w0,w1,meta) GPU 地址表；group/simd_lane/simd_group 线程坐标。
+// 返回值：无（与逐组预填充加拼装逐比特等价）。
+#define GGUF_PREFILL_GROUPED(F, f)                                                                                 \
+  kernel void gguf_prefill_grouped_##f(device bfloat *input [[buffer(0)]], device bfloat *output [[buffer(1)]],    \
+                                       constant GgufGroupedPrefillParams &p [[buffer(2)]],                         \
+                                       constant ulong *addrs [[buffer(3)]],                                        \
+                                       uint3 group [[threadgroup_position_in_grid]],                               \
+                                       uint simd_lane [[thread_index_in_simdgroup]],                               \
+                                       uint simd_group [[simdgroup_index_in_threadgroup]]) {                       \
+    GGUF_PREFILL_TABLES(F);                                                                                        \
+    const uint g = group.z;                                                                                        \
+    if (g >= p.groups) return;                                                                                     \
+    device uchar *w0 = reinterpret_cast<device uchar *>(addrs[3u * g + 0u]);                                       \
+    device uchar *w1 = reinterpret_cast<device uchar *>(addrs[3u * g + 1u]);                                       \
+    device uchar *meta = reinterpret_cast<device uchar *>(addrs[3u * g + 2u]);                                     \
+    const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0u;                   \
+    device bfloat *group_in = input + ulong(g) * p.in_group_stride + ulong(first) * p.input_size;                  \
+    gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS,                  \
+                      GGUF_PREFILL_STEP>(group_in, w0, w1, meta, output + ulong(first) * p.out_stride,             \
+                                         p.input_size, group.y * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane,    \
+                                         simd_group, p.out_stride, g * p.group_output_size);                       \
+  }
+GGUF_PREFILL_GROUPED(FmtMXFP8, mxfp8)
+GGUF_PREFILL_GROUPED(FmtQ80, q80)
+GGUF_PREFILL_GROUPED(FmtBF16, bf16)
+#undef GGUF_PREFILL_GROUPED
+
 // The dense instances (ops::DenseLinear), of a vision image's quantized format, Q8_0: each sum through the dense
 // epilogue (kernels/common/dense_epilogue.h) with the output's bias, and LayerScale for the scaled residual (buffer
 // 6, bias for the rest, which read none), into bf16 rows or the fp32 residual rows of p.output_size columns, for

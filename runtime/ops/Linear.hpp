@@ -434,6 +434,14 @@ public:
   void addProjection(metal::CommandGraph &graph, metal::MetalBuffer input, const Projection &projection,
                      metal::MetalBuffer output, uint32_t rows, LinearScratch scratch = {},
                      uint32_t chunkRows = 0) const;
+  // 功能：将多组同形同格式独立量化投影（如 DeepSeek-V4.1 attn.wo_a 的 8 组）合并为单次 GPU 派发并直写行主序拼装输出，
+  //      消除逐组串行小网格派发与后置 RowCopy::addJoinGroups。
+  // 参数：graph 计算图；input 分组主序输入 [groups][groupRowStride][K]；projections 各组投影权重；
+  //      output 拼装行主序输出 [rows][groups * N_g]；rows 有效行数；groupRowStride 每组输入行步幅；scratch 线性暂存区。
+  // 返回值：命中融合单次派发返回 true；不满足条件或开关关闭返回 false（调用方回退逐组路径）。
+  [[nodiscard]] bool addGroupedProjection(metal::CommandGraph &graph, metal::MetalBuffer input,
+                                          std::span<const Projection> projections, metal::MetalBuffer output,
+                                          uint32_t rows, uint32_t groupRowStride, LinearScratch scratch = {}) const;
   void addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffer input, const Projection &projection,
                              metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows,
                              LinearScratch scratch, uint32_t chunkRows = 0) const;

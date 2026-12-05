@@ -76,6 +76,58 @@ inline void column_dot(device const bfloat *x, uint rows, uint input_size, devic
                            g_begin, g_end, tl, sums);
 }
 
+// 功能：QuantFloat16（BF16/F16）专用合并访存列点积，4 线程协作读取单列 64 字节（每 simdgroup 32 线程单次连续读 512 字节），避免 64B 跨步访问与寄存器溢出。
+// 参数：x 输入激活矩阵；rows 有效行数；input_size 输入维 K；w0/meta 权重平面；column0 线程组起始列；col_group 组内 8 列块号（0..3）；k_part 奇偶 K 分组（0..1）；g_begin/g_end K 组区间；c_local 局部列号（0..7）；chunk 16B 块号（0..3）；sums 输出部分和。
+// 返回值：无（每线程持有其 chunk 在 k_part 上的部分和）。
+template <class F, ushort Rows>
+inline void column_dot_float16(device const bfloat *x, uint rows, uint input_size, device uchar *w0, device uchar *meta,
+                               uint column0, uint col_group, uint k_part, uint g_begin, uint g_end, uint c_local,
+                               uint chunk, thread float (&sums)[Rows]) {
+  static_assert(F::Kind == QuantFloat16, "column_dot_float16 requires QuantFloat16 format");
+  typedef vec<typename F::Value, 2> V2;
+  const uint groups = input_size / 32u, units = groups / F::MetaGroups;
+  const uint column = column0 + col_group * 8u + c_local;
+  const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
+  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0 + ulong(chunk) * 16u;
+  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+#pragma unroll
+  for (ushort r = 0; r < Rows; ++r) sums[r] = 0.0f;
+  const uint g0 = g_begin + k_part;
+  if (g0 >= g_end) return;
+  uint4 q = *reinterpret_cast<device const uint4 *>(tw0 + ulong(g0) * QUANT_TILE_ROWS * F::P0);
+  typename F::Meta m = F::loadMeta(tmeta + ulong(g0 / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+  for (uint g = g0; g < g_end; g += 2u) {
+    const float scale = F::coef(m, ushort(g % F::MetaGroups)).s.x;
+    const half4 lo = half4(float4(float2(as_type<V2>(q.x)), float2(as_type<V2>(q.y))) * scale);
+    const half4 hi = half4(float4(float2(as_type<V2>(q.z)), float2(as_type<V2>(q.w))) * scale);
+    const uint gn = g + 2u;
+    if (gn < g_end) {
+      q = *reinterpret_cast<device const uint4 *>(tw0 + ulong(gn) * QUANT_TILE_ROWS * F::P0);
+      if (gn / F::MetaGroups != g / F::MetaGroups)
+        m = F::loadMeta(tmeta + ulong(gn / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+    }
+    const float4 wlo = float4(lo), whi = float4(hi);
+#pragma unroll
+    for (ushort r = 0; r < Rows; ++r) {
+      if (r >= rows) break;
+      device const bfloat *xr = x + ulong(r) * input_size + ulong(g) * 32u + ulong(chunk) * 4u;
+      const uint2 xq0 = *reinterpret_cast<device const uint2 *>(xr);
+      const uint2 xq1 = *reinterpret_cast<device const uint2 *>(xr + 16u);
+      const float4 xlo = float4(as_type<bfloat4>(xq0)), xhi = float4(as_type<bfloat4>(xq1));
+      float sum = 0.0f;
+      sum = sum + wlo.x * xlo.x;
+      sum = sum + wlo.y * xlo.y;
+      sum = sum + wlo.z * xlo.z;
+      sum = sum + wlo.w * xlo.w;
+      sum = sum + whi.x * xhi.x;
+      sum = sum + whi.y * xhi.y;
+      sum = sum + whi.z * xhi.z;
+      sum = sum + whi.w * xhi.w;
+      sums[r] += sum;
+    }
+  }
+}
+
 // column_dot in the run-time format `format` (uniform per threadgroup), for each format `formats` switches to, after
 // its pair table, which every thread of the threadgroup fills.
 template <ushort Rows, class Formats>

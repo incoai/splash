@@ -48,27 +48,53 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
              last = begin + (sg + 1) * (end - begin) / GGUF_COLUMN_SPLITS;
   const uint column = tile * GGUF_COLUMN_COLUMNS + lane;
   float sums[Tensors][Rows];
+  bool float16_coalesced = false;
   fused_formats()(p.format, [&](auto f) {
     typedef decltype(f) F;
-    quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
-    column_dot<F, Rows>(input, p.rows, K, planes.w0, planes.w1, planes.meta, column, first, last, shared.table,
-                        sums[0]);
-    if constexpr (GateUp)
-      column_dot<F, Rows>(input, p.rows, K, up.w0, up.w1, up.meta, column, first, last, shared.table, sums[1]);
+    if constexpr (F::Kind == QuantFloat16) {
+      static_assert(GGUF_COLUMN_SPLITS == 8 && GGUF_COLUMN_COLUMNS == 32,
+                    "coalesced QuantFloat16 column GEMV assumes 8 simdgroups x 32 columns");
+      float16_coalesced = true;
+      const uint col_group = sg & 3u, k_part = sg >> 2u;
+      const uint c_local = lane >> 2u, chunk = lane & 3u;
+      column_dot_float16<F, Rows>(input, p.rows, K, planes.w0, planes.meta, tile * GGUF_COLUMN_COLUMNS, col_group,
+                                  k_part, begin, end, c_local, chunk, sums[0]);
+      if constexpr (GateUp)
+        column_dot_float16<F, Rows>(input, p.rows, K, up.w0, up.meta, tile * GGUF_COLUMN_COLUMNS, col_group, k_part,
+                                    begin, end, c_local, chunk, sums[1]);
+#pragma unroll
+      for (ushort t = 0; t < Tensors; ++t)
+#pragma unroll
+        for (ushort r = 0; r < Rows; ++r) {
+          float v = sums[t][r];
+          v = v + simd_shuffle_xor(v, 1u);
+          v = v + simd_shuffle_xor(v, 2u);
+          if (chunk == 0u) shared.parts[k_part][t][r][col_group * 8u + c_local] = v;
+        }
+    } else {
+      quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
+      column_dot<F, Rows>(input, p.rows, K, planes.w0, planes.w1, planes.meta, column, first, last, shared.table,
+                          sums[0]);
+      if constexpr (GateUp)
+        column_dot<F, Rows>(input, p.rows, K, up.w0, up.w1, up.meta, column, first, last, shared.table, sums[1]);
+    }
   });
+  if (!float16_coalesced) {
 #pragma unroll
-  for (ushort t = 0; t < Tensors; ++t)
+    for (ushort t = 0; t < Tensors; ++t)
 #pragma unroll
-    for (ushort r = 0; r < Rows; ++r) shared.parts[sg][t][r][lane] = sums[t][r];
+      for (ushort r = 0; r < Rows; ++r) shared.parts[sg][t][r][lane] = sums[t][r];
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg) return;
+  const uint part_splits = float16_coalesced ? 2u : GGUF_COLUMN_SPLITS;
 #pragma unroll
   for (ushort t = 0; t < Tensors; ++t)
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {
       if (r >= p.rows) break;
       float total = 0.0f;
-      for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][t][r][lane];
+      for (uint s = 0; s < part_splits; ++s) total += shared.parts[s][t][r][lane];
       sums[t][r] = total;
     }
   const uint destination = p.out_offset + column;
@@ -155,6 +181,25 @@ kernel void gguf_column_fused(device const bfloat *input [[buffer(0)]], GGUF_SEG
   const GgufColumnParams segment{p.rows, p.input_size, p.out_stride, p.offset[s], p.fmt[s], p.splits};
   gguf_column::project<EpNone, false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, input, output, partials,
                                               counters, segment, local, group.y, sg, lane, shared);
+}
+// 功能：多分组独立线性投影单次列瓦片解码核（grid=(N_g/32, splits, groups)，直写拼装输出 output[row][g*N_g+col]）。
+// 参数：input 分组主序输入；output 行主序拼装输出；partials/counters 切分暂存；p 分组解码参数；addrs 各组平面地址表；group/sg/lane 线程坐标。
+// 返回值：无。
+kernel void gguf_column_grouped(device const bfloat *input [[buffer(0)]], device bfloat *output [[buffer(1)]],
+                                GGUF_COLUMN_SPLIT_ARGS(2), constant GgufGroupedDecodeParams &p [[buffer(4)]],
+                                constant ulong *addrs [[buffer(5)]], uint3 group [[threadgroup_position_in_grid]],
+                                uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+  const uint g = group.z;
+  if (g >= p.groups) return;
+  threadgroup gguf_column::Shared<false> shared;
+  device uchar *w0 = reinterpret_cast<device uchar *>(addrs[3u * g + 0u]);
+  device uchar *w1 = reinterpret_cast<device uchar *>(addrs[3u * g + 1u]);
+  device uchar *meta = reinterpret_cast<device uchar *>(addrs[3u * g + 2u]);
+  const GgufColumnParams seg{p.rows, p.input_size, p.out_stride, g * p.group_output_size, p.format, p.splits};
+  gguf_column::project<EpNone, false, bfloat>(input + ulong(g) * p.in_group_stride, {w0, w1, meta}, {w0, w1, meta},
+                                              input, output, partials, counters, seg, group.x, group.y, sg, lane,
+                                              shared);
 }
 #undef GGUF_COLUMN_PLAIN
 #undef GGUF_COLUMN_THREAD_ARGS

@@ -460,9 +460,9 @@ FloatTile selectFloatTile(const KernelCalibration &calibration, uint32_t rows, u
   const uint64_t tiles = uint64_t{(rows + 63) / 64} * ((outputSize + 31) / 32);
   // The grid in half tiles per core.
   // MXFP8 在 NAX 上仅需单分段 bf16（与 BF16 相同 4 KiB 暂存区、单次 matmul2d 且权重带宽减半），沿用 bf16Halves 阈值。
-  const uint32_t halves = (formatId == GGUF_FMT_BF16 || formatId == GGUF_FMT_MXFP8) ? f.bf16Halves
-                          : formatId == QuantizedSegment::kFloat32                   ? f.f32Halves
-                                                                                     : f.quantizedRowsHalves;
+  const uint32_t halves = (formatId == GGUF_FMT_BF16 || formatId == GGUF_FMT_MXFP8)     ? f.bf16Halves
+                          : (formatId == QuantizedSegment::kFloat32 || formatId == GGUF_FMT_F16) ? f.f32Halves
+                                                                                                 : f.quantizedRowsHalves;
   return f.neuralAccelerator && rows >= f.minimumRows && 2 * tiles >= uint64_t{halves} * calibration.cores
              ? FloatTile::NeuralAccelerator
              : FloatTile::Simdgroup;

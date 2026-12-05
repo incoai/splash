@@ -117,6 +117,29 @@ struct GgufPrefillSegmentsParams {
   uint32_t offset[3];   // first destination column per segment
 };
 static_assert(sizeof(GgufPrefillSegmentsParams) == 36, "GGUF segmented prefill parameters are 36 bytes on both sides");
+// 多分组独立线性投影融合预填充参数（供 DeepSeek-V4.1 attn.wo_a 8 组单次派发并直写拼装输出 s.joined）。
+struct GgufGroupedPrefillParams {
+  uint32_t input_size;        // 单组输入维 K
+  uint32_t rows;              // 有效行数
+  uint32_t in_group_stride;   // 每组输入跨距（元素数：groupRowStride * K）
+  uint32_t group_output_size; // 单组输出列数 N_g
+  uint32_t out_stride;        // 拼装输出行步幅（groups * N_g）
+  uint32_t groups;            // 分组数
+};
+static_assert(sizeof(GgufGroupedPrefillParams) == 24, "GGUF grouped prefill parameters are 24 bytes on both sides");
+// 多分组独立线性投影融合解码参数（供 gguf_column_grouped 与 gguf_matrix_grouped_m* 单次派发 8 组并直写拼装输出）。
+struct GgufGroupedDecodeParams {
+  uint32_t rows;              // 有效行数
+  uint32_t input_size;        // 单组输入维 K
+  uint32_t in_group_stride;   // 每组输入跨距（元素数：groupRowStride * K）
+  uint32_t group_output_size; // 单组输出列数 N_g
+  uint32_t out_stride;        // 拼装输出行步幅（groups * N_g）
+  uint32_t format;            // 共用权重格式 GGUF_FMT_*
+  uint32_t splits;            // K 切分数
+  uint32_t groups;            // 分组数
+  uint32_t row_groups;        // 行组数（1 或 2）
+};
+static_assert(sizeof(GgufGroupedDecodeParams) == 36, "GGUF grouped decode parameters are 36 bytes on both sides");
 
 // Int8 prefill tile (kernels/prefill/gguf_prefill_int8.metal), MLX affine
 // weights in groups of 64 and Q8_0: gguf_prefill_int8_quantize writes each
