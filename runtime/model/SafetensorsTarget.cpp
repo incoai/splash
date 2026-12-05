@@ -62,7 +62,9 @@ std::optional<TargetImages::StreamedTable> SafetensorsTargetLoader::streamTable(
   gguf::Repack table;
   table.format = rows.format;
   table.rows = rows.rows;
-  table.columns = rows.rowBytes / format.block_bytes * format.block_elements;
+  // BF16's native block is 256 values, which a table row may be shorter
+  // than (a 160-value PLE embedding): multiply before dividing.
+  table.columns = uint64_t{rows.rowBytes} * format.block_elements / format.block_bytes;
   for (const gguf::Copy &copy : plan->copies) table.sources.push_back(copy.source);
   planned_->checkpoint.checkUnchanged();
   return StreamedTable{

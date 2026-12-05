@@ -264,9 +264,17 @@ public:
     if (modules.empty()) throw WeightStoreError("the checkpoint holds no table modules");
     std::vector<TensorRows> parts;
     for (const std::string &module : modules) {
-      const SourceTensor &codes = checkpoint_.require(module + ".weight");
-      if (codes.shape.empty()) throw WeightStoreError("source tensor type or shape does not match: " + module);
-      parts.push_back(requireQuantized(module, codes.shape.front(), columns));
+      const SourceTensor &weight = checkpoint_.require(module + ".weight");
+      if (weight.shape.empty()) throw WeightStoreError("source tensor type or shape does not match: " + module);
+      const uint64_t rowCount = weight.shape.front();
+      if (const std::optional<TensorRows> quantizedRows = quantized(module, rowCount, columns)) {
+        parts.push_back(*quantizedRows);
+      } else {
+        // A sidecar's table may be BF16 rows as stored (mlx-serve's
+        // ngram_table.bin), without codes or scales.
+        const SourceTensor &tensor = require(module + ".weight", {"BF16"}, {rowCount, columns});
+        parts.push_back(rows(module + ".weight", tensor, ggml::kBF16, rowCount, tensor.bytes / rowCount));
+      }
       if (parts.back().type != parts.front().type)
         throw WeightStoreError(module + " is in another format than the table's first module");
     }
@@ -918,6 +926,14 @@ std::string layerPrefix(ModuleNames names, uint32_t layer) {
 PleTableModules pleTableModules(const SafetensorsCheckpoint &checkpoint, uint32_t layer) {
   const std::string stem = layerPrefix(moduleNames(checkpoint), layer) + "ple.ple_embedding.ngram_embedding.";
   PleTableModules table;
+  // mlx-serve's sidecar keeps the table whole in ngram_table.bin, which the
+  // checkpoint indexes under its own namespace, instead of the checkpoint's
+  // numbered shards or per-head modules.
+  if (!checkpoint.find(stem + "shards.0.weight") && checkpoint.find("ngram_table.weight")) {
+    table.perHead = false;
+    table.modules.push_back("ngram_table");
+    return table;
+  }
   table.perHead = !checkpoint.find(stem + "shards.0.weight");
   const std::string modules = table.perHead ? stem : stem + "shards.";
   for (uint32_t index = 0; checkpoint.find(modules + std::to_string(index) + ".weight"); ++index)

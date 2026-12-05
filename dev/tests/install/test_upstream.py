@@ -22,6 +22,7 @@ from dev.tests.installer_fixtures import (
     CONFIGS,
     DENSE,
     DRAFT_COMMIT,
+    FLASH_NEXT,
     FLINT,
     GGUF_CONFIGS,
     INKLING,
@@ -1055,6 +1056,22 @@ class UpstreamTest(unittest.TestCase):
         (snapshot / "tokenizer.json").write_text("changed size")
         with self.assertRaises(models.ModelError):
             assembly.verify(chosen.link)
+
+    def test_flash_next_hub_pack_keeps_its_external_ple_table(self):
+        def target(root):
+            mlx_target(root, FLASH_NEXT)
+            (root / "ngram_table.bin").write_bytes(b"external PLE table")
+
+        fake = fake_hub(self, self.cache)
+        repo = "community/flash-next"
+        fake.publish(repo, "a" * 40, target)
+        chosen = selection(self.root, repo, language_only=True)
+        self.prepare(chosen)
+        record = assembly.verify(chosen.link, full=True)
+        self.assertIn("target/ngram_table.bin", record["files"])
+        self.assertEqual(
+            (chosen.link / "target/ngram_table.bin").read_bytes(), b"external PLE table"
+        )
 
     def test_mlx_vision_links_only_the_shards_holding_the_tower(self):
         shards = {
