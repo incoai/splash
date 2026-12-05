@@ -966,7 +966,8 @@ to 11 and 28 to 39 once, and the base weights serve every pass. Each pass after
 the first starts from an entry that moves the streams that entered the loop
 toward the pass before's exit, and adjusts the inputs of layers 15, 19, 23
 and 27 by mixers of that exit; the norms, low-rank projections and gates of
-both, about 24 MB, load as one image (`loop/adapter.bin`).
+both, a file of 24 MB, load as one image (`loop/adapter.bin`) of about twice
+that, as the BF16 projections widen to F32.
 
 Each pass's layers keep their own KV and GDN state: the target runs every
 layer application as a layer of its own, 72 for three passes, so its KV and
@@ -984,8 +985,8 @@ reuses its cached prefixes.
 
 Splash runs the release's open-channel recurrence alone: a manifest with
 `loop_cd_omega` other than 0 (LoopCD), `mixer_source` other than `core_exit`,
-`s_hat_mode` other than `rms_match`, `delta_rms_match` false, LoRA layers or
-DFlash bridges, or a loop that is not whole periods of the attention layers
+`s_hat_mode` other than `rms_match`, `delta_rms_match` false, `sushi_compat`
+true (the release's `sushi` folders), LoRA layers or DFlash bridges, or a loop that is not whole periods of the attention layers
 after the PLE layer, is refused, as is any tensor the steps do not read and a
 target of another family. Without `--loop-adapter` nothing of the loop runs or
 is allocated: Qwen4-35B-A3B serves as before.
