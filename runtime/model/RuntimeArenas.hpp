@@ -38,6 +38,12 @@ inline constexpr uint32_t kDraftRows = ExecutionLimits::draftQueryRows;
 // layout of metal/abi/Sampling.h.
 inline constexpr uint32_t kSamplingUniformCount = SPLASH_SAMPLING_UNIFORMS;
 inline constexpr uint32_t kDraftProposalTokens = ExecutionLimits::draftProposalTokens;
+// The rows a lane's share of a DSpine draft's sender tensors holds: its
+// proposal rows' SPLASH_DRAFT_CANDIDATES senders (112) and the padding
+// their projections store, as many as its block rows' senders, so that four
+// lanes' 448 rows, which a 128-row tile pads to 512, stay in four lanes'
+// shares.
+inline constexpr uint32_t kDraftSenderRows = ExecutionLimits::draftQueryRows * SPLASH_DRAFT_CANDIDATES;
 inline constexpr uint32_t kPrefillRows = ExecutionLimits::prefillTokenBudget;
 // A prefill group (QwenTarget::addPrefill): a command of up to this many
 // chunks of kPrefillRows rows, run layer by layer, so that a target whose
@@ -676,6 +682,19 @@ enum class DecodeTensor : uint32_t {
   DraftIntermediate,
   DraftFinalHidden,
   SelectorHidden,
+  // A DSpine draft's bridge (model::DFlashBridgeBuffers): each row's RMS
+  // (fp32), code, packed code and message, which the last layer's leave for
+  // its proposals' edges; and those edges' sender rows (ops::DraftSenderEdges),
+  // SPLASH_DRAFT_CANDIDATES a row: their codes, [p; v], messages and written
+  // rows. Empty for a DFlash2 draft.
+  DraftBridgeRms,
+  DraftBridgeCodes,
+  DraftBridgePacked,
+  DraftBridgeMessage,
+  DraftSenderCodes,
+  DraftSenderValues,
+  DraftSenderMessages,
+  DraftSenderWritten,
   Candidates,
   Unary,
   TopPartialIds,
@@ -802,7 +821,9 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
 // host pages.
 [[nodiscard]] uint64_t decodeArenaBytes(const RuntimeGeometry &geometry,
                                         const ops::ExecutionPlans &operators);
-// The arena's and the target's own decode scratch (qwenTargetScratchBytes).
+// The arena's and the target's own decode scratch (qwenTargetScratchBytes),
+// and a DSpine draft's sender table's build buffers (SenderTableBuffers),
+// which it holds beside its table.
 [[nodiscard]] uint64_t plannedDecodeBytes(const RuntimeGeometry &geometry,
                                           const ops::ExecutionPlans &operators);
 // The bytes the arena's PageTable tensor takes with `pages` tables a lane

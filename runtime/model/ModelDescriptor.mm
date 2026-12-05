@@ -6,6 +6,7 @@
 #include "VisionLoader.hpp"
 #include "WeightStore.hpp"
 #include "metal/abi/DraftAttention.h"
+#include "metal/abi/DraftBridge.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/PagedAttention.h"
 #include "metal/abi/Vision.h"
@@ -709,39 +710,133 @@ void requireQuantization(NSDictionary *config) {
                               "GGUF");
 }
 
-// A DFlash2 checkpoint's config: the draft's layout. Its attention heads
-// (one of their pairs, causal or not), window, convolutions and selector must
-// be those the draft kernels are built for, and its block at least their
-// rows; its hidden size, vocabulary, mask
-// token, the finish of its logits and how it reads its target the target's;
-// and the target layers it reads (target_layer_ids) some of the target's,
-// ascending. Its layers, intermediate size and rotary base are its own. The
-// target's values that say how it reads its target (num_target_layers,
-// target_hidden_reduction, embedding_normalization, capture_final_norm) and
-// the target's tokens (valid_vocab_size) it states or leaves to its target,
-// as Inkling-2-Mini-DFlash2's release leaves three of them to its serving
+// A DSpine draft's bridge, as its config states it: the one the kernels are
+// built for (SPLASH_DRAFT_BRIDGE_CODE, SPLASH_DRAFT_BRIDGE_RANK, its epsilon)
+// writing after every layer (selected_prefix_feature_layers 1 to its layers),
+// each write independent of the earlier ones and none past the last layer
+// (selected_prefix_terminal), its proposals serial, its block causal, and its
+// last write redone with each predecessor candidate of the kernels' 16
+// (selected_prefix_last_write_refine exact_sender, or code_bridge_second_pass
+// serial_table from the last layer). A DFlash2 selector's keys it has none of,
+// nor options the kernels do not run: a scale of the attention's values, a
+// reliability of the writes, writes of the next token's rows, an attention
+// sink or a projector. A JSON null states nothing, as an absent key.
+void requireDSpineBridge(NSDictionary *draft, NSDictionary *flash, uint32_t layers) {
+  const std::string label = "draft config dflash_config";
+  const auto stated = [](id value) { return value && value != [NSNull null]; };
+  // A false or zero value of the first states none; any value of the last
+  // two states one, even 0 or false.
+  for (NSString *key in @[
+         @"selector_rank", @"selector_top_k", @"conv_kernel_size", @"conv_group_size", @"projector_type",
+         @"attention_sink_bias", @"selected_prefix_feature_next_token_rows", @"attention_value_scale",
+         @"selected_prefix_feature_reliability"
+       ])
+    if (stated(flash[key]) &&
+        (![flash[key] isEqual:@0] || [key isEqual:@"attention_value_scale"] ||
+         [key isEqual:@"selected_prefix_feature_reliability"]))
+      throw std::invalid_argument(label + " " + key.UTF8String + ": a DSpine draft has none");
+  // An object at `key` of `object`, nil for a key absent or null.
+  const auto optionalObject = [&](NSDictionary *object, NSString *key, const std::string &where) -> NSDictionary * {
+    id value = object[key];
+    if (!stated(value)) return nil;
+    if (![value isKindOfClass:[NSDictionary class]]) throw std::invalid_argument(where + " must be an object");
+    return static_cast<NSDictionary *>(value);
+  };
+  // Only the keys `known` of `object`.
+  const auto requireKeys = [](NSDictionary *object, NSSet<NSString *> *known, const std::string &where) {
+    for (NSString *key in object)
+      if (![known containsObject:key])
+        throw std::invalid_argument(where + " " + key.UTF8String + ": not an option the draft runs");
+  };
+  requireBooleans(flash, label,
+                  {{"draft_block_causal", true},
+                   {"selected_prefix_feature_writes", true},
+                   {"selected_prefix_terminal", false}});
+  requireEqual(requireString(flash, @"selected_prefix_feature_write_mode", label + " selected_prefix_feature_write_mode"),
+               "independent", "checkpoint", label + " selected_prefix_feature_write_mode");
+  requireEqual(requireString(flash, @"selected_prefix_decode_mode", label + " selected_prefix_decode_mode"), "serial",
+               "checkpoint", label + " selected_prefix_decode_mode");
+  NSDictionary *bridge = requireObject(flash, @"selected_prefix_code_bridge", label + " selected_prefix_code_bridge");
+  requireNumbers(bridge, "checkpoint", label + " selected_prefix_code_bridge",
+                 {{"code_size", SPLASH_DRAFT_BRIDGE_CODE},
+                  {"rank", SPLASH_DRAFT_BRIDGE_RANK},
+                  {"eps", SPLASH_DRAFT_BRIDGE_EPSILON}});
+  NSArray *writes = requireArray(flash, @"selected_prefix_feature_layers", label + " selected_prefix_feature_layers");
+  bool everyLayer = writes.count == layers;
+  for (NSUInteger index = 0; everyLayer && index < writes.count; ++index)
+    everyLayer = requireWhole(writes[index], label + " selected_prefix_feature_layers") == index + 1;
+  if (!everyLayer)
+    throw std::invalid_argument(label + " selected_prefix_feature_layers: a DSpine draft writes after every layer");
+  NSDictionary *refine =
+      optionalObject(flash, @"selected_prefix_last_write_refine", label + " selected_prefix_last_write_refine");
+  NSDictionary *second = optionalObject(draft, @"code_bridge_second_pass", "draft config code_bridge_second_pass");
+  if (!refine && !second)
+    throw std::invalid_argument(label + " names no refinement of the last write");
+  if (refine) {
+    requireKeys(refine, [NSSet setWithArray:@[ @"kind", @"version", @"head_topk", @"weight" ]],
+                label + " selected_prefix_last_write_refine");
+    requireEqual(requireString(refine, @"kind", label + " selected_prefix_last_write_refine kind"), "exact_sender",
+                 "checkpoint", label + " selected_prefix_last_write_refine kind");
+    // The edges count once (weight 1), as the selector adds them; the
+    // release states it, as its reference requires.
+    requireNumbers(refine, "checkpoint", label + " selected_prefix_last_write_refine",
+                   {{"version", 1}, {"head_topk", SPLASH_DRAFT_CANDIDATES}, {"weight", 1}});
+  }
+  if (second) {
+    requireKeys(second, [NSSet setWithArray:@[ @"mode", @"first_exact", @"head_topk" ]],
+                "draft config code_bridge_second_pass");
+    requireEqual(requireString(second, @"mode", "draft config code_bridge_second_pass mode"), "serial_table",
+                 "checkpoint", "draft config code_bridge_second_pass mode");
+    requireNumbers(second, "checkpoint", "draft config code_bridge_second_pass",
+                   {{"first_exact", layers - 1}, {"head_topk", SPLASH_DRAFT_CANDIDATES}});
+  }
+}
+
+// A draft checkpoint's config: the draft's layout. Its architecture names its
+// kind (DraftKind): DFlash2DraftModel or DSpineDraftModel. Its attention
+// heads (one of their pairs, causal or not; DSpine's the first, causal) and
+// its kind's convolutions and selector, or bridge, must be those the draft
+// kernels are built for, and its block and window at least their
+// rows and window; its hidden size, vocabulary, mask token, the finish of its
+// logits and how it reads its target the target's; and the target layers it
+// reads (target_layer_ids) some of the target's, ascending. Its layers,
+// intermediate size and rotary base are its own. The target's values that say
+// how it reads its target (num_target_layers, target_hidden_reduction,
+// embedding_normalization, capture_final_norm) and the target's tokens
+// (valid_vocab_size) it states or leaves to its target, as
+// Inkling-2-Mini-DFlash2's release leaves three of them to its serving
 // adapter: a config without one takes its target's, and one that states
 // another is refused.
 DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimensions &target) {
   NSArray *architectures =
       requireArray(draft, @"architectures", "draft architectures");
   if (architectures.count != 1 ||
-      ![architectures[0] isEqual:@"DFlash2DraftModel"])
-    throw std::invalid_argument("draft is not a DFlash2 model");
+      !([architectures[0] isEqual:@"DFlash2DraftModel"] || [architectures[0] isEqual:@"DSpineDraftModel"]))
+    throw std::invalid_argument("draft is not a DFlash2 or DSpine model");
+  const DraftKind kind = [architectures[0] isEqual:@"DSpineDraftModel"] ? DraftKind::DSpine : DraftKind::DFlash2;
+  const bool dspine = kind == DraftKind::DSpine;
   requireNumbers(draft, "checkpoint", "draft config",
                  {{"hidden_size", target.hiddenSize},
                   {"vocab_size", target.vocabularySize},
                   {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION},
-                  {"sliding_window", ExecutionLimits::draftContextTokens},
                   {"rms_norm_eps", SPLASH_RMS_EPSILON}});
   // Its attention heads, a pair the kernels are built for (draftLayout
   // refuses another), and whether its block rows attend causally
-  // (is_causal): RadixArk's Qwen4-35B-A3B draft's do, the incoai drafts'
-  // see the whole block.
+  // (is_causal): RadixArk's Qwen4-35B-A3B draft's and DSpine's do, the
+  // incoai DFlash2 drafts' see the whole block.
   const DraftAttentionHeads heads{
       .query = requireWhole(draft[@"num_attention_heads"], "draft config num_attention_heads"),
       .kv = requireWhole(draft[@"num_key_value_heads"], "draft config num_key_value_heads"),
       .causal = requireBoolean(draft, @"is_causal", "draft config is_causal")};
+  if (dspine && !heads.causal) throw std::invalid_argument("draft config is_causal must be true");
+  // The window it was trained on (sliding_window): the kernels' or more, of
+  // which they attend the last ExecutionLimits::draftContextTokens, the same
+  // keys below them (Qwen3.8-27B-DSpine-b16 was trained on 8192). A larger
+  // window's keys past them would only raise its chances: the target
+  // verifies every token it proposes.
+  if (requireWhole(draft[@"sliding_window"], "draft config sliding_window") < ExecutionLimits::draftContextTokens)
+    throw std::invalid_argument("draft config sliding_window is less than the " +
+                                std::to_string(ExecutionLimits::draftContextTokens) + " tokens a draft attends");
   requireBooleans(draft, "draft config",
                   {{"attention_bias", false},
                    {"tie_word_embeddings", false}});
@@ -796,23 +891,30 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
     if (stated(flash, key))
       throw std::invalid_argument("draft config dflash_config " + std::string(key.UTF8String) +
                                   " is unsupported: the draft kernels run none");
-  requireNumbers(flash, "checkpoint", "draft config dflash_config",
-                 {{"conv_group_size", SPLASH_DRAFT_CONVOLUTION_GROUP},
-                  {"conv_kernel_size", SPLASH_DRAFT_CONVOLUTION_TAPS},
-                  {"selector_rank", SPLASH_DRAFT_SELECTOR_RANK},
-                  {"selector_top_k", SPLASH_DRAFT_CANDIDATES},
-                  {"mask_token_id", target.maskToken}});
+  requireNumbers(flash, "checkpoint", "draft config dflash_config", {{"mask_token_id", target.maskToken}});
+  const uint32_t layers = requireWhole(draft[@"num_hidden_layers"], "draft config num_hidden_layers");
+  if (dspine)
+    requireDSpineBridge(draft, flash, layers);
+  else
+    requireNumbers(flash, "checkpoint", "draft config dflash_config",
+                   {{"conv_group_size", SPLASH_DRAFT_CONVOLUTION_GROUP},
+                    {"conv_kernel_size", SPLASH_DRAFT_CONVOLUTION_TAPS},
+                    {"selector_rank", SPLASH_DRAFT_SELECTOR_RANK},
+                    {"selector_top_k", SPLASH_DRAFT_CANDIDATES}});
   // Scales the draft kernels do not take, 1 where a config states them: its
   // logits' multiplier before any softcap (output_multiplier) and its token
   // rows' scale (input_embedding_scale).
   for (const char *scale : {"output_multiplier", "input_embedding_scale"})
     if (stated(flash, @(scale))) requireNumbers(flash, "checkpoint", "draft config dflash_config", {{scale, 1.0}});
-  // The block it was trained to fill: the kernels' rows or more, of which a
-  // cycle drafts the first (Ornith-1.5-122B's fills 16). Its weights have no
-  // part of the block's length.
-  if (requireWhole(flash[@"block_size"], "draft config dflash_config block_size") <
-      ExecutionLimits::draftQueryRows)
-    throw std::invalid_argument("draft config dflash_config block_size is less than the " +
+  // The block it was trained to fill (DFlash2's dflash_config block_size,
+  // DSpine's block_size): the kernels' rows or more, of which a cycle drafts
+  // the first (Ornith-1.5-122B's fills 16; a causal draft's first rows are
+  // those of its whole block). Its weights have no part of the block's
+  // length.
+  NSDictionary *block = dspine ? draft : flash;
+  const std::string blockLabel = dspine ? "draft config block_size" : "draft config dflash_config block_size";
+  if (requireWhole(block[@"block_size"], blockLabel) < ExecutionLimits::draftQueryRows)
+    throw std::invalid_argument(blockLabel + " is less than the " +
                                 std::to_string(ExecutionLimits::draftQueryRows) + " rows a cycle drafts");
   // How a target layer's output row becomes the hidden values the draft reads
   // of it, as the draft was trained (target_hidden_reduction): a
@@ -865,11 +967,10 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   if (stated(flash, @"capture_final_norm"))
     requireBooleans(flash, "draft config dflash_config", {{"capture_final_norm", finalNorm}});
   const DFlashDraftLayout layout =
-      draftLayout(target.hiddenSize, target.vocabularySize,
-                  requireWhole(draft[@"num_hidden_layers"], "draft config num_hidden_layers"),
+      draftLayout(target.hiddenSize, target.vocabularySize, layers,
                   requireWhole(draft[@"intermediate_size"], "draft config intermediate_size"),
                   requireNumber(rope[@"rope_theta"], "draft config rope_parameters rope_theta").floatValue,
-                  targetLayers, heads);
+                  targetLayers, heads, kind);
   // Every layer slides (layer_types), as the draft kernels attend each
   // layer's window (sliding_window) alone: a full layer read as sliding
   // drafts from keys it was not trained on, and decodes slower.

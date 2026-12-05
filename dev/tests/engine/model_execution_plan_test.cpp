@@ -415,6 +415,65 @@ void checkLaneScratch(const model::LoadedModel &loaded) {
   }
 }
 
+// A DSpine draft's decode arena holds every plan of its bridge, over each
+// lane count's rows, and of its exact-sender projections, over 16 sender rows
+// a proposal row, in the bridge's bf16 format, at the measured core counts and an M3
+// Ultra's 80, as the draft's step binds them (addDraftBridge, DraftSelector);
+// and its sender rows' tensors hold the rows those plans store.
+void checkDSpineScratch(const model::LoadedModel &loaded) {
+  for (const uint32_t runtimeLanes : {model::ExecutionLimits::defaultLanes, model::kLaneCount}) {
+    const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,
+                                                       model::StreamedParts::loaded(loaded), runtimeLanes);
+    const auto &d = geometry.draft;
+    const uint32_t rank = d.bridgeRank, senders = model::kDraftProposalTokens * SPLASH_DRAFT_CANDIDATES;
+    require(rank != 0, "a DSpine draft's geometry has no bridge");
+    const auto bridge = [](uint32_t n, uint32_t k) {
+      return ops::Projection(
+          n, k,
+          ops::BlockWeights{{ops::QuantizedSegment::planes(quant_float16_form(GGUF_FMT_BF16, k), n, k, {}, {}, {})}});
+    };
+    const std::vector<std::pair<ops::Projection, uint32_t>> projections{
+        {bridge(d.codeSize, d.hiddenSize), model::kDraftRows}, {bridge(3 * rank, d.codeSize), model::kDraftRows},
+        {bridge(d.hiddenSize, rank), model::kDraftRows},       {bridge(2 * rank, d.codeSize), senders},
+        {bridge(d.hiddenSize, rank), senders}};
+    for (uint32_t family : {9U, 10U, 11U})
+      for (uint32_t cores : {12U, 20U, 40U, 80U}) {
+        DeviceCapabilities device;
+        device.appleGpuFamily = family;
+        device.gpuCoreCount = cores;
+        device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
+        const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
+        const auto scratch = model::DecodeArena::linearScratchSize(geometry, plans);
+        const auto tensors = model::decodeTensorBytes(geometry, plans);
+        for (const auto &[projection, laneRows] : projections)
+          for (uint32_t lanes = 1; lanes <= runtimeLanes; ++lanes) {
+            const uint32_t rows = lanes * laneRows;
+            const auto need = plans.draftLinear().plan(projection, rows).scratchSize();
+            require(scratch.input >= need.input && scratch.sums >= need.sums && scratch.partials >= need.partials &&
+                        scratch.counters >= need.counters && scratch.rotated >= need.rotated,
+                    "decode arena scratch below a DSpine bridge plan");
+            if (laneRows != senders) continue;
+            const uint64_t stored = plans.draftLinear().storageRows(rows, projection.shape());
+            // Sender padding stays in the sender tensors' lane shares, so it
+            // never adds a storage lane to the whole arena: four lanes' 448
+            // rows, padded to 512 by a 128-row tile, fit four shares of 128.
+            require(stored <= uint64_t{lanes} * model::kDraftSenderRows,
+                    "a DSpine draft's sender padding exceeds its lanes' shares");
+            // The slice a step of `lanes` lanes binds (Runtime's draft step).
+            const uint32_t step = model::draftStepLanes(geometry, plans, lanes);
+            const auto laneBytes = [&](model::DecodeTensor tensor) {
+              return tensors[static_cast<size_t>(tensor)] * model::decodeTensorLanes(tensor, step);
+            };
+            require(laneBytes(model::DecodeTensor::DraftSenderWritten) >= stored * d.hiddenSize * 2 &&
+                        laneBytes(model::DecodeTensor::DraftSenderValues) >= stored * 2 * rank * 2 &&
+                        laneBytes(model::DecodeTensor::DraftSenderMessages) >= stored * rank * 2 &&
+                        laneBytes(model::DecodeTensor::DraftSenderCodes) >= stored * d.codeSize * 2,
+                    "a DSpine draft's sender tensors below the rows its plans store");
+          }
+      }
+  }
+}
+
 // A decode step of any rows its lanes may give it, up to 128 at eight lanes,
 // finds its MoE plan's workspace in the decode arena: past 32 rows the 35B's
 // and the 122B's plans take 32-row expert tiles, whose 274 tiles at 64 rows a
@@ -953,6 +1012,7 @@ int main() {
     checkPrefillInt8Scratch();
     checkFamilyActivations();
     checkLaneScratch(loadedModel<model::Qwen3_8Weights>());
+    checkDSpineScratch(loadedModel<model::Qwen3_8Weights>({}, test::qwen3_8DSpineDraft()));
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>());
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     // Decode arenas: a layer's transient tensors share one region by phase (TargetArena), and the draft

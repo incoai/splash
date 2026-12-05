@@ -2,9 +2,12 @@
 #include "Checked.hpp"
 #include "DraftCheckpoint.hpp"
 #include "metal/abi/DraftAttention.h"
+#include "metal/abi/DraftBridge.h"
+#include "ops/DraftBridge.hpp"
 #include "ops/Embedding.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <array>
 #include <stdexcept>
 #include <string>
@@ -16,17 +19,25 @@ namespace {
 
 void requireLayout(const DFlashDraftLayout &layout) {
   if (!layout.layers || !layout.hiddenSize || !layout.vocabularySize ||
-      !layout.dynamicSize || !layout.qkvSize || !layout.attentionSize ||
+      !layout.qkvSize || !layout.attentionSize ||
       !layout.intermediateSize || !layout.attentionHeadDimension ||
       !(layout.rotaryTheta > 0.0F) ||
-      !layout.targetLayerCount || !layout.selectorRank ||
-      !layout.kvHeads) {
+      !layout.targetLayerCount || !layout.kvHeads) {
     throw WeightStoreError("DFlash draft layout contains a zero dimension");
   }
-  if (layout.selectorRank != SPLASH_DRAFT_SELECTOR_RANK) {
+  // A DFlash2 draft's convolutions and selector, or a DSpine draft's bridge,
+  // as the kernels are compiled.
+  const bool dspine = layout.kind == DraftKind::DSpine;
+  if (!layout.dynamicSize != dspine)
+    throw WeightStoreError(dspine ? "a DSpine draft has no convolutions" : "a DFlash2 draft has convolutions");
+  if (layout.selectorRank != (dspine ? 0 : SPLASH_DRAFT_SELECTOR_RANK))
     throw WeightStoreError("draft selector kernels are compiled for rank " +
                            std::to_string(SPLASH_DRAFT_SELECTOR_RANK));
-  }
+  if (layout.codeSize != (dspine ? SPLASH_DRAFT_BRIDGE_CODE : 0) ||
+      layout.bridgeRank != (dspine ? SPLASH_DRAFT_BRIDGE_RANK : 0))
+    throw WeightStoreError("draft bridge kernels are compiled for codes of " +
+                           std::to_string(SPLASH_DRAFT_BRIDGE_CODE) + " and rank " +
+                           std::to_string(SPLASH_DRAFT_BRIDGE_RANK));
 }
 
 // The key and value rows of each layer's fused QKV projection, a view of its
@@ -54,7 +65,7 @@ ops::Projection subsetRows(const metal::MetalBackend &backend, const ops::Projec
 
 DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
                               uint32_t intermediateSize, float rotaryTheta, std::span<const uint32_t> targetLayers,
-                              DraftAttentionHeads heads) {
+                              DraftAttentionHeads heads, DraftKind kind) {
   constexpr uint32_t most = ExecutionLimits::maximumDraftTargetLayers;
   if (targetLayers.empty() || targetLayers.size() > most ||
       std::ranges::adjacent_find(targetLayers, std::ranges::greater_equal{}) != targetLayers.end())
@@ -75,22 +86,38 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
     throw std::invalid_argument("a DFlash2 draft's attention has " + std::to_string(heads.query) + " query heads over " +
                                 std::to_string(heads.kv) + " KV heads; the draft kernels are built for " + compiled);
   }
-  DFlashDraftLayout layout{.layers = layers,
+  const bool dspine = kind == DraftKind::DSpine;
+  // A DSpine draft's attention is the kernels' first pair, causal, as
+  // Qwen3.8-27B-DSpine-b16's.
+  if (dspine && (heads.query != SPLASH_DRAFT_QUERY_HEADS || heads.kv != SPLASH_DRAFT_KV_HEADS || !heads.causal))
+    throw std::invalid_argument("a DSpine draft's attention has " + std::to_string(SPLASH_DRAFT_QUERY_HEADS) +
+                                " query heads over " + std::to_string(SPLASH_DRAFT_KV_HEADS) + " KV heads, causal");
+  DFlashDraftLayout layout{.kind = kind,
+                           .layers = layers,
                            .hiddenSize = hiddenSize,
                            .vocabularySize = vocabularySize,
-                           .dynamicSize = draft_dynamic_width(hiddenSize),
+                           .dynamicSize = dspine ? 0 : draft_dynamic_width(hiddenSize),
                            .qkvSize = draft_qkv_width(heads.query, heads.kv),
                            .attentionSize = draft_attention_width(heads.query),
                            .intermediateSize = intermediateSize,
                            .attentionHeadDimension = SPLASH_DRAFT_HEAD_DIMENSION,
                            .rotaryTheta = rotaryTheta,
-                           .selectorRank = SPLASH_DRAFT_SELECTOR_RANK,
+                           .selectorRank = dspine ? 0 : SPLASH_DRAFT_SELECTOR_RANK,
+                           .codeSize = dspine ? SPLASH_DRAFT_BRIDGE_CODE : 0,
+                           .bridgeRank = dspine ? SPLASH_DRAFT_BRIDGE_RANK : 0,
                            .kvHeads = heads.kv,
                            .causalAttention = heads.causal,
                            .targetLayerCount = static_cast<uint32_t>(targetLayers.size())};
   std::ranges::copy(targetLayers, layout.targetLayers.begin());
   requireLayout(layout);
   return layout;
+}
+
+DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
+                              uint32_t intermediateSize, float rotaryTheta, std::span<const uint32_t> targetLayers,
+                              DraftKind kind) {
+  return draftLayout(hiddenSize, vocabularySize, layers, intermediateSize, rotaryTheta, targetLayers,
+                     DraftAttentionHeads{.causal = kind == DraftKind::DSpine}, kind);
 }
 
 DFlashDraftRing::DFlashDraftRing(
@@ -189,9 +216,28 @@ const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const 
 }
 
 void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
-                               const DFlashDraftStep &step) const {
-  selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
-                head(step.vocabulary).outputSize, step.lanes,
+                               const DFlashDecodeBuffers &decode, const DFlashDraftStep &step) const {
+  const DFlashDraftLayout &layout = weights_.layout;
+  ops::DraftEdges edges = ops::DraftCodebooks{weights_.predecessorCodebook, weights_.successorCodebook};
+  if (layout.kind == DraftKind::DSpine)
+    edges = ops::DraftSenderEdges{.linear = &operators_.draftLinear(),
+                                  .scratch = decode.linearScratch,
+                                  .sender = weights_.bridgeSender,
+                                  .write = weights_.layers.back().bridgeWrite,
+                                  .hidden = layout.hiddenSize,
+                                  .raw = decode.projected,
+                                  .output = decode.hidden[layout.layers & 1],
+                                  .rms = decode.bridgeRms,
+                                  .packed = decode.bridgePacked,
+                                  .message = decode.bridgeMessage,
+                                  .codebook = weights_.bridgeCodebook,
+                                  .gateBias = weights_.bridgeGateBias,
+                                  .senderTable = weights_.senderTable,
+                                  .senderCodes = decode.senderCodes,
+                                  .senderValues = decode.senderValues,
+                                  .senderMessages = decode.senderMessages,
+                                  .senderWritten = decode.senderWritten};
+  selector_.add(graph, buffers, edges, step.vocabulary, head(step.vocabulary).outputSize, step.lanes,
                 operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
 }
 
@@ -269,7 +315,7 @@ void DFlashDraft::addContextKv(metal::CommandGraph &graph,
   }
 }
 
-void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
+void DFlashDraft::addDecode(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers,
                             const DFlashDraftStep &step) const {
   const std::span<const uint32_t> cacheLengths = step.cacheLengths;
   const uint32_t lanes = static_cast<uint32_t>(cacheLengths.size());
@@ -285,10 +331,66 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   const ops::Linear &linear = operators_.draftLinear();
   const ops::LinearScratch &scratch = buffers.linearScratch;
 
+  std::array<uint32_t, ExecutionLimits::maximumBatchWidth> anchors{};
+  std::ranges::transform(step.lanes, anchors.begin(), &ops::DraftTreeLane::anchor);
+  // A layer's attention of its projected rows (proposalQkv) into
+  // buffers.attention, over its persistent keys and values.
+  const auto addAttention = [&](uint32_t layer) {
+    const DFlashDraftLayerWeights &weights = weights_.layers[layer];
+    ops::DraftAttention::addPrepare(graph,
+                                    {buffers.proposalQkv, buffers.attention, weights.queryNorm, weights.keyNorm,
+                                     buffers.ropeCos, buffers.ropeSin, buffers.queryKeys, buffers.queryValues},
+                                    attentionPlan);
+    ops::DraftAttention::addDecode(graph,
+                                   {buffers.attention, buffers.persistentKeys[layer], buffers.persistentValues[layer],
+                                    buffers.queryKeys, buffers.queryValues},
+                                   cacheLengths, attentionPlan);
+  };
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
     const uint32_t current = layer & 1;
     const uint32_t next = current ^ 1;
     const DFlashDraftLayerWeights &weights = weights_.layers[layer];
+    if (layout.kind == DraftKind::DSpine) {
+      // A Qwen3 layer, its attention block-causal (attentionShape), then its
+      // bridge from its output to the next layer's input. The bridge's
+      // normalized rows reuse the layer's and its written rows the
+      // residual's, which the down projection has added by then; its raw
+      // rows, the projected ones, and its RMSes, packed codes and messages
+      // stay for the selection's edges after the last layer.
+      const ops::LinearPlan qkvPlan = linear.plan(weights.qkvProjection, rows);
+      const ops::PreparedInput attentionNormalized =
+          ops::Normalization::addRms(graph, buffers.hidden[current], weights.inputNorm, buffers.normalized,
+                                     layout.hiddenSize, rows, scratch, qkvPlan.input());
+      linear.add(graph,
+                 {.input = buffers.normalized, .output = buffers.proposalQkv, .scratch = scratch,
+                  .prepared = attentionNormalized},
+                 weights.qkvProjection, qkvPlan);
+      addAttention(layer);
+      linear.add(graph,
+                 {.input = buffers.attention, .output = buffers.residual, .residual = buffers.hidden[current],
+                  .scratch = scratch},
+                 weights.outputProjection,
+                 linear.plan(weights.outputProjection, rows, ops::LinearEpilogue::Residual));
+      const ops::LinearPlan upPlan =
+          linear.plan(weights.upProjection, rows, ops::LinearEpilogue::GateUp, &weights.gateProjection);
+      const ops::PreparedInput mlpNormalized =
+          ops::Normalization::addRms(graph, buffers.residual, weights.postAttentionNorm, buffers.normalized,
+                                     layout.hiddenSize, rows, scratch, upPlan.input());
+      linear.add(graph,
+                 {.input = buffers.normalized, .output = buffers.intermediate, .gateScratch = buffers.gateScratch,
+                  .scratch = scratch, .prepared = mlpNormalized},
+                 weights.upProjection, upPlan, &weights.gateProjection);
+      linear.add(graph,
+                 {.input = buffers.intermediate, .output = buffers.projected, .residual = buffers.residual,
+                  .scratch = scratch},
+                 weights.downProjection, linear.plan(weights.downProjection, rows, ops::LinearEpilogue::Residual));
+      addDraftBridge(graph, weights_, layer, linear,
+                     {.raw = buffers.projected, .output = buffers.hidden[next], .normalized = buffers.normalized,
+                      .rms = buffers.bridgeRms, .codes = buffers.bridgeCodes, .packed = buffers.bridgePacked,
+                      .message = buffers.bridgeMessage, .written = buffers.residual, .scratch = scratch},
+                     std::span(anchors).first(lanes));
+      continue;
+    }
     const ops::LinearPlan attentionDynamicPlan = linear.plan(weights.attentionDynamic, rows);
     const ops::PreparedInput attentionNormalized = ops::Normalization::addRms(
         graph, buffers.hidden[current], weights.inputNorm, buffers.normalized,
@@ -304,18 +406,7 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
         attentionPlan, ops::DraftConvolutionStage::Prepare);
     linear.add(graph, {.input = buffers.convolved, .output = buffers.proposalQkv, .scratch = scratch},
                weights.qkvProjection, linear.plan(weights.qkvProjection, rows));
-    ops::DraftAttention::addPrepare(
-        graph,
-        {buffers.proposalQkv, buffers.attention, weights.queryNorm,
-         weights.keyNorm, buffers.ropeCos, buffers.ropeSin, buffers.queryKeys,
-         buffers.queryValues},
-        attentionPlan);
-    ops::DraftAttention::addDecode(
-        graph,
-        {buffers.attention, buffers.persistentKeys[layer],
-         buffers.persistentValues[layer], buffers.queryKeys,
-         buffers.queryValues},
-        cacheLengths, attentionPlan);
+    addAttention(layer);
     linear.add(graph, {.input = buffers.attention, .output = buffers.projected, .scratch = scratch},
                weights.outputProjection, linear.plan(weights.outputProjection, rows));
     ops::DraftAttention::addConvolution(
@@ -371,10 +462,12 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   // head to its whole vocabulary: a view of the head holds whole tiles of its
   // rows, QUANT_TILE_ROWS, which need not end at its tokens), and the softcap
   // waits for the selector's edges (addSelection).
-  linear.add(graph,
-             {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
-              .prepared = afterHead},
-             weights_.selectorProjection, linear.plan(weights_.selectorProjection, rows));
+  // A DSpine draft scores its edges from its bridge instead (addSelection).
+  if (layout.kind == DraftKind::DFlash2)
+    linear.add(graph,
+               {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
+                .prepared = afterHead},
+               weights_.selectorProjection, linear.plan(weights_.selectorProjection, rows));
 }
 
 void DFlashDraft::addMaskRows(metal::CommandGraph &graph, metal::MetalBuffer rows, uint32_t lanes) const {
@@ -432,6 +525,189 @@ void DFlashDraft::addContextCommit(
   }
 }
 
+void addDraftBridge(metal::CommandGraph &graph, const DFlashDraftWeights &weights, uint32_t layer,
+                    const ops::Linear &linear, const DFlashBridgeBuffers &buffers, std::span<const uint32_t> anchors) {
+  const DFlashDraftLayout &layout = weights.layout;
+  if (layout.kind != DraftKind::DSpine || layer >= layout.layers)
+    throw std::invalid_argument("a bridge is a DSpine layer's");
+  const uint32_t lanes = static_cast<uint32_t>(anchors.size()), rows = lanes * ExecutionLimits::draftQueryRows;
+  const DFlashDraftLayerWeights &bridge = weights.layers[layer];
+  const auto project = [&](const metal::MetalBuffer &input, const ops::Projection &projection,
+                           const metal::MetalBuffer &output) {
+    linear.add(graph, {.input = input, .output = output, .scratch = buffers.scratch}, projection,
+               linear.plan(projection, rows));
+  };
+  ops::DraftBridge::addRead(graph, buffers.raw, buffers.normalized, buffers.rms, lanes, layout.hiddenSize);
+  project(buffers.normalized, bridge.bridgeRead, buffers.codes);
+  ops::DraftBridge::addCodes(graph, buffers.codes, weights.bridgeCodebook, anchors, layout.vocabularySize);
+  project(buffers.codes, weights.bridgeCode, buffers.packed);
+  ops::DraftBridge::addMessage(graph, buffers.packed, weights.bridgeGateBias, buffers.message, lanes);
+  project(buffers.message, bridge.bridgeWrite, buffers.written);
+  ops::DraftBridge::addWrite(graph, buffers.raw, buffers.written, buffers.rms, buffers.output, lanes,
+                             layout.hiddenSize);
+}
+
+namespace {
+
+// The head runs on the draft's plans, in bf16 activations and outputs, as the
+// table keeps them; 32 rows at a time keep its outputs to 16 MB on a
+// vocabulary of 248,320.
+constexpr uint32_t kSenderRowsAtOnce = 32;
+static_assert(SPLASH_DRAFT_BRIDGE_RANK % kSenderRowsAtOnce == 0);
+
+ops::Projection senderHead(const ops::Projection &head) {
+  ops::Projection table = head;
+  table.destination = ops::FloatOutput::BFloat16;
+  return table;
+}
+
+// The sizes of SenderTableBuffers, each at least 16 bytes.
+struct SenderBuildSizes final {
+  ops::LinearScratchSize scratch;
+  uint64_t identity = 0, columns = 0, outputs = 0;
+
+  [[nodiscard]] std::array<uint64_t, 8> each() const noexcept {
+    std::array<uint64_t, 8> result{scratch.input, scratch.sums,   scratch.partials, scratch.counters,
+                                   scratch.rotated, identity, columns, outputs};
+    for (uint64_t &size : result) size = std::max<uint64_t>(size, 16);
+    return result;
+  }
+};
+
+SenderBuildSizes senderBuildSizes(const ops::ExecutionPlans &operators, const DFlashDraftLayout &layout,
+                                  const ops::ProjectionShape &write, const ops::ProjectionShape &head) {
+  if (layout.kind != DraftKind::DSpine) throw std::invalid_argument("a sender table is a DSpine draft's");
+  const uint32_t rank = layout.bridgeRank, hidden = layout.hiddenSize, vocabulary = layout.vocabularySize;
+  if (head.outputSize != vocabulary || head.inputSize != hidden || write.outputSize != hidden ||
+      write.inputSize != rank)
+    throw std::invalid_argument("a sender table's head is its draft's vocabulary's, through its last write");
+  const ops::Linear &linear = operators.draftLinear();
+  SenderBuildSizes sizes{.scratch = linear.scratchSize(write, rank),
+                         .identity = uint64_t{rank} * rank * kBFloat16Bytes,
+                         .columns = uint64_t{rank} * hidden * kBFloat16Bytes,
+                         .outputs = uint64_t{kSenderRowsAtOnce} * vocabulary * kBFloat16Bytes};
+  sizes.scratch.include(linear.scratchSize(head, kSenderRowsAtOnce));
+  return sizes;
+}
+
+} // namespace
+
+ops::ProjectionShape bridgeWriteShape(const DFlashDraftLayout &layout) {
+  return ops::Projection(layout.hiddenSize, layout.bridgeRank,
+                         ops::BlockWeights{{ops::QuantizedSegment::planes(
+                             quant_float16_form(GGUF_FMT_BF16, layout.bridgeRank), layout.hiddenSize,
+                             layout.bridgeRank, {}, {}, {})}})
+      .shape();
+}
+
+uint64_t senderTableBuildBytes(const ops::ExecutionPlans &operators, const DFlashDraftLayout &layout,
+                               const ops::ProjectionShape &head) {
+  uint64_t total = 0;
+  for (const uint64_t size : senderBuildSizes(operators, layout, bridgeWriteShape(layout), head).each())
+    total += size;
+  return total;
+}
+
+SenderTableBuffers allocateSenderTableBuffers(metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
+                                              const DFlashDraftWeights &weights, const ops::Projection &head) {
+  if (weights.layers.empty()) throw std::invalid_argument("a sender table is a DSpine draft's");
+  const auto sizes =
+      senderBuildSizes(operators, weights.layout, weights.layers.back().bridgeWrite.shape(), head.shape()).each();
+  const auto allocate = [&](size_t index, const char *label) {
+    return backend.allocateBuffer(sizes[index], metal::BufferStorage::Shared, label);
+  };
+  return {.scratch = {allocate(0, "sender table input"), allocate(1, "sender table sums"),
+                      allocate(2, "sender table partials"), allocate(3, "sender table counters"),
+                      allocate(4, "sender table rotated")},
+          .identity = allocate(5, "sender table identity"),
+          .columns = allocate(6, "sender table columns"),
+          .outputs = allocate(7, "sender table head outputs")};
+}
+
+void buildSenderTable(metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
+                      const DFlashDraftWeights &weights, const ops::Projection &head,
+                      const SenderTableBuffers &buffers) {
+  const DFlashDraftLayout &layout = weights.layout;
+  if (layout.kind != DraftKind::DSpine || weights.layers.empty())
+    throw std::invalid_argument("a sender table is a DSpine draft's");
+  if (weights.finalNorm.float32) throw std::invalid_argument("a DSpine draft's final norm weight is bf16");
+  const ops::Projection &write = weights.layers.back().bridgeWrite;
+  const SenderBuildSizes sizes = senderBuildSizes(operators, layout, write.shape(), head.shape());
+  const auto sized = sizes.each();
+  const std::array held{buffers.scratch.input,    buffers.scratch.sums, buffers.scratch.partials,
+                        buffers.scratch.counters, buffers.scratch.rotated, buffers.identity,
+                        buffers.columns,          buffers.outputs};
+  for (size_t i = 0; i < held.size(); ++i)
+    if (held[i].sizeBytes() < sized[i]) throw std::invalid_argument("a sender table's build buffer is short");
+  const uint32_t rank = layout.bridgeRank, hidden = layout.hiddenSize, vocabulary = layout.vocabularySize;
+  const ops::Linear &linear = operators.draftLinear();
+  const ops::Projection table = senderHead(head);
+  std::memset(buffers.scratch.counters.contents(), 0, buffers.scratch.counters.sizeBytes());
+  // The write's columns, one a row, are its projection of the identity.
+  auto *bits = static_cast<uint16_t *>(buffers.identity.contents());
+  std::fill_n(bits, uint64_t{rank} * rank, uint16_t{0});
+  for (uint32_t i = 0; i < rank; ++i) bits[uint64_t{i} * rank + i] = 0x3f80;
+  const uint64_t rowBytes = uint64_t{hidden} * kBFloat16Bytes;
+  metal::CommandGraph graph;
+  linear.add(graph, {.input = buffers.identity, .output = buffers.columns, .scratch = buffers.scratch}, write,
+             linear.plan(write, rank));
+  ops::DraftBridge::addSenderRows(graph, buffers.columns, weights.finalNorm.buffer, rank, hidden);
+  for (uint32_t first = 0; first < rank; first += kSenderRowsAtOnce) {
+    linear.add(graph,
+               {.input = backend.view(buffers.columns, first * rowBytes, kSenderRowsAtOnce * rowBytes),
+                .output = buffers.outputs, .scratch = buffers.scratch},
+               table, linear.plan(table, kSenderRowsAtOnce));
+    ops::DraftBridge::addSenderStore(graph, buffers.outputs, weights.senderTable, first, kSenderRowsAtOnce,
+                                     vocabulary);
+  }
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+}
+
+DraftSenderTable::DraftSenderTable(metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
+                                   const DFlashDraftWeights &weights, const ops::Projection &head)
+    : backend_(backend), operators_(operators), weights_(weights), head_(head),
+      buffers_(allocateSenderTableBuffers(backend, operators, weights, head)) {
+  buildSenderTable(backend, operators, weights, head, buffers_);
+}
+
+std::array<metal::MetalBuffer, 9> DraftSenderTable::memory() const {
+  return {weights_.senderTable,     buffers_.scratch.input,   buffers_.scratch.sums,
+          buffers_.scratch.partials, buffers_.scratch.counters, buffers_.scratch.rotated,
+          buffers_.identity,         buffers_.columns,          buffers_.outputs};
+}
+
+void DraftSenderTable::release() {
+  if (released_) return;
+  for (const metal::MetalBuffer &buffer : memory()) backend_.releaseMemory(buffer);
+  released_ = true;
+}
+
+bool DraftSenderTable::restore(const metal::AllocationAdmission &admit) {
+  if (!released_) throw std::logic_error("a sender table is not released");
+  // One admission takes back what release() gave: the table and its build's
+  // buffers. A build that fails gives back what it took, so the table stays
+  // released whole.
+  const std::array<metal::MetalBuffer, 9> parts = memory();
+  uint64_t bytes = 0;
+  for (const metal::MetalBuffer &buffer : parts) bytes += buffer.sizeBytes();
+  const metal::AllocationResult admitted = admit(bytes, [&] {
+    size_t restored = 0;
+    try {
+      for (; restored < parts.size(); ++restored) backend_.restoreMemory(parts[restored]);
+      buildSenderTable(backend_, operators_, weights_, head_, buffers_);
+    } catch (...) {
+      for (size_t index = 0; index < restored; ++index) backend_.releaseMemory(parts[index]);
+      throw;
+    }
+  });
+  if (!admitted)
+    throw metal::MetalAllocationError(
+        std::string("unable to restore a draft's sender table: ") + metal::allocationFailureName(admitted.failure),
+        admitted.failure);
+  released_ = false;
+  return true;
+}
+
 // Reads a draft's images in their section order: each layer, then model.bin.
 DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
                                           DraftCheckpointLoader &files,
@@ -449,15 +725,22 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
       layout.attentionHeadDimension, kBFloat16Bytes,
       "draft head norm bytes");
 
+  const bool dspine = layout.kind == DraftKind::DSpine;
+  // A DSpine draft's norms round before they weight, as its release's
+  // reference does (ops::NormWeights::roundsNormalized).
+  const auto readHiddenNorm = [&](WeightFile &file, std::string_view label) {
+    ops::NormWeights norm = readNorm(file, layout.hiddenSize, false, label);
+    norm.roundsNormalized = dspine;
+    return norm;
+  };
   for (uint32_t layerIndex = 0; layerIndex < layout.layers; ++layerIndex) {
     WeightFile file = files.layer(layerIndex);
     DFlashDraftLayerWeights layer;
-    layer.inputNorm = readNorm(file, layout.hiddenSize, false, "input-norm");
-    layer.attentionConvolution =
-        file.section(convolutionBytes, "attention-convolution");
-    layer.attentionDynamic = readBlockProjection(
-        file, layout.dynamicSize, layout.hiddenSize,
-        "attention-dynamic");
+    layer.inputNorm = readHiddenNorm(file, "input-norm");
+    if (!dspine) {
+      layer.attentionConvolution = file.section(convolutionBytes, "attention-convolution");
+      layer.attentionDynamic = readBlockProjection(file, layout.dynamicSize, layout.hiddenSize, "attention-dynamic");
+    }
     layer.qkvProjection = readBlockProjection(
         file, layout.qkvSize, layout.hiddenSize, "qkv");
     layer.queryNorm = file.section(headNormBytes, "query-norm");
@@ -465,17 +748,21 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
     layer.outputProjection = readBlockProjection(
         file, layout.hiddenSize, layout.attentionSize,
         "attention-output");
-    layer.postAttentionNorm =
-        readNorm(file, layout.hiddenSize, false, "post-attention-norm");
-    layer.mlpConvolution = file.section(convolutionBytes, "mlp-convolution");
-    layer.mlpDynamic = readBlockProjection(
-        file, layout.dynamicSize, layout.hiddenSize, "mlp-dynamic");
+    layer.postAttentionNorm = readHiddenNorm(file, "post-attention-norm");
+    if (!dspine) {
+      layer.mlpConvolution = file.section(convolutionBytes, "mlp-convolution");
+      layer.mlpDynamic = readBlockProjection(file, layout.dynamicSize, layout.hiddenSize, "mlp-dynamic");
+    }
     layer.gateProjection = readBlockProjection(
         file, layout.intermediateSize, layout.hiddenSize, "mlp-gate");
     layer.upProjection = readBlockProjection(
         file, layout.intermediateSize, layout.hiddenSize, "mlp-up");
     layer.downProjection = readBlockProjection(
         file, layout.hiddenSize, layout.intermediateSize, "mlp-down");
+    if (dspine) {
+      layer.bridgeRead = readBlockProjection(file, layout.codeSize, layout.hiddenSize, "bridge-read");
+      layer.bridgeWrite = readBlockProjection(file, layout.hiddenSize, layout.bridgeRank, "bridge-write");
+    }
     file.finish();
     result.files.push_back(file.record());
     result.layers.push_back(std::move(layer));
@@ -486,19 +773,26 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
     result.contextProjection = readBlockProjection(
         file, layout.hiddenSize, layout.targetHiddenSize(),
         "context-projection");
-    result.hiddenNorm = readNorm(file, layout.hiddenSize, false, "hidden-norm");
-    result.finalNorm = readNorm(file, layout.hiddenSize, false, "final-norm");
-    result.selectorProjection = readBlockProjection(
-        file, layout.selectorRank, layout.hiddenSize, "selector");
-    const uint64_t codebookBytes = checkedMultiply<WeightStoreError>(
-        checkedMultiply<WeightStoreError>(layout.vocabularySize,
-                                          layout.selectorRank,
-                                          "draft codebook elements"),
-        kBFloat16Bytes, "draft codebook bytes");
-    result.predecessorCodebook =
-        file.section(codebookBytes, "predecessor-codebook");
-    result.successorCodebook =
-        file.section(codebookBytes, "successor-codebook");
+    result.hiddenNorm = readHiddenNorm(file, "hidden-norm");
+    result.finalNorm = readHiddenNorm(file, "final-norm");
+    const auto codebookBytes = [&](uint32_t width) {
+      return checkedMultiply<WeightStoreError>(
+          checkedMultiply<WeightStoreError>(layout.vocabularySize, width, "draft codebook elements"), kBFloat16Bytes,
+          "draft codebook bytes");
+    };
+    if (dspine) {
+      const uint32_t rank = layout.bridgeRank;
+      result.bridgeCode = readBlockProjection(file, 3 * rank, layout.codeSize, "bridge-code");
+      result.bridgeSender = result.bridgeCode.rows(backend, {{rank, 2 * rank}});
+      result.bridgeGateBias = file.section(uint64_t{rank} * kBFloat16Bytes, "bridge-gate-bias");
+      result.bridgeCodebook = file.section(codebookBytes(layout.codeSize), "bridge-codebook");
+      result.senderTable = backend.allocateBuffer(codebookBytes(rank), metal::BufferStorage::Private,
+                                                  "draft sender table");
+    } else {
+      result.selectorProjection = readBlockProjection(file, layout.selectorRank, layout.hiddenSize, "selector");
+      result.predecessorCodebook = file.section(codebookBytes(layout.selectorRank), "predecessor-codebook");
+      result.successorCodebook = file.section(codebookBytes(layout.selectorRank), "successor-codebook");
+    }
     if (files.hasMaskEmbedding())
       result.maskEmbedding = file.section(uint64_t{layout.hiddenSize} * kBFloat16Bytes, "mask-embedding");
     file.finish();

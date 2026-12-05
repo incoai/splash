@@ -13,6 +13,7 @@
 #include "TestAdmission.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestFiles.hpp"
+#include "metal/abi/DraftBridge.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "model/DFlashDraft.hpp"
 #include "model/DraftCheckpoint.hpp"
@@ -175,6 +176,73 @@ void checkQuantizedDraft(const model::DFlashDraftLayout &layout) {
         "an F32 norm is refused by its dtype, not as a draft quantized before: " + wide);
 }
 
+// A DSpine draft of the fixture's sizes: no convolutions or selector, its
+// bridge the one the kernels are compiled for.
+model::DFlashDraftLayout tinyDSpineLayout() {
+  model::DFlashDraftLayout layout = tinyDraftLayout();
+  layout.kind = model::DraftKind::DSpine;
+  layout.dynamicSize = 0;
+  layout.selectorRank = 0;
+  layout.codeSize = SPLASH_DRAFT_BRIDGE_CODE;
+  layout.bridgeRank = SPLASH_DRAFT_BRIDGE_RANK;
+  return layout;
+}
+
+// A DSpine release loads with no convolutions or selector: its backbone's
+// projections af4g64 as DFlash2's, its bridge's read and write projections
+// and its code projection (gate, predecessor gate and predecessor value, one
+// projection, whose last two rows the sender view reads) in their BF16
+// values, its sender table allocated for the table its target's head makes.
+// A version scalar other than 1 is refused by name, as is a release missing
+// its bridge or whose terminal projection is not zeros of its shape.
+void checkDSpineDraft(MetalBackend &backend) {
+  const model::DFlashDraftLayout layout = tinyDSpineLayout();
+  const splash::test::TemporaryDirectory directory("splash-dspine-draft");
+  splash::test::writeSyntheticShard(directory.path() / "model.safetensors", splash::test::draftTensors(layout));
+  model::WeightImages images(backend, "dspine");
+  model::DraftCheckpointLoader loader(backend, images, directory.path(), layout);
+  const model::DFlashDraftWeights draft = model::loadDFlashDraftWeights(backend, loader, layout);
+  const auto projection = [](const ops::Projection &p, uint32_t n, uint32_t k, uint32_t format) {
+    return p.outputSize == n && p.inputSize == k && p.blocks().segments.size() == 1 &&
+           p.blocks().segments.front().formatId == format;
+  };
+  const uint32_t code = layout.codeSize, rank = layout.bridgeRank;
+  bool read = draft.layers.size() == layout.layers &&
+              projection(draft.contextProjection, layout.hiddenSize, layout.targetHiddenSize(), GGUF_FMT_AF4G64) &&
+              projection(draft.bridgeCode, 3 * rank, code, GGUF_FMT_BF16) &&
+              draft.bridgeSender.outputSize == 2 * rank && draft.bridgeSender.inputSize == code &&
+              draft.bridgeGateBias.sizeBytes() == rank * 2 &&
+              draft.bridgeCodebook.sizeBytes() == uint64_t{layout.vocabularySize} * code * 2 &&
+              draft.senderTable.sizeBytes() >= uint64_t{layout.vocabularySize} * rank * 2 && !draft.selectorProjection.outputSize &&
+              !draft.predecessorCodebook;
+  for (const auto &layer : draft.layers)
+    read = read && !layer.attentionConvolution && !layer.mlpConvolution &&
+           projection(layer.qkvProjection, layout.qkvSize, layout.hiddenSize, GGUF_FMT_AF4G64) &&
+           projection(layer.bridgeRead, code, layout.hiddenSize, GGUF_FMT_BF16) &&
+           projection(layer.bridgeWrite, layout.hiddenSize, rank, GGUF_FMT_BF16);
+  check(read, "a DSpine draft loads its backbone and its bridge");
+  const std::vector<uint8_t> two{2, 0, 0, 0, 0, 0, 0, 0};
+  const std::string version = draftRefusal(layout, {"last_write_refine_version", "I64", {}, two});
+  check(version.find("last_write_refine_version is 2, not 1") != std::string::npos,
+        "a DSpine release of another version is refused by name: " + version);
+  const std::string missing = draftRefusal(layout, {"selected_prefix_bridge.codebook", "BF16", {1}});
+  check(missing.find("selected_prefix_bridge.codebook") != std::string::npos,
+        "a DSpine release without its bridge's codebook is refused by name: " + missing);
+  // Its terminal projection, which it leaves unread, must be zeros of its
+  // shape: a -0 is zero, a value of 2^-133 (bf16 0x0001) is not.
+  const std::string out = "selected_prefix_bridge.out.weight";
+  const uint64_t outBytes = uint64_t{code} * rank * 2;
+  std::vector<uint8_t> negativeZeros(outBytes, 0), nonzero(outBytes, 0);
+  for (uint64_t i = 1; i < outBytes; i += 2) negativeZeros[i] = 0x80;
+  nonzero[outBytes - 2] = 1;
+  check(draftRefusal(layout, {out, "BF16", {code, rank}, negativeZeros}).empty(),
+        "a DSpine release whose terminal projection is -0 was refused");
+  for (const std::string &refusal :
+       {draftRefusal(layout, {out, "BF16", {code, rank}, nonzero}), draftRefusal(layout, {out, "BF16", {rank, code}})})
+    check(refusal.find(out) != std::string::npos,
+          "a DSpine release whose terminal projection is not zeros of its shape is refused by name: " + refusal);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -229,6 +297,7 @@ int main(int argc, char **argv) {
     });
     guarded("draft mask embedding", [&] { checkMaskEmbedding(backend, root, layout); });
     guarded("quantized draft", [&] { checkQuantizedDraft(layout); });
+    guarded("DSpine draft", [&] { checkDSpineDraft(backend); });
     std::printf("%s (%d failures)\n", failures ? "draft preparation tests FAILED" : "draft preparation tests passed",
                 failures);
     return failures ? 1 : 0;

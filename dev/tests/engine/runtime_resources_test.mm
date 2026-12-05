@@ -14,9 +14,11 @@
 #include "model/Qwen4Exp.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "model/RuntimeInstrumentation.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/SsdReaders.hpp"
 #include "model/WorkFormulas.hpp"
+#include "ops/RowCopy.hpp"
 #include "tools/LoadOptions.hpp"
 
 #import <Foundation/Foundation.h>
@@ -27,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -40,6 +43,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -483,8 +487,14 @@ void testPersistentCacheNamespace() {
   require(persistentCacheNamespace(identity('a', "another build", kv::Format::Int8),
                                    model.stateLayout) == name,
           "the build changed the cache namespace");
-  model::CompositeStateLayout states = model.stateLayout, bfloatStates = model.stateLayout;
+  model::CompositeStateLayout states = model.stateLayout, bfloatStates = model.stateLayout,
+                              rounded = model.stateLayout;
   ++states.draft.layers;
+  // A DSpine draft's windows hold rows of its rounded hidden norm: no window
+  // of the unrounded rule's reaches it.
+  rounded.draft.roundedContext = true;
+  require(persistentCacheNamespace(identity('a', "build", kv::Format::Int8), rounded) != name,
+          "a rounded draft context shared the unrounded one's cache namespace");
   bfloatStates.target.format = ops::GdnStateFormat::BFloat16;
   require(persistentCacheNamespace(identity('c', "build", kv::Format::Int8), model.stateLayout) !=
                   name &&
@@ -1993,6 +2003,56 @@ void testTwoLaunchesGetOneFloor(const RuntimeResourcesConfig &config) {
 // A start of `resources` as the server makes one, asked for `maxContext`
 // tokens (--max-context, zero for the automatic context), whose log it keeps
 // in `log`.
+// The synthetic DSpine model under root (dspineConfig): its draft's layout,
+// and its head's bias of row c in every group of 64 columns, in
+// {-2, -1, 0, 1, 2} / 16 by c mod 5.
+model::DFlashDraftLayout dspineDraft() {
+  const PlannedModel planned = plannedModel();
+  constexpr std::array<uint32_t, 2> reads{1, 3};
+  return model::draftLayout(planned.target.hiddenSize, planned.target.vocabularySize, 2, 1024, 10'000'000.0F, reads,
+                            model::DraftKind::DSpine);
+}
+float dspineHeadBias(uint32_t c) { return float(int(c % 5) - 2) / 16.0F; }
+
+// A loadable model with a DSpine draft whose sender table and edges are not
+// zero: its head's biases (dspineHeadBias), its final norm (1) and its
+// bridge's tensors but its zero terminal projection and gate bias.
+RuntimeResourcesConfig dspineConfig(const char *metallibPath, const std::filesystem::path &root,
+                                    const std::string &name) {
+  const PlannedModel planned = plannedModel();
+  const model::DFlashDraftLayout draft = dspineDraft();
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root, name, draft);
+  const uint32_t vocabulary = planned.target.vocabularySize, hidden = draft.hiddenSize;
+  const auto bytesOf = [](uint64_t count, const auto &value) {
+    std::vector<uint8_t> data(count * 2);
+    for (uint64_t i = 0; i < count; ++i) {
+      const uint16_t bits = test::floatToBf16(value(i));
+      data[2 * i] = uint8_t(bits), data[2 * i + 1] = uint8_t(bits >> 8);
+    }
+    return data;
+  };
+  std::vector<test::SyntheticTensor> target = test::mlxTargetTensors(planned.target, [](const std::string &module) {
+    return module.ends_with(".gate") || module.ends_with("shared_expert_gate") ? std::pair{8u, 64u}
+                                                                                : std::pair{4u, 64u};
+  });
+  for (test::SyntheticTensor &tensor : target)
+    if (tensor.name == "language_model.lm_head.biases")
+      tensor.data = bytesOf(uint64_t{vocabulary} * (hidden / 64),
+                            [&](uint64_t i) { return dspineHeadBias(uint32_t(i / (hidden / 64))); });
+  test::writeSyntheticShard(root / "target" / "model.safetensors", target);
+  std::vector<test::SyntheticTensor> tensors = test::draftTensors(draft);
+  for (test::SyntheticTensor &tensor : tensors) {
+    uint64_t count = 1;
+    for (const uint64_t extent : tensor.shape) count *= extent;
+    if (tensor.name == "norm.weight") tensor.data = bytesOf(count, [](uint64_t) { return 1.0F; });
+    if (tensor.name.starts_with("selected_prefix_bridge.") && tensor.dtype == "BF16" &&
+        !tensor.name.ends_with("out.weight") && !tensor.name.ends_with("gate.bias"))
+      tensor.data = bytesOf(count, [](uint64_t i) { return float(int(i * 7 % 13) - 6) / 64.0F; });
+  }
+  test::writeSyntheticShard(root / "draft" / "model.safetensors", tensors);
+  return config;
+}
+
 std::unique_ptr<ServingRuntime> bootstrapOf(const RuntimeResourcesConfig &resources, std::string &log,
                                             uint32_t maxContext = 0) {
   RuntimeBootstrapConfig config;
@@ -2018,17 +2078,25 @@ const MemoryAccountSnapshot *accountOf(const MemoryGovernorSnapshot &memory, std
 // one request's KV lacks: the decode arena's scratch counted short of its
 // whole pages left Qwen3.8-Flash-Next's context at --max-memory 9.4G a KV
 // extent more than one request could use.
+// A DSpine draft's sender table build buffers are its draft's weights, in
+// the plan and in what the start holds, and no arena's.
 void testThePlanCountsEveryBuffer(const char *metallibPath) {
-  const test::TemporaryDirectory root("splash-plan-buffers");
-  std::string log;
-  const std::unique_ptr<ServingRuntime> bootstrap =
-      bootstrapOf(loadableConfig(metallibPath, root.path(), "plan-buffers"), log);
-  RuntimeResources &resources = bootstrap->resources();
-  const MemoryAuditResult audit = auditActualMemory(
-      resources.memoryPlan(), resources.actualMemoryReport(bootstrap->modelRuntime().actualRuntimeMemory()));
-  require(audit.valid && !audit.backendUnclassifiedBytes,
-          "the backend holds " + std::to_string(audit.backendUnclassifiedBytes) +
-              " bytes of buffers the memory plan does not count");
+  for (const bool dspine : {false, true}) {
+    const test::TemporaryDirectory root("splash-plan-buffers");
+    const RuntimeResourcesConfig config = dspine ? dspineConfig(metallibPath, root.path(), "plan-buffers-dspine")
+                                                 : loadableConfig(metallibPath, root.path(), "plan-buffers");
+    std::string log;
+    const std::unique_ptr<ServingRuntime> bootstrap = bootstrapOf(config, log);
+    RuntimeResources &resources = bootstrap->resources();
+    const ActualMemoryReport actual = resources.actualMemoryReport(bootstrap->modelRuntime().actualRuntimeMemory());
+    const MemoryAuditResult audit = auditActualMemory(resources.memoryPlan(), actual);
+    require(audit.valid && !audit.backendUnclassifiedBytes,
+            "the backend holds " + std::to_string(audit.backendUnclassifiedBytes) +
+                " bytes of buffers the memory plan does not count");
+    const EngineMemoryBreakdown &plan = resources.memoryPlan().breakdown();
+    require(actual.draftWeightsBytes == plan.draftWeightsBytes && actual.sharedDecodeBytes <= plan.sharedDecodeBytes,
+            "the draft's weights or the decode arena differ from their plan");
+  }
 }
 
 // The decode arena holds a step of four lanes of a verify block's 16 rows,
@@ -2278,6 +2346,129 @@ std::vector<ModelStepResult> prefillInPasses(model::Runtime &runtime, uint64_t i
 // amend/M.md B2 as the owner amended it 11-03; their value once an image's
 // start built the arena is the runtime oracle's, whose model's tower the
 // vision kernels run).
+// A DSpine draft's sender table comes from the start's one path
+// (model::startSenderTable), and a decode reads it through the live arenas.
+// Its head (the target's lm_head) gives row c the bias b(c) in every group
+// of 64 columns, so table row c is b(c) times one vector: zero where b(c) is
+// zero, the negative of row c's where b is its negative, and not zero where
+// b(c) is not, through the final norm (1) and the last layer's write
+// (nonzero). An idle release and its restore give back the same table, and
+// a runtime refuses a DSpine model whose table no start built.
+void testDSpineStartsItsSenderTable(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-dspine-start");
+  const RuntimeResourcesConfig config = dspineConfig(metallibPath, root.path(), "dspine-start-test");
+  const model::DFlashDraftLayout draft = dspineDraft();
+  const uint32_t vocabulary = plannedModel().target.vocabularySize, rank = draft.bridgeRank;
+  const auto bias = dspineHeadBias;
+  std::unique_ptr<RuntimeResources> resources;
+  static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
+  const model::RuntimeContext context = resources->modelContext();
+  require(context.model.senderTable && !context.model.senderTable->released(),
+          "a DSpine start did not build its sender table");
+  metal::MetalBackend &backend = resources->backend();
+  const metal::MetalBuffer copied =
+      backend.allocateBuffer(uint64_t{vocabulary} * rank * 2, metal::BufferStorage::Shared, "copied sender table");
+  const auto table = [&] {
+    metal::CommandGraph graph;
+    ops::RowCopy::add(graph, context.model.draft.senderTable, {0, rank, 0}, copied, {0, rank, 0}, vocabulary, rank);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto *bits = static_cast<const uint16_t *>(copied.contents());
+    return std::vector<uint16_t>(bits, bits + uint64_t{vocabulary} * rank);
+  };
+  const std::vector<uint16_t> built = table();
+  uint64_t nonzero = 0;
+  for (uint32_t c = 0; c < vocabulary; ++c)
+    for (uint32_t r = 0; r < rank; ++r) {
+      const float value = test::bf16ToFloat(built[uint64_t{c} * rank + r]);
+      // Rows 5k and 5k + 4 hold -2/16 and 2/16, rows 5k + 1 and 5k + 3
+      // -1/16 and 1/16; the last rows have no mirror.
+      const uint32_t mirrored = c - c % 5 + (4 - c % 5);
+      const float mirror =
+          mirrored < vocabulary ? test::bf16ToFloat(built[uint64_t{mirrored} * rank + r]) : -value;
+      require(bias(c) ? value == -mirror : value == 0.0F,
+              "a sender table row is not its head row's bias times one vector");
+      nonzero += value != 0.0F;
+    }
+  require(nonzero > 0, "a DSpine start built a sender table of zeros");
+
+  // A prompt and decodes through the live arenas.
+  const std::unique_ptr<model::Runtime> runtime = runtimeOf(*resources);
+  const KvPool::RunwayHold runway(resources->kvPool());
+  const std::vector<uint32_t> prompt{11, 12, 13, 14, 15, 16, 17, 18};
+  const std::vector<uint32_t> pages{0, 1};
+  const auto generate = [&](uint64_t id) {
+    runtime->beginColdRequest({.id = id, .prompt = prompt, .maxNewTokens = 64}, 0);
+    ModelBatchItem item{.requestId = id,
+                        .logicalPosition = 0,
+                        .tokenCount = static_cast<uint32_t>(prompt.size()),
+                        .pageTable = pages,
+                        .pageTableRevision = 1};
+    item.inputTokens = prompt;
+    const auto prefilled = runtime->prefill({.kind = WorkKind::Prefill, .items = {{id, uint32_t(prompt.size())}}},
+                                            std::span<const ModelBatchItem>(&item, 1));
+    require(prefilled.size() == 1 && prefilled[0].failure.empty(), "a DSpine prompt failed");
+    std::vector<uint32_t> tokens;
+    ModelBatchItem step{.requestId = id, .logicalPosition = prompt.size(), .pageTable = pages, .pageTableRevision = 1};
+    for (uint32_t cycle = 0; cycle < 2; ++cycle) {
+      const auto decoded = runtime->decode({.kind = WorkKind::Decode, .items = {{id, 0}}}, std::span(&step, 1));
+      require(decoded.size() == 1 && decoded[0].failure.empty() && decoded[0].draftedTokens > 0,
+              "a DSpine decode failed or drafted nothing");
+      tokens.insert(tokens.end(), decoded[0].outputTokens.begin(), decoded[0].outputTokens.end());
+      step.logicalPosition += decoded[0].outputTokens.size();
+    }
+    runtime->end(id);
+    return tokens;
+  };
+  // The edges of the last decode's lattice past its first position, whose
+  // predecessor is the anchor alone.
+  const auto edges = [&] {
+    const auto lattice = model::RuntimeInstrumentation::lastDraftLattice(*runtime, 0, 1);
+    const size_t first = lattice.edges.size() / model::kDraftProposalTokens;
+    return std::vector<float>(lattice.edges.begin() + first, lattice.edges.end());
+  };
+  const std::vector<uint32_t> first = generate(950);
+  const std::vector<float> corrected = edges();
+  require(std::ranges::all_of(corrected, [](float edge) { return std::isfinite(edge); }) &&
+              std::ranges::any_of(corrected, [](float edge) { return edge != 0.0F; }),
+          "a live DSpine decode's sender edges are not finite or all zero");
+
+  // An idle release and the restore before the next decode.
+  ReleasableMemory &memory = resources->releasableMemory();
+  memory.release();
+  require(context.model.senderTable->released(), "an idle release kept the sender table");
+  // An image or part a call (12 here), each after the last image is
+  // written, for a request's Floor claim, as the engine restores them
+  // (Engine.cpp).
+  const test::ClaimScope waiting(resources->memoryGovernor(), ClaimClass::Floor);
+  for (uint32_t call = 0; call < 64 && (memory.released() || memory.writing()); ++call) {
+    while (memory.writing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    static_cast<void>(memory.restore(resources->memoryGovernor().allocationAdmission()));
+  }
+  require(!memory.released() && !context.model.senderTable->released(), "the idle restore was refused");
+  require(table() == built, "the restored sender table differs from the start's");
+  require(generate(951) == first && edges() == corrected,
+          "a decode after the idle restore differs from the one before");
+  // The table's term reaches the decode: with a table of zeros the same
+  // decode's edges differ.
+  {
+    const metal::MetalBuffer zeros =
+        backend.allocateBuffer(uint64_t{vocabulary} * rank * 2, metal::BufferStorage::Shared, "zero sender table");
+    std::memset(zeros.contents(), 0, zeros.sizeBytes());
+    metal::CommandGraph graph;
+    ops::RowCopy::add(graph, zeros, {0, rank, 0}, context.model.draft.senderTable, {0, rank, 0}, vocabulary, rank);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    static_cast<void>(generate(952));
+    require(edges() != corrected, "a live DSpine decode's edges do not read its sender table");
+  }
+
+  // A model whose table no start built.
+  model::LoadedModel unstarted = context.model;
+  unstarted.senderTable.reset();
+  rejects([&] { model::Runtime refused({backend, unstarted, context.kvPages, context.stateStorage,
+                                        context.operators}); },
+          "only after model::startSenderTable", "a runtime ran a DSpine draft whose sender table no start built");
+}
+
 void testDenseRuntimeBoundary(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-boundary-dense");
   const RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "boundary-test");
@@ -2542,6 +2733,7 @@ int main(int argc, char **argv) {
       testThePlanCountsEveryBuffer(argv[1]);
       testDecodeArenaHoldsAStepsPackedRows(argv[1]);
       testDenseRuntimeBoundary(argv[1]);
+      testDSpineStartsItsSenderTable(argv[1]);
       testRuntimesOfOtherLanesWarm(argv[1]);
       testAPreparedWidthCreatesNothingWhileServing(argv[1]);
       testANarrowCausalDraftServes(argv[1]);

@@ -63,6 +63,9 @@ struct LoadedModel final {
   std::shared_ptr<WeightImages> images;
   TargetWeights target;
   DFlashDraftWeights draft;
+  // A DSpine draft's sender table, once the model rests where it stays
+  // (startSenderTable); none for another draft.
+  std::shared_ptr<DraftSenderTable> senderTable;
   VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
 
@@ -93,6 +96,11 @@ struct LoadedModel final {
       return weights.manifestFingerprintSha256;
     }, target);
   }
+  // The target's vocabulary head (QwenTarget::vocabularyProjection).
+  [[nodiscard]] const ops::Projection &vocabularyProjection() const noexcept {
+    return std::visit([](const auto &weights) -> const ops::Projection & { return weights.logitsProjection; },
+                      target);
+  }
   // The store streamed routed experts are read through, or null.
   [[nodiscard]] ExpertStore *expertStore() const noexcept {
     return std::visit([](const auto &weights) -> ExpertStore * { return weights.experts.get(); }, target);
@@ -108,6 +116,16 @@ struct LoadedModel final {
     }, target);
   }
 };
+
+// Builds `model`'s DSpine draft's sender table from its target's head, where
+// the model rests for as long as the table lives (the engine's resources),
+// and returns it as memory the engine gives back with the images; null for
+// another draft.
+WeightMemory *startSenderTable(LoadedModel &model, metal::MetalBackend &backend, const ops::ExecutionPlans &operators);
+// The bytes `model`'s draft holds once it has started: its weights, and a
+// DSpine draft's sender table build buffers (20.7 MiB for Qwen3.8-27B),
+// which startSenderTable adds to them.
+[[nodiscard]] uint64_t plannedDraftBytes(const LoadedModel &model, const ops::ExecutionPlans &operators);
 
 // How a decode cycle chooses its rows (--verify-rows), never past a lane's
 // retention limit: the tokens its output budget leaves, at most a verify

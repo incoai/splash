@@ -309,6 +309,15 @@ QwenTargetPrefillBuffers prefillBuffers(const PrefillArena &arena, uint32_t chun
   return buffers;
 }
 
+// A loaded model's draft, whose DSpine sender table startSenderTable has
+// built: a table no start built would score every sender edge from
+// whatever its 254 MB (Qwen3.8-27B) held.
+const DFlashDraftWeights &startedDraft(const LoadedModel &model) {
+  if (model.draft.layout.kind == DraftKind::DSpine && !model.senderTable)
+    throw std::logic_error("a DSpine draft runs only after model::startSenderTable");
+  return model.draft;
+}
+
 } // namespace
 
 struct Runtime::Impl {
@@ -783,7 +792,7 @@ struct Runtime::Impl {
                                                 geometry.prefillChunks);
                         },
                         value.model.target)),
-        draftModel(value.model.draft, value.backend, operators, targetModel->vocabularyProjection(),
+        draftModel(startedDraft(value.model), value.backend, operators, targetModel->vocabularyProjection(),
                    geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
@@ -2718,6 +2727,14 @@ struct Runtime::Impl {
     buffers.finalHidden = d(DecodeTensor::DraftFinalHidden);
     buffers.logits = d(DecodeTensor::Logits);
     buffers.selectorHidden = d(DecodeTensor::SelectorHidden);
+    buffers.bridgeRms = d(DecodeTensor::DraftBridgeRms);
+    buffers.bridgeCodes = d(DecodeTensor::DraftBridgeCodes);
+    buffers.bridgePacked = d(DecodeTensor::DraftBridgePacked);
+    buffers.bridgeMessage = d(DecodeTensor::DraftBridgeMessage);
+    buffers.senderCodes = d(DecodeTensor::DraftSenderCodes);
+    buffers.senderValues = d(DecodeTensor::DraftSenderValues);
+    buffers.senderMessages = d(DecodeTensor::DraftSenderMessages);
+    buffers.senderWritten = d(DecodeTensor::DraftSenderWritten);
     buffers.queryKeys = d(DecodeTensor::DraftQueryKeys);
     buffers.queryValues = d(DecodeTensor::DraftQueryValues);
     buffers.ropeCos = d(DecodeTensor::DraftRopeCos);
@@ -2763,7 +2780,7 @@ struct Runtime::Impl {
     }
     const DFlashDraftStep draft = draftModel.step(std::span(cacheLengths).first(lanes),
                                                   std::span(tokens).first(lanes), std::span(trees).first(lanes));
-    draftModel.addDecode(graph, std::move(buffers), draft);
+    draftModel.addDecode(graph, buffers, draft);
     const ops::DraftSelectorBuffers selection{
         d(DecodeTensor::Logits),          d(DecodeTensor::TopPartialIds),   d(DecodeTensor::TopPartialValues),
         d(DecodeTensor::Candidates),      d(DecodeTensor::Unary),           d(DecodeTensor::SelectorHidden),
@@ -2772,7 +2789,7 @@ struct Runtime::Impl {
         d(DecodeTensor::DraftTreeDraws),  d(DecodeTensor::DraftTreeNext),   d(DecodeTensor::DraftTreeCaps),
         d(DecodeTensor::InputTokens),     d(DecodeTensor::TreeRows),        d(DecodeTensor::LaneLayout),
         d(DecodeTensor::VerifySources)};
-    draftModel.addSelection(graph, selection, draft);
+    draftModel.addSelection(graph, selection, buffers, draft);
     ops::DraftSelector::addVerifyRows(graph, selection, step, floor);
   }
 

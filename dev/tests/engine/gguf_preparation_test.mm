@@ -1990,7 +1990,7 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
       // Sizing and the load plan alike with the look at the values
       // (readingValues), which takes the fixture's F32 gates, of BF16's
       // values, as BF16 rows under either mode.
-      uint64_t planned = model::draftImageBytes(root / "draft", draft), header = planned;
+      uint64_t planned = model::draftLoadedBytes(root / "draft", draft), header = planned;
       for (const model::gguf::Image &plan :
            model::safetensorsTargetPlan(g).images(checkpoint, model::readingValues({.weights = weights})).images)
         planned += model::gguf::loadedBytes(plan);

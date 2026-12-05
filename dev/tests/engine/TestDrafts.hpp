@@ -26,6 +26,14 @@ namespace splash::test {
   constexpr std::array<uint32_t, 5> targetLayers{5, 19, 33, 47, 61};
   return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 17408, 10'000'000.0F, targetLayers);
 }
+// Qwen3.8-27B-DSpine-b16's layout: block-causal, no convolutions or
+// selector, a code bridge after every layer.
+[[nodiscard]] inline model::DFlashDraftLayout qwen3_8DSpineDraft() {
+  constexpr model::Qwen3_8Layout target;
+  constexpr std::array<uint32_t, 5> targetLayers{1, 16, 31, 46, 61};
+  return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 17408, 10'000'000.0F, targetLayers,
+                            model::DraftKind::DSpine);
+}
 [[nodiscard]] inline model::DFlashDraftLayout qwen3_6MoeDraft() {
   constexpr model::Qwen3_6MoeLayout target;
   constexpr std::array<uint32_t, 8> targetLayers{1, 6, 11, 16, 22, 27, 32, 37};

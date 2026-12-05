@@ -15,6 +15,7 @@ namespace splash::ops {
 // the ring window it reaches either way.
 struct DraftAttentionShape final {
   uint32_t hiddenSize = 0;
+  // Its convolutions' dynamic width; 0 for a draft without them (DSpine).
   uint32_t dynamicSize = 0;
   uint32_t qkvSize = 0;
   uint32_t attentionSize = 0;
@@ -22,6 +23,10 @@ struct DraftAttentionShape final {
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   bool causal = false;
+  // Whether its q/k norms round a normalized value to bf16 before they
+  // weight it (the _rounded kernels), as DSpine's reference does: a layer-0
+  // query value it gives as 2.796875 comes out 2.78125 weighted unrounded.
+  bool roundsNormalized = false;
 
   bool operator==(const DraftAttentionShape &) const = default;
 };
