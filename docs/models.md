@@ -1363,8 +1363,9 @@ An application that downloads models itself prepares them for the server
 with `install.local.prepare_local_model`, the installer's one public
 interface, and starts the server on the directory it returns. It runs in
 Splash's own Python (`.venv/bin/python` in a checkout, `python/bin/python3`
-in a release) with the checkout or release root on `PYTHONPATH`, and makes no
-network request:
+in a release) with the checkout or release root on `PYTHONPATH` and, since a
+release's Python reads the user's site-packages ahead of its own, with `-s`;
+it makes no network request:
 
 ```python
 from install.local import ModelError, prepare_local_model
@@ -1377,7 +1378,7 @@ model = prepare_local_model(
 ```
 
 ```sh
-PYTHONPATH="$ROOT" "$ROOT/python/bin/python3" -P -m server.server "$MODEL" \
+PYTHONPATH="$ROOT" "$ROOT/python/bin/python3" -s -P -m server.server "$MODEL" \
     --model unsloth/Qwen3.8-27B-GGUF --binary "$ROOT/engine/splash" --port 8000
 ```
 
