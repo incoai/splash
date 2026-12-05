@@ -669,7 +669,7 @@ class Repository:
         fetch = self.missing(names)
         total = sum(size for size, _ in fetch)
         if fetch:
-            _remove_abandoned_downloads(blobs)
+            _remove_partial_files(blobs)
             _require_room(blobs, total + reserve)
             print(
                 f"Fetching {len(fetch)} file(s), {total / 1e9:.2f} GB, "
@@ -843,7 +843,21 @@ def _available_bytes(path):
     return max(important.value, shutil.disk_usage(path).free)
 
 
-def _remove_abandoned_downloads(blobs):
+def remove_abandoned_downloads():
+    """Remove the partial files killed downloads left in every repository the
+    Hub cache holds (_remove_partial_files), not only in one about to
+    download again: the app's Cancel and Quit kill a download, whose partial
+    files no download reuses, of a model that may never download again. The
+    files it finished stay, for its next download to go on from. A folder
+    that cannot be swept is a warning (models.freeing)."""
+    from huggingface_hub import constants
+
+    for blobs in sorted(Path(constants.HF_HUB_CACHE).glob("models--*/blobs")):
+        with models.freeing():
+            _remove_partial_files(blobs)
+
+
+def _remove_partial_files(blobs):
     """Remove the partial files in the blobs folder that no live download
     writes. huggingface_hub writes a blob to <blob>.<random>.incomplete, a
     name no later download reuses, and holds <Hub cache>/.locks/<repository
@@ -900,7 +914,7 @@ def _fetch(repo_id, revision, names, counted, blobs):
             flush=True,
         )
     constants.HF_HUB_DISABLE_XET = True
-    _remove_abandoned_downloads(blobs)
+    _remove_partial_files(blobs)
     if counted is not None:
         counted.received = 0
     return download(4)
