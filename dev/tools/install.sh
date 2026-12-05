@@ -82,10 +82,16 @@ else
     expected=$(cut -d' ' -f1 < "$work/$name.tar.gz.sha256")
     actual=$(shasum -a 256 "$work/$name.tar.gz" | cut -d' ' -f1)
     [ -n "$expected" ] && [ "$expected" = "$actual" ] || fail "checksum mismatch for $name.tar.gz."
-    mkdir "$work/extract"
-    tar -xzf "$work/$name.tar.gz" -C "$work/extract"
-    [ -f "$work/extract/$name/release.json" ] || fail "unexpected archive layout."
-    candidate="$work/extract/$name"
+    # Unpacked beside the versions, on their volume, so that apply.sh moves
+    # it into place with a rename and a version folder appears whole. From
+    # another volume, as $TMPDIR may be, mv copies, and a copy cut short
+    # after release.json would leave a folder every later run takes for
+    # downloaded.
+    extract=$(mktemp -d "$APP/.extract.XXXXXX")
+    trap 'rm -rf "$work" "$extract"' EXIT
+    tar -xzf "$work/$name.tar.gz" -C "$extract"
+    [ -f "$extract/$name/release.json" ] || fail "unexpected archive layout."
+    candidate="$extract/$name"
 fi
 # Validate, as the command runs it, before touching an installed version or
 # waiting on its lifecycle lock.
