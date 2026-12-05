@@ -387,8 +387,10 @@ INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulte
 
 class PreparedImages(list):
     """Append-only request batch, charged against the in-flight image budget
-    until it is dropped: the request drops it once its frame is written, the
-    last copy of its pixels in the server.
+    until it is released or dropped. The request releases it once its frame
+    is written, the last copy of its pixels in the server, or once its
+    template fails to render: a reference cycle through the request's frames
+    can hold the batch long after.
 
     Charge each occurrence, even cache hits: concatenation and the frame
     repeat those pixels.
@@ -408,9 +410,13 @@ class PreparedImages(list):
             self._bytes += size
         super().append(image)
 
-    def __del__(self):
+    def release(self):
         with self._cache._lock:
             self._cache._request_bytes -= self._bytes
+            self._bytes = 0
+
+    def __del__(self):
+        self.release()
 
 
 class ImageCache:

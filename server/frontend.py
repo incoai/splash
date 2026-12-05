@@ -829,6 +829,10 @@ class Frontend:
         except APIError:
             raise
         except Exception as error:
+            # A failed template leaves Jinja's reference cycles holding this
+            # frame until the cycle collector runs: the images go no further,
+            # so their charge ends here.
+            images.release()
             frame = error.__traceback__
             template_frame = None
             while True:

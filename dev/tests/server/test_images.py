@@ -29,7 +29,7 @@ from dev.tests.server_fixtures import (
     response_events,
     responses_body,
 )
-from server import chat_messages, documents, errors, images
+from server import chat_messages, chat_templates, documents, errors, images
 from server import protocol as native_wire
 from server import server as api
 from server.chat_format import QWEN
@@ -789,9 +789,13 @@ class ImageRequestTest(HarnessTestCase):
     def test_an_image_request_leaves_no_charge_once_it_ends(self):
         # Qwen4's template rejects the medium effort, and none with thinking
         # off, which Splash then renders as high and as thinking off: a
-        # Messages request without thinking renders so too. With the cycle
-        # collector off, as it is between its runs, each such request left
-        # its image charged, and a budget of one image refused the next.
+        # Messages request without thinking renders so too. Jinja keeps the
+        # frames of each error it raises in reference cycles, which hold the
+        # request's: with the cycle collector off, as it is between its runs,
+        # each such request left its image charged, and a budget of one image
+        # refused the next. So did a template's refusal, and a generation
+        # whose effort, set in chat_template_kwargs, the template rejected
+        # for the first time.
         enabled = gc.isenabled()
         gc.disable()
         if enabled:
@@ -799,6 +803,8 @@ class ImageRequestTest(HarnessTestCase):
         self.enterContext(
             mock.patch.object(images.ImageCache, "REQUEST_BUDGET_BYTES", 256 * 256 * 3)
         )
+        # The rejections the startup probe has met, and nothing else.
+        self.enterContext(mock.patch.object(chat_templates, "_REJECTED_EFFORTS", set()))
         harness = self.harness(
             FakeRuntime(), tokenizer=Qwen4ImageTokenizer(), max_context=4096
         )
@@ -811,11 +817,12 @@ class ImageRequestTest(HarnessTestCase):
             },
         }
         messages = anthropic_body(messages=[{"role": "user", "content": [image]}])
-        for path, ask, body in (
+        for path, ask, body, expected in (
             (
                 "/v1/chat/completions",
                 "medium",
                 chat_body(messages=[image_message()], reasoning_effort="medium"),
+                200,
             ),
             (
                 "/v1/chat/completions",
@@ -824,13 +831,32 @@ class ImageRequestTest(HarnessTestCase):
                     messages=[image_message()],
                     chat_template_kwargs={"enable_thinking": False},
                 ),
+                200,
             ),
-            ("/v1/messages", "thinking off", messages),
-            ("/v1/messages/count_tokens", "thinking off", messages),
+            ("/v1/messages", "thinking off", messages, 200),
+            ("/v1/messages/count_tokens", "thinking off", messages, 200),
+            (
+                "/v1/chat/completions",
+                "medium in chat_template_kwargs",
+                chat_body(
+                    messages=[image_message()],
+                    chat_template_kwargs={"reasoning_effort": "medium"},
+                ),
+                200,
+            ),
+            (
+                "/v1/chat/completions",
+                "a preserve_thinking the template refuses",
+                chat_body(
+                    messages=[image_message()],
+                    chat_template_kwargs={"preserve_thinking": "x"},
+                ),
+                400,
+            ),
         ):
             with self.subTest(path=path, ask=ask):
                 status, _, payload = harness.request("POST", path, body)
-                self.assertEqual(status, 200, payload)
+                self.assertEqual(status, expected, payload)
                 self.assertEqual(harness.app.images.stats()["request_bytes"], 0)
 
     def test_an_image_that_cannot_be_decoded_is_refused_in_anthropic_s_words(self):
