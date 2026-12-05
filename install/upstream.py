@@ -86,9 +86,8 @@ class Target:
 
 def root_ggufs(files):
     """The GGUF files at a repository's root, named *.gguf as the native
-    loader finds a target. Files in a subfolder count only as the parts of a
-    split GGUF in its VARIANT/ folder (split_gguf); others (MTP heads) never
-    do."""
+    loader finds a target. Files in a subfolder count only as the target of
+    their VARIANT/ folder (folder_targets)."""
     return sorted(n for n in files if "/" not in n and n.endswith(".gguf"))
 
 
@@ -99,11 +98,14 @@ def projector_named(name):
 
 
 def companion_named(name):
-    """Whether a root GGUF is named as a file published beside a model rather
+    """Whether a GGUF is named as a file published beside a model rather
     than a model: an MTP head (mtp-*.gguf, as ggml-org publishes one for each
-    quant) or an importance matrix (imatrix*.gguf). Neither is a target."""
+    quant) or an importance matrix (imatrix*.gguf, *-imatrix.gguf, or
+    *.imatrix.gguf as mradermacher names theirs). Neither is a target."""
     stem = Path(name).stem.lower()
-    return stem.startswith(("mtp-", "imatrix"))
+    return stem.startswith(("mtp-", "imatrix")) or stem.endswith(
+        (".imatrix", "-imatrix")
+    )
 
 
 SPLIT_NAME = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
@@ -130,13 +132,13 @@ def target_of(name):
 class GgufTarget:
     """A GGUF target among a repository's files, which :VARIANT selects by
     its name: one file or a split GGUF's parts at the root (root_targets), or
-    a split GGUF's parts in a folder of its own (folder_targets)."""
+    in a folder of its own (folder_targets)."""
 
     # Its model's name (model_of) at the root; its folder's name in a folder.
     name: str
     # Whether its files are a split GGUF's parts: a root target's named
-    # NAME-0000K-of-0000N (target_of), and a folder's always, as a folder
-    # holds a split GGUF's parts by convention.
+    # NAME-0000K-of-0000N (target_of), and a folder's unless it holds one
+    # whole file.
     split: bool
     # Its files, in name order, which is a whole split GGUF's split order.
     files: tuple[str, ...]
@@ -164,12 +166,15 @@ def root_targets(files):
 
 
 def folder_targets(files):
-    """The split GGUFs a repository keeps in folders named after their
-    variants, as repositories publish the files too large for one
-    (VARIANT/MODEL-VARIANT-00001-of-0000N.gguf ...): each folder's GGUF files
-    but vision projectors, in name order. :VARIANT names a folder whatever
-    its case, so folders whose names differ in case alone are one target,
-    named as the first is."""
+    """The GGUFs a repository keeps in folders named after their variants:
+    a split GGUF's parts, as repositories publish the files too large for
+    one (VARIANT/MODEL-VARIANT-00001-of-0000N.gguf ...), or one whole file
+    (VARIANT/MODEL.VARIANT.gguf, as DevQuasar publishes theirs). A folder's
+    target is its GGUF files but vision projectors, MTP heads and importance
+    matrices (companion_named), in name order: one whole file, or else a
+    split GGUF's parts, which folder_gguf holds to split_order. :VARIANT
+    names a folder whatever its case, so folders whose names differ in case
+    alone are one target, named as the first is."""
     targets = {}
     for name in sorted(files):
         folder, _, file = name.partition("/")
@@ -178,10 +183,11 @@ def folder_targets(files):
             and "/" not in file
             and file.endswith(".gguf")
             and not projector_named(file)
+            and not companion_named(file)
         ):
             targets.setdefault(folder.lower(), (folder, []))[1].append(name)
     return [
-        GgufTarget(folder, True, tuple(names))
+        GgufTarget(folder, len(names) > 1 or target_of(names[0])[1], tuple(names))
         for folder, names in sorted(targets.values())
     ]
 
@@ -197,16 +203,18 @@ def target_files(target):
 
 def select_gguf(files, variant):
     """The target GGUF among a repository's targets, as the list of its files
-    in split order (target_files; split_gguf), and whether it was taken by
-    its -VARIANT ending from several targets, which the caller reports.
-    :VARIANT names, in this order: the root target (root_targets) whose name
-    is the model name all of them share, then -VARIANT (X-Q4_K_M for Q4_K_M,
-    not X-UD-Q4_K_M); the folder named VARIANT (split_gguf); the only root
-    target whose name ends in -VARIANT. A repository of one root name and no
-    folder names no variant apart from its model, so its one match needs no
-    report. Without :VARIANT, the root targets' only name. A name selects
-    its target by named_target. Anything else is an error listing every
-    target :VARIANT can select, root targets then folders."""
+    in split order (target_files; folder_gguf), and whether it was taken by
+    its -VARIANT or .VARIANT ending from several targets, which the caller
+    reports. :VARIANT names, in this order: the root target (root_targets)
+    whose name is the model name all of them share, then -VARIANT (X-Q4_K_M
+    for Q4_K_M, not X-UD-Q4_K_M); the folder named VARIANT (folder_gguf);
+    the only root target ending in -VARIANT (X-UD-Q4_K_M) or, if none does,
+    .VARIANT (X.Q4_K_M, as mradermacher names theirs). A repository of
+    one root name and no folder names no variant apart from its model, so
+    its one match needs no report. Without :VARIANT, the root targets' only
+    name. A name selects its target by named_target. Anything else is an
+    error listing every target :VARIANT can select, root targets then
+    folders."""
     targets = root_targets(files)
     names = sorted({target.name for target in targets})
     if variant is None:
@@ -223,10 +231,15 @@ def select_gguf(files, variant):
         ]
         if target := named_target(targets, exact):
             return target_files(target), False
-        if split := split_gguf(files, variant):
-            return split, False
-        suffix = "-" + variant.lower()
-        ending = [name for name in names if name.lower().endswith(suffix)]
+        if folder := folder_gguf(files, variant):
+            return folder, False
+        ending = [
+            name for name in names if name.lower().endswith("-" + variant.lower())
+        ]
+        if not ending:
+            ending = [
+                name for name in names if name.lower().endswith("." + variant.lower())
+            ]
         if target := named_target(targets, ending):
             several = len(names) + len(selectable_folders(files)) > 1
             return target_files(target), several
@@ -249,25 +262,28 @@ def named_target(targets, names):
 
 
 def selectable_folders(files):
-    """The folder targets (folder_targets) :VARIANT selects (split_gguf):
-    those whose files are one whole split GGUF, not an incomplete one, nor a
-    folder of other GGUF files such as an MTP head."""
+    """The folder targets (folder_targets) :VARIANT selects (folder_gguf):
+    those whose files are one whole file or one whole split GGUF, not an
+    incomplete one, nor other GGUF files."""
     selectable = []
     for target in folder_targets(files):
         try:
-            split_gguf(files, target.name)
+            folder_gguf(files, target.name)
         except models.ModelError:
             continue
         selectable.append(target)
     return selectable
 
 
-def split_gguf(files, variant):
-    """The parts of the split GGUF a repository keeps in the folder :VARIANT
-    names (folder_targets), in split order; None when there is no such
-    folder. Every part from 1 to N must be present."""
+def folder_gguf(files, variant):
+    """The files of the GGUF a repository keeps in the folder :VARIANT names
+    (folder_targets): its one whole file, or its split GGUF's parts in split
+    order, every part from 1 to N present; None when there is no such
+    folder."""
     for target in folder_targets(files):
         if target.name.lower() == variant.lower():
+            if not target.split:
+                return list(target.files)
             return split_order(target.files, f"the split GGUF in {variant}/")
     return None
 
@@ -474,9 +490,11 @@ def _gguf_target(repo, variant, language_only, scratch):
     names, by_ending = select_gguf(repo.files, variant)
     name = names[0] if len(names) == 1 else f"{len(names)} split files {names[0]} ..."
     if by_ending:
+        # -VARIANT or .VARIANT, by the character before it in the name.
+        ending = model_of(names[0])[-len(variant) - 1] + variant
         print(
             f"No GGUF is named for :{variant} alone; using {name}, the only one "
-            f"whose name ends in -{variant}.",
+            f"whose name ends in {ending}.",
             flush=True,
         )
     target = gguf_target(
