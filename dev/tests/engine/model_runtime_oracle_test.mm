@@ -8546,6 +8546,7 @@ int main(int argc, char **argv) {
     const auto raggedRequest = [&](uint64_t id, uint32_t lane) {
       const bool sampled = lane % 2;
       auto value = makeRequest(id, raggedPrompts[lane], 16);
+      value.flags = RequestIgnoreEndOfSequence;
       value.sampling = {.temperature = sampled ? 0.8F : 0.0F,
                         .topP = 0.95F,
                         .topK = 20,
