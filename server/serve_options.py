@@ -229,7 +229,9 @@ def parse_cache_dir(value):
 def parse_loop_adapter(value):
     path = Path(value).expanduser().absolute()
     if not value.strip() or not (path / "loop_adapter_mlx.json").is_file():
-        raise argparse.ArgumentTypeError("must name a folder holding loop_adapter_mlx.json")
+        raise argparse.ArgumentTypeError(
+            "must name a folder holding loop_adapter_mlx.json"
+        )
     return path
 
 
