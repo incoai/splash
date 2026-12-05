@@ -104,6 +104,11 @@ public:
   // released and still being written while writing(), valid until the next
   // load().
   [[nodiscard]] std::vector<Contents> contents() const;
+  // The bytes of the images held now and the part of them in physical memory,
+  // sampled where they are at the call (metal::sampleResidency) with about
+  // metal::kResidencySamplePages page queries in all: 0 for both once
+  // released, the images back so far during a restore. Allocates nothing.
+  [[nodiscard]] metal::PageResidency residency() const noexcept;
 
 private:
   struct Image final {
