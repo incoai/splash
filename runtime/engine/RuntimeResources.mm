@@ -1343,9 +1343,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     auto kvPool = std::make_unique<KvPool>(
         *kvPages,
         model::ExecutionLimits::runwayPages(budget.kvExtentPages, budget.maximumBatchWidth, kvLayout.blockPages()));
-    auto stateStorage = std::make_unique<model::QwenStateStorage>(
-        *backend, memoryGovernor->allocationAdmission(),
-        loaded.stateLayout(config.stateFormat, !config.exactCachedStates), disk.states);
+    auto stateStorage = std::make_unique<model::QwenStateStorage>(*backend, memoryGovernor->allocationAdmission(),
+        loaded.stateLayout(config.stateFormat, !config.exactCachedStates), disk.states, budget.maximumBatchWidth,
+        budget.hardBudgetBytes);
     std::unique_ptr<KvPageTier> kvTier;
     if (!disk.kv.empty())
       kvTier = std::make_unique<KvPageTier>(*kvPages, kvFormat, disk.kv, readers);

@@ -63,6 +63,7 @@ public:
   [[nodiscard]] uint64_t hotFloorShortfall(std::span<const uint64_t> requestIds) const override;
   [[nodiscard]] ModelMemoryAdmission reserveSpilledReads(uint64_t requestId, SpilledReadNeed need) override;
   [[nodiscard]] uint64_t releaseIdleBuffer(bool keepLane) noexcept override;
+  [[nodiscard]] uint64_t releaseKeptStart() noexcept override;
   [[nodiscard]] std::optional<std::string>
   provideMask(uint64_t requestId, std::span<const uint32_t> words, std::span<const uint32_t> forced) override;
   void end(uint64_t requestId) override;

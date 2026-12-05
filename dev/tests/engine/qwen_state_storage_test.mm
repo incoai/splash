@@ -1043,6 +1043,89 @@ void testKeptLaneBesideALaneInService(metal::MetalBackend &backend) {
           "the kept lane's buffers were not reclaimed");
 }
 
+// Under a limit that affords it (QwenStateStorage::kStartShare), the pool
+// keeps a start for each lane the engine serves at once, less the lanes in
+// service: three served lanes' released buffers all stay, the next starts
+// allocate nothing, and beside a lane in service keepLane keeps the others'
+// (a host pass leaves them; only a release without keepLane, an in-service KV
+// claim's last unit, takes them). Fewer lanes served, or a limit that affords
+// fewer starts, keeps fewer; no limit keeps one, and releaseKeptStart lowers
+// the starts kept to one.
+void testKeptLaneStartsUnderALimit(metal::MetalBackend &backend) {
+  MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0);
+  const test::ClaimScope start(governor, ClaimClass::Floor);
+  const uint64_t one = kStateLayout.laneBytes(), share = model::QwenStateStorage::kStartShare;
+  {
+    model::QwenStateStorage storage(backend, governor.allocationAdmission(), kStateLayout, nullptr, 3, 3 * one * share);
+    require(static_cast<bool>(storage.tryActivateLane(0, 1)), "the first lane did not start");
+    const uint64_t lane = storage.actualAllocatedBytes();
+    require(static_cast<bool>(storage.tryActivateLane(1, 2)) && static_cast<bool>(storage.tryActivateLane(2, 3)),
+            "the second and third lanes did not start");
+    for (uint32_t index = 3; index > 0; --index)
+      storage.releaseLane(index - 1, index);
+    require(storage.idleBytes(0, false, true) == 0 && releaseAllIdle(storage, true) == 0 &&
+                storage.idleCells() == 6 && storage.idleRings() == 3 && storage.idleWindows() == 3 &&
+                storage.actualAllocatedBytes() == 3 * lane,
+            "with no lane in service, the pool did not keep a start for each lane served");
+    require(static_cast<bool>(storage.tryActivateLane(0, 4)) && static_cast<bool>(storage.tryActivateLane(1, 5)) &&
+                storage.actualAllocatedBytes() == 3 * lane,
+            "a kept start allocated");
+    storage.releaseLane(1, 5);
+    require(storage.idleBytes(0, false, true) == 0 && storage.idleBytes(0, false, false) == 2 * one &&
+                storage.idleBytes(0, true, true) == 0,
+            "beside a lane in service, the pool did not keep the other served lanes' starts");
+    require(releaseAllIdle(storage, true) == 0 && releaseAllIdle(storage, false) == 2 * lane &&
+                storage.actualAllocatedBytes() == lane,
+            "beside a lane in service, keepLane released the kept starts, or their release without it did not");
+    storage.releaseLane(0, 4);
+    require(releaseAllIdle(storage, true) == 0 && releaseAllIdle(storage, false) == lane &&
+                storage.actualAllocatedBytes() == 0,
+            "the last lane's start was not kept, or not reclaimed without keepLane");
+  }
+  struct Bound {
+    uint32_t servedLanes;
+    uint64_t limit;
+    uint32_t kept;
+  };
+  for (const Bound bound : {Bound{3, 0, 1}, Bound{1, 3 * one * share, 1}, Bound{3, 3 * one * share - 1, 2},
+                            Bound{3, one * share - 1, 1}}) {
+    model::QwenStateStorage storage(backend, governor.allocationAdmission(), kStateLayout, nullptr, bound.servedLanes,
+                                    bound.limit);
+    require(static_cast<bool>(storage.tryActivateLane(0, 1)), "the first lane did not start");
+    const uint64_t lane = storage.actualAllocatedBytes();
+    require(static_cast<bool>(storage.tryActivateLane(1, 2)) && static_cast<bool>(storage.tryActivateLane(2, 3)),
+            "the second and third lanes did not start");
+    for (uint32_t index = 3; index > 0; --index)
+      storage.releaseLane(index - 1, index);
+    require(storage.idleBytes(0, false, true) == (3 - bound.kept) * one &&
+                releaseAllIdle(storage, true) == (3 - bound.kept) * lane && storage.idleCells() == 2 * bound.kept,
+            "the pool kept other than " + std::to_string(bound.kept) + " starts for " +
+                std::to_string(bound.servedLanes) + " lanes served under a limit of " + std::to_string(bound.limit));
+    require(releaseAllIdle(storage, false) == bound.kept * lane, "the kept starts were not reclaimed");
+  }
+  {
+    // A start the host's reserve refuses gives up the kept starts past the
+    // first, one a call, and keeps one for good.
+    model::QwenStateStorage storage(backend, governor.allocationAdmission(), kStateLayout, nullptr, 3, 3 * one * share);
+    require(static_cast<bool>(storage.tryActivateLane(0, 1)), "the first lane did not start");
+    const uint64_t lane = storage.actualAllocatedBytes();
+    require(static_cast<bool>(storage.tryActivateLane(1, 2)) && static_cast<bool>(storage.tryActivateLane(2, 3)),
+            "the second and third lanes did not start");
+    for (uint32_t index = 3; index > 0; --index)
+      storage.releaseLane(index - 1, index);
+    require(storage.releaseKeptStart() == lane && storage.releaseKeptStart() == lane &&
+                storage.releaseKeptStart() == 0 && storage.actualAllocatedBytes() == lane && storage.idleCells() == 2 &&
+                storage.idleRings() == 1 && storage.idleWindows() == 1,
+            "releaseKeptStart did not give up the kept starts past the first, one a call");
+    require(static_cast<bool>(storage.tryActivateLane(0, 4)) && static_cast<bool>(storage.tryActivateLane(1, 5)),
+            "two lanes did not start after the kept starts went");
+    storage.releaseLane(1, 5);
+    storage.releaseLane(0, 4);
+    require(releaseAllIdle(storage, true) == lane && storage.actualAllocatedBytes() == lane,
+            "the pool kept other than one start once releaseKeptStart lowered it");
+  }
+}
+
 // Captures, demotions, direct writes, RAM and SSD restores, promotions and
 // drops interleaved on four lanes. Every restore reproduces the codes of the
 // state it came from; at every step the storage tracks the lanes', the
@@ -1169,6 +1252,7 @@ void run(const std::string &metallib) {
   testReservations(backend);
   testAttentionOnlyTarget(backend);
   testKeptLaneBesideALaneInService(backend);
+  testKeptLaneStartsUnderALimit(backend);
   testAccountingAcrossCapturesAndRestores(backend);
   testStartBytes(backend);
   MemoryGovernor governor(
