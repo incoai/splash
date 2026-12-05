@@ -107,8 +107,20 @@ private:
   // scratch.pleIndices, or, when the table streams, from the rows staged by
   // scratch.pleSlots, with the table's own gather.
   void addPleGather(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t count) const;
+  // A looped layout's adapter steps before layer application `index`
+  // (model/Qwen4Loop.hpp), a function of the application alone: the loop's
+  // first application keeps the streams as the anchor; in a pass after the
+  // first, its first layer's runs the entry and a mixer layer's its mixer.
+  void addLoop(PrefillStep &step, uint32_t index) const;
+  // The rows of `delta` (fp32 [streams][hidden]) of an adapter projection of
+  // bf16 `input`, through the step's mix rows.
+  void addLoopProjection(PrefillStep &step, metal::MetalBuffer input, const ops::Projection &down,
+                         const ops::Projection &up) const;
 
   const Qwen4ExpWeights &weights_;
+  // Each layer application's weight layer (Qwen4ExpLayout::loop), every layer
+  // its own without a loop.
+  std::vector<const Qwen4ExpLayerWeights *> applications_;
   // The step scratch and the inputs the target makes of a step's tokens.
   Qwen4Steps steps_;
 };

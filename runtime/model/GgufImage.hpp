@@ -128,9 +128,9 @@ struct Fill {
 // unquantized (a safetensors shared-expert gate, GDN alpha and beta of two
 // types or of F16, a GGUF's Q8_0 hyper-connection injection weights and
 // shared-expert scalar gate and its quantized tensors of a float projection),
-// as the F32 1 + w of a BF16 RMSNorm weight w, which a checkpoint stores 1
-// below the weight the norm multiplies by (exact but where |w| < 2^-16 or
-// |w| >= 2^24, which it may round once), or as the F32 values of BF16 or F32
+// as the F32 1 + w of a BF16 or F32 RMSNorm weight w, which a checkpoint
+// stores 1 below the weight the norm multiplies by (exact but where
+// |w| < 2^-16 or |w| >= 2^24, which it may round once), or as the F32 values of BF16 or F32
 // rows transposed, the source's rows the columns written (a checkpoint's
 // matrix stored transposed of the one its image holds, as Inkling 2's
 // relative bias is), every row in one step.
