@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -653,8 +654,6 @@ class Repository:
             self._require(name)
         if self.paths is not None:
             return {name: self.paths[name] for name in names}
-        from huggingface_hub import snapshot_download
-
         blobs = folder(self.name) / "blobs"
         fetch = self.missing(names)
         total = sum(size for size, _ in fetch)
@@ -667,16 +666,7 @@ class Repository:
                 flush=True,
             )
         with _download_progress(self.name, blobs, self.stored(names), fetch) as counted:
-            path = Path(
-                _interruptible(
-                    snapshot_download,
-                    self.name,
-                    revision=self.revision,
-                    allow_patterns=sorted(names),
-                    max_workers=4,
-                    tqdm_class=counted,
-                )
-            )
+            path = Path(_fetch(self.name, self.revision, sorted(names), counted, blobs))
         if self.default_branch:
             _record_default_branch(self.name, self.revision)
         return {name: path / name for name in names}
@@ -865,6 +855,44 @@ def _remove_abandoned_downloads(blobs):
                     path.unlink(missing_ok=True)
         except Timeout:
             pass  # a live download holds it
+
+
+def _fetch(repo_id, revision, names, counted, blobs):
+    """snapshot_download of names into the blobs folder, counted by the tqdm
+    class counted: under Xet one file at a time, as hf_xet fetches each file
+    over many connections of its own, and four files at once can make
+    Hugging Face's storage refuse every request with 429 Too Many Requests;
+    over HTTPS four at a time. A Xet download that fails, which hf_xet raises
+    as a RuntimeError, starts again over HTTPS, which huggingface_hub retries
+    on 429, from the files it finished, and the rest of the process downloads
+    over HTTPS too (HF_HUB_DISABLE_XET)."""
+    from huggingface_hub import constants, snapshot_download
+
+    def download(workers):
+        return _interruptible(
+            snapshot_download,
+            repo_id,
+            revision=revision,
+            allow_patterns=names,
+            max_workers=workers,
+            tqdm_class=counted,
+        )
+
+    if constants.HF_HUB_DISABLE_XET or not importlib.util.find_spec("hf_xet"):
+        return download(4)
+    try:
+        return download(1)
+    except RuntimeError as error:
+        print(
+            f"Xet download from {repo_id} failed ({reason(error)}); "
+            "downloading over HTTPS.",
+            flush=True,
+        )
+    constants.HF_HUB_DISABLE_XET = True
+    _remove_abandoned_downloads(blobs)
+    if counted is not None:
+        counted.received = 0
+    return download(4)
 
 
 def _interruptible(call, *args, **kwargs):

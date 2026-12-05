@@ -26,7 +26,10 @@ the GPU's programs then, which takes a couple of minutes
 ([Warmup and pipelines](internals.md#warmup-and-pipelines)). Splash packages, the prebuilt format of earlier
 releases, are no longer loaded ([Splash packages](models.md#splash-packages)). Public
 repositories need no login; private or gated ones need `HF_TOKEN` or `hf auth login`, and a gated
-one its terms accepted on its Hub page. Ctrl+C
+one its terms accepted on its Hub page. A model's files download one at a time
+over Xet, Hugging Face's storage, which fetches each over many connections; a
+Xet download that fails, as when Hugging Face answers 429 Too Many Requests,
+starts again over HTTPS from the files it finished. Ctrl+C
 stops serving, and a second Ctrl+C stops the engine at once; stop before
 upgrading.
 
