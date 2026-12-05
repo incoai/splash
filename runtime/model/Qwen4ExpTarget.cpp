@@ -528,6 +528,35 @@ void Qwen4ExpTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommit
                                        std::span(buffers.indexTables).first(lanes), buffers.indexLayerBytes});
 }
 
+void Qwen4ExpTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers buffers, uint32_t rows,
+                                  const ops::StepRows &step) const {
+  QwenTarget::addStateFold(graph, buffers, rows, step);
+  // The lane's PLE history and pending keys of every attention layer after
+  // its path's first `rows` rows, from the convolution inputs and raw keys
+  // its verify wrote of its block, as addStateCommit's dispatches write them
+  // where the lane retained exactly those rows.
+  const ops::NgramShape shape = ngramShape(geometry_);
+  const Qwen4Scratch scratch = steps_.verifyScratch(step.rows);
+  ops::NgramEmbedding::addFold(graph, rowsOf<uint16_t>(scratch.pleConvolution, 0, step.rows, shape.width()),
+                               buffers.auxiliaryIn, buffers.foldAuxiliary, buffers.retainedRows, shape,
+                               buffers.laneRows, step.rows, rows);
+  const uint32_t layers = geometry_.kvLayout.attentionLayers;
+  const std::array<uint32_t, 1> anchor{buffers.position};
+  const std::array<metal::MetalBuffer, 1> in{steps_.qsaPending(buffers.auxiliaryIn, 0, layers)},
+      out{steps_.qsaPending(buffers.foldAuxiliary, 0, layers)};
+  ops::BlockIndexer::addFold(graph,
+                             {.keys = scratch.qsaKeys,
+                              .blockKeys = scratch.qsaBlockKeys,
+                              .layers = layers,
+                              .layerRows = scratch.keyLayerRows,
+                              .paths = buffers.retainedRows,
+                              .laneRows = buffers.laneRows,
+                              .anchors = anchor,
+                              .pendingIn = in,
+                              .pendingOut = out},
+                             rows);
+}
+
 void Qwen4ExpTarget::addPleGather(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t count) const {
   if (!weights_.streamedTable) {
     ops::Embedding::add(graph, scratch.pleIndices, weights_.pleTable, scratch.pleRows, count);

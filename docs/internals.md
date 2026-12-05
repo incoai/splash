@@ -3154,7 +3154,15 @@ rows alone, which its commit writes after the retained rows from the inputs
 its verify left on its own tape, and its fold is that dispatch over the
 path's first rows into the state's auxiliary state
 (`ops::ShortConvolution::addFold`), bit for bit what the commit writes where
-the lane retained exactly those rows. Each such state is a rolling
+the lane retained exactly those rows. The Qwen4 architecture's auxiliary
+state, Qwen3.8-Flash-Next's and Qwen4-35B-A3B's alike, is its PLE history and
+its indexer's pending keys, which its commit writes after the retained rows
+from the convolution inputs and raw keys its verify left in the step's
+scratch; its fold is the commit's own dispatches over the path's first rows
+(`ops::NgramEmbedding::addFold`, `ops::BlockIndexer::addFold`), bit for bit
+what the commit writes where the lane retained exactly those rows, and leaves
+the indexer's blocks to the lane's commit; a page ends an indexer block, so a
+state's pending keys are zeros. Each such state is a rolling
 checkpoint of the reply that retires the one before it, which a preempted lane
 resumes from once its KV holds a token past it, and the last, once the request
 ends, is the reply's state: the point a next request whose prompt renders the
@@ -3172,9 +3180,16 @@ distribution lay at KL 3.0e-3 on Qwen3.6-35B-A3B UD-Q4_K_M through its codes
 (6.4e-3 in the running format, 5.8e-5 from a bf16 state) and 1.0e-5 on
 Qwen3.8-27B UD-Q4_K_M (16-core M5 Pro), where a state a prefill captured lies
 within the release logits check's noise floor (1.2e-3) and Inkling-2-Mini's,
-whose decode leaves no recurrence in its state, at 1e-6 to 7e-6.
-model-runtime-oracle's reply_state_cold holds a GDN target's to twice the
-largest of these, 1.3e-2, and every other state to 1.2e-3.
+whose decode leaves no recurrence in its state, at 1e-6 to 7e-6. The Qwen4
+architecture's decode drifts further from its prefill, though its state is the
+lane's bit for bit: Qwen4-35B-A3B's lay at 1.36e-2 on its MLX 4-bit checkpoint
+through its codes (2.85e-2 in the running format, 6.0e-3 from a bf16 state)
+and 8.2e-3 on UD-Q4_K_M (2.6e-3, 1.5e-3), and Qwen3.8-Flash-Next GSQ-RCO Q2_0's
+at 1.6e-3 (1.1e-3, 5.8e-4), on the 16-core M5 Pro, and at 4.3e-3 after a
+103-token reply on a 24 GB M6, its experts streamed. model-runtime-oracle's
+reply_state_cold holds a GDN target's to twice the largest of the other
+families', 1.3e-2, the Qwen4 architecture's to twice the largest measured on
+it, 5.7e-2, and every other state to 1.2e-3.
 
 A reply's state is opportunistic (`StateCache::markReply`): reclaim takes it
 among the units that free for nothing, a checkpoint first in the cache's order,
@@ -3215,10 +3230,7 @@ reservation, so once the lanes end the pool holds those reservations' cached
 cells beside the lanes' cells (`state.idle_cached_cells` 2 beside
 `idle_gdn_cells` 8 after four lanes' 300-token replies at a 22 GB limit, where
 1.6.2 leaves 8 cells), which a claim takes first (step 1 above). A target
-whose state commit alone writes auxiliary state after its retained rows
-(Qwen3.8-Flash-Next's PLE history and its indexer's pending keys) folds none
-and captures none in decode (`Model::capturesInDecode`), and its decode writes
-the rings alone. A target without GDN layers or auxiliary state keeps no
+without GDN layers or auxiliary state keeps no
 state in its cells: they have no bytes, every lane and state shares one empty cell
 that holds no memory, so a lane holds the draft's rings and window and a
 cached state the window alone, and `state.idle_gdn_cells` and

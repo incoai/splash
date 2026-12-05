@@ -204,10 +204,16 @@ void BlockIndexer::addPending(metal::CommandGraph &graph, metal::MetalBuffer key
             {BLOCK_INDEXER_DIMENSION, 1, 1});
 }
 
-void BlockIndexer::addCommit(metal::CommandGraph &graph, const IndexerCommit &commit) {
+namespace {
+
+// The commit of each lane's accepted path (block_indexer_commit), or with
+// foldRows a fold of its first foldRows rows, which writes no index:
+// addCommit's and addFold's dispatch.
+void addPathCommit(metal::CommandGraph &graph, const IndexerCommit &commit, uint32_t foldRows) {
   const auto lanes = static_cast<uint32_t>(commit.anchors.size());
   if (!commit.layers || !commit.layerRows || !lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH ||
-      commit.pendingIn.size() != lanes || commit.pendingOut.size() != lanes || commit.indexTables.size() != lanes)
+      commit.pendingIn.size() != lanes || commit.pendingOut.size() != lanes ||
+      commit.indexTables.size() != (foldRows ? 0 : lanes))
     throw std::invalid_argument("invalid indexer commit");
   const uint64_t keyBytes = uint64_t{commit.layers} * commit.layerRows * kKeyBytes;
   requireBytes(commit.keys, keyBytes, "indexer keys");
@@ -218,11 +224,16 @@ void BlockIndexer::addCommit(metal::CommandGraph &graph, const IndexerCommit &co
     requireBytes(commit.pendingIn[lane], commit.layers * kPendingBytes, "indexer pending keys");
     requireBytes(commit.pendingOut[lane], commit.layers * kPendingBytes, "indexer pending keys");
   }
-  BlockIndexerCommitParams params{
-      .lanes = lanes, .layer_rows = commit.layerRows, .index_layer_bytes = commit.indexLayerBytes, .first_position = {}};
+  BlockIndexerCommitParams params{.lanes = lanes,
+                                  .layer_rows = commit.layerRows,
+                                  .index_layer_bytes = commit.indexLayerBytes,
+                                  .fold_rows = foldRows,
+                                  .first_position = {}};
   std::ranges::copy(commit.anchors, std::begin(params.first_position));
   const auto in = laneBindings(commit.pendingIn), out = laneBindings(commit.pendingOut);
-  const auto tables = laneBindings(commit.indexTables);
+  // A fold binds the keys in place of the index tables, of which it reads
+  // nothing.
+  const auto tables = laneBindings(foldRows ? std::span(&commit.keys, 1) : commit.indexTables);
   static_assert(4 + 3 * SPLASH_MAXIMUM_BATCH_WIDTH <= metal::kInlineBufferBindings,
                 "block indexer commit bindings outgrow the inline binding capacity");
   graph.add("block_indexer_commit",
@@ -231,6 +242,18 @@ void BlockIndexer::addCommit(metal::CommandGraph &graph, const IndexerCommit &co
              out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
              tables[0], tables[1], tables[2], tables[3], tables[4], tables[5], tables[6], tables[7]},
             params, {commit.layers, lanes, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
+}
+
+} // namespace
+
+void BlockIndexer::addCommit(metal::CommandGraph &graph, const IndexerCommit &commit) {
+  addPathCommit(graph, commit, 0);
+}
+
+void BlockIndexer::addFold(metal::CommandGraph &graph, const IndexerCommit &fold, uint32_t pathRows) {
+  // A path is a row mask of a lane's rows, at most 32 of the step's.
+  if (fold.anchors.size() != 1 || !pathRows || pathRows > 32) throw std::invalid_argument("invalid indexer fold");
+  addPathCommit(graph, fold, pathRows);
 }
 
 } // namespace splash::ops

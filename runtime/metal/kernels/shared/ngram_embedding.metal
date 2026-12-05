@@ -180,7 +180,10 @@ kernel void ngram_embedding_history(device const bfloat *input [[buffer(0)]],
 // mask the GPU wrote (acceptance's retained rows, paths[l]) of the lane's
 // rows its entry of the step's layout holds: threadgroup (j, y, lane), from
 // the lane's history before (history_in l) to its history after
-// (history_out l). A lane whose rows run past the step's writes nothing.
+// (history_out l). A fold (p.fold_rows) takes the path's first p.fold_rows
+// rows alone, the history the commit writes where the lane retained exactly
+// those, and a path of fewer leaves its history_out as it was. A lane whose
+// rows run past the step's writes nothing.
 kernel void ngram_embedding_commit(device const bfloat *input [[buffer(0)]],
                                    device const bfloat *history_in0 [[buffer(1)]],
                                    device const bfloat *history_in1 [[buffer(2)]],
@@ -199,11 +202,13 @@ kernel void ngram_embedding_commit(device const bfloat *input [[buffer(0)]],
   if (lane >= min(p.sequences, SPLASH_MAXIMUM_BATCH_WIDTH)) return;
   const SplashLaneRows rows = layout[lane];
   if (ulong(rows.first) + rows.rows > p.rows) return;
-  const uint path = paths[lane];
+  const uint path = paths[lane], retained = popcount(path);
+  const uint taken = p.fold_rows ? p.fold_rows : retained;
+  if (taken > retained) return;
   ngram_history_rows(input + ulong(rows.first) * p.streams * p.hidden,
                      SPLASH_LANE_BINDING(lane, history_in0, history_in1, history_in2, history_in3, history_in4, history_in5, history_in6, history_in7),
                      SPLASH_LANE_BINDING(lane, history_out0, history_out1, history_out2, history_out3, history_out4, history_out5, history_out6, history_out7), p,
-                     popcount(path), path, group.xy, tid);
+                     taken, path, group.xy, tid);
 }
 
 // The table rows of each lane's rows of a verify step (model/Qwen4Steps.cpp
