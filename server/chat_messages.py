@@ -117,28 +117,42 @@ def _call_arguments(arguments):
 
 def normalize_messages(messages, *, vision):
     """`messages` checked and in canonical form, each PDF a file part of its
-    checked data, not yet rendered."""
+    checked data, not yet rendered. The tools a system or developer message
+    carries are a declaration of their own, {"role": "system", "tools":
+    [...]}, ahead of its text, which is left out where it is empty."""
     if not isinstance(messages, list) or not messages:
         raise APIError(400, "messages must be a non-empty array")
     normalized = []
     has_user = False
+    # Whether a message of another role has come, and until then the system
+    # message the others lead with.
+    begun = False
+    leading = None
     for message in messages:
         if not isinstance(message, dict):
             raise APIError(400, "each message must be an object")
         role = message.get("role")
         if role in ("system", "developer"):
             text = _text_content(message.get("content"))
-            if len(normalized) == 1 and normalized[0]["role"] == "system":
+            tools = field_value(message, "tools", [])
+            if not isinstance(tools, list):
+                raise APIError(400, "system message tools must be an array")
+            if tools:
+                normalized.append({"role": "system", "tools": tools})
+            if leading is not None:
                 # Responses instructions and developer items, or an Anthropic
                 # system and a system message, lead as one system message.
-                normalized[0]["content"] = "\n\n".join(
-                    part for part in (normalized[0]["content"], text) if part
+                leading["content"] = "\n\n".join(
+                    part for part in (leading["content"], text) if part
                 )
-            else:
+            elif text or not tools:
                 normalized.append({"role": "system", "content": text})
+                if not begun:
+                    leading = normalized[-1]
             continue
         if role not in ("user", "assistant", "tool"):
             raise APIError(400, f"unsupported message role: {role}")
+        begun, leading = True, None
         has_user |= role == "user"
         content = message.get("content")
         item = {
