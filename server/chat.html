@@ -302,6 +302,9 @@
   let messages = [];
   let attachments = [];
   let controller;
+  // The draft being read ahead ({text, body, controller}) and the pause that sends the next one (readDraft).
+  let readAhead;
+  let readTimer;
   let followResponse = false;
   // Until /v1/models says otherwise; a text-only model takes no images and no PDFs.
   let imagesAccepted = true;
@@ -523,6 +526,29 @@
 
   function requestMessages() {
     return messages.map(({tps, ...message}) => message);
+  }
+
+  // The fields that shape a chat request's prompt, shared by the request and its read-ahead so both render alike.
+  function promptFields(list) {
+    return {messages: list, ...(effort.value ? {reasoning_effort: effort.value} : {})};
+  }
+
+  // Read the draft ahead: its chat request, sent to v1/score without labels, only prefills its prompt into the
+  // prefix cache, so that pressing enter resumes where the read got to rather than prefilling the whole draft
+  // then. One read at a time: a newer draft cancels the older one's. At normal priority, since a draft is mostly
+  // the start of what is sent: a background read that enter preempts loses what it read (on an M3 Ultra with
+  // Qwen3.8-Flash-Next, a 4K-token paste answered in 4.8 s, against 2.0 s at normal priority and 3.8 s cold).
+  function readDraft() {
+    const text = input.value.trim();
+    if (controller || attachments.length || !text) return;
+    const body = JSON.stringify(promptFields([...requestMessages(), {role: 'user', content: text}]));
+    if (readAhead?.body === body) return;
+    readAhead?.controller.abort();
+    const read = {text, body, controller: new AbortController()};
+    readAhead = read;
+    fetch('v1/score', {method: 'POST', headers: {'Content-Type': 'application/json', ...authorization()}, body, signal: read.controller.signal})
+      .catch(() => {})
+      .finally(() => { if (readAhead === read) readAhead = undefined; });
   }
 
   function displayContent(content) {
@@ -942,6 +968,9 @@
   async function complete() {
     if (controller || !canSend()) return;
     const text = input.value.trim();
+    clearTimeout(readTimer);
+    // A read of this very draft keeps going and the request resumes from it; one of an older draft is cancelled.
+    if (readAhead && (readAhead.text !== text || attachments.length)) readAhead.controller.abort();
     const pendingAttachments = attachments;
     const content = pendingAttachments.length ? [
       ...(text ? [{type: 'text', text}] : []),
@@ -967,7 +996,7 @@
       const response = await fetch('v1/chat/completions', {
         method: 'POST',
         headers: {'Content-Type': 'application/json', ...authorization()},
-        body: JSON.stringify({messages: requestMessages(), stream: true, stream_options: {include_usage: true}, ...(effort.value ? {reasoning_effort: effort.value} : {})}),
+        body: JSON.stringify({...promptFields(requestMessages()), stream: true, stream_options: {include_usage: true}}),
         signal: controller.signal
       });
       askForKeyIfUnauthorized(response);
@@ -1035,7 +1064,13 @@
     if (!event.clipboardData.getData('text/plain')) event.preventDefault();
     addFiles(files).catch(console.error);
   });
-  input.addEventListener('input', () => { resize(); updateComposer(); });
+  input.addEventListener('input', () => {
+    resize();
+    updateComposer();
+    // Half a second without typing sends the draft to be read (readDraft).
+    clearTimeout(readTimer);
+    readTimer = setTimeout(readDraft, 500);
+  });
   input.addEventListener('keydown', event => {
     // Safari can end composition before the confirming Enter keydown.
     if (event.isComposing || event.keyCode === 229) return;
