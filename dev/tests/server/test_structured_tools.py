@@ -133,7 +133,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
         # text and further calls.
         for text in (
             ANSWER,
-            " \n" + ANSWER + "\t",
+            ANSWER + "\t",
             CALL,
             CALL + "\n" + OTHER_CALL,
             CALL + "\nDone.",
@@ -149,9 +149,16 @@ class StructuredToolGrammarTest(unittest.TestCase):
             ANSWER + ANSWER,
             ANSWER + CALL,
             "explanation" + CALL,
+            # With no reasoning before it, either starts at its first token.
+            " \n" + ANSWER,
+            "\n" + CALL,
         ):
             with self.subTest(text=text):
                 self.assert_not_complete(text)
+        # After reasoning, whitespace sets either apart from it.
+        for text in (ANSWER, "\n\n" + ANSWER, "\n\n" + CALL):
+            with self.subTest(reasoned=text):
+                self.assert_complete("Think.</think>" + text, thinking=True)
 
     def test_required_and_named_tool_choice_exclude_json(self):
         for choice in (
@@ -166,16 +173,20 @@ class StructuredToolGrammarTest(unittest.TestCase):
         )
 
     def test_required_and_named_calls_follow_the_reasoning_directly(self):
-        # Reasoning stays free; after it only whitespace may precede a call.
+        # Reasoning stays free; after it only whitespace may precede a call,
+        # and with no reasoning nothing may: the call is the first token.
         named = {"type": "function", "function": {"name": "lookup"}}
         for choice in ("required", named):
             for thinking, reasoning in ((False, ""), (True, "Look it up.</think>")):
                 settings = {"choice": choice, "thinking": thinking, "schema": None}
                 with self.subTest(choice=choice, thinking=thinking):
-                    for text in (CALL, "\n\n" + CALL, CALL + "\n"):
+                    for text in (CALL, CALL + "\n"):
                         self.assert_complete(reasoning + text, **settings)
                     for text in ("", "plain answer", "Sure. " + CALL):
                         self.assert_not_complete(reasoning + text, **settings)
+                    self.assertEqual(
+                        self.accepts(reasoning + "\n\n" + CALL, **settings), thinking
+                    )
         # A required choice may call several tools, with text between and
         # after them; a named one calls exactly once.
         for text in (CALL + "\n" + OTHER_CALL, CALL + " Next. " + CALL + " Done."):
@@ -361,20 +372,31 @@ class StructuredToolGrammarTest(unittest.TestCase):
         # A model preferring whitespace to every token the grammar allows next
         # must write one of them within 64 characters; strings keep theirs.
         bound = tool_schema.MAX_WHITESPACE
+        chat_format = replace(QWEN, think_end_id=self.tokenizer.token_to_id("</think>"))
         for spaces, complete in ((bound, True), (bound + 1, False)):
             with self.subTest(spaces=spaces):
                 pad = " " * spaces
-                for text in ("{" + pad + '"answer":42}', pad + ANSWER):
-                    self.assertEqual(self.accepts(text), complete, text)
-                grammar = tool_schema.json_grammar(SCHEMA, False, chat_format=QWEN)
-                matcher = LLMatcher(self.guidance, grammar)
-                tokens = self.tokenizer.encode("{" + pad + '"answer":42}').ids
+                self.assertEqual(self.accepts("{" + pad + '"answer":42}'), complete)
+                # After reasoning, as much sets the answer apart from it.
                 self.assertEqual(
-                    matcher.validate_tokens(tokens) == len(tokens)
-                    and matcher.consume_tokens(tokens)
-                    and matcher.is_accepting(),
+                    self.accepts("Think.</think>" + pad + ANSWER, thinking=True),
                     complete,
                 )
+                for thinking, text in (
+                    (False, "{" + pad + '"answer":42}'),
+                    (True, "Think.</think>" + pad + ANSWER),
+                ):
+                    grammar = tool_schema.json_grammar(
+                        SCHEMA, thinking, chat_format=chat_format
+                    )
+                    matcher = LLMatcher(self.guidance, grammar)
+                    tokens = self.tokenizer.encode(text).ids
+                    self.assertEqual(
+                        matcher.validate_tokens(tokens) == len(tokens)
+                        and matcher.consume_tokens(tokens)
+                        and matcher.is_accepting(),
+                        complete,
+                    )
         self.assert_complete('{"answer":42,"marker":"' + " " * 200 + '"}')
         # A strict tool's JSON value is bounded alike.
         body = {"type": "object", "additionalProperties": True}
@@ -707,6 +729,61 @@ class StructuredToolGrammarTest(unittest.TestCase):
             main,
         )
 
+    def test_a_strict_tool_without_parameters_closes_after_its_name(self):
+        # Its arguments are empty, so no whitespace may run on after the
+        # name: the call closes at once.
+        tools = strict_tools(
+            {
+                "function": {
+                    "name": "ping",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            }
+        )
+        grammar = tool_schema.tool_grammar(
+            policy("required", tools=tools), False, chat_format=QWEN
+        )
+        matcher = LLMatcher(self.guidance, grammar)
+        encode = self.tokenizer.encode
+        self.assertTrue(
+            matcher.consume_tokens(encode("<tool_call>\n<function=ping>\n").ids)
+        )
+        self.assertEqual(matcher.validate_tokens(encode(" ").ids), 0)
+        self.assertTrue(matcher.consume_tokens(encode("</function>\n</tool_call>").ids))
+        self.assertTrue(matcher.is_accepting())
+
+    def test_control_tokens_are_masked_inside_json_strings(self):
+        grammar = tool_schema.json_grammar(SCHEMA, False, chat_format=QWEN)
+        matcher = LLMatcher(self.guidance, grammar)
+        self.assertTrue(
+            matcher.consume_tokens(self.tokenizer.encode('{"answer":42,"marker":"').ids)
+        )
+        for tag in ("<tool_call>", "</tool_call>", "</think>", "<eos>"):
+            with self.subTest(tag=tag):
+                self.assertEqual(
+                    matcher.validate_tokens([self.tokenizer.token_to_id(tag)]), 0
+                )
+        self.assertTrue(matcher.consume_tokens(self.tokenizer.encode('a"}').ids))
+        self.assertTrue(matcher.is_accepting())
+
+    def test_a_required_call_opens_once_and_only_after_the_reasoning(self):
+        close = self.tokenizer.token_to_id("</think>")
+        call_open = self.tokenizer.token_to_id("<tool_call>")
+        grammar = tool_schema.tool_grammar(
+            policy("required"),
+            True,
+            chat_format=replace(QWEN, think_end_id=close),
+        )
+        matcher = LLMatcher(self.guidance, grammar)
+        self.assertTrue(matcher.consume_tokens(self.tokenizer.encode("Call it.").ids))
+        self.assertEqual(matcher.validate_tokens([call_open]), 0)
+        self.assertTrue(
+            matcher.consume_tokens(
+                [close, *self.tokenizer.encode("\n\n").ids, call_open]
+            )
+        )
+        self.assertEqual(matcher.validate_tokens([call_open]), 0)
+
     def test_tool_choice_shapes_the_grammar_policy_not_the_prompt(self):
         tokenizer = FakeTokenizer()
         backend = backend_api.NativeBackend(
@@ -723,8 +800,8 @@ class StructuredToolGrammarTest(unittest.TestCase):
         cases = (
             ({}, False, True, None),
             ({"tool_choice": "none"}, False, True, "TEXT"),
-            ({"tool_choice": "required"}, True, True, f"WS {both} (TEXT {both})* TEXT"),
-            ({"tool_choice": named}, True, False, "WS (call_0) WS"),
+            ({"tool_choice": "required"}, True, True, f"{both} (TEXT {both})* TEXT"),
+            ({"tool_choice": named}, True, False, "(call_0) WS"),
             ({"parallel_tool_calls": False}, False, False, f"TEXT ({both} WS)?"),
         )
         for extra, required, parallel, start in cases:

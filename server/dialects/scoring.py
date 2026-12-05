@@ -41,7 +41,6 @@ import weakref
 from dataclasses import dataclass
 
 from .. import request_fields
-from ..chat_format import THINK_END, THINK_START
 from ..chat_templates import render_chat_template, template_options
 from ..errors import (
     APIError,
@@ -52,7 +51,7 @@ from ..errors import (
     remaining_request_time,
 )
 from ..protocol import MAX_SCORE_TOKENS
-from ..tokenization import tokenizable
+from ..tokenization import tokenizable, unquoted
 
 LETTERS = "ABCDEFGHIJKLMNOP"
 DIRECT_SYSTEM = (
@@ -195,9 +194,10 @@ def encode_prompt(
 ):
     """Render messages with chat_template without thinking, as a request
     with effort none renders, and verify single-token answer slots. A model
-    that opens its reasoning itself (chat_format.think_start_id), which
-    effort none leaves reasoning, gets an empty think block at the prompt's
-    end, after which it answers. The
+    that opens its reasoning itself (chat_format.think_start_ids), which
+    effort none may leave reasoning, gets an empty reasoning block at the
+    prompt's end, and one whose format frames its answer's text the frame's
+    opening (chat_format.text_frames), after which it answers. The
     prompt is the rendered text as every prompt is tokenized, each surrogate
     code point as U+FFFD: the one text its tokens, the slot checks and its
     digest read.
@@ -211,11 +211,16 @@ def encode_prompt(
     `admit` receives the prompt token count before that pass and
     `checkpoint` runs once per slot inside it; either may raise to abandon
     preparation.
+
+    The messages hold what the request sent, so the template renders them
+    quoted and the prompt encodes by its marks (PromptTokenizer): evidence
+    that spells a turn's end stays evidence. The text returned is the one
+    the model reads, without them.
     """
     tokenizer = prompt_tokenizer.tokenizer
     rendered = render_chat_template(
         tokenizer,
-        messages,
+        prompt_tokenizer.quote(messages),
         {
             "chat_template": chat_template,
             "tokenize": False,
@@ -227,11 +232,12 @@ def encode_prompt(
             ),
         },
     )
-    if chat_format.think_start_id is not None:
-        rendered += THINK_START + THINK_END
-    prompt = tokenizable(rendered)
-    head, tail = prompt_tokenizer.split(prompt)
-    tail_ids = list(tokenizer.encode(tail, add_special_tokens=False))
+    if chat_format.think_start_ids:
+        rendered += chat_format.think_open + chat_format.think_close
+    if chat_format.text_frames:
+        rendered += chat_format.text_frames[0]
+    head, tail = prompt_tokenizer.split(tokenizable(rendered))
+    tail_ids = prompt_tokenizer.tokens(tail)
     ids = head + tail_ids
     if not ids:
         raise ScoringUnsupported("the tokenizer produced an empty prompt")
@@ -248,12 +254,11 @@ def encode_prompt(
     admit(len(ids))
     for label, token in zip(labels, slots):
         checkpoint()
-        encoded = tokenizer.encode(tail + label, add_special_tokens=False)
-        if encoded != tail_ids + [token]:
+        if prompt_tokenizer.tokens(tail + label) != tail_ids + [token]:
             raise ScoringUnsupported(
                 f"answer boundary changes tokenization for slot {label!r}"
             )
-    return ids, slots, prompt
+    return ids, slots, unquoted(tokenizable(rendered))
 
 
 def judgment_response(model, row, job, result, prompt_sha256):

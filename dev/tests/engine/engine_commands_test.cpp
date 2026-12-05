@@ -137,7 +137,7 @@ void testImagePromptsRunPrefillGroups() {
     auto value = request(1, std::vector<uint32_t>(8193, 7));
     if (images) {
       value.images = {{4000, 16, 8, 8, 1, 1}};
-      value.imagePixels.assign(value.images.front().pixelBytes(), 1);
+      value.imagePixels.assign(value.images.front().pixelBytes(splash::ops::kImagePatchPixels), 1);
     }
     engine.submit(std::move(value));
     runUntilIdle(engine);
@@ -216,7 +216,7 @@ void testPrefillPassesInterleaveDecodeAndEndAtACancel() {
     if (cancel) {
       tickUntil(engine, now, [&] { return passes() == 3 && !engine.commandInFlight(); },
                 "the long prompt did not run three passes");
-      engine.cancel(2);
+      engine.cancel(2, 0.0);
       require(engine.snapshot().cancelled == 1, "a cancel between passes did not end the request at once");
       const size_t ran = commands.size();
       for (uint32_t step = 0; step < 8; ++step) static_cast<void>(engine.tick(now++));
@@ -243,8 +243,8 @@ void testPrefillPassesInterleaveDecodeAndEndAtACancel() {
       require(!command.pass || (commands[index - 1].kind == WorkKind::Decode && commands[index - 1].requestId == 1),
               "the decoding lane did not step between two passes");
     }
-    engine.cancel(1);
-    if (!cancel) engine.cancel(2);
+    engine.cancel(1, 0.0);
+    if (!cancel) engine.cancel(2, 0.0);
     runUntilIdle(engine);
   }
 }
@@ -330,7 +330,7 @@ void testShortPromptsShareACommandInPasses() {
       passing.tickUntil([&] { return passing.prefills() == 2 && passing.engine.commandInFlight() == inFlight; },
                         "the short prompts did not run two passes");
       for (uint64_t id = 1; id <= cancelled; ++id)
-        passing.engine.cancel(id);
+        passing.engine.cancel(id, 0.0);
       require(passing.engine.snapshot().cancelled == (cancelled == 3 && !inFlight ? 3u : 0u),
               cancelled == 3 && !inFlight ? "a command whose lanes were all cancelled went on"
                                           : "a lane cancelled during its command's passes left the command");
@@ -392,7 +392,7 @@ void testLanesCancelledBetweenPassesHoldNoArrivalBack() {
   passing.tickUntil([&] { return passing.prefills() == first.passes / 2 && !passing.engine.commandInFlight(); },
                     "the Background prompts did not run half their passes");
   for (uint64_t id = 2; id <= 3; ++id)
-    passing.engine.cancel(id);
+    passing.engine.cancel(id, 0.0);
   passing.submit(4, 100, RequestPriority::Foreground);
   const size_t arrived = passing.commands.size();
   passing.tickUntil([&] { return passing.events.usage.contains(4); }, "the Foreground request did not end");
@@ -405,10 +405,11 @@ void testLanesCancelledBetweenPassesHoldNoArrivalBack() {
           "the requests did not end as two completed and two cancelled");
 }
 
-// A lane suspended between its command's passes abandons the command: the other
-// lanes rerun from a first pass, the suspended one once it resumes. A lane
-// cancelled there instead gives the arrival its lane: the command is given up,
-// which ends it, and no lane is suspended.
+// A lane suspended between its command's passes abandons the command: the
+// arrival's prompt runs next, and the command's lanes then run again from a
+// first pass, the suspended one, resumed, among them. A lane cancelled there
+// instead gives the arrival its lane: the command is given up, which ends
+// it, and no lane is suspended.
 void testALaneSuspendedBetweenPassesAbandonsItsCommand() {
   for (const bool cancelled : {false, true}) {
     PassingEngine passing;
@@ -429,7 +430,7 @@ void testALaneSuspendedBetweenPassesAbandonsItsCommand() {
         },
         "the Background prompts did not run a pass of their command");
     if (cancelled) {
-      passing.engine.cancel(4);
+      passing.engine.cancel(4, 0.0);
       require(passing.engine.snapshot().cancelled == 0, "a lane cancelled between its command's passes left it");
     }
     passing.submit(5, 100, RequestPriority::Foreground);
@@ -438,17 +439,21 @@ void testALaneSuspendedBetweenPassesAbandonsItsCommand() {
     for (const PassingEngine::Command &command : passing.commands)
       if (command.kind == WorkKind::Prefill)
         prefills.push_back(command);
-    // The lanes that run again, and those once the suspended one resumes.
-    const std::vector<uint64_t> again{1, 2, 3};
+    // The lanes that run again: the command's, the suspended one resumed.
     const std::vector<uint64_t> resumed = cancelled ? std::vector<uint64_t>{1, 2, 3} : std::vector<uint64_t>{1, 2, 3, 4};
+    // The first prefill after the arrival's passes.
+    const auto rerun = std::find_if(prefills.begin() + 1, prefills.end(),
+                                    [&](const PassingEngine::Command &command) { return !lanes(command, {5}); });
     require(passing.engine.snapshot().prioritySuspensions == !cancelled &&
                 passing.engine.snapshot().cancelled == cancelled && prefills.size() > 2 &&
-                prefills[1].lanes == again && prefills[1].pass == 0 &&
+                lanes(prefills[1], {5}) && prefills[1].pass == 0 && rerun != prefills.end() &&
+                rerun->lanes == resumed && rerun->pass == 0 &&
                 std::ranges::count_if(prefills, [&](const PassingEngine::Command &command) {
                   return lanes(command, resumed) && command.pass;
                 }) == 5 &&
                 passing.events.completedCount == 5 && passing.events.failedCount == 0,
-            "a command whose lane was suspended between its passes ran on, or its lanes did not run again");
+            "a command whose lane was suspended between its passes ran on, the arrival did not run next, or its "
+            "lanes did not run again");
   }
 }
 
@@ -488,12 +493,48 @@ void testAStopBetweenPassesFinishesAsStop() {
   passing.engine.stop(1);
   passing.tickUntil([&] { return passing.events.reasons.contains(1); }, "the stopped lane did not end");
   for (uint64_t id = 2; id <= 4; ++id)
-    passing.engine.cancel(id);
+    passing.engine.cancel(id, 0.0);
   passing.tickUntil([&] { return idle(passing.engine); }, "the requests did not end");
   const EngineSnapshot counts = passing.engine.snapshot();
   require(passing.events.reasons.at(1) == EngineFinishReason::Stop && passing.events.outputs.at(1).size() == emitted &&
               counts.completed == 2 && counts.cancelled == 3 && counts.failed == 0,
           "a stop between a replay's passes did not finish as Stop with nothing more emitted");
+}
+
+// A start that takes a lower resident's lane starts in the tick that takes it:
+// the command after the one in flight at its arrival is its prompt's, not one
+// more of the lanes that remain.
+void testAStartThatTakesALaneRunsTheNextCommand() {
+  PassingEngine passing;
+  for (uint64_t id = 1; id <= 4; ++id) {
+    EngineRequest lane = request(id, std::vector<uint32_t>(300, static_cast<uint32_t>(id)));
+    lane.priority = RequestPriority::Background;
+    lane.maxNewTokens = 100'000;
+    lane.deadlineMilliseconds = 1e9;
+    passing.engine.submit(std::move(lane));
+  }
+  passing.tickUntil(
+      [&] {
+        return passing.engine.commandInFlight() &&
+               std::ranges::all_of(std::array<uint64_t, 4>{1, 2, 3, 4},
+                                   [&](uint64_t id) { return !passing.events.outputs[id].empty(); });
+      },
+      "the Background lanes did not decode");
+  // The command in flight is the last recorded.
+  const size_t arrived = passing.commands.size();
+  passing.submit(5, 100, RequestPriority::Foreground);
+  passing.tickUntil([&] { return passing.commands.size() > arrived; }, "no command followed the one in flight");
+  const PassingEngine::Command &next = passing.commands[arrived];
+  require(passing.engine.snapshot().prioritySuspensions == 1 && next.kind == WorkKind::Prefill &&
+              next.lanes == std::vector<uint64_t>{5},
+          "the command after a Foreground arrival under four Background lanes was not its prompt's");
+  passing.tickUntil([&] { return passing.events.usage.contains(5); }, "the Foreground request did not end");
+  for (uint64_t id = 1; id <= 4; ++id)
+    passing.engine.cancel(id, 0.0);
+  passing.tickUntil([&] { return idle(passing.engine); }, "the requests did not end");
+  const EngineSnapshot counts = passing.engine.snapshot();
+  require(counts.completed == 1 && counts.cancelled == 4 && passing.events.failedCount == 0,
+          "the requests did not end as one completed and four cancelled");
 }
 
 // A higher-priority prompt refused its KV takes the memory of the Background
@@ -642,7 +683,7 @@ void testTheLaneThatYieldsIsChosenAfterTheLadder() {
     passing.submit(id, 300, RequestPriority::Background);
   passing.tickUntil([&] { return passing.prefills() == 1 && !passing.engine.commandInFlight(); },
                     "the Background prompts did not run a pass");
-  passing.engine.cancel(2);
+  passing.engine.cancel(2, 0.0);
   passing.storage.growthBlocked = true;
   passing.submit(3, 3000, RequestPriority::Foreground);
   passing.tickUntil([&] { return passing.engine.snapshot().resourceSuspensions == 1; },
@@ -686,19 +727,20 @@ void testALaneThatEndedBetweenPassesIsNotSuspended() {
       require(pass->lanes == std::vector<uint64_t>{2, 3} && pass->passes > 1,
               "the prompts did not share a command in passes");
       if (cancelled) {
-        passing.engine.cancel(ending);
+        passing.engine.cancel(ending, 0.0);
       } else {
         passing.now = 5000;
         static_cast<void>(passing.engine.tick(passing.now++));
       }
       const EngineSnapshot before = passing.engine.snapshot();
-      require(before.cancelled + before.failed == 0, "a lane that ended between its command's passes left it");
+      require(before.cancelled + before.timedOut + before.failed == 0,
+              "a lane that ended between its command's passes left it");
       passing.storage.growthBlocked = true;
       const size_t ended = passing.commands.size();
       passing.tickUntil(
           [&] {
             const EngineSnapshot counts = passing.engine.snapshot();
-            return counts.cancelled + counts.failed == 1 || counts.resourceSuspensions;
+            return counts.cancelled + counts.timedOut == 1 || counts.resourceSuspensions;
           },
           "the lane that ended did not end");
       passing.storage.growthBlocked = false;
@@ -715,7 +757,8 @@ void testALaneThatEndedBetweenPassesIsNotSuspended() {
       const auto rerun = lanes({ending == 3 ? uint64_t{2} : uint64_t{3}});
       const EngineSnapshot counts = passing.engine.snapshot();
       require(counts.resourceSuspensions == 0 && counts.prioritySuspensions == 0 &&
-                  counts.cancelled == cancelled && counts.failed == !cancelled && counts.completed == 2 &&
+                  counts.cancelled == cancelled && counts.timedOut == !cancelled && counts.failed == 0 &&
+                  counts.completed == 2 &&
                   lanes({2, 3}) == passing.commands.end() && rerun != passing.commands.end() && rerun->pass == 0,
               "a lane that ended between its command's passes was suspended, or the command not given up");
     }
@@ -757,7 +800,7 @@ void testADeadlineEndsALaneOfACommandInPasses() {
     require(passing.events.failedCount == 1 && (!wakeup || *wakeup >= passing.now),
             "a lane whose deadline passed during its command's passes did not end there");
     if (when == When::BetweenPasses)
-      passing.engine.cancel(1);
+      passing.engine.cancel(1, 0.0);
     passing.tickUntil([&] { return idle(passing.engine); }, "the requests did not end");
     require(expiringPasses() == 1 + (when == When::InAPass) && passing.events.failedCount == 1,
             "a lane whose deadline passed during its command's passes was run again");
@@ -797,7 +840,7 @@ void testRecoveryAdmitsBetweenPasses() {
   passing.tickUntil([&] { return replay().second != passing.commands.end(); }, "the suspended request did not replay");
   const auto [first, replayed] = replay();
   require(std::count_if(first, replayed, normal) == 6, "a lower priority's replay ran between a command's passes");
-  passing.engine.cancel(1);
+  passing.engine.cancel(1, 0.0);
   passing.tickUntil([&] { return idle(passing.engine); }, "engine did not reach idle");
   require(passing.events.failedCount == 0, "a request failed");
 }
@@ -836,7 +879,7 @@ void testAResidentLaneHoldingSpilledBlocksRunsPrefillGroups() {
               spill.events.starts.back() == 8 * KvCache::pageTokens &&
               spill.model.prefillChunks.at(2) == 1,
           "a Resident request holding spilled blocks ran its prompt a chunk a command");
-  spill.engine.cancel(1);
+  spill.engine.cancel(1, 0.0);
   spill.runUntilIdle();
 }
 
@@ -881,13 +924,13 @@ void testASpilledReadsRefusalFollowsTheRuleForLanesThatEnded() {
     spill.engine.submit(Spilling::prompt(2, 2, 9, 1));
     spill.engine.submit(Spilling::prompt(3, 3, 9, 1));
     spill.runUntil([&] { return sharing(spill, prefills); }, "the two prompts did not share a command in passes");
-    spill.engine.cancel(3);
+    spill.engine.cancel(3, 0.0);
     require(spill.engine.snapshot().cancelled == 0, "the cancelled lane left its command");
     spill.model.refusedSpilledReads = {1};
     spill.runUntil([&] { return spill.engine.snapshot().cancelled == 1; }, "the cancelled lane did not end");
     spill.model.refusedSpilledReads.clear();
     require(spill.engine.snapshot().resourceSuspensions == 0, "a lane yielded beside one that gave its command up");
-    spill.engine.cancel(1);
+    spill.engine.cancel(1, 0.0);
     spill.runUntilIdle();
     require(spill.events.completedCount == 3 && spill.events.failedCount == 0, "the requests did not end");
   }
@@ -904,7 +947,7 @@ void testASpilledReadsRefusalFollowsTheRuleForLanesThatEnded() {
       spill.engine.submit(std::move(background));
     }
     spill.runUntil([&] { return sharing(spill, prefills); }, "the Background prompts did not share a command in passes");
-    spill.engine.cancel(3);
+    spill.engine.cancel(3, 0.0);
     spill.model.refusedStaging = {4};
     std::vector<uint32_t> prompt = earlier;
     prompt.insert(prompt.end(), 300, 9);
@@ -989,7 +1032,7 @@ void testAnEndedLaneLeavesAStartResident() {
                  "the prompts did not run a pass of their command");
   require(spill.engine.snapshot().spill.spill == 0 && prefills.back() == std::pair{2UL, 0U},
           "the prompts did not share a command");
-  spill.engine.cancel(1);
+  spill.engine.cancel(1, 0.0);
   spill.engine.submit(Spilling::prompt(3, 3, 6, 1));
   spill.runUntilIdle();
   require(spill.engine.snapshot().spill.spill == 0 && spill.events.failedCount == 0 &&
@@ -1182,14 +1225,17 @@ uint32_t rowsLeft(const engine::Engine &engine, uint64_t id) {
 // admits it, in ordinary admission and in recovery: with every lane resident,
 // a Foreground prompt that would neither lead nor end in the next command
 // suspends no lane until the Foreground prompt ahead of it ends; one that
-// leads suspends a lane, and the suspended Normal lanes stay so meanwhile.
+// leads suspends a lane and starts with it, beside the rows the first had
+// left as it arrived, and the suspended Normal lanes stay so meanwhile.
 void testAPreemptingStartWaitsUntilItLeads() {
   constexpr uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
   // The Normal decoders resident, the second prompt's tokens, whether it is
-  // submitted once the first ran a command, and the lanes suspended before
-  // the first's last command.
-  for (const auto &[normals, second, afterCommand, suspended] :
-       {std::tuple{3u, 3 * chunk + 400, false, 0u}, {4u, 3 * chunk + 400, false, 1u}, {4u, 2 * chunk + 4, true, 2u}}) {
+  // submitted once the first ran a command, the lanes suspended before the
+  // first's last command, and whether the second leads as it arrives.
+  for (const auto &[normals, second, afterCommand, suspended, leads] :
+       {std::tuple{3u, 3 * chunk + 400, false, 0u, false},
+        {4u, 3 * chunk + 400, false, 1u, false},
+        {4u, 2 * chunk + 4, true, 2u, true}}) {
     test::TestKvStorage storage(1024, 4096, 4);
     KvPool pool(storage, 0);
     engine::Cache cache(pool, nullptr, nullptr);
@@ -1216,6 +1262,7 @@ void testAPreemptingStartWaitsUntilItLeads() {
     if (afterCommand)
       tickUntil(engine, now, [&] { return rowsLeft(engine, 5) == 2 * chunk + 100; },
                 "the first Foreground prompt did not run a command");
+    const uint32_t firstLeft = rowsLeft(engine, 5);
     submit(6, second, RequestPriority::Foreground, 1);
     std::string early;
     tickUntil(
@@ -1224,7 +1271,7 @@ void testAPreemptingStartWaitsUntilItLeads() {
           const EngineSnapshot counts = engine.snapshot();
           const bool started = std::ranges::count(events.startIds, 6u) != 0;
           if (early.empty() &&
-              ((rowsLeft(engine, 5) > chunk && (started || counts.prioritySuspensions > suspended)) ||
+              ((rowsLeft(engine, 5) > chunk && ((started && !leads) || counts.prioritySuspensions > suspended)) ||
                (!started && counts.resourceResumptions)))
             early = std::to_string(counts.prioritySuspensions) + " lanes suspended, " +
                     std::to_string(counts.resourceResumptions) + " resumed, the second " +
@@ -1234,6 +1281,9 @@ void testAPreemptingStartWaitsUntilItLeads() {
         "the second Foreground prompt did not start");
     require(early.empty(), "before the first Foreground prompt's last command, of " + std::to_string(second) +
                                " tokens beside " + std::to_string(normals) + " Normal lanes: " + early);
+    require(!leads || (rowsLeft(engine, 5) == firstLeft && engine.snapshot().prioritySuspensions == suspended),
+            "a second Foreground prompt that leads did not start with the lane it took: the first had " +
+                std::to_string(rowsLeft(engine, 5)) + " of its " + std::to_string(firstLeft) + " rows left");
   }
 }
 
@@ -1320,6 +1370,7 @@ std::span<const test::TestCase> commandsTests() {
       {"testLanesCancelledBetweenPassesHoldNoArrivalBack", testLanesCancelledBetweenPassesHoldNoArrivalBack},
       {"testALaneSuspendedBetweenPassesAbandonsItsCommand", testALaneSuspendedBetweenPassesAbandonsItsCommand},
       {"testAStopBetweenPassesFinishesAsStop", testAStopBetweenPassesFinishesAsStop},
+      {"testAStartThatTakesALaneRunsTheNextCommand", testAStartThatTakesALaneRunsTheNextCommand},
       {"testAHigherPriorityTakesWhatACommandBetweenPassesHolds",
        testAHigherPriorityTakesWhatACommandBetweenPassesHolds},
       {"testAHigherPriorityStartBesideACommandBetweenPassesIsAStart",

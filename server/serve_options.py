@@ -15,20 +15,31 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
-from . import images, origins
+from . import images, origins, request_fields, unix_socket
 from .chat_format import REASONING_EFFORTS
 from .http_security import validate_api_key
-from .protocol import MAX_THINKING_END_TOKENS
+from .protocol import MAX_THINKING_END_TOKENS, SAMPLING_FIELDS
 
 # The most context --max-context takes: the most any family serves
-# (QwenTargetDimensions::maximumContextTokens(), as the engine's families
-# command reports it), YaRN's window of the Qwen targets. The engine refuses
-# more than the model's own.
-MAX_YARN_CONTEXT_TOKENS = 1010000
+# (QwenTargetDimensions::maximumContextTokens(), its native window or YaRN's,
+# as the engine's families command reports it; dev/tests/install/
+# test_families.py holds the two equal), at most the runtime's KV ceiling
+# (SPLASH_MAXIMUM_CONTEXT_TOKENS). The engine refuses more than the model's own.
+MAX_CONTEXT_TOKENS = 1048576
 # The suffixes of a --max-context: K, 1024 tokens, and M, a million.
 _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
+# The spacing --cache-history-spacing takes, in tokens: sparse history's by
+# default (Cache::kSparseHistoryTokens), and from its floor
+# (Cache::kSparseHistoryFloorTokens), as the engine reads it.
+DEFAULT_CACHE_HISTORY_SPACING = 8192
+MIN_CACHE_HISTORY_SPACING = 4096
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 DEFAULT_QUEUE_SIZE = 32
+# The requests the engine decodes at once unless --max-concurrent-requests
+# says otherwise (ExecutionLimits::defaultLanes), and the most it can
+# (SPLASH_MAXIMUM_BATCH_WIDTH).
+DEFAULT_CONCURRENT_REQUESTS = 4
+MAX_CONCURRENT_REQUESTS = 8
 # The port both commands serve on unless --port names another, or for the
 # launcher SPLASH_PORT does.
 DEFAULT_PORT = 8000
@@ -91,24 +102,42 @@ def parse_model_id(value):
 
 def parse_max_context(value):
     """'auto' (None), or a token count with an optional _CONTEXT_UNITS suffix,
-    up to MAX_YARN_CONTEXT_TOKENS: the engine serves one past the native
-    window with YaRN."""
+    up to MAX_CONTEXT_TOKENS, the most any family serves: its native window,
+    or one past it that YaRN stretches it to."""
     normalized = value.strip().upper()
     if normalized == "AUTO":
         return None
-    number, multiplier = normalized, 1
-    if normalized[-1:] in _CONTEXT_UNITS:
-        number, multiplier = normalized[:-1], _CONTEXT_UNITS[normalized[-1]]
-    try:
-        tokens = int(number) * multiplier
-    except ValueError:
-        tokens = 0
-    if not 1 <= tokens <= MAX_YARN_CONTEXT_TOKENS:
+    tokens = _token_count(normalized)
+    if not 1 <= tokens <= MAX_CONTEXT_TOKENS:
         raise argparse.ArgumentTypeError(
-            "must be 'auto' or a token count up to 1010000, such as 100K or 1M "
-            "(K = 1024 tokens, M = 1000000 tokens)"
+            f"must be 'auto' or a token count up to {MAX_CONTEXT_TOKENS}, "
+            "such as 100K or 1M (K = 1024 tokens, M = 1000000 tokens)"
         )
     return tokens
+
+
+def parse_cache_history_spacing(value):
+    """A token count with an optional _CONTEXT_UNITS suffix, from
+    MIN_CACHE_HISTORY_SPACING up to MAX_CONTEXT_TOKENS."""
+    tokens = _token_count(value.strip().upper())
+    if not MIN_CACHE_HISTORY_SPACING <= tokens <= MAX_CONTEXT_TOKENS:
+        raise argparse.ArgumentTypeError(
+            f"must be a token count from 4K up to {MAX_CONTEXT_TOKENS}, "
+            "such as 8K or 16K (K = 1024 tokens)"
+        )
+    return tokens
+
+
+def _token_count(text):
+    """An uppercase token count with an optional _CONTEXT_UNITS suffix; 0 for
+    text that is none."""
+    number, multiplier = text, 1
+    if text[-1:] in _CONTEXT_UNITS:
+        number, multiplier = text[:-1], _CONTEXT_UNITS[text[-1]]
+    try:
+        return int(number) * multiplier
+    except ValueError:
+        return 0
 
 
 def parse_max_memory(value):
@@ -197,6 +226,12 @@ def parse_cache_dir(value):
     return Path(value).expanduser().absolute()
 
 
+def parse_chat_template_file(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must name a Jinja chat template file")
+    return Path(value).expanduser().absolute()
+
+
 def parse_request_size(value):
     try:
         size = parse_max_memory(value)
@@ -231,6 +266,33 @@ def parse_request_timeout(value):
     return seconds
 
 
+# What a stop lets the requests the engine runs finish in by default, and at
+# most. Five seconds give a stream 400 to 500 more tokens at four lanes'
+# 80-100 tokens a second (Qwen3.6-35B-A3B on a 48 GB M5 Pro), about 1,000
+# alone, which ends most chat replies in flight, and keep a model switch in
+# the app short. The most and the engine's own stop after it, up to 15 s
+# (runtime/Supervision.hpp kStop), fit the 30 s after which the app kills
+# the process group of the server it stops (app Server.killAfter); only the
+# server's wait for an engine that outlives its SIGKILL, up to 15 s more,
+# would run past them, 45 s in all.
+DEFAULT_SHUTDOWN_TIMEOUT = 5.0
+MAX_SHUTDOWN_TIMEOUT = 15.0
+
+
+def parse_shutdown_timeout(value):
+    """--shutdown-timeout in seconds: 0 (or off) ends running requests at
+    once, as before drains existed."""
+    if value.strip().lower() in ("0", "off"):
+        return 0.0
+    seconds = _duration_seconds(value)
+    if seconds is None or seconds > MAX_SHUTDOWN_TIMEOUT:
+        raise argparse.ArgumentTypeError(
+            f"must be off, 0 or a duration of at most {MAX_SHUTDOWN_TIMEOUT:g} "
+            "seconds such as 5 or 10s"
+        )
+    return seconds
+
+
 def parse_idle_release(value):
     """--idle-release in seconds, math.inf for off."""
     if value.strip().lower() == "off":
@@ -257,6 +319,18 @@ def parse_queue_size(value):
             "must be a positive number of requests such as 32"
         )
     return size
+
+
+def parse_concurrent_requests(value):
+    try:
+        requests = int(value)
+    except ValueError:
+        requests = 0
+    if not 1 <= requests <= MAX_CONCURRENT_REQUESTS:
+        raise argparse.ArgumentTypeError(
+            f"must be a number of requests from 1 to {MAX_CONCURRENT_REQUESTS}"
+        )
+    return requests
 
 
 def parse_decode_share(value):
@@ -294,6 +368,16 @@ def parse_served_model_name(value):
     return value
 
 
+def parse_host(value):
+    """An address to bind, which the bind checks, or unix:PATH with the path
+    of a UNIX socket."""
+    if unix_socket.path(value) == "":
+        raise argparse.ArgumentTypeError(
+            "unix: needs the socket's path, such as unix:/tmp/splash.sock"
+        )
+    return value
+
+
 def parse_allowed_origin(value):
     """An --allowed-origin value as the server compares Origin headers with it."""
     try:
@@ -326,6 +410,27 @@ def parse_reasoning_effort(value):
     return value
 
 
+def parse_sampling_default(value):
+    """A --sampling-default NAME=VALUE as (name, number), a number a request
+    may set (request_fields.sampling_refusal): `splash serve` refuses one
+    before it downloads anything. The app's sampling fields (Sampling.parse)
+    take the same names, forms and ranges."""
+    name, separator, number = value.partition("=")
+    if not separator or name not in SAMPLING_FIELDS:
+        raise argparse.ArgumentTypeError(
+            f"must be NAME=VALUE, NAME one of {', '.join(SAMPLING_FIELDS)}"
+        )
+    try:
+        parsed = int(number) if name == "top_k" else float(number)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{name} must be {'an integer' if name == 'top_k' else 'a number'}"
+        ) from None
+    if (refusal := request_fields.sampling_refusal(name, parsed)) is not None:
+        raise argparse.ArgumentTypeError(refusal)
+    return name, parsed
+
+
 def parse_thinking_token_budget(value):
     try:
         tokens = int(value)
@@ -354,7 +459,7 @@ class EngineArgument:
     """How the server passes an option on to the engine's serve-native. The
     server leaves out an optional one at the option's default, which must
     equal the engine's own (native_arguments_test.cpp pins the KV and state
-    formats, verify rows, image patches and activations)."""
+    formats, verify rows, image patches, activations and weights)."""
 
     # The engine's flag, or the slot of its positional argument after
     # MODEL_DIRECTORY. An optional positional comes after every required
@@ -398,8 +503,9 @@ class ServeOption:
     # What a model's family must have for the option to act on it, one of
     # the facts install/families.py reports: a fact of its layout, as the
     # engine gives it (experts, recurrent_state, ple_table, sparse_kv,
-    # dense_ffn), or of its release (vision, reasoning_switch). None: every
-    # model.
+    # dense_ffn), or of its release (vision; reasoning_switch, its chat
+    # format's effort reaching the model, and prompt_switches_reasoning, the
+    # effort turning its reasoning on and off). None: every model.
     needs: str | None = None
 
     @property
@@ -417,11 +523,12 @@ SERVE_OPTIONS = (
         "--host",
         "network",
         dict(
+            type=parse_host,
             default="127.0.0.1",
             metavar="ADDRESS",
             help="HTTP bind address (default: 127.0.0.1; 0.0.0.0 for all IPv4 "
-            "interfaces); clients use an IP address, localhost or a name given "
-            "with --allowed-host",
+            "interfaces; unix:PATH for a UNIX socket); clients use an IP "
+            "address, localhost or a name given with --allowed-host",
         ),
     ),
     ServeOption(
@@ -472,8 +579,9 @@ SERVE_OPTIONS = (
             type=parse_max_memory,
             default=None,
             metavar="SIZE",
-            help="Metal memory budget, e.g. 28G; it can only lower the automatic "
-            "budget (default: auto)",
+            help="Metal memory budget in place of the automatic one, e.g. 28G, up "
+            "to the GPU's recommended working set less a margin (default: auto, "
+            "which also leaves a tenth of the Mac's memory unwired)",
         ),
         engine=EngineArgument(1, text=_auto_text, required=True),
     ),
@@ -485,7 +593,8 @@ SERVE_OPTIONS = (
             default=None,
             metavar="TOKENS",
             help="context token limit, e.g. 100K or 1M (K = 1024 tokens, M = "
-            "1000000 tokens), up to the model's limit, at most 1010000; past its "
+            "1000000 tokens), up to the model's limit, at most "
+            f"{MAX_CONTEXT_TOKENS}; past its "
             "native window a model with YaRN turns it on, which is static and "
             "changes answers at every length, so pass more than the native "
             "window only when a request needs it (default: auto, the native "
@@ -500,9 +609,11 @@ SERVE_OPTIONS = (
             type=parse_ple_memory,
             default=None,
             metavar="SIZE",
-            help="RAM row cache of the PLE n-gram table of a Qwen3.8-Flash-Next "
-            "GGUF, e.g. 2G, which streams the rest from the SSD; off loads the "
-            "whole table, tens of GB (default: auto, a cache of at most the "
+            help="RAM row cache of the PLE n-gram table of a model that has one "
+            "(Qwen3.8-Flash-Next, Qwen4-35B-A3B), e.g. 2G, which streams the "
+            "rest from the SSD; off loads the whole table, 28.8 GB of "
+            "Flash-Next's IQ4_NL GGUF, 11.5 GB of Qwen4-35B-A3B's "
+            "(default: auto, a cache of at most the "
             "rows of a 128K-token prompt, less where memory is short)",
         ),
         engine=EngineArgument("--ple-memory"),
@@ -534,12 +645,27 @@ SERVE_OPTIONS = (
             type=parse_sparse_kv_memory,
             default=None,
             metavar="SIZE",
-            help="RAM cache of the KV blocks a block-sparse model such as "
-            "Qwen3.8-Flash-Next reads of requests whose KV is on the SSD, e.g. "
+            help="RAM cache of the KV blocks a block-sparse model (Qwen3.8-"
+            "Flash-Next, Qwen4-35B-A3B) reads of requests whose KV is on the SSD, e.g. "
             "1200M; never below its floor (default: auto, its floor)",
         ),
         engine=EngineArgument("--sparse-kv-memory"),
         needs="sparse_kv",
+    ),
+    ServeOption(
+        "--weights",
+        "memory",
+        dict(
+            choices=("original", "auto"),
+            default="original",
+            help="how a model's weights load (default: original): original loads "
+            "every weight as the model's files store it; auto loads the BF16 "
+            "and F16 projections, experts and output head in the form the "
+            "engine picks, Q8_0 at about half their memory and of the bytes "
+            "a token reads, as Splash 1.7.3 loaded a checkpoint's; experts "
+            "MXFP8 holds exactly load as MXFP8 under either",
+        ),
+        engine=EngineArgument("--weights"),
     ),
     ServeOption(
         "--kv-format",
@@ -557,10 +683,25 @@ SERVE_OPTIONS = (
         dict(
             choices=("fp32", "bf16"),
             default="fp32",
-            help="recurrent state storage (default: fp32); bf16 halves each "
-            "state, so memory and the SSD cache hold about twice as many",
+            help="recurrent state storage of running requests (default: fp32); "
+            "bf16 halves each one's state, and cached states store int8 codes "
+            "in either format unless --cached-states exact",
         ),
         engine=EngineArgument("--state-format"),
+        needs="recurrent_state",
+    ),
+    ServeOption(
+        "--cached-states",
+        "memory",
+        dict(
+            choices=("int8", "exact"),
+            default="int8",
+            help="recurrent state storage of cached states (default: int8): int8 "
+            "codes take about a quarter of an fp32 state, and a restored state "
+            "can differ at near ties; exact keeps --state-format's, so a "
+            "restore is exact",
+        ),
+        engine=EngineArgument("--cached-states"),
         needs="recurrent_state",
     ),
     ServeOption(
@@ -599,11 +740,25 @@ SERVE_OPTIONS = (
             type=parse_max_cache_disk_writes,
             default=0,
             metavar="SIZE",
-            help="the most the SSD cache writes a day, e.g. 200G; the state a "
-            "conversation resumes from and KV pages pass it (default: 0, no "
+            help="the most the SSD cache writes a day, e.g. 200G; once it is "
+            "spent the cache keeps to memory until it refills (default: 0, no "
             "limit)",
         ),
         engine=EngineArgument("--max-cache-disk-writes"),
+    ),
+    ServeOption(
+        "--cache-history-spacing",
+        "cache",
+        dict(
+            type=parse_cache_history_spacing,
+            default=DEFAULT_CACHE_HISTORY_SPACING,
+            metavar="TOKENS",
+            help="how far apart the SSD cache writes the points of a "
+            "conversation's earlier turns once it goes on, from 4K: a turn "
+            "regenerated or edited there recomputes from the nearest one, so a "
+            "smaller spacing recomputes less and writes more (default: 8K)",
+        ),
+        engine=EngineArgument("--cache-history-spacing"),
     ),
     ServeOption(
         "--persistent-cache",
@@ -651,6 +806,38 @@ SERVE_OPTIONS = (
         ),
     ),
     ServeOption(
+        "--sampling-default",
+        "api",
+        dict(
+            action="append",
+            default=[],
+            type=parse_sampling_default,
+            metavar="NAME=VALUE",
+            help="the value of a sampling parameter for requests that set "
+            "none (repeatable): "
+            + ", ".join(SAMPLING_FIELDS)
+            + " (default: the served family's published sampling for "
+            "temperature, top_p and top_k, else the value that leaves the "
+            "logits unchanged)",
+        ),
+        text=lambda item: f"{item[0]}={item[1]}",
+    ),
+    ServeOption(
+        "--reasoning-effort",
+        "api",
+        dict(
+            type=parse_reasoning_effort,
+            metavar="EFFORT",
+            help="effort of every Chat, Responses and Messages request, whatever "
+            "the request asks: "
+            + ", ".join(REASONING_EFFORTS[:-1])
+            + f" or {REASONING_EFFORTS[-1]}; none turns thinking off (default: "
+            "SPLASH_REASONING_EFFORT, else each request's own)",
+        ),
+        environment="SPLASH_REASONING_EFFORT",
+        needs="reasoning_switch",
+    ),
+    ServeOption(
         "--default-reasoning-effort",
         "api",
         dict(
@@ -675,7 +862,7 @@ SERVE_OPTIONS = (
             "SPLASH_THINKING_TOKEN_BUDGET, else no cap)",
         ),
         environment="SPLASH_THINKING_TOKEN_BUDGET",
-        needs="reasoning_switch",
+        needs="prompt_switches_reasoning",
     ),
     ServeOption(
         "--thinking-end-text",
@@ -689,7 +876,18 @@ SERVE_OPTIONS = (
             "after a reasoning)",
         ),
         environment="SPLASH_THINKING_END_TEXT",
-        needs="reasoning_switch",
+        needs="prompt_switches_reasoning",
+    ),
+    ServeOption(
+        "--chat-template-file",
+        "api",
+        dict(
+            type=parse_chat_template_file,
+            default=None,
+            metavar="FILE",
+            help="a Jinja chat template to render every request with, in place "
+            "of the model's own; read once at startup (default: the model's)",
+        ),
     ),
     ServeOption(
         "--max-request-size",
@@ -710,8 +908,11 @@ SERVE_OPTIONS = (
             default=images.MAX_PIXELS,
             metavar="PIXELS",
             help=f"maximum resized pixels per image, {images.MIN_PIXELS}–"
-            f"{images.MAX_PIXELS} (default: {images.MAX_PIXELS}); bounds the "
-            "vision scratch one image needs",
+            f"{images.MAX_PIXELS} (default: {images.MAX_PIXELS}); for "
+            "Inkling-2-Mini, PIXELS / 256 is the most 20-pixel patches an "
+            "image keeps its size within "
+            f"({images.max_patches(images.MAX_PIXELS):,} at the default); "
+            "bounds the vision scratch one image needs",
         ),
         engine=EngineArgument(
             "--max-image-patches", text=lambda pixels: str(images.max_patches(pixels))
@@ -730,6 +931,20 @@ SERVE_OPTIONS = (
         ),
     ),
     ServeOption(
+        "--shutdown-timeout",
+        "requests",
+        dict(
+            type=parse_shutdown_timeout,
+            default=DEFAULT_SHUTDOWN_TIMEOUT,
+            metavar="DURATION",
+            help="on a stop (SIGTERM or Ctrl+C), the time requests already "
+            "running get to finish while new and waiting ones get 503; a second "
+            "signal stops at once: seconds, or with an s suffix, at most "
+            f"{MAX_SHUTDOWN_TIMEOUT:g}; 0 or off ends them at once (default: "
+            f"{DEFAULT_SHUTDOWN_TIMEOUT:g})",
+        ),
+    ),
+    ServeOption(
         "--queue-size",
         "requests",
         dict(
@@ -739,6 +954,23 @@ SERVE_OPTIONS = (
             help="requests admitted at once, running or waiting; more get 503 "
             f"(default: {DEFAULT_QUEUE_SIZE})",
         ),
+    ),
+    ServeOption(
+        "--max-concurrent-requests",
+        "requests",
+        dict(
+            type=parse_concurrent_requests,
+            default=DEFAULT_CONCURRENT_REQUESTS,
+            metavar="REQUESTS",
+            help="requests the engine runs at once, 1 to "
+            f"{MAX_CONCURRENT_REQUESTS}; more let more clients be answered "
+            "together, each a little slower, and take memory for their "
+            "states and arenas: where that streams more of the weights or "
+            "leaves less context than four would, the start logs both, and "
+            "/status reports four's context (default: "
+            f"{DEFAULT_CONCURRENT_REQUESTS})",
+        ),
+        engine=EngineArgument("--max-concurrent-requests"),
     ),
     ServeOption(
         "--decode-share",
@@ -765,17 +997,30 @@ SERVE_OPTIONS = (
         needs="dense_ffn",
     ),
     ServeOption(
+        "--recalibrate-ane",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="calibrate the Neural Engine's share of long prompts again at "
+            "this start instead of taking the one this Mac kept",
+        ),
+        engine=EngineArgument("--ane-calibration", text=_spelled("again")),
+        needs="dense_ffn",
+    ),
+    ServeOption(
         "--activations",
         "requests",
         dict(
             choices=("auto", "bf16"),
-            default="auto",
             help="auto rounds activations to 8 bits where the GPU multiplies "
             "them twice as fast (M5 and later) and leaves the others bf16: "
             "long prompts through MLX 4- and 5-bit weights (about a quarter "
-            "less time to the first token), rotated PQ2_0 decode and attention "
-            "over the INT8 KV cache; bf16 keeps every activation bf16, for "
-            "evaluations and bf16 parity (default: auto)",
+            "less time to the first token) and Q8_0 ones, rotated PQ2_0 decode "
+            "and attention over the INT8 KV cache; bf16 keeps every activation "
+            "bf16, for evaluations and bf16 parity (default: the model's: bf16 "
+            "for Inkling-2, whose prompts gain little from auto, and auto for "
+            "every other model)",
         ),
         engine=EngineArgument("--activations"),
     ),
@@ -785,14 +1030,16 @@ SERVE_OPTIONS = (
         dict(
             choices=("auto", "all"),
             default="auto",
-            help="rows of each draft block decode verifies: all verifies every "
-            "row, so a MoE model's greedy and seeded outputs repeat as a dense "
-            "model's do (default: auto, where a verify budget learned from "
-            "earlier cycles chooses a MoE model's rows, which is faster but "
-            "lets those outputs differ from run to run)",
+            help="rows each decode cycle verifies: all verifies every row of "
+            "a draft's block a lane, so greedy and seeded outputs repeat "
+            "(default: auto, where each cycle takes the step of the most "
+            "expected accepted tokens per cost, by the costs the Mac measured "
+            "at a start and the cost of a long history and the acceptance "
+            "learned from earlier cycles, or, on a model whose experts "
+            "stream, the rows worth their time by its cycles' cost line, "
+            "which is faster but lets those outputs differ from run to run)",
         ),
         engine=EngineArgument("--verify-rows"),
-        needs="experts",
     ),
     ServeOption(
         "--allow-idle-sleep",
@@ -840,8 +1087,25 @@ def check_serve_arguments(parser, args):
         parser.error(
             "--max-cache-disk-writes needs the SSD cache --max-cache-disk 0 turns off"
         )
+    if (
+        args.cache_history_spacing != DEFAULT_CACHE_HISTORY_SPACING
+        and args.max_cache_disk == 0
+    ):
+        parser.error(
+            "--cache-history-spacing needs the SSD cache --max-cache-disk 0 turns off"
+        )
     if args.cache_dir is not None and not args.persistent_cache:
         parser.error("--cache-dir needs --persistent-cache")
+    if args.recalibrate_ane and args.disable_ane:
+        parser.error(
+            "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
+        )
+    if args.reasoning_effort is not None and args.default_reasoning_effort is not None:
+        parser.error(
+            "--default-reasoning-effort (SPLASH_DEFAULT_REASONING_EFFORT) sets "
+            "the effort of requests that set none, and --reasoning-effort "
+            "(SPLASH_REASONING_EFFORT) leaves none: it sets every request's"
+        )
 
 
 def serve_argv(args):
