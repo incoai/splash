@@ -109,9 +109,9 @@ its engine, keeps its snapshots pinned in its own name
 and pruning the cache respect. The assembly replaced goes, at this publish or,
 if a server holds it, at the next publish or `remove` once the server stops,
 with those pins and the files of its Hub snapshots no remaining assembly links,
-as for `remove`; a publish leaves whole a snapshot another tool has downloaded
-into, one holding a file no assembly links beyond the JSON metadata the
-installer reads.
+as for `remove`, except that, whichever of these takes it, it leaves whole a
+snapshot another tool has downloaded into, one holding a file no assembly links
+beyond the JSON metadata the installer reads.
 
 `remove` takes an installation away under the installation lock, refusing one
 a server holds; the model named alone takes every selection of it, Text only's
