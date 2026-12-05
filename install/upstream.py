@@ -869,10 +869,7 @@ def remove(selection):
             link.unlink()
             for path, _ in assembly.pins(record) if record else ():
                 with models.freeing():
-                    ref = hub.pinned(path, link)
-                    ref.unlink(missing_ok=True)
-                    with suppress(OSError):
-                        ref.parent.rmdir()
+                    hub.unpin(hub.pinned(path, link))
         return assembly.collect_garbage(root)
 
 
@@ -1302,22 +1299,27 @@ def publish(models_root, link, record, files, *, keep_tower=False):
         record["files"] = {name: records[path] for name, path in sorted(files.items())}
         # A new installation requires its pins before it is published; its
         # older pins are retired once it is, in the repositories the
-        # assembly it replaces linked too.
+        # assembly it replaces linked too. A server that holds that assembly
+        # keeps it (assembly.collect_garbage) and opens its files again to
+        # relaunch its engine: its snapshots are pinned in its own name until
+        # it goes.
         pins = [
             hub.pin(snapshot, repo_id, link)
             for snapshot, repo_id in assembly.pins(record)
         ]
-        replaced = [
-            hub.pinned(snapshot, link)
-            for snapshot, _ in (assembly.pins(previous) if previous else ())
-        ]
+        replaced = assembly.pins(previous) if previous else []
+        if replaced and assembly.is_held(link.resolve()):
+            for snapshot, repo_id in replaced:
+                hub.pin(snapshot, repo_id, link.resolve())
         published = assembly.build(models_root, record, files)
         models.link_selection(link, published)
         # Published: what follows only frees space; its failures are
         # warnings. The assembly replaced goes once no server holds it, with
         # the files of its snapshots the new one does not link, where nothing
         # says another tool shares them.
-        hub.retire_other_pins(pins, replaced)
+        hub.retire_other_pins(
+            pins, [hub.pinned(snapshot, link) for snapshot, _ in replaced]
+        )
         assembly.collect_garbage(models_root, updating=True)
     return published
 

@@ -424,28 +424,33 @@ def is_held(assembly: Path) -> bool:
 def collect_garbage(models_root: Path, *, updating=False) -> int:
     """Remove what no installation uses, and return the bytes this frees in
     the Hub cache: assemblies that no selection links and no server holds,
-    with the files of their Hub snapshots no remaining assembly links
-    (hub.release); metadata entries the remaining assemblies do not link;
-    and staging an interrupted installation left. Each is a directory
-    (_directories): anything else there, such as the .DS_Store Finder
-    leaves, is not an installation's. A remaining assembly whose record
-    cannot be read links files no one can tell, so then no Hub cache file
-    goes. Call it under the installation lock, where all of these are
-    written. An update (updating) leaves a snapshot another tool may share
-    whole (hub.release). It only frees space: a failure is a warning
-    (models.freeing), and the rest goes on."""
+    with the pins in their own name (upstream.publish) and the files of
+    their Hub snapshots no remaining assembly links (hub.release); metadata
+    entries the remaining assemblies do not link; and staging an
+    interrupted installation left. Each is a directory (_directories):
+    anything else there, such as the .DS_Store Finder leaves, is not an
+    installation's. A remaining assembly whose record cannot be read links
+    files no one can tell, so then no Hub cache file goes. Call it under the
+    installation lock, where all of these are written. An update (updating)
+    leaves a snapshot another tool may share whole (hub.release). It only
+    frees space: a failure is a warning (models.freeing), and the rest goes
+    on."""
     resolved, derived = models_root / ".resolved", models_root / ".metadata"
     links = models.selection_links(models_root)
     linked = {link.resolve() for link in links}
-    # The records of the assemblies removed; the files the others link, and
+    # The records of the assemblies removed; the others, whose pins in their
+    # own name are this root's as its links' are; the files these link, and
     # whether their records name them all; the metadata entries they link.
-    gone, kept, known, used = [], set(), True, set()
+    gone, remaining, kept, known, used = [], [], set(), True, set()
     for assembly in _directories(resolved.glob("*")):
         if assembly not in linked and not is_held(assembly):
             gone += [record] if (record := recorded(assembly)) else []
             with models.freeing():
+                for snapshot, _ in pins(record) if record else ():
+                    hub.unpin(hub.pinned(snapshot, assembly))
                 shutil.rmtree(assembly)
             continue
+        remaining.append(assembly)
         # A damaged record protects no metadata: its assembly is rebuilt.
         try:
             files = models.read_json(assembly / "model.json").get("files")
@@ -471,7 +476,7 @@ def collect_garbage(models_root: Path, *, updating=False) -> int:
             shutil.rmtree(stage)
     if not known:
         return 0
-    owners = {hub.pin_owner(link) for link in links}
+    owners = {hub.pin_owner(path) for path in (*links, *remaining)}
     entries = [path for record in gone for path in _hub_entries(record)]
     # A failure to tell the files kept apart frees none of them.
     with models.freeing():
