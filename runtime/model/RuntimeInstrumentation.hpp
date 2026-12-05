@@ -61,6 +61,17 @@ public:
   // the step as its selector laid them out (ops::DraftSelector::
   // addVerifyRows), until the next command that selects.
   [[nodiscard]] static uint32_t lastVerifyRows(const Runtime &runtime, uint32_t lane);
+  // Shared scratch of a completed, unconstrained decode, until the next
+  // command. `width` is the dispatch width, not its projection storage width:
+  // edge tables follow ALL lanes' shard partials in one packed allocation.
+  // Position zero has only predecessor row zero; its other rows are unwritten.
+  struct DraftSelection final {
+    std::span<const uint32_t> candidates, proposed, targetTokens;
+    std::span<const float> unary, edges, confidence;
+    uint32_t accepted = 0, retained = 0, verifyRows = 0;
+  };
+  [[nodiscard]] static DraftSelection lastDraftSelection(const Runtime &runtime,
+                                                        uint32_t lane, uint32_t width);
   // The path of the rows batch lane `lane` of the last decode step retained,
   // a bit a row of its rows from its first (metal/abi/VerifyTree.h): a chain
   // of r rows is its first r bits; until the next command that selects.
