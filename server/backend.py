@@ -1297,8 +1297,12 @@ class NativeBackend:
         tokens begin its output under the same lock that parks it
         (_park_locked): a run is parked before its tokens, which are then
         dropped, or answered after them, never re-run once its client may
-        have them. O(1) per event: a flag compare, a dict lookup and a type
-        check under the lock already taken."""
+        have them. Its start and its prompt's progress are published under
+        that lock too: a failed run's start published after its re-run's
+        would put the failed run's cache in the request's usage. O(1) per
+        event under the lock already taken: a flag compare, a dict lookup,
+        type checks and a start's or a progress's publication, which never
+        blocks."""
         with self.lock:
             if (
                 state.detached
