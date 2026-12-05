@@ -207,7 +207,7 @@ _install-environment:
 # digest. The stamp is written whole and only after pip check passes, so an
 # interrupted or conflicting install is retried.
 install-requirements = \
-	hash=$$(shasum -a 256 "$(2)" | awk '{print $$1}'); \
+	hash=$$($(SHA256) "$(2)" | awk '{print $$1}'); \
 	if test "$$(cat "$(3)" 2>/dev/null)" != "$$hash"; then \
 		rm -f "$(3)"; \
 		"$(PYTHON)" -m pip install $(1) -r "$(2)"; \
@@ -258,20 +258,26 @@ ENGINE_DEPFLAGS := -MMD -MP
 # Configuration belongs to each successful output, not to a shared timestamp:
 # macOS make can treat a new stamp and an old binary in the same second as equal.
 BUILD_CONFIG_TOOL := dev/tools/build_config.py
+# sha256 of an output's recorded configuration: shasum is the macOS spelling,
+# sha256sum the Linux one.
+SHA256 = shasum -a 256
+ifeq ($(SYSTEM_NAME),Linux)
+SHA256 = sha256sum
+endif
 # Production outputs record only the production rules and their own tools'
 # flags: a test rule in dev/native.mk or a C++ flag does not rebuild the
 # kernels, nor a Metal flag the engine objects.
-BUILD_RULES_DIGEST := $(shell shasum -a 256 Makefile $(BUILD_CONFIG_TOOL) \
-	| shasum -a 256 | cut -c1-16)
+BUILD_RULES_DIGEST := $(shell $(SHA256) Makefile $(BUILD_CONFIG_TOOL) \
+	| $(SHA256) | cut -c1-16)
 shell-quote = '$(subst ','"'"',$(1))'
 CONFIG_DIGEST := $(shell printf '%s\0' $(BUILD_RULES_DIGEST) \
 	$(call shell-quote,$(CXX)) $(call shell-quote,$(ENGINE_CXXFLAGS)) \
 	$(call shell-quote,$(ENGINE_OBJCXXFLAGS)) $(call shell-quote,$(ENGINE_DEPFLAGS)) \
 	$(call shell-quote,$(ENGINE_LINKFLAGS)) $(call shell-quote,$(AR)) \
-	| shasum -a 256 | cut -c1-16)
+	| $(SHA256) | cut -c1-16)
 METAL_CONFIG_DIGEST := $(shell printf '%s\0' $(BUILD_RULES_DIGEST) \
 	$(call shell-quote,$(METAL)) $(call shell-quote,$(PROD_METALFLAGS)) \
-	$(call shell-quote,$(METALLIB)) | shasum -a 256 | cut -c1-16)
+	$(call shell-quote,$(METALLIB)) | $(SHA256) | cut -c1-16)
 RUN_CONFIGURED = $(BUILD_ID_PYTHON) $(BUILD_CONFIG_TOOL) record \
 	--output $(call shell-quote,$@) --config $(BUILD_CONFIG) --
 BUILD_INPUTS = $(filter-out force-build-config,$^)
@@ -487,7 +493,7 @@ $(ENGINE_LIBRARY): $(ENGINE_OBJECTS)
 # glslc is installed; the check names the module it dispatches.
 ifeq ($(SYSTEM_NAME),Linux)
 ifneq ($(shell command -v glslc 2>/dev/null),)
-SMOKE_SPV := $(ENGINE_BUILD)/smoke.spv $(ENGINE_BUILD)/dense_linear.spv
+SMOKE_SPV := $(ENGINE_BUILD)/smoke.spv $(ENGINE_BUILD)/dense_linear.spv $(ENGINE_BUILD)/rms_norm.spv $(ENGINE_BUILD)/dense_linear_tiled.spv
 $(ENGINE_BUILD)/%.spv: runtime/metal/kernels/%.comp
 	@mkdir -p $(dir $@)
 	glslc -o $@ $<
@@ -526,9 +532,9 @@ force-build-config:
 # input names with the affected Metal outputs: header changes recompile AIRs,
 # while source-set changes only relink the production metallib.
 KERNEL_HEADER_NAMES_DIGEST := $(shell printf '%s\0' $(sort $(KERNEL_HEADERS)) \
-	| shasum -a 256 | cut -c1-16)
+	| $(SHA256) | cut -c1-16)
 KERNEL_SOURCE_NAMES_DIGEST := $(shell printf '%s\0' $(sort $(PRODUCTION_KERNEL_SOURCES)) \
-	| shasum -a 256 | cut -c1-16)
+	| $(SHA256) | cut -c1-16)
 PRODUCTION_AIR_CONFIG := $(METAL_CONFIG_DIGEST)-$(KERNEL_HEADER_NAMES_DIGEST)
 PRODUCTION_LIB_CONFIG := $(PRODUCTION_AIR_CONFIG)-$(KERNEL_SOURCE_NAMES_DIGEST)
 TEST_KERNEL_CONFIG := $(TEST_CONFIG_DIGEST)-$(KERNEL_HEADER_NAMES_DIGEST)

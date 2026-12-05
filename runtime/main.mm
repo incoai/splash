@@ -205,7 +205,8 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " families");
 #if !defined(__APPLE__)
   writeStderrLine("       " + command + " vulkan-check SPIRV_MODULE");
-  writeStderrLine("       " + command + " vulkan-matmul SPIRV_MODULE [ROWS K OUTPUTS]");
+  writeStderrLine("       " + command + " vulkan-matmul SPIRV_MODULE [ROWS K OUTPUTS] [tiled]");
+  writeStderrLine("       " + command + " vulkan-rms SPIRV_MODULE [ROWS WIDTH]");
 #endif
 }
 
@@ -561,8 +562,10 @@ uint32_t bf16Pair(float lo, float hi) {
 // (kernels/dense_linear.comp) of output[r][n] = sum_k in[r][k] w[n][k] +
 // bias[n] against the host's fp32 reference.
 int checkVulkanMatmul(int argc, char **argv) {
-  if (argc < 3 || argc > 6)
-    throw engine::UsageError("vulkan-matmul takes the SPIR-V module and optional ROWS K OUTPUTS");
+  if (argc < 3 || argc > 7)
+    throw engine::UsageError(
+        "vulkan-matmul takes the SPIR-V module and optional ROWS K OUTPUTS [tiled]");
+  const bool tiled = argc > 6 && std::string_view(argv[6]) == "tiled";
   const uint32_t rows = argc > 3 ? std::stoul(argv[3]) : 64;
   const uint32_t inputSize = argc > 4 ? std::stoul(argv[4]) : 512;
   const uint32_t outputSize = argc > 5 ? std::stoul(argv[5]) : 256;
@@ -617,8 +620,13 @@ int checkVulkanMatmul(int argc, char **argv) {
                       {.index = 3, .buffer = out}};
   dispatch.bytes = {{.index = 4, .data = params, .sizeBytes = sizeof(params)}};
   const uint32_t items = rows * outputSize;
-  dispatch.threadgroups = {(items + 255) / 256, 1, 1};
-  dispatch.threadsPerThreadgroup = {256, 1, 1};
+  // The flat kernel's 256-wide 1-D grid over every output element, or the
+  // tiled kernel's 16x16 workgroups (dense_linear_tiled.comp).
+  dispatch.threadgroups = tiled ? metal::DispatchSize{(rows + 15) / 16,
+                                                    (outputSize + 15) / 16, 1}
+                                : metal::DispatchSize{(items + 255) / 256, 1, 1};
+  dispatch.threadsPerThreadgroup = tiled ? metal::DispatchSize{16, 16, 1}
+                                         : metal::DispatchSize{256, 1, 1};
   const metal::CommandTiming timing = backend.submit(dispatch);
   const auto *values = static_cast<const float *>(out.contents());
   double worst = 0;
@@ -628,6 +636,78 @@ int checkVulkanMatmul(int argc, char **argv) {
     throw metal::MetalBackendError("vulkan-matmul worst error " + std::to_string(worst));
   std::printf("vulkan-matmul: %ux%ux%u verified (%.2f GFLOP/s, %.3f ms on %s)\n", rows, inputSize,
               outputSize, 2.0 * rows * outputSize * inputSize / timing.wallSeconds / 1e9,
+              timing.wallSeconds * 1000.0, backend.capabilities().deviceName.c_str());
+  return 0;
+}
+
+// The RMS norm's Linux check (kernels/rms_norm.comp, normalization.metal's
+// norm_rms): rows of `width` bf16 values against the host's fp32 reference.
+int checkVulkanRms(int argc, char **argv) {
+  if (argc < 3 || argc > 5)
+    throw engine::UsageError("vulkan-rms takes the SPIR-V module and optional ROWS WIDTH");
+  const uint32_t rows = argc > 3 ? std::stoul(argv[3]) : 32;
+  const uint32_t width = argc > 4 ? std::stoul(argv[4]) : 5120;
+  if (!rows || !width) throw engine::UsageError("vulkan-rms takes nonzero sizes");
+  const auto value = [](uint32_t i) { return float(int(i * 7) % 65 - 32) / 32.0f; };
+  const auto half = [](float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    return (b + 0x8000u) >> 16;
+  };
+  const auto pack = [&](uint32_t count, uint32_t salt) {
+    std::vector<uint32_t> words((count + 1) / 2);
+    for (uint32_t i = 0; i < count; ++i)
+      words[i / 2] |= half(value(i + salt)) << ((i & 1) * 16);
+    return words;
+  };
+  const std::vector<uint32_t> input = pack(rows * width, 0);
+  const std::vector<uint32_t> weights = pack(width, 977);
+  const auto halfOf = [](uint32_t word, uint32_t element) {
+    const uint32_t bits = (word >> ((element & 1) * 16) & 0xffffu) << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+  };
+  std::vector<float> reference(rows * width);
+  for (uint32_t r = 0; r < rows; ++r) {
+    double squares = 0;
+    for (uint32_t c = 0; c < width; ++c) {
+      const float v = halfOf(input[(r * width + c) / 2], c);
+      squares += double(v) * v;
+    }
+    const float inverse = float(1.0 / std::sqrt(squares / width + 1e-6));
+    for (uint32_t c = 0; c < width; ++c)
+      reference[r * width + c] = halfOf(input[(r * width + c) / 2], c) * inverse *
+                                 halfOf(weights[c / 2], c);
+  }
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 30.0);
+  const auto buffer = [&](const std::vector<uint32_t> &data) {
+    metal::MetalBuffer b = backend.allocateBuffer(
+        data.size() * sizeof(uint32_t), metal::BufferStorage::Shared, "vulkan-rms");
+    std::memcpy(b.contents(), data.data(), data.size() * sizeof(uint32_t));
+    return b;
+  };
+  metal::MetalBuffer in = buffer(input), w = buffer(weights);
+  metal::MetalBuffer out = backend.allocateBuffer(
+      input.size() * sizeof(uint32_t), metal::BufferStorage::Shared, "vulkan-rms");
+  metal::ComputeDispatch dispatch;
+  dispatch.pipelineName = "main";
+  dispatch.buffers = {{.index = 0, .buffer = in},
+                      {.index = 1, .buffer = w},
+                      {.index = 2, .buffer = out}};
+  dispatch.bytes = {{.index = 3, .data = &width, .sizeBytes = sizeof(width)}};
+  dispatch.threadgroups = {rows, 1, 1};
+  dispatch.threadsPerThreadgroup = {256, 1, 1};
+  const metal::CommandTiming timing = backend.submit(dispatch);
+  const auto *words = static_cast<const uint32_t *>(out.contents());
+  double worst = 0;
+  for (uint32_t i = 0; i < rows * width; ++i)
+    worst = std::max(worst, double(std::fabs(halfOf(words[i / 2], i) - reference[i])));
+  // A bf16 output rounds to ~2^-8 relative; the reference holds the same
+  // inputs' fp32 math.
+  if (worst > 0.02)
+    throw metal::MetalBackendError("vulkan-rms worst error " + std::to_string(worst));
+  std::printf("vulkan-rms: %ux%u verified (%.3f ms on %s)\n", rows, width,
               timing.wallSeconds * 1000.0, backend.capabilities().deviceName.c_str());
   return 0;
 }
@@ -679,6 +759,8 @@ int main(int argc, char **argv) {
         return splash::checkVulkan(argc, argv);
       if (command == "vulkan-matmul")
         return splash::checkVulkanMatmul(argc, argv);
+      if (command == "vulkan-rms")
+        return splash::checkVulkanRms(argc, argv);
 #endif
       if (command == "serve-native")
         return splash::serveNative(argc, argv);
