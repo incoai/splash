@@ -157,12 +157,14 @@ class ReasoningTests(HarnessTestCase):
                         chat_body(reasoning_effort=effort), deadline=FOREVER
                     )
                     self.assertTrue(job.thinking)
+                    # The startup probe met each rejection: a request renders
+                    # the alias at once.
                     self.assertEqual(
                         [
                             kwargs["reasoning_effort"]
                             for _, kwargs in tokenizer.templates
                         ],
-                        [effort, aliases[effort]] if effort in aliases else [effort],
+                        [aliases.get(effort, effort)],
                     )
 
     def test_reasoning_template_errors_do_not_silently_drop_effort(self):
