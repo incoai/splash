@@ -2642,16 +2642,28 @@ void requireCacheHitMatchesCold(model::Runtime &executor, std::span<const uint32
 // 16-core M5 Pro (11-23): Qwen3.6-35B-A3B UD-Q4_K_M, an fp32 state through
 // its codes 3.0e-3 (the 8-lane runtime's too), in the running format
 // (--cached-states exact) 6.4e-3, a bf16 state through its codes 5.8e-5;
-// Qwen3.8-27B UD-Q4_K_M through its codes 1.0e-5.
+// Qwen3.8-27B UD-Q4_K_M through its codes 1.0e-5. The Qwen4 architecture's
+// decode drifts further from its prefill: its state is the lane's bit for bit
+// (requireDecodeCaptureMatchesTheLane checks its fold), and the next turn's
+// KL, the same in repeated runs, is that of its decode against its prefill.
+// kQwen4Bound is twice the largest KL measured on the architecture, on a
+// 16-core M5 Pro (12-05): Qwen4-35B-A3B MLX 4-bit, an fp32 state through its
+// codes 1.36e-2 (the 8-lane runtime's and the 32K spill run's too), in the
+// running format 2.85e-2, a bf16 state through its codes 6.0e-3; UD-Q4_K_M
+// 8.2e-3, 2.6e-3 and 1.5e-3; Qwen3.8-Flash-Next GSQ-RCO Q2_0 1.6e-3, 1.1e-3
+// and 5.8e-4; and Q8_0 on an M3 Ultra, Qwen3.8-Flash-Next 1.08e-2 and
+// Qwen4-35B-A3B 8.3e-3. Every other target keeps its bound.
 void requireReplyStateMatchesCold(model::Runtime &executor, const model::QwenStateStorage &states,
-                                  std::span<const uint32_t> chat, uint32_t vocabulary) {
+                                  std::span<const uint32_t> chat, const model::ModelDescriptor &descriptor) {
   if (!executor.capturesInDecode()) {
     std::cout << "reply_state_cold=SKIP (the target folds no state in decode)\n";
     return;
   }
   constexpr uint32_t kPrompt = 200, kReply = 100, kNextTurn = 9;
-  constexpr double kBound = 1.2e-3, kDecodedRecurrenceBound = 1.3e-2;
-  const double bound = states.layout().target.layers ? kDecodedRecurrenceBound : kBound;
+  constexpr double kBound = 1.2e-3, kDecodedRecurrenceBound = 1.3e-2, kQwen4Bound = 5.7e-2;
+  const bool qwen4 = std::holds_alternative<model::Qwen4ExpLayout>(descriptor.target);
+  const double bound = !states.layout().target.layers ? kBound : qwen4 ? kQwen4Bound : kDecodedRecurrenceBound;
+  const uint32_t vocabulary = descriptor.capabilities.vocabularySize;
   const std::vector<uint32_t> prompt = repeatedChat(chat, kPrompt);
   // A cycle verifies up to a block past the tokens it holds, and the output
   // limit leaves each cycle a block.
@@ -7648,7 +7660,7 @@ int main(int argc, char **argv) {
     requireCaptureInsideItsPathMatchesExactRows(executor, states, samplingSeedTokens);
     requireCacheHitMatchesCold(executor, samplingSeedTokens, model.descriptor.capabilities.vocabularySize,
                                exactCachedStates);
-    requireReplyStateMatchesCold(executor, states, samplingSeedTokens, model.descriptor.capabilities.vocabularySize);
+    requireReplyStateMatchesCold(executor, states, samplingSeedTokens, model.descriptor);
     requirePrefillGroupMatchesItsChunks(executor, pages, states, samplingSeedTokens,
                                         model.descriptor.hasVision());
     requirePrefillPassesMatchWhole(executor, pages, states, samplingSeedTokens, model.descriptor.hasVision());
