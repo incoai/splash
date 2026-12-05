@@ -322,11 +322,14 @@ constant constexpr uint kScoreThreads = BLOCK_INDEXER_SCORE_THREADS;
 // 16-byte chunks of a head's (or a key's) row.
 constant constexpr uint kScoreChunks = kDimension * sizeof(bfloat) / sizeof(uint4);
 
-// The scratch of a score tile.
+// The scratch of a score tile: `products` aliases `k` once the MPP dot product
+// finishes reading `k`, keeping the tile at 16 KiB (2 threadgroups/core).
 struct IndexerScoreTile {
   alignas(16) bfloat q[kScoreRows * kHeads * kDimension];
-  alignas(16) bfloat k[kScoreBlocks * kDimension];
-  float products[kScoreRows * kHeads * kScoreBlocks];
+  union {
+    alignas(16) bfloat k[kScoreBlocks * kDimension];
+    alignas(16) float products[kScoreRows * kHeads * kScoreBlocks];
+  };
 };
 
 // The tile's query heads: `rows` rows from `queries` (the first's heads),
@@ -354,6 +357,7 @@ inline void indexer_tile_products(threadgroup IndexerScoreTile &tile) {
   matmul2d<descriptor, execution_simdgroups<kScoreThreads / 32>> product;
   auto dots = product.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
   product.run(q0, k0, dots);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   dots.store(pt.template slice<N, M>(0, 0));
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
