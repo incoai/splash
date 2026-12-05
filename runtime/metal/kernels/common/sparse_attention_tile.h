@@ -240,7 +240,7 @@ inline void splash_sparse_softmax_lane(
 // probabilities and values before PV; and PV's reads before the next step's
 // entries and stage.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
-          typename CacheElement, bool Located = false>
+          typename CacheElement, bool Located = false, uint SlotRows = RowsPerTile>
 inline void splash_sparse_attention_tile(
     device bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint first_position, uint active_rows,
@@ -250,6 +250,8 @@ inline void splash_sparse_attention_tile(
     threadgroup SplashSparseScratch<CacheElement, RowsPerTile * QueryHeadsPerKVHead, HeadDim> &scratch,
     SplashAttentionTree tree, device const uint *attended, uint thread_index) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
+  constexpr uint SlotWidth = SlotRows * QueryHeadsPerKVHead;
+  static_assert(RowsPerTile <= SlotRows, "computed rows fit their partial slot");
   constexpr ushort N = SplashSparseStep<CacheElement>::Tokens;
   constexpr uint Blocks = SplashSparseStep<CacheElement>::Blocks;
   constexpr ushort D = HeadDim;
@@ -371,11 +373,11 @@ inline void splash_sparse_attention_tile(
     pv.run(p0, stage0, running);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  auto target = tensor(partials + slot * M * D, dextents<int, 2>{D, M},
+  auto target = tensor(partials + slot * SlotWidth * D, dextents<int, 2>{D, M},
                        array<int, 2>{1, D});
   running.store(target.slice<D, M>(0, 0));
   if (thread_index < M) {
-    statistics[(slot * M + thread_index) * 2] = scratch.row_max[thread_index];
-    statistics[(slot * M + thread_index) * 2 + 1] = scratch.row_sum[thread_index];
+    statistics[(slot * SlotWidth + thread_index) * 2] = scratch.row_max[thread_index];
+    statistics[(slot * SlotWidth + thread_index) * 2 + 1] = scratch.row_sum[thread_index];
   }
 }
