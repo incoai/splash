@@ -967,6 +967,7 @@ def main_args(**overrides):
             "disable_ane": False,
             "recalibrate_ane": False,
             "activations": None,
+            "loop_adapter": None,
             "verify_rows": "auto",
             "max_image_pixels": images.MAX_PIXELS,
             "request_timeout": None,
