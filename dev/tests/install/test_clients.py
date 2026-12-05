@@ -258,11 +258,13 @@ class ClientTests(unittest.TestCase):
 
     def test_claude_launch_selects_the_local_server_for_every_model_alias(self):
         # A shell configured for a cloud provider keeps its unrelated
-        # settings, and compaction stays on with the served window.
+        # settings, and compaction stays on with the served window. Auto
+        # mode's review stays with the client, whatever the shell asked for.
         command, env = self.command(
             "claude",
             env={
                 "ANTHROPIC_API_KEY": "unrelated-key",
+                "CLAUDE_CODE_AUTO_MODE_SERVER": "1",
                 "CLAUDE_CODE_USE_VERTEX": "1",
                 "CLAUDE_CONFIG_DIR": "/custom/claude",
                 "PATH": "/bin",
@@ -297,6 +299,7 @@ class ClientTests(unittest.TestCase):
                 "CLAUDE_CODE_USE_BEDROCK": "0",
                 "CLAUDE_CODE_USE_VERTEX": "0",
                 "CLAUDE_CODE_USE_FOUNDRY": "0",
+                "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
             },
         )
 
@@ -1155,6 +1158,14 @@ class ClientTests(unittest.TestCase):
 
 
 class ClientLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        # A command that finds no ready server names the one that holds its
+        # port (launcher._port_holder), from the locks and records of a
+        # runtime directory of the test's: a server serving on this Mac while
+        # the tests run is not theirs.
+        runtime = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(launcher, "RUNTIME_DIR", runtime))
+
     @contextmanager
     def ready_server(self, client, context=102400, model=None, status=None):
         """Serve model from a ready server reporting status; yields the

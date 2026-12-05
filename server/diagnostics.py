@@ -307,19 +307,42 @@ def print_status(message, *, error=False):
 
 
 def _reasoning_parts(reasoning):
-    """A chat request's reasoning: the effort it sent, or absent and the
-    server's default where that applied, its enable_thinking where it set
-    one, and whether it thinks."""
-    if reasoning["sent_effort"] is not None:
-        parts = [f"effort {reasoning['sent_effort']}"]
-    elif reasoning["effort"] is not None:
-        parts = [f"effort absent → {reasoning['effort']}"]
+    """A chat request's reasoning: the effort it sent, or absent, then the
+    effort it rendered with where that is another: its chat_template_kwargs
+    effort, which the template renders over the others, named as such, or
+    the server's (its default for an absent one, or the one it sets for
+    every request); its enable_thinking where it set one that counted, and
+    whether it thinks, where its prompt decides that: a model that opens its
+    own reasoning (thinking None) decides it itself."""
+    sent, effort = reasoning["sent_effort"], reasoning["effort"]
+    if (template := reasoning.get("template_effort")) is not None:
+        rendered = f"{template} (chat_template_kwargs)"
+        parts = [
+            f"effort {rendered}"
+            if sent in (None, template)
+            else f"effort {sent} → {rendered}"
+        ]
     else:
-        parts = ["effort absent"]
+        parts = [f"effort {'absent' if sent is None else sent}"]
+        if effort not in (None, sent):
+            parts[0] += f" → {effort}"
     if reasoning["enable_thinking"] is not None:
         parts.append(f"enable_thinking {str(reasoning['enable_thinking']).lower()}")
-    parts.append("thinking on" if reasoning["thinking"] else "thinking off")
+    if reasoning["thinking"] is not None:
+        parts.append("thinking on" if reasoning["thinking"] else "thinking off")
     return parts
+
+
+def _reuse_end(end, tokens):
+    """Where a start's reuse stopped (backend.REUSE_ENDS), with that end's
+    tokens."""
+    if end == "prefix_end":
+        return f"reuse ended: prompt parts from the cache at {tokens:,}"
+    if end == "kv_without_state":
+        return f"reuse ended: KV matched {tokens:,} tokens past the last state"
+    if end == "disk_read_failed":
+        return f"reuse ended: an SSD read to {tokens:,} failed"
+    return "reuse ended: nothing matched"
 
 
 def _request(record):
@@ -339,7 +362,18 @@ def print_request(record):
         # request's error message, which may quote it.
         if record.get("engine_reason"):
             parts.append(record["engine_reason"])
+        # What helps a request that cannot fit even alone, as its client is
+        # told (errors.CapacityError).
+        if record.get("remedy"):
+            parts.append(record["remedy"])
         print_status(" · ".join(parts), error=True)
+        return
+    if outcome == "retry":
+        # The engine failed before the request's first token: the run ends,
+        # and the restarted engine runs the request again under another id.
+        print_status(
+            " · ".join(["Retry", *_request(record), "after the engine restart"])
+        )
         return
     if outcome == "started":
         # The engine admitted the request: a long prompt's prefill runs
@@ -350,6 +384,8 @@ def print_request(record):
             f"input {record['prompt_tokens']:,}",
             f"cached {record['cached_tokens']:,}",
         ]
+        if record.get("reuse_end"):
+            parts.append(_reuse_end(record["reuse_end"], record["reuse_end_tokens"]))
         if "reasoning" in record:
             parts.extend(_reasoning_parts(record["reasoning"]))
         print_status(" · ".join(parts))
