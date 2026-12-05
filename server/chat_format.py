@@ -26,6 +26,15 @@ TOOL_CALL_CLOSE = "</tool_call>"
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
+def named_effort(name):
+    """The one of the REASONING_EFFORTS that a request or the CLI names by
+    `name`, None where it names no effort. "off" is "none": Qwen4's template names
+    it so, and SGLang takes it."""
+    if name == "off":
+        return "none"
+    return name if name in REASONING_EFFORTS else None
+
+
 @dataclass(frozen=True, kw_only=True)
 class ToolCallSyntax:
     """How a family's chat template lays a tool call out between call_tag
