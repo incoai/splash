@@ -41,6 +41,7 @@
 #include "metal/abi/BlockIndexer.h"
 #include "metal/abi/KvExtent.h"
 #include "metal/abi/HyperConnection.h"
+#include "metal/abi/MoE.h"
 #include "metal/abi/NgramEmbedding.h"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
@@ -604,6 +605,46 @@ void loopAdapterTest(MetalBackend &backend, uint32_t hidden) {
   check(okExit, "loop entry: keeps the pass before's exit bit for bit" + at);
   check(okMixer, "loop mixer: kappa streams plus the RMS-matched delta" + at);
   check(okIdentity, "loop adapter: identity gates give the anchor and the streams bit for bit" + at);
+}
+
+// Vectorized MoE combine (moe_combine_vec) against scalar moe_combine across
+// decode and prefill row counts, including skipped (~0u) routes: bit for bit.
+void moeCombineVecTest(MetalBackend &backend, bool exact) {
+  std::mt19937 rng(37);
+  bool ok = true;
+  uint32_t cases = 0;
+  for (const uint32_t hidden : {2048u, 2560u})
+    for (const uint32_t rows : {1u, 8u, 16u, 32u, 64u, 512u}) {
+      constexpr uint32_t routesPerRow = 9;
+      const uint64_t totalRoutes = uint64_t{rows} * routesPerRow;
+      std::vector<uint32_t> rr(totalRoutes);
+      for (uint64_t i = 0; i < totalRoutes; ++i)
+        rr[i] = (i % 13 == 0) ? ~0u : static_cast<uint32_t>((i * 7 + 3) % totalRoutes);
+      const MetalBuffer expertOut = upload(backend, bf16s(randoms(rng, totalRoutes * hidden, 0.5f)));
+      const MetalBuffer routeRows = upload(backend, rr);
+      const MetalBuffer routingWeights = upload(backend, randoms(rng, totalRoutes, 0.25f));
+      const MetalBuffer residual = upload(backend, bf16s(randoms(rng, uint64_t{rows} * hidden, 0.5f)));
+      const uint64_t outBytes = uint64_t{rows} * hidden * 2;
+      const MetalBuffer scalarOut = scratch(backend, outBytes);
+      const MetalBuffer vecOut = scratch(backend, outBytes);
+      std::memset(scalarOut.contents(), 0, outBytes);
+      std::memset(vecOut.contents(), 0, outBytes);
+      const MoeCombineParams params{rows, hidden, routesPerRow};
+      CommandGraph graph;
+      graph.add("moe_combine", {expertOut, routeRows, routingWeights, residual, scalarOut}, params,
+                {rows, hidden / 256, 1});
+      graph.add("moe_combine_vec", {expertOut, routeRows, routingWeights, residual, vecOut}, params,
+                {rows, hidden / 256, 1}, {32, 1, 1});
+      run(backend, graph);
+      ++cases;
+      if (!sameValues(exact, scalarOut, vecOut, outBytes)) {
+        ok = false;
+        std::cout << "  moe_combine_vec differs at hidden=" << hidden << " rows=" << rows << '\n';
+      }
+    }
+  check(ok && cases, "vectorized MoE combine: " +
+                         std::string(exact ? "bit for bit" : "close to (instrumented)") + " scalar moe_combine, " +
+                         std::to_string(cases) + " cases");
 }
 
 void pleTest(MetalBackend &backend) {
@@ -2577,6 +2618,7 @@ int main(int argc, const char *argv[]) {
           hyperCombineNormTest(backend, true, hidden);
         }
         hyperLowTest(backend, true);
+        moeCombineVecTest(backend, true);
       } else {
         hyperTest(backend, kHidden, kRank);
         hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
@@ -2587,6 +2629,7 @@ int main(int argc, const char *argv[]) {
           loopAdapterTest(backend, hidden);
         }
         hyperLowTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
+        moeCombineVecTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
         pleTest(backend);
         // A chain of four, a branch off row 1 and one off the anchor,
         // committing the paths of row 6 (rows 0, 1, 5 and 6) and row 4 (a
