@@ -545,6 +545,8 @@ class InstallerTests(unittest.TestCase):
         )
         interpreter.chmod(0o755)
         (release / "install/launcher.py").write_text("# stub\n")
+        (release / "engine").mkdir()
+        (release / "engine/splash").write_text("# stub\n")
         if completions:
             assets = release / "install/completions"
             assets.mkdir()
@@ -721,6 +723,37 @@ class InstallerTests(unittest.TestCase):
         result = self.install(cwd=folder)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.current(), "splash-1.0-arm64-macos26")
+
+    def test_an_upgrade_cut_short_leaves_no_version_a_rerun_takes_for_downloaded(
+        self,
+    ):
+        # The home folder on a volume of its own, as on an external drive: mv
+        # into it from elsewhere copies, and here the volume fills as it
+        # copies engine/, after release.json and what --help runs. However
+        # the upgrade ends, a rerun installs 2.0 whole.
+        self.publish("1.0")
+        self.assertEqual(self.install().returncode, 0)
+        self.publish("2.0")
+        commands = self.root / "commands"
+        commands.mkdir()
+        shim = commands / "mv"
+        shim.write_text(
+            f"#!{sys.executable}\n"
+            "import shutil, subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"home = Path({str(self.root / 'home')!r})\n"
+            "source, target = map(Path, sys.argv[-2:])\n"
+            "if target.is_relative_to(home) and not source.is_relative_to(home):\n"
+            "    shutil.copytree(source, target, ignore=shutil.ignore_patterns('engine'))\n"
+            "    sys.exit('mv: No space left on device')\n"
+            "sys.exit(subprocess.call(['/bin/mv', *sys.argv[1:]]))\n"
+        )
+        shim.chmod(0o755)
+        self.install()
+        rerun = self.install()
+        self.assertEqual(rerun.returncode, 0, rerun.stderr)
+        self.assertEqual(self.current(), "splash-2.0-arm64-macos26")
+        self.assertTrue((self.app / "current/engine/splash").is_file())
 
     def test_older_release_without_completions_does_not_print_a_broken_source_command(
         self,
