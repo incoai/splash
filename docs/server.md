@@ -249,6 +249,15 @@ and `--max-cache-disk-writes 0`, its default, sets no write budget. Durations
 the timer off, and only `POST /v1/memory/release` then frees the weights and
 the cache.
 
+To try reclaimable idle weights on Metal, start the server with
+`SPLASH_IDLE_IMAGES=volatile` and a finite `--idle-release`. This experiment
+lets macOS purge immutable weight buffers after the idle timer expires. The
+next request checks the source files and reuses surviving buffers, rebuilding
+any that were purged. The engine log reports how many images it reused.
+Memory can remain physically resident until another process needs it.
+`POST /v1/memory/release` drops these copies even after the idle timer has
+fired. Leave the variable unset for the default full release.
+
 ### Network and authentication
 
 The default listener is `127.0.0.1:8000`. To accept LAN connections:

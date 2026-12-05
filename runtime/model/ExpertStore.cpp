@@ -1415,7 +1415,7 @@ uint64_t ExpertStore::readBytes() const {
 
 bool ExpertStore::released() const noexcept { return impl_->released; }
 
-void ExpertStore::release() {
+void ExpertStore::release(WeightRelease) {
   std::lock_guard lock(impl_->mutex);
   Impl &impl = *impl_;
   if (impl.released) return;

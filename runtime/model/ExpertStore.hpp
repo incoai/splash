@@ -195,7 +195,7 @@ public:
   // `admit`, leaves the elastic chunks to growTowardCap(), and reads the
   // experts of the sizes of one block again.
   [[nodiscard]] bool released() const noexcept override;
-  void release() override;
+  void release(WeightRelease = WeightRelease::Discard) override;
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override;
   // While memory is short: gives back the last live elastic chunk of the
   // streamed size with the largest share of its slots above its floor. The

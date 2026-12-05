@@ -51,6 +51,8 @@ struct ImagePlan final {
   uint64_t declaredBytes = 0;
   std::shared_ptr<const std::vector<gguf::Fill>> planned = {};
   std::string formats = {};
+  // Required for idle reuse: performs the source checks a skipped write would make.
+  std::function<void()> validateSource = {};
 };
 
 // A model's weights in memory: each image in a buffer of its own, written
@@ -70,8 +72,8 @@ struct ImagePlan final {
 // engine::Engine::tick).
 class WeightImages final : public WeightMemory {
 public:
-  WeightImages(metal::MetalBackend &backend, std::string contentIdentity) noexcept
-      : backend_(&backend), contentIdentity_(std::move(contentIdentity)) {}
+  WeightImages(metal::MetalBackend &backend, std::string contentIdentity, bool reuseIdleImages = false) noexcept
+      : backend_(&backend), contentIdentity_(std::move(contentIdentity)), reuseIdleImages_(reuseIdleImages) {}
   WeightImages(const WeightImages &) = delete;
   WeightImages &operator=(const WeightImages &) = delete;
   // Waits for an image being written.
@@ -87,7 +89,7 @@ public:
   [[nodiscard]] const std::string &contentIdentity() const noexcept { return contentIdentity_; }
   [[nodiscard]] bool released() const noexcept override { return released_; }
   // An image being written ends first: its memory goes back with the others.
-  void release() override;
+  void release(WeightRelease how = WeightRelease::Discard) override;
   // Ends the write of the last image it took back, then takes back the next
   // and starts writing it on a thread of its own.
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override;
@@ -106,10 +108,12 @@ public:
   [[nodiscard]] std::vector<Contents> contents() const;
 
 private:
+  void discardIdleCopies();
   struct Image final {
     std::string component;
     metal::MetalBuffer buffer;
     ImageWriter write;
+    std::function<void()> validateSource;
   };
   // The write of the last image restore() took back, on its thread: whether
   // it ended, and how it failed.
@@ -129,6 +133,9 @@ private:
   // written by writing_'s thread while that is set, until the next restore()
   // or release() ends it.
   size_t restored_ = 0;
+  bool reuseIdleImages_;
+  size_t reused_ = 0;
+  bool offered_ = false;
   std::unique_ptr<Writing> writing_;
   // The completion notifier, which each write copies as it starts.
   std::function<void()> written_;

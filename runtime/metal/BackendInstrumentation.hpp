@@ -48,6 +48,8 @@ struct CapturedCommand {
 // link it.
 class BackendInstrumentation final {
 public:
+  // Force an offered buffer empty so a test can exercise a real Metal purge.
+  static void purgeIdleBuffer(MetalBackend &backend, const MetalBuffer &buffer);
   // Commands that passed the submission gate since construction.
   [[nodiscard]] static uint64_t submittedCommands(const MetalBackend &backend);
   [[nodiscard]] static size_t cachedPipelines(const MetalBackend &backend);

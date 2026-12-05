@@ -155,8 +155,12 @@ void testARefusedRestoreGivesTheFailure() {
 struct Store final : model::WeightMemory {
   static constexpr uint64_t kFloorBytes = 1ULL << 28;
   bool held = true;
+  bool offered = false;
   [[nodiscard]] bool released() const noexcept override { return !held; }
-  void release() override { held = false; }
+  void release(model::WeightRelease how) override {
+    offered = how == model::WeightRelease::Idle;
+    held = false;
+  }
   bool restore(const metal::AllocationAdmission &admit) override {
     if (const metal::AllocationResult admitted = admit(kFloorBytes, [] {}); !admitted)
       throw metal::MetalAllocationError("the floor was refused", admitted.failure);
@@ -164,6 +168,16 @@ struct Store final : model::WeightMemory {
     return true;
   }
 };
+
+void testExplicitReleaseAfterIdleDiscardsCopies() {
+  Store store;
+  ReleasableMemory memory({&store}, std::nullopt);
+  WeightResidency residency({.weights = &memory, .admit = test::admitAll, .idleReleaseMilliseconds = 1000.0});
+  require(residency.release(1000, true, true) && store.offered, "the timer did not offer the idle weights");
+  require(!residency.release(1001, true, false) && !store.offered,
+          "explicit release retained a copy after the idle timer");
+  require(residency.restore(1002).kind == Kind::Restored, "discarded weights did not restore");
+}
 
 // Through ReleasableMemory, a store part after the images comes back in one
 // admission of its own, after the last image: the floor and its staging
@@ -221,6 +235,7 @@ int main(int argc, char **argv) {
   static constexpr test::TestCase kTests[] = {
       {"testResidencyNeedsItsWeightsAndAdmission", testResidencyNeedsItsWeightsAndAdmission},
       {"testReleaseOnlyHeldWeightsOfAnIdleEngine", testReleaseOnlyHeldWeightsOfAnIdleEngine},
+      {"testExplicitReleaseAfterIdleDiscardsCopies", testExplicitReleaseAfterIdleDiscardsCopies},
       {"testRestoreTakesBackAPartACall", testRestoreTakesBackAPartACall},
       {"testARefusedRestoreGivesTheFailure", testARefusedRestoreGivesTheFailure},
       {"testTheStorePartComesBackInOneAdmissionAfterTheImages",

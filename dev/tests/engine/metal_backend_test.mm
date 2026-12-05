@@ -1694,6 +1694,13 @@ void releasedMemory(const std::string &metallibPath) {
     (void)backend.submit(dispatch);
     require(*static_cast<uint32_t *>(view.contents()) == increment,
             "a command on restored memory produced the wrong result");
+    backend.offerIdleBuffer(buffer);
+    BackendInstrumentation::purgeIdleBuffer(backend, buffer);
+    require(!backend.recoverIdleBuffer(buffer), "Metal-purged contents were reported intact");
+    *static_cast<uint32_t *>(view.contents()) = 3;
+    (void)backend.submit(dispatch);
+    require(*static_cast<uint32_t *>(view.contents()) == 3 + increment,
+            "a command did not see the rewritten contents of a purged buffer");
     buffer = {};
     std::cout << "PASS released memory\n";
 }

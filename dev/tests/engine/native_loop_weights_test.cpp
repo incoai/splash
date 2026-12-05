@@ -162,7 +162,7 @@ void testReleasableMemoryRestoresTheExpertsAfterTheImages() {
     bool held = true;
     uint32_t restores = 0;
     [[nodiscard]] bool released() const noexcept override { return !held; }
-    void release() override { held = false; }
+    void release(splash::model::WeightRelease = splash::model::WeightRelease::Discard) override { held = false; }
     bool restore(const metal::AllocationAdmission &) override {
       require(!held, "a held arena was restored");
       held = true;
@@ -863,7 +863,7 @@ void testARestoredRequestWaitsAfreshAtItsStart() {
 // admission (`floors` counts those), as model::ExpertStore::restore does.
 struct StoreMemory final : model::WeightMemory {
   [[nodiscard]] bool released() const noexcept override { return out; }
-  void release() override { out = true; }
+  void release(splash::model::WeightRelease = splash::model::WeightRelease::Discard) override { out = true; }
   bool restore(const metal::AllocationAdmission &admit) override {
     if (const metal::AllocationResult admitted = admit(kFloorBytes, [] {}); !admitted)
       throw metal::MetalAllocationError("the store's floor was refused", admitted.failure);
