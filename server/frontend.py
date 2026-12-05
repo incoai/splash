@@ -814,24 +814,22 @@ class Frontend:
         try:
             try:
                 rendered = self._apply_chat_template(messages, source, options)
-            except TemplateError as error:
-                # Retry a rejected template effort without the switch inferred
-                # from the server default, where it conflicts with that effort.
-                effort = prompt.template_kwargs.get("reasoning_effort")
+            except TemplateError:
+                # The server's default effort reaches the template as its
+                # enable_thinking too, which a template may refuse beside the
+                # effort the request's chat_template_kwargs set, as Qwen4's
+                # refuses enable_thinking=true with reasoning_effort=off: such
+                # a request renders as it would without the default.
                 if (
                     prompt.sent_effort is not None
                     or prompt.enable_thinking is not None
+                    or prompt.template_kwargs.get("reasoning_effort") is None
                     or not chat_template.reads_effort
-                    or effort not in (*REASONING_EFFORTS, "off")
-                    or options.get("enable_thinking")
-                    in (None, effort not in ("none", "off"))
+                    or "enable_thinking" not in options
                 ):
                     raise
                 del options["enable_thinking"]
-                try:
-                    rendered = self._apply_chat_template(messages, source, options)
-                except TemplateError:
-                    raise error from None
+                rendered = self._apply_chat_template(messages, source, options)
             with self.latencies.measure("tokenization"):
                 tokens = self.prompt_tokenizer.encode(rendered)
         except APIError:

@@ -149,6 +149,20 @@ class DefaultReasoningTests(unittest.TestCase):
                     self.assertEqual(status, 200, payload)
                     job = harness.app.prepare(body, deadline=fixtures.FOREVER)
                     self.assertEqual(job.thinking, thinks)
+        # A request that the template refuses without the default too reads
+        # that refusal, not the default's.
+        harness = self.harness(
+            "low",
+            tokenizer=fixtures.TemplateTokenizer(
+                (templates / "qwen4.jinja").read_text()
+            ),
+        )
+        body = fixtures.chat_body(
+            chat_template_kwargs={"reasoning_effort": "off", "preserve_thinking": "yes"}
+        )
+        status, _, payload = harness.request("POST", "/apply-template", body)
+        self.assertEqual(status, 400, payload)
+        self.assertIn(b"Unexpected preserve_thinking yes", payload)
 
     def test_unset_preserves_model_template_including_thinking_off(self):
         for default in (False, True):
