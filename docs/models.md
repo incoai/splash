@@ -951,6 +951,45 @@ Qwen3.6-35B-A3B UD-Q4_K_M. Flint's vocabulary mixes its scripts through all
 its tokens (its first 98,304 hold 98.1% of English text's tokens and 88.5% of
 Russian text's), so its drafts propose from all of them.
 
+## Loop adapters
+
+`--loop-adapter DIRECTORY` runs a looped Qwen4-35B-A3B: an adapter folder of
+`loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors`, as
+[Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)
+(MIT) ships them in `mlx/default_t2` and `mlx/default_t3`, the recurrence of Jason
+Titus's [looped Qwen](https://github.com/jasontitus/loopedqwen-next)
+(see [third-party notices](../THIRD_PARTY_NOTICES)). Other Looped-Qwen4 releases,
+which store their loops otherwise (merged GGUFs or MLX checkpoints, PyTorch
+files, adapters without this manifest), do not load. Its manifest names the
+loop: layers 12 to 27 run `num_passes` times a token (two or three), layers 0
+to 11 and 28 to 39 once, and the base weights serve every pass. Each pass after
+the first starts from an entry that moves the streams that entered the loop
+toward the pass before's exit, and adjusts the inputs of layers 15, 19, 23
+and 27 by mixers of that exit; the norms, low-rank projections and gates of
+both, about 24 MB, load as one image (`loop/adapter.bin`).
+
+Each pass's layers keep their own KV and GDN state: the target runs every
+layer application as a layer of its own, 72 for three passes, so its KV and
+state per token, and its decode work, are about 1.8 times the base model's.
+On a 32-core M5 Max, Looped-Qwen4-35B-A3B decodes Qwen4-35B-A3B MLX 4-bit
+at 137 tok/s with three passes and 178 with two, where the base model runs
+230 (greedy, thinking off, 12 short prompts). A draft reads the last pass's rows of each
+layer it reads (RadixArk's draft layers 19, 23, 27, 31 and 35 become
+applications 51, 55, 59, 63 and 67); though trained on the base model,
+RadixArk's draft accepted 54% of its tokens there against the base model's
+47%. An adapter of identity gates (state and mix gates and gamma 0, kappa 1)
+gives the base model's tokens exactly, three passes and all. The adapter's files
+count in the model's identity, so neither the base model nor another adapter
+reuses its cached prefixes.
+
+Splash runs the release's open-channel recurrence alone: a manifest with
+`loop_cd_omega` other than 0 (LoopCD), `mixer_source` other than `core_exit`,
+`s_hat_mode` other than `rms_match`, `delta_rms_match` false, LoRA layers or
+DFlash bridges, or a loop that is not whole periods of the attention layers
+after the PLE layer, is refused, as is any tensor the steps do not read and a
+target of another family. Without `--loop-adapter` nothing of the loop runs or
+is allocated: Qwen4-35B-A3B serves as before.
+
 ## Vision
 
 Vision comes from the target repository: MLX's `vision_tower.*` tensors (or

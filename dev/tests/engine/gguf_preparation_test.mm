@@ -1396,6 +1396,26 @@ void checkFloatSources(MetalBackend &backend, const std::filesystem::path &direc
   }
   std::memcpy(got.data(), actual.data() + plan.copies.front().destination, got.size() * 4);
   check(got == expected, "transformers RMSNorm weight read as the F32 1 + w");
+  // F32 weights (a looped Qwen4 adapter's norms): the F32 1 + w of each.
+  std::vector<uint8_t> floats(4 * 512);
+  std::vector<float> wide(512);
+  for (size_t i = 0; i < wide.size(); ++i) {
+    wide[i] = std::uniform_real_distribution<float>(-0.01f, 0.01f)(rng);
+    expected[i] = 1.0f + wide[i];
+  }
+  std::memcpy(floats.data(), wide.data(), floats.size());
+  const auto wideRoot = directory / "centered-norm-f32";
+  splash::test::writeSyntheticShard(wideRoot / "model.safetensors", {{"n.weight", "F32", {512}, floats}});
+  const model::SafetensorsCheckpoint wideCheckpoint(wideRoot);
+  const model::SourceTensor &wideNorm = wideCheckpoint.require("n.weight");
+  model::gguf::ImageBuilder wideBuilder("norm.bin", 0, 0);
+  wideBuilder.copy({"n.weight", model::ggml::kF32, wideNorm.offset, 1, wideNorm.bytes, {}, wideNorm.file},
+                   model::gguf::Conversion::CenteredNorm);
+  const model::gguf::Image widePlan = wideBuilder.finish();
+  const auto wideImage = backend.allocateBuffer(widePlan.bytes, splash::metal::BufferStorage::Shared, "norm-image");
+  model::writeGgufImage(backend, wideImage, widePlan);
+  std::memcpy(got.data(), model::contentsOf(wideImage).data() + widePlan.copies.front().destination, got.size() * 4);
+  check(got == expected, "an F32 RMSNorm weight read as the F32 1 + w");
 }
 
 // llama.cpp's NVFP4 (ggml type 40) prepares into NVFP4's native rows: a

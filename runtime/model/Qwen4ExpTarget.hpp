@@ -94,13 +94,13 @@ private:
   // (the returned input).
   ops::PreparedInput addMix(PrefillStep &step, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
                             bool combines, const ops::Projection *next = nullptr) const;
-  // Whether layer `index`'s FFN output joins the streams in the norm of the
-  // mix after it (addMix's `combines`), as a mixer's always does, rather than
-  // in a combine of its own: in a decode step, unless something reads the
-  // streams before that mix (the next layer's PLE gate, the draft's capture
-  // of the layer's stream mean). A prefill group's chunks share the branch
-  // (Qwen4Steps), which the next chunk's experts overwrite before the layer
-  // after reads it.
+  // Whether layer application `index`'s FFN output joins the streams in the
+  // norm of the mix after it (addMix's `combines`), as a mixer's always does,
+  // rather than in a combine of its own: in a decode step, unless something
+  // reads the streams before that mix (the next application's PLE gate or
+  // loop steps, the draft's capture of the layer's stream mean). A prefill
+  // group's chunks share the branch (Qwen4Steps), which the next chunk's
+  // experts overwrite before the layer after reads it.
   [[nodiscard]] bool defersCombine(const PrefillStep &step, uint32_t index) const;
   // The QSA of the attention layer the step reaches next: the indexer's
   // projections of the step's rows; a prompt sequence's blocks its rows
@@ -118,8 +118,23 @@ private:
   // scratch.pleIndices, or, when the table streams, from the rows staged by
   // scratch.pleSlots, with the table's own gather.
   void addPleGather(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t count) const;
+  // A looped layout's adapter steps before layer application `index`
+  // (model/Qwen4Loop.hpp), a function of the application alone: the loop's
+  // first application keeps the streams as the anchor; in a pass after the
+  // first, its first layer's runs the entry and a mixer layer's its mixer.
+  void addLoop(PrefillStep &step, uint32_t index) const;
+  // Whether addLoop adds steps before application `index`, which read and
+  // write the streams.
+  [[nodiscard]] bool loops(uint32_t index) const;
+  // The rows of `delta` (fp32 [streams][hidden]) of an adapter projection of
+  // bf16 `input`, through the step's mix rows.
+  void addLoopProjection(PrefillStep &step, metal::MetalBuffer input, const ops::Projection &down,
+                         const ops::Projection &up) const;
 
   const Qwen4ExpWeights &weights_;
+  // Each layer application's weight layer (Qwen4ExpLayout::loop), every layer
+  // its own without a loop.
+  std::vector<const Qwen4ExpLayerWeights *> applications_;
   // The step scratch and the inputs the target makes of a step's tokens.
   Qwen4Steps steps_;
 };

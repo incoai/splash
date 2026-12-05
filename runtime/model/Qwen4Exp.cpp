@@ -3,6 +3,7 @@
 #include "model/GgufTarget.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsImage.hpp"
+#include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 
 #include <algorithm>
@@ -209,19 +210,32 @@ std::vector<uint64_t> qwen4PleMultipliers(const Qwen4ExpLayout &layout) {
   return multipliers;
 }
 
+GgufTargetPlan ggufTargetPlan(const Qwen4ExpLayout &layout) {
+  return ggufTargetPlan<Qwen4ExpLayout>(layout.weightLayout());
+}
+
+SafetensorsTargetPlan safetensorsTargetPlan(const Qwen4ExpLayout &layout) {
+  return safetensorsTargetPlan<Qwen4ExpLayout>(layout.weightLayout());
+}
+
 Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout layout,
-                                    const QwenTargetFiles &files) {
+                                    const QwenTargetFiles &files, Qwen4LoopFiles *adapter) {
   requireQwen4Layout(layout);
+  if (layout.looped() != (adapter != nullptr))
+    throw WeightStoreError("a looped Qwen4 layout loads with its loop adapter, and only it");
+  // Its weight layers load as a layout without a loop does; the weights keep
+  // the layout its target runs.
+  const Qwen4ExpLayout weightLayout = layout.weightLayout();
   return loadQwenTarget<Qwen4ExpWeights>(
-      backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
+      backend, weightLayout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
         Qwen4ExpWeights result;
         result.layout = layout;
         // The PLE hash first, from the GGUF's metadata or the checkpoint's
         // buffers, before any image loads.
         result.pleHash = readPleHash(loader, layout);
-        result.layers.reserve(layout.layers);
+        result.layers.reserve(weightLayout.layers);
         const uint32_t streams = layout.streamWidth();
-        for (uint32_t index = 0; index < layout.layers; ++index) {
+        for (uint32_t index = 0; index < weightLayout.layers; ++index) {
           const bool fullAttention = layout.isFullAttentionLayer(index);
           WeightFile file = loader.layer(index);
           Qwen4ExpLayerWeights &layer = result.layers.emplace_back();
@@ -269,6 +283,11 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
           result.pleTable = readBlockEmbedding(file, static_cast<uint32_t>(result.pleHash.tableRows),
                                                layout.pleHeadDimension, "ple-table");
           file.finish();
+          result.files.push_back(file.record());
+        }
+        if (adapter) {
+          WeightFile file = adapter->open();
+          result.loop = readQwen4Loop(file, layout);
           result.files.push_back(file.record());
         }
         return result;

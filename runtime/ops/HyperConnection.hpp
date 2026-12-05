@@ -32,6 +32,18 @@ struct HyperShape final {
 // other.
 [[nodiscard]] std::string hyperNormKernel(bool quarters, uint32_t hidden, bool combines = false);
 
+// A looped Qwen4's entry into a pass after the first
+// (kernels/shared/loop_adapter.metal): `streams` the pass before's exit,
+// which it keeps in `exits` for the pass's mixers, and then the entry; the
+// streams that entered the loop's first pass; the projection of the exit's
+// and the anchor's norms (fp32 rows of the streams' width); the exit's norm
+// weights; and the pass's state and mix gates (fp32 [streams][hidden]).
+struct HyperLoopEntry final {
+  metal::MetalBuffer streams, exits, anchor, delta;
+  NormWeights exitNorm;
+  metal::MetalBuffer stateGate, mixGate;
+};
+
 struct HyperConnection final {
   // streams[r] = rows of fp32 [streams][hidden], each a copy of embedding[r].
   static void addInit(metal::CommandGraph &graph, metal::MetalBuffer embedding, metal::MetalBuffer streams,
@@ -64,6 +76,12 @@ struct HyperConnection final {
   // draft.
   static void addStreamMean(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer destination,
                             RowRegion to, HyperShape shape, uint32_t rows);
+  // A looped Qwen4's entry (HyperLoopEntry), and a mixer of the streams:
+  // kappa streams + gamma delta, delta scaled to each stream's RMS, kappa and
+  // gamma fp32 [streams][hidden]; of a shape the norm's kernels are compiled for.
+  static void addLoopEntry(metal::CommandGraph &graph, const HyperLoopEntry &entry, HyperShape shape, uint32_t rows);
+  static void addLoopMixer(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer delta,
+                           metal::MetalBuffer kappa, metal::MetalBuffer gamma, HyperShape shape, uint32_t rows);
 };
 
 } // namespace splash::ops

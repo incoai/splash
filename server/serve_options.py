@@ -226,6 +226,13 @@ def parse_cache_dir(value):
     return Path(value).expanduser().absolute()
 
 
+def parse_loop_adapter(value):
+    path = Path(value).expanduser().absolute()
+    if not value.strip() or not (path / "loop_adapter_mlx.json").is_file():
+        raise argparse.ArgumentTypeError("must name a folder holding loop_adapter_mlx.json")
+    return path
+
+
 def parse_chat_template_file(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a Jinja chat template file")
@@ -1024,6 +1031,21 @@ SERVE_OPTIONS = (
             "every other model)",
         ),
         engine=EngineArgument("--activations"),
+    ),
+    ServeOption(
+        "--loop-adapter",
+        "requests",
+        dict(
+            type=parse_loop_adapter,
+            default=None,
+            metavar="DIRECTORY",
+            help="a looped Qwen4 adapter's folder (loop_adapter_mlx.json and "
+            ".safetensors, as Looped-Qwen4-35B-A3B ships them), which runs "
+            "the loop it names over a Qwen4-35B-A3B target: its middle layers "
+            "two or three times a token, with the KV and state of each pass "
+            "(default: none)",
+        ),
+        engine=EngineArgument("--loop-adapter"),
     ),
     ServeOption(
         "--verify-rows",

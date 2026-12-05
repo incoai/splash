@@ -466,13 +466,19 @@ void transposeToFloat32(const uint8_t *values, uint64_t rows, uint64_t columns, 
     }
 }
 
-// Writes the F32 1 + w of `count` BF16 RMSNorm weights w, which transformers
-// stores 1 below the weights the norm multiplies by.
-void centeredNorm(const uint8_t *values, uint64_t count, uint8_t *to) {
+// Writes the F32 1 + w of `count` BF16 or F32 RMSNorm weights w, which
+// transformers stores 1 below the weights the norm multiplies by.
+void centeredNorm(const uint8_t *values, uint64_t count, bool bfloat16, uint8_t *to) {
   for (uint64_t i = 0; i < count; ++i) {
-    uint16_t weight;
-    std::memcpy(&weight, values + 2 * i, 2);
-    const float value = 1.0F + widenBfloat16(weight);
+    float weight;
+    if (bfloat16) {
+      uint16_t bits;
+      std::memcpy(&bits, values + 2 * i, 2);
+      weight = widenBfloat16(bits);
+    } else {
+      std::memcpy(&weight, values + 4 * i, 4);
+    }
+    const float value = 1.0F + weight;
     std::memcpy(to + 4 * i, &value, 4);
   }
 }
@@ -529,7 +535,11 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
         case gguf::Conversion::WidenToFloat32:
           widenToFloat32(staging.data(), count * width / 2, rows.type == ggml::kF16, to);
           break;
-        case gguf::Conversion::CenteredNorm: centeredNorm(staging.data(), count * width / 2, to); break;
+        case gguf::Conversion::CenteredNorm: {
+          const bool bfloat16 = rows.type == ggml::kBF16;
+          centeredNorm(staging.data(), count * width / (bfloat16 ? 2 : 4), bfloat16, to);
+          break;
+        }
         case gguf::Conversion::Decay: {
           const bool bfloat16 = rows.type == ggml::kBF16;
           writeGdnDecay(staging.data(), count * width / (bfloat16 ? 2 : 4), bfloat16, to);

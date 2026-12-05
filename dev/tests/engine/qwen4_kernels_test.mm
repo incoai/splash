@@ -533,6 +533,77 @@ void hyperLowTest(MetalBackend &backend, bool exact) {
                         std::to_string(runs) + " plans");
 }
 
+// A looped Qwen4's entry and mixer (kernels/shared/loop_adapter.metal)
+// against an fp64 reference of the release's open-channel recurrence
+// (model/Qwen4Loop.hpp), on rows of random streams with one of tiny values,
+// where the RMS epsilon counts; identity gates give their input bit for bit.
+void loopAdapterTest(MetalBackend &backend, uint32_t hidden) {
+  std::mt19937 rng(29);
+  const uint32_t streams = kStreams, width = hidden * streams;
+  const ops::HyperShape shape{hidden, streams, kRank};
+  const auto rms = [&](const std::vector<double> &v, uint32_t row, uint32_t s) {
+    double sum = 0;
+    for (uint32_t c = 0; c < hidden; ++c) sum += v[uint64_t{row} * width + s * hidden + c] * v[uint64_t{row} * width + s * hidden + c];
+    return std::sqrt(sum / hidden + 1e-6);
+  };
+  const auto doubles = [](const std::vector<float> &v) { return std::vector<double>(v.begin(), v.end()); };
+  const auto close = [](const std::vector<float> &got, const std::vector<double> &want) {
+    for (size_t i = 0; i < want.size(); ++i)
+      if (!(std::fabs(got[i] - want[i]) <= 2e-5 * (1.0 + std::fabs(want[i])))) return false;
+    return true;
+  };
+  bool okEntry = true, okExit = true, okMixer = true, okIdentity = true;
+  for (const uint32_t rows : {1u, 7u, 33u}) {
+    std::vector<float> exit = randoms(rng, rows * width, 1.5f), anchor = randoms(rng, rows * width, 2.0f);
+    std::vector<float> delta = randoms(rng, rows * width, 0.05f), norm = randoms(rng, width, 0.2f);
+    for (float &v : norm) v += 1.0f;
+    for (uint32_t c = 0; c < width; ++c) exit[c] *= 1e-4f, delta[c] *= 1e-4f;
+    const std::vector<float> state = randoms(rng, width, 0.05f), mix = randoms(rng, width, 0.01f);
+    std::vector<float> kappa = randoms(rng, width, 0.01f);
+    for (float &v : kappa) v += 1.0f;
+    const std::vector<float> gamma = randoms(rng, width, 0.01f);
+    const std::vector<double> e = doubles(exit), a = doubles(anchor), d = doubles(delta);
+    std::vector<double> entry(e.size()), mixed(e.size()), normed(e.size());
+    for (uint32_t row = 0; row < rows; ++row)
+      for (uint32_t s = 0; s < streams; ++s) {
+        const double inverse = 1.0 / rms(e, row, s);
+        for (uint32_t c = 0; c < hidden; ++c) {
+          const uint64_t i = uint64_t{row} * width + s * hidden + c;
+          normed[i] = e[i] * inverse * norm[s * hidden + c];
+        }
+        const double stateScale = rms(a, row, s) / rms(normed, row, s), deltaScale = rms(a, row, s) / rms(d, row, s);
+        const double mixScale = rms(e, row, s) / rms(d, row, s);
+        for (uint32_t c = 0; c < hidden; ++c) {
+          const uint64_t i = uint64_t{row} * width + s * hidden + c, g = s * hidden + c;
+          entry[i] = a[i] + state[g] * (normed[i] * stateScale - a[i]) + mix[g] * d[i] * deltaScale;
+          mixed[i] = kappa[g] * e[i] + gamma[g] * d[i] * mixScale;
+        }
+      }
+    const MetalBuffer entryStreams = upload(backend, exit), exits = scratch(backend, uint64_t{rows} * width * 4);
+    const MetalBuffer mixerStreams = upload(backend, exit), identityEntry = upload(backend, exit);
+    const MetalBuffer identityMixer = upload(backend, exit), identityExits = scratch(backend, uint64_t{rows} * width * 4);
+    const MetalBuffer anchors = upload(backend, anchor), deltas = upload(backend, delta);
+    const MetalBuffer zeros = upload(backend, std::vector<float>(width, 0.0f)), ones = upload(backend, std::vector<float>(width, 1.0f));
+    const NormWeights normWeights{upload(backend, norm), true};
+    CommandGraph graph;
+    ops::HyperConnection::addLoopEntry(graph, {entryStreams, exits, anchors, deltas, normWeights, upload(backend, state), upload(backend, mix)}, shape, rows);
+    ops::HyperConnection::addLoopMixer(graph, mixerStreams, deltas, upload(backend, kappa), upload(backend, gamma), shape, rows);
+    ops::HyperConnection::addLoopEntry(graph, {identityEntry, identityExits, anchors, deltas, normWeights, zeros, zeros}, shape, rows);
+    ops::HyperConnection::addLoopMixer(graph, identityMixer, deltas, ones, zeros, shape, rows);
+    run(backend, graph);
+    const size_t count = size_t{rows} * width;
+    okEntry &= close(download<float>(entryStreams, count), entry);
+    okExit &= download<float>(exits, count) == exit;
+    okMixer &= close(download<float>(mixerStreams, count), mixed);
+    okIdentity &= download<float>(identityEntry, count) == anchor && download<float>(identityMixer, count) == exit;
+  }
+  const std::string at = " at hidden " + std::to_string(hidden);
+  check(okEntry, "loop entry: the anchor moved toward the exit's norm plus the RMS-matched delta" + at);
+  check(okExit, "loop entry: keeps the pass before's exit bit for bit" + at);
+  check(okMixer, "loop mixer: kappa streams plus the RMS-matched delta" + at);
+  check(okIdentity, "loop adapter: identity gates give the anchor and the streams bit for bit" + at);
+}
+
 void pleTest(MetalBackend &backend) {
   std::mt19937 rng(11);
   const uint32_t rows = 7, hidden = 256, streams = 4, taps = 4, dilation = 3, width = hidden * streams;
@@ -2441,6 +2512,7 @@ int main(int argc, const char *argv[]) {
         for (const uint32_t hidden : kNormWidths) {
           hyperNormKernelsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
           hyperCombineNormTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
+          loopAdapterTest(backend, hidden);
         }
         hyperLowTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
         pleTest(backend);
