@@ -299,10 +299,18 @@ void Qwen4ExpTarget::addLoopProjection(PrefillStep &step, metal::MetalBuffer inp
   const auto segment = [](const ops::Projection &projection) -> const ops::QuantizedSegment & {
     return projection.blocks().segments.front();
   };
+  // Neural-accelerator float matmul requires K % 32 == 0; readQwen4Loop allows
+  // any projection rank divisible by 8 (e.g. 8, 16, or 24, though released
+  // mlx/default_t{2,3} projections have rank 128), so up-projections fall back
+  // to the simdgroup tile when rank is not divisible by 32.
+  const auto tileFor = [&](const ops::Projection &projection, const ops::QuantizedSegment &weights) {
+    return weights.inputSize % 32 ? ops::FloatTile::Simdgroup
+                                  : linear.ggufFloatTile(step.rows, projection.outputSize, weights.formatId);
+  };
   ops::addGgufFloat(step.graph, std::move(input), segment(down), step.scratch.low, step.rows, down.outputSize, 0,
-                    ops::FloatOutput::BFloat16, linear.ggufFloatTile(step.rows, down.outputSize, segment(down).formatId));
+                    ops::FloatOutput::BFloat16, tileFor(down, segment(down)));
   ops::addGgufFloat(step.graph, step.scratch.low, segment(up), step.scratch.loopDelta, step.rows, up.outputSize, 0,
-                    ops::FloatOutput::Float32, linear.ggufFloatTile(step.rows, up.outputSize, segment(up).formatId));
+                    ops::FloatOutput::Float32, tileFor(up, segment(up)));
 }
 
 const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &applications_[index]->ffn; }
