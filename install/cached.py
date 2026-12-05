@@ -10,6 +10,10 @@ options it has:
 
 A repository it cannot serve installs nothing: a model of no family Splash
 serves, one missing files, or no model at all, such as a draft.
+
+Before it installs, it removes the partial files killed downloads left in
+the cache (hub.remove_abandoned_downloads), as the app's Cancel and Quit
+leave them.
 """
 
 from __future__ import annotations
@@ -133,6 +137,9 @@ def main(argv=None):
     with contextlib.redirect_stdout(io.StringIO()):
         upstream.bring_records_current(args.models, args.first)
     if not args.records:
+        from . import hub
+
+        hub.remove_abandoned_downloads()
         install_cached(args.models)
     return 0
 

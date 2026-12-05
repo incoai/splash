@@ -4,7 +4,9 @@ A source is one repository at one commit (Repository): listed by the Hub,
 read from that commit's snapshot in the Hub cache, or local files. An
 installation pins every snapshot it links with a ref of its
 own, refs/splash/<installation>/<commit>, so neither pruning the cache nor
-another installation can remove its files. The commit the Hub names for a
+another installation can remove its files; an assembly a server holds when
+another replaces it keeps its snapshots pinned in its own name until it goes
+(upstream.publish, assembly.collect_garbage). The commit the Hub names for a
 default branch is recorded as refs/main, as huggingface_hub records a branch
 it downloads, for installs without the Hub.
 
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -198,7 +201,9 @@ def snapshot_of(path) -> Path | None:
 
 
 def pin_owner(installation: Path) -> str:
-    """The refs/splash folder holding an installation's pins. Each
+    """The refs/splash folder holding an installation's pins, named by its
+    selection link's path, or, for an assembly a server held when another
+    replaced it, by the assembly's own path (upstream.publish). Each
     installation owns its references; Hub branch updates and other
     installations must not unpin this installation's current weights."""
     owner = installation.parent.resolve() / installation.name
@@ -227,6 +232,13 @@ def pin(path: Path, repo_id: str, installation: Path) -> Path:
     # A pin's content is its own name, so writers never disagree.
     _publish(ref, commit)
     return ref
+
+
+def unpin(ref: Path):
+    """Remove a pin (pinned), and its owner's folder once that is empty."""
+    ref.unlink(missing_ok=True)
+    with suppress(OSError):
+        ref.parent.rmdir()
 
 
 def release(entries, kept, owners, *, keep_shared=False) -> int:
@@ -653,13 +665,11 @@ class Repository:
             self._require(name)
         if self.paths is not None:
             return {name: self.paths[name] for name in names}
-        from huggingface_hub import snapshot_download
-
         blobs = folder(self.name) / "blobs"
         fetch = self.missing(names)
         total = sum(size for size, _ in fetch)
         if fetch:
-            _remove_abandoned_downloads(blobs)
+            _remove_partial_files(blobs)
             _require_room(blobs, total + reserve)
             print(
                 f"Fetching {len(fetch)} file(s), {total / 1e9:.2f} GB, "
@@ -667,16 +677,7 @@ class Repository:
                 flush=True,
             )
         with _download_progress(self.name, blobs, self.stored(names), fetch) as counted:
-            path = Path(
-                _interruptible(
-                    snapshot_download,
-                    self.name,
-                    revision=self.revision,
-                    allow_patterns=sorted(names),
-                    max_workers=4,
-                    tqdm_class=counted,
-                )
-            )
+            path = Path(_fetch(self.name, self.revision, sorted(names), counted, blobs))
         if self.default_branch:
             _record_default_branch(self.name, self.revision)
         return {name: path / name for name in names}
@@ -842,7 +843,21 @@ def _available_bytes(path):
     return max(important.value, shutil.disk_usage(path).free)
 
 
-def _remove_abandoned_downloads(blobs):
+def remove_abandoned_downloads():
+    """Remove the partial files killed downloads left in every repository the
+    Hub cache holds (_remove_partial_files), not only in one about to
+    download again: the app's Cancel and Quit kill a download, whose partial
+    files no download reuses, of a model that may never download again. The
+    files it finished stay, for its next download to go on from. A folder
+    that cannot be swept is a warning (models.freeing)."""
+    from huggingface_hub import constants
+
+    for blobs in sorted(Path(constants.HF_HUB_CACHE).glob("models--*/blobs")):
+        with models.freeing():
+            _remove_partial_files(blobs)
+
+
+def _remove_partial_files(blobs):
     """Remove the partial files in the blobs folder that no live download
     writes. huggingface_hub writes a blob to <blob>.<random>.incomplete, a
     name no later download reuses, and holds <Hub cache>/.locks/<repository
@@ -865,6 +880,44 @@ def _remove_abandoned_downloads(blobs):
                     path.unlink(missing_ok=True)
         except Timeout:
             pass  # a live download holds it
+
+
+def _fetch(repo_id, revision, names, counted, blobs):
+    """snapshot_download of names into the blobs folder, counted by the tqdm
+    class counted: under Xet one file at a time, as hf_xet fetches each file
+    over many connections of its own, and four files at once can make
+    Hugging Face's storage refuse every request with 429 Too Many Requests;
+    over HTTPS four at a time. A Xet download that fails, which hf_xet raises
+    as a RuntimeError, starts again over HTTPS, which huggingface_hub retries
+    on 429, from the files it finished, and the rest of the process downloads
+    over HTTPS too (HF_HUB_DISABLE_XET)."""
+    from huggingface_hub import constants, snapshot_download
+
+    def download(workers):
+        return _interruptible(
+            snapshot_download,
+            repo_id,
+            revision=revision,
+            allow_patterns=names,
+            max_workers=workers,
+            tqdm_class=counted,
+        )
+
+    if constants.HF_HUB_DISABLE_XET or not importlib.util.find_spec("hf_xet"):
+        return download(4)
+    try:
+        return download(1)
+    except RuntimeError as error:
+        print(
+            f"Xet download from {repo_id} failed ({reason(error)}); "
+            "downloading over HTTPS.",
+            flush=True,
+        )
+    constants.HF_HUB_DISABLE_XET = True
+    _remove_partial_files(blobs)
+    if counted is not None:
+        counted.received = 0
+    return download(4)
 
 
 def _interruptible(call, *args, **kwargs):

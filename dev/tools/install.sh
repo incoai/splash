@@ -82,13 +82,20 @@ else
     expected=$(cut -d' ' -f1 < "$work/$name.tar.gz.sha256")
     actual=$(shasum -a 256 "$work/$name.tar.gz" | cut -d' ' -f1)
     [ -n "$expected" ] && [ "$expected" = "$actual" ] || fail "checksum mismatch for $name.tar.gz."
-    mkdir "$work/extract"
-    tar -xzf "$work/$name.tar.gz" -C "$work/extract"
-    [ -f "$work/extract/$name/release.json" ] || fail "unexpected archive layout."
-    candidate="$work/extract/$name"
+    # Unpacked beside the versions, on their volume, so that apply.sh moves
+    # it into place with a rename and a version folder appears whole. From
+    # another volume, as $TMPDIR may be, mv copies, and a copy cut short
+    # after release.json would leave a folder every later run takes for
+    # downloaded.
+    extract=$(mktemp -d "$APP/.extract.XXXXXX")
+    trap 'rm -rf "$work" "$extract"' EXIT
+    tar -xzf "$work/$name.tar.gz" -C "$extract"
+    [ -f "$extract/$name/release.json" ] || fail "unexpected archive layout."
+    candidate="$extract/$name"
 fi
-# Validate before touching an installed version or waiting on its lifecycle lock.
-if ! PYTHONDONTWRITEBYTECODE=1 "$candidate/python/bin/python3" -u \
+# Validate, as the command runs it, before touching an installed version or
+# waiting on its lifecycle lock.
+if ! PYTHONDONTWRITEBYTECODE=1 "$candidate/python/bin/python3" -s -u \
         "$candidate/install/launcher.py" --help >/dev/null 2>&1; then
     fail "Splash $version fails 'splash --help'; nothing was changed."
 fi
@@ -106,11 +113,13 @@ if [ "$candidate" != "$APP/$name" ] && [ ! -f "$APP/$name/release.json" ]; then
 fi
 # Stage the wrapper before switching current; restore the old link if the
 # final rename fails. Remove older versions only after both changes succeed.
+# -s keeps the user's site-packages, which the bundled Python reads ahead of
+# its own, from the launcher, as the app's -I does (launcher.serve).
 mkdir -p "$dir"
 cat > "$wrapper.tmp" <<WRAPPER || fail "could not write $wrapper; Splash $name was not installed."
 #!/bin/sh
 export PYTHONDONTWRITEBYTECODE=1
-exec "$APP/current/python/bin/python3" -u "$APP/current/install/launcher.py" "\$@"
+exec "$APP/current/python/bin/python3" -s -u "$APP/current/install/launcher.py" "\$@"
 WRAPPER
 chmod 0755 "$wrapper.tmp"
 previous=$(readlink "$APP/current" 2>/dev/null || true)
@@ -125,9 +134,13 @@ for old in "$APP"/splash-*-arm64-macos*; do
 done
 exit 0
 INSTALL
-# Use the validated bundled Python, so the installer needs no system Python.
-# The descriptor survives exec and protects every switch, replacement and prune.
-PYTHONDONTWRITEBYTECODE=1 "$candidate/python/bin/python3" - \
+# Use the validated bundled Python, so the installer needs no system Python,
+# isolated (-I): a program read from stdin has the working directory, wherever
+# the tester runs the installer, first on sys.path, and a pathlib.py there
+# would run here in place of the standard library's, with the token at hand.
+# -B for PYTHONDONTWRITEBYTECODE, which -I ignores. The descriptor survives
+# exec and protects every switch, replacement and prune.
+"$candidate/python/bin/python3" -I -B - \
     "$APP/../runtime/serve.lock" "$work/apply.sh" "$APP" "$name" "$candidate" "$wrapper" <<'PYTHON'
 import fcntl
 import os
