@@ -103,11 +103,15 @@ files from different revisions. It pins those snapshots in the Hub cache
 (`refs/splash/<installation>/<commit>`), so pruning the cache cannot remove files
 an installed model links. Publishing a new assembly retires the installation's
 other pins, in the repositories it links and in those its predecessor linked;
-the assembly it replaces goes, at this publish or, if a server holds it, at the
-next publish or `remove`, with the files of its Hub snapshots no remaining
-assembly links, as for `remove`; a publish leaves whole a snapshot another tool
-has downloaded into, one holding a file no assembly links beyond the JSON
-metadata the installer reads.
+a predecessor a server holds, whose files the server opens again to relaunch
+its engine, keeps its snapshots pinned in its own name
+(`refs/splash/<assembly>/<commit>`), which another models root's installations
+and pruning the cache respect. The assembly replaced goes, at this publish or,
+if a server holds it, at the next publish or `remove` once the server stops,
+with those pins and the files of its Hub snapshots no remaining assembly links,
+as for `remove`; a publish leaves whole a snapshot another tool has downloaded
+into, one holding a file no assembly links beyond the JSON metadata the
+installer reads.
 
 `remove` takes an installation away under the installation lock, refusing one
 a server holds; the model named alone takes every selection of it, Text only's

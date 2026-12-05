@@ -56,6 +56,13 @@ UNSUPPORTED = (
 )
 
 
+def gguf_variants(root):
+    """A GGUF repository of two variants, :Q4_K_M and :Q8_0, at root."""
+    root.mkdir(parents=True, exist_ok=True)
+    for name in ("model-Q4_K_M.gguf", "model-Q8_0.gguf"):
+        write_target(root / name, fixture(native=True), tensor_table())
+
+
 class UpstreamTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -2039,6 +2046,56 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(self.remove(chosen), size)
         self.assertTrue(any(snapshot.iterdir()))
         self.assertFalse(draft.exists())
+
+    def test_an_assembly_a_server_holds_keeps_its_snapshots_pinned(self):
+        # Two models roots install commit a. A server of the first serves it
+        # while a start there installs b: the assembly it holds keeps a's
+        # snapshots pinned, so the second root's update to b leaves their
+        # files, as pruning the cache does; once its server stops, the
+        # assembly goes with its pins.
+        fake = fake_hub(self, self.cache)
+        first, second = selection(self.root / "A"), selection(self.root / "B")
+        self.prepare(first)
+        self.prepare(second)
+        _, server = assembly.hold(first.link)
+        self.addCleanup(server.close)
+        held = first.link.resolve()
+        fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))
+        self.prepare(first)
+        self.prepare(second)
+        assembly.verify(held)
+        self.assertEqual(
+            pins(self.cache), sorted(["a" * 40, *["b" * 40] * 2, *[DRAFT_COMMIT] * 3])
+        )
+        server.close()
+        self.remove(first)
+        self.assertFalse(fake.snapshot(MODEL, "a" * 40).exists())
+        self.assertEqual(pins(self.cache), sorted(["b" * 40, DRAFT_COMMIT]))
+
+    def test_a_removal_beside_a_held_assembly_frees_what_it_alone_linked(self):
+        # A GGUF repository's two variants at one commit: an update replaces
+        # one while a server holds it, which keeps the commit pinned in its
+        # own name, and meanwhile the other's removal frees its own file of
+        # the commit's snapshot. The pins in the held assembly's name are its
+        # models root's, not another root's, which would keep the snapshot
+        # whole.
+        fake = FakeHub(self, self.cache)
+        fake.publish("owner/model", "a" * 40, gguf_variants)
+        fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
+        served = selection(self.root, "owner/model:Q4_K_M")
+        other = selection(self.root, "owner/model:Q8_0")
+        self.prepare(served)
+        self.prepare(other)
+        _, server = assembly.hold(served.link)
+        self.addCleanup(server.close)
+        held = served.link.resolve()
+        fake.publish("owner/model", "b" * 40, gguf_variants)
+        self.prepare(served)
+        self.remove(other)
+        earlier = fake.snapshot("owner/model", "a" * 40)
+        self.assertTrue(hub.pinned(earlier, held).is_file())
+        self.assertEqual(listing(earlier), ["model-Q4_K_M.gguf"])
+        assembly.verify(held)
 
     def test_removing_a_model_takes_its_other_selections(self):
         # A start with Text only has a selection of its own, which the app's

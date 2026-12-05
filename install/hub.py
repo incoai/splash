@@ -4,7 +4,9 @@ A source is one repository at one commit (Repository): listed by the Hub,
 read from that commit's snapshot in the Hub cache, or local files. An
 installation pins every snapshot it links with a ref of its
 own, refs/splash/<installation>/<commit>, so neither pruning the cache nor
-another installation can remove its files. The commit the Hub names for a
+another installation can remove its files; an assembly a server holds when
+another replaces it keeps its snapshots pinned in its own name until it goes
+(upstream.publish, assembly.collect_garbage). The commit the Hub names for a
 default branch is recorded as refs/main, as huggingface_hub records a branch
 it downloads, for installs without the Hub.
 
@@ -199,7 +201,9 @@ def snapshot_of(path) -> Path | None:
 
 
 def pin_owner(installation: Path) -> str:
-    """The refs/splash folder holding an installation's pins. Each
+    """The refs/splash folder holding an installation's pins, named by its
+    selection link's path, or, for an assembly a server held when another
+    replaced it, by the assembly's own path (upstream.publish). Each
     installation owns its references; Hub branch updates and other
     installations must not unpin this installation's current weights."""
     owner = installation.parent.resolve() / installation.name
@@ -228,6 +232,13 @@ def pin(path: Path, repo_id: str, installation: Path) -> Path:
     # A pin's content is its own name, so writers never disagree.
     _publish(ref, commit)
     return ref
+
+
+def unpin(ref: Path):
+    """Remove a pin (pinned), and its owner's folder once that is empty."""
+    ref.unlink(missing_ok=True)
+    with suppress(OSError):
+        ref.parent.rmdir()
 
 
 def release(entries, kept, owners, *, keep_shared=False) -> int:
