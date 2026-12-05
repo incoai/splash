@@ -1234,24 +1234,37 @@ class NativeBackend:
         if refusal is not None:
             self._refuse(state, refusal)
             return
+        rerun = state.retried
         try:
             call = self.runtime.submit(
                 request,
                 # Bound to this run: a re-run's listener knows the failed
                 # run's late events from its own.
-                on_event=functools.partial(self._call_event, state, state.retried),
+                on_event=functools.partial(self._call_event, state, rerun),
                 on_complete=functools.partial(self._call_completed, state),
             )
             with self.lock:
-                if not state.detached:
+                # A failed run's submit that returns once its re-run was
+                # admitted leaves the re-run's call alone: a stop or a cancel
+                # goes to the run in flight. Until the re-run's submit
+                # returns, the request is named by its failed run, as its
+                # Started and Retry lines named it (_end_parked).
+                current = rerun == state.retried
+                if current or job.engine_request_id is None:
+                    job.engine_request_id = call.request_id
+                if current and not state.detached:
                     state.call = call
                 cancel = state.detached or self.closing or job.cancelled.is_set()
-            job.engine_request_id = call.request_id
             if cancel:
                 call.cancel()
         except Exception as error:
             with self.lock:
-                deliver = not state.detached and not state.terminal_enqueued
+                # One that raises then ends nothing: the re-run runs on.
+                deliver = (
+                    rerun == state.retried
+                    and not state.detached
+                    and not state.terminal_enqueued
+                )
                 if deliver:
                     self._detach_locked(state)
             if deliver:
@@ -1287,8 +1300,12 @@ class NativeBackend:
         tokens begin its output under the same lock that parks it
         (_park_locked): a run is parked before its tokens, which are then
         dropped, or answered after them, never re-run once its client may
-        have them. O(1) per event: a flag compare, a dict lookup and a type
-        check under the lock already taken."""
+        have them. Its start and its prompt's progress are published under
+        that lock too: a failed run's start published after its re-run's
+        would put the failed run's cache in the request's usage. O(1) per
+        event under the lock already taken: a flag compare, a dict lookup,
+        type checks and a start's or a progress's publication, which never
+        blocks."""
         with self.lock:
             if (
                 state.detached
@@ -1301,8 +1318,15 @@ class NativeBackend:
             if state.call is None:
                 state.call = call
             cancel = state.job.cancelled.is_set() or self.closing
+            # A start or a prompt's progress is published under the lock
+            # that parks the run, so a failed run's never reaches its client
+            # once the run is parked or its re-run admitted.
+            published = isinstance(event, (wire.StartEvent, wire.PromptProgressEvent))
+            if published:
+                self._on_event(state, event)
         # A raise here is the call's callback error, which cancels it.
-        self._on_event(state, event)
+        if not published:
+            self._on_event(state, event)
         if cancel:
             call.cancel()
 
