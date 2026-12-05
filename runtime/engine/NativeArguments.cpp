@@ -139,6 +139,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
         throw UsageError("--state-format requires fp32 or bf16");
       result.stateFormat =
           value == "fp32" ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
+    } else if (option == "--cached-states") {
+      if (value != "int8" && value != "exact")
+        throw UsageError("--cached-states requires int8 or exact");
+      result.exactCachedStates = value == "exact";
     } else if (option == "--decode-share") {
       result.decodeShare = parseDecodeShare(value);
     } else if (option == "--max-image-patches") {
@@ -150,6 +154,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--max-cache-disk-writes") {
       if (value != "0" && !parsePositive(value, result.maxCacheDiskWritesBytes))
         throw UsageError("--max-cache-disk-writes requires a nonnegative integer byte count");
+    } else if (option == "--cache-history-spacing") {
+      if (!parsePositive(value, result.cacheHistorySpacingTokens) ||
+          result.cacheHistorySpacingTokens < Cache::kSparseHistoryFloorTokens)
+        throw UsageError("--cache-history-spacing requires a token count of at least " +
+                         std::to_string(Cache::kSparseHistoryFloorTokens));
     } else if (option == "--cache-dir") {
       if (value.empty())
         throw UsageError("--cache-dir requires a directory");
@@ -173,22 +182,30 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "always")
         throw UsageError("--kv-spill requires always");
       result.kvSpillAlways = true;
-    } else if (option == "--kv-window-trim") {
-      if (value != "on" && value != "off")
-        throw UsageError("--kv-window-trim requires on or off");
-      result.kvWindowTrim = value == "on";
     } else if (option == "--ane") {
       if (value != "on" && value != "off")
         throw UsageError("--ane requires on or off");
       result.neuralEngine = value == "on";
+    } else if (option == "--ane-calibration") {
+      if (value != "again")
+        throw UsageError("--ane-calibration requires again");
+      result.recalibrateAne = true;
     } else if (option == "--activations") {
       if (value != "auto" && value != "bf16")
         throw UsageError("--activations requires auto or bf16");
       result.int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
+    } else if (option == "--weights") {
+      if (value != "auto" && value != "original")
+        throw UsageError("--weights requires original or auto");
+      result.weights = value == "auto" ? model::gguf::Float16Weights::Q8_0 : model::gguf::Float16Weights::Published;
     } else if (option == "--verify-rows") {
       if (value != "auto" && value != "all")
         throw UsageError("--verify-rows requires auto or all");
       result.verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
+    } else if (option == "--max-concurrent-requests") {
+      if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
+        throw UsageError("--max-concurrent-requests requires an integer in [1, " +
+                         std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
     } else if (option == "--relaunch-context") {
       relaunchContext = value;
     } else {
@@ -199,6 +216,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (result.maxCacheDiskWritesBytes && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)
     throw UsageError("--max-cache-disk-writes requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
+  if (result.cacheHistorySpacingTokens != Cache::kSparseHistoryTokens && !result.maxCacheDisk.automatic &&
+      !result.maxCacheDisk.bytes)
+    throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
   result.modelRoot = requireModelRoot(argv[2]);
