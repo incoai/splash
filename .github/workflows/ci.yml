@@ -1,7 +1,10 @@
 name: Splash runtime CI
 
 on:
+  # A draft pull request runs no job: its CI starts when it is marked ready
+  # for review, and again on each push after that.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
@@ -30,39 +33,70 @@ permissions:
   contents: read
 
 jobs:
+  # Every build runs in parallel, a compiler a core (make -j); each test recipe
+  # still runs its tests one after another. The jobs run beside one another,
+  # the sanitizer tests in four parts, so a run takes about as long as its
+  # longest job: 11 minutes (12-02), where with the 54 minutes of sanitizer
+  # tests one after another it took 67 (12-01).
   engine-check:
-    name: Production, CPU runtime, native builds and the app
+    name: Production, CPU runtime and native builds
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: blacksmith-6vcpu-macos-27
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Homebrew/actions/setup-homebrew@d482da0e602890d3160aade42e72c8556103bf04
       - name: Install the Metal toolchain
-        run: xcodebuild -downloadComponent MetalToolchain
+        uses: ./.github/actions/metal-toolchain
+        with:
+          save: true
       - name: Install Python 3.13
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install python@3.13
-      - name: Build production and run CPU runtime checks
-        run: make check-source check-native-cpu PYTHON_CANDIDATES="$(brew --prefix python@3.13)/bin/python3.13"
-      - name: Build every native test and tool
-        run: make check-native-build
+      - name: Run the source checks and build production and every native test and tool
+        run: make -j"$(sysctl -n hw.ncpu)" check-source check-native-build PYTHON_CANDIDATES="$(brew --prefix python@3.13)/bin/python3.13"
+      - name: Run the CPU runtime checks
+        run: make check-native-cpu PYTHON_CANDIDATES="$(brew --prefix python@3.13)/bin/python3.13"
+
+  # The app's tests share no build with the engine's; SwiftTerm, a package the
+  # app takes, compiles Metal shaders.
+  app-check:
+    name: Desktop app
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: blacksmith-6vcpu-macos-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the Metal toolchain
+        uses: ./.github/actions/metal-toolchain
       - name: Test the desktop app
         run: make check-app
 
   sanitizers:
-    name: Native sanitizers
+    name: Native sanitizers (${{ matrix.title }})
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: blacksmith-6vcpu-macos-27
-    # From a fresh checkout, make test-sanitizers took 56 minutes on an M5
-    # Pro at nice 15 with a load of 4 to 7 (11-05): 12 to build, 32 in
-    # engine-sim under ThreadSanitizer, 9 in it under AddressSanitizer. Not
-    # measured on this runner: twice that, for a slower one.
-    timeout-minutes: 120
+    # The longest part takes about 10 minutes on this runner (12-02).
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: asan
+            title: AddressSanitizer
+          - part: tsan
+            title: ThreadSanitizer
+          - part: engine-sim-tsan
+            title: ThreadSanitizer, engine-sim
+          - part: cache-property-tsan
+            title: ThreadSanitizer, cache-property
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build and run the sanitizer tests
-        run: make test-sanitizers
+        run: make -j"$(sysctl -n hw.ncpu)" test-sanitizers-${{ matrix.part }}
 
   python-compatibility:
     name: Python compatibility ${{ matrix.python-version }}
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: blacksmith-6vcpu-macos-27
     timeout-minutes: 20
     strategy:
@@ -73,12 +107,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Homebrew/actions/setup-homebrew@d482da0e602890d3160aade42e72c8556103bf04
       - name: Install the Metal toolchain
-        run: xcodebuild -downloadComponent MetalToolchain
+        uses: ./.github/actions/metal-toolchain
       - name: Install Python and fish for the completion tests
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install python@${{ matrix.python-version }} fish
+      # The test modules four at a time, a process each (dev/tools/python_tests.py).
       - name: Run the Python tests and source checks
         run: |
-          make check-python PYTHON_CANDIDATES="$(brew --prefix python@${{ matrix.python-version }})/bin/python${{ matrix.python-version }}"
+          make -j"$(sysctl -n hw.ncpu)" check-python PYTHON_TEST_JOBS=4 PYTHON_CANDIDATES="$(brew --prefix python@${{ matrix.python-version }})/bin/python${{ matrix.python-version }}"
           actual=$(.venv/bin/python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
           test "$actual" = "${{ matrix.python-version }}"
 
