@@ -8,6 +8,7 @@ import struct
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -17,6 +18,7 @@ from dev.tests.server_fixtures import (
     HarnessTestCase,
     ImagePadTokenizer,
     Plan,
+    TemplateTokenizer,
     anthropic_body,
     chat_body,
     document_block,
@@ -322,6 +324,19 @@ class ImageCacheTest(unittest.TestCase):
         # A different serving cap is a different preparation.
         cache.prepare(png_bytes(64, 64), 65_536)
         self.assertEqual(cache.stats()["entries"], 2)
+
+
+class Qwen4ImageTokenizer(TemplateTokenizer, ImagePadTokenizer):
+    """Renders Qwen4-35B-A3B's template, whose image placeholders it encodes
+    as ImagePadTokenizer does."""
+
+    def __init__(self):
+        super().__init__(
+            (
+                Path(__file__).resolve().parents[1]
+                / "fixtures/chat_templates/qwen4.jinja"
+            ).read_text()
+        )
 
 
 def image_message(url=None):
@@ -770,6 +785,53 @@ class ImageRequestTest(HarnessTestCase):
         self.assertGreater(app.images.stats()["request_bytes"], 0)
         del job
         self.assertEqual(app.images.stats()["request_bytes"], 0)
+
+    def test_an_image_request_leaves_no_charge_once_it_ends(self):
+        # Qwen4's template rejects the medium effort, and none with thinking
+        # off, which Splash then renders as high and as thinking off: a
+        # Messages request without thinking renders so too. With the cycle
+        # collector off, as it is between its runs, each such request left
+        # its image charged, and a budget of one image refused the next.
+        enabled = gc.isenabled()
+        gc.disable()
+        if enabled:
+            self.addCleanup(gc.enable)
+        self.enterContext(
+            mock.patch.object(images.ImageCache, "REQUEST_BUDGET_BYTES", 256 * 256 * 3)
+        )
+        harness = self.harness(
+            FakeRuntime(), tokenizer=Qwen4ImageTokenizer(), max_context=4096
+        )
+        image = {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": png_data_url().split(",", 1)[1],
+            },
+        }
+        messages = anthropic_body(messages=[{"role": "user", "content": [image]}])
+        for path, ask, body in (
+            (
+                "/v1/chat/completions",
+                "medium",
+                chat_body(messages=[image_message()], reasoning_effort="medium"),
+            ),
+            (
+                "/v1/chat/completions",
+                "thinking off",
+                chat_body(
+                    messages=[image_message()],
+                    chat_template_kwargs={"enable_thinking": False},
+                ),
+            ),
+            ("/v1/messages", "thinking off", messages),
+            ("/v1/messages/count_tokens", "thinking off", messages),
+        ):
+            with self.subTest(path=path, ask=ask):
+                status, _, payload = harness.request("POST", path, body)
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(harness.app.images.stats()["request_bytes"], 0)
 
     def test_an_image_that_cannot_be_decoded_is_refused_in_anthropic_s_words(self):
         # Half of a PNG, as a file cut short on its way: each tower's
