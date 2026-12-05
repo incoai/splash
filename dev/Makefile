@@ -78,6 +78,7 @@ publish-test:
 	$(PYTHON) dev/tools/publish_test.py $(PACKAGE_ARGS) --repo "$(TEST_RELEASE_REPO)"
 
 PYTHON_TEST_PATTERN ?= test_*.py
+PYTHON_TEST_JOBS ?= 1
 # Comma-separated subset of claude,opencode,codex,hermes,pi for the real client
 # gates on a machine that lacks one of them; empty runs all five.
 AGENT_CLIENTS ?=
@@ -130,9 +131,14 @@ check-native-build: platform-check $(TARGET) $(TEST_CONFIG_TARGETS) \
 # install or tools). Discovering dev/tests keeps this gate complete as tests
 # are added; discovered from the checkout root (-t .), a module has the package
 # name it is imported by, so none loads twice. The installer tests check
-# configurations with the engine.
+# configurations with the engine. With PYTHON_TEST_JOBS above 1 the same modules
+# run that many at a time, a process each (dev/tools/python_tests.py), as hosted
+# CI runs them: 4 on its 6 cores, in 3 minutes where they took 11 one after
+# another (12-02).
 test-python: install-development $(TARGET)
-	$(PYTHON) -m unittest discover -s dev/tests -t . -p '$(PYTHON_TEST_PATTERN)'
+	$(if $(filter-out 1,$(PYTHON_TEST_JOBS)),$(PYTHON) dev/tools/python_tests.py \
+		--jobs $(PYTHON_TEST_JOBS) --start dev/tests --pattern '$(PYTHON_TEST_PATTERN)', \
+		$(PYTHON) -m unittest discover -s dev/tests -t . -p '$(PYTHON_TEST_PATTERN)')
 
 check-python: install-development test-python
 	$(PYTHON) -m compileall -q server install/*.py \
@@ -185,8 +191,9 @@ EXACT_STATES_MODEL ?= mlx-community/Qwen3.8-27B-4bit
 # is compared with it on this machine in ABBA order, and so are their weight
 # images (dev/benchmarks/backend_regression.py). Without it, the release
 # scenarios characterize this build alone. ANE_FFN_SHARE, in [0, 1), is the
-# prefill FFN's Neural Engine share every benchmark runs instead of
-# calibrating one (0: the GPU alone).
+# prefill FFN's Neural Engine share every benchmark runs, rounded to whole
+# channel units, instead of the one this build's start calibrates before the
+# rounds (0: the GPU alone).
 BASELINE ?=
 ANE_FFN_SHARE ?=
 ANE_FFN_SHARE_ARGS = $(if $(ANE_FFN_SHARE),--ane-ffn-share "$(ANE_FFN_SHARE)",)

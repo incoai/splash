@@ -129,14 +129,50 @@ void checkMaskEmbedding(MetalBackend &backend, const std::filesystem::path &root
   }
   check(set, "each lane's mask rows take the mask embedding, its anchor row as it was");
   splash::test::writeSyntheticShard(path, {{"mask_embedding", "BF16", {layout.hiddenSize / 2}, {}}});
-  bool refused = false;
+  std::string reason;
   try {
     const model::SafetensorsCheckpoint checkpoint(directory.path());
     static_cast<void>(model::planDraftImages(checkpoint, layout));
   } catch (const std::exception &error) {
-    refused = std::string_view(error.what()).find("mask_embedding") != std::string_view::npos;
+    reason = error.what();
   }
-  check(refused, "a mask embedding of another shape is refused");
+  check(reason.find("source tensor shape does not match: mask_embedding") != std::string::npos,
+        "a mask embedding of another shape is refused by its shape: " + reason);
+}
+
+// Why the draft fails to plan once `tensor` replaces the tensor of its name;
+// empty where it plans.
+std::string draftRefusal(const model::DFlashDraftLayout &layout, const splash::test::SyntheticTensor &tensor) {
+  const splash::test::TemporaryDirectory directory("splash-draft-refused");
+  std::vector<splash::test::SyntheticTensor> tensors = splash::test::draftTensors(layout);
+  for (splash::test::SyntheticTensor &stored : tensors)
+    if (stored.name == tensor.name) stored = tensor;
+  splash::test::writeSyntheticShard(directory.path() / "model.safetensors", tensors);
+  try {
+    const model::SafetensorsCheckpoint checkpoint(directory.path());
+    static_cast<void>(model::planDraftImages(checkpoint, layout));
+  } catch (const std::exception &error) {
+    return error.what();
+  }
+  return "";
+}
+
+// A draft quantized before, as an MLX 4-bit conversion stores a projection
+// (U32 codes, eight to a word), is refused for what it is: the draft loads
+// from its release's BF16 tensors. A norm stored as F32, which a draft copies
+// as stored, is refused by its dtype alone.
+void checkQuantizedDraft(const model::DFlashDraftLayout &layout) {
+  const std::string projection = "layers.0.attention_conv.kernel_projection.weight";
+  const std::string quantized =
+      draftRefusal(layout, {projection, "U32", {layout.dynamicSize, layout.hiddenSize / 8}});
+  check(quantized.find("BF16") != std::string::npos && quantized.find(projection + " is U32") != std::string::npos &&
+            quantized.find("quantized before") != std::string::npos,
+        "a quantized draft is refused as one, not as a shape: " + quantized);
+  const std::string norm = "norm.weight";
+  const std::string wide = draftRefusal(layout, {norm, "F32", {layout.hiddenSize}});
+  check(wide.find("BF16") != std::string::npos && wide.find(norm + " is F32") != std::string::npos &&
+            wide.find("quantized before") == std::string::npos,
+        "an F32 norm is refused by its dtype, not as a draft quantized before: " + wide);
 }
 
 } // namespace
@@ -192,6 +228,7 @@ int main(int argc, char **argv) {
       check(read && !draft.maskEmbedding, "the draft loader reads the draft images");
     });
     guarded("draft mask embedding", [&] { checkMaskEmbedding(backend, root, layout); });
+    guarded("quantized draft", [&] { checkQuantizedDraft(layout); });
     std::printf("%s (%d failures)\n", failures ? "draft preparation tests FAILED" : "draft preparation tests passed",
                 failures);
     return failures ? 1 : 0;

@@ -167,10 +167,32 @@ void testFamilies(const std::filesystem::path &fixtures) {
   otherBlocks.capabilities.sparseKv->blockTokens = 8;
   otherBlocks.capabilities.sparseKv->denseHistoryTokens = 4'096;
   require(!otherBlocks.valid(), "a target whose blocks are not the attention kernels' was valid");
+  // Qwen4-35B-A3B, the architecture's family of Qwen3.6-35B-A3B's sizes, from
+  // its GGUF config and from its MLX config, whose model type is
+  // qwen4_moe_text: its own layout, block-sparse attention over an index of
+  // its pages, hyper-connected streams, and RadixArk's draft; Flash-Next's
+  // config still makes Flash-Next's layout.
+  for (const auto &[file, source] : {std::pair{"config.json", model::TargetSource::Gguf},
+                                     std::pair{"mlx-config.json", model::TargetSource::Safetensors}}) {
+    SourceModel qwen4 = mlxModel(fixtures, "qwen4-35b-a3b");
+    qwen4.config = text(fixtures / "qwen4-35b-a3b" / file);
+    if (source == model::TargetSource::Gguf) qwen4 = qwen4.with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
+    const model::ModelDescriptor descriptor = inspect(qwen4);
+    const auto *layout = std::get_if<model::Qwen4ExpLayout>(&descriptor.target);
+    require(layout && *layout == model::kQwen4_35BLayout && descriptor.targetSource == source &&
+                descriptor.draft == test::qwen4_35bDraft() && layout->hyperConnected() &&
+                descriptor.targetKvLayout.reads == kv::Reads::SelectedBlocks &&
+                descriptor.targetKvLayout.indexDimension == layout->indexerHeadDimension &&
+                descriptor.capabilities.sparseKv == test::sparseKvShape() && descriptor.valid(),
+            std::string("Qwen4-35B-A3B's ") + file + " made another descriptor");
+  }
+  require(std::get<model::Qwen4ExpLayout>(flashDescriptor.target) == model::Qwen4ExpLayout{},
+          "Qwen3.8-Flash-Next's config made another family's layout");
   // A draft states its own layers, intermediate size, rotary base and the
   // target layers it reads.
   constexpr std::array<uint32_t, 6> ownLayers{5, 19, 33, 47, 61, 63};
   require(inspect(dense.with(&SourceModel::draft, R"("num_hidden_layers": 5)", R"("num_hidden_layers": 3)")
+                      .with(&SourceModel::draft, "\"sliding_attention\",\n    \"sliding_attention\",\n", "")
                       .with(&SourceModel::draft, R"("intermediate_size": 17408)", R"("intermediate_size": 8192)")
                       .with(&SourceModel::draft, R"("rope_theta": 10000000)", R"("rope_theta": 1000000)")
                       .with(&SourceModel::draft, "61\n", "61,\n      63\n"))
@@ -180,7 +202,7 @@ void testFamilies(const std::filesystem::path &fixtures) {
   // tell its target from other models of the architecture, which Splash does
   // not serve, such as Qwen3.5-4B.
   constexpr std::string_view supported =
-      "; supported: Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B, Qwen3.8-Flash-Next";
+      "; supported: Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B (Ornith-1.5-122B), Qwen3.8-Flash-Next";
   struct Refused final {
     std::string_view from, to, difference;
   };
@@ -284,19 +306,27 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
            {&SourceModel::draft, R"("rope_theta": 10000000)", R"("rope_theta": -1)",
             "a DFlash2 draft's rotary theta is positive"},
            {&SourceModel::draft, R"("num_attention_heads": 32)", R"("num_attention_heads": 16)",
-            "draft config num_attention_heads mismatch: checkpoint 16, runtime 32"},
+            "a DFlash2 draft's attention has 16 query heads over 8 KV heads; the draft kernels are built for 32 "
+            "over 8 and 16 over 2"},
            {&SourceModel::draft, R"("selector_top_k": 16)", R"("selector_top_k": 8)",
             "draft config dflash_config selector_top_k mismatch"},
            {&SourceModel::draft, R"("selector_top_k": 16)",
             R"("selector_top_k": 16, "target_hidden_reduction": "stream_mean")",
             "draft config dflash_config target_hidden_reduction mismatch: checkpoint stream_mean, runtime none"},
-           {&SourceModel::draft, R"("is_causal": false)", R"("is_causal": 0)", "draft config is_causal must be false"},
+           {&SourceModel::draft, R"("is_causal": false)", R"("is_causal": 0)",
+            "draft config is_causal must be true or false"},
            {&SourceModel::draft, R"("num_target_layers": 64)", R"("num_target_layers": 65)",
             "draft config num_target_layers mismatch: checkpoint 65, runtime 64"},
            {&SourceModel::draft, R"("selector_top_k": 16)", R"("selector_top_k": 16, "output_multiplier": 2.0)",
             "draft config dflash_config output_multiplier mismatch: checkpoint 2, runtime 1"},
            {&SourceModel::draft, R"("selector_top_k": 16)", R"("selector_top_k": 16, "input_embedding_scale": 0.5)",
             "draft config dflash_config input_embedding_scale mismatch: checkpoint 0.5, runtime 1"},
+           // A draft layer of full attention, which the kernels would slide.
+           {&SourceModel::draft, "\"sliding_attention\"\n  ]", "\"full_attention\"\n  ]",
+            "draft config layer_types 4 must be sliding_attention"},
+           {&SourceModel::draft, "\"sliding_attention\",\n    \"sliding_attention\"\n  ]", "\"sliding_attention\"\n  ]",
+            "draft config layer_types count mismatch: checkpoint 4, runtime 5"},
+           {&SourceModel::draft, R"("layer_types")", R"("layer_kinds")", "draft config layer_types must be an array"},
        })
     refuses(source.with(refused.file, refused.from, refused.to), refused.error,
             "an upstream config was accepted with " + std::string(refused.to));
@@ -331,7 +361,7 @@ SourceModel withQuantizationConfig(const SourceModel &model, std::string_view qu
 // 32, mxfp8 8 and 32, nvfp4 4 and 16) when it omits them, as MLX loads it. The
 // entry false, which MLX writes for a module it leaves unquantized, is
 // accepted for every module: the images load a projection or the head left so
-// as Q8_0 (model/SafetensorsImage.hpp). A Model Optimizer target's is its
+// as its 16-bit values (model/SafetensorsImage.hpp). A Model Optimizer target's is its
 // quantization_config: NVFP4 in groups of 16 or per-tensor FP8 for each layer
 // it quantizes. So is a compressed-tensors target's: each config group NVFP4
 // or FP8 per channel or tensor. A GGUF target has none (above).
@@ -418,7 +448,7 @@ void testQuantization(const std::filesystem::path &fixtures) {
     refuses(refused.model.with(&SourceModel::config, refused.from, refused.to), refused.error,
             "an MLX quantization was accepted with " + std::string(refused.to));
   // A projection of each kind and the head left unquantized, which the images
-  // load as Q8_0.
+  // load as their 16-bit values.
   struct Unquantized final {
     const SourceModel &model;
     std::string module;
@@ -675,7 +705,7 @@ struct GgufHeaders final {
 // The headers of a GGUF of the target `layout` describes: its metadata
 // (gguf_fixtures::metadata) and its tensors, Q8_0 where the planner reads a
 // format and F32 elsewhere.
-GgufHeaders ggufHeaders(const model::QwenTargetDimensions &layout) {
+GgufHeaders ggufHeaders(const model::QwenTargetDimensions &layout, uint32_t head = gguf_fixtures::kQ8_0) {
   gguf_fixtures::TensorTypes types;
   for (const char *name :
        {"token_embd.weight", "output.weight", "attn_qkv.weight", "attn_gate.weight", "ssm_out.weight",
@@ -685,6 +715,7 @@ GgufHeaders ggufHeaders(const model::QwenTargetDimensions &layout) {
         "hc_attn_up.weight", "hc_ffn_down.weight", "hc_ffn_up.weight", "output_hc_down.weight",
         "output_hc_up.weight", "ple_key.weight", "ple_value.weight", "per_layer_token_embd.weight"})
     types[name] = gguf_fixtures::kQ8_0;
+  types["output.weight"] = head;
   return {{gguf_fixtures::metadata(layout)}, {gguf_fixtures::tensorTable(layout, types)}};
 }
 
@@ -697,6 +728,8 @@ GgufHeaders ggufHeaders(const model::QwenTargetDimensions &layout) {
 void testConfigurationCheck(const std::filesystem::path &fixtures) {
   const test::TemporaryDirectory directory("splash-model-check");
   uint32_t checks = 0;
+  // Whether the last check found weights --weights auto loads otherwise.
+  std::optional<bool> quantizable;
   const auto check = [&](std::string_view targetFormat, std::string_view visionFormat, std::string_view config,
                          const std::optional<GgufHeaders> &headers, std::optional<std::string_view> draft) {
     // Each check's files in a directory of their own.
@@ -715,8 +748,9 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
       }
     }
     if (draft) test::writeFile(draftConfig.emplace(root / "draft.json"), *draft);
+    quantizable.reset();
     return std::string(model::inspectSourceConfiguration(targetFormat, visionFormat, root / "config.json",
-                                                         headerDirectory, draftConfig));
+                                                         headerDirectory, draftConfig, &quantizable));
   };
   const SourceModel dense = mlxModel(fixtures, "qwen3.8-27b");
   const SourceModel moe = mlxModel(fixtures, "qwen3.6-35b-a3b");
@@ -738,6 +772,16 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
   require(check("gguf", "none", kDenseGgufConfig, denseHeaders, dense.draft) == "Qwen3.8-27B" &&
               check("gguf", "none", kMoeGgufConfig, moeHeaders, std::nullopt) == "Qwen3.6-35B-A3B",
           "a GGUF's derived config and headers were not found to be its family");
+  // A GGUF none of whose tensors is 16-bit loads the same under either
+  // --weights; one with a BF16 head does not; a checkpoint's weights the
+  // check does not read.
+  require(quantizable == false, "a GGUF of quantized tensors was found to load otherwise under --weights auto");
+  require(check("gguf", "none", kDenseGgufConfig, ggufHeaders(model::Qwen3_8Layout{}, gguf_fixtures::ggmlType("BF16")),
+                std::nullopt) == "Qwen3.8-27B" &&
+              quantizable == true,
+          "a GGUF with a BF16 head was not found to load otherwise under --weights auto");
+  require(check("mlx-affine", "none", moe.config, std::nullopt, std::nullopt) == "Qwen3.6-35B-A3B" && !quantizable,
+          "a checkpoint's check named what --weights auto does to weights it did not read");
   // A split GGUF's headers, each part's under its name; a part alone is not
   // the target.
   require(check("gguf", "none", kMoeGgufConfig, moeHeaders.split(3), std::nullopt) == "Qwen3.6-35B-A3B",
@@ -795,6 +839,10 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
   rejects([&] { static_cast<void>(check("gguf", "none", flashConfig, flashHeaders, otherReduction)); },
           "draft config dflash_config target_hidden_reduction mismatch: checkpoint none, runtime stream_mean",
           "a draft of another reduction was accepted");
+  const std::string nextMix = flashDraftWith(R"("target_hidden_reduction": "next_layer_mix",)");
+  rejects([&] { static_cast<void>(check("gguf", "none", flashConfig, flashHeaders, nextMix)); },
+          "draft config dflash_config target_hidden_reduction mismatch: checkpoint next_layer_mix, runtime stream_mean",
+          "a Qwen3.8-Flash-Next draft reading the next layer's mix was accepted");
   // mlx-community's MLX checkpoint (its quantization trimmed to a few
   // layers' entries) is the family too, with its vision tower; the GGUF's
   // config, which holds the sizes alone, is no MLX checkpoint's.
@@ -1131,6 +1179,127 @@ void testInkling2(const std::filesystem::path &fixtures) {
   require(checkpoint.target == descriptor.target && checkpoint.targetSource == model::TargetSource::Safetensors &&
               checkpoint.valid(),
           "the release's Inkling-2-Mini config made another descriptor as a safetensors target");
+  // ddalcu/Inkling-2-Mini-MLX-8bit's config: MLX affine 8-bit in groups of
+  // 64, a text_config and a vision_config that name no model type, and no
+  // width the tower projects into. Each is its checkpoint's (inkling2_loop's
+  // text model and tower), so it serves the release's model with its tower;
+  // in a checkpoint of another model type the text_config is another model.
+  const SourceModel eightBit =
+      release.with(&SourceModel::record, R"("target_format":"gguf","vision_format":"none")",
+                   R"("target_format":"mlx-affine","vision_format":"safetensors")")
+          .with(&SourceModel::config,
+                "\"quantization_config\": {\n    \"quant_method\": \"modelopt\",\n    \"quant_algo\": \"NVFP4\"",
+                R"("quantization": {"group_size": 64, "bits": 8, "mode": "affine")")
+          .with(&SourceModel::config, R"("model_type": "inkling2_loop_text",)", "")
+          .with(&SourceModel::config, R"("model_type": "inkling2_vision",)", "")
+          .with(&SourceModel::config, R"("text_hidden_size": 2304,)", "");
+  const model::ModelDescriptor eightBitDescriptor = inspect(eightBit);
+  require(eightBitDescriptor.target == descriptor.target && eightBitDescriptor.hasVision() &&
+              eightBitDescriptor.valid(),
+          "an Inkling-2-Mini checkpoint whose sub-configs name no model type made another descriptor");
+  refuses(eightBit.with(&SourceModel::config, R"("model_type": "inkling2_loop",)", R"("model_type": "gemma3",)"),
+          "text model type gemma3_text", "a text_config of no model type in another checkpoint was accepted");
+  refuses(eightBit.with(&SourceModel::config, R"("posemb_grid_size": 32,)",
+                        R"("posemb_grid_size": 32, "text_hidden_size": 2048,)"),
+          "vision config text_hidden_size mismatch", "a tower projecting into another width was accepted");
+}
+
+// RadixArk's Qwen4-35B-A3B draft, as released: 16 query heads over 2 KV
+// heads, causal, the options it leaves unset null (num_target_layers,
+// final_logit_softcapping, projector_type, attention_value_scale, ...),
+// which read as absent. Its config also states what the draft kernels run,
+// which each must be: a key stating another is refused. It reads a target of
+// Qwen3.6-35B-A3B's width, vocabulary and mask token, which Qwen4-35B-A3B
+// shares. The incoai drafts keep 32 over 8, the whole block seen.
+void testDraftHeads(const std::filesystem::path &fixtures) {
+  SourceModel source = mlxModel(fixtures, "qwen3.6-35b-a3b");
+  const model::ModelDescriptor incoai = inspect(source);
+  require(incoai.draft.attentionShape() == ops::DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128, false},
+          "the incoai Qwen3.6-35B-A3B draft changed its attention");
+  source.draft = text(fixtures / "qwen4-35b-a3b" / "draft" / "config.json");
+  const model::ModelDescriptor radix = inspect(source);
+  require(radix.draft == test::qwen4_35bDraft() &&
+              radix.draft.attentionShape() == ops::DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, true} &&
+              radix.draft.stateLayout().kvHeads == 2,
+          "RadixArk's Qwen4-35B-A3B draft made another layout");
+  struct Refused final {
+    std::string_view from, to, error;
+  };
+  for (const Refused &refused : std::initializer_list<Refused>{
+           {R"("num_key_value_heads": 2)", R"("num_key_value_heads": 8)",
+            "a DFlash2 draft's attention has 16 query heads over 8 KV heads"},
+           {R"("is_causal": true)", R"("is_causal": "yes")", "draft config is_causal must be true or false"},
+           {R"("num_target_layers": null)", R"("num_target_layers": 48)",
+            "draft config num_target_layers mismatch: checkpoint 48, runtime 40"},
+           {R"("attention_value_scale": null)", R"("attention_value_scale": 0.5)",
+            "draft config dflash_config attention_value_scale is unsupported"},
+           {R"("projector_type": null)", R"("projector_type": "mlp")",
+            "draft config dflash_config projector_type is unsupported"},
+           {R"("attention_mode": "gqa")", R"("attention_mode": "mha")",
+            "draft config dflash_config attention_mode mismatch: checkpoint mha, runtime gqa"},
+           {R"("final_logit_softcapping": null)", R"("final_logit_softcapping": 30.0)",
+            "draft config dflash_config final_logit_softcapping mismatch: checkpoint 30, runtime 0"},
+           {R"("draft_vocab_size": 248320)", R"("draft_vocab_size": 32000)",
+            "draft config draft_vocab_size mismatch: checkpoint 32000, runtime 248320"},
+           {R"("use_gemma_norm": false)", R"("use_gemma_norm": true)", "draft config use_gemma_norm must be false"},
+           {R"("rope_is_neox_style": true)", R"("rope_is_neox_style": false)",
+            "draft config rope_is_neox_style must be true"},
+           {R"("partial_rotary_factor": 1.0,
+  "rope_scaling")",
+            R"("partial_rotary_factor": 0.5,
+  "rope_scaling")",
+            "draft config partial_rotary_factor mismatch: checkpoint 0.5, runtime 1"},
+           {R"("rope_parameters": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 1.0,)",
+            R"("rope_parameters": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 0.25,)",
+            "draft config rope_parameters partial_rotary_factor mismatch: checkpoint 0.25, runtime 1"},
+           {R"("rope_type": "default",
+    "use_fope": false
+  },
+  "rope_is_neox_style")",
+            R"("rope_type": "default",
+    "use_fope": true
+  },
+  "rope_is_neox_style")",
+            "draft config rope_parameters use_fope must be false"},
+       })
+    refuses(source.with(&SourceModel::draft, refused.from, refused.to), refused.error,
+            "RadixArk's draft config was accepted with " + std::string(refused.to));
+}
+
+// Qwen4-35B-A3B's drafts read at each id the mix the next layer's mixer
+// reads (QwenTargetDimensions::draftReadsNextMix), as RadixArk's was trained:
+// its config leaves target_hidden_reduction to the target, may state
+// next_layer_mix and is refused stating stream_mean; it reads no id of the
+// target's last layer, which no mixer follows.
+void testNextLayerMix(const std::filesystem::path &fixtures) {
+  const std::filesystem::path family = fixtures / "qwen4-35b-a3b";
+  const SourceModel source{
+      R"({"version":1,"model":"community/qwen4","target_format":"mlx-affine","vision_format":"none"})",
+      text(family / "mlx-config.json"), text(family / "draft" / "config.json")};
+  const model::ModelDescriptor radix = inspect(source);
+  require(std::visit([](const auto &layout) { return layout.family; }, radix.target) == "Qwen4-35B-A3B" &&
+              std::visit([](const auto &layout) { return layout.draftReadsNextMix; }, radix.target) &&
+              radix.draft == test::qwen4_35bDraft(),
+          "RadixArk's draft of Qwen4-35B-A3B's checkpoint did not read the next layer's mix");
+  constexpr std::string_view selector = R"("selector_top_k": 16,)";
+  static_cast<void>(inspect(source.with(&SourceModel::draft, selector,
+                                        R"("selector_top_k": 16, "target_hidden_reduction": "next_layer_mix",)")));
+  refuses(source.with(&SourceModel::draft, selector,
+                      R"("selector_top_k": 16, "target_hidden_reduction": "stream_mean",)"),
+          "draft config dflash_config target_hidden_reduction mismatch: checkpoint stream_mean, runtime next_layer_mix",
+          "a Qwen4-35B-A3B draft reading the stream mean was accepted");
+  refuses(source.with(&SourceModel::draft, R"(31,
+      35
+    ])",
+                      R"(31,
+      39
+    ])"),
+          "draft config target_layer_ids names the target's last layer or past it, which no next layer's mix follows",
+          "a Qwen4-35B-A3B draft reading its last layer's next mix was accepted");
 }
 
 int main(int argc, char **argv) {
@@ -1146,8 +1315,10 @@ int main(int argc, char **argv) {
     testYarn(argv[1]);
     testFlint(argv[1]);
     testInkling2(argv[1]);
+    testNextLayerMix(argv[1]);
+    testDraftHeads(argv[1]);
     std::cout << "model configuration: every family, sources, one rule per value, quantization, vision, pruned "
-                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini PASS\n";
+                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, draft heads PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

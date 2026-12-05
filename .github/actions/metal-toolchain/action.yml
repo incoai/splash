@@ -1,0 +1,84 @@
+name: Install the Metal toolchain
+description: >-
+  Install Xcode's Metal toolchain from the Actions cache, or else download it
+  from Apple, retrying, and cache it from main for the runs after.
+inputs:
+  save:
+    description: Save a download to the cache, on a push to main or a manual run
+    default: "false"
+runs:
+  using: composite
+  steps:
+    # Since Xcode 26 the Metal compiler is a component of its own, which a
+    # fresh runner fetches from Apple's asset servers. That fetch fails now and
+    # then ("Failed fetching catalog for assetType ... MetalToolchain"): 43 of
+    # the 68 jobs that failed from 11-19 to 12-01 failed there, before any
+    # test ran. The exported component (840 MB) is cached by Xcode's build, so
+    # Apple is asked only when Xcode changes.
+    - name: Find Xcode's build
+      id: xcode
+      shell: bash
+      run: echo "build=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
+    - name: Restore the Metal toolchain
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/metal-toolchain
+        key: metal-toolchain-${{ runner.os }}-${{ runner.arch }}-xcode-${{ steps.xcode.outputs.build }}
+    # An import installs the cached export (12 seconds), whose compiler answers
+    # a moment after (3 seconds, 12-02); a download installs the component and
+    # exports it for the cache. A cached export whose compiler does not answer
+    # 15 seconds after its import is deleted and downloaded again.
+    - name: Install the Metal toolchain
+      id: install
+      shell: bash
+      env:
+        EXPORT_DIR: ${{ runner.temp }}/metal-toolchain
+        CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+      run: |
+        installed() { xcrun -sdk macosx metal --version > /dev/null 2>&1; }
+        bundle() { find "$EXPORT_DIR" -maxdepth 1 -name '*.exportedBundle' 2> /dev/null | head -n 1; }
+        imported() {
+          xcodebuild -importComponent MetalToolchain -importPath "$(bundle)" || return 1
+          for wait in 1 2 4 8; do
+            installed && return 0
+            sleep "$wait"
+          done
+          # The component's state, for the log (asking may mount it).
+          xcodebuild -showComponent MetalToolchain || true
+          installed && return 0
+          xcrun -sdk macosx metal --version || true
+          return 1
+        }
+        if installed; then
+          echo "The Metal toolchain is installed already"
+        elif [ "$CACHE_HIT" = true ] && [ -n "$(bundle)" ] && imported; then
+          echo "Imported the cached Metal toolchain: $(basename "$(bundle)")"
+        else
+          if [ "$CACHE_HIT" = true ]; then
+            echo "::warning::The cached Metal toolchain did not import; downloading it"
+            xcodebuild -deleteComponent MetalToolchain || true
+          fi
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$EXPORT_DIR" && mkdir -p "$EXPORT_DIR"
+            if xcodebuild -downloadComponent MetalToolchain -exportPath "$EXPORT_DIR" && [ -n "$(bundle)" ]; then
+              echo "downloaded=true" >> "$GITHUB_OUTPUT"
+              break
+            fi
+            if [ "$attempt" = 5 ]; then
+              echo "::error::Could not download the Metal toolchain from Apple in 5 attempts"
+              exit 1
+            fi
+            echo "::warning::Downloading the Metal toolchain failed (attempt $attempt); retrying in $((attempt * 20)) s"
+            sleep $((attempt * 20))
+          done
+        fi
+        xcrun -sdk macosx metal --version
+    # One job saves, on main: a pull request's runs restore main's cache, and
+    # each pull request saving 840 MB of its own would evict it.
+    - name: Cache the Metal toolchain
+      if: inputs.save == 'true' && steps.install.outputs.downloaded == 'true' && github.event_name != 'pull_request'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/metal-toolchain
+        key: ${{ steps.restore.outputs.cache-primary-key }}

@@ -1,7 +1,7 @@
 #pragma once
 
-// The n-gram embedding (kernels/shared/ngram_embedding.metal),
-// Qwen3.8-Flash-Next's PLE: the GPU's hash of a step's n-grams into table
+// The n-gram embedding (kernels/shared/ngram_embedding.metal), the Qwen4
+// architecture's PLE: the GPU's hash of a step's n-grams into table
 // rows, and the gate and dilated convolution through which the rows'
 // projections reach each stream of a hyper-connected residual
 // (ops/HyperConnection.hpp). Its table's gather is ops::Embedding's and its

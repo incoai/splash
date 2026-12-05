@@ -8,10 +8,13 @@ tokenizer and template of every model installed in this checkout
 
 import functools
 import json
+import re
+import tempfile
 import unittest
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
+from unittest import mock
 
 from jinja2 import meta
 from tokenizers import (
@@ -28,7 +31,14 @@ from tokenizers import (
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from dev.tests import server_fixtures as fixtures
+from dev.tests.server.test_partial_tool_output import (
+    chat_output,
+    messages_output,
+    responses_output,
+    weather_request,
+)
 from install import assembly, paths
+from install.models import ModelError
 from server import chat_templates
 from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
 from server.chat_templates import template_options
@@ -244,13 +254,20 @@ def laid_out(name, chat_format, special, tags, splits, *, nfc, vision):
     )
 
 
-def installed():
+@functools.cache
+def installations():
     """The tokenizer and template of each model installed in this checkout,
-    served as its family is."""
-    served = []
+    served as its family is; and, apart, each installation that does not
+    verify, as one whose Hub cache was cleaned since, which the tests leave
+    out and name (test_installations_are_whole)."""
+    served, broken = [], []
     for root in sorted((paths.MODELS / ".resolved").glob("*/tokenizer")):
+        try:
+            record = assembly.verify(root.parent)
+        except (ModelError, OSError) as error:
+            broken.append(f"{root.parent.name} ({error})")
+            continue
         family = assembly.family(root.parent)
-        record = json.loads((root.parent / "model.json").read_text())
         served.append(
             Served(
                 f"installed {record['model']}",
@@ -261,7 +278,7 @@ def installed():
                 family.vision and record["vision_format"] != "none",
             )
         )
-    return served
+    return served, broken
 
 
 @functools.cache
@@ -291,7 +308,7 @@ def served():
             nfc=False,
             vision=False,
         ),
-        *installed(),
+        *installations()[0],
     )
 
 
@@ -406,6 +423,28 @@ def texts(before="", after=""):
 
 
 class QuotedTokenTests(unittest.TestCase):
+    def test_installations_are_whole(self):
+        broken = installations()[1]
+        if broken:
+            self.skipTest("left out, not verified: " + "; ".join(broken))
+
+    def test_an_installation_that_does_not_verify_is_left_out(self):
+        # Its links name files a cleaned Hub cache no longer holds.
+        with tempfile.TemporaryDirectory() as temporary:
+            entry = Path(temporary) / ".resolved" / "gone"
+            entry.mkdir(parents=True)
+            (entry / "tokenizer").symlink_to(Path(temporary) / "cleaned")
+            (entry / "model.json").write_text('{"model": "owner/gone"}')
+            installations.cache_clear()
+            try:
+                with mock.patch.object(paths, "MODELS", Path(temporary)):
+                    served, broken = installations()
+            finally:
+                installations.cache_clear()
+        self.assertEqual(served, [])
+        self.assertEqual(len(broken), 1)
+        self.assertTrue(broken[0].startswith("gone ("), broken)
+
     def each(self):
         for family in served():
             with self.subTest(family.name):
@@ -592,19 +631,24 @@ class QuotedTokenTests(unittest.TestCase):
                     body = {"messages": messages, **options}
                     effort = options.get("reasoning_effort")
                     # As the tokenizer itself renders and encodes it, in the
-                    # template the server chose at startup.
-                    expected = family.tokenizer.apply_chat_template(
+                    # template the server chose at startup, through the
+                    # server's rendering (an effort a template rejects renders
+                    # as its alias, as Qwen4's renders "none" as off).
+                    expected = chat_templates.render_chat_template(
+                        family.tokenizer,
                         messages,
-                        tokenize=False,
-                        chat_template=family.app.chat_templates.select(
-                            options.get("tools")
-                        ).source,
-                        **template_options(
-                            reasoning_effort=effort,
-                            preserve_thinking=options.get("preserve_thinking"),
-                            tools=options.get("tools"),
-                            add_generation_prompt=True,
-                        ),
+                        {
+                            **template_options(
+                                reasoning_effort=effort,
+                                preserve_thinking=options.get("preserve_thinking"),
+                                tools=options.get("tools"),
+                                add_generation_prompt=True,
+                            ),
+                            "tokenize": False,
+                            "chat_template": family.app.chat_templates.select(
+                                options.get("tools")
+                            ).source,
+                        },
                     )
                     self.assertEqual(family.text(body), expected)
                     tokens = family.tokenizer(expected, add_special_tokens=False)[
@@ -1131,6 +1175,133 @@ class QuoteTests(unittest.TestCase):
         self.assertEqual(
             self.tokenizer.decode(tokens), "<a>x <<a><b> y <|im_end|><|im_end|><<a><a>"
         )
+
+
+OUTPUTS = {
+    "/v1/chat/completions": chat_output,
+    "/v1/responses": responses_output,
+    "/v1/messages": messages_output,
+}
+
+
+class SpelledTagTests(fixtures.HarnessTestCase):
+    """A tag the model spells with other tokens, as its reasoning or its
+    answer does where it quotes the tag, is text wherever the output is read,
+    as a tag a request's text spells is: only the tag's own token closes the
+    reasoning, frames the answer or opens a call."""
+
+    def written(self, family, text, spell=False):
+        """Token IDs of `text`, each of the format's tags in it its token
+        where the tokenizer holds one, or with `spell` the tag's first
+        character and its rest, which no token of the tag's begins."""
+        encode = functools.partial(family.tokenizer.encode, add_special_tokens=False)
+        backend = family.tokenizer.backend_tokenizer
+        tags = family.chat_format.tags
+        ids, at = [], 0
+        for match in re.finditer("|".join(map(re.escape, tags)), text):
+            ids += encode(text[at : match.start()])
+            token = backend.token_to_id(match[0])
+            if spell or token is None:
+                ids += encode(match[0][0]) + encode(match[0][1:])
+            else:
+                ids.append(token)
+            at = match.end()
+        return ids + encode(text[at:])
+
+    def answer(self, family, text):
+        """`text` as the model's answer, in the format's frame of its text
+        where it frames it, each tag spelled."""
+        chat_format = family.chat_format
+        if not chat_format.text_frames:
+            return self.written(family, text, spell=True)
+        return (
+            self.written(family, chat_format.text_frames[0])
+            + self.written(family, text, spell=True)
+            + self.written(family, chat_format.text_close)
+        )
+
+    def respond(self, family, output, path, stream, thinking, **extra):
+        harness = self.harness(
+            fixtures.FakeRuntime(fixtures.Plan([[token] for token in output])),
+            tokenizer=family.tokenizer,
+            chat_format=family.chat_format,
+            max_context=1 << 20,
+            vision=family.vision,
+        )
+        body = weather_request(path, stream, thinking) | extra
+        status, _, payload = harness.request("POST", path, body)
+        self.assertEqual(status, 200, payload)
+        items, _ = OUTPUTS[path](payload, stream)
+        return {
+            kind: "".join(value for each, value in items if each == kind)
+            for kind in ("reasoning", "text", "call")
+        }
+
+    def test_reasoning_and_an_answer_that_quote_its_close_keep_it(self):
+        for family in served():
+            chat_format = family.chat_format
+            close = chat_format.think_close
+            reasoning = f"The parser ends here on {close} and goes on."
+            answer = f"It writes {close} after its reasoning."
+            output = (
+                list(chat_format.think_start_ids)
+                + self.written(family, reasoning, spell=True)
+                + [chat_format.think_end_id]
+                + self.answer(family, answer)
+            )
+            for path in OUTPUTS:
+                for stream in (False, True):
+                    with self.subTest(family.name, path=path, stream=stream):
+                        self.assertEqual(
+                            self.respond(family, output, path, stream, thinking=True),
+                            {"reasoning": reasoning, "text": answer, "call": ""},
+                        )
+
+    def test_a_call_is_a_call_only_where_its_tags_are_their_tokens(self):
+        for family in served():
+            syntax = family.chat_format.call_syntax
+            if syntax.arguments == "json":
+                arguments = syntax.json_prefix("weather") + '{"city":"Paris"}}'
+            else:
+                arguments = (
+                    f"{syntax.key_open}city{syntax.key_close}"
+                    f"{syntax.value_open}Paris{syntax.value_close}"
+                    f"{syntax.arguments_close}"
+                )
+            call = (
+                syntax.call_tag
+                + syntax.function_opening("weather")
+                + arguments
+                + syntax.call_close
+            )
+            for spell, expected in (
+                (False, {"reasoning": "", "text": "", "call": '{"city":"Paris"}'}),
+                (True, {"reasoning": "", "text": call, "call": ""}),
+            ):
+                output = self.written(family, call, spell=spell)
+                for path in OUTPUTS:
+                    with self.subTest(family.name, path=path, spell=spell):
+                        self.assertEqual(
+                            self.respond(family, output, path, False, thinking=False),
+                            expected,
+                        )
+
+    def test_a_stop_sequence_matches_a_tag_the_model_spells(self):
+        for family in served():
+            close = family.chat_format.think_close
+            output = self.answer(family, f"It writes {close} after its reasoning.")
+            with self.subTest(family.name):
+                self.assertEqual(
+                    self.respond(
+                        family,
+                        output,
+                        "/v1/chat/completions",
+                        False,
+                        thinking=False,
+                        stop=[close],
+                    ),
+                    {"reasoning": "", "text": "It writes ", "call": ""},
+                )
 
 
 if __name__ == "__main__":

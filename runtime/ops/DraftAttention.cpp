@@ -6,9 +6,11 @@
 #include "ops/LaneBindings.hpp"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
-#include <vector>
 
 namespace splash::ops {
 namespace {
@@ -23,7 +25,7 @@ constexpr uint32_t kThreads = metal::CommandGraph::kDefaultThreads;
 constexpr uint32_t kWindowThreads = SPLASH_DRAFT_CONTEXT_SIMDGROUPS * 32;
 // Each split leaves a partial of its attention rows x (head dimensions + max
 // + sum) fp32 values behind the grouped queries.
-constexpr uint32_t kSplits = SPLASH_DRAFT_ATTENTION_SPLITS;
+constexpr uint32_t kMostSplits = SPLASH_DRAFT_ATTENTION_MOST_SPLITS;
 constexpr uint64_t kPartialBytes = uint64_t{SPLASH_DRAFT_ATTENTION_ROWS} *
                                    (SPLASH_DRAFT_HEAD_DIMENSION + 2) * sizeof(float);
 
@@ -78,18 +80,48 @@ void requireLanes(uint32_t lanes) {
     throw std::invalid_argument("invalid draft batch width");
 }
 
-// The draft attention the kernels are built for (metal/abi/DraftAttention.h),
-// over a hidden state of any whole number of convolution groups.
+// A draft attention the kernels are built for (metal/abi/DraftAttention.h):
+// one of their head pairs, causal or not, over a hidden state of any whole
+// number of convolution groups.
+// The head pairs the draft kernels are compiled for (SPLASH_DRAFT_HEAD_PAIRS)
+// and their kernels' name suffixes: a pair's, and its context writers', which
+// read the KV heads alone.
+struct CompiledDraftHeads final {
+  uint32_t queryHeads;
+  uint32_t kvHeads;
+  std::string_view suffix;
+  std::string_view kvSuffix;
+};
+#define SPLASH_COMPILED_DRAFT_HEADS(q, kv, suffix, kv_suffix) CompiledDraftHeads{q, kv, #suffix, #kv_suffix},
+constexpr std::array kCompiledDraftHeads{SPLASH_DRAFT_HEAD_PAIRS(SPLASH_COMPILED_DRAFT_HEADS)};
+#undef SPLASH_COMPILED_DRAFT_HEADS
+
+const CompiledDraftHeads *compiledHeads(DraftAttentionShape shape) {
+  for (const CompiledDraftHeads &compiled : kCompiledDraftHeads)
+    if (compiled.queryHeads == shape.queryHeads && compiled.kvHeads == shape.kvHeads) return &compiled;
+  return nullptr;
+}
+
 void requireCompiledShape(DraftAttentionShape shape) {
   const DraftAttentionShape compiled{shape.hiddenSize,
                                      draft_dynamic_width(shape.hiddenSize),
-                                     SPLASH_DRAFT_QKV_WIDTH,
-                                     SPLASH_DRAFT_ATTENTION_WIDTH,
-                                     SPLASH_DRAFT_QUERY_HEADS,
-                                     SPLASH_DRAFT_KV_HEADS,
-                                     SPLASH_DRAFT_HEAD_DIMENSION};
-  if (!shape.hiddenSize || shape.hiddenSize % SPLASH_DRAFT_CONVOLUTION_GROUP || shape != compiled)
+                                     draft_qkv_width(shape.queryHeads, shape.kvHeads),
+                                     draft_attention_width(shape.queryHeads),
+                                     shape.queryHeads,
+                                     shape.kvHeads,
+                                     SPLASH_DRAFT_HEAD_DIMENSION,
+                                     shape.causal};
+  if (!shape.hiddenSize || shape.hiddenSize % SPLASH_DRAFT_CONVOLUTION_GROUP ||
+      !compiledHeads(shape) || shape != compiled)
     throw std::invalid_argument("unsupported compiled draft attention shape");
+}
+
+// A draft kernel's name for the shape: its head pair's suffix, or its KV
+// suffix for a context writer (kvOnly); a causal attention core's split adds
+// _causal (metal/abi/DraftAttention.h).
+std::string kernelName(std::string_view name, DraftAttentionShape shape, bool kvOnly = false) {
+  const CompiledDraftHeads &compiled = *compiledHeads(shape);
+  return std::string(name) + std::string(kvOnly ? compiled.kvSuffix : compiled.suffix);
 }
 
 } // namespace
@@ -98,16 +130,17 @@ DraftAttentionWorkspace DraftAttentionPlan::workspace() const noexcept {
   const uint64_t rows = uint64_t{lanes_} * kRows;
   const uint64_t kvBytes = rows * shape_.kvHeads * shape_.headDimension * 2;
   const uint64_t partialBytes =
-      uint64_t{lanes_} * shape_.kvHeads * kSplits * kPartialBytes;
+      uint64_t{lanes_} * draft_query_groups(shape_.queryHeads) * splits_ * kPartialBytes;
   return {rows * shape_.hiddenSize * 2, rows * shape_.qkvSize * 2,
           rows * shape_.attentionSize * 2 + partialBytes, kvBytes, kvBytes};
 }
 
-DraftAttentionPlan DraftAttention::plan(DraftAttentionShape shape,
-                                        uint32_t lanes) {
+DraftAttentionPlan DraftAttention::plan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits) {
   requireLanes(lanes);
   requireCompiledShape(shape);
-  return {shape, lanes};
+  if (!splits || splits > kMostSplits)
+    throw std::invalid_argument("a draft attention plan splits a ring into 1 to its tiles");
+  return {shape, lanes, splits};
 }
 
 void DraftAttention::addConvolution(metal::CommandGraph &graph,
@@ -162,7 +195,7 @@ void DraftAttention::addPrepare(metal::CommandGraph &graph,
   const uint64_t ropeBytes = (uint64_t{lanes - 1} * kRopeRows + kRows) * SPLASH_DRAFT_ROPE_PAIRS * 4;
   requireBytes(buffers.ropeCos, ropeBytes, "draft RoPE cosine");
   requireBytes(buffers.ropeSin, ropeBytes, "draft RoPE sine");
-  graph.add("draft_attention_qkv",
+  graph.add(kernelName("draft_attention_qkv", shape),
             {std::move(buffers.qkv), std::move(buffers.groupedQueries),
              std::move(buffers.queryNorm), std::move(buffers.keyNorm),
              std::move(buffers.ropeCos), std::move(buffers.ropeSin),
@@ -189,19 +222,21 @@ void DraftAttention::addDecode(
     requireBytes(buffers.persistentKeys[lane], ringBytes(shape), "draft key ring");
     requireBytes(buffers.persistentValues[lane], ringBytes(shape), "draft value ring");
   }
-  DraftAttentionBatchParams params{kWindow, lanes, {}};
+  DraftAttentionBatchParams params{kWindow, lanes, plan.splits(), {}};
   std::copy(cacheLengths.begin(), cacheLengths.end(),
             std::begin(params.cache_length));
-  std::vector<metal::MetalBuffer> bindings{buffers.groupedQueries};
-  bindings.reserve(2 * kMaximumLanes + 3);
+  metal::BufferList bindings{buffers.groupedQueries};
   appendLaneBindings(bindings, buffers.persistentKeys,
                      buffers.persistentValues);
   bindings.push_back(buffers.queryKeys);
   bindings.push_back(buffers.queryValues);
-  graph.add("draft_attention_bf16_split", std::move(bindings), params,
-            {shape.kvHeads, lanes, kSplits});
-  graph.add("draft_attention_bf16_reduce", {buffers.groupedQueries}, params,
-            {shape.kvHeads, lanes, 1});
+  // A grid of the query groups, each four query heads of one KV head.
+  const uint32_t groups = draft_query_groups(shape.queryHeads);
+  graph.add(kernelName("draft_attention_bf16_split", shape) + (shape.causal ? "_causal" : ""), std::move(bindings),
+            params,
+            {groups, lanes, plan.splits()});
+  graph.add(kernelName("draft_attention_bf16_reduce", shape), {buffers.groupedQueries}, params,
+            {groups, lanes, 1});
 }
 
 void DraftAttention::addContextPrefill(
@@ -217,7 +252,7 @@ void DraftAttention::addContextPrefill(
   requireBytes(keys, ringBytes(shape), "draft key ring");
   requireBytes(values, ringBytes(shape), "draft value ring");
   const DraftContextParams params{tokens, startPosition};
-  graph.add("prefill_draft_context_kv",
+  graph.add(kernelName("prefill_draft_context_kv", shape, true),
             {std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
              std::move(ropeSin), std::move(keys), std::move(values)},
             params, {uint64_t{tokens} * shape.kvHeads, 1, 1});
@@ -252,14 +287,13 @@ void DraftAttention::addContextCommit(
   DraftContextBatchParams params{};
   std::copy(startPositions.begin(), startPositions.end(),
             std::begin(params.start_position));
-  std::vector<metal::MetalBuffer> bindings{
+  metal::BufferList bindings{
       std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
       std::move(ropeSin)};
-  bindings.reserve(2 * kMaximumLanes + 6);
   appendLaneBindings(bindings, persistentKeys, persistentValues);
   bindings.push_back(std::move(retainedRows));
   bindings.push_back(std::move(laneRows));
-  graph.add("draft_context_kv_commit", std::move(bindings), params,
+  graph.add(kernelName("draft_context_kv_commit", shape, true), std::move(bindings), params,
             {uint64_t{step.laneCap} * shape.kvHeads, lanes, 1});
 }
 

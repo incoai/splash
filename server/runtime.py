@@ -67,6 +67,8 @@ class RequestFailed(EngineRuntimeError):
         *,
         retryable: bool = False,
         retry_after_seconds: int = 0,
+        capacity_limit: wire.CapacityLimit = wire.CapacityLimit.NONE,
+        fits_tokens: int = 0,
     ):
         self.request_id = request_id
         self.code = code
@@ -74,6 +76,11 @@ class RequestFailed(EngineRuntimeError):
         self.retryable = retryable
         # When a retry may succeed, in seconds; 0 for at once.
         self.retry_after_seconds = retry_after_seconds
+        # For a request that cannot fit even alone, what it lacked and the
+        # prompt tokens that fit, 0 where the engine cannot say
+        # (wire.ErrorEvent).
+        self.capacity_limit = capacity_limit
+        self.fits_tokens = fits_tokens
         text = message.decode("utf-8", errors="replace")
         machine_code = code.decode("ascii", errors="replace")
         super().__init__(f"request {request_id} failed [{machine_code}]: {text}")
@@ -85,6 +92,8 @@ class RequestFailed(EngineRuntimeError):
             self.message_bytes,
             retryable=self.retryable,
             retry_after_seconds=self.retry_after_seconds,
+            capacity_limit=self.capacity_limit,
+            fits_tokens=self.fits_tokens,
         )
 
 
@@ -168,10 +177,14 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-def _wire_deadline(remaining: float) -> tuple[int, int]:
-    """(absolute unix µs, remaining µs) for a deadline `remaining` seconds
-    away; an infinite one saturates at the wire's u64 maximum."""
+def _wire_deadline(deadline: float) -> tuple[int, int]:
+    """(absolute unix µs, remaining µs) for `deadline` on the monotonic clock;
+    an infinite one saturates at the wire's u64 maximum. The wall clock is
+    read first, so the absolute deadline is never later than `deadline`: the
+    engine, which reads its clocks the other way round, then counts a cancel
+    at `deadline` as a timeout."""
     wall = time.time_ns() // 1000
+    remaining = _remaining(deadline)
     limit = _MAX_U64 - wall
     micros = (
         limit if remaining >= limit / 1_000_000 else max(1, int(remaining * 1_000_000))
@@ -557,6 +570,10 @@ class MultiplexedRuntime:
         # relaunch is expected to take again from its own.
         self._last_start_seconds: float | None = None
         self._terminal_error: EngineRuntimeError | None = None
+        # Set once the current generation has its terminal error, replaced
+        # with each generation: what a write that found the engine gone waits
+        # for (_write_bytes).
+        self._generation_failed = threading.Event()
         self._pending: dict[int, RuntimeCall] = {}
         self._status_waiters: dict[int, _StatusWaiter] = {}
         self._liveness_timer: threading.Timer | None = None
@@ -593,12 +610,17 @@ class MultiplexedRuntime:
 
     @staticmethod
     def _spawn(command: Sequence[str]) -> ProcessLike:
+        # The engine shares the server's process group, so that a stop of the
+        # group (Ctrl+C, the app, a supervisor) or its kill takes it too; it
+        # then ends on the server's own SIGTERM alone, which follows the
+        # server's drain (--shutdown-timeout), or once the server is gone.
         return subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
+            env=dict(os.environ, SPLASH_ENGINE_STOPPED_BY_PARENT="1"),
         )
 
     @property
@@ -694,7 +716,7 @@ class MultiplexedRuntime:
         call: RuntimeCall | None = None
         try:
             # Admission must precede serialization, which copies image payloads.
-            absolute, remaining = _wire_deadline(_remaining(deadline))
+            absolute, remaining = _wire_deadline(deadline)
             frame = replace(
                 request.frame,
                 request_id=request_id,
@@ -1040,6 +1062,7 @@ class MultiplexedRuntime:
                 self._process = process
                 self._stderr_relay = relay
                 self._terminal_error = None
+                self._generation_failed = threading.Event()
                 self._ready_message = None
                 self._last_status = None
                 attempt.generation = generation
@@ -1088,6 +1111,7 @@ class MultiplexedRuntime:
             raise TimeoutError("native write lock timed out")
         failure: BaseException | None = None
         finish_failure = None
+        reader_fails: threading.Event | None = None
         offset = 0
         try:
             try:
@@ -1133,22 +1157,52 @@ class MultiplexedRuntime:
                 )
             except BaseException as error:
                 with self._state_lock:
-                    terminal = (
-                        self._terminal_error if generation == self._generation else None
+                    current = generation == self._generation
+                    terminal = self._terminal_error if current else None
+                    process = self._process if current else None
+                    # The engine is gone: its pipe broke or its process exited.
+                    gone = process is not None and (
+                        isinstance(error, BrokenPipeError) or process.poll() is not None
                     )
+                    if (
+                        gone
+                        and terminal is None
+                        and threading.current_thread() is not self._reader_thread
+                    ):
+                        reader_fails = self._generation_failed
                 if terminal is not None:
                     failure = terminal.restate()
                 elif isinstance(error, EngineRuntimeError):
                     failure = error
                 else:
                     failure = EngineUnhealthy(f"native protocol write failed: {error}")
-            if failure:
+            if failure and reader_fails is None:
                 # Fence/detach the generation before another writer can enter.
                 # Completion callbacks may submit again, so deliver them only
                 # after releasing the write lock.
                 finish_failure = self._begin_generation_failure(generation, failure)
         finally:
             self._write_lock.release()
+        if reader_fails is not None:
+            # The engine is gone, and its reader may not have read yet what it
+            # wrote before: the requests it started. That reader fails the
+            # generation at the end of the output with all of them
+            # (supervision.Quarantine), so this write waits for it, unfenced:
+            # a gone engine takes no other writer's frame. Its event callbacks
+            # may write, so never under the write lock. A caller whose deadline
+            # comes first raises what the write met and leaves the generation
+            # to the reader; a write that waited the whole stop grace fails it.
+            grace = time.monotonic() + self._thresholds.stop_grace
+            until = grace if deadline is None else min(deadline, grace)
+            reader_fails.wait(max(0.0, until - time.monotonic()))
+            with self._state_lock:
+                terminal = (
+                    self._terminal_error if generation == self._generation else None
+                )
+            if terminal is not None:
+                failure = terminal.restate()
+            elif until == grace:
+                finish_failure = self._begin_generation_failure(generation, failure)
         if finish_failure:
             finish_failure()
         if failure:
@@ -1392,6 +1446,8 @@ class MultiplexedRuntime:
                     event.message,
                     retryable=event.retryable,
                     retry_after_seconds=event.retry_after_seconds,
+                    capacity_limit=event.capacity_limit,
+                    fits_tokens=event.fits_tokens,
                 ),
             )
             return
@@ -1508,6 +1564,7 @@ class MultiplexedRuntime:
             # kept, so its frames do not outlive the requests they ran for.
             failure = error.restate()
             self._terminal_error = failure
+            self._generation_failed.set()
             served_seconds = (
                 None if self._ready_at is None else time.monotonic() - self._ready_at
             )

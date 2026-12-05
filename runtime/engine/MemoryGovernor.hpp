@@ -202,6 +202,8 @@ public:
   // does. A refusal records what the claim lacks (need).
   [[nodiscard]] metal::AllocationAdmission allocationAdmission() noexcept;
   void setPressure(MemoryPressure pressure) noexcept;
+  // Released weights and no request, set at each pass (Engine::collectLandings): the host is owed the cache.
+  void setReleased(bool released) noexcept { released_ = released; }
   // What the governor makes of a fresh sample of the host. Reading it
   // changes nothing: the host's band moves only with the samples a
   // reservation or the control pass takes, so /status does not move
@@ -254,7 +256,7 @@ public:
   // work now: under the engine's limit, and of the host's headroom what lies
   // beyond its margin at normal pressure, read now, since pages are handed
   // out between the host rule's samples.
-  [[nodiscard]] std::array<uint32_t, 3> heldPages(ClaimId claim) const;
+  [[nodiscard]] std::array<uint32_t, kv::kPageForms> heldPages(ClaimId claim) const;
   // Frees what the claim lacks (MemoryLedger::free), in its scope: a lane's
   // release allocates the Index extents its pages move into. A need the host
   // refused is met in place first, from the pages and state buffers already
@@ -340,8 +342,8 @@ private:
     bool constrained_ = true;
   };
   // The host claim's pass: up to `target` of what it may take at the
-  // host's pressure now, for a start it refused when `forRefusedStart`.
-  [[nodiscard]] FreeResult hostPass(uint64_t target, bool forRefusedStart);
+  // host's pressure now, certain reuse too when `takesReuse` (ClaimSpec::takesReuse).
+  [[nodiscard]] FreeResult hostPass(uint64_t target, bool takesReuse);
   // Room under the limit beside what is charged and being allocated.
   [[nodiscard]] uint64_t roomBytes() const noexcept;
   // HostRule::sample at a fresh sample of the host.
@@ -396,6 +398,8 @@ private:
   // nothing to take (the band's waiver).
   double nextHostPassMilliseconds_ = 0.0;
   bool bandWaived_ = false;
+  bool released_ = false;
+  uint64_t releasedLanding_ = 0;  // what was on its way back after the released engine's last pass
   // The latest control pass's clock, or the start growth's.
   double clockMilliseconds_ = 0.0;
   // Pools' growth the host's counters may not show yet (unseenGrowthBytes):

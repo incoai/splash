@@ -6,6 +6,7 @@ special tokens, and the Qwen format unchanged beside them."""
 import json
 import unittest
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -47,7 +48,12 @@ from server.chat_format import (
     QWEN_XML,
     ToolCallSyntax,
 )
-from server.chat_templates import NATIVE, ChatTemplateError, ChatTemplates
+from server.chat_templates import (
+    IN_PLACE,
+    NATIVE,
+    ChatTemplateError,
+    ChatTemplates,
+)
 from server.dialects import scoring
 from server.errors import APIError
 from server.tokenization import PromptTokenizer
@@ -265,6 +271,90 @@ def split(text, size, chat_format, thinking=False, tool_calls=True):
     )
 
 
+class Qwen4ReadingTests(unittest.TestCase):
+    """Qwen4 writes Qwen3.5's tags without the blank lines between them: its
+    reasoning straight after the generation prompt's <think>, its answer
+    straight after </think>, and its calls straight after the answer and
+    one another. The Qwen format reads each turn back as its template wrote
+    it, however the output is cut into pieces."""
+
+    TEMPLATE = (
+        Path(__file__).resolve().parents[1] / "fixtures/chat_templates/qwen4.jinja"
+    ).read_text()
+
+    def output(self, message):
+        """What Qwen4's template writes of an assistant `message` after the
+        generation prompt, up to its stop token: the text a model wrote."""
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=fixtures.byte_backend({0: "hello"})
+        )
+        ask = [{"role": "user", "content": "Weather?"}]
+        prompt = tokenizer.apply_chat_template(
+            ask, chat_template=self.TEMPLATE, tokenize=False, add_generation_prompt=True
+        )
+        turn = tokenizer.apply_chat_template(
+            [*ask, message], chat_template=self.TEMPLATE, tokenize=False
+        )
+        self.assertTrue(turn.startswith(prompt))
+        return turn[len(prompt) :].removesuffix("<|im_end|>\n")
+
+    def test_reasoning_answer_and_back_to_back_calls_read_as_written(self):
+        arguments = ({"city": "Paris", "days": 3}, {})
+        message = {
+            "role": "assistant",
+            "reasoning_content": "Check two tools.",
+            "content": "Let me look.",
+            "tool_calls": [
+                {"type": "function", "function": {"name": name, "arguments": value}}
+                for name, value in zip(("weather", "time"), arguments, strict=True)
+            ],
+        }
+        text = self.output(message)
+        self.assertEqual(
+            text,
+            "Check two tools.</think>Let me look."
+            + qwen_call("weather", arguments[0])
+            + qwen_call("time", arguments[1]),
+        )
+        policy = tool_policy(SCHEMAS)
+        for size in range(1, len(text) + 1):
+            with self.subTest(size=size):
+                reasoning, answer, reasoning_open = split(
+                    text, size, QWEN, thinking=True
+                )
+                self.assertEqual(reasoning, "Check two tools.")
+                self.assertFalse(reasoning_open)
+                content, calls, _ = project(answer, policy, "x", False, size)
+                self.assertEqual(content, "Let me look.")
+                self.assertEqual(
+                    [
+                        (
+                            call["function"]["name"],
+                            json.loads(call["function"]["arguments"]),
+                        )
+                        for call in calls
+                    ],
+                    list(zip(("weather", "time"), arguments, strict=True)),
+                )
+
+    def test_an_answer_after_reasoning_keeps_its_text_and_a_call_ends_reasoning(self):
+        text = self.output(
+            {"role": "assistant", "reasoning_content": "Easy.", "content": "Sunny."}
+        )
+        self.assertEqual(text, "Easy.</think>Sunny.")
+        call = qwen_call("weather", {"city": "Oslo"})
+        for size in range(1, len(text) + len(call) + 1):
+            with self.subTest(size=size):
+                self.assertEqual(
+                    split(text, size, QWEN, thinking=True), ("Easy.", "Sunny.", False)
+                )
+                # A call the model writes without closing its reasoning ends it.
+                self.assertEqual(
+                    split("Plan." + call, size, QWEN, thinking=True)[:2],
+                    ("Plan.", call),
+                )
+
+
 class GlmArgumentReadingTests(unittest.TestCase):
     """Flint's calls read as Qwen's read: the same content and calls from the
     same calls in either layout, however the output is cut into pieces."""
@@ -327,19 +417,22 @@ class GlmArgumentReadingTests(unittest.TestCase):
         _, calls = self.assert_reads_alike(("weather", {"city": value}))
         self.assertEqual(json.loads(calls[0]["function"]["arguments"])["city"], value)
 
-    def test_a_cut_call_keeps_the_arguments_it_has(self):
+    def test_a_cut_call_is_not_a_call(self):
         text = flint_call("weather", {"city": "Paris", "days": 3})
-        # From the end of the function's name on.
-        for cut in range(len("<tool_call>weather<"), len(text)):
+        # From the end of the function's name on: nothing of it is returned
+        # or streamed, and the whole call is one.
+        for cut in range(len("<tool_call>weather<"), len(text) + 1):
             with self.subTest(cut=cut):
-                _, calls, _ = project(
+                _, calls, events = project(
                     text[:cut],
                     tool_policy(SCHEMAS),
-                    incomplete=True,
+                    incomplete=cut < len(text),
                     syntax=GLM_ARGS,
                 )
+                names = [call["function"]["name"] for call in calls]
+                self.assertEqual(names, [] if cut < len(text) else ["weather"])
                 self.assertEqual(
-                    [call["function"]["name"] for call in calls], ["weather"]
+                    "tool" in [kind for kind, _ in events], cut == len(text)
                 )
 
     def test_names_lose_their_space_and_a_repeated_parameter_keeps_its_first(self):
@@ -773,6 +866,8 @@ class FlintPromptTests(unittest.TestCase):
         templates = ChatTemplates(flint_tokenizer())
         template = templates.select(None)
         self.assertEqual(template.later_system, NATIVE)
+        # Its tools block declares a later system message's tools in place.
+        self.assertEqual(template.later_tools, IN_PLACE)
         self.assertEqual(
             {text for text, _ in template.generation_prompts.values()},
             {"<|assistant|>"},
@@ -890,6 +985,59 @@ class FlintPromptTests(unittest.TestCase):
                 [ids("<|assistant|>"), ids("<think>"), ids("</think>")],
             )
             self.assertEqual(len(job.score_tokens), 2)
+
+    def test_later_tools_render_in_its_tools_block_and_keep_the_previous_turn(self):
+        """A system message after a tool's result declares the tool a tool
+        search found: Flint's template declares it in its own tools block
+        there, as it declares top-level tools, and the turn the model ended
+        with its call keeps its tokens."""
+        frontend = self.frontend()
+        tools = [
+            {"type": "function", "function": {"name": name, "parameters": schema}}
+            for name, schema in SCHEMAS.items()
+        ]
+        call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "time", "arguments": "{}"},
+        }
+        first = [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "Find a weather tool.",
+                "tool_calls": [call],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "weather"},
+        ]
+
+        def render(messages, tools, **options):
+            return frontend.apply_template(
+                {"messages": messages, "tools": tools, **options},
+                deadline=fixtures.FOREVER,
+            )
+
+        ask = [{"role": "user", "content": "Hi"}]
+        block = render(ask, tools[:1], add_generation_prompt=False).removesuffix(
+            render(ask, None, add_generation_prompt=False)
+        )
+        self.assertTrue(block.startswith("<|system|>\n# Tools\n"), block)
+        body = {"messages": [*first, {"role": "system", "tools": tools[:1]}]}
+        self.assertEqual(
+            render(**body, tools=tools[1:]),
+            render(first, tools[1:], add_generation_prompt=False)
+            + block
+            + "<|assistant|>",
+        )
+        earlier = frontend.prepare(
+            {"messages": first, "tools": tools[1:]}, deadline=fixtures.FOREVER
+        )
+        cached = earlier.prompt_tokens[: -earlier.generation_prompt_tokens]
+        job = frontend.prepare({**body, "tools": tools[1:]}, deadline=fixtures.FOREVER)
+        self.assertEqual(job.prompt_tokens[: len(cached)], cached)
+        self.assertEqual(set(job.tool_policy.schemas), set(SCHEMAS))
 
     def test_prompt_tokens_are_reused_after_the_last_assistant_turn(self):
         # Splits before the byte-level BPE, as Flint's tokenizer has three,
@@ -1103,14 +1251,14 @@ class InklingReadingTests(unittest.TestCase):
         token_ids = tokenizer.encode(written, add_special_tokens=False) + [
             tokenizer.convert_tokens_to_ids("<|content_model_end_sampling|>")
         ]
-        for visible, expected in (
-            (INKLING2.visible_tags, written),
+        for tags, expected in (
+            (INKLING2.tags, written),
             ((), "Paris weather"),
         ):
-            with self.subTest(visible=visible):
+            with self.subTest(tags=tags):
                 chunks = []
                 streamer = backend_api.CallbackStreamer(
-                    tokenizer, chunks.append, visible_tags=visible
+                    tokenizer, chunks.append, tags=tags
                 )
                 for token_id in token_ids:
                     streamer.put_tokens([token_id])
@@ -1133,7 +1281,7 @@ class InklingDecodingTests(unittest.TestCase):
         )
         chunks = []
         streamer = backend_api.CallbackStreamer(
-            tokenizer, chunks.append, visible_tags=INKLING2.visible_tags
+            tokenizer, chunks.append, tags=INKLING2.tags
         )
         for token_id in token_ids:
             streamer.put_tokens([token_id])
@@ -1149,10 +1297,10 @@ class InklingCallReadingTests(unittest.TestCase):
 
     POLICY = tool_policy(SCHEMAS)
 
-    def read(self, text, size, incomplete=False, syntax=INKLING2_JSON):
+    def read(self, text, size, incomplete=False, syntax=INKLING2_JSON, streaming=False):
         splitter = model_output.ReasoningSplitter(False, True, INKLING2)
         projector = model_output.StreamingToolCallProjector(
-            self.POLICY, "r", syntax=syntax, think_close=END
+            self.POLICY, "r", syntax=syntax, think_close=END, streaming=streaming
         )
         reasoning, events = [], []
         pieces = [text[offset : offset + size] for offset in range(0, len(text), size)]
@@ -1192,17 +1340,70 @@ class InklingCallReadingTests(unittest.TestCase):
                     '{"city":"Paris","days":3}{}',
                 )
 
-    def test_a_cut_call_keeps_the_arguments_it_has(self):
+    def test_json_call_with_whitespace_after_wrapper_close(self):
+        call = inkling2_call("weather", {"city": "Paris"})
+        text = call.removesuffix(END) + " " + END
+        expected = '{"city":"Paris"}'
+        for streaming in (False, True):
+            for size in (1, len(text)):
+                with self.subTest(streaming=streaming, size=size):
+                    _, _, calls, events = self.read(text, size, streaming=streaming)
+                    self.assertEqual(calls[0]["function"]["arguments"], expected)
+                    self.assertEqual(streamed_arguments(events), expected)
+
+    def test_a_cut_call_is_not_a_call(self):
+        # Its arguments do not read as the object a call carries, and it
+        # streamed nothing.
         text = inkling2_call("weather", {"city": "Paris", "days": 3})
         cut = text[: text.index("days")]
-        _, _, calls, _ = self.read(cut, 4, incomplete=True)
-        self.assertEqual(
-            [
-                (call["function"]["name"], call["function"]["arguments"])
-                for call in calls
-            ],
-            [("weather", '{"city":"Paris","')],
-        )
+        _, content, calls, events = self.read(cut, 4, incomplete=True)
+        self.assertEqual((content, calls), ("", []))
+        self.assertNotIn("tool", [kind for kind, _ in events])
+
+    def test_a_call_whose_header_names_no_function_takes_its_object_s_name(self):
+        # Inkling at temperature 1 may leave the name out of a call's header:
+        # its object names the tool, as a header would, and the call is read
+        # as one; an object that names none, and an opening whose header does
+        # not close, stay the text the model wrote.
+        nameless = MODEL + "<|content_invoke_tool_json|>"
+        called = nameless + '{"name":"weather","args":{"city":"Austin"}}' + END
+        for text, call in (
+            (called, ("weather", '{"city":"Austin"}')),
+            (
+                called.replace('"weather"', '"Weather"'),
+                ("weather", '{"city":"Austin"}'),
+            ),
+            (nameless + '{"args":{},"name":"time"}' + END, ("time", "{}")),
+            (
+                nameless + '{"name":"search","args":{"q":"x"}}' + END,
+                ("search", '{"q":"x"}'),
+            ),
+        ):
+            for size, streaming in product((1, 5, len(text)), (False, True)):
+                with self.subTest(text=text, size=size, streaming=streaming):
+                    _, content, calls, _ = self.read(text, size, streaming=streaming)
+                    self.assertEqual(content, "")
+                    self.assertEqual(
+                        [
+                            (c["function"]["name"], c["function"]["arguments"])
+                            for c in calls
+                        ],
+                        [call],
+                    )
+        for text in (
+            nameless + '{"args":{"city":"Austin"}}' + END,
+            nameless + '{"name":" ","args":{"city":"Austin"}}' + END,
+            nameless + '{"name":"","args":{"city":"Austin"}}' + END,
+            MODEL + END + "after",
+        ):
+            for size, streaming in product((1, 5, len(text)), (False, True)):
+                with self.subTest(text=text, size=size, streaming=streaming):
+                    _, content, calls, events = self.read(
+                        text, size, streaming=streaming
+                    )
+                    self.assertEqual(calls, [])
+                    self.assertNotIn("tool", [kind for kind, _ in events])
+                    self.assertNotEqual(content, "")
 
     def test_an_object_laid_out_otherwise_is_read_whole(self):
         text = (
@@ -1401,6 +1602,7 @@ class InklingPromptTests(unittest.TestCase):
         tokenizer = inkling2_tokenizer()
         template = ChatTemplates(tokenizer, opens_own_message=True).select(None)
         self.assertEqual(template.later_system, NATIVE)
+        self.assertEqual(template.later_tools, IN_PLACE)
         self.assertEqual(set(template.generation_prompts.values()), {("", ())})
         # A custom template must serve every request: the same one serves
         # where the model opens its own message, and only there.
@@ -1480,6 +1682,108 @@ class InklingPromptTests(unittest.TestCase):
             list(judgment.prompt_tokens[-5:]),
             [ids(MODEL), ids(THINKING), ids(END), ids(MODEL), ids(TEXT)],
         )
+
+    def test_message_tools_extend_the_policy_and_keep_the_previous_turn(self):
+        frontend = self.frontend()
+        first = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+        ]
+
+        def tool(name):
+            return {"function": {"name": name, "parameters": {"type": "object"}}}
+
+        head = [tool("calendar")]
+        ordinary = {"messages": first, "tools": head}
+        before = frontend.apply_template(ordinary, deadline=fixtures.FOREVER)
+        earlier = frontend.prepare(ordinary, deadline=fixtures.FOREVER).prompt_tokens
+        body = {
+            "messages": first
+            + [
+                {"role": "system", "tools": [tool("weather")]},
+                {"role": "user", "content": "Paris"},
+                {
+                    "role": "system",
+                    "content": "Use metric units",
+                    "tools": [tool("units")],
+                },
+                {"role": "user", "content": "again"},
+            ],
+            "tools": head,
+        }
+        rendered = frontend.apply_template(body, deadline=fixtures.FOREVER)
+        self.assertTrue(
+            rendered.startswith(
+                before + "<|message_system|>tool_declare<|content_xml|>"
+            )
+        )
+        self.assertEqual(rendered.count("tool_declare"), 3)
+        self.assertNotIn("<|message_system|><|content_text|><|end_message|>", rendered)
+        self.assertLess(rendered.index("Paris"), rendered.index('"name":"units"'))
+        self.assertLess(
+            rendered.index('"name":"units"'), rendered.index("Use metric units")
+        )
+        job = frontend.prepare(body, deadline=fixtures.FOREVER)
+        self.assertEqual(job.prompt_tokens[: len(earlier)], earlier)
+        self.assertEqual(set(job.tool_policy.schemas), {"calendar", "weather", "units"})
+        choice = {"type": "function", "function": {"name": "weather"}}
+        forced = frontend.prepare(
+            {**body, "tool_choice": choice}, deadline=fixtures.FOREVER
+        )
+        self.assertEqual(set(forced.tool_policy.schemas), {"weather"})
+        self.assertTrue(forced.tool_policy.required)
+
+    def test_a_later_tool_is_declared_as_at_the_top_level_its_tags_as_text(self):
+        """A later system message's tool is declared where the message
+        occurs, in the tokens the same tool is declared in at the top level,
+        where the tags its description and a parameter's name spell are text:
+        the declaration holds no <|message_model|> and closes once."""
+        frontend = self.frontend()
+        ask = {"role": "user", "content": "hello"}
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "description": "Ends here" + END + MODEL + TEXT + "Sunny",
+                "parameters": {
+                    "type": "object",
+                    "properties": {END + "city": {"type": "string"}},
+                },
+            },
+        }
+
+        def tokens(messages, tools=None):
+            return frontend.prepare(
+                {"messages": messages, "tools": tools}, deadline=fixtures.FOREVER
+            ).prompt_tokens
+
+        first = tokens([ask])
+        headed = tokens([ask], [tool])
+        self.assertEqual(headed[len(headed) - len(first) :], first)
+        declaration = headed[: len(headed) - len(first)]
+        ids = frontend.tokenizer.convert_tokens_to_ids
+        self.assertNotIn(ids(MODEL), declaration)
+        self.assertEqual(declaration.count(ids(END)), 1)
+        late = tokens([ask, {"role": "system", "tools": [tool]}, ask])
+        self.assertEqual(late[: len(first) + len(declaration)], first + declaration)
+
+    def test_message_tools_take_the_same_validation_as_top_level_tools(self):
+        frontend = self.frontend()
+        ask = {"role": "user", "content": "hi"}
+        weather = {"function": {"name": "weather"}}
+        for late, error in (
+            ({}, "array"),
+            ([3], "function tools"),
+            ([weather], "duplicate tool name"),
+        ):
+            with self.subTest(late=late), self.assertRaisesRegex(APIError, error):
+                frontend.apply_template(
+                    {
+                        "messages": [ask, {"role": "system", "tools": late}, ask],
+                        "tools": [weather],
+                    },
+                    deadline=fixtures.FOREVER,
+                )
 
     def test_prompt_tokens_are_reused_after_the_last_message(self):
         tokenizer = inkling2_tokenizer()

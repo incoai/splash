@@ -768,9 +768,11 @@ struct ServedRequest: Equatable, Identifiable {
 /// A request line of the server's log: when, that the request started or how it ended, and the
 /// request it names; for one that started, its prompt and the part of it cached; for one that
 /// answered, the tokens it read, took from the cache and wrote, how soon it began and how fast it
-/// went; for one that failed, why.
+/// went; for one that failed, why. A run whose engine failed before its first token ends as
+/// `retried`: the restarted engine runs the request again under another id, which its own lines
+/// name.
 struct RequestEntry: Equatable {
-    enum Outcome: Equatable { case started, done, cancelled, error }
+    enum Outcome: Equatable { case started, done, cancelled, error, retried }
 
     let time: String
     let outcome: Outcome
@@ -788,12 +790,13 @@ struct RequestEntry: Equatable {
 
     /// The request `line` of the server's log starts or ends, if it is a request's line.
     init?(_ line: String) {
-        guard let match = line.wholeMatch(of: /(\d\d:\d\d:\d\d) (Started|Done|Cancelled|Error) · (.*)/) else { return nil }
+        guard let match = line.wholeMatch(of: /(\d\d:\d\d:\d\d) (Started|Done|Cancelled|Error|Retry) · (.*)/) else { return nil }
         time = String(match.1)
         outcome = switch match.2 {
         case "Started": .started
         case "Done": .done
         case "Cancelled": .cancelled
+        case "Retry": .retried
         default: .error
         }
         raw = line

@@ -1,6 +1,6 @@
 #pragma once
 
-// Qwen3.8-Flash-Next's target (model/Qwen4Exp.hpp): its layers over the
+// The Qwen4 architecture's target (model/Qwen4Exp.hpp): its layers over the
 // blocks every Qwen target shares (model/QwenTarget.hpp). Every block reads
 // the mix of the fp32 residual streams and adds its output back to each
 // stream; the PLE layer adds its gated n-gram values before its mixer's mix;

@@ -272,6 +272,36 @@ class ChatFormat:
         return tuple(tags)
 
     @property
+    def tags(self):
+        """The tags the server reads its model's output by, each of which a
+        family's tokenizer may hold as one token: the reasoning's opening and
+        close, a call's tag and close, a call's other tags where they are
+        tokens (call_syntax.tags_are_tokens) and the visible tags. Where the
+        tokenizer holds one as a token, the server takes it only where the
+        model wrote that token, and text that spells it is text
+        (backend.CallbackStreamer), as a request's text that spells one is
+        (tokenization.added_tokens)."""
+        syntax = self.call_syntax
+        tags = [
+            self.think_open,
+            self.think_close,
+            syntax.call_tag,
+            syntax.call_close,
+            *self.visible_tags,
+        ]
+        if syntax.tags_are_tokens:
+            tags += [
+                syntax.name_open,
+                syntax.name_close,
+                syntax.key_open,
+                syntax.key_close,
+                syntax.value_open,
+                syntax.value_close,
+                syntax.arguments_close,
+            ]
+        return tuple(dict.fromkeys(tag for tag in tags if tag))
+
+    @property
     def prompt_switches_reasoning(self):
         """Whether a request's effort turns the model's reasoning on and off:
         where it reaches the model through the generation prompt, which opens
@@ -294,8 +324,9 @@ QWEN = ChatFormat(
     reasoning_switch=True,
     calls_end_reasoning=True,
     message_boundary="<|im_end|>",
-    # A tool result is a user turn.
-    turn_openings=("<|im_start|>user", "<|im_start|>assistant"),
+    # Qwen3.x's templates render a tool result in a user turn, Qwen4's in a
+    # turn of its own.
+    turn_openings=("<|im_start|>user", "<|im_start|>assistant", "<|im_start|>tool"),
     image_pad="<|image_pad|>",
 )
 # Flint's: <|end_of_text|> and the role tokens <|user|>, <|observation|> and

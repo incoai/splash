@@ -2,6 +2,8 @@ import io
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -19,8 +21,11 @@ from dev.tests.server_fixtures import (
     console_written,
     main_args,
 )
+from install import paths
 from server import server as api
 from server.thinking import ThinkingCodec, ThinkingKeyError, load_thinking_key
+
+REPO = Path(__file__).resolve().parents[3]
 
 
 class ThinkingKeyTests(unittest.TestCase):
@@ -29,18 +34,66 @@ class ThinkingKeyTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.home = Path(self.directory.name)
         self.path = self.home / "state/thinking.key"
+        # A home of the test's own, and no data directory the tests run with:
+        # whatever reads the key, never this account's.
+        self.enterContext(
+            mock.patch.dict(os.environ, {"HOME": str(self.home / "user")})
+        )
+        os.environ.pop("SPLASH_DATA_DIR", None)
 
     def test_default_path_is_shared_across_instances(self):
-        with mock.patch("server.thinking.Path.home", return_value=self.home):
+        with mock.patch.object(paths, "DATA", self.home / "data"):
             key = load_thinking_key()
             codec = ThinkingCodec(key)
             signature = codec.encode("private reasoning")
             replacement = ThinkingCodec(load_thinking_key())
         self.assertEqual(replacement.decode(signature), "private reasoning")
-        path = self.home / "Library/Application Support/Splash/thinking.key"
+        path = self.home / "data/thinking.key"
         self.assertEqual(path.read_bytes(), key)
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(path.stat().st_uid, os.getuid())
+
+    def test_the_key_is_in_the_data_directory(self):
+        # As a server started with the test's HOME and SPLASH_DATA_DIR, or
+        # none, loads it: in the directory the variable names, else in HOME's
+        # Application Support; and refused with the variable relative.
+        load = (
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from server.thinking import load_thinking_key\n"
+            "load_thinking_key()\n"
+        )
+        home = self.home / "home"
+        support = home / "Library/Application Support/Splash"
+        for data_dir, written in (
+            (None, support),
+            (str(self.home / "data"), self.home / "data"),
+            ("~/data", home / "data"),
+            ("data", None),
+        ):
+            with self.subTest(data_dir=data_dir):
+                environment = {"HOME": str(home)}
+                if data_dir is not None:
+                    environment["SPLASH_DATA_DIR"] = data_dir
+                result = subprocess.run(
+                    [sys.executable, "-I", "-c", load, str(REPO)],
+                    env=environment,
+                    cwd=self.home,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                keys = sorted(self.home.rglob("thinking.key"))
+                if written is None:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(
+                        "SPLASH_DATA_DIR must be an absolute path", result.stderr
+                    )
+                    self.assertEqual(keys, [])
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(keys, [written / "thinking.key"])
+                    keys[0].unlink()
 
     def test_concurrent_first_start_publishes_one_complete_key(self):
         barrier = threading.Barrier(12)
@@ -114,7 +167,7 @@ class ThinkingKeyTests(unittest.TestCase):
 
     def test_hidden_history_survives_new_frontend_and_count_tokens(self):
         first = Harness(
-            FakeRuntime(Plan([[1], [2], [3]])),
+            FakeRuntime(Plan([[1], [26], [27]])),
             thinking_codec=ThinkingCodec(load_thinking_key(self.path)),
         )
         self.addCleanup(first.close)

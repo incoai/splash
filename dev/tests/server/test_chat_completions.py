@@ -34,11 +34,14 @@ class ChatCompletionTests(HarnessTestCase):
                 "prefix_tokens": 2,
                 "state_source": "disk",
                 "lost_state": True,
+                # Matched KV past the state it resumed from.
+                "reuse_end": "kv_without_state",
+                "reuse_end_tokens": 1,
             },
         )
 
     def test_nonstream_reasoning_usage_metrics_and_seed(self):
-        runtime = FakeRuntime(Plan([[1], [2], [3]]))
+        runtime = FakeRuntime(Plan([[1], [26], [27]]))
         harness = self.harness(runtime)
         status, _, payload = harness.request(
             "POST", "/v1/chat/completions", chat_body(seed=7)
@@ -59,6 +62,8 @@ class ChatCompletionTests(HarnessTestCase):
                     "prefix_tokens": 1,
                     "state_source": "memory",
                     "lost_state": False,
+                    "reuse_end": "prefix_end",
+                    "reuse_end_tokens": 1,
                 },
                 "completion_tokens_details": {"reasoning_tokens": 3},
             },
@@ -131,7 +136,7 @@ class ChatCompletionTests(HarnessTestCase):
         self.assertEqual(status, 400, payload)
 
     def test_streaming_sse_and_usage(self):
-        harness = self.harness(FakeRuntime(Plan([[1], [2], [3]], reason="length")))
+        harness = self.harness(FakeRuntime(Plan([[1], [26], [27]], reason="length")))
         status, content_type, payload = harness.request(
             "POST",
             "/v1/chat/completions",

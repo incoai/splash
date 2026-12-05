@@ -1,7 +1,9 @@
 import dataclasses
+import errno
 import math
 import os
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -23,6 +25,7 @@ from dev.tests.server_fixtures import (
     FakeProcess,
     request,
     send_success,
+    starts_read_late,
 )
 from server import crash_trace, supervision
 from server import protocol as wire
@@ -137,6 +140,15 @@ def engine_factory(first, order=None):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_the_engine_is_told_to_stop_on_the_servers_signal_alone(self):
+        # A stop sent to the process group reaches the engine too: told so,
+        # it waits for the server's own SIGTERM, which follows the drain.
+        with mock.patch.object(engine_runtime.subprocess, "Popen") as popen:
+            engine_runtime.MultiplexedRuntime._spawn(["splash", "serve-native"])
+        environment = popen.call_args.kwargs["env"]
+        self.assertEqual(environment["SPLASH_ENGINE_STOPPED_BY_PARENT"], "1")
+        self.assertEqual(environment.get("PATH"), os.environ.get("PATH"))
+
     def test_start_spawns_the_engine_and_returns_before_its_ready(self):
         """The server starts the engine and loads its tokenizer meanwhile:
         start() spawns it without waiting for Ready, and wait_ready() then
@@ -2375,6 +2387,28 @@ class RuntimeTests(unittest.TestCase):
         )
         self.assertEqual(second.absolute_deadline_unix_micros, engine_runtime._MAX_U64)
 
+    def test_wire_deadline_is_never_later_than_the_servers(self):
+        # Every clock read takes 5 ms of one true time. The engine reads its
+        # clocks the other way round, so a cancel at the server's deadline
+        # finds the engine's passed and counts a timeout.
+        now = [0.0]
+
+        def read(offset):
+            now[0] += 0.005
+            return offset + now[0]
+
+        deadline = 1.0
+        with (
+            mock.patch.object(
+                engine_runtime.time, "time_ns", lambda: int(read(1_700_000_000.0) * 1e9)
+            ),
+            mock.patch.object(engine_runtime.time, "monotonic", lambda: read(0.0)),
+        ):
+            absolute, remaining = engine_runtime._wire_deadline(deadline)
+        # The server's deadline on the wall clock, in µs.
+        self.assertLessEqual(absolute, (1_700_000_000.0 + deadline) * 1e6)
+        self.assertLessEqual(remaining, 1_000_000)
+
     def test_short_wait_leaves_shared_startup_running(self):
         factory = FakeFactory(initial_output=b"")
         runtime = engine_runtime.MultiplexedRuntime(
@@ -2604,6 +2638,144 @@ class RuntimeTests(unittest.TestCase):
         recovered.result(0.5)
         self.assertEqual(runtime.pending_count, 0)
         self.assertEqual(runtime.restart_count, 1)
+
+    def test_a_broken_pipe_leaves_the_failure_to_the_reader(self):
+        """A write that finds the engine dead before the reader has read the
+        engine's last output leaves the failure to the reader, which reports
+        every request that engine started (supervision.Quarantine)."""
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        heard = []
+        runtime.on_engine_failure = lambda _error, _served, started, _exit: (
+            heard.append(started)
+        )
+        call = runtime.submit(request(1))
+        process = factory.processes[0]
+        write_failed = threading.Event()
+
+        def broken_pipe(_data):
+            write_failed.set()
+            raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+        # The reader takes the StartEvent only once the write has failed.
+        with (
+            starts_read_late(runtime, lambda _generation: write_failed),
+            mock.patch.object(process.stdin, "write", side_effect=broken_pipe),
+        ):
+            process.send(wire.StartEvent(call.request_id, 0, 0))
+            process.close_stdout()
+            with self.assertRaises(engine_runtime.EngineUnhealthy) as writer:
+                runtime.status(timeout=1.0)
+            with self.assertRaises(engine_runtime.EngineUnhealthy):
+                call.result(1.0)
+        self.assertEqual(heard, [frozenset({call.fingerprint})])
+        # The writer raises the reader's failure.
+        self.assertEqual(str(writer.exception), "native protocol reached EOF")
+
+    def test_a_cancel_after_the_engine_exited_leaves_the_failure_to_the_reader(self):
+        """A write that finds the engine exited, as a cancel or a token-mask
+        response may, leaves the failure to the reader as a broken pipe does:
+        the reader reports every request that engine started."""
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        heard = []
+        runtime.on_engine_failure = lambda _error, _served, started, _exit: (
+            heard.append(started)
+        )
+        call = runtime.submit(request(1))
+        process = factory.processes[0]
+        exit_seen = threading.Event()
+        poll = process.poll
+
+        def poll_seen():
+            returncode = poll()
+            if returncode is not None:
+                exit_seen.set()
+            return returncode
+
+        # The reader takes the StartEvent only once a write has found the
+        # engine exited.
+        with (
+            starts_read_late(runtime, lambda _generation: exit_seen),
+            mock.patch.object(process, "poll", side_effect=poll_seen),
+        ):
+            process.send(wire.StartEvent(call.request_id, 0, 0))
+            process.crash(signal.SIGSEGV)
+            process.wait(1.0)
+            self.assertTrue(call.cancel())
+            with self.assertRaises(engine_runtime.EngineUnhealthy) as ended:
+                call.result(1.0)
+        self.assertEqual(heard, [frozenset({call.fingerprint})])
+        # The call ends with the reader's failure.
+        self.assertEqual(str(ended.exception), "native protocol reached EOF")
+
+    def test_a_write_waits_for_the_reader_no_longer_than_its_deadline(self):
+        """A write that finds the engine gone waits for the reader at most
+        until its caller's deadline, then raises what it met and still leaves
+        the failure to the reader."""
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        heard = []
+        runtime.on_engine_failure = lambda _error, _served, started, _exit: (
+            heard.append(started)
+        )
+        call = runtime.submit(request(1))
+        process = factory.processes[0]
+        status_ended = threading.Event()
+        broken_pipe = BrokenPipeError(errno.EPIPE, "Broken pipe")
+        # The reader takes the StartEvent only once the status request has
+        # ended.
+        with (
+            starts_read_late(runtime, lambda _generation: status_ended),
+            mock.patch.object(process.stdin, "write", side_effect=broken_pipe),
+        ):
+            process.send(wire.StartEvent(call.request_id, 0, 0))
+            process.close_stdout()
+            with self.assertRaisesRegex(
+                engine_runtime.EngineUnhealthy, "native protocol write failed"
+            ):
+                runtime.status(timeout=0.1)
+            # The write failed nothing: the generation is the reader's to fail.
+            self.assertEqual(heard, [])
+            self.assertFalse(call.done)
+            status_ended.set()
+            with self.assertRaises(engine_runtime.EngineUnhealthy):
+                call.result(1.0)
+        self.assertEqual(heard, [frozenset({call.fingerprint})])
+
+    def test_a_broken_pipe_met_on_the_reader_fails_the_engine_at_once(self):
+        """A write from an event callback runs on the reader, which cannot
+        wait for itself to fail the engine."""
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        # A reader that waited for itself would outlast the result's wait.
+        runtime._thresholds = dataclasses.replace(runtime._thresholds, stop_grace=30.0)
+        heard = []
+        runtime.on_engine_failure = lambda _error, _served, started, _exit: (
+            heard.append(started)
+        )
+        call = runtime.submit(request(1), on_event=lambda call, _event: call.stop())
+        process = factory.processes[0]
+        broken_pipe = BrokenPipeError(errno.EPIPE, "Broken pipe")
+        with mock.patch.object(process.stdin, "write", side_effect=broken_pipe):
+            process.send(wire.StartEvent(call.request_id, 0, 0))
+            with self.assertRaisesRegex(
+                engine_runtime.EngineUnhealthy, "native protocol write failed"
+            ):
+                call.result(1.0)
+        self.assertEqual(heard, [frozenset({call.fingerprint})])
 
     def test_request_deadline_does_not_abandon_a_started_frame(self):
         process = FakeProcess(1000)

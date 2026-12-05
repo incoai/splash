@@ -8,8 +8,10 @@
 // tensors hold: MLX affine (metal/abi/QuantFormat.h), mxfp4, mxfp8 or nvfp4
 // as MLX infers it, or NVFP4 or FP8 as the other two store them: projections
 // and experts as planes, a quantized token table as native rows. A projection
-// or expert of BF16 or F16 weights takes Q8_0's planes, quantized from its
-// values as the reference GGUF quantization of Q8_0 rounds them; an unquantized
+// or expert of BF16 or F16 weights takes the planes gguf::float16Planes gives
+// it: Q8_0's, quantized from its values as the reference GGUF quantization of
+// Q8_0 rounds them, or with --weights original its own format's, its values
+// as stored (experts exactly MXFP8's take MXFP8's, lossless); an unquantized
 // token table is copied as its bf16 rows. Norms are bf16 as stored, or the
 // F32 1 + w of a w stored 1 below, or widened (float32Norms); the convolution and
 // dt_bias are copied as stored, and the GDN decay is
@@ -56,6 +58,19 @@ enum class ModuleNames : uint8_t { Mlx, MlxLm, Transformers };
 // The prefix of layer `layer`'s modules by `names` (language_model.model.layers.N.
 // and the like), for what a family reads beside its images.
 [[nodiscard]] std::string layerPrefix(ModuleNames names, uint32_t layer);
+
+// The modules that hold the rows of layer `layer`'s PLE n-gram table, in the
+// table's order, as the checkpoint names them: mlx-vlm's split_ngram_parts
+// shards (ple.ple_embedding.ngram_embedding.shards.S, equal shares of the
+// rows: Qwen3.8-Flash-Next's MLX conversions), or a module a head
+// (ngram_embedding.H, each head's rows: mlx-community's and unsloth's
+// Qwen4-35B-A3B conversions, perHead). The table is their rows back to back
+// either way, the heads' in head order. None where it holds neither.
+struct PleTableModules final {
+  std::vector<std::string> modules;
+  bool perHead = false;
+};
+[[nodiscard]] PleTableModules pleTableModules(const SafetensorsCheckpoint &checkpoint, uint32_t layer);
 
 // How a checkpoint stores its RMSNorm weights: as the multipliers the norms
 // multiply by, or 1 below them, as transformers does (Qwen3.5 and later). No
@@ -128,7 +143,7 @@ using SectionSources = std::function<std::vector<SectionSource>(const gguf::Sect
 // the sources `sources` names, its values in the kind of section's form:
 // Norm and Values the F32 values of F32 or BF16 tensors (gathered, or a
 // transposed one's); Quantized the planes of a quantized or BF16 module's
-// rows (projection rows, Q8_0 for BF16); FloatTensor a tensor's or an
+// rows (projection rows, gguf::float16Planes's for BF16); FloatTensor a tensor's or an
 // unquantized module's F32 or BF16 rows as stored (a widened source's as F32),
 // a quantized module's F32 values or a transposed tensor's; SmallProjection a
 // float module's rows as stored or a quantized one's planes padded to whole
