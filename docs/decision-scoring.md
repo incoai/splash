@@ -230,7 +230,10 @@ score's answer, so a read with either gets a 400.
 
 A client reads ahead with it: it sends the turn it is about to send, such as
 the draft a user is typing, and the real request finds that prompt cached and
-reads only what changed. A batch may mix reads and scores.
+reads only what changed. A batch may mix reads and scores. Splash's chat page
+reads its draft this way after half a second without typing, with one read at
+a time: a newer draft cancels the older read, and pressing enter on another
+text cancels it too.
 
 ```bash
 curl -s http://127.0.0.1:8001/v1/score -H "Authorization: Bearer $SPLASH_API_KEY" \

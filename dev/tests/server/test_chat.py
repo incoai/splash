@@ -113,7 +113,9 @@ function createChat(storage = new Map(), writable = true, models = null,
     AbortController, TextDecoder, Uint8Array, console, FileReader,
     navigator: {clipboard},
     confirm(message) { dialog.messages.push(message); return dialog.accept; },
-    setTimeout: callback => { timers.push(callback); },
+    // A timer runs when a test calls it; a cleared one does nothing.
+    setTimeout: callback => timers.push(callback) - 1,
+    clearTimeout: id => { if (id !== undefined) timers[id] = () => {}; },
     atob: value => Buffer.from(value, 'base64').toString('binary'),
     crypto,
     fetch(url, options) {
@@ -124,8 +126,10 @@ function createChat(storage = new Map(), writable = true, models = null,
           : Promise.reject(new Error('offline'));
       }
       return new Promise((resolve, reject) => {
-        requests.push({url, headers: options.headers, body: JSON.parse(options.body), resolve, reject});
+        const request = {url, headers: options.headers, body: JSON.parse(options.body), resolve, reject, aborted: false};
+        requests.push(request);
         options.signal.addEventListener('abort', () => {
+          request.aborted = true;
           reject(Object.assign(new Error('Stopped'), {name: 'AbortError'}));
         });
       });
@@ -160,6 +164,8 @@ function setText(chat, value) {
   chat.elements.input.value = value;
   chat.elements.input.handlers.input();
 }
+// The typing pause after the last input runs out.
+const pause = chat => chat.timers.at(-1)();
 function pasteFiles(chat, ...files) {
   const start = chat.reads.length;
   chat.elements.input.handlers.paste({
@@ -215,6 +221,74 @@ class ChatTest(unittest.TestCase):
             timeout=5,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_typing_pause_reads_the_draft_as_its_request_renders(self):
+        # The read is the request the page is about to send, prompt for
+        # prompt; enter on the same draft leaves it running, and the request
+        # resumes from what it read.
+        self.run_chat(r"""
+(async () => {
+  const chat = createChat(new Map(), true, () => served(['text'], QWEN38));
+  await flush();
+  chat.elements.effort.value = 'low';
+  setText(chat, 'first');
+  submit(chat);
+  succeed(chat.requests[0]);
+  await flush();
+  setText(chat, 'second question');
+  pause(chat);
+  const read = chat.requests[1];
+  assert.equal(read.url, 'v1/score');
+  assert.deepEqual(Object.keys(read.body).sort(), ['messages', 'reasoning_effort']);
+  pause(chat);
+  assert.equal(chat.requests.length, 2, 'the same draft is read once');
+  submit(chat);
+  const request = chat.requests[2];
+  assert.equal(request.url, 'v1/chat/completions');
+  assert.deepEqual(read.body.messages, request.body.messages);
+  assert.equal(read.body.reasoning_effort, request.body.reasoning_effort);
+  assert.deepEqual(read.body.messages.map(message => message.role), ['user', 'assistant', 'user']);
+  assert.equal(read.aborted, false, 'enter keeps the read of its own draft');
+})().catch(error => { console.error(error); process.exit(1); });
+""")
+
+    def test_a_newer_draft_cancels_the_older_read_and_enter_a_stale_one(self):
+        self.run_chat(r"""
+const chat = createChat();
+setText(chat, 'draft');
+pause(chat);
+setText(chat, 'draft, edited');
+pause(chat);
+assert.equal(chat.requests[0].aborted, true, 'a newer draft cancels the older read');
+assert.equal(chat.requests[1].url, 'v1/score');
+assert.equal(chat.requests[1].aborted, false);
+setText(chat, 'draft, edited again');
+submit(chat);
+assert.equal(chat.requests[1].aborted, true, 'enter on another text cancels the read');
+assert.equal(chat.requests[2].url, 'v1/chat/completions');
+assert.equal(chat.requests.length, 3, 'the pending pause sends nothing after enter');
+chat.timers.forEach(callback => callback());
+assert.equal(chat.requests.length, 3);
+""")
+
+    def test_no_draft_is_read_while_a_reply_streams_or_files_are_attached(self):
+        self.run_chat(r"""
+(async () => {
+  const chat = createChat(new Map(), true, () => served());
+  await flush();
+  setText(chat, 'question');
+  submit(chat);
+  setText(chat, 'next question');
+  pause(chat);
+  assert.equal(chat.requests.length, 1, 'no read while the reply streams');
+  succeed(chat.requests[0]);
+  await flush();
+  pasteImage(chat, 'photo');
+  setText(chat, 'about this photo');
+  pause(chat);
+  assert.equal(chat.requests.length, 1, 'no read of a draft with files');
+})().catch(error => { console.error(error); process.exit(1); });
+""")
 
     def test_api_key_is_sent_only_as_a_header_and_not_persisted(self):
         self.run_chat(r"""
