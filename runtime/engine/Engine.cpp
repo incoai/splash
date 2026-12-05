@@ -34,9 +34,24 @@ constexpr std::string_view kDiskQuotaTimeoutMessage =
 // `item` reads the page table its lane's cut gave it (Cache::cutPageTable).
 void setPageTable(ModelBatchItem &item, PageTableView pageTable) {
   item.pageTable = pageTable.pages;
+  item.windowTables = pageTable.windows;
   item.pageTableRevision = pageTable.revision;
   item.pageTableFirstChanged = pageTable.firstChanged;
   item.pageSources = std::move(pageTable.sources);
+}
+
+// Why a start's reuse stopped (ReuseEnd), and that end's tokens: a read that
+// failed past where the start resumes outranks what its lookup shows, which
+// the cache's loss of the unread prefix made shorter.
+std::pair<ReuseEnd, uint32_t> endOfReuse(const CacheLookup &lookup, uint32_t failedRestoreTokens) {
+  const uint32_t resumed = lookup.resumeBoundary();
+  if (failedRestoreTokens > resumed)
+    return {ReuseEnd::DiskReadFailed, failedRestoreTokens};
+  if (!lookup.kvBoundary)
+    return {ReuseEnd::NothingMatched, 0};
+  if (lookup.kvBoundary > resumed)
+    return {ReuseEnd::KvWithoutState, lookup.kvBoundary - resumed};
+  return {ReuseEnd::PrefixEnd, lookup.kvBoundary};
 }
 
 } // namespace
@@ -81,8 +96,7 @@ Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
   ledger.setBufferBytes([&model = model_](uint32_t states, bool afterStart, bool keepLane) {
     return model.idleBufferBytes(states, afterStart, keepLane);
   });
-  ledger.setPageBytes({cache_.bytesPerPage(kv::PageForm::Full), cache_.bytesPerPage(kv::PageForm::Index),
-                       cache_.bytesPerPage(kv::PageForm::Slim)});
+  ledger.setPageBytes({cache_.bytesPerPage(kv::PageForm::Full), cache_.bytesPerPage(kv::PageForm::Index)});
 }
 
 Engine::~Engine() { config_.governor->ledger().removeSource(victims_); }
@@ -142,9 +156,9 @@ void Engine::submit(EngineRequest value) {
   ++counters_.submitted;
 }
 
-void Engine::cancel(uint64_t id) {
+void Engine::cancel(uint64_t id, double now) {
   if (const auto found = requests_.find(id); found != requests_.end())
-    settle(found->second, {LaneOutcome::Cancelled, {}});
+    settle(found->second, {LaneOutcome::Cancelled, {}, 0, now >= found->second.request.deadlineMilliseconds});
 }
 
 void Engine::stop(uint64_t id) {
@@ -158,7 +172,7 @@ void Engine::failRequest(uint64_t id, LaneOutcome outcome, std::string message) 
   settle(request(id), {outcome, std::move(message)});
 }
 
-void Engine::provideMask(uint64_t id, std::span<const uint32_t> words) {
+void Engine::provideMask(uint64_t id, std::span<const uint32_t> words, std::span<const uint32_t> forced) {
   Request &active = request(id);
   const bool ownedByActiveBatch =
       pending_ && pending_->ticket->ownsMaskWait(id);
@@ -168,7 +182,7 @@ void Engine::provideMask(uint64_t id, std::span<const uint32_t> words) {
       (!ownedByActiveBatch && scheduler_.phase(id) != Phase::WaitingMask)) {
     return;
   }
-  if (std::optional<std::string> rejected = model_.provideMask(id, words)) {
+  if (std::optional<std::string> rejected = model_.provideMask(id, words, forced)) {
     settle(active, {LaneOutcome::InvalidMask, std::move(*rejected)});
     return;
   }
@@ -182,6 +196,11 @@ void Engine::setCompletionNotifier(std::function<void()> notifier) {
   cache_.setCompletionNotifier(completionNotifier_);
   if (weights_)
     weights_->setCompletionNotifier(completionNotifier_);
+}
+
+uint32_t Engine::restorePointsHeldByBudget() const noexcept {
+  const bool held = cache_.persistent() && cache_.kvTierWritable() && !cache_.takesCacheWrites();
+  return held ? writeBehind_.snapshot().waiting : 0;
 }
 
 bool Engine::flushRestorePoints() {
@@ -198,6 +217,21 @@ bool Engine::tick(double now) {
   // however the tick ends, what holds each from now on is as it leaves the
   // engine.
   holds(now);
+  scheduler_.promoteStarved(now);
+  // The wait the last tick left the next prefill unit in, for a decoder whose
+  // memory lands, is this tick's to decide again: one that plans it again
+  // goes on with it, and any other ends it, however it ends, the time it
+  // lasted working the prefill's debt off once the tick has planned, as the
+  // decoder's decode would have (Scheduler::waited).
+  struct WaitEnd final {
+    Engine &engine;
+    std::optional<UnitWait> wait;
+    double now;
+    ~WaitEnd() {
+      if (wait && !engine.unitWait_)
+        engine.scheduler_.waited(std::min(now, wait->until) - wait->since);
+    }
+  } const waitEnd{*this, std::exchange(unitWait_, std::nullopt), now};
   struct Holders final {
     Engine &engine;
     ~Holders() {
@@ -314,7 +348,7 @@ bool Engine::tick(double now) {
     // runnable without another Metal completion wake.
     pending_->ticket->advance();
     for (ModelMaskRequest &asked : pending_->ticket->takeMaskRequests()) {
-      events_.maskRequested(asked.requestId, asked.simulationTokens);
+      events_.maskRequested(asked);
       request(asked.requestId).maskRequestedMilliseconds = now;
       progressed = true;
     }
@@ -347,10 +381,12 @@ bool Engine::tick(double now) {
   progressed = admitQueued(now) || progressed;
   sweepTerminal(now);
   // Lanes that wait for memory on its way back cannot run before it lands;
-  // the command runs the other lanes meanwhile. A plan whose lanes all wait
-  // adds them, and each plan prepare sends back adds those it refused or held
-  // back, so each attempt plans without at least one more lane, or with a
-  // lane's rows cut at a state boundary, or after a lane's one conversion.
+  // the command runs the other lanes meanwhile, but for a prefill unit that
+  // waits for its decoders among them (Scheduler::waitsUntil). A plan
+  // whose lanes all wait adds them, and each plan prepare sends back adds
+  // those it refused or held back, so each attempt plans without at least
+  // one more lane, or with a lane's rows cut at a state boundary, or after a
+  // lane's one conversion.
   std::vector<uint64_t> excluded, refused;
   for (const auto &[id, active] : requests_)
     if (active.lane && active.resourceWait.pending && !resourceRetryReady(active, now))
@@ -371,10 +407,21 @@ bool Engine::tick(double now) {
     settleEndedBetweenPasses();
     // Planning reads the lanes' shapes as they are now, before every plan.
     const std::vector<LaneShape> shapes = laneShapes();
-    const PlanInputs in{.excluded = excluded, .shapes = shapes, .passes = passCommand_.progress()};
+    std::vector<uint64_t> landing;
+    for (const uint64_t id : excluded)
+      if (const auto found = requests_.find(id); found != requests_.end() && found->second.resourceWait.pending)
+        landing.push_back(id);
+    const PlanInputs in{.excluded = excluded,
+                        .shapes = shapes,
+                        .passes = passCommand_.progress(),
+                        .landing = landing,
+                        .now = now};
     const std::optional<BatchPlan> plan = scheduler_.next(in);
-    if (!plan)
+    if (!plan) {
+      if (const std::optional<double> until = scheduler_.waitsUntil(in))
+        unitWait_ = UnitWait{waitEnd.wait ? waitEnd.wait->since : now, *until};
       break;
+    }
     // A command between its passes beside a lane of it that ended (a cancel,
     // a deadline) gives way, whole, to a plan of a higher priority than its
     // own, as at every point a lane yields (yieldsEndedLanes), and the tick
@@ -383,8 +430,7 @@ bool Engine::tick(double now) {
     // the decode that follows each of its passes, or a lower one, its next
     // pass comes after that plan: the command goes on, its other lanes
     // keeping the passes they ran, and the lane ends at its last pass.
-    if (passCommand_.anyEnded() && !plan->pass &&
-        scheduler_.yieldsTo(requests_.at(plan->items.front().requestId).request.priority, in)) {
+    if (passCommand_.anyEnded() && !plan->pass && scheduler_.yieldsTo(plan->items.front().requestId, in)) {
       settleEnded(passCommand_.yield());
       sweepTerminal(now);
       return true;
@@ -470,8 +516,7 @@ std::optional<RequestPriority> Engine::suspendedTier() const {
   std::optional<RequestPriority> tier;
   for (const auto &[id, active] : requests_) {
     // A finalized request keeps the scheduler's flag until it is swept.
-    if (!active.finalized && scheduler_.suspended(id) &&
-        (!tier || active.request.priority < *tier))
+    if (!active.finalized && scheduler_.suspended(id) && (!tier || active.request.priority < *tier))
       tier = active.request.priority;
   }
   return tier;
@@ -481,13 +526,12 @@ bool Engine::admissionTries(const Request &active, std::optional<RequestPriority
                             bool draining) const {
   if (!tier)
     return !draining;
-  return active.request.priority < *tier ||
-         (scheduler_.suspended(active.request.id) && !draining);
+  return active.request.priority < *tier || (scheduler_.suspended(active.request.id) && !draining);
 }
 
 bool Engine::belowRunnable(const Request &active) const {
   const std::optional<RequestPriority> runnable = scheduler_.highestRunnablePriority();
-  return runnable && active.request.priority > *runnable;
+  return runnable && scheduler_.priority(active.request.id) > *runnable;
 }
 
 void Engine::holds(double now) noexcept {
@@ -513,7 +557,7 @@ TtftPart Engine::holderOf(const Request &active) const {
   }
   if (pending_)
     return pending_->plan.kind == WorkKind::Decode ? TtftPart::Decode : TtftPart::OtherPrefill;
-  return TtftPart::Rest;
+  return unitWait_ ? TtftPart::UnitWait : TtftPart::Rest;
 }
 
 void Engine::firstTokens(Request &active) {
@@ -562,6 +606,10 @@ std::optional<double> Engine::nextWakeupMilliseconds() const {
     // Copies ahead wait while a claim waits, which a step of the engine shows.
     if (const std::optional<double> persist = writeBehind_.nextWakeup(); persist && (!result || *persist < *result))
       result = persist;
+    // A prefill unit that waits for a decoder whose memory lands runs once
+    // that wait's time has passed, if the memory has not landed.
+    if (unitWait_ && (!result || unitWait_->until < *result))
+      result = unitWait_->until;
   }
   // Admission retries run only between commands, and only for the requests
   // admission tries; those held behind one refused memory have no retry time
@@ -611,6 +659,7 @@ EngineSnapshot Engine::snapshot() const {
         {.id = id,
          .phase = phase,
          .priority = active.request.priority,
+         .scheduledPriority = scheduler_.priority(id),
          .promptTokens = active.promptTokens,
          .promptProcessed =
              std::min(scheduler_.promptProcessed(id), active.promptTokens),
@@ -646,12 +695,8 @@ bool Engine::admitQueued(double now) {
     scheduler_.deferAdmission(id);
   };
   // The tokens a request's start would reuse, from its probe brought up to
-  // date, or as its last probe found for a start this pass does not try:
-  // none for a request that ignores the cache, which is ranked by its whole
-  // prompt.
+  // date, or as its last probe found for a start this pass does not try.
   const auto cachedTokens = [&](Request &active, bool refresh) -> uint32_t {
-    if (active.skipCache)
-      return 0;
     if (!active.admissionProbe)
       active.admissionProbe = cache_.probe(active.exactTokens, promptIdentity(active.request));
     else if (refresh)
@@ -660,17 +705,21 @@ bool Engine::admitQueued(double now) {
   };
   // A request starts only in a free lane. While every lane is resident,
   // record each wait of a request the scheduler would start as a failed
-  // admission would. The first wanted start that waits for a lane takes one
-  // from the lowest-priority resident below it, if there is one: the order
-  // is by priority, so no later request has one to take. The next pass
-  // admits it, above the lane it suspended. A request waiting for a prefix
-  // takes none: it would leave the freed lane to the suspended one, which
-  // would resume into it and replay for nothing.
+  // admission would. The first wanted start that waits for a lane and has one
+  // to take, a resident below its own priority, takes the lowest-priority
+  // one: the order is by the priority each is scheduled at, which a
+  // promotion raises above its own (Scheduler::promoteStarved). The pass then
+  // runs again at once, in the engine as the suspension left it, and admits
+  // the start above the lane it suspended, so the tick's command is the
+  // start's: left to the next tick's pass, a Foreground prompt under four
+  // Background decodes waited out one more command of the three that
+  // remained, 63 ms at a 27B's command times on a 32-core M5 Max. A request
+  // waiting for a prefix takes none: it would leave the freed lane to the
+  // suspended one, which would resume into it and replay for nothing.
   const bool lanesFull =
       std::count_if(requests_.begin(), requests_.end(), [](const auto &entry) {
         return entry.second.lane.has_value();
-      }) >= model::ExecutionLimits::maximumBatchWidth;
-  bool laneSought = false;
+      }) >= model_.commandLimits().lanes;
   const auto waitForLane = [&](uint64_t id, Request &active) {
     scheduler_.waitForResources(id);
     deferResourceRetry(active, now, {}, StateFailure::ConcurrencyLimit);
@@ -731,15 +780,22 @@ bool Engine::admitQueued(double now) {
       queue(candidate.requestId);
       startWaits = true;
     }
-  // The wanted starts are tried in lead order, each once its backoff is over,
-  // up to the first that stands refused or is refused: the wanted starts
-  // after it that compete for what it was refused are held, not tried, in
-  // this pass, so what reclaim, finishing lanes and returned commitments
-  // free goes to it before the starts it leads. Every start competes for
-  // memory; for the SSD cache's quota only those that will hold some of it
+  // The wanted starts are tried in lead order, each once its backoff is over.
+  // One that stands refused or is refused holds back the wanted starts after
+  // it whose own priority is not above its own and that compete for what it
+  // was refused: they are held, not tried, in this pass, so what reclaim,
+  // finishing lanes and returned commitments free goes to it before the
+  // starts it leads; one above it, after it only as a promotion orders them,
+  // takes that memory first anyway (rankOf). Every start competes for memory;
+  // for the SSD cache's quota only those that will hold some of it
   // (competesForQuota). A start waiting for a prefix holds back nothing.
   std::optional<uint64_t> refused;
   std::optional<uint64_t> refusedQuota;
+  // The refused start `by` where it holds `active` back. Of two refused, the
+  // one of the higher own priority is kept: it holds back the more.
+  const auto holder = [&](std::optional<uint64_t> by, const Request &active) {
+    return by && request(*by).request.priority <= active.request.priority ? by : std::nullopt;
+  };
   bool progressed = false;
   for (const uint64_t id : wanted) {
     Request &active = request(id);
@@ -749,25 +805,25 @@ bool Engine::admitQueued(double now) {
     // Whether it competes for the quota and where its start puts its KV
     // both read it (competesForQuota, admit).
     active.placement = placement(active);
-    std::optional<uint64_t> behind = refused;
-    if (!behind && refusedQuota && competesForQuota(active))
+    std::optional<uint64_t> behind = holder(refused, active);
+    if (!behind && holder(refusedQuota, active) && competesForQuota(active))
       behind = refusedQuota;
     if (behind) {
       queue(id);
       active.heldBehind = behind;
       continue;
     }
-    // A start that stood refused holds the rest even when its retry
+    // A start that stood refused holds starts back even when its retry
     // succeeds: its restore or first work takes what freed it in the
     // commands that follow.
     const bool stoodRefused = active.refusedResources;
     bool quota = active.resourceWait.diskQuota;
     if (resourceRetryReady(active, now)) {
       if (lanesFull) {
-        if (!laneSought) {
-          laneSought = true;
-          if (preemptBelow(active.request.priority, now))
-            return true;
+        if (preemptBelow(active.request.priority, now)) {
+          // The suspension is this pass's progress, whatever the next admits.
+          static_cast<void>(admitQueued(now));
+          return true;
         }
         waitForLane(id, active);
       } else if (admit(active, now)) {
@@ -781,8 +837,9 @@ bool Engine::admitQueued(double now) {
         quota = active.resourceWait.diskQuota;
       }
     }
-    if (stoodRefused || active.refusedResources)
-      (quota ? refusedQuota : refused) = id;
+    if (std::optional<uint64_t> &kept = quota ? refusedQuota : refused;
+        (stoodRefused || active.refusedResources) && !holder(kept, active))
+      kept = id;
   }
   if (!tier)
     return progressed;
@@ -826,6 +883,15 @@ uint32_t Engine::promptReplayBoundary(const Request &active) noexcept {
   return (active.promptTokens - tail) / KvCache::pageTokens * KvCache::pageTokens;
 }
 
+uint32_t Engine::headBoundary(const Request &active) noexcept {
+  return active.request.headTokens / KvCache::pageTokens * KvCache::pageTokens;
+}
+
+bool Engine::keepsCheckpoint(const Request &active, Request::StateBoundary boundary) noexcept {
+  return !boundary.disposable &&
+         (boundary.tokens == promptReplayBoundary(active) || boundary.tokens == headBoundary(active));
+}
+
 uint32_t Engine::sharedPrefillBoundary(const Request &left,
                                        const Request &right) {
   // Requests of different cache salts share no block.
@@ -860,9 +926,6 @@ uint32_t Engine::sharedPrefillBoundary(const Request &left,
 
 bool Engine::pendingSharedPrefill(const Request &active,
                                   uint32_t resumeBoundary) const {
-  // A request that ignores the cache uses no producer's state.
-  if (active.skipCache)
-    return false;
   for (const auto &[id, peer] : requests_) {
     if (!peer.lane || peer.request.priority > active.request.priority)
       continue;
@@ -901,7 +964,7 @@ uint32_t Engine::awaitedBoundary(const Request &producer, uint32_t end) const {
     // An unstarted request of the producer's priority starts once the states
     // it waits for are published, resuming where its probe last found; one
     // of a lower priority waits for the producer's priority to be done.
-    if (waiter.lane || waiter.finalized || waiter.skipCache || scheduler_.suspended(id) ||
+    if (waiter.lane || waiter.finalized || scheduler_.suspended(id) ||
         waiter.request.priority != producer.request.priority)
       continue;
     const uint32_t resumeBoundary =
@@ -914,18 +977,10 @@ uint32_t Engine::awaitedBoundary(const Request &producer, uint32_t end) const {
 
 bool Engine::admit(Request &active, double now) {
   const bool resuming = scheduler_.suspended(active.request.id);
-  // A start of a higher priority than the command between its passes may
-  // take that command, as its prompt's command does once it runs
-  // (ClaimSpec::supersedes).
-  const bool supersedes = scheduler_.yieldsTo(active.request.priority, {.passes = passCommand_.progress()});
   ModelRequest modelRequest = active.request.modelView();
   modelRequest.prompt = active.exactTokens;
-  CacheLookup lookup =
-      active.skipCache
-          ? CacheLookup{}
-          : cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
-                          active.admissionProbe ? &*active.admissionProbe
-                                                : nullptr);
+  CacheLookup lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
+                                     active.admissionProbe ? &*active.admissionProbe : nullptr);
   // Only unstarted requests wait for a resident producer. Recheck planned
   // boundaries each step so producer loss leaves no stale dependency or lease.
   if (!resuming && pendingSharedPrefill(active, lookup.resumeBoundary())) {
@@ -945,13 +1000,19 @@ bool Engine::admit(Request &active, double now) {
     active.outputLimit = active.request.maxNewTokens;
   if (!resuming)
     active.kvMode = *active.placement;
+  if (!resuming && active.kvMode == KvMode::Resident)
+    if (std::optional<LaneEnd> refusal = imagesFit(active, lookup.resumeBoundary())) {
+      settle(active, std::move(*refusal));
+      return true;
+    }
   // A request is in service when no other lane is resident
   // (anotherResident): the host exempts it once nothing in place meets it,
   // and it takes up to what is in use. Beside a resident lane it is a start,
   // which takes only the cache nothing in use holds, the model's caches it
-  // rebuilds on use among them, and waits for that lane.
+  // rebuilds on use among them, and waits for that lane: never a command
+  // between its passes, whose lanes are resident, which only the prefill that
+  // supersedes it takes as it runs (ClaimSpec::supersedes).
   ClaimSpec spec = claimFor(active, anotherResident(active.request.id) ? ClaimClass::Start : ClaimClass::InService);
-  spec.supersedes = supersedes;
   bool commits = false;
   if (active.kvMode == KvMode::Spill) {
     switch (admitSpill(active, resuming, chainEnd(lookup), spec, now)) {
@@ -976,7 +1037,8 @@ bool Engine::admit(Request &active, double now) {
   // (judge() says Fail: no other lane is resident, nothing is pending or in
   // flight, the host is not refusing). It then starts without the pin rather
   // than wait for ever, and looks up again once it holds its lane, so a state
-  // the ledger wrote to disk is restored, not recomputed.
+  // the ledger wrote to disk is restored, not recomputed, and one the claim
+  // took is reported lost where the KV it matched is left (Cache::lookup).
   bool droppedLease = false;
   if (!state.admission.granted() && lookup.state && memoryDenied(state.admission) &&
       judge(state.denial, active.request.id) == Verdict::Fail) {
@@ -1017,6 +1079,7 @@ bool Engine::admit(Request &active, double now) {
     return false;
   }
   const uint32_t resumeBoundary = lookup.resumeBoundary();
+  active.diskRestoredTokens = cache_.diskOnlyTokens(chainEnd(lookup));
   // The matched chain first, then the first work's pages for a lane that
   // will not go through ordinary prefill admission before it runs: one
   // that resumes, or one that waits for a restore. As for its lane, beside
@@ -1052,11 +1115,8 @@ bool Engine::admit(Request &active, double now) {
                                        pageShortfall(kv.admission)));
       return true;
     }
-    // Release the prefix pin before retrying without its memory footprint.
-    if (verdict == Verdict::Fail) {
-      active.skipCache = true;
-      active.admissionProbe.reset();
-    }
+    // A refused restore waits and retries, its prefix kept, as any queued
+    // start does.
     waitForResources(active, now, kv.denial);
     return false;
   }
@@ -1083,7 +1143,6 @@ bool Engine::admit(Request &active, double now) {
 void Engine::completeAdmission(Request &active, CacheLookup &lookup,
                                 DraftContextPlan draft) {
   const bool resuming = scheduler_.suspended(active.request.id);
-  active.skipCache = false;
   active.admissionProbe.reset();
   const uint32_t resumeBoundary = lookup.resumeBoundary();
   // The blocks a resume restores past those the request published are blocks
@@ -1097,6 +1156,10 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
     scheduler_.resumeFromResources(active.request.id, resumeBoundary, active.replayTokens);
   active.latestCheckpoint = {};
   active.unprovenState.reset();
+  // A start shows whether its conversation renders replies back; a
+  // suspended lane's resume, through its own reply, shows nothing.
+  if (!resuming)
+    active.rendersReplies = lookup.rendersReply;
   if (lookup.state) {
     active.unprovenState = lookup.state->kvBlock();
     active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
@@ -1131,7 +1194,14 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   }
   scheduler_.resourcesReady(active.request.id, resumeBoundary);
   cache_.recordLookup(lookup);
-  events_.started(active.request.id, resumeBoundary, *active.lane);
+  // A state no RAM holds is the SSD cache's copy (Cache::recordLookup).
+  const StateSource source = !lookup.state ? StateSource::None
+                             : lookup.state->state()->residentBytes() ? StateSource::Memory
+                                                                       : StateSource::Disk;
+  const auto [reuseEnd, reuseEndTokens] = endOfReuse(lookup, std::exchange(active.failedRestoreTokens, 0));
+  events_.started(active.request.id,
+                  {resumeBoundary, lookup.kvBoundary, source, lookup.lostState, reuseEnd, reuseEndTokens},
+                  *active.lane);
   if (active.request.returnProgress) {
     active.reportedPromptTokens = resumeBoundary;
     events_.promptProgress(active.request.id, resumeBoundary);
@@ -1139,9 +1209,12 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   if (resumeBoundary) {
     ++counters_.cacheHits;
     counters_.reusedTokens += resumeBoundary;
+    counters_.reusedDiskTokens += std::min(active.diskRestoredTokens, resumeBoundary);
   } else {
     ++counters_.coldMisses;
   }
+  counters_.promptTokens += active.exactTokens.size();
+  ++counters_.reuseEnds[static_cast<size_t>(reuseEnd)];
   if (config_.spill.capable)
     ++(active.kvMode == KvMode::Spill ? counters_.spill.spill : counters_.spill.resident);
 }
@@ -1172,7 +1245,7 @@ bool Engine::pollRestores() {
     const bool stateRestored = !restore.ticket || restore.ticket->finish();
     if (stateRestored && kv == KvRestoreStatus::None) {
       if (restore.ticket)
-        cache_.promoteState(restore.lookup, [&] { return promotedCopy(active, *restore.ticket); });
+        cache_.promoteState(restore.lookup, [&] { return promotedCopy(active, *restore.ticket); }, id);
       completeAdmission(active, restore.lookup, std::move(restore.draft));
       continue;
     }
@@ -1182,6 +1255,7 @@ bool Engine::pollRestores() {
       cache_.discardState(restore.lookup.state->kvBlock(),
                           restore.lookup.state->state().get());
     }
+    active.failedRestoreTokens = std::max(active.failedRestoreTokens, restore.lookup.resumeBoundary());
     restore.ticket.reset();
     restore.lookup = {};
     vacateLane(active, scheduler_.suspended(id));
@@ -1222,6 +1296,11 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
   }
   if (junctionBoundary >= stateBoundary + kMinimumJunctionGain)
     addStateBoundary(active, stateBoundary, junctionBoundary, false, true);
+  // The head's end, so that the next conversation sharing the head resumes there on first use. An ordinary state,
+  // which a reclaim writes to the SSD as any other; it keeps the lane's last checkpoint cached (keepsCheckpoint) for
+  // a head differing inside its last page. Its gain is the whole head, so a head under the 2048-token window keeps one.
+  if (const uint32_t head = headBoundary(active); head > stateBoundary)
+    addStateBoundary(active, stateBoundary, head, false, true);
   addStateBoundary(active, stateBoundary, latestReplayBoundary,
                    latestReplayBoundary != promptReplayBoundary(active), true);
   // A resumed lane below its prompt's replay point lost that state; it
@@ -1262,9 +1341,8 @@ bool Engine::addSharedPrefillBoundaries(Request &active, uint32_t after, bool co
   bool changed = false;
   for (const auto &[id, peer] : requests_) {
     // A request finalized earlier in this admission pass is still listed
-    // until the pass ends. A request that ignores the cache uses no junction.
-    if (id == active.request.id || peer.lane || scheduler_.suspended(id) ||
-        peer.finalized || peer.skipCache ||
+    // until the pass ends.
+    if (id == active.request.id || peer.lane || scheduler_.suspended(id) || peer.finalized ||
         peer.request.priority < active.request.priority)
       continue;
     changed = addStateBoundary(active, after, sharedPrefillBoundary(active, peer), false,
@@ -1326,6 +1404,15 @@ void Engine::publishCommittedBlocks(Request &active, uint32_t committedTokens) {
                                 promptIdentity(active.request));
   active.unreadDeduplicatedKvTokens += cache_.publishCommittedBlocks(
       active.request.id, active.exactTokens, committedTokens, promptIdentity(active.request));
+  // Each block its decode published wholly past the prompt is its reply's,
+  // captured at or not: a prompt that matches one renders 32 reply tokens
+  // back token for token. One shared with the prompt shows nothing, as a
+  // client that drops reasoning renders a think opener the same: a reply
+  // that fills no whole block (under 32 to 63 tokens) stays opportunistic,
+  // its follow-up prefilling at most that many tokens again.
+  const uint32_t replyBlock = (active.promptTokens + KvCache::pageTokens - 1) / KvCache::pageTokens;
+  cache_.noteReply(active.request.id, std::max(active.publishedTokens / KvCache::pageTokens, replyBlock));
+  cache_.noteReplyStart(active.request.id, active.promptTokens);
   active.publishedTokens = std::max(active.publishedTokens, committedTokens);
 }
 
@@ -1342,17 +1429,6 @@ void Engine::publishReachedStateBoundaries(
              promptProcessed) {
     const Request::StateBoundary objective =
         active.stateBoundaries[active.stateBoundaryCursor++];
-    const bool checkpoint = objective.disposable;
-    // The conversation's next turn resumes from the prompt's replay point. A
-    // rebuilt replay point counts as a replay-state publication, not a
-    // junction.
-    const bool replay = !checkpoint && objective.tokens == promptReplayBoundary(active);
-    uint64_t &failures = checkpoint ? counters_.checkpointPublicationFailures
-                         : replay   ? counters_.replayStatePublicationFailures
-                                    : counters_.junctionMaterializationFailures;
-    uint64_t &publications = checkpoint ? counters_.checkpointPublications
-                             : replay   ? counters_.replayStatePublications
-                                        : counters_.junctionMaterializations;
     // The command captured the state of every boundary it reached, but some
     // checkpoints inside it (below) and one at its end whose buffers were
     // refused (reserveCaptures): refused while the lane held a checkpoint,
@@ -1370,104 +1446,15 @@ void Engine::publishReachedStateBoundaries(
         ++counters_.stateCaptures;
     } else if (objective.tokens != promptProcessed) {
       // A checkpoint the command did not capture: a later state of it
-      // retires the checkpoint once published, or the prompt's replay point
-      // took its buffers.
-      if (!checkpoint)
+      // retires the checkpoint once published, or a state that keeps it
+      // (keepsCheckpoint) took its buffers.
+      if (!objective.disposable)
         throw std::logic_error("prefill passed a state boundary it did not capture");
       continue;
     }
     materialized = true;
     endedAtBoundary = objective.tokens == promptProcessed;
-    const uint64_t block = cache_.blockAt(active.request.id, objective.tokens);
-    // A windowed layout's state restores only through a Full tail, which
-    // the command that computed it, or held it in its window, leaves so.
-    if (!cache_.stateTailFull(block)) {
-      ++failures;
-      continue;
-    }
-    // The state is in use before any of the ways below keeps it, so each of
-    // them makes room as work in use.
-    if (replay)
-      active.replayPoint = cache_.useState(block);
-    if (cache_.reuseCompositeState(block, checkpoint)) {
-      // The captured state goes back to the model's pool.
-      ++counters_.deduplicatedStatePublications;
-    } else {
-      // The previous recovery point retires here or after the publication.
-      // Here, before a checkpoint or a junction is published, a resident one
-      // goes, and gives its buffers to the state of a boundary the command
-      // ended at without them (below). One only on disk gives none: it stays
-      // the recovery point until this state is published, and retires after
-      // the publication, as does the one a reused state leaves. No checkpoint
-      // is published while a restore lease pins the one before it. The
-      // prompt's replay point keeps the lane's checkpoint (below).
-      if (checkpoint && checkpointPinned(active)) {
-        ++failures;
-        continue;
-      }
-      const bool resident = cache_.stateResident(active.latestCheckpoint.kvBlock);
-      if (!replay && resident)
-        static_cast<void>(retireCheckpoint(active));
-      // The command has completed, so the state it ended at for its lane's
-      // checkpoint is taken from the lane now. The replay point keeps that
-      // checkpoint only beside buffers of its own; refused them, it takes
-      // the checkpoint's unless a peer still holds it. Then what the ledger
-      // frees for the state's claim (stateClaim).
-      if (fromLane) {
-        bool first = true;
-        recycled = allocate(
-                       [&] {
-                         state = model_.snapshot(active.request.id);
-                         if (!state && std::exchange(first, false) && replay && resident &&
-                             !checkpointShared(active) && retireCheckpoint(active))
-                           state = model_.snapshot(active.request.id);
-                         return StateBuffers{.ok = state != nullptr};
-                       },
-                       stateClaim(active,
-                                  checkpoint ? StateClass::Checkpoint
-                                  : replay   ? StateClass::InUse
-                                             : StateClass::Ordinary,
-                                  false),
-                       Refusal::Settled)
-                       .freed &&
-                   state;
-      }
-      if (state) {
-        cache_.publishCompositeState(block, std::move(state), checkpoint);
-        ++publications;
-        if (recycled)
-          ++counters_.recycledStatePublications;
-      } else if (cache_.reuseStoredState(block, checkpoint)) {
-        // No cache slot takes a RAM copy of a state already on disk.
-        ++counters_.deduplicatedStatePublications;
-      } else if (model_.canSnapshotToDisk(cache_.stateInUse(block)) &&
-                 cache_.publishStateToDisk(
-                     block,
-                     [&](std::function<void()> completion) {
-                       return model_.snapshotToDisk(active.request.id, std::move(completion));
-                     },
-                     checkpoint)) {
-        // No cache slot holds the state; the tier takes it from the lane.
-        ++counters_.diskStatePublications;
-        ++publications;
-      } else {
-        ++failures;
-        continue;
-      }
-    }
-    // The previous recovery point, if the lane still holds one, retires now,
-    // except at the prompt's replay point: there it stays cached, as
-    // disposable as any checkpoint, for a later request that shares the
-    // prompt up to it but not up to the replay point. The lane holds it
-    // until this state is published; a refused publication leaves it the
-    // lane's recovery point, unless it retired above to give this state its
-    // buffers.
-    if (!replay)
-      static_cast<void>(retireCheckpoint(active));
-    active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
-                                         : StateCheckpoint{};
-    if (!checkpoint)
-      writeBehind_.published(block, objective.tokens, now);
+    publishStateBoundary(active, objective, std::move(state), recycled, fromLane, now);
   }
   if (captured != captures.size())
     throw std::logic_error("prefill captured a state boundary it did not reach");
@@ -1482,6 +1469,122 @@ void Engine::publishReachedStateBoundaries(
     active.stateBoundaries.clear();
     active.stateBoundaryCursor = 0;
   }
+}
+
+bool Engine::publishStateBoundary(Request &active, Request::StateBoundary objective,
+                                  std::shared_ptr<const CompositeState> state, bool recycled,
+                                  bool fromLane, double now) {
+  const bool checkpoint = objective.disposable;
+  // The conversation's next turn resumes from the prompt's replay point. A
+  // rebuilt replay point counts as a replay-state publication, not a
+  // junction.
+  const bool replay = !checkpoint && objective.tokens == promptReplayBoundary(active);
+  // It and the head's state keep the lane's checkpoint cached.
+  const bool keeps = keepsCheckpoint(active, objective);
+  uint64_t &failures = checkpoint ? counters_.checkpointPublicationFailures
+                       : replay   ? counters_.replayStatePublicationFailures
+                                  : counters_.junctionMaterializationFailures;
+  uint64_t &publications = checkpoint ? counters_.checkpointPublications
+                           : replay   ? counters_.replayStatePublications
+                                      : counters_.junctionMaterializations;
+  const uint64_t block = cache_.blockAt(active.request.id, objective.tokens);
+  // A windowed layout's state restores only through its tail's window
+  // units, which the lane that computed them, or holds them in its window,
+  // gives the blocks that hold none.
+  if (!cache_.stateTailPresent(block, active.request.id)) {
+    ++failures;
+    return false;
+  }
+  // The state is in use before any of the ways below keeps it, so each of
+  // them makes room as work in use.
+  if (replay)
+    active.replayPoint = cache_.useState(block);
+  if (cache_.reuseCompositeState(block, checkpoint)) {
+    // The captured state goes back to the model's pool.
+    ++counters_.deduplicatedStatePublications;
+  } else {
+    // The previous recovery point retires here or after the publication.
+    // Here, before a checkpoint or a junction is published, a resident one
+    // goes, and gives its buffers to the state of a boundary the command
+    // ended at without them (below). One only on disk gives none: it stays
+    // the recovery point until this state is published, and retires after
+    // the publication, as does the one a reused state leaves. No checkpoint
+    // is published while a restore lease pins the one before it. The
+    // prompt's replay point and the head's state keep the lane's checkpoint
+    // (below).
+    if (checkpoint && checkpointPinned(active)) {
+      ++failures;
+      return false;
+    }
+    const bool resident = cache_.stateResident(active.latestCheckpoint.kvBlock);
+    if (!keeps && resident)
+      static_cast<void>(retireCheckpoint(active));
+    // The command has completed, so the state it ended at for its lane's
+    // checkpoint is taken from the lane now. The replay point and the
+    // head's state keep that checkpoint only beside buffers of their own;
+    // refused them, each takes the checkpoint's unless a peer still holds
+    // it. Then what the ledger frees for the state's claim (stateClaim).
+    if (fromLane) {
+      bool first = true;
+      recycled = allocate(
+                     [&] {
+                       state = model_.snapshot(active.request.id);
+                       if (!state && std::exchange(first, false) && keeps && resident &&
+                           !checkpointShared(active) && retireCheckpoint(active))
+                         state = model_.snapshot(active.request.id);
+                       return StateBuffers{.ok = state != nullptr};
+                     },
+                     stateClaim(active,
+                                checkpoint ? StateClass::Checkpoint
+                                : replay   ? StateClass::InUse
+                                           : StateClass::Ordinary,
+                                false),
+                     Refusal::Settled)
+                     .freed &&
+                 state;
+    }
+    if (state) {
+      cache_.publishCompositeState(block, std::move(state), checkpoint, active.request.id);
+      ++publications;
+      if (recycled)
+        ++counters_.recycledStatePublications;
+    } else if (cache_.reuseStoredState(block, checkpoint)) {
+      // No cache slot takes a RAM copy of a state already on disk.
+      ++counters_.deduplicatedStatePublications;
+    } else if (model_.canSnapshotToDisk() &&
+               cache_.publishStateToDisk(
+                   block,
+                   [&](std::function<void()> completion) {
+                     return model_.snapshotToDisk(active.request.id, std::move(completion));
+                   },
+                   checkpoint, active.request.id)) {
+      // No cache slot holds the state; the tier takes it from the lane.
+      ++counters_.diskStatePublications;
+      ++publications;
+    } else {
+      ++failures;
+      return false;
+    }
+  }
+  // The previous recovery point, if the lane still holds one, retires now,
+  // except at the prompt's replay point and the head's state: there it
+  // stays cached, as disposable as any checkpoint, for a later request that
+  // shares the prompt up to it but not up to that state, as a conversation
+  // whose head ends in text of its own does not share the head's last
+  // page. The lane holds it until this state is published; a refused
+  // publication leaves it the lane's recovery point, unless it retired
+  // above to give this state its buffers.
+  if (!keeps)
+    static_cast<void>(retireCheckpoint(active));
+  active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
+                                       : StateCheckpoint{};
+  // The head's state goes to write-behind as a head, which new conversations
+  // start from whether or not this one goes on from it.
+  if (objective.tokens == headBoundary(active))
+    cache_.noteHead(block);
+  if (!checkpoint)
+    writeBehind_.published(block, objective.tokens, now, objective.tokens == headBoundary(active));
+  return true;
 }
 
 Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchItem> &items,
@@ -1507,34 +1610,6 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
   };
   // The Index runway refills, as at the tick's start, before any lane grows.
   spillLanded(false);
-  // A windowed layout's windowed layers' K/V of the pages every window has
-  // passed, the processed rows' (Cache::trimWindows), leaves too: into the
-  // Slim runway and what memory allows, the rest Full for a later pass. A
-  // Slim page takes a fraction of the Full page it frees for the lanes to
-  // grow into, so the Slim extents are memory the lanes in service need: an
-  // InService claim of the engine's while one is, else an Optional one, and
-  // a long prompt's pages trim as it prefills rather than filling the
-  // budget Full. Refused, they ask the ledger as the lanes' pages do, and
-  // in service pass the host once nothing in place meets them; with no lane
-  // in service they take only what costs nothing. A
-  // refusal the ledger does not meet leaves pages Full for a later pass.
-  {
-    const bool inService = laneInService();
-    ClaimHandle claim;
-    claim.governor = &governor();
-    claim.id = governor().ledger().open(
-        {.cls = inService ? ClaimClass::InService : ClaimClass::Optional,
-         .timing = NeedTiming::Immediate});
-    const MemoryGovernor::Scope scope(governor(), claim.id);
-    static_cast<void>(cache_.trimWindows());
-    for (Need need = governor().need(claim.id); need.bytes; need = governor().need(claim.id)) {
-      if (governor().free(claim.id, need).outcome != FreeOutcome::Met)
-        break;
-      governor().ledger().refused(claim.id, {});
-      if (!cache_.trimWindows())
-        break;
-    }
-  }
   // A command's later passes run its items again: their lanes hold what
   // they need, and only their page tables may have changed, as moves
   // between commands rewrite them.
@@ -1682,6 +1757,11 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
           plan.items[index].promptOffset, ends[index], std::move(states[index]), std::move(captures[index])};
     return Prepared::Replan;
   }
+  // A decoding lane reserves the state its cycle captures
+  // (reserveReplyCapture), which takes what frees at once once a page.
+  for (size_t index = 0; !prefill && plan.decodeStage == DecodeStage::Regular && index < plan.items.size();
+       ++index)
+    reserveReplyCapture(request(plan.items[index].requestId), states[index], captures[index], supersedes);
   // The items come last: making room for a state's buffers may move KV
   // pages out of an extent, which rewrites the page lists of the lanes
   // on them.
@@ -1694,12 +1774,11 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
     item.logicalPosition = prefill ? scheduled.promptOffset : active.exactTokens.size();
     item.tokenCount = scheduled.tokenCount;
     setPageTable(item, cache_.cutPageTable(active.request.id));
-    if (prefill) {
+    if (prefill)
       item.inputTokens =
           std::span<const uint32_t>(active.exactTokens)
               .subspan(scheduled.promptOffset, scheduled.tokenCount);
-      item.stateCaptures = std::move(states[index]);
-    }
+    item.stateCaptures = std::move(states[index]);
     items.push_back(std::move(item));
   }
   return Prepared::Runnable;
@@ -1729,7 +1808,7 @@ std::vector<LaneShape> Engine::laneShapes(std::span<const PrefillAdmission> cand
   for (const PrefillAdmission &candidate : candidates) {
     const Request &active = requests_.at(candidate.requestId);
     const KvMode mode = placement(active);
-    const bool restored = mode == KvMode::Spill && active.admissionProbe && !active.skipCache &&
+    const bool restored = mode == KvMode::Spill && active.admissionProbe &&
                           cache_.restoresIndexPages(active.admissionProbe->restoredChain());
     shapes.push_back({.requestId = candidate.requestId,
                       .gainsIndexPages = gainsIndexPages(mode, candidate.cachedTokens),
@@ -1855,8 +1934,8 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       const uint32_t promptProcessed =
           item.promptOffset + result.consumedPromptTokens;
       inputTokens += result.consumedPromptTokens;
-      if (active.replaying)
-        counters_.resourceReplayTokens += result.consumedPromptTokens;
+      if (active.replaying && item.promptOffset < active.replayCountEnd)
+        counters_.resourceReplayTokens += std::min(promptProcessed, active.replayCountEnd) - item.promptOffset;
       if (promptProcessed == active.replayTokens)
         active.replaying = false;
       // The model captured every state but one taken from the lane, last.
@@ -1916,6 +1995,26 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
           static_cast<uint32_t>(active.exactTokens.size()) -
           result.outputTokensWithoutKv;
       publishCommittedBlocks(active, storedTokens);
+      // The state of the page the cycle's retained rows reached, if it
+      // captured one: a rolling checkpoint of the reply, which retires the
+      // one before it, and an opportunistic one (Cache::markReply), which
+      // frees first and is never written. The lane's next one replaces it a
+      // page on, and the last one serves only a next prompt that renders the
+      // reply back token for token (Engine::finish).
+      const std::vector<LaneCapture> &reached = captures[index];
+      if (result.capturedStates.size() > reached.size())
+        throw std::logic_error("model returned mismatched captured states");
+      if (!result.capturedStates.empty()) {
+        // A capture at a page that holds a checkpoint already, a peer's or
+        // one an identical earlier turn kept, reuses it as it is: only a
+        // fresh publication is the reply's.
+        const bool fresh =
+            !cache_.checkpointState(cache_.blockAt(active.request.id, reached.front().tokens));
+        if (publishStateBoundary(active, {.tokens = reached.front().tokens, .disposable = true},
+                                 result.capturedStates.front(), false, false, now) &&
+            fresh)
+          cache_.markReply(active.latestCheckpoint);
+      }
     }
     const uint64_t completionTokens =
         active.exactTokens.size() - active.promptTokens;
@@ -1950,7 +2049,7 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
                                 complete, result.nextDecodeStage,
                                 static_cast<uint32_t>(result.outputTokens.size())});
     if (waitsForMask(result.nextDecodeStage)) {
-      events_.maskRequested(active.request.id, {});
+      events_.maskRequested({active.request.id, {}, {}});
       active.maskRequestedMilliseconds = now;
     }
   }
@@ -1972,7 +2071,7 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
           std::ranges::none_of(plan.items, [&](const BatchItem &item) { return item.requestId == id; })) {
         active.gapSince.prefillMilliseconds += wallMilliseconds;
       }
-  scheduler_.complete(plan, schedulerResults, sample);
+  scheduler_.complete(plan, schedulerResults, sample, now);
   if (plan.kind == WorkKind::Prefill && plan.passes > 1)
     settleEnded(passCommand_.passCompleted(plan));
   events_.batchCompleted(plan.kind, plan.width(), inputTokens, outputTokens,
@@ -2040,6 +2139,11 @@ void Engine::settle(Request &active, LaneEnd end) {
     }
     return;
   }
+  // A request its deadline ended counts timed out, whatever end it reports.
+  if (end.outcome != LaneOutcome::Stopped)
+    ++(end.timedOut                                ? counters_.timedOut
+       : end.outcome == LaneOutcome::Cancelled ? counters_.cancelled
+                                               : counters_.failed);
   if (end.outcome == LaneOutcome::Cancelled)
     finish(active, EngineFinishReason::Cancelled, {});
   else if (end.outcome == LaneOutcome::Stopped)
@@ -2049,7 +2153,7 @@ void Engine::settle(Request &active, LaneEnd end) {
 }
 
 Engine::LaneEnd Engine::deadlineEnd() {
-  return {LaneOutcome::DeadlineExceeded, std::string(kDeadlineExceededMessage)};
+  return {LaneOutcome::DeadlineExceeded, std::string(kDeadlineExceededMessage), 0, true};
 }
 
 std::string Engine::memoryShortfall(const Request &active, const std::optional<ResidentRoom> &room) const {
@@ -2073,6 +2177,25 @@ std::string Engine::memoryShortfall(const Request &active, const std::optional<R
   return message;
 }
 
+std::optional<Engine::LaneEnd> Engine::imagesFit(const Request &active, uint32_t restoredTokens) const {
+  if (active.request.images.empty() || !config_.residentTokensBeside)
+    return std::nullopt;
+  ModelRequest images = active.request.modelView();
+  images.restoredTokens = restoredTokens;
+  const uint64_t vision = model_.imageStartBytes(images);
+  const uint64_t fits = config_.residentTokensBeside(vision);
+  if (active.exactTokens.size() < fits)
+    return std::nullopt;
+  // A prompt fits with its first output token: fewer tokens than this one's.
+  const auto prompt = static_cast<uint32_t>(fits ? fits - 1 : 0);
+  return LaneEnd{.outcome = LaneOutcome::CapacityExhausted,
+                 .message = "the request's images need " + std::to_string(vision / kMiB) +
+                            " MiB of vision scratch and image buffers, beside which the memory a lone request may "
+                            "take holds the KV of " + std::to_string(fits) + " tokens, fewer than its " +
+                            std::to_string(active.exactTokens.size()) + "; refused before it took any memory",
+                 .capacity = {CapacityLimit::ImageMemory, prompt}};
+}
+
 Engine::LaneEnd Engine::capacityExhausted(const Request &active,
                                           std::string_view what,
                                           metal::AllocationFailure failure,
@@ -2080,14 +2203,35 @@ Engine::LaneEnd Engine::capacityExhausted(const Request &active,
   std::string message = "could not allocate " + std::string(what) + ": " + metal::allocationFailureName(failure);
   if (!detail.empty())
     message += " (" + std::string(detail) + ")";
-  // A lone lane judge failed: only other limits fit it. --max-memory only
-  // lowers this Mac's budget (EngineMemoryPolicy::hardBudgetBytes), so a
-  // larger one helps only where one lowered it.
+  // A lone lane judge failed: only other limits fit it. Its claim took every
+  // cached unit it may take: the pages the cache holds still for no request
+  // it names, since then not every cached prefix went, and why the claim
+  // may not have them, as far as the engine knows it.
+  const KvPoolSnapshot pool = cache_.snapshot().pool;
+  const uint32_t cached = pool.pagesAllocated - pool.pagesFree - pool.pagesActive;
   message += "; " + memoryShortfall(active) +
-             ", even after every cached prefix was evicted and any store of streamed experts shrank to its "
-             "floor: restart the server with a smaller --max-context, or with a larger --max-memory where one "
-             "lowered it";
-  return {LaneOutcome::CapacityExhausted, std::move(message)};
+             (cached ? ", even after every cached prefix its claim may take was evicted and any store of streamed "
+                       "experts shrank to its floor (cached_prefix_pages=" +
+                           std::to_string(cached) +
+                           " stay in memory, which it could not take: its own restored prefix, or prefixes held for "
+                           "a lookup or not offered to it)"
+                     : std::string(", even after every cached prefix was evicted and any store of streamed experts "
+                                   "shrank to its floor"));
+  // What memory holds it is known for a Resident lane alone: its KV and the
+  // free blocks it could grow into, all its claim could take.
+  const uint32_t fits = active.lane && active.kvMode == KvMode::Resident
+                            ? promptTokensHeld(kvCapacity(active.request.id) +
+                                               cache_.growthPages(0) * KvCache::pageTokens)
+                            : 0;
+  return {.outcome = LaneOutcome::CapacityExhausted,
+          .message = std::move(message),
+          .capacity = {active.request.images.empty() ? CapacityLimit::Memory : CapacityLimit::ImageMemory, fits}};
+}
+
+uint32_t Engine::promptTokensHeld(uint64_t kvTokens) noexcept {
+  constexpr uint64_t rows = model::ExecutionLimits::targetVerifyRows;
+  return static_cast<uint32_t>(
+      std::min<uint64_t>(kvTokens > rows ? kvTokens - rows : 0, std::numeric_limits<uint32_t>::max()));
 }
 
 void Engine::finish(Request &active, EngineFinishReason reason,
@@ -2106,24 +2250,44 @@ void Engine::finish(Request &active, EngineFinishReason reason,
   events_.completed(active.request.id, reason, bounded, active.promptTokens,
                     completionTokens, active.deduplicatedKvTokens, optionLogits,
                     active.speculation);
-  if (reason == EngineFinishReason::Cancelled) {
-    ++counters_.cancelled;
-  } else {
+  if (reason != EngineFinishReason::Cancelled)
     ++counters_.completed;
-  }
+  const StateCheckpoint reply = active.rendersReplies ? active.latestCheckpoint : StateCheckpoint{};
   release(active);
+  // Where its prompt rendered a reply back, its reply's last state becomes
+  // ordinary, stamped after the replay point, and is written behind as it,
+  // where it lies past the block the reply shares with its prompt: on a
+  // block the reply filled whole, which a prompt renders back or leaves
+  // (Cache::superseded). One at that shared block's end, a short reply's or
+  // the last capture memory allowed, stays opportunistic: it saves its
+  // follow-up under 32 tokens of prefill and kept would cost a state's
+  // write every turn of a tool loop. Elsewhere it stays opportunistic too:
+  // kept ordinary, 11 chats' replies at a 22 GB limit left 1 cached prefix
+  // of 22, where keeping none left 18.
+  // reuseStoredState, which makes it ordinary, comes after every test: an
+  // ordinary reply state is one written behind.
+  if (reply && active.lastTokenMilliseconds &&
+      cache_.checkpointState(reply.kvBlock).publication == reply.publication &&
+      cache_.stateDepth(reply.kvBlock) >= active.promptTokens + KvCache::pageTokens &&
+      cache_.reuseStoredState(reply.kvBlock))
+    writeBehind_.published(reply.kvBlock, cache_.stateDepth(reply.kvBlock), *active.lastTokenMilliseconds);
 }
 
 void Engine::finishFailure(Request &active, LaneEnd end) {
   scheduler_.fail(active.request.id);
   active.finalized = true;
-  events_.failed(active.request.id, end.outcome, std::move(end.message), end.retryAfterSeconds);
-  ++counters_.failed;
+  events_.failed(active.request.id, end.outcome, std::move(end.message), end.retryAfterSeconds, end.capacity);
   release(active);
 }
 
 void Engine::vacateLane(Request &active, bool keepContinuation) {
   const uint64_t id = active.request.id;
+  // A suspended lane keeps its reply's newest state (Cache::keepReply), the
+  // point it resumes from, which a reclaim then writes once rather than
+  // drop, where it saves a point worth a write (WriteBehind::kMinimumTokens).
+  if (keepContinuation &&
+      active.exactTokens.size() >= promptReplayBoundary(active) + WriteBehind::kMinimumTokens)
+    cache_.keepReply(active.latestCheckpoint);
   if (passCommand_.holds(id))
     settleEnded(passCommand_.yield());
   discardPendingStateBoundaries(active);
@@ -2154,7 +2318,7 @@ void Engine::release(Request &active) {
 }
 
 void Engine::sweepTerminal(double now) {
-  bool swept = false;
+  bool swept = false, waited = false;
   for (auto iterator = requests_.begin(); iterator != requests_.end();) {
     const uint64_t id = iterator->first;
     Request &active = iterator->second;
@@ -2162,9 +2326,17 @@ void Engine::sweepTerminal(double now) {
       ++iterator;
       continue;
     }
+    waited = waited || active.waitedForMemory;
     scheduler_.remove(id);
     iterator = requests_.erase(iterator);
     swept = true;
+  }
+  // The queue for memory ends at the latest request left that waited.
+  if (waited) {
+    queuedThrough_.reset();
+    for (auto &[_, active] : requests_)
+      if (active.waitedForMemory)
+        noteMemoryWait(active);
   }
   if (weights_ && swept && requests_.empty())
     weights_->idleFrom(now);

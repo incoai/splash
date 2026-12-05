@@ -78,12 +78,17 @@ struct PassProgress final {
 // them back this tick), the shapes of the resident prefill lanes and, for
 // admission, of the candidates, the command between its passes, if any,
 // and, for admission, the admitted requests that restore their prefix from
-// the SSD cache before they run, each from the boundary it restores to.
+// the SSD cache before they run, each from the boundary it restores to;
+// then which of the lanes left out wait for memory on its way back, and the
+// time now, by which a prefill unit waits for decoders among them
+// (waitsUntil).
 struct PlanInputs final {
   std::span<const uint64_t> excluded;
   std::span<const LaneShape> shapes;
   const PassProgress *passes = nullptr;
   std::span<const PrefillAdmission> restoring;
+  std::span<const uint64_t> landing;
+  double now = 0.0;
 };
 
 struct SchedulerSnapshot final {
@@ -124,30 +129,43 @@ struct SchedulerSnapshot final {
 // One single-owner scheduling policy.
 //
 // Prefill takes the ready lanes of the most urgent priority. Within it a
-// request that kMaximumOvertakes prefill commands in a row served later
-// arrivals of its priority and not it, with a lane or waiting for one, is
-// overdue and leads, the oldest first, until a command serves it; otherwise
-// the lane of the fewest remaining rows leads, ties in submission order. A
-// group command, whose
-// target streams experts or whose leader has or may gain Index pages, holds
-// up to the model's command rows and runs in layer passes, contended or not:
-// as many as the last command's measured time at these rows and attention
-// pairs takes of G, every pass before any command was measured. Any other
-// command runs whole: a chunk, or while a lane of its priority or a higher
-// one decodes (contended), the rows the last command ran in G, never fewer
-// than max(512, the model's least rows) but where a layer's attention pairs
-// bound them (cutRows). A lane joins with the rows that spare it a command of
-// its own where the command's rows, lanes past a chunk, Index-page lanes and
-// attention pairs allow. The command between its passes runs its later
-// passes before any other prefill but one of a higher priority. Decode takes
-// the ready lanes of one priority and stage, constrained or not, without
-// waiting for more, so it runs only the four real M8/M16/M24/M32 shapes,
-// between a command's passes too.
+// request that overtakes() prefill commands in a row served later arrivals of
+// its priority and not it, with a lane or waiting for one, is overdue and
+// leads, the oldest first, until a command serves it; otherwise the lane of the
+// fewest remaining rows leads, ties in submission order. At one lane
+// overtakes() is none: every request is overdue, and prompts lead in arrival
+// order, never the shortest first. A group command, whose target streams
+// experts or whose leader has or may gain Index pages, holds up to the model's
+// command rows and runs in layer passes, contended or not: as many as the last
+// command's measured time at these rows and attention pairs takes of G, every
+// pass before any command was measured. Any other command runs whole: a chunk,
+// or while a lane of its priority or a higher one decodes (contended), the rows
+// the last command ran in G, never fewer than max(512, the model's least rows)
+// but where a layer's attention pairs bound them (cutRows). A lane joins with
+// the rows that spare it a command of its own where the command's rows, lanes
+// past a chunk, Index-page lanes and attention pairs allow. The command between
+// its passes runs its later passes before any other prefill but one of a higher
+// priority. Decode takes the ready lanes of one priority and stage, constrained
+// or not, without waiting for more, so it runs only the real shapes of its
+// lanes, M8 to M64, between a command's passes too.
 class Scheduler final {
 public:
   Scheduler(SchedulerConfig config, const model::PrefillWorkSource &work);
+  // What one prefill command may hold from the next plan on, before any
+  // request: a Neural Engine split joined the model's commands
+  // (model::RuntimeModel::setAneFfn).
+  void setLimits(const model::CommandLimits &limits) noexcept { config_.limits = limits; }
 
   void submit(RequestSpec request);
+  // At each tick: a request in no command in flight gains the time since the
+  // last tick if this one finds work of a higher priority than the one it is
+  // scheduled at in service (prefilling, decoding or waiting for its mask).
+  // One that has gained kStarvationMilliseconds since a command last served
+  // it (a decode step, a prefill command or a pass of one) or it was
+  // promoted is scheduled one priority up, until a command commits its rows
+  // or a decode step for it (complete), which a command in passes does at
+  // its last; it yields memory and its lane as its own (Engine::rankOf).
+  void promoteStarved(double nowMilliseconds);
   void deferAdmission(uint64_t requestId);
   void waitForResources(uint64_t requestId);
   void waitForPrefix(uint64_t requestId);
@@ -180,25 +198,43 @@ public:
   // The next command, planned without the excluded lanes. While a command is
   // between its passes (in.passes), that is its next pass or decode, as its
   // priority and the decode share order them, or a prefill plan of a higher
-  // priority.
+  // priority. None while the next prefill unit waits for a decoder whose
+  // memory lands (waitsUntil).
   [[nodiscard]] std::optional<BatchPlan> next(const PlanInputs &in) const;
+  // When the wait ends for which next() plans nothing: the next prefill
+  // unit's for a decoder of its priority or a higher one, among in.landing,
+  // that has not decoded since the last prefill unit began, whose gap the
+  // unit would hold a second unit of. It waits only while the prefill owes
+  // decode time, and at most until the last unit has ended for as long as it
+  // took, or for the decode gap target where it took longer (complete). None
+  // where no unit waits: no lane left to wait or to wait for, a decoder that
+  // can run, or that time past.
+  [[nodiscard]] std::optional<double> waitsUntil(const PlanInputs &in) const;
+  // The next prefill unit waited `milliseconds` for such a decoder
+  // (waitsUntil), a wait now over: it works the prefill's debt off, as that
+  // decoder's decode would have. Told once the wait has ended, the debt
+  // stands through it: the unit waits its time out, past the debt too, and
+  // the decoder whose memory lands in it runs first.
+  void waited(double milliseconds) noexcept;
   // Whether `plan` is a prefill plan other than the next pass of the command
   // between its passes, which is abandoned before it commits.
   [[nodiscard]] bool abandonsPasses(const BatchPlan &plan, const PlanInputs &in) const;
-  // Whether work of `priority` abandons the command between its passes: a
-  // higher priority than the command's. The engine asks it for a start
-  // (Engine::admit) and for a plan beside a lane of the command that ended
+  // Whether the request's work abandons the command between its passes: it
+  // is scheduled at a higher priority than the command's. The engine asks it
+  // for a plan's leader beside a lane of the command that ended
   // (Engine::tick).
-  [[nodiscard]] bool yieldsTo(RequestPriority priority, const PlanInputs &in) const;
+  [[nodiscard]] bool yieldsTo(uint64_t requestId, const PlanInputs &in) const;
   // The excluded lanes are those the plan was made without: blocked, not
   // passed over, so they lose nothing to it. A later pass must be the
   // command's next.
   void commit(const BatchPlan &plan, const PlanInputs &in);
   // A pass before the command's last consumes no rows and ends no lane. A
   // timed command's last pass leaves its rows' time over its passes, image
-  // encodes left out, for the next commands to be sized from.
+  // encodes left out, for the next commands to be sized from. A prefill
+  // unit, ended at `now`, bounds the next unit's wait for decoders whose
+  // memory lands (waitsUntil).
   void complete(const BatchPlan &plan, std::span<const StepResult> results,
-                const model::CommandSample &sample);
+                const model::CommandSample &sample, double now);
   // The pass after `plan`, a completed pass before its command's last: it
   // runs from the layer `plan` ended at. Once a pass of the command ran its
   // heaviest attention layer, the layers left are split again into the
@@ -210,6 +246,9 @@ public:
   void abandoned();
 
   [[nodiscard]] Phase phase(uint64_t requestId) const;
+  // The priority it is scheduled at: its own, or higher while it starves
+  // (promoteStarved).
+  [[nodiscard]] RequestPriority priority(uint64_t requestId) const;
   // The stage of its decode commands, which a suspension keeps.
   [[nodiscard]] DecodeStage decodeStage(uint64_t requestId) const;
   // Suspended by suspendForResources and not resumed since; a terminal
@@ -223,7 +262,12 @@ public:
 
 private:
   struct Request final {
+    // spec.priority is the priority it is scheduled at, `own` the one it was
+    // submitted with; `starved` is the time it has gained toward a promotion
+    // (promoteStarved), none before the first tick that finds it.
     RequestSpec spec;
+    RequestPriority own = RequestPriority::Normal;
+    std::optional<double> starved;
     Phase phase = Phase::Queued;
     uint32_t promptProcessed = 0;
     // Set by suspendForResources: the request comes back through
@@ -233,8 +277,8 @@ private:
     uint64_t order = 0;
     uint64_t lastDecodeDispatch = 0;
     // The prefill commands of its priority in a row that served later
-    // arrivals and not it, up to kMaximumOvertakes, at which it is overdue;
-    // none once a command serves it or its prompt completes.
+    // arrivals and not it, up to overtakes(), at which it is overdue; none
+    // once a command serves it or its prompt completes.
     uint32_t overtaken = 0;
     // The prompt position its committed rows reach in prefillRows, never
     // short of promptProcessed, which rows planned again after their command
@@ -272,6 +316,8 @@ private:
 
   [[nodiscard]] LaneShape shapeOf(uint64_t requestId, const PlanInputs &in) const;
   [[nodiscard]] Lane lane(const Request &request, uint32_t processed, const PlanInputs &in) const;
+  // A full batch's other lanes: a request overtaken so many commands in a row is overdue.
+  [[nodiscard]] uint32_t overtakes() const noexcept { return config_.limits.lanes - 1; }
   [[nodiscard]] std::vector<model::PrefillLane> prefillLanes(std::span<const BatchItem> items,
                                                              const PlanInputs &in) const;
   // Whether the lane's commands are groups, of up to the model's command
@@ -311,6 +357,9 @@ private:
   [[nodiscard]] std::optional<Planned> planPrefill(std::vector<Lane> ready) const;
   [[nodiscard]] std::optional<BatchPlan> nextPrefill(const PlanInputs &in) const;
   [[nodiscard]] std::optional<BatchPlan> nextDecode(std::span<const uint64_t> excluded) const;
+  // When `prefill`, which runs as no decode can, stops waiting for decoders
+  // whose memory lands; none where it does not wait (waitsUntil).
+  [[nodiscard]] std::optional<double> waitsForDecoders(const BatchPlan &prefill, const PlanInputs &in) const;
   // Debt is owed only to requests that decode or wait for a mask: once the
   // last one leaves, a later decoder starts without it.
   void dropStaleDecodeDebt() noexcept;
@@ -331,11 +380,22 @@ private:
   std::vector<uint64_t> excluded_;
   uint64_t order_ = 0;
   uint64_t decodeDispatchOrder_ = 0;
+  // When promoteStarved last ran: what the next one counts from.
+  std::optional<double> starvationTick_;
   double decodeShare_;
   // Decode time that prefill still owes the lanes that decoded beside it
   // (not those waiting for a mask): equal-priority decode runs until its
-  // commands' wall time has worked it off.
+  // commands' wall time, and the time the next prefill unit waited for
+  // decoders whose memory lands (waited), have worked it off.
   double decodeDebtMilliseconds_ = 0.0;
+  // When the next prefill unit's wait for decoders whose memory lands ends at
+  // the latest: the end of the last prefill unit and the time it took, at
+  // most the decode gap target (complete). A time, set as that unit ends, so
+  // the wait ends by itself, and once for a unit.
+  double waitEndMilliseconds_ = 0.0;
+  // The decode dispatch order when the last prefill unit committed: a lane
+  // whose last decode dispatch is no later has not decoded since.
+  uint64_t prefillDispatchOrder_ = 0;
   std::optional<WorkKind> lastCommittedKind_;
   // A prefill command as it ran: its rows, the attention pairs of its
   // heaviest layer, its rows' time over its passes and in its heaviest, and

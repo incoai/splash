@@ -14,10 +14,13 @@ from unittest import mock
 from dev.tests.server_fixtures import (
     FakeRuntime,
     HarnessTestCase,
+    Plan,
     StalledConsole,
+    TemplateTokenizer,
     chat_body,
     console_written,
     full_pipe,
+    reasoning_template,
 )
 from server import diagnostics
 from server import server as api
@@ -94,9 +97,44 @@ class DiagnosticsTests(HarnessTestCase):
                     console_written()
                 self.assertEqual(stderr.getvalue(), written)
 
+    def test_a_probe_for_a_missing_path_is_answered_without_an_error_line(self):
+        # Claude Code sends HEAD /api/hello at each start, Hermes GETs five
+        # paths: each a client looking for an API, in a healthy session.
+        harness = self.harness(FakeRuntime())
+        for method, path in (
+            ("HEAD", "/api/hello"),
+            ("GET", "/api/tags"),
+            ("GET", "/v1/props"),
+        ):
+            with (
+                self.subTest(method=method, path=path),
+                mock.patch.object(api, "print_status") as output,
+            ):
+                status, _, _ = harness.request(method, path)
+                self.assertEqual(status, 404)
+                output.assert_not_called()
+
+    def test_a_path_served_under_another_method_is_logged(self):
+        harness = self.harness(FakeRuntime())
+        for method, path in (
+            ("GET", "/v1/chat/completions"),
+            ("GET", "/v1/messages"),
+            ("HEAD", "/v1/responses"),
+            ("GET", "/tokenize"),
+        ):
+            with (
+                self.subTest(method=method, path=path),
+                mock.patch.object(api, "print_status") as output,
+            ):
+                status, _, _ = harness.request(method, path)
+                self.assertEqual(status, 404)
+                output.assert_called_once_with(
+                    f"Error · not_found · {method} {path}", error=True
+                )
+
     def test_http_error_logs_method_and_path_without_query_or_body(self):
         harness = self.harness(FakeRuntime())
-        for method in ("GET", "POST", "DELETE"):
+        for method in ("POST", "DELETE"):
             with (
                 self.subTest(method=method),
                 mock.patch.object(api, "print_status") as output,
@@ -114,6 +152,44 @@ class DiagnosticsTests(HarnessTestCase):
             output.assert_called_once_with(
                 "Error · invalid_request_error · POST /v1/messages", error=True
             )
+
+    def test_a_request_that_runs_out_of_time_is_one_error_line(self):
+        # The server meets the deadline of a request the engine still runs,
+        # plain and streamed: the request ends once, with one line, not an
+        # Error line of the handler's and the backend's Cancelled after it.
+        for stream in (False, True):
+            runtime = FakeRuntime(Plan(block=True))
+            harness = self.harness(runtime, request_logger=diagnostics.print_request)
+            with (
+                self.subTest(stream=stream),
+                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+                mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                status, _, _ = harness.request(
+                    "POST",
+                    "/v1/messages",
+                    {
+                        "model": "test-model",
+                        "max_tokens": 8,
+                        "timeout": 0.2,
+                        "stream": stream,
+                        "messages": [{"role": "user", "content": "hello"}],
+                    },
+                )
+                deadline = time.monotonic() + 5
+                while not runtime.calls or not runtime.calls[-1].done:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                time.sleep(0.2)
+                console_written()
+                ends = [
+                    line
+                    for line in (stdout.getvalue() + stderr.getvalue()).splitlines()
+                    if " Started · " not in line
+                ]
+                self.assertEqual(status, 200 if stream else 504)
+                self.assertEqual(len(ends), 1, ends)
+                self.assertRegex(ends[0], r"Error · request \d+ · request_timeout$")
 
     def test_request_record_contains_metrics_but_console_omits_the_prompt(self):
         records = []
@@ -133,6 +209,7 @@ class DiagnosticsTests(HarnessTestCase):
             (
                 started,
                 r"^\d{2}:\d{2}:\d{2} Started · request (\d+) · input \d+ · cached \d+"
+                r" · reuse ended: prompt parts from the cache at \d+"
                 r" · effort none · thinking off\n$",
             ),
             (record, r"^\d{2}:\d{2}:\d{2} Done · request (\d+) · input [^\n]*\n$"),
@@ -230,6 +307,37 @@ class DiagnosticsTests(HarnessTestCase):
             output.getvalue(), "19:03:32 Started · input 153,545 · cached 23,456\n"
         )
 
+    def test_console_start_says_why_its_reuse_stopped(self):
+        def line(end, tokens):
+            with (
+                mock.patch.object(api.time, "strftime", return_value="19:03:32"),
+                mock.patch("sys.stdout", new_callable=io.StringIO) as output,
+            ):
+                printed(
+                    {
+                        "outcome": "started",
+                        "prompt_tokens": 9_000,
+                        "cached_tokens": 4_096,
+                        "reuse_end": end,
+                        "reuse_end_tokens": tokens,
+                    }
+                )
+            return output.getvalue().removeprefix(
+                "19:03:32 Started · input 9,000 · cached 4,096 · reuse ended: "
+            )
+
+        self.assertEqual(line("nothing_matched", 0), "nothing matched\n")
+        self.assertEqual(
+            line("prefix_end", 4_096), "prompt parts from the cache at 4,096\n"
+        )
+        self.assertEqual(
+            line("kv_without_state", 2_048),
+            "KV matched 2,048 tokens past the last state\n",
+        )
+        self.assertEqual(
+            line("disk_read_failed", 8_192), "an SSD read to 8,192 failed\n"
+        )
+
     def test_console_start_shows_how_a_chat_request_reasons(self):
         def line(**reasoning):
             with (
@@ -245,6 +353,7 @@ class DiagnosticsTests(HarnessTestCase):
                             "sent_effort": None,
                             "effort": None,
                             "enable_thinking": None,
+                            "template_effort": None,
                             "thinking": True,
                             **reasoning,
                         },
@@ -260,6 +369,11 @@ class DiagnosticsTests(HarnessTestCase):
             line(sent_effort="none", effort="none", thinking=False),
             " · effort none · thinking off\n",
         )
+        # A model that opens its own reasoning decides whether it thinks.
+        self.assertEqual(
+            line(sent_effort="none", effort="none", thinking=None),
+            " · effort none\n",
+        )
         self.assertEqual(
             line(
                 sent_effort="xhigh",
@@ -268,6 +382,29 @@ class DiagnosticsTests(HarnessTestCase):
                 thinking=False,
             ),
             " · effort xhigh · enable_thinking false · thinking off\n",
+        )
+        # The effort the server sets for every request follows the one sent.
+        self.assertEqual(
+            line(sent_effort="high", effort="none", thinking=False),
+            " · effort high → none · thinking off\n",
+        )
+        # The effort chat_template_kwargs set is the one the template renders,
+        # over the one sent and the server's default (#777).
+        self.assertEqual(
+            line(template_effort="low", enable_thinking=True),
+            " · effort low (chat_template_kwargs) · enable_thinking true · thinking on\n",
+        )
+        self.assertEqual(
+            line(effort="high", template_effort="low"),
+            " · effort low (chat_template_kwargs) · thinking on\n",
+        )
+        self.assertEqual(
+            line(sent_effort="medium", effort="medium", template_effort="low"),
+            " · effort medium → low (chat_template_kwargs) · thinking on\n",
+        )
+        self.assertEqual(
+            line(sent_effort="low", effort="low", template_effort="low"),
+            " · effort low (chat_template_kwargs) · thinking on\n",
         )
 
     def test_started_records_carry_chat_reasoning_options(self):
@@ -281,6 +418,8 @@ class DiagnosticsTests(HarnessTestCase):
             chat_body(),
             chat_body(reasoning_effort="none"),
             chat_body(chat_template_kwargs={"enable_thinking": False}),
+            chat_body(chat_template_kwargs={"reasoning_effort": "medium"}),
+            chat_body(chat_template_kwargs={"reasoning_effort": "unheard-of"}),
         ):
             status, _, payload = harness.request("POST", "/v1/chat/completions", body)
             self.assertEqual(status, 200, payload)
@@ -296,23 +435,85 @@ class DiagnosticsTests(HarnessTestCase):
                     "sent_effort": None,
                     "effort": "low",
                     "enable_thinking": None,
+                    "template_effort": None,
                     "thinking": True,
                 },
                 {
                     "sent_effort": "none",
                     "effort": "none",
                     "enable_thinking": None,
+                    "template_effort": None,
                     "thinking": False,
                 },
                 {
                     "sent_effort": None,
                     "effort": "low",
                     "enable_thinking": False,
+                    "template_effort": None,
                     "thinking": False,
+                },
+                # The template reads only enable_thinking: the effort the
+                # kwargs set is none it rendered with.
+                {
+                    "sent_effort": None,
+                    "effort": "low",
+                    "enable_thinking": None,
+                    "template_effort": None,
+                    "thinking": True,
+                },
+                {
+                    "sent_effort": None,
+                    "effort": "low",
+                    "enable_thinking": None,
+                    "template_effort": None,
+                    "thinking": True,
                 },
                 None,
             ],
         )
+
+    def test_the_started_line_names_the_kwargs_effort_where_the_template_reads_it(
+        self,
+    ):
+        """The reasoning_effort a request's chat_template_kwargs set is the
+        effort the Started line names where the template reads it, and the
+        server's default where it reads only enable_thinking, which renders
+        by that default alone (the line named the kwargs' effort there too,
+        `effort medium (chat_template_kwargs)`)."""
+        body = chat_body(chat_template_kwargs={"reasoning_effort": "medium"})
+        for template, said in (
+            (None, "effort absent → low · thinking on"),
+            (
+                reasoning_template(efforts=["none", "low", "medium"]),
+                "effort medium (chat_template_kwargs) · thinking on",
+            ),
+        ):
+            records = []
+            harness = self.harness(
+                FakeRuntime(),
+                request_logger=records.append,
+                default_reasoning_effort="low",
+                **(
+                    {}
+                    if template is None
+                    else {"tokenizer": TemplateTokenizer(template)}
+                ),
+            )
+            status, _, payload = harness.request("POST", "/v1/chat/completions", body)
+            self.assertEqual(status, 200, payload)
+            (started,) = (
+                record for record in records if record["outcome"] == "started"
+            )
+            with (
+                self.subTest(said=said),
+                mock.patch.object(api.time, "strftime", return_value="19:03:32"),
+                mock.patch("sys.stdout", new_callable=io.StringIO) as output,
+            ):
+                printed(started)
+                self.assertEqual(
+                    "effort " + output.getvalue().partition(" · effort ")[2],
+                    f"{said}\n",
+                )
 
     def test_console_shows_the_tool_block_signature(self):
         record = {
@@ -377,6 +578,25 @@ class DiagnosticsTests(HarnessTestCase):
         self.assertRegex(
             errors.getvalue(),
             r"^\d{2}:\d{2}:\d{2} Error · capacity_exhausted · " + reason + "\n$",
+        )
+
+    def test_console_error_gives_a_capacity_failure_its_clients_advice(self):
+        reason = "could not allocate KV target: engine memory budget exceeded"
+        remedy = (
+            "shorten the conversation, or restart the server with a larger --max-memory"
+        )
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
+            printed(
+                {
+                    "outcome": "error",
+                    "error_code": "capacity_exhausted",
+                    "engine_reason": reason,
+                    "remedy": remedy,
+                }
+            )
+        self.assertRegex(
+            errors.getvalue(),
+            rf"^\d{{2}}:\d{{2}}:\d{{2}} Error · capacity_exhausted · {reason} · {remedy}\n$",
         )
 
     def test_concurrent_console_lines_stay_whole(self):
@@ -648,6 +868,8 @@ class DiagnosticsTests(HarnessTestCase):
             # A request the engine took, and one refused before it.
             {"outcome": "error", "request_id": 9, "error_code": "runtime_unavailable"},
             {"outcome": "error", "error_code": "invalid_request_error"},
+            # A run whose engine failed before its first token, run again.
+            {"outcome": "retry", "request_id": 10},
         ]
         self.assertEqual(len(golden), len(records))
         for line, record in zip(golden, records):

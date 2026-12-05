@@ -2,8 +2,8 @@
 
 // The startup planner of the parts of the weights that can stream from the
 // SSD and of a spill-capable target's floors (RuntimeResources::create): it
-// sizes the stores the model loads with, before the engine's plan
-// (EngineMemoryPlan) is made from what loaded.
+// sizes the stores the model loads with, before it loads, and the engine's
+// plan (EngineMemoryPlan) is made from what loaded.
 
 #include "engine/MemoryPlan.hpp"
 #include "model/ExpertChunkLayout.hpp"
@@ -16,24 +16,25 @@
 namespace splash::engine {
 
 // What the planner sizes the streamed stores and a spill-capable target's
-// floors by, before the model loads (RuntimeResources::create), and once it
-// loaded with the arenas its geometry takes.
+// floors by, before the model loads (RuntimeResources::create), and what the
+// engine's plan holds of them once it loaded.
 struct StreamedMemoryInputs final {
   uint64_t hardBudgetBytes = 0;
   // Everything the plan holds besides the streamed parts, the arenas, the
   // lanes' state and KV: the weights that load, the reserves, the state
   // staging and the Neural Engine split.
   uint64_t fixedBytes = 0;
-  // The arenas of the model's geometry (model::plannedRuntimeMemory) by what
+  // The arenas of the model's geometry (model::plannedRuntimeMemory), which
+  // its files give before it loads (model::plannedTargetGeometry), by what
   // streams, [experts][table]: a target whose routed experts stream runs its
   // prefill commands as groups, and one whose table streams stages its rows,
-  // so streaming only grows them. None before the model loads.
+  // so streaming only grows them.
   std::array<std::array<uint64_t, 2>, 2> arenaBytes{};
-  // The arenas of the geometry of a runtime whose K/V spills, by whether the
-  // table streams (model::StreamedParts::kv): it runs prefill groups whether
-  // the experts stream or not, and holds where its verifies' listed blocks
-  // are, so they are at least arenaBytes'. A plan that spills takes them.
-  std::array<uint64_t, 2> spillArenaBytes{};
+  // The arenas of the geometry of a runtime whose K/V spills, by what
+  // streams as arenaBytes (model::StreamedParts::kv): it runs prefill groups
+  // and holds where its verifies' listed blocks are, so they are at least
+  // arenaBytes'. A plan that spills takes them.
+  std::array<std::array<uint64_t, 2>, 2> spillArenaBytes{};
   uint64_t laneStateBytes = 0;
   kv::Layout kvLayout;
   // The model's window (servedContextTokens), the context --max-context
@@ -58,8 +59,14 @@ struct StreamedMemoryInputs final {
   uint64_t kvSlotBytes = 0;
   uint64_t stateSlotBytes = 0;
   uint64_t activeLimitBytes = 0;
+  // A cached state's bytes in memory (model::CompositeStateLayout::
+  // cachedBytes), which the room for cached states is counted in.
+  uint64_t cachedStateBytes = 0;
   // The pages of a prefill group's rows (model::kPrefillGroupChunks chunks).
   uint32_t groupPages = 0;
+  // The runtime's lanes, whose floors the hot block cache holds at most and
+  // whose states the SSD cache's room holds beside active KV.
+  uint32_t lanes = model::ExecutionLimits::defaultLanes;
 };
 
 // The stores the plan streams the parts through, zero for a part that loads
@@ -75,6 +82,10 @@ struct StreamedMemoryPlan final {
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = model::kExpertFloorShare;
   uint64_t tableBytes = 0;
+  // The room an automatic experts' store that streams leaves cached states
+  // beside the K/V allowance (kvCachedStates), which the engine's plan keeps
+  // from the K/V capacity (ModelMemoryFootprint::cachedStatesBytes).
+  uint64_t cachedStatesBytes = 0;
   KvSpillPlan spill{};
 };
 
