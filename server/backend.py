@@ -1241,20 +1241,27 @@ class NativeBackend:
                 on_complete=functools.partial(self._call_completed, state),
             )
             with self.lock:
-                # A submit that returns after its run failed, was parked and
-                # its re-run admitted leaves the re-run's call and id alone:
-                # a stop or a cancel goes to the run in flight.
-                current = rerun == state.retried and job.request_id not in self.parked
+                # A failed run's submit that returns once its re-run was
+                # admitted leaves the re-run's call alone: a stop or a cancel
+                # goes to the run in flight. Until the re-run's submit
+                # returns, the request is named by its failed run, as its
+                # Started and Retry lines named it (_end_parked).
+                current = rerun == state.retried
+                if current or job.engine_request_id is None:
+                    job.engine_request_id = call.request_id
                 if current and not state.detached:
                     state.call = call
                 cancel = state.detached or self.closing or job.cancelled.is_set()
-            if current:
-                job.engine_request_id = call.request_id
             if cancel:
                 call.cancel()
         except Exception as error:
             with self.lock:
-                deliver = not state.detached and not state.terminal_enqueued
+                # One that raises then ends nothing: the re-run runs on.
+                deliver = (
+                    rerun == state.retried
+                    and not state.detached
+                    and not state.terminal_enqueued
+                )
                 if deliver:
                     self._detach_locked(state)
             if deliver:

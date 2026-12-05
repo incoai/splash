@@ -1526,27 +1526,34 @@ class NativeBackendRetryTests(unittest.TestCase):
         self.assertEqual([kind for kind, _ in events], ["start", "error"])
         self.assertEqual(events[-1][1].code, "runtime_unavailable")
 
+    def submit_held(self, job, error=None):
+        """Submit `job` on a thread of its own, whose first run's submit, once
+        written, returns, or raises `error`, only when the returned event is
+        set; the thread is returned too."""
+        native_submit = self.native.submit
+        written, release = threading.Event(), threading.Event()
+
+        def held(request, **listeners):
+            call = native_submit(request, **listeners)
+            if len(self.native.calls) == 1:
+                written.set()
+                release.wait(2)
+                if error is not None:
+                    raise error
+            return call
+
+        self.enterContext(mock.patch.object(self.native, "submit", side_effect=held))
+        submitter = threading.Thread(target=self.transport.submit, args=(job,))
+        submitter.start()
+        self.assertTrue(written.wait(2))
+        return submitter, release
+
     def test_a_late_return_of_the_failed_runs_submit_keeps_the_reruns_call(self):
         """The failed run's submit returns only after the run failed, was
         parked and its re-run admitted: the request's call and engine id stay
         the re-run's, so a stop or a cancel reaches the run in flight."""
         job = make_job()
-        native_submit = self.native.submit
-        written, release = threading.Event(), threading.Event()
-
-        def late_first_return(request, **listeners):
-            call = native_submit(request, **listeners)
-            if len(self.native.calls) == 1:
-                written.set()
-                release.wait(2)
-            return call
-
-        self.enterContext(
-            mock.patch.object(self.native, "submit", side_effect=late_first_return)
-        )
-        submitter = threading.Thread(target=self.transport.submit, args=(job,))
-        submitter.start()
-        self.assertTrue(written.wait(2))
+        submitter, release = self.submit_held(job)
         failed = self.native.calls[0]
         self.fail_call(failed)
         self.wait_for_retry(failed)
@@ -1559,6 +1566,83 @@ class NativeBackendRetryTests(unittest.TestCase):
             state = self.transport.active[job.request_id]
             self.assertIs(state.call, rerun)
         self.assertEqual(job.engine_request_id, rerun.request_id)
+
+    def test_a_late_return_while_the_run_waits_for_its_rerun_names_it(self):
+        """The failed run's submit returns once the run is parked, before the
+        relaunch, and its client then leaves: the request's line names the
+        failed run, as its Started and Retry lines did."""
+        job = make_job()
+        submitter, release = self.submit_held(job)
+        failed = self.native.calls[0]
+        self.fail_call(failed)
+        self.wait_for_retry(failed)
+        release.set()
+        submitter.join(2)
+        self.assertFalse(submitter.is_alive())
+        self.transport.cancel(job)
+        self.assertEqual(
+            [(record["outcome"], record.get("request_id")) for record in self.records],
+            [
+                ("started", failed.request_id),
+                ("retry", failed.request_id),
+                ("cancelled", failed.request_id),
+            ],
+        )
+
+    def test_a_late_return_before_the_reruns_submit_raises_names_it(self):
+        """The failed run's submit returns once its re-run was admitted, and
+        the re-run's then raises: the re-run has no id of its own, and the
+        request's line names the failed run, as its Started and Retry lines
+        did."""
+        job = make_job()
+        submitter, release = self.submit_held(job)
+        failed = self.native.calls[0]
+        self.fail_call(failed)
+        self.wait_for_retry(failed)
+
+        def raised_after_the_late_return(request, **listeners):
+            release.set()
+            submitter.join(2)
+            raise runtime.EngineUnhealthy("native protocol write failed: EPIPE")
+
+        self.enterContext(
+            mock.patch.object(
+                self.native, "submit", side_effect=raised_after_the_late_return
+            )
+        )
+        self.relaunch()
+        self.assertFalse(submitter.is_alive())
+        self.assert_error(job, 503, "runtime_unavailable")
+        self.assertEqual(
+            [(record["outcome"], record.get("request_id")) for record in self.records],
+            [
+                ("started", failed.request_id),
+                ("retry", failed.request_id),
+                ("error", failed.request_id),
+            ],
+        )
+
+    def test_a_late_raise_of_the_failed_runs_submit_leaves_the_rerun(self):
+        """The failed run's submit raises, its write having met the engine
+        gone, only once its re-run was admitted: the re-run runs on and
+        answers the request."""
+        job = make_job()
+        submitter, release = self.submit_held(
+            job, runtime.EngineUnhealthy("native protocol write failed: EPIPE")
+        )
+        failed = self.native.calls[0]
+        self.fail_call(failed)
+        self.wait_for_retry(failed)
+        self.relaunch()
+        rerun = self.native.calls[1]
+        release.set()
+        submitter.join(2)
+        self.assertFalse(submitter.is_alive())
+        rerun.emit(wire.StartEvent(rerun.request_id, 0, 0))
+        rerun.emit(wire.TokensEvent(rerun.request_id, 0, (7,)))
+        rerun.complete(result=success_result(rerun, tokens=(7,)))
+        events = self.events_to_terminal(job)
+        self.assertEqual([kind for kind, _ in events], ["start", "text", "done"])
 
     def test_a_failed_runs_progress_is_published_before_it_is_parked(self):
         """The reader takes the failed run's prompt progress just as the run
