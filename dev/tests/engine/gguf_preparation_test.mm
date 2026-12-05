@@ -272,7 +272,8 @@ void checkQuantizedAlphaBeta(MetalBackend &backend, const std::filesystem::path 
       values.insert(values.end(), alphaRows.begin(), alphaRows.end());
       const auto mixedPath = directory / (arch + "-" + fmtName(format) + "-" + partner + ".gguf");
       writeGguf(mixedPath, target.tensors, g);
-      const auto *beta = copyOf(planned(mixedPath, g)[0], "blk.0.ssm_beta.weight");
+      const auto images = planned(mixedPath, g);
+      const auto *beta = copyOf(images[0], "blk.0.ssm_beta.weight");
       check(beta && slice(preparedImages(backend, mixedPath, g)[0], beta->destination, values.size()) == values,
             std::string("prepared ") + fmtName(format) + " beta beside a " + partner +
                 " alpha: GGML's F32 values of both, beta then alpha rows (" + arch + ")");
