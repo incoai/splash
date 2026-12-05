@@ -1,6 +1,7 @@
 import io
 import math
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -33,8 +34,8 @@ def values(flag, accepted, refused, repeatable=False):
 
 
 # Up to the native window and past it, where the engine serves the context
-# with YaRN, to the 1010000 tokens Qwen validates; K is 1024 tokens and M a
-# million.
+# with YaRN, up to the most context any family serves (1048576, the runtime's
+# KV ceiling); K is 1024 tokens and M a million.
 ACCEPTED_CONTEXTS = {
     "auto": None,
     "100K": 102400,
@@ -46,9 +47,12 @@ ACCEPTED_CONTEXTS = {
     "1m": 1000000,
     "1000000": 1000000,
     "1010000": 1010000,
+    "987K": 1010688,
+    "1024K": 1048576,
+    "1048576": 1048576,
 }
-# Past 1010000 tokens (987K is 1010688), or no count of tokens.
-REFUSED_CONTEXTS = ("0", "-1", "1010001", "987K", "2M", "1.5M", "M", "bad")
+# Past 1048576 tokens (1025K is 1049600), or no count of tokens.
+REFUSED_CONTEXTS = ("0", "-1", "1048577", "1025K", "2M", "1.5M", "M", "bad")
 # Every shared option: accepted arguments with the value they parse to, and
 # refused arguments.
 OPTIONS = {
@@ -110,6 +114,11 @@ OPTIONS = {
             "~/template.jinja": Path.home() / "template.jinja",
         },
         ("", " "),
+    ),
+    "--weights": values(
+        "--weights",
+        {"original": "original", "auto": "auto"},
+        ("", "q8", "published", "16bit", "bf16"),
     ),
     "--kv-format": values("--kv-format", {"int8": "int8", "bf16": "bf16"}, ("fp16",)),
     "--state-format": values(
@@ -194,6 +203,22 @@ OPTIONS = {
             ["--max-cache-disk-writes=auto"],
         ],
     ),
+    "--cache-history-spacing": (
+        [
+            (["--cache-history-spacing=8K", "--max-cache-disk=0"], 8192),
+            (["--cache-history-spacing=4K"], 4096),
+            (["--cache-history-spacing=16k"], 16384),
+            (["--cache-history-spacing=10000"], 10000),
+        ],
+        [
+            ["--cache-history-spacing=16K", "--max-cache-disk=0"],
+            ["--cache-history-spacing=4095"],
+            ["--cache-history-spacing=2K"],
+            ["--cache-history-spacing=0"],
+            ["--cache-history-spacing=2M"],
+            ["--cache-history-spacing=auto"],
+        ],
+    ),
     "--persistent-cache": (
         [
             (["--persistent-cache"], True),
@@ -251,6 +276,11 @@ OPTIONS = {
         {"3600": 3600.0, "0.5": 0.5, "90s": 90.0, "30M": 1800.0, "1.5h": 5400.0},
         ("0", "-1", "-1m", "inf", "nan", "10x", "m", "off", "soon"),
     ),
+    "--shutdown-timeout": values(
+        "--shutdown-timeout",
+        {"off": 0.0, "0": 0.0, "2.5": 2.5, "10s": 10.0, "15": 15.0},
+        ("-1", "16", "1m", "inf", "nan", "soon"),
+    ),
     "--queue-size": values(
         "--queue-size", {"64": 64, "1": 1}, ("0", "-1", "1.5", "many")
     ),
@@ -302,6 +332,28 @@ class ServeOptionsTests(unittest.TestCase):
             parse(arguments)
         self.assertEqual(raised.exception.code, 2)
         return stderr.getvalue()
+
+    def test_history_spacing_is_the_engines(self):
+        # The server leaves --cache-history-spacing out at its default, so that
+        # default must be the engine's, and its floor the engine's floor
+        # (runtime/engine/Cache.hpp); the app's are held to these.
+        source = (ROOT / "runtime/engine/Cache.hpp").read_text()
+        engine = {
+            name: int(value)
+            for name, value in re.findall(
+                r"(kSparseHistory(?:Floor)?Tokens) = (\d+);", source
+            )
+        }
+        self.assertEqual(
+            (
+                engine["kSparseHistoryTokens"],
+                engine["kSparseHistoryFloorTokens"],
+            ),
+            (
+                serve_options.DEFAULT_CACHE_HISTORY_SPACING,
+                serve_options.MIN_CACHE_HISTORY_SPACING,
+            ),
+        )
 
     def test_both_parsers_accept_and_reject_the_same_values(self):
         self.assertEqual(

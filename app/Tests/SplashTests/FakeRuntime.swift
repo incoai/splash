@@ -10,6 +10,7 @@ struct FakeRuntime {
     let port: Int
 
     init(_ name: String, launcher fake: String) throws {
+        Runtime.keepTestsData()
         let script = try #require(Bundle.module.url(forResource: fake, withExtension: "py", subdirectory: "Fakes"))
         let root = FileManager.default.temporaryDirectory.appending(path: "\(name)-\(UUID().uuidString)")
         let manager = FileManager.default

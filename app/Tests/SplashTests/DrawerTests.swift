@@ -222,10 +222,72 @@ struct DrawerTests {
         #expect(runtime.userEnvironment["HOME"] == "/tmp/splash-elsewhere")
     }
 
-    /// The programs the app runs get the Hugging Face settings of the user's login shell, as its
-    /// startup files make them, an app getting none: the variables the app takes alone, whatever
-    /// else the shell prints; none from a shell that doesn't answer in time. No other variable
-    /// leaves the shell, whatever its value holds.
+    /// The app reads the models, the locks and the serve records where the runtime writes them, as
+    /// the runtime's own `install/paths.py` has them in the environment the app runs it with: of a
+    /// packaged runtime and of a source checkout, with no data folder named, and with the one
+    /// `SPLASH_DATA_DIR` names there, the app's own or its login shell's, ~ and ~USER expanded,
+    /// which holds the models while the locks and serve records stay where they are without it. A
+    /// relative one every program of the runtime refuses, as the app's launch does
+    /// (`aDataFolderTheRuntimeRefusesBlocksTheLaunch`).
+    @Test func theAppReadsTheDataWhereTheRuntimeWritesIt() throws {
+        let given = ProcessInfo.processInfo.environment["SPLASH_DATA_DIR"]
+        defer { if let given { setenv("SPLASH_DATA_DIR", given, 1) } else { unsetenv("SPLASH_DATA_DIR") } }
+        unsetenv("SPLASH_DATA_DIR")
+        let made = FileManager.default.temporaryDirectory.appending(path: "splash-data-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: made) }
+        // Its real path, as paths.py resolves the tree it is in.
+        let real = try #require(realpath(made.path, nil))
+        defer { free(real) }
+        let folder = URL(filePath: String(cString: real))
+        let script = "import json, sys\nsys.path.insert(0, sys.argv[1])\nfrom install import paths\n"
+            + "print(json.dumps([str(paths.MODELS), str(paths.RUNTIME)]))\n"
+        /// The models and the locks of `runtime`'s paths.py, as a program the app runs reads them;
+        /// nil where it refuses to start.
+        func runtimesOwn(_ runtime: Runtime) throws -> [String]? {
+            let paths = Process()
+            paths.executableURL = URL(filePath: "/usr/bin/python3")
+            paths.arguments = ["-I", "-c", script, runtime.root.path]
+            paths.environment = runtime.environment
+            let output = Pipe()
+            paths.standardOutput = output
+            paths.standardError = FileHandle.nullDevice
+            try paths.run()
+            let said = output.fileHandleForReading.readDataToEndOfFile()
+            paths.waitUntilExit()
+            return paths.terminationStatus == 0 ? try JSONDecoder().decode([String].self, from: said) : nil
+        }
+        for packaged in [false, true] {
+            let root = folder.appending(path: packaged ? "release" : "checkout")
+            try FileManager.default.createDirectory(at: root.appending(path: "install"), withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: Showcase.runtime.root.appending(path: "install/paths.py"),
+                                             to: root.appending(path: "install/paths.py"))
+            if packaged { try Data("{}".utf8).write(to: root.appending(path: "release.json")) }
+            let unnamed = Runtime(root: root)
+            for named in [nil, "", folder.appending(path: "data").path, "~/data", "~", "~nobody/data"] {
+                let runtime = Runtime(root: root)
+                if let named { runtime.shellSettings.set(["SPLASH_DATA_DIR": named]) }
+                let own = try runtimesOwn(runtime)
+                #expect(own == [runtime.models.path(percentEncoded: false), runtime.locks.path(percentEncoded: false)],
+                        "packaged \(packaged), SPLASH_DATA_DIR \(named ?? "left out")")
+                #expect(runtime.locks == unnamed.locks, "packaged \(packaged), SPLASH_DATA_DIR \(named ?? "left out")")
+            }
+            // Named by the app's own environment, as `open --env` or `launchctl setenv` names it.
+            setenv("SPLASH_DATA_DIR", "~/data", 1)
+            #expect(Runtime(root: root).models == URL.homeDirectory.appending(path: "data/models"))
+            unsetenv("SPLASH_DATA_DIR")
+            for relative in ["data", "./data", "~nosuchuser-splash/data"] {
+                let runtime = Runtime(root: root)
+                runtime.shellSettings.set(["SPLASH_DATA_DIR": relative])
+                #expect(try runtimesOwn(runtime) == nil)
+            }
+        }
+    }
+
+    /// The programs the app runs get the Hugging Face settings of the user's login shell, and the
+    /// data folder it names for Splash, as its startup files make them, an app getting none: the
+    /// variables the app takes alone, whatever else the shell prints; none from a shell that
+    /// doesn't answer in time. No other variable leaves the shell, whatever its value holds.
     @Test func theProgramsGetTheLoginShellsHuggingFaceSettings() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-zdotdir-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -237,12 +299,13 @@ struct DrawerTests {
             echo a greeting
             export HF_HUB_CACHE=/Volumes/Models/hub HUGGINGFACE_HUB_VERBOSITY=info OTHER=1
             export HUGGING_FACE_HUB_TOKEN=hf_fake XDG_CACHE_HOME=/Volumes/Cache SECRET=fake-secret
-            export NOTES=$'a line\\nHF_LEAK=fake-leak'
+            export NOTES=$'a line\\nHF_LEAK=fake-leak' SPLASH_DATA_DIR=/Volumes/Splash SPLASH_PORT=8001
 
             """.write(to: folder.appending(path: ".zshrc"), atomically: true, encoding: .utf8)
         let settings = await Runtime.readShellSettings(zsh, environment: environment)
         #expect(settings == ["HF_HUB_CACHE": "/Volumes/Models/hub", "HUGGINGFACE_HUB_VERBOSITY": "info",
-                             "HUGGING_FACE_HUB_TOKEN": "hf_fake", "XDG_CACHE_HOME": "/Volumes/Cache"])
+                             "HUGGING_FACE_HUB_TOKEN": "hf_fake", "XDG_CACHE_HOME": "/Volumes/Cache",
+                             "SPLASH_DATA_DIR": "/Volumes/Splash"])
         let runtime = Runtime(root: folder)
         runtime.shellSettings.set(settings)
         #expect(runtime.environment["HF_HUB_CACHE"] == "/Volumes/Models/hub" && runtime.environment["OTHER"] == nil)

@@ -1,5 +1,6 @@
 """Native request submission, cancellation, recovery and completion ownership."""
 
+import collections
 import copy
 import functools
 import math
@@ -17,15 +18,16 @@ from . import runtime as engine_runtime
 from .chat_format import ChatFormat
 from .constraints import TokenConstraint
 from .diagnostics import print_status
-from .errors import APIError, ConstraintError
+from .errors import APIError, CapacityError, ConstraintError
 from .latency import RequestLatency
 from .metrics import metrics_dict
-from .output import StopSearch
+from .output import StopSearch, mark_spelled_tags
 from .tool_schema import ToolPolicy
 
 # Engine outcomes whose message the engine words from its own limits and
-# counts, never from a request: the client gets it as it is, and the console
-# prints it beside the code.
+# counts, never from a request: the console prints it beside the code, and
+# the client gets it as it is, or for a request that cannot fit even alone
+# as a prompt over the context (CapacityError).
 _ENGINE_RESOURCE_CODES = frozenset(
     {"capacity_exhausted", "kv_disk_quota", "kv_write_budget", "resource_timeout"}
 )
@@ -70,6 +72,14 @@ _STATE_SOURCES = {
     wire.StateSource.MEMORY: "memory",
     wire.StateSource.DISK: "disk",
 }
+# Why a start's reuse stopped (wire.ReuseEnd), as usage, the log and /status
+# name it.
+REUSE_ENDS = {
+    wire.ReuseEnd.NOTHING_MATCHED: "nothing_matched",
+    wire.ReuseEnd.PREFIX_END: "prefix_end",
+    wire.ReuseEnd.KV_WITHOUT_STATE: "kv_without_state",
+    wire.ReuseEnd.DISK_READ_FAILED: "disk_read_failed",
+}
 
 
 @dataclass(frozen=True)
@@ -82,10 +92,15 @@ class CacheInfo:
     deduplicated_tokens: int = 0
     # What its start found beside the cached prefix (wire.StartEvent): how
     # far the cache matched its prompt's KV, where the state it resumed from
-    # was, and whether a state past it was lost.
+    # was, whether a state past it was lost, and why its reuse stopped
+    # (REUSE_ENDS) with that end's tokens: where the matched KV ends at a
+    # prefix end, the matched KV past the state, the tokens a failed SSD read
+    # would have restored, 0 where nothing matched.
     prefix_tokens: int = 0
     state_source: str | None = None
     lost_state: bool = False
+    reuse_end: str | None = None
+    reuse_end_tokens: int = 0
 
     def reuse(self):
         """The usage fields that say what the request reused, beside each
@@ -94,6 +109,8 @@ class CacheInfo:
             "prefix_tokens": self.prefix_tokens,
             "state_source": self.state_source,
             "lost_state": self.lost_state,
+            "reuse_end": self.reuse_end,
+            "reuse_end_tokens": self.reuse_end_tokens,
         }
 
 
@@ -164,6 +181,8 @@ class Job:
     reasoning_tokens: int = 0
     events: queue.Queue = field(default_factory=queue.Queue)
     cancelled: threading.Event = field(default_factory=threading.Event)
+    # The failure the server cancelled the job for (NativeBackend.cancel).
+    ended_by: APIError | None = None
     tool_policy: ToolPolicy | None = None
     response_validator: object | None = None
     response_format: dict | None = None
@@ -213,57 +232,113 @@ class Job:
 
 class CallbackStreamer:
     def __init__(
-        self, tokenizer, callback, stop_sequences=(), on_stop=None, visible_tags=()
+        self,
+        tokenizer,
+        callback,
+        stop_sequences=(),
+        on_stop=None,
+        tags=(),
     ):
         self.tokenizer = tokenizer
         self.callback = callback
         self.stops = StopSearch(stop_sequences) if stop_sequences else None
         self.on_stop = on_stop
         self.backend = tokenizer.backend_tokenizer
-        # Special tokens the text holds (ChatFormat.visible_tags), by ID; every
-        # other special token decodes to nothing. The text is each run of
-        # other tokens decoded on its own, then each tag's text (_decode): at
-        # a tag, the run before it is finished as that decode finishes it,
-        # an unfinished character's bytes as its replacement, and the next
-        # run starts a new stream.
-        self.visible = {
-            tokenizer.convert_tokens_to_ids(tag): tag for tag in visible_tags
-        }
-        # The tokens of the run since the last visible tag, and the text the
-        # stream decoded of them.
+        # The tags the text holds as tags, by ID: each of the chat format's
+        # tags (ChatFormat.tags) that the tokenizer holds as one token, its
+        # visible tags among them, special tokens decoding would leave out;
+        # every other special token decodes to nothing. The text is each run
+        # of other tokens decoded on its own, then each tag's text
+        # (_decode): at a tag, the run before it is finished as that decode
+        # finishes it, an unfinished character's bytes as its replacement,
+        # and the next run starts a new stream.
+        self.visible = {}
+        for tag in tags:
+            if (token_id := self.backend.token_to_id(tag)) is not None:
+                self.visible[token_id] = tag
+        # The tags a run's text may spell, which the callback receives
+        # marked (mark_spelled_tags) so that the output's readers take them
+        # as text, with the end of the text sent that may begin one: the
+        # model wrote a tag where it wrote the tag's token, as quoting keeps
+        # a request's spelled tags text (tokenization.added_tokens).
+        self.spelled = tuple(tag for tag in tags if tag in self.visible.values())
+        self.unmarked = ""
+        # The tokens of the run since the last tag, and the pieces of text
+        # the stream decoded of them, joined at the run's end so that a token
+        # costs the same however long the run is: += on a string an
+        # attribute holds copies the string, and a 300,000-token run took
+        # about 5 s.
         self.run = []
-        self.run_text = ""
+        self.run_text = []
         self.decode_stream = DecodeStream(skip_special_tokens=True)
         self.token_ids = []
+        # The text sent, as the tokens decode, and the text a stop sequence
+        # may yet begin in, each piece whether it is a tag's.
         self.emitted = []
-        self.pending_text = ""
+        self.pending = collections.deque()
+        self.pending_length = 0
         self.stop_sequence = None
 
-    def _send(self, text):
+    @property
+    def pending_text(self):
+        return "".join(text for text, _ in self.pending)
+
+    def _send(self, text, tag=False):
+        if not text:
+            return
+        self.emitted.append(text)
+        if tag or not self.spelled:
+            # A tag's token ends any spelling of one before it.
+            text, self.unmarked = self.unmarked + text, ""
+        else:
+            text, self.unmarked = mark_spelled_tags(self.unmarked + text, self.spelled)
         if text:
             self.callback(text)
-            self.emitted.append(text)
 
-    def _emit(self, text):
+    def _flush(self):
+        """Send the end of the output held for a tag it might have begun."""
+        text, self.unmarked = self.unmarked, ""
+        if text:
+            self.callback(text)
+
+    def _send_pending(self, length):
+        """Send the first `length` characters of the text held for the stop
+        sequences, each piece as a tag's or not as it came."""
+        while length > 0 and self.pending:
+            text, tag = self.pending[0]
+            if len(text) > length:
+                self.pending[0] = (text[length:], tag)
+                text = text[:length]
+            else:
+                self.pending.popleft()
+            self.pending_length -= len(text)
+            self._send(text, tag)
+            length -= len(text)
+
+    def _emit(self, text, tag=False):
         if not text or self.stop_sequence is not None:
             return
         if self.stops is None:
-            self._send(text)
+            self._send(text, tag)
             return
-        self.pending_text += text
+        # A piece joins the one before it where both are tags or both text,
+        # so that text held for a long stop is one piece.
+        if self.pending and self.pending[-1][1] == tag:
+            self.pending[-1] = (self.pending[-1][0] + text, tag)
+        else:
+            self.pending.append((text, tag))
+        self.pending_length += len(text)
         found = self.stops.search(text)
         if found is not None:
             self.stop_sequence, back = found
-            self._send(self.pending_text[: len(self.pending_text) - back])
-            self.pending_text = ""
+            self._send_pending(self.pending_length - back)
+            self.pending.clear()
+            self.pending_length = 0
+            self._flush()
             if self.on_stop is not None:
                 self.on_stop()
             return
-
-        retained = self.stops.held
-        ready = self.pending_text[:-retained] if retained else self.pending_text
-        self.pending_text = self.pending_text[-retained:] if retained else ""
-        self._send(ready)
+        self._send_pending(self.pending_length - self.stops.held)
 
     def put_tokens(self, token_ids):
         if self.stop_sequence is not None:
@@ -273,7 +348,7 @@ class CallbackStreamer:
             self.token_ids.append(token_id)
             if token_id in self.visible:
                 self._end_run()
-                self._emit(self.visible[token_id])
+                self._emit(self.visible[token_id], tag=True)
                 if self.stop_sequence is not None:
                     break
                 continue
@@ -293,7 +368,7 @@ class CallbackStreamer:
                 continue
             if text:
                 if self.visible:
-                    self.run_text += text
+                    self.run_text.append(text)
                 self._emit(text)
                 if self.stop_sequence is not None:
                     break
@@ -302,10 +377,11 @@ class CallbackStreamer:
         """Finish the run before a visible tag as _decode decodes it, and
         start a new stream for the run after it."""
         decoded = self._decode_run(self.run)
-        if not decoded.startswith(self.run_text):
+        sent = "".join(self.run_text)
+        if not decoded.startswith(sent):
             raise RuntimeError("incremental tokenizer output diverged")
-        self._emit(decoded[len(self.run_text) :])
-        self.run, self.run_text = [], ""
+        self._emit(decoded[len(sent) :])
+        self.run, self.run_text = [], []
         self.decode_stream = DecodeStream(skip_special_tokens=True)
 
     def end(self):
@@ -317,11 +393,11 @@ class CallbackStreamer:
             raise RuntimeError("incremental tokenizer output diverged")
         # Bytes of a multi-byte character the output ends inside decode to
         # U+FFFD; DecodeStream held them back for the rest. Drop the trailing
-        # U+FFFD, as vLLM's detokenizer does; one that text follows stays.
+        # U+FFFD; one that text follows stays.
         self._emit(decoded[len(handled) :].rstrip("\ufffd"))
         if self.stop_sequence is None:
-            self._send(self.pending_text)
-            self.pending_text = ""
+            self._send_pending(self.pending_length)
+            self._flush()
 
     def _decode(self, token_ids):
         """The text of token_ids, each visible tag as its text between the
@@ -406,6 +482,22 @@ class _JobState:
     detached: bool = False
     shutdown_requested: bool = False
     first_token_batch_tokens: int = 0
+    # Whether the engine has started it (its StartEvent): a drain lets such
+    # a request finish and ends one still waiting (NativeBackend.drain). A
+    # re-run is not started until the restarted engine starts it.
+    started: bool = False
+    # Whether its client has had its start: a re-run's start is not sent
+    # again.
+    start_sent: bool = False
+    # Set when the request is resubmitted to a restarted engine; a request is
+    # re-run at most once.
+    retried: bool = False
+    # The last prompt progress forwarded, which a re-run's progress must pass.
+    progress_forwarded: int = 0
+    # Whether the engine sent it tokens: one with output is not re-run. Set
+    # as the reader takes them (_call_event), before the grammar or the
+    # streamer does, either of which may fail or wait.
+    output_began: bool = False
 
     def detach(self):
         self.detached = True
@@ -445,8 +537,16 @@ class NativeBackend:
         # each job's chat format.
         self.thinking_end = thinking_end
         self.active = {}
+        # Admitted requests whose engine failed before their first token,
+        # waiting under self.lock for the relaunch that resubmits them, by
+        # request id; they stay in self.active.
+        self.parked = {}
         self.closing = False
+        # Set by drain(): no request is admitted any more, and those running
+        # may finish; `drained` is told whenever `active` empties.
+        self.draining = False
         self.lock = threading.RLock()
+        self.drained = threading.Condition(self.lock)
         self.status_snapshot = None
         self.status_snapshot_at = None
         # Since when the engine loop has left status probes unanswered.
@@ -510,19 +610,29 @@ class NativeBackend:
             if self.status_snapshot is not None:
                 # A failed engine's readiness is no longer evidence.
                 self.status_snapshot["ready"] = False
-            if failure.exit_status is not None:
-                self.failure_to_count = failure
-            delay = self.policy.after(failure)
-            if delay is None:
-                self._stop_restarting_locked(self._stop_message(failure))
+            stranded = []
+            if self._served_only_reruns_locked():
+                # A failure while the engine ran only re-runs counts toward
+                # neither the crash loop nor the quarantine, and is relaunched
+                # at once: each request is re-run once, so it cannot loop, and
+                # a request re-run beside the one that failed the engine is
+                # not one its client sent again.
+                self.restart_due = time.monotonic()
             else:
-                self.restart_due = time.monotonic() + delay
+                if failure.exit_status is not None:
+                    self.failure_to_count = failure
+                delay = self.policy.after(failure)
+                if delay is None:
+                    stranded = self._stop_restarting_locked(self._stop_message(failure))
+                else:
+                    self.restart_due = time.monotonic() + delay
             stopped = self.stop_reason
             self._ensure_recovery_locked()
         self._tell()
         print_status(f"{event} · {failure.message}", error=True)
         if stopped is not None:
             print_status(f"Engine stopped · {stopped}", error=True)
+            self._end_parked(stranded, APIError(500, stopped, "engine_failed"))
             if self.on_stopped is not None:
                 self.on_stopped(stopped)
 
@@ -572,6 +682,22 @@ class NativeBackend:
             + "Start the Splash server again after fixing the cause."
         )
 
+    def _served_only_reruns_locked(self):
+        """Whether the failed engine had requests in service and every one was
+        a re-run (_failed).
+
+        The listener runs before the failed engine's calls complete, so its
+        requests are the active ones without a queued terminal; parked ones
+        have theirs. O(active), on an engine failure only."""
+        serving = False
+        for state in self.active.values():
+            if state.terminal_enqueued:
+                continue
+            if not state.retried:
+                return False
+            serving = True
+        return serving
+
     def follow(self, follower):
         """Tell `follower` whether the engine is recovering, True from an
         engine's failure until the engine relaunched in its place serves,
@@ -603,10 +729,48 @@ class NativeBackend:
 
     def _stop_restarting_locked(self, message):
         """Stop relaunching for good: the server exits once _failed has said
-        why (on_stopped)."""
+        why (on_stopped). Returns the parked requests, detached, whose
+        terminal the caller puts once it has released the lock."""
         self.restart_due = None
         self.stop_reason = message
         self.engine_error = message
+        return self._drain_parked_locked()
+
+    def _drain_parked_locked(self):
+        """Detach and return every request waiting for its re-run."""
+        parked = list(self.parked.values())
+        self.parked.clear()
+        for state in parked:
+            self._detach_locked(state)
+        return parked
+
+    def _end_parked(self, states, error):
+        """Record requests parked for a re-run that never runs, dropped while
+        they wait or refused at the re-run's admission, and end each with
+        `error`; outside the lock, as the record logs. Without one its client
+        cancelled it, and it ends as a cancelled run does: done, cancelled,
+        with its failed run's input and cache, no output, and no timings,
+        which only the engine measures."""
+        for state in states:
+            job = state.job
+            result = None
+            if error is None:
+                result = NativeResult(
+                    "cancelled",
+                    len(job.prompt_tokens),
+                    0,
+                    math.nan,
+                    math.nan,
+                    math.nan,
+                    cache=job.cache,
+                )
+            # Named by the engine's id of its failed run, as its Started and
+            # Retry lines named it, so the line ends that run: the app reads
+            # an error naming no request as a refusal of its own.
+            self._record(
+                job, result=result, error=error, request_id=job.engine_request_id
+            )
+            job.events.put(("error", error) if result is None else ("done", result))
 
     def _ensure_recovery_locked(self):
         """Start the recovery worker when work is owed and none runs.
@@ -713,11 +877,22 @@ class NativeBackend:
             )
             return
         with self.lock:
-            # A failure after Ready may already owe the next relaunch.
+            # A failure after Ready may already owe the next relaunch, which
+            # then resubmits the parked requests.
+            reruns = []
             if self.restart_due == due:
                 self.restart_due = None
+                reruns = list(self.parked.values())
+                self.parked.clear()
+                for state in reruns:
+                    state.retried = True
             self.refresh_due = True
+        # Told before the re-runs are written: a write may wait on the engine.
         self._tell()
+        for state in reruns:
+            # The request is rebuilt, never stored: a parked job carried no
+            # pixels, and its prompt is the job's own.
+            self._admit(state, self._generation_request(state.job))
 
     def _recovery_retry_after_locked(self):
         """The Retry-After of a refusal while the engine restarts: the seconds
@@ -729,29 +904,33 @@ class NativeBackend:
         engine before to exit, it is as long after the later of now and the
         time the relaunch is due; a relaunch not owed yet, before the failure
         listener has run, is due now. At least 1, and at most
-        supervision.RETRY_AFTER_LIMIT_SECONDS."""
+        supervision.RETRY_AFTER_LIMIT_SECONDS.
+
+        The wait is worked out from differences of the clock, never as a
+        time on it less now: near a power of two of the clock, now + start
+        rounds, and now + 20 - now came to 20.00000000000003, which the
+        ceiling made 21 (CI, 12-02)."""
         now = time.monotonic()
         start = self.runtime.last_start_seconds
         spawned = self.runtime.spawned_at
         if spawned is None:
-            due = now if self.restart_due is None else max(self.restart_due, now)
-            ready = due + start
+            late = 0.0 if self.restart_due is None else self.restart_due - now
+            wait = max(late, 0.0) + start
         else:
-            bounds = (
-                spawned + start,
-                spawned + start + self.policy.thresholds.start_retry_window,
-                spawned + supervision.START_TIMEOUT_SECONDS,
+            since = now - spawned
+            waits = (
+                start - since,
+                start + self.policy.thresholds.start_retry_window - since,
+                supervision.START_TIMEOUT_SECONDS - since,
             )
-            ready = next((bound for bound in bounds if bound > now), now)
-        return min(
-            max(math.ceil(ready - now), 1), supervision.RETRY_AFTER_LIMIT_SECONDS
-        )
+            wait = next((each for each in waits if each > 0), 0.0)
+        return min(max(math.ceil(wait), 1), supervision.RETRY_AFTER_LIMIT_SECONDS)
 
     def refusal(self):
         """The error a request not yet admitted gets now; None while the
         engine serves."""
         with self.lock:
-            if self.closing or self.stop_reason is not None:
+            if self.closing or self.draining or self.stop_reason is not None:
                 return self._closed_error_locked()
             self._ensure_recovery_locked()
             if self.runtime.ready:
@@ -767,7 +946,12 @@ class NativeBackend:
         )
 
     def is_ready(self):
-        # The engine's own ready folds in memory pressure and Metal health.
+        # A server that admits nothing, draining for a stop or closing, is
+        # not ready; else the engine's own ready folds in memory pressure and
+        # Metal health.
+        with self.lock:
+            if self.draining or self.closing:
+                return False
         return self.status()["ready"] is True
 
     @staticmethod
@@ -998,34 +1182,12 @@ class NativeBackend:
             emit,
             job.stop_sequences,
             stop_matched,
-            () if job.chat_format is None else job.chat_format.visible_tags,
+            () if job.chat_format is None else job.chat_format.tags,
         )
         state = _JobState(job, streamer)
         request = self._generation_request(job)
-
-        def on_event(call, event):
-            with self.lock:
-                if state.detached:
-                    return
-                if state.call is None:
-                    state.call = call
-                cancel = job.cancelled.is_set() or self.closing
-            # A raise here is the call's callback error, which cancels it.
-            self._on_event(state, event)
-            if cancel:
-                call.cancel()
-
-        def on_complete(call):
-            with self.lock:
-                if state.detached or state.terminal_enqueued:
-                    return
-                if state.call is None:
-                    state.call = call
-                state.terminal_enqueued = True
-                self.terminals.put((state, call))
-
         try:
-            self._admit(state, request, on_event, on_complete)
+            self._admit(state, request)
         finally:
             # The frame, the request's last copy of its pixels, is written
             # or refused: the pixels and their charge end here, not with the
@@ -1033,35 +1195,49 @@ class NativeBackend:
             job.image_pixels = b""
             job.image_owner = None
 
-    def _admit(self, state, request, on_event, on_complete):
+    def _admit(self, state, request):
+        """Write `state`'s `request` to the engine, with `state` in `active`.
+
+        A new request and a re-run after an engine restart both come through
+        here. A re-run forgets its failed call first, so the new call's
+        completion is the one the finalizer takes. A refusal, a server
+        closing or draining or a quarantined request, is the request's
+        terminal; a re-run's is recorded too, as the request was admitted
+        once, under its failed run's id (_refuse).
+        """
         job = state.job
         with self.lock:
-            if self.closing:
-                state.detach()
-                job.events.put(("error", self._closed_error_locked()))
-                return
-            if self.quarantine.refuses(request.fingerprint):
+            if self.closing or self.draining:
+                # A re-run is in `active`: detached, it leaves it.
+                self._detach_locked(state)
+                refusal = self._closed_error_locked()
+            elif self.quarantine.refuses(request.fingerprint):
                 # Retrying fails the same way until the quarantine ends.
-                state.detach()
+                self._detach_locked(state)
                 trace = self.runtime.last_crash_trace
-                job.events.put(
-                    (
-                        "error",
-                        APIError(
-                            400,
-                            "this request was in flight at two engine failures in "
-                            "a row; Splash refuses it for an hour after the "
-                            "second failure"
-                            + (f" (crash trace: {trace})" if trace else ""),
-                            "request_quarantined",
-                        ),
-                    )
+                refusal = APIError(
+                    400,
+                    "this request was in flight at two engine failures in a "
+                    "row; Splash refuses it for an hour after the second failure"
+                    + (f" (crash trace: {trace})" if trace else ""),
+                    "request_quarantined",
                 )
-                return
-            self.active[job.request_id] = state
+            else:
+                refusal = None
+                state.terminal_enqueued = False
+                state.started = False
+                state.call = None
+                self.active[job.request_id] = state
+        if refusal is not None:
+            self._refuse(state, refusal)
+            return
         try:
             call = self.runtime.submit(
-                request, on_event=on_event, on_complete=on_complete
+                request,
+                # Bound to this run: a re-run's listener knows the failed
+                # run's late events from its own.
+                on_event=functools.partial(self._call_event, state, state.retried),
+                on_complete=functools.partial(self._call_completed, state),
             )
             with self.lock:
                 if not state.detached:
@@ -1087,16 +1263,67 @@ class NativeBackend:
                 ):
                     # Not admitted: refused as a request arriving now would be.
                     refusal = self.refusal()
-                job.events.put(("error", refusal or self._api_error(error)))
+                self._refuse(state, refusal or self._api_error(error))
+
+    def _refuse(self, state, error):
+        """Put a request's admission refusal. A re-run's ends the request as
+        one dropped while it waits for its re-run ends (_end_parked)."""
+        if state.retried:
+            self._end_parked([state], error)
+            return
+        state.job.events.put(("error", error))
+
+    def _call_event(self, state, rerun, call, event):
+        """The runtime call's event listener, on the reader thread. `rerun`
+        is whether the call is the request's re-run.
+
+        A failure found off the reader thread (a status timeout) ends the
+        call while the reader may still deliver the failed run's last events;
+        once the request is parked, or its re-run admitted, they are dropped,
+        so its client never sees the failed run's output. A run's first
+        tokens begin its output under the same lock that parks it
+        (_park_locked): a run is parked before its tokens, which are then
+        dropped, or answered after them, never re-run once its client may
+        have them. O(1) per event: a flag compare, a dict lookup and a type
+        check under the lock already taken."""
+        with self.lock:
+            if (
+                state.detached
+                or rerun != state.retried
+                or state.job.request_id in self.parked
+            ):
+                return
+            if isinstance(event, wire.TokensEvent):
+                state.output_began = True
+            if state.call is None:
+                state.call = call
+            cancel = state.job.cancelled.is_set() or self.closing
+        # A raise here is the call's callback error, which cancels it.
+        self._on_event(state, event)
+        if cancel:
+            call.cancel()
+
+    def _call_completed(self, state, call):
+        """The runtime call's completion listener: queues the finalizer."""
+        with self.lock:
+            if state.detached or state.terminal_enqueued:
+                return
+            if state.call is None:
+                state.call = call
+            state.terminal_enqueued = True
+            self.terminals.put((state, call))
 
     def _detach_locked(self, state):
         state.detach()
         if self.active.get(state.job.request_id) is state:
             del self.active[state.job.request_id]
+            if not self.active:
+                self.drained.notify_all()
 
     def _on_event(self, state, event):
         job = state.job
         if isinstance(event, wire.StartEvent):
+            state.started = True
             cache = CacheInfo(
                 "hit" if event.matched_prompt_tokens else "miss",
                 event.matched_prompt_tokens,
@@ -1104,6 +1331,8 @@ class NativeBackend:
                 prefix_tokens=event.prefix_tokens,
                 state_source=_STATE_SOURCES[event.state_source],
                 lost_state=event.lost_state,
+                reuse_end=REUSE_ENDS[event.reuse_end],
+                reuse_end_tokens=event.reuse_end_tokens,
             )
             with self.lock:
                 job.cache = cache
@@ -1112,6 +1341,8 @@ class NativeBackend:
                 "request_id": event.request_id,
                 "prompt_tokens": len(job.prompt_tokens),
                 "cached_tokens": cache.matched_tokens,
+                "reuse_end": cache.reuse_end,
+                "reuse_end_tokens": cache.reuse_end_tokens,
             }
             if job.reasoning is not None:
                 record["reasoning"] = {
@@ -1129,8 +1360,16 @@ class NativeBackend:
                     ),
                 }
             self._log(record)
-            job.events.put(("start", None))
+            # A re-run starts again; its client has had its start.
+            if not state.start_sent:
+                state.start_sent = True
+                job.events.put(("start", None))
         elif isinstance(event, wire.PromptProgressEvent):
+            # A re-run's prefill starts over; its client's progress never
+            # regresses.
+            if state.retried and event.processed_tokens <= state.progress_forwarded:
+                return
+            state.progress_forwarded = event.processed_tokens
             job.events.put(
                 (
                     "progress",
@@ -1151,13 +1390,24 @@ class NativeBackend:
                 job.constraint.commit(event.tokens)
             state.streamer.put_tokens(event.tokens)
 
-    def cancel(self, job):
+    def cancel(self, job, error=None):
+        """Cancel job; with `error`, the failure that ends it, as the server
+        ended it at its deadline, which its record names in place of a
+        cancel: the request's one line says why it ended."""
         call = None
         with self.lock:
+            if error is not None and not job.cancelled.is_set():
+                job.ended_by = error
             job.cancelled.set()
-            state = self.active.get(job.request_id)
-            if state is not None:
+            # A parked request is dropped: it has no call to cancel. It ends
+            # with the failure that ended it, else as a cancelled run does.
+            parked = self.parked.pop(job.request_id, None)
+            if parked is not None:
+                self._detach_locked(parked)
+            elif (state := self.active.get(job.request_id)) is not None:
                 call = state.call
+        if parked is not None:
+            self._end_parked([parked], error)
         if call is not None:
             call.cancel()
 
@@ -1176,6 +1426,7 @@ class NativeBackend:
         job = state.job
         error = None
         result = None
+        parked = False
         try:
             done = call.result(0)
             if call.callback_error is not None:
@@ -1228,28 +1479,43 @@ class NativeBackend:
             # An admitted request ends with EngineUnhealthy or ProtocolFatal
             # only when the engine running it fails: it stopped or broke the
             # protocol. The listener has already decided whether that engine
-            # restarts; the console names the failure.
+            # restarts; the console names the failure. A request without
+            # output yet waits for the restarted engine instead.
             with self.lock:
+                parked = self.stop_reason is None and self._park_locked(state)
                 if self.stop_reason is not None:
                     error = APIError(500, self.stop_reason, "engine_failed")
-                else:
-                    error = APIError(
-                        503,
-                        "the inference engine stopped unexpectedly and is "
-                        "restarting; retry the request",
-                        "runtime_unavailable",
-                        self._recovery_retry_after_locked(),
-                    )
+                elif not parked:
+                    error = self._engine_stopped_error_locked()
+        except engine_runtime.RequestFailed as failure:
+            # A request that does not fit even alone, as the engine says, is
+            # answered as a prompt over the context; the console keeps the
+            # engine's sentence (_record).
+            error = (
+                CapacityError(len(job.prompt_tokens), failure)
+                if failure.capacity_limit
+                else self._api_error(failure)
+            )
         except Exception as unexpected:
             error = self._api_error(unexpected)
         finally:
-            with self.lock:
-                # A server whose engine stopped for good closes as it exits:
-                # that stop, not the close, ended these requests.
-                shutdown_requested = (
-                    state.shutdown_requested and self.stop_reason is None
-                )
-                self._detach_locked(state)
+            # A parked request stays active, its streamer carried into the
+            # re-run.
+            if not parked:
+                with self.lock:
+                    # A server whose engine stopped for good closes as it
+                    # exits: that stop, not the close, ended these requests.
+                    shutdown_requested = (
+                        state.shutdown_requested and self.stop_reason is None
+                    )
+                    self._detach_locked(state)
+        if parked:
+            # The failed run's end, named by the engine's id its Started line
+            # named; the re-run starts under an id of its own.
+            self._log({"outcome": "retry", "request_id": call.request_id})
+            return
+        if result is not None and result.reason == "cancelled" and job.ended_by:
+            result, error = None, job.ended_by
         if shutdown_requested:
             # Once close() has claimed an active HTTP request, its public
             # terminal is deterministic even if the native cancellation and
@@ -1260,6 +1526,40 @@ class NativeBackend:
         self._record(job, result=result, error=error, request_id=call.request_id)
         job.events.put(("error", error) if error else ("done", result))
 
+    def _park_locked(self, state):
+        """Park `state` for one re-run on the restarted engine, and say
+        whether it was.
+
+        Only while a relaunch is owed, so the relaunch that clears it takes
+        the request; a server closing or draining, a cancelled request, a
+        re-run, a job that carried image pixels and one whose output began
+        end instead. A job carried pixels where it has image spans, which the
+        protocol has its pixels match: submit drops the pixels once the frame
+        is written, and keeps the spans.
+        """
+        if (
+            self.closing
+            or self.draining
+            or self.restart_due is None
+            or state.retried
+            or state.job.image_spans
+            or state.output_began
+            or state.job.cancelled.is_set()
+        ):
+            return False
+        self.parked[state.job.request_id] = state
+        return True
+
+    def _engine_stopped_error_locked(self):
+        """The error of a request whose engine failed under it."""
+        return APIError(
+            503,
+            "the inference engine stopped unexpectedly and is restarting; "
+            "retry the request",
+            "runtime_unavailable",
+            self._recovery_retry_after_locked(),
+        )
+
     @staticmethod
     def _api_error(error):
         if isinstance(error, APIError):
@@ -1269,13 +1569,11 @@ class NativeBackend:
         if isinstance(error, engine_runtime.RequestFailed):
             code = error.code.decode("ascii", "replace")
             message = error.message_bytes.decode("utf-8", "replace")
+            # The request's deadline, met in the engine, is worded as the
+            # server words one it meets itself, a stream's among them: one
+            # timeout, one message.
             if code == "deadline_exceeded":
-                return APIError(504, message, "request_timeout")
-            # A request that does not fit even alone, in memory or in the SSD
-            # cache, fails the same way on a retry; the engine's message names
-            # what it lacked and the limits that would fit it.
-            if code in ("capacity_exhausted", "kv_disk_quota"):
-                return APIError(400, message, code)
+                return APIError(504, "request timed out", "request_timeout")
             request_codes = {
                 "invalid_constraint",
                 "invalid_count",
@@ -1329,7 +1627,11 @@ class NativeBackend:
             }
         if error:
             record["error_code"] = error.code
-            if error.code in _ENGINE_RESOURCE_CODES:
+            if isinstance(error, CapacityError):
+                record["error_code"] = error.engine_code
+                record["engine_reason"] = error.engine_reason
+                record["remedy"] = error.remedy
+            elif error.code in _ENGINE_RESOURCE_CODES:
                 record["engine_reason"] = error.message
             error.logged = True
         self._log(record)
@@ -1341,6 +1643,31 @@ class NativeBackend:
         except Exception:
             pass
 
+    def drain(self, seconds):
+        """The first stop signal's drain: admits no request from now on (each
+        gets the 503 server_shutdown a closing server answers with), ends at
+        once those the engine has not started, with that error, and waits up
+        to `seconds` for those it started to finish. Returns how many are
+        still running; close() then ends them as it ends any."""
+        error = APIError(503, "server is shutting down", "server_shutdown")
+        deadline = time.monotonic() + seconds
+        with self.lock:
+            if self.closing or self.stop_reason is not None:
+                return len(self.active)
+            self.draining = True
+            # A parked request waits for its re-run, which no engine runs.
+            waiting = [
+                state
+                for state in self.active.values()
+                if not state.started or state.job.request_id in self.parked
+            ]
+        for state in waiting:
+            self.cancel(state.job, error)
+        with self.lock:
+            while self.active and (remaining := deadline - time.monotonic()) > 0:
+                self.drained.wait(remaining)
+            return len(self.active)
+
     def close(self):
         with self.lock:
             if self.closing:
@@ -1348,6 +1675,10 @@ class NativeBackend:
             self.closing = True
             for state in self.active.values():
                 state.shutdown_requested = True
+            # Their failed calls are done; close's stranded pass skips them.
+            parked = self._drain_parked_locked()
+            parked_error = self._closed_error_locked()
+        self._end_parked(parked, parked_error)
         # A word being told ends before close returns, and none follows it.
         with self.telling:
             pass
@@ -1370,10 +1701,17 @@ class NativeBackend:
                     self._detach_locked(state)
                     stranded.append((state, self._closed_error_locked()))
             for state, error in stranded:
+                # Named by its call's engine id, or, a re-run between its
+                # failed run and its admission, by its failed run's, as a
+                # refused re-run's line is (_end_parked).
                 self._record(
                     state.job,
                     error=error,
-                    request_id=state.call.request_id if state.call else None,
+                    request_id=(
+                        state.call.request_id
+                        if state.call
+                        else state.job.engine_request_id
+                    ),
                 )
                 state.job.events.put(("error", error))
             self.terminals.put(None)

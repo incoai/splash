@@ -8,21 +8,40 @@
 #include <stdint.h>
 #endif
 
-// The draft attention the kernels are compiled for, the only one
-// ops::DraftAttention accepts: 32 query heads over 8 KV heads of 128
-// dimensions, so a q|k|v row holds 6144 values and an attention row 4096.
-// The attention core runs a KV head's four query heads over the eight query
-// rows together, as 32 attention rows.
+// The draft attentions the kernels are compiled for, the only ones
+// ops::DraftAttention accepts, each of 128-dimension heads, as
+// X(query heads, KV heads, suffix, KV suffix): the suffix ends the names of a
+// pair's kernels and the KV suffix those of its context writers, which read
+// the KV heads alone. 32 query heads over 8 KV heads (a q|k|v row of 6144
+// values, an attention row of 4096) and 16 over 2 (2560 and 2048). The
+// attention core runs four query heads of one KV head over the eight query
+// rows together, as 32 attention rows, a query group: a KV head of 32/8 is
+// one group, one of 16/2 two. The first pair is SPLASH_DRAFT_QUERY_HEADS over
+// SPLASH_DRAFT_KV_HEADS, a draft's unless its config states others.
+#define SPLASH_DRAFT_HEAD_PAIRS(X) X(32u, 8u, , ) X(16u, 2u, _q16kv2, _kv2)
 #define SPLASH_DRAFT_QUERY_HEADS 32u
 #define SPLASH_DRAFT_KV_HEADS 8u
 #define SPLASH_DRAFT_HEAD_DIMENSION 128u
-#define SPLASH_DRAFT_ATTENTION_WIDTH                                           \
-  (SPLASH_DRAFT_QUERY_HEADS * SPLASH_DRAFT_HEAD_DIMENSION)
-#define SPLASH_DRAFT_QKV_WIDTH                                                 \
-  (SPLASH_DRAFT_ATTENTION_WIDTH +                                              \
-   2u * SPLASH_DRAFT_KV_HEADS * SPLASH_DRAFT_HEAD_DIMENSION)
+#define SPLASH_DRAFT_GROUP_QUERY_HEADS 4u
 #define SPLASH_DRAFT_ATTENTION_ROWS                                            \
-  (SPLASH_DRAFT_QUERY_HEADS / SPLASH_DRAFT_KV_HEADS * SPLASH_DRAFT_QUERY_ROWS)
+  (SPLASH_DRAFT_GROUP_QUERY_HEADS * SPLASH_DRAFT_QUERY_ROWS)
+// A draft of `query_heads` over `kv_heads`: its attention row's values, its
+// q|k|v row's, and the attention core's query groups.
+inline constexpr uint32_t draft_attention_width(uint32_t query_heads) {
+  return query_heads * SPLASH_DRAFT_HEAD_DIMENSION;
+}
+inline constexpr uint32_t draft_qkv_width(uint32_t query_heads, uint32_t kv_heads) {
+  return (query_heads + 2u * kv_heads) * SPLASH_DRAFT_HEAD_DIMENSION;
+}
+inline constexpr uint32_t draft_query_groups(uint32_t query_heads) {
+  return query_heads / SPLASH_DRAFT_GROUP_QUERY_HEADS;
+}
+// Whether the kernels are compiled for the pair (SPLASH_DRAFT_HEAD_PAIRS).
+inline constexpr bool draft_heads_compiled(uint32_t query_heads, uint32_t kv_heads) {
+#define SPLASH_DRAFT_HEADS_MATCH(q, kv, suffix, kv_suffix) (query_heads == q && kv_heads == kv) ||
+  return SPLASH_DRAFT_HEAD_PAIRS(SPLASH_DRAFT_HEADS_MATCH) false;
+#undef SPLASH_DRAFT_HEADS_MATCH
+}
 
 // The dynamic convolutions of a draft layer (draft_conv), each run in two
 // stages, before its attention or MLP and after it with the residual: a
@@ -51,21 +70,27 @@ struct DraftConvBatchParams {
 static_assert(sizeof(DraftConvBatchParams) == 8,
               "Draft convolution parameters are 8 bytes on both sides");
 
-// The attention core's split count (SPLASH_DRAFT_ATTENTION_SPLITS) and its
-// rings' slots per KV head (SPLASH_DRAFT_SLIDING_WINDOW) are compiled in.
-// value_stride, the values ring's stride between head dimensions, is the
-// window too (the op passes nothing else) but stays a run-time value: with it
-// compiled into the value tiles, the split kernel returns wrong rows at
-// random, and reports no error, on an M5 Max under full
-// MTL_SHADER_VALIDATION; without validation its output is bitwise that of
-// the run-time stride.
+// The attention core deals the live ring tiles of one (lane, query group)
+// round-robin to `splits` groups, the last of which also attends the eight
+// current rows; a group's partial waits behind the grouped queries for the
+// reduce, which combines the splits in order. The split count is the plan's
+// (ops::DraftAttentionPlan), at most one a ring tile. The rings' slots
+// per KV head (SPLASH_DRAFT_SLIDING_WINDOW) are compiled in. value_stride,
+// the values ring's stride between head dimensions, is the window too (the
+// op passes nothing else) but stays a run-time value: with it compiled into
+// the value tiles, the split kernel returns wrong rows at random, and reports
+// no error, on an M5 Max under full MTL_SHADER_VALIDATION; without validation
+// its output is bitwise that of the run-time stride.
+#define SPLASH_DRAFT_ATTENTION_TILE 128u
+#define SPLASH_DRAFT_ATTENTION_MOST_SPLITS (SPLASH_DRAFT_SLIDING_WINDOW / SPLASH_DRAFT_ATTENTION_TILE)
 struct DraftAttentionBatchParams {
   uint32_t value_stride;
   uint32_t lanes;
+  uint32_t splits;
   uint32_t cache_length[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(DraftAttentionBatchParams) == 8 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(DraftAttentionBatchParams) == 12 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft attention parameters are the same size on both sides");
 
 struct DraftContextParams {

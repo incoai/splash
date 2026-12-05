@@ -157,9 +157,15 @@ public:
   void setLimits(const model::CommandLimits &limits) noexcept { config_.limits = limits; }
 
   void submit(RequestSpec request);
-  // Sets a request's priority: a Background one ages to Normal (Engine::age)
-  // and goes back to Background when it yields its lane (Engine::preemptBelow).
-  void setPriority(uint64_t requestId, RequestPriority priority);
+  // At each tick: a request in no command in flight gains the time since the
+  // last tick if this one finds work of a higher priority than the one it is
+  // scheduled at in service (prefilling, decoding or waiting for its mask).
+  // One that has gained kStarvationMilliseconds since a command last served
+  // it (a decode step, a prefill command or a pass of one) or it was
+  // promoted is scheduled one priority up, until a command commits its rows
+  // or a decode step for it (complete), which a command in passes does at
+  // its last; it yields memory and its lane as its own (Engine::rankOf).
+  void promoteStarved(double nowMilliseconds);
   void deferAdmission(uint64_t requestId);
   void waitForResources(uint64_t requestId);
   void waitForPrefix(uint64_t requestId);
@@ -213,11 +219,11 @@ public:
   // Whether `plan` is a prefill plan other than the next pass of the command
   // between its passes, which is abandoned before it commits.
   [[nodiscard]] bool abandonsPasses(const BatchPlan &plan, const PlanInputs &in) const;
-  // Whether work of `priority` abandons the command between its passes: a
-  // higher priority than the command's. The engine asks it for a start
-  // (Engine::admit) and for a plan beside a lane of the command that ended
+  // Whether the request's work abandons the command between its passes: it
+  // is scheduled at a higher priority than the command's. The engine asks it
+  // for a plan's leader beside a lane of the command that ended
   // (Engine::tick).
-  [[nodiscard]] bool yieldsTo(RequestPriority priority, const PlanInputs &in) const;
+  [[nodiscard]] bool yieldsTo(uint64_t requestId, const PlanInputs &in) const;
   // The excluded lanes are those the plan was made without: blocked, not
   // passed over, so they lose nothing to it. A later pass must be the
   // command's next.
@@ -240,6 +246,9 @@ public:
   void abandoned();
 
   [[nodiscard]] Phase phase(uint64_t requestId) const;
+  // The priority it is scheduled at: its own, or higher while it starves
+  // (promoteStarved).
+  [[nodiscard]] RequestPriority priority(uint64_t requestId) const;
   // The stage of its decode commands, which a suspension keeps.
   [[nodiscard]] DecodeStage decodeStage(uint64_t requestId) const;
   // Suspended by suspendForResources and not resumed since; a terminal
@@ -253,7 +262,12 @@ public:
 
 private:
   struct Request final {
+    // spec.priority is the priority it is scheduled at, `own` the one it was
+    // submitted with; `starved` is the time it has gained toward a promotion
+    // (promoteStarved), none before the first tick that finds it.
     RequestSpec spec;
+    RequestPriority own = RequestPriority::Normal;
+    std::optional<double> starved;
     Phase phase = Phase::Queued;
     uint32_t promptProcessed = 0;
     // Set by suspendForResources: the request comes back through
@@ -366,6 +380,8 @@ private:
   std::vector<uint64_t> excluded_;
   uint64_t order_ = 0;
   uint64_t decodeDispatchOrder_ = 0;
+  // When promoteStarved last ran: what the next one counts from.
+  std::optional<double> starvationTick_;
   double decodeShare_;
   // Decode time that prefill still owes the lanes that decoded beside it
   // (not those waiting for a mask): equal-priority decode runs until its

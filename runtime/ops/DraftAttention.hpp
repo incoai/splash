@@ -9,6 +9,10 @@
 
 namespace splash::ops {
 
+// A draft's attention: its widths, its heads (one of the pairs the kernels
+// are compiled for, metal/abi/DraftAttention.h) and whether a block row sees
+// only the block rows up to its own (causal) or all of them; every row sees
+// the ring window it reaches either way.
 struct DraftAttentionShape final {
   uint32_t hiddenSize = 0;
   uint32_t dynamicSize = 0;
@@ -17,6 +21,7 @@ struct DraftAttentionShape final {
   uint32_t queryHeads = 0;
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
+  bool causal = false;
 
   bool operator==(const DraftAttentionShape &) const = default;
 };
@@ -29,22 +34,25 @@ struct DraftAttentionWorkspace final {
   uint64_t queryValuesBytes = 0;
 };
 
-// Constructed only by DraftAttention::plan so the shape, physical rows and
-// workspace cannot disagree. The grouped-queries tensor also carries the
-// split partials of the attention core behind the query rows, so the core
-// needs no device scratch beyond these tensors.
+// Constructed only by DraftAttention::plan so the shape, physical rows, split
+// count and workspace cannot disagree. The grouped-queries tensor also
+// carries the split partials of the attention core behind the query rows, so
+// the core needs no device scratch beyond these tensors.
 class DraftAttentionPlan final {
 public:
   [[nodiscard]] DraftAttentionShape shape() const noexcept { return shape_; }
   [[nodiscard]] uint32_t lanes() const noexcept { return lanes_; }
+  // The attention core's history splits of each (lane, query group).
+  [[nodiscard]] uint32_t splits() const noexcept { return splits_; }
   [[nodiscard]] DraftAttentionWorkspace workspace() const noexcept;
 
 private:
-  DraftAttentionPlan(DraftAttentionShape shape, uint32_t lanes)
-      : shape_(shape), lanes_(lanes) {}
+  DraftAttentionPlan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits)
+      : shape_(shape), lanes_(lanes), splits_(splits) {}
 
   DraftAttentionShape shape_;
   uint32_t lanes_;
+  uint32_t splits_;
 
   friend class DraftAttention;
 };
@@ -83,8 +91,9 @@ struct DraftDecodeAttentionBuffers final {
 
 class DraftAttention final {
 public:
-  [[nodiscard]] static DraftAttentionPlan plan(DraftAttentionShape shape,
-                                               uint32_t lanes);
+  // `lanes` lanes' plan whose attention core splits each (lane, query
+  // group)'s history `splits` ways (1 to SPLASH_DRAFT_ATTENTION_MOST_SPLITS).
+  [[nodiscard]] static DraftAttentionPlan plan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits);
 
   static void addConvolution(metal::CommandGraph &graph,
                              DraftConvolutionBuffers buffers,

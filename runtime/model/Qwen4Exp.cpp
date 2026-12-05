@@ -5,7 +5,9 @@
 #include "model/SafetensorsImage.hpp"
 #include "model/SparseRowStore.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -55,16 +57,16 @@ Qwen4IndexerWeights readIndexer(WeightFile &file, const BlockTargetFormat &forma
   return indexer;
 }
 
-// Throws unless Flash-Next's own dimensions are set: the hyper-connections,
-// the QSA indexer, and a PLE n-gram embedding of 2 to kPleMaximumNgram tokens
-// that feeds a GDN layer. loadQwenTarget checks the hybrid's
-// (requireQwenLayout).
+// Throws unless the Qwen4 architecture's own dimensions are set: the
+// hyper-connections, the QSA indexer, and a PLE n-gram embedding of 2 to
+// kPleMaximumNgram tokens that feeds a GDN layer. loadQwenTarget checks the
+// hybrid's (requireQwenLayout).
 void requireQwen4Layout(const Qwen4ExpLayout &layout) {
   if (!layout.hyperConnections || !layout.hyperRank || !layout.indexerHeads || !layout.indexerHeadDimension ||
       !layout.indexerTopBlocks || !layout.indexerBlockTokens || layout.pleNgram < 2 ||
       layout.pleNgram > kPleMaximumNgram || !layout.pleHeadsPerNgram || !layout.pleHeadDimension ||
       !layout.pleConvolutionTaps || layout.pleLayer >= layout.layers || layout.isFullAttentionLayer(layout.pleLayer))
-    throw WeightStoreError("Qwen3.8-Flash-Next layout is inconsistent");
+    throw WeightStoreError("Qwen4 layout is inconsistent");
 }
 
 // The PLE hash of the multipliers, heads' offsets and sizes and table rows
@@ -122,18 +124,42 @@ Qwen4PleHash readPleHash(const GgufFile &file, const Qwen4ExpLayout &layout) {
   return hash;
 }
 
-// The PLE hash an MLX checkpoint holds as its ngram embedding's buffers
-// (I64 layer_multipliers [pleNgram], ngram_heads_offsets and
-// ngram_heads_vocab_sizes [heads]), which mlx-community's equal its GGUF's
-// metadata (the 48 GB M5 Pro), checked as a GGUF's (checkedPleHash); its
-// table's rows are its shards' (shards.N). Its end-of-sequence token is the
-// config's, which the configuration check holds to the layout's
-// (model/ModelDescriptor.mm); its image token is the layout's
-// (pleImageToken), as no buffer states one and the check reads only the text
-// config, which holds none.
+// The PLE hash a safetensors checkpoint holds (checkedPleHash): its ngram
+// embedding's buffers (I64 layer_multipliers [pleNgram], ngram_heads_offsets
+// and ngram_heads_vocab_sizes [heads]), which mlx-community's Flash-Next
+// conversions keep and which equal its GGUF's metadata (the 48 GB M5 Pro); or,
+// of a table stored a module a head without them (mlx-community's
+// Qwen4-35B-A3B conversions), the heads' rows its modules hold, their
+// offsets those rows' prefix sums and the multipliers the reference derives
+// (qwen4PleMultipliers). Its table's rows are its modules'
+// (safetensors::pleTableModules), each a head's where it keeps them apart.
+// Its end-of-sequence token is the config's, which the configuration check
+// holds to the layout's (model/ModelDescriptor.mm); its image token is the
+// layout's (pleImageToken), as no buffer states one and the check reads only
+// the text config, which holds none.
 Qwen4PleHash readPleHash(const SafetensorsCheckpoint &checkpoint, const Qwen4ExpLayout &layout) {
   const std::string embedding = safetensors::layerPrefix(safetensors::moduleNames(checkpoint), layout.pleLayer) +
                                 "ple.ple_embedding.";
+  const safetensors::PleTableModules table = safetensors::pleTableModules(checkpoint, layout.pleLayer);
+  std::vector<uint64_t> moduleRows;
+  uint64_t tableRows = 0;
+  for (const std::string &module : table.modules) {
+    const SourceTensor &codes = checkpoint.require(module + ".weight");
+    moduleRows.push_back(codes.shape.empty() ? 0 : codes.shape.front());
+    tableRows += moduleRows.back();
+  }
+  if (table.perHead && moduleRows.size() != layout.pleHeads())
+    throw WeightStoreError("the checkpoint's PLE table holds " + std::to_string(moduleRows.size()) +
+                           " heads' modules; the layout's hash has " + std::to_string(layout.pleHeads()));
+  if (table.perHead && !checkpoint.find(embedding + "layer_multipliers")) {
+    std::vector<uint64_t> offsets;
+    uint64_t offset = 0;
+    for (const uint64_t rows : moduleRows) {
+      offsets.push_back(offset);
+      offset += rows;
+    }
+    return checkedPleHash(layout, qwen4PleMultipliers(layout), offsets, moduleRows, tableRows);
+  }
   const auto values = [&](const char *name, uint64_t count, double limit) {
     const SourceTensor &tensor = checkpoint.require(embedding + name);
     if (tensor.dtype != "I64" || tensor.shape != std::vector<uint64_t>{count})
@@ -147,15 +173,12 @@ Qwen4PleHash readPleHash(const SafetensorsCheckpoint &checkpoint, const Qwen4Exp
     }
     return result;
   };
-  uint64_t tableRows = 0;
-  for (uint32_t shard = 0;; ++shard) {
-    const SourceTensor *codes = checkpoint.find(embedding + "ngram_embedding.shards." + std::to_string(shard) + ".weight");
-    if (!codes) break;
-    tableRows += codes->shape.empty() ? 0 : codes->shape.front();
-  }
+  const std::vector<uint64_t> sizes = values("ngram_heads_vocab_sizes", layout.pleHeads(), kHeadValueLimit);
+  // A head's module holds the head's rows, which its buffer states.
+  if (table.perHead && sizes != moduleRows)
+    throw WeightStoreError("the checkpoint's PLE heads' modules do not hold the rows its hash states");
   return checkedPleHash(layout, values("layer_multipliers", layout.pleNgram, kMultiplierLimit),
-                        values("ngram_heads_offsets", layout.pleHeads(), kHeadValueLimit),
-                        values("ngram_heads_vocab_sizes", layout.pleHeads(), kHeadValueLimit), tableRows);
+                        values("ngram_heads_offsets", layout.pleHeads(), kHeadValueLimit), sizes, tableRows);
 }
 
 Qwen4PleHash readPleHash(const GgufTargetLoader &gguf, const Qwen4ExpLayout &layout) {
@@ -166,6 +189,24 @@ Qwen4PleHash readPleHash(const SafetensorsTargetLoader &safetensors, const Qwen4
 }
 
 } // namespace
+
+std::vector<uint64_t> qwen4PleMultipliers(const Qwen4ExpLayout &layout) {
+  // splitmix64's increment and finalizer, as the reference applies them.
+  constexpr uint64_t kGamma = 0x9E3779B97F4A7C15ULL;
+  const auto splitmix64 = [](uint64_t value) {
+    value += kGamma;
+    value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    value = (value ^ (value >> 27)) * 0x94D049BB133111EBULL;
+    return value ^ (value >> 31);
+  };
+  constexpr uint64_t kLayerPrime = 10007, kPleLayerIndex = 0;
+  const uint64_t largest = uint64_t{INT64_MAX} / std::max<uint64_t>(layout.vocabularySize, 1);
+  const uint64_t half = std::max<uint64_t>(1, largest / 2), base = layout.pleSeed + kLayerPrime * kPleLayerIndex;
+  std::vector<uint64_t> multipliers;
+  for (uint32_t position = 0; position < layout.pleNgram; ++position)
+    multipliers.push_back(2 * (splitmix64(base + kGamma * (position + 1)) % half) + 1);
+  return multipliers;
+}
 
 Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout layout,
                                     const QwenTargetFiles &files) {

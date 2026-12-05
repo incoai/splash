@@ -1,7 +1,7 @@
 #pragma once
 
 // Parameters of the n-gram embedding kernels (kernels/shared/ngram_embedding.metal,
-// ops/NgramEmbedding.cpp), Qwen3.8-Flash-Next's PLE: the hashes of each
+// ops/NgramEmbedding.cpp), the Qwen4 architecture's PLE: the hashes of each
 // token's 2- to n-gram select rows of a table, whose key and value
 // projections gate a value per stream of a hyper-connected residual
 // (metal/abi/HyperConnection.h), added to the streams through a dilated

@@ -20,6 +20,18 @@ canary conversation whose later system message carries a marker:
   (such as a BOS token), or the patch failed a probe. A request with a later
   system message fails with a 400 instead of losing it.
 
+A later system message may also declare tools, which request preparation
+makes a message of its own, ``{"role": "system", "tools": [...]}``, ahead of
+the message's text. The probe finds, without assuming any chat format's
+markers, whether the template can declare them there: its own block for
+``tools`` is copied to the start of its message loop, for such a message,
+with ``tools`` set to the message's, and the copy is kept only if every
+canary renders as it does without the declaration, with what the template
+declares the same tools with at the top level between the turns before and
+after it (``in_place``). A request whose template keeps no copy
+(``top_level``) declares them with the top-level tools, which changes its
+prompt from those on.
+
 The probe also records the generation prompt under each reasoning effort, and
 under other template variables a request first sets: a request's prompt must
 end with it, it says whether generation starts in a think block, and the
@@ -43,6 +55,7 @@ tokenizer's.
 import json
 import re
 import sys
+import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -90,6 +103,9 @@ RENDERS = "renders"
 REJECTS = "rejects"
 DROPS = "drops"
 MISPLACES = "misplaces"
+# Where the tools a later system message declares render.
+IN_PLACE = "in_place"
+TOP_LEVEL = "top_level"
 
 LATER_SYSTEM_UNSUPPORTED = (
     "this model's chat template does not accept system messages after the first message"
@@ -124,7 +140,13 @@ def read_template_file(path):
 
 # What a template that rejects one of the REASONING_EFFORTS renders instead;
 # one that rejects none renders by enable_thinking alone (render_chat_template).
-REASONING_EFFORT_ALIASES = {"high": "xhigh", "max": "xhigh", "minimal": "low"}
+# Qwen3.8's takes low, medium and xhigh; Qwen4's low, high and xhigh.
+REASONING_EFFORT_ALIASES = {
+    "medium": "high",
+    "high": "xhigh",
+    "max": "xhigh",
+    "minimal": "low",
+}
 
 
 def template_options(
@@ -205,6 +227,15 @@ class ChatTemplate:
     # can set over Splash's own: one that reads only enable_thinking, as
     # Qwen3.6's does, renders without it.
     reads_effort: bool
+    # The source that also declares the tools a later system message
+    # carries where it occurs (_declaring); None where the template cannot,
+    # and those tools render with the top-level ones.
+    declaring_source: str | None
+
+    @property
+    def later_tools(self):
+        """IN_PLACE or TOP_LEVEL: where a later system message's tools render."""
+        return TOP_LEVEL if self.declaring_source is None else IN_PLACE
 
     def accepts(self, messages):
         """Whether requests with these normalized messages are served: a
@@ -219,6 +250,43 @@ class ChatTemplate:
         key = _generation_key(options)
         found = self.generation_prompts.get(key)
         return found if found is not None else self.probe(key)
+
+
+# What /v1/models reports of reasoning where a request's effort decides
+# nothing: no efforts, so that a client offers none.
+NO_REASONING = {"thinks": None, "efforts": [], "default": None}
+
+
+def tokenizer_reasoning(directory, chat_format):
+    """What /v1/models reports of reasoning for a model no server has started
+    (Frontend.reasoning, under no server default): its tokenizer's default
+    template's (ChatTemplate.reasoning). The tokenizer is loaded from
+    directory as a start loads it, but for its vocabulary, which no template
+    reads and which takes the load's time (0.3 to 0.8 s of it, against
+    0.05): an empty tokenizer.json stands in for its own. The installer
+    records the report for the desktop app."""
+    if not chat_format.reasoning_switch:
+        return dict(NO_REASONING)
+    from tokenizers import Tokenizer, models
+    from transformers import AutoTokenizer
+
+    directory = Path(directory)
+    with tempfile.TemporaryDirectory(prefix="splash-template-") as scratch:
+        if (directory / "tokenizer.json").exists():
+            for file in directory.iterdir():
+                if file.name != "tokenizer.json":
+                    (Path(scratch) / file.name).symlink_to(file.resolve())
+            (Path(scratch) / "tokenizer.json").write_text(
+                Tokenizer(models.BPE()).to_str()
+            )
+            directory = Path(scratch)
+        tokenizer = AutoTokenizer.from_pretrained(
+            directory, local_files_only=True, trust_remote_code=False
+        )
+    templates = ChatTemplates(
+        tokenizer, opens_own_message=chat_format.opens_own_message
+    )
+    return dict(templates.select(None).reasoning)
 
 
 class ChatTemplates:
@@ -260,12 +328,17 @@ class ChatTemplates:
         return self.templates["default"]
 
     def status(self):
+        """What /status reports of the templates: where a later system
+        message renders, and where its tools do, by name for named ones."""
+        keys = ("later_system", "later_tools")
         if None in self.templates:
-            return {"later_system": self.templates[None].later_system}
+            return {key: getattr(self.templates[None], key) for key in keys}
         return {
-            "later_system": {
-                name: template.later_system for name, template in self.templates.items()
+            key: {
+                name: getattr(template, key)
+                for name, template in self.templates.items()
             }
+            for key in keys
         }
 
     def describe(self):
@@ -273,6 +346,8 @@ class ChatTemplates:
         return " · ".join(
             ("" if name is None else f"{name} ")
             + _DESCRIPTIONS[template.later_system].format(template.original)
+            + ", "
+            + _DECLARATIONS[template.later_tools]
             + ", "
             + _generation_description(template.generation_prompts)
             for name, template in self.templates.items()
@@ -291,6 +366,10 @@ _DESCRIPTIONS = {
         "requests with later system messages are rejected "
         "(the original template {} them)"
     ),
+}
+_DECLARATIONS = {
+    IN_PLACE: "declares later tools in place",
+    TOP_LEVEL: "declares later tools with the top-level tools",
 }
 
 
@@ -382,7 +461,18 @@ def _prepare(render, encode, source, opens_own_message):
         *_reasoning(render, source),
         _thinking_end(render, source),
         _reads_effort(source),
+        _declaring(render, source),
     )
+
+
+def _declaring(render, source):
+    """The source that also declares the tools a later system message
+    carries where it occurs (_declaration_copy), kept only if it declares
+    them in place (_declares_in_place); None otherwise."""
+    candidate = _declaration_copy(source)
+    if candidate is not None and _declares_in_place(render, source, candidate):
+        return candidate
+    return None
 
 
 def _reads_effort(source):
@@ -462,6 +552,31 @@ _TOOLS = [
         },
     }
 ]
+# A later system message's declaration of a tool the top-level tools do not
+# hold, as request preparation makes it (normalize_messages).
+_DECLARED = [
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch",
+            "description": "Fetch a page.",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+    }
+]
+_DECLARATION = {"role": "system", "tools": _DECLARED}
+# The turns before and after a later declaration: a question after a reasoned
+# answer, with and without a system prompt, and a tool's result, which the
+# model goes on from.
+_DECLARATION_CANARIES = (
+    ([_SYSTEM, _ASK, _THOUGHT], [_NEXT]),
+    ([_ASK, _ANSWER], [_NEXT]),
+    ([_SYSTEM, _ASK, _CALL, _RESULT], []),
+)
 # Pairs of a canary and the same conversation without its later system message.
 _CANARIES = (
     ([_SYSTEM, _ASK, _ANSWER, _LATER, _NEXT], [_SYSTEM, _ASK, _ANSWER, _NEXT]),
@@ -660,6 +775,54 @@ def _verified(render, original, patched):
     return True
 
 
+def _declares_in_place(render, source, candidate):
+    """Under every option, wherever the template renders a declaration
+    canary's turns before it as a prefix of the conversation without it, the
+    candidate renders the canary as that conversation with what the template
+    declares the same tools with at the top level (_declaration) where those
+    turns end: not a byte before or after it changed. Where the template
+    renders the earlier turns otherwise once a later one follows, as
+    Qwen3.6's does unless preserve_thinking is true, no prefix stays to keep,
+    and the canary is not checked there (66 of its 147 with each option for
+    Qwen3.6, none for Inkling 2 or Flint)."""
+    for options in _OPTIONS:
+        declaration = _declaration(render, source, options)
+        for before, after in _DECLARATION_CANARIES:
+            plain = _outcome(render, source, before + after, options)
+            history = _outcome(
+                render, source, before, {**options, "add_generation_prompt": False}
+            )
+            if not (
+                isinstance(plain, str)
+                and isinstance(history, str)
+                and plain.startswith(history)
+            ):
+                continue
+            late = _outcome(render, candidate, [*before, _DECLARATION, *after], options)
+            if declaration is None or late != (
+                history + declaration + plain[len(history) :]
+            ):
+                return False
+    return True
+
+
+def _declaration(render, source, options):
+    """What the template declares _DECLARED with at the top level under these
+    options: the text the tools add ahead of a question. None where they add
+    none naming the tool, or add it elsewhere."""
+    options = {**options, "add_generation_prompt": False}
+    bare = _outcome(
+        render, source, [_ASK], {k: v for k, v in options.items() if k != "tools"}
+    )
+    headed = _outcome(render, source, [_ASK], {**options, "tools": _DECLARED})
+    if not (
+        isinstance(bare, str) and isinstance(headed, str) and headed.endswith(bare)
+    ):
+        return None
+    text = headed[: len(headed) - len(bare)]
+    return text if _DECLARED[0]["function"]["name"] in text else None
+
+
 def _system_block(render, source):
     """The template's own block around a system message's content.
 
@@ -742,6 +905,55 @@ def _patch(render, source, original):
     return source[:start] + replacement + source[end:]
 
 
+def _declaration_copy(source):
+    """The template with its block that declares tools also at the start of
+    its message loop, for a system message that carries tools, as the
+    message's: the one if, outside the loop, whose condition reads tools,
+    copied whole, after which the message renders nothing else. None where
+    the template has not one such block and one loop over messages."""
+    source = source.replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        tree = _ENVIRONMENT.parse(source)
+    except TemplateSyntaxError:
+        return None
+    loops = list(_message_loops(tree))
+    nested = {id(node) for loop, _ in loops for node in loop.find_all(nodes.For)}
+    loops = [(loop, variable) for loop, variable in loops if id(loop) not in nested]
+    inside = {id(node) for loop, _ in loops for node in loop.find_all(nodes.If)}
+    guards = [
+        node
+        for node in tree.find_all(nodes.If)
+        if id(node) not in inside and _reads(node.test, "tools")
+    ]
+    # An elif is an If of its own, as is an if within the block.
+    within = {id(node) for branch in tree.find_all(nodes.If) for node in branch.elif_}
+    within |= {id(node) for guard in guards for node in guard.find_all(nodes.If)}
+    guards = [guard for guard in guards if id(guard) not in within]
+    if len(loops) != 1 or len(guards) != 1:
+        return None
+    ((loop, variable),), (guard,) = loops, guards
+    spans = _tag_spans(source)
+    depth = 0
+    for left, right in spans[guard.lineno :]:
+        statement = _STATEMENT.match(source, left, right)
+        keyword = statement and statement.group(1)
+        depth += (keyword == "if") - (keyword == "endif")
+        if not depth:
+            break
+    else:
+        return None
+    block = source[spans[guard.lineno][0] : right]
+    start, body = spans[loop.lineno]
+    # The loop's tag strips what follows it as before, now after the copy.
+    close = _STATEMENT_TAIL.search(source, start, body).group()
+    copy = (
+        f"{{% if {variable}.role == 'system' and {variable}.tools %}}"
+        f"{{% with tools = {variable}.tools %}}{block}{{% endwith %}}"
+        f"{{% continue %}}{{% endif {close}"
+    )
+    return source[:body] + copy + source[body:]
+
+
 # Structural matching. Jinja parses the template to find the construct, and
 # lexes it to locate the tag the construct was parsed from.
 
@@ -773,6 +985,8 @@ _ENVIRONMENT = Environment(
     extensions=["jinja2.ext.loopcontrols", _Generation, _TagNumbers]
 )
 _STATEMENT_HEAD = re.compile(r"\{%[-+]?\s*")
+_STATEMENT = re.compile(r"\{%[-+]?\s*(\w+)")
+_STATEMENT_TAIL = re.compile(r"[-+]?%\}$")
 
 
 def _tag_spans(source):
@@ -809,6 +1023,15 @@ def _within(body, kind):
         if isinstance(node, kind):
             yield node
         yield from node.find_all(kind)
+
+
+def _reads(expression, name):
+    """Whether an expression reads the variable `name`."""
+    return any(
+        node.name == name
+        for node in (expression, *expression.find_all(nodes.Name))
+        if isinstance(node, nodes.Name)
+    )
 
 
 def _terms(node, operator):

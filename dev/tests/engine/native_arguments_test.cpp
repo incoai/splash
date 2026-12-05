@@ -114,6 +114,7 @@ void testServerCommandLines(const char *path) {
       {"disk_off", [](NativeArguments &read) { read.maxCacheDisk = {}; }},
       {"disk", [](NativeArguments &read) { read.maxCacheDisk = {.bytes = 5 * kGiB}; }},
       {"disk_writes", [](NativeArguments &read) { read.maxCacheDiskWritesBytes = 200 * kGiB; }},
+      {"history_spacing", [](NativeArguments &read) { read.cacheHistorySpacingTokens = 16384; }},
       {"persistent_auto", [](NativeArguments &read) { read.persistentCache = true; }},
       {"persistent",
        [](NativeArguments &read) {
@@ -167,6 +168,9 @@ void testServerCommandLines(const char *path) {
        [](NativeArguments &read) { read.stateFormat = ops::GdnStateFormat::Float32; }},
       {"cached_states_exact", [](NativeArguments &read) { read.exactCachedStates = true; }},
       {"cached_states_default", [](NativeArguments &read) { read.exactCachedStates = false; }},
+      {"weights_auto", [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Q8_0; }},
+      {"weights_default",
+       [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Published; }},
       // A relaunch asks for the first engine's context beside that engine's
       // MAX_CONTEXT: it is planned as that engine was, and serves what its
       // plan holds of the context.
@@ -207,6 +211,7 @@ void testServerCommandLines(const char *path) {
            read.maxCacheDisk.automatic == meant.maxCacheDisk.automatic &&
            read.maxCacheDisk.bytes == meant.maxCacheDisk.bytes &&
            read.maxCacheDiskWritesBytes == meant.maxCacheDiskWritesBytes &&
+           read.cacheHistorySpacingTokens == meant.cacheHistorySpacingTokens &&
            read.persistentCache == meant.persistentCache && read.cacheRoot == meant.cacheRoot &&
            read.kvFormat == meant.kvFormat && read.stateFormat == meant.stateFormat &&
            read.exactCachedStates == meant.exactCachedStates &&
@@ -217,9 +222,9 @@ void testServerCommandLines(const char *path) {
            read.neuralEngine == meant.neuralEngine && read.recalibrateAne == meant.recalibrateAne &&
            read.pleMemory == meant.pleMemory &&
            read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
-           read.kvSpillAlways == meant.kvSpillAlways && read.kvWindowTrim == meant.kvWindowTrim &&
+           read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
-           read.lanes == meant.lanes;
+           read.weights == meant.weights && read.lanes == meant.lanes;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -245,11 +250,12 @@ void testNeuralEngine() {
           "--ane did not reach the arguments as given");
 }
 
-// Activations may round to int8 unless --activations bf16 keeps them bf16;
-// --activations auto, which the server never writes, keeps the rule.
+// Activations may round to int8 under --activations auto and stay bf16 under
+// --activations bf16; without the option the arguments name neither, and the
+// model's family gives its default (ModelDescriptor::activations).
 void testInt8Activations() {
   const ModelDirectory model;
-  require(parse(model, {"auto", "auto"}).int8Activations == ops::Int8Activations::On &&
+  require(!parse(model, {"auto", "auto"}).int8Activations &&
               parse(model, {"auto", "auto", "--activations", "auto"}).int8Activations == ops::Int8Activations::On &&
               parse(model, {"auto", "auto", "--activations", "bf16"}).int8Activations == ops::Int8Activations::Off,
           "--activations did not reach the arguments as given");
@@ -274,16 +280,6 @@ void testStreamedMemoryAndSpill() {
               !automatic.sparseKvMemory && !automatic.kvSpillAlways,
           "auto did not leave the stores to the planner");
   require(parse(model, {"auto", "auto", "--kv-spill", "always"}).kvSpillAlways, "--kv-spill always was not read");
-}
-
-// A windowed target trims the pages every window has passed unless
-// --kv-window-trim off, which only validation passes, keeps them Full.
-void testWindowTrim() {
-  const ModelDirectory model;
-  require(parse(model, {"auto", "auto"}).kvWindowTrim &&
-              parse(model, {"auto", "auto", "--kv-window-trim", "on"}).kvWindowTrim &&
-              !parse(model, {"auto", "auto", "--kv-window-trim", "off"}).kvWindowTrim,
-          "--kv-window-trim did not reach the arguments as given");
 }
 
 // A command line the server never writes is refused with what is wrong.
@@ -318,6 +314,8 @@ void testRefusals() {
   refuses({"auto", "auto", "--ane-calibration", "on"}, "--ane-calibration requires again");
   for (const char *value : {"on", "off", "BF16", ""})
     refuses({"auto", "auto", "--activations", value}, "--activations requires auto or bf16");
+  for (const char *value : {"q8", "published", "16", "AUTO", "bf16", ""})
+    refuses({"auto", "auto", "--weights", value}, "--weights requires original or auto");
   for (const char *requests : {"0", "9", "-1", "eight", ""})
     refuses({"auto", "auto", "--max-concurrent-requests", requests},
             "--max-concurrent-requests requires an integer in [1, 8]");
@@ -333,8 +331,7 @@ void testRefusals() {
     refuses({"auto", "auto", "--sparse-kv-memory", size}, "--sparse-kv-memory requires a positive byte count or auto");
   for (const char *spill : {"never", "auto", ""})
     refuses({"auto", "auto", "--kv-spill", spill}, "--kv-spill requires always");
-  for (const char *trim : {"never", "auto", ""})
-    refuses({"auto", "auto", "--kv-window-trim", trim}, "--kv-window-trim requires on or off");
+  refuses({"auto", "auto", "--kv-window-trim", "off"}, "unexpected argument --kv-window-trim");
   refuses({"auto", "auto", "--persistent-cache", "yes"}, "--persistent-cache requires on or off");
   refuses({"auto", "auto", "0", "--persistent-cache", "on"},
           "--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
@@ -352,6 +349,13 @@ void testRefusals() {
   require(parse(model, {"auto", "auto", "5368709120", "--max-cache-disk-writes", "0"})
                   .maxCacheDiskWritesBytes == 0,
           "--max-cache-disk-writes 0 set a write budget");
+  for (const char *spacing : {"4095", "0", "16K", "-1", ""})
+    refuses({"auto", "auto", "--cache-history-spacing", spacing},
+            "--cache-history-spacing requires a token count of at least 4096");
+  refuses({"auto", "auto", "0", "--cache-history-spacing", "16384"},
+          "--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
+  require(parse(model, {"auto", "auto", "--cache-history-spacing", "4096"}).cacheHistorySpacingTokens == 4096,
+          "--cache-history-spacing did not take its floor");
   refuses({"auto", "auto", "--max-memory", "32G"},
           "unexpected argument --max-memory");
   for (const char *memory : {"0", "32G", "-1"})
@@ -433,7 +437,6 @@ int main(int argc, char **argv) {
     testInt8Activations();
     testVerifyRows();
     testStreamedMemoryAndSpill();
-    testWindowTrim();
     testRefusals();
     testARelaunchKeepsItsFirstEnginesMaxContext();
     std::cout << "native arguments tests passed\n";

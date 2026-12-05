@@ -10,7 +10,6 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace splash::ops {
 
@@ -33,7 +32,7 @@ uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
 // kv_path_commit.metal): query heads over KV heads of a head dimension and
 // how they read the pages, and their kernels' name suffix, the path commits'
 // by KV heads, head dimension and the value order of the reader. The sparse
-// kernels read selected blocks of token-major values (Qwen3.8-Flash-Next's);
+// kernels read selected blocks of token-major values (the Qwen4 families');
 // the dense page loop reads every page of dimension-major ones. Each
 // geometry's kernels are compiled for:
 // - gated: projection rows that hold each query head's output gate after its
@@ -66,7 +65,8 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{24, 4, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "", ""},
     CompiledAttention{16, 2, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "_kv2_g8", "_kv2_g8"},
     CompiledAttention{32, 2, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "_kv2_g16", "_kv2_g8"},
-    CompiledAttention{24, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g12", "_kv2_vt"},
+    CompiledAttention{24, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g12_vt", "_kv2_vt"},
+    CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt"},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
 };
 
@@ -171,13 +171,13 @@ uint64_t gateBytes(uint64_t rows, const CompiledAttention &compiled) {
 // The q/k projection's bindings: the packed rows and norms, a rotated
 // variant's RoPE tables of `rows` rows, then the staging of the queries and
 // the sequences' page tables, which take the keys and values.
-std::vector<metal::MetalBuffer> projectionBindings(const CompiledAttention &compiled, AttentionVariant variant,
-                                                   uint64_t rows, metal::MetalBuffer packed,
-                                                   const NormWeights &queryNorm, const NormWeights &keyNorm,
-                                                   metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
-                                                   metal::MetalBuffer queries,
-                                                   std::span<const metal::MetalBuffer> pageTables) {
-  std::vector<metal::MetalBuffer> bindings{std::move(packed), queryNorm.buffer, keyNorm.buffer};
+metal::BufferList projectionBindings(const CompiledAttention &compiled, AttentionVariant variant,
+                                     uint64_t rows, metal::MetalBuffer packed,
+                                     const NormWeights &queryNorm, const NormWeights &keyNorm,
+                                     metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
+                                     metal::MetalBuffer queries,
+                                     std::span<const metal::MetalBuffer> pageTables) {
+  metal::BufferList bindings{std::move(packed), queryNorm.buffer, keyNorm.buffer};
   if (variant.rotated) {
     const uint64_t bytes = rows * compiled.rotaryPairs * sizeof(float);
     requireBytes(ropeCos, bytes, "attention RoPE cosine");
@@ -334,7 +334,7 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
   requireBytes(packed, uint64_t{rows.rows} * packedWidth(kernel) * 2, "attention q/k/v");
   requireQueries(queries, command, queryHeads / layout.kvHeads, layout, command.last.chunk_tokens);
   for (size_t s = 0; s < sequences.size(); ++s) requirePageTable(pageTables[s], sequences[s]);
-  std::vector<metal::MetalBuffer> bindings = projectionBindings(
+  metal::BufferList bindings = projectionBindings(
       kernel, variant, rows.rows, std::move(packed), queryNorm, keyNorm, std::move(ropeCos), std::move(ropeSin),
       std::move(queries), pageTables);
   bindings.push_back(rows.layout);
@@ -444,13 +444,12 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       tables[d] = history.pageTable;
     }
     const auto bound = laneBindings(std::span(tables).first(dispatch.sequences));
-    std::vector<metal::MetalBuffer> split{queries, partials, statistics};
+    metal::BufferList split{queries, partials, statistics};
     split.insert(split.end(), bound.begin(), bound.end());
     // Without tree rows a split binds another buffer of the dispatch for
     // them, of which it reads nothing.
     split.insert(split.end(), {rows.tree ? rows.tree : partials, rows.layout});
-    std::vector<metal::MetalBuffer> reduce{partials, statistics, gates, output.hidden, tableInput, tableSums,
-                                           rows.layout};
+    metal::BufferList reduce{partials, statistics, gates, output.hidden, tableInput, tableSums, rows.layout};
     if (plan.sparse) {
       // Without lists, or without tree rows for the row masks, a sparse
       // kernel binds another buffer of the dispatch for them, of which it
@@ -525,11 +524,11 @@ void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::Meta
             {tiles, sequences.size(), 1}, {SPLASH_ATTENTION_BLOCK_LIST_THREADS, 1, 1});
 }
 
-void PagedAttention::addPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t extentPages,
+void PagedAttention::addPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
                                    std::span<const metal::MetalBuffer> pageTables,
                                    std::span<const uint32_t> committed, uint32_t laneRows,
                                    const metal::MetalBuffer &paths) {
-  addKvPathCommit(graph, commitKernel, layout, extentPages, pageTables, committed, laneRows, paths);
+  addKvPathCommit(graph, commitKernel, layout, regions, extentPages, pageTables, committed, laneRows, paths);
 }
 
 void PagedAttention::addStageLayer(metal::CommandGraph &graph, SplashKvLayer poolLayer, metal::MetalBuffer poolTable,
