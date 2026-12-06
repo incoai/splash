@@ -74,6 +74,41 @@ double parseDecodeShare(std::string_view value) {
   return result;
 }
 
+float parsePhaseTemperature(std::string_view option, std::string_view value) {
+  double result = 0.0;
+  if (!parseFinite(value, result) || result < 0.0)
+    throw UsageError(std::string(option) + " requires a nonnegative finite number");
+  return static_cast<float>(result);
+}
+
+uint32_t parseNonNegativeU32(std::string_view option, std::string_view value) {
+  uint32_t result = 0;
+  const char *end = value.data() + value.size();
+  auto parsed = std::from_chars(value.data(), end, result);
+  if (parsed.ec != std::errc{} || parsed.ptr != end)
+    throw UsageError(std::string(option) + " requires a nonnegative integer");
+  return result;
+}
+
+std::vector<uint32_t> parseTokenIdList(std::string_view option, std::string_view value) {
+  if (value.empty())
+    throw UsageError(std::string(option) + " requires one or more comma-separated token IDs");
+  std::vector<uint32_t> tokens;
+  size_t pos = 0;
+  while (pos <= value.size()) {
+    const size_t comma = value.find(',', pos);
+    const std::string_view part =
+        comma == std::string_view::npos ? value.substr(pos) : value.substr(pos, comma - pos);
+    if (part.empty())
+      throw UsageError(std::string(option) + " requires one or more comma-separated token IDs");
+    tokens.push_back(parseNonNegativeU32(option, part));
+    if (comma == std::string_view::npos)
+      break;
+    pos = comma + 1;
+  }
+  return tokens;
+}
+
 // BYTES|auto|off, as the server writes the memory of a store of streamed
 // weights (--expert-memory, --ple-memory).
 StreamedSetting parseStreamedSetting(std::string_view option, std::string_view value) {
@@ -213,10 +248,28 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {
       loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--thinking-temperature") {
+      result.thinkingTemperature.thinkingTemperature = parsePhaseTemperature(option, value);
+    } else if (option == "--output-temperature") {
+      result.thinkingTemperature.outputTemperature = parsePhaseTemperature(option, value);
+    } else if (option == "--thinking-anneal-tokens") {
+      result.thinkingTemperature.annealTokens = parseNonNegativeU32(option, value);
+    } else if (option == "--thinking-start-tokens") {
+      result.thinkingTemperature.startTokens = parseTokenIdList(option, value);
+    } else if (option == "--thinking-end-token") {
+      result.thinkingTemperature.endToken = parseNonNegativeU32(option, value);
+    } else if (option == "--thinking-also-end-token") {
+      result.thinkingTemperature.alsoEndToken = parseNonNegativeU32(option, value);
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }
   }
+  if (result.thinkingTemperature.annealTokens > 0 && !result.thinkingTemperature.enabled())
+    throw UsageError("--thinking-anneal-tokens requires --thinking-temperature or --output-temperature");
+  if ((!result.thinkingTemperature.startTokens.empty() || result.thinkingTemperature.endToken ||
+       result.thinkingTemperature.alsoEndToken) &&
+      !result.thinkingTemperature.enabled())
+    throw UsageError("--thinking-start-tokens and --thinking-end-token require --thinking-temperature or --output-temperature");
   if (result.persistentCache && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)
     throw UsageError("--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (result.maxCacheDiskWritesBytes && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)
@@ -243,6 +296,17 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       throw UsageError("--relaunch-context requires an integer in [1, " + std::to_string(most) + "]");
   }
   result.maxMemoryBytes = parseMaxMemory(argv[4]);
+  if (result.thinkingTemperature.enabled()) {
+    const bool explicitDelimiters =
+        !result.thinkingTemperature.startTokens.empty() || result.thinkingTemperature.endToken.has_value();
+    auto defaults = model::defaultThinkingDelimiters(result.model.target);
+    if (result.thinkingTemperature.startTokens.empty())
+      result.thinkingTemperature.startTokens = std::move(defaults.startTokens);
+    if (!result.thinkingTemperature.endToken)
+      result.thinkingTemperature.endToken = defaults.endToken;
+    if (!explicitDelimiters && !result.thinkingTemperature.alsoEndToken)
+      result.thinkingTemperature.alsoEndToken = defaults.alsoEndToken;
+  }
   return result;
 }
 

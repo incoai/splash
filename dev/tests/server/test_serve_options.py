@@ -305,6 +305,34 @@ OPTIONS = {
     ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
+    "--thinking-temperature": values(
+        "--thinking-temperature",
+        {"0": 0.0, "0.75": 0.75, "1.2": 1.2},
+        ("-0.1", "inf", "nan", "warm"),
+    ),
+    "--output-temperature": values(
+        "--output-temperature",
+        {"0": 0.0, "0.45": 0.45, "0.8": 0.8},
+        ("-0.1", "inf", "nan", "cool"),
+    ),
+    "--thinking-anneal-tokens": (
+        [
+            (["--thinking-anneal-tokens=0"], 0),
+            (
+                [
+                    "--thinking-temperature=0.85",
+                    "--output-temperature=0.45",
+                    "--thinking-anneal-tokens=400",
+                ],
+                400,
+            ),
+        ],
+        [
+            ["--thinking-anneal-tokens=-1"],
+            ["--thinking-anneal-tokens=1.5"],
+            ["--thinking-anneal-tokens=400"],
+        ],
+    ),
 }
 
 

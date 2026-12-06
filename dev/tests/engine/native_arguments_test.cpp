@@ -200,6 +200,23 @@ void testServerCommandLines(const char *path) {
       // Auto is the engine's default, which the server leaves out.
       {"expert_memory_auto", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.sparseKvMemory = 1200 * (kGiB >> 10); }},
+      {"thinking_temperature",
+       [](NativeArguments &read) {
+         read.thinkingTemperature.thinkingTemperature = 0.75F;
+         read.thinkingTemperature.outputTemperature = 0.45F;
+         read.thinkingTemperature.startTokens = {248068U};
+         read.thinkingTemperature.endToken = 248069U;
+         read.thinkingTemperature.alsoEndToken = 248058U;
+       }},
+      {"thinking_temperature_anneal",
+       [](NativeArguments &read) {
+         read.thinkingTemperature.thinkingTemperature = 0.85F;
+         read.thinkingTemperature.outputTemperature = 0.45F;
+         read.thinkingTemperature.annealTokens = 400U;
+         read.thinkingTemperature.startTokens = {248068U};
+         read.thinkingTemperature.endToken = 248069U;
+         read.thinkingTemperature.alsoEndToken = 248058U;
+       }},
   };
   // Every field but the model inspected from the directory, whose RoPE
   // scaling MAX_CONTEXT sets.
@@ -224,7 +241,8 @@ void testServerCommandLines(const char *path) {
            read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
            read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
-           read.weights == meant.weights && read.lanes == meant.lanes;
+           read.weights == meant.weights && read.lanes == meant.lanes &&
+           read.thinkingTemperature == meant.thinkingTemperature;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -405,6 +423,23 @@ void testRefusals() {
   const test::TemporaryDirectory empty("splash-native-arguments-empty");
   commandRefused({"serve-native", empty.path().string(), "auto", "auto"},
                  "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
+  refuses({"auto", "auto", "--thinking-temperature", "-0.1"},
+          "--thinking-temperature requires a nonnegative finite number");
+  refuses({"auto", "auto", "--output-temperature", "nan"},
+          "--output-temperature requires a nonnegative finite number");
+  refuses({"auto", "auto", "--thinking-anneal-tokens", "400"},
+          "--thinking-anneal-tokens requires --thinking-temperature or --output-temperature");
+  refuses({"auto", "auto", "--thinking-start-tokens", "248068"},
+          "--thinking-start-tokens and --thinking-end-token require --thinking-temperature or --output-temperature");
+  refuses({"auto", "auto", "--thinking-temperature", "0.75", "--thinking-start-tokens", "248068,"},
+          "--thinking-start-tokens requires one or more comma-separated token IDs");
+  // Explicit multi-token start/end override family defaults cleanly.
+  const NativeArguments customDelims =
+      parse(model, {"auto", "auto", "--thinking-temperature", "0.8", "--output-temperature", "0.4",
+                    "--thinking-start-tokens", "200001,200008", "--thinking-end-token", "200010"});
+  require(customDelims.thinkingTemperature.startTokens == (std::vector<uint32_t>{200001U, 200008U}) &&
+              customDelims.thinkingTemperature.endToken == 200010U,
+          "explicit thinking delimiters were not parsed");
 }
 
 } // namespace

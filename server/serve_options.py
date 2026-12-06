@@ -330,6 +330,33 @@ def parse_queue_size(value):
     return size
 
 
+def parse_phase_temperature(value):
+    """A nonnegative finite sampling temperature for thinking/output phase split."""
+    try:
+        temperature = float(value)
+    except ValueError:
+        temperature = math.nan
+    if not math.isfinite(temperature) or temperature < 0.0:
+        raise argparse.ArgumentTypeError(
+            "must be a nonnegative finite number such as 0.75 or 0.45"
+        )
+    return temperature
+
+
+def parse_thinking_anneal_tokens(value):
+    """Nonnegative token count over which thinking temperature cosine-anneals
+    toward output temperature (0 disables annealing for a 2-phase step)."""
+    try:
+        tokens = int(value)
+    except ValueError:
+        tokens = -1
+    if tokens < 0 or tokens > 2**32 - 1:
+        raise argparse.ArgumentTypeError(
+            "must be a nonnegative integer such as 0 or 400"
+        )
+    return tokens
+
+
 def parse_concurrent_requests(value):
     try:
         requests = int(value)
@@ -1077,6 +1104,45 @@ SERVE_OPTIONS = (
         ),
         engine=EngineArgument("--idle-sleep", text=_spelled("allow")),
     ),
+    ServeOption(
+        "--thinking-temperature",
+        "requests",
+        dict(
+            type=parse_phase_temperature,
+            default=None,
+            metavar="TEMP",
+            help="opt-in sampling temperature while inside a reasoning block "
+            "(<think>...</think>); never overrides greedy (temperature=0) requests "
+            "(default: disabled)",
+        ),
+        engine=EngineArgument("--thinking-temperature"),
+    ),
+    ServeOption(
+        "--output-temperature",
+        "requests",
+        dict(
+            type=parse_phase_temperature,
+            default=None,
+            metavar="TEMP",
+            help="opt-in sampling temperature outside reasoning blocks (final "
+            "answer and tool calls); never overrides greedy (temperature=0) "
+            "requests (default: disabled)",
+        ),
+        engine=EngineArgument("--output-temperature"),
+    ),
+    ServeOption(
+        "--thinking-anneal-tokens",
+        "requests",
+        dict(
+            type=parse_thinking_anneal_tokens,
+            default=0,
+            metavar="TOKENS",
+            help="optional cosine annealing length in thinking tokens from "
+            "--thinking-temperature toward --output-temperature (default: 0, "
+            "two-phase step)",
+        ),
+        engine=EngineArgument("--thinking-anneal-tokens"),
+    ),
 )
 
 
@@ -1130,6 +1196,15 @@ def check_serve_arguments(parser, args):
             "--default-reasoning-effort (SPLASH_DEFAULT_REASONING_EFFORT) sets "
             "the effort of requests that set none, and --reasoning-effort "
             "(SPLASH_REASONING_EFFORT) leaves none: it sets every request's"
+        )
+    if (
+        args.thinking_anneal_tokens > 0
+        and args.thinking_temperature is None
+        and args.output_temperature is None
+    ):
+        parser.error(
+            "--thinking-anneal-tokens requires --thinking-temperature or "
+            "--output-temperature"
         )
 
 

@@ -425,6 +425,7 @@ struct Runtime::Impl {
     // its lane's draft rings may hold such rows, so the lane returns them
     // cleared (QwenStateStorage::clearDraftRings).
     bool resultInvalid = false;
+    ThinkingTemperatureState thinkingTemp;
     // Every token the model has read or will read before the pending one:
     // the prompt (with any replayed generation) and the emitted output, which
     // the target may read (QwenTargetRequest).
@@ -613,6 +614,7 @@ struct Runtime::Impl {
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
   KvHistoryStream *historyStream;
+  ThinkingTemperatureConfig thinkingTemperature;
   // The resident requests the history's staging was reserved for
   // (reserveSpilledReads) since it was last given back, whose prefill
   // commands stream into it. A command in passes reserves it once, before
@@ -786,7 +788,19 @@ struct Runtime::Impl {
         draftModel(value.model.draft, value.backend, operators, targetModel->vocabularyProjection(),
                    geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
+        thinkingTemperature(std::move(value.thinkingTemperature)),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
+    if (thinkingTemperature.enabled()) {
+      logLine("Thinking/Output temperature split enabled: thinking=",
+              thinkingTemperature.thinkingTemperature
+                  ? std::to_string(*thinkingTemperature.thinkingTemperature)
+                  : std::string("pass-through"),
+              ", output=",
+              thinkingTemperature.outputTemperature
+                  ? std::to_string(*thinkingTemperature.outputTemperature)
+                  : std::string("pass-through"),
+              ", anneal_tokens=", thinkingTemperature.annealTokens);
+    }
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
       throw std::invalid_argument(
@@ -916,7 +930,7 @@ struct Runtime::Impl {
     return found->second;
   }
 
-  static bool samplingEnabled(const Request &entry) noexcept {
+  bool samplingEnabled(const Request &entry) const noexcept {
     return samplingPolicy(entry).samples();
   }
 
@@ -1554,7 +1568,7 @@ struct Runtime::Impl {
   // are left, its row 0 goes on with the end's tokens not yet selected; an
   // end that waits (thinkingEndWaits) starts at the first of those rows
   // whose mask admits it.
-  static ops::SamplingPolicy samplingPolicy(const Request &entry) noexcept {
+  ops::SamplingPolicy samplingPolicy(const Request &entry) const noexcept {
     std::optional<ops::ThinkingCutoff> cutoff;
     if (entry.thinking) {
       const ThinkingBudget &budget = entry.thinking->budget;
@@ -1563,7 +1577,11 @@ struct Runtime::Impl {
           std::span(budget.end).subspan(entry.thinking->endSelected),
           budget.alsoEnds, thinkingEndWaits(entry)};
     }
-    return {entry.sampling.topK, entry.sampling.temperature,
+    const float temperature =
+        thinkingTemperature.enabled()
+            ? entry.thinkingTemp.effectiveTemperature(entry.sampling.temperature, thinkingTemperature)
+            : entry.sampling.temperature;
+    return {entry.sampling.topK, temperature,
             entry.sampling.topP, entry.constraint == ConstraintMode::TokenMask,
             (entry.flags & RequestIgnoreEndOfSequence) != 0,
             samplingPenalties(entry), entry.sampling.minP, cutoff};
@@ -1644,6 +1662,8 @@ struct Runtime::Impl {
       throw std::logic_error("no selected token to commit");
     if (samplingPenalties(entry).active())
       ops::Sampling::countPenaltyTokens(penaltyWords(entry.stateLane), tokens);
+    if (thinkingTemperature.enabled())
+      entry.thinkingTemp.observeCommitted(tokens, thinkingTemperature);
     for (const uint32_t token : tokens) {
       if (!entry.thinking)
         break;
@@ -3738,6 +3758,8 @@ StateAdmission Runtime::resume(const ModelRequest &request) {
     entry.resident = true;
     entry.promptTokens = static_cast<uint32_t>(request.prompt.size());
     entry.tokens.assign(request.prompt.begin(), request.prompt.end());
+    if (impl_->thinkingTemperature.enabled() && entry.generatedTokens == 0)
+      entry.thinkingTemp.initializeFromPrompt(request.prompt, impl_->thinkingTemperature);
     entry.maxNewTokens = request.maxNewTokens;
     entry.images = std::move(images);
     entry.restoredTokens = request.restoredTokens;
@@ -3758,6 +3780,8 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.id = request.id;
   entry.promptTokens = static_cast<uint32_t>(request.prompt.size());
   entry.tokens.assign(request.prompt.begin(), request.prompt.end());
+  if (impl_->thinkingTemperature.enabled())
+    entry.thinkingTemp.initializeFromPrompt(request.prompt, impl_->thinkingTemperature);
   entry.maxNewTokens = request.maxNewTokens;
   entry.sampling = request.sampling;
   entry.constraint = request.constraint;
@@ -4191,7 +4215,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
 
     if (!entry.maskWords.empty())
       throw std::logic_error("constrained request has stale mask state");
-    if (Impl::samplingEnabled(entry)) {
+    if (impl_->samplingEnabled(entry)) {
       Impl::stageSamplingCycle(entry);
       impl_->uploadSamplingUniforms(entry, lane);
     }
@@ -4206,7 +4230,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
     // bit. Under a thinking budget whose end is not due, no deeper than the
     // thinking it has left: the cutoff's row selects the end whatever its
     // rows below propose.
-    const ops::SamplingPolicy policy = Impl::samplingPolicy(entry);
+    const ops::SamplingPolicy policy = impl_->samplingPolicy(entry);
     const std::optional<ops::ThinkingCutoff> &cutoff = policy.thinkingCutoff;
     const uint32_t left = impl_->verifyBudget ? remaining : kDecodeRows;
     depths[lane] = std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
@@ -4248,7 +4272,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
     // rows past a row of each other lane.
     laneResult.maximumRetained = std::min({remaining, step.laneCap, step.rows - (width - 1)});
     laneResult.forcedChain = proposals[lane].forced;
-    if (const auto cutoff = Impl::samplingPolicy(entry).thinkingCutoff) {
+    if (const auto cutoff = impl_->samplingPolicy(entry).thinkingCutoff) {
       laneResult.endDrafts = cutoff->replacedProposals();
       laneResult.ownSelections = std::min(cutoff->row, ExecutionLimits::targetVerifyRows);
     }

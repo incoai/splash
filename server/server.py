@@ -1293,7 +1293,7 @@ def _sampling_defaults(family, args):
     return {**asdict(family.sampling), **dict(args.sampling_default)}
 
 
-def _native_command(args, model_root, relaunch_context=None):
+def _native_command(args, model_root, relaunch_context=None, chat_format=None):
     """The engine's command line serving model_root, a relaunch's with
     `relaunch_context`, the context the first engine served. A relaunch is
     planned as the first engine was, for --max-context or the automatic
@@ -1306,6 +1306,19 @@ def _native_command(args, model_root, relaunch_context=None):
         str(model_root),
         *serve_options.engine_argv(args),
     ]
+    if chat_format is not None and (
+        args.thinking_temperature is not None or args.output_temperature is not None
+    ):
+        if chat_format.think_open_ids:
+            command.extend(
+                (
+                    "--thinking-start-tokens",
+                    ",".join(str(token_id) for token_id in chat_format.think_open_ids),
+                )
+            )
+        command.extend(("--thinking-end-token", str(chat_format.think_end_id)))
+        if chat_format.calls_end_reasoning:
+            command.extend(("--thinking-also-end-token", str(chat_format.call_open_id)))
     if relaunch_context is not None:
         command.extend(("--relaunch-context", str(relaunch_context)))
     return command
@@ -1498,9 +1511,12 @@ def main():
         # failure here closes the engine (finally, below); one of the
         # engine's is raised by wait_ready.
         runtime = engine_runtime.MultiplexedRuntime(
-            _native_command(args, model_root),
+            _native_command(args, model_root, chat_format=family.chat_format),
             relaunch_command=lambda first: _native_command(
-                args, model_root, first.max_context_tokens
+                args,
+                model_root,
+                first.max_context_tokens,
+                chat_format=family.chat_format,
             ),
             pending_limit=args.queue_size,
         )
