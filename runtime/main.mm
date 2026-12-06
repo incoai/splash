@@ -220,6 +220,7 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " vulkan-gdn LINKED_SPV [LANES]");
   writeStderrLine("       " + command + " vulkan-sparse LINKED_SPV [COMMITTED ROWS SPLITS]");
   writeStderrLine("       " + command + " vulkan-sparse-q8 PRODUCTION_SPV [COMMITTED ROWS SPLITS]");
+  writeStderrLine("       " + command + " vulkan-submits PRODUCTION_SPV [COUNT]");
   writeStderrLine("       " + command +
                   " vulkan-indexer LINKED_SPV [FIRST ROWS TOP_BLOCKS]");
 #endif
@@ -2012,6 +2013,44 @@ int checkVulkanSparseQ8(int argc, char **argv) {
   return 0;
 }
 
+// A submit-rate check: the production module's attention_block_lists, one
+// group, submitted and waited for COUNT times in a row (SPLASH_VULKAN_STEP
+// runs a warmup as thousands of such one-dispatch commands; jw16's Borealis
+// raised a GPU timeout after 4533 and 6075 of them on 2026-12-06).
+int checkVulkanSubmits(int argc, char **argv) {
+  if (argc < 3 || argc > 4)
+    throw engine::UsageError("vulkan-submits takes the production SPIR-V module and optional COUNT");
+  const uint32_t count = argc > 3 ? std::stoul(argv[3]) : 8000;
+  constexpr uint32_t rows = 8, MaskWords = 1, Stride = 64;
+  std::vector<uint32_t> mask(rows * MaskWords, 7u), layout = {0, rows};
+  uint32_t blParams[37] = {8, MaskWords, Stride, 1, rows, 0, rows, 96, 0};
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 30.0);
+  const auto buffer = [&](const void *data, size_t bytes) {
+    metal::MetalBuffer b = backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "vulkan-submits");
+    std::memcpy(b.contents(), data, bytes);
+    return b;
+  };
+  metal::MetalBuffer maskB = buffer(mask.data(), mask.size() * 4),
+                     listsB = backend.allocateBuffer(Stride * 4, metal::BufferStorage::Shared, "vulkan-submits"),
+                     countsB = backend.allocateBuffer(4, metal::BufferStorage::Shared, "vulkan-submits"),
+                     layB = buffer(layout.data(), layout.size() * 4);
+  metal::ComputeDispatch lists;
+  lists.pipelineName = "attention_block_lists";
+  lists.buffers = {{.index = 0, .buffer = maskB}, {.index = 1, .buffer = listsB},
+                   {.index = 2, .buffer = countsB}, {.index = 3, .buffer = layB}};
+  lists.bytes = {{.index = 4, .data = blParams, .sizeBytes = sizeof(blParams)}};
+  lists.threadgroups = metal::DispatchSize{1, 1, 1};
+  lists.threadsPerThreadgroup = metal::DispatchSize{256, 1, 1};
+  const auto started = AwakeClock::now();
+  for (uint32_t i = 1; i <= count; ++i) {
+    (void)backend.submitCommandAsync(std::span<const metal::ComputeDispatch>(&lists, 1)).wait();
+    if (i % 1000 == 0 || i == count)
+      std::printf("vulkan-submits: %u submits in %.1f s (%s)\n", i, millisecondsSince(started) / 1000.0,
+                  backend.capabilities().deviceName.c_str());
+  }
+  return 0;
+}
+
 // The block indexer's Linux check (kernels/bi_*.comp, block_indexer.metal's
 // five prompt-path entries): a sequence from a mid-block first_position over
 // ROWS rows — project the query/key heads, pool the blocks the step
@@ -2984,6 +3023,8 @@ int main(int argc, char **argv) {
         return splash::checkVulkanSparse(argc, argv);
       if (command == "vulkan-sparse-q8")
         return splash::checkVulkanSparseQ8(argc, argv);
+      if (command == "vulkan-submits")
+        return splash::checkVulkanSubmits(argc, argv);
       if (command == "vulkan-indexer")
         return splash::checkVulkanIndexer(argc, argv);
 #endif
