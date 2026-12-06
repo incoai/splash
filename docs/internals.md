@@ -30,9 +30,13 @@ error shape of OpenAI's APIs, which also answers on paths of no API;
 generated text as it arrives, one parser serving streamed and complete
 responses alike, in the family's chat format (`chat_format.py`), and
 `constraints.py` compiles token constraints. Messages and
-Responses build streamed and complete responses from the same block sequence;
-the one difference is a call cut by the token limit or a stop sequence, which a
-complete Messages response leaves out. `make architecture-check` prevents lower
+Responses build streamed and complete responses from the same block sequence.
+Streamed and complete answers differ where a streamed call cannot be taken
+back ([Tool calls](api.md#tool-calls)): a call cut by the token limit or a
+stop sequence ends with the arguments it sent, which every complete response
+leaves out, and a call whose JSON arguments, which the model writes (Inkling),
+do not read as an object at its close ends as sent, which a complete response
+returns as the model's text. `make architecture-check` prevents lower
 layers from importing the HTTP entry module and a dialect from importing
 another, and keeps one import style in
 `server/` and `install/`: a module imports its package's modules relatively.
@@ -4073,7 +4077,12 @@ the SSD cache's room bounded it), configuration, the model's files, the
 device, a start command short of GPU memory, or internal. The server ends the
 start with its message (`Error · …`, or `Engine restart failed · …` for a
 relaunch). An engine that ends before either, as a crashed one does, ends it
-with `native protocol reached EOF`.
+with how it exited, which a serving engine's failure (`Engine failed · …`)
+says too: `the engine crashed with SIGSEGV` (or with whichever signal other
+than SIGKILL ended it), `the engine was killed by SIGKILL, likely because
+memory ran out` (macOS kills a process so when memory runs out), or `the
+engine exited with status N`; one whose output ends while it still runs, with
+`native protocol reached EOF`.
 
 The time limits the processes hold each other to live in
 `runtime/Supervision.hpp`: Metal's 5 s event wait, the 120 s command watchdog,
@@ -4111,11 +4120,12 @@ stored (0 × NaN is NaN). GPU faults and broken engine invariants stay fatal and
 still mark the runtime unhealthy.
 
 Request logs omit bodies; full crash traces require explicit
-`SPLASH_CRASH_TRACE=1` and can contain private conversation data. With it, a
-failed engine's last frames, at most 512 and 16 MiB, are written to
-`~/Library/Logs/Splash/crash/`, which keeps the newest four traces within
-64 MiB. A frame over 16 MiB, such as a request with large images, is kept only
-as a marker with its size and SHA-256 (`omitted_frames` counts them), and a
-trace missing engine input that way cannot be replayed.
+`SPLASH_CRASH_TRACE=1` and can contain private conversation data. With it, the
+last frames of an engine that fails after Ready, at most 512 and 16 MiB, are
+written to `~/Library/Logs/Splash/crash/`, which keeps the newest four traces
+within 64 MiB; a start that fails was sent nothing to replay, and writes none.
+A frame over 16 MiB, such as a request with large images, is kept only as a
+marker with its size and SHA-256 (`omitted_frames` counts them), and a trace
+missing engine input that way cannot be replayed.
 `python -m server.crash_trace <trace>`, run from the checkout root, replays a
 trace.
