@@ -121,12 +121,57 @@ def _close_at_once(connection):
     connection.close()
 
 
-def _watch(events, descriptor, change):
-    try:
-        events.control([select.kevent(descriptor, select.KQ_FILTER_READ, change)], 0)
-    except OSError:
-        # Closed once it gave its slot away.
-        pass
+# Readiness of descriptors: kqueue on macOS, epoll on Linux. A watch is
+# edge-triggered where the loop re-reads on its own (CLEAR); `events`
+# control takes WATCH_ADD, WATCH_ADD | WATCH_CLEAR or WATCH_DELETE, and
+# `_poll` reports (descriptor, eof) pairs.
+if hasattr(select, "kqueue"):
+    WATCH_ADD, WATCH_CLEAR, WATCH_DELETE = select.KQ_EV_ADD, select.KQ_EV_CLEAR, select.KQ_EV_DELETE
+
+    def _open_events():
+        return select.kqueue()
+
+    def _watch(events, descriptor, change):
+        try:
+            events.control([select.kevent(descriptor, select.KQ_FILTER_READ, change)], 0)
+        except OSError:
+            # Closed once it gave its slot away.
+            pass
+
+    def _poll(events, count, timeout):
+        return [
+            (event.ident, bool(event.flags & select.KQ_EV_EOF))
+            for event in events.control(None, count, timeout)
+        ]
+
+else:
+    WATCH_ADD, WATCH_CLEAR, WATCH_DELETE = 1, 2, 4
+
+    def _open_events():
+        return select.epoll()
+
+    def _watch(events, descriptor, change):
+        mask = select.EPOLLIN | select.EPOLLRDHUP
+        if change & WATCH_CLEAR:
+            mask |= select.EPOLLET
+        try:
+            if change & WATCH_DELETE:
+                events.unregister(descriptor)
+            else:
+                try:
+                    events.register(descriptor, mask)
+                except FileExistsError:
+                    events.modify(descriptor, mask)
+        except OSError:
+            # Closed once it gave its slot away.
+            pass
+
+    def _poll(events, count, timeout):
+        eof = select.EPOLLHUP | select.EPOLLRDHUP | select.EPOLLERR
+        return [
+            (descriptor, bool(mask & eof))
+            for descriptor, mask in events.poll(-1 if timeout is None else timeout, count)
+        ]
 
 
 class Workers:
@@ -265,8 +310,8 @@ class WaitingConnections:
             pass
 
     def _run(self):
-        events = select.kqueue()
-        _watch(events, self.wakeup[0].fileno(), select.KQ_EV_ADD)
+        events = _open_events()
+        _watch(events, self.wakeup[0].fileno(), WATCH_ADD)
         # Each connection held, by descriptor: ones given a slot, as
         # [connection, address, deadline], and answered ones, as
         # [connection, deadline]. Another thread closes a connection given a
@@ -276,7 +321,7 @@ class WaitingConnections:
         # which is looked at when it is taken, and as its slot is gone it is
         # dropped here, at the latest by its deadline.
         waiting, lingering = {}, {}
-        watch = select.KQ_EV_ADD | select.KQ_EV_CLEAR
+        watch = WATCH_ADD | WATCH_CLEAR
         while True:
             with self.lock:
                 given, self.given = self.given, []
@@ -315,8 +360,7 @@ class WaitingConnections:
             timeout = None
             if deadlines:
                 timeout = max(0.0, min(deadlines) - time.monotonic())
-            for event in events.control(None, self.EVENTS, timeout):
-                descriptor = event.ident
+            for descriptor, eof in _poll(events, self.EVENTS, timeout):
                 if descriptor == self.wakeup[0].fileno():
                     try:
                         self.wakeup[0].recv(4096)
@@ -324,7 +368,7 @@ class WaitingConnections:
                         pass
                 elif descriptor in waiting:
                     connection, address, _ = waiting[descriptor]
-                    if event.flags & select.KQ_EV_EOF or _ready(connection):
+                    if eof or _ready(connection):
                         del waiting[descriptor]
                         self._serve(events, connection, address, descriptor)
                 elif descriptor in lingering:
@@ -352,7 +396,7 @@ class WaitingConnections:
         if not self.slots.arrived(connection):
             return
         if watched is not None:
-            _watch(events, watched, select.KQ_EV_DELETE)
+            _watch(events, watched, WATCH_DELETE)
         self.dispatch(connection, address)
 
 
