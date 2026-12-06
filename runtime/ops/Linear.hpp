@@ -81,8 +81,13 @@ void requireSegmentPlanes(const QuantizedSegment &segment, std::string_view what
 // silu(gate), UpWithGate (Linear::addSwiGlu), which the column tile does not
 // run. HyperLow stores silu(bf16(v) / HYPER_CONNECTION_MAXIMUM_STREAMS), a
 // hyper-connection mix's low step (ops::HyperConnection::addLow), where its
-// plan takes it (Linear::takesHyperLow).
-enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperLow };
+// plan takes it (Linear::takesHyperLow). HyperMix fuses a hyper-connection
+// mix's up projection and stream average (ops::HyperConnection::addMix): each
+// threadgroup computes all HYPER_CONNECTION_MAXIMUM_STREAMS streams for its
+// output columns, gates `residual` (the normalized streams) by sigmoid(bf16(v)),
+// and writes the mean across streams (width outputSize / streams) to `output`
+// where its plan takes it (Linear::takesHyperMix).
+enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperLow, HyperMix };
 // The tiles run 64 columns per threadgroup; a one-pass gate/up
 // (LinearConfig::oneGateUpPass) runs 32 columns of both tensors per
 // threadgroup of one simdgroup. The staged tiles, GgufStaged and GgufPrefill,
@@ -430,6 +435,12 @@ public:
   // HyperLow workload as it plans the plain one, so its sums are the plain
   // plan's bit for bit.
   [[nodiscard]] static bool takesHyperLow(const LinearPlan &plan, const Projection &projection) noexcept;
+  // Whether a plain `plan` of `projection` takes the HyperMix epilogue: unsplit
+  // into bf16 on the column or matrix tile of a single quantized segment whose
+  // columns are HYPER_CONNECTION_MAXIMUM_STREAMS streams of whole 64-column
+  // tiles. The policy plans a HyperMix workload as it plans the plain one, so
+  // its gate sums and stream average match the two dispatches bit for bit.
+  [[nodiscard]] static bool takesHyperMix(const LinearPlan &plan, const Projection &projection) noexcept;
   // Returns what the scratch table describes after the dispatch.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,
