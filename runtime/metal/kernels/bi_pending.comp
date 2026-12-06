@@ -21,18 +21,18 @@ uint param(uint i) { return params.p[0][i]; }
 
 void main() {
   uint tid = gl_LocalInvocationIndex;
-  // All blockindexer entries share local size 1024: lavapipe applies
-  // the module's last LocalSize to every entry; threads past DIM exit.
-  if (tid >= DIM) return;
+  // All blockindexer entries share local size 1024 (see bi_project); this
+  // entry has no barrier, so threads past DIM simply do no writes.
   uint first = param(0u);
   uint end = first + param(1u), open = end / BLOCK * BLOCK;
   for (uint slot = 0u; slot < PENDING; ++slot) {
     uint position = open + slot;
     uint16_t value = uint16_t(0u);
-    if (position < end)
+    if (position < end && tid < DIM)
       value = position >= first
                   ? keys.e[(position - first) * DIM + tid]
                   : pending_in.e[slot * DIM + tid];
-    pending_out.e[slot * DIM + tid] = value;
+    if (tid < DIM)
+      pending_out.e[slot * DIM + tid] = value;
   }
 }

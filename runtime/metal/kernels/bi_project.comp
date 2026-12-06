@@ -38,9 +38,6 @@ uint16_t bf16u(float v) {
 
 void main() {
   uint tid = gl_LocalInvocationIndex;
-  // All blockindexer entries share local size 1024: lavapipe applies
-  // the module's last LocalSize to every entry; threads past DIM exit.
-  if (tid >= DIM) return;
   uint head = gl_WorkGroupID.y;
   if (gl_WorkGroupID.z >= min(param(0u), MAXBATCH))
     return;
@@ -49,21 +46,26 @@ void main() {
     return;
   uint64_t row = uint64_t(rows.x) + gl_WorkGroupID.x;
   if (head == HEADS) {
-    keys.e[uint(row * DIM + tid)] = bf16u(key.e[uint(row * DIM + tid)]);
+    if (tid < DIM)
+      keys.e[uint(row * DIM + tid)] = bf16u(key.e[uint(row * DIM + tid)]);
     return;
   }
-  float value = query.e[uint((row * HEADS + head) * DIM + tid)];
+  // All blockindexer entries share local size 1024 (lavapipe applies the
+  // module's last LocalSize to every entry): threads past DIM do no writes
+  // but reach every barrier — exiting early corrupts aarch64 llvmpipe.
+  bool worker = tid < DIM;
+  float value = worker ? query.e[uint((row * HEADS + head) * DIM + tid)] : 0.0;
   // indexer_rms_scale: simd_sum(value*value) over the workgroup, as a serial
   // shared-memory reduction (identical total on any subgroup width).
-  vsq[tid] = value * value;
+  if (worker) vsq[tid] = value * value;
   barrier();
   float total = 0.0;
   for (uint g = 0u; g < DIM; ++g) total += vsq[g];
   float scale = inversesqrt(total / float(DIM) + RMS_EPS);
   // indexer_rotate_store: stage, then rotate pairs (i, i+PAIRS) by the row's
   // table; threads past 2*PAIRS store unrotated.
-  float normed = value * scale * qnorm.e[tid];
-  rotated[tid] = normed;
+  float normed = worker ? value * scale * qnorm.e[tid] : 0.0;
+  if (worker) rotated[tid] = normed;
   barrier();
   float result = normed;
   uint base = uint(row) * PAIRS;
@@ -71,5 +73,6 @@ void main() {
     result = normed * rope_cos.e[base + tid] - rotated[tid + PAIRS] * rope_sin.e[base + tid];
   else if (tid < 2u * PAIRS)
     result = normed * rope_cos.e[base + tid - PAIRS] + rotated[tid - PAIRS] * rope_sin.e[base + tid - PAIRS];
-  queries.e[uint((row * HEADS + head) * DIM + tid)] = bf16u(result);
+  if (worker)
+    queries.e[uint((row * HEADS + head) * DIM + tid)] = bf16u(result);
 }

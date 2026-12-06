@@ -43,19 +43,20 @@ uint16_t bf16u(float v) {
 
 void main() {
   uint tid = gl_LocalInvocationIndex;
-  // All blockindexer entries share local size 1024: lavapipe applies
-  // the module's last LocalSize to every entry; threads past DIM exit.
-  if (tid >= DIM) return;
   if (gl_WorkGroupID.x >= param(2u))
     return;
+  // All blockindexer entries share local size 1024 (see bi_project): threads
+  // past DIM do no writes but reach every barrier.
+  bool worker = tid < DIM;
   uvec4 block = blocks.e[gl_WorkGroupID.x];
   uint first = param(0u);
   float sum = 0.0;
-  for (uint t = 0u; t < BLOCK; ++t) {
-    uint position = block.x + t;
-    sum += position >= first ? bf16w(keys.e[(position - first) * DIM + tid])
-                           : bf16w(pending.e[t * DIM + tid]);
-  }
+  if (worker)
+    for (uint t = 0u; t < BLOCK; ++t) {
+      uint position = block.x + t;
+      sum += position >= first ? bf16w(keys.e[(position - first) * DIM + tid])
+                             : bf16w(pending.e[t * DIM + tid]);
+    }
   if (tid < PAIRS) {
     float angle = float(block[1u + tid % 3u]) * inv_freq.e[tid];
     cosine[tid] = cos(angle) * uintBitsToFloat(param(8u));
@@ -63,15 +64,15 @@ void main() {
   }
   barrier();
   float mean = sum / float(BLOCK);
-  vsq[tid] = mean * mean;
+  if (worker) vsq[tid] = mean * mean;
   barrier();
   float total = 0.0;
   for (uint i = 0u; i < DIM; ++i)
     total += vsq[i];
   float scale = inversesqrt(total / float(DIM) + RMS_EPS);
-  rotated[tid] = mean * scale * key_norm.e[tid];
+  if (worker) rotated[tid] = mean * scale * key_norm.e[tid];
   barrier();
-  float result = rotated[tid];
+  float result = worker ? rotated[tid] : 0.0;
   if (tid < PAIRS)
     result = rotated[tid] * cosine[tid] - rotated[tid + PAIRS] * sine[tid];
   else if (tid < 2u * PAIRS)
@@ -79,8 +80,10 @@ void main() {
              rotated[tid - PAIRS] * sine[tid - PAIRS];
   // The block's pooled key: its page's entry's index names the page, the
   // index sits index_offset bytes into the plane it names.
-  uint blk = block.x / BLOCK;
-  uint page = uint(indexTable.e[blk / 8u] & 0x3fffu);
-  indexPlane.e[param(7u) / 2u + (page * 8u + blk % 8u) * DIM + tid] =
-      bf16u(result);
+  if (worker) {
+    uint blk = block.x / BLOCK;
+    uint page = uint(indexTable.e[blk / 8u] & 0x3fffu);
+    indexPlane.e[param(7u) / 2u + (page * 8u + blk % 8u) * DIM + tid] =
+        bf16u(result);
+  }
 }

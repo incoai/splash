@@ -37,9 +37,6 @@ float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
 
 void main() {
   uint tid = gl_LocalInvocationIndex;
-  // All blockindexer entries share local size 1024: lavapipe applies
-  // the module's last LocalSize to every entry; threads past SCORE_THREADS exit.
-  if (tid >= SCORE_THREADS) return;
   uint row0 = gl_WorkGroupID.y * SCORE_ROWS, block0 = gl_WorkGroupID.x * SCORE_BLOCKS;
   if (row0 >= param(1u))
     return;
@@ -47,28 +44,35 @@ void main() {
   uint complete = (param(0u) + param(3u) + last) / BLOCK;
   if (block0 >= complete || complete <= param(4u))
     return;
-  for (uint i = tid; i < SCORE_ROWS * HEADS * DIM; i += SCORE_THREADS)
-    tile_q[i] = i / (HEADS * DIM) < last - row0
-                    ? queries.e[(param(3u) + row0) * HEADS * DIM + i]
-                    : uint16_t(0u);
-  for (uint i = tid; i < SCORE_BLOCKS * DIM; i += SCORE_THREADS) {
-    uint b = block0 + i / DIM;
-    uint16_t v = uint16_t(0u);
-    if (b < complete) {
-      uint page = uint(indexTable.e[b / PAGE_BLOCKS] & 0x3fffu);
-      v = indexPlane.e[param(7u) / 2u + (page * PAGE_BLOCKS + b % PAGE_BLOCKS) * DIM + i % DIM];
+  // All blockindexer entries share local size 1024 (see bi_project): threads
+  // past SCORE_THREADS do no writes but reach every barrier.
+  bool worker = tid < SCORE_THREADS;
+  if (worker) {
+    for (uint i = tid; i < SCORE_ROWS * HEADS * DIM; i += SCORE_THREADS)
+      tile_q[i] = i / (HEADS * DIM) < last - row0
+                      ? queries.e[(param(3u) + row0) * HEADS * DIM + i]
+                      : uint16_t(0u);
+    for (uint i = tid; i < SCORE_BLOCKS * DIM; i += SCORE_THREADS) {
+      uint b = block0 + i / DIM;
+      uint16_t v = uint16_t(0u);
+      if (b < complete) {
+        uint page = uint(indexTable.e[b / PAGE_BLOCKS] & 0x3fffu);
+        v = indexPlane.e[param(7u) / 2u + (page * PAGE_BLOCKS + b % PAGE_BLOCKS) * DIM + i % DIM];
+      }
+      tile_k[i] = v;
     }
-    tile_k[i] = v;
   }
   barrier();
-  for (uint i = tid; i < SCORE_ROWS * HEADS * SCORE_BLOCKS; i += SCORE_THREADS) {
-    uint m = i / SCORE_BLOCKS, n = i % SCORE_BLOCKS;
-    float acc = 0.0;
-    for (uint d = 0u; d < DIM; ++d)
-      acc += bf16w(tile_q[m * DIM + d]) * bf16w(tile_k[n * DIM + d]);
-    products[i] = acc;
-  }
+  if (worker)
+    for (uint i = tid; i < SCORE_ROWS * HEADS * SCORE_BLOCKS; i += SCORE_THREADS) {
+      uint m = i / SCORE_BLOCKS, n = i % SCORE_BLOCKS;
+      float acc = 0.0;
+      for (uint d = 0u; d < DIM; ++d)
+        acc += bf16w(tile_q[m * DIM + d]) * bf16w(tile_k[n * DIM + d]);
+      products[i] = acc;
+    }
   barrier();
+  if (worker)
   for (uint i = tid; i < SCORE_ROWS * SCORE_BLOCKS; i += SCORE_THREADS) {
     uint r = i / SCORE_BLOCKS, b = i % SCORE_BLOCKS;
     if (row0 + r >= param(1u) || block0 + b >= complete)
