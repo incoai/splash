@@ -411,8 +411,22 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # model's inspection applies (model::withLoopAdapter). 35,206 adds 5 for a
 # lane free to run, which keeps no retry time (Engine::tick). 35,212 adds 6 for
 # a lane's window-part read that has not started when a failed read poisons
-# its block, which fails with it (Cache::pollTierTransfers).
-ENGINE_LINE_BUDGET = 35_212
+# its block, which fails with it (Cache::pollTierTransfers). 35,213 adds 1 for
+# the cached states' room counted beside a lone request in what the plan holds
+# it (EngineMemoryPlan::residentTokensBeside), as its context counts it. 35,224
+# adds 11 for admission that plans, while every lane is resident, only the
+# starts with a lane below their own priority to take, so that a promoted start
+# with none no longer leads them (Engine::admitQueued). 35,235 adds 11 for an
+# image start that spills where its images cannot fit beside its KV in memory,
+# short of the SSD cache's quota too, and is refused at once where it starts in
+# memory, however placed (Engine::placement, Engine::admitSpill,
+# Engine::admit). 35,263 adds 28 for the requests a spilling target's plan runs
+# at once, counted beside a request of a served context past its resident one
+# with its KV on the SSD cache, as the engine runs it
+# (EngineMemoryPlan::noteConcurrentRequests). 35,265 adds 2 for what the plan
+# holds a lone request beside its images, counted in the extents its pool
+# allocates (EngineMemoryPlan::residentTokensBeside).
+ENGINE_LINE_BUDGET = 35_265
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

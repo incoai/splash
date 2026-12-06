@@ -339,10 +339,12 @@ struct EngineMemoryBreakdown {
 
   // The requests the budget runs at once beside one of the context the start
   // serves (EngineMemoryPlan::noteConcurrentRequests): the lanes, up to
-  // maximumBatchWidth, whose states fit beside its KV. Short of them all,
-  // what holds one more: the most context that leaves room for its state,
-  // and the bytes the state and KV budget lacks for it beside the served
-  // context; zero where every lane fits.
+  // maximumBatchWidth, whose states fit beside its KV, or, on a target that
+  // spills, for a context past the resident one, beside what it holds in
+  // memory with its KV on the SSD cache. Short of them all, what holds one
+  // more: the most context that leaves room for its state, and the bytes the
+  // state and KV budget lacks for it beside the served context; zero where
+  // every lane fits.
   uint32_t concurrentRequests = 0;
   uint32_t moreRequestsContextTokens = 0;
   uint64_t moreRequestsBytes = 0;
@@ -425,9 +427,10 @@ public:
   // What admission decides which requests spill by (EngineSpillConfig).
   [[nodiscard]] SpillGeometry spillGeometry() const noexcept;
   // The tokens of context the budget holds one request with `besideBytes`
-  // more beside its lane's state, priced as its KV capacity is, less the
-  // speculative scratch: ContextBounds::resident, uncapped by the window,
-  // beside nothing.
+  // more beside what its KV capacity is priced beside (its lane's state, the
+  // cached states' room, a spilling target's held bytes), in the extents the
+  // pool allocates (kvExtentPages), less the speculative scratch: beside
+  // nothing, ContextBounds::resident uncapped by the window.
   [[nodiscard]] uint64_t residentTokensBeside(uint64_t besideBytes) const noexcept;
   // Takes the context a first start of `defaultLanes`, the plan of the
   // default's lanes, would serve, its most capped by `askedTokens`
