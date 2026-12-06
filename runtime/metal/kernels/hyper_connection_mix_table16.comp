@@ -1,0 +1,78 @@
+// hyper_connection_mix_table16 (shared/hyper_connection.metal): the block's
+// input — the mean over the streams of the normalized streams gated by
+// sigmoid of the mix's up projection — plus the rows' Table16, written by
+// the first four simdgroups' spans. hidden is a multiple of 256.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Norm { uint16_t e[]; } normalized;
+layout(set = 0, binding = 1, std430) readonly buffer Gate { uint16_t e[]; } gate;
+layout(set = 0, binding = 2, std430) writeonly buffer Mixed { uint16_t e[]; } mixed;
+layout(set = 0, binding = 3, std430) writeonly buffer Table { uint16_t e[]; } table;
+layout(set = 0, binding = 4, std430) writeonly buffer Sums { float e[]; } sums;
+// HyperConnectionParams: rows, hidden, streams, rank, inject.
+layout(set = 0, binding = 5, std140) uniform Params { uvec4 p[2]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+shared float values[256];
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t bf16u(float v) {
+  uint u = floatBitsToUint(v);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+float sigmoid(float x) { return 1.0 / (1.0 + exp2(-1.44269504089 * x)); }
+
+uvec2 klogical(uint k) {
+  uint q = k >> 5, h = (k >> 4) & 1u, a = (k >> 2) & 3u, b = (k >> 1) & 1u, e = k & 1u;
+  return uvec2(4u * q + 2u * h + b, 2u * a + e);
+}
+uint xt_offset(uint j, uint kp, uint m) {
+  return (((j >> 2u) * 8u + kp) * 4u + (m >> 1u)) * 8u + (j & 3u) * 2u + (m & 1u);
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= param(0u))
+    return;
+  uint tid = gl_LocalInvocationIndex, lane = tid % 32u, sg = tid / 32u;
+  uint hidden = param(1u), streams = param(2u);
+  uint d = gl_WorkGroupID.y * 256u + tid;
+  uint64_t base = uint64_t(row) * streams * hidden + d;
+  float sum = 0.0;
+  for (uint s = 0u; s < streams; ++s)
+    sum += bf16w(normalized.e[uint(base + uint64_t(s) * hidden)]) *
+           sigmoid(bf16w(gate.e[uint(base + uint64_t(s) * hidden)]));
+  float value = bf16w(bf16u(sum / float(streams)));
+  mixed.e[uint(uint64_t(row) * hidden) + d] = bf16u(value);
+  values[tid] = value;
+  barrier();
+  if (sg >= 4u)
+    return;
+  uint span = gl_WorkGroupID.y * 4u + sg;
+  uint64_t tbase = uint64_t(row / 8u) * hidden * 8u;
+  uint64_t sbase = uint64_t(row / 8u) * (uint64_t(hidden) / 16u * 8u + uint64_t(hidden) / 32u * 8u);
+  uint sums32 = hidden / 16u * 8u;
+  uvec2 l = klogical(2u * lane);
+  table.e[uint(tbase) + span * 512u + xt_offset(l.x, l.y, row % 8u)] =
+      bf16u(values[sg * 64u + 2u * lane]);
+  table.e[uint(tbase) + span * 512u + xt_offset(l.x, l.y + 1u, row % 8u)] =
+      bf16u(values[sg * 64u + 2u * lane + 1u]);
+  uint l0 = (lane / 8u) * 8u;
+  float pv[8];
+  for (uint i = 0u; i < 8u; ++i)
+    pv[i] = values[sg * 64u + 2u * (l0 + i)] + values[sg * 64u + 2u * (l0 + i) + 1u];
+  float oct = ((pv[0] + pv[1]) + (pv[2] + pv[3])) + ((pv[4] + pv[5]) + (pv[6] + pv[7]));
+  if ((lane & 7u) == 0u)
+    sums.e[uint(sbase) + (span * 4u + lane / 8u) * 8u + row % 8u] = -160.0 * oct;
+  if ((lane & 15u) == 0u) {
+    float pv2[8];
+    for (uint i = 0u; i < 8u; ++i)
+      pv2[i] = values[sg * 64u + 2u * (l0 + 8u + i)] + values[sg * 64u + 2u * (l0 + 8u + i) + 1u];
+    float oct2 = ((pv2[0] + pv2[1]) + (pv2[2] + pv2[3])) + ((pv2[4] + pv2[5]) + (pv2[6] + pv2[7]));
+    sums.e[uint(sbase) + sums32 + (span * 2u + lane / 16u) * 8u + row % 8u] = oct + oct2;
+  }
+}

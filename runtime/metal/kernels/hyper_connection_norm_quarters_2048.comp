@@ -1,0 +1,98 @@
+// hyper_connection_norm_quarters_2048 (shared/hyper_connection.metal): a
+// workgroup of 1024 in Metal — four quarters of 256 threads, one per
+// stream — serialized here to one 256-thread group running quarter 0..3 in
+// turn (same values, same fold order). Each stream's RMS norm times the mix
+// weights into bf16, plus injection weights when p.inject.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define NHIDDEN 2048u
+#define STREAMS 4u
+#define NVALS 8u
+
+layout(set = 0, binding = 0, std430) readonly buffer Streams { float e[]; } streams;
+layout(set = 0, binding = 1, std430) readonly buffer Norm { float e[]; } norm;
+layout(set = 0, binding = 2, std430) readonly buffer Inject { float e[]; } inject;
+layout(set = 0, binding = 3, std430) writeonly buffer Out { uint16_t e[]; } normalized;
+layout(set = 0, binding = 4, std430) writeonly buffer Weights { float e[]; } weights;
+// HyperConnectionParams: rows, hidden, streams, rank, inject.
+layout(set = 0, binding = 5, std140) uniform Params { uvec4 p[2]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+shared float scratch[STREAMS * 8u];
+shared float scales[STREAMS];
+shared float sq[256];
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t bf16u(float v) {
+  uint u = floatBitsToUint(v);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+float sigmoid(float x) { return 1.0 / (1.0 + exp2(-1.44269504089 * x)); }
+// Balanced 32-lane tree of sq[g*32..], as Metal's simd_sum.
+float tree32(uint g) {
+  float a[32];
+  for (uint l = 0u; l < 32u; ++l) a[l] = sq[g * 32u + l];
+  for (uint st = 1u; st < 32u; st *= 2u)
+    for (uint l = 0u; l < 32u; ++l)
+      if (l % (2u * st) == 0u) a[l] += a[l + st];
+  return a[0];
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= param(0u))
+    return;
+  uint tid = gl_LocalInvocationIndex;
+  uint sg = tid / 32u;
+  uint64_t xbase = uint64_t(row) * STREAMS * NHIDDEN;
+  for (uint q = 0u; q < STREAMS; ++q) {
+    float mine[NVALS];
+    float sum = 0.0;
+    for (uint i = 0u; i < NVALS; ++i) {
+      mine[i] = streams.e[uint(xbase) + q * NHIDDEN + tid + i * 256u];
+      sum += mine[i] * mine[i];
+    }
+    sq[tid] = sum;
+    barrier();
+    if (tid % 32u == 0u)
+      scratch[q * 8u + sg] = tree32(sg);
+    barrier();
+    if (tid == 0u) {
+      float total = 0.0;
+      for (uint g = 0u; g < 8u; ++g) total += scratch[q * 8u + g];
+      scales[q] = inversesqrt(total / float(NHIDDEN) + 1e-6);
+    }
+    barrier();
+    if (param(4u) == 0u) {
+      for (uint i = 0u; i < NVALS; ++i) {
+        uint c = q * NHIDDEN + tid + i * 256u;
+        normalized.e[uint(xbase) + c] = bf16u(mine[i] * scales[q] * norm.e[c]);
+      }
+    } else {
+      float dot = 0.0;
+      for (uint s = 0u; s < STREAMS; ++s)
+        for (uint i = 0u; i < NVALS; ++i) {
+          uint c = s * NHIDDEN + tid + i * 256u;
+          float v = streams.e[uint(xbase) + c] * scales[s] * norm.e[c];
+          if (s == q)
+            normalized.e[uint(xbase) + c] = bf16u(v);
+          dot += inject.e[uint(uint64_t(q) * STREAMS * NHIDDEN) + c] * v;
+        }
+      sq[tid] = dot;
+      barrier();
+      if (tid % 32u == 0u)
+        scratch[q * 8u + sg] = tree32(sg);
+      barrier();
+      if (tid == 0u) {
+        float total = 0.0;
+        for (uint g = 0u; g < 8u; ++g) total += scratch[q * 8u + g];
+        weights.e[row * STREAMS + q] = 2.0 * sigmoid(total / float(STREAMS));
+      }
+      barrier();
+    }
+  }
+}
