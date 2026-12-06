@@ -562,7 +562,8 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	ngram_embedding_commit ngram_embedding_hash prefill_draft_context_kv_kv2 \
 	block_indexer_project block_indexer_pool block_indexer_pending \
 	block_indexer_score block_indexer_select \
-	attention_block_lists attention_sparse_reduce_kv2_g8_vt
+	attention_block_lists attention_sparse_reduce_kv2_g8_vt \
+	attention_q8_qkv_kv2_g8_vt_f32
 gguf_embed_af4g32_SRC := gguf_embed
 gguf_embed_af4g32_DEFS := -DGGUF_BITS=4 -DGGUF_GROUP=32
 gguf_embed_af8g64_SRC := gguf_embed
@@ -690,5 +691,6 @@ moe_expert_gguf_m8_gate_up_SRC := moe_expert_gguf_gate_up
 moe_expert_gguf_m8_down_SRC := moe_expert_gguf_down
 attention_block_lists_SRC := sparse_block_lists
 attention_sparse_reduce_kv2_g8_vt_SRC := sparse_reduce_g8
+attention_q8_qkv_kv2_g8_vt_f32_SRC := attention_q8_qkv
 moe_group_routes_verified_SRC := moe_group_routes
 moe_group_routes_verified_DEFS := -DVERIFIED
