@@ -1328,7 +1328,7 @@ int checkVulkanGdn(int argc, char **argv) {
                        lrB = buffer(laneRowsBuf.data(), laneRowsBuf.size() * 4, "vulkan-gdn"),
                        prmB = buffer(&params, sizeof(params), "vulkan-gdn");
   metal::ComputeDispatch dispatch;
-  dispatch.pipelineName = "main";
+  dispatch.pipelineName = "gdn_decode";
   dispatch.buffers = {{.index = 0, .buffer = packedB}, {.index = 1, .buffer = convB},
                       {.index = 2, .buffer = curB},    {.index = 3, .buffer = nxtB},
                       {.index = 4, .buffer = tapeB},   {.index = 5, .buffer = asB},
@@ -1400,6 +1400,158 @@ int checkVulkanGdn(int argc, char **argv) {
   if (mismatches)
     throw metal::MetalBackendError("vulkan-gdn " + std::to_string(mismatches) +
                                    " mismatches, worst error " + std::to_string(worst));
+  // ---- fold phase (kernels/gdn_fold.comp, verify_gdn_fold): a
+  // non-prefix retained path of lane 0's step folded into the committed
+  // state, stored as the codec's codes ----
+  const uint32_t retainedPath = 0b10111011u, foldRows = 6;
+  const uint64_t codesLayerBytes =
+      uint64_t(ValueHeads) * HeadDim * HeadDim +
+      uint64_t(ValueHeads) * HeadDim * (HeadDim / 32) * 2;
+  struct VkGdnFoldParams {
+    uint64_t conv_layer_bytes;
+    uint64_t recurrent_layer_bytes;
+    uint64_t convolution_state_bytes;
+    uint64_t codes_layer_bytes;
+    uint64_t step_tape;
+    uint32_t rows;
+    uint32_t padding;
+  };
+  static_assert(sizeof(VkGdnFoldParams) == 48, "fold params match GDNFoldParams");
+  VkGdnFoldParams foldParams{convLayerBytes,
+                             recurrentLayerBytes,
+                             convolutionStateBytes,
+                             codesLayerBytes,
+                             uint64_t(tapeLayerBytes) /* lane 0's step slot */,
+                             foldRows,
+                             0};
+  // The host fold: retained tape rows into the committed state, then codes.
+  const uint32_t foldCellU16 = uint32_t((convolutionStateBytes + codesLayerBytes) / 2);
+  std::vector<uint16_t> refFold(foldCellU16, 0);
+  {
+    const uint32_t stepSlot = 1; // lane 0's step tape
+    for (uint32_t r = 0; r < Carried; ++r) {
+      const uint32_t prow = pathRow(retainedPath, foldRows + r - Carried);
+      for (uint32_t c = 0; c < ConvDim; ++c)
+        refFold[r * ConvDim + c] =
+            refTape[(size_t(stepSlot) * tapeLayerBytes) / 2 + prow * ConvDim + c];
+    }
+    int8_t *codes = reinterpret_cast<int8_t *>(
+        refFold.data() + convolutionStateBytes / 2);
+    uint16_t *scales = reinterpret_cast<uint16_t *>(
+        refFold.data() + (convolutionStateBytes + uint64_t(ValueHeads) * HeadDim * HeadDim) / 2);
+    const float *stateIn =
+        reinterpret_cast<const float *>(refNext.data() + convolutionStateBytes / 2);
+    for (uint32_t vh = 0; vh < ValueHeads; ++vh) {
+      const uint32_t kh = vh / ValueHeadsPerKey;
+      std::vector<float> S(size_t(HeadDim) * HeadDim);
+      for (size_t i = 0; i < S.size(); ++i)
+        S[i] = stateIn[size_t(vh) * HeadDim * HeadDim + i];
+      for (uint32_t token = 0; token < foldRows; ++token) {
+        const uint32_t prow = pathRow(retainedPath, token);
+        const float d = *reinterpret_cast<const float *>(
+            &refTape[(size_t(stepSlot) * tapeLayerBytes + tapeDecayOff) / 2 +
+                     (prow * ValueHeads + vh) * 2]);
+        const float b = u16f(refTape[(size_t(stepSlot) * tapeLayerBytes + tapeBetaOff) / 2 +
+                                     prow * ValueHeads + vh]);
+        for (uint32_t vd = 0; vd < HeadDim; ++vd) {
+          float memory = 0;
+          for (uint32_t i = 0; i < HeadDim; ++i) {
+            S[size_t(vd) * HeadDim + i] *= d;
+            memory += S[size_t(vd) * HeadDim + i] *
+                      u16f(refTape[(size_t(stepSlot) * tapeLayerBytes + tapeKvOff) / 2 +
+                                   prow * KvW + kh * HeadDim + i]);
+          }
+          const float delta =
+              (u16f(refTape[(size_t(stepSlot) * tapeLayerBytes + tapeKvOff) / 2 + prow * KvW +
+                            KeyW + vh * HeadDim + vd]) -
+               memory) *
+              b;
+          for (uint32_t i = 0; i < HeadDim; ++i)
+            S[size_t(vd) * HeadDim + i] +=
+                u16f(refTape[(size_t(stepSlot) * tapeLayerBytes + tapeKvOff) / 2 + prow * KvW +
+                             kh * HeadDim + i]) *
+                delta;
+        }
+      }
+      // The codec: a 32-column block's scale, each value's int8 code.
+      for (uint32_t vd = 0; vd < HeadDim; ++vd) {
+        const size_t base = (size_t(vh) * HeadDim + vd) * HeadDim;
+        for (uint32_t block = 0; block < HeadDim / 32; ++block) {
+          uint32_t amax = 0;
+          for (uint32_t i = 0; i < 32; ++i) {
+            uint32_t b;
+            std::memcpy(&b, &S[size_t(vd) * HeadDim + block * 32 + i], 4);
+            amax = std::max(amax, b & 0x7fffffffu);
+          }
+          uint16_t scaleBits;
+          if (amax < 0x7f800000u) {
+            float am;
+            std::memcpy(&am, &amax, 4);
+            scaleBits = uint16_t(bits(am * (1.0f / 127.0f)));
+          } else {
+            scaleBits = 0x7fc0;
+          }
+          scales[(base + block * 32) / 32] = scaleBits;
+          const float wide = u16f(scaleBits);
+          for (uint32_t i = 0; i < 32; ++i) {
+            const float v = S[size_t(vd) * HeadDim + block * 32 + i];
+            const int c = wide > 0
+                ? int(std::clamp(std::nearbyint(v / wide), -127.0f, 127.0f)) : 0;
+            codes[base + block * 32 + i] = int8_t(c);
+          }
+        }
+      }
+    }
+  }
+  metal::MetalBuffer foldB =
+      backend.allocateBuffer(size_t(foldCellU16) * 2, metal::BufferStorage::Shared, "vulkan-gdn"),
+                       retainedB = buffer(&retainedPath, 4, "vulkan-gdn"),
+                       foldPrmB = buffer(&foldParams, sizeof(foldParams), "vulkan-gdn");
+  {
+    uint16_t *init = static_cast<uint16_t *>(foldB.contents());
+    for (uint32_t i = 0; i < foldCellU16; ++i) init[i] = 0x7777;
+  }
+  metal::ComputeDispatch foldPass;
+  foldPass.pipelineName = "gdn_fold";
+  foldPass.buffers = {{.index = 0, .buffer = nxtB},
+                      {.index = 1, .buffer = foldB},
+                      {.index = 2, .buffer = tapeB},
+                      {.index = 3, .buffer = retainedB},
+                      {.index = 4, .buffer = foldPrmB}};
+  foldPass.threadgroups = metal::DispatchSize{ValueHeads, 1, 1};
+  foldPass.threadsPerThreadgroup = metal::DispatchSize{256, 1, 1};
+  const metal::CommandTiming foldTiming = backend.submit(foldPass);
+  const uint16_t *devFold = static_cast<const uint16_t *>(foldB.contents());
+  for (uint32_t i = 0; i < Carried * ConvDim; ++i)
+    note(devFold[i] == refFold[i], "fold conv carry");
+  const int8_t *devCodes = reinterpret_cast<const int8_t *>(
+      devFold + convolutionStateBytes / 2);
+  const int8_t *refCodes = reinterpret_cast<const int8_t *>(
+      refFold.data() + convolutionStateBytes / 2);
+  uint32_t codeSkips = 0;
+  for (size_t i = 0; i < size_t(ValueHeads) * HeadDim * HeadDim; ++i) {
+    const int d = int(devCodes[i]) - int(refCodes[i]);
+    if (std::abs(d) > 1) {
+      if (mismatches++ < 8)
+        std::fprintf(stderr, "vulkan-gdn: fold code %zu dev %d ref %d\n", i,
+                     int(devCodes[i]), int(refCodes[i]));
+    } else if (d != 0) {
+      ++codeSkips;
+    }
+  }
+  const uint16_t *devScales = reinterpret_cast<const uint16_t *>(
+      devFold + (convolutionStateBytes + uint64_t(ValueHeads) * HeadDim * HeadDim) / 2);
+  const uint16_t *refScales = reinterpret_cast<const uint16_t *>(
+      refFold.data() + (convolutionStateBytes + uint64_t(ValueHeads) * HeadDim * HeadDim) / 2);
+  for (uint32_t i = 0; i < ValueHeads * HeadDim * (HeadDim / 32); ++i)
+    note(bf16Check(devScales[i], u16f(refScales[i])), "fold scale");
+  if (mismatches)
+    throw metal::MetalBackendError("vulkan-gdn fold " + std::to_string(mismatches) +
+                                   " mismatches");
+  std::printf("vulkan-gdn-fold: %u retained rows of lane 0 folded, %u one-code "
+              "roundings (%zu codes exact, %.3f ms on %s)\n",
+              foldRows, codeSkips, size_t(ValueHeads) * HeadDim * HeadDim - codeSkips,
+              foldTiming.wallSeconds * 1000.0, backend.capabilities().deviceName.c_str());
   const double flops =
       double(lanes) * ValueHeads * HeadDim * HeadDim * 2.0 *
       (std::popcount(lanePending[0]) + (lanes == 2 ? std::popcount(lanePending[1]) : 0u) +

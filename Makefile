@@ -513,10 +513,16 @@ MOE_KERNELS := moe_gguf moe_reduce
 MOE_PARTS := $(foreach k,$(MOE_KERNELS),$(ENGINE_BUILD)/block/$(k).entry.spv)
 $(ENGINE_BUILD)/moe.spv: $(MOE_PARTS)
 	spirv-link --target-env vulkan1.1 $(MOE_PARTS) -o $@
-.PHONY: smoke block moe
+# The two-entry GDN module (decode batch + fold), same link path.
+GDN_KERNELS := gdn_decode gdn_fold
+GDN_PARTS := $(foreach k,$(GDN_KERNELS),$(ENGINE_BUILD)/block/$(k).entry.spv)
+$(ENGINE_BUILD)/gdn.spv: $(GDN_PARTS)
+	spirv-link --target-env vulkan1.1 $(GDN_PARTS) -o $@
+.PHONY: smoke block moe gdn
 smoke: $(SMOKE_SPV)
 block: $(ENGINE_BUILD)/block.spv
 moe: $(ENGINE_BUILD)/moe.spv
+gdn: $(ENGINE_BUILD)/gdn.spv
 endif
 endif
 
