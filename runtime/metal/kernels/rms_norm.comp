@@ -9,7 +9,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint words[]; } inputBuf;
 layout(set = 0, binding = 1, std430) readonly buffer WBuf { uint words[]; } weightBuf;
 layout(set = 0, binding = 2, std430) buffer OutBuf { uint words[]; } outputBuf;
-layout(set = 0, binding = 3, std140) uniform Params { uint width; };
+layout(set = 0, binding = 3, std140) uniform Params { uint width; } params;
 
 shared float reductions[256];
 shared float inverseRms;
