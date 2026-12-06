@@ -340,7 +340,8 @@ struct AcceptBatchParams {
   uint32_t stop_tokens[SPLASH_STOP_TOKENS];
   // The tokens that end a strictly thinking lane's thinking (Model.hpp
   // RequestStrictThinking): its path retains none of its rows past either,
-  // whose selections excluded the stop tokens. SPLASH_NO_TOKEN for others.
+  // whose selections excluded the stop tokens. SPLASH_NO_TOKEN for others,
+  // which ends no path, as it is no stop token.
   uint32_t thinking_close[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t thinking_also_ends[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
