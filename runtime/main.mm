@@ -8,6 +8,7 @@
 #include "engine/NativeArguments.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "metal/abi/KvExtent.h"
+#include "metal/abi/Sampling.h"
 
 #if defined(__APPLE__)
 #include <IOKit/pwr_mgt/IOPMLib.h>
@@ -221,6 +222,7 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " vulkan-sparse LINKED_SPV [COMMITTED ROWS SPLITS]");
   writeStderrLine("       " + command + " vulkan-sparse-q8 PRODUCTION_SPV [COMMITTED ROWS SPLITS]");
   writeStderrLine("       " + command + " vulkan-submits PRODUCTION_SPV [COUNT]");
+  writeStderrLine("       " + command + " vulkan-tree PRODUCTION_SPV");
   writeStderrLine("       " + command +
                   " vulkan-indexer LINKED_SPV [FIRST ROWS TOP_BLOCKS]");
 #endif
@@ -2017,6 +2019,97 @@ int checkVulkanSparseQ8(int argc, char **argv) {
 // group, submitted and waited for COUNT times in a row (SPLASH_VULKAN_STEP
 // runs a warmup as thousands of such one-dispatch commands; jw16's Borealis
 // raised a GPU timeout after 4533 and 6075 of them on 2026-12-06).
+// The draft tree pair of a decode cycle (decode/sampling.metal's
+// draft_select_tree, then draft_verify_rows), one greedy lane over a
+// synthetic lattice: candidate i of every position scores -i/2 with no edges,
+// no host chain, depth 15, four children. The tree's rows must be 1..16 with
+// parents before them, and the verify rows must lay them out and end; run 9
+// on the 16-inch M1 Max hung on the dispatch after draft_select_tree.
+int checkVulkanTree(int argc, char **argv) {
+  if (argc != 3) throw engine::UsageError("vulkan-tree takes the production SPIR-V module");
+  constexpr uint32_t Positions = 7, Candidates = 16, Shards = 32, Rows = 16, Children = 4, Lanes = 8;
+  std::vector<uint32_t> candidates(Positions * Candidates);
+  std::vector<float> unary(Positions * Candidates);
+  for (uint32_t p = 0; p < Positions; ++p)
+    for (uint32_t i = 0; i < Candidates; ++i) {
+      candidates[p * Candidates + i] = 1000 + p * 100 + i;
+      unary[p * Candidates + i] = -0.5f * float(i);
+    }
+  std::vector<float> partials(size_t(Positions) * Shards * Candidates + size_t(Positions) * Candidates * Candidates, 0.0f);
+  std::vector<uint32_t> chainTokens(Rows - 1, 0xffffffffu);
+  std::vector<float> chainRates((Rows - 1) * 4, 0.0f);
+  DraftTreeParams tree{};
+  tree.anchor[0] = 5;
+  tree.depth[0] = 15;
+  tree.children[0] = Children;
+  tree.lanes = 1;
+  for (uint32_t &stop : tree.stop_tokens) stop = 0xffffffffu;
+  tree.slope[0] = 1.0f;
+  const VerifyRowsParams verify{.lanes = 1, .rows = Rows, .lane_cap = Rows, .floor = 0.0f};
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 30.0);
+  const auto buffer = [&](const void *data, size_t bytes) {
+    metal::MetalBuffer b = backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "vulkan-tree");
+    std::memcpy(b.contents(), data, bytes);
+    return b;
+  };
+  const auto empty = [&](size_t bytes) {
+    metal::MetalBuffer b = backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "vulkan-tree");
+    std::memset(b.contents(), 0xee, bytes);
+    return b;
+  };
+  metal::MetalBuffer candB = buffer(candidates.data(), candidates.size() * 4), unaryB = buffer(unary.data(), unary.size() * 4),
+                     partB = buffer(partials.data(), partials.size() * 4),
+                     chainB = buffer(chainTokens.data(), chainTokens.size() * 4),
+                     ratesB = buffer(chainRates.data(), chainRates.size() * 4), tokensB = empty(Rows * 4),
+                     treesB = empty(Rows * 8), scoresB = empty(Rows * 8), sizesB = empty(Lanes * 4),
+                     drawsB = empty(Rows * Children), nextB = empty(Rows * Candidates * 4), capsB = empty(Rows * 4),
+                     inputB = empty(Rows * 4), rowsB = empty(Rows * 8), laneRowsB = empty(Lanes * 8),
+                     sourcesB = empty(Rows * 4);
+  metal::ComputeDispatch select, rows;
+  select.pipelineName = "draft_select_tree";
+  select.buffers = {{.index = 0, .buffer = candB},   {.index = 1, .buffer = unaryB}, {.index = 2, .buffer = partB},
+                    {.index = 3, .buffer = chainB},  {.index = 4, .buffer = ratesB}, {.index = 5, .buffer = tokensB},
+                    {.index = 6, .buffer = treesB},  {.index = 7, .buffer = scoresB}, {.index = 8, .buffer = sizesB},
+                    {.index = 9, .buffer = drawsB},  {.index = 10, .buffer = nextB}, {.index = 11, .buffer = capsB}};
+  select.bytes = {{.index = 12, .data = &tree, .sizeBytes = sizeof(tree)}};
+  select.threadgroups = metal::DispatchSize{1, 1, 1};
+  select.threadsPerThreadgroup = metal::DispatchSize{Positions * Candidates, 1, 1};
+  rows.pipelineName = "draft_verify_rows";
+  rows.buffers = {{.index = 0, .buffer = tokensB}, {.index = 1, .buffer = treesB}, {.index = 2, .buffer = scoresB},
+                  {.index = 3, .buffer = sizesB},  {.index = 4, .buffer = inputB}, {.index = 5, .buffer = rowsB},
+                  {.index = 6, .buffer = laneRowsB}, {.index = 7, .buffer = sourcesB}};
+  rows.bytes = {{.index = 8, .data = &verify, .sizeBytes = sizeof(verify)}};
+  rows.threadgroups = metal::DispatchSize{1, 1, 1};
+  rows.threadsPerThreadgroup = metal::DispatchSize{SPLASH_VERIFY_ROWS_THREADS, 1, 1};
+  const metal::CommandTiming first = backend.submitCommandAsync(std::span<const metal::ComputeDispatch>(&select, 1)).wait();
+  const uint32_t *sizes = static_cast<const uint32_t *>(sizesB.contents());
+  const uint32_t *tokens = static_cast<const uint32_t *>(tokensB.contents());
+  const uint32_t *trees = static_cast<const uint32_t *>(treesB.contents());
+  const float *scores = static_cast<const float *>(scoresB.contents());
+  std::printf("vulkan-tree: lane 0 made %u rows in %.3f ms\n", sizes[0], first.wallSeconds * 1000.0);
+  if (sizes[0] < 1 || sizes[0] > Rows) throw metal::MetalBackendError("vulkan-tree: sizes[0] out of 1..16");
+  for (uint32_t r = 0; r < sizes[0]; ++r) {
+    const uint32_t ancestors = trees[2 * r], parent = trees[2 * r + 1] & 0xffffu, depth = trees[2 * r + 1] >> 16;
+    std::printf("  row %2u token %5u ancestors %04x parent %5u depth %2u q %.3f estimate %.3f\n", r, tokens[r], ancestors,
+                parent, depth, scores[2 * r], scores[2 * r + 1]);
+    if (r == 0 ? (parent != SPLASH_TREE_ROOT || tokens[0] != 5 || ancestors != 1 || depth != 0)
+               : (parent >= r || !(ancestors & (1u << r)) || ancestors != ((trees[2 * parent]) | (1u << r)) ||
+                  depth != (trees[2 * parent + 1] >> 16) + 1))
+      throw metal::MetalBackendError("vulkan-tree: row " + std::to_string(r) + " is not a tree row");
+  }
+  const metal::CommandTiming second = backend.submitCommandAsync(std::span<const metal::ComputeDispatch>(&rows, 1)).wait();
+  const uint32_t *laneRows = static_cast<const uint32_t *>(laneRowsB.contents());
+  const uint32_t *input = static_cast<const uint32_t *>(inputB.contents());
+  const uint32_t *sources = static_cast<const uint32_t *>(sourcesB.contents());
+  std::printf("vulkan-tree: verify rows laid out lane 0 at %u with %u rows in %.3f ms; tokens", laneRows[0], laneRows[1],
+              second.wallSeconds * 1000.0);
+  for (uint32_t r = 0; r < Rows; ++r) std::printf(" %u/%u", input[r], sources[r]);
+  std::printf("\n");
+  if (laneRows[0] != 0 || laneRows[1] != sizes[0] || input[0] != 5)
+    throw metal::MetalBackendError("vulkan-tree: the verify rows do not hold the tree");
+  return 0;
+}
+
 int checkVulkanSubmits(int argc, char **argv) {
   if (argc < 3 || argc > 4)
     throw engine::UsageError("vulkan-submits takes the production SPIR-V module and optional COUNT");
@@ -3025,6 +3118,8 @@ int main(int argc, char **argv) {
         return splash::checkVulkanSparseQ8(argc, argv);
       if (command == "vulkan-submits")
         return splash::checkVulkanSubmits(argc, argv);
+      if (command == "vulkan-tree")
+        return splash::checkVulkanTree(argc, argv);
       if (command == "vulkan-indexer")
         return splash::checkVulkanIndexer(argc, argv);
 #endif

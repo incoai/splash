@@ -89,7 +89,7 @@ void main() {
         ++place;
         continue;
       }
-      uint anc = 31u - uint(findMSB(path & other_path));
+      uint anc = uint(findMSB(path & other_path));
       uint below = ~((2u << anc) - 1u);
       place += uint(uint(findLSB(other_path & below)) < uint(findLSB(path & below)));
     }

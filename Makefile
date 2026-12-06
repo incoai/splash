@@ -671,7 +671,10 @@ gguf_embed_af8g64_DEFS := -DGGUF_BITS=8 -DGGUF_GROUP=64
 gguf_embed_f32_af8g64_SRC := gguf_embed
 gguf_embed_f32_af8g64_DEFS := -DGGUF_BITS=8 -DGGUF_GROUP=64 -DGGUF_F32=1
 SPLASH_PARTS := $(foreach e,$(SPLASH_ENTRIES),$(ENGINE_BUILD)/prod/$(e).entry.spv)
-$(ENGINE_BUILD)/prod/%.entry.spv:
+# Every entry follows every kernel source: the whole module recompiles in
+# seconds, and no edited .comp is left out of build/splash.metallib (a stale
+# draft_verify_rows entry hid its fix on 2026-12-06).
+$(ENGINE_BUILD)/prod/%.entry.spv: $(wildcard runtime/metal/kernels/*.comp) $(wildcard runtime/metal/kernels/glsl/*.glsl)
 	@mkdir -p $(dir $@)
 	glslc --target-env=vulkan1.1 -Iruntime/metal/kernels/glsl $($*_DEFS) \
 		-o $(ENGINE_BUILD)/prod/$*.raw.spv runtime/metal/kernels/$(or $($*_SRC),$*).comp
