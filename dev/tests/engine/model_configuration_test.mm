@@ -1365,6 +1365,55 @@ void testLoopAdapter(const std::filesystem::path &fixtures) {
           "a loop adapter over Qwen3.8-27B was accepted");
 }
 
+void testSteer(const std::filesystem::path &fixtures) {
+  const std::filesystem::path family = fixtures / "qwen4-35b-a3b";
+  const model::ModelDescriptor base = inspect(SourceModel{
+      R"({"version":1,"model":"community/qwen4","target_format":"mlx-affine","vision_format":"none"})",
+      text(family / "mlx-config.json"), text(family / "draft" / "config.json")});
+  const test::TemporaryDirectory dir("splash-steer-config");
+  const auto &qwen4 = std::get<model::Qwen4ExpLayout>(base.target);
+  const std::filesystem::path vec1 = dir.path() / "s1.f32";
+  const std::filesystem::path vec2 = dir.path() / "s2.f32";
+  {
+    const std::string zeros(uint64_t{qwen4.layers} * qwen4.hiddenSize * 4, '\0');
+    test::writeFile(vec1, zeros);
+    test::writeFile(vec2, zeros);
+  }
+  const model::ModelDescriptor one =
+      model::withSteer(base, {model::parseSteerSpec(vec1.string())});
+  const model::ModelDescriptor two =
+      model::withSteer(base, {model::parseSteerSpec(vec1.string() + ":scale=0.5"),
+                              model::parseSteerSpec(vec2.string() + ":norm=1")});
+  require(one.valid() && two.valid() && one.steer.size() == 1 && two.steer.size() == 2 &&
+              one.sourceIdentity != base.sourceIdentity && two.sourceIdentity != one.sourceIdentity,
+          "stacked steer descriptors did not update sourceIdentity validly");
+
+  // Composing --loop-adapter and --steer must validate steer against weightLayers() (40),
+  // not expanded application layers (72 for T=3), regardless of call order.
+  const test::TemporaryDirectory loopDir("splash-steer-loop");
+  test::writeFile(loopDir.path() / "loop_adapter_mlx.json", std::string(kLoopManifest));
+  test::writeFile(loopDir.path() / "loop_adapter_mlx.safetensors", "weights");
+  const model::ModelDescriptor loopedBase = model::withLoopAdapter(base, loopDir.path());
+  const model::ModelDescriptor loopThenSteer =
+      model::withSteer(loopedBase, {model::parseSteerSpec(vec1.string())});
+  const model::ModelDescriptor steerThenLoop = model::withLoopAdapter(one, loopDir.path());
+  require(loopThenSteer.valid() && steerThenLoop.valid() &&
+              std::get<model::Qwen4ExpLayout>(loopThenSteer.target).layers == 72 &&
+              std::get<model::Qwen4ExpLayout>(loopThenSteer.target).weightLayers() == 40 &&
+              loopThenSteer.steer.size() == 1 && steerThenLoop.steer.size() == 1 &&
+              loopThenSteer.sourceIdentity != loopedBase.sourceIdentity &&
+              steerThenLoop.sourceIdentity != one.sourceIdentity,
+          "looped Qwen4 + steer composition did not bind cleanly to weightLayers()");
+
+  const std::filesystem::path expandedVec = dir.path() / "wrong_expanded.f32";
+  test::writeFile(expandedVec, std::string(uint64_t{72} * qwen4.hiddenSize * 4, '\0'));
+  rejects([&] { static_cast<void>(model::withSteer(loopedBase, {model::parseSteerSpec(expandedVec.string())})); },
+          "bytes", "72-layer steer file was accepted on 40-weight-layer looped Qwen4");
+  const model::ModelDescriptor dense = inspect(mlxModel(fixtures, "qwen3.8-27b"));
+  rejects([&] { static_cast<void>(model::withSteer(dense, {model::parseSteerSpec(vec1.string())})); },
+          "--steer requires a Qwen4", "steer over Qwen3.8-27B was accepted");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
@@ -1380,6 +1429,7 @@ int main(int argc, char **argv) {
     testInkling2(argv[1]);
     testNextLayerMix(argv[1]);
     testLoopAdapter(argv[1]);
+    testSteer(argv[1]);
     testDraftHeads(argv[1]);
     std::cout << "model configuration: every family, sources, one rule per value, quantization, vision, pruned "
                  "experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, loop adapters, draft heads PASS\n";

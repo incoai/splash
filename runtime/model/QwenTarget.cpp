@@ -212,6 +212,19 @@ void QwenTarget::addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, 
   ops::PagedAttention::addPathCommit(graph, layout, regions, extentPages, pageTables, committed, laneRows, paths);
 }
 
+void QwenTarget::setSteer(std::shared_ptr<const SteerBank> steer) {
+  if (steer && !supportsSteering())
+    throw std::logic_error("directional steering is not supported on this target architecture");
+  if (steer && (steer->layers() != expectedSteerLayers() || steer->hiddenSize() != geometry_.hiddenSize))
+    throw std::logic_error("steer dimensions do not match target weight layout");
+  steer_ = std::move(steer);
+}
+
+void QwenTarget::addSteer(metal::CommandGraph &graph, metal::MetalBuffer branch, uint32_t rows,
+                          uint32_t layerIndex, bool attn) const {
+  if (steer_) steer_->addProject(graph, std::move(branch), rows, layerIndex, attn);
+}
+
 void QwenTarget::planOutputRows(PrefillStep &step, uint32_t index) const {
   step.readRows.clear();
   // A decode step reads every row's logits.

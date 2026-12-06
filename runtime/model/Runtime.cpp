@@ -777,12 +777,15 @@ struct Runtime::Impl {
         kvPages(value.kvPages),
         states(value.stateStorage),
         sampling(geometry.target.vocabularySize),
-        targetModel(std::visit(
-                        [&](const auto &weights) {
-                          return makeQwenTarget(weights, geometry.target, value.backend, operators,
-                                                geometry.prefillChunks);
-                        },
-                        value.model.target)),
+        targetModel([&] {
+          auto model = std::visit(
+              [&](const auto &weights) {
+                return makeQwenTarget(weights, geometry.target, value.backend, operators, geometry.prefillChunks);
+              },
+              value.model.target);
+          model->setSteer(value.model.steer);
+          return model;
+        }()),
         draftModel(value.model.draft, value.backend, operators, targetModel->vocabularyProjection(),
                    geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
