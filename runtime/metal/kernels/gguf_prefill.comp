@@ -1,0 +1,94 @@
+// The plain prefill tile (kernels/shared/gguf_linear.metal GGUF_PREFILL):
+// up to three column segments of the kernel's format in one dispatch, grid
+// (128-row tiles of the chunk, the segments' 64-column tiles in order).
+// Serial port: a thread owns one output column and a 32-row slice, decoding
+// each weight element once for all its rows. -DAF_BITS/-DAF_MG give the
+// MLX affine format's code width and groups of 32 per meta unit.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint16_t v[]; } inputBuf;
+#define SEG(S, I) \
+  layout(set = 0, binding = I, std430) readonly buffer W0##S { uint v[]; } w0##S; \
+  layout(set = 0, binding = I + 1, std430) readonly buffer W1##S { uint v[]; } w1##S; \
+  layout(set = 0, binding = I + 2, std430) readonly buffer M##S { uint v[]; } m##S;
+SEG(a, 1) SEG(b, 4) SEG(c, 7)
+layout(set = 0, binding = 10, std430) writeonly buffer Out { uint16_t v[]; } outBuf;
+layout(set = 0, binding = 11, std140) uniform Params {
+  uint input_size;
+  uint rows;
+  uint out_stride;
+  uvec4 cols;
+  uvec4 offset;
+};
+
+int segSel;
+// The three plane buffers of the selected segment, as little-endian reads.
+uint w0rd8(uint64_t a) {
+  const uint w = uint(a >> 2u), s = 8u * (uint(a) & 3u);
+  return ((segSel == 0 ? w0a.v[w] : segSel == 1 ? w0b.v[w] : w0c.v[w]) >> s) & 0xffu;
+}
+uint w0rd16(uint64_t a) { return w0rd8(a) | (w0rd8(a + 1u) << 8u); }
+uint w0rd32(uint64_t a) {
+  return segSel == 0 ? w0a.v[uint(a >> 2u)] : segSel == 1 ? w0b.v[uint(a >> 2u)] : w0c.v[uint(a >> 2u)];
+}
+uint w1rd8(uint64_t a) {
+  const uint w = uint(a >> 2u), s = 8u * (uint(a) & 3u);
+  return ((segSel == 0 ? w1a.v[w] : segSel == 1 ? w1b.v[w] : w1c.v[w]) >> s) & 0xffu;
+}
+uint w1rd16(uint64_t a) { return w1rd8(a) | (w1rd8(a + 1u) << 8u); }
+uint w1rd32(uint64_t a) {
+  return segSel == 0 ? w1a.v[uint(a >> 2u)] : segSel == 1 ? w1b.v[uint(a >> 2u)] : w1c.v[uint(a >> 2u)];
+}
+uint mrd8(uint64_t a) {
+  const uint w = uint(a >> 2u), s = 8u * (uint(a) & 3u);
+  return ((segSel == 0 ? ma.v[w] : segSel == 1 ? mb.v[w] : mc.v[w]) >> s) & 0xffu;
+}
+uint mrd16(uint64_t a) { return mrd8(a) | (mrd8(a + 1u) << 8u); }
+uint mrd32(uint64_t a) {
+  return segSel == 0 ? ma.v[uint(a >> 2u)] : segSel == 1 ? mb.v[uint(a >> 2u)] : mc.v[uint(a >> 2u)];
+}
+#include "gguf_planes.glsl"
+
+#ifndef AF_BITS
+#define AF_BITS 8
+#define AF_MG 2
+#endif
+
+uint bf16u(float v) {
+  const uint b = floatBitsToUint(v);
+  return (b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u;
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint K = input_size;
+  const uint first = gl_WorkGroupID.x * 128u;
+  const uint tile = gl_WorkGroupID.y;
+  const uint t0 = cols.x / 64u, t1 = t0 + cols.y / 64u;
+  segSel = tile < t0 ? 0 : tile < t1 ? 1 : 2;
+  const uint local = tile - (segSel == 0 ? 0u : segSel == 1 ? t0 : t1);
+  const uint column = local * 64u + tid % 64u;
+  const uint slice = tid / 64u;
+  const uint live = rows > first ? rows - first : 0u;
+  const uint n = cols[segSel];
+  if (slice * 32u >= live || column >= n) return;
+  const uint out_col = offset[segSel] + column;
+  float acc[32];
+  for (uint i = 0u; i < 32u; ++i) acc[i] = 0.0f;
+  for (uint k = 0u; k < K; ++k) {
+    const float w = affine_weight(column, k, K, AF_BITS, AF_MG);
+    for (uint i = 0u; i < 32u; ++i) {
+      const uint r = slice * 32u + i;
+      if (r >= live) break;
+      acc[i] += bf16f2(inputBuf.v[uint(uint64_t(first + r) * K + k)]) * w;
+    }
+  }
+  for (uint i = 0u; i < 32u; ++i) {
+    const uint r = slice * 32u + i;
+    if (r >= live) break;
+    outBuf.v[uint(uint64_t(first + r) * out_stride + out_col)] = uint16_t(bf16u(acc[i]));
+  }
+}

@@ -547,7 +547,8 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	decode_sample_penalize decode_sample_argmax_sharded \
 	decode_sample_argmax_reduce decode_sample_mass_sharded \
 	decode_sample_vocabulary_search decode_sample_vocabulary_draw \
-	decode_sample_thinking_cutoff
+	decode_sample_thinking_cutoff \
+	gguf_prefill_af8g64_a gguf_prefill_af4g64_a
 gguf_embed_af4g32_SRC := gguf_embed
 gguf_embed_af4g32_DEFS := -DGGUF_BITS=4 -DGGUF_GROUP=32
 gguf_embed_af8g64_SRC := gguf_embed
@@ -557,7 +558,7 @@ gguf_embed_f32_af8g64_DEFS := -DGGUF_BITS=8 -DGGUF_GROUP=64 -DGGUF_F32=1
 SPLASH_PARTS := $(foreach e,$(SPLASH_ENTRIES),$(ENGINE_BUILD)/prod/$(e).entry.spv)
 $(ENGINE_BUILD)/prod/%.entry.spv:
 	@mkdir -p $(dir $@)
-	glslc --target-env=vulkan1.1 $($*_DEFS) \
+	glslc --target-env=vulkan1.1 -Iruntime/metal/kernels/glsl $($*_DEFS) \
 		-o $(ENGINE_BUILD)/prod/$*.raw.spv runtime/metal/kernels/$(or $($*_SRC),$*).comp
 	spirv-dis $(ENGINE_BUILD)/prod/$*.raw.spv | sed 's/%main/%$*/g; s/"main"/"$*"/g' | \
 		spirv-as --target-env spv1.3 -o $@ -
@@ -642,3 +643,7 @@ gguf_float_bf16_f32_SRC := gguf_float
 gguf_float_bf16_f32_DEFS := -DGGUF_WEIGHT=1
 gguf_float_af8g64_f32_SRC := gguf_float
 gguf_float_af8g64_f32_DEFS := -DGGUF_WEIGHT=2
+gguf_prefill_af8g64_a_SRC := gguf_prefill
+gguf_prefill_af8g64_a_DEFS := -DAF_BITS=8 -DAF_MG=2
+gguf_prefill_af4g64_a_SRC := gguf_prefill
+gguf_prefill_af4g64_a_DEFS := -DAF_BITS=4 -DAF_MG=2
