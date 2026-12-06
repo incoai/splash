@@ -12,6 +12,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -52,6 +53,30 @@ private:
   test::TemporaryDirectory directory_{"splash-native-arguments"};
 };
 
+// A model directory the engine accepts for a GGUF target: as ModelDirectory's,
+// of a Qwen3.8-Flash-Next whose GGUF the inspection reads no part of (its
+// target/ stays empty; the plan reads the GGUF at load, not at inspection).
+class GgufModelDirectory final {
+public:
+  GgufModelDirectory() {
+    for (const char *directory : {"target", "draft"})
+      std::filesystem::create_directory(path() / directory);
+    test::writeFile(path() / "model.json",
+                    R"({"version":1,"model":"unsloth/Qwen3.8-Flash-Next-GGUF",)"
+                    R"("target_format":"gguf","vision_format":"none"})");
+    const std::filesystem::path configs = modelConfigs / "qwen3.8-flash-next";
+    std::filesystem::copy_file(configs / "config.json", path() / "config.json");
+    std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
+  }
+
+  [[nodiscard]] const std::filesystem::path &path() const noexcept {
+    return directory_.path();
+  }
+
+private:
+  test::TemporaryDirectory directory_{"splash-native-arguments-gguf"};
+};
+
 // The whole command line, after the executable's name.
 NativeArguments parseCommand(const std::vector<std::string> &arguments) {
   std::vector<const char *> argv{"splash"};
@@ -63,6 +88,13 @@ NativeArguments parseCommand(const std::vector<std::string> &arguments) {
 
 // serve-native with the model directory and the arguments after it.
 NativeArguments parse(const ModelDirectory &model,
+                      const std::vector<std::string> &arguments) {
+  std::vector<std::string> command{"serve-native", model.path().string()};
+  command.insert(command.end(), arguments.begin(), arguments.end());
+  return parseCommand(command);
+}
+
+NativeArguments parse(const GgufModelDirectory &model,
                       const std::vector<std::string> &arguments) {
   std::vector<std::string> command{"serve-native", model.path().string()};
   command.insert(command.end(), arguments.begin(), arguments.end());
@@ -282,6 +314,112 @@ void testStreamedMemoryAndSpill() {
   require(parse(model, {"auto", "auto", "--kv-spill", "always"}).kvSpillAlways, "--kv-spill always was not read");
 }
 
+// --expert-limit with --expert-importance keeps the first N ids of every
+// layer's saliency-ordered importance lists, sorted and compacted into the
+// indices the served model routes over (model::withExpertLimit), and holds
+// the model to that count. The lists name the target's experts, once each.
+void testExpertLimit() {
+  const GgufModelDirectory model;
+  const test::TemporaryDirectory temp("splash-native-arguments-experts");
+  // A manifest of the target's 48 layers: layer L lists its 512 experts
+  // rotated by L, so every layer's first ids differ from its neighbours'.
+  const auto manifestOf = [](uint64_t experts, uint32_t layers, uint64_t shift) {
+    std::string manifest = "{";
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+      if (layer) manifest += ",";
+      manifest += "\"" + std::to_string(layer) + "\":[";
+      for (uint64_t id = 0; id < experts; ++id) {
+        if (id) manifest += ",";
+        manifest += std::to_string((id + layer + shift) % experts);
+      }
+      manifest += "]";
+    }
+    return manifest + "}";
+  };
+  const std::filesystem::path lists = temp.path() / "importance.json";
+  test::writeFile(lists, manifestOf(512, 48, 0));
+  test::writeFile(temp.path() / "wider.json", manifestOf(600, 48, 0));
+  const std::filesystem::path shifted = temp.path() / "shifted.json";
+  test::writeFile(shifted, manifestOf(512, 48, 1));
+
+  const NativeArguments whole = parse(model, {"auto", "auto"});
+  require(!whole.expertPrune && std::get<model::Qwen4ExpLayout>(whole.model.target).experts == 512,
+          "a model without an expert limit serves all of its experts");
+  const NativeArguments limited =
+      parse(model, {"auto", "auto", "--expert-limit", "16", "--expert-importance", lists.string()});
+  const auto kept = [](uint32_t from) {
+    std::vector<uint32_t> ids(16);
+    std::iota(ids.begin(), ids.end(), from);
+    return ids;
+  };
+  require(limited.expertPrune && limited.expertPrune->limit == 16 && limited.expertPrune->fileExperts == 512 &&
+              limited.expertPrune->keep.size() == 48 && limited.expertPrune->keep[0] == kept(0) &&
+              limited.expertPrune->keep[1] == kept(1) && limited.expertPrune->keep[3] == kept(3) &&
+              limited.expertPrune->source == lists,
+          "the expert limit did not keep the first ids of every layer's list, sorted");
+  require(std::get<model::Qwen4ExpLayout>(limited.model.target).experts == 16 &&
+              limited.model.sourceIdentity != whole.model.sourceIdentity,
+          "the expert limit did not hold the model to its count, or its manifest left no mark on the source");
+  require(parse(model, {"auto", "auto", "--expert-limit", "512", "--expert-importance", lists.string()})
+                  .expertPrune->limit == 512,
+          "a limit of every expert was not served as the no-op cut it is");
+  // Two manifests that keep different experts gather different rows, and do
+  // not share a source identity: the weights' manifest and the caches'
+  // namespaces take it (WeightFileRecord::contentIdentity).
+  const NativeArguments other =
+      parse(model, {"auto", "auto", "--expert-limit", "16", "--expert-importance", shifted.string()});
+  require(other.expertPrune && other.expertPrune->keep[0] == kept(1) &&
+              other.model.sourceIdentity != limited.model.sourceIdentity,
+          "two manifests that keep different experts shared a source identity");
+
+  const auto refuses = [&](const std::vector<std::string> &arguments, std::string_view expected) {
+    rejects([&] { static_cast<void>(parse(model, arguments)); }, expected,
+            "the engine read an expert limit it must refuse");
+  };
+  refuses({"auto", "auto", "--expert-limit", "16"},
+          "--expert-limit needs the importance lists --expert-importance names");
+  refuses({"auto", "auto", "--expert-importance", lists.string()},
+          "--expert-importance needs the expert count --expert-limit keeps");
+  for (const char *count : {"0", "-1", "eight", ""})
+    refuses({"auto", "auto", "--expert-limit", count, "--expert-importance", lists.string()},
+            "--expert-limit requires a positive expert count");
+  refuses({"auto", "auto", "--expert-importance"}, "--expert-importance requires a file");
+  // A count the family does not serve: below the experts each token takes, or
+  // not whole tiles of the router's projection, or past the family's.
+  refuses({"auto", "auto", "--expert-limit", "8", "--expert-importance", lists.string()},
+          "expert limit: 8, Qwen3.8-Flash-Next a multiple of 8 from 16 to 512");
+  refuses({"auto", "auto", "--expert-limit", "12", "--expert-importance", lists.string()},
+          "expert limit: 12, Qwen3.8-Flash-Next a multiple of 8 from 16 to 512");
+  refuses({"auto", "auto", "--expert-limit", "520", "--expert-importance", (temp.path() / "wider.json").string()},
+          "expert limit: 520, Qwen3.8-Flash-Next a multiple of 8 from 16 to 512");
+  // The manifest: missing, malformed, or not the target's experts once each.
+  refuses({"auto", "auto", "--expert-limit", "16", "--expert-importance", (temp.path() / "missing.json").string()},
+          "could not read expert importance manifest");
+  test::writeFile(temp.path() / "broken.json", "{\"0\": [");
+  refuses({"auto", "auto", "--expert-limit", "16", "--expert-importance", (temp.path() / "broken.json").string()},
+          "could not parse expert importance manifest");
+  const auto rejectsManifest = [&](const std::string &json, std::string_view expected) {
+    const std::filesystem::path file = temp.path() / "case.json";
+    test::writeFile(file, json);
+    rejects([&] { static_cast<void>(parse(model, {"auto", "auto", "--expert-limit", "16", "--expert-importance", file.string()})); },
+            expected, "the engine read an importance manifest it must refuse");
+  };
+  rejectsManifest("{}", "expert importance manifest holds no layer");
+  rejectsManifest(R"({"0": [1, 1, 2]})", "expert importance manifest layer 0 holds a duplicate id 1");
+  rejectsManifest(R"({"0": [0, 1, 5], "1": [0, 1, 2]})", "expert importance manifest layer 0 holds id 5, past its 3 experts");
+  rejectsManifest(R"({"0": [0, 1], "1": [0, 1, 2]})", "expert importance manifest layer 1 holds 3 ids, the manifest's layers hold 2");
+  rejectsManifest(manifestOf(16, 47, 0), "expert importance manifest holds no list for layer 47");
+  rejectsManifest(R"({"48": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]})",
+                  "expert importance manifest holds a key past the target's 48 layers: 48");
+  rejectsManifest(R"({"0": "experts"})", "expert importance manifest layer 0 must be an array");
+  rejectsManifest(R"({"0": [0, 1.5]})", "expert importance manifest layer 0 must be a whole number");
+  rejectsManifest(R"({"-1": [0, 1]})", "expert importance manifest holds a key that is not a layer index: -1");
+  // A limit serves a GGUF target alone.
+  const ModelDirectory mlx;
+  rejects([&] { static_cast<void>(parse(mlx, {"auto", "auto", "--expert-limit", "16", "--expert-importance", lists.string()})); },
+          "an expert limit serves a GGUF target alone", "the engine limited a checkpoint's experts");
+}
+
 // A command line the server never writes is refused with what is wrong.
 void testRefusals() {
   const ModelDirectory model;
@@ -437,6 +575,7 @@ int main(int argc, char **argv) {
     testInt8Activations();
     testVerifyRows();
     testStreamedMemoryAndSpill();
+    testExpertLimit();
     testRefusals();
     testARelaunchKeepsItsFirstEnginesMaxContext();
     std::cout << "native arguments tests passed\n";

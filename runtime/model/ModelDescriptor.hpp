@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DFlashDraft.hpp"
+#include "ExpertPrune.hpp"
 #include "Flint.hpp"
 #include "Inkling2Loop.hpp"
 #include "Model.hpp"
@@ -111,6 +112,17 @@ inspectModelRoot(const std::filesystem::path &root);
 // too. std::invalid_argument for a target other than a Qwen4 one, or a
 // manifest whose loop or steps Splash does not run.
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
+// `model` served with `limit` of every MoE layer's routed experts kept: the
+// first `limit` ids of each layer's list in `manifest`, the saliency-ordered
+// importance lists --expert-importance names, sorted by expert id and
+// compacted into the indices 0 to limit - 1 the served model routes over, so
+// the target's files are read as a cut of themselves. `prune` receives the
+// kept ids for the gather (model/ExpertPrune.hpp), and the manifest's digest
+// joins the source identity, as the loop adapter's does. std::invalid_argument
+// for a target that is not a GGUF MoE one, a limit the family does not serve,
+// or a manifest that does not name every layer's experts.
+[[nodiscard]] ModelDescriptor withExpertLimit(ModelDescriptor model, uint32_t limit,
+                                              const std::filesystem::path &manifest, ExpertPrune &prune);
 
 // What a family's layout gives the options a start takes, which the
 // installer reports to the app (the engine's families command): whether its

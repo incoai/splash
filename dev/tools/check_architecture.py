@@ -411,8 +411,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # model's inspection applies (model::withLoopAdapter). 35,206 adds 5 for a
 # lane free to run, which keeps no retry time (Engine::tick). 35,212 adds 6 for
 # a lane's window-part read that has not started when a failed read poisons
-# its block, which fails with it (Cache::pollTierTransfers).
-ENGINE_LINE_BUDGET = 35_212
+# its block, which fails with it (Cache::pollTierTransfers). 35,254 adds 42 for
+# serve-native's --expert-limit --expert-importance, which the model's
+# inspection applies (model::withExpertLimit) and the start's three plans
+# gather with (RuntimeResources::create).
+ENGINE_LINE_BUDGET = 35_254
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

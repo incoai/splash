@@ -984,6 +984,8 @@ def main_args(**overrides):
             "binary": "splash",
             "ple_memory": None,
             "expert_memory": None,
+            "expert_limit": None,
+            "expert_importance": None,
             "sparse_kv_memory": None,
             "weights": "original",
             "kv_format": "int8",

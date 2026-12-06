@@ -11,6 +11,7 @@
 #include <string_view>
 #include <vector>
 
+#include "model/ExpertPrune.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImage.hpp"
@@ -49,11 +50,15 @@ public:
   // through it (streamTable()) instead of loading (table()). With expert
   // memory (experts.memoryBytes), a MoE target's routed experts stream
   // (streamedExperts()) instead of loading with their layers. 16-bit
-  // projections load as `weights` says (gguf::float16Planes).
+  // projections load as `weights` says (gguf::float16Planes). With
+  // `expertPrune` (model/ExpertPrune.hpp, splash serve --expert-limit), a
+  // MoE target's files are read as a cut of themselves: each layer's kept
+  // experts' rows are gathered from the experts they were.
   GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                    const std::vector<std::filesystem::path> &paths, const GgufTargetPlan &plan,
                    SparseRowStoreOptions table = {}, ExpertStoreOptions experts = {},
-                   gguf::Float16Weights weights = gguf::Float16Weights::Published);
+                   gguf::Float16Weights weights = gguf::Float16Weights::Published,
+                   std::shared_ptr<const ExpertPrune> expertPrune = {});
 
   // The streamed table, its store reading the open file the metadata was
   // parsed from; none when the table loads.
@@ -74,7 +79,7 @@ private:
   };
   GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<Planned> planned,
                    const GgufTargetPlan &plan, SparseRowStoreOptions table, ExpertStoreOptions experts,
-                   gguf::Float16Weights weights);
+                   gguf::Float16Weights weights, std::shared_ptr<const ExpertPrune> expertPrune);
 
   std::shared_ptr<Planned> planned_;
 };

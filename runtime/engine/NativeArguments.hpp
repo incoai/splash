@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 
@@ -101,6 +102,11 @@ struct NativeArguments final {
   // --weights original|auto: whether the target's 16-bit projections load as
   // Q8_0 or as their files store them (RuntimeResourcesConfig::weights).
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // --expert-limit with --expert-importance: the routed experts a MoE
+  // target's load keeps of every layer (model::withExpertLimit, which holds
+  // the model above to the limit and reads what each layer keeps); none
+  // where the model serves all of them (RuntimeResourcesConfig::expertPrune).
+  std::shared_ptr<const model::ExpertPrune> expertPrune;
 };
 
 // Reads `serve-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto

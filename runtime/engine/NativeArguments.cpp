@@ -102,12 +102,23 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
 }
 
 // The model `root` holds (model::inspectModelRoot), with its loop adapter
-// (model::withLoopAdapter), whose refusal is the root's.
+// (model::withLoopAdapter) and, with an expert limit and the importance
+// manifest it keeps (model::withExpertLimit), whose refusal is the root's.
+// `prune` receives what the limit keeps, for the load.
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
-                                    const std::optional<std::filesystem::path> &loopAdapter) {
+                                    const std::optional<std::filesystem::path> &loopAdapter,
+                                    const std::optional<uint32_t> &expertLimit,
+                                    const std::optional<std::filesystem::path> &expertImportance,
+                                    std::shared_ptr<const model::ExpertPrune> &prune) {
   try {
     model::ModelDescriptor model = model::inspectModelRoot(root);
-    return loopAdapter ? model::withLoopAdapter(std::move(model), *loopAdapter) : model;
+    if (loopAdapter) model = model::withLoopAdapter(std::move(model), *loopAdapter);
+    if (expertLimit) {
+      auto kept = std::make_shared<model::ExpertPrune>();
+      model = model::withExpertLimit(std::move(model), *expertLimit, *expertImportance, *kept);
+      prune = std::move(kept);
+    }
+    return model;
   } catch (const std::exception &error) {
     throw ModelRootError(error.what());
   }
@@ -122,6 +133,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
+  std::optional<uint32_t> expertLimit;
+  std::optional<std::filesystem::path> expertImportance;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -176,6 +189,13 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.pleMemory = parseStreamedSetting(option, value);
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
+    } else if (option == "--expert-limit") {
+      uint32_t limit = 0;
+      if (!parsePositive(value, limit)) throw UsageError("--expert-limit requires a positive expert count");
+      expertLimit = limit;
+    } else if (option == "--expert-importance") {
+      if (value.empty()) throw UsageError("--expert-importance requires a file");
+      expertImportance = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--sparse-kv-memory") {
       uint64_t bytes = 0;
       if (value != "auto" && !parsePositive(value, bytes))
@@ -226,8 +246,13 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
+  if (expertLimit && !expertImportance)
+    throw UsageError("--expert-limit needs the importance lists --expert-importance names");
+  if (expertImportance && !expertLimit)
+    throw UsageError("--expert-importance needs the expert count --expert-limit keeps");
   result.modelRoot = requireModelRoot(argv[2]);
-  model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter);
+  model::ModelDescriptor inspected =
+      inspectModel(result.modelRoot, loopAdapter, expertLimit, expertImportance, result.expertPrune);
   result.maxContext = parseMaxContext(argv[3]);
   try {
     result.model = model::servedFor(std::move(inspected), result.maxContext);

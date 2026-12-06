@@ -55,6 +55,10 @@ struct ModelLoadOptions final {
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  // The experts a GGUF target's load keeps of every MoE layer's routed
+  // experts (gguf::PlanOptions::expertPrune, splash serve --expert-limit);
+  // none where the model serves all of them.
+  std::shared_ptr<const ExpertPrune> expertPrune;
 };
 
 struct LoadedModel final {
@@ -200,7 +204,8 @@ loadModel(metal::MetalBackend &backend,
                                                        const ModelDescriptor &descriptor,
                                                        uint64_t streamedTableBytes,
                                                        std::shared_ptr<SsdReaders> readers,
-                                                       gguf::Float16Weights weights);
+                                                       gguf::Float16Weights weights,
+                                                       std::shared_ptr<const ExpertPrune> expertPrune = {});
 
 // The FFN layers of a target whose every layer's FFN is dense (denseFfn),
 // which the prefill FFN's Neural Engine split (ops::AneFfn) may take; none

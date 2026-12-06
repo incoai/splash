@@ -511,6 +511,23 @@ dimension is the family's, and every start's planner holds the header's
 without it, which an earlier release derived, states the family's; an MLX
 target's count must be the family's.
 
+A full GGUF serves as that smaller model without a prepared cut of it:
+`splash serve --expert-limit N --expert-importance FILE`, where FILE is a JSON
+object of each layer's routed experts in saliency order
+(`{"0": [447, 194, ...], ...}`), as a saliency analysis of the model's release
+writes them. Every start keeps the first N ids of every layer's list, sorted by
+expert id and compacted into the indices 0 to N - 1 the model routes over
+(`model::withExpertLimit`, `model::ExpertPrune`): the plan holds the GGUF's
+`expert_count` to the lists' length, and gathers each layer's kept experts'
+contiguous runs of their router's and expert tensors' rows, and their `.scale`
+values, into the images, so the model loads the weights a file cut the same way
+holds, each tensor read from the part of a split GGUF that holds it. The
+assembly is prepared once, whatever the limit or when it changes. The limit is
+a count the family serves as a reduced release's is (above); a manifest must
+name every MoE layer's experts once, and a target that is not a GGUF MoE one,
+a manifest the files do not hold, or one over a release already cut, is
+refused by name.
+
 llama.cpp's NVFP4 (type 40, as in `cdiamond/Qwen3.8-27B-iMatrix-NVFP4-MTP-GGUF`)
 is `block_nvfp4`: 64 elements, a UE4M3 scale per 16 (an E4M3 byte whose bit 7
 llama.cpp ignores, reading 0x7F as 0) and E2M1 codes, beside an optional F32

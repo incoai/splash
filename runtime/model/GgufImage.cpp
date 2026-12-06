@@ -11,11 +11,13 @@
 #include <bit>
 #include <charconv>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <utility>
+#include <vector>
 
 namespace splash::model::gguf {
 namespace {
@@ -180,7 +182,7 @@ class Builder {
 public:
   Builder(const GgufFile &file, const QwenTargetDimensions &geometry, Problems &problems, std::string name,
           uint32_t layer, uint32_t type, PlanOptions options = {})
-      : file_(file), geometry_(geometry), problems_(problems), options_(std::move(options)),
+      : file_(file), geometry_(geometry), problems_(problems), layer_(layer), options_(std::move(options)),
         image_(std::move(name), layer, type, options_.streamExperts) {}
 
   // A vector the kernels read as F32 unrounded, as the reference GGUF
@@ -252,14 +254,27 @@ public:
     return {format, std::move(source)};
   }
 
-  // One routed experts' tensor [experts * N, K] (routedExperts).
-  void expertTensor(const std::string &name, uint64_t rows, uint64_t columns) {
+  // One routed experts' tensor [experts * N, K] (routedExperts): the image's
+  // `rows` kept rows, gathered from the file's `fileRows` rows — whole where
+  // nothing is pruned, else the kept experts' contiguous runs of `stride`
+  // rows each, each read from the part of a split GGUF that holds the tensor
+  // (its source's file).
+  void expertTensor(const std::string &name, uint64_t rows, uint64_t fileRows, uint64_t columns, uint64_t stride) {
     const GgufTensor *tensor = find(name, quantizedType);
     if (!tensor) return;
-    if (tensor->rows() != rows || tensor->columns() != columns) throw GgufError("unexpected shape for " + name);
-    auto [format, source] = expertRows(*tensor, rows, columns);
+    if (tensor->rows() != fileRows || tensor->columns() != columns) throw GgufError("unexpected shape for " + name);
+    auto [format, source] = expertRows(*tensor, fileRows, columns);
     Repack repack = image_.expertPlanes(format, rows, columns, name);
-    repack.sources.push_back(std::move(source));
+    if (const ExpertPrune *kept = prune()) {
+      for (const auto &[start, count] : kept->runs(layer_)) {
+        TensorRows slice = source;
+        slice.first = start * stride;
+        slice.rows = count * stride;
+        repack.sources.push_back(std::move(slice));
+      }
+    } else {
+      repack.sources.push_back(std::move(source));
+    }
     image_.expertRepack(std::move(repack));
   }
 
@@ -270,44 +285,64 @@ public:
   // then down, of `experts` * hidden rows, from ffn_down_exps; then their
   // scales (ImageBuilder::expertScales), each experts tensor's .scale (the
   // fused tensor's for both gate and up).
+  //
+  // Where a load keeps `experts` of the file's (PlanOptions::expertPrune),
+  // the file's tensors hold the manifest's lists' experts and the kept
+  // experts' rows are gathered into the image's — expert by expert for a
+  // fused pair, whose gate and up rows interleave.
   void routedExperts(const std::string &prefix, uint64_t experts, uint64_t width, uint64_t hidden) {
+    const uint64_t fileExperts = prune() ? prune()->fileExperts : experts;
     const std::string fusedName = prefix + "ffn_gate_up_exps.weight", gateName = prefix + "ffn_gate_exps.weight",
                       upName = prefix + "ffn_up_exps.weight", downName = prefix + "ffn_down_exps.weight";
     const bool unfused = !file_.find(fusedName);
     if (unfused) {
-      expertTensor(gateName, experts * width, hidden);
-      expertTensor(upName, experts * width, hidden);
+      expertTensor(gateName, experts * width, fileExperts * width, hidden, width);
+      expertTensor(upName, experts * width, fileExperts * width, hidden, width);
     } else if (const GgufTensor *fused = find(fusedName, quantizedType)) {
-      if (fused->rows() != 2 * experts * width || fused->columns() != hidden)
+      if (fused->rows() != 2 * fileExperts * width || fused->columns() != hidden)
         throw GgufError("unexpected shape for " + fusedName);
-      const auto [format, rows] = expertRows(*fused, 2 * experts * width, hidden);
+      const auto [format, rows] = expertRows(*fused, 2 * fileExperts * width, hidden);
       // Expert e's gate rows are rows 2e width.. of the fused tensor, its up rows the next width.
       for (const uint64_t up : {0, 1}) {
         Repack repack = image_.expertPlanes(format, experts * width, hidden, fusedName);
         for (uint64_t expert = 0; expert < experts; ++expert) {
+          const uint64_t fileExpert = prune() ? prune()->keep[layer_][expert] : expert;
           TensorRows slice = rows;
-          slice.first = (2 * expert + up) * width;
+          slice.first = (2 * fileExpert + up) * width;
           slice.rows = width;
           repack.sources.push_back(std::move(slice));
         }
         image_.expertRepack(std::move(repack));
       }
     }
-    expertTensor(downName, experts * hidden, width);
+    expertTensor(downName, experts * hidden, fileExperts * hidden, width, hidden);
     image_.expertScales(experts, {expertScale(unfused ? gateName : fusedName, experts),
                                   expertScale(unfused ? upName : fusedName, experts), expertScale(downName, experts)});
   }
 
   // The rows of the F32 .scale of `experts` values beside the experts tensor
   // `weight`, read, or 1s without one: llama.cpp multiplies each expert's
-  // products by its value, whatever the tensor's type.
+  // products by its value, whatever the tensor's type. A pruned load's file
+  // holds one value per expert of the manifest's lists, and the image takes
+  // the kept experts': a scale tensor is a few kilobytes, read whole and
+  // picked.
   ImageBuilder::ExpertScales expertScale(const std::string &weight, uint64_t experts) {
     const GgufTensor *scale = file_.find(weight.substr(0, weight.size() - 7) + ".scale"); // past ".weight"
     if (!scale) return std::vector<float>(experts, 1.0F);
     problems_.read(*scale);
-    if (scale->type != ggml::kF32 || scale->elements() != experts)
+    const uint64_t fileExperts = prune() ? prune()->fileExperts : experts;
+    if (scale->type != ggml::kF32 || scale->elements() != fileExperts)
       throw GgufError(scale->name + " must hold one F32 value per expert for " + weight);
-    return tensorRows(*scale, 1, scale->bytes);
+    if (!prune()) return tensorRows(*scale, 1, scale->bytes);
+    std::vector<uint8_t> bytes(size_t(fileExperts) * sizeof(float));
+    file_.source(scale->file).readData(scale->offset, bytes);
+    std::vector<float> values(experts);
+    for (uint64_t kept = 0; kept < experts; ++kept) {
+      uint32_t bits = 0;
+      std::memcpy(&bits, bytes.data() + sizeof(float) * prune()->keep[layer_][kept], sizeof(bits));
+      values[kept] = std::bit_cast<float>(bits);
+    }
+    return values;
   }
 
   // A layer's shared expert of `slices` slices of `width`, which the grouped
@@ -458,14 +493,34 @@ public:
   // (ops::QuantizedSegment::rows): F32 or BF16, as quantized GGUFs keep it, as
   // a float kernel runs them (floatKernelRows), or a quantized type's native
   // rows as stored, as an MLX checkpoint's quantized router loads
-  // (model/SafetensorsImage.hpp).
+  // (model/SafetensorsImage.hpp). Where a load keeps `rows` of the file's
+  // (PlanOptions::expertPrune), the file's router holds the manifest's
+  // experts, and the kept experts' rows are gathered into the served `rows`,
+  // in the type the float kernel reads them (floatKernelRows) or as stored.
   void router(const std::string &name, uint64_t rows, uint64_t columns) {
     const GgufTensor *tensor = find(name, routerType);
     if (!tensor) return;
-    if (tensor->rows() != rows || tensor->columns() != columns)
-      throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] router: " + name);
-    if (floatProjectionType(tensor->type)) return floatKernelRows(*tensor);
-    copiedRows(*tensor, storedRowBytes(*tensor));
+    const uint64_t fileRows = prune() ? prune()->fileExperts : rows;
+    if (tensor->rows() != fileRows || tensor->columns() != columns)
+      throw GgufError("expected a [" + std::to_string(fileRows) + ", " + std::to_string(columns) + "] router: " + name);
+    if (!prune()) {
+      if (floatProjectionType(tensor->type)) return floatKernelRows(*tensor);
+      return copiedRows(*tensor, storedRowBytes(*tensor));
+    }
+    const bool narrows = floatProjectionType(tensor->type) && floatRowsType(*tensor) != tensor->type;
+    const TensorRows stored = tensorRows(*tensor, tensor->rows(), storedRowBytes(*tensor));
+    std::vector<TensorRows> sources;
+    for (const auto &[start, count] : prune()->runs(layer_)) {
+      TensorRows slice = stored;
+      slice.first = start;
+      slice.rows = count;
+      sources.push_back(std::move(slice));
+    }
+    if (narrows)
+      image_.descriptor(ggml::kBF16, rows, columns, {}, {rows * columns * sizeof(uint16_t), 0, 0}, name);
+    else
+      image_.descriptor(stored.type, rows, columns, {}, {rows * stored.rowBytes, 0, 0}, name);
+    image_.gather(sources, narrows ? Conversion::NarrowToBfloat16 : Conversion::None);
   }
 
   // A tensor [rows, columns] as F32 rows (the hyper-connections' injection
@@ -569,7 +624,9 @@ private:
     rows.ggufNvfp4RowBytes = sourceRowBytes;
     const std::string stem = tensor.name.ends_with(".weight") ? tensor.name.substr(0, tensor.name.size() - 7) : "";
     const bool experts = stem.ends_with("_exps");
-    const uint64_t values = experts ? geometry_.experts : 1;
+    // The experts a sidecar holds one value of: the served count, or, where a
+    // load keeps the manifest's lists' experts, the file's.
+    const uint64_t values = experts ? (prune() ? prune()->fileExperts : geometry_.experts) : 1;
     // The weight's F32 tensor stem + suffix of `values` values, read, or
     // nullptr without one.
     const auto sidecar = [&](const char *suffix) -> const GgufTensor * {
@@ -627,9 +684,15 @@ private:
     image_.copy(tensorRows(tensor, tensor.rows(), storedRowBytes(tensor)), Conversion::NarrowToBfloat16);
   }
 
+  // The experts this image's layer keeps of a pruned load's routed experts
+  // (PlanOptions::expertPrune), or none where nothing is pruned: the gather
+  // reads them by the layer's blk.N index, which this image is named by.
+  const ExpertPrune *prune() const noexcept { return options_.expertPrune.get(); }
+
   const GgufFile &file_;
   const QwenTargetDimensions &geometry_;
   Problems &problems_;
+  uint32_t layer_ = 0;
   PlanOptions options_;
   ImageBuilder image_;
 };
@@ -1203,7 +1266,8 @@ namespace {
 // compute: the RoPE base and rotated dimensions, the RMS epsilon and no RoPE
 // scaling; and the keys and arrays of what the family adds. Throws GgufError
 // naming every mismatch.
-void requireMetadata(const GgufFile &file, std::string_view architecture, const QwenTargetDimensions &geometry) {
+void requireMetadata(const GgufFile &file, std::string_view architecture, const QwenTargetDimensions &geometry,
+                     const PlanOptions &options) {
   const GgufMetadata &metadata = file.metadata();
   const std::string arch(architecture);
   MetadataCheck check(file, architecture);
@@ -1235,7 +1299,21 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   }
   withFamily(architecture, [&](auto family) { family.metadata(expect, expectFloat, expectArray, geometry); });
   if (geometry.ffnKind == QwenFfnKind::SparseMoe) {
-    expect("expert_count", geometry.experts);
+    if (options.expertPrune) {
+      // A pruned load's files hold the experts the manifest lists, and the
+      // target serves the limit's (model/ExpertPrune.hpp): the files' count
+      // is held to the manifest's lists' length, not the target's.
+      if (geometry.experts != options.expertPrune->limit)
+        throw GgufError("the target serves " + std::to_string(geometry.experts) + " routed experts, but the load keeps " +
+                        std::to_string(options.expertPrune->limit));
+      const std::optional<uint64_t> found = metadata.unsignedValue(arch + ".expert_count");
+      if (!found || *found != options.expertPrune->fileExperts)
+        throw GgufError("the expert importance manifest names " + std::to_string(options.expertPrune->fileExperts) +
+                        " experts a layer, but " + arch + ".expert_count is " +
+                        (found ? std::to_string(*found) : std::string("missing")));
+    } else {
+      expect("expert_count", geometry.experts);
+    }
     expect("expert_used_count", geometry.expertsPerToken);
     expect("expert_feed_forward_length", geometry.expertIntermediateSize);
     expect("expert_shared_feed_forward_length",
@@ -1288,7 +1366,7 @@ void MetadataCheck::finish() const {
 
 std::vector<Image> planImages(const GgufFile &file, std::string_view architecture,
                               const QwenTargetDimensions &geometry, PlanOptions options) {
-  requireMetadata(file, architecture, geometry);
+  requireMetadata(file, architecture, geometry, options);
   std::vector<Image> images = withFamily(
       architecture, [&](auto family) { return familyImages<decltype(family)>(file, geometry, options); });
   if (file.rotation()) requireRotation(file, geometry, images);

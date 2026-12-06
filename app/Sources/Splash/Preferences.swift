@@ -478,6 +478,22 @@ extension LaunchOption {
             help: "MoE expert weights kept in memory; the others are read from the SSD as needed. Auto gives them what the context leaves. All keeps every expert in memory.",
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "16G"))),
         LaunchOption(
+            flag: "--expert-limit", title: "Experts kept",
+            help: "The routed experts a MoE model’s layers keep, with Importance lists: the first that many ids of each layer’s saliency-ordered lists, read as a smaller model whose files hold fewer experts, without preparing any, so changing the number prepares nothing again.",
+            section: .memory,
+            kind: .text(Value(prompt: "320", message: "The experts every layer keeps: a positive multiple of 8.",
+                              parse: { Int($0).flatMap { $0 > 0 && $0 % 8 == 0 ? String($0) : nil } }),
+                        list: false),
+            requires: [Requirement("Needs the Importance lists file.") { $0["--expert-importance"] != nil }]),
+        LaunchOption(
+            flag: "--expert-importance", title: "Importance lists",
+            help: "A file of each layer’s routed experts in saliency order, as a saliency analysis of the model’s release writes them: with Experts kept, every layer keeps the first that many ids of its list.",
+            section: .memory,
+            kind: .text(Value(prompt: "/path/to/importance.json", message: "",
+                              parse: { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }),
+                        list: false),
+            requires: [Requirement("Needs the Experts kept count.") { $0["--expert-limit"] != nil }]),
+        LaunchOption(
             flag: "--ple-memory", title: "PLE table",
             help: "Memory for the per-layer n-gram embedding table of Qwen3.8-Flash-Next and Qwen4-35B-A3B; the rest is read from the SSD. All loads the whole table: 11.5 GB for Qwen4-35B-A3B's 4-bit GGUF, 28.8 GB for Flash-Next's.",
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "2G"))),
