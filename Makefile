@@ -239,8 +239,11 @@ $(METAL_BUILD)/%.air: runtime/metal/kernels/%.metal $(KERNEL_HEADERS) \
 	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c $< -o $@
 
+# On Linux the same path holds the production SPIR-V module, linked below.
+ifneq ($(SYSTEM_NAME),Linux)
 $(LIB): $(PRODUCTION_AIRS)
 	$(RUN_CONFIGURED) $(METALLIB) $(BUILD_INPUTS) -o $@
+endif
 
 $(HOST_STEP_LIB): $(HOST_STEP_SOURCE) | $(BUILD)
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) $< -o $@ || { rm -f $@; \
@@ -529,13 +532,36 @@ INDEXER_KERNELS := bi_project bi_pool bi_pending bi_score bi_select
 INDEXER_PARTS := $(foreach k,$(INDEXER_KERNELS),$(ENGINE_BUILD)/block/$(k).entry.spv)
 $(ENGINE_BUILD)/blockindexer.spv: $(INDEXER_PARTS)
 	spirv-link --target-env vulkan1.1 $(INDEXER_PARTS) -o $@
-.PHONY: smoke block moe gdn sparse blockindexer
+# The production module the Vulkan backend loads at build/splash.metallib:
+# one entry per dispatched pipelineName, each compiled from the .comp of
+# <entry>_SRC (default: <entry>) renamed by the same sed step as above, with
+# <entry>_DEFS for the macro-variant kernels. All entries share
+# local_size_x: lavapipe applies the module's last LocalSize to every entry.
+SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
+	gguf_embed_af4g32 gguf_embed_af8g64 gguf_embed_f32_af8g64
+gguf_embed_af4g32_SRC := gguf_embed
+gguf_embed_af4g32_DEFS := -DGGUF_BITS=4 -DGGUF_GROUP=32
+gguf_embed_af8g64_SRC := gguf_embed
+gguf_embed_af8g64_DEFS := -DGGUF_BITS=8 -DGGUF_GROUP=64
+gguf_embed_f32_af8g64_SRC := gguf_embed
+gguf_embed_f32_af8g64_DEFS := -DGGUF_BITS=8 -DGGUF_GROUP=64 -DGGUF_F32=1
+SPLASH_PARTS := $(foreach e,$(SPLASH_ENTRIES),$(ENGINE_BUILD)/prod/$(e).entry.spv)
+$(ENGINE_BUILD)/prod/%.entry.spv:
+	@mkdir -p $(dir $@)
+	glslc --target-env=vulkan1.1 $($*_DEFS) \
+		-o $(ENGINE_BUILD)/prod/$*.raw.spv runtime/metal/kernels/$(or $($*_SRC),$*).comp
+	spirv-dis $(ENGINE_BUILD)/prod/$*.raw.spv | sed 's/%main/%$*/g; s/"main"/"$*"/g' | \
+		spirv-as --target-env spv1.3 -o $@ -
+$(LIB): $(SPLASH_PARTS)
+	spirv-link --target-env vulkan1.1 $(SPLASH_PARTS) -o $@
+.PHONY: smoke block moe gdn sparse blockindexer splashlib
 smoke: $(SMOKE_SPV)
 block: $(ENGINE_BUILD)/block.spv
 moe: $(ENGINE_BUILD)/moe.spv
 gdn: $(ENGINE_BUILD)/gdn.spv
 sparse: $(ENGINE_BUILD)/sparse.spv
 blockindexer: $(ENGINE_BUILD)/blockindexer.spv
+splashlib: $(LIB)
 endif
 endif
 

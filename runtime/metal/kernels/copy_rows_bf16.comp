@@ -1,0 +1,26 @@
+// One thread per copied value (ops::RowCopy; kernels/shared/row_copy.metal).
+// Buffers are bf16 arrays: element e is the halfword at index e.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Src { uint16_t v[]; } srcBuf;
+layout(set = 0, binding = 1, std430) writeonly buffer Dst { uint16_t v[]; } dstBuf;
+layout(set = 0, binding = 2, std140) uniform Params {
+  uint rows;
+  uint width;
+  uint source_row;
+  uint source_stride;
+  uint source_column;
+  uint destination_row;
+  uint destination_stride;
+  uint destination_column;
+};
+
+void main() {
+  const uint index = gl_GlobalInvocationID.x;
+  if (index >= rows * width) return;
+  const uint row = index / width, column = index % width;
+  dstBuf.v[uint(uint64_t(destination_row + row) * destination_stride + destination_column + column)] =
+      srcBuf.v[uint(uint64_t(source_row + row) * source_stride + source_column + column)];
+}
