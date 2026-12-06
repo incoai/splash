@@ -567,7 +567,10 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	hyper_connection_norm_quarters_2048 decode_linear_gguf_prepare \
 	hyper_connection_low_table16 hyper_connection_mix_table16 \
 	norm_rms_table16_decode \
-	decode_accept_tree
+	decode_accept_tree \
+	attention_q8_commit_kv2_vt draft_context_kv_commit_kv2
+attention_q8_commit_kv2_vt_SRC := attention_q8_commit
+draft_context_kv_commit_kv2_SRC := draft_context_kv_commit
 gguf_embed_af4g32_SRC := gguf_embed
 gguf_embed_af4g32_DEFS := -DGGUF_BITS=4 -DGGUF_GROUP=32
 gguf_embed_af8g64_SRC := gguf_embed
