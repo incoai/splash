@@ -960,6 +960,458 @@ int checkVulkanMoe(int argc, char **argv) {
   return 0;
 }
 
+// The GDN decode batch's Linux check (kernels/gdn_decode.comp, decode/
+// gdn.metal's verify_gdn_fused, the {16,48,128,10240,16640} shape): two
+// lanes, one a chain block and one a tree block, each with pending rows.
+// The host reference reproduces the kernel's operation order and bf16
+// rounding points; the step's tape, next conv and recurrent states and
+// hidden rows are all compared.
+int checkVulkanGdn(int argc, char **argv) {
+  if (argc < 3 || argc > 4)
+    throw engine::UsageError("vulkan-gdn takes the SPIR-V module and optional LANES");
+  const uint32_t lanes = argc > 3 ? std::stoul(argv[3]) : 2;
+  if (!lanes || lanes > 2) throw engine::UsageError("vulkan-gdn takes 1 or 2 lanes");
+  constexpr uint32_t KeyHeads = 16, ValueHeads = 48, HeadDim = 128, ConvDim = 10240,
+                     PackedW = 16640, Rows = 16, Taps = 4, Carried = 3, ValueHeadsPerKey = 3;
+  constexpr uint32_t KeyW = KeyHeads * HeadDim, ValueW = ValueHeads * HeadDim, KvW = KeyW + ValueW;
+  constexpr uint32_t BOff = ConvDim + ValueW, AOff = BOff + ValueHeads;
+  constexpr uint32_t tapeKvOff = Rows * ConvDim * 2, tapeDecayOff = tapeKvOff + Rows * KvW * 2,
+                     tapeBetaOff = tapeDecayOff + Rows * ValueHeads * 4;
+  constexpr uint32_t tapeLayerBytes = (tapeBetaOff + Rows * ValueHeads * 2 + 15) / 16 * 16;
+  constexpr uint32_t convLayerBytes = Carried * ConvDim * 2;
+  constexpr uint64_t recurrentLayerBytes = uint64_t(ValueHeads) * HeadDim * HeadDim * 4;
+  constexpr uint64_t convolutionStateBytes = convLayerBytes;
+  constexpr uint64_t cellBytes = convolutionStateBytes + recurrentLayerBytes;
+  // Lane 0 a chain of 8 with pending rows 0,1; lane 1 a tree of 6 with
+  // pending rows 0,2 (the anchor's row always first, ops::GDN's rule).
+  const uint32_t laneFirst[2] = {0, 8}, laneRows[2] = {8, 6},
+                 lanePending[2] = {0b011u, 0b101u};
+  const uint32_t treeAnc0[8] = {1, 3, 7, 15, 31, 63, 127, 255};
+  const uint32_t treeAnc1[6] = {1, 3, 7, 9, 25, 35}; // row3 hangs off row0: a tree
+  const uint32_t rowsTotal = lanes == 2 ? 14 : 8;
+  const auto bits = [](float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+  };
+  const auto bf16r = [&](float f) {
+    uint32_t u = bits(f) << 16;
+    float r;
+    std::memcpy(&r, &u, 4);
+    return r;
+  };
+  const auto u16f = [](uint16_t h) {
+    uint32_t u = uint32_t(h) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  const auto value = [](uint32_t i) { return float(int(i * 7 + 3) % 97 - 48) / 64.0f; };
+  // Packed rows: conv inputs, z gates, b and a columns.
+  std::vector<uint16_t> packed(size_t(rowsTotal) * PackedW);
+  for (size_t i = 0; i < packed.size(); ++i) {
+    const uint32_t column = uint32_t(i % PackedW);
+    const float v = column >= BOff ? float(int(i * 13) % 41 - 20) / 16.0f : value(uint32_t(i));
+    packed[i] = uint16_t(bits(v));
+  }
+  std::vector<uint16_t> convW(ConvDim * Taps);
+  for (size_t i = 0; i < convW.size(); ++i)
+    convW[i] = uint16_t(bits(float(int(i * 5) % 33 - 16) / 64.0f));
+  std::vector<float> aScale(ValueHeads), normW(HeadDim);
+  std::vector<uint16_t> dtBias(ValueHeads);
+  for (uint32_t h = 0; h < ValueHeads; ++h) {
+    aScale[h] = -0.4f - 0.05f * (h % 7); // decays under one
+    dtBias[h] = uint16_t(bits(float(int(h * 11) % 25 - 12) / 16.0f));
+  }
+  for (uint32_t d = 0; d < HeadDim; ++d) normW[d] = 0.8f + 0.01f * (d % 41);
+  // Per-lane state cells: conv carried rows then the fp32 recurrent state.
+  std::vector<uint16_t> currentU16;
+  currentU16.resize(size_t(lanes) * cellBytes / 2, 0x5555);
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    uint16_t *cell = currentU16.data() + size_t(lane) * cellBytes / 2;
+    for (uint32_t i = 0; i < Carried * ConvDim; ++i)
+      cell[i] = uint16_t(bits(value(i + 7000 * lane)));
+    float *rec = reinterpret_cast<float *>(cell + convolutionStateBytes / 2);
+    for (size_t i = 0; i < size_t(ValueHeads) * HeadDim * HeadDim; ++i)
+      rec[i] = float(int(i * 17 + lane) % 251 - 125) / 512.0f;
+  }
+  // Tape: pending slots hold the previous step's rows; step slots sentinel.
+  std::vector<uint16_t> tape(size_t(4) * tapeLayerBytes / 2, 0xdead);
+  const auto tapeAt = [&](uint32_t slot, uint32_t byteOff, uint32_t elem) -> uint16_t & {
+    return tape[(size_t(slot) * tapeLayerBytes + byteOff) / 2 + elem];
+  };
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    const uint32_t slot = lane * 2;
+    for (uint32_t r = 0; r < Rows; ++r) {
+      for (uint32_t c = 0; c < ConvDim; ++c)
+        tapeAt(slot, 0, r * ConvDim + c) = uint16_t(bits(value(r * ConvDim + c + 9000 * lane)));
+      for (uint32_t c = 0; c < KvW; ++c)
+        tapeAt(slot, tapeKvOff, r * KvW + c) = uint16_t(bits(value(r * KvW + c + 13000 * lane)));
+      for (uint32_t h = 0; h < ValueHeads; ++h) {
+        float *decay = reinterpret_cast<float *>(&tapeAt(slot, tapeDecayOff, (r * ValueHeads + h) * 2));
+        *decay = 0.7f + 0.01f * ((r + h) % 23);
+        tapeAt(slot, tapeBetaOff, r * ValueHeads + h) = uint16_t(bits(0.2f + 0.02f * ((r + h) % 31)));
+      }
+    }
+  }
+  std::vector<uint32_t> tree(rowsTotal * 2, 0), laneRowsBuf(4, 0);
+  for (uint32_t r = 0; r < 8; ++r) tree[r * 2] = treeAnc0[r];
+  if (lanes == 2)
+    for (uint32_t r = 0; r < 6; ++r) tree[(8 + r) * 2] = treeAnc1[r];
+  laneRowsBuf[0] = laneFirst[0];
+  laneRowsBuf[1] = laneRows[0];
+  laneRowsBuf[2] = laneFirst[1];
+  laneRowsBuf[3] = laneRows[1];
+
+  // ---------------- host reference ----------------
+  std::vector<uint16_t> refTape = tape;
+  std::vector<uint16_t> refNext(currentU16.size(), 0x7777);
+  std::vector<uint16_t> refHidden(size_t(rowsTotal) * ValueW, 0xdead);
+  const auto pathRow = [](uint32_t path, uint32_t depth) {
+    for (uint32_t i = 0; i < depth; ++i) path &= path - 1;
+    return uint32_t(std::countr_zero(path));
+  };
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    const uint32_t first = laneFirst[lane], nrows = laneRows[lane],
+                   ppath = lanePending[lane], pending = uint32_t(std::popcount(ppath));
+    const uint32_t pendSlot = lane * 2, stepSlot = lane * 2 + 1;
+    const uint16_t *cellIn = currentU16.data() + size_t(lane) * cellBytes / 2;
+    uint16_t *cellOut = refNext.data() + size_t(lane) * cellBytes / 2;
+    const auto pendU16 = [&](uint32_t byteOff, uint32_t elem) -> uint16_t {
+      return refTape[(size_t(pendSlot) * tapeLayerBytes + byteOff) / 2 + elem];
+    };
+    const auto stepU16 = [&](uint32_t byteOff, uint32_t elem) -> uint16_t & {
+      return refTape[(size_t(stepSlot) * tapeLayerBytes + byteOff) / 2 + elem];
+    };
+    const auto histAt = [&](uint32_t row, uint32_t channel) {
+      const uint32_t source = pending + row;
+      if (source < Carried) return u16f(cellIn[source * ConvDim + channel]);
+      const uint32_t index = source - Carried;
+      const uint32_t r = ppath ? pathRow(ppath, index) : index;
+      return u16f(pendU16(0, r * ConvDim + channel));
+    };
+    const auto convSilu = [&](const uint32_t tapPos[Taps], const bool tapHist[Taps], uint32_t ch) {
+      float v = 0;
+      for (uint32_t t = 0; t < Taps; ++t) {
+        const float x = tapHist[t] ? histAt(tapPos[t], ch)
+                                   : u16f(packed[size_t(tapPos[t]) * PackedW + ch]);
+        v += x * u16f(convW[ch * Taps + t]);
+      }
+      v = bf16r(v);
+      return bf16r(v / (1.0f + std::exp2(-1.44269504089f * v)));
+    };
+    // The conv carry rows of the next cell.
+    for (uint32_t r = 0; r < Carried; ++r)
+      for (uint32_t c = 0; c < ConvDim; ++c)
+        cellOut[r * ConvDim + c] = uint16_t(bits(histAt(r, c)));
+    // Per-token per-head quantities: normed q/k, v, beta and decay.
+    std::vector<float> qNorm(size_t(nrows) * KeyHeads * HeadDim),
+        kNorm(size_t(nrows) * KeyHeads * HeadDim), vAll(size_t(nrows) * ValueHeads * HeadDim),
+        betaAll(size_t(nrows) * ValueHeads), decayAll(size_t(nrows) * ValueHeads);
+    for (uint32_t token = 0; token < nrows; ++token) {
+      const uint32_t path = tree[(first + token) * 2] & ((2u << token) - 1u);
+      uint32_t pathRows[Taps], up = path;
+      for (uint32_t t = Taps; t-- > 0;) {
+        pathRows[t] = up ? uint32_t(31 - std::countl_zero(up)) : 0;
+        up &= ~(1u << pathRows[t]);
+      }
+      const uint32_t depth = uint32_t(std::popcount(path)) - 1;
+      uint32_t tapPos[Taps];
+      bool tapHist[Taps];
+      for (uint32_t t = 0; t < Taps; ++t) {
+        tapHist[t] = depth + t < Carried;
+        tapPos[t] = tapHist[t] ? depth + t : first + pathRows[t];
+      }
+      const size_t prow = size_t(first + token) * PackedW;
+      for (uint32_t kh = 0; kh < KeyHeads; ++kh) {
+        float qsum = 0, ksum = 0;
+        for (uint32_t d = 0; d < HeadDim; ++d) {
+          const float q = convSilu(tapPos, tapHist, kh * HeadDim + d);
+          const float k = convSilu(tapPos, tapHist, KeyW + kh * HeadDim + d);
+          qNorm[(size_t(token) * KeyHeads + kh) * HeadDim + d] = q;
+          kNorm[(size_t(token) * KeyHeads + kh) * HeadDim + d] = k;
+          qsum += q * q;
+          ksum += k * k;
+        }
+        const float qs = 1.0f / std::sqrt(qsum / HeadDim + 1e-6f),
+                    ks = 1.0f / std::sqrt(ksum / HeadDim + 1e-6f);
+        for (uint32_t d = 0; d < HeadDim; ++d) {
+          qNorm[(size_t(token) * KeyHeads + kh) * HeadDim + d] =
+              bf16r(bf16r(qNorm[(size_t(token) * KeyHeads + kh) * HeadDim + d] * qs) * 0.0078125f);
+          kNorm[(size_t(token) * KeyHeads + kh) * HeadDim + d] =
+              bf16r(bf16r(kNorm[(size_t(token) * KeyHeads + kh) * HeadDim + d] * ks) * 0.08838834765f);
+        }
+      }
+      for (uint32_t vh = 0; vh < ValueHeads; ++vh) {
+        for (uint32_t d = 0; d < HeadDim; ++d)
+          vAll[(size_t(token) * ValueHeads + vh) * HeadDim + d] =
+              convSilu(tapPos, tapHist, 2 * KeyW + vh * HeadDim + d);
+        const float b = u16f(packed[prow + BOff + vh]);
+        betaAll[size_t(token) * ValueHeads + vh] =
+            bf16r(1.0f / (1.0f + std::exp2(-1.44269504089f * b)));
+        const float xf = bf16r(u16f(packed[prow + AOff + vh]) + u16f(dtBias[vh]));
+        const float softplus =
+            bf16r(std::max(xf, 0.0f) +
+                  std::log2(1.0f + std::exp2(-1.44269504089f * std::fabs(xf))) * 0.69314718056f);
+        decayAll[size_t(token) * ValueHeads + vh] = std::exp(aScale[vh] * softplus);
+      }
+      // The step tape's row: inputs (the packed row), k/v, gates.
+      for (uint32_t c = 0; c < ConvDim; ++c)
+        stepU16(0, token * ConvDim + c) = packed[prow + c];
+      for (uint32_t kh = 0; kh < KeyHeads; ++kh)
+        for (uint32_t d = 0; d < HeadDim; ++d)
+          stepU16(tapeKvOff, token * KvW + kh * HeadDim + d) =
+              uint16_t(bits(kNorm[(size_t(token) * KeyHeads + kh) * HeadDim + d]));
+      for (uint32_t vh = 0; vh < ValueHeads; ++vh) {
+        for (uint32_t d = 0; d < HeadDim; ++d)
+          stepU16(tapeKvOff, token * KvW + KeyW + vh * HeadDim + d) =
+              uint16_t(bits(vAll[(size_t(token) * ValueHeads + vh) * HeadDim + d]));
+        stepU16(tapeBetaOff, token * ValueHeads + vh) =
+            uint16_t(bits(betaAll[size_t(token) * ValueHeads + vh]));
+        float *dt = reinterpret_cast<float *>(
+            &stepU16(tapeDecayOff, (token * ValueHeads + vh) * 2));
+        *dt = decayAll[size_t(token) * ValueHeads + vh];
+      }
+    }
+    // The scan per value head: fold pending, store committed, rows' outputs.
+    float *stateOut = reinterpret_cast<float *>(cellOut + convolutionStateBytes / 2);
+    const float *stateIn = reinterpret_cast<const float *>(cellIn + convolutionStateBytes / 2);
+    const bool chain = lane == 0;
+    for (uint32_t vh = 0; vh < ValueHeads; ++vh) {
+      const uint32_t kh = vh / ValueHeadsPerKey;
+      std::vector<float> S(size_t(HeadDim) * HeadDim);
+      for (size_t i = 0; i < S.size(); ++i) S[i] = stateIn[size_t(vh) * HeadDim * HeadDim + i];
+      const auto pendK = [&](uint32_t token, uint32_t i) {
+        return u16f(pendU16(tapeKvOff, pathRow(ppath, token) * KvW + kh * HeadDim + i));
+      };
+      const auto pendV = [&](uint32_t token, uint32_t vd) {
+        return u16f(pendU16(tapeKvOff, pathRow(ppath, token) * KvW + KeyW + vh * HeadDim + vd));
+      };
+      for (uint32_t token = 0; token < pending; ++token) {
+        const uint32_t prow = pathRow(ppath, token);
+        const float d = *reinterpret_cast<const float *>(
+            &tape[(size_t(pendSlot) * tapeLayerBytes + tapeDecayOff) / 2 +
+                  (prow * ValueHeads + vh) * 2]);
+        const float b = u16f(pendU16(tapeBetaOff, prow * ValueHeads + vh));
+        for (uint32_t vd = 0; vd < HeadDim; ++vd) {
+          float memory = 0;
+          for (uint32_t i = 0; i < HeadDim; ++i) {
+            S[size_t(vd) * HeadDim + i] *= d;
+            memory += S[size_t(vd) * HeadDim + i] * pendK(token, i);
+          }
+          const float delta = (pendV(token, vd) - memory) * b;
+          for (uint32_t i = 0; i < HeadDim; ++i)
+            S[size_t(vd) * HeadDim + i] += pendK(token, i) * delta;
+        }
+      }
+      for (size_t i = 0; i < S.size(); ++i) stateOut[size_t(vh) * HeadDim * HeadDim + i] = S[i];
+      std::vector<float> recRows(size_t(nrows) * HeadDim);
+      const auto key = [&](uint32_t token, uint32_t i) {
+        return kNorm[(size_t(token) * KeyHeads + kh) * HeadDim + i];
+      };
+      const auto val = [&](uint32_t token, uint32_t vd) {
+        return vAll[(size_t(token) * ValueHeads + vh) * HeadDim + vd];
+      };
+      for (uint32_t token = 0; token < nrows; ++token) {
+        const uint32_t path = tree[(first + token) * 2] & ((2u << token) - 1u);
+        if (chain) {
+          const float d = decayAll[size_t(token) * ValueHeads + vh];
+          const float b = betaAll[size_t(token) * ValueHeads + vh];
+          for (uint32_t vd = 0; vd < HeadDim; ++vd) {
+            float memory = 0;
+            for (uint32_t i = 0; i < HeadDim; ++i) {
+              S[size_t(vd) * HeadDim + i] *= d;
+              memory += S[size_t(vd) * HeadDim + i] * key(token, i);
+            }
+            const float delta = (val(token, vd) - memory) * b;
+            float result = 0;
+            for (uint32_t i = 0; i < HeadDim; ++i) {
+              S[size_t(vd) * HeadDim + i] += key(token, i) * delta;
+              result += S[size_t(vd) * HeadDim + i] *
+                        qNorm[(size_t(token) * KeyHeads + kh) * HeadDim + i];
+            }
+            recRows[size_t(token) * HeadDim + vd] = result;
+          }
+        } else {
+          // The transformed query z and the path rows' coefficients.
+          std::vector<float> z(HeadDim), coeff(Rows, 0);
+          for (uint32_t i = 0; i < HeadDim; ++i)
+            z[i] = qNorm[(size_t(token) * KeyHeads + kh) * HeadDim + i];
+          uint32_t up = path;
+          while (up) {
+            const uint32_t row = uint32_t(31 - std::countl_zero(up));
+            up &= ~(1u << row);
+            float product = 0;
+            for (uint32_t i = 0; i < HeadDim; ++i) product += key(row, i) * z[i];
+            const float c = betaAll[size_t(row) * ValueHeads + vh] * product;
+            const float d = decayAll[size_t(row) * ValueHeads + vh];
+            for (uint32_t i = 0; i < HeadDim; ++i) z[i] = d * (z[i] - c * key(row, i));
+            coeff[row] = c;
+          }
+          for (uint32_t vd = 0; vd < HeadDim; ++vd) {
+            // The kernel's per-lane partial is coeff*v plus a 4-wide dot
+            // chunk, summed serially over the 32 lanes.
+            float result = 0;
+            for (uint32_t l = 0; l < 32; ++l) {
+              const bool onPath = l < Rows && ((path >> l) & 1u) != 0;
+              float partial = onPath ? coeff[l] * val(l, vd) : 0.0f;
+              for (uint32_t i = 0; i < 4; ++i)
+                partial += S[size_t(vd) * HeadDim + l * 4 + i] * z[l * 4 + i];
+              result += partial;
+            }
+            recRows[size_t(token) * HeadDim + vd] = result;
+          }
+        }
+      }
+      // The gated RMSNorm of each row, at the head's output position.
+      const uint32_t outHead = vh % ValueHeadsPerKey * KeyHeads + vh / ValueHeadsPerKey;
+      for (uint32_t token = 0; token < nrows; ++token) {
+        float total = 0;
+        for (uint32_t d = 0; d < HeadDim; ++d) {
+          const float v = bf16r(recRows[size_t(token) * HeadDim + d]);
+          recRows[size_t(token) * HeadDim + d] = v;
+          total += v * v;
+        }
+        const float inverse = 1.0f / std::sqrt(total / HeadDim + 1e-6f);
+        for (uint32_t d = 0; d < HeadDim; ++d) {
+          const float normalized = bf16r(recRows[size_t(token) * HeadDim + d] * inverse * normW[d]);
+          const float zz = u16f(packed[size_t(first + token) * PackedW + ConvDim + vh * HeadDim + d]);
+          const float gated = bf16r(normalized / (1.0f + std::exp2(-1.44269504089f * zz)));
+          refHidden[(size_t(first + token) * ValueHeads + outHead) * HeadDim + d] =
+              uint16_t(bits(gated));
+        }
+      }
+    }
+  }
+  // ---------------- dispatch ----------------
+  struct VkGdnParams {
+    uint32_t flags;
+    uint32_t layer;
+    uint64_t conv_layer_bytes;
+    uint64_t recurrent_layer_bytes;
+    uint64_t convolution_state_bytes;
+    uint64_t pending_tape[8];
+    uint64_t step_tape[8];
+    uint32_t pending_path[8];
+    uint64_t current_off[8];
+    uint64_t next_off[8];
+  };
+  static_assert(sizeof(VkGdnParams) == 320, "params layout matches the shader's");
+  VkGdnParams params{3u /* tiled | sigmoid */, 0, convLayerBytes, recurrentLayerBytes,
+                     convolutionStateBytes, {}, {}, {}, {}, {}};
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    params.pending_tape[lane] = uint64_t(lane * 2) * tapeLayerBytes;
+    params.step_tape[lane] = uint64_t(lane * 2 + 1) * tapeLayerBytes;
+    params.pending_path[lane] = lanePending[lane];
+    params.current_off[lane] = uint64_t(lane) * cellBytes;
+    params.next_off[lane] = uint64_t(lane) * cellBytes;
+  }
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 30.0);
+  const auto buffer = [&](const void *data, size_t bytes, const char *label) {
+    metal::MetalBuffer b =
+        backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
+    std::memcpy(b.contents(), data, bytes);
+    return b;
+  };
+  std::vector<uint16_t> nextInit(currentU16.size(), 0x7777),
+      hiddenInit(size_t(rowsTotal) * ValueW, 0xdead);
+  metal::MetalBuffer packedB = buffer(packed.data(), packed.size() * 2, "vulkan-gdn"),
+                       convB = buffer(convW.data(), convW.size() * 2, "vulkan-gdn"),
+                       curB = buffer(currentU16.data(), currentU16.size() * 2, "vulkan-gdn"),
+                       nxtB = buffer(nextInit.data(), nextInit.size() * 2, "vulkan-gdn"),
+                       tapeB = buffer(tape.data(), tape.size() * 2, "vulkan-gdn"),
+                       asB = buffer(aScale.data(), aScale.size() * 4, "vulkan-gdn"),
+                       dtB = buffer(dtBias.data(), dtBias.size() * 2, "vulkan-gdn"),
+                       nwB = buffer(normW.data(), normW.size() * 4, "vulkan-gdn"),
+                       hidB = buffer(hiddenInit.data(), hiddenInit.size() * 2, "vulkan-gdn"),
+                       treeB = buffer(tree.data(), tree.size() * 4, "vulkan-gdn"),
+                       lrB = buffer(laneRowsBuf.data(), laneRowsBuf.size() * 4, "vulkan-gdn"),
+                       prmB = buffer(&params, sizeof(params), "vulkan-gdn");
+  metal::ComputeDispatch dispatch;
+  dispatch.pipelineName = "main";
+  dispatch.buffers = {{.index = 0, .buffer = packedB}, {.index = 1, .buffer = convB},
+                      {.index = 2, .buffer = curB},    {.index = 3, .buffer = nxtB},
+                      {.index = 4, .buffer = tapeB},   {.index = 5, .buffer = asB},
+                      {.index = 6, .buffer = dtB},     {.index = 7, .buffer = nwB},
+                      {.index = 8, .buffer = hidB},    {.index = 9, .buffer = treeB},
+                      {.index = 10, .buffer = lrB},    {.index = 11, .buffer = prmB}};
+  dispatch.threadgroups = metal::DispatchSize{ValueHeads, lanes, 1};
+  dispatch.threadsPerThreadgroup = metal::DispatchSize{256, 1, 1};
+  const metal::CommandTiming timing = backend.submit(dispatch);
+  // ---------------- verify ----------------
+  const uint16_t *devNext = static_cast<const uint16_t *>(nxtB.contents());
+  const uint16_t *devTape = static_cast<const uint16_t *>(tapeB.contents());
+  const uint16_t *devHidden = static_cast<const uint16_t *>(hidB.contents());
+  double worst = 0;
+  const auto bf16Check = [&](uint16_t got, float want) {
+    const float g = u16f(got);
+    const float tol = 0.02f * std::fabs(want) + 1e-4f;
+    worst = std::max(worst, double(std::fabs(g - want)));
+    return std::fabs(g - want) <= tol;
+  };
+  uint32_t mismatches = 0;
+  const auto note = [&](bool ok, const char *what) {
+    if (!ok && mismatches++ < 8) std::fprintf(stderr, "vulkan-gdn: mismatch at %s\n", what);
+  };
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    const uint32_t first = laneFirst[lane], nrows = laneRows[lane];
+    const uint32_t stepSlot = lane * 2 + 1;
+    for (uint32_t token = 0; token < nrows; ++token) {
+      for (uint32_t c = 0; c < ConvDim; ++c)
+        note(bf16Check(devTape[(size_t(stepSlot) * tapeLayerBytes) / 2 + token * ConvDim + c],
+                       u16f(refTape[(size_t(stepSlot) * tapeLayerBytes) / 2 + token * ConvDim + c])),
+             "step tape inputs");
+      for (uint32_t c = 0; c < KvW; ++c)
+        note(bf16Check(
+                 devTape[(size_t(stepSlot) * tapeLayerBytes + tapeKvOff) / 2 + token * KvW + c],
+                 u16f(refTape[(size_t(stepSlot) * tapeLayerBytes + tapeKvOff) / 2 + token * KvW + c])),
+             "step tape kv");
+      for (uint32_t h = 0; h < ValueHeads; ++h) {
+        note(bf16Check(
+                 devTape[(size_t(stepSlot) * tapeLayerBytes + tapeBetaOff) / 2 +
+                         token * ValueHeads + h],
+                 u16f(refTape[(size_t(stepSlot) * tapeLayerBytes + tapeBetaOff) / 2 +
+                              token * ValueHeads + h])),
+             "step tape beta");
+        const float gd = *reinterpret_cast<const float *>(
+            &devTape[(size_t(stepSlot) * tapeLayerBytes + tapeDecayOff) / 2 +
+                     (token * ValueHeads + h) * 2]);
+        const float rd = *reinterpret_cast<const float *>(
+            &refTape[(size_t(stepSlot) * tapeLayerBytes + tapeDecayOff) / 2 +
+                     (token * ValueHeads + h) * 2]);
+        note(std::fabs(gd - rd) <= 1e-4f * std::fabs(rd) + 1e-6f, "step tape decay");
+      }
+      for (uint32_t c = 0; c < ValueW; ++c)
+        note(bf16Check(devHidden[(size_t(first + token) * ValueHeads) * HeadDim + c],
+                       u16f(refHidden[(size_t(first + token) * ValueHeads) * HeadDim + c])),
+             "hidden");
+    }
+    const uint16_t *cellOut = devNext + size_t(lane) * cellBytes / 2;
+    const uint16_t *cellRef = refNext.data() + size_t(lane) * cellBytes / 2;
+    for (uint32_t i = 0; i < Carried * ConvDim; ++i)
+      note(bf16Check(cellOut[i], u16f(cellRef[i])), "conv carry");
+    const float *dS = reinterpret_cast<const float *>(cellOut + convolutionStateBytes / 2);
+    const float *rS = reinterpret_cast<const float *>(cellRef + convolutionStateBytes / 2);
+    for (size_t i = 0; i < size_t(ValueHeads) * HeadDim * HeadDim; ++i) {
+      worst = std::max(worst, double(std::fabs(dS[i] - rS[i])));
+      note(std::fabs(dS[i] - rS[i]) <= 1e-3f * std::fabs(rS[i]) + 1e-5f, "recurrent state");
+    }
+  }
+  if (mismatches)
+    throw metal::MetalBackendError("vulkan-gdn " + std::to_string(mismatches) +
+                                   " mismatches, worst error " + std::to_string(worst));
+  const double flops =
+      double(lanes) * ValueHeads * HeadDim * HeadDim * 2.0 *
+      (std::popcount(lanePending[0]) + (lanes == 2 ? std::popcount(lanePending[1]) : 0u) +
+       laneRows[0] + (lanes == 2 ? laneRows[1] : 0u));
+  std::printf("vulkan-gdn: %u lanes, rows {%u,%u}, worst error %.4f verified (%.2f GFLOP/s, "
+              "%.3f ms on %s)\n",
+              lanes, laneRows[0], lanes == 2 ? laneRows[1] : 0u, worst,
+              flops / timing.wallSeconds / 1e9, timing.wallSeconds * 1000.0,
+              backend.capabilities().deviceName.c_str());
+  return 0;
+}
+
 // The RMS norm's Linux check (kernels/rms_norm.comp, normalization.metal's
 // norm_rms): rows of `width` bf16 values against the host's fp32 reference.
 int checkVulkanRms(int argc, char **argv) {
@@ -1602,6 +2054,8 @@ int main(int argc, char **argv) {
         return splash::checkVulkanAttention(argc, argv);
       if (command == "vulkan-block")
         return splash::checkVulkanBlock(argc, argv);
+      if (command == "vulkan-gdn")
+        return splash::checkVulkanGdn(argc, argv);
 #endif
       if (command == "serve-native")
         return splash::serveNative(argc, argv);

@@ -160,11 +160,13 @@ VulkanImpl::VulkanImpl(std::string path, double keepAlive, double timeout)
   // Buffer device addresses, for Addressed buffers and their tables; an
   // allocation that needs one on a device without it is refused, the rest
   // still run.
+  VkPhysicalDeviceVulkan11Features features11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
   VkPhysicalDeviceVulkan12Features features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
   VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
   auto features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
       setupFn("vkGetPhysicalDeviceFeatures2"));
-  features.pNext = &features12;
+  features.pNext = &features11;
+  features11.pNext = &features12;
   if (features2) features2(physicalDevice, &features);
   deviceAddresses = features12.bufferDeviceAddress == VK_TRUE;
 
@@ -176,11 +178,18 @@ VulkanImpl::VulkanImpl(std::string path, double keepAlive, double timeout)
   VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
   deviceInfo.queueCreateInfoCount = 1;
   deviceInfo.pQueueCreateInfos = &queueInfo;
+  // The kernels' arithmetic types: 16-bit storage elements (the bf16 layouts
+  // match Metal byte for byte) and 64-bit offsets for the GDN state cells.
+  VkPhysicalDeviceFeatures enabled{};
+  enabled.shaderInt16 = features.features.shaderInt16;
+  enabled.shaderInt64 = features.features.shaderInt64;
+  deviceInfo.pEnabledFeatures = &enabled;
+  VkPhysicalDeviceVulkan11Features enabled11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+  enabled11.storageBuffer16BitAccess = features11.storageBuffer16BitAccess;
   VkPhysicalDeviceVulkan12Features enabled12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-  if (deviceAddresses) {
-    enabled12.bufferDeviceAddress = VK_TRUE;
-    deviceInfo.pNext = &enabled12;
-  }
+  enabled12.bufferDeviceAddress = deviceAddresses ? VK_TRUE : VK_FALSE;
+  deviceInfo.pNext = &enabled11;
+  enabled11.pNext = &enabled12;
   vkCheck(vkCreateDevice(physicalDevice, &deviceInfo, nullptr, &device), "vkCreateDevice failed");
 
 #define VK_LOAD_DEV(name) name = reinterpret_cast<PFN_##name>(deviceFn(#name))
