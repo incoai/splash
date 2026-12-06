@@ -42,6 +42,9 @@ struct Allocation {
   mutable void *mapped = nullptr;
   uint64_t bytes = 0;
   uint64_t deviceAddress = 0;
+  // The buffer's offset into the memory: nonzero when it was bound off the
+  // memory's base to land its device address on the page-index alignment.
+  uint64_t offset = 0;
   bool hostVisible = false;
 };
 

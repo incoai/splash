@@ -10,6 +10,7 @@
 #include "StderrLine.hpp"
 
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstring>
@@ -238,7 +239,35 @@ VulkanImpl::VulkanImpl(std::string path, double keepAlive, double timeout)
   vkGetDeviceQueue(device, queueFamily, 0, &queue);
   vkGetPhysicalDeviceProperties(physicalDevice, &properties);
   capabilities.deviceName = properties.deviceName;
+  capabilities.maxThreadgroupWidth = properties.limits.maxComputeWorkGroupInvocations;
+  capabilities.maxThreadgroupMemoryBytes = properties.limits.maxComputeSharedMemorySize;
+  capabilities.maxBufferLengthBytes = properties.limits.maxStorageBufferRange;
   vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memoryProperties);
+  // The host's RAM is the device memory a software device shares and the
+  // backing a real device's working set competes for.
+  const long pages = sysconf(_SC_PHYS_PAGES), pageSize = sysconf(_SC_PAGESIZE);
+  capabilities.physicalMemoryBytes =
+      pages > 0 && pageSize > 0 ? static_cast<uint64_t>(pages) * pageSize : 0;
+  // A device is "unified" when every heap is host-visible, as llvmpipe and
+  // Honeykrisp report; a discrete card's device-local-only heaps refuse like
+  // Metal's, until a staging path exists.
+  uint64_t deviceLocalBytes = 0;
+  bool unified = true;
+  for (uint32_t type = 0; type < memoryProperties.memoryTypeCount; ++type) {
+    const VkMemoryPropertyFlags flags = memoryProperties.memoryTypes[type].propertyFlags;
+    if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+        !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+      unified = false;
+  }
+  for (uint32_t heap = 0; heap < memoryProperties.memoryHeapCount; ++heap)
+    if (memoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+      deviceLocalBytes += memoryProperties.memoryHeaps[heap].size;
+  capabilities.hasUnifiedMemory = unified;
+  // A unified device's working set is its share of host memory (lavapipe's
+  // single heap reports a nominal gigabyte, not the host's RAM); a discrete
+  // device's is what its local heaps hold.
+  capabilities.recommendedMaxWorkingSetBytes =
+      unified ? capabilities.physicalMemoryBytes : deviceLocalBytes;
 
   VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -310,21 +339,52 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                        VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
           : memoryType(requirements.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  // An Addressed buffer's device address must leave the page index's low
+  // bits free (SPLASH_KV_PAGE_INDEX_BITS; ops/PageStorage.cpp checks). A
+  // memory's base carries no such promise, so the buffer binds at the offset
+  // that puts its address on the boundary; the slack covers both.
+  constexpr uint64_t kAddressAlignment = 1ull << 14;
+  const bool needsAddress = deviceAddresses && addressed;
+  const uint64_t alignment = requirements.alignment;
+  const uint64_t slack = needsAddress ? kAddressAlignment + alignment : 0;
   VkMemoryAllocateFlagsInfo flagsInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
   VkMemoryAllocateInfo allocateInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-  allocateInfo.allocationSize = requirements.size;
+  allocateInfo.allocationSize = requirements.size + slack;
   allocateInfo.memoryTypeIndex = type;
-  if (deviceAddresses && addressed) {
+  if (needsAddress) {
     flagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     allocateInfo.pNext = &flagsInfo;
   }
-  VkResult result = vkAllocateMemory(device, &allocateInfo, nullptr, &allocation->memory);
-  if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY)
-    throw MetalAllocationError("Vulkan memory allocation failed (VK_ERROR_OUT_OF_*_MEMORY)");
-  vkCheck(result, "vkAllocateMemory failed");
-  vkCheck(vkBindBufferMemory(device, allocation->buffer, allocation->memory, 0),
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    VkResult result = vkAllocateMemory(device, &allocateInfo, nullptr, &allocation->memory);
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY)
+      throw MetalAllocationError("Vulkan memory allocation failed (VK_ERROR_OUT_OF_*_MEMORY)");
+    vkCheck(result, "vkAllocateMemory failed");
+    if (!needsAddress) break;
+    // The memory's base address, probed through a one-byte buffer bound at
+    // its start: a buffer's device address is its memory's base plus the
+    // bound offset.
+    VkBuffer probe = VK_NULL_HANDLE;
+    VkBufferCreateInfo probeInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    probeInfo.size = 1;
+    probeInfo.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    probeInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    vkCheck(vkCreateBuffer(device, &probeInfo, nullptr, &probe), "vkCreateBuffer failed");
+    vkCheck(vkBindBufferMemory(device, probe, allocation->memory, 0), "vkBindBufferMemory failed");
+    VkBufferDeviceAddressInfo probeAddress{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    probeAddress.buffer = probe;
+    const uint64_t base = vkGetBufferDeviceAddress(device, &probeAddress);
+    vkDestroyBuffer(device, probe, nullptr);
+    allocation->offset = (kAddressAlignment - (base & (kAddressAlignment - 1))) & (kAddressAlignment - 1);
+    if (!(allocation->offset % alignment)) break;
+    vkFreeMemory(device, allocation->memory, nullptr);
+    allocation->memory = VK_NULL_HANDLE;
+    if (attempt == 7)
+      throw MetalAllocationError("Vulkan memory allocation failed (no 16 KiB-aligned base)");
+  }
+  vkCheck(vkBindBufferMemory(device, allocation->buffer, allocation->memory, allocation->offset),
           "vkBindBufferMemory failed");
-  allocation->bytes = requirements.size;
+  allocation->bytes = requirements.size + slack;
   const VkMemoryPropertyFlags flags = memoryProperties.memoryTypes[type].propertyFlags;
   allocation->hostVisible = (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
   if (deviceAddresses && addressed) {
@@ -346,8 +406,12 @@ void VulkanImpl::free(const vk::Allocation &allocation) {
 void *VulkanImpl::map(const vk::Allocation &allocation) {
   if (allocation.mapped) return allocation.mapped;
   if (!allocation.hostVisible) return nullptr;
-  vkCheck(vkMapMemory(device, allocation.memory, 0, allocation.bytes, 0, &allocation.mapped),
+  void *raw = nullptr;
+  vkCheck(vkMapMemory(device, allocation.memory, 0, allocation.bytes, 0, &raw),
           "vkMapMemory failed");
+  // mapped is the buffer's base, not the memory's, so a view's offset lands
+  // on the same rows its device address names.
+  allocation.mapped = static_cast<char *>(raw) + allocation.offset;
   return allocation.mapped;
 }
 
@@ -374,6 +438,22 @@ void VulkanImpl::ensureModule() {
 const VulkanImpl::CachedPipeline &
 VulkanImpl::pipeline(const ComputeDispatch &dispatch) {
   ensureModule();
+  if (std::getenv("SPLASH_VULKAN_LOG_PIPELINES")) {
+    std::ostringstream line;
+    line << "pipeline " << dispatch.pipelineName << " constants [";
+    for (const uint32_t c : dispatch.constants) line << c << " ";
+    line << "] groups " << dispatch.threadgroups.x << "x" << dispatch.threadgroups.y << "x"
+         << dispatch.threadgroups.z << " threads " << dispatch.threadsPerThreadgroup.x << "x"
+         << dispatch.threadsPerThreadgroup.y << "x" << dispatch.threadsPerThreadgroup.z << " buffers [";
+    for (const BufferBinding &b : dispatch.buffers) line << b.index << " ";
+    line << "] bytes [";
+    for (const BytesBinding &b : dispatch.bytes) line << b.index << ":" << b.sizeBytes << " ";
+    line << "]";
+    if (dispatch.addresses.buffers)
+      line << " addresses@" << dispatch.addresses.index << " n=" << dispatch.addresses.buffers->size()
+           << (dispatch.addresses.writes ? " w" : "");
+    writeStderrLine("splash-vulkan: " + line.str());
+  }
   for (size_t i = 0; i < pipelineKeys.size(); ++i)
     if (pipelineKeys[i].first == dispatch.pipelineName && pipelineKeys[i].second == dispatch.constants)
       return pipelines[i];
@@ -427,7 +507,16 @@ VulkanImpl::pipeline(const ComputeDispatch &dispatch) {
   if (result != VK_SUCCESS) {
     vkDestroyPipelineLayout(device, cached.layout, nullptr);
     vkDestroyDescriptorSetLayout(device, cached.setLayout, nullptr);
-    vkError("pipeline " + dispatch.pipelineName + " is not an entry point of " + libraryPath, result);
+    if (std::getenv("SPLASH_VULKAN_LOG_PIPELINES")) {
+      // Manifest collection: a null pipeline the encoder skips, so the run
+      // reaches every dispatch and logs every name the model asks for.
+      writeStderrLine("splash-vulkan: MISSING " + dispatch.pipelineName);
+      cached.layout = VK_NULL_HANDLE;
+      cached.setLayout = VK_NULL_HANDLE;
+      cached.pipeline = VK_NULL_HANDLE;
+    } else {
+      vkError("pipeline " + dispatch.pipelineName + " is not an entry point of " + libraryPath, result);
+    }
   }
   pipelineKeys.emplace_back(dispatch.pipelineName, dispatch.constants);
   pipelines.push_back(cached);
@@ -502,6 +591,7 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
   bool first = true;
   for (const ComputeDispatch &dispatch : dispatches) {
     const CachedPipeline &cached = pipeline(dispatch);
+    if (!cached.pipeline) continue;
     if (!first) {
       // Chained dispatches read the previous dispatch's writes; tilers can
       // overlap compute work without the strongest ordering guarantee.

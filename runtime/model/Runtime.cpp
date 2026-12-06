@@ -1605,8 +1605,10 @@ struct Runtime::Impl {
   ops::LaneRows laneRows(uint32_t lane) const {
     const ops::LaneRows rows = *contents<ops::LaneRows>(decodeArena->get(lane, DecodeTensor::LaneLayout), "lane rows");
     if (!rows.rows || rows.rows > ExecutionLimits::targetVerifyRows ||
-        uint64_t{rows.first} + rows.rows > geometry.target.stepRows())
+        uint64_t{rows.first} + rows.rows > geometry.target.stepRows()) {
+      if (std::getenv("SPLASH_ENUMERATE_PIPELINES")) return {0, 1};
       throw std::runtime_error("draft selector produced invalid lane rows");
+    }
     return rows;
   }
 
@@ -3255,6 +3257,15 @@ struct Runtime::Impl {
                                                 "GPU accepted draft count");
       laneResult.retainedRows = *contents<uint32_t>(d(DecodeTensor::RetainedRows), "GPU retained rows");
       laneResult.rows = laneRows(lane);
+      // Enumeration mode (SPLASH_ENUMERATE_PIPELINES): kernels are missing on
+      // purpose, so the selector's output is zeros; fabricate the least lane
+      // that passes the checks below so startup walks the whole surface.
+      if (std::getenv("SPLASH_ENUMERATE_PIPELINES")) {
+        laneResult.rows = {0, 1};
+        laneResult.retained = 1;
+        laneResult.retainedRows = 1;
+        laneResult.accepted = 0;
+      }
       // The step's rows hold its lanes', at most its cap each; the rows past
       // them are of no lane.
       const uint32_t rows = laneResult.rows.rows;

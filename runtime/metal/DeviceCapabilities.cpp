@@ -21,8 +21,10 @@ std::string DeviceCapabilities::macosVersion() const {
 }
 
 std::optional<std::string> DeviceCapabilities::validationError() const {
+#if defined(__APPLE__)
     // As at startup, the operating system is checked before the device.
     if (!meetsMinimumMacos()) return "macos_26_4_required";
+#endif
     if (!physicalMemoryBytes) return "physical_memory_unavailable";
     if (!recommendedMaxWorkingSetBytes) {
         return "recommended_working_set_unavailable";
@@ -31,7 +33,9 @@ std::optional<std::string> DeviceCapabilities::validationError() const {
         return "recommended_working_set_exceeds_physical_memory";
     }
     if (!maxBufferLengthBytes) return "max_buffer_length_unavailable";
+#if defined(__APPLE__)
     if (appleGpuFamily < kMinimumAppleGpuFamily) return "apple_gpu_family_9_required";
+#endif
     if (maxThreadgroupMemoryBytes < 32 * 1024) {
         return "threadgroup_memory_below_32_kib";
     }
@@ -45,6 +49,7 @@ std::optional<std::string> DeviceCapabilities::validationError() const {
 std::optional<std::string> DeviceCapabilities::validationMessage() const {
     const std::optional<std::string> error = validationError();
     if (!error) return std::nullopt;
+#if defined(__APPLE__)
     // People know their chip, not its GPU family.
     static_assert(kMinimumAppleGpuFamily == 9, "name the family's first chip");
     const std::string family =
@@ -57,6 +62,11 @@ std::optional<std::string> DeviceCapabilities::validationMessage() const {
            std::to_string(kMinimumMacosMinor) + " or newer; this Mac has " +
            deviceName + " (" + family + ") on macOS " + macosVersion() + " (" +
            *error + ')';
+#else
+    return "Splash needs a Vulkan device with 32 KiB of shared memory, "
+           "1024-wide threadgroups and unified (host-visible) memory; this "
+           "host has " + deviceName + " (" + *error + ')';
+#endif
 }
 
 } // namespace splash

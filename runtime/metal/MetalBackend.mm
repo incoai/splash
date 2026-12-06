@@ -3105,6 +3105,7 @@ void MetalBackend::releaseMemory(const MetalBuffer &buffer) {
   view.allocation->mapped = nullptr;
   view.allocation->bytes = 0;
   view.allocation->deviceAddress = 0;
+  view.allocation->offset = 0;
 }
 void MetalBackend::restoreMemory(const MetalBuffer &buffer) {
   checkOperation();
