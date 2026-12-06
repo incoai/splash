@@ -554,7 +554,9 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_column_a gguf_column_a_f32 gguf_column_fused \
 	norm_rms norm_rms_staged \
 	prefill_draft_context_store prefill_draft_context_load \
-	prefill_gdn_prepare_vh32 prefill_gdn_scan_vh32 prefill_gdn_gate_vh32_f32
+	prefill_gdn_prepare_vh32 prefill_gdn_scan_vh32 prefill_gdn_gate_vh32_f32 \
+	moe_expert_gguf_m32_gate_up moe_expert_gguf_m32_down \
+	moe_expert_gguf_m8_gate_up moe_expert_gguf_m8_down
 gguf_embed_af4g32_SRC := gguf_embed
 gguf_embed_af4g32_DEFS := -DGGUF_BITS=4 -DGGUF_GROUP=32
 gguf_embed_af8g64_SRC := gguf_embed
@@ -566,7 +568,11 @@ $(ENGINE_BUILD)/prod/%.entry.spv:
 	@mkdir -p $(dir $@)
 	glslc --target-env=vulkan1.1 -Iruntime/metal/kernels/glsl $($*_DEFS) \
 		-o $(ENGINE_BUILD)/prod/$*.raw.spv runtime/metal/kernels/$(or $($*_SRC),$*).comp
-	spirv-dis $(ENGINE_BUILD)/prod/$*.raw.spv | sed 's/%main/%$*/g; s/"main"/"$*"/g' | \
+	spirv-dis $(ENGINE_BUILD)/prod/$*.raw.spv | \
+		sed -e 's/%main/%$*/g; s/"main"/"$*"/g' \
+			-e '/OpCapability PhysicalStorageBufferAddresses/d' \
+			-e 's/OpMemoryModel Logical GLSL450/OpMemoryModel PhysicalStorageBuffer64 GLSL450/' \
+			-e 's/OpCapability Shader/&\n               OpCapability PhysicalStorageBufferAddresses/' | \
 		spirv-as --target-env spv1.3 -o $@ -
 $(LIB): $(SPLASH_PARTS)
 	spirv-link --target-env vulkan1.1 $(SPLASH_PARTS) -o $@
@@ -672,3 +678,7 @@ prefill_draft_context_load_DEFS := -DCTX_LOAD=1
 prefill_gdn_prepare_vh32_SRC := prefill_gdn_prepare
 prefill_gdn_scan_vh32_SRC := prefill_gdn_scan
 prefill_gdn_gate_vh32_f32_SRC := prefill_gdn_gate
+moe_expert_gguf_m32_gate_up_SRC := moe_expert_gguf_gate_up
+moe_expert_gguf_m32_down_SRC := moe_expert_gguf_down
+moe_expert_gguf_m8_gate_up_SRC := moe_expert_gguf_gate_up
+moe_expert_gguf_m8_down_SRC := moe_expert_gguf_down
