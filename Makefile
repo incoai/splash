@@ -584,7 +584,8 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_decode_sg_af6g64_l1_a_f32 gguf_decode_sg_af6g64_l2_a_f32 \
 	gguf_decode_sg_af6g64_l3_a_f32 gguf_decode_sg_af6g64_l4_a_f32 \
 	gguf_decode_sg_fused_l1 gguf_decode_sg_fused_l2 \
-	gguf_decode_sg_fused_l3 gguf_decode_sg_fused_l4
+	gguf_decode_sg_fused_l3 gguf_decode_sg_fused_l4 \
+	gguf_decode_fused_m48 gguf_decode_fused_m64
 gguf_decode_af8g64_m48_a_SRC := gguf_decode_staged
 gguf_decode_af8g64_m48_a_DEFS := -DBITS=8 -DMG=2 -DR=48
 gguf_decode_af8g64_m64_a_SRC := gguf_decode_staged
@@ -637,6 +638,10 @@ gguf_decode_sg_af6g64_l4_a_f32_SRC := gguf_decode_sg
 gguf_decode_sg_af6g64_l4_a_f32_DEFS := -DBITS=6 -DMG=2 -DL=4 -DOUT_F32
 gguf_decode_sg_fused_l4_SRC := gguf_decode_sg
 gguf_decode_sg_fused_l4_DEFS := -DFUSED -DL=4
+gguf_decode_fused_m48_SRC := gguf_decode_staged
+gguf_decode_fused_m48_DEFS := -DFUSED -DR=48
+gguf_decode_fused_m64_SRC := gguf_decode_staged
+gguf_decode_fused_m64_DEFS := -DFUSED -DR=64
 attention_q8_commit_kv2_vt_SRC := attention_q8_commit
 draft_context_kv_commit_kv2_SRC := draft_context_kv_commit
 gguf_embed_af4g32_SRC := gguf_embed
