@@ -875,6 +875,20 @@ SERVE_OPTIONS = (
         needs="prompt_switches_reasoning",
     ),
     ServeOption(
+        "--strict-thinking",
+        "api",
+        dict(
+            action="store_true",
+            default=False,
+            help="while a request's thinking is open, never end its output on "
+            "a stop token: some reasoning models end a turn inside their "
+            "thinking, which leaves an answer of reasoning alone (default: "
+            "SPLASH_STRICT_THINKING, else off)",
+        ),
+        environment="SPLASH_STRICT_THINKING",
+        needs="prompt_switches_reasoning",
+    ),
+    ServeOption(
         "--thinking-end-text",
         "api",
         dict(

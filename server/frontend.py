@@ -204,6 +204,7 @@ class Frontend:
         default_reasoning_effort=None,
         default_thinking_token_budget=None,
         sampling_defaults=None,
+        strict_thinking=False,
     ):
         # What the engine serves, from its Ready (backend.runtime.capabilities):
         # the context follows the latest engine (max_context); its lanes are
@@ -259,6 +260,9 @@ class Frontend:
         ):
             raise ValueError("invalid default_thinking_token_budget")
         self.default_thinking_token_budget = default_thinking_token_budget
+        # Whether a thinking request's thinking ends only at its close, never
+        # at a stop token (--strict-thinking).
+        self.strict_thinking = strict_thinking
         # The served family's published sampling, by field: what a request
         # gets for each of these it leaves out. Each is a value a request may
         # send, so a request that leaves it out is never refused for it.
@@ -1004,6 +1008,15 @@ class Frontend:
                 else "max_tokens"
             )
         max_new = self._output_budget(requested, prompt_tokens, output_field)
+        # Output a grammar ends, or that ignores its stop tokens, thinks as
+        # the model does.
+        if (
+            self.strict_thinking
+            and thinking
+            and constraint is None
+            and not options.ignore_eos
+        ):
+            flags |= wire.RequestFlag.STRICT_THINKING
         return self._generation_job(
             options,
             prompt_tokens,

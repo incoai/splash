@@ -53,6 +53,15 @@ struct ThinkingCutoff final {
   }
 };
 
+// The tokens that end a strictly thinking lane's thinking (Model.hpp
+// RequestStrictThinking), its close and alsoEnds, past which its acceptance
+// retains none of its path's rows; none for a lane that does not think
+// strictly now.
+struct ThinkingEnds final {
+  uint32_t close = SPLASH_NO_TOKEN;
+  uint32_t alsoEnds = SPLASH_NO_TOKEN;
+};
+
 // One lane's target policy. The defaults are a request's: greedy, and a
 // sampling lane keeps every token.
 struct SamplingPolicy final {
@@ -210,10 +219,12 @@ public:
                  const PenaltyTable &penalties) const;
   // Each lane's acceptance of its rows of a decode step (addVerify's) as a
   // tree: the path its rows' selections follow from its anchor, of which
-  // it retains at most maximumRetained[lane] rows (metal/abi/Sampling.h
-  // AcceptBatchParams).
+  // it retains at most maximumRetained[lane] rows, and none past a stop
+  // token or its thinkingEnds[lane], of a step with any strictly thinking
+  // lane (metal/abi/Sampling.h AcceptBatchParams).
   void addAcceptance(metal::CommandGraph &graph, AcceptanceBuffers buffers, const StepRows &step,
-                     std::span<const uint32_t> maximumRetained, const StopTokens &stopTokens) const;
+                     std::span<const uint32_t> maximumRetained, const StopTokens &stopTokens,
+                     std::span<const ThinkingEnds> thinkingEnds = {}) const;
 
 private:
   // The rows a selection takes from each lane (metal/abi/Sampling.h

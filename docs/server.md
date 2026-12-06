@@ -226,6 +226,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--default-reasoning-effort` | `SPLASH_DEFAULT_REASONING_EFFORT` or the template's | Effort of Chat and Responses requests that set none. See [default reasoning effort](#default-reasoning-effort). The desktop app's Thinking menu offers the efforts the installed model's own chat template tells apart, with its default named, as its installation recorded them (`reasoning` in its `model.json`, what `/v1/models` reports). |
 | `--thinking-token-budget` | `SPLASH_THINKING_TOKEN_BUDGET` or none | Thinking tokens of a request that sets no budget. See [thinking token budget](#thinking-token-budget). |
 | `--thinking-end-text` | `SPLASH_THINKING_END_TEXT` or the template's close | Text that ends thinking where a budget runs out, `</think>` its last token; unset, the close the chat template writes after a reasoning. See [thinking token budget](#thinking-token-budget). |
+| `--strict-thinking` | `SPLASH_STRICT_THINKING` or off | While a request's thinking is open, never end its output on a stop token. See [strict thinking](#strict-thinking). |
 | `--chat-template-file` | The model's own | A Jinja chat template to render every request with, in place of the model's. See [custom chat templates](models.md#custom-chat-templates). |
 | `--max-request-size` | `128M` | Largest HTTP request body. See [request limits](api.md#request-limits-and-timeouts). |
 | `--max-image-pixels` | `4194304` | Maximum resized pixels per image. An image's vision scratch grows with its patches (pixels / 256), to about 600 MiB at the default for Qwen's tower and about 500 MiB for Inkling 2's. For Inkling 2, which pads an image rather than resize it, pixels / 256 is the most 20-pixel patches an image keeps its size within: 16,384 at the default, which is 4,096 tokens or about 6.5 megapixels ([Vision](models.md#vision)). |
@@ -1611,6 +1612,23 @@ reasoning ends only where `<tool_call>` is followed by `\n<function=`: a stray
 on, and the request's `reasoning_tokens` can then exceed the budget. Only the
 end is forced, and a close the model selects itself before the budget ends the
 count. Text completions have no reasoning split and refuse a budget with 400.
+
+## Strict thinking
+
+Qwen4-35B-A3B and Qwen3.8-Flash-Next sometimes select `<|endoftext|>` inside
+an open thinking block, more often deep in a long one, which ends the request
+there: the reply is reasoning alone, with `finish_reason` `stop`, no content and
+no tool call, and an agent takes its turn for finished. With `--strict-thinking`
+(or `SPLASH_STRICT_THINKING`), off by default, a chat request that starts in a
+thinking block selects no stop token until its thinking closes, at `</think>`
+or, where the output may call a tool, at a call's opening: in its place it
+selects the token the model ranks or draws next, so the model goes on thinking
+and closes the block itself. The rest of the output, and any request that
+starts outside thinking, ignores its stop tokens or generates under a grammar,
+selects as without it. A step of speculative decoding keeps no token past the
+close, whose next tokens are selected again with the stop tokens. Pair it with
+an output limit or a [thinking budget](#thinking-token-budget): thinking that
+would have stopped goes on until it closes.
 
 ## Agent launchers
 
