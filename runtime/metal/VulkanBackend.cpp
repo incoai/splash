@@ -622,12 +622,11 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
   // that caused it (the driver reports faults per queue, not per shader).
   // The last dispatch stays in the command buffer the caller submits.
   const bool step = std::getenv("SPLASH_VULKAN_STEP") != nullptr;
-  const auto stepThrough = [&](const ComputeDispatch &dispatch) {
-    vkCheck(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer failed");
+  // Before a submit, so a dispatch the GPU never finishes is on record
+  // with its parameters (the first 16 words of each bytes binding, hex)
+  // and its address table's size.
+  const auto logSubmit = [&](const ComputeDispatch &dispatch) {
     {
-      // Before the submit, so a dispatch the GPU never finishes is on
-      // record with its parameters (the first 16 words of each bytes
-      // binding, hex) and its address table's size.
       std::ostringstream line;
       line << "splash-vulkan: submit " << dispatch.pipelineName << " groups " << dispatch.threadgroups.x << "x"
            << dispatch.threadgroups.y << "x" << dispatch.threadgroups.z;
@@ -656,6 +655,10 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
         }
       }
     }
+  };
+  const auto stepThrough = [&](const ComputeDispatch &dispatch) {
+    vkCheck(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer failed");
+    logSubmit(dispatch);
     const auto started = AwakeClock::now();
     VkFence fence = submitBuffer(commandBuffer);
     const bool finished = waitFence(*this, fence);
@@ -760,6 +763,8 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
                     static_cast<uint32_t>(dispatch.threadgroups.z));
     }
   }
+  // The command's last dispatch goes with the caller's submit: on record too.
+  if (step && previous) logSubmit(*previous);
   vkCheck(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer failed");
   *poolOut = pool;
   return commandBuffer;
