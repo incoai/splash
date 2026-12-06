@@ -610,6 +610,22 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
       }
       if (dispatch.addresses.buffers) line << " addresses@" << dispatch.addresses.index << " n=" << dispatch.addresses.buffers->size();
       writeStderrLine(line.str());
+      // SPLASH_VULKAN_DUMP=<pipeline>: that pipeline's bound buffers' first
+      // 1024 words (hex), read from their host mapping before the submit.
+      const char *dump = std::getenv("SPLASH_VULKAN_DUMP");
+      if (dump && dispatch.pipelineName == dump) {
+        for (const BufferBinding &b : dispatch.buffers) {
+          const auto *words = static_cast<const uint32_t *>(b.buffer.contents());
+          std::ostringstream row;
+          row << "splash-vulkan: dump buffer" << b.index << " bytes " << b.buffer.sizeBytes() << " [" << std::hex;
+          if (words)
+            for (uint64_t i = 0; i < std::min<uint64_t>(1024, b.buffer.sizeBytes() / 4); ++i) row << (i ? " " : "") << words[i];
+          else
+            row << "unmapped";
+          row << "]";
+          writeStderrLine(row.str());
+        }
+      }
     }
     const auto started = AwakeClock::now();
     VkFence fence = submitBuffer(commandBuffer);
