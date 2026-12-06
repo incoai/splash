@@ -552,7 +552,8 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	moe_route_select_f32 moe_gather_rows moe_combine \
 	state_quantize state_dequantize \
 	gguf_column_a gguf_column_a_f32 gguf_column_fused \
-	norm_rms norm_rms_staged
+	norm_rms norm_rms_staged \
+	prefill_draft_context_store prefill_draft_context_load
 gguf_embed_af4g32_SRC := gguf_embed
 gguf_embed_af4g32_DEFS := -DGGUF_BITS=4 -DGGUF_GROUP=32
 gguf_embed_af8g64_SRC := gguf_embed
@@ -663,3 +664,7 @@ gguf_column_a_f32_SRC := gguf_column
 gguf_column_a_f32_DEFS := -DOUT_F32=1
 gguf_column_fused_SRC := gguf_column_fused
 norm_rms_SRC := rms_norm
+prefill_draft_context_store_SRC := prefill_draft_context_window
+prefill_draft_context_store_DEFS := -DCTX_STORE=1
+prefill_draft_context_load_SRC := prefill_draft_context_window
+prefill_draft_context_load_DEFS := -DCTX_LOAD=1

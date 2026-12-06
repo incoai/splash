@@ -1,0 +1,119 @@
+// prefill_draft_context_store / _load: one simdgroup per (row, group of 64)
+// of the sliding-window context; lane l holds values 2l and 2l+1, one byte
+// of nibbles, each group's fp16 {scale, minimum} after all slots' codes.
+// -DCTX_STORE=1 or -DCTX_LOAD=1.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#ifdef CTX_STORE
+layout(set = 0, binding = 0, std430) readonly buffer Ctx { uint16_t v[]; } context;
+layout(set = 0, binding = 1, std430) buffer Win { uint v[]; } window;
+#else
+layout(set = 0, binding = 0, std430) readonly buffer Win { uint v[]; } window;
+layout(set = 0, binding = 1, std430) writeonly buffer Ctx { uint16_t v[]; } context;
+#endif
+layout(set = 0, binding = 2, std140) uniform Params {
+  uint rows;
+  uint start_position;
+  uint width;
+} p;
+
+shared float extrema[8][2][32];
+shared float efold[8][2];
+
+float bf16f(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+float fp16f(uint v) {
+  const uint s = v >> 15u, e = (v >> 10u) & 31u, m = v & 1023u;
+  if (e == 0u) return (s != 0u ? -1.0 : 1.0) * float(m) * exp2(-24.0);
+  if (e == 31u)
+    return m != 0u ? uintBitsToFloat(0x7fc00000u) : (s != 0u ? -1.0 / 0.0 : 1.0 / 0.0);
+  return (s != 0u ? -1.0 : 1.0) * (float(m) + 1024.0) * exp2(float(e) - 25.0);
+}
+uint fp16u(float f) {
+  const uint u = floatBitsToUint(f);
+  const uint s = (u >> 16u) & 0x8000u;
+  const int e = int((u >> 23u) & 0xffu) - 127;
+  const uint m = u & 0x7fffffu;
+  if (e >= 16) return s | 0x7c00u;
+  if (e < -24) return s;
+  if (e < -14) {
+    const uint den = (0x800000u | m) >> uint(-14 - e);
+    return s | ((den + 0xfffu + ((den >> 13u) & 1u)) >> 13u);
+  }
+  const uint hm = (m + 0xfffu + ((m >> 13u) & 1u)) >> 13u;
+  if (hm == 0x400u) return s | (uint(e + 16) << 10u);
+  return s | (uint(e + 15) << 10u) | (hm & 0x3ffu);
+}
+uint rd8(uint64_t a) { return (window.v[uint(a >> 2u)] >> (8u * (uint(a) & 3u))) & 0xffu; }
+#ifdef CTX_STORE
+void st8(uint64_t a, uint b) {
+  const uint w = uint(a >> 2u), s = 8u * (uint(a) & 3u);
+  atomicAnd(window.v[w], ~(0xffu << s));
+  atomicOr(window.v[w], b << s);
+}
+void st16(uint64_t a, uint b) {
+  const uint w = uint(a >> 2u), s = 8u * (uint(a) & 3u);
+  atomicAnd(window.v[w], ~(0xffffu << s));
+  atomicOr(window.v[w], b << s);
+}
+#endif
+
+void main() {
+  const uint sg = gl_LocalInvocationIndex / 32u, lane = gl_LocalInvocationIndex % 32u;
+  const uint groups = p.width / 64u;
+  const uint task = gl_WorkGroupID.x * 8u + sg;
+  const uint row = task / groups, group = task % groups;
+  const bool live = row < p.rows;
+  const uint rrow = live ? row : 0u;
+  const uint slot = (p.start_position + rrow) % 2048u;
+  const uint64_t codes = uint64_t(slot) * (p.width / 2u);
+  const uint64_t groupsBase = uint64_t(2048u) * (p.width / 2u);
+#ifdef CTX_STORE
+  const uint64_t vbase = uint64_t(rrow) * p.width + group * 64u + 2u * lane;
+  const float x = bf16f(context.v[uint(vbase)]), y = bf16f(context.v[uint(vbase) + 1u]);
+  extrema[sg][0][lane] = min(x, y);
+  extrema[sg][1][lane] = max(x, y);
+  barrier();
+  if (lane == 0u) {
+    float v = extrema[sg][0][0];
+    for (uint i = 1u; i < 32u; ++i) v = min(v, extrema[sg][0][i]);
+    efold[sg][0] = v;
+  } else if (lane == 1u) {
+    float v = extrema[sg][1][0];
+    for (uint i = 1u; i < 32u; ++i) v = max(v, extrema[sg][1][i]);
+    efold[sg][1] = v;
+  }
+  barrier();
+  if (!live) return;
+  const float low = efold[sg][0], high = efold[sg][1];
+  const uint scaleH = fp16u((high - low) / 15.0);
+  const uint minH = fp16u(low);
+  const float scale = fp16f(scaleH), minimum = fp16f(minH);
+  uint code = 0u;
+  if (scale > 0.0) {
+    const uint cx = uint(clamp(roundEven((x - minimum) / scale), 0.0, 15.0));
+    const uint cy = uint(clamp(roundEven((y - minimum) / scale), 0.0, 15.0));
+    code = cx | (cy << 4u);
+  }
+  st8(codes + uint64_t(group * 32u + lane), code);
+  if (lane == 0u) {
+    const uint64_t g4 = groupsBase + uint64_t(slot) * groups * 4ul + uint64_t(group) * 4ul;
+    st16(g4, scaleH);
+    st16(g4 + 2ul, minH);
+  }
+#else
+  if (!live) return;
+  const uint64_t g4 = groupsBase + uint64_t(slot) * groups * 4ul + uint64_t(group) * 4ul;
+  const float scale = fp16f(rd8(g4) | (rd8(g4 + 1ul) << 8u));
+  const float minimum = fp16f(rd8(g4 + 2ul) | (rd8(g4 + 3ul) << 8u));
+  const uint byte = rd8(codes + uint64_t(group * 32u + lane));
+  const uint64_t vbase = uint64_t(rrow) * p.width + group * 64u + 2u * lane;
+  context.v[uint(vbase)] = bf16Of(fma(float(byte & 15u), scale, minimum));
+  context.v[uint(vbase) + 1u] = bf16Of(fma(float(byte >> 4u), scale, minimum));
+#endif
+}
