@@ -41,12 +41,10 @@ UNUSABLE = {
         "--max-image-pixels",
         "--reasoning-effort",
         "--default-reasoning-effort",
-        "--thinking-token-budget",
-        "--thinking-end-text",
     },
     # Its effort reaches its template, which tells the model, but the model
-    # opens its reasoning itself, which no thinking budget caps; it has no
-    # recurrent state.
+    # opens its reasoning itself, which a thinking budget caps from its
+    # opening tokens; it has no recurrent state.
     "Inkling-2-Mini": {
         "--state-format",
         "--cached-states",
@@ -54,8 +52,6 @@ UNUSABLE = {
         "--sparse-kv-memory",
         "--disable-ane",
         "--recalibrate-ane",
-        "--thinking-token-budget",
-        "--thinking-end-text",
     },
 }
 # The context each family's models serve: their native window, and the most

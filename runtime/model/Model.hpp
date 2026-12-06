@@ -123,11 +123,21 @@ struct SamplingParameters final {
 // admits the end; the target then selects the `end` tokens in order, the
 // last of which closes the block. Thinking also ends where the request
 // selects that close or `alsoEnds` first, such as a tool call's opening that
-// follows thinking directly; no other end token is either.
+// follows thinking directly; no other end token is either. Where `start` is
+// not empty, the model opens the thinking itself: the budget counts only
+// where its output begins with those tokens, from the first one after them,
+// and the request does not think under it where its output begins otherwise.
 struct ThinkingBudget final {
+  ThinkingBudget() = default;
+  ThinkingBudget(uint32_t tokens, std::vector<uint32_t> end, uint32_t alsoEnds,
+                 std::vector<uint32_t> start = {})
+      : tokens(tokens), end(std::move(end)), alsoEnds(alsoEnds),
+        start(std::move(start)) {}
+
   uint32_t tokens = 0;
   std::vector<uint32_t> end;
   uint32_t alsoEnds = 0;
+  std::vector<uint32_t> start;
 
   // Why the target cannot end thinking with this budget: no end tokens, or
   // one before the last that would end thinking itself. Null when it can.

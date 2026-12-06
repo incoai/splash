@@ -945,18 +945,18 @@ class FlintPromptTests(unittest.TestCase):
     def test_reasoning_options_leave_the_prompt_to_the_model(self):
         frontend = self.frontend()
         prompts = set()
-        for options in (
-            {},
-            {"reasoning_effort": "none"},
-            {"reasoning_effort": "high"},
-            {"chat_template_kwargs": {"enable_thinking": False}},
-            {"thinking_token_budget": 3},
+        for options, budget in (
+            ({}, None),
+            ({"reasoning_effort": "none"}, None),
+            ({"reasoning_effort": "high"}, None),
+            ({"chat_template_kwargs": {"enable_thinking": False}}, None),
+            ({"thinking_token_budget": 3}, 3),
         ):
             with self.subTest(**options):
                 body = fixtures.chat_body(**options)
                 job = frontend.prepare(body, deadline=fixtures.FOREVER)
                 self.assertFalse(job.thinking)
-                self.assertIsNone(job.thinking_token_budget)
+                self.assertEqual(job.thinking_token_budget, budget)
                 self.assertIs(job.chat_format, frontend.chat_format)
                 prompts.add(frontend.apply_template(body, deadline=fixtures.FOREVER))
         self.assertEqual(prompts, {"<|user|>hello<|assistant|>"})
@@ -1643,8 +1643,8 @@ class InklingPromptTests(unittest.TestCase):
 
     def test_its_effort_reaches_the_model_but_switches_nothing(self):
         # Its model opens its reasoning itself, and still reasons at effort
-        # none: /status reports no switch, and the thinking budget's options,
-        # which cap a reasoning the generation prompt opens, act on nothing.
+        # none: /status reports no switch, while a thinking budget caps the
+        # reasoning from the tokens the model opens it with.
         self.assertTrue(INKLING2.reasoning_switch)
         self.assertFalse(INKLING2.prompt_switches_reasoning)
         self.assertFalse(self.frontend().reasoning_switch)
@@ -1866,6 +1866,44 @@ class InklingServingTests(fixtures.HarnessTestCase):
         )
         self.assertEqual(
             [record["reasoning"]["effort"] for record in started], [None, "none"]
+        )
+
+    def test_a_budget_caps_the_reasoning_the_model_opens(self):
+        # Its model opens the reasoning itself, so the budget starts after
+        # its two opening tokens; its close ends the reasoning, whether calls
+        # may follow or not, as its call opening is the model's message token
+        # that also opens its reasoning.
+        harness = self.harness(
+            fixtures.Plan(self.REASONED),
+            fixtures.Plan(self.REASONED),
+            fixtures.Plan(self.REASONED),
+        )
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "weather", "parameters": SCHEMAS["weather"]},
+            }
+        ]
+        for options, also_ends in (
+            ({"reasoning_effort": "none"}, 53),
+            ({"tools": tools}, 50),
+            ({"tools": tools, "tool_choice": "none"}, 53),
+        ):
+            with self.subTest(**options):
+                status, _, payload = harness.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    fixtures.chat_body(
+                        max_tokens=32, thinking_token_budget=3, **options
+                    ),
+                )
+                self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            [
+                request.frame.thinking_budget
+                for request in harness.backend.runtime.requests
+            ],
+            [wire.ThinkingBudget(3, (53,), 53, (50, 51))] * 3,
         )
 
     def test_chat_completions_read_the_reasoning_and_the_answer(self):
