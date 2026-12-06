@@ -518,11 +518,17 @@ GDN_KERNELS := gdn_decode gdn_fold
 GDN_PARTS := $(foreach k,$(GDN_KERNELS),$(ENGINE_BUILD)/block/$(k).entry.spv)
 $(ENGINE_BUILD)/gdn.spv: $(GDN_PARTS)
 	spirv-link --target-env vulkan1.1 $(GDN_PARTS) -o $@
-.PHONY: smoke block moe gdn
+# The three-entry sparse-attention module (block lists + split + reduce).
+SPARSE_KERNELS := sparse_block_lists sparse_split_g8 sparse_reduce_g8
+SPARSE_PARTS := $(foreach k,$(SPARSE_KERNELS),$(ENGINE_BUILD)/block/$(k).entry.spv)
+$(ENGINE_BUILD)/sparse.spv: $(SPARSE_PARTS)
+	spirv-link --target-env vulkan1.1 $(SPARSE_PARTS) -o $@
+.PHONY: smoke block moe gdn sparse
 smoke: $(SMOKE_SPV)
 block: $(ENGINE_BUILD)/block.spv
 moe: $(ENGINE_BUILD)/moe.spv
 gdn: $(ENGINE_BUILD)/gdn.spv
+sparse: $(ENGINE_BUILD)/sparse.spv
 endif
 endif
 

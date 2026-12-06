@@ -1,0 +1,281 @@
+// The Linux bf16 sparse-attention split (shared/sparse_attention.metal's
+// attention_bf16_sparse_kv2_g8_vt): one 256-thread workgroup per (KV head,
+// split) x tile, over its run of the tile's block list, writing fp32 partials
+// and {max, sum} statistics for the reduce. Metal's cooperative matmul2d and
+// staged K/V gather are expressed directly: each thread owns one fused row's
+// quarter of the score and value dimensions, serial-dotting in the same
+// element order; the two-lane softmax reduce is serial per fused row over its
+// 16 step tokens, which yields identical results (max and sum are
+// associative). Entries/pages are read from the bound buffers directly —
+// tokens past the list end are masked by the softmax exactly as the Metal
+// kernel masks the zero rows its gather staged. Page entries hold a page
+// index in their low SPLASH_KV_PAGE_INDEX_BITS bits; the check binds one
+// extent per pool, so the high bits are zero.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define HEADS 2u
+#define GROUP 8u
+#define HEADDIM 256u
+#define TILE_ROWS 8u
+#define BLOCK_TOKENS 4u
+#define ROW_BITS 8u
+#define PAGE_TOKENS 32u
+#define PAGE_BLOCKS (PAGE_TOKENS / BLOCK_TOKENS)
+#define STEP_BLOCKS 4u
+#define STEP_TOKENS (STEP_BLOCKS * BLOCK_TOKENS)
+#define M (TILE_ROWS * GROUP)
+#define PART_BLOCKS 8u
+#define MAXBATCH 8u
+#define MIN_SPLITS 32u
+#define SPLIT_BLOCKS 48u
+#define NO_ENTRY 0xffffffffu
+#define SCALE 0.0625
+#define NEG_INF -1e38
+#define DATA_BYTES (HEADS * PAGE_TOKENS * HEADDIM * 2u)
+
+layout(set = 0, binding = 0, std430) readonly buffer Q { uint16_t e[]; } queries;
+layout(set = 0, binding = 1, std430) writeonly buffer Partials { float e[]; } partials;
+layout(set = 0, binding = 2, std430) writeonly buffer Stats { float e[]; } statistics;
+layout(set = 0, binding = 3, std430) readonly buffer PT0 { uint64_t e[]; } pt0;
+layout(set = 0, binding = 4, std430) readonly buffer PT1 { uint64_t e[]; } pt1;
+layout(set = 0, binding = 5, std430) readonly buffer PT2 { uint64_t e[]; } pt2;
+layout(set = 0, binding = 6, std430) readonly buffer PT3 { uint64_t e[]; } pt3;
+layout(set = 0, binding = 7, std430) readonly buffer PT4 { uint64_t e[]; } pt4;
+layout(set = 0, binding = 8, std430) readonly buffer PT5 { uint64_t e[]; } pt5;
+layout(set = 0, binding = 9, std430) readonly buffer PT6 { uint64_t e[]; } pt6;
+layout(set = 0, binding = 10, std430) readonly buffer PT7 { uint64_t e[]; } pt7;
+layout(set = 0, binding = 11, std430) readonly buffer Tree { uint e[]; } treeBuf;
+// SplashLaneRows pairs {first, rows}.
+layout(set = 0, binding = 12, std430) readonly buffer Layout { uvec2 e[]; } layoutBuf;
+layout(set = 0, binding = 13, std430) readonly buffer Lists { uint e[]; } listBuf;
+layout(set = 0, binding = 14, std430) readonly buffer Counts { uint e[]; } countBuf;
+layout(set = 0, binding = 15, std430) readonly buffer RowMasks { uint e[]; } maskBuf;
+// SplashAttentionParams: sequences, first_sequence, rows, tiles, trees,
+// last_rows, kv{extent_pages, offset}, then 8x SplashAttentionSequence (11
+// uints: committed_tokens, row_bound, layout_row, stage_row, chunk_stride,
+// page_table_entries, split_count, first_tile, first_slot, block_stride,
+// block_list).
+layout(set = 0, binding = 16, std140) uniform Params { uvec4 p[24]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+// The bound KV pool's single extent (bytes).
+layout(set = 0, binding = 17, std430) readonly buffer Pool { uint16_t e[]; } pool;
+
+shared float scores[M * STEP_TOKENS];
+shared uint16_t probabilities[M * STEP_TOKENS];
+shared float row_max[M];
+shared float row_sum[M];
+shared float previous_scale[M];
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t bf16u(float v) { return uint16_t(floatBitsToUint(v) >> 16); }
+
+uint seqField(uint s, uint f) { return param(8u + s * 11u + f); }
+
+uint64_t pageEntry(uint s, uint page) {
+  if (s == 0u) return pt0.e[page];
+  if (s == 1u) return pt1.e[page];
+  if (s == 2u) return pt2.e[page];
+  if (s == 3u) return pt3.e[page];
+  if (s == 4u) return pt4.e[page];
+  if (s == 5u) return pt5.e[page];
+  if (s == 6u) return pt6.e[page];
+  return pt7.e[page];
+}
+
+// The element index in the pool of (page, kv_head, token, dim) of keys or
+// token-major values.
+uint kvElem(uint page, uint head, uint token, uint dim, bool values) {
+  uint64_t off = uint64_t(param(7)) +
+                 (values ? uint64_t(param(6)) * DATA_BYTES : 0u);
+  return uint((off >> 1) +
+             uint64_t(page) * (HEADS * PAGE_TOKENS * HEADDIM) +
+             (uint64_t(head) * PAGE_TOKENS + token) * HEADDIM + dim);
+}
+
+uint splitEntries(uint count, uint splits) {
+  uint units = (count + PART_BLOCKS - 1u) / PART_BLOCKS;
+  uint used = clamp(max((count + SPLIT_BLOCKS - 1u) / SPLIT_BLOCKS,
+                        min(MIN_SPLITS, units)),
+                    1u, splits);
+  uint share = (count + used - 1u) / used;
+  return (share + PART_BLOCKS - 1u) / PART_BLOCKS * PART_BLOCKS;
+}
+
+uint historyBlocks(uint first_position, uint active_rows) {
+  return (first_position + active_rows + BLOCK_TOKENS - 1u) / BLOCK_TOKENS;
+}
+
+// The step `step`'s slot `slot`'s list entry (a block and its row bits),
+// or NO_ENTRY past the run's end or history.
+uint stepEntry(uint step, uint slot, uint end, bool listed, uint list_base,
+               uint history) {
+  uint index = step + slot;
+  uint e = NO_ENTRY;
+  if (index < end)
+    e = listed ? listBuf.e[list_base + index] : index << ROW_BITS | 0xffu;
+  if ((e >> ROW_BITS) >= history)
+    e = NO_ENTRY;
+  return e;
+}
+
+void main() {
+  // The sequence of this dispatch tile: the last whose first tile is at
+  // most it.
+  uint s = 0u;
+  for (uint i = 1u; i < MAXBATCH; ++i)
+    s = i < param(0) && gl_WorkGroupID.y >= seqField(i, 7u) ? i : s;
+
+  uvec2 lay = layoutBuf.e[param(1) + s];
+  uint seq_rows = lay.y - min(lay.y, seqField(s, 2u));
+  uint rows_first = lay.x + seqField(s, 2u), rows_rows = seq_rows;
+  if (seq_rows > seqField(s, 1u) || uint64_t(lay.x) + lay.y > uint64_t(param(2))) {
+    rows_first = 0u;
+    rows_rows = 0u;
+  }
+  uint kv_head = gl_WorkGroupID.x % HEADS, split = gl_WorkGroupID.x / HEADS;
+  uint tile_index = gl_WorkGroupID.y - seqField(s, 7u);
+  uint start = tile_index * TILE_ROWS;
+  // Contract: row bound, staging and splits within bounds.
+  bool valid = seqField(s, 1u) > 0u && seqField(s, 1u) <= 2048u &&
+               seqField(s, 4u) >= seqField(s, 1u) && seqField(s, 4u) <= 2048u &&
+               seqField(s, 4u) % PAGE_TOKENS == 0u &&
+               uint64_t(seqField(s, 0u)) + seqField(s, 1u) <= 1048576u + 15u &&
+               seqField(s, 5u) * PAGE_TOKENS >= seqField(s, 0u) + seqField(s, 1u) &&
+               param(6) > 0u && seqField(s, 6u) > 0u && seqField(s, 6u) <= 128u;
+  bool tile_ok = valid && kv_head < HEADS && start < rows_rows;
+  if (!tile_ok)
+    return;
+  uint first_position = seqField(s, 0u) + start;
+  uint active_rows = min(TILE_ROWS, rows_rows - start);
+  uint splits = seqField(s, 6u);
+  uint64_t first_slot = uint64_t(seqField(s, 8u)) +
+                        (uint64_t(tile_index) * HEADS + kv_head) * splits;
+  if (split >= splits)
+    return;
+  uint64_t qoff = (uint64_t(seqField(s, 3u)) + uint64_t(kv_head) * seqField(s, 4u) +
+                   uint64_t(start)) * GROUP * HEADDIM;
+
+  uint stride = seqField(s, 9u);
+  bool listed = stride != 0u;
+  uint list_base = (seqField(s, 10u) + tile_index) * stride;
+  uint count = listed ? min(countBuf.e[seqField(s, 10u) + tile_index], stride)
+                      : historyBlocks(first_position, active_rows);
+
+  uint per_split = splitEntries(count, splits);
+  uint begin = split * per_split;
+  if (begin >= count)
+    return;
+  uint end = min(count, begin + per_split);
+  uint history = historyBlocks(first_position, active_rows);
+  bool trees = param(4) != 0u;
+  uint tree_base = rows_first + (first_position - seqField(s, 0u));
+  // Row masks of the block's rows (indexed tile-locally) when a tree attends
+  // through a list.
+  bool masked = trees && listed;
+
+  uint tid = gl_LocalInvocationIndex;
+  if (tid < M) {
+    row_max[tid] = NEG_INF;
+    row_sum[tid] = 0.0;
+    previous_scale[tid] = 1.0;
+  }
+  barrier();
+
+  uint m = tid / 4u;          // this thread's fused row
+  uint part = tid % 4u;       // its quarter of the token/dim space
+  float acc[64];
+  for (uint d = 0u; d < 64u; ++d)
+    acc[d] = 0.0;
+
+  for (uint step = begin; step < end; step += STEP_BLOCKS) {
+    // QK: thread computes its row's scores of its four step tokens.
+    for (uint j = 0u; j < 4u; ++j) {
+      uint n = part * 4u + j;
+      uint e = stepEntry(step, n / BLOCK_TOKENS, end, listed, list_base, history);
+      float acc = 0.0;
+      if (e != NO_ENTRY) {
+        uint block = e >> ROW_BITS;
+        uint page = block / PAGE_BLOCKS;
+        uint token = (block % PAGE_BLOCKS) * BLOCK_TOKENS + n % BLOCK_TOKENS;
+        uint kidx = kvElem(uint(pageEntry(s, page) & 0x3fffu), kv_head, token, 0u, false);
+        for (uint d = 0u; d < HEADDIM; ++d)
+          acc += bf16w(queries.e[uint(qoff) + m * HEADDIM + d]) * bf16w(pool.e[kidx + d]);
+      }
+      scores[m * STEP_TOKENS + n] = acc;
+    }
+    barrier();
+
+    // Softmax, serial over the fused row's step tokens (Metal: two lanes of
+    // eight); thread `tid` of the first M owns fused row tid.
+    if (tid < M) {
+      uint srow = min(tid / GROUP, active_rows - 1u);
+      uint scausal = first_position + srow + 1u;
+      uint sanchor = trees ? seqField(s, 0u) : scausal;
+      uint sans = 0u;
+      if (trees)
+        sans = treeBuf.e[tree_base * 2u + srow * 2u] &
+               (masked ? maskBuf.e[tree_base + srow] : 0xffffffffu);
+      uint allowed = 0u;
+      for (uint slot = 0u; slot < STEP_BLOCKS; ++slot) {
+        uint e = stepEntry(step, slot, end, listed, list_base, history);
+        if (e == NO_ENTRY || ((e >> srow) & 1u) == 0u)
+          continue;
+        uint first = (e >> ROW_BITS) * BLOCK_TOKENS;
+        for (uint t = 0u; t < BLOCK_TOKENS; ++t)
+          if (first + t < scausal &&
+              (first + t < sanchor || ((sans >> min(first + t - sanchor, 31u)) & 1u) != 0u))
+            allowed |= 1u << (slot * BLOCK_TOKENS + t);
+      }
+      float lmax = NEG_INF;
+      for (uint j = 0u; j < STEP_TOKENS; ++j)
+        lmax = max(lmax, ((allowed >> j) & 1u) != 0u
+                             ? scores[tid * STEP_TOKENS + j] * SCALE : NEG_INF);
+      float prev = row_max[tid];
+      float nmax = max(prev, lmax);
+      float lsum = 0.0;
+      for (uint j = 0u; j < STEP_TOKENS; ++j) {
+        float prob = ((allowed >> j) & 1u) != 0u
+                         ? exp(scores[tid * STEP_TOKENS + j] * SCALE - nmax) : 0.0;
+        probabilities[tid * STEP_TOKENS + j] = bf16u(prob);
+        lsum += prob;
+      }
+      float scale = nmax == NEG_INF || nmax == prev ? 1.0 : exp(prev - nmax);
+      previous_scale[tid] = scale;
+      row_sum[tid] = row_sum[tid] * scale + lsum;
+      row_max[tid] = nmax;
+    }
+    barrier();
+
+    // PV: thread's row, its 64 dims, serial over the step's tokens.
+    float scale = previous_scale[m];
+    for (uint d = 0u; d < 64u; ++d)
+      acc[d] *= scale;
+    for (uint n = 0u; n < STEP_TOKENS; ++n) {
+      float prob = bf16w(probabilities[m * STEP_TOKENS + n]);
+      if (prob == 0.0)
+        continue;
+      uint e = stepEntry(step, n / BLOCK_TOKENS, end, listed, list_base, history);
+      if (e == NO_ENTRY)
+        continue;
+      uint block = e >> ROW_BITS;
+      uint page = block / PAGE_BLOCKS;
+      uint token = (block % PAGE_BLOCKS) * BLOCK_TOKENS + n % BLOCK_TOKENS;
+      uint vidx = kvElem(uint(pageEntry(s, page) & 0x3fffu), kv_head, token, 0u, true);
+      for (uint d = 0u; d < 64u; ++d)
+        acc[d] += prob * bf16w(pool.e[vidx + part * 64u + d]);
+    }
+    barrier();
+  }
+
+  uint64_t slot = first_slot + split;
+  for (uint d = 0u; d < 64u; ++d)
+    partials.e[uint(slot * M * HEADDIM + m * HEADDIM + part * 64u + d)] = acc[d];
+  if (tid < M) {
+    statistics.e[uint((slot * M + tid) * 2u)] = row_max[tid];
+    statistics.e[uint((slot * M + tid) * 2u + 1u)] = row_sum[tid];
+  }
+}
