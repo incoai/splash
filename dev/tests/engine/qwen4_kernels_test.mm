@@ -2341,6 +2341,125 @@ void qsaSelectRefusesNarrowScratch(MetalBackend &backend) {
         "QSA select refuses scores or bitmaps narrower than its rows' history");
 }
 
+// Sharded tree selection (past ops::BlockIndexer::kShardedSelectBlocks
+// blocks of history) against the one-threadgroup-a-row selection over the
+// same scores, bitmap word for bitmap word and row mask for row mask, and
+// each row's blocks below its lane's anchor against a CPU top-`top` of its
+// complete blocks, ties to the lowest block. Lanes are chains of `rows`
+// rows from `anchors`; `fill` writes a row's scores of its complete blocks.
+struct QsaRankLane final {
+  uint32_t anchor = 0, rows = 0;
+};
+template <class Fill>
+void qsaShardedRank(MetalBackend &backend, const std::string &name, std::span<const QsaRankLane> lanes, uint32_t top,
+                    Fill fill) {
+  std::vector<ops::LaneRows> laneRows;
+  std::vector<ops::TreeRow> tree;
+  std::vector<uint32_t> anchors;
+  uint32_t rows = 0, most = 0, last = 0;
+  for (const QsaRankLane &lane : lanes) {
+    laneRows.push_back({rows, lane.rows});
+    for (const ops::TreeRow &row : qsaChain(lane.rows)) tree.push_back(row);
+    anchors.push_back(lane.anchor);
+    rows += lane.rows;
+    most = std::max(most, lane.rows);
+    last = std::max(last, lane.anchor + lane.rows);
+  }
+  const uint32_t laneCap = most <= 8 ? 8u : 16u;
+  const uint32_t words = ((last + laneCap) / 4 + BLOCK_INDEXER_TILE_SLACK + 31) / 32 + 1, stride = words * 32;
+  std::vector<uint32_t> scores(uint64_t{rows} * stride, kQsaPoison);
+  std::vector<uint32_t> complete(rows), history(rows);
+  for (uint32_t l = 0; l < lanes.size(); ++l)
+    for (uint32_t r = 0; r < lanes[l].rows; ++r) {
+      const uint32_t row = laneRows[l].first + r;
+      complete[row] = (lanes[l].anchor + r + 1) / 4;
+      history[row] = lanes[l].anchor / 4;
+      std::vector<float> values(complete[row]);
+      fill(row, values);
+      std::memcpy(scores.data() + uint64_t{row} * stride, values.data(), values.size() * sizeof(float));
+    }
+  const MetalBuffer scoreBuffer = upload(backend, scores), laneBuffer = upload(backend, laneRows),
+                    treeBuffer = upload(backend, tree), table = scratch(backend, 16);
+  const std::vector<MetalBuffer> tables(lanes.size(), table);
+  const ops::IndexerTreeRows treeRows{laneBuffer, treeBuffer, rows, laneCap, anchors, {tables, 0}, top, words, stride};
+  struct Ranked {
+    std::vector<uint32_t> mask, rowMasks;
+    size_t dispatches = 0;
+  };
+  const auto rank = [&](bool sharded) {
+    const MetalBuffer mask = upload(backend, std::vector<uint32_t>(uint64_t{rows} * words, kQsaPoison)),
+                      rowMasks = upload(backend, std::vector<uint32_t>(rows, kQsaPoison));
+    CommandGraph graph;
+    ops::BlockIndexer::addTreeRank(graph, scoreBuffer, mask, rowMasks, treeRows,
+                                   sharded ? scratch(backend, uint64_t{rows} * ops::BlockIndexer::selectScratchRowBytes())
+                                           : MetalBuffer{});
+    const size_t dispatches = graph.dispatches().size();
+    run(backend, graph);
+    return Ranked{download<uint32_t>(mask, uint64_t{rows} * words), download<uint32_t>(rowMasks, rows), dispatches};
+  };
+  const Ranked single = rank(false), sharded = rank(true);
+  check(single.dispatches == 1 && sharded.dispatches == 4, "QSA sharded rank " + name + ": runs sharded");
+  check(sharded.mask == single.mask, "QSA sharded rank " + name + ": every bitmap word is the single pass's");
+  check(sharded.rowMasks == single.rowMasks, "QSA sharded rank " + name + ": every row mask is the single pass's");
+  bool reference = true;
+  for (uint32_t row = 0; row < rows; ++row) {
+    std::vector<uint32_t> order(complete[row]);
+    std::iota(order.begin(), order.end(), 0u);
+    const float *s = reinterpret_cast<const float *>(scores.data() + uint64_t{row} * stride);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return s[a] > s[b]; });
+    std::vector<bool> in(complete[row], complete[row] <= top);
+    for (uint32_t i = 0; i < std::min(top, complete[row]); ++i) in[order[i]] = true;
+    const std::vector<uint32_t> bits(sharded.mask.begin() + uint64_t{row} * words,
+                                     sharded.mask.begin() + uint64_t{row + 1} * words);
+    for (uint32_t b = 0; b < std::min(history[row], complete[row]); ++b) reference &= qsaBit(bits, b) == in[b];
+  }
+  check(reference, "QSA sharded rank " + name + ": the history's bits are the CPU's top blocks, ties to the lowest");
+}
+
+void qsaShardedRankTest(MetalBackend &backend) {
+  constexpr uint32_t top = 512;
+  std::mt19937 rng(73);
+  std::uniform_real_distribution<float> low(0.0f, 0.5f);
+  // One lane of 8 rows past 40,000 blocks, its last bitmap word partial.
+  const std::array<QsaRankLane, 1> one{{{4 * 40'003 + 1, 8}}};
+  qsaShardedRank(backend, "distinct", one, top, [&](uint32_t, std::vector<float> &v) {
+    for (float &x : v) x = std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+  });
+  // Every score zero: one bin of every block, past the gather's candidates.
+  qsaShardedRank(backend, "all zero", one, top, [&](uint32_t, std::vector<float> &v) {
+    std::fill(v.begin(), v.end(), 0.0f);
+  });
+  // Zeros below a few hundred positive scores, and a threshold inside a run
+  // of 1,000 equal scores spread over every shard.
+  qsaShardedRank(backend, "zeros and ties across shards", one, top, [&](uint32_t, std::vector<float> &v) {
+    std::fill(v.begin(), v.end(), 0.0f);
+    for (uint32_t i = 0; i < 300; ++i) v[(i * 131u + 7) % v.size()] = 2.0f + float(i) / 1024;
+    for (uint32_t i = 0; i < 1000; ++i) v[(uint64_t{i} * v.size()) / 1000 + 3] = 1.0f;
+  });
+  // A boundary bin of 8,192 candidates (the gather's most) and of 8,193 (the
+  // single pass's fallback), with equal scores inside it.
+  for (const uint32_t candidates : {8192u, 8193u})
+    qsaShardedRank(backend, "boundary bin of " + std::to_string(candidates), one, top,
+                   [&](uint32_t, std::vector<float> &v) {
+                     for (float &x : v) x = low(rng);
+                     for (uint32_t i = 0; i < 100; ++i) v[(i * 389u + 11) % v.size()] = 4.0f + float(i) / 64;
+                     for (uint32_t i = 0; i < candidates; ++i)
+                       v[(uint64_t{i} * (v.size() - 200)) / candidates + 100] = 1.0f + float(i % 700) * 0x1p-20f;
+                   });
+  // Lanes of 1 to 16 rows on either side of the threshold, one causal.
+  const std::array<QsaRankLane, 4> mixed{{{1000, 1}, {4 * 50'000 + 3, 16}, {4 * 35'000 + 1, 4}, {131'075, 7}}};
+  qsaShardedRank(backend, "mixed lanes", mixed, top, [&](uint32_t row, std::vector<float> &v) {
+    for (float &x : v) x = low(rng);
+    if (row % 3 == 0)
+      for (uint32_t i = 0; i < v.size(); i += 5) v[i] = 0.25f;
+  });
+  // One 16-row lane past 150,000 blocks.
+  const std::array<QsaRankLane, 1> wide{{{4 * 150'000 + 2, 16}}};
+  qsaShardedRank(backend, "16 rows", wide, top, [&](uint32_t, std::vector<float> &v) {
+    for (float &x : v) x = low(rng);
+  });
+}
+
 // The capture of a layer's output for the DFlash2 draft: each row's streams'
 // mean, bf16 rounded once from its fp32 sum, in its capture slot of wider
 // rows from a later row, the rest of those rows as they were.
@@ -2784,6 +2903,7 @@ int main(int argc, const char *argv[]) {
         qsaScratchCoversWindow(backend);
         qsaRollbackTest(backend);
         qsaSelectRefusesNarrowScratch(backend);
+        qsaShardedRankTest(backend);
         streamMeanTest(backend);
         pleHashTest(backend);
         pleHashPackedLanes(backend);

@@ -5,6 +5,7 @@
 #include "metal/abi/NgramEmbedding.h"
 #include "model/Qwen4Exp.hpp"
 #include "model/SparseRowStore.hpp"
+#include "ops/BlockIndexer.hpp"
 #include "ops/NgramEmbedding.hpp"
 
 #include <algorithm>
@@ -138,6 +139,9 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
   if (decode) {
     result.push_back({&Qwen4Scratch::qsaBlockKeys, 0, keyFixedBytes(g, true), false});
     result.push_back({&Qwen4Scratch::qsaRowMasks, bytesFor<uint32_t>(1), 0, false});
+    // Sharded selection's scratch, only where a window reaches it.
+    if (ops::BlockIndexer::shardsSelection(g.contextTokens()))
+      result.push_back({&Qwen4Scratch::qsaSelectScratch, ops::BlockIndexer::selectScratchRowBytes(), 0, false});
   }
   // A streamed table's step stages up to every row id's row, each distinct
   // one once, and each id's slot.
