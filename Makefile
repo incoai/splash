@@ -588,7 +588,7 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_decode_fused_m48 gguf_decode_fused_m64 \
 	verify_gdn_fused_vh32_f32 verify_gdn_fused_vh32_f32_r16 \
 	verify_gdn_fused_table16_vh32_f32 verify_gdn_fused_table16_vh32_f32_r16 \
-	draft_select_top16_sharded
+	draft_select_top16_sharded draft_select_edges
 gguf_decode_af8g64_m48_a_SRC := gguf_decode_staged
 gguf_decode_af8g64_m48_a_DEFS := -DBITS=8 -DMG=2 -DR=48
 gguf_decode_af8g64_m64_a_SRC := gguf_decode_staged

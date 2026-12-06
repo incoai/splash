@@ -1,0 +1,121 @@
+// draft_select_edges (decode/sampling.metal): one 256-thread workgroup per
+// proposal row. Simdgroups 0/1 merge this and the previous row's shard
+// partials into the sorted top-16 (the anchor for position 0); the edge
+// table is the 16x16 codebook dot products, one thread per edge here —
+// the score's value is the same for any dot-product partition.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer PartialIds { uint e[]; } partial_ids;
+layout(set = 0, binding = 1, std430) buffer PartialValues { float e[]; } partial_values;
+layout(set = 0, binding = 2, std430) buffer Candidates { uint e[]; } candidates;
+layout(set = 0, binding = 3, std430) buffer Unary { float e[]; } unary;
+layout(set = 0, binding = 4, std430) readonly buffer Hidden { uint16_t e[]; } hidden;
+layout(set = 0, binding = 5, std430) readonly buffer PredCB { uint16_t e[]; } predecessor_codebook;
+layout(set = 0, binding = 6, std430) readonly buffer SuccCB { uint16_t e[]; } successor_codebook;
+// SelectorBatchParams: anchor[8] 0-7, lanes 8, vocabulary 9, columns 10,
+// stride 11, leading 12, trailing 13, shards 14.
+layout(set = 0, binding = 7, std140) uniform Params { uvec4 p[4]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+#define CANDS 16u
+#define RANK 256u
+#define MOSTSHARDS 32u
+shared uint shSucc[CANDS];
+shared uint shPred[CANDS];
+shared float lane_v[256];
+shared uint lane_i[256];
+
+float bf16(uint16_t u) { return uintBitsToFloat(uint(u) << 16u); }
+bool top_beats(float v, uint t, float ov, uint ot) { return v > ov || (v == ov && t < ot); }
+
+void top_pop(inout float values[CANDS], inout uint ids[CANDS]) {
+  for (uint slot = 0u; slot + 1u < CANDS; ++slot) {
+    values[slot] = values[slot + 1u];
+    ids[slot] = ids[slot + 1u];
+  }
+  values[CANDS - 1u] = -1.0 / 0.0;
+  ids[CANDS - 1u] = 0xffffffffu;
+}
+
+// Merge `shards` shard partials of `row` (top16_merge_shards): every thread
+// runs the same rounds so the barriers stay uniform; only `ag`'s 32 lanes'
+// registers fold (each lane holds `entries` consecutive entries).
+void merge_shards(uint row, uint shards, uint ag, uint tid, uint lane,
+                  out float value, out uint token) {
+  const uint entries = shards * CANDS / 32u;
+  const uint origin = row * shards * CANDS + lane * entries;
+  float values[CANDS];
+  uint ids[CANDS];
+  const bool on = (tid >> 5u) == ag;
+  for (uint i = 0u; i < CANDS; ++i) {
+    values[i] = on && i < entries ? partial_values.e[origin + i] : -1.0 / 0.0;
+    ids[i] = on && i < entries ? partial_ids.e[origin + i] : 0xffffffffu;
+  }
+  value = -1.0 / 0.0;
+  token = 0xffffffffu;
+  for (uint rank = 0u; rank < CANDS; ++rank) {
+    lane_v[tid] = values[0];
+    lane_i[tid] = ids[0];
+    barrier();
+    const uint b0 = ag * 32u;
+    float bv = lane_v[b0];
+    for (uint i = 1u; i < 32u; ++i) bv = max(bv, lane_v[b0 + i]);
+    uint bt = 0xffffffffu;
+    for (uint i = 0u; i < 32u; ++i)
+      if (lane_v[b0 + i] == bv) bt = min(bt, lane_i[b0 + i]);
+    if (on && lane == rank) {
+      value = bv;
+      token = bt;
+    }
+    if (values[0] == bv && ids[0] == bt)
+      top_pop(values, ids);
+    barrier();
+  }
+}
+
+void main() {
+  const uint row = gl_WorkGroupID.x;
+  const uint tid = gl_LocalInvocationID.x;
+  const uint lane = tid & 31u, sgroup = tid >> 5u;
+  const uint batch = row / 7u, position = row % 7u;
+  const uint shards = param(14u);
+  {
+    float value;
+    uint token;
+    merge_shards(row, shards, 0u, tid, lane, value, token);
+    if (sgroup == 0u && lane < CANDS) {
+      candidates.e[row * CANDS + lane] = token;
+      unary.e[row * CANDS + lane] = value;
+      shSucc[lane] = token;
+    }
+    token = param(batch);
+    value = 0.0;
+    if (position > 0u)
+      merge_shards(row - 1u, shards, 1u, tid, lane, value, token);
+    if (sgroup == 1u && lane < CANDS)
+      shPred[lane] = token;
+  }
+  barrier();
+
+  // One task = one predecessor x 8 candidates; one thread per edge.
+  const uint tasks = (position > 0u ? CANDS : 1u) * 2u;
+  const uint64_t table_base =
+      uint64_t(param(8u)) * 7u * MOSTSHARDS * CANDS + uint64_t(row) * CANDS * CANDS;
+  const uint64_t hidden_base = (uint64_t(batch) * 8u + position + 1u) * RANK;
+  for (uint task = tid; task < tasks * 8u; task += 256u) {
+    const uint predecessor_index = task / 8u;
+    const uint j = task % 8u;
+    const uint safe_pred = min(shPred[predecessor_index], param(9u) - 1u);
+    const uint safe_cand = min(shSucc[j], param(9u) - 1u);
+    float score = 0.0;
+    for (uint d = 0u; d < RANK; ++d)
+      score += bf16(predecessor_codebook.e[safe_pred * RANK + d]) *
+               bf16(hidden.e[uint(hidden_base) + d]) *
+               bf16(successor_codebook.e[safe_cand * RANK + d]);
+    partial_values.e[uint(table_base) + predecessor_index * CANDS + j] = score;
+  }
+}
