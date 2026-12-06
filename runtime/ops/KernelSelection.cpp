@@ -416,6 +416,14 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
   return configurations;
 }
 
+uint32_t prefillColumns(const KernelCalibration &calibration, uint32_t rows, uint32_t columns, uint32_t k) noexcept {
+  const uint64_t groups = uint64_t{(rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS} * (columns / GGUF_TILE_COLUMNS);
+  return k % GGUF_PREFILL_NARROW_STEP == 0 &&
+                 groups < uint64_t{calibration.projection.narrowPrefillWaves} * calibration.cores
+             ? GGUF_PREFILL_NARROW_COLUMNS
+             : GGUF_TILE_COLUMNS;
+}
+
 FloatTile selectFloatTile(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize,
                           uint32_t formatId) noexcept {
   const FloatTileCalibration &f = calibration.floatTile;

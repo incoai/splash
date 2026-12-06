@@ -3,6 +3,8 @@
 // serves, on each device class and core count, over their formats and loads,
 // with int8 activations on. Each (device, section, group) holds the
 // FNV-1a-64 of its plan lines; the golden file holds one line per group. A
+// plain prefill plan's line also names the formats whose dispatch runs the
+// narrow tile (prefillColumns), where any does. A
 // change of selection shows as the groups it changes, and --dump <dir> writes
 // every plan line to diff them. With int8 activations off every plan must be
 // its golden plan in bf16 activations (int8ActivationsOff). It also checks
@@ -373,6 +375,23 @@ std::string describe(const LinearPlan &plan) {
   return line.str();
 }
 
+// The formats of a plain prefill plan (Linear::addGgufPrefill: a dispatch per
+// format over its quantized segments' columns) whose dispatch runs the narrow
+// tile (prefillColumns), each as " narrow <format>"; none, nothing.
+std::string narrowPrefill(const KernelCalibration &calibration, const LinearPlan &plan, const Projection &p) {
+  const LinearWorkload w = plan.workload();
+  if (plan.configuration().tile != LinearTile::GgufPrefill || w.epilogue != LinearEpilogue::None || p.planeInputs())
+    return {};
+  std::map<uint32_t, uint32_t> columns;
+  for (const QuantizedSegment &s : p.blocks().segments)
+    if (!s.isFloat()) columns[s.formatId] += s.outputSize;
+  std::string line;
+  for (const auto &[format, n] : columns)
+    if (prefillColumns(calibration, w.rows, n, w.matrix.inputSize) != GGUF_TILE_COLUMNS)
+      line += " narrow " + formatName(format);
+  return line;
+}
+
 std::string describe(const LinearScratchSize &s) {
   std::ostringstream line;
   line << s.input << "/" << s.sums << "/" << s.partials << "/" << s.counters << "/" << s.rotated;
@@ -412,7 +431,7 @@ void projections(Golden &golden, const std::string &name, const ExecutionPlans &
         return line + ": " + attempt([&] {
                  const LinearPlan plan = planner.plan(w, *p, pair);
                  if (library) library->projection(name + " " + c.name + " " + line, planner, plan, *p, pair);
-                 return describe(plan);
+                 return describe(plan) + narrowPrefill(plans.calibration(), plan, *p);
                });
       };
       for (uint32_t lanes = 1; lanes <= SPLASH_DEFAULT_LANES; ++lanes)

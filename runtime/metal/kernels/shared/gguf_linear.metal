@@ -305,10 +305,29 @@ GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUS
                                              group.y * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane, simd_group,  \
                                              p.out_stride, p.out_offset, aux + ulong(first) * p.out_stride);       \
   }
-#define GGUF_PREFILL_FORMAT(F, f) \
-  GGUF_PREFILL(F, f) GGUF_PREFILL_EPILOGUE(F, f, r, EpResidual) GGUF_PREFILL_EPILOGUE(F, f, g, EpUpWithGate)
+// The plain kernel on the narrow tile (GGUF_PREFILL_NARROW_COLUMNS columns, GGUF_PREFILL_NARROW_STEP-input steps), for
+// a dispatch whose 64-column grid leaves cores idle (ops::prefillColumns): grid (row tiles, its narrow column tiles).
+#define GGUF_PREFILL_NARROW(F, f)                                                                                  \
+  kernel void gguf_prefill_##f##_a_n32(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                       \
+                                       device bfloat *output [[buffer(10)]],                                      \
+                                       constant GgufPrefillSegmentsParams &p [[buffer(11)]], GGUF_PREFILL_THREAD) { \
+    GGUF_PREFILL_TABLES(F);                                                                                        \
+    GGUF_SEGMENT_OF(group.y, p.cols, GGUF_PREFILL_NARROW_COLUMNS);                                                 \
+    const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0;                    \
+    gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_PREFILL_NARROW_COLUMNS,       \
+                      GGUF_PREFILL_NARROW_STEP>(input + ulong(first) * p.input_size, w0, w1, meta,                 \
+                                                output + ulong(first) * p.out_stride, p.input_size,                \
+                                                local * GGUF_PREFILL_NARROW_COLUMNS, rows, stage, tl, simd_lane,   \
+                                                simd_group, p.out_stride, p.offset[s]);                            \
+  }
+static_assert(GGUF_PREFILL_NARROW_COLUMNS * GGUF_PREFILL_NARROW_STEP == GGUF_TILE_COLUMNS * GGUF_PREFILL_STEP,
+              "the narrow prefill tile's stage holds the prefill tile's bytes");
+#define GGUF_PREFILL_FORMAT(F, f)                                                                                  \
+  GGUF_PREFILL(F, f) GGUF_PREFILL_NARROW(F, f) GGUF_PREFILL_EPILOGUE(F, f, r, EpResidual)                          \
+  GGUF_PREFILL_EPILOGUE(F, f, g, EpUpWithGate)
 QUANT_FORMATS(GGUF_PREFILL_FORMAT)
 #undef GGUF_PREFILL_FORMAT
+#undef GGUF_PREFILL_NARROW
 
 // The dense instances (ops::DenseLinear), of a vision image's quantized format, Q8_0: each sum through the dense
 // epilogue (kernels/common/dense_epilogue.h) with the output's bias, and LayerScale for the scaled residual (buffer
