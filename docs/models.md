@@ -953,8 +953,12 @@ Russian text's), so its drafts propose from all of them.
 
 ## Loop adapters
 
-`--loop-adapter DIRECTORY` runs a looped Qwen4-35B-A3B: an adapter folder of
-`loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors`, as
+`--loop-adapter FOLDER` runs a looped Qwen4-35B-A3B: an adapter folder of
+`loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors`, local or of a Hub
+repository as `OWNER/REPO:FOLDER` (such as
+`sliderforthewin/Looped-Qwen4-35B-A3B:mlx/default_t2`), whose two files the
+server fetches into the Hub cache when it starts, unless `HF_HUB_OFFLINE` is
+set, as
 [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)
 (MIT) ships them in `mlx/default_t2` and `mlx/default_t3`, the recurrence of Jason
 Titus's [looped Qwen](https://github.com/jasontitus/loopedqwen-next)
