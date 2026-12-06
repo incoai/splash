@@ -474,11 +474,13 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
     // Admission reports a refusal by its failure alone. One raised while the
     // runtime allocates keeps its own message, which says what to do.
     std::string refusal;
+    auto context = resources->modelContext();
+    context.suppressedTokens = config.nativeLoop.engine.suppressedTokens;
     const metal::AllocationResult arenas =
         resources->memoryGovernor().allocationAdmission()(
-            budget.sharedPrefillBytes + budget.sharedDecodeBytes, [&] {
+            budget.sharedPrefillBytes + budget.sharedDecodeBytes + context.suppressedTokens.size_bytes(), [&] {
               try {
-                modelRuntime = model::createRuntime(resources->modelContext());
+                modelRuntime = model::createRuntime(std::move(context));
               } catch (const metal::MetalAllocationError &error) {
                 refusal = error.what();
                 throw;

@@ -501,22 +501,70 @@ class ServerMainTests(unittest.TestCase):
 
         bare = directory / "bare"
         bare.mkdir()
+        served = model_root("served")
+        malformed_mask = directory / "malformed-mask.json"
+        malformed_mask.write_text("{bad")
+        empty_object_mask = directory / "object-mask.json"
+        empty_object_mask.write_text("{}")
         adapter = api.ROOT / "dev/tests/fixtures/loop-adapter"
-        for root, max_context, loop_adapter, kind, names in (
-            (model_root("served"), 1_010_001, None, "configuration", "1010000"),
-            (bare, None, None, "model", "target/"),
-            (model_root("unserved", model_type="llama"), None, None, "model", "llama"),
-            (model_root("looped"), None, adapter, "model", "a Qwen4 target alone"),
+        for (
+            name,
+            root,
+            max_context,
+            loop_adapter,
+            suppress_tokens,
+            kind,
+            names,
+        ) in (
+            ("served", served, 1_010_001, None, None, "configuration", "1010000"),
+            (
+                "malformed_mask",
+                served,
+                None,
+                None,
+                malformed_mask,
+                "configuration",
+                "could not parse JSON",
+            ),
+            (
+                "object_mask",
+                served,
+                None,
+                None,
+                empty_object_mask,
+                "configuration",
+                "expected a JSON array",
+            ),
+            ("bare", bare, None, None, None, "model", "target/"),
+            (
+                "unserved",
+                model_root("unserved", model_type="llama"),
+                None,
+                None,
+                None,
+                "model",
+                "llama",
+            ),
+            (
+                "looped",
+                model_root("looped"),
+                None,
+                adapter,
+                None,
+                "model",
+                "a Qwen4 target alone",
+            ),
         ):
-            with self.subTest(root=root.name):
+            with self.subTest(case=name):
                 args = main_args(
                     model_root=str(root),
                     max_context=max_context,
                     loop_adapter=loop_adapter,
+                    suppress_tokens=suppress_tokens,
                     binary=str(api.ROOT / "build/splash"),
                     serve_record=record,
                 )
-                stderr = directory / f"{root.name}.stderr"
+                stderr = directory / f"{name}.stderr"
 
                 # The engine under a HOME of its own, its report kept apart.
                 def spawn(command=api._native_command(args, root), stderr=stderr):
