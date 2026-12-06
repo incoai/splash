@@ -538,7 +538,8 @@ $(ENGINE_BUILD)/blockindexer.spv: $(INDEXER_PARTS)
 # <entry>_DEFS for the macro-variant kernels. All entries share
 # local_size_x: lavapipe applies the module's last LocalSize to every entry.
 SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
-	gguf_embed_af4g32 gguf_embed_af8g64 gguf_embed_f32_af8g64
+	gguf_embed_af4g32 gguf_embed_af8g64 gguf_embed_f32_af8g64 \
+	rope_build_tables rope_build_draft_range_tables rope_build_tree_tables
 gguf_embed_af4g32_SRC := gguf_embed
 gguf_embed_af4g32_DEFS := -DGGUF_BITS=4 -DGGUF_GROUP=32
 gguf_embed_af8g64_SRC := gguf_embed

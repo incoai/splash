@@ -1,0 +1,42 @@
+// RoPE tables (kernels/shared/rope.metal, ops::RoPE::addTables). Target rows
+// carry (t, h, w) positions of M-RoPE: pair p takes frequency p on axis
+// p % 3, cosines and sines scaled by target_scale (YaRN's attention
+// factor). Draft rows take one position per row.
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer TargetPos { uint v[]; } targetPos;
+layout(set = 0, binding = 1, std430) readonly buffer DraftPos { uint v[]; } draftPos;
+layout(set = 0, binding = 2, std430) readonly buffer TargetInvF { float v[]; } targetInvF;
+layout(set = 0, binding = 3, std430) readonly buffer DraftInvF { float v[]; } draftInvF;
+layout(set = 0, binding = 4, std430) writeonly buffer TargetCos { float v[]; } targetCos;
+layout(set = 0, binding = 5, std430) writeonly buffer TargetSin { float v[]; } targetSin;
+layout(set = 0, binding = 6, std430) writeonly buffer DraftCos { float v[]; } draftCos;
+layout(set = 0, binding = 7, std430) writeonly buffer DraftSin { float v[]; } draftSin;
+layout(set = 0, binding = 8, std140) uniform Params {
+  uint target_rows;
+  uint draft_rows;
+  float target_scale;
+};
+
+#define TARGET_PAIRS 32u
+#define DRAFT_PAIRS 64u
+
+void main() {
+  const uint index = gl_GlobalInvocationID.x;
+  const uint grid = gl_NumWorkGroups.x * 256u;
+  const uint target_elements = target_rows * TARGET_PAIRS;
+  for (uint element = index; element < target_elements; element += grid) {
+    const uint row = element / TARGET_PAIRS, pair = element % TARGET_PAIRS;
+    const uint position = targetPos.v[row * 3u + pair % 3u];
+    const float angle = float(position) * targetInvF.v[pair];
+    targetCos.v[element] = cos(angle) * target_scale;
+    targetSin.v[element] = sin(angle) * target_scale;
+  }
+  const uint draft_elements = draft_rows * DRAFT_PAIRS;
+  for (uint element = index; element < draft_elements; element += grid) {
+    const uint row = element / DRAFT_PAIRS, dim = element % DRAFT_PAIRS;
+    const float angle = float(draftPos.v[row]) * draftInvF.v[dim];
+    draftCos.v[element] = cos(angle);
+    draftSin.v[element] = sin(angle);
+  }
+}

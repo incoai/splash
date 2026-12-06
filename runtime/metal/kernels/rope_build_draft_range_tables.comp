@@ -1,0 +1,25 @@
+// The draft table rows of rope_build_tables for consecutive positions
+// (kernels/shared/rope.metal, ops::RoPE::addDraftRangeTables).
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer DraftInvF { float v[]; } draftInvF;
+layout(set = 0, binding = 1, std430) writeonly buffer DraftCos { float v[]; } draftCos;
+layout(set = 0, binding = 2, std430) writeonly buffer DraftSin { float v[]; } draftSin;
+layout(set = 0, binding = 3, std140) uniform Params {
+  uint rows;
+  uint start_position;
+};
+
+#define DRAFT_PAIRS 64u
+
+void main() {
+  const uint index = gl_GlobalInvocationID.x;
+  const uint grid = gl_NumWorkGroups.x * 256u;
+  const uint elements = rows * DRAFT_PAIRS;
+  for (uint element = index; element < elements; element += grid) {
+    const uint row = element / DRAFT_PAIRS, dim = element % DRAFT_PAIRS;
+    const float angle = float(start_position + row) * draftInvF.v[dim];
+    draftCos.v[element] = cos(angle);
+    draftSin.v[element] = sin(angle);
+  }
+}
