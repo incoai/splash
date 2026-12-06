@@ -1,0 +1,137 @@
+// moe_group_routes / moe_group_routes_verified: sorts the step's routes by
+// expert into tiles of at most tile_rows routes (MoeTileDescriptor), writes
+// the passes' MoeTileCount and a streamed block's slot table. Slots = 256
+// experts, Shared = 1 slice. Thread 0 runs the whole sort serially: the
+// Metal kernel's grouped-row order is the arbitrary order of its atomic
+// cursor claims, so ascending route order is a valid deterministic order.
+// -DVERIFIED for the lane-row variant (routes of no lane's rows get ~0).
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Selected { uint v[]; } selected;
+layout(set = 0, binding = 1, std430) writeonly buffer Tiles { uint v[]; } tiles;
+layout(set = 0, binding = 2, std430) writeonly buffer Count { uint v[]; } tile_count;
+layout(set = 0, binding = 3, std430) writeonly buffer Grouped { uint v[]; } grouped_routes;
+layout(set = 0, binding = 4, std430) writeonly buffer RouteRows { uint v[]; } route_rows;
+layout(set = 0, binding = 5, std430) readonly buffer Slots { uint v[]; } slots;
+layout(set = 0, binding = 6, std430) writeonly buffer ExpertSlots { uint v[]; } expert_slots;
+#ifdef VERIFIED
+layout(set = 0, binding = 7, std430) readonly buffer LaneRows { uint v[]; } lane_rows;
+#endif
+layout(set = 0, binding =
+#ifdef VERIFIED
+                                   8
+#else
+                                   7
+#endif
+       , std140) uniform Params {
+  uint rows;
+  uint top_k;
+  uint tile_rows;
+  uint experts;
+  uint gate_up_columns;
+  uint down_columns;
+  uint streamed;
+  uint lanes;
+} params;
+
+bool unverified(uint route, uint routes_per_row) {
+#ifdef VERIFIED
+  const uint row = route / routes_per_row;
+  for (uint lane = 0u; lane < params.lanes; ++lane)
+    if (row - lane_rows.v[2u * lane] < lane_rows.v[2u * lane + 1u]) return false;
+  return true;
+#else
+  return false;
+#endif
+}
+
+void main() {
+  if (gl_LocalInvocationIndex != 0u) return;
+  const uint routes_per_row = params.top_k + 1u;
+  const uint routes = params.rows * routes_per_row;
+  const uint shared_tiles = (params.rows + params.tile_rows - 1u) / params.tile_rows;
+  uint counts[256], cursors[256], first_rows[256];
+  bool absent[256];
+  for (uint e = 0u; e < 256u; ++e) {
+    counts[e] = 0u;
+    cursors[e] = 0u;
+    absent[e] = false;
+    if (params.streamed != 0u && e < params.experts) {
+      const uint slot = slots.v[e];
+      expert_slots.v[e] = slot;
+      absent[e] = (slot & 0x80000000u) != 0u;
+    }
+  }
+  for (uint route = 0u; route < routes; ++route) {
+    if (route % routes_per_row < params.top_k && !unverified(route, routes_per_row))
+      counts[selected.v[route]] += 1u;
+  }
+  uint resident_tiles = 0u, resident_rows = 0u, absent_tiles = 0u, absent_rows = 0u;
+  for (uint e = 0u; e < params.experts; ++e) {
+    const uint expert_tiles = (counts[e] + params.tile_rows - 1u) / params.tile_rows;
+    const uint first_row =
+        absent[e] ? resident_rows + params.rows + absent_rows : resident_rows;
+    const uint tile_offset = absent[e] ? resident_tiles + shared_tiles + absent_tiles
+                                       : resident_tiles;
+    for (uint t = 0u; t < expert_tiles; ++t) {
+      const uint at = 3u * (tile_offset + t);
+      tiles.v[at] = e;
+      tiles.v[at + 1u] = min(params.tile_rows, counts[e] - t * params.tile_rows);
+      tiles.v[at + 2u] = first_row + t * params.tile_rows;
+    }
+    first_rows[e] = first_row;
+    if (absent[e]) {
+      absent_tiles += expert_tiles;
+      absent_rows += counts[e];
+    } else {
+      resident_tiles += expert_tiles;
+      resident_rows += counts[e];
+    }
+  }
+  const uint resident = resident_tiles + shared_tiles;
+  for (uint t = 0u; t < shared_tiles; ++t) {
+    const uint at = 3u * (resident_tiles + t);
+    tiles.v[at] = params.experts;
+    tiles.v[at + 1u] = min(params.tile_rows, params.rows - t * params.tile_rows);
+    tiles.v[at + 2u] = resident_rows + t * params.tile_rows;
+  }
+  for (uint route = 0u; route < routes; ++route) {
+    if (route % routes_per_row >= params.top_k) continue;
+    if (unverified(route, routes_per_row)) {
+      route_rows.v[route] = ~0u;
+      continue;
+    }
+    const uint expert = selected.v[route];
+    const uint row = first_rows[expert] + cursors[expert];
+    cursors[expert] += 1u;
+    grouped_routes.v[row] = route;
+    route_rows.v[route] = row;
+  }
+  for (uint row = 0u; row < params.rows; ++row) {
+    const uint route = row * routes_per_row + params.top_k;
+    const uint grouped = resident_rows + row;
+    grouped_routes.v[grouped] = route;
+    route_rows.v[route] = grouped;
+  }
+  const uint live = resident + absent_tiles;
+  tile_count.v[0] = live;
+  tile_count.v[1] = resident;
+  tile_count.v[2] = params.gate_up_columns;
+  tile_count.v[3] = live;
+  tile_count.v[4] = 1u;
+  tile_count.v[5] = params.down_columns;
+  tile_count.v[6] = live;
+  tile_count.v[7] = 1u;
+  tile_count.v[8] = params.gate_up_columns;
+  tile_count.v[9] = resident;
+  tile_count.v[10] = 1u;
+  tile_count.v[11] = params.down_columns;
+  tile_count.v[12] = resident;
+  tile_count.v[13] = 1u;
+  tile_count.v[14] = params.gate_up_columns;
+  tile_count.v[15] = absent_tiles;
+  tile_count.v[16] = 1u;
+  tile_count.v[17] = params.down_columns;
+  tile_count.v[18] = absent_tiles;
+  tile_count.v[19] = 1u;
+}
