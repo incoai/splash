@@ -570,7 +570,8 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	decode_accept_tree \
 	attention_q8_commit_kv2_vt draft_context_kv_commit_kv2 \
 	draft_verify_rows draft_conv \
-	block_indexer_commit block_indexer_pool_tree
+	block_indexer_commit block_indexer_pool_tree \
+	block_indexer_score_tree block_indexer_select_tree
 attention_q8_commit_kv2_vt_SRC := attention_q8_commit
 draft_context_kv_commit_kv2_SRC := draft_context_kv_commit
 gguf_embed_af4g32_SRC := gguf_embed
