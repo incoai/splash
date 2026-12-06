@@ -664,7 +664,8 @@ RuntimeResources::RuntimeResources(
     AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
     std::unique_ptr<model::KvBlockCache> blockCache,
     std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
-    model::VerifyRows verifyRows)
+    model::VerifyRows verifyRows,
+    model::ThinkingTemperatureConfig thinkingTemperature)
     : persistentCache_(std::move(persistentCache)),
       backend_(std::move(backend)), readers_(std::move(readers)), model_(std::move(model)),
       operators_(std::move(operators)),
@@ -684,7 +685,8 @@ RuntimeResources::RuntimeResources(
                                                   if (aneFfn_) aneFfn_->restore();
                                                 }}),
       aneFfnOutcome_(aneFfn.outcome), kvFormat_(kvFormat), buildId_(std::move(buildId)),
-      cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows) {
+      cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows),
+      thinkingTemperature_(std::move(thinkingTemperature)) {
   if (aneFfn.outcome.kind == AneFfnOutcome::Kind::Pending) aneFfnPending_ = std::move(aneFfn);
 }
 
@@ -1417,7 +1419,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(memoryGovernor), startClaim, std::move(startScope), std::move(kvPages), std::move(stateStorage),
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
-        std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+        std::move(historyStream), config.kvSpillAlways, config.verifyRows, config.thinkingTemperature));
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1579,7 +1581,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           historyStream_.get(), verifyRows_, [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
-          memoryPlan_.breakdown().maximumBatchWidth};
+          memoryPlan_.breakdown().maximumBatchWidth, thinkingTemperature_};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {

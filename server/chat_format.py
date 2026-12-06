@@ -200,6 +200,10 @@ class ChatFormat:
     # the generation prompt opens it, as Qwen's do by the request's reasoning
     # effort.
     think_start_ids: tuple[int, ...]
+    # The token IDs of think_open when opened in the generation prompt rather
+    # than by the model itself (Qwen's <think> = 248068); empty when
+    # think_start_ids already names the opening sequence.
+    prompt_think_start_ids: tuple[int, ...] = ()
     # Whether the model may open a reasoning block again after text, where
     # reasoning starts again; otherwise only the output's start reasons, and
     # think_open after text is text.
@@ -311,6 +315,13 @@ class ChatFormat:
         return tuple(dict.fromkeys(tag for tag in tags if tag))
 
     @property
+    def think_open_ids(self) -> tuple[int, ...]:
+        """Token IDs that open a reasoning block, whether emitted by the model
+        (think_start_ids) or appended by the generation prompt
+        (prompt_think_start_ids)."""
+        return self.think_start_ids or self.prompt_think_start_ids
+
+    @property
     def prompt_switches_reasoning(self):
         """Whether a request's effort turns the model's reasoning on and off:
         where it reaches the model through the generation prompt, which opens
@@ -328,6 +339,7 @@ QWEN = ChatFormat(
     stop_tokens=("<|endoftext|>", "<|im_end|>"),
     think_end_id=248069,
     think_start_ids=(),
+    prompt_think_start_ids=(248068,),
     call_open_id=248058,
     call_syntax=QWEN_XML,
     reasoning_switch=True,

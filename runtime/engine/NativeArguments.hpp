@@ -3,6 +3,7 @@
 #include "engine/Engine.hpp"
 #include "engine/RuntimeResources.hpp"
 #include "model/ModelDescriptor.hpp"
+#include "model/ThinkingTemperature.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -101,6 +102,10 @@ struct NativeArguments final {
   // --weights original|auto: whether the target's 16-bit projections load as
   // Q8_0 or as their files store them (RuntimeResourcesConfig::weights).
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // --thinking-temperature, --output-temperature, --thinking-anneal-tokens,
+  // --thinking-start-tokens, --thinking-end-token: opt-in phase-aware
+  // temperature schedule (RuntimeResourcesConfig::thinkingTemperature).
+  model::ThinkingTemperatureConfig thinkingTemperature;
 };
 
 // Reads `serve-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto
