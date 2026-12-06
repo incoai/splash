@@ -1,0 +1,35 @@
+// block_indexer_pending (shared/block_indexer.metal): one workgroup of
+// DIM threads — a sequence's pending keys after its first `retained` rows
+// from first_position: the keys of the rows' last block they do not
+// complete. No barriers; threads past DIM idle.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define DIM 128u
+#define BLOCK 4u
+#define PENDING 3u
+
+layout(set = 0, binding = 0, std430) readonly buffer K { uint16_t e[]; } keys;
+layout(set = 0, binding = 1, std430) readonly buffer PI { uint16_t e[]; } pending_in;
+layout(set = 0, binding = 2, std430) writeonly buffer PO { uint16_t e[]; } pending_out;
+// BlockIndexerPendingParams: first_position, retained.
+layout(set = 0, binding = 3, std140) uniform Params { uvec4 p[1]; } params;
+uint param(uint i) { return params.p[0][i]; }
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint first = param(0u);
+  uint end = first + param(1u), open = end / BLOCK * BLOCK;
+  for (uint slot = 0u; slot < PENDING; ++slot) {
+    uint position = open + slot;
+    uint16_t value = uint16_t(0u);
+    if (position < end && tid < DIM)
+      value = position >= first
+                  ? keys.e[(position - first) * DIM + tid]
+                  : pending_in.e[slot * DIM + tid];
+    if (tid < DIM)
+      pending_out.e[slot * DIM + tid] = value;
+  }
+}
