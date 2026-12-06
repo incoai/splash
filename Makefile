@@ -571,7 +571,72 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	attention_q8_commit_kv2_vt draft_context_kv_commit_kv2 \
 	draft_verify_rows draft_conv \
 	block_indexer_commit block_indexer_pool_tree \
-	block_indexer_score_tree block_indexer_select_tree
+	block_indexer_score_tree block_indexer_select_tree \
+	gguf_decode_af8g64_m48_a gguf_decode_af8g64_m64_a \
+	gguf_decode_af4g64_m48_a gguf_decode_af4g64_m64_a \
+	gguf_decode_af6g64_m48_a_f32 gguf_decode_af6g64_m64_a_f32 \
+	gguf_decode_sg_af8g64_l1_a gguf_decode_sg_af8g64_l2_a \
+	gguf_decode_sg_af8g64_l3_a gguf_decode_sg_af8g64_l4_a \
+	gguf_decode_sg_af4g64_l1_a gguf_decode_sg_af4g64_l2_a \
+	gguf_decode_sg_af4g64_l3_a gguf_decode_sg_af4g64_l4_a \
+	gguf_decode_sg_af4g64_l1_g gguf_decode_sg_af4g64_l2_g \
+	gguf_decode_sg_af4g64_l3_g gguf_decode_sg_af4g64_l4_g \
+	gguf_decode_sg_af6g64_l1_a_f32 gguf_decode_sg_af6g64_l2_a_f32 \
+	gguf_decode_sg_af6g64_l3_a_f32 gguf_decode_sg_af6g64_l4_a_f32 \
+	gguf_decode_sg_fused_l1 gguf_decode_sg_fused_l2 \
+	gguf_decode_sg_fused_l3 gguf_decode_sg_fused_l4
+gguf_decode_af8g64_m48_a_SRC := gguf_decode_staged
+gguf_decode_af8g64_m48_a_DEFS := -DBITS=8 -DMG=2 -DR=48
+gguf_decode_af8g64_m64_a_SRC := gguf_decode_staged
+gguf_decode_af8g64_m64_a_DEFS := -DBITS=8 -DMG=2 -DR=64
+gguf_decode_af4g64_m48_a_SRC := gguf_decode_staged
+gguf_decode_af4g64_m48_a_DEFS := -DBITS=4 -DMG=2 -DR=48
+gguf_decode_af4g64_m64_a_SRC := gguf_decode_staged
+gguf_decode_af4g64_m64_a_DEFS := -DBITS=4 -DMG=2 -DR=64
+gguf_decode_af6g64_m48_a_f32_SRC := gguf_decode_staged
+gguf_decode_af6g64_m48_a_f32_DEFS := -DBITS=6 -DMG=2 -DR=48 -DOUT_F32
+gguf_decode_af6g64_m64_a_f32_SRC := gguf_decode_staged
+gguf_decode_af6g64_m64_a_f32_DEFS := -DBITS=6 -DMG=2 -DR=64 -DOUT_F32
+gguf_decode_sg_af8g64_l1_a_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l1_a_DEFS := -DBITS=8 -DMG=2 -DL=1
+gguf_decode_sg_af8g64_l2_a_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l2_a_DEFS := -DBITS=8 -DMG=2 -DL=2
+gguf_decode_sg_af8g64_l3_a_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l3_a_DEFS := -DBITS=8 -DMG=2 -DL=3
+gguf_decode_sg_af8g64_l4_a_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l4_a_DEFS := -DBITS=8 -DMG=2 -DL=4
+gguf_decode_sg_af4g64_l1_a_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l1_a_DEFS := -DBITS=4 -DMG=2 -DL=1
+gguf_decode_sg_af4g64_l1_g_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l1_g_DEFS := -DBITS=4 -DMG=2 -DL=1 -DGATE
+gguf_decode_sg_af4g64_l2_a_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l2_a_DEFS := -DBITS=4 -DMG=2 -DL=2
+gguf_decode_sg_af4g64_l2_g_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l2_g_DEFS := -DBITS=4 -DMG=2 -DL=2 -DGATE
+gguf_decode_sg_af4g64_l3_a_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l3_a_DEFS := -DBITS=4 -DMG=2 -DL=3
+gguf_decode_sg_af4g64_l3_g_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l3_g_DEFS := -DBITS=4 -DMG=2 -DL=3 -DGATE
+gguf_decode_sg_af4g64_l4_a_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l4_a_DEFS := -DBITS=4 -DMG=2 -DL=4
+gguf_decode_sg_af4g64_l4_g_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l4_g_DEFS := -DBITS=4 -DMG=2 -DL=4 -DGATE
+gguf_decode_sg_af6g64_l1_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l1_a_f32_DEFS := -DBITS=6 -DMG=2 -DL=1 -DOUT_F32
+gguf_decode_sg_fused_l1_SRC := gguf_decode_sg
+gguf_decode_sg_fused_l1_DEFS := -DFUSED -DL=1
+gguf_decode_sg_af6g64_l2_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l2_a_f32_DEFS := -DBITS=6 -DMG=2 -DL=2 -DOUT_F32
+gguf_decode_sg_fused_l2_SRC := gguf_decode_sg
+gguf_decode_sg_fused_l2_DEFS := -DFUSED -DL=2
+gguf_decode_sg_af6g64_l3_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l3_a_f32_DEFS := -DBITS=6 -DMG=2 -DL=3 -DOUT_F32
+gguf_decode_sg_fused_l3_SRC := gguf_decode_sg
+gguf_decode_sg_fused_l3_DEFS := -DFUSED -DL=3
+gguf_decode_sg_af6g64_l4_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l4_a_f32_DEFS := -DBITS=6 -DMG=2 -DL=4 -DOUT_F32
+gguf_decode_sg_fused_l4_SRC := gguf_decode_sg
+gguf_decode_sg_fused_l4_DEFS := -DFUSED -DL=4
 attention_q8_commit_kv2_vt_SRC := attention_q8_commit
 draft_context_kv_commit_kv2_SRC := draft_context_kv_commit
 gguf_embed_af4g32_SRC := gguf_embed

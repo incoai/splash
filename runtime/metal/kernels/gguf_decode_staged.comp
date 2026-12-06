@@ -1,0 +1,106 @@
+// gguf_decode_*_m{48,64} (shared/gguf_linear.metal): staged GGUF decode —
+// serial port. Activations bf16 [rows][K]; out[r][n] = sum_k w(n,k) * x[r,k]
+// over the workgroup's K split, splits reduced through partials
+// ([split][Rows][stride]) in split order by the last arrival. -D: BITS, MG,
+// R (rows per group), OUT_F32.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifndef R
+#define R 48
+#endif
+
+layout(set = 0, binding = 0, std430) readonly buffer In { uint16_t e[]; } input_;
+layout(set = 0, binding = 1, std430) readonly buffer W0 { uint e[]; } w0;
+layout(set = 0, binding = 2, std430) readonly buffer W1 { uint e[]; } w1;
+layout(set = 0, binding = 3, std430) readonly buffer Meta { uint e[]; } meta;
+#ifdef OUT_F32
+layout(set = 0, binding = 4, std430) buffer Out { float e[]; } out_;
+#else
+layout(set = 0, binding = 4, std430) buffer Out { uint16_t e[]; } out_;
+#endif
+layout(set = 0, binding = 5, std430) coherent buffer Partials { float e[]; } partials;
+layout(set = 0, binding = 6, std430) coherent buffer Counters { uint e[]; } counters;
+layout(set = 0, binding = 7, std430) readonly buffer Aux { uint16_t e[]; } aux;
+layout(set = 0, binding = 8, std140) uniform Params { uvec4 p[2]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+uint w0rd8(uint64_t a) { return (w0.e[uint(a >> 2u)] >> ((a & 3u) * 8u)) & 0xffu; }
+uint w0rd16(uint64_t a) { return (w0.e[uint(a >> 2u)] >> ((a & 2u) * 8u)) & 0xffffu; }
+uint w0rd32(uint64_t a) { return w0.e[uint(a >> 2u)]; }
+uint w1rd8(uint64_t a) { return (w1.e[uint(a >> 2u)] >> ((a & 3u) * 8u)) & 0xffu; }
+uint w1rd32(uint64_t a) { return w1.e[uint(a >> 2u)]; }
+uint mrd16(uint64_t a) { return (meta.e[uint(a >> 2u)] >> ((a & 2u) * 8u)) & 0xffffu; }
+uint mrd32(uint64_t a) { return meta.e[uint(a >> 2u)]; }
+
+#include "gguf_planes.glsl"
+
+float bf16v(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+shared uint arrived;
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint K = param(0u), splits = param(1u), out_stride = param(2u),
+       out_offset = param(3u);
+  uint tile = gl_WorkGroupID.x, split = gl_WorkGroupID.y,
+       z = gl_WorkGroupID.z;
+  // The split's K range in 32-input steps (staged_first_step spreads or not:
+  // the union is the same partition either way).
+  uint steps = K / 32u;
+  uint s0 = split * steps / splits, s1 = (split + 1u) * steps / splits;
+  uint pbase = z * R * splits;
+  for (uint e = tid; e < R * 64u; e += 256u) {
+    uint row = e / 64u, col = tile * 64u + e % 64u;
+    float acc = 0.0f;
+    uint64_t xrow = uint64_t(z * R + row) * K;
+    for (uint g = s0; g < s1; ++g)
+      for (uint k = g * 32u; k < g * 32u + 32u; ++k)
+        acc += affine_weight(col, k, K, BITS, MG) * bf16v(input_.e[uint(xrow) + k]);
+    uint n = out_offset + col;
+    if (splits == 1u) {
+      out_.e[uint(uint64_t(z * R + row) * out_stride) + n] =
+#ifdef OUT_F32
+          acc;
+#else
+          bf16Of(acc);
+#endif
+      continue;
+    }
+    partials.e[uint((uint64_t(pbase + split * R + row)) * out_stride) + n] = acc;
+  }
+  if (splits == 1u)
+    return;
+  memoryBarrierBuffer();
+  barrier();
+  if (tid == 0u)
+    arrived = atomicAdd(counters.e[z * (out_stride / 64u) +
+                                   (out_offset + tile * 64u) / 64u], 1u);
+  barrier();
+  if (arrived != splits - 1u)
+    return;
+  memoryBarrierBuffer();
+  for (uint e = tid; e < R * 64u; e += 256u) {
+    uint row = e / 64u, col = tile * 64u + e % 64u;
+    uint n = out_offset + col;
+    float acc = 0.0f;
+    for (uint s = 0u; s < splits; ++s)
+      acc += partials.e[uint((uint64_t(pbase + s * R + row)) * out_stride) + n];
+    out_.e[uint(uint64_t(z * R + row) * out_stride) + n] =
+#ifdef OUT_F32
+        acc;
+#else
+        bf16Of(acc);
+#endif
+  }
+  barrier();
+  if (tid == 0u)
+    atomicExchange(counters.e[z * (out_stride / 64u) +
+                              (out_offset + tile * 64u) / 64u], 0u);
+}
