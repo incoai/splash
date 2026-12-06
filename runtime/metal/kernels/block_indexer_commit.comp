@@ -1,0 +1,136 @@
+// block_indexer_commit (shared/block_indexer.metal): once a verify accepted
+// each lane's path, the blocks it completes go into the layer's index (their
+// pooled block keys), and the lane's pending keys become the open block's.
+// Grid (layers, lanes), kDimension=128 threads carry data.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define DIM 128u
+#define KBLOCK 4u
+#define KPENDING 3u
+#define PAGE_BLOCKS 8u
+#define PAGE_INDEX_MASK 0x3fffu
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer Extent {
+  uint16_t v[268435456];
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer Keys { uint16_t e[]; } keys;
+layout(set = 0, binding = 1, std430) readonly buffer BlockKeys { uint16_t e[]; } block_keys;
+layout(set = 0, binding = 2, std430) readonly buffer Paths { uint e[]; } paths;
+layout(set = 0, binding = 3, std430) readonly buffer LaneRows { uvec2 e[]; } lane_rows;
+layout(set = 0, binding = 4, std430) readonly buffer PI0 { uint16_t e[]; } pin0;
+layout(set = 0, binding = 5, std430) readonly buffer PI1 { uint16_t e[]; } pin1;
+layout(set = 0, binding = 6, std430) readonly buffer PI2 { uint16_t e[]; } pin2;
+layout(set = 0, binding = 7, std430) readonly buffer PI3 { uint16_t e[]; } pin3;
+layout(set = 0, binding = 8, std430) readonly buffer PI4 { uint16_t e[]; } pin4;
+layout(set = 0, binding = 9, std430) readonly buffer PI5 { uint16_t e[]; } pin5;
+layout(set = 0, binding = 10, std430) readonly buffer PI6 { uint16_t e[]; } pin6;
+layout(set = 0, binding = 11, std430) readonly buffer PI7 { uint16_t e[]; } pin7;
+layout(set = 0, binding = 12, std430) buffer PO0 { uint16_t e[]; } pout0;
+layout(set = 0, binding = 13, std430) buffer PO1 { uint16_t e[]; } pout1;
+layout(set = 0, binding = 14, std430) buffer PO2 { uint16_t e[]; } pout2;
+layout(set = 0, binding = 15, std430) buffer PO3 { uint16_t e[]; } pout3;
+layout(set = 0, binding = 16, std430) buffer PO4 { uint16_t e[]; } pout4;
+layout(set = 0, binding = 17, std430) buffer PO5 { uint16_t e[]; } pout5;
+layout(set = 0, binding = 18, std430) buffer PO6 { uint16_t e[]; } pout6;
+layout(set = 0, binding = 19, std430) buffer PO7 { uint16_t e[]; } pout7;
+layout(set = 0, binding = 20, std430) readonly buffer IT0 { uint64_t e[]; } it0;
+layout(set = 0, binding = 21, std430) readonly buffer IT1 { uint64_t e[]; } it1;
+layout(set = 0, binding = 22, std430) readonly buffer IT2 { uint64_t e[]; } it2;
+layout(set = 0, binding = 23, std430) readonly buffer IT3 { uint64_t e[]; } it3;
+layout(set = 0, binding = 24, std430) readonly buffer IT4 { uint64_t e[]; } it4;
+layout(set = 0, binding = 25, std430) readonly buffer IT5 { uint64_t e[]; } it5;
+layout(set = 0, binding = 26, std430) readonly buffer IT6 { uint64_t e[]; } it6;
+layout(set = 0, binding = 27, std430) readonly buffer IT7 { uint64_t e[]; } it7;
+// BlockIndexerCommitParams: lanes, layer_rows, index_layer_bytes,
+// first_position[8].
+layout(set = 0, binding = 28, std140) uniform Params { uvec4 p[3]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+uint64_t index_table(uint i, uint batch) {
+  switch (batch) {
+    case 0u: return it0.e[i];
+    case 1u: return it1.e[i];
+    case 2u: return it2.e[i];
+    case 3u: return it3.e[i];
+    case 4u: return it4.e[i];
+    case 5u: return it5.e[i];
+    case 6u: return it6.e[i];
+    default: return it7.e[i];
+  }
+}
+uint16_t pending_in(uint i, uint batch) {
+  switch (batch) {
+    case 0u: return pin0.e[i];
+    case 1u: return pin1.e[i];
+    case 2u: return pin2.e[i];
+    case 3u: return pin3.e[i];
+    case 4u: return pin4.e[i];
+    case 5u: return pin5.e[i];
+    case 6u: return pin6.e[i];
+    default: return pin7.e[i];
+  }
+}
+void pending_out(uint i, uint16_t v, uint batch) {
+  switch (batch) {
+    case 0u: pout0.e[i] = v; break;
+    case 1u: pout1.e[i] = v; break;
+    case 2u: pout2.e[i] = v; break;
+    case 3u: pout3.e[i] = v; break;
+    case 4u: pout4.e[i] = v; break;
+    case 5u: pout5.e[i] = v; break;
+    case 6u: pout6.e[i] = v; break;
+    default: pout7.e[i] = v; break;
+  }
+}
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint layer = gl_WorkGroupID.x, batch = gl_WorkGroupID.y;
+  if (batch >= min(param(0u), 8u))
+    return;
+  uint path = paths.e[batch], anchor = param(3u + batch),
+       end = anchor + uint(bitCount(path));
+  uint layer_rows = param(1u), index_layer_bytes = param(2u);
+  uint first = layer * layer_rows + lane_rows.e[batch].x;
+  if (tid >= DIM)
+    return;
+
+  // Completed blocks' pooled keys into the layer's index.
+  uint depth = 0u;
+  for (uint rest = path; rest != 0u; rest &= rest - 1u, ++depth) {
+    if ((anchor + depth) % KBLOCK == KBLOCK - 1u) {
+      uint block = (anchor + depth) / KBLOCK;
+      uint64_t entry = index_table(block / PAGE_BLOCKS, batch);
+      uint index = uint(entry) & PAGE_INDEX_MASK;
+      uint64_t byte_at = (entry - index) + index_layer_bytes +
+                         (uint64_t(index) * PAGE_BLOCKS + block % PAGE_BLOCKS) *
+                             DIM * 2u;
+      Extent(byte_at).v[tid] = block_keys.e[(first + uint(findLSB(rest))) * DIM + tid];
+    }
+  }
+  // The open block's pending keys, deepest row last.
+  uint open = end / KBLOCK * KBLOCK;
+  uint rows[KPENDING];
+  for (uint i = 0u; i < KPENDING; ++i)
+    rows[i] = 0u;
+  uint up = path;
+  for (uint position = end; position-- > max(open, anchor);) {
+    rows[position - open] = uint(findMSB(up));
+    up &= ~(1u << rows[position - open]);
+  }
+  uint pending = layer * KPENDING * DIM;
+  for (uint slot = 0u; slot < KPENDING; ++slot) {
+    uint position = open + slot;
+    uint16_t value = uint16_t(0);
+    if (position < end)
+      value = position >= anchor
+                  ? keys.e[(first + rows[slot]) * DIM + tid]
+                  : pending_in(pending + slot * DIM + tid, batch);
+    pending_out(pending + slot * DIM + tid, value, batch);
+  }
+}

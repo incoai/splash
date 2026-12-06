@@ -1,0 +1,126 @@
+// block_indexer_pool_tree (shared/block_indexer.metal): the pooled key of a
+// verify path row's completed block — the mean of its four tokens' keys, the
+// row at each position its depth-th ancestor on the path (pending keys before
+// the anchor), RMS-normalized and rotated to the block's RoPE position
+// scaled by rope_scale, written bf16 to block_keys. Grid (rows, lanes).
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define DIM 128u
+#define BLOCK 4u
+#define PAIRS 32u
+#define RMS_EPS 1e-6
+
+layout(set = 0, binding = 0, std430) readonly buffer Blocks { uvec4 e[]; } blocks;
+layout(set = 0, binding = 1, std430) readonly buffer K { uint16_t e[]; } keys;
+layout(set = 0, binding = 2, std430) readonly buffer Tree { uvec2 e[]; } tree;
+layout(set = 0, binding = 3, std430) readonly buffer LaneRows { uvec2 e[]; } lane_rows;
+layout(set = 0, binding = 4, std430) readonly buffer P0 { uint16_t e[]; } pending0;
+layout(set = 0, binding = 5, std430) readonly buffer P1 { uint16_t e[]; } pending1;
+layout(set = 0, binding = 6, std430) readonly buffer P2 { uint16_t e[]; } pending2;
+layout(set = 0, binding = 7, std430) readonly buffer P3 { uint16_t e[]; } pending3;
+layout(set = 0, binding = 8, std430) readonly buffer P4 { uint16_t e[]; } pending4;
+layout(set = 0, binding = 9, std430) readonly buffer P5 { uint16_t e[]; } pending5;
+layout(set = 0, binding = 10, std430) readonly buffer P6 { uint16_t e[]; } pending6;
+layout(set = 0, binding = 11, std430) readonly buffer P7 { uint16_t e[]; } pending7;
+layout(set = 0, binding = 12, std430) readonly buffer KN { float e[]; } key_norm;
+layout(set = 0, binding = 13, std430) readonly buffer IF { float e[]; } inv_freq;
+layout(set = 0, binding = 14, std430) buffer BK { uint16_t e[]; } block_keys;
+// BlockIndexerTreeParams: lanes, first_position[8], counts[8], lane_records,
+// top_blocks, mask_words, score_stride, index_offset, rope_scale.
+layout(set = 0, binding = 15, std140) uniform Params { uvec4 p[6]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+shared float vsq[DIM];
+shared float rotated[DIM];
+shared float cosine[PAIRS];
+shared float sine[PAIRS];
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t bf16u(float v) {
+  uint u = floatBitsToUint(v);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+uint16_t pending_of(uint i, uint batch) {
+  switch (batch) {
+    case 0u: return pending0.e[i];
+    case 1u: return pending1.e[i];
+    case 2u: return pending2.e[i];
+    case 3u: return pending3.e[i];
+    case 4u: return pending4.e[i];
+    case 5u: return pending5.e[i];
+    case 6u: return pending6.e[i];
+    default: return pending7.e[i];
+  }
+}
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint batch = gl_WorkGroupID.y;
+  bool worker = false;
+  uvec4 block = uvec4(0u);
+  uint path[BLOCK];
+  for (uint i = 0u; i < BLOCK; ++i) path[i] = 0u;
+  uvec2 rows = uvec2(0u);
+  if (batch < min(param(0u), 8u)) {
+    rows = lane_rows.e[batch];
+    uint anchor = param(1u + batch);
+    uint last = anchor + (tree.e[rows.x + gl_WorkGroupID.x].y >> 16u);
+    uint index = last / BLOCK - anchor / BLOCK;
+    worker = gl_WorkGroupID.x < rows.y && last % BLOCK == BLOCK - 1u &&
+             index < param(9u + batch) && tid < DIM;
+    if (worker) {
+      block = blocks.e[batch * param(17u) + index];
+      // Path rows: the row at the block's last token, each parent one before.
+      uint at = gl_WorkGroupID.x;
+      for (uint t = BLOCK; t-- > 0u && block.x + t >= anchor;) {
+        path[t] = at;
+        if (block.x + t > anchor)
+          at = tree.e[rows.x + at].y & 0xffffu;
+      }
+    }
+  }
+  float sum = 0.0;
+  if (worker)
+    for (uint t = 0u; t < BLOCK; ++t)
+      sum += block.x + t >= param(1u + batch)
+                 ? bf16w(keys.e[(rows.x + path[t]) * DIM + tid])
+                 : bf16w(pending_of(t * DIM + tid, batch));
+  if (tid < PAIRS) {
+    float angle = float(block[1u + tid % 3u]) * inv_freq.e[tid];
+    cosine[tid] = cos(angle) * uintBitsToFloat(param(22u));
+    sine[tid] = sin(angle) * uintBitsToFloat(param(22u));
+  }
+  barrier();
+  float mean = sum / float(BLOCK);
+  if (tid < DIM)
+    vsq[tid] = worker ? mean * mean : 0.0;
+  barrier();
+  float total = 0.0;
+  for (uint g = 0u; g < DIM / 32u; ++g) {
+    float s[32];
+    for (uint l = 0u; l < 32u; ++l)
+      s[l] = vsq[g * 32u + l];
+    for (uint st = 1u; st < 32u; st *= 2u)
+      for (uint l = 0u; l < 32u; ++l)
+        if (l % (2u * st) == 0u)
+          s[l] += s[l + st];
+    total += s[0];
+  }
+  float scale = inversesqrt(total / float(DIM) + RMS_EPS);
+  if (tid < DIM)
+    rotated[tid] = worker ? mean * scale * key_norm.e[tid] : 0.0;
+  barrier();
+  float result = worker ? rotated[tid] : 0.0;
+  if (tid < PAIRS)
+    result = rotated[tid] * cosine[tid] - rotated[tid + PAIRS] * sine[tid];
+  else if (tid < 2u * PAIRS)
+    result = rotated[tid] * cosine[tid - PAIRS] +
+             rotated[tid - PAIRS] * sine[tid - PAIRS];
+  if (tid < DIM)
+    rotated[tid] = result;
+  barrier();
+  if (worker)
+    block_keys.e[(rows.x + gl_WorkGroupID.x) * DIM + tid] = bf16u(rotated[tid]);
+}
