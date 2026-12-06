@@ -613,49 +613,48 @@ def run_systemone(exchange, body, deadline):
     """Execute one /v1/systemone request in-process and return the JSON dict."""
     answers = {}
     input_tokens = 0
-    entries = _prepare_systemone_entries(
+    entries = prepare_systemone(
         exchange.app,
         body,
         deadline=deadline,
         disconnected=exchange.client_disconnected,
     )
     for qid, spec, plan in entries:
-        mode = plan[0]
-        if mode == "deterministic":
+        if plan is None:
             answers[qid] = deterministic_answer(spec)
             continue
-        if mode == "single":
-            job = plan[1]
-            exchange.submit(job)
-            result = await_done(exchange, job)
-            input_tokens += result.prompt_tokens
-            answers[qid] = systemone_answer(spec, softmax(list(result.option_logits)))
+        if isinstance(plan, tuple):
+            mode = plan[0]
+            if mode == "reverse":
+                fwd_job, rev_job = plan[1], plan[2]
+                exchange.submit(fwd_job)
+                res_fwd = await_done(exchange, fwd_job)
+                input_tokens += res_fwd.prompt_tokens
+                exchange.submit(rev_job)
+                res_rev = await_done(exchange, rev_job)
+                input_tokens += res_rev.prompt_tokens
+                p_fwd = softmax(list(res_fwd.option_logits))
+                p_rev = list(reversed(softmax(list(res_rev.option_logits))))
+                probs = [0.5 * (a + b) for a, b in zip(p_fwd, p_rev)]
+                order_delta = max(abs(a - b) for a, b in zip(p_fwd, p_rev))
+                answers[qid] = systemone_answer(spec, probs, order_delta=order_delta)
+                continue
+            # mode == "independent": per-option binary scoring off shared prefix
+            score_by_label = {}
+            for label, sub_job in plan[1]:
+                exchange.submit(sub_job)
+                res_sub = await_done(exchange, sub_job)
+                input_tokens += res_sub.prompt_tokens
+                logits = list(res_sub.option_logits)
+                score_by_label[label] = logits[0] - logits[1]
+            labeled_scores = [(label, score_by_label[label]) for label in spec.labels]
+            probs = order_invariant_softmax(labeled_scores)
+            answers[qid] = systemone_answer(spec, probs, order_delta=0.0)
             continue
-        if mode == "reverse":
-            fwd_job, rev_job = plan[1], plan[2]
-            exchange.submit(fwd_job)
-            res_fwd = await_done(exchange, fwd_job)
-            input_tokens += res_fwd.prompt_tokens
-            exchange.submit(rev_job)
-            res_rev = await_done(exchange, rev_job)
-            input_tokens += res_rev.prompt_tokens
-            p_fwd = softmax(list(res_fwd.option_logits))
-            p_rev = list(reversed(softmax(list(res_rev.option_logits))))
-            probs = [0.5 * (a + b) for a, b in zip(p_fwd, p_rev)]
-            order_delta = max(abs(a - b) for a, b in zip(p_fwd, p_rev))
-            answers[qid] = systemone_answer(spec, probs, order_delta=order_delta)
-            continue
-        # mode == "independent": per-option binary scoring off shared prefix
-        score_by_label = {}
-        for label, sub_job in plan[1]:
-            exchange.submit(sub_job)
-            res_sub = await_done(exchange, sub_job)
-            input_tokens += res_sub.prompt_tokens
-            logits = list(res_sub.option_logits)
-            score_by_label[label] = logits[0] - logits[1]
-        labeled_scores = [(label, score_by_label[label]) for label in spec.labels]
-        probs = order_invariant_softmax(labeled_scores)
-        answers[qid] = systemone_answer(spec, probs, order_delta=0.0)
+        exchange.submit(plan)
+        result = await_done(exchange, plan)
+        input_tokens += result.prompt_tokens
+        answers[qid] = systemone_answer(spec, softmax(list(result.option_logits)))
     return {
         "model": exchange.app.response_model,
         "answers": answers,
@@ -753,8 +752,8 @@ def prepare_judgment(app, body, *, deadline, disconnected):
     return job, digest(prompt)
 
 
-def _prepare_systemone_entries(app, body, *, deadline, disconnected):
-    """Each question's id, spec and execution plan for single/reverse/independent."""
+def prepare_systemone(app, body, *, deadline, disconnected):
+    """Each question's id, spec and execution plan (Job, None, or debias tuple)."""
     details = []
     model = body.get("model")
     if model is not None and not isinstance(model, str):
@@ -812,7 +811,7 @@ def _prepare_systemone_entries(app, body, *, deadline, disconnected):
 
         for qid, spec in specs:
             if spec.deterministic:
-                jobs.append((qid, spec, ("deterministic",)))
+                jobs.append((qid, spec, None))
                 continue
             if len(spec.labels) > len(slots):
                 raise RequestValidationError(
@@ -857,15 +856,5 @@ def _prepare_systemone_entries(app, body, *, deadline, disconnected):
                 )
                 jobs.append((qid, spec, ("reverse", fwd_job, rev_job)))
             else:
-                jobs.append((qid, spec, ("single", fwd_job)))
+                jobs.append((qid, spec, fwd_job))
     return jobs
-
-
-def prepare_systemone(app, body, *, deadline, disconnected):
-    """Backwards-compatible helper returning (qid, spec, job_or_none)."""
-    out = []
-    for qid, spec, plan in _prepare_systemone_entries(
-        app, body, deadline=deadline, disconnected=disconnected
-    ):
-        out.append((qid, spec, plan[1] if plan[0] == "single" else None))
-    return out

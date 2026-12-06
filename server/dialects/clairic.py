@@ -14,7 +14,6 @@ import math
 import re
 
 from ..errors import APIError, RequestValidationError, field_error
-from . import scoring
 
 _FIELD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 _SCALAR_TYPES = frozenset(
@@ -255,7 +254,9 @@ def _snippet(state, lo, hi, window=48):
     return f"{prefix}{state[left:lo]}>>>{state[lo:hi]}<<<{state[hi:right]}{suffix}"
 
 
-def _disambiguate_span(exchange, state, name, instructions, spans, deadline, extra):
+def _disambiguate_span(
+    exchange, state, name, instructions, spans, deadline, extra, *, run_systemone
+):
     if not spans:
         return None, 0, 0
     if len(spans) == 1:
@@ -280,7 +281,7 @@ def _disambiguate_span(exchange, state, name, instructions, spans, deadline, ext
         },
         **extra,
     }
-    res = scoring.run_systemone(exchange, sys1_body, deadline)
+    res = run_systemone(exchange, sys1_body, deadline)
     idx = int(res["answers"]["pick"]["choice"])
     return chosen[idx], res["usage"]["input_tokens"], 1
 
@@ -550,7 +551,7 @@ def _extract_images_mode(
     return answers, in_tok, out_tok, 1
 
 
-def post_clairic(exchange, body, deadline):
+def post_clairic(exchange, body, deadline, *, run_systemone):
     state, parsed_fields, images, reference_date, options = _validate_request(
         exchange.app, body
     )
@@ -616,7 +617,7 @@ def post_clairic(exchange, body, deadline):
                     "false": f"Absent — evidence does not provide '{name}'.",
                 },
             }
-        sys1_pnull = scoring.run_systemone(
+        sys1_pnull = run_systemone(
             exchange,
             {
                 "model": exchange.app.response_model,
@@ -737,6 +738,7 @@ def post_clairic(exchange, body, deadline):
                     matches,
                     deadline,
                     extra,
+                    run_systemone=run_systemone,
                 )
                 input_tokens += tok_d
                 passes += p_d
@@ -773,7 +775,7 @@ def post_clairic(exchange, body, deadline):
         }
     verify_scores = {}
     if verify_questions:
-        sys1_ver = scoring.run_systemone(
+        sys1_ver = run_systemone(
             exchange,
             {
                 "model": exchange.app.response_model,
@@ -863,7 +865,7 @@ def post_clairic(exchange, body, deadline):
                 }
                 q_meta[qid] = (name, spec, edges, scale, horizon)
 
-        sys1_quant = scoring.run_systemone(
+        sys1_quant = run_systemone(
             exchange,
             {
                 "model": exchange.app.response_model,
