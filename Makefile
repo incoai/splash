@@ -543,7 +543,11 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	decode_sample_first_rows \
 	hyper_connection_init hyper_connection_low hyper_connection_mix \
 	hyper_connection_combine hyper_connection_norm_loaded_2048 \
-	gguf_float_bf16_f32 gguf_float_af8g64_f32
+	gguf_float_bf16_f32 gguf_float_af8g64_f32 \
+	decode_sample_penalize decode_sample_argmax_sharded \
+	decode_sample_argmax_reduce decode_sample_mass_sharded \
+	decode_sample_vocabulary_search decode_sample_vocabulary_draw \
+	decode_sample_thinking_cutoff
 gguf_embed_af4g32_SRC := gguf_embed
 gguf_embed_af4g32_DEFS := -DGGUF_BITS=4 -DGGUF_GROUP=32
 gguf_embed_af8g64_SRC := gguf_embed

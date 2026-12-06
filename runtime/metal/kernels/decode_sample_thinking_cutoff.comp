@@ -1,0 +1,58 @@
+// The thinking cutoff of each lane that has one (decode/sampling.metal):
+// each row whose path reaches its cut selects the end token of its depth
+// past the cut. Grid (lane), one thread's serial walk.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Inputs { uint v[]; } inputsBuf;
+layout(set = 0, binding = 1, std430) readonly buffer Mask { uint v[]; } maskBuf;
+layout(set = 0, binding = 2, std430) readonly buffer Tree { uvec2 v[]; } treeBuf;
+layout(set = 0, binding = 3, std430) buffer Tokens { uint v[]; } tokensBuf;
+layout(set = 0, binding = 4, std430) readonly buffer LaneRows { uvec2 v[]; } laneRowsBuf;
+layout(set = 0, binding = 5, std140) uniform Params {
+  uint vocabulary;
+  uint waiting_mask;
+  uint mask_words;
+  uint mask_row;
+  // row[8], count[8], close[8], also_ends[8], tokens[8][16]: std140 arrays
+  // stride 16 bytes, so each eight-word array is two uvec4 and tokens 32.
+  uvec4 row[2];
+  uvec4 count[2];
+  uvec4 close[2];
+  uvec4 also_ends[2];
+  uvec4 tokens[32];
+};
+
+uint at8(uvec4 a[2], uint i) { return a[i / 4u][i % 4u]; }
+uint tokAt(uint lane, uint i) { return tokens[lane * 4u + i / 4u][i % 4u]; }
+
+void main() {
+  if (gl_LocalInvocationID.x != 0u) return;
+  const uint lane = gl_WorkGroupID.x;
+  const uvec2 lrows = laneRowsBuf.v[lane];
+  const uint rows = lrows.y, first = lrows.x;
+  const bool waits = (waiting_mask & (1u << lane)) != 0u;
+  const uint64_t masks0 = (uint64_t(lane) * 17u + mask_row) * mask_words;
+  const uint start = tokAt(lane, 0u);
+  for (uint at = 0u; at < rows; ++at) {
+    const uvec2 node = treeBuf.v[first + at];
+    const uint path = node.x;
+    const uint depth = node.y >> 16u;
+    uint cut = 0u;
+    for (uint walk = path; walk != 0u; walk &= walk - 1u, ++cut)
+      if (cut >= at8(row, lane) &&
+          (!waits || (maskBuf.v[uint(masks0 + uint(findLSB(walk)) * mask_words + start / 32u)] &
+                      (1u << (start % 32u))) != 0u))
+        break;
+    if (cut > depth || depth - cut >= at8(count, lane)) continue;
+    bool ended = false;
+    for (uint walk = path & ~1u; walk != 0u; walk &= walk - 1u) {
+      const uint before = uint(findLSB(walk));
+      const uint draft = inputsBuf.v[first + before];
+      ended = ended || (treeBuf.v[first + before].y >> 16u <= cut &&
+                        (draft == at8(close, lane) || draft == at8(also_ends, lane)));
+    }
+    if (!ended && tokensBuf.v[first + at] < vocabulary)
+      tokensBuf.v[first + at] = tokAt(lane, depth - cut);
+  }
+}
