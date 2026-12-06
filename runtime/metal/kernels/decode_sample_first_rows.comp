@@ -1,0 +1,17 @@
+// The first rows of each lane's verify tree (decode/sampling.metal):
+// lane_rows[lane] = {row, 1} and tree[row] = {ancestors 1, root, depth 0}.
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+// SplashLaneRows { u32 first; u32 rows } -> uvec2.
+layout(set = 0, binding = 0, std430) writeonly buffer LaneRows { uvec2 v[]; } laneRows;
+// SplashTreeRow { u32 ancestors; u16 parent; u16 depth } -> uvec2.
+layout(set = 0, binding = 1, std430) writeonly buffer Tree { uvec2 v[]; } treeBuf;
+layout(set = 0, binding = 2, std140) uniform Params {
+  uint row[8];
+};
+
+void main() {
+  const uint lane = gl_WorkGroupID.x;
+  laneRows.v[lane] = uvec2(row[lane], 1u);
+  treeBuf.v[row[lane]] = uvec2(1u, 0xffffu);
+}

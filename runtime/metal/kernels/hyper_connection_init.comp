@@ -1,0 +1,23 @@
+// The streams' start: every stream a copy of the token's embedding
+// (kernels/shared/hyper_connection.metal, ops::HyperConnection).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Embed { uint16_t v[]; } embedBuf;
+layout(set = 0, binding = 1, std430) writeonly buffer Streams { float v[]; } streamBuf;
+layout(set = 0, binding = 2, std140) uniform Params {
+  uint rows;
+  uint hidden;
+  uint streams;
+  uint rank;
+  uint inject;
+};
+
+void main() {
+  const uint row = gl_WorkGroupID.x, d = gl_WorkGroupID.y * 256u + gl_LocalInvocationID.x;
+  if (row >= rows || d >= hidden) return;
+  const float e = uintBitsToFloat(uint(embedBuf.v[uint(uint64_t(row) * hidden + d)]) << 16u);
+  const uint64_t base = uint64_t(row) * streams * hidden + d;
+  for (uint s = 0u; s < streams; ++s) streamBuf.v[uint(base + s * hidden)] = e;
+}

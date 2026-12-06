@@ -1,0 +1,35 @@
+// The block's input: the mean over the streams of the normalized streams
+// gated by sigmoid of the mix's up projection (kernels/shared/
+// hyper_connection.metal, ops::HyperConnection::addMix).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Norm { uint16_t v[]; } normBuf;
+layout(set = 0, binding = 1, std430) readonly buffer Gate { uint16_t v[]; } gateBuf;
+layout(set = 0, binding = 2, std430) writeonly buffer Mixed { uint16_t v[]; } mixedBuf;
+layout(set = 0, binding = 3, std140) uniform Params {
+  uint rows;
+  uint hidden;
+  uint streams;
+  uint rank;
+  uint inject;
+};
+
+float bf16f(uint16_t v) { return uintBitsToFloat(uint(v) << 16u); }
+uint16_t bf16u(float v) {
+  const uint b = floatBitsToUint(v);
+  return uint16_t((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+  const uint row = gl_WorkGroupID.x, d = gl_WorkGroupID.y * 256u + gl_LocalInvocationID.x;
+  if (row >= rows || d >= hidden) return;
+  const uint64_t base = uint64_t(row) * streams * hidden + d;
+  float sum = 0.0f;
+  for (uint s = 0u; s < streams; ++s) {
+    const uint at = uint(base + s * hidden);
+    sum += bf16f(normBuf.v[at]) * (1.0f / (1.0f + exp2(-1.44269504089f * bf16f(gateBuf.v[at]))));
+  }
+  mixedBuf.v[uint(uint64_t(row) * hidden + d)] = bf16u(sum / float(streams));
+}

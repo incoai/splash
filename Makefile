@@ -539,7 +539,10 @@ $(ENGINE_BUILD)/blockindexer.spv: $(INDEXER_PARTS)
 # local_size_x: lavapipe applies the module's last LocalSize to every entry.
 SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_embed_af4g32 gguf_embed_af8g64 gguf_embed_f32_af8g64 \
-	rope_build_tables rope_build_draft_range_tables rope_build_tree_tables
+	rope_build_tables rope_build_draft_range_tables rope_build_tree_tables \
+	decode_sample_first_rows \
+	hyper_connection_init hyper_connection_low hyper_connection_mix \
+	hyper_connection_combine hyper_connection_norm_loaded_2048
 gguf_embed_af4g32_SRC := gguf_embed
 gguf_embed_af4g32_DEFS := -DGGUF_BITS=4 -DGGUF_GROUP=32
 gguf_embed_af8g64_SRC := gguf_embed
