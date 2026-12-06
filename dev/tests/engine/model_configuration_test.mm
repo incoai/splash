@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1324,17 +1325,24 @@ void testLoopAdapter(const std::filesystem::path &fixtures) {
       R"({"version":1,"model":"community/qwen4","target_format":"mlx-affine","vision_format":"none"})",
       text(family / "mlx-config.json"), text(family / "draft" / "config.json")});
   const test::TemporaryDirectory adapter("splash-loop-adapter");
-  const auto withManifest = [&](std::string_view from, std::string_view to) {
+  const auto writeManifest = [&](std::string_view from = "", std::string_view to = "") {
     std::string manifest(kLoopManifest);
     if (!from.empty()) manifest.replace(manifest.find(from), from.size(), to);
     test::writeFile(adapter.path() / "loop_adapter_mlx.json", manifest);
     test::writeFile(adapter.path() / "loop_adapter_mlx.safetensors", "weights");
-    return model::withLoopAdapter(base, adapter.path());
+  };
+  const auto withManifest = [&](std::string_view from, std::string_view to,
+                                  std::optional<double> omega = std::nullopt,
+                                  std::optional<model::LoopCdRef> ref = std::nullopt) {
+    writeManifest(from, to);
+    return model::withLoopAdapter(base, adapter.path(), omega, ref);
   };
   const model::ModelDescriptor looped = withManifest("", "");
   const auto &layout = std::get<model::Qwen4ExpLayout>(looped.target);
   constexpr std::array<uint32_t, 5> lastPass{51, 55, 59, 63, 67};
   require(looped.valid() && layout.layers == 72 && layout.weightLayout() == model::kQwen4_35BLayout &&
+              !layout.loopCd() && !layout.loopCdSavesFirst() && layout.loopCdOmega == 0.0 &&
+              layout.loopCdRef == model::LoopCdRef::First &&
               looped.targetKvLayout == layout.kvLayout() && looped.targetKvLayout.attentionLayers == 18 &&
               looped.stateLayout.target.layers == 54 && looped.loopAdapter == adapter.path() &&
               std::ranges::equal(looped.draft.targetLayerIds(), lastPass) &&
@@ -1342,13 +1350,60 @@ void testLoopAdapter(const std::filesystem::path &fixtures) {
           "a loop adapter over Qwen4-35B-A3B made another descriptor");
   require(!base.loopAdapter && std::get<model::Qwen4ExpLayout>(base.target) == model::kQwen4_35BLayout,
           "a Qwen4-35B-A3B without an adapter is not its family's");
+
+  // LoopCD manifest values and CLI overrides, including zero-override and T=2 loopExit reuse.
+  const model::ModelDescriptor manifestCd = withManifest(R"("loop_cd_omega": 0.0)", R"("loop_cd_omega": 0.15)");
+  const auto &manifestCdLayout = std::get<model::Qwen4ExpLayout>(manifestCd.target);
+  require(manifestCd.valid() && manifestCdLayout.loopCd() && manifestCdLayout.loopCdSavesFirst() &&
+              static_cast<float>(manifestCdLayout.loopCdOmega) == 0.15F &&
+              manifestCdLayout.loopCdRef == model::LoopCdRef::First &&
+              manifestCd.sourceIdentity != looped.sourceIdentity,
+          "manifest LoopCD omega did not enable LoopCD or separate sourceIdentity");
+  const model::ModelDescriptor manifestPrev =
+      withManifest(R"("loop_cd_ref": "first")", R"("loop_cd_ref": "prev")", 0.15);
+  const auto &manifestPrevLayout = std::get<model::Qwen4ExpLayout>(manifestPrev.target);
+  require(manifestPrev.valid() && manifestPrevLayout.loopCd() && !manifestPrevLayout.loopCdSavesFirst() &&
+              manifestPrevLayout.loopCdRef == model::LoopCdRef::Prev &&
+              manifestPrev.sourceIdentity != manifestCd.sourceIdentity,
+          "manifest/override LoopCD prev ref did not drop loopCdRef scratch or separate sourceIdentity");
+  const model::ModelDescriptor cliCd = withManifest("", "", 0.15, model::LoopCdRef::First);
+  const model::ModelDescriptor cliOtherOmega = withManifest("", "", 0.25, model::LoopCdRef::First);
+  const model::ModelDescriptor cliPrev = withManifest("", "", 0.15, model::LoopCdRef::Prev);
+  const model::ModelDescriptor cliZero = withManifest("", "", 0.0);
+  const model::ModelDescriptor cliNegZero = withManifest("", "", -0.0);
+  const model::ModelDescriptor cliTiny = withManifest("", "", 1e-40);
+  require(cliCd.sourceIdentity != looped.sourceIdentity && cliOtherOmega.sourceIdentity != cliCd.sourceIdentity &&
+              cliPrev.sourceIdentity != cliCd.sourceIdentity && cliZero.sourceIdentity == looped.sourceIdentity &&
+              cliNegZero.sourceIdentity == looped.sourceIdentity &&
+              std::get<model::Qwen4ExpLayout>(cliTiny.target).loopCd() &&
+              cliTiny.sourceIdentity != looped.sourceIdentity,
+          "LoopCD CLI overrides failed to separate non-zero configs or keep zero parity");
+  const model::ModelDescriptor cliDisabledOverManifest =
+      withManifest(R"("loop_cd_omega": 0.0)", R"("loop_cd_omega": 0.15)", 0.0);
+  require(!std::get<model::Qwen4ExpLayout>(cliDisabledOverManifest.target).loopCd() &&
+              cliDisabledOverManifest.sourceIdentity != manifestCd.sourceIdentity,
+          "CLI omega=0 override did not disable manifest LoopCD or separate sourceIdentity");
+  const model::ModelDescriptor t2Cd =
+      withManifest(R"("num_passes": 3)", R"("num_passes": 2)", 0.15, model::LoopCdRef::First);
+  const auto &t2Layout = std::get<model::Qwen4ExpLayout>(t2Cd.target);
+  require(t2Cd.valid() && t2Layout.loopCd() && !t2Layout.loopCdSavesFirst(),
+          "T=2 LoopCD unnecessarily asked for loopCdRef instead of reusing loopExit");
+
   model::ModelDescriptor unlooped = looped;
   unlooped.loopAdapter.reset();
   require(!unlooped.valid(), "a looped target without its adapter was valid");
   for (const auto &[from, to, error] : std::initializer_list<std::array<std::string_view, 3>>{
            {"mlx_serve_looped_qwen4_exp_v1", "mlx_serve_looped_qwen4_exp_v2", "loop adapter format mismatch"},
            {R"("hidden_size": 2048)", R"("hidden_size": 2560)", "loop adapter hidden_size mismatch"},
-           {R"("loop_cd_omega": 0.0)", R"("loop_cd_omega": 0.15)", "loop adapter loop_cd_omega mismatch"},
+           {R"("loop_cd_omega": 0.0)", R"("loop_cd_omega": -0.1)", "loop adapter loop_cd_omega must be in [0, 4]"},
+           {R"("loop_cd_omega": 0.0)", R"("loop_cd_omega": 4.1)", "loop adapter loop_cd_omega must be in [0, 4]"},
+           {R"("loop_cd_omega": 0.0)", R"("loop_cd_omega": 1e-50)", "is too small for fp32 without becoming 0"},
+           {R"("loop_cd_ref": "first")", R"("loop_cd_ref": "middle")",
+            "loop adapter loop_cd_ref must be first or prev"},
+           {R"("loop_cd_ref": "first")", R"( "loop_cd_ref": "first", "loop_cd_rms_mode": "global")",
+            "loop adapter loop_cd_rms_mode mismatch"},
+           {R"("loop_cd_ref": "first")", R"( "loop_cd_ref": "first", "loop_cd_rms_match": false)",
+            "loop_cd_rms_match must be true"},
            {R"("core_exit")", R"("layer_tap")", "loop adapter mixer_source mismatch"},
            {R"("delta_rms_match": true)", R"("delta_rms_match": false)", "delta_rms_match must be true"},
            {R"("sushi_compat": false)", R"("sushi_compat": true)", "sushi_compat must be false"},
@@ -1358,6 +1413,11 @@ void testLoopAdapter(const std::filesystem::path &fixtures) {
            {"[15, 19, 23, 27]", "[15, 19, 23, 31]", "does not fit"}})
     rejects([&] { static_cast<void>(withManifest(from, to)); }, error,
             "a loop adapter manifest with " + std::string(to) + " was accepted");
+  for (const double badOmega : {-0.1, 4.1, std::numeric_limits<double>::infinity()})
+    rejects([&] { static_cast<void>(withManifest("", "", badOmega)); }, "loop_cd_omega must be in [0, 4]",
+            "an out-of-range CLI loop_cd_omega was accepted");
+  rejects([&] { static_cast<void>(withManifest("", "", 1e-50)); }, "is too small for fp32 without becoming 0",
+          "an fp32-underflowing CLI loop_cd_omega was accepted");
   rejects([&] { static_cast<void>(model::withLoopAdapter(looped, adapter.path())); }, "does not fit",
           "a loop adapter over a looped target was accepted");
   const model::ModelDescriptor dense = inspect(mlxModel(fixtures, "qwen3.8-27b"));

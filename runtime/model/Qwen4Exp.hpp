@@ -72,6 +72,10 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
   uint32_t loopEndLayer = 0;
   uint32_t loopPasses = 1;
   uint64_t loopMixerLayers = 0;
+  // LoopCD-Hidden after the final core pass: extrapolates the final exit
+  // streams against pass 0 (First) or pass loopPasses - 2 (Prev) when nonzero.
+  float loopCdOmega = 0.0F;
+  LoopCdRef loopCdRef = LoopCdRef::First;
 
   // Qwen3.8-Flash-Next's, its first family (kFamilies).
   constexpr Qwen4ExpLayout()
@@ -121,6 +125,13 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
   bool operator==(const Qwen4ExpLayout &) const = default;
 
   [[nodiscard]] constexpr bool looped() const noexcept { return loopPasses > 1; }
+  [[nodiscard]] constexpr bool loopCd() const noexcept { return looped() && loopCdOmega != 0.0F; }
+  // Pass 0 and pass T - 2 coincide when T == 2, and loopExit already holds
+  // pass T - 2's exit streams through the final pass; a carried copy of
+  // pass 0 is needed only for First when T >= 3.
+  [[nodiscard]] constexpr bool loopCdSavesFirst() const noexcept {
+    return loopCd() && loopPasses >= 3 && loopCdRef == LoopCdRef::First;
+  }
   [[nodiscard]] constexpr uint32_t weightLayers() const noexcept {
     return layers - (loopPasses - 1) * (loopEndLayer - loopFirstLayer);
   }
@@ -140,13 +151,16 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
            (end - first) % fullAttentionPeriod == 0 && (!pleNgram || pleLayer < first) && (mixers & ~inside) == 0;
   }
   [[nodiscard]] constexpr Qwen4ExpLayout withLoop(uint32_t first, uint32_t end, uint32_t passes,
-                                                  uint64_t mixers) const noexcept {
+                                                  uint64_t mixers, float cdOmega = 0.0F,
+                                                  LoopCdRef cdRef = LoopCdRef::First) const noexcept {
     Qwen4ExpLayout looped = *this;
     looped.layers = layers + (passes - 1) * (end - first);
     looped.loopFirstLayer = first;
     looped.loopEndLayer = end;
     looped.loopPasses = passes;
     looped.loopMixerLayers = mixers;
+    looped.loopCdOmega = cdOmega == 0.0F ? 0.0F : cdOmega;
+    looped.loopCdRef = cdRef;
     return looped;
   }
   // The layout its weights load as: its own without the loop.
@@ -156,6 +170,8 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
     base.loopFirstLayer = base.loopEndLayer = 0;
     base.loopPasses = 1;
     base.loopMixerLayers = 0;
+    base.loopCdOmega = 0.0F;
+    base.loopCdRef = LoopCdRef::First;
     return base;
   }
 };
@@ -240,7 +256,11 @@ static_assert([] {
       return false;
   return looped.layers == 72 && looped.weightLayout() == kQwen4_35BLayout && loop.weightLayer(28) == 12 &&
          loop.pass(59) == 2 && loop.weightLayer(60) == 28 && loop.lastApplication(19) == 51 &&
-         loop.lastApplication(35) == 67 && looped.attentionLayerCount() == 18 && !looped.loopFits(12, 28, 3, mixers);
+         loop.lastApplication(35) == 67 && looped.attentionLayerCount() == 18 && !looped.loopFits(12, 28, 3, mixers) &&
+         !looped.loopCd() && !looped.loopCdSavesFirst() &&
+         kQwen4_35BLayout.withLoop(12, 28, 3, mixers, 0.15F, LoopCdRef::First).loopCdSavesFirst() &&
+         !kQwen4_35BLayout.withLoop(12, 28, 3, mixers, 0.15F, LoopCdRef::Prev).loopCdSavesFirst() &&
+         !kQwen4_35BLayout.withLoop(12, 28, 2, mixers, 0.25F, LoopCdRef::First).loopCdSavesFirst();
 }());
 
 // The longest n-gram the PLE hash mixes (metal/abi/NgramEmbedding.h).

@@ -606,6 +606,83 @@ void loopAdapterTest(MetalBackend &backend, uint32_t hidden) {
   check(okIdentity, "loop adapter: identity gates give the anchor and the streams bit for bit" + at);
 }
 
+// 4-stream FP32 LoopCD-Hidden (loop_adapter_cd_<hidden>) against an fp64
+// reference with per-stream RMS matching (eps = 1e-6), zero-omega
+// no-dispatch, f == r fixed point bit-for-bit, and exact zero-cancellation
+// finite zeros.
+void loopCdTest(MetalBackend &backend, uint32_t hidden, bool checkParity = true) {
+  std::mt19937 rng(41);
+  const uint32_t streams = kStreams, width = hidden * streams;
+  const ops::HyperShape shape{hidden, streams, kRank};
+  const auto rms = [&](const std::vector<double> &v, uint32_t row, uint32_t s) {
+    double sum = 0;
+    for (uint32_t c = 0; c < hidden; ++c) {
+      const double value = v[uint64_t{row} * width + s * hidden + c];
+      sum += value * value;
+    }
+    return std::sqrt(sum / hidden + 1e-6);
+  };
+  bool okParity = true, okZeroOmega = true, okFixedPoint = true, okCancel = true;
+  for (const uint32_t rows : {1u, 7u, 33u}) {
+    std::vector<float> initial = randoms(rng, rows * width, 1.5f), ref = randoms(rng, rows * width, 1.5f);
+    for (uint32_t c = 0; c < width; ++c) initial[c] *= 1e-4f, ref[c] *= 1e-4f;
+    const size_t count = size_t{rows} * width;
+
+    // omega == 0.0F emits no Metal dispatch and leaves streams untouched.
+    const MetalBuffer zeroStreams = upload(backend, initial), zeroRef = upload(backend, ref);
+    CommandGraph zeroGraph;
+    ops::HyperConnection::addLoopCd(zeroGraph, zeroStreams, zeroRef, shape, rows, 0.0f);
+    okZeroOmega &= zeroGraph.empty() && download<float>(zeroStreams, count) == initial;
+
+    // Fixed point f == ref preserves f bit-for-bit.
+    const MetalBuffer fixedStreams = upload(backend, initial), fixedRef = upload(backend, initial);
+    CommandGraph fixedGraph;
+    ops::HyperConnection::addLoopCd(fixedGraph, fixedStreams, fixedRef, shape, rows, 0.75f);
+    run(backend, fixedGraph);
+    okFixedPoint &= download<float>(fixedStreams, count) == initial;
+
+    // Exact cancellation: omega = 1.0F and ref = 2 * initial -> cd == 0 everywhere, finite 0.0F.
+    std::vector<float> twice(count);
+    for (size_t i = 0; i < count; ++i) twice[i] = 2.0f * initial[i];
+    const MetalBuffer cancelStreams = upload(backend, initial), cancelRef = upload(backend, twice);
+    CommandGraph cancelGraph;
+    ops::HyperConnection::addLoopCd(cancelGraph, cancelStreams, cancelRef, shape, rows, 1.0f);
+    run(backend, cancelGraph);
+    for (float v : download<float>(cancelStreams, count)) okCancel &= std::isfinite(v) && v == 0.0f;
+
+    if (!checkParity) continue;
+    for (const float omega : {0.15f, 1.0f, 3.5f}) {
+      const std::vector<double> f(initial.begin(), initial.end()), r(ref.begin(), ref.end());
+      std::vector<double> cd(f.size()), want(f.size());
+      for (uint32_t row = 0; row < rows; ++row) {
+        for (uint32_t s = 0; s < streams; ++s) {
+          for (uint32_t c = 0; c < hidden; ++c) {
+            const uint64_t i = uint64_t{row} * width + s * hidden + c;
+            cd[i] = f[i] + double(omega) * (f[i] - r[i]);
+          }
+          const double scale = rms(f, row, s) / rms(cd, row, s);
+          for (uint32_t c = 0; c < hidden; ++c) {
+            const uint64_t i = uint64_t{row} * width + s * hidden + c;
+            want[i] = cd[i] * scale;
+          }
+        }
+      }
+      const MetalBuffer gpuStreams = upload(backend, initial), gpuRef = upload(backend, ref);
+      CommandGraph graph;
+      ops::HyperConnection::addLoopCd(graph, gpuStreams, gpuRef, shape, rows, omega);
+      run(backend, graph);
+      const auto got = download<float>(gpuStreams, count);
+      for (size_t i = 0; i < count; ++i)
+        if (!(std::fabs(got[i] - want[i]) <= 2e-5 * (1.0 + std::fabs(want[i])))) okParity = false;
+    }
+  }
+  const std::string at = " at hidden " + std::to_string(hidden);
+  check(okZeroOmega, "loop CD: omega == 0 emits no dispatch and leaves streams untouched" + at);
+  check(okFixedPoint, "loop CD: fixed point streams == reference preserves values bit for bit" + at);
+  check(okCancel, "loop CD: exact cancellation yields finite zeros" + at);
+  if (checkParity) check(okParity, "loop CD: per-stream RMS matching matches fp64 reference" + at);
+}
+
 void pleTest(MetalBackend &backend) {
   std::mt19937 rng(11);
   const uint32_t rows = 7, hidden = 256, streams = 4, taps = 4, dilation = 3, width = hidden * streams;
@@ -2436,6 +2513,12 @@ void hyperExtentsTest(MetalBackend &backend) {
                                  ops::HyperConnection::addStreamMean(graph, b[0], b[1], {2, 3 * hidden, hidden},
                                                                      shape, rows);
                                });
+  splash::test::requireExtents(backend,
+                               Extents{{0, streamBytes, 4, "loop CD streams"},
+                                       {1, streamBytes, 4, "loop CD reference"}},
+                               [&](CommandGraph &graph, const Buffers &b) {
+                                 ops::HyperConnection::addLoopCd(graph, b[0], b[1], shape, rows, 0.15f);
+                               });
   CommandGraph refused;
   splash::test::rejects(
       [&] {
@@ -2444,7 +2527,14 @@ void hyperExtentsTest(MetalBackend &backend) {
                                       scratch(backend, normalizedBytes), scratch(backend, weightBytes), shape, rows);
       },
       "the hyper-connection norm is not F32", "a hyper-connection norm of bf16 weights was encoded");
-  check(refused.empty(), "hyper-connection buffers at their extents, and bf16 norm weights refused");
+  const MetalBuffer cdBuf = scratch(backend, streamBytes);
+  for (const float badOmega : {-0.1f, 4.1f, std::numeric_limits<float>::infinity(),
+                               std::numeric_limits<float>::quiet_NaN()})
+    splash::test::rejects([&] { ops::HyperConnection::addLoopCd(refused, cdBuf, cdBuf, shape, rows, badOmega); },
+                          "loop CD omega must be finite in [0, 4]", "an out-of-range LoopCD omega was encoded");
+  splash::test::rejects([&] { ops::HyperConnection::addLoopCd(refused, cdBuf, cdBuf, shape, 0, 0.15f); },
+                        "invalid loop CD rows", "zero rows LoopCD was encoded");
+  check(refused.empty(), "hyper-connection buffers at their extents, bf16 norm weights and bad LoopCD params refused");
 }
 
 // Each buffer the PLE kernels reach, over seven rows of four streams of 256
@@ -2575,6 +2665,7 @@ int main(int argc, const char *argv[]) {
         for (const uint32_t hidden : kNormWidths) {
           hyperNormKernelsTest(backend, true, hidden);
           hyperCombineNormTest(backend, true, hidden);
+          loopCdTest(backend, hidden, false);
         }
         hyperLowTest(backend, true);
       } else {
@@ -2585,6 +2676,7 @@ int main(int argc, const char *argv[]) {
           hyperNormKernelsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
           hyperCombineNormTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
           loopAdapterTest(backend, hidden);
+          loopCdTest(backend, hidden);
         }
         hyperLowTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
         pleTest(backend);

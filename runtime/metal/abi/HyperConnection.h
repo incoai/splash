@@ -66,3 +66,14 @@ struct HyperStreamMeanParams {
 
 static_assert(sizeof(HyperStreamMeanParams) == 24,
               "hyper-connection stream mean parameters are 24 bytes on both sides");
+
+// 4-stream FP32 LoopCD-Hidden (loop_adapter_cd_<hidden>,
+// kernels/shared/loop_adapter.metal): scales streams + omega * (streams - reference)
+// per stream to preserve each stream's RMS norm.
+struct HyperLoopCdParams {
+  uint32_t rows;
+  float omega;
+};
+
+static_assert(sizeof(HyperLoopCdParams) == 8,
+              "hyper-connection loop CD parameters are 8 bytes on both sides");

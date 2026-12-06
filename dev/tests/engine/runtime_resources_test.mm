@@ -1,4 +1,6 @@
 #include "ClaimScope.hpp"
+#include "GgufFixtures.hpp"
+#include "Inkling2Fixtures.hpp"
 #include "ProtocolPeer.hpp"
 #include "SyntheticModels.hpp"
 #include "TestChecks.hpp"
@@ -10,8 +12,12 @@
 #include "engine/RuntimeResources.hpp"
 #include "engine/Engine.hpp"
 #include "engine/MemoryPlan.hpp"
+#include "model/ModelDescriptor.hpp"
+#include "model/ModelFactory.hpp"
 #include "model/ModelSizing.hpp"
 #include "model/Qwen4Exp.hpp"
+#include "model/Qwen4ExpTarget.hpp"
+#include "model/Qwen4Loop.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/SparseRowStore.hpp"
@@ -27,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -35,6 +42,7 @@
 #include <iostream>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -2501,6 +2509,368 @@ void testEngineFollowsTheGovernor(const char *metallibPath) {
           "a request in service did not pass the host's margin once nothing in place met its need");
 }
 
+// Synthetic 12-layer Qwen4Exp GGUF at Qwen4-35B-A3B kernel widths (H=2048) and
+// parameterizable-rank loop adapter helpers shared by loop regression tests.
+struct SyntheticLoopFixture final {
+  test::TemporaryDirectory root{"splash-loop-fixture"};
+  model::Qwen4ExpLayout layout = model::kQwen4_35BLayout;
+  model::DFlashDraftLayout draft;
+  model::ModelDescriptor baseDesc;
+
+  SyntheticLoopFixture() {
+    layout.layers = 12;
+    layout.fullAttentionPeriod = 4;
+    layout.pleLayer = 1;
+    layout.vocabularySize = 256;
+    layout.maskToken = 252;
+    layout.stopTokens = {250, 251};
+    layout.draftVocabulary = {};
+    layout.pleEosToken = 250;
+    layout.pleImageToken = 253;
+    layout.experts = 8;
+    layout.expertsPerToken = 2;
+    layout.expertIntermediateSize = 256;
+    constexpr std::array<uint32_t, 4> draftCaptures{2, 5, 7, 10};
+    draft = model::draftLayout(layout.hiddenSize, layout.vocabularySize, 1, 512, 10'000'000.0F, draftCaptures,
+                               {.query = 16, .kv = 2, .causal = true});
+
+    constexpr uint64_t kPleRows = 96;
+    gguf_fixtures::TensorTypes types = gguf_fixtures::qwen4ExpTypes();
+    for (const char *name : {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_attn_up.weight", "hc_ffn_down.weight",
+                             "hc_ffn_inject.weight", "hc_ffn_up.weight", "output_hc_down.weight", "output_hc_up.weight",
+                             "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight",
+                             "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
+      types[name] = gguf_fixtures::kQ8_0;
+    std::vector<gguf_fixtures::Tensor> tensors = gguf_fixtures::targetTensors(layout, types, kPleRows);
+    gguf_fixtures::randomize(tensors, 4035);
+    std::mt19937 scaleRng(7711);
+    for (gguf_fixtures::Tensor &tensor : tensors) {
+      if (tensor.type == gguf_fixtures::kQ8_0 && !tensor.dims.empty()) {
+        gguf_fixtures::scaleBlocks(tensor, tensor.dims[0], scaleRng);
+      } else if (tensor.type == model::ggml::kF32) {
+        const uint64_t count = tensor.data.size() / sizeof(float);
+        if (tensor.name.ends_with("norm.weight"))
+          for (uint64_t i = 0; i < count; ++i) gguf_fixtures::storeFloat(tensor.data, i, 1.0F);
+        else if (tensor.name.ends_with("ssm_a"))
+          for (uint64_t i = 0; i < count; ++i) gguf_fixtures::storeFloat(tensor.data, i, -1.5F);
+        else if (tensor.name.ends_with("ssm_dt.bias"))
+          for (uint64_t i = 0; i < count; ++i) gguf_fixtures::storeFloat(tensor.data, i, -0.5F);
+        else if (tensor.name.ends_with("_conv1d.weight"))
+          for (uint64_t i = 0; i < count; ++i) gguf_fixtures::storeFloat(tensor.data, i, 0.0625F);
+        else if (tensor.name.ends_with("ffn_gate_inp.weight"))
+          for (uint64_t i = 0; i < count; ++i)
+            gguf_fixtures::storeFloat(
+                tensor.data, i, gguf_fixtures::loadFloat(tensor.data, i) * 0.05F / std::sqrt(float(tensor.dims[0])));
+        else if (tensor.name.ends_with(".q_proj.weight") || tensor.name.ends_with(".k_proj.weight") ||
+                 tensor.name.ends_with("_inject.weight"))
+          for (uint64_t i = 0; i < count; ++i)
+            gguf_fixtures::storeFloat(
+                tensor.data, i, gguf_fixtures::loadFloat(tensor.data, i) * 0.1F / std::sqrt(float(tensor.dims[0])));
+      }
+    }
+    std::vector<test::gguf::Key> keys = gguf_fixtures::metadata(layout);
+    const std::string ple = std::string(model::Qwen4ExpLayout::ggufArchitecture) + ".ple.";
+    const uint32_t heads = layout.pleHeads(), headRows = static_cast<uint32_t>(kPleRows / heads);
+    std::vector<int32_t> offsets, headCounts(heads, static_cast<int32_t>(headRows));
+    for (uint32_t h = 0; h < heads; ++h) offsets.push_back(static_cast<int32_t>(h * headRows));
+    keys.push_back(test::gguf::int32ArrayKey(ple + "layer_multipliers", {1, 31, 961}));
+    keys.push_back(test::gguf::int32ArrayKey(ple + "head_offsets", offsets));
+    keys.push_back(test::gguf::int32ArrayKey(ple + "head_vocab_sizes", headCounts));
+    keys.push_back(test::gguf::uint32Key(ple + "eos_token_id", layout.pleEosToken));
+    std::filesystem::create_directories(modelDir() / "target");
+    test::writeFile(modelDir() / "target" / "qwen4-loop-cd.gguf", test::gguf::file(keys, tensors));
+    test::writeSyntheticShard(modelDir() / "draft" / "model.safetensors", test::draftTensors(draft));
+    baseDesc = model::makeModelDescriptor(
+        "qwen4-loop-cd-test", layout, draft, ops::visionLayout(layout.visionTower, layout.hiddenSize),
+        model::TargetSource::Gguf, model::VisionSource::None);
+    baseDesc.sourceIdentity = "synthetic-12l";
+  }
+
+  [[nodiscard]] std::filesystem::path modelDir() const { return root.path() / "model"; }
+
+  [[nodiscard]] std::filesystem::path writeAdapter(const std::string &name, uint32_t passes, uint64_t rank = 16) const {
+    const std::filesystem::path dir = root.path() / name;
+    std::filesystem::create_directories(dir);
+    const std::string manifest =
+        R"({"format": "mlx_serve_looped_qwen4_exp_v1", "num_passes": )" + std::to_string(passes) +
+        R"(, "core_start": 4, "core_end": 8, "hc_count": 4, "hidden_size": 2048, "mixer_layers": [7],)"
+        R"( "mixer_source": "core_exit", "s_hat_mode": "rms_match", "delta_rms_match": true,)"
+        R"( "sushi_compat": false, "strip_zero_loras": true, "max_trained_passes": 3, "coda_lora_layers": 0,)"
+        R"( "gate_lora_rank": )" +
+        std::to_string(rank) +
+        R"(, "loop_cd_omega": 0.0, "loop_cd_ref": "first",)"
+        R"( "has_dflash_bridges": false, "dtype": "bfloat16", "tensor_count": )" +
+        std::to_string(7 + 6 * (passes - 1)) + "}";
+    test::writeFile(dir / model::kLoopAdapterManifest, manifest);
+    const uint64_t streams = layout.hyperConnections, hidden = layout.hiddenSize, width = layout.streamWidth();
+    const auto constantF32 = [&](float value) {
+      std::vector<uint8_t> data(width * 4);
+      for (uint64_t i = 0; i < width; ++i) std::memcpy(data.data() + 4 * i, &value, 4);
+      return data;
+    };
+    std::mt19937 adapterRng(991 + passes);
+    const auto randomBf16 = [&](uint64_t rows, uint64_t cols) {
+      std::vector<uint8_t> data(rows * cols * 2);
+      for (uint64_t i = 0; i < rows * cols; ++i) {
+        const float v = (float(int(adapterRng() % 17) - 8)) * 0.015625F;
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, 4);
+        const uint16_t bf = static_cast<uint16_t>(bits >> 16);
+        std::memcpy(data.data() + 2 * i, &bf, 2);
+      }
+      return data;
+    };
+    std::vector<test::SyntheticTensor> adapterTensors{
+        {"workspace_entry.norm_s.weight", "F32", {streams, hidden}},
+        {"workspace_entry.norm_a.weight", "F32", {streams, hidden}},
+        {"workspace_entry.entry_a_t", "BF16", {2 * width, rank}, randomBf16(2 * width, rank)},
+        {"workspace_entry.entry_b_t", "BF16", {rank, width}, randomBf16(rank, width)},
+        {"mixer.7.norm.weight", "F32", {streams, hidden}},
+        {"mixer.7.mix_a_t", "BF16", {width, rank}, randomBf16(width, rank)},
+        {"mixer.7.mix_b_t", "BF16", {rank, width}, randomBf16(rank, width)}};
+    for (uint32_t pass = 1; pass < passes; ++pass) {
+      const std::string prefix = "pass." + std::to_string(pass) + ".";
+      adapterTensors.push_back({prefix + "workspace_entry.gs_tanh", "F32", {streams, hidden}, constantF32(0.15F * pass)});
+      adapterTensors.push_back({prefix + "workspace_entry.gm_tanh", "F32", {streams, hidden}, constantF32(0.05F * pass)});
+      adapterTensors.push_back({prefix + "mixer.7.one_plus_dkappa_tanh", "F32", {streams, hidden}, constantF32(1.05F)});
+      adapterTensors.push_back({prefix + "mixer.7.gamma_tanh", "F32", {streams, hidden}, constantF32(0.08F * pass)});
+    }
+    test::writeSyntheticShard(dir / model::kLoopAdapterWeights, adapterTensors);
+    return dir;
+  }
+
+  static std::vector<uint32_t> runPrompt(metal::MetalBackend &backend, MemoryGovernor &gov, const model::LoadedModel &m,
+                                         const ops::ExecutionPlans &operators, std::span<const uint32_t> prompt,
+                                         uint32_t splitAt, uint32_t decodeSteps) {
+    const kv::Layout kvLayout = m.targetKvLayout(kv::Format::BFloat16);
+    const uint32_t extent = kvLayout.maximumExtentPages();
+    const uint32_t lanePages = 4;
+    const uint32_t pageCount = ((lanePages) + extent - 1) / extent * extent;
+    kv::PageStorage pages(backend, gov.allocationAdmission(), kvLayout, pageCount, extent);
+    for (uint32_t e = 0; e < pageCount / extent; ++e)
+      require(static_cast<bool>(pages.allocateExtent(e)), "could not allocate KV extent");
+    model::QwenStateStorage states(backend, gov.allocationAdmission(), m.stateLayout(ops::GdnStateFormat::Float32),
+                                   nullptr);
+    std::vector<uint32_t> pageTable(lanePages);
+    std::iota(pageTable.begin(), pageTable.end(), 0u);
+    model::RuntimeContext context{backend, m, pages, states, operators, nullptr, nullptr, nullptr,
+                                  model::VerifyRows::All, {}, {}, {}, 1};
+    model::Runtime runtime(context);
+    EngineRequest req;
+    req.id = 1;
+    req.prompt.assign(prompt.begin(), prompt.end());
+    req.maxNewTokens = decodeSteps + 2;
+    req.sampling.temperature = 0.0F;
+    runtime.beginColdRequest(req.modelView(), 0);
+    std::vector<ModelStepResult> prefilled;
+    const std::array<uint32_t, 2> cuts{0u, splitAt};
+    const uint32_t count = splitAt ? 2u : 1u;
+    for (uint32_t idx = 0; idx < count; ++idx) {
+      const uint32_t begin = cuts[idx];
+      const uint32_t end = (idx + 1 < count) ? cuts[idx + 1] : static_cast<uint32_t>(prompt.size());
+      const uint32_t rows = end - begin;
+      BatchPlan plan{.kind = WorkKind::Prefill, .items = {{req.id, rows, begin}}, .decodeStage = DecodeStage::Regular};
+      ModelBatchItem item{req.id, begin, rows, pageTable, 1};
+      item.inputTokens = prompt.subspan(begin, rows);
+      prefilled = runtime.prefill(plan, std::span(&item, 1));
+      require(prefilled.size() == 1 && prefilled[0].failure.empty(),
+              "loop prefill failed: " + (prefilled.empty() ? "" : prefilled[0].failure));
+    }
+    require(prefilled[0].firstToken.has_value(), "loop prefill produced no token");
+    std::vector<uint32_t> tokens{*prefilled[0].firstToken};
+    uint64_t pos = prompt.size();
+    for (uint32_t step = 0; step < decodeSteps; ++step) {
+      BatchPlan dp{.kind = WorkKind::Decode, .items = {{req.id, 0}}, .decodeStage = DecodeStage::Regular};
+      ModelBatchItem di{req.id, pos, 0, pageTable, 1};
+      const auto dec = runtime.decode(dp, std::span(&di, 1));
+      require(dec.size() == 1 && dec[0].failure.empty(), "loop decode failed: " + (dec.empty() ? "" : dec[0].failure));
+      for (uint32_t tok : dec[0].outputTokens) tokens.push_back(tok);
+      pos += dec[0].outputTokens.size();
+    }
+    runtime.end(req.id);
+    return tokens;
+  }
+};
+
+// Loop adapters whose projection rank is divisible by 8 but not 32 (e.g. rank
+// 16) must fall back from NeuralAccelerator to Simdgroup in
+// Qwen4ExpTarget::addLoopProjection for prefill prompts >= 16 rows on Apple10/11.
+void testLoopRankNotDivisibleBy32Prefill(const char *metallibPath) {
+  const SyntheticLoopFixture fixture;
+  const std::filesystem::path dirT3 = fixture.writeAdapter("adapter-t3-rank16", 3, 16);
+  metal::MetalBackend backend(metallibPath);
+  const ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+  const model::ModelDescriptor desc = model::withLoopAdapter(fixture.baseDesc, dirT3);
+  const model::LoadedModel loaded = model::loadModel(backend, fixture.modelDir(), desc);
+  MemoryGovernor gov(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                     []() -> std::optional<HostMemory> { return HostMemory{64 * kGiB, 64 * kGiB}; }, 0);
+  const splash::test::ClaimScope claim(gov, ClaimClass::Floor);
+  std::vector<uint32_t> prompt(40);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<uint32_t>((i * 29 + 7) % 240);
+  const auto whole = SyntheticLoopFixture::runPrompt(backend, gov, loaded, operators, prompt, 0, 2);
+  const auto split = SyntheticLoopFixture::runPrompt(backend, gov, loaded, operators, prompt, 16, 2);
+  require(whole.size() >= 3 && whole == split, "40-token rank-16 loop prefill failed or split prefill diverged");
+}
+
+// LoopCD-Hidden across model loading, namespace/step-costs isolation, scratch
+// accounting (loopCdSavesFirst only for T>=3 + First), multi-pass prefill,
+// decode with defersCombine, and cold-vs-warm prefix-cache restore at token 32
+// on a synthetic 12-layer Qwen4Exp GGUF at Qwen4-35B-A3B kernel dimensions.
+void testLoopCdCachesCostsAndEndToEnd(const char *metallibPath) {
+  const SyntheticLoopFixture fixture;
+  const std::filesystem::path dirT3 = fixture.writeAdapter("adapter-t3", 3, 16);
+  const std::filesystem::path dirT2 = fixture.writeAdapter("adapter-t2", 2, 16);
+  metal::MetalBackend backend(metallibPath);
+  const ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+
+  const model::ModelDescriptor descZero = model::withLoopAdapter(fixture.baseDesc, dirT3, 0.0);
+  const model::ModelDescriptor descNegZero = model::withLoopAdapter(fixture.baseDesc, dirT3, -0.0);
+  const model::ModelDescriptor descFirst = model::withLoopAdapter(fixture.baseDesc, dirT3, 0.25, model::LoopCdRef::First);
+  const model::ModelDescriptor descPrev = model::withLoopAdapter(fixture.baseDesc, dirT3, 0.25, model::LoopCdRef::Prev);
+  const model::ModelDescriptor descOther = model::withLoopAdapter(fixture.baseDesc, dirT3, 0.5, model::LoopCdRef::First);
+  const model::ModelDescriptor descT2Zero = model::withLoopAdapter(fixture.baseDesc, dirT2, 0.0);
+  const model::ModelDescriptor descT2First = model::withLoopAdapter(fixture.baseDesc, dirT2, 0.25, model::LoopCdRef::First);
+
+  const model::LoadedModel mZero = model::loadModel(backend, fixture.modelDir(), descZero);
+  const model::LoadedModel mNegZero = model::loadModel(backend, fixture.modelDir(), descNegZero);
+  const model::LoadedModel mFirst = model::loadModel(backend, fixture.modelDir(), descFirst);
+  const model::LoadedModel mPrev = model::loadModel(backend, fixture.modelDir(), descPrev);
+  const model::LoadedModel mOther = model::loadModel(backend, fixture.modelDir(), descOther);
+  const model::LoadedModel mT2Zero = model::loadModel(backend, fixture.modelDir(), descT2Zero);
+  const model::LoadedModel mT2First = model::loadModel(backend, fixture.modelDir(), descT2First);
+
+  const auto scratchOf = [&](const model::LoadedModel &m) {
+    return model::qwenTargetScratchBytes(
+        std::get<model::Qwen4ExpLayout>(m.descriptor.target),
+        model::RuntimeGeometry::from(m, kv::Format::BFloat16, ops::GdnStateFormat::Float32).target, 1, 0);
+  };
+  const model::QwenTargetScratchBytes sZero = scratchOf(mZero), sFirst = scratchOf(mFirst),
+                                      sPrev = scratchOf(mPrev), sT2Zero = scratchOf(mT2Zero),
+                                      sT2 = scratchOf(mT2First);
+  require(sZero.prefill == sPrev.prefill && sZero.decode == sPrev.decode &&
+              sT2Zero.prefill == sT2.prefill && sT2Zero.decode == sT2.decode &&
+              sFirst.prefill > sZero.prefill && sFirst.decode > sZero.decode,
+          "LoopCD scratch accounting did not allocate loopCdRef solely for T >= 3 with First");
+
+  MemoryGovernor gov(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                     []() -> std::optional<HostMemory> { return HostMemory{64 * kGiB, 64 * kGiB}; }, 0);
+  const splash::test::ClaimScope claim(gov, ClaimClass::Floor);
+  const auto keyAndNs = [&](const model::LoadedModel &m) {
+    const kv::Layout kvLayout = m.targetKvLayout(kv::Format::BFloat16);
+    kv::PageStorage kvPages(backend, gov.allocationAdmission(), kvLayout, kvLayout.maximumExtentPages(),
+                            kvLayout.maximumExtentPages());
+    model::QwenStateStorage states(backend, gov.allocationAdmission(), m.stateLayout(ops::GdnStateFormat::Float32),
+                                   nullptr);
+    const std::string key = model::stepCostsKey(m, kvPages, states, operators, backend, "test-build");
+    const std::string ns = persistentCacheNamespace(
+        makeRuntimeCacheIdentity(m.manifestFingerprintSha256, std::string(64, 'b'), "test-build", kvLayout, {}),
+        m.descriptor.stateLayout);
+    return std::pair{key, ns};
+  };
+  const auto [keyZero, nsZero] = keyAndNs(mZero);
+  const auto [keyNegZero, nsNegZero] = keyAndNs(mNegZero);
+  const auto [keyFirst, nsFirst] = keyAndNs(mFirst);
+  const auto [keyPrev, nsPrev] = keyAndNs(mPrev);
+  const auto [keyOther, nsOther] = keyAndNs(mOther);
+  require(keyZero == keyNegZero && nsZero == nsNegZero && keyZero != keyFirst && keyFirst != keyPrev &&
+              keyZero != keyPrev && keyFirst != keyOther && nsZero != nsFirst && nsFirst != nsPrev &&
+              nsZero != nsPrev && nsFirst != nsOther,
+          "LoopCD did not separate persistentCacheNamespace and stepCostsKey across non-zero settings");
+
+  std::vector<uint32_t> prompt(40);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<uint32_t>((i * 29 + 7) % 240);
+  for (const model::LoadedModel *m : {&mZero, &mFirst, &mPrev, &mT2First}) {
+    const auto whole = SyntheticLoopFixture::runPrompt(backend, gov, *m, operators, prompt, 0, 2);
+    const auto split = SyntheticLoopFixture::runPrompt(backend, gov, *m, operators, prompt, 16, 2);
+    require(whole == split, "LoopCD split prefill + decode diverged from single-command prefill");
+  }
+
+  // Cold vs warm prefix-cache determinism at page boundary 32 for T=3 First and Prev.
+  for (const model::LoadedModel *m : {&mFirst, &mPrev}) {
+    const kv::Layout kvLayout = m->targetKvLayout(kv::Format::BFloat16);
+    const uint32_t extent = kvLayout.maximumExtentPages();
+    const uint32_t pageCount = ((4u) + extent - 1) / extent * extent;
+    const auto makePages = [&] {
+      auto p = std::make_unique<kv::PageStorage>(backend, gov.allocationAdmission(), kvLayout, pageCount, extent);
+      for (uint32_t e = 0; e < pageCount / extent; ++e)
+        require(static_cast<bool>(p->allocateExtent(e)), "could not allocate KV extent for cache restore test");
+      return p;
+    };
+    auto coldPages = makePages(), warmPages = makePages();
+    model::QwenStateStorage coldStates(backend, gov.allocationAdmission(),
+                                       m->stateLayout(ops::GdnStateFormat::Float32), nullptr);
+    model::QwenStateStorage warmStates(backend, gov.allocationAdmission(),
+                                       m->stateLayout(ops::GdnStateFormat::Float32), nullptr);
+    std::vector<uint32_t> pageTable{0, 1, 2, 3};
+    model::RuntimeContext coldCtx{backend, *m, *coldPages, coldStates, operators, nullptr, nullptr, nullptr,
+                                  model::VerifyRows::All, {}, {}, {}, 1};
+    model::Runtime coldRuntime(coldCtx);
+    EngineRequest coldReq;
+    coldReq.id = 10;
+    coldReq.prompt = prompt;
+    coldReq.maxNewTokens = 5;
+    coldReq.sampling.temperature = 0.0F;
+    coldRuntime.beginColdRequest(coldReq.modelView(), 0);
+    const std::array<uint32_t, 1> boundary{32};
+    coldRuntime.setDraftContextPlan(coldReq.id, planDraftContext(0, 40, boundary));
+    metal::AllocationFailure refusal;
+    std::shared_ptr<StateReservation> res = coldRuntime.reserveState(coldReq.id, 32, refusal);
+    require(res != nullptr, "cold prefix reservation refused under LoopCD");
+    std::vector<StateCapture> captures{{32, std::move(res)}};
+    BatchPlan p1Plan{.kind = WorkKind::Prefill, .items = {{coldReq.id, 32, 0}}, .decodeStage = DecodeStage::Regular};
+    ModelBatchItem p1Item{coldReq.id, 0, 32, pageTable, 1};
+    p1Item.inputTokens = std::span(prompt).first(32);
+    p1Item.stateCaptures = captures;
+    const auto p1Res = coldRuntime.prefill(p1Plan, std::span(&p1Item, 1));
+    require(p1Res.size() == 1 && p1Res[0].failure.empty() && p1Res[0].capturedStates.size() == 1 &&
+                p1Res[0].capturedStates[0] != nullptr,
+            "cold prefix seal at token 32 failed under LoopCD");
+    std::shared_ptr<const CompositeState> cached = p1Res[0].capturedStates[0];
+    const auto coldSpans = coldPages->spans(0), warmSpans = warmPages->spans(0);
+    require(coldSpans.size() == warmSpans.size(), "KV page span count mismatch");
+    for (size_t s = 0; s < coldSpans.size(); ++s) {
+      require(coldSpans[s].size() == warmSpans[s].size(), "KV page span size mismatch");
+      std::memcpy(warmSpans[s].data(), coldSpans[s].data(), coldSpans[s].size());
+    }
+    const auto finish = [&](model::Runtime &rt, uint64_t id) {
+      BatchPlan p2Plan{.kind = WorkKind::Prefill, .items = {{id, 8, 0}}, .decodeStage = DecodeStage::Regular};
+      ModelBatchItem p2Item{id, 32, 8, pageTable, 1};
+      p2Item.inputTokens = std::span(prompt).subspan(32);
+      const auto p2Res = rt.prefill(p2Plan, std::span(&p2Item, 1));
+      require(p2Res.size() == 1 && p2Res[0].failure.empty() && p2Res[0].firstToken.has_value(),
+              "suffix prefill failed under LoopCD");
+      std::vector<uint32_t> out{*p2Res[0].firstToken};
+      uint64_t pos = prompt.size();
+      for (int d = 0; d < 2; ++d) {
+        BatchPlan dp{.kind = WorkKind::Decode, .items = {{id, 0}}, .decodeStage = DecodeStage::Regular};
+        ModelBatchItem di{id, pos, 0, pageTable, 1};
+        const auto dr = rt.decode(dp, std::span(&di, 1));
+        require(dr.size() == 1 && dr[0].failure.empty(), "decode failed under LoopCD");
+        for (uint32_t tok : dr[0].outputTokens) out.push_back(tok);
+        pos += dr[0].outputTokens.size();
+      }
+      return out;
+    };
+    const auto coldOut = finish(coldRuntime, coldReq.id);
+    model::RuntimeContext warmCtx{backend, *m, *warmPages, warmStates, operators, nullptr, nullptr, nullptr,
+                                  model::VerifyRows::All, {}, {}, {}, 1};
+    model::Runtime warmRuntime(warmCtx);
+    EngineRequest warmReq;
+    warmReq.id = 20;
+    warmReq.prompt = prompt;
+    warmReq.maxNewTokens = 5;
+    warmReq.sampling.temperature = 0.0F;
+    warmRuntime.beginColdRequest(warmReq.modelView(), 0);
+    require(!warmRuntime.beginRestore(warmReq.id, 32, cached, true, {}),
+            "warm restore unexpectedly requested an async disk read");
+    warmRuntime.setDraftContextPlan(warmReq.id, planDraftContext(32, 40, {}));
+    const auto warmOut = finish(warmRuntime, warmReq.id);
+    require(coldOut == warmOut, "cold vs warm prefix-cache restore diverged under LoopCD");
+    coldRuntime.end(coldReq.id);
+    warmRuntime.end(warmReq.id);
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2548,6 +2918,8 @@ int main(int argc, char **argv) {
       testARelaunchKeepsTheLanesNote(argv[1]);
       testSpilledRuntimeBoundary(argv[1]);
       testThePlanCountsTheSpilledKvReadersTables(argv[1]);
+      testLoopRankNotDivisibleBy32Prefill(argv[1]);
+      testLoopCdCachesCostsAndEndToEnd(argv[1]);
       {
         const test::TemporaryDirectory root("splash-moe");
         const RuntimeResourcesConfig moe = moeConfig(argv[1], root.path());

@@ -132,6 +132,8 @@ private:
   // Whether addLoop adds steps before application `index`, which read and
   // write the streams.
   [[nodiscard]] bool loops(uint32_t index) const;
+  // Whether application `index` ends the final core pass with LoopCD-Hidden.
+  [[nodiscard]] bool endsLoopCd(uint32_t index) const;
   // The rows of `delta` (fp32 [streams][hidden]) of an adapter projection of
   // bf16 `input`, through the step's mix rows.
   void addLoopProjection(PrefillStep &step, metal::MetalBuffer input, const ops::Projection &down,

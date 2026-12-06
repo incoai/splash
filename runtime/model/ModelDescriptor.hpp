@@ -108,9 +108,12 @@ inspectModelRoot(const std::filesystem::path &root);
 // manifest's loop over the target's layers (Qwen4ExpLayout::withLoop), the
 // KV and state of every layer application, the draft reading the last pass's
 // rows of each layer it reads, and a source identity of the adapter's files
-// too. std::invalid_argument for a target other than a Qwen4 one, or a
-// manifest whose loop or steps Splash does not run.
-[[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
+// and effective LoopCD configuration too. std::invalid_argument for a target
+// other than a Qwen4 one, or a manifest whose loop or steps Splash does not
+// run.
+[[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter,
+                                              std::optional<double> loopCdOmega = std::nullopt,
+                                              std::optional<LoopCdRef> loopCdRef = std::nullopt);
 
 // What a family's layout gives the options a start takes, which the
 // installer reports to the app (the engine's families command): whether its
