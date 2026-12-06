@@ -588,10 +588,35 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
   VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   vkCheck(vkBeginCommandBuffer(commandBuffer, &beginInfo), "vkBeginCommandBuffer failed");
 
+  // SPLASH_VULKAN_STEP: every dispatch is submitted and waited for on its
+  // own, named with its time, so a GPU hang or fault names the dispatch
+  // that caused it (the driver reports faults per queue, not per shader).
+  // The last dispatch stays in the command buffer the caller submits.
+  const bool step = std::getenv("SPLASH_VULKAN_STEP") != nullptr;
+  const auto stepThrough = [&](const ComputeDispatch &dispatch) {
+    vkCheck(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer failed");
+    const auto started = AwakeClock::now();
+    VkFence fence = submitBuffer(commandBuffer);
+    const bool finished = waitFence(*this, fence);
+    std::ostringstream line;
+    line << "splash-vulkan: step " << dispatch.pipelineName << " groups " << dispatch.threadgroups.x << "x"
+         << dispatch.threadgroups.y << "x" << dispatch.threadgroups.z << " " << millisecondsSince(started)
+         << " ms" << (finished ? "" : " TIMED OUT");
+    writeStderrLine(line.str());
+    if (!finished) throw MetalBackendError("dispatch " + dispatch.pipelineName + " timed out (SPLASH_VULKAN_STEP)");
+    vkDestroyFence(device, fence, nullptr);
+    vkFreeCommandBuffers(device, commandPool, 1, &commandBuffer);
+    vkCheck(vkAllocateCommandBuffers(device, &bufferInfo, &commandBuffer), "vkAllocateCommandBuffers failed");
+    vkCheck(vkBeginCommandBuffer(commandBuffer, &beginInfo), "vkBeginCommandBuffer failed");
+  };
+
   bool first = true;
+  const ComputeDispatch *previous = nullptr;
   for (const ComputeDispatch &dispatch : dispatches) {
     const CachedPipeline &cached = pipeline(dispatch);
     if (!cached.pipeline) continue;
+    if (step && previous) stepThrough(*previous);
+    previous = &dispatch;
     if (!first) {
       // Chained dispatches read the previous dispatch's writes; tilers can
       // overlap compute work without the strongest ordering guarantee.
