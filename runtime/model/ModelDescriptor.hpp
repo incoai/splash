@@ -8,6 +8,7 @@
 #include "Qwen3_8.hpp"
 #include "Qwen4Exp.hpp"
 #include "RopeScaling.hpp"
+#include "Steer.hpp"
 #include "ops/Vision.hpp"
 
 #include <cstdint>
@@ -70,6 +71,8 @@ struct ModelDescriptor final {
   // The folder of a looped Qwen4's adapter (withLoopAdapter), whose loop its
   // target's layout runs.
   std::optional<std::filesystem::path> loopAdapter;
+  // Directional steering specifications applied per layer before branch scatter.
+  std::vector<SteerSpec> steer;
 
   // A model installed with --language-only has no vision tower: it loads no
   // vision weights and serves no image requests.
@@ -111,6 +114,8 @@ inspectModelRoot(const std::filesystem::path &root);
 // too. std::invalid_argument for a target other than a Qwen4 one, or a
 // manifest whose loop or steps Splash does not run.
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
+// `model` with directional steering specifications `specs` (model/Steer.hpp).
+[[nodiscard]] ModelDescriptor withSteer(ModelDescriptor model, std::vector<SteerSpec> specs);
 
 // What a family's layout gives the options a start takes, which the
 // installer reports to the app (the engine's families command): whether its

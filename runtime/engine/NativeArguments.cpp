@@ -104,10 +104,12 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
 // The model `root` holds (model::inspectModelRoot), with its loop adapter
 // (model::withLoopAdapter), whose refusal is the root's.
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
-                                    const std::optional<std::filesystem::path> &loopAdapter) {
+                                    const std::optional<std::filesystem::path> &loopAdapter,
+                                    const std::vector<model::SteerSpec> &steer) {
   try {
     model::ModelDescriptor model = model::inspectModelRoot(root);
-    return loopAdapter ? model::withLoopAdapter(std::move(model), *loopAdapter) : model;
+    if (loopAdapter) model = model::withLoopAdapter(std::move(model), *loopAdapter);
+    return steer.empty() ? model : model::withSteer(std::move(model), steer);
   } catch (const std::exception &error) {
     throw ModelRootError(error.what());
   }
@@ -122,6 +124,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
+  std::vector<model::SteerSpec> steer;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -213,6 +216,12 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {
       loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--steer") {
+      try {
+        steer.push_back(model::parseSteerSpec(value));
+      } catch (const std::invalid_argument &error) {
+        throw UsageError(error.what());
+      }
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }
@@ -227,7 +236,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
   result.modelRoot = requireModelRoot(argv[2]);
-  model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter);
+  model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter, steer);
   result.maxContext = parseMaxContext(argv[3]);
   try {
     result.model = model::servedFor(std::move(inspected), result.maxContext);

@@ -160,6 +160,10 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   result.target = loadTarget(backend, images, root, result.descriptor, options);
   result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
   result.vision = loadVisionWeights(backend, images, vision.get());
+  if (!result.descriptor.steer.empty()) {
+    const auto &layout = std::get<Qwen4ExpLayout>(result.descriptor.target);
+    result.steer = loadSteerBank(backend, result.descriptor.steer, layout.weightLayers(), layout.hiddenSize);
+  }
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),
                                         result.targetFiles().end());

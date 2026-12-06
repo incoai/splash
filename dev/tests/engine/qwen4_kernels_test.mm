@@ -36,12 +36,14 @@
 #include "../../../runtime/ops/PagedAttention.hpp"
 #include "../../../runtime/ops/RoPE.hpp"
 #include "../../../runtime/ops/Sampling.hpp"
+#include "../../../runtime/ops/Steer.hpp"
 #include "LinearInputReference.hpp"
 #include "TestBuffers.hpp"
 #include "metal/abi/BlockIndexer.h"
 #include "metal/abi/KvExtent.h"
 #include "metal/abi/HyperConnection.h"
 #include "metal/abi/NgramEmbedding.h"
+#include "metal/abi/Steer.h"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
 
@@ -2561,15 +2563,201 @@ void pleExtentsTest(MetalBackend &backend) {
   check(refused.empty(), "PLE buffers at their extents, and each bf16 norm refused");
 }
 
+void steerProjectTest(MetalBackend &backend) {
+  std::mt19937 rng(20261206u);
+  const auto submitGraph = [&](CommandGraph &graph) {
+    run(backend, graph);
+  };
+  const auto cpuSteerRef = [&](std::vector<float> &vec, const std::vector<float> &q,
+                               const std::vector<float> &p, const std::vector<float> &scales,
+                               uint32_t rows, uint32_t hidden, uint32_t rank,
+                               float globalScale, bool preserveNorm) {
+    if (globalScale == 0.0f) return;
+    for (uint32_t r = 0; r < rows; ++r) {
+      double normY2 = 0.0;
+      for (uint32_t d = 0; d < hidden; ++d) {
+        const double y = vec[r * hidden + d];
+        normY2 += y * y;
+      }
+      const double normY = std::sqrt(normY2);
+      std::vector<double> dots(rank, 0.0);
+      for (uint32_t k = 0; k < rank; ++k) {
+        double dot = 0.0;
+        for (uint32_t d = 0; d < hidden; ++d) dot += double(q[k * hidden + d]) * double(vec[r * hidden + d]);
+        dots[k] = dot * double(scales[k]);
+      }
+      std::vector<double> yPrime(hidden, 0.0);
+      double normYp2 = 0.0;
+      for (uint32_t d = 0; d < hidden; ++d) {
+        double delta = 0.0;
+        for (uint32_t k = 0; k < rank; ++k) delta += dots[k] * double(p[k * hidden + d]);
+        const double yp = double(vec[r * hidden + d]) - double(globalScale) * delta;
+        yPrime[d] = yp;
+        normYp2 += yp * yp;
+      }
+      const double normYp = std::sqrt(normYp2);
+      const double rescale = (preserveNorm && normYp > 1e-8) ? (normY / normYp) : 1.0;
+      for (uint32_t d = 0; d < hidden; ++d)
+        vec[r * hidden + d] = f32(bf16(float(yPrime[d] * rescale)));
+    }
+  };
+  const auto cosineSim = [](const std::vector<uint16_t> &gotU16, const std::vector<float> &want) {
+    double dot = 0.0, ng = 0.0, nw = 0.0;
+    for (size_t i = 0; i < want.size(); ++i) {
+      const double g = f32(gotU16[i]), w = want[i];
+      dot += g * w;
+      ng += g * g;
+      nw += w * w;
+    }
+    return (ng > 0.0 && nw > 0.0) ? (dot / std::sqrt(ng * nw)) : (ng == nw ? 1.0 : 0.0);
+  };
+
+  // Case 1: rank-1 symmetric (.f32 style) and rank-5 biorthogonal with preserve_norm=1
+  // across M=1 and M=6 rows, aligned (2048) and non-aligned (333) hidden sizes.
+  for (const uint32_t hidden : {333u, 2048u}) {
+    for (const uint32_t rows : {1u, 6u}) {
+      for (const bool bio : {false, true}) {
+        const uint32_t rank = bio ? 5u : 1u;
+        const uint32_t layers = 3u, layer = 2u;
+        const std::vector<float> rawIn = randoms(rng, rows * hidden, 1.25f);
+        const std::vector<uint16_t> inBf16 = bf16s(rawIn);
+        std::vector<float> want(rawIn.size());
+        for (size_t i = 0; i < rawIn.size(); ++i) want[i] = f32(inBf16[i]);
+
+        std::vector<float> qAll = randoms(rng, layers * rank * hidden, 1.0f);
+        std::vector<float> pAll = bio ? randoms(rng, layers * rank * hidden, 1.0f) : qAll;
+        for (uint32_t lk = 0; lk < layers * rank; ++lk) {
+          auto normRow = [&](std::vector<float> &m) {
+            double n2 = 0.0;
+            for (uint32_t d = 0; d < hidden; ++d) n2 += double(m[lk * hidden + d]) * m[lk * hidden + d];
+            const float inv = 1.0f / std::sqrt(float(n2));
+            for (uint32_t d = 0; d < hidden; ++d) m[lk * hidden + d] *= inv;
+          };
+          normRow(qAll);
+          normRow(pAll);
+        }
+        const std::vector<float> scalesAll = bio ? randoms(rng, layers * rank, 0.7f) : std::vector<float>(layers * rank, 1.0f);
+        const float globalScale = bio ? 1.15f : 0.75f;
+        const bool preserveNorm = bio;
+
+        MetalBuffer branch = upload(backend, inBf16);
+        MetalBuffer qBuf = upload(backend, qAll);
+        MetalBuffer pBuf = upload(backend, pAll);
+        MetalBuffer sBuf = upload(backend, scalesAll);
+        CommandGraph graph;
+        ops::Steer::addProject(graph, branch, rows, hidden,
+                               {qBuf, pBuf, sBuf, rank, layer * rank * hidden, layer * rank, globalScale, preserveNorm});
+        submitGraph(graph);
+
+        std::vector<float> qLayer(qAll.begin() + layer * rank * hidden, qAll.begin() + (layer + 1) * rank * hidden);
+        std::vector<float> pLayer(pAll.begin() + layer * rank * hidden, pAll.begin() + (layer + 1) * rank * hidden);
+        std::vector<float> sLayer(scalesAll.begin() + layer * rank, scalesAll.begin() + (layer + 1) * rank);
+        cpuSteerRef(want, qLayer, pLayer, sLayer, rows, hidden, rank, globalScale, preserveNorm);
+        const std::vector<uint16_t> got = download<uint16_t>(branch, rows * hidden);
+        const double cos = cosineSim(got, want);
+        check(cos > 0.99998, "steer_project cos h=" + std::to_string(hidden) + " r=" + std::to_string(rows) +
+                                 (bio ? " bio" : " f32") + " (got " + std::to_string(cos) + ")");
+        if (preserveNorm) {
+          for (uint32_t r = 0; r < rows; ++r) {
+            double ny = 0.0, ng = 0.0;
+            for (uint32_t d = 0; d < hidden; ++d) {
+              const double y0 = f32(inBf16[r * hidden + d]), y1 = f32(got[r * hidden + d]);
+              ny += y0 * y0;
+              ng += y1 * y1;
+            }
+            const double rel = std::abs(std::sqrt(ng) - std::sqrt(ny)) / std::max(std::sqrt(ny), 1e-8);
+            check(rel < 0.005, "steer_project norm preserved rel=" + std::to_string(rel));
+          }
+        }
+      }
+    }
+  }
+
+  // Case 2: sequential stacking of two dispatches and scale=0 bit-exactness (even preserve_norm=1).
+  {
+    const uint32_t hidden = 2048, rows = 4;
+    const std::vector<float> rawIn = randoms(rng, rows * hidden, 1.0f);
+    const std::vector<uint16_t> inBf16 = bf16s(rawIn);
+    std::vector<float> want(rawIn.size());
+    for (size_t i = 0; i < rawIn.size(); ++i) want[i] = f32(inBf16[i]);
+
+    auto makeUnit = [&](uint32_t k) {
+      std::vector<float> v = randoms(rng, k * hidden, 1.0f);
+      for (uint32_t j = 0; j < k; ++j) {
+        double n2 = 0.0;
+        for (uint32_t d = 0; d < hidden; ++d) n2 += double(v[j * hidden + d]) * v[j * hidden + d];
+        const float inv = 1.0f / std::sqrt(float(n2));
+        for (uint32_t d = 0; d < hidden; ++d) v[j * hidden + d] *= inv;
+      }
+      return v;
+    };
+    const std::vector<float> q1 = makeUnit(3), p1 = makeUnit(3), s1 = {0.9f, 0.5f, 0.3f};
+    const std::vector<float> q2 = makeUnit(1), s2 = {1.0f};
+    MetalBuffer branch = upload(backend, inBf16);
+    MetalBuffer q1Buf = upload(backend, q1), p1Buf = upload(backend, p1), s1Buf = upload(backend, s1);
+    MetalBuffer q2Buf = upload(backend, q2), s2Buf = upload(backend, s2);
+    CommandGraph stacked;
+    ops::Steer::addProject(stacked, branch, rows, hidden, {q1Buf, p1Buf, s1Buf, 3, 0, 0, 1.0f, true});
+    ops::Steer::addProject(stacked, branch, rows, hidden, {q2Buf, q2Buf, s2Buf, 1, 0, 0, 0.6f, false});
+    submitGraph(stacked);
+    cpuSteerRef(want, q1, p1, s1, rows, hidden, 3, 1.0f, true);
+    cpuSteerRef(want, q2, q2, s2, rows, hidden, 1, 0.6f, false);
+    const double cos = cosineSim(download<uint16_t>(branch, rows * hidden), want);
+    check(cos > 0.99998, "steer_project stacked two projections cos=" + std::to_string(cos));
+
+    // Zero scale must emit zero dispatches and preserve bits identically under preserve_norm=1.
+    MetalBuffer zeroBranch = upload(backend, inBf16);
+    CommandGraph zeroGraph;
+    ops::Steer::addProject(zeroGraph, zeroBranch, rows, hidden, {q1Buf, p1Buf, s1Buf, 3, 0, 0, 0.0f, true});
+    check(zeroGraph.dispatches().empty(), "steer scale=0 emits zero dispatches");
+    const std::vector<uint16_t> gotZeroOp = download<uint16_t>(zeroBranch, rows * hidden);
+    check(gotZeroOp == inBf16, "steer scale=0 is bit-exact (ops)");
+
+    // Raw kernel short-circuit with global_scale=0.0f and preserve_norm=1 also bit-exact.
+    SteerProjectParams rawZeroParams{rows, hidden, 3, 0, 0, 0.0f, 1u, 0u};
+    CommandGraph rawZeroGraph;
+    rawZeroGraph.add("steer_project", {zeroBranch, q1Buf, p1Buf, s1Buf}, rawZeroParams, {rows, 1, 1}, {256, 1, 1});
+    submitGraph(rawZeroGraph);
+    const std::vector<uint16_t> gotZeroRaw = download<uint16_t>(zeroBranch, rows * hidden);
+    check(gotZeroRaw == inBf16, "steer scale=0 kernel is bit-exact with preserve_norm=1");
+
+    // Near-zero y' under preserve_norm=1 (y == p == q with scale=1) does not produce NaN/Inf.
+    MetalBuffer colBranch = upload(backend, bf16s(q2));
+    CommandGraph colGraph;
+    ops::Steer::addProject(colGraph, colBranch, 1, hidden, {q2Buf, q2Buf, s2Buf, 1, 0, 0, 1.0f, true});
+    submitGraph(colGraph);
+    const std::vector<uint16_t> colOut = download<uint16_t>(colBranch, hidden);
+    bool finiteAll = std::all_of(colOut.begin(), colOut.end(), [&](uint16_t u) { return std::isfinite(f32(u)); });
+    check(finiteAll, "steer preserve_norm=1 handles near-zero residual finitely");
+  }
+
+  // Validation guards.
+  CommandGraph refused;
+  MetalBuffer okBranch = upload(backend, std::vector<uint16_t>(16, 0));
+  MetalBuffer okVec = upload(backend, std::vector<float>(16, 0.0f));
+  MetalBuffer okScale = upload(backend, std::vector<float>(1, 1.0f));
+  splash::test::rejects([&] {
+    ops::Steer::addProject(refused, okBranch, 1, 0, {okVec, okVec, okScale, 1, 0, 0, 1.0f, false});
+  }, "hidden size must be nonzero", "steer hidden=0 rejected");
+  splash::test::rejects([&] {
+    ops::Steer::addProject(refused, okBranch, 1, 16,
+                           {okVec, okVec, okScale, SPLASH_MAXIMUM_STEER_RANK + 1, 0, 0, 1.0f, false});
+  }, "exceeds maximum supported rank", "steer rank above max rejected");
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     try {
       const bool bitwise = argc == 3 && std::string(argv[2]) == "bitwise";
-      if (argc != 2 && !bitwise) throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise]");
+      const bool steerOnly = argc == 3 && std::string(argv[2]) == "steer";
+      if (argc != 2 && !bitwise && !steerOnly)
+        throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise|steer]");
       MetalBackend backend(argv[1]);
-      if (bitwise) {
+      if (steerOnly) {
+        steerProjectTest(backend);
+      } else if (bitwise) {
         // Uninstrumented: the norm's kernels alone, exact.
         if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
         for (const uint32_t hidden : kNormWidths) {
@@ -2648,6 +2836,7 @@ int main(int argc, const char *argv[]) {
         pleHashTreeRows(backend);
         hyperExtentsTest(backend);
         pleExtentsTest(backend);
+        steerProjectTest(backend);
       }
     } catch (const std::exception &error) {
       std::cerr << "qwen4 kernel test error: " << error.what() << '\n';

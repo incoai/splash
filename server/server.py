@@ -848,6 +848,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 job.chat_format.call_syntax,
                 job.chat_format.think_close,
                 streaming=streaming,
+                call_seed=job.seed if getattr(job, "seeded", False) else None,
             )
             if job.tool_policy is not None or job.reasoning is not None
             else None
@@ -1594,6 +1595,7 @@ def main():
             reasoning_effort=args.reasoning_effort,
             default_reasoning_effort=args.default_reasoning_effort,
             default_thinking_token_budget=args.thinking_token_budget,
+            default_seed=args.default_seed,
         )
         server.app = app
         server.server_activate()
