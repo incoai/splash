@@ -1047,6 +1047,14 @@ ROUTES = {
         dialects.scoring.ERRORS,
         request_id_header=dialects.scoring.REQUEST_ID_HEADER,
     ),
+    ("POST", "/v1/clairic"): Route(
+        dialects.clairic.post_clairic,
+        dialects.scoring.ERRORS,
+    ),
+    ("POST", "/v1/extract"): Route(
+        dialects.clairic.post_clairic,
+        dialects.scoring.ERRORS,
+    ),
     ("POST", "/v1/memory/release"): Route(
         FrontendHandler._post_memory_release, fieldless=True
     ),
