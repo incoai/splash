@@ -7,6 +7,7 @@
 #include "engine/Json.hpp"
 #include "engine/NativeArguments.hpp"
 #include "model/ModelDescriptor.hpp"
+#include "metal/abi/KvExtent.h"
 
 #if defined(__APPLE__)
 #include <IOKit/pwr_mgt/IOPMLib.h>
@@ -218,6 +219,7 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " vulkan-block LINKED_SPV");
   writeStderrLine("       " + command + " vulkan-gdn LINKED_SPV [LANES]");
   writeStderrLine("       " + command + " vulkan-sparse LINKED_SPV [COMMITTED ROWS SPLITS]");
+  writeStderrLine("       " + command + " vulkan-sparse-q8 PRODUCTION_SPV [COMMITTED ROWS SPLITS]");
   writeStderrLine("       " + command +
                   " vulkan-indexer LINKED_SPV [FIRST ROWS TOP_BLOCKS]");
 #endif
@@ -1790,6 +1792,226 @@ int checkVulkanSparse(int argc, char **argv) {
   return 0;
 }
 
+// The production module's int8 sparse attention (attention_block_lists,
+// attention_q8_sparse_kv2_g8_vt, attention_sparse_reduce_kv2_g8_vt): one
+// layer's pages in an Addressed extent, int8 keys and token-major values
+// with one fp32 scale per (head, token) of each tensor, reached through page
+// entries of the extent's address, as PageStorage writes them; the output
+// row verified against the host's dequantized reference.
+int checkVulkanSparseQ8(int argc, char **argv) {
+  if (argc < 3 || argc > 6)
+    throw engine::UsageError(
+        "vulkan-sparse-q8 takes the production SPIR-V module and optional COMMITTED ROWS SPLITS");
+  const uint32_t committed = argc > 3 ? std::stoul(argv[3]) : 96;
+  const uint32_t rows = argc > 4 ? std::stoul(argv[4]) : 8;
+  const uint32_t splits = argc > 5 ? std::stoul(argv[5]) : 4;
+  constexpr uint32_t Heads = 2, Group = 8, HeadDim = 256, TileRows = 8,
+                     BlockTokens = 4, PageTokens = 32, PageBlocks = PageTokens / BlockTokens,
+                     M = TileRows * Group, MaxSplits = 128;
+  constexpr uint32_t PackedW = Heads * Group * 2 * HeadDim + 2 * Heads * HeadDim;
+  constexpr uint32_t OutW = Heads * Group * HeadDim;
+  constexpr uint32_t MaskWords = 1, Stride = 64;
+  constexpr uint32_t DataBytes = Heads * PageTokens * HeadDim, ScaleBytes = Heads * PageTokens * 4;
+  if (!rows || rows > TileRows || !splits || splits > MaxSplits || committed % BlockTokens ||
+      (committed + rows + PageTokens - 1) / PageTokens > 16)
+    throw engine::UsageError(
+        "vulkan-sparse-q8 takes committed a multiple of 4, rows <= 8 and splits <= 128");
+  const uint32_t pages = (committed + rows + PageTokens - 1) / PageTokens;
+  const uint32_t pageEntries = pages + 1;
+  const uint32_t history = (committed + rows + BlockTokens - 1) / BlockTokens;
+  const uint32_t tiles = (rows + TileRows - 1) / TileRows;
+  const uint32_t slots = tiles * Heads * splits;
+  const auto bits = [](float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+  };
+  const auto u16f = [](uint16_t h) {
+    uint32_t u = uint32_t(h) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  const auto value = [](uint32_t i) { return float(int(i * 7 + 3) % 97 - 48) / 64.0f; };
+  const auto code = [](uint32_t i) { return int8_t(int(i * 11 + 5) % 191 - 95); };
+  const auto scale = [](uint32_t i) { return 0.01f * float(1 + i % 7); };
+  std::vector<uint32_t> mask(rows * MaskWords, 0);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t b = 0; b < history && b < MaskWords * 32; ++b)
+      if (b < 3 || ((b * 7 + r) % 3) == 0) mask[r * MaskWords] |= 1u << b;
+  std::vector<uint32_t> refList;
+  for (uint32_t b = 0; b < history; ++b) {
+    uint32_t e = b << 8;
+    bool any = false;
+    for (uint32_t r = 0; r < rows; ++r) {
+      const uint32_t bit = b < MaskWords * 32 ? (mask[r * MaskWords] >> b) & 1u : 0u;
+      e |= bit << r;
+      any |= bit != 0;
+    }
+    if (any) refList.push_back(e);
+  }
+  // The extent: one layer of `pages` pages, keys, key scales, values, value
+  // scales (abi/KvExtent.h), SplashKvLayer {pages, 0}.
+  const uint32_t extentPages = pages;
+  std::vector<uint8_t> extent(size_t(extentPages) * 2 * (DataBytes + ScaleBytes));
+  const auto slab = [&](uint32_t tensor, uint32_t page) {
+    return (tensor + 1) / 2 * size_t(extentPages) * DataBytes + tensor / 2 * size_t(extentPages) * ScaleBytes +
+           size_t(page) * (tensor % 2 ? ScaleBytes : DataBytes);
+  };
+  for (uint32_t page = 0; page < pages; ++page)
+    for (uint32_t h = 0; h < Heads; ++h)
+      for (uint32_t t = 0; t < PageTokens; ++t) {
+        const uint32_t row = (page * Heads + h) * PageTokens + t;
+        for (uint32_t d = 0; d < HeadDim; ++d) {
+          extent[slab(0, page) + (h * PageTokens + t) * HeadDim + d] = uint8_t(code(row * HeadDim + d));
+          extent[slab(2, page) + (h * PageTokens + t) * HeadDim + d] = uint8_t(code(row * HeadDim + d + 77777));
+        }
+        const float ks = scale(row), vs = scale(row + 3);
+        std::memcpy(&extent[slab(1, page) + (h * PageTokens + t) * 4], &ks, 4);
+        std::memcpy(&extent[slab(3, page) + (h * PageTokens + t) * 4], &vs, 4);
+      }
+  const auto keyAt = [&](uint32_t page, uint32_t head, uint32_t token, uint32_t d) {
+    const uint32_t row = (page * Heads + head) * PageTokens + token;
+    return float(code(row * HeadDim + d)) * scale(row);
+  };
+  const auto valAt = [&](uint32_t page, uint32_t head, uint32_t token, uint32_t d) {
+    const uint32_t row = (page * Heads + head) * PageTokens + token;
+    return float(code(row * HeadDim + d + 77777)) * scale(row + 3);
+  };
+  std::vector<uint16_t> queries(size_t(Heads) * 32 * Group * HeadDim);
+  for (size_t i = 0; i < queries.size(); ++i) queries[i] = uint16_t(bits(value(uint32_t(i) + 9000)));
+  std::vector<uint16_t> packed(size_t(rows) * PackedW);
+  for (size_t i = 0; i < packed.size(); ++i) packed[i] = uint16_t(bits(value(uint32_t(i) + 13000)));
+  std::vector<uint32_t> layout = {0, rows};
+
+  std::vector<float> reference(size_t(rows) * OutW, 0.0f);
+  for (uint32_t kvh = 0; kvh < Heads; ++kvh)
+    for (uint32_t f = 0; f < M; ++f) {
+      const uint32_t row = std::min(f / Group, rows - 1);
+      const uint32_t qh = kvh * Group + f % Group;
+      const uint32_t causal = committed + row + 1;
+      std::vector<float> scores;
+      std::vector<uint32_t> toks;
+      for (const uint32_t e : refList) {
+        if (!((e >> row) & 1u)) continue;
+        const uint32_t block = e >> 8;
+        for (uint32_t t = 0; t < BlockTokens; ++t) {
+          const uint32_t pos = block * BlockTokens + t;
+          if (pos >= causal) continue;
+          const uint32_t token = (block % PageBlocks) * BlockTokens + t;
+          float s = 0.0f;
+          for (uint32_t d = 0; d < HeadDim; ++d)
+            s += u16f(queries[(size_t(kvh) * 32 + row) * Group * HeadDim + (f % Group) * HeadDim + d]) *
+                 keyAt(block / PageBlocks, kvh, token, d);
+          scores.push_back(s);
+          toks.push_back(token | (block / PageBlocks) << 16);
+        }
+      }
+      float mx = -1e30f;
+      for (const float s : scores) mx = std::max(mx, s * 0.0625f);
+      double den = 0.0;
+      std::vector<double> num(HeadDim, 0.0);
+      for (size_t j = 0; j < scores.size(); ++j) {
+        const double p = std::exp(double(scores[j]) * 0.0625 - mx);
+        den += p;
+        const uint32_t page = toks[j] >> 16, token = toks[j] & 0xffffu;
+        for (uint32_t d = 0; d < HeadDim; ++d) num[d] += p * valAt(page, kvh, token, d);
+      }
+      for (uint32_t d = 0; d < HeadDim; ++d) {
+        const float v = den > 0.0 ? float(num[d] / den) : 0.0f;
+        const float gate = u16f(packed[(size_t(row) * PackedW) + qh * 2 * HeadDim + HeadDim + d]);
+        reference[(size_t(row) * OutW) + qh * HeadDim + d] = v / (1.0f + std::exp(-gate));
+      }
+    }
+
+  uint32_t blParams[37] = {TileRows, MaskWords, Stride, 1, rows, 0, rows, committed, 0};
+  uint32_t params[96] = {1, 0, rows, tiles, 0, 0, extentPages, 0,
+                         committed, rows, 0, 0, 32, pageEntries, splits, 0, 0, Stride, 0};
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 30.0);
+  const auto buffer = [&](const void *data, size_t bytes, const char *label) {
+    metal::MetalBuffer b = backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
+    std::memcpy(b.contents(), data, bytes);
+    return b;
+  };
+  const auto empty = [&](size_t bytes, const char *label) {
+    return backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
+  };
+  metal::MetalBuffer extentB = backend.allocateBuffer(extent.size(), metal::BufferStorage::Shared,
+                                                      "vulkan-sparse-q8", metal::BufferReach::Addressed);
+  std::memcpy(extentB.contents(), extent.data(), extent.size());
+  if (extentB.gpuAddress() & SPLASH_KV_PAGE_INDEX_MASK)
+    throw metal::MetalBackendError("vulkan-sparse-q8 extent address is not page-index aligned");
+  std::vector<uint64_t> pageTable(pageEntries);
+  for (uint32_t i = 0; i < pageEntries; ++i) pageTable[i] = splash_kv_page_entry(extentB.gpuAddress(), i);
+  const uint32_t zeros[8] = {};
+  metal::MetalBuffer maskB = buffer(mask.data(), mask.size() * 4, "vulkan-sparse-q8"),
+                     listsB = empty(Stride * tiles * 4, "vulkan-sparse-q8"),
+                     countsB = empty(tiles * 4, "vulkan-sparse-q8"),
+                     layB = buffer(layout.data(), layout.size() * 4, "vulkan-sparse-q8"),
+                     qB = buffer(queries.data(), queries.size() * 2, "vulkan-sparse-q8"),
+                     packB = buffer(packed.data(), packed.size() * 2, "vulkan-sparse-q8"),
+                     ptB = buffer(pageTable.data(), pageTable.size() * 8, "vulkan-sparse-q8"),
+                     zeroB = buffer(zeros, sizeof(zeros), "vulkan-sparse-q8"),
+                     hidB = empty(size_t(rows) * OutW * 2, "vulkan-sparse-q8"),
+                     partB = empty(size_t(slots) * M * HeadDim * 4, "vulkan-sparse-q8"),
+                     statB = empty(size_t(slots) * M * 2 * 4, "vulkan-sparse-q8");
+  const metal::MetalBuffer reached[] = {extentB};
+  backend.setTableReach(ptB, reached);
+  metal::ComputeDispatch lists, split, reduce;
+  lists.pipelineName = "attention_block_lists";
+  lists.buffers = {{.index = 0, .buffer = maskB}, {.index = 1, .buffer = listsB},
+                   {.index = 2, .buffer = countsB}, {.index = 3, .buffer = layB}};
+  lists.bytes = {{.index = 4, .data = blParams, .sizeBytes = sizeof(blParams)}};
+  lists.threadgroups = metal::DispatchSize{tiles, 1, 1};
+  lists.threadsPerThreadgroup = metal::DispatchSize{256, 1, 1};
+  split.pipelineName = "attention_q8_sparse_kv2_g8_vt";
+  split.buffers = {{.index = 0, .buffer = qB},      {.index = 1, .buffer = partB},
+                   {.index = 2, .buffer = statB},   {.index = 3, .buffer = ptB},
+                   {.index = 4, .buffer = ptB},     {.index = 5, .buffer = ptB},
+                   {.index = 6, .buffer = ptB},     {.index = 7, .buffer = ptB},
+                   {.index = 8, .buffer = ptB},     {.index = 9, .buffer = ptB},
+                   {.index = 10, .buffer = ptB},    {.index = 11, .buffer = zeroB},
+                   {.index = 12, .buffer = layB},   {.index = 13, .buffer = listsB},
+                   {.index = 14, .buffer = countsB}, {.index = 15, .buffer = zeroB}};
+  split.bytes = {{.index = 16, .data = params, .sizeBytes = sizeof(params)}};
+  split.threadgroups = metal::DispatchSize{splits * Heads, tiles, 1};
+  split.threadsPerThreadgroup = metal::DispatchSize{256, 1, 1};
+  reduce.pipelineName = "attention_sparse_reduce_kv2_g8_vt";
+  reduce.buffers = {{.index = 0, .buffer = partB},  {.index = 1, .buffer = statB},
+                    {.index = 2, .buffer = packB},  {.index = 3, .buffer = hidB},
+                    {.index = 4, .buffer = zeroB},  {.index = 5, .buffer = zeroB},
+                    {.index = 6, .buffer = layB},   {.index = 7, .buffer = countsB}};
+  reduce.bytes = {{.index = 8, .data = params, .sizeBytes = sizeof(params)}};
+  reduce.threadgroups = metal::DispatchSize{Heads, M, tiles};
+  reduce.threadsPerThreadgroup = metal::DispatchSize{256, 1, 1};
+  const metal::ComputeDispatch dispatches[] = {lists, split, reduce};
+  const metal::CommandTiming timing =
+      backend.submitCommandAsync(metal::Command{std::span<const metal::ComputeDispatch>(dispatches),
+                                                std::span<const metal::EventStep>()})
+          .wait();
+
+  const uint32_t *devCounts = static_cast<const uint32_t *>(countsB.contents());
+  const uint16_t *devHidden = static_cast<const uint16_t *>(hidB.contents());
+  if (devCounts[0] != refList.size())
+    throw metal::MetalBackendError("vulkan-sparse-q8 list count " + std::to_string(devCounts[0]) +
+                                   " != " + std::to_string(refList.size()));
+  double worst = 0, largest = 0;
+  for (size_t i = 0; i < reference.size(); ++i) {
+    worst = std::max(worst, double(std::fabs(u16f(devHidden[i]) - reference[i])));
+    largest = std::max(largest, double(std::fabs(reference[i])));
+  }
+  // Three bf16 roundings (the value-scaled probability, the output, the
+  // gate), 2^-8 relative each: 1.07% seen at one attended token.
+  if (worst > 0.02 * largest + 1e-3)
+    throw metal::MetalBackendError("vulkan-sparse-q8 worst error " + std::to_string(worst) +
+                                   " of values up to " + std::to_string(largest));
+  std::printf("vulkan-sparse-q8: %u rows at %u, %u blocks listed, %u splits, worst error %.4f "
+              "of values up to %.3f verified (%.3f ms on %s)\n",
+              rows, committed, unsigned(refList.size()), splits, worst, largest,
+              timing.wallSeconds * 1000.0, backend.capabilities().deviceName.c_str());
+  return 0;
+}
+
 // The block indexer's Linux check (kernels/bi_*.comp, block_indexer.metal's
 // five prompt-path entries): a sequence from a mid-block first_position over
 // ROWS rows — project the query/key heads, pool the blocks the step
@@ -2760,6 +2982,8 @@ int main(int argc, char **argv) {
         return splash::checkVulkanGdn(argc, argv);
       if (command == "vulkan-sparse")
         return splash::checkVulkanSparse(argc, argv);
+      if (command == "vulkan-sparse-q8")
+        return splash::checkVulkanSparseQ8(argc, argv);
       if (command == "vulkan-indexer")
         return splash::checkVulkanIndexer(argc, argv);
 #endif
