@@ -1,0 +1,114 @@
+// ngram_embedding_gate: per stream, the scaled dot of the normalized key
+// and normalized stream through a signed square root and sigmoid gates the
+// value projection; writes gated fp32 values and the bf16 convolution
+// input. 256 threads a row (kRowThreads), reductions in Metal's order:
+// per-simdgroup xor-butterfly folds, then an ordered fold over simdgroups.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Key { uint16_t v[]; } key;
+layout(set = 0, binding = 1, std430) readonly buffer Val { uint16_t v[]; } value;
+layout(set = 0, binding = 2, std430) readonly buffer Streams { float v[]; } streams;
+layout(set = 0, binding = 3, std430) readonly buffer KNorm { float v[]; } key_norm;
+layout(set = 0, binding = 4, std430) readonly buffer QNorm { float v[]; } query_norm;
+layout(set = 0, binding = 5, std430) readonly buffer CNorm { float v[]; } convolution_norm;
+layout(set = 0, binding = 6, std430) writeonly buffer Gated { float v[]; } gated;
+layout(set = 0, binding = 7, std430) writeonly buffer ConvIn { uint16_t v[]; } convolution_input;
+layout(set = 0, binding = 8, std140) uniform Params {
+  uint rows;
+  uint hidden;
+  uint stream_count;
+  uint taps;
+  uint dilation;
+  uint write_history;
+  uint tree;
+  uint sequences;
+} p;
+
+shared float red[8][32];
+shared float scratch[8][4];
+
+float bf16val(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+float sigmoid(float x) { return 1.0f / (1.0f + exp2(-1.44269504089f * x)); }
+
+// reduce_streams: each simdgroup's xor-butterfly sum of values[s] into
+// scratch, then an ordered fold of the eight simdgroups, in every thread.
+void reduce_streams(inout float values[4], uint count, uint sg, uint lane) {
+  for (uint s = 0u; s < count; ++s) {
+    red[sg][lane] = values[s];
+    barrier();
+    const float a =
+        ((((red[sg][0] + red[sg][1]) + (red[sg][2] + red[sg][3])) +
+          ((red[sg][4] + red[sg][5]) + (red[sg][6] + red[sg][7]))) +
+         (((red[sg][8] + red[sg][9]) + (red[sg][10] + red[sg][11])) +
+          ((red[sg][12] + red[sg][13]) + (red[sg][14] + red[sg][15])))) +
+        ((((red[sg][16] + red[sg][17]) + (red[sg][18] + red[sg][19])) +
+          ((red[sg][20] + red[sg][21]) + (red[sg][22] + red[sg][23]))) +
+         (((red[sg][24] + red[sg][25]) + (red[sg][26] + red[sg][27])) +
+          ((red[sg][28] + red[sg][29]) + (red[sg][30] + red[sg][31]))));
+    if (lane == 0u) scratch[sg][s] = a;
+    barrier();
+    float total = 0.0f;
+    for (uint g = 0u; g < 8u; ++g) total += scratch[g][s];
+    values[s] = total;
+    barrier();
+  }
+}
+
+void main() {
+  const uint row = gl_WorkGroupID.x;
+  const uint tid = gl_LocalInvocationIndex, sg = tid / 32u, lane = tid % 32u;
+  if (row >= p.rows) return;
+  const uint width = p.stream_count * p.hidden;
+  const uint64_t k0 = uint64_t(row) * width;
+  float key_sums[4] = float[4](0.0, 0.0, 0.0, 0.0);
+  float query_sums[4] = float[4](0.0, 0.0, 0.0, 0.0);
+  for (uint s = 0u; s < p.stream_count; ++s)
+    for (uint d = tid; d < p.hidden; d += 256u) {
+      const float kv = bf16val(key.v[uint(k0) + s * p.hidden + d]);
+      const float qv = streams.v[uint(k0) + s * p.hidden + d];
+      key_sums[s] += kv * kv;
+      query_sums[s] += qv * qv;
+    }
+  reduce_streams(key_sums, p.stream_count, sg, lane);
+  reduce_streams(query_sums, p.stream_count, sg, lane);
+  float dots[4] = float[4](0.0, 0.0, 0.0, 0.0);
+  for (uint s = 0u; s < p.stream_count; ++s) {
+    const float ks = inversesqrt(key_sums[s] / float(p.hidden) + 1e-6);
+    const float qs = inversesqrt(query_sums[s] / float(p.hidden) + 1e-6);
+    for (uint d = tid; d < p.hidden; d += 256u) {
+      const uint c = s * p.hidden + d;
+      dots[s] += (bf16val(key.v[uint(k0) + c]) * ks * key_norm.v[c]) *
+                 (streams.v[uint(k0) + c] * qs * query_norm.v[c]);
+    }
+  }
+  reduce_streams(dots, p.stream_count, sg, lane);
+  float gate[4];
+  for (uint s = 0u; s < p.stream_count; ++s) {
+    const float score = dots[s] / sqrt(float(p.hidden));
+    gate[s] = sigmoid(sign(score) * sqrt(max(abs(score), 1e-6)));
+  }
+  float value_sum = 0.0f;
+  const uint64_t v0 = uint64_t(row) * p.hidden;
+  for (uint d = tid; d < p.hidden; d += 256u) {
+    const float vv = bf16val(value.v[uint(v0) + d]);
+    value_sum += vv * vv;
+  }
+  float value_sums[4] = float[4](value_sum, 0.0, 0.0, 0.0);
+  reduce_streams(value_sums, 1u, sg, lane);
+  for (uint s = 0u; s < p.stream_count; ++s) {
+    const float cs =
+        inversesqrt(gate[s] * gate[s] * value_sums[0] / float(p.hidden) + 1e-6);
+    for (uint d = tid; d < p.hidden; d += 256u) {
+      const uint c = s * p.hidden + d;
+      const float gv = bf16val(value.v[uint(v0) + d]) * gate[s];
+      gated.v[uint(k0) + c] = gv;
+      convolution_input.v[uint(k0) + c] = bf16Of(gv * cs * convolution_norm.v[c]);
+    }
+  }
+}
