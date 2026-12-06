@@ -524,32 +524,60 @@ VulkanImpl::pipeline(const ComputeDispatch &dispatch) {
   return pipelines.back();
 }
 
-// The transient uniform buffer a bytes binding or address table binds.
-static vk::Transient transientOf(VulkanImpl &impl, const void *data, uint64_t bytes,
-                                 std::vector<vk::Transient> &transients) {
+// The one transient uniform buffer of a command: every bytes binding and
+// address table of its dispatches, each at an offset the device's uniform
+// alignment allows. One buffer a command, not two a dispatch: a 1036-dispatch
+// prefill command bound 2000 of them, and Borealis wedged (GPU timeout, no
+// fault) after 4533 and 6075 such one-dispatch commands on 2026-12-06.
+struct TransientArena {
   vk::Transient transient;
+  uint8_t *mapped = nullptr;
+  uint64_t alignment = 0, cursor = 0, size = 0;
+  uint64_t aligned(uint64_t bytes) const {
+    return (std::max<uint64_t>(bytes, 4) + alignment - 1) / alignment * alignment;
+  }
+  // The offset `bytes` of `data` were copied to.
+  uint64_t place(const void *data, uint64_t bytes) {
+    const uint64_t at = cursor;
+    cursor += aligned(bytes);
+    if (cursor > size) throw MetalBackendError("a command's transient arena overflowed");
+    std::memcpy(mapped + at, data, bytes);
+    return at;
+  }
+};
+
+static TransientArena arenaOf(VulkanImpl &impl, std::span<const ComputeDispatch> dispatches,
+                              std::vector<vk::Transient> &transients) {
+  TransientArena arena;
+  arena.alignment = std::max<uint64_t>(impl.properties.limits.minUniformBufferOffsetAlignment, 16);
+  for (const ComputeDispatch &dispatch : dispatches) {
+    for (const BytesBinding &binding : dispatch.bytes) arena.size += arena.aligned(binding.sizeBytes);
+    if (dispatch.addresses.buffers)
+      arena.size += arena.aligned(dispatch.addresses.buffers->size() * sizeof(uint64_t));
+  }
+  if (!arena.size) return arena;
   VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-  bufferInfo.size = std::max<VkDeviceSize>(bytes, 4);
+  bufferInfo.size = arena.size;
   bufferInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-  vkCheck(impl.vkCreateBuffer(impl.device, &bufferInfo, nullptr, &transient.buffer),
+  vkCheck(impl.vkCreateBuffer(impl.device, &bufferInfo, nullptr, &arena.transient.buffer),
           "vkCreateBuffer failed");
   VkMemoryRequirements requirements;
-  impl.vkGetBufferMemoryRequirements(impl.device, transient.buffer, &requirements);
+  impl.vkGetBufferMemoryRequirements(impl.device, arena.transient.buffer, &requirements);
   VkMemoryAllocateInfo allocateInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
   allocateInfo.allocationSize = requirements.size;
   allocateInfo.memoryTypeIndex = impl.memoryType(
       requirements.memoryTypeBits,
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
-  vkCheck(impl.vkAllocateMemory(impl.device, &allocateInfo, nullptr, &transient.memory),
+  vkCheck(impl.vkAllocateMemory(impl.device, &allocateInfo, nullptr, &arena.transient.memory),
           "vkAllocateMemory failed");
-  vkCheck(impl.vkBindBufferMemory(impl.device, transient.buffer, transient.memory, 0),
+  vkCheck(impl.vkBindBufferMemory(impl.device, arena.transient.buffer, arena.transient.memory, 0),
           "vkBindBufferMemory failed");
   void *mapped = nullptr;
-  vkCheck(impl.vkMapMemory(impl.device, transient.memory, 0, requirements.size, 0, &mapped),
+  vkCheck(impl.vkMapMemory(impl.device, arena.transient.memory, 0, requirements.size, 0, &mapped),
           "vkMapMemory failed");
-  std::memcpy(mapped, data, bytes);
-  transients.push_back(transient);
-  return transient;
+  arena.mapped = static_cast<uint8_t *>(mapped);
+  transients.push_back(arena.transient);
+  return arena;
 }
 
 VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
@@ -575,6 +603,7 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
   VkDescriptorPool pool;
   vkCheck(vkCreateDescriptorPool(device, &poolInfo, nullptr, &pool), "vkCreateDescriptorPool failed");
 
+  TransientArena arena = arenaOf(*this, dispatches, transients);
   VkCommandBuffer commandBuffer;
   VkCommandBufferAllocateInfo bufferInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
   bufferInfo.commandPool = commandPool;
@@ -694,10 +723,9 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
             view.size);
       touched.push_back(view.allocation);
     }
-    for (const BytesBinding &binding : dispatch.bytes) {
-      const vk::Transient &transient = transientOf(*this, binding.data, binding.sizeBytes, transients);
-      write(binding.index, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, transient.buffer, 0, binding.sizeBytes);
-    }
+    for (const BytesBinding &binding : dispatch.bytes)
+      write(binding.index, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, arena.transient.buffer,
+            arena.place(binding.data, binding.sizeBytes), binding.sizeBytes);
     if (dispatch.addresses.buffers) {
       if (!deviceAddresses)
         throw MetalBackendError("an address table needs buffer device addresses, which this "
@@ -712,9 +740,8 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
         addresses.push_back(vkGetBufferDeviceAddress(device, &addressInfo) + view.offset);
         touched.push_back(view.allocation);
       }
-      const vk::Transient &transient = transientOf(*this, addresses.data(),
-                                                 addresses.size() * sizeof(uint64_t), transients);
-      write(dispatch.addresses.index, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, transient.buffer, 0,
+      write(dispatch.addresses.index, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, arena.transient.buffer,
+            arena.place(addresses.data(), addresses.size() * sizeof(uint64_t)),
             addresses.size() * sizeof(uint64_t));
     }
     if (!writes.empty()) vkUpdateDescriptorSets(device, writes.size(), writes.data(), 0, nullptr);
