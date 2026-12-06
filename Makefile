@@ -542,7 +542,8 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	rope_build_tables rope_build_draft_range_tables rope_build_tree_tables \
 	decode_sample_first_rows \
 	hyper_connection_init hyper_connection_low hyper_connection_mix \
-	hyper_connection_combine hyper_connection_norm_loaded_2048
+	hyper_connection_combine hyper_connection_norm_loaded_2048 \
+	gguf_float_bf16_f32 gguf_float_af8g64_f32
 gguf_embed_af4g32_SRC := gguf_embed
 gguf_embed_af4g32_DEFS := -DGGUF_BITS=4 -DGGUF_GROUP=32
 gguf_embed_af8g64_SRC := gguf_embed
@@ -633,3 +634,7 @@ STALE_CONFIG_TARGETS := $(shell $(BUILD_ID_PYTHON) $(BUILD_CONFIG_TOOL) stale \
 ifneq ($(strip $(STALE_CONFIG_TARGETS)),)
 $(STALE_CONFIG_TARGETS): force-build-config
 endif
+gguf_float_bf16_f32_SRC := gguf_float
+gguf_float_bf16_f32_DEFS := -DGGUF_WEIGHT=1
+gguf_float_af8g64_f32_SRC := gguf_float
+gguf_float_af8g64_f32_DEFS := -DGGUF_WEIGHT=2
