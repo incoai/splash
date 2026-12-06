@@ -3292,7 +3292,9 @@ void MetalBackend::checkHealth() {
 }
 std::string MetalBackend::unhealthyReason() const { return impl_->unhealthyWhy; }
 
-DeviceCapabilities probeDeviceCapabilities() { return {}; }
+// The module loads at the first pipeline, so a backend of no library reads
+// the device alone.
+DeviceCapabilities probeDeviceCapabilities() { return MetalBackend("").capabilities(); }
 
 } // namespace splash::metal
 
