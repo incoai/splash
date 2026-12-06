@@ -18,11 +18,13 @@
 #include "model/StateLayout.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <random>
 #include <span>
@@ -622,6 +624,69 @@ inline std::vector<test_gguf::Key> metadata(const model::QwenTargetDimensions &g
 inline void writeGguf(const std::filesystem::path &path, const std::vector<Tensor> &tensors,
                       const model::QwenTargetDimensions &geometry) {
   splash::test::writeFile(path, test_gguf::file(metadata(geometry), tensors));
+}
+
+// The experts the expert-limit fixture keeps, sorted: scattered ids, so the
+// gather reads them in runs of one and three (model/ExpertPrune.hpp).
+inline constexpr std::array<uint32_t, 8> kPruneKept{0, 1, 2, 5, 9, 10, 13, 15};
+
+// A small qwen35moe target of 16 experts with per-expert .scale tensors, the
+// cut of it that keeps kPruneKept's experts, and the record an on-the-fly
+// expert limit reads: the cut is what an expert slicing tool writes of the
+// whole (the kept experts sorted by id, compacted into 0 to 7, expert_count
+// 8), and the record what the limit gathers from the whole (model::withExpertLimit).
+struct PruneFixture {
+  model::QwenTargetDimensions geometry, cutGeometry; // the whole's and the served's
+  std::vector<Tensor> tensors, cutTensors;
+  std::shared_ptr<const model::ExpertPrune> prune;
+};
+
+inline PruneFixture pruneFixture() {
+  PruneFixture fixture;
+  fixture.geometry = smallTarget(true).geometry;
+  fixture.geometry.experts = 16;
+  fixture.tensors = targetTensors(fixture.geometry,
+                                  {{"attn_qkv.weight", kQ8_0},
+                                   {"attn_gate.weight", kQ6_K},
+                                   {"ssm_out.weight", kQ4_K},
+                                   {"ffn_gate_exps.weight", kQ4_K},
+                                   {"ffn_up_exps.weight", kQ4_K},
+                                   {"ffn_down_exps.weight", kQ5_K},
+                                   {"ffn_gate_shexp.weight", kQ8_0},
+                                   {"ffn_up_shexp.weight", kQ8_0},
+                                   {"ffn_down_shexp.weight", kQ8_0},
+                                   {"output.weight", kQ6_K},
+                                   {"token_embd.weight", kQ8_0}});
+  // The scales a release's experts carry beside them, one F32 per expert.
+  for (const char *role : {"gate", "up", "down"}) {
+    Tensor scale;
+    scale.name = "blk.0.ffn_" + std::string(role) + "_exps.scale";
+    scale.dims = {fixture.geometry.experts};
+    scale.type = model::ggml::kF32;
+    fixture.tensors.push_back(std::move(scale));
+  }
+  randomize(fixture.tensors, 940);
+  fixture.cutGeometry = fixture.geometry;
+  fixture.cutGeometry.experts = uint32_t(kPruneKept.size());
+  fixture.cutTensors = fixture.tensors;
+  for (Tensor &tensor : fixture.cutTensors) {
+    const bool axis = tensor.dims.size() == 3 ? tensor.name.ends_with("_exps.weight")
+                                              : tensor.name.ends_with("_exps.scale") ||
+                                                    tensor.name.ends_with("ffn_gate_inp.weight");
+    if (!axis || tensor.dims.back() != fixture.geometry.experts) continue;
+    const size_t per = tensor.data.size() / fixture.geometry.experts;
+    test_gguf::Bytes data;
+    for (const uint32_t kept : kPruneKept)
+      data.insert(data.end(), tensor.data.begin() + kept * per, tensor.data.begin() + (kept + 1) * per);
+    tensor.data = std::move(data);
+    tensor.dims.back() = fixture.cutGeometry.experts;
+  }
+  auto prune = std::make_shared<model::ExpertPrune>();
+  prune->limit = uint32_t(kPruneKept.size());
+  prune->fileExperts = fixture.geometry.experts;
+  prune->keep.assign(fixture.geometry.layers, std::vector<uint32_t>(kPruneKept.begin(), kPruneKept.end()));
+  fixture.prune = std::move(prune);
+  return fixture;
 }
 
 // The plan's copy of the named tensor, or nullptr.

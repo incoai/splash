@@ -2380,6 +2380,232 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
   }
 }
 
+// The on-the-fly expert limit (model/ExpertPrune.hpp, splash serve
+// --expert-limit --expert-importance): a load that keeps kPruneKept's experts
+// of the fixture's gathers the bytes a pruned release's load reads — expert
+// planes, router rows and scales alike, from one file and from a split one
+// whose parts hold the tensors differently — and refuses a manifest the
+// files do not hold.
+void checkExpertPrune(const std::filesystem::path &directory) {
+  PruneFixture fixture = pruneFixture();
+  const model::QwenTargetDimensions &wholeGeometry = fixture.geometry, &cut = fixture.cutGeometry;
+  const std::filesystem::path wholePath = directory / "prune-whole.gguf", cutPath = directory / "prune-cut.gguf";
+  writeGguf(wholePath, fixture.tensors, wholeGeometry);
+  writeGguf(cutPath, fixture.cutTensors, cut);
+
+  // The plans' sources stay open for as long as their images are read: the
+  // gather's TensorRows name the part of a split GGUF each tensor is read
+  // from, by pointer into its file.
+  model::WeightSource wholeFile(wholePath), cutFile(cutPath);
+  const model::GgufFile wholeGguf(wholeFile), cutGguf(cutFile);
+  const auto planOf = [](const model::GgufFile &gguf, const model::QwenTargetDimensions &g,
+                         model::gguf::PlanOptions options) {
+    try {
+      return Plan{model::gguf::planImages(gguf, architecture(g), g, std::move(options)), std::nullopt};
+    } catch (const model::GgufError &error) {
+      return Plan{{}, error.what()};
+    }
+  };
+  const Plan pruned = planOf(wholeGguf, cut, {.expertPrune = fixture.prune});
+  const Plan released = planOf(cutGguf, cut, {});
+  check(!pruned.error && !released.error,
+        "planner plans the expert limit and the cut of its file" +
+            (pruned.error ? ": " + *pruned.error : released.error ? ": " + *released.error : ""));
+  if (pruned.error || released.error) return;
+
+  // The bytes an image writes of a repack: its sources' rows in order, read
+  // from the files they name.
+  const auto repackBytes = [](const model::gguf::Repack &repack) {
+    const uint64_t rowBytes = repack.sources.front().rowBytes;
+    std::vector<uint8_t> bytes(repack.rows * rowBytes);
+    model::readRepackRows(repack, 0, repack.rows, bytes.data());
+    return bytes;
+  };
+  // The bytes a tensor's copies read of their files: every source's rows
+  // whole, at their offsets in their part of a split GGUF.
+  const auto copiesBytes = [](const model::gguf::Image &image, const std::string &name) {
+    std::vector<uint8_t> bytes;
+    for (const model::gguf::Copy &copy : image.copies)
+      if (copy.source.name == name) {
+        const model::gguf::TensorRows &source = copy.source;
+        test_gguf::Bytes read(source.rows * source.rowBytes);
+        source.file->readData(source.offset + source.first * source.rowBytes, read);
+        bytes.insert(bytes.end(), read.begin(), read.end());
+      }
+    return bytes;
+  };
+  // The kept experts' contiguous runs, each its first expert and its count.
+  const auto keptRuns = [] {
+    std::vector<std::pair<uint32_t, uint32_t>> runs;
+    for (const uint32_t kept : kPruneKept)
+      if (!runs.empty() && runs.back().first + runs.back().second == kept)
+        ++runs.back().second;
+      else
+        runs.emplace_back(kept, 1);
+    return runs;
+  };
+  // Expert planes: the gather reads the kept experts' runs of the file's
+  // tensors, the cut's plan its whole tensor; both write the same rows.
+  const std::array<std::tuple<std::string, uint64_t, uint64_t>, 3> experts{
+      std::tuple{"blk.0.ffn_gate_exps.weight", wholeGeometry.expertIntermediateSize, wholeGeometry.hiddenSize},
+      std::tuple{"blk.0.ffn_up_exps.weight", wholeGeometry.expertIntermediateSize, wholeGeometry.hiddenSize},
+      std::tuple{"blk.0.ffn_down_exps.weight", wholeGeometry.hiddenSize, wholeGeometry.expertIntermediateSize}};
+  for (const auto &[name, stride, columns] : experts) {
+    const auto *gathered = repackOf(pruned.images[0], name);
+    const auto *cutRepack = repackOf(released.images[0], name);
+    bool structure = gathered && cutRepack && gathered->format == cutRepack->format &&
+                     gathered->rows == cutRepack->rows && gathered->columns == columns &&
+                     gathered->sources.size() == keptRuns().size();
+    for (size_t index = 0; structure && index < keptRuns().size(); ++index) {
+      const model::gguf::TensorRows &source = gathered->sources[index];
+      structure = source.name == name && source.first == keptRuns()[index].first * stride &&
+                  source.rows == keptRuns()[index].second * stride &&
+                  source.rowBytes == cutRepack->sources.front().rowBytes;
+    }
+    structure = structure && cutRepack->sources.size() == 1 && cutRepack->sources[0].first == 0 &&
+                cutRepack->sources[0].rows == cut.experts * stride;
+    check(structure, "planner gathers " + name + " into the kept experts' runs");
+    check(gathered && cutRepack && repackBytes(*gathered) == repackBytes(*cutRepack),
+          "planner's gathered " + name + " reads the bytes the cut's file stores");
+  }
+
+  // The router: the gather reads the kept experts' rows of the file's, the
+  // cut's file stores them whole; both copy the same rows as stored.
+  {
+    const std::string name = "blk.0.ffn_gate_inp.weight";
+    std::vector<const model::gguf::Copy *> copies;
+    for (const model::gguf::Copy &copy : pruned.images[0].copies)
+      if (copy.source.name == name) copies.push_back(&copy);
+    const auto *cutCopy = copyOf(released.images[0], name);
+    bool structure = !copies.empty() && copies.size() == keptRuns().size() && cutCopy;
+    for (size_t index = 0; structure && index < copies.size(); ++index) {
+      const model::gguf::TensorRows &source = copies[index]->source;
+      structure = source.first == keptRuns()[index].first && source.rows == keptRuns()[index].second &&
+                  source.rowBytes == wholeGeometry.hiddenSize * sizeof(float) &&
+                  copies[index]->conversion == model::gguf::Conversion::None;
+    }
+    check(structure, "planner gathers the router into the kept experts' rows");
+    check(cutCopy && copiesBytes(pruned.images[0], name) == copiesBytes(released.images[0], name) &&
+                  copiesBytes(pruned.images[0], name) == tensorNamed(fixture.cutTensors, name).data,
+          "planner's gathered router reads the bytes the cut's file stores");
+  }
+
+  // The scales: the gather picks the kept experts' values into the image's
+  // fills; the cut's file stores them as tensors the plan copies.
+  for (const char *role : {"gate", "up", "down"}) {
+    const std::string stem = "blk.0.ffn_" + std::string(role) + "_exps";
+    test_gguf::Bytes expected;
+    const test_gguf::Bytes &stored = tensorNamed(fixture.tensors, stem + ".scale").data;
+    for (const uint32_t kept : kPruneKept)
+      expected.insert(expected.end(), stored.begin() + kept * sizeof(float),
+                      stored.begin() + (kept + 1) * sizeof(float));
+    const bool filled = std::any_of(pruned.images[0].fills.begin(), pruned.images[0].fills.end(),
+                                    [&](const model::gguf::Fill &fill) { return fill.bytes == expected; });
+    const auto *cutCopy = copyOf(released.images[0], stem + ".scale");
+    test_gguf::Bytes read(cutCopy ? cutCopy->source.rows * cutCopy->source.rowBytes : 0);
+    if (cutCopy) cutCopy->source.file->readData(cutCopy->source.offset, read);
+    check(filled && read == tensorNamed(fixture.cutTensors, stem + ".scale").data,
+          "planner gathers the kept experts' " + std::string(role) + " scales");
+  }
+
+  // Streamed experts gather the same runs, which the store reads a row group
+  // at a time (model/ExpertStore.hpp).
+  const Plan streamed = planOf(wholeGguf, cut, {.streamExperts = true, .expertPrune = fixture.prune});
+  check(streamsExperts(pruned, streamed), "planner streams the gathered experts");
+
+  // The same gather over a split GGUF: each tensor read from the part that
+  // holds it, the fixture's expert tensors spanning the two parts.
+  {
+    const std::filesystem::path splitDir = directory / "prune-split";
+    std::filesystem::create_directory(splitDir);
+    const std::vector<std::filesystem::path> parts{splitDir / "target-00001-of-00002.gguf",
+                                                   splitDir / "target-00002-of-00002.gguf"};
+    const auto at = std::find_if(fixture.tensors.begin(), fixture.tensors.end(),
+                                 [](const Tensor &tensor) { return tensor.name == "blk.0.ffn_up_exps.weight"; });
+    const std::vector<Tensor> held[2]{{fixture.tensors.begin(), at}, {at, fixture.tensors.end()}};
+    std::map<std::string, uint32_t> partOf;
+    for (uint16_t number : {1, 0}) {
+      std::vector<test_gguf::Key> keys = number ? std::vector<test_gguf::Key>{} : metadata(wholeGeometry);
+      for (test_gguf::Key &key : test_gguf::splitKeys(number, 2, int32_t(fixture.tensors.size())))
+        keys.push_back(std::move(key));
+      splash::test::writeFile(parts[number], test_gguf::file(keys, held[number]));
+      for (const Tensor &tensor : held[number]) partOf[tensor.name] = number;
+    }
+    const model::OpenGguf splitGguf(model::findTargetGgufs(splitDir));
+    Plan splitPruned;
+    try {
+      splitPruned = {model::gguf::planImages(splitGguf.file(), architecture(cut), cut,
+                                             {.expertPrune = fixture.prune}),
+                     std::nullopt};
+    } catch (const model::GgufError &error) {
+      splitPruned = {{}, error.what()};
+    }
+    check(!splitPruned.error, "planner plans the expert limit over a split GGUF" +
+                                  (splitPruned.error ? ": " + *splitPruned.error : ""));
+    if (!splitPruned.error) {
+      bool same = splitPruned.images.size() == pruned.images.size();
+      for (const auto &[name, stride, columns] : experts) {
+        const auto *split = repackOf(splitPruned.images[0], name), *single = repackOf(pruned.images[0], name);
+        same = same && split && single && repackBytes(*split) == repackBytes(*single);
+        for (const model::gguf::TensorRows &source : split->sources)
+          same = same && source.file == &splitGguf.file().source(partOf.at(source.name));
+      }
+      same = same && copiesBytes(splitPruned.images[0], "blk.0.ffn_gate_inp.weight") ==
+                         copiesBytes(pruned.images[0], "blk.0.ffn_gate_inp.weight");
+      check(same, "planner's split gather reads the same bytes as its single-file one, each tensor from "
+                  "the part that holds it");
+    }
+  }
+
+  // A router of F32 values every one a BF16 value gathers narrowed to BF16,
+  // as floatKernelRows narrows it whole, its kept rows the file's.
+  {
+    std::vector<Tensor> exact = fixture.tensors;
+    Tensor &router = tensorNamed(exact, "blk.0.ffn_gate_inp.weight");
+    router.data = floatValues(router.data.size() / sizeof(float), 950, true);
+    const std::filesystem::path exactPath = directory / "prune-exact-router.gguf";
+    writeGguf(exactPath, exact, wholeGeometry);
+    model::WeightSource exactFile(exactPath);
+    const model::GgufFile exactGguf(exactFile);
+    model::gguf::PlanOptions options{.expertPrune = fixture.prune};
+    options.exactlyBfloat16 = [](const model::WeightSource &, uint64_t, uint64_t) { return true; };
+    const Plan narrowed = planOf(exactGguf, cut, options);
+    check(!narrowed.error, "planner narrows a BF16-exact router under an expert limit" +
+                               (narrowed.error ? ": " + *narrowed.error : ""));
+    if (narrowed.error) return;
+    std::vector<uint8_t> expected;
+    const uint64_t rowBytes = wholeGeometry.hiddenSize * sizeof(float);
+    for (const uint32_t kept : kPruneKept)
+      expected.insert(expected.end(), router.data.begin() + kept * rowBytes,
+                      router.data.begin() + (kept + 1) * rowBytes);
+    std::vector<const model::gguf::Copy *> copies;
+    for (const model::gguf::Copy &copy : narrowed.images[0].copies)
+      if (copy.source.name == "blk.0.ffn_gate_inp.weight") copies.push_back(&copy);
+    bool right = copies.size() == keptRuns().size();
+    for (const model::gguf::Copy *copy : copies)
+      right = right && copy->conversion == model::gguf::Conversion::NarrowToBfloat16;
+    check(right && copiesBytes(narrowed.images[0], "blk.0.ffn_gate_inp.weight") == expected,
+          "planner gathers and narrows a BF16-exact router");
+  }
+
+  // A manifest the files do not hold: another expert count, another limit,
+  // or the whole model's manifest over a cut release's files.
+  model::ExpertPrune wrongCount = *fixture.prune;
+  wrongCount.fileExperts = wholeGeometry.experts - 1;
+  const Plan mismatched =
+      planOf(wholeGguf, cut, {.expertPrune = std::make_shared<model::ExpertPrune>(wrongCount)});
+  check(names(mismatched, {"the expert importance manifest names 15 experts a layer", "qwen35moe.expert_count is 16"}),
+        "planner holds the GGUF's expert_count to the manifest's lists");
+  model::ExpertPrune wrongLimit = *fixture.prune;
+  wrongLimit.limit = 4;
+  const Plan limited = planOf(wholeGguf, cut, {.expertPrune = std::make_shared<model::ExpertPrune>(wrongLimit)});
+  check(names(limited, {"the target serves 8 routed experts, but the load keeps 4"}),
+        "planner holds the target to the count the limit keeps");
+  const Plan overCut = planOf(cutGguf, cut, {.expertPrune = fixture.prune});
+  check(names(overCut, {"the expert importance manifest names 16 experts a layer", "qwen35moe.expert_count is 8"}),
+        "planner refuses the whole model's manifest for a cut release's files");
+}
+
 } // namespace
 
 int main() {
@@ -2387,6 +2613,7 @@ int main() {
     const splash::test::TemporaryDirectory directory("splash-gguf-planner");
     guarded("planner on the dense target", [&] { checkDense(directory.path()); });
     guarded("planner on the MoE target", [&] { checkMoe(directory.path()); });
+    guarded("planner on the expert limit", [&] { checkExpertPrune(directory.path()); });
     guarded("planner on quantized alpha/beta", [&] { checkQuantizedAlphaBeta(directory.path()); });
     guarded("planner on llama.cpp's fused tensors", [&] { checkFusedTensors(directory.path()); });
     guarded("planner on the rotary metadata", [&] { checkRotary(directory.path()); });

@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -17,6 +18,7 @@
 #include <variant>
 #include <vector>
 
+#include "model/ExpertPrune.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/QwenHybridLayout.hpp"
@@ -231,6 +233,13 @@ struct PlanOptions {
   bool streamExperts = false;
   bool streamTable = false;
   Float16Weights weights = Float16Weights::Published;
+  // The experts a load keeps of a MoE target's routed experts
+  // (model/ExpertPrune.hpp, splash serve --expert-limit): the plan then
+  // gathers each layer's kept experts' rows of its routed experts' tensors
+  // and of its router, holds the GGUF's expert_count and the experts' .scale
+  // tensors to the manifest's lists' length, and plans the layer's experts
+  // and router at the limit's count the target serves.
+  std::shared_ptr<const ExpertPrune> expertPrune;
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values, uint32_t type)> exactlyMxfp8{};
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values)> exactlyBfloat16{};
 };

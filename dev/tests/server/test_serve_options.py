@@ -23,6 +23,14 @@ PARSERS = ((api.parse_args, SERVER_ARGS), (launcher.parse_args, LAUNCHER_ARGS))
 
 # Looped-Qwen4-35B-A3B's adapter manifest (mlx/default_t3), as released.
 LOOP_ADAPTER = Path(__file__).resolve().parents[1] / "fixtures" / "loop-adapter"
+# An importance manifest's file: --expert-importance names it, --expert-limit
+# keeps its first ids of.
+EXPERT_IMPORTANCE = (
+    Path(__file__).resolve().parents[1]
+    / "fixtures"
+    / "expert-importance"
+    / "importance.json"
+)
 
 
 def values(flag, accepted, refused, repeatable=False):
@@ -173,6 +181,46 @@ OPTIONS = {
             "16G": 16 * 1024**3,
         },
         ("0", "bad", "-2G"),
+    ),
+    # The two travel together: the limit keeps the first ids of the
+    # importance lists' files.
+    "--expert-limit": (
+        [
+            (
+                ["--expert-limit=16", f"--expert-importance={EXPERT_IMPORTANCE}"],
+                16,
+            ),
+            (
+                ["--expert-limit=320", f"--expert-importance={EXPERT_IMPORTANCE}"],
+                320,
+            ),
+        ],
+        [
+            ["--expert-limit=16"],
+            ["--expert-limit=16", f"--expert-importance={EXPERT_IMPORTANCE.parent}"],
+            ["--expert-limit=0", f"--expert-importance={EXPERT_IMPORTANCE}"],
+            ["--expert-limit=-1", f"--expert-importance={EXPERT_IMPORTANCE}"],
+            ["--expert-limit=8.5", f"--expert-importance={EXPERT_IMPORTANCE}"],
+            ["--expert-limit=bad", f"--expert-importance={EXPERT_IMPORTANCE}"],
+            ["--expert-limit=", f"--expert-importance={EXPERT_IMPORTANCE}"],
+        ],
+    ),
+    "--expert-importance": (
+        [
+            (
+                [f"--expert-importance={EXPERT_IMPORTANCE}", "--expert-limit=16"],
+                EXPERT_IMPORTANCE,
+            ),
+            (
+                [f"--expert-importance={EXPERT_IMPORTANCE}", "--expert-limit=512"],
+                EXPERT_IMPORTANCE,
+            ),
+        ],
+        [
+            [f"--expert-importance={EXPERT_IMPORTANCE}"],
+            ["--expert-importance="],
+            [f"--expert-importance={EXPERT_IMPORTANCE.parent}", "--expert-limit=16"],
+        ],
     ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",

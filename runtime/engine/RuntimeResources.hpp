@@ -183,6 +183,12 @@ struct RuntimeResourcesConfig {
   // the planned geometry and the load all take, and so the weights' manifest
   // and the persistent cache's namespace.
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // --expert-limit with --expert-importance (model::ExpertPrune.hpp,
+  // model::withExpertLimit): the routed experts a MoE target's load keeps of
+  // every layer, gathered from the files, which the sizing, the planned
+  // geometry and the load all plan with; none where the model serves all of
+  // them. The descriptor's layout already holds the limit's count.
+  std::shared_ptr<const model::ExpertPrune> expertPrune;
   // The prefill FFN's Neural Engine split (startAneFfn): off with
   // --disable-ane, and a benchmark round runs the split of the first so that
   // rounds repeat one another.

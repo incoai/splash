@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -567,31 +568,52 @@ uint32_t draftMaskToken(NSDictionary *draft, const QwenTargetDimensions &target)
   return token;
 }
 
+// The router's float projection routes whole 8-column tiles
+// (GgufFloatParams), so a served expert count is a multiple of it.
+constexpr uint32_t kRouterExpertTile = 8;
+
+// Whether a family's layout serves a count of routed experts: at most the
+// family's, whole tiles of the router's projection, and a shape the MoE
+// kernels route (ops::MoeShape: from the experts each token takes to the wide
+// slots).
+bool servesExperts(const QwenHybridLayout &target, uint32_t experts) {
+  ops::MoeShape shape = target.moeBlockShape();
+  shape.experts = experts;
+  return experts <= target.experts && experts % kRouterExpertTile == 0 && shape.valid();
+}
+
+// The fewest routed experts a family's layout serves, its most the family's:
+// what a refusal of a count it does not serve names beside it.
+uint32_t fewestServedExperts(const QwenHybridLayout &target) {
+  uint32_t fewest = kRouterExpertTile;
+  while (fewest < target.experts && !servesExperts(target, fewest)) fewest += kRouterExpertTile;
+  return fewest;
+}
+
 // The routed experts of a GGUF target of `target`'s family: its header's
 // expert_count, which the installer derives into the config's num_experts
 // (gguf.model_config), fewer than the family's in a pruned release. A count
-// is served when it is at most the family's, a shape the MoE kernels route
-// (ops::MoeShape: from the experts each token takes to the wide slots), and
-// whole 8-column tiles of the router's float projection (GgufFloatParams);
-// every start's planner holds the header and each expert tensor to it
-// (gguf::planImages). A config without it, which an earlier release
-// derived, states the family's.
+// is served when servesExperts takes it; every start's planner holds the
+// header and each expert tensor to it (gguf::planImages). A config without
+// num_experts, which an earlier release derived, states the family's.
 uint32_t ggufRoutedExperts(NSDictionary *text, const QwenHybridLayout &target) {
   if (!text[@"num_experts"]) return target.experts;
-  constexpr uint32_t routerTile = 8;
-  const auto served = [&](uint32_t experts) {
-    ops::MoeShape shape = target.moeBlockShape();
-    shape.experts = experts;
-    return experts <= target.experts && experts % routerTile == 0 && shape.valid();
-  };
   const uint32_t experts = requireWhole(text[@"num_experts"], "text config num_experts");
-  if (served(experts)) return experts;
+  if (servesExperts(target, experts)) return experts;
   // The refusal names the counts served, from the fewest to the family's.
-  uint32_t fewest = routerTile;
-  while (fewest < target.experts && !served(fewest)) fewest += routerTile;
   throw unsupportedModel("text config num_experts: GGUF " + std::to_string(experts) + ", " +
-                         std::string(target.family) + " a multiple of " + std::to_string(routerTile) + " from " +
-                         std::to_string(fewest) + " to " + std::to_string(target.experts));
+                         std::string(target.family) + " a multiple of " + std::to_string(kRouterExpertTile) +
+                         " from " + std::to_string(fewestServedExperts(target)) + " to " +
+                         std::to_string(target.experts));
+}
+
+// The layers a GGUF's blk.N tensors name — the plan's layer images: a looped
+// family's weights load as its weight layers', however many applications the
+// runtime runs.
+uint32_t ggufPlanLayers(const TargetLayout &target) {
+  if (const auto *qwen4 = std::get_if<Qwen4ExpLayout>(&target)) return qwen4->weightLayers();
+  if (const auto *inkling = std::get_if<Inkling2LoopLayout>(&target)) return inkling->weightLayers;
+  return std::visit([](const auto &layout) { return layout.layers; }, target);
 }
 
 // An MLX target's quantization, the "quantization" object of its config.json:
@@ -1127,6 +1149,92 @@ ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens) {
       },
       model.target);
   return model;
+}
+
+ModelDescriptor withExpertLimit(ModelDescriptor model, uint32_t limit,
+                                const std::filesystem::path &manifest, ExpertPrune &prune) {
+  @autoreleasepool {
+    if (model.targetSource != TargetSource::Gguf)
+      throw std::invalid_argument("an expert limit serves a GGUF target alone");
+    // The importance lists: one saliency-ordered list of expert ids per
+    // layer, whose first `limit` ids the load keeps. Every list names the
+    // target's experts once, and all of them the same number of them, the
+    // count the target's files hold (which the plan holds the GGUF's
+    // expert_count to).
+    const std::string label = "expert importance manifest";
+    std::string manifestDigest;
+    NSDictionary *lists = readObject(manifest, label, &manifestDigest);
+    std::map<uint32_t, std::vector<uint32_t>> saliency;
+    for (NSString *key in lists) {
+      const char *text = key.UTF8String;
+      uint64_t layer = 0;
+      if (!text || !*text) throw std::invalid_argument(label + " holds an empty key");
+      for (const char *at = text; *at; ++at) {
+        if (*at < '0' || *at > '9' || layer > (UINT32_MAX - 9) / 10)
+          throw std::invalid_argument(label + " holds a key that is not a layer index: " + std::string(text));
+        layer = layer * 10 + uint32_t(*at - '0');
+      }
+      const std::string where = label + " layer " + std::to_string(layer);
+      std::vector<uint32_t> ids;
+      for (id value in requireArray(lists, key, where)) ids.push_back(requireWhole(value, where));
+      std::vector<uint32_t> sorted = ids;
+      std::sort(sorted.begin(), sorted.end());
+      for (size_t i = 1; i < sorted.size(); ++i)
+        if (sorted[i] == sorted[i - 1])
+          throw std::invalid_argument(where + " holds a duplicate id " + std::to_string(sorted[i]));
+      saliency.emplace(uint32_t(layer), std::move(ids));
+    }
+    if (saliency.empty()) throw std::invalid_argument(label + " holds no layer");
+    const uint32_t fileExperts = saliency.begin()->second.size();
+    for (const auto &[layer, ids] : saliency) {
+      if (ids.size() != fileExperts)
+        throw std::invalid_argument(label + " layer " + std::to_string(layer) + " holds " +
+                                    std::to_string(ids.size()) + " ids, the manifest's layers hold " +
+                                    std::to_string(fileExperts));
+      for (const uint32_t id : ids)
+        if (id >= fileExperts)
+          throw std::invalid_argument(label + " layer " + std::to_string(layer) + " holds id " +
+                                      std::to_string(id) + ", past its " + std::to_string(fileExperts) + " experts");
+    }
+    if (fileExperts < limit)
+      throw std::invalid_argument(label + "'s lists hold " + std::to_string(fileExperts) +
+                                  " ids, fewer than the limit " + std::to_string(limit));
+    std::visit(
+        [&](auto &layout) {
+          if (layout.ffnKind != QwenFfnKind::SparseMoe)
+            throw std::invalid_argument(std::string(layout.family) + " has no routed experts to limit");
+          if (!servesExperts(layout, limit))
+            throw std::invalid_argument("expert limit: " + std::to_string(limit) + ", " +
+                                        std::string(layout.family) + " a multiple of " +
+                                        std::to_string(kRouterExpertTile) + " from " +
+                                        std::to_string(fewestServedExperts(layout)) + " to " +
+                                        std::to_string(layout.experts));
+          const uint32_t planLayers = ggufPlanLayers(model.target);
+          for (const auto &[layer, ids] : saliency)
+            if (layer >= planLayers)
+              throw std::invalid_argument(label + " holds a key past the target's " +
+                                          std::to_string(planLayers) + " layers: " + std::to_string(layer));
+          // The kept ids of every MoE layer, sorted and compacted into the
+          // indices the served model routes over; a dense layer keeps none.
+          prune.keep.assign(planLayers, {});
+          for (uint32_t layer = layout.leadingDenseLayers; layer < planLayers; ++layer) {
+            const auto found = saliency.find(layer);
+            if (found == saliency.end())
+              throw std::invalid_argument(label + " holds no list for layer " + std::to_string(layer));
+            std::vector<uint32_t> kept(found->second.begin(), found->second.begin() + limit);
+            std::sort(kept.begin(), kept.end());
+            prune.keep[layer] = std::move(kept);
+          }
+          prune.limit = limit;
+          prune.fileExperts = fileExperts;
+          prune.source = manifest;
+          layout.experts = limit;
+        },
+        model.target);
+    model.sourceIdentity = weightDigest(model.sourceIdentity + "\n" + manifestDigest);
+    if (!model.valid()) throw std::invalid_argument("the limited model is invalid");
+    return model;
+  }
 }
 
 ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {

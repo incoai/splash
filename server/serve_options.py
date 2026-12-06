@@ -220,6 +220,23 @@ def parse_sparse_kv_memory(value):
     return _memory_size(value, "1200M", ())
 
 
+def parse_expert_limit(value):
+    try:
+        limit = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive expert count") from None
+    if limit <= 0:
+        raise argparse.ArgumentTypeError("must be a positive expert count")
+    return limit
+
+
+def parse_expert_importance(value):
+    path = Path(value).expanduser().absolute()
+    if not value.strip() or not path.is_file():
+        raise argparse.ArgumentTypeError("must name an importance manifest file")
+    return path
+
+
 def parse_cache_dir(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a directory")
@@ -646,6 +663,38 @@ SERVE_OPTIONS = (
             "see streamed experts)",
         ),
         engine=EngineArgument("--expert-memory"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--expert-limit",
+        "memory",
+        dict(
+            type=parse_expert_limit,
+            default=None,
+            metavar="EXPERTS",
+            help="of a GGUF MoE model, the routed experts every layer keeps, "
+            "with --expert-importance: the first EXPERTS ids of each layer's "
+            "saliency-ordered importance lists, read as a smaller model whose "
+            "files hold fewer experts, without preparing any, so changing the "
+            "limit prepares nothing again (default: none, every expert)",
+        ),
+        engine=EngineArgument("--expert-limit"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--expert-importance",
+        "memory",
+        dict(
+            type=parse_expert_importance,
+            default=None,
+            metavar="FILE",
+            help="a GGUF MoE model's per-layer expert importance lists, a JSON "
+            "object of each layer's experts in saliency order: with "
+            "--expert-limit, every layer keeps the first limit ids of its "
+            "list, and the model serves them as a cut of its own files "
+            "(default: none)",
+        ),
+        engine=EngineArgument("--expert-importance"),
         needs="experts",
     ),
     ServeOption(
@@ -1121,6 +1170,11 @@ def check_serve_arguments(parser, args):
         )
     if args.cache_dir is not None and not args.persistent_cache:
         parser.error("--cache-dir needs --persistent-cache")
+    if (args.expert_limit is None) != (args.expert_importance is None):
+        parser.error(
+            "--expert-limit needs --expert-importance, and "
+            "--expert-importance needs --expert-limit"
+        )
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"

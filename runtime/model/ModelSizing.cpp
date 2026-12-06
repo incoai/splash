@@ -56,7 +56,10 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
   for (const gguf::Image &image : streamed)
     if (image.streamedRows) {
       result.tableBytes =
-          loadedBytes(plan({.streamExperts = streams.streamExperts, .weights = streams.weights})) - result.loadedBytes;
+          loadedBytes(plan({.streamExperts = streams.streamExperts,
+                            .weights = streams.weights,
+                            .expertPrune = streams.expertPrune})) -
+              result.loadedBytes;
       const SparseRowStoreOptions rows = streamedTableRows(layout);
       result.tableRowBytes = image.streamedRows->rowBytes;
       const uint64_t working =
@@ -70,7 +73,10 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
     }
   if (streams.streamExperts) {
     result.expertBytes =
-        loadedBytes(plan({.streamTable = result.tableBytes != 0, .weights = streams.weights})) - result.loadedBytes +
+        loadedBytes(plan({.streamTable = result.tableBytes != 0,
+                          .weights = streams.weights,
+                          .expertPrune = streams.expertPrune})) -
+            result.loadedBytes +
         residentExpertSlotsBytes(layout.experts);
     StreamedBlocks blocks;
     blocks.blocks = gguf::streamedExperts(
