@@ -19,7 +19,7 @@ READ = (
     "sys.path.insert(0, sys.argv[1])\n"
     "from install import paths\n"
     "print(json.dumps({name: str(getattr(paths, name))"
-    " for name in ('DATA', 'MODELS', 'RUNTIME')}))\n"
+    " for name in ('DATA', 'MODELS', 'RUNTIME', 'PIN_OWNERS')}))\n"
 )
 
 
@@ -73,6 +73,7 @@ class PathsTests(unittest.TestCase):
                         "DATA": support,
                         "MODELS": tree / "install/models",
                         "RUNTIME": tree / "build/runtime",
+                        "PIN_OWNERS": support / "pin-owners",
                     },
                 )
 
@@ -86,16 +87,19 @@ class PathsTests(unittest.TestCase):
                         "DATA": support,
                         "MODELS": support / "models",
                         "RUNTIME": support / "runtime",
+                        "PIN_OWNERS": support / "pin-owners",
                     },
                 )
 
     def test_splash_data_dir_holds_the_models_and_key_not_the_runtime(self):
         # The servers' locks and serve records stay where they are without
-        # it: every server, an upgrade and a build see them all.
+        # it: every server, an upgrade and a build see them all; so do the
+        # records of whose each Hub cache pin is, for every models root.
         nobody = Path(pwd.getpwnam("nobody").pw_dir)
+        support = self.home / "Library/Application Support/Splash"
         runtime = {
             False: self.tree(packaged=False) / "build/runtime",
-            True: self.home / "Library/Application Support/Splash/runtime",
+            True: support / "runtime",
         }
         for data_dir, named in (
             (str(self.root / "data"), self.root / "data"),
@@ -111,6 +115,7 @@ class PathsTests(unittest.TestCase):
                             "DATA": named,
                             "MODELS": named / "models",
                             "RUNTIME": runtime[packaged],
+                            "PIN_OWNERS": support / "pin-owners",
                         },
                     )
 
