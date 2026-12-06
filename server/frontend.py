@@ -1018,7 +1018,13 @@ class Frontend:
                 prompt.template_effort,
             ),
             chat_format=self.chat_format,
-            thinking_token_budget=options.thinking_token_budget if thinking else None,
+            # A generation prompt that opens the reasoning (thinking) or a
+            # model that opens it itself (think_start_ids) is a budget's.
+            thinking_token_budget=(
+                options.thinking_token_budget
+                if thinking or self.chat_format.think_start_ids
+                else None
+            ),
             tool_policy=tool_policy,
             response_validator=response_validator,
             response_format=body.get("response_format"),

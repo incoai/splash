@@ -1592,18 +1592,20 @@ splash serve --model mlx-community/Qwen3.8-27B-4bit --thinking-token-budget 1200
   --thinking-end-text $'\n\nConsidering the limited time, I have to give the solution based on the thinking directly now.\n</think>'
 ```
 
-A budget applies only where generation starts in a thinking block, and one the
-output limit reaches first changes nothing; the output limit can also cut the
-end short. Where the context leaves a request less room than its output limit,
+A budget applies where generation starts in a thinking block, or where the
+model opens one itself with its chat format's opening tokens, as Flint and
+Inkling 2 do: the budget counts the thinking tokens after those opening
+tokens, and where the output starts otherwise, it caps nothing. One the output
+limit reaches first changes nothing; the output limit can also cut the end
+short. The opening tokens count against the output limit before the budget and
+the answer. Where the context leaves a request less room than its output limit,
 the budget keeps its share of that room, and the answer the rest, a limit past
 the budget plus the room counting as the budget plus the room: a budget of
 24,576 under a limit of 32,768 with 20,000 tokens of context left ends thinking
 at 15,000, and one of 8,192 under a limit of 2,147,483,647 with 122,072 left at
-7,676. A model that opens its thinking itself, as Flint and Inkling 2 do,
-never starts in one, and a budget caps nothing for it: the family's option
-report (`install/families.py`), which the app reads, lists
-`--thinking-token-budget` and `--thinking-end-text` as acting on none of its
-models. Where the output may call a tool, a
+7,676. The family's option report (`install/families.py`), which the app reads,
+offers `--thinking-token-budget` and `--thinking-end-text` to a family whose
+prompt or model opens the reasoning. Where the output may call a tool, a
 call's opening ends thinking too, so the end never lands inside a call. The
 engine takes any `<tool_call>` token for that opening, while the reply's
 reasoning ends only where `<tool_call>` is followed by `\n<function=`: a stray

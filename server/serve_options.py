@@ -514,8 +514,10 @@ class ServeOption:
     # the facts install/families.py reports: a fact of its layout, as the
     # engine gives it (experts, recurrent_state, ple_table, sparse_kv,
     # dense_ffn), or of its release (vision; reasoning_switch, its chat
-    # format's effort reaching the model, and prompt_switches_reasoning, the
-    # effort turning its reasoning on and off). None: every model.
+    # format's effort reaching the model; prompt_switches_reasoning, the
+    # effort turning its reasoning on and off; and thinking_budget, whether
+    # the prompt or the model opens the reasoning a budget caps). None:
+    # every model.
     needs: str | None = None
 
     @property
@@ -872,7 +874,7 @@ SERVE_OPTIONS = (
             "SPLASH_THINKING_TOKEN_BUDGET, else no cap)",
         ),
         environment="SPLASH_THINKING_TOKEN_BUDGET",
-        needs="prompt_switches_reasoning",
+        needs="thinking_budget",
     ),
     ServeOption(
         "--thinking-end-text",
@@ -886,7 +888,7 @@ SERVE_OPTIONS = (
             "after a reasoning)",
         ),
         environment="SPLASH_THINKING_END_TEXT",
-        needs="prompt_switches_reasoning",
+        needs="thinking_budget",
     ),
     ServeOption(
         "--chat-template-file",

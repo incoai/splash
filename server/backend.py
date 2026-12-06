@@ -1172,16 +1172,22 @@ class NativeBackend:
             # limit past the budget plus the room counts as the budget plus the
             # room.
             budget = budget * max_new // min(requested, budget + max_new)
-        # A budget the output limit reaches first closes nothing.
-        if budget is None or budget >= max_new:
+        if budget is None:
             return None
+        # A budget the output limit reaches first closes nothing, and a model
+        # that opens the reasoning itself spends the opening's tokens before
+        # it.
         chat_format = job.chat_format
+        opening = 0 if job.thinking else len(chat_format.think_start_ids)
+        if budget + opening >= max_new:
+            return None
         return wire.ThinkingBudget(
             budget,
             self.thinking_end or (chat_format.think_end_id,),
             chat_format.call_open_id
             if job.may_call_tools and chat_format.calls_end_reasoning
             else chat_format.think_end_id,
+            chat_format.think_start_ids if opening else (),
         )
 
     def release_weights(self, timeout=5.0):

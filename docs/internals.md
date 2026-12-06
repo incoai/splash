@@ -4016,11 +4016,16 @@ counters include:
 The engine receives `ignore_eos` as bit 0 of the request frame's flags word and
 `return_progress` as bit 1; the word rejects undefined bits.
 
-A request that generates in a thinking block may carry a thinking budget: its
+A request whose thinking a budget caps may carry a thinking budget: its
 tokens, the end tokens the engine selects where it runs out, the last of which
-closes thinking, and a second token that also ends it, a call's opening where
-the output may call a tool. The engine counts the thinking tokens it selects,
-and then the end tokens. In the selection where the budget runs out, one small
+closes thinking, a second token that also ends it, a call's opening where the
+output may call a tool, and the opening tokens of a model that opens its
+reasoning itself, as Flint and Inkling 2 do. The engine counts the thinking
+tokens it selects, and then the end tokens. Where the opening tokens are not
+empty, the engine waits for the output to start with them before it arms the
+budget, selecting one token a cycle so that speculation cannot pass the next
+one; an output that starts otherwise abandons the budget, which caps nothing.
+In the selection where the budget runs out, one small
 dispatch gives the rows of that depth and deeper the end's tokens, unless a
 draft token on the row's path up to that depth ended thinking, so acceptance
 keeps the draft only where it drafted the end. Once no thinking token is left,

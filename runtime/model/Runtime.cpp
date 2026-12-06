@@ -375,10 +375,13 @@ struct Runtime::Impl {
     // While the request thinks under a budget (ModelRequest::thinkingBudget),
     // that budget with the thinking tokens it may still select and, once
     // they ran out, the tokens of its end it selected; none once thinking
-    // ended.
+    // ended. `startMatched` is how many of a self-opening budget's start
+    // tokens its output has matched, which is all of them, none, where the
+    // prompt opened the reasoning.
     struct Thinking final {
       ThinkingBudget budget;
       uint32_t endSelected = 0;
+      uint32_t startMatched = 0;
     };
     std::optional<Thinking> thinking;
     // A constrained request's final prompt row, held from its prompt's end
@@ -1556,7 +1559,8 @@ struct Runtime::Impl {
   // whose mask admits it.
   static ops::SamplingPolicy samplingPolicy(const Request &entry) noexcept {
     std::optional<ops::ThinkingCutoff> cutoff;
-    if (entry.thinking) {
+    if (entry.thinking &&
+        entry.thinking->startMatched == entry.thinking->budget.start.size()) {
       const ThinkingBudget &budget = entry.thinking->budget;
       cutoff = ops::ThinkingCutoff{
           budget.tokens,
@@ -1648,6 +1652,18 @@ struct Runtime::Impl {
       if (!entry.thinking)
         break;
       ThinkingBudget &budget = entry.thinking->budget;
+      // A self-opening budget waits for the output to begin with its start
+      // tokens. The lane selects one token a cycle until it has them
+      // (submitDecodeBatch), so the match is whole here; an output that
+      // begins otherwise is not this budget's thinking, and it caps nothing.
+      if (entry.thinking->startMatched < budget.start.size()) {
+        if (token != budget.start[entry.thinking->startMatched]) {
+          entry.thinking.reset();
+          break;
+        }
+        ++entry.thinking->startMatched;
+        continue;
+      }
       if (token == budget.end.back() || token == budget.alsoEnds)
         entry.thinking.reset();
       else if (budget.tokens)
@@ -4208,8 +4224,17 @@ Runtime::decodeAsync(const BatchPlan &plan,
     // rows below propose.
     const ops::SamplingPolicy policy = Impl::samplingPolicy(entry);
     const std::optional<ops::ThinkingCutoff> &cutoff = policy.thinkingCutoff;
+    // A self-opening budget's lane selects one token a cycle until its start
+    // tokens are matched, as the match is checked on the host after a
+    // selection: no proposal may pass the next start token.
+    const bool opening = entry.thinking &&
+        entry.thinking->startMatched < entry.thinking->budget.start.size();
     const uint32_t left = impl_->verifyBudget ? remaining : kDecodeRows;
-    depths[lane] = std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
+    depths[lane] = opening ? 0
+                           : std::min({left, kDecodeRows,
+                                       cutoff && cutoff->row ? cutoff->row + 1
+                                                             : kDecodeRows}) -
+                                 1;
     proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane]);
     curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
     // The rows the lane holds: its anchor and its tree to its depth, or, for
@@ -4247,6 +4272,12 @@ Runtime::decodeAsync(const BatchPlan &plan,
     // At most the rows the step may give the lane: its cap, and the step's
     // rows past a row of each other lane.
     laneResult.maximumRetained = std::min({remaining, step.laneCap, step.rows - (width - 1)});
+    // An unmatched self-opening budget counts the output one token a cycle,
+    // so no row past the next start token can be selected before it is
+    // known.
+    if (entry.thinking &&
+        entry.thinking->startMatched < entry.thinking->budget.start.size())
+      laneResult.maximumRetained = std::min(laneResult.maximumRetained, 1U);
     laneResult.forcedChain = proposals[lane].forced;
     if (const auto cutoff = Impl::samplingPolicy(entry).thinkingCutoff) {
       laneResult.endDrafts = cutoff->replacedProposals();
