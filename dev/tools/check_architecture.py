@@ -411,8 +411,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # model's inspection applies (model::withLoopAdapter). 35,206 adds 5 for a
 # lane free to run, which keeps no retry time (Engine::tick). 35,212 adds 6 for
 # a lane's window-part read that has not started when a failed read poisons
-# its block, which fails with it (Cache::pollTierTransfers).
-ENGINE_LINE_BUDGET = 35_212
+# its block, which fails with it (Cache::pollTierTransfers). 35,216 adds 4 for
+# the Neural Engine's refusals counted in a row: a start whose split serves
+# keeps its record with none (engine::finishAneFfn).
+ENGINE_LINE_BUDGET = 35_216
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

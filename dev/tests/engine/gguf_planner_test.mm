@@ -11,6 +11,7 @@
 #include "GgufFixtures.hpp"
 #include "Inkling2Fixtures.hpp"
 #include "TestCheckpoint.hpp"
+#include "TestChecks.hpp"
 #include "metal/abi/Gguf.h"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
@@ -24,6 +25,7 @@
 
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -1054,6 +1056,49 @@ void checkSplit(const std::filesystem::path &directory) {
   }
   check(same && partRead[0] && partRead[1],
         "planner reads each tensor of a split GGUF from its part into the whole file's images");
+}
+
+// The dense target's tensors in the first part of a split GGUF, and in each
+// of seven more parts as many tensors as one file may list (16,384,
+// GgufFile), none of which a block reads, the parts' headers alone, as the
+// installer's model check reads them: the plan names each unread tensor once,
+// in the order the parts list them, within half a second. It took 5.4 s
+// while each was compared with every one named before it.
+void checkSplitUnread(const std::filesystem::path &directory) {
+  const SmallTarget target = smallTarget(false);
+  const model::QwenTargetDimensions &g = target.geometry;
+  constexpr uint16_t kParts = 8;
+  constexpr uint32_t kUnread = 16384;
+  const auto split = directory / "unread";
+  std::filesystem::create_directory(split);
+  std::vector<std::filesystem::path> parts;
+  std::string expected = "GGUF tensors this build cannot load: ";
+  for (uint16_t number = 0; number < kParts; ++number) {
+    std::vector<test_gguf::Key> keys = number ? std::vector<test_gguf::Key>{} : metadata(g);
+    for (test_gguf::Key &key :
+         test_gguf::splitKeys(number, kParts, int32_t(target.tensors.size() + (kParts - 1) * kUnread)))
+      keys.push_back(std::move(key));
+    std::vector<Tensor> tensors = number ? std::vector<Tensor>{} : target.tensors;
+    for (uint32_t index = 0; number && index < kUnread; ++index) {
+      tensors.push_back({"unread." + std::to_string(number) + "." + std::to_string(index), {1}, model::ggml::kF32, {}});
+      expected += (number == 1 && !index ? "" : ", ") + tensors.back().name + " (unused)";
+    }
+    parts.push_back(split / ("part-" + std::to_string(number) + ".gguf"));
+    splash::test::writeFile(parts.back(), test_gguf::file(keys, tensors));
+  }
+  const model::OpenGguf gguf(parts, model::GgufContents::Headers);
+  std::string refusal;
+  const auto start = std::chrono::steady_clock::now();
+  try {
+    (void)model::gguf::planImages(gguf.file(), architecture(g), g);
+  } catch (const model::GgufError &error) {
+    refusal = error.what();
+  }
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  check(refusal == expected, "planner names each tensor no block reads in a split GGUF's parts once, in their order");
+  check(ms < splash::test::timeBound(500),
+        "planner refuses " + std::to_string((kParts - 1) * kUnread) + " tensors no block reads in " +
+            std::to_string(ms) + " ms");
 }
 
 // A small flint target, its GGUF as llama.cpp writes Flint's: four layers
@@ -2395,6 +2440,7 @@ int main() {
     guarded("planner on Flash-Next hyper-connections", [&] { checkHyperConnections(directory.path()); });
     guarded("planner on Flash-Next's PLE table", [&] { checkPleTable(directory.path()); });
     guarded("planner on a split GGUF", [&] { checkSplit(directory.path()); });
+    guarded("planner on a split GGUF's unread tensors", [&] { checkSplitUnread(directory.path()); });
     guarded("planner on Flint", [&] { checkFlint(directory.path()); });
     guarded("planner on NVFP4 activation scales", [&] { checkNvfp4InputScale(directory.path()); });
     guarded("planner on gathered values", [&] { checkGatheredValues(directory.path()); });
