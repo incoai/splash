@@ -36,6 +36,47 @@ from . import models
 # Seconds the Hub may take to resolve a revision before the installed
 # assembly starts without it.
 HUB_TIMEOUT = 5
+# The variables that name a proxy, in either case (clients.PROXY_VARIABLES),
+# and the hosts a proxy taken from the system never receives.
+PROXY_VARIABLES = ("http_proxy", "https_proxy", "all_proxy")
+DIRECT_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def take_system_proxy(environment=os.environ):
+    """Name the macOS system proxy, as System Settings and the proxy apps set
+    it, in an environment that names none: the Hub's clients, httpx and
+    hf-xet, take their proxy from the environment alone, so without it a Mac
+    that reaches the Hub only through that proxy cannot download. Loopback and
+    the hosts the system exempts stay direct (no_proxy). An environment that
+    names a proxy, or a Mac without one, is left as it is."""
+    if any(
+        value and name.lower() in PROXY_VARIABLES for name, value in environment.items()
+    ):
+        return
+    try:
+        import _scproxy
+        import urllib.request
+
+        proxies = urllib.request.getproxies_macosx_sysconf()
+        exceptions = _scproxy._get_proxy_settings().get("exceptions", [])
+    except (ImportError, AttributeError, OSError):
+        return
+    named = {s: proxies[s] for s in ("http", "https") if proxies.get(s)}
+    if not named:
+        return
+    for scheme, url in named.items():
+        environment[f"{scheme}_proxy"] = url
+    exempt = [
+        h
+        for h in (
+            environment.get("no_proxy") or environment.get("NO_PROXY") or ""
+        ).split(",")
+        if h
+    ]
+    exempt += [h for h in (*DIRECT_HOSTS, *exceptions) if h not in exempt]
+    environment["no_proxy"] = ",".join(exempt)
+
+
 # Seconds between two measurements of a download's progress.
 PROGRESS_INTERVAL = 0.25
 # Seconds after which a log gets a download's progress line even short of
@@ -548,7 +589,9 @@ class Repository:
         else:
             # Only a request needs the client and the Hub's API: an offline
             # or pinned start of an installed model imports neither (httpx
-            # alone took 67 ms of that start's 0.14 s).
+            # alone took 67 ms of that start's 0.14 s). The clients take the
+            # system's proxy from the environment (take_system_proxy).
+            take_system_proxy()
             import httpx
             from huggingface_hub import HfApi
 
