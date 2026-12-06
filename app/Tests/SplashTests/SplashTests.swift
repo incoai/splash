@@ -172,7 +172,7 @@ struct ServeSettingsTests {
     /// sparse KV, Neural Engine or thinking switch.
     static let flint = ModelFamily(unusable: ["--language-only", "--state-format", "--cached-states", "--ple-memory", "--sparse-kv-memory",
                                               "--disable-ane", "--recalibrate-ane", "--max-image-pixels", "--default-reasoning-effort",
-                                              "--thinking-token-budget", "--thinking-end-text"],
+                                              "--thinking-token-budget", "--thinking-end-text", "--strict-thinking"],
                                    contextTokens: 262_144, maxContextTokens: 262_144)
     static let moe = ModelFamily(unusable: ["--ple-memory", "--sparse-kv-memory", "--disable-ane", "--recalibrate-ane"],
                                  contextTokens: 262_144, maxContextTokens: 1_010_000)
