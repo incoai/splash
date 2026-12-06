@@ -595,6 +595,22 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
   const bool step = std::getenv("SPLASH_VULKAN_STEP") != nullptr;
   const auto stepThrough = [&](const ComputeDispatch &dispatch) {
     vkCheck(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer failed");
+    {
+      // Before the submit, so a dispatch the GPU never finishes is on
+      // record with its parameters (the first 16 words of each bytes
+      // binding, hex) and its address table's size.
+      std::ostringstream line;
+      line << "splash-vulkan: submit " << dispatch.pipelineName << " groups " << dispatch.threadgroups.x << "x"
+           << dispatch.threadgroups.y << "x" << dispatch.threadgroups.z;
+      for (const BytesBinding &b : dispatch.bytes) {
+        line << " bytes" << b.index << "=[" << std::hex;
+        const auto *words = static_cast<const uint32_t *>(b.data);
+        for (uint64_t i = 0; i < std::min<uint64_t>(16, b.sizeBytes / 4); ++i) line << (i ? " " : "") << words[i];
+        line << std::dec << "]";
+      }
+      if (dispatch.addresses.buffers) line << " addresses@" << dispatch.addresses.index << " n=" << dispatch.addresses.buffers->size();
+      writeStderrLine(line.str());
+    }
     const auto started = AwakeClock::now();
     VkFence fence = submitBuffer(commandBuffer);
     const bool finished = waitFence(*this, fence);
