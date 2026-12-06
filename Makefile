@@ -590,7 +590,9 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	verify_gdn_fused_table16_vh32_f32 verify_gdn_fused_table16_vh32_f32_r16 \
 	draft_select_top16_sharded draft_select_edges \
 	attention_sparse_reduce_kv2_g8_vt_table16 \
-	draft_attention_bf16_reduce_q16kv2 draft_attention_qkv_q16kv2 draft_attention_bf16_split_q16kv2_causal
+	draft_attention_bf16_reduce_q16kv2 draft_attention_qkv_q16kv2 draft_attention_bf16_split_q16kv2_causal \
+	attention_q8_sparse_kv2_g8_vt draft_select_tree
+attention_q8_sparse_kv2_g8_vt_SRC := sparse_split_q8_g8
 draft_attention_qkv_q16kv2_SRC := draft_attention_qkv
 draft_attention_bf16_split_q16kv2_causal_SRC := draft_attention_split
 draft_attention_bf16_reduce_q16kv2_SRC := draft_attention_bf16_reduce

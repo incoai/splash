@@ -1,0 +1,372 @@
+// draft_select_tree (decode/sampling.metal): one workgroup per lane grows
+// its verify tree (DraftTreeParams). Threads 0..111 first fill the lattice,
+// one a (proposal position, predecessor candidate): the softmax at
+// temperature 1 of the position's candidates' unary scores plus the edges
+// draft_select_edges left in the partial-values scratch, each sum
+// softcapped, and the predecessor's TREE_CHILDREN most likely. Thread 0
+// then grows the tree best first: Metal's first simdgroup does it with a
+// lane a candidate (simd max/min/sum/shuffle over the 16); every one of those
+// is a reduction over the candidates, so one thread's loops in candidate
+// order give the same picks (lowest index among equal keys). The made rows
+// are then written one a thread, lane l's from row l * ROWS.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define POSITIONS 7u
+#define CANDIDATES 16u
+#define MOST_SHARDS 32u
+#define ROWS 16u
+#define CHILDREN 4u
+#define CHAIN_TOKENS (ROWS - 1u)
+#define AGREEMENTS 4u
+#define ENTRIES (ROWS * (CHILDREN + 1u))
+#define STOP_TOKENS 4u
+#define NO_CANDIDATE 0xffu
+#define NO_CHAIN_TOKEN 0xffffffffu
+#define NO_TOKEN 0xffffffffu
+#define TREE_ROOT 0xffffu
+#define TREE_CHAIN 0x80000000u
+#define NEG_INF (-1.0 / 0.0)
+
+layout(set = 0, binding = 0, std430) readonly buffer Cands { uint e[]; } candidates;
+layout(set = 0, binding = 1, std430) readonly buffer Unary { float e[]; } unary;
+layout(set = 0, binding = 2, std430) readonly buffer PartialValues { float e[]; } partial_values;
+layout(set = 0, binding = 3, std430) readonly buffer ChainTokens { uint e[]; } chain_tokens;
+layout(set = 0, binding = 4, std430) readonly buffer ChainRates { float e[]; } chain_rates;
+layout(set = 0, binding = 5, std430) writeonly buffer Tokens { uint e[]; } tokens;
+// SplashTreeRow: {ancestors, parent | depth << 16}.
+layout(set = 0, binding = 6, std430) writeonly buffer Tree { uvec2 e[]; } tree;
+layout(set = 0, binding = 7, std430) writeonly buffer Scores { vec2 e[]; } scores;
+layout(set = 0, binding = 8, std430) writeonly buffer Sizes { uint e[]; } sizes;
+// A row's CHILDREN draws, one byte each: one word a row.
+layout(set = 0, binding = 9, std430) writeonly buffer Draws { uint e[]; } draws;
+layout(set = 0, binding = 10, std430) writeonly buffer Next { float e[]; } next;
+layout(set = 0, binding = 11, std430) writeonly buffer Caps { float e[]; } caps;
+// DraftTreeParams: anchor[8] 0-7, depth[8] 8-15, chain[8] 16-23,
+// children[8] 24-31, lanes 32, softcap 33, stop_tokens[4] 34-37, slope[8]
+// 38-45, intercept[8][7] 46-101, temperature[8] 102-109, noise[8][2]
+// 110-125.
+layout(set = 0, binding = 12, std140) uniform Params { uvec4 p[32]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+float fparam(uint i) { return uintBitsToFloat(param(i)); }
+
+// TreeLattice.
+shared uint ids[POSITIONS * CANDIDATES];
+shared float probability[POSITIONS * CANDIDATES * CANDIDATES];
+shared uint likeliest[POSITIONS * CANDIDATES * CHILDREN];
+// TreeEntries.
+shared float entry_score[ENTRIES];
+shared uint entry_info[ENTRIES];
+shared uint entries_size, entries_open;
+// TreeRows.
+shared uint row_token[ROWS];
+shared uint row_ancestors[ROWS];
+shared uint row_parent[ROWS];
+shared uint row_depth[ROWS];
+shared bool row_on_chain[ROWS];
+shared float row_q[ROWS];
+shared float row_estimate[ROWS];
+shared float row_cap[ROWS];
+shared uint64_t row_key[ROWS];
+shared uint row_draw[ROWS * CHILDREN];
+shared float row_left[ROWS * CHILDREN];
+shared float row_next[ROWS * CANDIDATES];
+shared uint rows_made;
+
+uint lane;
+
+bool stopToken(uint token) {
+  bool stop = false;
+  for (uint place = 0u; place < STOP_TOKENS; ++place)
+    stop = stop || token == param(34u + place);
+  return stop && token != NO_TOKEN;
+}
+
+void treePush(float score, uint info) {
+  uint at = entries_size++;
+  entry_score[at] = score;
+  entry_info[at] = info;
+  ++entries_open;
+}
+
+// The open entry the tree takes next: the largest score, the earliest
+// pushed among equal ones.
+uint treeNextEntry() {
+  float best = NEG_INF;
+  uint at = ENTRIES;
+  for (uint entry = 0u; entry < entries_size; ++entry)
+    if (entry_score[entry] > best) {
+      best = entry_score[entry];
+      at = entry;
+    }
+  return at;
+}
+
+uint treeInfo(bool chain, uint parent, uint position, uint index) {
+  return (chain ? TREE_CHAIN : 0u) | parent << 16 | position << 8 | index;
+}
+
+void treeRowClear(uint row) {
+  for (uint c = 0u; c < CHILDREN; ++c)
+    row_draw[row * CHILDREN + c] = NO_CANDIDATE;
+  for (uint i = 0u; i < CANDIDATES; ++i)
+    row_next[row * CANDIDATES + i] = 0.0;
+}
+
+// The estimate of the lane's draft step of probability q at proposal
+// position p, q kept off 0 and 1 for its logit.
+float treeDraftEstimate(float q, uint position) {
+  q = clamp(q, 1.0e-6, 1.0 - 1.0e-6);
+  float z = fparam(38u + lane) * log(q / (1.0 - q)) + fparam(46u + lane * POSITIONS + position);
+  return 1.0 / (1.0 + exp(-z));
+}
+
+// A host chain token's agreement with the draft at its depth: the draft's
+// most likely candidate there, another of its candidates, none, or past its
+// positions.
+uint treeAgreement(uint token, uint depth) {
+  if (depth >= POSITIONS)
+    return 3u;
+  if (token == ids[depth * CANDIDATES])
+    return 0u;
+  for (uint i = 1u; i < CANDIDATES; ++i)
+    if (token == ids[depth * CANDIDATES + i])
+      return 1u;
+  return 2u;
+}
+
+float treeChainRate(uint depth) {
+  uint token = chain_tokens.e[lane * CHAIN_TOKENS + depth];
+  return chain_rates.e[lane * CHAIN_TOKENS * AGREEMENTS + depth * AGREEMENTS + treeAgreement(token, depth)];
+}
+
+// The splitmix64 finalizer.
+uint64_t treeHash(uint64_t value) {
+  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ul;
+  value = (value ^ (value >> 27)) * 0x94d049bb133111ebul;
+  return value ^ (value >> 31);
+}
+
+uint64_t treeKey(uint64_t parent, uint token) {
+  return treeHash(parent + 0x9e3779b97f4a7c15ul * (uint64_t(token) + 1ul));
+}
+
+// The standard Gumbel of candidate `token` under a row of key `key`: a
+// uniform of the top 23 bits of a hash of the two, (k + 0.5) / 2^23, exact
+// in fp32 and inside (0, 1).
+float treeGumbel(uint64_t key, uint token) {
+  uint64_t value = treeHash(key ^ 0xd1b54a32d192ed03ul * (uint64_t(token) + 1ul));
+  float u = (float(uint(value >> 41)) + 0.5) * 1.1920928955078125e-7;
+  return -log(-log(u));
+}
+
+// The cap of the step row `parent` drew to its candidate `index`.
+float treeCap(uint parent, uint index) {
+  for (uint child = 0u; child < CHILDREN; ++child)
+    if (row_draw[parent * CHILDREN + child] == index)
+      return row_left[parent * CHILDREN + child];
+  return 1.0;
+}
+
+// A draft row's entries for its children at the next position and its record
+// of them (tree_expand): a greedy lane's most likely candidates, a sampled
+// lane's Gumbel-top-k draws without replacement from q_T.
+void treeExpand(uint children, uint row, uint position, uint predecessor, float score,
+                uint chain_token, float chain_rate) {
+  uint q = (position * CANDIDATES + predecessor) * CANDIDATES;
+  float temperature = fparam(102u + lane);
+  float top = probability[q];
+  for (uint i = 1u; i < CANDIDATES; ++i)
+    top = max(top, probability[q + i]);
+  float weight[CANDIDATES];
+  float mass = 0.0;
+  for (uint i = 0u; i < CANDIDATES; ++i) {
+    float own_q = probability[q + i];
+    weight[i] = temperature == 0.0 || !(own_q > 0.0) ? own_q : exp((log(own_q) - log(top)) / temperature);
+    mass += weight[i];
+  }
+  float prob[CANDIDATES];
+  float key[CANDIDATES];
+  for (uint i = 0u; i < CANDIDATES; ++i) {
+    prob[i] = weight[i] / mass;
+    row_next[row * CANDIDATES + i] = prob[i];
+    key[i] = temperature > 0.0 && prob[i] > 0.0
+                 ? log(prob[i]) + treeGumbel(row_key[row], ids[position * CANDIDATES + i])
+                 : NEG_INF;
+  }
+  uint taken = 0u;
+  float bound = score, left = 1.0 - chain_rate, reserved = chain_rate;
+  for (uint child = 0u; child < children; ++child) {
+    uint drawn = CANDIDATES;
+    if (temperature == 0.0) {
+      uint likely = likeliest[(position * CANDIDATES + predecessor) * CHILDREN + child];
+      drawn = probability[q + likely] > 0.0 ? likely : drawn;
+    } else {
+      // The largest key of the candidates not drawn yet, the lowest index
+      // among equal ones.
+      float best = NEG_INF;
+      for (uint i = 0u; i < CANDIDATES; ++i)
+        if ((taken & (1u << i)) == 0u && key[i] > best) {
+          best = key[i];
+          drawn = i;
+        }
+    }
+    if (drawn == CANDIDATES)
+      return;
+    taken |= 1u << drawn;
+    bool joins_chain = ids[position * CANDIDATES + drawn] == chain_token;
+    float cap = joins_chain ? left + reserved : left;
+    float own = min(treeDraftEstimate(prob[drawn], position), cap);
+    left = joins_chain ? cap - max(own, reserved) : left - own;
+    reserved = joins_chain ? 0.0 : reserved;
+    bound = min(bound, score * own);
+    row_draw[row * CHILDREN + child] = drawn;
+    row_left[row * CHILDREN + child] = cap;
+    treePush(bound, treeInfo(false, row, position, drawn));
+  }
+}
+
+void main() {
+  lane = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationIndex;
+  uint origin = lane * POSITIONS * CANDIDATES;
+  if (tid < POSITIONS * CANDIDATES) {
+    uint position = tid / CANDIDATES;
+    uint predecessor = tid % CANDIDATES;
+    ids[tid] = candidates.e[origin + tid];
+    // Position 0 follows the anchor alone.
+    if (position > 0u || predecessor == 0u) {
+      uint edges = param(32u) * POSITIONS * MOST_SHARDS * CANDIDATES +
+                   ((lane * POSITIONS + position) * CANDIDATES + predecessor) * CANDIDATES;
+      // A softcapped head's draft takes the softcap on each sum, and a
+      // candidate of no logit (-inf) stays none.
+      float softcap = fparam(33u);
+      float score[CANDIDATES];
+      for (uint i = 0u; i < CANDIDATES; ++i) {
+        float sum = unary.e[origin + position * CANDIDATES + i] + partial_values.e[edges + i];
+        score[i] = softcap > 0.0 && sum > NEG_INF ? softcap * tanh(sum / softcap) : sum;
+      }
+      float best = score[0];
+      for (uint i = 1u; i < CANDIDATES; ++i)
+        best = max(best, score[i]);
+      float weight[CANDIDATES];
+      float mass = 0.0;
+      for (uint i = 0u; i < CANDIDATES; ++i) {
+        weight[i] = exp(score[i] - best);
+        mass += weight[i];
+      }
+      for (uint i = 0u; i < CANDIDATES; ++i)
+        probability[tid * CANDIDATES + i] = weight[i] / mass;
+      uint taken = 0u;
+      for (uint child = 0u; child < CHILDREN; ++child) {
+        uint selected = CANDIDATES;
+        for (uint i = 0u; i < CANDIDATES; ++i)
+          if ((taken & (1u << i)) == 0u && (selected == CANDIDATES || score[i] > score[selected]))
+            selected = i;
+        taken |= 1u << selected;
+        likeliest[tid * CHILDREN + child] = selected;
+      }
+    }
+  }
+  barrier();
+
+  if (tid == 0u) {
+    uint children = param(24u + lane);
+    uint deepest = param(8u + lane), chained = param(16u + lane);
+    float temperature = fparam(102u + lane);
+    entries_size = 0u;
+    entries_open = 0u;
+    rows_made = 1u;
+    row_token[0] = param(lane);
+    row_ancestors[0] = 1u;
+    row_parent[0] = TREE_ROOT;
+    row_depth[0] = 0u;
+    row_on_chain[0] = true;
+    row_q[0] = 1.0;
+    row_estimate[0] = 1.0;
+    row_cap[0] = 1.0;
+    row_key[0] = uint64_t(param(110u + lane * 2u + 1u)) << 32 | uint64_t(param(110u + lane * 2u));
+    treeRowClear(0u);
+    if (deepest > 0u) {
+      float rate = chained != 0u ? treeChainRate(0u) : 0.0;
+      treeExpand(children, 0u, 0u, 0u, 1.0, chained != 0u ? chain_tokens.e[lane * CHAIN_TOKENS] : NO_CHAIN_TOKEN,
+                 rate);
+      if (chained != 0u)
+        treePush(rate, treeInfo(true, 0u, 0u, 0u));
+    }
+    // No more rows than the tokens a walk of the tree may retain.
+    uint most = min(ROWS, deepest + 1u);
+    while (entries_open != 0u && rows_made < most) {
+      uint taken = treeNextEntry();
+      float score = entry_score[taken];
+      uint info = entry_info[taken];
+      entry_score[taken] = NEG_INF;
+      --entries_open;
+      bool from_chain = (info & TREE_CHAIN) != 0u;
+      uint parent = (info >> 16) & 0x7fffu;
+      uint position = (info >> 8) & 0xffu, index = info & 0xffu;
+      uint token = from_chain ? chain_tokens.e[lane * CHAIN_TOKENS + position]
+                              : ids[position * CANDIDATES + index];
+      // A greedy lane takes no row of a stop token, which would add no token.
+      bool stop = stopToken(token);
+      if (stop && temperature == 0.0)
+        continue;
+      // A token path the tree holds already gains no row.
+      uint made = rows_made;
+      uint row = 0u;
+      for (uint other = 1u; other < made && row == 0u; ++other)
+        if (row_parent[other] == parent && row_token[other] == token)
+          row = other;
+      if (row == 0u) {
+        row = made;
+        rows_made = made + 1u;
+        row_token[row] = token;
+        row_ancestors[row] = row_ancestors[parent] | (1u << row);
+        row_parent[row] = parent;
+        row_depth[row] = position + 1u;
+        row_on_chain[row] = row_on_chain[parent] && position < chained &&
+                            token == chain_tokens.e[lane * CHAIN_TOKENS + position];
+        // A row a host chain token made is no draft step: its estimate is
+        // the chain's, and it has no draft probability.
+        row_q[row] = from_chain ? -1.0 : row_next[parent * CANDIDATES + index];
+        row_estimate[row] = score;
+        row_cap[row] = from_chain ? 1.0 : treeCap(parent, index);
+        row_key[row] = treeKey(row_key[parent], token);
+        treeRowClear(row);
+      } else if (!from_chain && row_q[row] < 0.0) {
+        // A draft step that joins a lookup chain's row labels the draft's
+        // calibration like any draft row.
+        row_q[row] = row_next[parent * CANDIDATES + index];
+        row_cap[row] = treeCap(parent, index);
+      }
+      // The row's children lie a step deeper, and none past a stop.
+      if (stop || position + 1u >= deepest)
+        continue;
+      // A row on the chain's path has the chain's next token for a child.
+      bool chain_child = row_on_chain[row] && position + 1u < chained;
+      if (!from_chain && position + 1u < POSITIONS)
+        treeExpand(children, row, position + 1u, index, score,
+                   chain_child ? chain_tokens.e[lane * CHAIN_TOKENS + position + 1u] : NO_CHAIN_TOKEN,
+                   chain_child ? treeChainRate(position + 1u) : 0.0);
+      else if (from_chain && position + 1u < chained)
+        treePush(score * treeChainRate(position + 1u), treeInfo(true, row, position + 1u, 0u));
+    }
+    sizes.e[lane] = rows_made;
+  }
+  barrier();
+  if (tid < rows_made) {
+    uint at = lane * ROWS + tid;
+    tokens.e[at] = row_token[tid];
+    tree.e[at] = uvec2(row_ancestors[tid], row_parent[tid] | row_depth[tid] << 16);
+    scores.e[at] = vec2(row_q[tid], row_estimate[tid]);
+    caps.e[at] = row_cap[tid];
+    uint packed = 0u;
+    for (uint child = 0u; child < CHILDREN; ++child)
+      packed |= (row_draw[tid * CHILDREN + child] & 0xffu) << (8u * child);
+    draws.e[at] = packed;
+    for (uint i = 0u; i < CANDIDATES; ++i)
+      next.e[at * CANDIDATES + i] = row_next[tid * CANDIDATES + i];
+  }
+}
