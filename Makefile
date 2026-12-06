@@ -550,7 +550,8 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	decode_sample_thinking_cutoff \
 	gguf_prefill_af8g64_a gguf_prefill_af4g64_a \
 	moe_route_select_f32 moe_gather_rows moe_combine \
-	state_quantize state_dequantize
+	state_quantize state_dequantize \
+	gguf_column_a gguf_column_a_f32 gguf_column_fused
 gguf_embed_af4g32_SRC := gguf_embed
 gguf_embed_af4g32_DEFS := -DGGUF_BITS=4 -DGGUF_GROUP=32
 gguf_embed_af8g64_SRC := gguf_embed
@@ -656,3 +657,7 @@ state_quantize_SRC := state_codec
 state_quantize_DEFS := -DSTATE_QUANT=1
 state_dequantize_SRC := state_codec
 state_dequantize_DEFS := -DSTATE_DEQUANT=1
+gguf_column_a_SRC := gguf_column
+gguf_column_a_f32_SRC := gguf_column
+gguf_column_a_f32_DEFS := -DOUT_F32=1
+gguf_column_fused_SRC := gguf_column_fused
