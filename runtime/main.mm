@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <numeric>
 #include <atomic>
 #include <bit>
 #include <cerrno>
@@ -217,6 +218,8 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " vulkan-block LINKED_SPV");
   writeStderrLine("       " + command + " vulkan-gdn LINKED_SPV [LANES]");
   writeStderrLine("       " + command + " vulkan-sparse LINKED_SPV [COMMITTED ROWS SPLITS]");
+  writeStderrLine("       " + command +
+                  " vulkan-indexer LINKED_SPV [FIRST ROWS TOP_BLOCKS]");
 #endif
 }
 
@@ -1787,6 +1790,330 @@ int checkVulkanSparse(int argc, char **argv) {
   return 0;
 }
 
+// The block indexer's Linux check (kernels/bi_*.comp, block_indexer.metal's
+// five prompt-path entries): a sequence from a mid-block first_position over
+// ROWS rows — project the query/key heads, pool the blocks the step
+// completes into the index plane, shift the open block's pending keys, score
+// every row's complete blocks and radix-select each row's bitmap — each
+// stage verified against the host's reference.
+int checkVulkanIndexer(int argc, char **argv) {
+  if (argc < 3 || argc > 6)
+    throw engine::UsageError(
+        "vulkan-indexer takes the linked SPIR-V module and optional FIRST ROWS TOP_BLOCKS");
+  const uint32_t first = argc > 3 ? std::stoul(argv[3]) : 6;
+  const uint32_t rows = argc > 4 ? std::stoul(argv[4]) : 120;
+  const uint32_t topBlocks = argc > 5 ? std::stoul(argv[5]) : 3;
+  constexpr uint32_t Dim = 128, Heads = 4, Block = 4, Pending = 3, Pairs = 32,
+                     PageBlocks = 8, ScoreRows = 8, ScoreBlocks = 32;
+  const uint32_t end = first + rows;
+  if (!rows || end / Block > 31)
+    throw engine::UsageError("vulkan-indexer takes first + rows to complete at most 31 blocks");
+  const uint32_t blocks = end / Block; // complete block count (index holds them all)
+  const uint32_t open0 = first / Block * Block;
+  const uint32_t records = blocks - open0 / Block; // blocks this step completes
+  const uint32_t pages = (blocks + PageBlocks - 1) / PageBlocks;
+  const uint32_t scoreStride = 64, maskWords = 4, indexOffset = 512;
+  const auto bits = [](float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+  };
+  const auto u16f = [](uint16_t h) {
+    uint32_t u = uint32_t(h) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  const auto value = [](uint32_t i) { return float(int(i * 13 + 5) % 83 - 41) / 64.0f; };
+  // Source heads: query [row][head][dim], key [row][dim], both fp32; the
+  // norms fp32 [dim]; the inverse frequencies fp32 [pairs]; the rows' RoPE
+  // tables fp32 [row][pairs] of cos/sin at position first + row.
+  std::vector<float> queryF(size_t(rows) * Heads * Dim), keyF(size_t(rows) * Dim),
+      qnorm(Dim), knorm(Dim), invFreq(Pairs), ropeCos(size_t(rows) * Pairs),
+      ropeSin(size_t(rows) * Pairs);
+  for (size_t i = 0; i < queryF.size(); ++i) queryF[i] = value(uint32_t(i) + 100);
+  for (size_t i = 0; i < keyF.size(); ++i) keyF[i] = value(uint32_t(i) + 30000);
+  for (uint32_t d = 0; d < Dim; ++d) {
+    qnorm[d] = 0.5f + 0.5f * value(d + 60000);
+    knorm[d] = 0.5f + 0.5f * value(d + 70000);
+  }
+  for (uint32_t i = 0; i < Pairs; ++i)
+    invFreq[i] = std::exp(-float(i) * 0.05f) * 0.1f;
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t i = 0; i < Pairs; ++i) {
+      const float angle = float(first + r) * invFreq[i];
+      ropeCos[size_t(r) * Pairs + i] = std::cos(angle);
+      ropeSin[size_t(r) * Pairs + i] = std::sin(angle);
+    }
+  // The open block's pending keys before the step (its tokens before first).
+  std::vector<uint16_t> pendingIn(Pending * Dim);
+  for (uint32_t i = 0; i < Pending * Dim; ++i)
+    pendingIn[i] = uint16_t(bits(value(i + 80000 + open0)));
+  // The step's block records: blocks open0/Block..blocks-1, positions and
+  // three-axis RoPE positions of their first tokens.
+  std::vector<uint32_t> blockRecords(size_t(records) * 4);
+  for (uint32_t i = 0; i < records; ++i) {
+    const uint32_t pos = (open0 / Block + i) * Block;
+    blockRecords[i * 4 + 0] = pos;
+    blockRecords[i * 4 + 1] = pos;
+    blockRecords[i * 4 + 2] = pos % 97;
+    blockRecords[i * 4 + 3] = pos % 89;
+  }
+  std::vector<uint64_t> indexTable(pages);
+  for (uint32_t i = 0; i < pages; ++i) indexTable[i] = i;
+  // The index plane: index_offset bytes then one block's key per slot. Block
+  // 0 predates the step; the rest arrive from the pool.
+  std::vector<uint16_t> indexPlane(indexOffset / 2 + size_t(pages) * PageBlocks * Dim,
+                                   uint16_t(0));
+  for (uint32_t d = 0; d < Dim; ++d)
+    indexPlane[indexOffset / 2 + d] = uint16_t(bits(value(d + 90000)));
+  std::vector<uint32_t> layout = {0, rows};
+
+  // ---------------- host reference ----------------
+  const float rmsEps = 1e-6f;
+  const auto rotate = [&](float (&v)[Dim], uint32_t base, const float *cs, const float *sn) {
+    for (uint32_t i = 0; i < Pairs; ++i) {
+      const float a = v[i], b = v[i + Pairs];
+      v[i] = a * cs[base + i] - b * sn[base + i];
+      v[i + Pairs] = b * cs[base + i] + a * sn[base + i];
+    }
+  };
+  // project: queries[r][h][d], keys[r][d] as bf16 codes.
+  std::vector<uint16_t> refQueries(size_t(rows) * Heads * Dim), refKeys(size_t(rows) * Dim);
+  for (uint32_t r = 0; r < rows; ++r) {
+    for (uint32_t h = 0; h < Heads; ++h) {
+      float ssq = 0.0f;
+      for (uint32_t d = 0; d < Dim; ++d)
+        ssq += queryF[(size_t(r) * Heads + h) * Dim + d] * queryF[(size_t(r) * Heads + h) * Dim + d];
+      const float scale = 1.0f / std::sqrt(ssq / Dim + rmsEps);
+      float v[Dim];
+      for (uint32_t d = 0; d < Dim; ++d)
+        v[d] = queryF[(size_t(r) * Heads + h) * Dim + d] * scale * qnorm[d];
+      rotate(v, r * Pairs, ropeCos.data(), ropeSin.data());
+      for (uint32_t d = 0; d < Dim; ++d)
+        refQueries[(size_t(r) * Heads + h) * Dim + d] = uint16_t(bits(v[d]));
+    }
+    for (uint32_t d = 0; d < Dim; ++d)
+      refKeys[size_t(r) * Dim + d] = uint16_t(bits(keyF[size_t(r) * Dim + d]));
+  }
+  // pending: the open block after the rows, slots from their keys or the
+  // step's incoming pending keys.
+  const uint32_t openEnd = end / Block * Block;
+  std::vector<uint16_t> refPending(Pending * Dim, uint16_t(0));
+  for (uint32_t s = 0; s < Pending; ++s) {
+    const uint32_t pos = openEnd + s;
+    if (pos >= end) continue;
+    for (uint32_t d = 0; d < Dim; ++d)
+      refPending[s * Dim + d] = pos >= first ? refKeys[(size_t(pos - first)) * Dim + d]
+                                             : pendingIn[s * Dim + d];
+  }
+  // pool: each record's pooled key into the plane at its block's slot.
+  std::vector<uint16_t> refPlane = indexPlane;
+  for (uint32_t i = 0; i < records; ++i) {
+    const uint32_t pos = blockRecords[i * 4];
+    float v[Dim];
+    for (uint32_t d = 0; d < Dim; ++d) {
+      float sum = 0.0f;
+      for (uint32_t t = 0; t < Block; ++t) {
+        const uint32_t p = pos + t;
+        sum += p >= first ? u16f(refKeys[(size_t(p - first)) * Dim + d])
+                          : u16f(pendingIn[t * Dim + d]);
+      }
+      v[d] = sum / float(Block);
+    }
+    float ssq = 0.0f;
+    for (uint32_t d = 0; d < Dim; ++d) ssq += v[d] * v[d];
+    const float scale = 1.0f / std::sqrt(ssq / Dim + rmsEps);
+    float cs[Pairs], sn[Pairs];
+    for (uint32_t i2 = 0; i2 < Pairs; ++i2) {
+      const float angle = float(blockRecords[i * 4 + 1 + i2 % 3]) * invFreq[i2];
+      cs[i2] = std::cos(angle);
+      sn[i2] = std::sin(angle);
+    }
+    for (uint32_t d = 0; d < Dim; ++d) v[d] *= scale * knorm[d];
+    for (uint32_t i2 = 0; i2 < Pairs; ++i2) {
+      const float a = v[i2], b = v[i2 + Pairs];
+      v[i2] = a * cs[i2] - b * sn[i2];
+      v[i2 + Pairs] = b * cs[i2] + a * sn[i2];
+    }
+    const uint32_t blk = pos / Block, page = uint32_t(indexTable[blk / PageBlocks] & 0x3fff);
+    for (uint32_t d = 0; d < Dim; ++d)
+      refPlane[indexOffset / 2 + (size_t(page) * PageBlocks + blk % PageBlocks) * Dim + d] =
+          uint16_t(bits(v[d]));
+  }
+  // score: rows' relu-summed head dots over sqrt(dim) for the tile's blocks.
+  std::vector<float> refScores(size_t(rows) * scoreStride, 0.0f);
+  const auto planeKey = [&](uint32_t blk, uint32_t d) {
+    const uint32_t page = uint32_t(indexTable[blk / PageBlocks] & 0x3fff);
+    return u16f(refPlane[indexOffset / 2 + (size_t(page) * PageBlocks + blk % PageBlocks) * Dim + d]);
+  };
+  for (uint32_t tile = 0; tile < (rows + ScoreRows - 1) / ScoreRows; ++tile) {
+    const uint32_t row0 = tile * ScoreRows, last = std::min(rows, row0 + ScoreRows);
+    const uint32_t complete = (first + 0 + last) / Block;
+    if (complete <= topBlocks) continue;
+    for (uint32_t r = row0; r < last; ++r)
+      for (uint32_t b = 0; b < complete; ++b) {
+        float score = 0.0f;
+        for (uint32_t h = 0; h < Heads; ++h) {
+          float dot = 0.0f;
+          for (uint32_t d = 0; d < Dim; ++d)
+            dot += u16f(refQueries[(size_t(r) * Heads + h) * Dim + d]) * planeKey(b, d);
+          score += std::max(dot, 0.0f);
+        }
+        refScores[size_t(r) * scoreStride + b] = score / std::sqrt(float(Dim));
+      }
+  }
+  // select: per row its bitmap — causal when complete <= top_blocks, else the
+  // top_blocks highest scores (earliest on ties) plus the tail block.
+  std::vector<uint32_t> refMask(size_t(rows) * maskWords, 0);
+  for (uint32_t r = 0; r < rows; ++r) {
+    const uint32_t complete = (first + 0 + r + 1) / Block;
+    const uint32_t words = std::min(maskWords, (complete + 2) / 32 + 1);
+    if (complete <= topBlocks) {
+      for (uint32_t w = 0; w < words; ++w) {
+        const uint32_t f = w * 32, e = complete + 1;
+        refMask[size_t(r) * maskWords + w] =
+            f >= e ? 0u : (e - f >= 32 ? 0xffffffffu : (1u << (e - f)) - 1u);
+      }
+      continue;
+    }
+    std::vector<uint32_t> order(complete);
+    std::iota(order.begin(), order.end(), 0u);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+      return refScores[size_t(r) * scoreStride + a] > refScores[size_t(r) * scoreStride + b];
+    });
+    for (uint32_t i = 0; i < topBlocks && i < order.size(); ++i)
+      refMask[size_t(r) * maskWords + order[i] / 32] |= 1u << (order[i] % 32);
+    refMask[size_t(r) * maskWords + complete / 32] |= 1u << (complete % 32);
+  }
+
+  // ---------------- dispatch ----------------
+  if (getenv("SPLASH_IDX_HOST_ONLY")) return 0;
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 30.0);
+  const auto buffer = [&](const void *data, size_t bytes, const char *label) {
+    metal::MetalBuffer b =
+        backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
+    std::memcpy(b.contents(), data, bytes);
+    return b;
+  };
+  const auto empty = [&](size_t bytes, const char *label) {
+    return backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
+  };
+  metal::MetalBuffer qfB = buffer(queryF.data(), queryF.size() * 4, "vulkan-indexer"),
+                       kfB = buffer(keyF.data(), keyF.size() * 4, "vulkan-indexer"),
+                       qnB = buffer(qnorm.data(), qnorm.size() * 4, "vulkan-indexer"),
+                       knB = buffer(knorm.data(), knorm.size() * 4, "vulkan-indexer"),
+                       ifB = buffer(invFreq.data(), invFreq.size() * 4, "vulkan-indexer"),
+                       rcB = buffer(ropeCos.data(), ropeCos.size() * 4, "vulkan-indexer"),
+                       rsB = buffer(ropeSin.data(), ropeSin.size() * 4, "vulkan-indexer"),
+                       piB = buffer(pendingIn.data(), pendingIn.size() * 2, "vulkan-indexer"),
+                       blkB = buffer(blockRecords.data(), blockRecords.size() * 4, "vulkan-indexer"),
+                       itB = buffer(indexTable.data(), indexTable.size() * 8, "vulkan-indexer"),
+                       ipB = buffer(indexPlane.data(), indexPlane.size() * 2, "vulkan-indexer"),
+                       layB = buffer(layout.data(), layout.size() * 4, "vulkan-indexer"),
+                       qB = empty(size_t(rows) * Heads * Dim * 2, "vulkan-indexer"),
+                       kB = empty(size_t(rows) * Dim * 2, "vulkan-indexer"),
+                       poB = empty(Pending * Dim * 2, "vulkan-indexer"),
+                       scB = empty(size_t(rows) * scoreStride * 4, "vulkan-indexer"),
+                       mkB = empty(size_t(rows) * maskWords * 4, "vulkan-indexer");
+  uint32_t projParams[4] = {1, rows, 0, 0};
+  uint32_t pendParams[4] = {first, rows, 0, 0};
+  uint32_t seqParams[12] = {first, rows, blocks, 0, topBlocks, maskWords,
+                            scoreStride, indexOffset, 0, 0, 0, 0};
+  {
+    const float one = 1.0f;
+    std::memcpy(&seqParams[8], &one, 4);
+  }
+  metal::ComputeDispatch project, pending, pool, score, select;
+  project.pipelineName = "bi_project";
+  project.buffers = {{.index = 0, .buffer = qfB}, {.index = 1, .buffer = kfB},
+                     {.index = 2, .buffer = qnB}, {.index = 3, .buffer = rcB},
+                     {.index = 4, .buffer = rsB}, {.index = 5, .buffer = qB},
+                     {.index = 6, .buffer = kB},  {.index = 7, .buffer = layB}};
+  project.bytes = {{.index = 8, .data = projParams, .sizeBytes = sizeof(projParams)}};
+  project.threadgroups = metal::DispatchSize{rows, Heads + 1, 1};
+  project.threadsPerThreadgroup = metal::DispatchSize{Dim, 1, 1};
+  pending.pipelineName = "bi_pending";
+  pending.buffers = {{.index = 0, .buffer = kB},
+                     {.index = 1, .buffer = piB},
+                     {.index = 2, .buffer = poB}};
+  pending.bytes = {{.index = 3, .data = pendParams, .sizeBytes = sizeof(pendParams)}};
+  pending.threadgroups = metal::DispatchSize{1, 1, 1};
+  pending.threadsPerThreadgroup = metal::DispatchSize{Dim, 1, 1};
+  pool.pipelineName = "bi_pool";
+  pool.buffers = {{.index = 0, .buffer = blkB}, {.index = 1, .buffer = kB},
+                  {.index = 2, .buffer = piB},  {.index = 3, .buffer = knB},
+                  {.index = 4, .buffer = ifB},  {.index = 5, .buffer = itB},
+                  {.index = 7, .buffer = ipB}};
+  pool.bytes = {{.index = 6, .data = seqParams, .sizeBytes = sizeof(seqParams)}};
+  pool.threadgroups = metal::DispatchSize{records, 1, 1};
+  pool.threadsPerThreadgroup = metal::DispatchSize{Dim, 1, 1};
+  score.pipelineName = "bi_score";
+  score.buffers = {{.index = 0, .buffer = qB},  {.index = 1, .buffer = itB},
+                   {.index = 2, .buffer = scB}, {.index = 4, .buffer = ipB}};
+  score.bytes = {{.index = 3, .data = seqParams, .sizeBytes = sizeof(seqParams)}};
+  score.threadgroups =
+      metal::DispatchSize{(blocks + ScoreBlocks - 1) / ScoreBlocks,
+                          (rows + ScoreRows - 1) / ScoreRows, 1};
+  score.threadsPerThreadgroup = metal::DispatchSize{256, 1, 1};
+  select.pipelineName = "bi_select";
+  select.buffers = {{.index = 0, .buffer = scB}, {.index = 1, .buffer = mkB}};
+  select.bytes = {{.index = 2, .data = seqParams, .sizeBytes = sizeof(seqParams)}};
+  select.threadgroups = metal::DispatchSize{rows, 1, 1};
+  select.threadsPerThreadgroup = metal::DispatchSize{1024, 1, 1};
+  const metal::ComputeDispatch dispatches[] = {project, pending, pool, score, select};
+  const metal::CommandTiming timing =
+      backend.submitCommandAsync(
+          metal::Command{std::span<const metal::ComputeDispatch>(dispatches),
+                         std::span<const metal::EventStep>()})
+          .wait();
+  if (getenv("SPLASH_IDX_DISPATCH_ONLY")) return 0;
+
+  // ---------------- verify ----------------
+  const uint16_t *devQ = static_cast<const uint16_t *>(qB.contents());
+  const uint16_t *devK = static_cast<const uint16_t *>(kB.contents());
+  const uint16_t *devP = static_cast<const uint16_t *>(poB.contents());
+  const uint16_t *devIp = static_cast<const uint16_t *>(ipB.contents());
+  const float *devSc = static_cast<const float *>(scB.contents());
+  const uint32_t *devM = static_cast<const uint32_t *>(mkB.contents());
+  auto nearest = [&](const uint16_t *a, const uint16_t *b, size_t n, const char *what) {
+    size_t bad = 0;
+    for (size_t i = 0; i < n; ++i)
+      if (std::abs(int(a[i]) - int(b[i])) > 1 && ++bad < 8)
+        writeStderrLine("vulkan-indexer: " + std::string(what) + " element " +
+                        std::to_string(i) + " " + std::to_string(a[i]) + " != " +
+                        std::to_string(b[i]));
+    if (bad) throw metal::MetalBackendError(std::string("vulkan-indexer ") + what);
+  };
+  nearest(devQ, refQueries.data(), refQueries.size(), "queries");
+  nearest(devK, refKeys.data(), refKeys.size(), "keys");
+  for (size_t i = 0; i < refPending.size(); ++i)
+    if (devP[i] != refPending[i])
+      throw metal::MetalBackendError("vulkan-indexer pending slot " + std::to_string(i));
+  nearest(devIp, refPlane.data(), refPlane.size(), "index");
+  double worst = 0;
+  for (uint32_t r = 0; r < rows; ++r) {
+    const uint32_t tileLast = std::min(rows, r / ScoreRows * ScoreRows + ScoreRows);
+    const uint32_t complete = (first + 0 + tileLast) / Block;
+    for (uint32_t b = 0; b < complete; ++b)
+      worst = std::max(worst,
+                       double(std::fabs(devSc[size_t(r) * scoreStride + b] -
+                                        refScores[size_t(r) * scoreStride + b])));
+  }
+  if (worst > 0.01)
+    throw metal::MetalBackendError("vulkan-indexer score worst " + std::to_string(worst));
+  for (size_t i = 0; i < refMask.size(); ++i)
+    if (devM[i] != refMask[i])
+      throw metal::MetalBackendError("vulkan-indexer mask word " + std::to_string(i) + " " +
+                                     std::to_string(devM[i]) + " != " +
+                                     std::to_string(refMask[i]));
+  std::printf("vulkan-indexer: %u rows at %u, %u blocks pooled, top %u, worst "
+              "score error %.4f, bitmaps exact (%.3f ms on %s)\n",
+              rows, first, records, topBlocks, worst, timing.wallSeconds * 1000.0,
+              backend.capabilities().deviceName.c_str());
+  return 0;
+}
+
 // The RMS norm's Linux check (kernels/rms_norm.comp, normalization.metal's
 // norm_rms): rows of `width` bf16 values against the host's fp32 reference.
 int checkVulkanRms(int argc, char **argv) {
@@ -2433,6 +2760,8 @@ int main(int argc, char **argv) {
         return splash::checkVulkanGdn(argc, argv);
       if (command == "vulkan-sparse")
         return splash::checkVulkanSparse(argc, argv);
+      if (command == "vulkan-indexer")
+        return splash::checkVulkanIndexer(argc, argv);
 #endif
       if (command == "serve-native")
         return splash::serveNative(argc, argv);

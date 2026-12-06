@@ -523,12 +523,19 @@ SPARSE_KERNELS := sparse_block_lists sparse_split_g8 sparse_reduce_g8
 SPARSE_PARTS := $(foreach k,$(SPARSE_KERNELS),$(ENGINE_BUILD)/block/$(k).entry.spv)
 $(ENGINE_BUILD)/sparse.spv: $(SPARSE_PARTS)
 	spirv-link --target-env vulkan1.1 $(SPARSE_PARTS) -o $@
-.PHONY: smoke block moe gdn sparse
+# The five-entry block-indexer module (project/pool/pending/score/select).
+# The five-entry block-indexer module (project/pool/pending/score/select).
+INDEXER_KERNELS := bi_project bi_pool bi_pending bi_score bi_select
+INDEXER_PARTS := $(foreach k,$(INDEXER_KERNELS),$(ENGINE_BUILD)/block/$(k).entry.spv)
+$(ENGINE_BUILD)/blockindexer.spv: $(INDEXER_PARTS)
+	spirv-link --target-env vulkan1.1 $(INDEXER_PARTS) -o $@
+.PHONY: smoke block moe gdn sparse blockindexer
 smoke: $(SMOKE_SPV)
 block: $(ENGINE_BUILD)/block.spv
 moe: $(ENGINE_BUILD)/moe.spv
 gdn: $(ENGINE_BUILD)/gdn.spv
 sparse: $(ENGINE_BUILD)/sparse.spv
+blockindexer: $(ENGINE_BUILD)/blockindexer.spv
 endif
 endif
 
