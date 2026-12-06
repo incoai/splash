@@ -428,8 +428,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # record with none (engine::finishAneFfn). 35,321 adds 49 for a state's tail
 # held through its publication, which its lane's retired checkpoint and the
 # room made for it left without units of blocks another writer took over
-# (Cache::TailHold).
-ENGINE_LINE_BUDGET = 35_321
+# (Cache::TailHold). 35,332 adds 11 for a streamed table's warm pass: the file
+# cache's room for the table, its log line and its progress in /status
+# (SparseRowStoreOptions::warmBytes). 35,335 adds 3 for what /status reports of
+# the table afterwards: its bytes in memory and the times and bytes the store
+# read dropped pages again.
+ENGINE_LINE_BUDGET = 35_335
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

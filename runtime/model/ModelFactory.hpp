@@ -47,9 +47,12 @@ using TargetWeights =
 // ExpertStoreOptions, --expert-memory). Other models load as without them.
 // Streamed weights read on `readers`, the engine's one pool of SSD readers,
 // which KV reads share. The target's 16-bit projections load as `weights`
-// says (gguf::float16Planes, --weights).
+// says (gguf::float16Planes, --weights). A streamed table no larger than
+// streamedTableWarmBytes, the room the file cache has for it, is read once
+// into the file cache in the background (SparseRowStoreOptions::warmBytes).
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
+  uint64_t streamedTableWarmBytes = 0;
   uint64_t expertMemoryBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;
