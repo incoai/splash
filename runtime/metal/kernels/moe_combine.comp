@@ -1,0 +1,36 @@
+// moe_combine: row's residual plus each route's expert output times its
+// routing weight, in route order, in fp32, rounded to bf16.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Expert { uint16_t v[]; } expert_output;
+layout(set = 0, binding = 1, std430) readonly buffer Rows { uint v[]; } route_rows;
+layout(set = 0, binding = 2, std430) readonly buffer Weights { float v[]; } routing_weights;
+layout(set = 0, binding = 3, std430) readonly buffer Residual { uint16_t v[]; } residual;
+layout(set = 0, binding = 4, std430) writeonly buffer Output { uint16_t v[]; } outputBuf;
+layout(set = 0, binding = 5, std140) uniform Params {
+  uint rows;
+  uint hidden_size;
+  uint routes_per_row;
+} params;
+
+float bf16f(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+  const uint row = gl_WorkGroupID.x;
+  const uint dimension = gl_WorkGroupID.y * 256u + gl_LocalInvocationIndex;
+  if (row >= params.rows || dimension >= params.hidden_size) return;
+  float value = bf16f(residual.v[row * params.hidden_size + dimension]);
+  const uint route = row * params.routes_per_row;
+  for (uint slot = 0; slot < params.routes_per_row; ++slot) {
+    const uint grouped = route_rows.v[route + slot];
+    if (grouped == 0xffffffffu) continue;
+    value += routing_weights.v[route + slot] *
+             bf16f(expert_output.v[grouped * params.hidden_size + dimension]);
+  }
+  outputBuf.v[row * params.hidden_size + dimension] = bf16Of(value);
+}

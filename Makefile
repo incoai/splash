@@ -548,7 +548,8 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	decode_sample_argmax_reduce decode_sample_mass_sharded \
 	decode_sample_vocabulary_search decode_sample_vocabulary_draw \
 	decode_sample_thinking_cutoff \
-	gguf_prefill_af8g64_a gguf_prefill_af4g64_a
+	gguf_prefill_af8g64_a gguf_prefill_af4g64_a \
+	moe_route_select_f32 moe_gather_rows moe_combine
 gguf_embed_af4g32_SRC := gguf_embed
 gguf_embed_af4g32_DEFS := -DGGUF_BITS=4 -DGGUF_GROUP=32
 gguf_embed_af8g64_SRC := gguf_embed
@@ -647,3 +648,6 @@ gguf_prefill_af8g64_a_SRC := gguf_prefill
 gguf_prefill_af8g64_a_DEFS := -DAF_BITS=8 -DAF_MG=2
 gguf_prefill_af4g64_a_SRC := gguf_prefill
 gguf_prefill_af4g64_a_DEFS := -DAF_BITS=4 -DAF_MG=2
+moe_route_select_f32_SRC := moe_route_select
+moe_gather_rows_SRC := moe_gather_rows
+moe_combine_SRC := moe_combine

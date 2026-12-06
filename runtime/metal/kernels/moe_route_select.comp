@@ -1,0 +1,64 @@
+// moe_route_select_f32: one threadgroup per row of Slots=256 expert slots.
+// Softmax router over fp32 scores, one gated shared slice: thread t0 orders
+// the experts (descending score, ascending id on ties — the routing's
+// contract) serially, matching the Metal simdgroup's per-rank picks.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Scores { float v[]; } scores;
+layout(set = 0, binding = 1, std430) readonly buffer Input { uint16_t v[]; } activation;
+layout(set = 0, binding = 2, std430) readonly buffer SharedGate { float v[]; } shared_gate;
+layout(set = 0, binding = 3, std430) writeonly buffer Selected { uint v[]; } selected;
+layout(set = 0, binding = 4, std430) writeonly buffer Routing { float v[]; } routing_weights;
+layout(set = 0, binding = 5, std140) uniform Params {
+  uint rows;
+  uint input_size;
+  uint experts;
+  uint top_k;
+} params;
+
+shared float row_scores[256];
+shared float partials[256];
+
+float bf16f(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+  const uint tid = gl_LocalInvocationIndex;
+  const uint row = gl_WorkGroupID.x;
+  if (row >= params.rows) return;
+  row_scores[tid] = tid < params.experts ? scores.v[row * 256u + tid] : uintBitsToFloat(0xFF800000u);
+  float scalar = 0.0;
+  for (uint d = tid; d < params.input_size; d += 256u)
+    scalar += bf16f(activation.v[row * params.input_size + d]) * shared_gate.v[d];
+  partials[tid] = scalar;
+  barrier();
+  if (tid != 0) return;
+  const uint row_routes = row * (params.top_k + 1u);
+  float lane_scores[256];
+  for (uint i = 0; i < 256; ++i) lane_scores[i] = row_scores[i];
+  float ordered[32];
+  for (uint rank = 0; rank < params.top_k; ++rank) {
+    float best = uintBitsToFloat(0xFF800000u);
+    uint winner = 0xffffffffu;
+    for (uint e = 0; e < 256u; ++e) {
+      if (lane_scores[e] > best || (lane_scores[e] == best && e < winner)) {
+        best = lane_scores[e];
+        winner = e;
+      }
+    }
+    lane_scores[winner] = uintBitsToFloat(0xFF800000u);
+    ordered[rank] = best;
+    selected.v[row_routes + rank] = winner;
+  }
+  float total = 0.0;
+  for (uint p = 0; p < 256u; ++p) total += partials[p];
+  selected.v[row_routes + params.top_k] = params.experts;
+  routing_weights.v[row_routes + params.top_k] = sigmoid(total);
+  float denominator = 0.0;
+  for (uint o = 0; o < params.top_k; ++o)
+    denominator += exp2((ordered[o] - ordered[0]) * 1.44269504089);
+  for (uint rank = 0; rank < params.top_k; ++rank)
+    routing_weights.v[row_routes + rank] =
+        exp2((ordered[rank] - ordered[0]) * 1.44269504089) / denominator;
+}
