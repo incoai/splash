@@ -393,6 +393,9 @@ void reportStreamedStores(const model::LoadedModel &loaded, const model::Streama
                 ? ", the most --ple-memory auto takes: the rows of every id a 128K-token prompt stages"
                 : automatic(table, "--ple-memory", "the floors and the KV kept resident"),
             "; ", model::kSsdReaders, " readers.");
+    if (stats.warmBytes)
+      logLine("Table ", stats.table, ": its ", stats.warmBytes / kMiB,
+              " MiB are read into the file cache before the engine is ready, so that its rows read from memory.");
   } else if (streamable.tableBytes && table.mode == StreamedSetting::Mode::Auto) {
     logLine("The PLE table loads with the weights: memory holds its ", streamable.tableBytes / kMiB,
             " MiB (--ple-memory auto).");
@@ -938,10 +941,15 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           std::string("model allocated-size plan is invalid: ") + error.what());
     }
   };
+  // The file cache's room for a streamed table, which a table it holds is
+  // read into: memory less the budget and others' spare (warmBytes).
+  const uint64_t keptBytes = hardBudgetBytes + EngineMemoryPolicy::hostSpareReserveBytes(device.physicalMemoryBytes);
+  const uint64_t tableWarmBytes = device.physicalMemoryBytes > keptBytes ? device.physicalMemoryBytes - keptBytes : 0;
   // The stores the plan gives the parts: the routed experts' store at its
   // cap, which starts at its floor.
   const auto storesOf = [&](const StreamedMemoryPlan &plan) {
     return model::ModelLoadOptions{.streamedTableBytes = plan.tableBytes,
+                                   .streamedTableWarmBytes = plan.tableBytes ? tableWarmBytes : 0,
                                    .expertMemoryBytes = plan.expertBytes,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,

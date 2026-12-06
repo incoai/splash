@@ -163,7 +163,13 @@ void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowSta
         .field("prefetch_read_rows", table->prefetchReadRows)
         .field("prefetch_dropped_rows", table->prefetchDroppedRows)
         .field("poisoned", table->poisoned)
-        .field("failure", table->failure);
+        .field("failure", table->failure)
+        .field("warm_bytes", table->warmBytes)
+        .field("warmed_bytes", table->warmedBytes)
+        .field("warm_ms", double(table->warmNanoseconds) / 1e6)
+        .field("warm_resident_bytes", table->warmResidentBytes)
+        .field("rewarms", table->rewarms)
+        .field("rewarmed_bytes", table->rewarmedBytes);
   });
 }
 
