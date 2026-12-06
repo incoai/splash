@@ -556,6 +556,33 @@ excess vector capacity, job metadata, allocator overhead and reader stacks are
 additional, and oversized stages grow their scratch. Other models ignore a
 size with a warning.
 
+A row is read as the aligned 4 KiB blocks it lies in, a direct read that
+leaves nothing in the file cache. Where the Mac's memory, less the engine's
+budget (`--max-memory`) and the spare memory other applications keep, holds
+the table, the engine also reads the table once into the file cache while it
+starts, and is ready once that pass ended: about 6.5 s more for
+Qwen4-35B-A3B's 11.5 GB IQ4_NL table and 12 s more for its 21.8 GB Q8_0
+table from a TB5 NVMe on an M5 Max. A request served during the pass would
+decode at about half its speed, which is why the engine waits; from a drive
+so slow that the pass takes more than a minute, the engine is ready after
+that minute and reads the rest as it reads dropped pages (below). Afterwards
+the table's rows read from memory, and a Qwen4-35B-A3B decode cycle's PLE
+stage takes 0.2 ms rather than 1.1-1.4 ms. The pages are the system's file
+cache, outside the engine's memory: macOS drops them when another process
+needs memory. The engine maps the pages it read, which macOS drops after
+unmapped ones, looks every 10 s whether the table is still in memory, and
+reads the dropped pages again unless the system reports memory pressure: at
+the drive's speed while no request runs, and 2 MiB after each decode step's
+table stage while requests run, about 140 MiB a second beside one stream,
+since a stage that reads behind a longer read takes several times as long. A
+table dropped again soon after waits longer each time.
+`/status` reports this under `streamed_table`: the pass (`warm_bytes`,
+`warmed_bytes`, `warm_ms`), the table's bytes in memory at the last check
+(`warm_resident_bytes`), and the times and bytes read again (`rewarms`,
+`rewarmed_bytes`). Only `--ple-memory off`, which loads the table into the
+engine's own memory and counts it in the budget, keeps every row in memory
+whatever else the Mac runs.
+
 - A step's rows are staged before its PLE layer gathers them: the CPU copies
   each distinct row the step reads once into a small Shared buffer of the
   step's scratch, from the cache or, for the rows it lacks, with uncached

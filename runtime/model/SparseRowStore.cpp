@@ -7,14 +7,26 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <new>
+#include <random>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/qos.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 namespace splash::model {
@@ -40,15 +52,138 @@ constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
 // Reads the source a table's metadata was parsed from, as it was opened
 // (WeightSource): a new file at its path changes nothing, and a write to it
 // is a change.
+//
+// The source reads uncached (its descriptor has F_NOCACHE). A row read at its
+// own offset and length is not block-aligned, and macOS serves such a read
+// through the file cache all the same: where the row's page is not resident
+// it reads the whole 16 KiB page from the drive, and keeps none of it. So a
+// row is read as the aligned blocks it lies in, into an aligned buffer of the
+// reading thread, which is a true direct read of one or two blocks, and is
+// copied out. On a TB5 NVMe (M5 Max) a cold row's read takes about 0.3 ms
+// so, against 0.6-0.8 ms unaligned; a resident page is copied as before.
 class SourceRowReader final : public RowReader {
 public:
   explicit SourceRowReader(std::shared_ptr<const WeightSource> source) : source_(std::move(source)) {}
-  void read(uint64_t offset, std::span<uint8_t> bytes) override { source_->readFile(offset, bytes); }
+  ~SourceRowReader() override {
+    if (map_) munmap(map_, source_->bytes());
+    if (warmFile_ >= 0) close(warmFile_);
+  }
+  void read(uint64_t offset, std::span<uint8_t> bytes) override {
+    const uint64_t first = offset / kBlockBytes * kBlockBytes;
+    const uint64_t end = std::min((offset + bytes.size() + kBlockBytes - 1) / kBlockBytes * kBlockBytes,
+                                  source_->bytes());
+    if (end < offset + bytes.size() || end - first > kBufferBytes) return source_->readFile(offset, bytes);
+    thread_local const std::unique_ptr<uint8_t, decltype(&std::free)> buffer(alignedBuffer(), &std::free);
+    source_->readFile(first, {buffer.get(), end - first});
+    std::memcpy(bytes.data(), buffer.get() + (offset - first), bytes.size());
+  }
   void checkUnchanged() override { source_->checkUnchanged(); }
   [[nodiscard]] uint64_t size() const override { return source_->bytes(); }
+  // Reads through a descriptor of its own without F_NOCACHE, opened once by
+  // the source's path and held to the file the source opened, and maps what
+  // it read.
+  bool warm(uint64_t offset, uint64_t bytes) override {
+    if (!openWarm()) return false;
+    while (bytes) {
+      const ssize_t count = pread(warmFile_, warmBuffer_.get(), size_t(std::min(bytes, kWarmBufferBytes)),
+                                  off_t(offset));
+      if (count <= 0) return false;
+      hold(offset, uint64_t(count));
+      offset += uint64_t(count);
+      bytes -= uint64_t(count);
+    }
+    return true;
+  }
+  [[nodiscard]] std::optional<bool> resident(uint64_t offset) override {
+    if (!openWarm() || !map_) return std::nullopt;
+    char state = 0;
+    if (mincore(map_ + offset / page_ * page_, 1, &state)) return std::nullopt;
+    return (state & MINCORE_INCORE) != 0;
+  }
+  uint64_t warmMissing(uint64_t offset, uint64_t bytes, const std::function<uint64_t()> &room) override {
+    if (!openWarm() || !map_) return 0;
+    // The states of a window's pages at a time, and of them each run of
+    // missing pages, no longer than `room` gives it or a read of the pass.
+    constexpr uint64_t kWindowPages = uint64_t{1} << 16;
+    const std::unique_ptr<char[]> states = std::make_unique_for_overwrite<char[]>(kWindowPages);
+    const uint64_t firstPage = offset / page_, endPage = (offset + bytes + page_ - 1) / page_;
+    uint64_t read = 0;
+    for (uint64_t window = firstPage; window < endPage; window += kWindowPages) {
+      const uint64_t pages = std::min(kWindowPages, endPage - window);
+      const uint64_t windowBytes = std::min(pages * page_, source_->bytes() - window * page_);
+      if (mincore(map_ + window * page_, windowBytes, states.get())) return read;
+      for (uint64_t page = 0; page < pages;) {
+        if (states[page] & MINCORE_INCORE) {
+          ++page;
+          continue;
+        }
+        const uint64_t most = std::min(room(), kWarmBufferBytes);
+        if (!most) return read;
+        uint64_t end = page + 1;
+        while (end < pages && !(states[end] & MINCORE_INCORE) && (end - page + 1) * page_ <= most) ++end;
+        const uint64_t from = std::max(offset, (window + page) * page_);
+        const uint64_t to = std::min(offset + bytes, (window + end) * page_);
+        if (!warm(from, to - from)) return read;
+        read += to - from;
+        page = end;
+      }
+    }
+    return read;
+  }
 
 private:
+  static constexpr uint64_t kWarmBufferBytes = uint64_t{8} << 20;
+  // The block a direct read takes, and the most bytes a row's blocks span.
+  static constexpr uint64_t kBlockBytes = 4096;
+  static constexpr uint64_t kBufferBytes = kSparseRowMaximumBytes + 2 * kBlockBytes;
+
+  static uint8_t *alignedBuffer() {
+    void *memory = nullptr;
+    if (posix_memalign(&memory, 16384, kBufferBytes)) throw std::bad_alloc();
+    return static_cast<uint8_t *>(memory);
+  }
+
+  // The warming descriptor and a read-only mapping of the file, both made on
+  // the first use: false where the file at the source's path is no longer the
+  // one the source opened. Without the mapping (mmap failed) the pass still
+  // reads the table into the file cache; the store then cannot tell which
+  // pages left it.
+  bool openWarm() {
+    if (warmFailed_ || warmFile_ >= 0) return !warmFailed_;
+    warmFile_ = open(source_->path().c_str(), O_RDONLY | O_CLOEXEC);
+    struct stat state{};
+    const std::array<int64_t, 5> identity = source_->identity();
+    if (warmFile_ < 0 || fstat(warmFile_, &state) || int64_t(state.st_dev) != identity[0] ||
+        int64_t(state.st_ino) != identity[1]) {
+      if (warmFile_ >= 0) close(warmFile_);
+      warmFile_ = -1;
+      warmFailed_ = true;
+      return false;
+    }
+    warmBuffer_ = std::make_unique_for_overwrite<uint8_t[]>(kWarmBufferBytes);
+    void *const map = mmap(nullptr, source_->bytes(), PROT_READ, MAP_SHARED, warmFile_, 0);
+    if (map != MAP_FAILED) map_ = static_cast<uint8_t *>(map);
+    return true;
+  }
+  // Maps the pages that hold [offset, offset + bytes), which a read just
+  // brought into the file cache, into the process, without reading through
+  // the mapping: mlock enters them and munlock leaves them mapped and free to
+  // be dropped. A page that cannot be read fails the mlock with an error; an
+  // access of the mapping would end the process with SIGBUS instead. A failed
+  // mlock (a lock limit) leaves the pages in the file cache as the read did.
+  void hold(uint64_t offset, uint64_t bytes) {
+    if (!map_) return;
+    const uint64_t first = offset / page_ * page_;
+    const uint64_t span = std::min(offset + bytes, source_->bytes()) - first;
+    if (!mlock(map_ + first, span)) munlock(map_ + first, span);
+  }
+
   std::shared_ptr<const WeightSource> source_;
+  int warmFile_ = -1;
+  bool warmFailed_ = false;
+  std::unique_ptr<uint8_t[]> warmBuffer_;
+  uint8_t *map_ = nullptr;
+  const uint64_t page_ = uint64_t(sysconf(_SC_PAGESIZE));
 };
 
 uint64_t nanosecondsSince(Clock::time_point start) {
@@ -187,6 +322,27 @@ struct SparseRowStore::Impl {
   std::atomic<uint64_t> prefetchRequested{0}, prefetchRead{0}, prefetchDropped{0};
   LatencyHistogram readLatency;
 
+  // The warm pass and the checks after it (SparseRowStoreOptions::warmBytes):
+  // their thread, which the store's end stops, the pass's progress, and what
+  // the checks found and read again. warmMutex guards warmEnded and the
+  // thread's waits.
+  std::thread warmThread;
+  std::atomic<bool> warmStop{false};
+  // Set once commit() waited warmWait for the pass: its reads then keep
+  // clear of the steps' stages, as the re-reads do (warmRoom).
+  std::atomic<bool> warmYields{false};
+  std::mutex warmMutex;
+  std::condition_variable warmChanged;
+  bool warmEnded = false;
+  uint64_t warmBytes = 0;
+  std::atomic<uint64_t> warmed{0}, warmNanoseconds{0};
+  std::atomic<uint64_t> warmResident{0}, rewarms{0}, rewarmedBytes{0};
+  // When the last stage began and how many ended, which the warming
+  // thread's reads keep clear of (warmRoom), and the count at its last read
+  // between stages.
+  std::atomic<uint64_t> stageBegan{0}, stagesEnded{0};
+  uint64_t warmPaced = 0;
+
   Impl(SparseRowTable table, std::unique_ptr<RowReader> reader, SparseRowStoreOptions options)
       : table(std::move(table)), reader(std::move(reader)), options(std::move(options)) {}
 
@@ -205,6 +361,121 @@ struct SparseRowStore::Impl {
     previous = std::make_unique_for_overwrite<uint32_t[]>(capacity);
     next = std::make_unique_for_overwrite<uint32_t[]>(capacity);
     buckets = std::make_unique<uint32_t[]>(bucketCount);
+  }
+
+  // Reads the table once into the file cache on a thread of its own, in
+  // chunks, until it ends, the reader cannot, or the store goes; commit()
+  // waits for it. It runs at the QoS of a step's reads, at which it reads
+  // about 1.7 GiB a second from a TB5 NVMe on an M5 Max: 6.5 s for Qwen4's
+  // IQ4_NL table and 11.5 s for its Q8_0 one. At utility QoS the system
+  // holds it to a few MiB a second whenever anything else reads. A request
+  // served during the pass would decode at half its speed, its rows waiting
+  // behind the pass's reads, which is why the engine is not ready before it
+  // ended; on a drive so slow that commit() stopped waiting (warmWait), the
+  // rest of the pass reads between the steps' stages (warmRoom). A table the
+  // pass read whole is then kept (keepWarm).
+  void startWarm() {
+    const uint64_t bytes = table.rows * table.rowBytes;
+    if (!options.warmBytes || bytes > options.warmBytes) return;
+    warmBytes = bytes;
+    warmThread = std::thread([this, bytes] {
+      pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+      const auto started = Clock::now();
+      uint64_t at = 0;
+      while (at < bytes && !warmStop.load(std::memory_order_relaxed)) {
+        const uint64_t room = warmYields.load(std::memory_order_relaxed) ? warmRoom() : kWarmChunkBytes;
+        const uint64_t count = std::min(room, bytes - at);
+        if (!count || !reader->warm(table.offset + at, count)) break;
+        at += count;
+        warmed.fetch_add(count, std::memory_order_relaxed);
+        warmNanoseconds.store(nanosecondsSince(started), std::memory_order_relaxed);
+      }
+      if (at >= bytes) warmResident.store(bytes, std::memory_order_relaxed);
+      {
+        const std::lock_guard lock(warmMutex);
+        warmEnded = true;
+      }
+      warmChanged.notify_all();
+      if (at >= bytes) keepWarm(bytes);
+    });
+  }
+
+  // Waits on the warming thread; true once the store goes.
+  [[nodiscard]] bool warmWait(std::chrono::milliseconds time) {
+    std::unique_lock lock(warmMutex);
+    return warmChanged.wait_until(lock, Clock::now() + time,
+                                  [this] { return warmStop.load(std::memory_order_relaxed); });
+  }
+
+  // Keeps a warmed table in memory. The system drops file-cache pages when
+  // another process needs memory, mapped ones last: on a 128 GB M5 Max with
+  // other model servers starting, a table only the cache held was gone
+  // within minutes of each start, a mapped one after some of them. So every
+  // warmCheck the store asks whether kWarmSamples pages of the table, chosen
+  // at random, are in memory, and reads the missing ones again once one is
+  // not. A re-read keeps clear of the steps' stages (warmRoom) and waits
+  // while the system reports memory pressure. A table dropped again
+  // soon after a re-read is one the Mac has no room for: each re-read then
+  // waits twice as many checks as the last, up to kWarmRestChecks, and a
+  // table that stayed in memory that long starts over.
+  void keepWarm(uint64_t bytes) {
+    constexpr uint32_t kWarmSamples = 512, kWarmRestChecks = 32;
+    std::mt19937_64 random(table.rows);
+    std::uniform_int_distribution<uint64_t> sampleAt(0, bytes - 1);
+    uint32_t rest = 0, checks = 0; // checks a re-read waits after the last one, and checks since it
+    while (!warmWait(options.warmCheck)) {
+      uint32_t in = 0;
+      for (uint32_t sample = 0; sample < kWarmSamples; ++sample) {
+        const std::optional<bool> resident = reader->resident(table.offset + sampleAt(random));
+        if (!resident) return;
+        in += *resident;
+      }
+      checks = std::min(checks + 1, kWarmRestChecks + 1);
+      if (in == kWarmSamples) {
+        warmResident.store(bytes, std::memory_order_relaxed);
+        if (checks > kWarmRestChecks) rest = 0;
+        continue;
+      }
+      warmResident.store(bytes / kWarmSamples * in, std::memory_order_relaxed);
+      if (checks <= rest || memoryPressed()) continue;
+      const uint64_t read = reader->warmMissing(table.offset, bytes, [this] { return warmRoom(); });
+      rewarms.fetch_add(1, std::memory_order_relaxed);
+      rewarmedBytes.fetch_add(read, std::memory_order_relaxed);
+      rest = std::clamp<uint32_t>(rest * 2, 1, kWarmRestChecks);
+      checks = 0;
+    }
+  }
+  // The bytes the warming thread may read next, once it may; 0 once the
+  // store goes. A stage whose rows wait behind such a read takes several
+  // times as long: on an M5 Max a Qwen4 decode stage of cold rows took
+  // 1.2 ms alone and 1.9-3.3 ms beside a pass, however short its reads. So
+  // with no step running (no stage in the last kWarmQuietNanoseconds) it
+  // reads a chunk of the pass, and while steps run one short read after each
+  // stage's end, when the next stage is a step's GPU time away: about
+  // 140 MiB a second beside a decode stream.
+  static constexpr uint64_t kWarmChunkBytes = uint64_t{8} << 20;
+  static constexpr uint64_t kWarmPacedBytes = uint64_t{2} << 20;
+  static constexpr uint64_t kWarmQuietNanoseconds = 250'000'000;
+  [[nodiscard]] uint64_t warmRoom() {
+    while (!warmStop.load(std::memory_order_relaxed)) {
+      if (const std::unique_lock stage(stageMutex, std::try_to_lock); stage) {
+        if (uint64_t(Clock::now().time_since_epoch().count()) - stageBegan.load(std::memory_order_relaxed) >=
+            kWarmQuietNanoseconds)
+          return kWarmChunkBytes;
+        if (const uint64_t ended = stagesEnded.load(std::memory_order_relaxed); ended != warmPaced) {
+          warmPaced = ended;
+          return kWarmPacedBytes;
+        }
+      }
+      if (warmWait(std::chrono::milliseconds(1))) break;
+    }
+    return 0;
+  }
+  // Whether the system reports memory pressure (kern.memorystatus_vm_pressure_level above normal, 1).
+  [[nodiscard]] static bool memoryPressed() {
+    int level = 1;
+    size_t size = sizeof level;
+    return !sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nullptr, 0) && level > 1;
   }
 
   // Cache operations, under cacheMutex.
@@ -344,9 +615,16 @@ SparseRowStore::SparseRowStore(SparseRowTable table, std::unique_ptr<RowReader> 
   const uint64_t cacheBytes = options.cacheBytes;
   impl_ = std::make_unique<Impl>(std::move(table), std::move(reader), std::move(options));
   impl_->allocate(cacheBytes);
+  impl_->startWarm();
 }
 
 SparseRowStore::~SparseRowStore() {
+  {
+    const std::lock_guard lock(impl_->warmMutex);
+    impl_->warmStop.store(true, std::memory_order_relaxed);
+  }
+  impl_->warmChanged.notify_all();
+  if (impl_->warmThread.joinable()) impl_->warmThread.join();
   // A prefetch's rows enter the cache, which goes with the store.
   for (const std::shared_ptr<Impl::Prefetch> &prefetch : impl_->inFlight())
     impl_->options.readers->stop(*prefetch->batch);
@@ -361,18 +639,26 @@ uint64_t SparseRowStore::committedBytes() const noexcept {
 
 void SparseRowStore::commit() {
   Impl &s = *impl_;
-  const std::lock_guard lock(s.cacheMutex);
-  const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
-  // A byte of each page the array spans, read and written back: the write
-  // gives a page that only a read mapped memory of its own.
-  const auto touch = [page](void *array, uint64_t bytes) {
-    auto *const values = static_cast<volatile uint8_t *>(array);
-    for (uint64_t at = 0; at < bytes; at += page) values[at] = values[at];
-    if (bytes) values[bytes - 1] = values[bytes - 1];
-  };
-  touch(s.rows.get(), s.capacity * s.table.rowBytes);
-  for (uint32_t *array : {s.ids.get(), s.previous.get(), s.next.get()}) touch(array, s.capacity * sizeof(uint32_t));
-  touch(s.buckets.get(), (s.bucketMask + 1) * sizeof(uint32_t));
+  {
+    const std::lock_guard lock(s.cacheMutex);
+    const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+    // A byte of each page the array spans, read and written back: the write
+    // gives a page that only a read mapped memory of its own.
+    const auto touch = [page](void *array, uint64_t bytes) {
+      auto *const values = static_cast<volatile uint8_t *>(array);
+      for (uint64_t at = 0; at < bytes; at += page) values[at] = values[at];
+      if (bytes) values[bytes - 1] = values[bytes - 1];
+    };
+    touch(s.rows.get(), s.capacity * s.table.rowBytes);
+    for (uint32_t *array : {s.ids.get(), s.previous.get(), s.next.get()}) touch(array, s.capacity * sizeof(uint32_t));
+    touch(s.buckets.get(), (s.bucketMask + 1) * sizeof(uint32_t));
+  }
+  // The warm pass, where there is one, ends first, unless it takes longer
+  // than warmWait (Impl::startWarm).
+  if (!s.warmThread.joinable()) return;
+  std::unique_lock lock(s.warmMutex);
+  if (!s.warmChanged.wait_until(lock, Clock::now() + s.options.warmWait, [&s] { return s.warmEnded; }))
+    s.warmYields.store(true, std::memory_order_relaxed);
 }
 
 SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::span<uint8_t> rows,
@@ -380,6 +666,11 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
   Impl &s = *impl_;
   const std::lock_guard stageLock(s.stageMutex);
   const auto started = Clock::now();
+  s.stageBegan.store(uint64_t(started.time_since_epoch().count()), std::memory_order_relaxed);
+  const struct Ended final {
+    std::atomic<uint64_t> &stages;
+    ~Ended() { stages.fetch_add(1, std::memory_order_relaxed); }
+  } ended{s.stagesEnded};
   const uint32_t rowBytes = s.table.rowBytes;
   if (slots.size() < ids.size() || rows.size() / rowBytes < ids.size())
     throw std::invalid_argument("staging of " + s.table.name + " is smaller than its rows");
@@ -527,6 +818,12 @@ SparseRowStats SparseRowStore::stats() const {
     const std::lock_guard lock(s.failureMutex);
     result.failure = s.failure;
   }
+  result.warmBytes = s.warmBytes;
+  result.warmedBytes = s.warmed.load(std::memory_order_relaxed);
+  result.warmNanoseconds = s.warmNanoseconds.load(std::memory_order_relaxed);
+  result.warmResidentBytes = s.warmResident.load(std::memory_order_relaxed);
+  result.rewarms = s.rewarms.load(std::memory_order_relaxed);
+  result.rewarmedBytes = s.rewarmedBytes.load(std::memory_order_relaxed);
   return result;
 }
 
