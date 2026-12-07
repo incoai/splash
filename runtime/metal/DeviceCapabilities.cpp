@@ -42,7 +42,14 @@ std::optional<std::string> DeviceCapabilities::validationError() const {
     if (maxThreadgroupWidth < kWidestThreadgroup) {
         return "threadgroup_width_below_1024";
     }
+#if defined(__APPLE__)
     if (!hasUnifiedMemory) return "unified_memory_required";
+#else
+    // Every shared-path buffer is host-visible, so a discrete card serves from
+    // its host-visible heaps (its local heaps refuse a map like Metal's
+    // private storage); only a device with no host-visible memory is refused.
+    if (!hostVisibleBytes) return "unified_memory_required";
+#endif
     return std::nullopt;
 }
 

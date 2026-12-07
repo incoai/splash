@@ -248,26 +248,36 @@ VulkanImpl::VulkanImpl(std::string path, double keepAlive, double timeout)
   const long pages = sysconf(_SC_PHYS_PAGES), pageSize = sysconf(_SC_PAGESIZE);
   capabilities.physicalMemoryBytes =
       pages > 0 && pageSize > 0 ? static_cast<uint64_t>(pages) * pageSize : 0;
-  // A device is "unified" when every heap is host-visible, as llvmpipe and
-  // Honeykrisp report; a discrete card's device-local-only heaps refuse like
+  // A device is "unified" when all of its device-local memory is host-visible,
+  // as llvmpipe and Honeykrisp report and as a discrete card offers only with
+  // the full BAR resizable: every device-local heap needs a host-visible type.
+  // A heap without one (a card's non-Resizable BAR region) refuses like
   // Metal's, until a staging path exists.
-  uint64_t deviceLocalBytes = 0;
+  uint64_t deviceLocalBytes = 0, hostVisibleBytes = 0;
   bool unified = true;
-  for (uint32_t type = 0; type < memoryProperties.memoryTypeCount; ++type) {
-    const VkMemoryPropertyFlags flags = memoryProperties.memoryTypes[type].propertyFlags;
-    if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
-        !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-      unified = false;
+  for (uint32_t heap = 0; heap < memoryProperties.memoryHeapCount; ++heap) {
+    bool hostVisible = false;
+    for (uint32_t type = 0; type < memoryProperties.memoryTypeCount; ++type) {
+      if (memoryProperties.memoryTypes[type].heapIndex == heap &&
+          (memoryProperties.memoryTypes[type].propertyFlags &
+           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+        hostVisible = true;
+    }
+    if (hostVisible) hostVisibleBytes += memoryProperties.memoryHeaps[heap].size;
+    if (!(memoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
+      continue;
+    deviceLocalBytes += memoryProperties.memoryHeaps[heap].size;
+    if (!hostVisible) unified = false;
   }
-  for (uint32_t heap = 0; heap < memoryProperties.memoryHeapCount; ++heap)
-    if (memoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-      deviceLocalBytes += memoryProperties.memoryHeaps[heap].size;
   capabilities.hasUnifiedMemory = unified;
+  capabilities.hostVisibleBytes = hostVisibleBytes;
   // A unified device's working set is its share of host memory (lavapipe's
-  // single heap reports a nominal gigabyte, not the host's RAM); a discrete
-  // device's is what its local heaps hold.
+  // single heap reports a nominal gigabyte, not the host's RAM) or, when it is
+  // also device-local, its local heaps; a discrete card's is what its
+  // host-visible heaps hold, where the shared-path allocations land.
   capabilities.recommendedMaxWorkingSetBytes =
-      unified ? capabilities.physicalMemoryBytes : deviceLocalBytes;
+      unified ? (deviceLocalBytes ? deviceLocalBytes : capabilities.physicalMemoryBytes)
+              : hostVisibleBytes;
 
   VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
