@@ -242,6 +242,11 @@ void main() {
         bf16Of(bf16val(bf16Of(sums[1][r])) * silu(bf16val(bf16Of(sums[0][r]))));
 #elif defined(EP_R)
     outputBuf.v[uint(at)] = bf16Of(sums[0][r] + bf16val(residual.v[uint(at)]));
+#elif defined(EP_L)
+    {
+      const float v = bf16val(bf16Of(sums[0][r])) / 4.0f;
+      outputBuf.v[uint(at)] = bf16Of(v / (1.0 + exp(-v)));
+    }
 #else
     outputBuf.v[uint(at)] = bf16Of(sums[0][r]);
 #endif
