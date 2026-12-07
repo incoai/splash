@@ -7478,7 +7478,7 @@ int main(int argc, char **argv) {
     // expert tiles stay every other check's.
     model::ModelLoadOptions loadOptions;
     if (argc < 3)
-      fail("usage: model-runtime-oracle METALLIB MODEL_ROOT [--kv-format int8|bf16] [--state-format fp32|bf16] "
+      fail("usage: model-runtime-oracle METALLIB MODEL_ROOT [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] "
            "[--cached-states int8|exact] "
            "[--ane-ffn-share SHARE] [--ane-ffn-fault EVALUATION] [--weights original|auto] [--ple-memory SIZE] "
            "[--expert-memory SIZE] [--max-context TOKENS] [--lanes N] [--spill-tokens N] [--spill-window PAGES] "
@@ -7556,6 +7556,7 @@ int main(int argc, char **argv) {
         EngineMemoryPolicy::hostAvailableReserveBytes(device.physicalMemoryBytes);
     const std::filesystem::path modelRoot(argv[2]);
     const auto descriptor = model::servedFor(model::inspectModelRoot(modelRoot), maxContext);
+    if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format)) fail(*refusal);
     targetTokens = &oracleTokens(descriptor);
     imagePatchPixels = descriptor.capabilities.imagePatchPixels;
     targetPaddingRows =
@@ -9175,7 +9176,13 @@ int main(int argc, char **argv) {
         std::cout << "shared_head other_prompts_kv_alike=0 score_difference=" << difference
                   << " conv_cos=" << convolution.cosine << " recurrent_cos=" << recurrent.cosine
                   << " best_held=" << bestHeld << " lead=" << lead << " alone_rounding=" << rounding << '\n';
-        require(convolution.cosine > 0.99 && recurrent.cosine > 0.99,
+        // A KV format of fewer than 8 bits a value (NVFP4) moves a value a
+        // whole code, up to half its block's scale, where the expert tiles'
+        // rounding takes it across a midpoint, and the states after carry
+        // more of that rounding: Qwen4-35B-A3B's NVFP4 convolution states
+        // kept 0.987 here where INT8's keep 0.992.
+        const double bound = kv::formatFacts(format)->dataBits < 8 ? 0.98 : 0.99;
+        require(convolution.cosine > bound && recurrent.cosine > bound,
                 "a sparse MoE score lane's GDN state left the expert tiles' rounding beside the other lanes' prompts");
         require(bestHeld || lead <= 2.0F * rounding,
                 "a sparse MoE score lane's best option changed beside the other lanes' prompts though its lead "

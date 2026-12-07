@@ -39,6 +39,8 @@ constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
 // values and a 128-wide index.
 constexpr kv::Layout kFlashNext{12, 2, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks};
 constexpr kv::Layout kFlashNextBf16{12, 2, 256, kv::Format::BFloat16, 128, true, 0, 0, kv::Reads::SelectedBlocks};
+// Qwen4-35B-A3B's pages in NVFP4 (kv::Format::Nvfp4).
+constexpr kv::Layout kQwen4Nvfp4{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks};
 
 // Block b's pages, base page first: from b x kv::Layout::blockPages on.
 std::vector<uint32_t> blockOf(const kv::Layout &layout, uint32_t block) {
@@ -95,6 +97,9 @@ const std::vector<kv::Layout> &spillableLayouts() {
       {3, 2, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks},
       {5, 1, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks},
       {4, 3, 256, kv::Format::Int8, 64, true, 0, 0, kv::Reads::SelectedBlocks},
+      kQwen4Nvfp4,
+      {12, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks},
+      {3, 2, 256, kv::Format::Nvfp4, 64, true, 0, 0, kv::Reads::SelectedBlocks},
   };
   return layouts;
 }
@@ -124,6 +129,22 @@ void testFlashNextSlots() {
   require(bf16.recordBytes() == 8192 && bf16.recordPitch() == 8192 && bf16.payloadBytes() == 811008 &&
               bf16.recordRange(11, 7) == SlotRange{24576 + 95 * 8192, 8192},
           "Flash-Next BF16 slots are not 8 KiB records after a 24 KiB index");
+}
+
+// Qwen4-35B-A3B's NVFP4 numbers: 2,304 B records of its blocks' codes and
+// scales, at a pitch of 4,096 so that two fill an aligned 8 KiB read, after
+// its 20 KiB index: about int8's slot (353,280 B) in half its bytes a record.
+void testQwen4Nvfp4Slots() {
+  const SlotFormat format(kQwen4Nvfp4);
+  require(format.recordBytes() == 2304 && format.recordPitch() == 4096 &&
+              format.indexRange() == SlotRange{0, 20480} && format.payloadBytes() == 346368,
+          "Qwen4-35B-A3B NVFP4 slots are not 2,304 B records at a 4,096 B pitch after a 20 KiB index");
+  for (uint32_t layer = 0; layer < kQwen4Nvfp4.attentionLayers; ++layer)
+    for (uint32_t block = 0; block < kBlocks; ++block) {
+      const SlotRange record = format.recordRange(layer, block);
+      require(record.offset / kUnit == (record.offset + record.bytes - 1) / kUnit,
+              "a Qwen4-35B-A3B NVFP4 record is not within one aligned read");
+    }
 }
 
 // The pitch rule: records follow the index from its aligned end, each within
@@ -335,6 +356,7 @@ void testRejections() {
 int main() {
   try {
     testFlashNextSlots();
+    testQwen4Nvfp4Slots();
     testPitchRule();
     testUnspillableLayouts();
     testTransfersAndScatters();

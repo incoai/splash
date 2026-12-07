@@ -196,6 +196,10 @@ struct QwenTargetDimensions {
   // rounded to int8 where an int8-activation path takes them (ops::Int8Activations), unless the family's default is
   // bf16 because those paths gain it little.
   ops::Int8Activations activations = ops::Int8Activations::On;
+  // The KV formats its starts take (--kv-format, kv::FormatFacts): INT8 and
+  // BF16, every family's, and a format its attention was trained with
+  // (Qwen4-35B-A3B's NVFP4). Any other start stops (kvFormatRefusal).
+  kv::Formats kvFormats = kv::kElementFormats;
 
   [[nodiscard]] constexpr bool
   isFullAttentionLayer(uint32_t layer) const noexcept {

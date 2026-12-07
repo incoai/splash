@@ -114,6 +114,8 @@ struct RuntimeGeometry final {
                                             uint32_t lanes = ExecutionLimits::defaultLanes) {
     if (!lanes || lanes > ExecutionLimits::maximumBatchWidth)
       throw std::invalid_argument("invalid model runtime lanes");
+    if (const std::optional<std::string> refusal = kvFormatRefusal(descriptor, kvFormat))
+      throw std::invalid_argument(*refusal);
     RuntimeGeometry result;
     target.lanes = lanes;
     result.draft = draft;

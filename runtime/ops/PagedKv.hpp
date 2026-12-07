@@ -20,7 +20,7 @@ namespace splash::kv {
 // Selected once for a runtime and its entire page pool. Weight storage is
 // independent of the KV format; requests never change it while serving. Its
 // numeric value is never stored: caches, status and logs name it (FormatFacts).
-enum class Format : uint32_t { Int8 = 1, BFloat16 = 2 };
+enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3 };
 
 // What a format is, its row of kFormatFacts: the name its options, status
 // and caches give it; its kernels' name prefix (ops::kernelFormat); the bits
@@ -30,8 +30,13 @@ enum class Format : uint32_t { Int8 = 1, BFloat16 = 2 };
 // alone; the quantization and scale type /status reports and the storage its
 // cache identity names, with values token-major and dimension-major.
 // Every format fact is read here, never by comparing formats, so that a
-// format is a row (the kernels' side: kv_paging.h SplashKvFormat). Any
-// change to the bytes a format stores renames it, so that a persistent cache
+// format is a row (the kernels' side: kv_paging.h SplashKvFormat).
+//
+// NVFP4 is the KV format Qwen4-35B-A3B was trained with (vLLM's and SGLang's
+// for it; kernels/common/kv_nvfp4.h): per 16 dimensions of a (KV head,
+// token), 16 E2M1 codes and one E4M3 scale computed from the block, no global
+// scale. Only a family trained with it takes it (model::kvFormatRefusal).
+// Any change to the bytes it stores renames it, so that a persistent cache
 // of the old bytes is never read as the new (engine::persistentCacheNamespace
 // names the format).
 struct FormatFacts final {
@@ -53,6 +58,8 @@ inline constexpr std::array kFormatFacts{
                 "q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major"},
     FormatFacts{Format::BFloat16, "bf16", "bf16", 16, 0, 0, false, "none", "none", "bf16_k_token_major_v_token_major",
                 "bf16_k_token_major_v_dimension_major"},
+    FormatFacts{Format::Nvfp4, "nvfp4", "nvfp4", 4, 0, 16, true, "e2m1_block16", "float8_e4m3",
+                "e2m1_e4m3_scale_per_16_k_token_major_v_token_major", ""},
 };
 
 // A format's facts; nullptr for a value that names none.
@@ -92,7 +99,7 @@ inline constexpr Formats kAllFormats = [] {
 }();
 
 // The names of a set's formats, as an option's usage or a refusal lists
-// them: "int8 or bf16".
+// them: "int8, bf16 or nvfp4".
 [[nodiscard]] inline std::string formatChoices(Formats formats = kAllFormats) {
   std::vector<std::string_view> names;
   for (const FormatFacts &facts : kFormatFacts)
@@ -325,7 +332,7 @@ struct Layout final {
     return (windowTokens + kPageTokens - 1) / kPageTokens;
   }
   // The values of a (KV head, token) each scale covers: a head's for INT8,
-  // a block's for a format of block scales, none for BF16.
+  // a block's for NVFP4, none for BF16.
   [[nodiscard]] constexpr uint32_t elementsPerScale() const noexcept {
     const FormatFacts *facts = formatFacts(format);
     return !facts ? 0 : facts->tokenScaleBytes ? headDimension : facts->scaleBlock;
@@ -387,8 +394,9 @@ struct Layout final {
   // An extent holds a whole number of these pages, so that every tensor
   // region starts 64 KiB-aligned. The INT8 scales are the tightest
   // constraint: 4 heads require 128 pages and 2 heads require 256. BF16
-  // needs only 1 or 2 pages, or 32 with a 128-wide index. This is
-  // allocation geometry only; prefix matching remains Page32 in every format.
+  // needs only 1 or 2 pages, or 32 with a 128-wide index; NVFP4's scales of 2
+  // heads of 256, 64. This is allocation geometry only; prefix matching
+  // remains Page32 in every format.
   [[nodiscard]] constexpr uint32_t extentAlignmentPages() const noexcept {
     uint64_t pages = scaleBytesPerLayerPage()
                          ? detail::lcm(detail::pagesForAlignedRegion(dataBytesPerLayerPage()),

@@ -1,6 +1,6 @@
 // Per-kernel GPU time attribution for the production executor.
 //
-//   decode-profile METALLIB MODEL_ROOT [--prompt-tokens N] [--cycles K] [--kv-format int8|bf16]
+//   decode-profile METALLIB MODEL_ROOT [--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4]
 //                  [--state-format fp32|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE]
 //                  [--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--attribute on|off]
 //                  [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] [--chat-tokens FILE]
@@ -690,7 +690,7 @@ int main(int argc, char **argv) {
     try {
       if (argc < 3) {
         std::cerr << "usage: decode-profile METALLIB MODEL_ROOT "
-                     "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16] "
+                     "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4] "
                      "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
                      "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] "
                      "[--widths N] "
@@ -888,6 +888,8 @@ int main(int argc, char **argv) {
       }
       // The model's record and its prompts, refused before Metal opens where they do not fit it.
       const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
+      if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format))
+        throw std::invalid_argument(*refusal);
       std::vector<std::vector<uint32_t>> prompts =
           profilePrompts(descriptor, chatTokens, counting, promptTokens, promptFiles);
       metal::MetalBackend backend(argv[1]);

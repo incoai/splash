@@ -40,9 +40,9 @@ template <typename CacheElement> struct SplashKvPageTensors {
   device typename SplashKvFormat<CacheElement>::Scale *value_scales;
 };
 
-// A page's slabs: a head's slab of a tensor starts at its page's bytes and
-// the heads' before it, a slab holding the head's rows of every token of the
-// page, its scales likewise.
+// A page's slabs, by bytes of the format's: a head's slab of a tensor starts
+// at its page's bytes and the heads' before it, a slab holding the head's
+// rows of every token of the page, its scales likewise.
 template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvAddressing {
   using Bytes = SplashKvPageBytes<KVHeads, HeadDim, CacheElement>;
   using Format = SplashKvFormat<CacheElement>;
@@ -64,24 +64,32 @@ template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvAddr
 
   // A format of one element a dimension (INT8, BF16) places its slabs by
   // the element index functions (kv_paging.h), whose elements are its bytes
-  // a (KV head, token) over its element's.
+  // a (KV head, token) over its element's; any other by those bytes.
   SplashKvPageTensors<CacheElement> page(SplashKvPage entry) const {
     using Stored = typename Format::Stored;
     using Scale = typename Format::Scale;
-    static_assert(splash_kv_element_per_dimension<CacheElement>(), "a format of one element a dimension");
-    static_assert(Bytes::TokenData == HeadDim * sizeof(Stored) &&
-                      (!Format::TokenScales || Bytes::TokenScale == sizeof(Scale)),
-                  "an element a dimension and a scale a (KV head, token)");
     const uint index = splash_kv_page_index(entry);
     device uchar *region = splash_kv_extent(entry, index) + layer_offset;
     SplashKvPageTensors<CacheElement> tensors{};
-    tensors.keys = reinterpret_cast<device Stored *>(region) + splash_kv_key_index<KVHeads, HeadDim>(index, head, 0, 0);
-    tensors.values = reinterpret_cast<device Stored *>(region + values_offset) +
-                     splash_kv_value_index<KVHeads, HeadDim>(index, head, 0, 0);
-    if constexpr (Format::TokenScales) {
-      const ulong scale_index = splash_q8_scale_index<KVHeads>(index, head, 0);
-      tensors.key_scales = reinterpret_cast<device Scale *>(region + key_scales_offset) + scale_index;
-      tensors.value_scales = reinterpret_cast<device Scale *>(region + value_scales_offset) + scale_index;
+    if constexpr (splash_kv_element_per_dimension<CacheElement>()) {
+      static_assert(Bytes::TokenData == HeadDim * sizeof(Stored) &&
+                        (!Format::TokenScales || Bytes::TokenScale == sizeof(Scale)),
+                    "an element a dimension and a scale a (KV head, token)");
+      tensors.keys = reinterpret_cast<device Stored *>(region) + splash_kv_key_index<KVHeads, HeadDim>(index, head, 0, 0);
+      tensors.values = reinterpret_cast<device Stored *>(region + values_offset) +
+                       splash_kv_value_index<KVHeads, HeadDim>(index, head, 0, 0);
+      if constexpr (Format::TokenScales) {
+        const ulong scale_index = splash_q8_scale_index<KVHeads>(index, head, 0);
+        tensors.key_scales = reinterpret_cast<device Scale *>(region + key_scales_offset) + scale_index;
+        tensors.value_scales = reinterpret_cast<device Scale *>(region + value_scales_offset) + scale_index;
+      }
+    } else {
+      const ulong data = ulong(index) * Bytes::Data + ulong(head) * SplashKvPageTokens * Bytes::TokenData;
+      const ulong scale = ulong(index) * Bytes::Scale + ulong(head) * SplashKvPageTokens * Bytes::TokenScale;
+      tensors.keys = reinterpret_cast<device Stored *>(region + data);
+      tensors.values = reinterpret_cast<device Stored *>(region + values_offset + data);
+      tensors.key_scales = reinterpret_cast<device Scale *>(region + key_scales_offset + scale);
+      tensors.value_scales = reinterpret_cast<device Scale *>(region + value_scales_offset + scale);
     }
     return tensors;
   }

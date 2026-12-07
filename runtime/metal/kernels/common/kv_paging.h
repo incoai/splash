@@ -17,17 +17,18 @@ constant uint SplashKvPageTokens = SPLASH_TARGET_KV_BLOCK_TOKENS;
 
 // A page format as the kernels take it (kv::Format, kv::FormatFacts on the
 // host), named by the CacheElement its kernels are compiled for: int8_t
-// (INT8) or bfloat (BF16). Its trait states the
+// (INT8), bfloat (BF16) or SplashKvNvfp4 (NVFP4). Its trait states the
 // element its keys' and values' planes store (Stored) and the one an
 // attention stages them as (Staged), the bits a dimension takes (DataBits),
 // and its scales: one fp32 per (KV head, token) of each tensor that the
-// softmax applies (TokenScales, INT8's), or one byte per ScaleBlock
+// softmax applies (TokenScales, INT8's), or one E4M3 byte per ScaleBlock
 // dimensions of a (KV head, token) that a read applies as it expands the
-// values, or none (BF16). splash_kv_data_bytes and
+// values (NVFP4's, kv_nvfp4.h), or none (BF16). splash_kv_data_bytes and
 // splash_kv_scale_bytes give a (KV head, token)'s bytes of each, from which
 // every kernel addresses a page (SplashKvAddressing). The element index
 // functions below address formats of one element a dimension alone
 // (ElementPerDimension), as the page loop and relative attention read.
+struct SplashKvNvfp4 {};
 template <typename CacheElement> struct SplashKvFormat;
 template <> struct SplashKvFormat<int8_t> {
   using Stored = int8_t;
@@ -44,6 +45,14 @@ template <> struct SplashKvFormat<bfloat> {
   static constexpr constant uint DataBits = 16;
   static constexpr constant bool TokenScales = false;
   static constexpr constant uint ScaleBlock = 0;
+};
+template <> struct SplashKvFormat<SplashKvNvfp4> {
+  using Stored = uchar;
+  using Staged = bfloat;
+  using Scale = uchar;
+  static constexpr constant uint DataBits = 4;
+  static constexpr constant bool TokenScales = false;
+  static constexpr constant uint ScaleBlock = 16;
 };
 
 // Whether a format stores each dimension as one element of its own.
