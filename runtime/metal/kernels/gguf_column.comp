@@ -17,7 +17,16 @@ layout(set = 0, binding = 4, std430) writeonly buffer OutBuf { float v[]; } outp
 #else
 layout(set = 0, binding = 4, std430) writeonly buffer OutBuf { uint16_t v[]; } outputBuf;
 #endif
-#ifdef EP_R
+#ifdef GATE_UP
+// The one-pass gate/up: slots 1-3 hold the gate tensor's planes, 5-7 the
+// up tensor's; the output is silu(gate)*up in bf16.
+layout(set = 0, binding = 5, std430) readonly buffer UW0 { uint v[]; } uw0;
+layout(set = 0, binding = 6, std430) readonly buffer UW1 { uint v[]; } uw1;
+layout(set = 0, binding = 7, std430) readonly buffer UMeta { uint v[]; } umeta;
+layout(set = 0, binding = 8, std430) coherent buffer Partials { float v[]; } partials;
+layout(set = 0, binding = 9, std430) coherent buffer Counters { uint v[]; } counters;
+layout(set = 0, binding = 10, std140) uniform Params {
+#elif defined(EP_R)
 layout(set = 0, binding = 5, std430) readonly buffer Residual { uint16_t v[]; } residual;
 layout(set = 0, binding = 6, std430) coherent buffer Partials { float v[]; } partials;
 layout(set = 0, binding = 7, std430) coherent buffer Counters { uint v[]; } counters;
@@ -53,6 +62,59 @@ PLANE_RD(w1, w1rd)
 PLANE_RD(meta, mrd)
 #include "gguf_planes.glsl"
 
+#ifdef GATE_UP
+PLANE_RD(uw0, uw0rd)
+PLANE_RD(uw1, uw1rd)
+PLANE_RD(umeta, umrd)
+// A second decoder table for the up planes: the include has no guard, so
+// the readers and every helper rename through the preprocessor.
+#define w0rd8 uw0rd8
+#define w0rd16 uw0rd16
+#define w0rd32 uw0rd32
+#define w1rd8 uw1rd8
+#define w1rd16 uw1rd16
+#define w1rd32 uw1rd32
+#define mrd8 umrd8
+#define mrd16 umrd16
+#define mrd32 umrd32
+#define quant_slot u_quant_slot
+#define bf16f2 u_bf16f2
+#define fp16f u_fp16f
+#define mbf16 u_mbf16
+#define plane_byte u_plane_byte
+#define meta_byte u_meta_byte
+#define affine_code u_affine_code
+#define affine_weight u_affine_weight
+#define f16_weight u_f16_weight
+#define q80_weight u_q80_weight
+#define q40_weight u_q40_weight
+#define q4k_weight u_q4k_weight
+#define q6k_weight u_q6k_weight
+#include "gguf_planes.glsl"
+#undef w0rd8
+#undef w0rd16
+#undef w0rd32
+#undef w1rd8
+#undef w1rd16
+#undef w1rd32
+#undef mrd8
+#undef mrd16
+#undef mrd32
+#undef quant_slot
+#undef bf16f2
+#undef fp16f
+#undef mbf16
+#undef plane_byte
+#undef meta_byte
+#undef affine_code
+#undef affine_weight
+#undef f16_weight
+#undef q80_weight
+#undef q40_weight
+#undef q4k_weight
+#undef q6k_weight
+#endif
+
 float bf16val(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
 uint16_t bf16Of(float f) {
   const uint u = floatBitsToUint(f);
@@ -74,7 +136,30 @@ float weight(uint fmt, uint column, uint k, uint K) {
   return 0.0;
 }
 
-shared float parts[8][2][32];
+#ifdef GATE_UP
+float weightUp(uint fmt, uint column, uint k, uint K) {
+  if (fmt >= 19u && fmt <= 36u) {
+    const uint bits = uint[6](2u, 3u, 4u, 5u, 6u, 8u)[(fmt - 19u) / 3u];
+    const uint mg = uint[3](1u, 2u, 4u)[(fmt - 19u) % 3u];
+    return u_affine_weight(column, k, K, bits, mg);
+  }
+  if (fmt == 41u || fmt == 46u) return u_f16_weight(column, k, K, fmt == 46u ? 2u : 8u, true);
+  if (fmt == 42u || fmt == 47u) return u_f16_weight(column, k, K, fmt == 47u ? 2u : 8u, false);
+  if (fmt == 0u) return u_q4k_weight(column, k, K);
+  if (fmt == 4u) return u_q6k_weight(column, k, K);
+  if (fmt == 6u) return u_q80_weight(column, k, K);
+  if (fmt == 15u) return u_q40_weight(column, k, K);
+  return 0.0;
+}
+#endif
+
+#ifdef GATE_UP
+#define TENSORS 2
+float silu(float x) { return x / (1.0 + exp(-x)); }
+#else
+#define TENSORS 1
+#endif
+shared float parts[8][TENSORS][2][32];
 shared uint arrival;
 
 void main() {
@@ -84,34 +169,44 @@ void main() {
   const uint begin = split * groups / p.splits, last_ = (split + 1u) * groups / p.splits;
   const uint first = begin + sg * (last_ - begin) / 8u, last = begin + (sg + 1u) * (last_ - begin) / 8u;
   const uint column = tile * 32u + lane;
-  float sums[2];
-  sums[0] = 0.0;
-  sums[1] = 0.0;
+  float sums[TENSORS][2];
+  for (uint t = 0; t < TENSORS; ++t) { sums[t][0] = 0.0; sums[t][1] = 0.0; }
   for (uint r = 0; r < 2u && r < p.rows; ++r) {
     for (uint g = first; g < last; ++g) {
       float sum = 0.0;
       const uint kb = g * 32u;
       for (uint e = 0; e < 32u; ++e)
         sum += weight(p.format, column, kb + e, K) * bf16val(inputBuf.v[r * K + kb + e]);
-      sums[r] += sum;
+      sums[0][r] += sum;
+#ifdef GATE_UP
+      float usum = 0.0;
+      for (uint e = 0; e < 32u; ++e)
+        usum += weightUp(p.format, column, kb + e, K) * bf16val(inputBuf.v[r * K + kb + e]);
+      sums[1][r] += usum;
+#endif
     }
   }
-  for (uint r = 0; r < 2u; ++r) parts[sg][r][lane] = sums[r];
+  for (uint t = 0; t < TENSORS; ++t)
+    for (uint r = 0; r < 2u; ++r) parts[sg][t][r][lane] = sums[t][r];
   barrier();
   // Every invocation reaches every barrier: the fold's lanes are a predicate,
   // not an early return — a barrier under divergent flow is undefined.
   const bool head = tid < 32u;
   const uint destination = p.out_offset + column;
   if (head) {
-    for (uint r = 0; r < 2u && r < p.rows; ++r) {
-      float total = 0.0;
-      for (uint s = 0; s < 8u; ++s) total += parts[s][r][lane];
-      sums[r] = total;
-    }
+    for (uint t = 0; t < TENSORS; ++t)
+      for (uint r = 0; r < 2u && r < p.rows; ++r) {
+        float total = 0.0;
+        for (uint s = 0; s < 8u; ++s) total += parts[s][t][r][lane];
+        sums[t][r] = total;
+      }
     if (p.splits > 1u) {
-      const uint64_t at = uint64_t(split) * p.rows * p.out_stride + destination;
-      for (uint r = 0; r < 2u && r < p.rows; ++r)
-        partials.v[uint(at + uint64_t(r) * p.out_stride)] = sums[r];
+      // [split][row][tensor][column]: a gate/up's tensors interleave.
+      const uint width = TENSORS * p.out_stride;
+      for (uint t = 0; t < TENSORS; ++t)
+        for (uint r = 0; r < 2u && r < p.rows; ++r)
+          partials.v[uint((uint64_t(split) * p.rows + r) * width +
+                          t * p.out_stride + destination)] = sums[t][r];
     }
   }
   bool lastSplit = true;
@@ -124,14 +219,16 @@ void main() {
     lastSplit = arrival == p.splits - 1u;
     memoryBarrierBuffer();
     if (head && lastSplit) {
-      for (uint r = 0; r < 2u && r < p.rows; ++r) {
-        float total = 0.0;
-        for (uint s = 0u; s < p.splits; ++s)
-          total += s == split ? sums[r]
-                              : partials.v[uint(uint64_t(s) * p.rows * p.out_stride +
-                                                uint64_t(r) * p.out_stride + destination)];
-        sums[r] = total;
-      }
+      const uint width = TENSORS * p.out_stride;
+      for (uint t = 0; t < TENSORS; ++t)
+        for (uint r = 0; r < 2u && r < p.rows; ++r) {
+          float total = 0.0;
+          for (uint s = 0u; s < p.splits; ++s)
+            total += s == split ? sums[t][r]
+                                : partials.v[uint((uint64_t(s) * p.rows + r) * width +
+                                                  t * p.out_stride + destination)];
+          sums[t][r] = total;
+        }
     }
     if (tid == 0u && lastSplit) atomicExchange(counters.v[p.out_offset / 32u + tile], 0u);
   }
@@ -139,11 +236,14 @@ void main() {
   for (uint r = 0; r < 2u && r < p.rows; ++r) {
     const uint64_t at = uint64_t(r) * p.out_stride + destination;
 #ifdef OUT_F32
-    outputBuf.v[uint(at)] = sums[r];
+    outputBuf.v[uint(at)] = sums[0][r];
+#elif defined(GATE_UP)
+    outputBuf.v[uint(at)] =
+        bf16Of(bf16val(bf16Of(sums[1][r])) * silu(bf16val(bf16Of(sums[0][r]))));
 #elif defined(EP_R)
-    outputBuf.v[uint(at)] = bf16Of(sums[r] + bf16val(residual.v[uint(at)]));
+    outputBuf.v[uint(at)] = bf16Of(sums[0][r] + bf16val(residual.v[uint(at)]));
 #else
-    outputBuf.v[uint(at)] = bf16Of(sums[r]);
+    outputBuf.v[uint(at)] = bf16Of(sums[0][r]);
 #endif
   }
 }

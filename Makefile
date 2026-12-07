@@ -556,7 +556,7 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_prefill_af8g64_g gguf_prefill_af4g64_g \
 	moe_route_select_f32 moe_gather_rows moe_combine \
 	state_quantize state_dequantize \
-	gguf_column_a gguf_column_a_f32 gguf_column_r gguf_column_fused \
+	gguf_column_a gguf_column_a_f32 gguf_column_r gguf_column_gate_up gguf_column_fused \
 	norm_rms norm_rms_f32 norm_rms_staged norm_rms_staged_f32 \
 	prefill_draft_context_store prefill_draft_context_load \
 	prefill_gdn_prepare_vh32 prefill_gdn_scan_vh32 prefill_gdn_gate_vh32_f32 \
@@ -914,6 +914,8 @@ gguf_column_a_f32_SRC := gguf_column
 gguf_column_a_f32_DEFS := -DOUT_F32=1
 gguf_column_r_SRC := gguf_column
 gguf_column_r_DEFS := -DEP_R
+gguf_column_gate_up_SRC := gguf_column
+gguf_column_gate_up_DEFS := -DGATE_UP
 gguf_column_fused_SRC := gguf_column_fused
 norm_rms_SRC := rms_norm
 norm_rms_f32_SRC := rms_norm
