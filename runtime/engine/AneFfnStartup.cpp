@@ -255,7 +255,7 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
     return start;
   }
   // This Mac's calibration of the model within the units the plan holds: of
-  // no split, refused twice, the GPU alone; refused once, calibrated again
+  // no split, refused twice in a row, the GPU alone; once, calibrated again
   // (ane_ffn::Calibration); none recalled where the setting calibrates again.
   std::optional<Calibration> calibration = setting.recalibrate ? std::nullopt : model.recall(maxAneUnits);
   if (calibration && !takeable(*calibration, maxAneUnits)) calibration.reset();
@@ -357,12 +357,14 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
                                  fixed(now) + " now";
       if (calibration->mixer <= (1.0 + kBusier) * now) {
         // The Neural Engine's refusal counts in the split's place; another
-        // failure keeps the calibration.
+        // failure keeps the calibration, and a split that serves keeps it with
+        // no refusal: they count in a row.
         AneFfnPrepared prepared;
         if (const auto reason =
                 failure([&] { prepared = model.prepare(sharesOf(*calibration), rowsOf(*calibration), false); }))
           return finished(Kind::Unavailable, "its remembered share's split was not prepared: " + *reason + "; " +
                                                  keep(refusal ? ane_ffn::refused(calibration) : *calibration));
+        if (Calibration served = *calibration; std::exchange(served.refusals, 0)) model.remember(maxAneUnits, served);
         take(prepared, *calibration);
         return serve(std::move(prepared), *calibration, "", "set up as calibrated before, " + mixers);
       }
@@ -456,9 +458,10 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
     if (two && least && *least >= ops::AneFfn::kTwoStepRows) least.reset();
     if (!least && !two) return noGain("no chunk of the Neural Engine split beats it by enough, " + timed);
     // The record keeps the mixer beside its own GPU alone's full chunk, as a
-    // later start reads its own beside it.
-    const Calibration made{chosen, least.value_or(0), chunks.gpu, calibration ? calibration->refusals : 0,
-                           two.value_or(0), mixerBeside(chunks.gpu[1].milliseconds)};
+    // later start reads its own beside it, and the refusals recalled until
+    // its split serves.
+    Calibration made{chosen, least.value_or(0), chunks.gpu, calibration ? calibration->refusals : 0,
+                     two.value_or(0), mixerBeside(chunks.gpu[1].milliseconds)};
     if (unprepared)
       return finished(Kind::Unavailable, "its calibrated share's split was not prepared again: " + *unprepared + "; " +
                                              keep(refusal ? ane_ffn::refused(calibration, made) : made));
@@ -469,6 +472,7 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
                   fixed(timings.gpuAlone + timings.mixer)
             : std::string();
     AneFfnFinished result = serve(std::move(prepared), made, ": " + timed + pipelinedTimed, "calibrated");
+    made.refusals = 0;
     model.remember(maxAneUnits, made);
     return result;
   } catch (const ane::Interrupted &) {

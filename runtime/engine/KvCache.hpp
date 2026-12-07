@@ -257,6 +257,10 @@ public:
   // needs it no longer gives it up, once no transfer moves it.
   using TailUnits = std::vector<std::pair<uint64_t, std::vector<uint32_t>>>;
   void countRamState(uint64_t blockId, bool added, const TailUnits &units = {}) noexcept;
+  // A publication's hold on the tail of the state it publishes at the block
+  // (Cache::TailHold), counted in and out as a RAM copy's tail is, so that
+  // no unit the state needs goes before the state holds its tail.
+  void holdTail(uint64_t blockId, bool added, const TailUnits &units = {}) noexcept;
   // A publication's scope (Cache::publishCompositeState): a unit whose
   // block's last pin leaves, or whose transfer ends unpinned, is given up as
   // the scope ends, not at once. A publication to the SSD starts its write
@@ -655,9 +659,12 @@ private:
     bool head = false;
     uint8_t replyStart = 0;
     // The tails of states with a RAM copy, and of those with a disk copy,
-    // each counted once, that hold the block (countRamState).
+    // each counted once, that hold the block (countRamState); windowPins
+    // counts a publication's hold as a RAM copy's (holdTail).
     uint32_t windowPins = 0;
     uint32_t copyPins = 0;
+    // The publications that hold the tail of a state at the block.
+    uint32_t tailHolds = 0;
     // While a resident leaf, in the order of its kind (leaves_).
     RecencyOrder::Node ramNode;
     RecencyOrder::Node diskNode;
