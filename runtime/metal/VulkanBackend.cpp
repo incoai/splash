@@ -617,11 +617,15 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
   VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   vkCheck(vkBeginCommandBuffer(commandBuffer, &beginInfo), "vkBeginCommandBuffer failed");
 
-  // SPLASH_VULKAN_STEP: every dispatch is submitted and waited for on its
-  // own, named with its time, so a GPU hang or fault names the dispatch
-  // that caused it (the driver reports faults per queue, not per shader).
-  // The last dispatch stays in the command buffer the caller submits.
-  const bool step = std::getenv("SPLASH_VULKAN_STEP") != nullptr;
+  // SPLASH_VULKAN_STEP[=N]: every N dispatches (1 without a value) are
+  // submitted and waited for on their own, the last named with its time, so
+  // a GPU hang or fault names the dispatch that caused it (the driver
+  // reports faults per queue, not per shader) and no command buffer runs
+  // past the DRM scheduler's 100 s job limit. The last dispatch stays in
+  // the command buffer the caller submits.
+  const char *stepEnv = std::getenv("SPLASH_VULKAN_STEP");
+  const uint32_t step = stepEnv ? std::max<uint32_t>(1, std::atoi(stepEnv)) : 0;
+  uint32_t stepped = 0;
   // Before a submit, so a dispatch the GPU never finishes is on record
   // with its parameters (the first 16 words of each bytes binding, hex)
   // and its address table's size.
@@ -678,7 +682,7 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
   for (const ComputeDispatch &dispatch : dispatches) {
     const CachedPipeline &cached = pipeline(dispatch);
     if (!cached.pipeline) continue;
-    if (step && previous) stepThrough(*previous);
+    if (step && previous && ++stepped % step == 0) stepThrough(*previous);
     previous = &dispatch;
     {
       // Every dispatch reads what the previous one wrote, the first of a
