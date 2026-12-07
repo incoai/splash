@@ -11,8 +11,12 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifndef QHEADS
 #define QHEADS 16u
+#endif
+#ifndef KHEADS
 #define KHEADS 2u
+#endif
 #define HEADDIM 256u
 #define PAIRS 32u
 #define PAGETOKENS 32u
@@ -20,9 +24,10 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 #define MAXBATCH 8u
 #define BUDGET 2048u
 #define MAXPHYS 1048591u
-// Page slab bytes for KVHeads=2, HeadDim=256, int8.
-#define DATA_BYTES 16384u
-#define SCALE_BYTES 256u
+// Page slab bytes for int8: the heads' tokens (values token-major when VT,
+// dimension-major otherwise — the slab's element count is the same).
+#define DATA_BYTES (KHEADS * PAGETOKENS * HEADDIM)
+#define SCALE_BYTES (KHEADS * PAGETOKENS * 4u)
 
 layout(set = 0, binding = 0, std430) readonly buffer QKV { uint16_t e[]; } qkv;
 layout(set = 0, binding = 1, std430) readonly buffer QN { float e[]; } q_norm;
@@ -165,17 +170,29 @@ void main() {
   uint64_t data0 = uint64_t(extent_pages) * DATA_BYTES;
   uint64_t keys0 = region + uint64_t(page) * DATA_BYTES + head_index * (PAGETOKENS * HEADDIM) +
                    token * HEADDIM;
-  uint64_t vals0 = region + data0 + SCALE_BYTES * uint64_t(extent_pages) +
-                   uint64_t(page) * DATA_BYTES + head_index * (PAGETOKENS * HEADDIM) +
-                   token * HEADDIM;
   uint64_t ksc0 = region + data0 + (uint64_t(page) * KHEADS + head_index) * PAGETOKENS * 4ul +
                   token * 4ul;
   uint64_t vsc0 = region + data0 + data0 + SCALE_BYTES * uint64_t(extent_pages) +
                   (uint64_t(page) * KHEADS + head_index) * PAGETOKENS * 4ul + token * 4ul;
   if (tid % 4u == 0u) {
     Extent(keys0 + tid).v[0] = kcodes[tid / 4u];
+#ifdef VT
+    uint64_t vals0 = region + data0 + SCALE_BYTES * uint64_t(extent_pages) +
+                     uint64_t(page) * DATA_BYTES + head_index * (PAGETOKENS * HEADDIM) +
+                     token * HEADDIM;
     Extent(vals0 + tid).v[0] = vcodes[tid / 4u];
+#endif
   }
+#ifndef VT
+  // Dimension-major values: each thread's code is its own byte, PAGETOKENS
+  // bytes past the previous dimension's.
+  {
+    uint64_t vaddr = region + data0 + SCALE_BYTES * uint64_t(extent_pages) +
+                     uint64_t(page) * DATA_BYTES +
+                     uint64_t(head_index * HEADDIM + tid) * PAGETOKENS + token;
+    atomicOr(Extent(vaddr & ~3ul).v[0], code(value, vm) << (8u * uint(vaddr & 3ul)));
+  }
+#endif
   if (tid == 0u) {
     Extent(ksc0).v[0] = floatBitsToUint(km == 0.0 ? 0.0 : km / 127.0);
     Extent(vsc0).v[0] = floatBitsToUint(vm == 0.0 ? 0.0 : vm / 127.0);
