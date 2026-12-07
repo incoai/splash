@@ -2213,16 +2213,60 @@ int checkVulkanMoeM8(int argc, char **argv) {
   gateUp.constants = {RoutedFormat, SharedFormat, RoutedFormat, SharedFormat};
   gateUp.threadgroups = metal::DispatchSize{N / GGUF_STAGED_COLUMNS, Cap, 1};
   gateUp.threadsPerThreadgroup = metal::DispatchSize{GGUF_STAGED_THREADS, 1, 1};
+  // SPLASH_MOE_M8_GROUP=1: the production moe_group_routes and
+  // moe_gather_rows run before every gate_up, each its own command as
+  // SPLASH_VULKAN_STEP submits them, on routes the grouping sorts itself:
+  // every warmup wedge was the gate_up right after one of those two.
+  const bool group = std::getenv("SPLASH_MOE_M8_GROUP") != nullptr;
+  const uint32_t topK = Routes - 1;
+  std::vector<uint32_t> selected(routes);
+  for (uint32_t r = 0, seed = 12345; r < routes; ++r) {
+    seed = seed * 1664525u + 1013904223u;
+    selected[r] = r % Routes < topK ? 1 + (seed >> 8) % (Experts - 1) : Experts;
+  }
+  metal::MetalBuffer selectedB = buffer(selected.data(), selected.size() * 4),
+                     routeRowsB = backend.allocateBuffer(routes * 4, metal::BufferStorage::Shared, "vulkan-moe-m8"),
+                     expertSlotsB = backend.allocateBuffer(Experts * 4, metal::BufferStorage::Shared, "vulkan-moe-m8"),
+                     groupedB = backend.allocateBuffer(size_t(routes + 7) * K * 2, metal::BufferStorage::Shared,
+                                                       "vulkan-moe-m8");
+  const uint32_t groupParams[8] = {rows, topK, 8, Experts, N / GGUF_STAGED_COLUMNS, K / GGUF_STAGED_COLUMNS, 0, 0};
+  const uint32_t gatherParams[2] = {K, Routes};
+  metal::ComputeDispatch grouping, gather;
+  grouping.pipelineName = "moe_group_routes";
+  grouping.buffers = {{.index = 0, .buffer = selectedB}, {.index = 1, .buffer = tilesB}, {.index = 2, .buffer = countB},
+                      {.index = 3, .buffer = routesB},   {.index = 4, .buffer = routeRowsB}, {.index = 5, .buffer = slotsB},
+                      {.index = 6, .buffer = expertSlotsB}};
+  grouping.bytes = {{.index = 7, .data = groupParams, .sizeBytes = sizeof(groupParams)}};
+  grouping.threadgroups = metal::DispatchSize{1, 1, 1};
+  grouping.threadsPerThreadgroup = metal::DispatchSize{256, 1, 1};
+  gather.pipelineName = "moe_gather_rows";
+  gather.buffers = {{.index = 0, .buffer = inputB}, {.index = 1, .buffer = routesB}, {.index = 2, .buffer = tilesB},
+                    {.index = 3, .buffer = countB}, {.index = 4, .buffer = groupedB}};
+  gather.bytes = {{.index = 5, .data = gatherParams, .sizeBytes = sizeof(gatherParams)}};
+  // The production tile cap: a tile a routed route at worst, the shared rows in eights.
+  const uint32_t cap = rows * topK + (rows + 7) / 8;
+  gather.threadgroups = metal::DispatchSize{cap, K / 256, 1};
+  gather.threadsPerThreadgroup = metal::DispatchSize{256, 1, 1};
+  if (group) {
+    gateUp.buffers[0].buffer = groupedB;
+    gateUp.threadgroups = metal::DispatchSize{N / GGUF_STAGED_COLUMNS, cap, 1};
+  }
   // SPLASH_MOE_M8_GAP_MS: the GPU idles that long between dispatches (the
   // warmup's wedges followed the host's gap after a 0.15 ms gather).
   const char *gapEnv = std::getenv("SPLASH_MOE_M8_GAP_MS");
   const uint32_t gapMs = gapEnv ? std::stoul(gapEnv) : 0;
   const auto started = AwakeClock::now();
   double longest = 0;
+  const auto run = [&](const metal::ComputeDispatch &dispatch) {
+    return backend.submitCommandAsync(std::span<const metal::ComputeDispatch>(&dispatch, 1)).wait();
+  };
   for (uint32_t i = 1; i <= count; ++i) {
     if (gapMs) std::this_thread::sleep_for(std::chrono::milliseconds(gapMs));
-    const metal::CommandTiming timing =
-        backend.submitCommandAsync(std::span<const metal::ComputeDispatch>(&gateUp, 1)).wait();
+    if (group) {
+      run(grouping);
+      run(gather);
+    }
+    const metal::CommandTiming timing = run(gateUp);
     longest = std::max(longest, timing.wallSeconds * 1000.0);
     if (i % 50 == 0 || i == count)
       std::printf("vulkan-moe-m8: %u dispatches of %u live tiles (%u rows) in %.1f s, longest %.1f ms (%s)\n", i, live,
@@ -2230,6 +2274,10 @@ int checkVulkanMoeM8(int argc, char **argv) {
   }
   const uint16_t *out = static_cast<const uint16_t *>(outputB.contents());
   std::printf("vulkan-moe-m8: output[0..3] %04x %04x %04x %04x\n", out[0], out[1], out[2], out[3]);
+  if (group) {
+    const auto *counted = static_cast<const uint32_t *>(countB.contents());
+    std::printf("vulkan-moe-m8: the grouping wrote %u tiles (%u resident) of a %u-tile cap\n", counted[0], counted[1], cap);
+  }
   return 0;
 }
 
