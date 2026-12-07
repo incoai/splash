@@ -2048,6 +2048,7 @@ int checkVulkanIndexer(int argc, char **argv) {
     const float one = 1.0f;
     std::memcpy(&seqParams[8], &one, 4);
   }
+  std::memset(mkB.contents(), 0, size_t(rows) * maskWords * 4);
   metal::ComputeDispatch project, pending, pool, score, select;
   project.pipelineName = "bi_project";
   project.buffers = {{.index = 0, .buffer = qfB}, {.index = 1, .buffer = kfB},
