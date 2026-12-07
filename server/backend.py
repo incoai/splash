@@ -329,7 +329,9 @@ class CallbackStreamer:
         within its first `length` characters."""
         at = 0
         while at < length:
-            tag = next((tag for tag in self.visible.values() if text.startswith(tag, at)), None)
+            tag = next(
+                (tag for tag in self.visible.values() if text.startswith(tag, at)), None
+            )
             if tag is None or at + len(tag) > length:
                 break
             at += len(tag)

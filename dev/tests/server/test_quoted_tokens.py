@@ -1303,7 +1303,6 @@ class SpelledTagTests(fixtures.HarnessTestCase):
                     {"reasoning": "", "text": "It writes ", "call": ""},
                 )
 
-
     def test_a_stop_inside_a_tag_s_token_leaves_none_of_the_tag(self):
         # A stop the text of a tag's token holds ends the output before the
         # tag: none of the tag is returned, after an answer or before it.
@@ -1337,6 +1336,7 @@ class SpelledTagTests(fixtures.HarnessTestCase):
                             ),
                             {"reasoning": "", "text": text, "call": ""},
                         )
+
 
 if __name__ == "__main__":
     unittest.main()
