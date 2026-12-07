@@ -305,6 +305,7 @@ OPTIONS = {
     ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
+    "--strict-thinking": ([(["--strict-thinking"], True)], []),
 }
 
 

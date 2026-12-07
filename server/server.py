@@ -1594,6 +1594,7 @@ def main():
             reasoning_effort=args.reasoning_effort,
             default_reasoning_effort=args.default_reasoning_effort,
             default_thinking_token_budget=args.thinking_token_budget,
+            strict_thinking=args.strict_thinking,
         )
         server.app = app
         server.server_activate()

@@ -43,6 +43,7 @@ UNUSABLE = {
         "--default-reasoning-effort",
         "--thinking-token-budget",
         "--thinking-end-text",
+        "--strict-thinking",
     },
     # Its effort reaches its template, which tells the model, but the model
     # opens its reasoning itself, which no thinking budget caps; it has no
@@ -56,6 +57,7 @@ UNUSABLE = {
         "--recalibrate-ane",
         "--thinking-token-budget",
         "--thinking-end-text",
+        "--strict-thinking",
     },
 }
 # The context each family's models serve: their native window, and the most

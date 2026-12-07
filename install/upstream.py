@@ -115,6 +115,40 @@ def companion_named(name):
 
 SPLIT_NAME = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
+# The folder of the n-gram table a repository stores once for all of its root
+# split GGUFs, each root GGUF's last part, as ISTA-DASLab publishes Qwen4-35B-A3B
+# (MODEL-VARIANT-00001-of-00002.gguf at the root, the table at Q8_0 and BF16
+# in ngram/). llama.cpp's users link the table under the part's name.
+SHARED_TABLES = "ngram/"
+
+
+def shared_table(files):
+    """The GGUF of a repository's SHARED_TABLES folder that a root split GGUF
+    without its last part takes as that part: its Q8_0 table, which streams
+    as fast as a wider one in half the download, else its only one; None
+    without the folder, or with several tables and no Q8_0."""
+    tables = sorted(
+        name
+        for name in files
+        if name.startswith(SHARED_TABLES)
+        and name.endswith(".gguf")
+        and "/" not in name[len(SHARED_TABLES) :]
+    )
+    q8_0 = [name for name in tables if Path(name).stem.lower().endswith("-q8_0")]
+    if len(q8_0) == 1:
+        return q8_0[0]
+    return tables[0] if len(tables) == 1 else None
+
+
+def lacks_last_part(names):
+    """Whether names, the parts of one split GGUF, are its parts 1 to N - 1
+    of N, each once: all but the last."""
+    parts = [SPLIT_NAME.search(name) for name in names]
+    if not all(parts) or len({part.group(2) for part in parts}) != 1:
+        return False
+    count = int(parts[0].group(2))
+    return sorted(int(part.group(1)) for part in parts) == list(range(1, count))
+
 
 def model_of(name):
     """The model a GGUF file holds, by which :VARIANT names a target: its
@@ -147,6 +181,9 @@ class GgufTarget:
     split: bool
     # Its files, in name order, which is a whole split GGUF's split order.
     files: tuple[str, ...]
+    # The shared table (shared_table) among files that is a root split GGUF's
+    # last part; None for any other target.
+    table: str | None = None
 
     def __str__(self):
         """How a list of targets names it: X, or X (split, N parts)."""
@@ -159,15 +196,23 @@ class GgufTarget:
 def root_targets(files):
     """The GGUF targets at a repository's root (target_of), in name order, a
     whole file before the split GGUF of its name. Vision projectors, MTP heads
-    and importance matrices are never targets (companion_named)."""
+    and importance matrices are never targets (companion_named). A split GGUF
+    that lacks only its last part takes the repository's shared table as that
+    part (shared_table)."""
     targets = {}
     for name in root_ggufs(files):
         if not projector_named(name) and not companion_named(name):
             targets.setdefault(target_of(name), []).append(name)
-    return [
-        GgufTarget(model, split, tuple(names))
-        for (model, split), names in sorted(targets.items())
-    ]
+    table = shared_table(files)
+    found = []
+    for (model, split), names in sorted(targets.items()):
+        if split and table and lacks_last_part(names):
+            found.append(
+                GgufTarget(model, split, tuple(sorted([*names, table])), table)
+            )
+        else:
+            found.append(GgufTarget(model, split, tuple(names)))
+    return found
 
 
 def folder_targets(files):
@@ -200,9 +245,12 @@ def folder_targets(files):
 def target_files(target):
     """The files of a root target (root_targets) as the native loader reads
     them: its one file, or its split GGUF's parts, all present, in split
-    order."""
+    order, a shared table last (shared_table)."""
     if not target.split:
         return list(target.files)
+    if target.table:
+        parts = [name for name in target.files if name != target.table]
+        return [*parts_but_last(parts, f"the split GGUF {target.name}"), target.table]
     return split_order(target.files, f"the split GGUF {target.name}")
 
 
@@ -291,6 +339,27 @@ def folder_gguf(files, variant):
                 return list(target.files)
             return split_order(target.files, f"the split GGUF in {variant}/")
     return None
+
+
+def parts_but_last(names, split):
+    """names, a split GGUF's parts but its last (lacks_last_part), in split
+    order. split names the split GGUF in a refusal."""
+    if not lacks_last_part(names):
+        raise models.ModelError(f"{split} is incomplete: " + ", ".join(sorted(names)))
+    return sorted(names, key=lambda name: int(SPLIT_NAME.search(name).group(1)))
+
+
+def part_names(names):
+    """The names under which the native loader finds the files names, one GGUF
+    or a split GGUF's parts in split order, side by side: each file's own
+    name, but a shared table's (shared_table), which takes the name of its
+    split GGUF's last part, NAME-0000N-of-0000N.gguf, as llama.cpp's users
+    link it."""
+    own = [Path(name).name for name in names]
+    if len(own) > 1 and not SPLIT_NAME.search(own[-1]):
+        count = len(own)
+        own[-1] = f"{model_of(own[0])}-{count:05d}-of-{count:05d}.gguf"
+    return own
 
 
 def split_order(names, split):
@@ -517,16 +586,17 @@ def gguf_target(repo, names, scratch, *, projector=None):
     (select_vision): called once the text configuration passed, for a family
     whose models have a vision tower; the others serve text only."""
     # A split GGUF's parts lie side by side in target/, where the native
-    # loader finds them by their -0000K-of-0000N names, and their headers in
-    # scratch's target/, where the engine's model check finds them.
-    files = {"target/" + Path(part).name: part for part in names}
+    # loader finds them by their -0000K-of-0000N names (part_names), and their
+    # headers in scratch's target/, where the engine's model check finds them.
+    linked = part_names(names)
+    files = {"target/" + link: part for link, part in zip(linked, names, strict=True)}
     target = scratch / "target"
     target.mkdir()
     headers = []
-    for part in names:
+    for link, part in zip(linked, names, strict=True):
         with repo.open(part) as stream:
             headers.append(gguf.Metadata(stream, tensors=True))
-        (target / Path(part).name).write_bytes(headers[-1].raw)
+        (target / link).write_bytes(headers[-1].raw)
     # The first part's metadata describes the model.
     config = scratch / "config.json"
     config.write_bytes(models.json_bytes(gguf.model_config(headers[0])))
