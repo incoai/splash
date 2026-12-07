@@ -192,8 +192,19 @@ void main() {
         }
       }
       // The codes of the four values a lane holds, a block's scale from
-      // its eight lanes' largest magnitude (state_code_quad).
+      // its eight lanes' largest magnitude (state_code_quad). EXACT writes
+      // the values' fp32 bits verbatim (--cached-states exact).
       for (uint r = 0u; r < RIF; ++r) {
+        const uint64_t base =
+            (uint64_t(vh) * HEADDIM + vd[r]) * HEADDIM + uint64_t(lane) * 4u;
+#ifdef EXACT
+        const uint codeU16 = uint((codes_base + base * 4u) >> 1u);
+        for (uint i = 0u; i < 4u; ++i) {
+          const uint bits = floatBitsToUint(values[r][i]);
+          fold.e[codeU16 + i * 2u] = uint16_t(bits);
+          fold.e[codeU16 + i * 2u + 1u] = uint16_t(bits >> 16u);
+        }
+#else
         float stored[4];
         uint amax = 0u;
         for (uint i = 0u; i < 4u; ++i) {
@@ -205,8 +216,6 @@ void main() {
         const uint blk = tid & ~7u;
         for (uint i = 0u; i < 8u; ++i) amax = max(amax, laneBits[blk + i]);
         barrier();
-        const uint64_t base =
-            (uint64_t(vh) * HEADDIM + vd[r]) * HEADDIM + uint64_t(lane) * 4u;
         const uint16_t scale =
             amax < 0x7f800000u ? bf16w(uintBitsToFloat(amax) * (1.0 / 127.0)) : uint16_t(0x7fc0u);
         const float wide = bf16(scale);
@@ -220,6 +229,7 @@ void main() {
         }
         if (lane % 8u == 0u)
           fold.e[uint(scales_base >> 1u) + uint(base >> 5u)] = scale;
+#endif
       }
     }
   }

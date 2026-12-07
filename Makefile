@@ -560,7 +560,7 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	norm_rms norm_rms_f32 norm_rms_staged norm_rms_staged_f32 \
 	prefill_draft_context_store prefill_draft_context_load \
 	prefill_gdn_prepare_vh32 prefill_gdn_scan_vh32 prefill_gdn_gate_vh32_f32 \
-	prefill_gdn_prepare prefill_gdn_scan prefill_gdn_gate_f32 verify_gdn_fold \
+	prefill_gdn_prepare prefill_gdn_scan prefill_gdn_gate_f32 verify_gdn_fold verify_gdn_fold_exact \
 	moe_expert_gguf_m32_gate_up moe_expert_gguf_m32_down \
 	moe_expert_gguf_m8_gate_up moe_expert_gguf_m8_down \
 	moe_group_routes moe_group_routes_verified \
@@ -931,6 +931,8 @@ prefill_gdn_scan_DEFS := -DVH=48u
 prefill_gdn_gate_f32_SRC := prefill_gdn_gate
 prefill_gdn_gate_f32_DEFS := -DVH=48u -DCONV=10240u -DPW=16640u
 verify_gdn_fold_SRC := gdn_fold
+verify_gdn_fold_exact_SRC := gdn_fold
+verify_gdn_fold_exact_DEFS := -DEXACT
 moe_expert_gguf_m32_gate_up_SRC := moe_expert_gguf_gate_up
 moe_expert_gguf_m32_down_SRC := moe_expert_gguf_down
 moe_expert_gguf_m8_gate_up_SRC := moe_expert_gguf_gate_up
