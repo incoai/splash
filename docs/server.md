@@ -370,7 +370,7 @@ is the model's native window, 256K tokens for the Qwen families and Flint,
 it beside the weights and,
 unless `--disable-ane`, the largest
 [Neural Engine split](internals.md#neural-engine-prefill) a dense model could
-take (none once the Neural Engine refused this Mac's split twice), and
+take (none once the Neural Engine refused this Mac's split twice in a row), and
 otherwise as much as the budget holds beside them.
 `--max-context` sets it, such as `--max-context 100K` (K is 1024 tokens, M a
 million), up to what the budget holds without the split: beyond what the split

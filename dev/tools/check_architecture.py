@@ -423,8 +423,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # Engine::admit). 35,268 adds 28 for the requests a spilling target's plan runs
 # at once, counted beside a request of a served context past its resident one
 # with its KV on the SSD cache, as the engine runs it
-# (EngineMemoryPlan::noteConcurrentRequests).
-ENGINE_LINE_BUDGET = 35_268
+# (EngineMemoryPlan::noteConcurrentRequests). 35,272 adds 4 for the Neural
+# Engine's refusals counted in a row: a start whose split serves keeps its
+# record with none (engine::finishAneFfn).
+ENGINE_LINE_BUDGET = 35_272
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

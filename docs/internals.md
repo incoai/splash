@@ -1773,8 +1773,8 @@ none asked any), whatever the split then takes, so that without
 `--max-context` every start of a model on a Mac serves the same automatic
 context, which the log line names beside the context without the split
 (`context 61,433 tokens (73,721 with --disable-ane)`); once the Neural Engine
-refused this Mac's split of the model twice the plan holds none, and the start
-serves the GPU alone's. A split that fails leaves the GPU alone at
+refused this Mac's split of the model twice in a row the plan holds none, and
+the start serves the GPU alone's. A split that fails leaves the GPU alone at
 the same context, and the memory the split would hold stays with the KV cache.
 The server's relaunch of the engine after a failure keeps the first engine's
 context: the server passes that context
@@ -1900,16 +1900,22 @@ units and 0.65 in two steps, whose next quiet start read the record's mixer
 steps). The warmup's mixer repeats within 0.7% from one start to the next on
 every Mac measured, a cold first start beside the ANE compiler's work
 included. A start busier than its calibration's never drops it.
-Beside it the start keeps how often the Neural Engine refused a split
-(`ane::Refused`: its service did not compile, load or run the program, or the
-check below failed): the first refusal of a remembered split leaves the next
-start to calibrate again, and the second, of a split calibrated, remembered or
-calibrated again, leaves the GPU alone, uncalibrated, until the key changes.
+Beside it the start keeps how many starts in a row the Neural Engine refused
+a split (`ane::Refused`: its service did not compile, load or run the program,
+in calibration's timings too, or the check below failed): a start whose split
+serves keeps the record with none, the first refusal of a remembered split
+leaves the next start to calibrate again, and the second in a row, of a split
+calibrated, remembered or calibrated again, leaves the GPU alone, uncalibrated,
+until the key changes. A split refused now and then stays on; one the Neural
+Engine refuses each time, as one whose every evaluation fails, costs two
+calibrations at most.
 Any other failure to build the split, as Metal refusing memory, keeps the
 calibration: that start runs the GPU alone, and the log says what the next
 start does. A start with `--recalibrate-ane` reads no record: it
 calibrates as a first start does and replaces the record with what it finds,
-its refusals counted from none; no gain leaves the record as it was.
+its refusals counted from none; no gain leaves the record as it was. A start
+that two refusals leave on the GPU alone names it in its warning, beside the
+app's Recalibrate Neural Engine setting, which passes it.
 Across many starts over hours of prefill on those three Macs the timings chose
 the same units within their noise, while timing every start cost 3-8 s, and a
 start whose timings strayed could change the share, each share compiling a
