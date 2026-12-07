@@ -19,9 +19,18 @@ layout(set = 0, binding = 9, std430) writeonly buffer Decay { float v[]; } decay
 layout(set = 0, binding = 10, std430) writeonly buffer Beta { uint16_t v[]; } beta;
 layout(set = 0, binding = 11, std140) uniform Params { uint tokens; } params;
 
+#ifndef VH
+#define VH 32u
+#endif
+#ifndef CONV
+#define CONV 8192u
+#endif
+#ifndef PW
+#define PW 12544u
+#endif
 const uint KeyHeads = 16u, HeadDim = 128u;
-const uint KeyWidth = 2048u, ValueWidth = 4096u, ConvDim = 8192u, PackedWidth = 12544u;
-const uint HeadsPerKey = 2u, BOffset = 12288u, AOffset = 12320u;
+const uint KeyWidth = 2048u, ValueWidth = VH * 128u, ConvDim = CONV, PackedWidth = PW;
+const uint HeadsPerKey = VH / 16u, BOffset = ConvDim + ValueWidth, AOffset = BOffset + VH;
 
 shared float squares[2][128];
 shared float inverse[2];

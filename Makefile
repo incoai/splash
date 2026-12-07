@@ -558,6 +558,7 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	norm_rms norm_rms_f32 norm_rms_staged norm_rms_staged_f32 \
 	prefill_draft_context_store prefill_draft_context_load \
 	prefill_gdn_prepare_vh32 prefill_gdn_scan_vh32 prefill_gdn_gate_vh32_f32 \
+	prefill_gdn_prepare prefill_gdn_scan prefill_gdn_gate_f32 verify_gdn_fold \
 	moe_expert_gguf_m32_gate_up moe_expert_gguf_m32_down \
 	moe_expert_gguf_m8_gate_up moe_expert_gguf_m8_down \
 	moe_group_routes moe_group_routes_verified \
@@ -594,6 +595,8 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_prefill_q4k_a gguf_prefill_q6k_a \
 	verify_gdn_fused_vh32_f32 verify_gdn_fused_vh32_f32_r16 \
 	verify_gdn_fused_table16_vh32_f32 verify_gdn_fused_table16_vh32_f32_r16 \
+	verify_gdn_fused_f32 verify_gdn_fused_f32_r16 \
+	verify_gdn_fused_table16_f32 verify_gdn_fused_table16_f32_r16 \
 	draft_select_top16_sharded draft_select_edges \
 	attention_sparse_reduce_kv2_g8_vt_table16 \
 	draft_attention_bf16_reduce_q16kv2 draft_attention_qkv_q16kv2 draft_attention_bf16_split_q16kv2_causal \
@@ -676,6 +679,14 @@ verify_gdn_fused_table16_vh32_f32_SRC := verify_gdn_fused
 verify_gdn_fused_table16_vh32_f32_DEFS := -DTABLE16 -DVH=32u -DCONV=8192u -DPW=12544u -DROWS_=8u
 verify_gdn_fused_table16_vh32_f32_r16_SRC := verify_gdn_fused
 verify_gdn_fused_table16_vh32_f32_r16_DEFS := -DTABLE16 -DVH=32u -DCONV=8192u -DPW=12544u -DROWS_=16u
+verify_gdn_fused_f32_SRC := verify_gdn_fused
+verify_gdn_fused_f32_DEFS := -DVH=48u -DCONV=10240u -DPW=16640u -DROWS_=8u
+verify_gdn_fused_f32_r16_SRC := verify_gdn_fused
+verify_gdn_fused_f32_r16_DEFS := -DVH=48u -DCONV=10240u -DPW=16640u -DROWS_=16u
+verify_gdn_fused_table16_f32_SRC := verify_gdn_fused
+verify_gdn_fused_table16_f32_DEFS := -DTABLE16 -DVH=48u -DCONV=10240u -DPW=16640u -DROWS_=8u
+verify_gdn_fused_table16_f32_r16_SRC := verify_gdn_fused
+verify_gdn_fused_table16_f32_r16_DEFS := -DTABLE16 -DVH=48u -DCONV=10240u -DPW=16640u -DROWS_=16u
 gguf_decode_fused_m48_SRC := gguf_decode_staged
 gguf_decode_fused_m48_DEFS := -DFUSED -DR=48
 gguf_decode_fused_m64_SRC := gguf_decode_staged
@@ -820,6 +831,13 @@ prefill_draft_context_load_DEFS := -DCTX_LOAD=1
 prefill_gdn_prepare_vh32_SRC := prefill_gdn_prepare
 prefill_gdn_scan_vh32_SRC := prefill_gdn_scan
 prefill_gdn_gate_vh32_f32_SRC := prefill_gdn_gate
+prefill_gdn_prepare_SRC := prefill_gdn_prepare
+prefill_gdn_prepare_DEFS := -DVH=48u -DCONV=10240u -DPW=16640u
+prefill_gdn_scan_SRC := prefill_gdn_scan
+prefill_gdn_scan_DEFS := -DVH=48u
+prefill_gdn_gate_f32_SRC := prefill_gdn_gate
+prefill_gdn_gate_f32_DEFS := -DVH=48u -DCONV=10240u -DPW=16640u
+verify_gdn_fold_SRC := gdn_fold
 moe_expert_gguf_m32_gate_up_SRC := moe_expert_gguf_gate_up
 moe_expert_gguf_m32_down_SRC := moe_expert_gguf_down
 moe_expert_gguf_m8_gate_up_SRC := moe_expert_gguf_gate_up

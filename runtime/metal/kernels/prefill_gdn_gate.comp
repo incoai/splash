@@ -12,8 +12,17 @@ layout(set = 0, binding = 2, std430) readonly buffer NW { float v[]; } norm_weig
 layout(set = 0, binding = 3, std430) writeonly buffer Hidden { uint16_t v[]; } hidden;
 layout(set = 0, binding = 4, std140) uniform Params { uint flags; } params;
 
-const uint ValueHeads = 32u, KeyHeads = 16u, HeadDim = 128u;
-const uint ZOffset = 8192u, PackedWidth = 12544u, HeadsPerKey = 2u;
+#ifndef VH
+#define VH 32u
+#endif
+#ifndef CONV
+#define CONV 8192u
+#endif
+#ifndef PW
+#define PW 12544u
+#endif
+const uint ValueHeads = VH, KeyHeads = 16u, HeadDim = 128u;
+const uint ZOffset = CONV, PackedWidth = PW, HeadsPerKey = VH / 16u;
 
 shared float squares[128];
 shared float inverse;

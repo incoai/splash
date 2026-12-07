@@ -18,6 +18,9 @@ layout(set = 0, binding = 6, std430) writeonly buffer SOut { float v[]; } state_
 layout(set = 0, binding = 7, std430) writeonly buffer Out { uint16_t v[]; } outputBuf;
 layout(set = 0, binding = 8, std140) uniform Params { uint tokens; } params;
 
+#ifndef VH
+#define VH 32u
+#endif
 shared float keys[2048];
 shared float queries[2048];
 shared float values[256];
@@ -34,7 +37,7 @@ void main() {
   const uint group = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex;
   const uint sg = tid / 32u, lane = tid % 32u;
   const uint value_head = group / 8u;
-  const uint key_head = value_head / 2u;
+  const uint key_head = value_head / (VH / 16u);
   const uint row_base = (group % 8u) * 16u;
   const uint row = sg * 4u + lane / 8u;
   const uint column = (lane % 8u) * 16u;
@@ -66,12 +69,12 @@ void main() {
         const uint token = start + element / 16u;
         if (token < tokens) {
           const uint64_t base =
-              (uint64_t(token) * 32u + value_head) * 128u + row_base + element % 16u;
+              (uint64_t(token) * VH + value_head) * 128u + row_base + element % 16u;
           for (uint h = 0; h < 8u; ++h) values[element + h] = bf16f(vBuf.v[uint(base) + h]);
         }
       }
       if (tid < 16u && start + tid < tokens) {
-        const uint gate = (start + tid) * 32u + value_head;
+        const uint gate = (start + tid) * VH + value_head;
         gates[tid] = decay.v[gate];
         gates[16u + tid] = bf16f(beta.v[gate]);
       }
@@ -111,7 +114,7 @@ void main() {
         const float result =
             ((fold[b] + fold[b + 1u]) + (fold[b + 2u] + fold[b + 3u])) +
             ((fold[b + 4u] + fold[b + 5u]) + (fold[b + 6u] + fold[b + 7u]));
-        outputBuf.v[uint((uint64_t(start + t) * 32u + value_head) * 128u + row_base + row)] =
+        outputBuf.v[uint((uint64_t(start + t) * VH + value_head) * 128u + row_base + row)] =
             bf16Of(result);
       }
     }
