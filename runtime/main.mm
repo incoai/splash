@@ -155,6 +155,7 @@ void printUsage(std::string_view executable) {
       " [--ple-memory BYTES|auto|off]"
       " [--expert-memory BYTES|auto|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
+      " [--steer FILE[:scale=S,attn=A,ffn=F,norm=0|1,alpha=AL,tau_shift=TS]]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");

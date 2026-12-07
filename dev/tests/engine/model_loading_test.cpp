@@ -3,8 +3,10 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "TestCheckpoint.hpp"
+#include "metal/CommandGraph.hpp"
 #include "model/Flint.hpp"
 #include "model/Qwen4Exp.hpp"
+#include "model/Steer.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/SsdReaders.hpp"
 #include "model/GgufImage.hpp"
@@ -1871,6 +1873,276 @@ void testSyntheticQwen4MlxCommunity(MetalBackend &backend, const std::filesystem
     require(refused, "a PLE table scaled by 2 was not refused by its weight_scale");
 }
 
+void testSyntheticSteer(MetalBackend &backend, const std::filesystem::path &root) {
+  std::filesystem::create_directories(root);
+  constexpr uint32_t kLayers = 3, kHidden = 64, kRank = 2;
+  const auto writeFloats = [](const std::filesystem::path &path, const std::vector<float> &vals) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(vals.data()),
+              static_cast<std::streamsize>(vals.size() * sizeof(float)));
+    if (!out) throw std::runtime_error("failed writing floats");
+  };
+  const auto writeStFile = [](const std::filesystem::path &path, std::vector<SyntheticTensor> tensors,
+                              const std::string &metaJson) {
+    // Build safetensors with __metadata__ explicitly.
+    uint64_t offset = 0;
+    std::string header = "{\"__metadata__\":" + metaJson;
+    std::vector<std::vector<uint8_t>> payloads;
+    for (const auto &t : tensors) {
+      header += ",\"" + t.name + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":[";
+      for (size_t i = 0; i < t.shape.size(); ++i)
+        header += (i ? "," : "") + std::to_string(t.shape[i]);
+      const uint64_t sz = t.data.size();
+      header += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + sz) + "]}";
+      offset += sz;
+      payloads.push_back(t.data);
+    }
+    header += "}";
+    const uint64_t hdrLen = header.size();
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(&hdrLen), 8);
+    out.write(header.data(), static_cast<std::streamsize>(hdrLen));
+    for (const auto &p : payloads)
+      out.write(reinterpret_cast<const char *>(p.data()), static_cast<std::streamsize>(p.size()));
+    if (!out) throw std::runtime_error("failed writing safetensors");
+  };
+  const auto toBytes = [](const std::vector<float> &v) {
+    std::vector<uint8_t> out(v.size() * sizeof(float));
+    std::memcpy(out.data(), v.data(), out.size());
+    return out;
+  };
+
+  const std::filesystem::path f32Path = root / "legacy.f32";
+  std::vector<float> f32Vec(kLayers * kHidden, 0.0f);
+  for (uint32_t l = 0; l < kLayers; ++l) f32Vec[l * kHidden] = float(l + 1) * 0.25f;
+  writeFloats(f32Path, f32Vec);
+
+  const std::filesystem::path stPath = root / "bio.steer.safetensors";
+  std::vector<float> attnIn(kLayers * kRank * kHidden, 0.0f);
+  std::vector<float> attnOut(kLayers * kRank * kHidden, 0.0f);
+  std::vector<float> ffnIn(kLayers * kRank * kHidden, 0.0f);
+  for (uint32_t l = 0; l < kLayers; ++l) {
+    attnIn[(l * kRank + 0) * kHidden + 0] = 1.0f;
+    attnIn[(l * kRank + 1) * kHidden + 1] = 1.0f;
+    attnOut[(l * kRank + 0) * kHidden + 2] = 0.5f;
+    attnOut[(l * kRank + 1) * kHidden + 3] = 0.25f;
+    ffnIn[(l * kRank + 0) * kHidden + 0] = 0.5f;
+  }
+  const std::vector<float> attnScale{0.5f, 1.0f, 1.5f}; // [L] broadcast across ranks
+  const std::vector<float> ffnScale{0.0f, 0.0f, 0.75f, 0.75f, 0.75f, 0.75f}; // layer 0 inactive (0.0)
+  const std::string validMeta =
+      R"({"format":"steer_v1","hidden_size":"64","num_layers":"3","preserve_norm":"1","site":"subblock"})";
+  writeStFile(stPath,
+              {{"attn_in", "F32", {kLayers, kRank, kHidden}, toBytes(attnIn)},
+               {"attn_out", "F32", {kLayers, kRank, kHidden}, toBytes(attnOut)},
+               {"attn_scale", "F32", {kLayers}, toBytes(attnScale)},
+               {"ffn_in", "F32", {kLayers, kRank, kHidden}, toBytes(ffnIn)},
+               {"ffn_scale", "F32", {kLayers, kRank}, toBytes(ffnScale)}},
+              validMeta);
+
+  // Spec parsing & stacking bytes/loading.
+  const auto specSt = splash::model::parseSteerSpec(stPath.string() + ":scale=0.5,attn=2.0");
+  const auto specF32 = splash::model::parseSteerSpec(f32Path.string() + ":attn=0.25,norm=1");
+  const std::vector<splash::model::SteerSpec> specs{specSt, specF32};
+  const auto resolved = splash::model::resolveSteerSpecs(specs, kLayers, kHidden);
+  require(resolved.size() == 2 && resolved[0].digest.size() == 64 && resolved[1].digest.size() == 64,
+          "steer specs did not resolve with SHA-256 digests");
+  const uint64_t expectedBytes =
+      // st attn_in + attn_out + attn_scale([L,K]) + ffn_in(alias out) + ffn_scale([L,K])
+      (uint64_t{kLayers} * kRank * kHidden * 3 + uint64_t{kLayers} * kRank * 2) * 4 +
+      // f32 vec([L,D]) + scale([L])
+      (uint64_t{kLayers} * kHidden + kLayers) * 4;
+  require(splash::model::steerImageBytes(resolved, kLayers, kHidden) == expectedBytes,
+          "steer image byte estimate did not match exact tensor buffers");
+
+  const auto zeroSpec = splash::model::parseSteerSpec(f32Path.string() + ":scale=0");
+  require(splash::model::steerImageBytes(std::span(&zeroSpec, 1), kLayers, kHidden) == 0,
+          "scale=0 steer requested GPU bytes");
+
+  const auto bank = splash::model::loadSteerBank(backend, resolved, kLayers, kHidden);
+  require(bank && bank->layers() == kLayers && bank->hiddenSize() == kHidden,
+          "steer bank did not load");
+
+  // Run one stacked attention projection dispatch at layer 1 on backend.
+  std::vector<uint16_t> hostBranch(kHidden, 0);
+  const auto writeBf = [](float v) {
+    uint32_t bits;
+    std::memcpy(&bits, &v, 4);
+    bits += 0x7FFF + ((bits >> 16) & 1);
+    return uint16_t(bits >> 16);
+  };
+  const auto readBf = [](uint16_t u) {
+    const uint32_t bits = uint32_t(u) << 16;
+    float out;
+    std::memcpy(&out, &bits, 4);
+    return out;
+  };
+  hostBranch[0] = writeBf(2.0f);
+  hostBranch[1] = writeBf(4.0f);
+  splash::metal::MetalBuffer gpuBranch =
+      backend.allocateBuffer(kHidden * 2, splash::metal::BufferStorage::Shared, "steer-load-test");
+  std::memcpy(gpuBranch.contents(), hostBranch.data(), kHidden * 2);
+  splash::metal::CommandGraph graph;
+  bank->addProject(graph, gpuBranch, 1, 1, /*attn=*/true);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  const auto *gotBf = static_cast<const uint16_t *>(gpuBranch.contents());
+  // Preserve_norm keeps norm equal to sqrt(2^2 + 4^2) = sqrt(20) and injects cols 2 and 3.
+  double normSq = 0.0;
+  for (uint32_t d = 0; d < kHidden; ++d) {
+    const double v = readBf(gotBf[d]);
+    normSq += v * v;
+  }
+  require(std::abs(std::sqrt(normSq) - std::sqrt(20.0)) < 0.05 && readBf(gotBf[2]) < -0.5f,
+          "loaded steer bank did not project and preserve norm accurately");
+
+  // Inactive layer (layer 0 with all-zero ffn_scale) emits zero GPU dispatches;
+  // active layer (layer 1 with 0.75 ffn_scale) emits one dispatch (two when stacked with f32).
+  const auto stOnlyBank =
+      splash::model::loadSteerBank(backend, std::span(&specSt, 1), kLayers, kHidden);
+  splash::metal::CommandGraph zeroLayerGraph, oneLayerGraph, stackedZeroGraph, stackedOneGraph;
+  stOnlyBank->addProject(zeroLayerGraph, gpuBranch, 1, 0, /*attn=*/false);
+  stOnlyBank->addProject(oneLayerGraph, gpuBranch, 1, 1, /*attn=*/false);
+  bank->addProject(stackedZeroGraph, gpuBranch, 1, 0, /*attn=*/false);
+  bank->addProject(stackedOneGraph, gpuBranch, 1, 1, /*attn=*/false);
+  require(zeroLayerGraph.dispatches().empty() && oneLayerGraph.dispatches().size() == 1 &&
+              stackedZeroGraph.dispatches().size() == 1 && stackedOneGraph.dispatches().size() == 2,
+          "per-layer steer activity gating failed");
+
+  // Refusals: missing metadata, mismatched dimensions, bad .f32 size, extra tensor.
+  const std::filesystem::path badF32 = root / "bad.f32";
+  writeFloats(badF32, std::vector<float>(kLayers * kHidden - 1, 0.0f));
+  rejects([&] {
+    const auto s = splash::model::parseSteerSpec(badF32.string());
+    static_cast<void>(splash::model::resolveSteerSpecs(std::span(&s, 1), kLayers, kHidden));
+  }, "bytes", "short .f32 steer file was accepted");
+
+  const std::filesystem::path badDimSt = root / "bad_dim.steer.safetensors";
+  writeStFile(badDimSt, {{"attn_in", "F32", {kLayers, kRank, kHidden}, toBytes(attnIn)}},
+              R"({"format":"steer_v1","hidden_size":"128","num_layers":"3","preserve_norm":"0","site":"subblock"})");
+  rejects([&] {
+    const auto s = splash::model::parseSteerSpec(badDimSt.string());
+    static_cast<void>(splash::model::resolveSteerSpecs(std::span(&s, 1), kLayers, kHidden));
+  }, "do not match model", "mismatched steer hidden_size was accepted");
+
+  const std::filesystem::path extraSt = root / "extra.steer.safetensors";
+  writeStFile(extraSt,
+              {{"attn_in", "F32", {kLayers, kRank, kHidden}, toBytes(attnIn)},
+               {"unknown_tensor", "F32", {1}, toBytes({1.0f})}},
+              validMeta);
+  rejects([&] {
+    const auto s = splash::model::parseSteerSpec(extraSt.string());
+    static_cast<void>(splash::model::resolveSteerSpecs(std::span(&s, 1), kLayers, kHidden));
+  }, "unsupported tensor", "unsupported steer tensor was accepted");
+
+  // steer_v2 CAST support: pure CAST [L, D] & hybrid [L, M, D], exact no-op & activity gating.
+  const std::filesystem::path v2Path = root / "cast.steer.safetensors";
+  std::vector<float> castGate(kLayers * kHidden, 0.0f);
+  std::vector<float> castAdd(kLayers * kHidden, 0.0f);
+  castGate[1 * kHidden + 0] = 3.0f; // unnormalised on disk; loader normalises in FP64
+  castAdd[1 * kHidden + 1] = 2.0f;
+  const std::vector<float> castTau{0.9f, 0.5f, 0.9f};
+  const std::vector<float> castCap{0.2f, 0.2f, 0.2f};
+  const std::vector<float> castAlpha{0.0f, 1.5f, 0.0f}; // only layer 1 active
+  const std::string v2Meta =
+      R"({"format":"steer_v2","hidden_size":"64","num_layers":"3","preserve_norm":"0","site":"subblock"})";
+  writeStFile(v2Path,
+              {{"attn_gate", "F32", {kLayers, kHidden}, toBytes(castGate)},
+               {"attn_add", "F32", {kLayers, kHidden}, toBytes(castAdd)},
+               {"attn_tau", "F32", {kLayers}, toBytes(castTau)},
+               {"attn_cap", "F32", {kLayers}, toBytes(castCap)},
+               {"attn_alpha", "F32", {kLayers}, toBytes(castAlpha)}},
+              v2Meta);
+
+  const auto specCast = splash::model::parseSteerSpec(v2Path.string() + ":alpha=0.50,tau_shift=-0.05,norm=0");
+  const auto resCast = splash::model::resolveSteerSpecs(std::span(&specCast, 1), kLayers, kHidden);
+  require(resCast.size() == 1 && resCast[0].digest.size() == 64 &&
+              splash::model::steerImageBytes(resCast, kLayers, kHidden) ==
+                  (uint64_t{kLayers} * 1u * kHidden * 2u + uint64_t{kLayers} * 1u * 3u) * 4u,
+          "steer_v2 CAST resolve/bytes mismatch");
+  const auto zeroCast = splash::model::parseSteerSpec(v2Path.string() + ":alpha=0");
+  require(splash::model::steerImageBytes(std::span(&zeroCast, 1), kLayers, kHidden) == 0,
+          "alpha=0 steer_v2 requested GPU bytes");
+
+  const auto castBank = splash::model::loadSteerBank(backend, resCast, kLayers, kHidden);
+  splash::metal::CommandGraph castL0, castL1;
+  std::vector<uint16_t> castInBf(2 * kHidden, 0);
+  castInBf[0] = writeBf(0.4f); // cos=0.4 <= eff_tau=0.45 -> exact no-op
+  castInBf[3] = writeBf(std::sqrt(1.0f - 0.16f));
+  castInBf[kHidden + 0] = writeBf(0.65f); // cos=0.65 -> excess=0.20 (at cap)
+  castInBf[kHidden + 3] = writeBf(std::sqrt(1.0f - 0.4225f));
+  splash::metal::MetalBuffer castBuf =
+      backend.allocateBuffer(2 * kHidden * 2, splash::metal::BufferStorage::Shared, "cast-load-test");
+  std::memcpy(castBuf.contents(), castInBf.data(), 2 * kHidden * 2);
+  castBank->addProject(castL0, castBuf, 2, 0, /*attn=*/true);
+  castBank->addProject(castL1, castBuf, 2, 1, /*attn=*/true);
+  require(castL0.dispatches().empty() && castL1.dispatches().size() == 1,
+          "steer_v2 per-layer CAST activity gating failed");
+  static_cast<void>(backend.submitCommandAsync(castL1.dispatches()).wait());
+  const auto *castOutBf = static_cast<const uint16_t *>(castBuf.contents());
+  require(std::memcmp(castOutBf, castInBf.data(), kHidden * sizeof(uint16_t)) == 0 &&
+              std::abs(readBf(castOutBf[kHidden + 1]) - 0.30f) < 0.02f,
+          "steer_v2 CAST loaded dispatch did not preserve below-threshold bits or fire above tau");
+
+  // Hybrid steer_v1 + steer_v2 file.
+  const std::filesystem::path hybPath = root / "hybrid.steer.safetensors";
+  writeStFile(hybPath,
+              {{"ffn_in", "F32", {kLayers, kRank, kHidden}, toBytes(ffnIn)},
+               {"ffn_scale", "F32", {kLayers, kRank}, toBytes(ffnScale)},
+               {"ffn_gate", "F32", {kLayers, 1, kHidden}, toBytes(castGate)},
+               {"ffn_add", "F32", {kLayers, 1, kHidden}, toBytes(castAdd)},
+               {"ffn_tau", "F32", {kLayers, 1}, toBytes(castTau)}},
+              R"({"format":"steer_v2","hidden_size":"64","num_layers":"3","preserve_norm":"1","site":"subblock"})");
+  const auto specHyb = splash::model::parseSteerSpec(hybPath.string());
+  const uint64_t expectedHybBytes =
+      (uint64_t{kLayers} * kRank * kHidden + uint64_t{kLayers} * kRank +
+       uint64_t{kLayers} * 1u * kHidden * 2u + uint64_t{kLayers} * 1u * 3u) * 4u;
+  require(splash::model::steerImageBytes(std::span(&specHyb, 1), kLayers, kHidden) == expectedHybBytes,
+          "hybrid steer_v2 byte calculation mismatch");
+  require(splash::model::loadSteerBank(backend, std::span(&specHyb, 1), kLayers, kHidden) != nullptr,
+          "hybrid steer_v2 bank failed to load");
+
+  // steer_v2 validation refusals.
+  const std::filesystem::path badCap = root / "bad_cap.steer.safetensors";
+  const std::vector<float> negCap{0.2f, -0.01f, 0.2f};
+  writeStFile(badCap,
+              {{"attn_gate", "F32", {kLayers, kHidden}, toBytes(castGate)},
+               {"attn_add", "F32", {kLayers, kHidden}, toBytes(castAdd)},
+               {"attn_tau", "F32", {kLayers}, toBytes(castTau)},
+               {"attn_cap", "F32", {kLayers}, toBytes(negCap)}},
+              v2Meta);
+  rejects([&] {
+    const auto s = splash::model::parseSteerSpec(badCap.string());
+    static_cast<void>(splash::model::loadSteerBank(backend, std::span(&s, 1), kLayers, kHidden));
+  }, "negative", "negative steer_v2 cap was accepted");
+
+  const std::filesystem::path capNoGate = root / "cap_no_gate.steer.safetensors";
+  writeStFile(capNoGate, {{"attn_cap", "F32", {kLayers}, toBytes(castCap)}}, v2Meta);
+  rejects([&] {
+    const auto s = splash::model::parseSteerSpec(capNoGate.string());
+    static_cast<void>(splash::model::resolveSteerSpecs(std::span(&s, 1), kLayers, kHidden));
+  }, "_cap/_alpha present without _gate", "steer_v2 cap without gate was accepted");
+
+  const std::filesystem::path missingTau = root / "missing_tau.steer.safetensors";
+  writeStFile(missingTau,
+              {{"attn_gate", "F32", {kLayers, kHidden}, toBytes(castGate)},
+               {"attn_add", "F32", {kLayers, kHidden}, toBytes(castAdd)}},
+              v2Meta);
+  rejects([&] {
+    const auto s = splash::model::parseSteerSpec(missingTau.string());
+    static_cast<void>(splash::model::resolveSteerSpecs(std::span(&s, 1), kLayers, kHidden));
+  }, "_gate, _add, and _tau must all be present", "steer_v2 without _tau was accepted");
+
+  const std::filesystem::path castInV1 = root / "cast_in_v1.steer.safetensors";
+  writeStFile(castInV1,
+              {{"attn_in", "F32", {kLayers, kRank, kHidden}, toBytes(attnIn)},
+               {"attn_gate", "F32", {kLayers, kHidden}, toBytes(castGate)}},
+              validMeta);
+  rejects([&] {
+    const auto s = splash::model::parseSteerSpec(castInV1.string());
+    static_cast<void>(splash::model::resolveSteerSpecs(std::span(&s, 1), kLayers, kHidden));
+  }, "unsupported tensor", "steer_v2 tensor under steer_v1 format was accepted");
+}
+
 int main(int argc, const char *argv[]) {
     if (argc != 3) {
         std::cerr << "usage: model_loading_test <test.metallib> <splash.metallib>\n";
@@ -1894,6 +2166,7 @@ int main(int argc, const char *argv[]) {
         testSyntheticFlashNext(production, temporary.path() / "flash-next");
         testSyntheticQwen4MlxCommunity(production, temporary.path() / "qwen4-mlx-community");
         testSyntheticLoopAdapter(production, temporary.path() / "loop-adapter");
+        testSyntheticSteer(production, temporary.path() / "steer");
         for (const auto checkpoint : {splash::test::FloatCheckpoint::ModelOptimizer,
                                       splash::test::FloatCheckpoint::CompressedTensors}) {
             const std::string at = checkpoint == splash::test::FloatCheckpoint::ModelOptimizer ? "model-optimizer"

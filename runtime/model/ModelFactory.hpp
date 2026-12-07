@@ -7,6 +7,7 @@
 #include "ModelDescriptor.hpp"
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
+#include "Steer.hpp"
 #include "VisionLoader.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/ExecutionPlans.hpp"
@@ -64,6 +65,7 @@ struct LoadedModel final {
   TargetWeights target;
   DFlashDraftWeights draft;
   VisionTowerWeights vision;
+  std::shared_ptr<const SteerBank> steer;
   std::string manifestFingerprintSha256;
 
   [[nodiscard]] const std::string &name() const noexcept {

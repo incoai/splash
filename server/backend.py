@@ -223,6 +223,9 @@ class Job:
     requested_max_new_tokens: int | None = None
     # The request's cache_salt hashed to 128 bits; zero without one.
     cache_salt: int = 0
+    # Whether the request carries a deterministic seed (explicit "seed" other
+    # than -1, or the server's --default-seed).
+    seeded: bool = False
     latency: RequestLatency | None = None
 
     @property

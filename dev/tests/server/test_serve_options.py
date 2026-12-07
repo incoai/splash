@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,6 +24,7 @@ PARSERS = ((api.parse_args, SERVER_ARGS), (launcher.parse_args, LAUNCHER_ARGS))
 
 # Looped-Qwen4-35B-A3B's adapter manifest (mlx/default_t3), as released.
 LOOP_ADAPTER = Path(__file__).resolve().parents[1] / "fixtures" / "loop-adapter"
+STEER_SAMPLE = Path(__file__).resolve().parents[1] / "fixtures" / "steer" / "sample.f32"
 
 
 def values(flag, accepted, refused, repeatable=False):
@@ -84,6 +86,16 @@ OPTIONS = {
         ("temperature", "nope=1", "top_k=1.5", "top_p=x"),
         repeatable=True,
     ),
+    "--default-seed": values(
+        "--default-seed",
+        {
+            "0": 0,
+            "42": 42,
+            "-2": 2**64 - 2,
+            str(2**64 - 1): 2**64 - 1,
+        },
+        ("-1", str(2**64), str(-(2**63) - 1), "1.5", "bad", ""),
+    ),
     "--announce-served-name": (
         [(["--announce-served-name", "--served-model-name=local"], True)],
         [["--announce-served-name"]],
@@ -125,6 +137,27 @@ OPTIONS = {
         "--loop-adapter",
         {str(LOOP_ADAPTER): LOOP_ADAPTER},
         ("", str(LOOP_ADAPTER.parent)),
+    ),
+    "--steer": values(
+        "--steer",
+        {
+            str(STEER_SAMPLE): str(STEER_SAMPLE),
+            f"{STEER_SAMPLE}:scale=0.5,attn=0.2,ffn=1.0,norm=1": f"{STEER_SAMPLE}:scale=0.5,attn=0.2,ffn=1.0,norm=1",
+            f"{STEER_SAMPLE}:alpha=0.50,tau_shift=-0.05,norm=0": f"{STEER_SAMPLE}:alpha=0.50,tau_shift=-0.05,norm=0",
+        },
+        (
+            "",
+            str(STEER_SAMPLE.with_suffix(".txt")),
+            f"{STEER_SAMPLE}:",
+            f"{STEER_SAMPLE}:bogus=1",
+            f"{STEER_SAMPLE}:norm=2",
+            f"{STEER_SAMPLE}:scale=nan",
+            f"{STEER_SAMPLE}:alpha=nan",
+            f"{STEER_SAMPLE}:tau_shift=inf",
+            f"{STEER_SAMPLE}:scale=1,scale=2",
+            f"{STEER_SAMPLE}:alpha=1,alpha=2",
+        ),
+        repeatable=True,
     ),
     "--weights": values(
         "--weights",
@@ -328,6 +361,7 @@ class ServeOptionsTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ))
         for name in (
             "SPLASH_API_KEY",
+            "SPLASH_DEFAULT_SEED",
             "SPLASH_REASONING_EFFORT",
             "SPLASH_DEFAULT_REASONING_EFFORT",
             "SPLASH_THINKING_TOKEN_BUDGET",
@@ -391,6 +425,7 @@ class ServeOptionsTests(unittest.TestCase):
 
     def test_both_parsers_check_defaults_from_the_environment(self):
         for name, value, parsed, flag in (
+            ("SPLASH_DEFAULT_SEED", "42", 42, "--default-seed"),
             ("SPLASH_REASONING_EFFORT", "none", "none", "--reasoning-effort"),
             (
                 "SPLASH_DEFAULT_REASONING_EFFORT",
@@ -601,6 +636,27 @@ class ServeOptionsTests(unittest.TestCase):
                 "1000000",
             ],
         )
+
+    def test_steer_repeatable_engine_and_serve_argv(self):
+        model = "community/custom-splash"
+        package = api.ROOT / "install/models" / model
+        with tempfile.TemporaryDirectory() as tmp:
+            second = Path(tmp) / "second.steer.safetensors"
+            second.write_bytes(b"\x08\x00\x00\x00\x00\x00\x00\x00{}")
+            spec1 = f"{STEER_SAMPLE}:scale=0.5"
+            spec2 = f"{second}:attn=0.8,alpha=0.50,tau_shift=-0.05,norm=0"
+            args = api.parse_args(
+                [str(package), "--model", model, "--steer", spec1, "--steer", spec2]
+            )
+            self.assertEqual(args.steer, [spec1, spec2])
+            self.assertEqual(
+                serve_options.engine_argv(args),
+                ["auto", "auto", "--steer", spec1, "--steer", spec2],
+            )
+            self.assertEqual(
+                serve_options.serve_argv(args),
+                [f"--steer={spec1}", f"--steer={spec2}"],
+            )
 
 
 if __name__ == "__main__":

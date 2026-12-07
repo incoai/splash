@@ -425,6 +425,81 @@ void testARelaunchKeepsItsFirstEnginesMaxContext() {
           "a relaunch of a --max-context within the native window lost it, or was served with YaRN");
 }
 
+void testSteerArguments() {
+  const ModelDirectory dense;
+  const std::filesystem::path configs(modelConfigs);
+  const std::filesystem::path qwen4Src = configs / "qwen4-35b-a3b";
+  const test::TemporaryDirectory dir("splash-native-steer");
+  const std::filesystem::path qwen4Root = dir.path() / "qwen4";
+  std::filesystem::create_directories(qwen4Root / "target");
+  std::filesystem::create_directories(qwen4Root / "draft");
+  test::writeFile(qwen4Root / "model.json",
+                  R"({"version":1,"model":"community/qwen4","target_format":"mlx-affine","vision_format":"none"})");
+  std::filesystem::copy_file(qwen4Src / "mlx-config.json", qwen4Root / "config.json");
+  std::filesystem::copy_file(qwen4Src / "draft" / "config.json", qwen4Root / "draft" / "config.json");
+
+  const std::filesystem::path f1 = dir.path() / "s1.f32";
+  const std::filesystem::path f2 = dir.path() / "s2.f32";
+  {
+    const std::string zeros(uint64_t{40} * 2048 * 4, '\0');
+    test::writeFile(f1, zeros);
+    test::writeFile(f2, zeros);
+  }
+  const std::vector<std::string> okCmd{"splash", "serve-native", qwen4Root.string(), "auto", "auto", "0",
+                                       "--steer", f1.string() + ":scale=0.5,norm=1",
+                                       "--steer", f2.string() + ":attn=0.25,alpha=0.5,tau_shift=-0.05,norm=0"};
+  std::vector<const char *> argv;
+  argv.reserve(okCmd.size());
+  for (const auto &s : okCmd) argv.push_back(s.c_str());
+  const NativeArguments parsed = splash::engine::parseNativeArguments(static_cast<int>(argv.size()), argv.data());
+  require(parsed.model.steer.size() == 2 &&
+              parsed.model.steer[0].scale == 0.5f && parsed.model.steer[0].preserveNorm == true &&
+              parsed.model.steer[1].attn == 0.25f && parsed.model.steer[1].alpha == 0.5f &&
+              parsed.model.steer[1].tauShift == -0.05f && parsed.model.steer[1].preserveNorm == false,
+          "repeatable --steer specs did not parse into Qwen4 descriptor");
+
+  // Changing alpha or tau_shift must change ModelDescriptor::sourceIdentity.
+  auto parseSingleSpec = [&](const std::string &specArg) {
+    const std::vector<std::string> cmd{"splash", "serve-native", qwen4Root.string(), "auto", "auto", "0",
+                                       "--steer", specArg};
+    std::vector<const char *> cmdArgv;
+    cmdArgv.reserve(cmd.size());
+    for (const auto &s : cmd) cmdArgv.push_back(s.c_str());
+    return splash::engine::parseNativeArguments(static_cast<int>(cmdArgv.size()), cmdArgv.data());
+  };
+  const std::string baseId = parseSingleSpec(f2.string() + ":alpha=0.5,tau_shift=-0.05").model.sourceIdentity;
+  require(parseSingleSpec(f2.string() + ":alpha=0.75,tau_shift=-0.05").model.sourceIdentity != baseId,
+          "alpha modifier did not change sourceIdentity");
+  require(parseSingleSpec(f2.string() + ":alpha=0.5,tau_shift=0.05").model.sourceIdentity != baseId,
+          "tau_shift modifier did not change sourceIdentity");
+
+  // Composing --loop-adapter (T=3 -> 72 application layers, 40 physical weight layers) + --steer (40 layers).
+  const std::filesystem::path loopFixture = dir.path() / "loop-adapter";
+  std::filesystem::create_directories(loopFixture);
+  std::filesystem::copy_file(configs.parent_path() / "loop-adapter" / "loop_adapter_mlx.json",
+                             loopFixture / "loop_adapter_mlx.json");
+  test::writeFile(loopFixture / "loop_adapter_mlx.safetensors", "weights");
+  const std::vector<std::string> comboCmd{"splash", "serve-native", qwen4Root.string(), "auto", "auto", "0",
+                                          "--loop-adapter", loopFixture.string(),
+                                          "--steer", f1.string() + ":scale=0.5"};
+  std::vector<const char *> comboArgv;
+  comboArgv.reserve(comboCmd.size());
+  for (const auto &s : comboCmd) comboArgv.push_back(s.c_str());
+  const NativeArguments combo = splash::engine::parseNativeArguments(static_cast<int>(comboArgv.size()), comboArgv.data());
+  require(combo.model.loopAdapter && combo.model.steer.size() == 1 &&
+              std::get<model::Qwen4ExpLayout>(combo.model.target).layers == 72 &&
+              std::get<model::Qwen4ExpLayout>(combo.model.target).weightLayers() == 40,
+          "--loop-adapter + --steer composition failed in parseNativeArguments");
+
+  for (const char *bad : {"", "a.f32:", "a.f32:bogus=1", "a.f32:norm=2", "a.f32:scale=nan",
+                          "a.f32:alpha=inf", "a.f32:tau_shift=nan", "a.f32:scale=1,scale=2",
+                          "a.f32:alpha=1,alpha=2"})
+    rejects([&] { static_cast<void>(parse(dense, {"auto", "auto", "--steer", bad})); },
+            "--steer", std::string("bad --steer spec accepted: ") + bad);
+  rejects([&] { static_cast<void>(parse(dense, {"auto", "auto", "--steer", f1.string()})); },
+          "--steer requires a Qwen4", "--steer over Qwen3.8-27B was accepted");
+}
+
 int main(int argc, char **argv) {
   if (argc != 3) {
     std::cerr << "usage: " << argv[0] << " native_command_golden.txt MODEL_CONFIGS\n";
@@ -439,6 +514,7 @@ int main(int argc, char **argv) {
     testStreamedMemoryAndSpill();
     testRefusals();
     testARelaunchKeepsItsFirstEnginesMaxContext();
+    testSteerArguments();
     std::cout << "native arguments tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {

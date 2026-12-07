@@ -5,6 +5,7 @@
 #include "RopeScaling.hpp"
 #include "SpilledKvReads.hpp"
 #include "StateLayout.hpp"
+#include "Steer.hpp"
 #include "WeightStore.hpp"
 #include "ops/GDN.hpp"
 #include "ops/ExecutionPlans.hpp"
@@ -559,6 +560,10 @@ public:
   // draft's selector writes and addEmbedding gathers: none, but a family's
   // that reads them itself.
   virtual void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const;
+  // Attaches directional steering applied at supported attention/FFN sites.
+  void setSteer(std::shared_ptr<const SteerBank> steer);
+  [[nodiscard]] virtual bool supportsSteering() const noexcept { return false; }
+  [[nodiscard]] virtual uint32_t expectedSteerLayers() const noexcept { return geometry_.layers; }
   void addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                     metal::MetalBuffer hidden, uint32_t rows) const;
   // The rows a DFlash2 draft reads of `rows` tokens of its own (its anchor and
@@ -849,7 +854,11 @@ protected:
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
 
+  void addSteer(metal::CommandGraph &graph, metal::MetalBuffer branch, uint32_t rows,
+                uint32_t layerIndex, bool attn) const;
+
 private:
+  std::shared_ptr<const SteerBank> steer_;
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,
                       QwenPrefillLayers layers) const;
   // `aneFfn` where it splits the command of `chunks`, which it then takes

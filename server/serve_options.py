@@ -235,6 +235,54 @@ def parse_loop_adapter(value):
     return path
 
 
+def parse_steer(value):
+    spec_help = "must be FILE[:scale=S,attn=A,ffn=F,norm=0|1,alpha=A,tau_shift=T]"
+    if not value or not value.strip():
+        raise argparse.ArgumentTypeError(spec_help)
+    slash = value.rfind("/")
+    colon = value.find(":", 0 if slash == -1 else slash + 1)
+    if colon == -1:
+        file_part, mods_part = value, ""
+    else:
+        file_part, mods_part = value[:colon], value[colon + 1 :]
+        if not file_part or not mods_part:
+            raise argparse.ArgumentTypeError(spec_help)
+    path = Path(file_part).expanduser().absolute()
+    if not path.is_file():
+        raise argparse.ArgumentTypeError(f"steering file not found: {path}")
+    if path.suffix not in (".safetensors", ".f32"):
+        raise argparse.ArgumentTypeError(
+            f"steering file must be .safetensors or .f32: {path}"
+        )
+    if not mods_part:
+        return str(path)
+    seen = set()
+    for token in mods_part.split(","):
+        if "=" not in token:
+            raise argparse.ArgumentTypeError(f"invalid steer modifier: {token}")
+        key, raw = token.split("=", 1)
+        if not key or not raw or key in seen:
+            raise argparse.ArgumentTypeError(f"invalid steer modifier: {token}")
+        seen.add(key)
+        if key in ("scale", "attn", "ffn", "alpha", "tau_shift"):
+            if raw[0].isspace():
+                raise argparse.ArgumentTypeError(f"steer {key} must be a finite number")
+            try:
+                num = float(raw)
+            except ValueError as exc:
+                raise argparse.ArgumentTypeError(
+                    f"steer {key} must be a finite number"
+                ) from exc
+            if not math.isfinite(num):
+                raise argparse.ArgumentTypeError(f"steer {key} must be a finite number")
+        elif key == "norm":
+            if raw not in ("0", "1"):
+                raise argparse.ArgumentTypeError("steer norm must be 0 or 1")
+        else:
+            raise argparse.ArgumentTypeError(f"unknown steer modifier: {key}")
+    return f"{path}:{mods_part}"
+
+
 def parse_chat_template_file(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a Jinja chat template file")
@@ -449,6 +497,19 @@ def parse_thinking_token_budget(value):
     if tokens < 0:
         raise argparse.ArgumentTypeError("must be a nonnegative integer")
     return tokens
+
+
+def parse_default_seed(value):
+    """A 64-bit integer default seed, other than -1 (omitted = random)."""
+    try:
+        seed = int(value)
+    except ValueError:
+        seed = None
+    if seed is None or not -(2**63) <= seed < 2**64 or seed == -1:
+        raise argparse.ArgumentTypeError(
+            "must be a 64-bit integer other than -1 (omit for random)"
+        )
+    return seed % 2**64
 
 
 # The help's option groups, in the order `splash serve --help` lists them:
@@ -833,6 +894,17 @@ SERVE_OPTIONS = (
         text=lambda item: f"{item[0]}={item[1]}",
     ),
     ServeOption(
+        "--default-seed",
+        "api",
+        dict(
+            type=parse_default_seed,
+            metavar="SEED",
+            help="64-bit integer seed for requests that set none (default: "
+            "SPLASH_DEFAULT_SEED, else random per request)",
+        ),
+        environment="SPLASH_DEFAULT_SEED",
+    ),
+    ServeOption(
         "--reasoning-effort",
         "api",
         dict(
@@ -1050,6 +1122,22 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--loop-adapter"),
     ),
     ServeOption(
+        "--steer",
+        "requests",
+        dict(
+            action="append",
+            default=[],
+            type=parse_steer,
+            metavar="SPEC",
+            help="directional activation steering applied sequentially per "
+            "layer before branch scatter: "
+            "FILE[:scale=S,attn=A,ffn=F,norm=0|1,alpha=A,tau_shift=T] "
+            "for a steer_v1 or steer_v2 .safetensors file or legacy flat .f32 "
+            "file; repeatable (default: none)",
+        ),
+        engine=EngineArgument("--steer"),
+    ),
+    ServeOption(
         "--verify-rows",
         "requests",
         dict(
@@ -1161,6 +1249,9 @@ def engine_argv(args):
             continue
         if isinstance(engine.at, int):
             positional[engine.at] = engine.text(value)
+        elif option.options.get("action") == "append":
+            for item in value:
+                flags.extend((engine.at, engine.text(item)))
         else:
             flags.extend((engine.at, engine.text(value)))
     return [positional[position] for position in sorted(positional)] + flags
