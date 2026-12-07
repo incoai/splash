@@ -575,7 +575,7 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	hyper_connection_low_table16 hyper_connection_mix_table16 \
 	norm_rms_table16_decode norm_rms_table16_decode_f32 \
 	decode_accept_tree \
-	attention_q8_commit_kv2_vt draft_context_kv_commit_kv2 \
+	attention_q8_commit attention_q8_commit_kv2_vt draft_context_kv_commit_kv2 \
 	draft_verify_rows draft_conv \
 	block_indexer_commit block_indexer_pool_tree \
 	block_indexer_score_tree block_indexer_select_tree \
@@ -776,7 +776,10 @@ gguf_decode_fused_m48_SRC := gguf_decode_staged
 gguf_decode_fused_m48_DEFS := -DFUSED -DR=48
 gguf_decode_fused_m64_SRC := gguf_decode_staged
 gguf_decode_fused_m64_DEFS := -DFUSED -DR=64
+attention_q8_commit_SRC := attention_q8_commit
+attention_q8_commit_DEFS := -DHEADS=4u
 attention_q8_commit_kv2_vt_SRC := attention_q8_commit
+attention_q8_commit_kv2_vt_DEFS := -DHEADS=2u -DVT
 draft_context_kv_commit_kv2_SRC := draft_context_kv_commit
 gguf_embed_af4g32_SRC := gguf_embed
 gguf_embed_af4g32_DEFS := -DGGUF_BITS=4 -DGGUF_GROUP=32

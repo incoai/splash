@@ -10,12 +10,14 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 #define PAGE_TOKENS 32u
+#ifndef HEADS
 #define HEADS 2u
+#endif
 #define HDIM 256u
 #define PAGE_INDEX_MASK 0x3fffu
-// SplashKvPageBytes: Data = 2*32*256, Scale = 2*32*4.
-#define DATA_BYTES 16384u
-#define SCALE_BYTES 256u
+// SplashKvPageBytes: Data = Heads*32*256, Scale = Heads*32*4.
+#define DATA_BYTES (HEADS * 32u * 256u)
+#define SCALE_BYTES (HEADS * 32u * 4u)
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Extent {
   uint v[134217728];
@@ -85,11 +87,40 @@ void main() {
       Extent src = Extent(waddr(entries[0], layer, 0u, sw * 4u));
       Extent dst = Extent(waddr(entries[1], layer, 0u, tw * 4u));
       dst.v[0] = src.v[0];
+#ifdef VT
       src = Extent(waddr(entries[0], layer, 2u, sw * 4u));
       dst = Extent(waddr(entries[1], layer, 2u, tw * 4u));
       dst.v[0] = src.v[0];
+#endif
     }
   }
+#ifndef VT
+  if (tid >= 64u && tid < 128u) {
+    // Values are dimension-major: (head*256+dim)*32 + token, an int8 a
+    // byte. A moved token is a byte of a word whose three neighbours a
+    // sibling lane's move may also write, so the store is atomic.
+    const uint dim0 = (tid - 64u) * 4u;
+    for (uint depth = 0u, rows = path; rows != 0u; ++depth, rows &= rows - 1u) {
+      uint row = uint(findLSB(rows));
+      if (row == depth)
+        continue;
+      uint from = committed + row, to = committed + depth;
+      uint sp = from % PAGE_TOKENS, tp = to % PAGE_TOKENS;
+      entries[0] = page_table(from / PAGE_TOKENS);
+      entries[1] = page_table(to / PAGE_TOKENS);
+      for (uint i = 0u; i < 4u; ++i) {
+        const uint64_t sb = uint64_t(head * 256u + dim0 + i) * PAGE_TOKENS + sp;
+        const uint64_t tb = uint64_t(head * 256u + dim0 + i) * PAGE_TOKENS + tp;
+        Extent src = Extent(waddr(entries[0], layer, 2u, sb & ~3ul));
+        Extent dst = Extent(waddr(entries[1], layer, 2u, tb & ~3ul));
+        const uint byte = (src.v[0] >> ((uint(sb) & 3u) * 8u)) & 0xffu;
+        const uint shift = (uint(tb) & 3u) * 8u;
+        atomicAnd(dst.v[0], ~(0xffu << shift));
+        atomicOr(dst.v[0], byte << shift);
+      }
+    }
+  }
+#endif
   if (tid == 0u) {
     // One fp32 scale per (head, token) of each tensor.
     for (uint depth = 0u, rows = path; rows != 0u; ++depth, rows &= rows - 1u) {
