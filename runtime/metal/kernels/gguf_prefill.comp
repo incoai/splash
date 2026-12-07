@@ -17,6 +17,9 @@ layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint16_t v[]; } inp
   layout(set = 0, binding = I + 2, std430) readonly buffer M##S { uint v[]; } m##S;
 SEG(a, 1) SEG(b, 4) SEG(c, 7)
 layout(set = 0, binding = 10, std430) writeonly buffer Out { uint16_t v[]; } outBuf;
+#if defined(EP_R) || defined(EP_G)
+layout(set = 0, binding = 12, std430) readonly buffer Aux { uint16_t v[]; } auxBuf;
+#endif
 layout(set = 0, binding = 11, scalar) uniform Params {
   uint input_size;
   uint rows;
@@ -94,6 +97,15 @@ void main() {
   for (uint i = 0u; i < 32u; ++i) {
     const uint r = slice * 32u + i;
     if (r >= live) break;
-    outBuf.v[uint(uint64_t(first + r) * out_stride + out_col)] = uint16_t(bf16u(acc[i]));
+    const uint o = uint(uint64_t(first + r) * out_stride + out_col);
+    float v = acc[i];
+#ifdef EP_R
+    v += bf16f2(auxBuf.v[o]);
+#endif
+#ifdef EP_G
+    const float a = bf16f2(auxBuf.v[o]);
+    v = bf16f2(bf16u(v)) * (a / (1.0f + exp2(-1.44269504089f * a)));
+#endif
+    outBuf.v[o] = uint16_t(bf16u(v));
   }
 }

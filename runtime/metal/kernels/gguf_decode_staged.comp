@@ -138,7 +138,19 @@ void main() {
 #endif
     uint n = n_off + col;
     if (splits == 1u) {
-      out_.e[uint(uint64_t(z * R + row) * out_stride) + n] =
+      const uint64_t at = uint64_t(z * R + row) * out_stride + n;
+#ifdef EP_R
+      acc += bf16v(aux.e[uint(at)]);
+#endif
+#ifdef EP_G
+      acc = bf16v(bf16Of(acc)) * (bf16v(aux.e[uint(at)]) /
+                                (1.0f + exp2(-1.44269504089f * bf16v(aux.e[uint(at)]))));
+#endif
+#ifdef EP_L
+      acc = bf16v(bf16Of(acc)) / 4.0f;
+      acc = acc / (1.0f + exp2(-1.44269504089f * acc));
+#endif
+      out_.e[uint(at)] =
 #ifdef OUT_F32
           acc;
 #else
@@ -165,7 +177,19 @@ void main() {
     float acc = 0.0f;
     for (uint s = 0u; s < splits; ++s)
       acc += partials.e[uint((uint64_t(pbase + s * R + row)) * out_stride) + n];
-    out_.e[uint(uint64_t(z * R + row) * out_stride) + n] =
+    const uint64_t at = uint64_t(z * R + row) * out_stride + n;
+#ifdef EP_R
+    acc += bf16v(aux.e[uint(at)]);
+#endif
+#ifdef EP_G
+    acc = bf16v(bf16Of(acc)) * (bf16v(aux.e[uint(at)]) /
+                              (1.0f + exp2(-1.44269504089f * bf16v(aux.e[uint(at)]))));
+#endif
+#ifdef EP_L
+    acc = bf16v(bf16Of(acc)) / 4.0f;
+    acc = acc / (1.0f + exp2(-1.44269504089f * acc));
+#endif
+    out_.e[uint(at)] =
 #ifdef OUT_F32
         acc;
 #else
