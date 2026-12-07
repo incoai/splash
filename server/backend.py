@@ -1172,9 +1172,13 @@ class NativeBackend:
             # limit past the budget plus the room counts as the budget plus the
             # room.
             budget = budget * max_new // min(requested, budget + max_new)
-        # A budget the output limit reaches first closes nothing.
+        # A budget the output limit reaches first closes nothing; strict
+        # thinking still needs the end its thinking stops at, under a budget
+        # of the whole output.
         if budget is None or budget >= max_new:
-            return None
+            if not job.flags & wire.RequestFlag.STRICT_THINKING:
+                return None
+            budget = max_new
         chat_format = job.chat_format
         return wire.ThinkingBudget(
             budget,
