@@ -94,7 +94,7 @@ void main() {
         bf16Of(convSilu(token, value_channel + head * HeadDim));
   if (tid < HeadsPerKey) {
     const uint head = key_head * HeadsPerKey + tid;
-    const uint gate = token * 32u + head;
+    const uint gate = token * VH + head;
     const uint64_t prow = uint64_t(token) * PackedWidth;
     const float b = bf16f(packedBuf.v[uint(prow) + BOffset + head]);
     beta.v[gate] = bf16Of(sigmoid(b));
