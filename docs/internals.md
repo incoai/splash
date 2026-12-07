@@ -30,9 +30,13 @@ error shape of OpenAI's APIs, which also answers on paths of no API;
 generated text as it arrives, one parser serving streamed and complete
 responses alike, in the family's chat format (`chat_format.py`), and
 `constraints.py` compiles token constraints. Messages and
-Responses build streamed and complete responses from the same block sequence;
-the one difference is a call cut by the token limit or a stop sequence, which a
-complete Messages response leaves out. `make architecture-check` prevents lower
+Responses build streamed and complete responses from the same block sequence.
+Streamed and complete answers differ where a streamed call cannot be taken
+back ([Tool calls](api.md#tool-calls)): a call cut by the token limit or a
+stop sequence ends with the arguments it sent, which every complete response
+leaves out, and a call whose JSON arguments, which the model writes (Inkling),
+do not read as an object at its close ends as sent, which a complete response
+returns as the model's text. `make architecture-check` prevents lower
 layers from importing the HTTP entry module and a dialect from importing
 another, and keeps one import style in
 `server/` and `install/`: a module imports its package's modules relatively.
@@ -103,7 +107,11 @@ Installation resolves each source's revision to a commit once, downloads by
 that commit and records it in `model.json`, so a repository update cannot mix
 files from different revisions. It pins those snapshots in the Hub cache
 (`refs/splash/<installation>/<commit>`), so pruning the cache cannot remove files
-an installed model links. Publishing a new assembly retires the installation's
+an installed model links, and once its selection link is published, records
+whose the pins are, that link and the UUID of its volume, in
+`~/Library/Application Support/Splash/pin-owners`, for every models root of the
+account; a link not there yet has no record as it pins, not even one the link
+left when it was removed. Publishing a new assembly retires the installation's
 other pins, in the repositories it links and in those its predecessor linked;
 a predecessor a server holds, whose files the server opens again to relaunch
 its engine, keeps its snapshots pinned in its own name
@@ -123,7 +131,17 @@ its record names in Hub snapshots that no remaining assembly links, the blobs
 those named once no snapshot names them, the references to a snapshot that
 went, and a repository folder left empty of all but the Hub's own. A snapshot
 pinned by an installation of another models root, which this root's records
-don't describe, keeps all its files. It reports
+don't describe, keeps all its files, unless that installation went: its
+recorded selection link is not there, on a volume that is (the nearest folder
+of its path that is there lies on the volume of the recorded UUID), as when a
+source checkout or a data directory is deleted. Its pins of the snapshot then
+go too, as they would keep it from `hf cache prune`. A pin of no record, as an
+earlier release wrote, an installation being published writes before its link
+or a held assembly has in its own name, one of a volume not mounted and one
+whose link cannot be looked at, as in a folder the user has not let the app
+read (Documents, Desktop, Downloads), keep their snapshots. To tell, a removal
+or an update looks at those links, and in the app macOS may first ask the user
+to let it read such a folder. It reports
 `{"event": "removed", "bytes": FREED}` on stdout; it fails as `prepare` does
 until a link is gone, and a failure to free files after that is a warning.
 `prepare --json-progress` reports what it did last as
@@ -199,8 +217,10 @@ all stands in, named in the log (`upstream._cached_holding`); a selection that
 names no variant, or another revision, never takes another snapshot. Splash downloads by
 commit, which records no branch, so when the Hub names the commit of a
 default branch, Splash records it as `refs/main`, as a download of the branch
-does, once the cache holds that commit, when the Hub names it or a download of
-it ends: a model another Splash, such as a source checkout, installed from the
+does, once the cache holds that commit's files: when a download of them ends,
+or when the Hub names the commit an installation records. A snapshot folder
+alone is no sign of them, as a download that failed leaves the files it read
+first. A model another Splash, such as a source checkout, installed from the
 default branch installs here too. Another installation's pins stand in
 only so, for a variant the recorded snapshot lacks, as a pin does not say
 which revision it was installed for. Only files
@@ -4079,7 +4099,12 @@ the SSD cache's room bounded it), configuration, the model's files, the
 device, a start command short of GPU memory, or internal. The server ends the
 start with its message (`Error · …`, or `Engine restart failed · …` for a
 relaunch). An engine that ends before either, as a crashed one does, ends it
-with `native protocol reached EOF`.
+with how it exited, which a serving engine's failure (`Engine failed · …`)
+says too: `the engine crashed with SIGSEGV` (or with whichever signal other
+than SIGKILL ended it), `the engine was killed by SIGKILL, likely because
+memory ran out` (macOS kills a process so when memory runs out), or `the
+engine exited with status N`; one whose output ends while it still runs, with
+`native protocol reached EOF`.
 
 The time limits the processes hold each other to live in
 `runtime/Supervision.hpp`: Metal's 5 s event wait, the 120 s command watchdog,
@@ -4117,11 +4142,12 @@ stored (0 × NaN is NaN). GPU faults and broken engine invariants stay fatal and
 still mark the runtime unhealthy.
 
 Request logs omit bodies; full crash traces require explicit
-`SPLASH_CRASH_TRACE=1` and can contain private conversation data. With it, a
-failed engine's last frames, at most 512 and 16 MiB, are written to
-`~/Library/Logs/Splash/crash/`, which keeps the newest four traces within
-64 MiB. A frame over 16 MiB, such as a request with large images, is kept only
-as a marker with its size and SHA-256 (`omitted_frames` counts them), and a
-trace missing engine input that way cannot be replayed.
+`SPLASH_CRASH_TRACE=1` and can contain private conversation data. With it, the
+last frames of an engine that fails after Ready, at most 512 and 16 MiB, are
+written to `~/Library/Logs/Splash/crash/`, which keeps the newest four traces
+within 64 MiB; a start that fails was sent nothing to replay, and writes none.
+A frame over 16 MiB, such as a request with large images, is kept only as a
+marker with its size and SHA-256 (`omitted_frames` counts them), and a trace
+missing engine input that way cannot be replayed.
 `python -m server.crash_trace <trace>`, run from the checkout root, replays a
 trace.

@@ -953,8 +953,12 @@ Russian text's), so its drafts propose from all of them.
 
 ## Loop adapters
 
-`--loop-adapter DIRECTORY` runs a looped Qwen4-35B-A3B: an adapter folder of
-`loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors`, as
+`--loop-adapter FOLDER` runs a looped Qwen4-35B-A3B: an adapter folder of
+`loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors`, local or of a Hub
+repository as `OWNER/REPO:FOLDER` (such as
+`sliderforthewin/Looped-Qwen4-35B-A3B:mlx/default_t2`), whose two files the
+server fetches into the Hub cache when it starts, unless `HF_HUB_OFFLINE` is
+set, as
 [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)
 (MIT) ships them in `mlx/default_t2` and `mlx/default_t3`, the recurrence of Jason
 Titus's [looped Qwen](https://github.com/jasontitus/loopedqwen-next)
@@ -1148,6 +1152,16 @@ are declared after the top-level tools where it leads, and where it occurs,
 ahead of its text, where it follows another message and the template can
 declare tools there (below).
 
+A message whose content is several text parts, as Messages text blocks,
+Responses `input_text` parts or Chat text parts, reaches the template as those
+parts where the template frames each part on its own, as Inkling 2's writes
+each as a message of its own, and as their text joined with nothing between
+them where it does not: Qwen's templates join them so themselves, and Flint's
+reads text alone. The startup probe finds which: it renders a conversation
+with each message's text as one part, as two parts, and as those two joined. A
+merged system message keeps each merged message's parts so, with a blank line
+between one message's text and the next's as before.
+
 Responses and Messages history replay an assistant turn as one message whose
 text precedes its calls, the order the chat template renders, even where the
 response wrote text after a call.
@@ -1312,9 +1326,11 @@ format of the family its installation found, which the assembly records:
   `<|developer|>` stop.
 - Inkling 2's (`INKLING2`): the template appends no generation prompt, and the
   model opens each of its messages itself, `<|message_model|>`, a content kind
-  and its text, closed by `<|end_message|>`: reasoning in
-  `<|content_thinking|>` blocks, which may come again after text, the answer in
-  `<|content_text|>` blocks (a `<|content_tool_error|>` or
+  and its text, closed by `<|end_message|>`; it may name a message before its
+  kind, `<|message_model|>NAME<|content_thinking|>`, and the kind decides the
+  block whatever the name, as the vendor's `response_template` reads it:
+  reasoning in `<|content_thinking|>` blocks, which may come again after text,
+  the answer in `<|content_text|>` blocks (a `<|content_tool_error|>` or
   `<|content_invoke_tool_text|>` block is the answer's too), every tag a
   special token; calls are a JSON object in the model's message named for the
   function (`INKLING2_JSON`),

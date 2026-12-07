@@ -13,6 +13,7 @@ import itertools
 import math
 import os
 import selectors
+import signal
 import subprocess
 import threading
 import time
@@ -167,6 +168,12 @@ FailureListener: TypeAlias = Callable[
 ]
 
 _READ_CHUNK_BYTES = 64 * 1024
+# How long the reader waits at the end of an engine's output for its exit
+# status, which says how it ended. An engine's output ends as it exits, and its
+# status is there to read within a millisecond (0.4 ms at most after a SIGKILL
+# of a process holding 12 GB of Metal buffers, M5 Pro, 12-02); an engine whose
+# output ends while it runs on fails without one.
+_EXIT_STATUS_WAIT_SECONDS = 0.25
 _MAX_U64 = (1 << 64) - 1
 
 
@@ -1300,7 +1307,7 @@ class MultiplexedRuntime:
                 if not chunk:
                     if issue := parser.finish():
                         raise self._issue_error(issue)
-                    raise EngineUnhealthy("native protocol reached EOF")
+                    raise EngineUnhealthy(self._output_end(process))
                 offset = 0
                 while offset < len(chunk):
                     step = parser.consume(memoryview(chunk)[offset:])
@@ -1322,6 +1329,21 @@ class MultiplexedRuntime:
             if not isinstance(error, EngineRuntimeError):
                 error = EngineUnhealthy(f"native reader failed: {error}")
             self._fail_generation(generation, error)
+
+    @classmethod
+    def _output_end(cls, process: ProcessLike) -> str:
+        """Why an engine's output ended: how the engine exited, a SIGKILL
+        likely macOS reclaiming memory and any other signal a crash, or only
+        that it ended for one still running _EXIT_STATUS_WAIT_SECONDS on."""
+        deadline = time.monotonic() + _EXIT_STATUS_WAIT_SECONDS
+        if not cls._wait_exit(process, deadline):
+            return "native protocol reached EOF"
+        status = process.poll()
+        if status >= 0:
+            return f"the engine exited with status {status}"
+        if status == -signal.SIGKILL:
+            return "the engine was killed by SIGKILL, likely because memory ran out"
+        return f"the engine crashed with {signal.Signals(-status).name}"
 
     def _issue_error(self, issue: wire.ProtocolIssue) -> EngineRuntimeError:
         # The parser and the decoder fail the stream, or the engine when an
@@ -1613,7 +1635,11 @@ class MultiplexedRuntime:
                 except OSError:
                     pass
                 self._arm_kill_fallback(process)
-            if not isinstance(failure, RuntimeClosed):
+            if served_seconds is not None and not isinstance(failure, RuntimeClosed):
+                # Only an engine that was Ready has a trace to replay: writes
+                # wait for Ready, so a start that failed was sent nothing, and
+                # its trace would push a crash's out of the newest the ring
+                # keeps.
                 try:
                     self._crash_trace.dump(
                         generation,
@@ -1626,7 +1652,7 @@ class MultiplexedRuntime:
                     # from reaching the listener and the calls.
                     pass
                 listener = self.on_engine_failure
-                if served_seconds is not None and listener:
+                if listener:
                     # Before the calls end, so their terminals can follow
                     # what the listener decided about the engine.
                     try:
@@ -1634,8 +1660,6 @@ class MultiplexedRuntime:
                     except Exception:
                         pass
             if attempt is not None and attempt.generation == generation:
-                # After the crash trace, so a startup's waiter that learns of
-                # this failure finds its trace written.
                 self._complete_startup_attempt(attempt, failure)
             for call in calls:
                 self._admission_slots.release()

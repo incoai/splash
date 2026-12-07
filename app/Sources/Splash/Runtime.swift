@@ -154,7 +154,7 @@ struct Runtime: Sendable {
 
     /// The settings of the user's login shell an app doesn't get, as `shell` has them started as
     /// a terminal starts it, interactive: the variables `takesShellSetting` names, such as where
-    /// the Hugging Face cache is, the token and Splash's data folder. They come through a pipe, never a file,
+    /// the Hugging Face cache is, the token, Splash's data folder and a proxy. They come through a pipe, never a file,
     /// and the shell gives those alone (`shellSettingsCommand`), so that no other variable, a
     /// secret among them, leaves it. None where it gives none within `limit`, which then stops it:
     /// the launch waits for this, and 5 s outlasts an rc file that loads a version manager.
@@ -198,7 +198,10 @@ struct Runtime: Sendable {
     }
 
     private nonisolated static let shellSettingPrefixes = ["HF_", "HUGGINGFACE_"]
+    /// The proxy variables, in either case, reach the downloads too: the Hub's clients take a proxy
+    /// from the environment alone.
     private nonisolated static let shellSettingNames = ["HUGGING_FACE_HUB_TOKEN", "XDG_CACHE_HOME", "SPLASH_DATA_DIR"]
+        + ["http_proxy", "https_proxy", "all_proxy", "no_proxy"].flatMap { [$0, $0.uppercased()] }
 
     /// The command the login shell runs to give the variables the app takes, each `NAME=value`
     /// and a NUL: zsh, which every Mac has, picks them by name from the environment the shell

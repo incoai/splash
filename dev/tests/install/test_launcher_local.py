@@ -36,6 +36,10 @@ class LocalServeTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ))
         os.environ.pop("SPLASH_PORT", None)
         os.environ["HF_HUB_CACHE"] = str(self.root / "cache")
+        # The preparation the launcher runs records whose each pin is in its
+        # home's Application Support (paths.PIN_OWNERS): the test's, not the
+        # account's.
+        os.environ["HOME"] = str(self.root / "home")
         keep_stop_signals(self)
         self.enterContext(mock.patch.object(launcher, "RUNTIME_DIR", self.root / "run"))
         self.enterContext(

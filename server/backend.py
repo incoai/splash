@@ -21,8 +21,8 @@ from .diagnostics import print_status
 from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
 from .latency import RequestLatency
 from .metrics import metrics_dict
-from .output import StopSearch, mark_spelled_tags
-from .tool_schema import ToolPolicy
+from .output import SPELLED_TAG_MARK, StopSearch, mark_spelled_tags
+from .tool_schema import MAX_NAME_LENGTH, ToolPolicy
 
 # Engine outcomes whose message the engine words from its own limits and
 # counts, never from a request: the console prints it beside the code, and
@@ -299,8 +299,14 @@ class CallbackStreamer:
             return
         self.emitted.append(text)
         if tag or not self.spelled:
-            # A tag's token ends any spelling of one before it.
-            text, self.unmarked = self.unmarked + text, ""
+            # A tag's token ends any spelling of one before it. The end held
+            # for a tag it might have begun is sent marked: text after the
+            # tag, which a reader may join to it where it drops the tag (a
+            # frame of the answer's text), cannot complete it.
+            held, self.unmarked = self.unmarked, ""
+            if held:
+                held = held[0] + SPELLED_TAG_MARK + held[1:]
+            text = held + text
         else:
             text, self.unmarked = mark_spelled_tags(self.unmarked + text, self.spelled)
         if text:
@@ -312,11 +318,20 @@ class CallbackStreamer:
         if text:
             self.callback(text)
 
-    def _send_pending(self, length):
+    def _send_pending(self, length, stop=False):
         """Send the first `length` characters of the text held for the stop
-        sequences, each piece as a tag's or not as it came."""
+        sequences, each piece as a tag's or not as it came. At a stop
+        (`stop`), a tag the stop begins inside is not sent: the text ends
+        after the last whole tag before it, as no reader can take part of a
+        tag's token as a tag or as text."""
         while length > 0 and self.pending:
             text, tag = self.pending[0]
+            if len(text) > length and tag and stop:
+                text = text[: self._whole_tags(text, length)]
+                self.pending.clear()
+                self.pending_length = 0
+                self._send(text, tag)
+                return
             if len(text) > length:
                 self.pending[0] = (text[length:], tag)
                 text = text[:length]
@@ -325,6 +340,19 @@ class CallbackStreamer:
             self.pending_length -= len(text)
             self._send(text, tag)
             length -= len(text)
+
+    def _whole_tags(self, text, length):
+        """The length of the whole tags `text`, a run of tags, begins with
+        within its first `length` characters."""
+        at = 0
+        while at < length:
+            tag = next(
+                (tag for tag in self.visible.values() if text.startswith(tag, at)), None
+            )
+            if tag is None or at + len(tag) > length:
+                break
+            at += len(tag)
+        return at
 
     def _emit(self, text, tag=False):
         if not text or self.stop_sequence is not None:
@@ -342,7 +370,7 @@ class CallbackStreamer:
         found = self.stops.search(text)
         if found is not None:
             self.stop_sequence, back = found
-            self._send_pending(self.pending_length - back)
+            self._send_pending(self.pending_length - back, stop=True)
             self.pending.clear()
             self.pending_length = 0
             self._flush()
@@ -436,7 +464,9 @@ class CallbackStreamer:
         (chat_format.think_start_ids), to its close or, where a call may
         follow and a call's opening ends the reasoning, a call's opening;
         where the format's reasoning returns after text, those inside each
-        of its reasoning blocks; none for a request without a chat format."""
+        of its reasoning blocks, whose opening the model may split with the
+        name of its message (Inkling 2's: its message token, a name, then
+        the thinking kind); none for a request without a chat format."""
         if chat_format is None:
             return 0
         opening = chat_format.think_start_ids
@@ -447,12 +477,12 @@ class CallbackStreamer:
                     inside = self.token_ids[index] != chat_format.think_end_id
                     count += inside
                     index += 1
-                elif (
-                    opening
-                    and tuple(self.token_ids[index : index + len(opening)]) == opening
-                ):
-                    inside = True
-                    index += len(opening)
+                elif opening and self.token_ids[index] == opening[0]:
+                    index = self._name_end(index + 1)
+                    kind = opening[1:]
+                    if tuple(self.token_ids[index : index + len(kind)]) == kind:
+                        inside = True
+                        index += len(kind)
                 else:
                     index += 1
             return count
@@ -472,6 +502,17 @@ class CallbackStreamer:
             ):
                 return index - start
         return len(self.token_ids) - start
+
+    def _name_end(self, index):
+        """Where the name of a message that may begin at `index` ends, as
+        ReasoningSplitter reads one: at the first token whose text takes it
+        to a "<" or past MAX_NAME_LENGTH characters, decoded from as few
+        tokens as decide it."""
+        for end in range(index, len(self.token_ids)):
+            text = self.tokenizer.decode(self.token_ids[index : end + 1])
+            if "<" in text or len(text) > MAX_NAME_LENGTH:
+                return end
+        return len(self.token_ids)
 
     def _opens_call(self, index, call_open):
         """Whether the text from the call-open token at `index` on begins
@@ -697,8 +738,9 @@ class NativeBackend:
             f"within {self.policy.thresholds.short_lived:.0f} s of starting "
             f"({failure.message})"
         )
-        # The runtime writes an engine's crash trace before it reports that
-        # engine's failure, to the listener or from wait_ready.
+        # The runtime writes the crash trace of an engine that was Ready
+        # before it reports that engine's failure to the listener, and none
+        # for a start that fails: the trace is the last served engine's.
         trace = self.runtime.last_crash_trace
         return (
             f"Splash stopped restarting the engine: {cause}. "
@@ -1172,9 +1214,13 @@ class NativeBackend:
             # limit past the budget plus the room counts as the budget plus the
             # room.
             budget = budget * max_new // min(requested, budget + max_new)
-        # A budget the output limit reaches first closes nothing.
+        # A budget the output limit reaches first closes nothing; strict
+        # thinking still needs the end its thinking stops at, under a budget
+        # of the whole output.
         if budget is None or budget >= max_new:
-            return None
+            if not job.flags & wire.RequestFlag.STRICT_THINKING:
+                return None
+            budget = max_new
         chat_format = job.chat_format
         return wire.ThinkingBudget(
             budget,
