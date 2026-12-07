@@ -29,6 +29,14 @@ uint16_t bf16u(float v) {
 }
 float bf16rt(float v) { return bf16w(bf16u(v)); }
 
+float wval(uint c) {
+#ifdef W_F32
+  return uintBitsToFloat(uint(weight.e[2u * c]) | (uint(weight.e[2u * c + 1u]) << 16u));
+#else
+  return bf16w(weight.e[c]);
+#endif
+}
+
 uvec2 klogical(uint k) {
   uint q = k >> 5, h = (k >> 4) & 1u, a = (k >> 2) & 3u, b = (k >> 1) & 1u, e = k & 1u;
   return uvec2(4u * q + 2u * h + b, 2u * a + e);
@@ -90,8 +98,8 @@ void main() {
   if (width <= STREAMING) {
     for (uint g = sg; g < width / 64u; g += 8u) {
       uint k = g * 64u + lane * 2u;
-      float a = bf16rt(bf16w(inputBuf.e[uint(rowbase) + k]) * inverse * bf16w(weight.e[k]));
-      float b = bf16rt(bf16w(inputBuf.e[uint(rowbase) + k + 1u]) * inverse * bf16w(weight.e[k + 1u]));
+      float a = bf16rt(bf16w(inputBuf.e[uint(rowbase) + k]) * inverse * wval(k));
+      float b = bf16rt(bf16w(inputBuf.e[uint(rowbase) + k + 1u]) * inverse * wval(k + 1u));
       outputBuf.e[uint(rowbase) + k] = bf16u(a);
       outputBuf.e[uint(rowbase) + k + 1u] = bf16u(b);
       uvec2 l = klogical(2u * lane);
@@ -101,8 +109,8 @@ void main() {
       float pv[8];
       for (uint i = 0u; i < 8u; ++i) {
         uint kk = g * 64u + 2u * (l0 + i);
-        pv[i] = bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk]) * inverse * bf16w(weight.e[kk])) +
-                bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk + 1u]) * inverse * bf16w(weight.e[kk + 1u]));
+        pv[i] = bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk]) * inverse * wval(kk)) +
+                bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk + 1u]) * inverse * wval(kk + 1u));
       }
       float oct = ((pv[0] + pv[1]) + (pv[2] + pv[3])) + ((pv[4] + pv[5]) + (pv[6] + pv[7]));
       if ((lane & 7u) == 0u)
@@ -111,8 +119,8 @@ void main() {
         float pv2[8];
         for (uint i = 0u; i < 8u; ++i) {
           uint kk = g * 64u + 2u * (l0 + 8u + i);
-          pv2[i] = bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk]) * inverse * bf16w(weight.e[kk])) +
-                   bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk + 1u]) * inverse * bf16w(weight.e[kk + 1u]));
+          pv2[i] = bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk]) * inverse * wval(kk)) +
+                   bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk + 1u]) * inverse * wval(kk + 1u));
         }
         float oct2 = ((pv2[0] + pv2[1]) + (pv2[2] + pv2[3])) + ((pv2[4] + pv2[5]) + (pv2[6] + pv2[7]));
         sums.e[uint(sbase) + sums32 + (g * 2u + lane / 16u) * 8u + r8] = oct + oct2;
@@ -127,8 +135,8 @@ void main() {
       uint k = begin + (sg + 8u * j) * 64u + lane * 2u;
       if (k >= width)
         break;
-      float a = bf16rt(bf16w(inputBuf.e[uint(rowbase) + k]) * inverse * bf16w(weight.e[k]));
-      float b = bf16rt(bf16w(inputBuf.e[uint(rowbase) + k + 1u]) * inverse * bf16w(weight.e[k + 1u]));
+      float a = bf16rt(bf16w(inputBuf.e[uint(rowbase) + k]) * inverse * wval(k));
+      float b = bf16rt(bf16w(inputBuf.e[uint(rowbase) + k + 1u]) * inverse * wval(k + 1u));
       outputBuf.e[uint(rowbase) + k] = bf16u(a);
       outputBuf.e[uint(rowbase) + k + 1u] = bf16u(b);
       uvec2 l = klogical(2u * lane);
@@ -139,9 +147,9 @@ void main() {
       for (uint i = 0u; i < 8u; ++i) {
         uint kk = begin + (sg + 8u * j) * 64u + 2u * (l0 + i);
         pv[i] = kk + 1u < width
-                    ? bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk]) * inverse * bf16w(weight.e[kk])) +
+                    ? bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk]) * inverse * wval(kk)) +
                           bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk + 1u]) * inverse *
-                                   bf16w(weight.e[kk + 1u]))
+                                   wval(kk + 1u))
                     : 0.0;
       }
       float oct = ((pv[0] + pv[1]) + (pv[2] + pv[3])) + ((pv[4] + pv[5]) + (pv[6] + pv[7]));
@@ -152,9 +160,9 @@ void main() {
         for (uint i = 0u; i < 8u; ++i) {
           uint kk = begin + (sg + 8u * j) * 64u + 2u * (l0 + 8u + i);
           pv2[i] = kk + 1u < width
-                       ? bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk]) * inverse * bf16w(weight.e[kk])) +
+                       ? bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk]) * inverse * wval(kk)) +
                              bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk + 1u]) * inverse *
-                                      bf16w(weight.e[kk + 1u]))
+                                      wval(kk + 1u))
                        : 0.0;
         }
         float oct2 = ((pv2[0] + pv2[1]) + (pv2[2] + pv2[3])) + ((pv2[4] + pv2[5]) + (pv2[6] + pv2[7]));

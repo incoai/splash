@@ -19,6 +19,14 @@ uint16_t bf16Of(float f) {
   return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
 }
 
+float wval(uint c) {
+#ifdef W_F32
+  return uintBitsToFloat(uint(weightBuf.v[2u * c]) | (uint(weightBuf.v[2u * c + 1u]) << 16u));
+#else
+  return bf16f(weightBuf.v[c]);
+#endif
+}
+
 void main() {
   const uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex;
   const uint width = params.width;
@@ -34,5 +42,5 @@ void main() {
   }
   const float inverse = inversesqrt(reductions[0] / float(width) + 1e-6);
   for (uint c = tid; c < width; c += 256u)
-    outputBuf.v[row * width + c] = bf16Of(stage[c] * inverse * bf16f(weightBuf.v[c]));
+    outputBuf.v[row * width + c] = bf16Of(stage[c] * inverse * wval(c));
 }

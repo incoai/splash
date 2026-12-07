@@ -555,7 +555,7 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	moe_route_select_f32 moe_gather_rows moe_combine \
 	state_quantize state_dequantize \
 	gguf_column_a gguf_column_a_f32 gguf_column_fused \
-	norm_rms norm_rms_staged \
+	norm_rms norm_rms_f32 norm_rms_staged norm_rms_staged_f32 \
 	prefill_draft_context_store prefill_draft_context_load \
 	prefill_gdn_prepare_vh32 prefill_gdn_scan_vh32 prefill_gdn_gate_vh32_f32 \
 	moe_expert_gguf_m32_gate_up moe_expert_gguf_m32_down \
@@ -569,7 +569,7 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	attention_q8_qkv_kv2_g8_vt_f32 \
 	hyper_connection_norm_quarters_2048 decode_linear_gguf_prepare \
 	hyper_connection_low_table16 hyper_connection_mix_table16 \
-	norm_rms_table16_decode \
+	norm_rms_table16_decode norm_rms_table16_decode_f32 \
 	decode_accept_tree \
 	attention_q8_commit_kv2_vt draft_context_kv_commit_kv2 \
 	draft_verify_rows draft_conv \
@@ -807,6 +807,12 @@ gguf_column_a_f32_SRC := gguf_column
 gguf_column_a_f32_DEFS := -DOUT_F32=1
 gguf_column_fused_SRC := gguf_column_fused
 norm_rms_SRC := rms_norm
+norm_rms_f32_SRC := rms_norm
+norm_rms_f32_DEFS := -DW_F32
+norm_rms_staged_f32_SRC := norm_rms_staged
+norm_rms_staged_f32_DEFS := -DW_F32
+norm_rms_table16_decode_f32_SRC := norm_rms_table16_decode
+norm_rms_table16_decode_f32_DEFS := -DW_F32
 prefill_draft_context_store_SRC := prefill_draft_context_window
 prefill_draft_context_store_DEFS := -DCTX_STORE=1
 prefill_draft_context_load_SRC := prefill_draft_context_window
