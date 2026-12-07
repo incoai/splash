@@ -1382,6 +1382,64 @@ void testEnginePlanServesTheSpilledContext() {
           "a request's KV is not its pages, Full or Index");
 }
 
+// A target whose KV spills runs a request of a served context past its
+// resident one with that KV on the SSD cache, since no start holds it in
+// memory (Engine::placement), so the requests its plan runs at once beside one
+// are the lanes whose states fit beside what that request holds in memory: its
+// floor, its tokens' lookup index and its readers. Flash-Next runs its four so
+// on the M6 and the M5 Max. On the M5 Pro its served context is its resident
+// one, the whole window, whose KV a lone start keeps in memory, and beside
+// that KV no second lane's state fits: it runs one, and names 1,007,601
+// tokens for a second. In budgets 200 and 400 MiB below the M6's, its stores
+// as the M6's own budget plans them, it runs three, and the context and the
+// bytes named for a fourth each hold it, just. 200 MiB below, the context is
+// past the resident one, where spilling holds it (335,633 tokens); 400 MiB
+// below, spilling holds none past it beside the fourth lane's state, and the
+// context is what the Resident KV holds there (65,521), not the 90,929 the
+// Spill memory would hold, whose KV a lone start keeps in memory and at which
+// the plan runs two.
+void testASpillingTargetRunsItsLanesBesideTheServedContextsFloor() {
+  const auto profileOn = [](const Mac &mac) {
+    const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(mac));
+    return kFlashNext.profile(streamed.expertBytes, streamed.tableBytes, streamed.spill);
+  };
+  for (const Mac &mac : kMacs) {
+    EngineMemoryPlan plan = test::requireMemoryPlan(deviceOf(mac), profileOn(mac));
+    const EngineMemoryBreakdown &budget = plan.breakdown();
+    const uint32_t served = plan.maximumContextTokens();
+    const bool spills = served > budget.contextBounds.resident;
+    require(spills == (mac.workingSet != kM5Pro.workingSet) &&
+                plan.residentTokensBeside(budget.laneStateBytes) < served &&
+                plan.noteConcurrentRequests(served) == (spills ? budget.maximumBatchWidth : 1) &&
+                budget.moreRequestsContextTokens == (spills ? 0 : 1'007'601) &&
+                (budget.moreRequestsBytes == 0) == spills,
+            std::string("Flash-Next's plan on the ") + mac.name + " runs " +
+                std::to_string(budget.concurrentRequests) + " requests at once beside one of its " +
+                std::to_string(served) + "-token context, naming " +
+                std::to_string(budget.moreRequestsContextTokens) + " tokens for one more");
+  }
+  const ModelMemoryProfile profile = profileOn(kM6);
+  for (const auto &[cut, past] : {std::pair{200 * kMiB, true}, {400 * kMiB, false}}) {
+    const uint64_t limit = hardBudget(kM6) - cut;
+    EngineMemoryPlan tight = test::requireMemoryPlan(deviceOf(kM6), profile, limit);
+    const uint32_t served = tight.maximumContextTokens();
+    const uint32_t requests = tight.noteConcurrentRequests(served);
+    const uint32_t context = tight.breakdown().moreRequestsContextTokens;
+    const uint64_t more = tight.breakdown().moreRequestsBytes;
+    const auto under = [&](uint64_t bytes) {
+      return test::requireMemoryPlan(deviceOf(kM6), profile, bytes).noteConcurrentRequests(served);
+    };
+    require(requests == 3 && (context > tight.breakdown().contextBounds.resident) == past &&
+                tight.noteConcurrentRequests(context) == 4 && tight.noteConcurrentRequests(context + 1) == 3 &&
+                under(limit + more) == 4 && under(limit + more - 1) == 3,
+            "Flash-Next " + std::to_string(cut / kMiB) +
+                " MiB below the M6's budget did not run three requests at once, with the most context and the "
+                "fewest bytes more that run four: " +
+                std::to_string(requests) + ", context " + std::to_string(context) + ", " + std::to_string(more) +
+                " bytes more");
+  }
+}
+
 // The resident context is the one a lone start takes: one request's KV in
 // whole extents beside its lane's state and what a target that spills holds
 // from its start whatever its requests, the Index runway and the readers'
@@ -1526,6 +1584,7 @@ int main() {
     testServedPlanStagesAsTheSizedPlan();
     testPlanSetsTheStoresFloor();
     testEnginePlanServesTheSpilledContext();
+    testASpillingTargetRunsItsLanesBesideTheServedContextsFloor();
     testResidentContextIsWhatALoneStartTakes();
     testContextBoundNames();
     testDeviceValidationNamesTheMacosFloor();

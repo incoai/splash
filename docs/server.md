@@ -508,7 +508,9 @@ A request with images is refused at its start, before it takes any memory,
 where its vision scratch and image buffers, its lane's state and its prompt's
 KV cannot fit together in what the memory plan holds a lone request: building
 the scratch would otherwise reclaim every cached prefix before the request
-failed for its KV. Its message names the tokens of KV that fit beside its
+failed for its KV. Where its KV can go to the [SSD cache](#kv-on-the-ssd) in
+less memory, it goes there instead, and is refused only where that cache
+cannot take it. Its message names the tokens of KV that fit beside its
 images. The client is told the prompt tokens memory holds the request now,
 where the engine can say it and the prompt is what does not fit, and what
 helps, which the log line names too: a shorter conversation, or a larger
@@ -1178,11 +1180,14 @@ what memory holds, as a dense target's is.
   caches the model rebuilds and the memory spilling requests of its priority
   or a lower one give back, below, never the pages of a prefix it reuses nor
   the [expert store](#streamed-experts)'s chunks), counted in whole extents with
-  the states its prefill holds; any other spills. A request whose KV fits
+  the states its prefill holds, unless its images cannot fit beside its
+  prompt's KV in what the memory plan holds one request ([memory and
+  context](#memory-and-context)); any other spills. A request whose KV fits
   in the pages a spilling request keeps whole anyway keeps its KV in memory.
   So does one that cannot spill, the SSD cache closed or its quota short,
-  where it fits the context memory holds of one request and memory holds its
-  KV now: beside other requests in service, with what a start may take, as
+  where it fits the context memory holds of one request, its prompt's KV fits
+  there beside its images, if any, and memory holds its KV now: beside other
+  requests in service, with what a start may take, as
   above; alone, with what a request in service may take, the buffers the
   next request starts from among it. Where memory does not hold it, it waits
   for the other requests in service, and makes one of a lower priority yield
@@ -1290,8 +1295,9 @@ what memory holds, as a dense target's is.
   `model_context_window_exceeded`. A request that cannot spill, the cache
   short of room, its file closed or its write budget spent, keeps its KV in
   memory where it fits the context memory holds of one request
-  (`context_bounds.resident`) and memory holds it now, or alone its prompt
-  under memory's bound (above). Past what it committed, as when its output
+  (`context_bounds.resident`), its prompt's KV fits there beside its images,
+  if any, and memory holds it now, or alone its prompt under memory's bound
+  (above). Past what it committed, as when its output
   outgrows the 4,096 tokens admission counted, a request commits each
   page's slot as it writes it, while the room lasts; its pages stay in
   memory beyond it, and the other requests' committed pages are still

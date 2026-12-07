@@ -710,17 +710,16 @@ bool Engine::admitQueued(double now) {
   };
   // A request starts only in a free lane. While every lane is resident,
   // record each wait of a request the scheduler would start as a failed
-  // admission would. The first wanted start that waits for a lane and has one
-  // to take, a resident below its own priority, takes the lowest-priority
-  // one: the order is by the priority each is scheduled at, which a
-  // promotion raises above its own (Scheduler::promoteStarved). The pass then
-  // runs again at once, in the engine as the suspension left it, and admits
-  // the start above the lane it suspended, so the tick's command is the
-  // start's: left to the next tick's pass, a Foreground prompt under four
-  // Background decodes waited out one more command of the three that
-  // remained, 63 ms at a 27B's command times on a 32-core M5 Max. A request
-  // waiting for a prefix takes none: it would leave the freed lane to the
-  // suspended one, which would resume into it and replay for nothing.
+  // admission would. The first wanted start that waits for a lane takes the
+  // lowest-priority resident if that is below its own priority; while any
+  // candidate can, only those are planned (below). The pass then runs again
+  // at once, in the engine as the suspension left it, and admits the start
+  // above the lane it suspended, so the tick's command is the start's: left
+  // to the next tick's pass, a Foreground prompt under four Background
+  // decodes waited out one more command of the three that remained, 63 ms at
+  // a 27B's command times on a 32-core M5 Max. A request waiting for a prefix
+  // takes none: it would leave the freed lane to the suspended one, which
+  // would resume into it and replay for nothing.
   const bool lanesFull =
       std::count_if(requests_.begin(), requests_.end(), [](const auto &entry) {
         return entry.second.lane.has_value();
@@ -765,6 +764,18 @@ bool Engine::admitQueued(double now) {
     }
     candidates.push_back({id, cached});
   }
+  // While every lane is resident, admission plans only the candidates with a
+  // resident below their own priority to take, if any has one. Planned
+  // beside them, a start a promotion orders first led though it had none, and
+  // a start too long to join its command waited for scheduling without
+  // reaching preemptBelow: a Normal prompt behind a Background start promoted
+  // to Normal waited for a lane to end while Background lanes decoded.
+  const Request *const yielding = lanesFull ? laneToYield() : nullptr;
+  const auto takesNone = [&](const PrefillAdmission &candidate) {
+    return yielding->request.priority <= request(candidate.requestId).request.priority;
+  };
+  if (yielding && !std::ranges::all_of(candidates, takesNone))
+    std::erase_if(candidates, takesNone);
   // The starts the scheduler wants in this pass
   // (Scheduler::prefillAdmissionOrder), in its lead order, each candidate
   // shaped by its placement in the memory as it is now (laneShapes). The
@@ -1005,11 +1016,6 @@ bool Engine::admit(Request &active, double now) {
     active.outputLimit = active.request.maxNewTokens;
   if (!resuming)
     active.kvMode = *active.placement;
-  if (!resuming && active.kvMode == KvMode::Resident)
-    if (std::optional<LaneEnd> refusal = imagesFit(active, lookup.resumeBoundary())) {
-      settle(active, std::move(*refusal));
-      return true;
-    }
   // A request is in service when no other lane is resident
   // (anotherResident): the host exempts it once nothing in place meets it,
   // and it takes up to what is in use. Beside a resident lane it is a start,
@@ -1032,6 +1038,13 @@ bool Engine::admit(Request &active, double now) {
       return false;
     }
   }
+  // A start in memory, placed so or turned so where the SSD cache cannot
+  // take it, is refused at once where its images cannot fit beside it.
+  if (!resuming && active.kvMode == KvMode::Resident)
+    if (std::optional<LaneEnd> refusal = imagesFit(active, lookup.resumeBoundary())) {
+      settle(active, std::move(*refusal));
+      return true;
+    }
   modelRequest.maxNewTokens = active.outputLimit;
   const auto begin = [&] {
     modelRequest.restoredTokens = lookup.resumeBoundary();
