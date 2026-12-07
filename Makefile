@@ -614,7 +614,9 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_decode_sg_q6k_l3_r gguf_decode_sg_q6k_l4_r \
 	gguf_decode_sg_q6k_l1_g gguf_decode_sg_q6k_l2_g \
 	gguf_decode_sg_q6k_l3_g gguf_decode_sg_q6k_l4_g \
-	gguf_decode_fused_m48 gguf_decode_fused_m64 \
+	gguf_decode_fused_m8 gguf_decode_fused_m16 \
+	gguf_decode_fused_m32 gguf_decode_fused_m48 \
+	gguf_decode_fused_m64 \
 	gguf_decode_q4k_m48_a gguf_decode_q4k_m64_a \
 	gguf_decode_q6k_m48_a gguf_decode_q6k_m64_a \
 	gguf_decode_q4k_m48_r gguf_decode_q4k_m64_r \
@@ -937,6 +939,12 @@ verify_gdn_fused_table16_f32_SRC := verify_gdn_fused
 verify_gdn_fused_table16_f32_DEFS := -DTABLE16 -DVH=48u -DCONV=10240u -DPW=16640u -DROWS_=8u
 verify_gdn_fused_table16_f32_r16_SRC := verify_gdn_fused
 verify_gdn_fused_table16_f32_r16_DEFS := -DTABLE16 -DVH=48u -DCONV=10240u -DPW=16640u -DROWS_=16u
+gguf_decode_fused_m8_SRC := gguf_decode_staged
+gguf_decode_fused_m8_DEFS := -DFUSED -DR=8
+gguf_decode_fused_m16_SRC := gguf_decode_staged
+gguf_decode_fused_m16_DEFS := -DFUSED -DR=16
+gguf_decode_fused_m32_SRC := gguf_decode_staged
+gguf_decode_fused_m32_DEFS := -DFUSED -DR=32
 gguf_decode_fused_m48_SRC := gguf_decode_staged
 gguf_decode_fused_m48_DEFS := -DFUSED -DR=48
 gguf_decode_fused_m64_SRC := gguf_decode_staged
