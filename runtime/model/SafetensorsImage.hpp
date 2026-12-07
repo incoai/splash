@@ -12,24 +12,15 @@
 // it: Q8_0's, quantized from its values as the reference GGUF quantization of
 // Q8_0 rounds them, or with --weights original its own format's, its values
 // as stored (experts exactly MXFP8's take MXFP8's, lossless); an unquantized
-// token table is copied as its bf16 rows. Norms are bf16 as stored, or the
-// F32 1 + w of a w stored 1 below, or widened (float32Norms); the convolution and
-// dt_bias are copied as stored, and the GDN decay is
+// token table is copied as its bf16 rows, and a PLE table of E4M3 values
+// takes the bf16 rows of their products by its scale. Norms are bf16 as
+// stored, or the F32 1 + w of a w stored 1 below, or widened (float32Norms);
+// the convolution and dt_bias are copied as stored, and the GDN decay is
 // float(-exp(double(A_log))). The MoE router keeps the format it is stored
 // in, as native rows when quantized, which the float projection decodes; the
 // shared-expert gate, which the MoE selection reads in F32, becomes the F32
 // values of its quantization (or of its bf16 weights), and so do GDN alpha
 // and beta unless both are quantized in one format.
-//
-// A Muse Glimmer checkpoint (its config's text model type muse_glimmer_text,
-// model/MuseGlimmer.hpp) holds the sections its GGUF's images hold
-// (GgufImage.cpp MuseGlimmerGguf), from the tensors mlx-vlm's muse_glimmer
-// reads: every head's queries (q_proj), then every head's gate rows (a
-// gate_proj of its own) in their planes or, of another format, its own, the
-// q/k norms, which have no weight, as F32 vectors of
-// its q scale and ones, and every norm as F32: the 1 + w of the w its layers'
-// centered norms store, by MLX names too (mlx-vlm computes 1 + w), and its
-// final norm's w, a plain RMSNorm's.
 
 #include "model/GgufImage.hpp"
 #include "model/QwenHybridLayout.hpp"
@@ -70,10 +61,12 @@ enum class ModuleNames : uint8_t { Mlx, MlxLm, Transformers };
 [[nodiscard]] std::string layerPrefix(ModuleNames names, uint32_t layer);
 
 // The modules that hold the rows of layer `layer`'s PLE n-gram table, in the
-// table's order, as the checkpoint names them: mlx-vlm's split_ngram_parts
-// shards (ple.ple_embedding.ngram_embedding.shards.S, equal shares of the
-// rows: Qwen3.8-Flash-Next's MLX conversions), or a module a head
-// (ngram_embedding.H, each head's rows: mlx-community's and unsloth's
+// table's order, as the checkpoint names them: its split_ngram_parts shards,
+// equal shares of the rows, as mlx-vlm names them
+// (ple.ple_embedding.ngram_embedding.shards.S: Qwen3.8-Flash-Next's MLX
+// conversions) or as transformers does (ngram_embedding.shard_S: Qwen4's
+// releases and the Model Optimizer checkpoints made of them); or a module a
+// head (ngram_embedding.H, each head's rows: mlx-community's and unsloth's
 // Qwen4-35B-A3B conversions, perHead). The table is their rows back to back
 // either way, the heads' in head order. None where it holds neither.
 struct PleTableModules final {
@@ -166,9 +159,12 @@ planTargetImages(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimens
                  gguf::PlanOptions options, const std::function<std::vector<gguf::Section>(uint32_t)> &layer,
                  const std::vector<gguf::Section> &head, const SectionSources &sources);
 
-// Muse Glimmer's images (model/MuseGlimmer.hpp safetensorsTargetPlan), as
-// its GGUF's lay them out: the layers', the head's and the embedding's, every
-// norm F32 (see above). The checkpoint outlives them.
+// Muse Glimmer's images (model/MuseGlimmer.hpp safetensorsTargetPlan): the
+// sections its GGUF's hold (GgufImage.cpp MuseGlimmerGguf), from the tensors
+// mlx-vlm's muse_glimmer reads: every head's queries, then every gate row (a
+// gate of another format in planes of its own), its weightless q/k norms as
+// F32 vectors of its q scale and ones, and every norm F32, its centered ones
+// the 1 + w of their stored w. The checkpoint outlives them.
 [[nodiscard]] std::vector<gguf::Image> planMuseGlimmerImages(const SafetensorsCheckpoint &checkpoint,
                                                              const QwenTargetDimensions &geometry,
                                                              gguf::PlanOptions options = {});

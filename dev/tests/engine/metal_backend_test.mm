@@ -2787,7 +2787,9 @@ void failedCommandRunsNoLaterHostStep(const std::string &metallibPath) {
 // A host step's beside dispatches run while its work runs, plain or awake:
 // its work sees what they wrote before it returns, and the work after the
 // step sees what the work wrote. CommandGraph::host counts them and keeps the
-// buffers the work writes, and refuses beside work that adds an event step.
+// buffers the work writes, and refuses beside work that adds an event step;
+// CommandGraph::hostBeside's are those up to joinHost or the next event step,
+// and none where neither comes.
 void hostStepBesideDispatches(const std::string &metallibPath) {
     MetalBackend backend(metallibPath);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
@@ -2837,6 +2839,25 @@ void hostStepBesideDispatches(const std::string &metallibPath) {
             "CommandGraph::host did not count its beside dispatches or keep what its work writes");
     rejects([&] { graph.host([] {}, {}, HostStepGpu::Idle, {}, [&] { graph.host([] {}); }); },
             "beside work adds dispatches only", "beside work that added a host step was taken");
+    CommandGraph open;
+    const auto add = [&](const MetalBuffer &to) { open.add("test_add_u32", {to}, {1, 1, 1}, {1, 1, 1}); };
+    add(buffer);
+    open.hostBeside([] {}, HostStepGpu::Awake, {buffer});
+    add(besideBuffer);
+    add(besideBuffer);
+    open.joinHost();
+    add(buffer);
+    open.hostBeside([] {}, HostStepGpu::Idle, {buffer});
+    add(besideBuffer);
+    open.host([] {});
+    add(buffer);
+    open.hostBeside([] {}, HostStepGpu::Idle, {buffer});
+    add(buffer);
+    const std::span<const EventStep> steps = open.command().events;
+    require(steps.size() == 4 && steps[0].before == 1 && steps[0].beside == 2 &&
+                steps[0].gpu == HostStepGpu::Awake && steps[0].writes.size() == 1 && steps[1].before == 4 &&
+                steps[1].beside == 1 && steps[2].before == 5 && steps[2].beside == 0 && steps[3].beside == 0,
+            "CommandGraph::hostBeside did not end its beside dispatches at joinHost or the next event step");
     require(backend.healthy(), "beside dispatches marked the backend unhealthy");
     std::cout << "PASS a host step's beside dispatches run while its work runs\n";
 }

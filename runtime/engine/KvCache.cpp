@@ -1245,9 +1245,11 @@ void KvCache::adoptPage(uint64_t blockId, uint32_t page, std::span<const uint32_
 void KvCache::poison(uint64_t blockId) {
   Block &entry = block(blockId);
   entry.poisoned = true;
-  // It matches no lookup from now on. A request that holds it may still
-  // read the copy, and a spilled block's copy holds its only K/V: either
-  // copy leaves with the block.
+  // It matches no lookup from now on. Where requests may spill, one that
+  // holds it (held) may still read the copy, and a spilled block's copy
+  // holds its only K/V: either copy leaves with the block. Elsewhere the
+  // copy goes now, and a lane's read of it that has not started fails
+  // (Cache::pollTierTransfers).
   ++generation_;
   if (!entry.held && (entry.page == noPage || entry.form != kv::PageForm::Index))
     giveDiskCopy(entry, nullptr);

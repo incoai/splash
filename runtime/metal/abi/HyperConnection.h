@@ -22,7 +22,9 @@
 // a threadgroup of HYPER_CONNECTION_NORM_QUARTER_THREADS threads per row, for
 // an injecting mix of at most HYPER_CONNECTION_NORM_QUARTER_ROWS rows, and
 // hyper_connection_norm_loaded_w, a threadgroup of
-// HYPER_CONNECTION_ROW_THREADS per row, for the rest.
+// HYPER_CONNECTION_ROW_THREADS per row, for the rest; and the pair
+// hyper_connection_combine_norm_quarters_w and _loaded_w, which first add the
+// block output before the mix into the streams.
 #define HYPER_CONNECTION_NORM_WIDTHS(X) X(2048) X(2560)
 #ifndef __METAL_VERSION__
 // Whether the mix norm's kernels are compiled for `hidden` values per stream.

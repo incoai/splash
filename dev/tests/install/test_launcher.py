@@ -674,6 +674,7 @@ class LauncherTests(unittest.TestCase):
             "--draft-revision",
             "--mmproj",
             "--chat-template-file",
+            "--loop-adapter",
             "--reasoning-effort",
         }
         self.assertIn("--max-memory", flags)
@@ -1752,6 +1753,40 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(seen, {"installer": expected})
                 self.assertEqual(environment.get("PYTHONDONTWRITEBYTECODE"), expected)
                 self.assertNotIn("-B", argv)
+
+    def test_a_packaged_runtimes_programs_read_no_user_site_packages(self):
+        # The bundled Python reads them ahead of the runtime's pinned
+        # packages; the installer and the server do not inherit the -s the
+        # commands run the launcher with. A checkout's .venv reads none.
+        for packaged in (False, True):
+            with self.subTest(packaged=packaged):
+                os.environ.pop("PYTHONNOUSERSITE", None)
+                # Parsed as a checkout: a packaged parser reads its version
+                # from release.json.
+                args = launcher.parse_args(["serve", "--model", MODEL_ID])
+                seen = {}
+
+                def install(selection):
+                    seen["installer"] = os.environ.get("PYTHONNOUSERSITE")
+
+                with (
+                    mock.patch.object(launcher.paths, "PACKAGED", packaged),
+                    mock.patch.object(launcher.socket, "socket"),
+                    mock.patch.object(
+                        launcher, "_ensure_installed", side_effect=install
+                    ),
+                    mock.patch.object(
+                        launcher.model_artifacts,
+                        "selection_link",
+                        return_value=launcher.RUNTIME_DIR / "selected",
+                    ),
+                    mock.patch.object(launcher.os, "execve") as execute,
+                ):
+                    launcher.serve(args)
+                environment = execute.call_args.args[2]
+                expected = "1" if packaged else None
+                self.assertEqual(seen, {"installer": expected})
+                self.assertEqual(environment.get("PYTHONNOUSERSITE"), expected)
 
     def test_unsupported_mac_is_refused_before_any_download(self):
         reason = (

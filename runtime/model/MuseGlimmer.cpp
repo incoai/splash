@@ -2,6 +2,7 @@
 
 #include "model/GgufTarget.hpp"
 #include "model/QwenTargetLoader.hpp"
+#include "model/SparseRowStore.hpp"
 
 namespace splash::model {
 
@@ -50,6 +51,8 @@ const ops::BlockMoeWeights *qwenMoeBlock(const MuseGlimmerLayerWeights &) noexce
 ops::SwiGluProjections denseFfn(const MuseGlimmerLayerWeights &layer) noexcept {
   return {&layer.gateProjection, &layer.upProjection, &layer.downProjection};
 }
+
+SparseRowStoreOptions streamedTableRows(const MuseGlimmerLayout &) { return {}; }
 
 SafetensorsTargetPlan safetensorsTargetPlan(const MuseGlimmerLayout &layout) {
   return {.layerImages = layout.layers,

@@ -56,11 +56,6 @@ TargetWeights readTarget(metal::MetalBackend &backend, const Qwen3_6MoeLayout &l
   return loadQwen3_6MoeWeights(backend, layout, files);
 }
 
-TargetWeights readTarget(metal::MetalBackend &backend, const Qwen4ExpLayout &layout,
-                         const QwenTargetFiles &files) {
-  return loadQwen4ExpWeights(backend, layout, files);
-}
-
 TargetWeights readTarget(metal::MetalBackend &backend, const FlintLayout &layout, const QwenTargetFiles &files) {
   return loadFlintWeights(backend, layout, files);
 }
@@ -75,6 +70,19 @@ TargetWeights readTarget(metal::MetalBackend &backend, const MuseGlimmerLayout &
   return loadMuseGlimmerWeights(backend, layout, files);
 }
 
+// A family's target, and a looped Qwen4's with its adapter.
+template <class Layout>
+TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,
+                         const QwenTargetFiles &files) {
+  return readTarget(backend, layout, files);
+}
+TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
+                         const Qwen4ExpLayout &layout, const QwenTargetFiles &files) {
+  std::optional<Qwen4LoopFiles> adapter;
+  if (descriptor.loopAdapter) adapter.emplace(backend, images, *descriptor.loopAdapter, layout);
+  return loadQwen4ExpWeights(backend, layout, files, adapter ? &*adapter : nullptr);
+}
+
 } // namespace
 
 SparseRowStoreOptions streamedTableRows(const Qwen3_8Layout &) { return {}; }
@@ -82,8 +90,6 @@ SparseRowStoreOptions streamedTableRows(const Qwen3_8Layout &) { return {}; }
 SparseRowStoreOptions streamedTableRows(const Qwen3_6MoeLayout &) { return {}; }
 
 SparseRowStoreOptions streamedTableRows(const FlintLayout &) { return {}; }
-
-SparseRowStoreOptions streamedTableRows(const MuseGlimmerLayout &) { return {}; }
 
 StreamedParts StreamedParts::loaded(const LoadedModel &model, bool kv) noexcept {
   const SparseRowStore *table = model.streamedTable();
@@ -113,12 +119,12 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         case TargetSource::Safetensors: {
           SafetensorsTargetLoader loader(backend, images, directory, safetensorsTargetPlan(layout), table, experts,
                                          options.weights);
-          return readTarget(backend, layout, std::ref(loader));
+          return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
                                   experts, options.weights);
-          return readTarget(backend, layout, std::ref(loader));
+          return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         }
         throw std::invalid_argument("unknown target source");

@@ -1,6 +1,6 @@
 """Decode images and prepare them as patch-aligned uint8 RGB within the pixel
 budget, as the served family's vision tower takes them (ImageFormat): Qwen's
-and Muse Glimmer's resized into their grids, Inkling's padded to it.
+resized into its grid, Inkling's padded to it.
 
 The engine handles normalization and vision inference. Grid geometry and a
 content digest identify image prefixes; a byte-budgeted cache reuses images
@@ -10,8 +10,8 @@ resent in chat history.
 import base64
 import hashlib
 import io
-import itertools
 import math
+import re
 import struct
 import threading
 from collections.abc import Callable
@@ -29,10 +29,6 @@ INKLING_FACTOR = INKLING_PATCH * MERGE
 # composites a transparent image onto (transformers' Inkling2ImageProcessor).
 CHECKERBOARD = 8
 CHECKERBOARD_GREYS = (204, 153)
-# Muse Glimmer's tower (mlx-vlm's MuseGlimmerImageProcessor): 14-pixel
-# patches merged 2x2, at most 4096 merged tokens an image.
-GLIMMER_PATCH = 14
-GLIMMER_MAX_TOKENS = 4096
 # Qwen3-VL's shortest_edge floor; the serving cap below is far below the model's.
 MIN_PIXELS = 65_536
 # Serving default and largest cap: 16,384 patches, the protocol's per-image ceiling.
@@ -40,8 +36,16 @@ MAX_PIXELS = 4_194_304
 # An image's longer side over its shorter one, at most (Qwen2-VL's smart resize).
 MAX_ASPECT = 200
 # Bound codec work before full-resolution decode, independently of the model's
-# resized input budget. Ordinary screenshots and up to 32 MP photos fit here.
+# resized input budget, together with a JPEG's scans (MAX_JPEG_SCANS). Ordinary
+# screenshots and up to 32 MP photos fit here.
 MAX_SOURCE_PIXELS = 32 * 1024 * 1024
+# A JPEG decoder passes over every block of a scan's components for each of its
+# scans, however few bytes a scan holds: one that codes each block's band as
+# zeros in EOB runs takes about 50 bytes, so pixels alone let a file of a few
+# megabytes ask for minutes and one at the byte limit for hours. libjpeg's
+# default progressive scripts write 6 scans for grey, 10 for YCbCr, 14 for RGB
+# and 18 for CMYK.
+MAX_JPEG_SCANS = 100
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 
@@ -155,6 +159,47 @@ def smart_resize(height: int, width: int, max_pixels: int) -> tuple[int, int]:
     return h_bar, w_bar
 
 
+# A JPEG marker that a segment's length follows, or EOI: 0xFF and a code from
+# 0xC0 to 0xFE but RSTn and SOI. TEM, RSTn and SOI stand alone, and so does a
+# reserved code (0x02 to 0xBF): libjpeg refuses one between segments, and at a
+# restart in a scan passes over it to the next marker without reading a length.
+_JPEG_SEGMENT = re.compile(rb"\xff[\xc0-\xcf\xd9-\xfe]")
+
+
+def _jpeg_scans(payload: bytes) -> int:
+    """The scans a JPEG's decoder reads, as libjpeg finds them: its SOS
+    markers before its EOI, stepping over each segment by its length. An
+    0xFF in a scan's entropy-coded data is stuffed with a zero, so the next
+    marker ends it. Bytes inside a segment, such as an EXIF thumbnail's, and
+    data after the image, such as a gain map or a motion photo's video, are
+    not its scans."""
+    scans = 0
+    position = 2
+    while marker := _JPEG_SEGMENT.search(payload, position):
+        code = payload[marker.start() + 1]
+        if code == 0xD9:
+            break
+        if code == 0xDA:
+            scans += 1
+        length = payload[marker.end() : marker.end() + 2]
+        position = marker.end() + int.from_bytes(length, "big")
+    return scans
+
+
+def _open(payload: bytes):
+    """A payload's image, opened from its header and not yet decoded, once
+    the work its decode asks for is bounded: by its scans if it is a JPEG,
+    and by its pixels."""
+    from PIL import Image
+
+    if payload.startswith(b"\xff\xd8") and _jpeg_scans(payload) > MAX_JPEG_SCANS:
+        raise ImageError(UNPROCESSABLE)
+    decoded = Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS)
+    if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
+        raise ImageError("source image exceeds the pixel limit")
+    return decoded
+
+
 def _upright(decoded):
     """Turns a decoded image upright in place and reports whether its sides
     swapped. Cameras store the sensor's orientation and an EXIF tag that
@@ -182,19 +227,17 @@ def _digest(grid_height, grid_width, pixels, content=None):
 def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
     """Decode, convert to RGB, resize into Qwen's grid (smart_resize), and
     digest the pixels."""
-    return _prepare_resized(payload, max_pixels, smart_resize, "BICUBIC", PATCH)
+    return prepare_resized(payload, max_pixels, smart_resize, "BICUBIC", PATCH)
 
 
-def _prepare_resized(payload, max_pixels, resize, resample, patch):
+def prepare_resized(payload, max_pixels, resize, resample, patch):
     """Decode, convert to RGB, resize to resize's size within max_pixels with
     the PIL filter resample, and digest the pixels in a grid of patch-pixel
     patches, which the size fills."""
     from PIL import Image
 
     try:
-        with Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS) as decoded:
-            if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
-                raise ImageError("source image exceeds the pixel limit")
+        with _open(payload) as decoded:
             height, width = resize(decoded.height, decoded.width, max_pixels)
             if _upright(decoded):
                 height, width = width, height
@@ -216,59 +259,6 @@ def _prepare_resized(payload, max_pixels, resize, resample, patch):
     grid_height, grid_width = height // patch, width // patch
     digest_lo, digest_hi = _digest(grid_height, grid_width, pixels)
     return PreparedImage(grid_height, grid_width, pixels, digest_lo, digest_hi, patch)
-
-
-def glimmer_resize(height: int, width: int, max_pixels: int) -> tuple[int, int]:
-    """Muse Glimmer's smart_resize (mlx-vlm's processing_muse_glimmer): the
-    grid of 28-pixel merge units nearest the image's aspect ratio among the
-    floors and ceilings of its own size in them, scaled down first to fit the
-    token limit. That limit is GLIMMER_MAX_TOKENS within the patches the
-    serving cap allows (max_patches, which the engine counts whatever their
-    side): 4,096 tokens at the default cap."""
-    if height <= 0 or width <= 0:
-        raise ImageError("image dimensions must be positive")
-    if not MIN_PIXELS <= max_pixels <= MAX_PIXELS:
-        raise ImageError("invalid image pixel budget")
-    if max(height, width) / min(height, width) > MAX_ASPECT:
-        raise ImageError(f"absolute aspect ratio must be at most {MAX_ASPECT}")
-    unit = GLIMMER_PATCH * MERGE
-    max_tokens = min(GLIMMER_MAX_TOKENS, max_patches(max_pixels) // (MERGE * MERGE))
-    ideal_h, ideal_w = height / unit, width / unit
-    ratio = ideal_w / ideal_h
-    if ideal_h * ideal_w > max_tokens:
-        ideal_h = math.sqrt(max_tokens / ratio)
-        ideal_w = ideal_h * ratio
-    # The processor's own candidate set and min(), whose order breaks ties.
-    candidates = set(
-        itertools.product(
-            (math.floor(ideal_h), math.ceil(ideal_h)),
-            (math.floor(ideal_w), math.ceil(ideal_w)),
-        )
-    )
-    candidates = [
-        (h, w) for h, w in candidates if h >= 1 and w >= 1 and h * w <= max_tokens
-    ]
-    if not candidates:
-        # Only a side below one unit leaves none, as 100 x 10,000 pixels at
-        # the smallest cap do (0.8 x 80 units of its 64): that side takes one
-        # unit and the other the units left, where the processor's own
-        # fallback (1 x 80, 320 patches) would pass the engine's 256.
-        units = min(round(max(ideal_h, ideal_w)), max_tokens)
-        candidates = [(1, units) if ideal_h < ideal_w else (units, 1)]
-    units_h, units_w = min(
-        candidates, key=lambda grid: abs(grid[0] / grid[1] - height / width)
-    )
-    return units_h * unit, units_w * unit
-
-
-def prepare_glimmer(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
-    """Decode an image as Muse Glimmer's processor prepares it: upright, RGB
-    (a transparent one composited onto white), resized with Lanczos to the
-    grid of 14-pixel patches glimmer_resize gives, which it fills, and digest
-    the pixels."""
-    return _prepare_resized(
-        payload, max_pixels, glimmer_resize, "LANCZOS", GLIMMER_PATCH
-    )
 
 
 def inkling_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
@@ -349,9 +339,7 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
     from PIL import Image
 
     try:
-        with Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS) as decoded:
-            if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
-                raise ImageError("source image exceeds the pixel limit")
+        with _open(payload) as decoded:
             _upright(decoded)
             height, width = inkling_size(decoded.height, decoded.width, max_pixels)
             # A transparent image is resized first, its alpha premultiplied,
@@ -403,13 +391,14 @@ class ImageFormat:
 
 QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare)
 INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
-GLIMMER_IMAGES = ImageFormat("glimmer", GLIMMER_PATCH, prepare_glimmer)
 
 
 class PreparedImages(list):
     """Append-only request batch, charged against the in-flight image budget
-    until it is dropped: the request drops it once its frame is written, the
-    last copy of its pixels in the server.
+    until it is released or dropped. The request releases it once its frame
+    is written, the last copy of its pixels in the server, or once its
+    template fails to render: a reference cycle through the request's frames
+    can hold the batch long after.
 
     Charge each occurrence, even cache hits: concatenation and the frame
     repeat those pixels.
@@ -429,9 +418,13 @@ class PreparedImages(list):
             self._bytes += size
         super().append(image)
 
-    def __del__(self):
+    def release(self):
         with self._cache._lock:
             self._cache._request_bytes -= self._bytes
+            self._bytes = 0
+
+    def __del__(self):
+        self.release()
 
 
 class ImageCache:
