@@ -15,11 +15,24 @@ layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint16_t v[]; } inp
   layout(set = 0, binding = I, std430) readonly buffer W0##S { uint v[]; } w0##S; \
   layout(set = 0, binding = I + 1, std430) readonly buffer W1##S { uint v[]; } w1##S; \
   layout(set = 0, binding = I + 2, std430) readonly buffer M##S { uint v[]; } m##S;
+#if defined(EP_R) || defined(EP_G)
+// The epilogue dispatches bind one segment: input, its three planes, output,
+// aux, then the params (GgufPrefillParams), so the bindings are 0-6.
+SEG(a, 1)
+layout(set = 0, binding = 4, std430) writeonly buffer Out { uint16_t v[]; } outBuf;
+layout(set = 0, binding = 5, std430) readonly buffer Aux { uint16_t v[]; } auxBuf;
+layout(set = 0, binding = 6, scalar) uniform Params {
+  uint input_size;
+  uint rows;
+  uint out_stride;
+  uint out_offset;
+};
+#define SEGSEL(A_, B_, C_) (A_)
+#else
+// The plain dispatch binds up to three segments' planes, then output and the
+// params (GgufPrefillSegmentsParams).
 SEG(a, 1) SEG(b, 4) SEG(c, 7)
 layout(set = 0, binding = 10, std430) writeonly buffer Out { uint16_t v[]; } outBuf;
-#if defined(EP_R) || defined(EP_G)
-layout(set = 0, binding = 12, std430) readonly buffer Aux { uint16_t v[]; } auxBuf;
-#endif
 layout(set = 0, binding = 11, scalar) uniform Params {
   uint input_size;
   uint rows;
@@ -27,33 +40,29 @@ layout(set = 0, binding = 11, scalar) uniform Params {
   uint cols[3];
   uint offset[3];
 };
+#define SEGSEL(A_, B_, C_) (segSel == 0 ? (A_) : segSel == 1 ? (B_) : (C_))
+#endif
 
 int segSel;
 // The three plane buffers of the selected segment, as little-endian reads.
 uint w0rd8(uint64_t a) {
   const uint w = uint(a >> 2u), s = 8u * (uint(a) & 3u);
-  return ((segSel == 0 ? w0a.v[w] : segSel == 1 ? w0b.v[w] : w0c.v[w]) >> s) & 0xffu;
+  return (SEGSEL(w0a.v[w], w0b.v[w], w0c.v[w]) >> s) & 0xffu;
 }
 uint w0rd16(uint64_t a) { return w0rd8(a) | (w0rd8(a + 1u) << 8u); }
-uint w0rd32(uint64_t a) {
-  return segSel == 0 ? w0a.v[uint(a >> 2u)] : segSel == 1 ? w0b.v[uint(a >> 2u)] : w0c.v[uint(a >> 2u)];
-}
+uint w0rd32(uint64_t a) { return SEGSEL(w0a.v[uint(a >> 2u)], w0b.v[uint(a >> 2u)], w0c.v[uint(a >> 2u)]); }
 uint w1rd8(uint64_t a) {
   const uint w = uint(a >> 2u), s = 8u * (uint(a) & 3u);
-  return ((segSel == 0 ? w1a.v[w] : segSel == 1 ? w1b.v[w] : w1c.v[w]) >> s) & 0xffu;
+  return (SEGSEL(w1a.v[w], w1b.v[w], w1c.v[w]) >> s) & 0xffu;
 }
 uint w1rd16(uint64_t a) { return w1rd8(a) | (w1rd8(a + 1u) << 8u); }
-uint w1rd32(uint64_t a) {
-  return segSel == 0 ? w1a.v[uint(a >> 2u)] : segSel == 1 ? w1b.v[uint(a >> 2u)] : w1c.v[uint(a >> 2u)];
-}
+uint w1rd32(uint64_t a) { return SEGSEL(w1a.v[uint(a >> 2u)], w1b.v[uint(a >> 2u)], w1c.v[uint(a >> 2u)]); }
 uint mrd8(uint64_t a) {
   const uint w = uint(a >> 2u), s = 8u * (uint(a) & 3u);
-  return ((segSel == 0 ? ma.v[w] : segSel == 1 ? mb.v[w] : mc.v[w]) >> s) & 0xffu;
+  return (SEGSEL(ma.v[w], mb.v[w], mc.v[w]) >> s) & 0xffu;
 }
 uint mrd16(uint64_t a) { return mrd8(a) | (mrd8(a + 1u) << 8u); }
-uint mrd32(uint64_t a) {
-  return segSel == 0 ? ma.v[uint(a >> 2u)] : segSel == 1 ? mb.v[uint(a >> 2u)] : mc.v[uint(a >> 2u)];
-}
+uint mrd32(uint64_t a) { return SEGSEL(ma.v[uint(a >> 2u)], mb.v[uint(a >> 2u)], mc.v[uint(a >> 2u)]); }
 #include "gguf_planes.glsl"
 
 #ifndef AF_BITS
@@ -71,6 +80,14 @@ void main() {
   const uint K = input_size;
   const uint first = gl_WorkGroupID.x * 128u;
   const uint tile = gl_WorkGroupID.y;
+#if defined(EP_R) || defined(EP_G)
+  segSel = 0;
+  const uint column = tile * 64u + tid % 64u;
+  const uint slice = tid / 64u;
+  const uint live = rows > first ? rows - first : 0u;
+  if (slice * 32u >= live) return;
+  const uint out_col = out_offset + column;
+#else
   const uint t0 = cols[0] / 64u, t1 = t0 + cols[1] / 64u;
   segSel = tile < t0 ? 0 : tile < t1 ? 1 : 2;
   const uint local = tile - (segSel == 0 ? 0u : segSel == 1 ? t0 : t1);
@@ -80,6 +97,7 @@ void main() {
   const uint n = cols[segSel];
   if (slice * 32u >= live || column >= n) return;
   const uint out_col = offset[segSel] + column;
+#endif
   float acc[32];
   for (uint i = 0u; i < 32u; ++i) acc[i] = 0.0f;
   for (uint k = 0u; k < K; ++k) {
