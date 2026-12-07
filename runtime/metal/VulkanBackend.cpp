@@ -870,7 +870,7 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
       const uint32_t *ret = static_cast<const uint32_t *>(dispatch.buffers[3].buffer.contents());
       const uint32_t *lr = static_cast<const uint32_t *>(dispatch.buffers[6].buffer.contents());
       const uint32_t ntok =
-          toks ? std::min<uint64_t>(64, dispatch.buffers[2].buffer.sizeBytes() / 4) : 0;
+          toks ? std::min<uint64_t>(160, dispatch.buffers[2].buffer.sizeBytes() / 4) : 0;
       const uint32_t nret =
           ret ? std::min<uint64_t>(8, dispatch.buffers[3].buffer.sizeBytes() / 4) : 0;
       const uint32_t nlr =
