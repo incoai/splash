@@ -321,6 +321,7 @@ uint32_t VulkanImpl::memoryType(uint32_t bits, VkMemoryPropertyFlags want,
 
 std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStorage storage,
                                                            bool addressed) {
+  const auto started = AwakeClock::now();
   auto allocation = std::make_shared<vk::Allocation>();
   VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   bufferInfo.size = bytes;
@@ -394,13 +395,31 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
   }
   allocatedBytes += allocation->bytes;
   peakAllocatedBytes = std::max(peakAllocatedBytes, allocatedBytes);
+  // In SPLASH_VULKAN_STEP mode a big allocation is on record with its time:
+  // the serve's first MoE block of a narrow step stalled 493 ms before its
+  // GPU timeout, the time a multi-GiB mapping takes.
+  static const bool logMemory = std::getenv("SPLASH_VULKAN_STEP") != nullptr;
+  if (logMemory && allocation->bytes >= (64u << 20)) {
+    std::ostringstream line;
+    line << "splash-vulkan: allocated " << (allocation->bytes >> 20) << " MiB" << (addressed ? " addressed" : "")
+         << " in " << millisecondsSince(started) << " ms, " << (allocatedBytes >> 20) << " MiB live";
+    writeStderrLine(line.str());
+  }
   return allocation;
 }
 
 void VulkanImpl::free(const vk::Allocation &allocation) {
+  const auto started = AwakeClock::now();
   if (allocation.buffer) vkDestroyBuffer(device, allocation.buffer, nullptr);
   if (allocation.memory) vkFreeMemory(device, allocation.memory, nullptr);
   allocatedBytes -= allocation.bytes;
+  static const bool logMemory = std::getenv("SPLASH_VULKAN_STEP") != nullptr;
+  if (logMemory && allocation.bytes >= (64u << 20)) {
+    std::ostringstream line;
+    line << "splash-vulkan: freed " << (allocation.bytes >> 20) << " MiB in " << millisecondsSince(started) << " ms, "
+         << (allocatedBytes >> 20) << " MiB live";
+    writeStderrLine(line.str());
+  }
 }
 
 void *VulkanImpl::map(const vk::Allocation &allocation) {
