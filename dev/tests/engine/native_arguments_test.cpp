@@ -128,6 +128,7 @@ void testServerCommandLines(const char *path) {
          read.cacheRoot = "/srv/cache";
        }},
       {"bf16", [](NativeArguments &read) { read.kvFormat = kv::Format::BFloat16; }},
+      {"nvfp4", [](NativeArguments &read) { read.kvFormat = kv::Format::Nvfp4; }},
       {"disk_bf16",
        [](NativeArguments &read) {
          read.maxCacheDisk = {.bytes = 5 * kGiB};

@@ -150,8 +150,9 @@ def option_report(engine_facts):
     report holds the flags of the options that need a fact it lacks
     (ServeOption.needs, LAUNCHER_NEEDS), which act on none of its models,
     the context its models serve: their native window, and the most past
-    it, with YaRN; its models' default --activations; and the sampling a
-    request of them gets where it names none."""
+    it, with YaRN; its models' default --activations; the --kv-format
+    values they take; and the sampling a request of them gets where it names
+    none."""
     needs = {
         option.flag: option.needs
         for option in serve_options.SERVE_OPTIONS
@@ -175,6 +176,7 @@ def option_report(engine_facts):
             "context_tokens": engine["context_tokens"],
             "max_context_tokens": engine["max_context_tokens"],
             "activations": engine["activations"],
+            "kv_formats": engine["kv_formats"],
             "sampling": {
                 "temperature": family.sampling.temperature,
                 "top_p": family.sampling.top_p,

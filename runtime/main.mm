@@ -478,7 +478,11 @@ int printFamilies(int argc) {
             .field("dense_ffn", facts.denseFfn)
             .field("context_tokens", facts.contextTokens)
             .field("max_context_tokens", facts.maximumContextTokens)
-            .field("activations", facts.activations);
+            .field("activations", facts.activations)
+            .array("kv_formats", [&] {
+              for (const kv::FormatFacts &format : kv::kFormatFacts)
+                if (facts.kvFormats & kv::formatBit(format.format)) w.value(format.name);
+            });
       });
   });
   std::printf("%s\n", w.str().c_str());
