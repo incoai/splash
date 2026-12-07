@@ -5939,6 +5939,53 @@ void testAUnitLeavesWhenNoLaneOrPointHoldsIt() {
   cache.checkInvariants();
 }
 
+// Two lanes that write the same blocks at once, as two requests of one prompt
+// do, share them, the later writer's base pages taking the blocks over. The
+// first lane then holds those blocks' units for its tail only through the
+// pins of its states, so retiring its checkpoint, as publishing the next
+// state does first (Engine::publishStateBoundary), leaves that state's tail
+// without them. Held through the publication (Cache::TailHold), the tail
+// keeps them and the state is published; a hold that ends unpublished gives
+// them up.
+void testATailHeldThroughItsPublicationKeepsTheUnitsOfBlocksAnotherWriterTookOver() {
+  for (const int run : {0, 1, 2}) {
+    const bool held = run > 0, published = run == 1;
+    Windowed windowed;
+    engine::Cache &cache = windowed.cache;
+    const std::vector<uint32_t> prompt = Windowed::prompt(9000, 10);
+    cache.beginRequest(1);
+    windowed.step(1, prompt, 4);
+    const StateCheckpoint point = cache.checkpointState(windowed.publish(1, 4, true));
+    cache.beginRequest(2);
+    windowed.step(2, prompt, 4);
+    windowed.step(1, prompt, 5);
+    const uint64_t five = cache.blockAt(1, 5 * KvCache::pageTokens);
+    require(cache.snapshot().window->upgrades == 4 && cache.stateTailPresent(five, 1),
+            "fixture: the second writer did not take the blocks over, or the first lane's tail was absent");
+    {
+      std::optional<engine::Cache::TailHold> hold;
+      if (held)
+        require(static_cast<bool>(hold.emplace(cache, five, 1)), "a present tail was not held");
+      require(cache.retireCheckpointState(point) && cache.stateTailPresent(five, 1) == held,
+              held ? "the retired checkpoint took units of a held tail"
+                   : "the retired checkpoint's pins were not what held the first lane's tail");
+      cache.checkInvariants();
+      if (published)
+        cache.publishCompositeState(five, std::make_shared<TestState>(100), true, 1);
+    }
+    const auto window = *cache.snapshot().window;
+    require(published ? cache.stateTailPresent(five) && cache.snapshot().stateCache.entries == 1
+                      : window.windowUnits == 0 && cache.snapshot().stateCache.entries == 0,
+            published ? "the state published through a hold did not keep its tail"
+                      : "a hold that ended unpublished kept units");
+    require(window.refusedStates == (held ? 0u : 1u), "a held tail's state was refused");
+    cache.checkInvariants();
+    cache.endRequest(2);
+    cache.endRequest(1);
+    cache.checkInvariants();
+  }
+}
+
 // A state is published only where each block of its tail holds its unit or takes it, in the same step, from a lane
 // that holds the block's base page with the unit's pages in its tables. A tail the lane's window passed is refused,
 // counted, and attaches nothing; a publication to the SSD that starts no write attaches nothing either. Two lanes
@@ -10108,6 +10155,7 @@ int main() {
     testStateTailsCountOnTheirBlocks();
     testAUnitLeavesWhenNoLaneOrPointHoldsIt();
     testStatesNeedTheUnitsOfTheirTail();
+    testATailHeldThroughItsPublicationKeepsTheUnitsOfBlocksAnotherWriterTookOver();
     testHistoryThatSharesAUnitLeavesTogether();
     testFullShortfallsTakeTheTailsBeforeAnyLeafGoes();
     testFullShortfallsTakeTheHistoryTheSsdKeeps();

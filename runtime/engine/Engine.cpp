@@ -1508,8 +1508,10 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   const uint64_t block = cache_.blockAt(active.request.id, objective.tokens);
   // A windowed layout's state restores only through its tail's window
   // units, which the lane that computed them, or holds them in its window,
-  // gives the blocks that hold none.
-  if (!cache_.stateTailPresent(block, active.request.id)) {
+  // gives the blocks that hold none. The tail is held until the state holds
+  // it, through the checkpoint that retires below and the room made for it.
+  const Cache::TailHold tail(cache_, block, active.request.id);
+  if (!tail) {
     ++failures;
     return false;
   }
