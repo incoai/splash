@@ -804,6 +804,26 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
          << " ms" << (finished ? "" : " TIMED OUT");
     writeStderrLine(line.str());
     if (!finished) throw MetalBackendError("dispatch " + dispatch.pipelineName + " timed out (SPLASH_VULKAN_STEP)");
+    // SPLASH_VULKAN_WATCH_FINITE: after a stepped dispatch's fence, scan its
+    // bound buffers under 8 MiB for bf16/fp32 non-finite patterns (exponent
+    // all-ones in either 16-bit half) and name the buffer indices. The host
+    // barrier before the submit makes the device writes visible here.
+    if (std::getenv("SPLASH_VULKAN_WATCH_FINITE"))
+      for (const BufferBinding &b : dispatch.buffers) {
+        if (b.buffer.sizeBytes() > (8u << 20)) continue;
+        const auto *words = static_cast<const uint16_t *>(b.buffer.contents());
+        if (!words) continue;
+        const uint64_t n = b.buffer.sizeBytes() / 2;
+        uint64_t bad = 0;
+        for (uint64_t i = 0; i < n; ++i)
+          if ((words[i] & 0x7F80) == 0x7F80) ++bad;
+        if (bad) {
+          std::ostringstream row;
+          row << "splash-vulkan: finite-watch " << dispatch.pipelineName << " buffer" << b.index
+              << " nonfinite " << bad << " of " << n;
+          writeStderrLine(row.str());
+        }
+      }
     vkDestroyFence(device, fence, nullptr);
     vkFreeCommandBuffers(device, commandPool, 1, &commandBuffer);
     vkCheck(vkAllocateCommandBuffers(device, &bufferInfo, &commandBuffer), "vkAllocateCommandBuffers failed");
