@@ -38,9 +38,15 @@ uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
 #define D 128u
 #define ROWS 8u
 #define WINDOW 2048u
+#ifndef QHEADS
 #define QHEADS 16u
+#endif
+#ifndef KVHEADS
 #define KVHEADS 2u
+#endif
+#ifndef GROUPS
 #define GROUPS 4u
+#endif
 #define GROUPSPERKV (GROUPS / KVHEADS)
 #define PARTIALF (M * D + 2u * M)
 #define NEG_INF (-1.0 / 0.0)

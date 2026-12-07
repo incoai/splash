@@ -617,11 +617,23 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	draft_select_top16_sharded draft_select_edges \
 	attention_sparse_reduce_kv2_g8_vt_table16 \
 	draft_attention_bf16_reduce_q16kv2 draft_attention_qkv_q16kv2 draft_attention_bf16_split_q16kv2_causal \
+	draft_attention_bf16_reduce draft_attention_qkv draft_attention_bf16_split_causal \
+	prefill_draft_context_kv draft_context_kv_commit \
 	attention_q8_sparse_kv2_g8_vt draft_select_tree
 attention_q8_sparse_kv2_g8_vt_SRC := sparse_split_q8_g8
 draft_attention_qkv_q16kv2_SRC := draft_attention_qkv
 draft_attention_bf16_split_q16kv2_causal_SRC := draft_attention_split
 draft_attention_bf16_reduce_q16kv2_SRC := draft_attention_bf16_reduce
+draft_attention_bf16_reduce_SRC := draft_attention_bf16_reduce
+draft_attention_bf16_reduce_DEFS := -DQHEADS=32u -DGROUPS=8u
+draft_attention_qkv_SRC := draft_attention_qkv
+draft_attention_qkv_DEFS := -DQHEADS=32u -DKVHEADS=8u
+draft_attention_bf16_split_causal_SRC := draft_attention_split
+draft_attention_bf16_split_causal_DEFS := -DQHEADS=32u -DKVHEADS=8u -DGROUPS=8u
+prefill_draft_context_kv_SRC := prefill_draft_context_kv_kv2
+prefill_draft_context_kv_DEFS := -DKVHEADS=8u
+draft_context_kv_commit_SRC := draft_context_kv_commit
+draft_context_kv_commit_DEFS := -DKVH=8u
 attention_sparse_reduce_kv2_g8_vt_table16_SRC := sparse_reduce_g8
 attention_sparse_reduce_kv2_g8_vt_table16_DEFS := -DTABLE16
 gguf_decode_af8g64_m48_a_SRC := gguf_decode_staged

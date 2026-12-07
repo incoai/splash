@@ -17,7 +17,10 @@ layout(set = 0, binding = 6, std140) uniform Params {
   uint start_position;
 } params;
 
-const uint KVHeads = 2u, HeadDim = 128u, Window = 2048u;
+#ifndef KVHEADS
+#define KVHEADS 2u
+#endif
+const uint KVHeads = KVHEADS, HeadDim = 128u, Window = 2048u;
 const uint RowWidth = 2u * KVHeads * HeadDim; // 512
 const uint KWidth = KVHeads * HeadDim;        // 256
 

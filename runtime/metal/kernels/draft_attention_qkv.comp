@@ -20,8 +20,12 @@ layout(set = 0, binding = 7, std430) buffer QVals { uint16_t e[]; } query_values
 
 #define ROWS 8u
 #define HEADDIM 128u
+#ifndef QHEADS
 #define QHEADS 16u
+#endif
+#ifndef KVHEADS
 #define KVHEADS 2u
+#endif
 #define QWIDTH (QHEADS * HEADDIM)
 #define KWIDTH (KVHEADS * HEADDIM)
 #define PACKEDW (QWIDTH + 2u * KWIDTH)

@@ -18,8 +18,12 @@ uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
 #define M 32u
 #define D 128u
 #define ROWS 8u
+#ifndef QHEADS
 #define QHEADS 16u
+#endif
+#ifndef GROUPS
 #define GROUPS 4u
+#endif
 #define STRIDE (M * D + 2u * M)
 
 uint16_t bf16w(float f) {
