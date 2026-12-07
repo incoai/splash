@@ -81,6 +81,17 @@ struct SiteLayout final {
   std::optional<TensorSlice> outTensor;
   std::optional<TensorSlice> scaleTensor;
   bool scalePerRank = false;
+
+  bool castPresent = false;
+  uint32_t castRank = 0;
+  std::optional<TensorSlice> gateTensor;
+  std::optional<TensorSlice> addTensor;
+  std::optional<TensorSlice> tauTensor;
+  std::optional<TensorSlice> capTensor;
+  std::optional<TensorSlice> alphaTensor;
+  bool tauPerRank = false;
+  bool capPerRank = false;
+  bool alphaPerRank = false;
 };
 
 enum class SteerFormat {
@@ -90,6 +101,7 @@ enum class SteerFormat {
 
 struct ParsedSteerFile final {
   SteerFormat format = SteerFormat::Safetensors;
+  bool isV2 = false;
   uint64_t dataOffset = 0;
   bool metaPreserveNorm = false;
   SiteLayout attn;
@@ -154,8 +166,10 @@ ParsedSteerFile inspectSafetensors(const WeightSource &source, uint32_t layers, 
       throw std::runtime_error(std::string("steer metadata missing string key: ") + key.UTF8String);
     return static_cast<NSString *>(val).UTF8String;
   };
-  if (requireMetaStr(@"format") != "steer_v1")
-    throw std::runtime_error("steer metadata format must be steer_v1: " + source.path().string());
+  const std::string formatStr = requireMetaStr(@"format");
+  if (formatStr != "steer_v1" && formatStr != "steer_v2")
+    throw std::runtime_error("steer metadata format must be steer_v1 or steer_v2: " + source.path().string());
+  const bool isV2 = formatStr == "steer_v2";
   if (requireMetaStr(@"site") != "subblock")
     throw std::runtime_error("steer metadata site must be subblock: " + source.path().string());
   const uint32_t fileHidden = parsePositiveUint(meta[@"hidden_size"], "hidden_size");
@@ -168,6 +182,7 @@ ParsedSteerFile inspectSafetensors(const WeightSource &source, uint32_t layers, 
   const std::string preserveStr = requireMetaStr(@"preserve_norm");
   ParsedSteerFile parsed;
   parsed.format = SteerFormat::Safetensors;
+  parsed.isV2 = isV2;
   parsed.dataOffset = 8 + headerBytes;
   parsed.metaPreserveNorm = parseBoolFlag(preserveStr, "metadata preserve_norm");
 
@@ -212,44 +227,94 @@ ParsedSteerFile inspectSafetensors(const WeightSource &source, uint32_t layers, 
     if (key == "__metadata__" || key == "attn_in" || key == "attn_out" || key == "attn_scale" ||
         key == "ffn_in" || key == "ffn_out" || key == "ffn_scale")
       continue;
+    if (isV2 &&
+        (key == "attn_gate" || key == "attn_add" || key == "attn_tau" || key == "attn_cap" ||
+         key == "attn_alpha" || key == "ffn_gate" || key == "ffn_add" || key == "ffn_tau" ||
+         key == "ffn_cap" || key == "ffn_alpha"))
+      continue;
     throw std::runtime_error("unsupported tensor in steer safetensors: " + key);
   }
 
-  auto buildSite = [&](NSString *inKey, NSString *outKey, NSString *scaleKey, const char *siteName) -> SiteLayout {
+  auto buildSite = [&](const std::string &prefix) -> SiteLayout {
+    const auto keyNs = [&](const char *suffix) -> NSString * {
+      return [NSString stringWithUTF8String:(prefix + suffix).c_str()];
+    };
     SiteLayout site;
-    site.inTensor = readSlice(inKey);
-    site.outTensor = readSlice(outKey);
-    site.scaleTensor = readSlice(scaleKey);
+    site.inTensor = readSlice(keyNs("_in"));
+    site.outTensor = readSlice(keyNs("_out"));
+    site.scaleTensor = readSlice(keyNs("_scale"));
     if (!site.inTensor) {
       if (site.outTensor || site.scaleTensor)
-        throw std::runtime_error(std::string("steer ") + siteName + " out/scale present without in tensor");
-      return site;
+        throw std::runtime_error("steer " + prefix + " out/scale present without in tensor");
+    } else {
+      if (site.inTensor->shape.size() != 3 || site.inTensor->shape[0] != layers ||
+          site.inTensor->shape[2] != hiddenSize || site.inTensor->shape[1] == 0 ||
+          site.inTensor->shape[1] > SPLASH_MAXIMUM_STEER_RANK)
+        throw std::runtime_error("steer " + prefix + "_in must have shape [num_layers, K, hidden_size]");
+      site.present = true;
+      site.rank = static_cast<uint32_t>(site.inTensor->shape[1]);
+      if (site.outTensor && site.outTensor->shape != site.inTensor->shape)
+        throw std::runtime_error("steer " + prefix + "_out shape must match " + prefix + "_in");
+      if (site.scaleTensor) {
+        const auto &sShape = site.scaleTensor->shape;
+        if (sShape == std::vector<uint64_t>{layers}) {
+          site.scalePerRank = false;
+        } else if (sShape == std::vector<uint64_t>{layers, site.rank}) {
+          site.scalePerRank = true;
+        } else {
+          throw std::runtime_error("steer " + prefix + "_scale must have shape [num_layers] or [num_layers, K]");
+        }
+      }
     }
-    if (site.inTensor->shape.size() != 3 || site.inTensor->shape[0] != layers ||
-        site.inTensor->shape[2] != hiddenSize || site.inTensor->shape[1] == 0 ||
-        site.inTensor->shape[1] > SPLASH_MAXIMUM_STEER_RANK)
-      throw std::runtime_error(std::string("steer ") + siteName + "_in must have shape [num_layers, K, hidden_size]");
-    site.present = true;
-    site.rank = static_cast<uint32_t>(site.inTensor->shape[1]);
-    if (site.outTensor && site.outTensor->shape != site.inTensor->shape)
-      throw std::runtime_error(std::string("steer ") + siteName + "_out shape must match " + siteName + "_in");
-    if (site.scaleTensor) {
-      const auto &sShape = site.scaleTensor->shape;
-      if (sShape == std::vector<uint64_t>{layers}) {
-        site.scalePerRank = false;
-      } else if (sShape == std::vector<uint64_t>{layers, site.rank}) {
-        site.scalePerRank = true;
-      } else {
-        throw std::runtime_error(std::string("steer ") + siteName + "_scale must have shape [num_layers] or [num_layers, K]");
+
+    if (isV2) {
+      site.gateTensor = readSlice(keyNs("_gate"));
+      site.addTensor = readSlice(keyNs("_add"));
+      site.tauTensor = readSlice(keyNs("_tau"));
+      site.capTensor = readSlice(keyNs("_cap"));
+      site.alphaTensor = readSlice(keyNs("_alpha"));
+      if (site.gateTensor || site.addTensor || site.tauTensor || site.capTensor || site.alphaTensor) {
+        if (!site.gateTensor && !site.addTensor && !site.tauTensor)
+          throw std::runtime_error("steer " + prefix + " _cap/_alpha present without _gate");
+        if (!site.gateTensor || !site.addTensor || !site.tauTensor)
+          throw std::runtime_error("steer " + prefix + " _gate, _add, and _tau must all be present");
+        auto parseCastRank = [&](const TensorSlice &slice, const char *suffix) -> uint32_t {
+          if (slice.shape.size() == 3 && slice.shape[0] == layers && slice.shape[2] == hiddenSize &&
+              slice.shape[1] > 0 && slice.shape[1] <= SPLASH_MAXIMUM_STEER_RANK)
+            return static_cast<uint32_t>(slice.shape[1]);
+          if (slice.shape.size() == 2 && slice.shape[0] == layers && slice.shape[1] == hiddenSize)
+            return 1u;
+          throw std::runtime_error("steer " + prefix + suffix +
+                                   " must have shape [num_layers, M, hidden_size] or [num_layers, hidden_size]");
+        };
+        site.castPresent = true;
+        site.castRank = parseCastRank(*site.gateTensor, "_gate");
+        static_cast<void>(parseCastRank(*site.addTensor, "_add"));
+        if (site.addTensor->shape != site.gateTensor->shape)
+          throw std::runtime_error("steer " + prefix + "_add shape must match " + prefix + "_gate");
+        auto checkCastScalar = [&](const std::optional<TensorSlice> &slice, const char *suffix, bool &perRank) {
+          if (!slice) return;
+          if (slice->shape == std::vector<uint64_t>{layers}) {
+            perRank = false;
+          } else if (slice->shape == std::vector<uint64_t>{layers, site.castRank}) {
+            perRank = true;
+          } else {
+            throw std::runtime_error("steer " + prefix + suffix +
+                                     " must have shape [num_layers] or [num_layers, M]");
+          }
+        };
+        checkCastScalar(site.tauTensor, "_tau", site.tauPerRank);
+        checkCastScalar(site.capTensor, "_cap", site.capPerRank);
+        checkCastScalar(site.alphaTensor, "_alpha", site.alphaPerRank);
       }
     }
     return site;
   };
 
-  parsed.attn = buildSite(@"attn_in", @"attn_out", @"attn_scale", "attn");
-  parsed.ffn = buildSite(@"ffn_in", @"ffn_out", @"ffn_scale", "ffn");
-  if (!parsed.attn.present && !parsed.ffn.present)
-    throw std::runtime_error("steer safetensors contains neither attn_in nor ffn_in");
+  parsed.attn = buildSite("attn");
+  parsed.ffn = buildSite("ffn");
+  if (!parsed.attn.present && !parsed.ffn.present && !parsed.attn.castPresent && !parsed.ffn.castPresent)
+    throw std::runtime_error("steer safetensors contains no steering or CAST tensors");
   return parsed;
 }
 
@@ -271,6 +336,9 @@ ParsedSteerFile inspectSteerFile(const WeightSource &source, uint32_t layers, ui
 struct EffectiveScales final {
   float attnScale = 0.0f;
   float ffnScale = 0.0f;
+  float attnCastScale = 0.0f;
+  float ffnCastScale = 0.0f;
+  float tauShift = 0.0f;
   bool preserveNorm = false;
 };
 
@@ -283,9 +351,15 @@ EffectiveScales effectiveScales(const SteerSpec &spec, const ParsedSteerFile &fi
         .preserveNorm = spec.preserveNorm.value_or(false),
     };
   }
+  const float attnBase = baseScale * spec.attn.value_or(1.0f);
+  const float ffnBase = baseScale * spec.ffn.value_or(1.0f);
+  const float alphaMult = spec.alpha.value_or(1.0f);
   return {
-      .attnScale = file.attn.present ? (baseScale * spec.attn.value_or(1.0f)) : 0.0f,
-      .ffnScale = file.ffn.present ? (baseScale * spec.ffn.value_or(1.0f)) : 0.0f,
+      .attnScale = file.attn.present ? attnBase : 0.0f,
+      .ffnScale = file.ffn.present ? ffnBase : 0.0f,
+      .attnCastScale = file.attn.castPresent ? (attnBase * alphaMult) : 0.0f,
+      .ffnCastScale = file.ffn.castPresent ? (ffnBase * alphaMult) : 0.0f,
+      .tauShift = spec.tauShift.value_or(0.0f),
       .preserveNorm = spec.preserveNorm.value_or(file.metaPreserveNorm),
   };
 }
@@ -320,10 +394,20 @@ public:
     const auto &entries = attn ? attnEntries_ : ffnEntries_;
     for (const Entry &entry : entries) {
       if (!entry.layerActive[layerIndex]) continue;
-      ops::Steer::addProject(graph, branch, rows, hiddenSize_,
-                             {entry.qRows, entry.pRows, entry.scales, entry.rank,
-                              layerIndex * entry.rank * hiddenSize_,
-                              layerIndex * entry.rank, entry.siteScale, entry.preserveNorm});
+      if (entry.castRank == 0u || entry.castScale == 0.0f) {
+        ops::Steer::addProject(graph, branch, rows, hiddenSize_,
+                               {entry.qRows, entry.pRows, entry.scales, entry.rank,
+                                layerIndex * entry.rank * hiddenSize_,
+                                layerIndex * entry.rank, entry.siteScale, entry.preserveNorm});
+      } else {
+        ops::Steer::addCast(graph, branch, rows, hiddenSize_,
+                            {entry.gateRows, entry.addRows, entry.taus, entry.caps, entry.alphas,
+                             entry.castRank, layerIndex * entry.castRank * hiddenSize_,
+                             layerIndex * entry.castRank, entry.castScale, entry.tauShift,
+                             entry.qRows, entry.pRows, entry.scales, entry.rank,
+                             layerIndex * entry.rank * hiddenSize_,
+                             layerIndex * entry.rank, entry.siteScale, entry.preserveNorm});
+      }
     }
   }
 
@@ -333,6 +417,14 @@ public:
     metal::MetalBuffer scales;
     uint32_t rank = 0;
     float siteScale = 0.0f;
+    metal::MetalBuffer gateRows;
+    metal::MetalBuffer addRows;
+    metal::MetalBuffer taus;
+    metal::MetalBuffer caps;
+    metal::MetalBuffer alphas;
+    uint32_t castRank = 0;
+    float castScale = 0.0f;
+    float tauShift = 0.0f;
     bool preserveNorm = false;
     std::vector<uint8_t> layerActive;
   };
@@ -347,7 +439,7 @@ public:
 
 SteerSpec parseSteerSpec(std::string_view spec) {
   if (spec.empty())
-    throw std::invalid_argument("--steer requires FILE[:scale=S,attn=A,ffn=F,norm=0|1]");
+    throw std::invalid_argument("--steer requires FILE[:scale=S,attn=A,ffn=F,norm=0|1,alpha=A,tau_shift=T]");
   const size_t lastSlash = spec.rfind('/');
   const size_t searchFrom = lastSlash == std::string_view::npos ? 0 : lastSlash + 1;
   const size_t colon = spec.find(':', searchFrom);
@@ -360,7 +452,7 @@ SteerSpec parseSteerSpec(std::string_view spec) {
   const std::string_view pathPart = spec.substr(0, colon);
   const std::string_view modsPart = spec.substr(colon + 1);
   if (pathPart.empty() || modsPart.empty())
-    throw std::invalid_argument("--steer requires FILE[:scale=S,attn=A,ffn=F,norm=0|1]");
+    throw std::invalid_argument("--steer requires FILE[:scale=S,attn=A,ffn=F,norm=0|1,alpha=A,tau_shift=T]");
   parsed.path = std::filesystem::path(pathPart);
 
   std::unordered_set<std::string> seen;
@@ -384,6 +476,10 @@ SteerSpec parseSteerSpec(std::string_view spec) {
       parsed.ffn = parseStrictFloat(val, "ffn");
     } else if (key == "norm") {
       parsed.preserveNorm = parseBoolFlag(val, "norm");
+    } else if (key == "alpha") {
+      parsed.alpha = parseStrictFloat(val, "alpha");
+    } else if (key == "tau_shift") {
+      parsed.tauShift = parseStrictFloat(val, "tau_shift");
     } else {
       throw std::invalid_argument("--steer unknown modifier: " + key);
     }
@@ -424,15 +520,21 @@ uint64_t steerImageBytes(std::span<const SteerSpec> specs, uint32_t layers, uint
       }
       continue;
     }
-    auto siteBytes = [&](const SiteLayout &site, float scale) -> uint64_t {
-      if (!site.present || scale == 0.0f) return 0;
-      uint64_t total = uint64_t{layers} * site.rank * hiddenSize * sizeof(float);
-      if (site.outTensor) total *= 2;
-      total += uint64_t{layers} * site.rank * sizeof(float);
+    auto siteBytes = [&](const SiteLayout &site, float scale, float castScale) -> uint64_t {
+      uint64_t total = 0;
+      if (site.present && scale != 0.0f) {
+        total += uint64_t{layers} * site.rank * hiddenSize * sizeof(float);
+        if (site.outTensor) total += uint64_t{layers} * site.rank * hiddenSize * sizeof(float);
+        total += uint64_t{layers} * site.rank * sizeof(float);
+      }
+      if (site.castPresent && castScale != 0.0f) {
+        total += uint64_t{layers} * site.castRank * hiddenSize * sizeof(float) * 2;
+        total += uint64_t{layers} * site.castRank * sizeof(float) * 3;
+      }
       return total;
     };
-    bytes += siteBytes(file.attn, eff.attnScale);
-    bytes += siteBytes(file.ffn, eff.ffnScale);
+    bytes += siteBytes(file.attn, eff.attnScale, eff.attnCastScale);
+    bytes += siteBytes(file.ffn, eff.ffnScale, eff.ffnCastScale);
   }
   return bytes;
 }
@@ -461,51 +563,142 @@ std::shared_ptr<const SteerBank> loadSteerBank(
           layerActive[l] = 1;
       }
       if (eff.attnScale != 0.0f)
-        bank->attnEntries_.push_back({vec, vec, scales, 1u, eff.attnScale, eff.preserveNorm, layerActive});
+        bank->attnEntries_.push_back({vec, vec, scales, 1u, eff.attnScale,
+                                      {}, {}, {}, {}, {}, 0u, 0.0f, 0.0f,
+                                      eff.preserveNorm, layerActive});
       if (eff.ffnScale != 0.0f)
-        bank->ffnEntries_.push_back({vec, vec, scales, 1u, eff.ffnScale, eff.preserveNorm, std::move(layerActive)});
+        bank->ffnEntries_.push_back({vec, vec, scales, 1u, eff.ffnScale,
+                                     {}, {}, {}, {}, {}, 0u, 0.0f, 0.0f,
+                                     eff.preserveNorm, std::move(layerActive)});
       continue;
     }
 
-    auto loadSite = [&](const SiteLayout &site, float siteScale, const char *tag,
-                        std::vector<SteerBankImpl::Entry> &out) {
-      if (!site.present || siteScale == 0.0f) return;
-      metal::MetalBuffer qRows = uploadFloatSlice(
-          backend, source, file.dataOffset + site.inTensor->offset, site.inTensor->bytes, tag);
-      metal::MetalBuffer pRows = site.outTensor
-          ? uploadFloatSlice(backend, source, file.dataOffset + site.outTensor->offset,
-                             site.outTensor->bytes, tag)
-          : qRows;
-      const uint64_t scaleCount = uint64_t{layers} * site.rank;
-      metal::MetalBuffer scales = backend.allocateBuffer(
-          scaleCount * sizeof(float), metal::BufferStorage::Shared, "steer.scales");
-      float *dst = static_cast<float *>(scales.contents());
-      if (!site.scaleTensor) {
-        std::fill(dst, dst + scaleCount, 1.0f);
-      } else if (site.scalePerRank) {
-        source.readFile(file.dataOffset + site.scaleTensor->offset,
-                        std::span<uint8_t>(reinterpret_cast<uint8_t *>(dst), site.scaleTensor->bytes));
-        validateFiniteFloats(dst, scaleCount, "steer scales");
+    auto readScalarLm = [&](const std::optional<TensorSlice> &slice, bool perRank,
+                            uint32_t rank, float defaultVal, const char *what,
+                            const char *label) -> metal::MetalBuffer {
+      const uint64_t count = uint64_t{layers} * rank;
+      metal::MetalBuffer buf = backend.allocateBuffer(
+          count * sizeof(float), metal::BufferStorage::Shared, label);
+      float *dst = static_cast<float *>(buf.contents());
+      if (!slice) {
+        std::fill(dst, dst + count, defaultVal);
+        return buf;
+      }
+      if (perRank) {
+        source.readFile(file.dataOffset + slice->offset,
+                        std::span<uint8_t>(reinterpret_cast<uint8_t *>(dst), slice->bytes));
+        validateFiniteFloats(dst, count, what);
       } else {
-        std::vector<float> layerScales(layers);
-        source.readFile(file.dataOffset + site.scaleTensor->offset,
-                        std::span<uint8_t>(reinterpret_cast<uint8_t *>(layerScales.data()),
-                                           site.scaleTensor->bytes));
-        validateFiniteFloats(layerScales.data(), layers, "steer scales");
+        std::vector<float> layerVals(layers);
+        source.readFile(file.dataOffset + slice->offset,
+                        std::span<uint8_t>(reinterpret_cast<uint8_t *>(layerVals.data()),
+                                           slice->bytes));
+        validateFiniteFloats(layerVals.data(), layers, what);
         for (uint32_t l = 0; l < layers; ++l)
-          std::fill(dst + uint64_t{l} * site.rank, dst + uint64_t{l + 1} * site.rank, layerScales[l]);
+          std::fill(dst + uint64_t{l} * rank, dst + uint64_t{l + 1} * rank, layerVals[l]);
       }
-      std::vector<uint8_t> layerActive(layers, 0);
-      for (uint32_t l = 0; l < layers; ++l) {
-        const float *row = dst + uint64_t{l} * site.rank;
-        if (std::any_of(row, row + site.rank, [](float v) { return v != 0.0f; }))
-          layerActive[l] = 1;
-      }
-      out.push_back({std::move(qRows), std::move(pRows), std::move(scales),
-                     site.rank, siteScale, eff.preserveNorm, std::move(layerActive)});
+      return buf;
     };
-    loadSite(file.attn, eff.attnScale, "steer.attn", bank->attnEntries_);
-    loadSite(file.ffn, eff.ffnScale, "steer.ffn", bank->ffnEntries_);
+
+    auto loadSite = [&](const SiteLayout &site, float siteScale, float castScale, const char *tag,
+                        std::vector<SteerBankImpl::Entry> &out) {
+      std::vector<uint8_t> layerActive(layers, 0);
+      metal::MetalBuffer qRows, pRows, scales;
+      uint32_t projRank = 0u;
+      float activeProjScale = 0.0f;
+      if (site.present && siteScale != 0.0f) {
+        qRows = uploadFloatSlice(
+            backend, source, file.dataOffset + site.inTensor->offset, site.inTensor->bytes, tag);
+        pRows = site.outTensor
+            ? uploadFloatSlice(backend, source, file.dataOffset + site.outTensor->offset,
+                               site.outTensor->bytes, tag)
+            : qRows;
+        scales = readScalarLm(site.scaleTensor, site.scalePerRank, site.rank, 1.0f,
+                              "steer scales", "steer.scales");
+        projRank = site.rank;
+        activeProjScale = siteScale;
+        const float *dst = static_cast<const float *>(scales.contents());
+        const float *inVals = static_cast<const float *>(qRows.contents());
+        const float *outVals = static_cast<const float *>(pRows.contents());
+        for (uint32_t l = 0; l < layers; ++l) {
+          for (uint32_t k = 0; k < projRank; ++k) {
+            if (dst[uint64_t{l} * projRank + k] == 0.0f) continue;
+            const uint64_t off = (uint64_t{l} * projRank + k) * hiddenSize;
+            const auto nonzero = [&](const float *ptr) {
+              return std::any_of(ptr + off, ptr + off + hiddenSize, [](float v) { return v != 0.0f; });
+            };
+            if (nonzero(inVals) && (pRows.contents() == qRows.contents() || nonzero(outVals))) {
+              layerActive[l] = 1;
+              break;
+            }
+          }
+        }
+      }
+
+      metal::MetalBuffer gateRows, addRows, taus, caps, alphas;
+      uint32_t castRank = 0u;
+      float activeCastScale = 0.0f;
+      if (site.castPresent) {
+        // Validate scalar constraints even when castScale == 0.
+        metal::MetalBuffer capCheck = readScalarLm(
+            site.capTensor, site.capPerRank, site.castRank, 1.0f, "steer cast cap", "steer.cast.cap");
+        const auto *capVals = static_cast<const float *>(capCheck.contents());
+        const uint64_t scalarCount = uint64_t{layers} * site.castRank;
+        for (uint64_t i = 0; i < scalarCount; ++i) {
+          if (capVals[i] < 0.0f)
+            throw std::runtime_error("negative steer_v2 cap value");
+        }
+        metal::MetalBuffer tauCheck = readScalarLm(
+            site.tauTensor, site.tauPerRank, site.castRank, 0.0f, "steer cast tau", "steer.cast.tau");
+        metal::MetalBuffer alphaCheck = readScalarLm(
+            site.alphaTensor, site.alphaPerRank, site.castRank, 1.0f, "steer cast alpha", "steer.cast.alpha");
+
+        if (castScale != 0.0f) {
+          gateRows = uploadFloatSlice(
+              backend, source, file.dataOffset + site.gateTensor->offset, site.gateTensor->bytes, tag);
+          addRows = uploadFloatSlice(
+              backend, source, file.dataOffset + site.addTensor->offset, site.addTensor->bytes, tag);
+          taus = std::move(tauCheck);
+          caps = std::move(capCheck);
+          alphas = std::move(alphaCheck);
+          castRank = site.castRank;
+          activeCastScale = castScale;
+
+          // Unit-normalize nonzero gate rows in FP64 so cos = dot(gate, y) / ||y||_2.
+          auto *gVals = static_cast<float *>(gateRows.contents());
+          const auto *aVals = static_cast<const float *>(addRows.contents());
+          const auto *alVals = static_cast<const float *>(alphas.contents());
+          for (uint32_t l = 0; l < layers; ++l) {
+            for (uint32_t m = 0; m < castRank; ++m) {
+              const uint64_t idx = uint64_t{l} * castRank + m;
+              float *gRow = gVals + idx * hiddenSize;
+              const float *aRow = aVals + idx * hiddenSize;
+              double ss = 0.0;
+              for (uint32_t d = 0; d < hiddenSize; ++d)
+                ss += double(gRow[d]) * double(gRow[d]);
+              if (ss > 1e-16) {
+                const float inv = static_cast<float>(1.0 / std::sqrt(ss));
+                for (uint32_t d = 0; d < hiddenSize; ++d)
+                  gRow[d] *= inv;
+              }
+              const bool hasAdd = std::any_of(aRow, aRow + hiddenSize, [](float v) { return v != 0.0f; });
+              if (alVals[idx] != 0.0f && capVals[idx] > 0.0f && ss > 1e-16 && hasAdd)
+                layerActive[l] = 1;
+            }
+          }
+        }
+      }
+
+      if (projRank == 0u && castRank == 0u) return;
+      if (std::none_of(layerActive.begin(), layerActive.end(), [](uint8_t a) { return a != 0; }))
+        return;
+      out.push_back({std::move(qRows), std::move(pRows), std::move(scales), projRank, activeProjScale,
+                     std::move(gateRows), std::move(addRows), std::move(taus), std::move(caps),
+                     std::move(alphas), castRank, activeCastScale, eff.tauShift,
+                     eff.preserveNorm, std::move(layerActive)});
+    };
+    loadSite(file.attn, eff.attnScale, eff.attnCastScale, "steer.attn", bank->attnEntries_);
+    loadSite(file.ffn, eff.ffnScale, eff.ffnCastScale, "steer.ffn", bank->ffnEntries_);
   }
   return bank;
 }

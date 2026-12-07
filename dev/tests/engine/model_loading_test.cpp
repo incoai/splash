@@ -2033,6 +2033,114 @@ void testSyntheticSteer(MetalBackend &backend, const std::filesystem::path &root
     const auto s = splash::model::parseSteerSpec(extraSt.string());
     static_cast<void>(splash::model::resolveSteerSpecs(std::span(&s, 1), kLayers, kHidden));
   }, "unsupported tensor", "unsupported steer tensor was accepted");
+
+  // steer_v2 CAST support: pure CAST [L, D] & hybrid [L, M, D], exact no-op & activity gating.
+  const std::filesystem::path v2Path = root / "cast.steer.safetensors";
+  std::vector<float> castGate(kLayers * kHidden, 0.0f);
+  std::vector<float> castAdd(kLayers * kHidden, 0.0f);
+  castGate[1 * kHidden + 0] = 3.0f; // unnormalised on disk; loader normalises in FP64
+  castAdd[1 * kHidden + 1] = 2.0f;
+  const std::vector<float> castTau{0.9f, 0.5f, 0.9f};
+  const std::vector<float> castCap{0.2f, 0.2f, 0.2f};
+  const std::vector<float> castAlpha{0.0f, 1.5f, 0.0f}; // only layer 1 active
+  const std::string v2Meta =
+      R"({"format":"steer_v2","hidden_size":"64","num_layers":"3","preserve_norm":"0","site":"subblock"})";
+  writeStFile(v2Path,
+              {{"attn_gate", "F32", {kLayers, kHidden}, toBytes(castGate)},
+               {"attn_add", "F32", {kLayers, kHidden}, toBytes(castAdd)},
+               {"attn_tau", "F32", {kLayers}, toBytes(castTau)},
+               {"attn_cap", "F32", {kLayers}, toBytes(castCap)},
+               {"attn_alpha", "F32", {kLayers}, toBytes(castAlpha)}},
+              v2Meta);
+
+  const auto specCast = splash::model::parseSteerSpec(v2Path.string() + ":alpha=0.50,tau_shift=-0.05,norm=0");
+  const auto resCast = splash::model::resolveSteerSpecs(std::span(&specCast, 1), kLayers, kHidden);
+  require(resCast.size() == 1 && resCast[0].digest.size() == 64 &&
+              splash::model::steerImageBytes(resCast, kLayers, kHidden) ==
+                  (uint64_t{kLayers} * 1u * kHidden * 2u + uint64_t{kLayers} * 1u * 3u) * 4u,
+          "steer_v2 CAST resolve/bytes mismatch");
+  const auto zeroCast = splash::model::parseSteerSpec(v2Path.string() + ":alpha=0");
+  require(splash::model::steerImageBytes(std::span(&zeroCast, 1), kLayers, kHidden) == 0,
+          "alpha=0 steer_v2 requested GPU bytes");
+
+  const auto castBank = splash::model::loadSteerBank(backend, resCast, kLayers, kHidden);
+  splash::metal::CommandGraph castL0, castL1;
+  std::vector<uint16_t> castInBf(2 * kHidden, 0);
+  castInBf[0] = writeBf(0.4f); // cos=0.4 <= eff_tau=0.45 -> exact no-op
+  castInBf[3] = writeBf(std::sqrt(1.0f - 0.16f));
+  castInBf[kHidden + 0] = writeBf(0.65f); // cos=0.65 -> excess=0.20 (at cap)
+  castInBf[kHidden + 3] = writeBf(std::sqrt(1.0f - 0.4225f));
+  splash::metal::MetalBuffer castBuf =
+      backend.allocateBuffer(2 * kHidden * 2, splash::metal::BufferStorage::Shared, "cast-load-test");
+  std::memcpy(castBuf.contents(), castInBf.data(), 2 * kHidden * 2);
+  castBank->addProject(castL0, castBuf, 2, 0, /*attn=*/true);
+  castBank->addProject(castL1, castBuf, 2, 1, /*attn=*/true);
+  require(castL0.dispatches().empty() && castL1.dispatches().size() == 1,
+          "steer_v2 per-layer CAST activity gating failed");
+  static_cast<void>(backend.submitCommandAsync(castL1.dispatches()).wait());
+  const auto *castOutBf = static_cast<const uint16_t *>(castBuf.contents());
+  require(std::memcmp(castOutBf, castInBf.data(), kHidden * sizeof(uint16_t)) == 0 &&
+              std::abs(readBf(castOutBf[kHidden + 1]) - 0.30f) < 0.02f,
+          "steer_v2 CAST loaded dispatch did not preserve below-threshold bits or fire above tau");
+
+  // Hybrid steer_v1 + steer_v2 file.
+  const std::filesystem::path hybPath = root / "hybrid.steer.safetensors";
+  writeStFile(hybPath,
+              {{"ffn_in", "F32", {kLayers, kRank, kHidden}, toBytes(ffnIn)},
+               {"ffn_scale", "F32", {kLayers, kRank}, toBytes(ffnScale)},
+               {"ffn_gate", "F32", {kLayers, 1, kHidden}, toBytes(castGate)},
+               {"ffn_add", "F32", {kLayers, 1, kHidden}, toBytes(castAdd)},
+               {"ffn_tau", "F32", {kLayers, 1}, toBytes(castTau)}},
+              R"({"format":"steer_v2","hidden_size":"64","num_layers":"3","preserve_norm":"1","site":"subblock"})");
+  const auto specHyb = splash::model::parseSteerSpec(hybPath.string());
+  const uint64_t expectedHybBytes =
+      (uint64_t{kLayers} * kRank * kHidden + uint64_t{kLayers} * kRank +
+       uint64_t{kLayers} * 1u * kHidden * 2u + uint64_t{kLayers} * 1u * 3u) * 4u;
+  require(splash::model::steerImageBytes(std::span(&specHyb, 1), kLayers, kHidden) == expectedHybBytes,
+          "hybrid steer_v2 byte calculation mismatch");
+  require(splash::model::loadSteerBank(backend, std::span(&specHyb, 1), kLayers, kHidden) != nullptr,
+          "hybrid steer_v2 bank failed to load");
+
+  // steer_v2 validation refusals.
+  const std::filesystem::path badCap = root / "bad_cap.steer.safetensors";
+  const std::vector<float> negCap{0.2f, -0.01f, 0.2f};
+  writeStFile(badCap,
+              {{"attn_gate", "F32", {kLayers, kHidden}, toBytes(castGate)},
+               {"attn_add", "F32", {kLayers, kHidden}, toBytes(castAdd)},
+               {"attn_tau", "F32", {kLayers}, toBytes(castTau)},
+               {"attn_cap", "F32", {kLayers}, toBytes(negCap)}},
+              v2Meta);
+  rejects([&] {
+    const auto s = splash::model::parseSteerSpec(badCap.string());
+    static_cast<void>(splash::model::loadSteerBank(backend, std::span(&s, 1), kLayers, kHidden));
+  }, "negative", "negative steer_v2 cap was accepted");
+
+  const std::filesystem::path capNoGate = root / "cap_no_gate.steer.safetensors";
+  writeStFile(capNoGate, {{"attn_cap", "F32", {kLayers}, toBytes(castCap)}}, v2Meta);
+  rejects([&] {
+    const auto s = splash::model::parseSteerSpec(capNoGate.string());
+    static_cast<void>(splash::model::resolveSteerSpecs(std::span(&s, 1), kLayers, kHidden));
+  }, "_cap/_alpha present without _gate", "steer_v2 cap without gate was accepted");
+
+  const std::filesystem::path missingTau = root / "missing_tau.steer.safetensors";
+  writeStFile(missingTau,
+              {{"attn_gate", "F32", {kLayers, kHidden}, toBytes(castGate)},
+               {"attn_add", "F32", {kLayers, kHidden}, toBytes(castAdd)}},
+              v2Meta);
+  rejects([&] {
+    const auto s = splash::model::parseSteerSpec(missingTau.string());
+    static_cast<void>(splash::model::resolveSteerSpecs(std::span(&s, 1), kLayers, kHidden));
+  }, "_gate, _add, and _tau must all be present", "steer_v2 without _tau was accepted");
+
+  const std::filesystem::path castInV1 = root / "cast_in_v1.steer.safetensors";
+  writeStFile(castInV1,
+              {{"attn_in", "F32", {kLayers, kRank, kHidden}, toBytes(attnIn)},
+               {"attn_gate", "F32", {kLayers, kHidden}, toBytes(castGate)}},
+              validMeta);
+  rejects([&] {
+    const auto s = splash::model::parseSteerSpec(castInV1.string());
+    static_cast<void>(splash::model::resolveSteerSpecs(std::span(&s, 1), kLayers, kHidden));
+  }, "unsupported tensor", "steer_v2 tensor under steer_v1 format was accepted");
 }
 
 int main(int argc, const char *argv[]) {

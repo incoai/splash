@@ -236,8 +236,9 @@ def parse_loop_adapter(value):
 
 
 def parse_steer(value):
+    spec_help = "must be FILE[:scale=S,attn=A,ffn=F,norm=0|1,alpha=A,tau_shift=T]"
     if not value or not value.strip():
-        raise argparse.ArgumentTypeError("must be FILE[:scale=S,attn=A,ffn=F,norm=0|1]")
+        raise argparse.ArgumentTypeError(spec_help)
     slash = value.rfind("/")
     colon = value.find(":", 0 if slash == -1 else slash + 1)
     if colon == -1:
@@ -245,9 +246,7 @@ def parse_steer(value):
     else:
         file_part, mods_part = value[:colon], value[colon + 1 :]
         if not file_part or not mods_part:
-            raise argparse.ArgumentTypeError(
-                "must be FILE[:scale=S,attn=A,ffn=F,norm=0|1]"
-            )
+            raise argparse.ArgumentTypeError(spec_help)
     path = Path(file_part).expanduser().absolute()
     if not path.is_file():
         raise argparse.ArgumentTypeError(f"steering file not found: {path}")
@@ -265,7 +264,7 @@ def parse_steer(value):
         if not key or not raw or key in seen:
             raise argparse.ArgumentTypeError(f"invalid steer modifier: {token}")
         seen.add(key)
-        if key in ("scale", "attn", "ffn"):
+        if key in ("scale", "attn", "ffn", "alpha", "tau_shift"):
             if raw[0].isspace():
                 raise argparse.ArgumentTypeError(f"steer {key} must be a finite number")
             try:
@@ -1131,9 +1130,10 @@ SERVE_OPTIONS = (
             type=parse_steer,
             metavar="SPEC",
             help="directional activation steering applied sequentially per "
-            "layer before branch scatter: FILE[:scale=S,attn=A,ffn=F,norm=0|1] "
-            "for a steer_v1 .safetensors or legacy flat .f32 file; repeatable "
-            "(default: none)",
+            "layer before branch scatter: "
+            "FILE[:scale=S,attn=A,ffn=F,norm=0|1,alpha=A,tau_shift=T] "
+            "for a steer_v1 or steer_v2 .safetensors file or legacy flat .f32 "
+            "file; repeatable (default: none)",
         ),
         engine=EngineArgument("--steer"),
     ),

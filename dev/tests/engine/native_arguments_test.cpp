@@ -447,14 +447,15 @@ void testSteerArguments() {
   }
   const std::vector<std::string> okCmd{"splash", "serve-native", qwen4Root.string(), "auto", "auto", "0",
                                        "--steer", f1.string() + ":scale=0.5,norm=1",
-                                       "--steer", f2.string() + ":attn=0.25"};
+                                       "--steer", f2.string() + ":attn=0.25,alpha=0.5,tau_shift=-0.05,norm=0"};
   std::vector<const char *> argv;
   argv.reserve(okCmd.size());
   for (const auto &s : okCmd) argv.push_back(s.c_str());
   const NativeArguments parsed = splash::engine::parseNativeArguments(static_cast<int>(argv.size()), argv.data());
   require(parsed.model.steer.size() == 2 &&
               parsed.model.steer[0].scale == 0.5f && parsed.model.steer[0].preserveNorm == true &&
-              parsed.model.steer[1].attn == 0.25f,
+              parsed.model.steer[1].attn == 0.25f && parsed.model.steer[1].alpha == 0.5f &&
+              parsed.model.steer[1].tauShift == -0.05f && parsed.model.steer[1].preserveNorm == false,
           "repeatable --steer specs did not parse into Qwen4 descriptor");
 
   // Composing --loop-adapter (T=3 -> 72 application layers, 40 physical weight layers) + --steer (40 layers).
@@ -475,7 +476,9 @@ void testSteerArguments() {
               std::get<model::Qwen4ExpLayout>(combo.model.target).weightLayers() == 40,
           "--loop-adapter + --steer composition failed in parseNativeArguments");
 
-  for (const char *bad : {"", "a.f32:", "a.f32:bogus=1", "a.f32:norm=2", "a.f32:scale=nan", "a.f32:scale=1,scale=2"})
+  for (const char *bad : {"", "a.f32:", "a.f32:bogus=1", "a.f32:norm=2", "a.f32:scale=nan",
+                          "a.f32:alpha=inf", "a.f32:tau_shift=nan", "a.f32:scale=1,scale=2",
+                          "a.f32:alpha=1,alpha=2"})
     rejects([&] { static_cast<void>(parse(dense, {"auto", "auto", "--steer", bad})); },
             "--steer", std::string("bad --steer spec accepted: ") + bad);
   rejects([&] { static_cast<void>(parse(dense, {"auto", "auto", "--steer", f1.string()})); },

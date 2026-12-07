@@ -1,9 +1,9 @@
 #pragma once
 
-// Directional activation steering (--steer): loads one or more steer_v1
-// `.safetensors` files (multi-rank biorthogonal/symmetric with optional L2 norm
-// preservation) or legacy flat `.f32` vector files, resolves dimensions against
-// the target model, and uploads FP32 GPU buffers for ops::Steer.
+// Directional activation steering (--steer): loads one or more steer_v1 or
+// steer_v2 (CAST) `.safetensors` files, or legacy flat `.f32` vector files,
+// resolves dimensions against the target model, and uploads FP32 GPU buffers
+// for ops::Steer.
 
 #include <cstdint>
 #include <filesystem>
@@ -22,13 +22,15 @@ class MetalBuffer;
 
 namespace splash::model {
 
-// One --steer CLI entry: FILE[:scale=S,attn=A,ffn=F,norm=0|1].
+// One --steer CLI entry: FILE[:scale=S,attn=A,ffn=F,norm=0|1,alpha=A,tau_shift=T].
 struct SteerSpec final {
   std::filesystem::path path;
   std::optional<float> scale;
   std::optional<float> attn;
   std::optional<float> ffn;
   std::optional<bool> preserveNorm;
+  std::optional<float> alpha;
+  std::optional<float> tauShift;
   std::string digest;
 
   auto operator<=>(const SteerSpec &) const = default;
@@ -43,8 +45,8 @@ struct SteerBank {
                           uint32_t rows, uint32_t layerIndex, bool attn) const = 0;
 };
 
-// Parses FILE[:scale=S,attn=A,ffn=F,norm=0|1]; throws std::invalid_argument on
-// invalid syntax, modifiers, or non-finite values.
+// Parses FILE[:scale=S,attn=A,ffn=F,norm=0|1,alpha=A,tau_shift=T]; throws
+// std::invalid_argument on invalid syntax, modifiers, or non-finite values.
 [[nodiscard]] SteerSpec parseSteerSpec(std::string_view spec);
 
 // Validates file headers/dimensions against (layers, hiddenSize) and fills SHA-256 digests.

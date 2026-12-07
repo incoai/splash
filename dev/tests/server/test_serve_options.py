@@ -143,6 +143,7 @@ OPTIONS = {
         {
             str(STEER_SAMPLE): str(STEER_SAMPLE),
             f"{STEER_SAMPLE}:scale=0.5,attn=0.2,ffn=1.0,norm=1": f"{STEER_SAMPLE}:scale=0.5,attn=0.2,ffn=1.0,norm=1",
+            f"{STEER_SAMPLE}:alpha=0.50,tau_shift=-0.05,norm=0": f"{STEER_SAMPLE}:alpha=0.50,tau_shift=-0.05,norm=0",
         },
         (
             "",
@@ -151,7 +152,10 @@ OPTIONS = {
             f"{STEER_SAMPLE}:bogus=1",
             f"{STEER_SAMPLE}:norm=2",
             f"{STEER_SAMPLE}:scale=nan",
+            f"{STEER_SAMPLE}:alpha=nan",
+            f"{STEER_SAMPLE}:tau_shift=inf",
             f"{STEER_SAMPLE}:scale=1,scale=2",
+            f"{STEER_SAMPLE}:alpha=1,alpha=2",
         ),
         repeatable=True,
     ),
@@ -640,7 +644,7 @@ class ServeOptionsTests(unittest.TestCase):
             second = Path(tmp) / "second.steer.safetensors"
             second.write_bytes(b"\x08\x00\x00\x00\x00\x00\x00\x00{}")
             spec1 = f"{STEER_SAMPLE}:scale=0.5"
-            spec2 = f"{second}:attn=0.8,norm=1"
+            spec2 = f"{second}:attn=0.8,alpha=0.50,tau_shift=-0.05,norm=0"
             args = api.parse_args(
                 [str(package), "--model", model, "--steer", spec1, "--steer", spec2]
             )
