@@ -674,24 +674,28 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
     vkCheck(vkBeginCommandBuffer(commandBuffer, &beginInfo), "vkBeginCommandBuffer failed");
   };
 
-  bool first = true;
   const ComputeDispatch *previous = nullptr;
   for (const ComputeDispatch &dispatch : dispatches) {
     const CachedPipeline &cached = pipeline(dispatch);
     if (!cached.pipeline) continue;
     if (step && previous) stepThrough(*previous);
     previous = &dispatch;
-    if (!first) {
-      // Chained dispatches read the previous dispatch's writes; tilers can
-      // overlap compute work without the strongest ordering guarantee.
+    {
+      // Every dispatch reads what the previous one wrote, the first of a
+      // command buffer the previous command's: its indirect grid among them
+      // (MoeTileCount, written by moe_group_routes), which the command
+      // processor reads, not a shader. A barrier before the first dispatch
+      // too: without one, Borealis ran moe_expert_gguf_m8_gate_up, the first
+      // indirect dispatch after the grouping, off a stale grid at random
+      // (GPU timeouts in 4 of 5 warmups on 2026-12-06).
       VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
       barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-      barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+      barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
+                              VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
       vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0,
                            nullptr);
     }
-    first = false;
 
     VkDescriptorSetAllocateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     setInfo.descriptorPool = pool;
