@@ -19,6 +19,8 @@
 
 namespace splash::ops {
 
+struct HyperShape;
+
 // The instance of kernel `name` that writes `destination`: a plain decode
 // kernel's fp32 instance is "<name>_f32".
 [[nodiscard]] inline std::string kernelInstance(std::string_view name, FloatOutput destination) {
@@ -430,6 +432,10 @@ public:
   // HyperLow workload as it plans the plain one, so its sums are the plain
   // plan's bit for bit.
   [[nodiscard]] static bool takesHyperLow(const LinearPlan &plan, const Projection &projection) noexcept;
+  // Append the unsplit matrix up projection and its four-stream plain mix as one dispatch when eligible.
+  [[nodiscard]] bool tryAddHyperMix(metal::CommandGraph &graph, const Projection &up, const LinearPlan &plan,
+                                    const metal::MetalBuffer &low, const metal::MetalBuffer &normalized,
+                                    const metal::MetalBuffer &mixed, HyperShape shape, LinearInput next) const;
   // Returns what the scratch table describes after the dispatch.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,

@@ -35,10 +35,10 @@ inline ushort2 matrix_coord(ushort lane) {
 // ahead took 10-39% more time; the four lanes of a column set sharing its coefficients by simd_shuffle (each decoding
 // one column's) 3% more over six formats, Q4_K 9-14%; simdgroups on contiguous K rather than interleaved 2.5% more;
 // four plane addresses a lane rather than one 8% more.
-template <class F, ushort Fragments, class Fold>
+template <class F, ushort Fragments, bool StreamColumns = false, class Fold>
 inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w0, device uchar *w1, device uchar *meta,
                         uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl, ushort lane,
-                        Fold fold) {
+                        Fold fold, uint hidden = 0) {
   constexpr auto descriptor = matmul2d_descriptor(kMatrixFragmentRows, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
                                                   false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroup> op;
@@ -81,8 +81,17 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
                  *gm = cm + ulong(g / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes;
 #pragma unroll
     for (ushort j = 0; j < 4; ++j) {
-      const typename F::Chunk q = F::loadChunk(g0 + 8 * j * F::P0, g1 + 8 * j * F::P1, chunk);
-      const typename F::Meta m = F::loadMeta(gm + 8 * j * F::MetaBytes);
+      // The mix takes column y of each stream's eight-column slice. A slice
+      // fits in a plane tile even when the stream width is not a multiple of 64.
+      ulong dataRow = 8 * j, metaRow = dataRow;
+      if constexpr (StreamColumns) {
+        const uint relative = plane_row + uint(j) * hidden;
+        const ulong tiles = ulong(relative / QUANT_TILE_ROWS) * QUANT_TILE_ROWS;
+        dataRow = tiles * groups + relative % QUANT_TILE_ROWS - plane_row;
+        metaRow = tiles * units + relative % QUANT_TILE_ROWS - plane_row;
+      }
+      const typename F::Chunk q = F::loadChunk(g0 + dataRow * F::P0, g1 + dataRow * F::P1, chunk);
+      const typename F::Meta m = F::loadMeta(gm + metaRow * F::MetaBytes);
       QuantCoef k;
       if constexpr (F::ScaleInChunk) k = F::coef(m, q); else k = F::coef(m, ushort(g % F::MetaGroups));
       half4 lo, hi;

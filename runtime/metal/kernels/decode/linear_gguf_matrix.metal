@@ -13,6 +13,7 @@
 // (kernels/common/split_reduce.h).
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
+#include "metal/abi/HyperConnection.h"
 #include "metal/kernels/common/gguf_matrix_tile.h"
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_tile.h"
@@ -100,6 +101,48 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
   split_release(counter, tid);
 }
 
+// The same row fragments as project(), over eight hidden columns of each of four streams.
+template <ushort Fragments>
+inline void hyper_mix(device const bfloat *input, Planes planes, device const bfloat *normalized,
+                      device bfloat *mixed, const GgufMatrixMixParams p, uint tile, uint sg, uint lane,
+                      threadgroup Shared &shared) {
+  constexpr uint streams = HYPER_CONNECTION_MAXIMUM_STREAMS, width = GGUF_COLUMN_COLUMNS / streams;
+  static_assert(streams == 4 && width == 8);
+  const uint tid = sg * 32 + lane, hidden = p.hidden, h0 = tile * width;
+  fused_formats()(p.format, [&](auto f) {
+    typedef decltype(f) F;
+    quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
+    matrix_sums<F, Fragments, true>(
+        input, p.input_size, planes.w0, planes.w1, planes.meta, h0, sg, p.input_size / 32, GGUF_COLUMN_SPLITS,
+        shared.table, ushort(lane), [&](ushort fi, auto elements) __attribute__((always_inline)) {
+          const uint row0 = fi * kMatrixFragmentRows, live = min(p.rows - row0, uint(kMatrixFragmentRows));
+          // All readers of the table or the previous fragment finish before the next reuses it.
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          elements([&](uint row, uint col, float v) { if (row < live) shared.parts[sg][row][col] = v; });
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          for (uint i = tid; i < live * GGUF_COLUMN_COLUMNS; i += GGUF_COLUMN_THREADS) {
+            const uint r = i / GGUF_COLUMN_COLUMNS, c = i % GGUF_COLUMN_COLUMNS;
+            float gate = 0.0f;
+            for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) gate += shared.parts[s][r][c];
+            // This thread alone reads and replaces this column's first partial.
+            shared.parts[0][r][c] = float(bfloat(gate));
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (tid < live * width) {
+            // Match hyper_connection_mix's runtime loop bound and fast division of each
+            // normalized value by the sigmoid denominator. The K fold above stays ordered.
+#pragma clang fp reassociate(on)
+            const uint r = tid / width, h = tid % width;
+            const ulong base = ulong(row0 + r) * p.streams * hidden + h0 + h;
+            float sum = 0.0f;
+            for (uint s = 0; s < p.streams; ++s)
+              sum += float(normalized[base + s * hidden]) * splash_sigmoid(shared.parts[0][r][s * width + h]);
+            mixed[ulong(row0 + r) * hidden + h0 + h] = bfloat(sum / p.streams);
+          }
+        }, hidden);
+  });
+}
+
 } // namespace gguf_matrix
 
 // Grid (the tensor's columns / GGUF_COLUMN_COLUMNS, K partitions, row groups), GGUF_COLUMN_THREADS threads; a row
@@ -143,7 +186,14 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
     gguf_matrix::project<EpNone, F, bfloat>(input, {w0, w1, meta}, input, output, partials, counters, segment, \
                                             local, group.y, group.z, sg, lane, shared);                        \
   }
+#define GGUF_MATRIX_MIX(Name, F)                                                                                          \
+  kernel void Name(GGUF_MATRIX_ARGS, device const bfloat *normalized [[buffer(4)]], device bfloat *mixed [[buffer(5)]],   \
+                   constant GgufMatrixMixParams &p [[buffer(6)]], GGUF_MATRIX_THREAD_ARGS) {                                 \
+    threadgroup gguf_matrix::Shared shared;                                                                               \
+    gguf_matrix::hyper_mix<F>(input, {w0, w1, meta}, normalized, mixed, p, group.x, sg, lane, shared);                    \
+  }
 #define GGUF_MATRIX_ROWS(F, R)                                                                                 \
+  GGUF_MATRIX_MIX(gguf_matrix_hyper_mix_m##R, F)                                                               \
   GGUF_MATRIX_PLAIN(gguf_matrix_a_m##R, EpNone, bfloat, F)                                                     \
   GGUF_MATRIX_PLAIN(gguf_matrix_a_f32_m##R, EpNone, float, F)                                                  \
   GGUF_MATRIX_PLAIN(gguf_matrix_l_m##R, EpHyperLow, bfloat, F)                                                 \
@@ -155,6 +205,7 @@ GGUF_MATRIX_ROWS(2, 32)
 GGUF_MATRIX_ROWS(3, 48)
 GGUF_MATRIX_ROWS(4, 64)
 #undef GGUF_MATRIX_ROWS
+#undef GGUF_MATRIX_MIX
 #undef GGUF_MATRIX_FUSED
 #undef GGUF_MATRIX_AUX
 #undef GGUF_MATRIX_PLAIN

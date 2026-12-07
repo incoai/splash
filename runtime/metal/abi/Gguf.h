@@ -59,6 +59,12 @@ struct GgufColumnParams {
   uint32_t splits;      // K partitions (grid.y); 1 = no cross-threadgroup reduction
 };
 static_assert(sizeof(GgufColumnParams) == 24, "GGUF column parameters are 24 bytes on both sides");
+
+// The unsplit matrix up projection followed by the plain hyper-connection mix.
+struct GgufMatrixMixParams {
+  uint32_t rows, input_size, hidden, streams, format;
+};
+static_assert(sizeof(GgufMatrixMixParams) == 20, "GGUF matrix mix parameters are 20 bytes on both sides");
 // A fused projection's segments on the column tile (gguf_column_fused), as
 // GgufDecodeFusedParams's on the staged tile.
 struct GgufColumnFusedParams {

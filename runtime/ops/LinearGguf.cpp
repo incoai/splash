@@ -7,6 +7,7 @@
 #include "metal/abi/Gguf.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelSelection.hpp"
+#include "ops/HyperConnection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -688,6 +689,32 @@ void Linear::addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffer
     if (s.isFloat())
       addGgufFloat(graph, b.input, s, b.output, w.rows, w.matrix.outputSize, s.columnOffset, plan.destination(),
                    ggufFloatTile(w.rows, s.outputSize, s.formatId));
+}
+
+bool Linear::tryAddHyperMix(metal::CommandGraph &graph, const Projection &up, const LinearPlan &plan,
+                            const metal::MetalBuffer &low, const metal::MetalBuffer &normalized,
+                            const metal::MetalBuffer &mixed, HyperShape shape, LinearInput next) const {
+  const LinearWorkload w = plan.workload();
+  const auto &segments = up.blocks().segments;
+  if (plan.configuration().tile != LinearTile::GgufMatrix || plan.configuration().splits != 1 ||
+      !calibration_.projection.matrixSplits || w.rows > GGUF_ROW_GROUP_ROWS || next != LinearInput::Plain ||
+      shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !shape.hidden || shape.hidden % 8 ||
+      uint64_t{shape.hidden} * shape.streams != up.outputSize || shape.rank != up.inputSize ||
+      w.epilogue != LinearEpilogue::None || plan.destination() != FloatOutput::BFloat16 ||
+      up.rotation || up.planeInputs() || segments.size() != 1 || segments.front().isFloat() ||
+      segments.front().outputSize != up.outputSize)
+    return false;
+  requireSegments(up, w.matrix);
+  requireBytes(low, uint64_t{plan.storageRows()} * shape.rank * 2, "hyper mix matrix input");
+  requireBytes(normalized, uint64_t{w.rows} * up.outputSize * 2, "hyper mix normalized streams");
+  requireBytes(mixed, uint64_t{w.rows} * shape.hidden * 2, "hyper mix output");
+  const QuantizedSegment &s = segments.front();
+  graph.add("gguf_matrix_hyper_mix_m" + std::to_string(plan.storageRows()),
+            {low, s.plane0, s.plane1Slot(), s.meta, normalized, mixed},
+            GgufMatrixMixParams{w.rows, up.inputSize, shape.hidden, shape.streams, s.formatId},
+            {shape.hidden / 8, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+  specializeFormats(graph, std::array{&s});
+  return true;
 }
 
 bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept {
