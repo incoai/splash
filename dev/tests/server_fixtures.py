@@ -298,7 +298,7 @@ class ImagePadTokenizer(FakeTokenizer):
 
 
 class PassthroughStreamer:
-    def __init__(self, tokenizer, callback, *args):
+    def __init__(self, tokenizer, callback, *args, **kwargs):
         self.tokenizer = tokenizer
         self.callback = callback
         self.stop_sequence = None
@@ -954,6 +954,7 @@ def main_args(**overrides):
             "thinking_token_budget": None,
             "thinking_end_text": None,
             "chat_template_file": None,
+            "opencc": None,
             "max_context": None,
             "max_memory": None,
             "idle_release": None,

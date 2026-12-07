@@ -675,6 +675,7 @@ class LauncherTests(unittest.TestCase):
             "--mmproj",
             "--chat-template-file",
             "--loop-adapter",
+            "--opencc",
             "--reasoning-effort",
         }
         self.assertIn("--max-memory", flags)

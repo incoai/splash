@@ -121,6 +121,27 @@ OPTIONS = {
         },
         ("", " "),
     ),
+    "--opencc": values(
+        "--opencc",
+        {
+            "none": None,
+            "off": None,
+            "/srv/opencc/custom.json": "/srv/opencc/custom.json",
+            "/Users/Alice/My Configs/s2tw.json": "/Users/Alice/My Configs/s2tw.json",
+            "~/custom.json": str(Path.home() / "custom.json"),
+            "s2tw": "s2tw",
+            "s2twp": "s2twp",
+        },
+        (
+            "",
+            " ",
+            "two words",
+            " /srv/opencc/custom.json",
+            "/srv/opencc/custom.json ",
+            "/srv/opencc\tcustom.json",
+            "bogus",
+        ),
+    ),
     "--loop-adapter": values(
         "--loop-adapter",
         {str(LOOP_ADAPTER): LOOP_ADAPTER},
@@ -332,6 +353,7 @@ class ServeOptionsTests(unittest.TestCase):
             "SPLASH_DEFAULT_REASONING_EFFORT",
             "SPLASH_THINKING_TOKEN_BUDGET",
             "SPLASH_THINKING_END_TEXT",
+            "SPLASH_OPENCC",
         ):
             os.environ.pop(name, None)
 
@@ -405,6 +427,7 @@ class ServeOptionsTests(unittest.TestCase):
                 "--default-reasoning-effort",
             ),
             ("SPLASH_THINKING_TOKEN_BUDGET", "4096", 4096, "--thinking-token-budget"),
+            ("SPLASH_OPENCC", "s2tw", "s2tw", "--opencc"),
             ("SPLASH_API_KEY", "environment-key", "environment-key", "--api-key"),
         ):
             for parse, required in PARSERS:

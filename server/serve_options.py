@@ -18,6 +18,7 @@ from pathlib import Path
 from . import images, origins, request_fields, unix_socket
 from .chat_format import REASONING_EFFORTS, named_effort
 from .http_security import validate_api_key
+from .opencc_filter import OPENCC_PRESETS
 from .protocol import MAX_THINKING_END_TOKENS, SAMPLING_FIELDS
 
 # The most context --max-context takes: the most any family serves
@@ -451,6 +452,35 @@ def parse_thinking_token_budget(value):
     return tokens
 
 
+def parse_opencc_config(value):
+    """Parse an OpenCC preset name, a .json config path, or 'none'/'off'."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or any(not c.isprintable() or c in "\r\n\t\v\f" for c in value)
+    ):
+        raise argparse.ArgumentTypeError(
+            "must be 'none', an OpenCC config name (such as s2tw), or a .json path"
+        )
+    lower = value.lower()
+    if lower in ("none", "off", "0", "false"):
+        return None
+    if (
+        "/" in value
+        or "\\" in value
+        or value.startswith("~")
+        or lower.endswith(".json")
+    ):
+        return str(Path(value).expanduser()) if value.startswith("~") else value
+    if value in OPENCC_PRESETS:
+        return value
+    raise argparse.ArgumentTypeError(
+        f"unknown OpenCC config {value!r}; expected one of "
+        f"{', '.join(sorted(OPENCC_PRESETS))}, none, or a .json path"
+    )
+
+
 # The help's option groups, in the order `splash serve --help` lists them:
 # each group's key and title. The launcher's own model options and --port
 # join "model" and "network".
@@ -485,6 +515,11 @@ class EngineArgument:
 def _auto_text(value):
     """A value whose default None the engine spells auto."""
     return "auto" if value is None else str(value)
+
+
+def _opencc_text(value):
+    """Format an --opencc value, preserving explicit 'none' overrides."""
+    return "none" if value is None else str(value)
 
 
 def _spelled(text):
@@ -898,6 +933,19 @@ SERVE_OPTIONS = (
             help="a Jinja chat template to render every request with, in place "
             "of the model's own; read once at startup (default: the model's)",
         ),
+    ),
+    ServeOption(
+        "--opencc",
+        "api",
+        dict(
+            type=parse_opencc_config,
+            metavar="CONFIG",
+            help="OpenCC output filter for streamed prose and reasoning (for "
+            "example s2tw or s2twp, or a .json path), leaving tool-call "
+            "payloads verbatim (default: SPLASH_OPENCC, else none)",
+        ),
+        environment="SPLASH_OPENCC",
+        text=_opencc_text,
     ),
     ServeOption(
         "--max-request-size",

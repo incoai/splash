@@ -65,6 +65,7 @@ from .http_security import (
 from .images import MAX_ASPECT, MAX_IMAGE_BYTES
 from .latency import RequestLatency
 from .metrics import prometheus_metrics
+from .opencc_filter import OpenCCError, open_converter
 from .origins import ANY_ORIGIN
 from .output import (
     ReasoningSplitter,
@@ -1398,6 +1399,7 @@ def main():
     server = None
     runtime = None
     backend = None
+    opencc = None
     # Why the backend stopped restarting the engine, once it has.
     stopped = None
     # Why the start failed, which the record says once the engine has stopped
@@ -1480,6 +1482,13 @@ def main():
         if args.chat_template_file is not None:
             custom = read_template_file(args.chat_template_file)
             print_status(f"Chat template file · {args.chat_template_file}")
+        opencc_config = getattr(args, "opencc", None)
+        if opencc_config is not None:
+            try:
+                opencc = open_converter(opencc_config)
+            except OpenCCError as error:
+                raise OptionError(str(error)) from None
+            print_status(f"OpenCC · {opencc_config}")
 
         def warming(event):
             # As the warm-up begins and as each of its steps ends: it can take
@@ -1557,12 +1566,13 @@ def main():
             else:
                 serve_record.recovered(args.serve_record)
 
-        backend = NativeBackend(
-            runtime,
-            tokenizer,
-            request_logger=print_request,
-            thinking_end=thinking_end,
-        )
+        backend_kwargs = {
+            "request_logger": print_request,
+            "thinking_end": thinking_end,
+        }
+        if opencc is not None:
+            backend_kwargs["opencc"] = opencc
+        backend = NativeBackend(runtime, tokenizer, **backend_kwargs)
         # A server that serves nothing more stops as on SIGTERM and exits
         # ENGINE_STOPPED_STATUS below.
         backend.on_stopped = stop_serving
@@ -1681,6 +1691,8 @@ def main():
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             if server is not None:
                 server.server_close()
+            if opencc is not None:
+                opencc.close()
             if failure is not None:
                 serve_record.failed(args.serve_record, failure)
     if stopped is not None:
