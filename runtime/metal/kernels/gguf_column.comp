@@ -89,34 +89,44 @@ void main() {
   }
   for (uint r = 0; r < 2u; ++r) parts[sg][r][lane] = sums[r];
   barrier();
-  if (tid >= 32u) return;
-  for (uint r = 0; r < 2u && r < p.rows; ++r) {
-    float total = 0.0;
-    for (uint s = 0; s < 8u; ++s) total += parts[s][r][lane];
-    sums[r] = total;
-  }
+  // Every invocation reaches every barrier: the fold's lanes are a predicate,
+  // not an early return — a barrier under divergent flow is undefined.
+  const bool head = tid < 32u;
   const uint destination = p.out_offset + column;
-  if (p.splits > 1u) {
-    const uint width = p.out_stride;
-    const uint64_t at = uint64_t(split) * p.rows * width + destination;
-    for (uint r = 0; r < 2u && r < p.rows; ++r)
-      partials.v[uint(at + uint64_t(r) * width)] = sums[r];
-    memoryBarrierBuffer();
-    barrier();
-    if (lane == 0u)
-      arrival = atomicAdd(counters.v[p.out_offset / 32u + tile], 1u);
-    barrier();
-    if (arrival != p.splits - 1u) return;
-    memoryBarrierBuffer();
+  if (head) {
     for (uint r = 0; r < 2u && r < p.rows; ++r) {
       float total = 0.0;
-      for (uint s = 0u; s < p.splits; ++s)
-        total += s == split ? sums[r]
-                            : partials.v[uint(uint64_t(s) * p.rows * width + uint64_t(r) * width + destination)];
+      for (uint s = 0; s < 8u; ++s) total += parts[s][r][lane];
       sums[r] = total;
     }
-    if (lane == 0u) atomicExchange(counters.v[p.out_offset / 32u + tile], 0u);
+    if (p.splits > 1u) {
+      const uint64_t at = uint64_t(split) * p.rows * p.out_stride + destination;
+      for (uint r = 0; r < 2u && r < p.rows; ++r)
+        partials.v[uint(at + uint64_t(r) * p.out_stride)] = sums[r];
+    }
   }
+  bool lastSplit = true;
+  if (p.splits > 1u) {
+    memoryBarrierBuffer();
+    barrier();
+    if (tid == 0u)
+      arrival = atomicAdd(counters.v[p.out_offset / 32u + tile], 1u);
+    barrier();
+    lastSplit = arrival == p.splits - 1u;
+    memoryBarrierBuffer();
+    if (head && lastSplit) {
+      for (uint r = 0; r < 2u && r < p.rows; ++r) {
+        float total = 0.0;
+        for (uint s = 0u; s < p.splits; ++s)
+          total += s == split ? sums[r]
+                              : partials.v[uint(uint64_t(s) * p.rows * p.out_stride +
+                                                uint64_t(r) * p.out_stride + destination)];
+        sums[r] = total;
+      }
+    }
+    if (tid == 0u && lastSplit) atomicExchange(counters.v[p.out_offset / 32u + tile], 0u);
+  }
+  if (!(head && lastSplit)) return;
   for (uint r = 0; r < 2u && r < p.rows; ++r) {
     const uint64_t at = uint64_t(r) * p.out_stride + destination;
 #ifdef OUT_F32

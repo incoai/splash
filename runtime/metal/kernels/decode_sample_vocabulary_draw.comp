@@ -5,6 +5,7 @@
 // rejection sampling without replacement), then draws a range by weight
 // and walks it for the token.
 #version 450
+#extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer Logits { float v[]; } logitsBuf;
@@ -23,7 +24,7 @@ layout(set = 0, binding = 9, std430) readonly buffer Sources { uint v[]; } sourc
 layout(set = 0, binding = 10, std430) readonly buffer Candidates { uint v[]; } candidatesBuf;
 layout(set = 0, binding = 11, std430) readonly buffer Draws { uint v[]; } drawsBuf;
 layout(set = 0, binding = 12, std430) readonly buffer Next { float v[]; } nextBuf;
-layout(set = 0, binding = 13, std140) uniform Params {
+layout(set = 0, binding = 13, scalar) uniform Params {
   uint vocabulary;
   uint mask_words;
   uint mask_row;

@@ -5,6 +5,7 @@
 // Params repacked for std140: u64 multipliers are scalars, the u32 arrays
 // are uvec4s (16-byte stride).
 #version 450
+#extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer Tokens { uint v[]; } tokens;
@@ -12,11 +13,13 @@ layout(set = 0, binding = 1, std430) readonly buffer Tree { uint v[]; } tree;
 layout(set = 0, binding = 2, std430) readonly buffer LaneRows { uint v[]; } lane_rows;
 layout(set = 0, binding = 3, std430) readonly buffer Before { uint v[]; } before;
 layout(set = 0, binding = 4, std430) writeonly buffer Indices { uint v[]; } indices;
-layout(set = 0, binding = 5, std140) uniform Params {
+layout(set = 0, binding = 5, scalar) uniform Params {
   uint lanes;
+  uint rows;
   uint ngram;
   uint heads_per_ngram;
   uint eos;
+  uint padding;
   uint64_t mult0;
   uint64_t mult1;
   uint64_t mult2;

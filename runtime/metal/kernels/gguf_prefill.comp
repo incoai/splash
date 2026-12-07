@@ -5,6 +5,7 @@
 // each weight element once for all its rows. -DAF_BITS/-DAF_MG give the
 // MLX affine format's code width and groups of 32 per meta unit.
 #version 450
+#extension GL_EXT_scalar_block_layout : require
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
@@ -16,12 +17,12 @@ layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint16_t v[]; } inp
   layout(set = 0, binding = I + 2, std430) readonly buffer M##S { uint v[]; } m##S;
 SEG(a, 1) SEG(b, 4) SEG(c, 7)
 layout(set = 0, binding = 10, std430) writeonly buffer Out { uint16_t v[]; } outBuf;
-layout(set = 0, binding = 11, std140) uniform Params {
+layout(set = 0, binding = 11, scalar) uniform Params {
   uint input_size;
   uint rows;
   uint out_stride;
-  uvec4 cols;
-  uvec4 offset;
+  uint cols[3];
+  uint offset[3];
 };
 
 int segSel;
@@ -67,7 +68,7 @@ void main() {
   const uint K = input_size;
   const uint first = gl_WorkGroupID.x * 128u;
   const uint tile = gl_WorkGroupID.y;
-  const uint t0 = cols.x / 64u, t1 = t0 + cols.y / 64u;
+  const uint t0 = cols[0] / 64u, t1 = t0 + cols[1] / 64u;
   segSel = tile < t0 ? 0 : tile < t1 ? 1 : 2;
   const uint local = tile - (segSel == 0 ? 0u : segSel == 1 ? t0 : t1);
   const uint column = local * 64u + tid % 64u;

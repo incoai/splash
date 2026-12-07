@@ -2,6 +2,7 @@
 // the grid's 32-column tiles cover the segments in binding order, each tile
 // decoding its segment's planes at its own format (GgufColumnFusedParams).
 #version 450
+#extension GL_EXT_scalar_block_layout : require
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
@@ -19,13 +20,13 @@ layout(set = 0, binding = 9, std430) readonly buffer Mc { uint v[]; } mc;
 layout(set = 0, binding = 10, std430) writeonly buffer OutBuf { uint16_t v[]; } outputBuf;
 layout(set = 0, binding = 11, std430) coherent buffer Partials { float v[]; } partials;
 layout(set = 0, binding = 12, std430) coherent buffer Counters { uint v[]; } counters;
-layout(set = 0, binding = 13, std140) uniform Params {
+layout(set = 0, binding = 13, scalar) uniform Params {
   uint rows;
   uint input_size;
   uint out_stride;
-  uvec4 cols;
-  uvec4 fmt;
-  uvec4 offset;
+  uint cols[3];
+  uint fmt[3];
+  uint offset[3];
   uint splits;
 } p;
 
@@ -83,15 +84,15 @@ void main() {
   const uint tid = gl_LocalInvocationIndex, sg = tid / 32u, lane = tid % 32u;
   const uint tile = gl_WorkGroupID.x, split = gl_WorkGroupID.y;
   // The segment this tile covers and the tile's index within it.
-  uint acc = p.cols.x / 32u;
+  uint acc = p.cols[0] / 32u;
   segSel = 0;
   uint local = tile;
   if (tile >= acc) {
     local -= acc;
-    acc += p.cols.y / 32u;
+    acc += p.cols[1] / 32u;
     segSel = 1;
     if (tile >= acc) {
-      local -= acc - p.cols.y / 32u;
+      local -= acc - p.cols[1] / 32u;
       segSel = 2;
     }
   }
@@ -114,33 +115,44 @@ void main() {
   }
   for (uint r = 0; r < 2u; ++r) parts[sg][r][lane] = sums[r];
   barrier();
-  if (tid >= 32u) return;
-  for (uint r = 0; r < 2u && r < p.rows; ++r) {
-    float total = 0.0;
-    for (uint s = 0; s < 8u; ++s) total += parts[s][r][lane];
-    sums[r] = total;
-  }
+  // Every invocation reaches every barrier: the fold's lanes are a predicate,
+  // not an early return — a barrier under divergent flow is undefined.
+  const bool head = tid < 32u;
   const uint destination = out_offset + column;
-  if (p.splits > 1u) {
-    const uint width = p.out_stride;
-    const uint64_t at = uint64_t(split) * p.rows * width + destination;
-    for (uint r = 0; r < 2u && r < p.rows; ++r)
-      partials.v[uint(at + uint64_t(r) * width)] = sums[r];
-    memoryBarrierBuffer();
-    barrier();
-    if (lane == 0u) arrival = atomicAdd(counters.v[out_offset / 32u + local], 1u);
-    barrier();
-    if (arrival != p.splits - 1u) return;
-    memoryBarrierBuffer();
+  if (head) {
     for (uint r = 0; r < 2u && r < p.rows; ++r) {
       float total = 0.0;
-      for (uint s = 0u; s < p.splits; ++s)
-        total += s == split ? sums[r]
-                            : partials.v[uint(uint64_t(s) * p.rows * width + uint64_t(r) * width + destination)];
+      for (uint s = 0; s < 8u; ++s) total += parts[s][r][lane];
       sums[r] = total;
     }
-    if (lane == 0u) atomicExchange(counters.v[out_offset / 32u + local], 0u);
+    if (p.splits > 1u) {
+      const uint64_t at = uint64_t(split) * p.rows * p.out_stride + destination;
+      for (uint r = 0; r < 2u && r < p.rows; ++r)
+        partials.v[uint(at + uint64_t(r) * p.out_stride)] = sums[r];
+    }
   }
+  bool lastSplit = true;
+  if (p.splits > 1u) {
+    memoryBarrierBuffer();
+    barrier();
+    if (tid == 0u)
+      arrival = atomicAdd(counters.v[out_offset / 32u + local], 1u);
+    barrier();
+    lastSplit = arrival == p.splits - 1u;
+    memoryBarrierBuffer();
+    if (head && lastSplit) {
+      for (uint r = 0; r < 2u && r < p.rows; ++r) {
+        float total = 0.0;
+        for (uint s = 0u; s < p.splits; ++s)
+          total += s == split ? sums[r]
+                              : partials.v[uint(uint64_t(s) * p.rows * p.out_stride +
+                                                uint64_t(r) * p.out_stride + destination)];
+        sums[r] = total;
+      }
+    }
+    if (tid == 0u && lastSplit) atomicExchange(counters.v[out_offset / 32u + local], 0u);
+  }
+  if (!(head && lastSplit)) return;
   for (uint r = 0; r < 2u && r < p.rows; ++r)
     outputBuf.v[uint(uint64_t(r) * p.out_stride + destination)] = bf16Of(sums[r]);
 }
