@@ -79,8 +79,10 @@ void requireSegmentPlanes(const QuantizedSegment &segment, std::string_view what
 // A gate/up pair runs as one plan, GateUp, of up to one row group's rows
 // (kMaximumDecodeTileRows); past them, as a gate plan and an up plan that applies
 // silu(gate), UpWithGate (Linear::addSwiGlu), which the column tile does not
-// run.
-enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate };
+// run. HyperLow stores silu(bf16(v) / HYPER_CONNECTION_MAXIMUM_STREAMS), a
+// hyper-connection mix's low step (ops::HyperConnection::addLow), where its
+// plan takes it (Linear::takesHyperLow).
+enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperLow };
 // The tiles run 64 columns per threadgroup; a one-pass gate/up
 // (LinearConfig::oneGateUpPass) runs 32 columns of both tensors per
 // threadgroup of one simdgroup. The staged tiles, GgufStaged and GgufPrefill,
@@ -422,6 +424,12 @@ public:
   // picks it.
   [[nodiscard]] static LinearPlan plan(LinearWorkload workload, LinearConfig config,
                                        FloatOutput destination);
+  // Whether a plain `plan` of `projection` takes the HyperLow epilogue: into
+  // bf16 on the column or matrix tile, whose kernels decode every quantized
+  // format at run time, of quantized segments alone. The policy plans a
+  // HyperLow workload as it plans the plain one, so its sums are the plain
+  // plan's bit for bit.
+  [[nodiscard]] static bool takesHyperLow(const LinearPlan &plan, const Projection &projection) noexcept;
   // Returns what the scratch table describes after the dispatch.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,

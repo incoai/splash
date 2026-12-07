@@ -147,6 +147,9 @@ REASONING_EFFORT_ALIASES = {
     "max": "xhigh",
     "minimal": "low",
 }
+# The efforts each template source has rejected, by enable_thinking
+# (render_chat_template).
+_REJECTED_EFFORTS = set()
 
 
 def template_options(
@@ -185,30 +188,50 @@ def render_chat_template(tokenizer, messages, options, *, chat_format=QWEN):
     effort_aliases), and one that rejects "none" while thinking is off
     renders by enable_thinking alone. A variable the template reads under
     another name (chat_format's template_variable_aliases) is passed under
-    that name too."""
+    that name too.
+
+    A template source that has rejected an effort renders its alias first
+    after that: Jinja keeps a template's error in reference cycles with the
+    frames of its traceback, which hold their callers', so each rejection
+    would keep the request that met it, with its prepared images and their
+    charge against the in-flight image budget, until the cycle collector
+    ran. The startup probe renders every effort as reasoning_effort passes
+    it, so only an effort set in chat_template_kwargs meets a rejection,
+    once."""
     aliases = chat_format.effort_aliases or REASONING_EFFORT_ALIASES
     options = {
         alias: options[name]
         for name, alias in chat_format.template_variable_aliases.items()
         if name in options
     } | options
+    effort = options.get("reasoning_effort")
+    retry = dict(options)
+    # chat_template_kwargs may set the effort to any JSON value.
+    if isinstance(effort, str) and effort in aliases:
+        retry["reasoning_effort"] = aliases[effort]
+    elif effort == "none" and options.get("enable_thinking") is False:
+        del retry["reasoning_effort"]
+    else:
+        return tokenizer.apply_chat_template(messages, **options)
+    source = options.get("chat_template")
+    rejected = (source, effort, options.get("enable_thinking"))
+    if source is not None and rejected in _REJECTED_EFFORTS:
+        try:
+            return tokenizer.apply_chat_template(messages, **retry)
+        except TemplateError:
+            pass  # Rendered again below, to fail as its own effort does.
     try:
         return tokenizer.apply_chat_template(messages, **options)
     except TemplateError as error:
-        effort = options.get("reasoning_effort")
-        retry = dict(options)
-        if effort in aliases:
-            retry["reasoning_effort"] = aliases[effort]
-        elif effort == "none" and options.get("enable_thinking") is False:
-            del retry["reasoning_effort"]
-        else:
-            raise
         try:
-            return tokenizer.apply_chat_template(messages, **retry)
+            rendered = tokenizer.apply_chat_template(messages, **retry)
         except TemplateError:
             # The alias is Splash's own fallback: the request reads what its
             # own effort met.
             raise error from None
+    if source is not None:
+        _REJECTED_EFFORTS.add(rejected)
+    return rendered
 
 
 @dataclass(frozen=True, slots=True)

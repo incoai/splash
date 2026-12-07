@@ -3,7 +3,6 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/QuantFormat.h"
 #include "model/GgufImageLayout.hpp"
-#include "model/Hy4.hpp"
 #include "model/StateLayout.hpp"
 #include "model/WeightLayout.hpp"
 
@@ -90,11 +89,9 @@ bool routerType(uint32_t type) { return floatProjectionType(type) || (quantizedT
 // A projection of fewer rows than a plane tile (smallProjection): a float
 // projection's type, or a quantized one.
 bool smallProjectionType(uint32_t type) { return floatProjectionType(type) || quantizedType(type); }
-// A tensor of F32 rows (floatRows): F32, or BF16 or Q8_0, which widen or
-// decode to it.
-bool floatRowType(uint32_t type) { return floatProjectionType(type) || type == ggml::kQ8_0; }
-// A tensor the float projection runs (floatTensor): a float projection's
-// type, or any of a format, which decodes to F32.
+// A tensor the float projection runs (floatTensor) or of F32 rows
+// (floatRows): a float projection's type, or any of a format, which decodes
+// to F32.
 bool floatTensorType(uint32_t type) { return floatProjectionType(type) || quantizedType(type); }
 
 // Throws unless a [rows, columns] tensor in format is whole plane tiles,
@@ -258,7 +255,7 @@ public:
   // A BF16 or F16 routed experts' tensor's rows as weightForm's Q8_0 form
   // makes them whatever --weights says (MXFP8 where its values are exactly
   // MXFP8's), as a draft's weights load whatever the mode: Hy4-flash's MTP
-  // block, whose experts take 3.59 GiB so, against 6.75 stored.
+  // block, whose experts take 3.59 GB so, against 6.75 stored.
   std::pair<uint32_t, TensorRows> q8_0ExpertRows(const GgufTensor &tensor, uint64_t rows, uint64_t columns) const {
     PlanOptions options = options_;
     options.weights = Float16Weights::Q8_0;
@@ -474,19 +471,16 @@ public:
     image_.repack(std::move(repack));
   }
 
-  // Hy4's absorbed MLA stores a native matrix for each query head.
-  void latentProjection(const std::string &name, uint64_t heads, uint64_t rows, uint64_t columns) {
+  // A tensor [rows, columns] as BF16 rows (Hy4-flash's absorbed MLA's
+  // per-head k and v matrices): BF16 as stored, F32 rounded to the nearest
+  // BF16, another type's decoded to BF16, as its gather decodes them.
+  void bfloat16Rows(const std::string &name, uint64_t rows, uint64_t columns) {
     const GgufTensor *tensor = find(name, alphaBetaType);
     if (!tensor) return;
-    if (tensor->dims != std::vector<uint64_t>{columns, rows, heads})
-      throw GgufError("unexpected shape for " + name);
-    if (tensor->type == ggml::kBF16) {
-      copiedRows(*tensor, storedRowBytes(*tensor));
-      return;
-    }
-    const uint64_t totalRows = heads * rows;
-    image_.descriptor(ggml::kBF16, totalRows, columns, {}, {totalRows * columns * sizeof(uint16_t), 0, 0}, name);
-    image_.copy(tensorRows(*tensor, totalRows, storedRowBytes(*tensor)),
+    if (tensor->rows() != rows || tensor->columns() != columns) throw GgufError("unexpected shape for " + name);
+    if (tensor->type == ggml::kBF16) return copiedRows(*tensor, storedRowBytes(*tensor));
+    image_.descriptor(ggml::kBF16, rows, columns, {}, {rows * columns * sizeof(uint16_t), 0, 0}, name);
+    image_.copy(tensorRows(*tensor, rows, storedRowBytes(*tensor)),
                 tensor->type == ggml::kF32 ? Conversion::RoundToBfloat16 : Conversion::DequantizeToBfloat16);
   }
 
@@ -504,45 +498,25 @@ public:
     copiedRows(*tensor, storedRowBytes(*tensor));
   }
 
-  // An F32, BF16 or Q8_0 tensor [rows, columns] as F32 rows: as stored, or
-  // the F32 values BF16 widens to and Q8_0 decodes to exactly (the
-  // hyper-connections' injection weights and the MoE shared-expert scalar
-  // gate, which the select kernel reads). withDescriptor makes it a float
-  // tensor a projection or the MoE block reads, else it is its rows alone.
+  // A tensor [rows, columns] as F32 rows (the hyper-connections' injection
+  // weights and the MoE shared-expert scalar gate, which the select kernel
+  // reads): F32 as stored, BF16 widened, and another type of a format as
+  // the F32 values the GPU decodes from its rows as stored, as floatTensor's.
+  // A part of a fused tensor (sources) is whole rows as stored, so whole
+  // blocks of any format. withDescriptor makes it a float tensor a
+  // projection or the MoE block reads, else it is its rows alone.
   void floatRows(const Source &source, uint64_t rows, uint64_t columns, bool withDescriptor) {
-    const GgufTensor *tensor = find(source.name, floatRowType);
+    const GgufTensor *tensor = find(source.name, floatTensorType);
     if (!tensor) return;
     if (!holds(*tensor, source, rows) || tensor->columns() != columns)
-      throw GgufError("expected an F32, BF16 or Q8_0 [" + std::to_string(rows) + ", " + std::to_string(columns) +
-                      "] tensor: " + source.name);
-    floatRowsOf(*tensor, source, rows, columns, withDescriptor);
-  }
-
-  // A tensor [rows, columns] as F32 rows, of any type: floatRows' types as
-  // it takes them, or a format's rows decoded to the F32 values they hold
-  // as the model loads (Hy4-flash's hyper-connection mixes, which AngelSlim's
-  // SPARK-4Bit-Fast stores as NVFP4).
-  void decodedRows(const std::string &name, uint64_t rows, uint64_t columns) {
-    const GgufTensor *tensor = find(name, floatTensorType);
-    if (!tensor) return;
-    if (tensor->rows() != rows || tensor->columns() != columns)
-      throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] tensor: " + name);
-    if (floatRowType(tensor->type))
-      floatRowsOf(*tensor, name, rows, columns, false);
-    else
-      image_.copy(tensorRows(*tensor, rows, storedRowBytes(*tensor)), Conversion::DequantizeToFloat32);
-  }
-
-  void floatRowsOf(const GgufTensor &found, const Source &source, uint64_t rows, uint64_t columns,
-                   bool withDescriptor) {
-    const GgufTensor *tensor = &found;
-    const bool widen = tensor->type == ggml::kBF16, dequantize = tensor->type == ggml::kQ8_0;
+      throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] tensor: " +
+                      source.name);
     if (withDescriptor)
       image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, source.name);
-    image_.copy(sliced(tensorRows(*tensor, tensor->rows(), tensor->bytes / tensor->rows()), source, rows),
-                widen        ? Conversion::WidenToFloat32
-                : dequantize ? Conversion::DequantizeToFloat32
-                             : Conversion::None);
+    image_.copy(sliced(tensorRows(*tensor, tensor->rows(), storedRowBytes(*tensor)), source, rows),
+                floatType(tensor->type)       ? Conversion::None
+                : tensor->type == ggml::kBF16 ? Conversion::WidenToFloat32
+                                              : Conversion::DequantizeToFloat32);
   }
 
   // A table's rows [rows, columns] in a GGUF format, after their descriptor
@@ -907,166 +881,13 @@ struct FlintGguf final {
                      std::vector<Image> &) {}
 };
 
-struct Hy4Gguf final {
-  static constexpr std::string_view architecture = Hy4Layout::ggufArchitecture;
-  static constexpr uint64_t kSigmoidGating = 2;
-
-  template <class Expect, class ExpectFloat, class ExpectArray>
-  static void metadata(const Expect &expect, const ExpectFloat &expectFloat, const ExpectArray &expectArray,
-                       const QwenTargetDimensions &g) {
-    const Hy4Dimensions &d = g.hy4;
-    const uint32_t blocks = g.layers + d.nextnLayers;
-    const auto perLayer = [&](std::span<const double> values, uint32_t count, const auto &expected) {
-      if (values.size() != count) return false;
-      for (uint32_t layer = 0; layer < g.layers; ++layer)
-        if (values[layer] != expected(layer)) return false;
-      return true;
-    };
-    expectArray("attention.head_count", [&](auto values) {
-      return perLayer(values, blocks, [&](uint32_t layer) { return d.attentionHeads[layer]; });
-    });
-    expectArray("attention.sliding_window_pattern", [&](auto values) {
-      return perLayer(values, blocks, [&](uint32_t layer) { return g.slidingLayers >> layer & 1; });
-    });
-    expectArray("attention.indexer.types", [&](auto values) {
-      return perLayer(values, g.layers, [&](uint32_t layer) { return d.indexerLayers >> layer & 1; });
-    });
-    expectArray("swiglu_clamp_exp", [&](auto values) {
-      return perLayer(values, blocks, [&](uint32_t) { return d.swigluLimit; });
-    });
-    expectArray("ple.layers", [&](std::span<const double> ids) {
-      if (ids.size() != static_cast<size_t>(std::popcount(d.engramLayers))) return false;
-      size_t i = 0;
-      for (uint32_t layer = 0; layer < g.layers; ++layer)
-        if ((d.engramLayers >> layer & 1) && ids[i++] != layer) return false;
-      return true;
-    });
-    if (d.nextnLayers) expect("nextn_predict_layers", d.nextnLayers);
-    expect("attention.key_length", g.attentionHeadDimension);
-    expect("attention.value_length", d.kvRank);
-    expect("attention.key_length_mla", d.qkHeadDimension);
-    expect("attention.value_length_mla", d.valueHeadDimension);
-    expect("attention.q_lora_rank", d.queryRank);
-    expect("attention.kv_lora_rank", d.kvRank);
-    expect("attention.sliding_window", g.slidingWindow);
-    expect("attention.indexer.head_count", d.indexerHeads);
-    expect("attention.indexer.key_length", d.indexerHeadDimension);
-    expect("attention.indexer.top_k", d.indexerTopK);
-    expect("attention.indexer.kpool", d.indexerPool);
-    expect("attention.indexer.kpool_select_tail", 1);
-    expect("feed_forward_length", g.intermediateSize);
-    expect("leading_dense_block_count", g.leadingDenseLayers);
-    expect("expert_latent_length", d.expertLatentSize);
-    expect("expert_shared_count", g.sharedExpertSlices);
-    expect("expert_gating_func", kSigmoidGating);
-    expect("expert_weights_norm", 1);
-    expect("hyper_connection.count", d.hcStreams);
-    expect("ple.ngram_size", d.engramNgram);
-    expect("ple.heads_per_ngram", d.engramHeads);
-    expect("embedding_length_per_layer_input", d.engramHeadDimension);
-    expect("engram.pad_token_id", d.engramPadToken);
-    expectFloat("attention.layer_norm_rms_epsilon", d.normEpsilon);
-    expectFloat("rope.freq_base_swa", d.slidingRopeTheta);
-    expectFloat("expert_weights_scale", g.expertRoutedScale);
-    expectFloat("hyper_connection.epsilon", d.hcEpsilon);
-    expectFloat("hyper_connection.magnitude", d.hcMagnitude);
-  }
-
-  static void mix(Builder &b, const std::string &stem, uint64_t width, uint64_t mixes, uint64_t scales) {
-    b.decodedRows(stem + "_fn.weight", mixes, width);
-    b.floatNorm(stem + "_scale.weight", scales);
-    b.floatNorm(stem + "_base.weight", mixes);
-  }
-
-  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
-    const Hy4Dimensions &d = g.hy4;
-    const std::string p = prefix(index);
-    const uint64_t hidden = g.hiddenSize, streams = d.hcStreams, heads = d.attentionHeads[index];
-    const bool mtp = index == g.layers;
-    const uint64_t headOutput = heads * d.valueHeadDimension;
-    if (d.engramLayers >> index & 1) {
-      b.quantized(p + "engram_kv.weight", (streams + 1) * hidden, d.engramColumns() * d.engramHeadDimension);
-      b.floatRows(p + "engram_kv_b.weight", streams + 1, hidden, false);
-      b.floatRows(p + "engram_gate.weight", streams, hidden, false);
-      b.floatRows(p + "engram_lookup_norm.weight", d.engramColumns(), d.engramHeadDimension, false);
-      b.floatNorm(p + "engram_pre_gamma.weight", hidden);
-      b.floatRows(p + "engram_hc_scale.weight", streams, hidden, false);
-    }
-    if (mtp) {
-      b.floatNorm(p + "nextn.enorm.weight", hidden);
-      b.floatNorm(p + "nextn.hnorm.weight", hidden);
-      b.quantized(p + "nextn.eh_proj.weight", hidden, 2 * hidden);
-      b.floatNorm(p + "nextn.shared_head_norm.weight", hidden);
-    } else {
-      mix(b, p + "hc_attn", streams * hidden, 2 * streams, 2);
-    }
-    b.floatNorm(p + "attn_norm.weight", hidden);
-    b.quantized(p + "attn_q_a.weight", d.queryRank, hidden);
-    b.floatNorm(p + "attn_q_a_norm.weight", d.queryRank);
-    b.quantized(p + "attn_q_b.weight", heads * d.qkHeadDimension, d.queryRank);
-    b.quantized(p + "attn_kv_a_mqa.weight", g.attentionHeadDimension, hidden);
-    b.floatNorm(p + "attn_kv_a_norm.weight", d.kvRank);
-    b.latentProjection(p + "attn_k_b.weight", heads, d.kvRank, d.qkHeadDimension - 2 * g.rotaryPairs);
-    b.latentProjection(p + "attn_v_b.weight", heads, d.valueHeadDimension, d.kvRank);
-    b.quantized(p + "attn_gate.weight", headOutput, hidden);
-    b.quantized(p + "attn_output.weight", hidden, headOutput);
-    b.floatNorm(p + "attn_sinks.weight", heads);
-    b.floatNorm(p + "post_attention_norm.weight", hidden);
-    if (mtp || (d.indexerLayers >> index & 1)) {
-      const uint64_t width = d.indexerHeadDimension;
-      // The indexer's projections run in fp32 as stored, as a router does.
-      b.router(p + "indexer.attn_q_b.weight", d.indexerHeads * width, d.queryRank);
-      b.router(p + "indexer.attn_k.weight", width, hidden);
-      b.floatNorm(p + "indexer.k_norm.weight", width);
-      b.router(p + "indexer.proj.weight", d.indexerHeads, hidden);
-      b.router(p + "indexer_compressor_value.weight", width, width);
-      b.router(p + "indexer_compressor_gate.weight", width, width);
-      b.floatRows(p + "indexer_compressor_ape.weight", d.indexerPool, width, false);
-      b.floatNorm(p + "indexer_compressor_norm.weight", width);
-    }
-    if (!mtp) mix(b, p + "hc_ffn", streams * hidden, 2 * streams, 2);
-    b.floatNorm(p + "ffn_norm.weight", hidden);
-    if (g.isMoeLayer(index)) {
-      b.quantized(p + "ffn_routed_down.weight", d.expertLatentSize, hidden);
-      b.quantized(p + "ffn_routed_up.weight", hidden, d.expertLatentSize);
-      b.router(p + "ffn_gate_inp.weight", g.experts, hidden);
-      b.floatNorm(p + "exp_probs_b.bias", g.experts);
-      // The MTP block's routed experts, BF16 in AngelSlim's IQ2_AH (6.75 GiB),
-      // load as Q8_0 rows (3.59 GiB; Builder::expertTensor): they only draft,
-      // so they move acceptance, never the target's outputs, and at the
-      // prose probe its draft accepts as many tokens a cycle (2.44) as BF16.
-      b.routedExperts(p, g.experts, g.expertIntermediateSize, d.expertLatentSize, mtp);
-      b.quantized(p + "ffn_gate_shexp.weight", g.expertIntermediateSize, hidden);
-      b.quantized(p + "ffn_up_shexp.weight", g.expertIntermediateSize, hidden);
-      b.quantized(p + "ffn_down_shexp.weight", hidden, g.expertIntermediateSize);
-    } else {
-      ffnImage(b, g, p, index);
-    }
-    b.floatNorm(p + "post_ffw_norm.weight", hidden);
-  }
-
-  static void head(Builder &b, const QwenTargetDimensions &g) {
-    const uint64_t streams = g.hy4.hcStreams;
-    mix(b, "output_hc", streams * g.hiddenSize, streams, 1);
-    b.floatNorm("output_norm.weight", g.hiddenSize);
-  }
-
-  static void tables(const GgufFile &file, const QwenTargetDimensions &g, PlanOptions, Problems &problems,
-                     std::vector<Image> &) {
-    static_cast<void>(hy4EngramTable(file, g.hy4));
-    problems.read(file.require("per_layer_token_embd.weight"));
-  }
-};
-
 // Calls `use` with what the GGUFs of `architecture` hold: the Qwen4
-// architecture's (Qwen4ExpGguf), Flint's (FlintGguf), Hy4-flash's (Hy4Gguf)
-// or the Qwen3.5 hybrid's (HybridGguf). Another architecture is refused, so a
-// layout without a family here fails by name rather than planning as the
-// hybrid.
+// architecture's (Qwen4ExpGguf), Flint's (FlintGguf) or the Qwen3.5 hybrid's
+// (HybridGguf). Another architecture is refused, so a layout without a family
+// here fails by name rather than planning as the hybrid.
 template <class Use> decltype(auto) withFamily(std::string_view architecture, Use &&use) {
   if (architecture == Qwen4ExpGguf::architecture) return use(Qwen4ExpGguf{});
   if (architecture == FlintGguf::architecture) return use(FlintGguf{});
-  if (architecture == Hy4Gguf::architecture) return use(Hy4Gguf{});
   if (std::ranges::find(HybridGguf::architectures, architecture) == HybridGguf::architectures.end())
     throw GgufError("no GGUF family plans architecture " + std::string(architecture));
   return use(HybridGguf{});
@@ -1121,7 +942,13 @@ void addSection(Builder &b, const QwenTargetDimensions &g, const Section &sectio
   case Section::Kind::FloatTensor: return b.floatTensor(section.name, section.rows, section.columns, section.widened);
   case Section::Kind::SmallProjection: return b.smallProjection(section.name, section.rows, section.columns);
   case Section::Kind::Router: return b.router(section.name, section.rows, section.columns);
-  case Section::Kind::RoutedExperts: return b.routedExperts(section.name, section.rows, section.columns, g.hiddenSize);
+  case Section::Kind::RoutedExperts:
+  case Section::Kind::DraftExperts:
+    return b.routedExperts(section.name, section.rows, section.columns, section.inputs ? section.inputs : g.hiddenSize,
+                           section.kind == Section::Kind::DraftExperts);
+  case Section::Kind::FloatRows: return b.floatRows(section.name, section.rows, section.columns, false);
+  case Section::Kind::Bfloat16Rows: return b.bfloat16Rows(section.name, section.rows, section.columns);
+  case Section::Kind::Embedding: return b.embeddingRows(section.name);
   }
 }
 
@@ -1268,9 +1095,9 @@ uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_
   switch (conversion) {
   case Conversion::RoundToBfloat16:
   case Conversion::NarrowToBfloat16: return sourceBytes / 2;
-  case Conversion::WidenToFloat32: case Conversion::CenteredNorm: return sourceBytes * 2;
-  case Conversion::TransposeToFloat32: return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
-  case Conversion::Decay: return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
+  case Conversion::WidenToFloat32: return sourceBytes * 2;
+  case Conversion::CenteredNorm: case Conversion::TransposeToFloat32: case Conversion::Decay:
+    return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
   case Conversion::DequantizeToBfloat16:
   case Conversion::DequantizeToFloat32: {
     const uint64_t columns = decodedColumns(source);
@@ -1422,25 +1249,19 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   const auto expect = [&](const char *key, uint64_t value) { check.expect(key, value); };
   const auto expectFloat = [&](const char *key, double value) { check.expectFloat(key, value); };
   const auto expectArray = [&](const char *key, const auto &matches) { check.expectArray(key, matches); };
-  // Hy4's GGUF counts its MTP block whether or not it names it a nextn layer.
-  const auto nextn = metadata.unsignedValue(arch + ".nextn_predict_layers").value_or(0);
-  expect("block_count", geometry.layers + (geometry.hy4.present() ? geometry.hy4.nextnLayers : nextn));
+  expect("block_count", geometry.layers + metadata.unsignedValue(arch + ".nextn_predict_layers").value_or(0));
   expect("embedding_length", geometry.hiddenSize);
+  expect("attention.head_count", geometry.attentionWidth / geometry.attentionHeadDimension);
   expect("attention.head_count_kv", geometry.attentionKvHeads);
-  if (architecture != Hy4Gguf::architecture) {
-    expect("attention.head_count", geometry.attentionWidth / geometry.attentionHeadDimension);
-    expect("attention.key_length", geometry.attentionHeadDimension);
-    expect("attention.value_length", geometry.attentionHeadDimension);
-  }
+  expect("attention.key_length", geometry.attentionHeadDimension);
+  expect("attention.value_length", geometry.attentionHeadDimension);
   // A GGUF whose RoPE rotates whole heads (Flint's) need not state the
   // rotated dimensions, but one that does states the target's.
   if (2 * geometry.rotaryPairs != geometry.attentionHeadDimension ||
       metadata.unsignedValue(arch + ".rope.dimension_count"))
     expect("rope.dimension_count", 2ull * geometry.rotaryPairs);
   expectFloat("rope.freq_base", geometry.rotaryTheta);
-  // Hy4's norms take its own epsilon (Hy4Gguf::metadata); the other
-  // families' kernels compile Splash's epsilon. None reads a RoPE scaling.
-  if (!geometry.latentFamily()) expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
+  expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
   if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); scaling && *scaling != "none")
     check.mismatch("rope.scaling.type " + *scaling + " (expected none)");
   if (geometry.gdnLayerCount()) {
@@ -1456,10 +1277,8 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
     expect("expert_count", geometry.experts);
     expect("expert_used_count", geometry.expertsPerToken);
     expect("expert_feed_forward_length", geometry.expertIntermediateSize);
-    // Hy4's GGUFs state their shared expert's width apart (Hy4Gguf::metadata).
-    if (!geometry.latentFamily())
-      expect("expert_shared_feed_forward_length",
-             uint64_t{geometry.sharedExpertSlices} * geometry.expertIntermediateSize);
+    expect("expert_shared_feed_forward_length",
+           uint64_t{geometry.sharedExpertSlices} * geometry.expertIntermediateSize);
   } else {
     expect("feed_forward_length", geometry.intermediateSize);
   }
@@ -1517,96 +1336,29 @@ std::vector<Image> planImages(const GgufFile &file, std::string_view architectur
 
 std::vector<Image> planTargetImages(const GgufFile &file, const QwenTargetDimensions &geometry, uint32_t layerImages,
                                     PlanOptions options, const std::function<std::vector<Section>(uint32_t)> &layer,
-                                    const std::vector<Section> &head) {
+                                    const std::vector<Section> &head, const std::vector<std::string> &readApart) {
   const auto add = [&](Builder &b, const std::vector<Section> &sections) {
     for (const Section &section : sections) addSection(b, geometry, section);
   };
   return targetImages(
       file, geometry, layerImages, options, [&](Builder &b, uint32_t index) { add(b, layer(index)); },
-      [&](Builder &b) { add(b, head); }, [](Problems &, std::vector<Image> &) {});
+      [&](Builder &b) { add(b, head); },
+      [&](Problems &problems, std::vector<Image> &) {
+        for (const std::string &name : readApart) problems.read(file.require(name));
+      });
 }
 
-std::vector<Image> planHy4MtpImages(const GgufFile &file, const QwenTargetDimensions &geometry, PlanOptions options) {
-  requireMetadata(file, Hy4Gguf::architecture, geometry);
-  if (file.rotation()) throw GgufError("rotated weights are supported for dense targets only");
-  QwenTargetDimensions g = geometry;
-  const uint32_t heads = hy4MtpHeads(file, g);
-  g.hy4.attentionHeads[g.layers] = heads;
+std::vector<Image> planSectionImages(const GgufFile &file, const QwenTargetDimensions &geometry, PlanOptions options,
+                                     std::string_view what, const std::vector<SectionImage> &images) {
   Problems problems;
-  Builder block(file, g, problems, "mtp.bin", g.layers, 1, options);
-  Hy4Gguf::layer(block, g, g.layers);
-  Builder head(file, g, problems, "head.bin", g.layers, 2, options);
-  head.quantized("output.weight", g.vocabularySize, g.hiddenSize);
-  Builder embedding(file, g, problems, "embedding.bin", g.vocabularySize, g.hiddenSize, options);
-  embedding.embeddingRows("token_embd.weight");
-  if (!problems.empty()) throw GgufError("GGUF tensors required for Hy4 MTP: " + problems.text());
-  return {block.finish(), head.finish(), embedding.finish()};
-}
-
-std::vector<Image> planHy4DflyImages(const GgufFile &file, const QwenTargetDimensions &g, PlanOptions options) {
-  const GgufMetadata &metadata = file.metadata();
-  const std::string arch(Hy4DflyLayout::ggufArchitecture);
-  if (metadata.architecture() != arch)
-    throw GgufError("GGUF architecture is " + metadata.architecture() + ", but a Hy4 DFly draft's is " + arch);
-  if (metadata.unsignedValue(arch + ".block_count") != Hy4DflyLayout::layers ||
-      metadata.unsignedValue(arch + ".attention.head_count") != Hy4DflyLayout::heads ||
-      !Hy4DflyLayout::recordedBlock(metadata.unsignedValue(arch + ".block_size").value_or(0)) ||
-      metadata.unsignedValue(arch + ".mask_token_id") != Hy4DflyLayout::maskToken ||
-      metadata.unsignedValue(arch + ".target_index_topk") != g.hy4.indexerTopK)
-    throw GgufError("Hy4 DFly GGUF metadata does not match the drafter this build serves");
-  const auto targets = file.numericArray(arch + ".target_kv_layers");
-  bool same = targets && targets->size() == Hy4DflyLayout::layers;
-  for (uint32_t i = 0; same && i < Hy4DflyLayout::layers; ++i)
-    same = (*targets)[i] == Hy4DflyLayout::targetLayers[i] && (g.hy4.indexerLayers >> Hy4DflyLayout::targetLayers[i] & 1);
-  if (!same) throw GgufError("the Hy4 DFly draft's target layers are not the target's sparse layers it was built for");
-  const GgufTensor *gate = file.find("blk.0.ffn_gate.weight");
-  if (!gate) throw GgufError("GGUF tensors required for Hy4 DFly: blk.0.ffn_gate.weight");
-  const Hy4Dimensions &d = g.hy4;
-  const uint64_t hidden = g.hiddenSize, heads = Hy4DflyLayout::heads, intermediate = gate->rows();
-  const uint64_t headOutput = heads * d.valueHeadDimension;
-  Problems problems;
-  std::vector<Image> images;
-  for (uint32_t index = 0; index < Hy4DflyLayout::layers; ++index) {
-    Builder b(file, g, problems, "dfly-layer-" + std::to_string(index) + ".bin", index, 1, options);
-    const std::string p = "blk." + std::to_string(index) + ".";
-    b.floatNorm(p + "attn_norm.weight", hidden);
-    b.quantized(p + "attn_q_a.weight", d.queryRank, hidden);
-    b.floatNorm(p + "attn_q_a_norm.weight", d.queryRank);
-    b.quantized(p + "attn_q_b.weight", heads * d.qkHeadDimension, d.queryRank);
-    b.quantized(p + "attn_kv_a_mqa.weight", g.attentionHeadDimension, hidden);
-    b.floatNorm(p + "attn_kv_a_norm.weight", d.kvRank);
-    b.latentProjection(p + "attn_k_b.weight", heads, d.kvRank, d.qkHeadDimension - 2 * g.rotaryPairs);
-    b.latentProjection(p + "attn_v_b.weight", heads, d.valueHeadDimension, d.kvRank);
-    b.quantized(p + "attn_gate.weight", headOutput, hidden);
-    b.quantized(p + "attn_output.weight", hidden, headOutput);
-    b.floatNorm(p + "attn_sinks.weight", heads);
-    b.floatNorm(p + "post_attention_norm.weight", hidden);
-    b.floatNorm(p + "ffn_norm.weight", hidden);
-    b.quantized(p + "ffn_gate.weight", intermediate, hidden);
-    b.quantized(p + "ffn_up.weight", intermediate, hidden);
-    b.quantized(p + "ffn_down.weight", hidden, intermediate);
-    images.push_back(b.finish());
+  std::vector<Image> planned;
+  for (const SectionImage &image : images) {
+    Builder b(file, geometry, problems, image.name, image.layer, image.type, options);
+    for (const Section &section : image.sections) addSection(b, geometry, section);
+    planned.push_back(b.finish());
   }
-  Builder head(file, g, problems, "dfly-head.bin", Hy4DflyLayout::layers, 2, options);
-  head.floatNorm("dfly.fusion_enorm.weight", hidden);
-  head.floatNorm("dfly.fusion_hnorm.weight", hidden);
-  head.quantized("dfly.fusion_eh_proj.weight", hidden, 2 * hidden);
-  head.floatNorm("dfly.fusion_gate.weight", hidden);
-  head.floatNorm("dfly.correction_hidden_norm.weight", hidden);
-  head.floatNorm("dfly.correction_embed_norm.weight", hidden);
-  head.quantized("dfly.correction_gate.weight", hidden, 2 * hidden);
-  head.quantized("dfly.correction_up.weight", hidden, 2 * hidden);
-  head.quantized("dfly.correction_down.weight", hidden, hidden);
-  head.floatNorm("dfly.final_norm.weight", hidden);
-  images.push_back(head.finish());
-  // The confidence head, in the embedding's place (the drafter borrows the
-  // target's embedding).
-  Builder confidence(file, g, problems, "dfly-confidence.bin", Hy4DflyLayout::layers + 1, 2, options);
-  confidence.floatNorm("dfly.confidence.weight", hidden);
-  confidence.floatNorm("dfly.confidence_bias.weight", 1);
-  images.push_back(confidence.finish());
-  if (!problems.empty()) throw GgufError("Hy4 DFly GGUF tensors this build cannot load: " + problems.text());
-  return images;
+  if (!problems.empty()) throw GgufError("GGUF tensors required for " + std::string(what) + ": " + problems.text());
+  return planned;
 }
 
 StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t columns) {

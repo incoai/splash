@@ -4,14 +4,13 @@
 #include "model/ExpertStore.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/Hy4Gguf.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/VisionLoader.hpp"
-#include "model/WeightSource.hpp"
 
 #include <span>
-#include <type_traits>
 #include <vector>
 
 namespace splash::model {
@@ -24,17 +23,6 @@ namespace {
 // expert store makes a 24 GB Mac decode 11-23% faster: the rest goes to the
 // experts.
 constexpr uint64_t kTableShareTokens = 128 * 1024;
-
-// The stores of a streamed table of rows of `rowBytes`: its smallest, and
-// the share an automatic row cache takes at most.
-void sizeTableStores(StreamableWeights &weights, uint64_t rowBytes, const SparseRowStoreOptions &rows) {
-  const uint64_t working = SparseRowStore::workingBytes(rowBytes, rows.prefetchRows, rows.stageRows);
-  weights.tableMinimumBytes = working + SparseRowStore::cacheBytesFor(1, rowBytes);
-  // A stage takes a prefill chunk's ids (SparseRowStoreOptions::stageRows).
-  weights.tableShareBytes =
-      working + SparseRowStore::cacheBytesFor(kTableShareTokens / ExecutionLimits::prefillTokenBudget * rows.stageRows,
-                                              rowBytes);
-}
 
 uint64_t loadedBytes(std::span<const gguf::Image> images) {
   uint64_t bytes = 0;
@@ -85,22 +73,12 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
   return result;
 }
 
-// Hy4's Engram tables, in its target GGUF (hy4EngramTable): a table that
-// only streams, through a row cache, or, where `streams` leaves it to load,
-// loads whole. The hash's buffers, from the metadata, load with the weights.
-void addEngramTables(StreamableWeights &weights, const GgufFile &target, const Hy4Layout &layout, bool streams) {
-  if (streams) weights.loadedBytes += hy4EngramHashBytes(layout);
-  weights.tableStreamsOnly = true;
-  const SparseRowTable table = hy4EngramTable(target, layout.hy4).table;
-  const uint64_t bytes = table.rows * table.rowBytes;
-  if (streams) {
-    weights.tableBytes = bytes;
-    weights.tableRowBytes = table.rowBytes;
-    sizeTableStores(weights, table.rowBytes, streamedTableRows(layout));
-  } else {
-    weights.loadedBytes += bytes;
-  }
-}
+// The parts a family's GGUF target loads beside its images: Hy4's Engram
+// tables, MTP block and DFly2 draft (model/Hy4Gguf.hpp), none of another
+// family's.
+template <class Layout>
+void addGgufParts(StreamableWeights &, const std::filesystem::path &, const GgufFile &, const Layout &,
+                  gguf::PlanOptions) {}
 
 } // namespace
 
@@ -116,26 +94,7 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
               layout,
               [&](gguf::PlanOptions options) { return plan.images(target.file(), readingValues(options)); },
               streams, plan.layerImages, plan.firstMoeLayer);
-          if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, Hy4Layout>) {
-            addEngramTables(weights, target.file(), layout, streams.streamTable);
-            if (layout.hy4.mtpEnabled) {
-              const std::optional<OpenGguf> source = layout.hy4.mtpExternal
-                  ? std::optional<OpenGguf>(std::in_place, findTargetGgufs(root / Hy4MtpSource::directory))
-                  : std::nullopt;
-              const auto images =
-                  gguf::planHy4MtpImages((source ? *source : target).file(), Hy4MtpSource::layout(layout),
-                                         readingValues({.weights = streams.weights}));
-              // Loaded only where the routed experts load with their layers
-              // (loadModel): among those.
-              (streams.streamExperts ? weights.expertBytes : weights.loadedBytes) +=
-                  gguf::loadedBytes(images.front()) + residentExpertSlotsBytes(layout.experts);
-            }
-            if (layout.hy4.dflyEnabled) {
-              const OpenGguf dfly(std::vector<std::filesystem::path>{root / Hy4DflyLayout::directory / Hy4DflyLayout::fileName});
-              for (const auto &image : gguf::planHy4DflyImages(dfly.file(), layout, readingValues({.weights = streams.weights})))
-                weights.loadedBytes += gguf::loadedBytes(image);
-            }
-          }
+          addGgufParts(weights, root, target.file(), layout, streams);
           return weights;
         }
         const SafetensorsCheckpoint checkpoint(directory);
@@ -147,10 +106,21 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
       },
       descriptor.target);
   if (descriptor.draft.dflash()) result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);
+  if (descriptor.loopAdapter)
+    result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));
   // The tower's image as its source writes it: an Inkling mmproj's Q8_0
   // projections make its image 329 MiB against the BF16 one's 610.
   if (const auto vision = planVisionLoader(root, descriptor)) result.loadedBytes += vision->image().bytes;
   return result;
+}
+
+void sizeTableStores(StreamableWeights &weights, uint64_t rowBytes, const SparseRowStoreOptions &rows) {
+  const uint64_t working = SparseRowStore::workingBytes(rowBytes, rows.prefetchRows, rows.stageRows);
+  weights.tableMinimumBytes = working + SparseRowStore::cacheBytesFor(1, rowBytes);
+  // A stage takes a prefill chunk's ids (SparseRowStoreOptions::stageRows).
+  weights.tableShareBytes =
+      working + SparseRowStore::cacheBytesFor(kTableShareTokens / ExecutionLimits::prefillTokenBudget * rows.stageRows,
+                                              rowBytes);
 }
 
 } // namespace splash::model

@@ -322,6 +322,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/GgufFile.cpp \
 	runtime/model/Hy4.cpp \
 	runtime/model/Hy4Draft.cpp \
+	runtime/model/Hy4Gguf.cpp \
 	runtime/model/Hy4Target.cpp \
 	runtime/model/GgufImage.cpp \
 	runtime/model/GgufTarget.cpp \
@@ -341,6 +342,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen3_6Moe.cpp \
 	runtime/model/Qwen3_8.cpp \
 	runtime/model/Qwen4Exp.cpp \
+	runtime/model/Qwen4Loop.cpp \
 	runtime/model/Qwen4Steps.cpp \
 	runtime/model/Qwen4ExpTarget.cpp \
 	runtime/model/Flint.cpp \

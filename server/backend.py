@@ -18,7 +18,7 @@ from . import runtime as engine_runtime
 from .chat_format import ChatFormat
 from .constraints import TokenConstraint
 from .diagnostics import print_status
-from .errors import APIError, CapacityError, ConstraintError
+from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
 from .latency import RequestLatency
 from .metrics import metrics_dict
 from .output import StopSearch, mark_spelled_tags
@@ -175,8 +175,9 @@ class Job:
     # The format a chat request's output is read in; None for a request
     # without a chat template.
     chat_format: ChatFormat | None = None
-    # The thinking tokens the job may select before its thinking closes, set
-    # only where that comes before the output limit; None for no cap.
+    # A thinking request's budget of thinking tokens, its own or the server's;
+    # None for no cap. The engine is sent its share of the output
+    # (NativeBackend._thinking_budget).
     thinking_token_budget: int | None = None
     reasoning_tokens: int = 0
     events: queue.Queue = field(default_factory=queue.Queue)
@@ -216,9 +217,10 @@ class Job:
     # one (frontend._head_tokens).
     head_tokens: int = 0
     flags: wire.RequestFlag = wire.RequestFlag(0)
-    # The request asked for more output than the context leaves, and
-    # max_new_tokens was lowered to what it leaves.
-    output_clamped_to_context: bool = False
+    # The output limit a chat request named, which max_new_tokens is lowered
+    # from where the context leaves less room; None where it named none, and
+    # for a request without a chat template.
+    requested_max_new_tokens: int | None = None
     # The request's cache_salt hashed to 128 bits; zero without one.
     cache_salt: int = 0
     latency: RequestLatency | None = None
@@ -228,6 +230,15 @@ class Job:
         """Whether the output may call a tool: tools are offered under a
         choice other than none."""
         return self.tool_policy is not None and bool(self.tool_policy.schemas)
+
+    @property
+    def output_clamped_to_context(self):
+        """Whether the request asked for more output than the context leaves:
+        max_new_tokens is then what it leaves."""
+        return (
+            self.requested_max_new_tokens is not None
+            and self.max_new_tokens < self.requested_max_new_tokens
+        )
 
 
 class CallbackStreamer:
@@ -513,6 +524,23 @@ def _failure_code(error):
     ):
         return error.code
     return "engine_unhealthy"
+
+
+def _fit_to_context(job, context):
+    """Fit a job prepared for one engine's context to `context`, a relaunched
+    engine's, as the frontend fits a request to the context it prepares for:
+    its output to the room its prompt leaves, which the thinking's share
+    (NativeBackend._thinking_budget) and output_clamped_to_context follow.
+    Returns the error a request prepared now would get where its prompt no
+    longer fits, else None."""
+    prompt = len(job.prompt_tokens)
+    # A generation needs room for a token past its prompt; a scoring job
+    # reads the logits where its prompt ends.
+    most = context if job.score_tokens else context - 1
+    if prompt > most:
+        return ContextLengthError(prompt, most)
+    job.max_new_tokens = min(job.max_new_tokens, context - prompt)
+    return None
 
 
 class NativeBackend:
@@ -876,19 +904,31 @@ class NativeBackend:
                 ),
             )
             return
+        # The parked requests were fitted to the context of the engine
+        # before, and a relaunch whose plan holds less serves less, refusing
+        # a request past it: each is fitted to this engine's.
+        context = self.runtime.capabilities.max_context_tokens
         with self.lock:
             # A failure after Ready may already owe the next relaunch, which
             # then resubmits the parked requests.
             reruns = []
+            unfit = []
             if self.restart_due == due:
                 self.restart_due = None
-                reruns = list(self.parked.values())
-                self.parked.clear()
-                for state in reruns:
+                for state in self.parked.values():
                     state.retried = True
+                    error = _fit_to_context(state.job, context)
+                    if error is None:
+                        reruns.append(state)
+                    else:
+                        self._detach_locked(state)
+                        unfit.append((state, error))
+                self.parked.clear()
             self.refresh_due = True
         # Told before the re-runs are written: a write may wait on the engine.
         self._tell()
+        for state, error in unfit:
+            self._end_parked([state], error)
         for state in reruns:
             # The request is rebuilt, never stored: a parked job carried no
             # pixels, and its prompt is the job's own.
@@ -1115,17 +1155,29 @@ class NativeBackend:
 
     def _thinking_budget(self, job):
         """The engine's cutoff of the thinking a job generates in, which it
-        ends with the server's thinking end. The engine's thinking ends at its
-        close or, where a call may follow and a call's opening ends the
-        reasoning, at any call-open token, while count_reasoning_tokens ends
-        the reasoning at a call-open token only where it begins the call's
-        opening: a stray call-open token in the thinking ends the engine's
-        count, and the reasoning can then run past the budget."""
-        if job.thinking_token_budget is None:
+        ends with the server's thinking end: the budget's share of the output,
+        taken as the frame is written, since a relaunch serving less context
+        lowers a waiting job's output (_fit_to_context). The engine's thinking
+        ends at its close or, where a call may follow and a call's opening
+        ends the reasoning, at any call-open token, while
+        count_reasoning_tokens ends the reasoning at a call-open token only
+        where it begins the call's opening: a stray call-open token in the
+        thinking ends the engine's count, and the reasoning can then run past
+        the budget."""
+        budget, max_new = job.thinking_token_budget, job.max_new_tokens
+        requested = job.requested_max_new_tokens
+        if budget is not None and requested is not None:
+            # Where the context leaves less room than the request's limit, the
+            # thinking keeps its share of that room, and the answer the rest; a
+            # limit past the budget plus the room counts as the budget plus the
+            # room.
+            budget = budget * max_new // min(requested, budget + max_new)
+        # A budget the output limit reaches first closes nothing.
+        if budget is None or budget >= max_new:
             return None
         chat_format = job.chat_format
         return wire.ThinkingBudget(
-            job.thinking_token_budget,
+            budget,
             self.thinking_end or (chat_format.think_end_id,),
             chat_format.call_open_id
             if job.may_call_tools and chat_format.calls_end_reasoning
@@ -1191,8 +1243,11 @@ class NativeBackend:
         finally:
             # The frame, the request's last copy of its pixels, is written
             # or refused: the pixels and their charge end here, not with the
-            # response, which may decode for minutes.
+            # response, which may decode for minutes, nor with the batch,
+            # which a reference cycle through the request's frames can hold.
             job.image_pixels = b""
+            if job.image_owner is not None:
+                job.image_owner.release()
             job.image_owner = None
 
     def _admit(self, state, request):
@@ -1231,24 +1286,37 @@ class NativeBackend:
         if refusal is not None:
             self._refuse(state, refusal)
             return
+        rerun = state.retried
         try:
             call = self.runtime.submit(
                 request,
                 # Bound to this run: a re-run's listener knows the failed
                 # run's late events from its own.
-                on_event=functools.partial(self._call_event, state, state.retried),
+                on_event=functools.partial(self._call_event, state, rerun),
                 on_complete=functools.partial(self._call_completed, state),
             )
             with self.lock:
-                if not state.detached:
+                # A failed run's submit that returns once its re-run was
+                # admitted leaves the re-run's call alone: a stop or a cancel
+                # goes to the run in flight. Until the re-run's submit
+                # returns, the request is named by its failed run, as its
+                # Started and Retry lines named it (_end_parked).
+                current = rerun == state.retried
+                if current or job.engine_request_id is None:
+                    job.engine_request_id = call.request_id
+                if current and not state.detached:
                     state.call = call
                 cancel = state.detached or self.closing or job.cancelled.is_set()
-            job.engine_request_id = call.request_id
             if cancel:
                 call.cancel()
         except Exception as error:
             with self.lock:
-                deliver = not state.detached and not state.terminal_enqueued
+                # One that raises then ends nothing: the re-run runs on.
+                deliver = (
+                    rerun == state.retried
+                    and not state.detached
+                    and not state.terminal_enqueued
+                )
                 if deliver:
                     self._detach_locked(state)
             if deliver:
@@ -1284,8 +1352,12 @@ class NativeBackend:
         tokens begin its output under the same lock that parks it
         (_park_locked): a run is parked before its tokens, which are then
         dropped, or answered after them, never re-run once its client may
-        have them. O(1) per event: a flag compare, a dict lookup and a type
-        check under the lock already taken."""
+        have them. Its start and its prompt's progress are published under
+        that lock too: a failed run's start published after its re-run's
+        would put the failed run's cache in the request's usage. O(1) per
+        event under the lock already taken: a flag compare, a dict lookup,
+        type checks and a start's or a progress's publication, which never
+        blocks."""
         with self.lock:
             if (
                 state.detached
@@ -1298,8 +1370,15 @@ class NativeBackend:
             if state.call is None:
                 state.call = call
             cancel = state.job.cancelled.is_set() or self.closing
+            # A start or a prompt's progress is published under the lock
+            # that parks the run, so a failed run's never reaches its client
+            # once the run is parked or its re-run admitted.
+            published = isinstance(event, (wire.StartEvent, wire.PromptProgressEvent))
+            if published:
+                self._on_event(state, event)
         # A raise here is the call's callback error, which cancels it.
-        self._on_event(state, event)
+        if not published:
+            self._on_event(state, event)
         if cancel:
             call.cancel()
 

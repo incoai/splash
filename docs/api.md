@@ -77,9 +77,9 @@ Completions, text completions, Responses and Messages share these fields:
   structured answer is not validated.
 - `return_progress`, with `stream` true: prompt progress before the output
   ([output limits and streaming](#output-limits-and-streaming)).
-- `cache_salt`: a nonempty string. A request shares cached prompts, their KV and
-  states, only with requests of the same salt, and a request without one only
-  with others without one. A salt no other request uses
+- `cache_salt`: a nonempty string. A request shares cached prompts, their
+  tokens, KV and states, only with requests of the same salt, and a request
+  without one only with others without one. A salt no other request uses
   makes it compute its whole prompt itself, except its images' encoded rows,
   which it may take from one cache the runtime keeps for every request, keyed
   by the image and not the salt.
@@ -87,8 +87,10 @@ Completions, text completions, Responses and Messages share these fields:
 Chat Completions also takes `messages`, whose system and developer messages may
 carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`
 ([tool calls](#tool-calls)), `response_format`
-([structured output](#structured-output)), `reasoning_effort` and
-`chat_template_kwargs` ([default reasoning effort](server.md#default-reasoning-effort)),
+([structured output](#structured-output)), `reasoning_effort` (`none`,
+`minimal`, `low`, `medium`, `high`, `xhigh` or `max`; `off` is the same as
+`none`, as Qwen4's template and SGLang name it) and `chat_template_kwargs`
+([default reasoning effort](server.md#default-reasoning-effort)),
 `enable_thinking`, which is `chat_template_kwargs`' `enable_thinking` sent at
 the top level (the two may not differ),
 `thinking_token_budget` ([thinking token budget](server.md#thinking-token-budget)),
@@ -129,7 +131,8 @@ below, `seed`, `stop`, `priority`, `timeout` and `stream` with
 
 Responses takes `input` and `instructions`, function `tools` and `namespace`
 groups of them, custom (freeform) `tools`, `tool_choice`,
-`parallel_tool_calls`, `reasoning.effort`, `thinking_token_budget`,
+`parallel_tool_calls`, `reasoning.effort` (Chat's `reasoning_effort` values),
+`thinking_token_budget`,
 `text.format` for structured output, `max_output_tokens`, the sampling fields,
 Chat's `ignore_eos`, `chat_template_kwargs` and `preserve_thinking`, and `store`
 and `previous_response_id` ([Responses state](#responses-state)). Reasoning
@@ -196,7 +199,9 @@ Both endpoints run without inference and share bounded preparation capacity with
 tools and reasoning options as Chat Completions and returns `{"input_tokens": N}`.
 The count includes the chat template and image embeddings, even when the prompt
 exceeds the serving context. It does not generate an answer or reserve output
-tokens.
+tokens. Both count endpoints and `/apply-template` take `cache_salt` as the
+generation APIs do ([request fields](#request-fields)): the tokenized history
+a prompt reuses and keeps is that salt's.
 
 ## Request limits and timeouts
 
@@ -450,9 +455,7 @@ reasoning or a text the model generated as tokens the text does not encode to
 (`Any` `where` for `Anywhere`), resumes from the state before the generation
 prompt. A response cancelled, failed or ended by a `stop` sequence keeps the
 state at the last boundary its generation crossed, which a next prompt that
-renders back the text up to it resumes from. The Qwen4 architecture,
-Qwen3.8-Flash-Next and Qwen4-35B-A3B alike, keeps no such state
-([internals](internals.md#replay-points-and-checkpoints)).
+renders back the text up to it resumes from.
 
 Such a state is opportunistic: memory that runs short drops it first, and the
 SSD cache never writes it, so a client that never sends a reply back as it came
@@ -686,9 +689,24 @@ Messages takes a schema in `output_config.format` (or
 `output_format`) as `{"type": "json_schema", "schema": ...}`. A schema nests at
 most 64 levels of JSON objects and arrays, as a strict tool's does, cannot
 reference a remote document, and cannot combine `unevaluatedProperties` with
-`patternProperties`. `response_format` constrains generation and validates
-final output; it does not inject formatting instructions into the prompt.
+`patternProperties`. Validation matches an answer's strings, with the `regex`
+module, to the patterns of the schemas it can reach: where a schema can stand
+or a `$ref` leads. The `regex` module writes out what a counted repeat repeats
+once more than its minimum count (`a{3}` four times, `a+` twice, `a*` once),
+nested repeats multiplying, and the patterns of a schema may write out at most
+10,000 items of their parse more than they spell: a character, a class and each
+of its members, a group and each of its branches (`[0-9]{4}` writes out four
+more, `[0-9a-f]{4}` twelve). A group is written out again for each direction
+and fuzziness other than its own that a call reaches it in, as a call in a
+look-behind to a group outside one does, and `\X` counts as six items. A
+pattern that turns on full case folding (`(?i)` with `(?f)` or `(?V1)`) is
+refused.
+`response_format` constrains generation and validates final output; it does
+not inject formatting instructions into the prompt.
 Clients should describe their output requirements in their own messages.
+Matching one of an answer's strings to a pattern stops after 50 ms, and all of
+its matches after ten seconds of processor time: the answer then fails with
+`output_validation_failed`, a 500, or an error event in a stream.
 
 Some keywords the output grammar does not enforce: `not`, `if`/`then`/`else`,
 `dependentSchemas`, `dependentRequired`, `dependencies`, `propertyNames`,
@@ -713,6 +731,13 @@ strictness the request asks for, as in the API it speaks:
   `structured_output.keywords_not_enforced` and
   `splash_schema_keywords_not_enforced_total{keyword}`.
 
+Both look for these keywords only where a schema can stand. In an object that
+only a `$ref` reaches, such as one under `components`, strict mode accepts
+them, and the answer is checked there against `oneOf` as `anyOf`, not against
+`not`, `if`/`then`/`else`, `contains`, `uniqueItems`, `unevaluatedProperties`,
+`unevaluatedItems`, `$dynamicRef`, `$recursiveRef` or `disallow`, and against
+the others as the schema writes them.
+
 A strict tool's schema is never refused for such a keyword: its grammar leaves
 the keyword out, and calls are not validated.
 
@@ -728,9 +753,11 @@ call starts the same way.
 
 Images arrive inline as base64 `data:` URLs: Chat `image_url` parts, Responses
 `input_image` items and Messages `image` blocks with a `base64` source; an image
-URL to fetch returns 400. JPEG, PNG, WebP and GIF decode; any other image, or
-one cut short, returns 400 `Could not process image`, the words of Anthropic's
-API, on which Claude Code takes the image out of the conversation and goes on.
+URL to fetch returns 400. JPEG, PNG, WebP and GIF decode; any other image, one
+cut short, or a JPEG of more than 100 scans (libjpeg's default progressive
+scripts write at most 18) returns 400 `Could not process image`, the words of
+Anthropic's API, on which Claude Code takes the image out of the conversation
+and goes on.
 An image file may hold up to 32 MiB and 33,554,432 pixels, with an aspect ratio
 up to 200:1, and is resized to at most `--max-image-pixels` (4,194,304 by
 default). Inkling 2
@@ -1003,7 +1030,8 @@ with images and with tags a message quotes as without, where the family's
 boundary is one added token of the tokenizer and no other holds it. This
 process-local cache retains the newest prefix of up to sixteen conversations,
 in storage sized for four prompts of the served context however Python stores
-their text (24 bytes a token).
+their text (24 bytes a token), and a request reuses only the history of
+requests of its own `cache_salt`.
 `/status.tokenizer_cache` reports its usage: `hits` and `misses` count the
 prompts long enough to look up (4,096 characters through their last message
 end) that found a cached prefix and that did not, and `evictions` the prefixes

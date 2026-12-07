@@ -85,11 +85,15 @@ struct TensorScale {
 // format's native rows, which the writer builds from a quantized safetensors
 // tensor's tensors (safetensors.codes or safetensors.bfloat16 set), from
 // llama.cpp's NVFP4 rows (ggufNvfp4RowBytes set: rows of block_nvfp4 that long
-// from `offset` on) or by building a tensor of BF16 or F16 values, a GGUF's
+// from `offset` on), by building a tensor of BF16 or F16 values, a GGUF's
 // or a safetensors checkpoint's, into Q8_0 or, exactly, MXFP8 (float16Planes;
 // float16RowBytes set: rows of float16Type values that long from `offset`
-// on). An image row is column window `window` of `windows` equal windows of
-// such a row, whole native blocks: its imageRowBytes() bytes from
+// on), or by building E4M3 values into BF16's (float8RowBytes set: rows of
+// E4M3 values that long from `offset` on, each value its product by the rows'
+// tensor scale rounded once to bf16, as the gather of FP8 rows rounds its
+// decode: a Model Optimizer FP8 table's rows, too narrow for FP8's 256-value
+// blocks). An image row is column window `window` of `windows` equal windows
+// of such a row, whole native blocks: its imageRowBytes() bytes from
 // window * imageRowBytes() on (a shared expert's down projection split into
 // slices of the routed experts' width, ops::MoeShape::sharedSlices). One
 // window is the whole row.
@@ -106,6 +110,7 @@ struct TensorRows {
   uint64_t ggufNvfp4RowBytes = 0;
   uint32_t float16Type = 0;
   uint64_t float16RowBytes = 0;
+  uint64_t float8RowBytes = 0;
   uint64_t first = 0; // the source row of image row 0
   uint32_t windows = 1;
   uint32_t window = 0;
@@ -126,15 +131,15 @@ struct Fill {
 // rows as stored (decodedColumns), which the GPU decodes as the format's
 // gather does (kernels/common/gguf_embedding_formats.h) and the kernels read
 // unquantized (a safetensors shared-expert gate, GDN alpha and beta of two
-// types or of F16, a GGUF's Q8_0 hyper-connection injection weights and
+// types or of F16, a GGUF's quantized hyper-connection injection weights and
 // shared-expert scalar gate and its quantized tensors of a float projection),
-// as the F32 1 + w of a BF16 RMSNorm weight w, which a checkpoint stores 1
-// below the weight the norm multiplies by (exact but where |w| < 2^-16 or
-// |w| >= 2^24, which it may round once), or as the F32 values of BF16 or F32
+// as the F32 1 + w of a BF16 or F32 RMSNorm weight w, which a checkpoint
+// stores 1 below the weight the norm multiplies by (exact but where
+// |w| < 2^-16 or |w| >= 2^24, which it may round once), or as the F32 values of BF16 or F32
 // rows transposed, the source's rows the columns written (a checkpoint's
 // matrix stored transposed of the one its image holds, as Inkling 2's
-// relative bias is), every row in one step. Hy4's images also dequantize a
-// quantized tensor to BF16 rows and round F32 rows to BF16.
+// relative bias is), every row in one step; or as BF16 rows, a quantized
+// tensor's decoded and F32 rows rounded to the nearest BF16.
 enum class Conversion : uint8_t {
   None,
   NarrowToBfloat16,
@@ -422,13 +427,30 @@ private:
 // plane tile, its F32 or BF16 rows as stored or a quantized tensor repacked
 // with zero rows to a whole tile; Router, a MoE router [rows, columns] as
 // stored; RoutedExperts, the routed experts of the layer whose tensors' names
-// begin with `name`, `rows` experts `columns` wide over the geometry's
-// hiddenSize, and their scales (ImageBuilder::expertScales). A Values section
-// may instead gather its values from rows of other tensors (`gathered`, each
-// rows [first, first + count) of an F32 tensor, one after another), as a GGUF
-// may keep a layer's vectors in rows of tensors that every layer's share.
+// begin with `name`, `rows` experts `columns` wide over `inputs` (the
+// geometry's hiddenSize where 0), and their scales
+// (ImageBuilder::expertScales); DraftExperts, the same with BF16 or F16
+// experts as Q8_0 rows whatever --weights says, as a draft's weights load;
+// FloatRows, a tensor [rows, columns] as F32 rows of any type; Bfloat16Rows,
+// a tensor [rows, columns] as BF16 rows of any type; Embedding, the token
+// table [vocabularySize, hiddenSize] as stored. A Values section may instead
+// gather its values from rows of other tensors (`gathered`, each rows
+// [first, first + count) of an F32 tensor, one after another), as a GGUF may
+// keep a layer's vectors in rows of tensors that every layer's share.
 struct Section final {
-  enum class Kind : uint8_t { Norm, Values, Quantized, FloatTensor, SmallProjection, Router, RoutedExperts };
+  enum class Kind : uint8_t {
+    Norm,
+    Values,
+    Quantized,
+    FloatTensor,
+    SmallProjection,
+    Router,
+    RoutedExperts,
+    DraftExperts,
+    FloatRows,
+    Bfloat16Rows,
+    Embedding
+  };
   struct Rows final {
     std::string tensor;
     uint64_t first = 0;
@@ -442,6 +464,7 @@ struct Section final {
   // A FloatTensor whose BF16 rows widen to F32: a message gate whose call
   // mixes BF16 and other formats, which the fused kernels take in one.
   bool widened = false;
+  uint64_t inputs = 0;
 };
 
 // The images of a target whose family lists its images' tensors: its
@@ -450,25 +473,30 @@ struct Section final {
 // (token_embd.weight), laid out as planImages lays out its families' (the
 // metadata is the family's to check: MetadataCheck). Throws GgufError naming
 // every missing tensor, every tensor of a type this build cannot load and
-// every tensor no section reads.
+// every tensor no section reads but those of `readApart`, which the family
+// reads apart from its images (a table that only streams).
 [[nodiscard]] std::vector<Image> planTargetImages(const GgufFile &file, const QwenTargetDimensions &geometry,
                                                   uint32_t layerImages, PlanOptions options,
                                                   const std::function<std::vector<Section>(uint32_t)> &layer,
-                                                  const std::vector<Section> &head);
+                                                  const std::vector<Section> &head,
+                                                  const std::vector<std::string> &readApart = {});
 
-// The Hy4 harness uses the target's representation of attention and the
-// leading dense FFN, omitting the weights of the other layer branches.
-// A standalone Hy4 draft block, followed by the target head and embedding.
-[[nodiscard]] std::vector<Image> planHy4MtpImages(const GgufFile &file, const QwenTargetDimensions &geometry,
-                                                  PlanOptions options = {});
+// An image of a family's sections apart from its target's (a draft's): its
+// name, and the layer and type its record states.
+struct SectionImage final {
+  std::string name;
+  uint32_t layer = 0;
+  uint32_t type = 0;
+  std::vector<Section> sections;
+};
 
-// The images of a Hy4 DFly2 draft's GGUF (architecture hy4-dfly,
-// dev/tools/hy4_dfly_gguf.py): each of its five layers', then its head's
-// (MTP fusion, hidden correction, final norm), then its confidence head's
-// in the embedding's place. It borrows
-// the target's token embedding and vocabulary head.
-[[nodiscard]] std::vector<Image> planHy4DflyImages(const GgufFile &file, const QwenTargetDimensions &geometry,
-                                                   PlanOptions options = {});
+// The images `images` list, in order, from a GGUF that may hold tensors they
+// do not read (a draft block beside its target's layers). Throws GgufError
+// naming, after `what`, every missing tensor and every tensor of a type this
+// build cannot load.
+[[nodiscard]] std::vector<Image> planSectionImages(const GgufFile &file, const QwenTargetDimensions &geometry,
+                                                   PlanOptions options, std::string_view what,
+                                                   const std::vector<SectionImage> &images);
 
 // Where the GGUF holds the rows of the tensor `name`, a table of `columns`
 // values a row whose image copies its rows as stored (a family's

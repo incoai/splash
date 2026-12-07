@@ -1,8 +1,9 @@
 // The vision encoder's checks of what it reads, each buffer at its extent and
 // refused one element short: every weight of the tower when the encoder is
-// built, and an image's pixels and embedding rows when it encodes; and the
-// tower's blocks, refused one fewer or one more than its layout names. The
-// test only encodes; every tensor is a view of one unwritten buffer.
+// built, and an image's pixels and embedding rows when it encodes; the
+// tower's blocks, refused one fewer or one more than its layout names; and
+// the pipelines a start prepares, which an image of any size encodes with.
+// The test only encodes; every tensor is a view of one unwritten buffer.
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "metal/CommandGraph.hpp"
@@ -122,6 +123,22 @@ void run(metal::MetalBackend &backend) {
                 [&](metal::CommandGraph &graph, const metal::MetalBuffer &view) {
                   encode(graph, model, pixels, view);
                 });
+
+  // Once a start prepared them (ImageEncoder::preparePipelines), an image
+  // creates no pipeline while serving: neither one of the fewest patches nor
+  // one of 64 x 64, whose projections take the other tiles (DenseLinear::add).
+  ops::ImageEncoder::preparePipelines(backend, model);
+  backend.beginServing();
+  for (const ops::ImageGrid grid : {kGrid, ops::ImageGrid{64, 64}}) {
+    const ops::Vision vision(backend, model, static_cast<uint32_t>(grid.patches()));
+    metal::CommandGraph graph;
+    vision.encode(graph, grid, test::sharedBuffer(backend, grid.pixelBytes(layout.patchSize)),
+                  test::sharedBuffer(backend, uint64_t{grid.mergedTokens()} * layout.outputHiddenSize * kBf16Bytes));
+    backend.preparePipelines(graph.dispatches());
+  }
+  test::require(!backend.pipelinesCreatedWhileServing(),
+                "an image created " + std::to_string(backend.pipelinesCreatedWhileServing()) +
+                    " pipelines the start did not prepare");
 }
 
 } // namespace

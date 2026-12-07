@@ -103,8 +103,9 @@ uint64_t keyFixedBytes(const QwenTargetGeometry &g, bool decode) {
 }
 
 // A prefill chunk's or a decode step's tensors; a streamed PLE table's rows
-// are `pleRowBytes` each (zero for a table in memory).
-std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, bool decode) {
+// are `pleRowBytes` each (zero for a table in memory). A looped layout's
+// come last, so that the others sit where they do without a loop.
+std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, bool decode, bool looped) {
   const uint32_t scoreRows = decode ? g.stepRows() : prefillScoreRows(g);
   std::vector<Tensor> result{
       {&Qwen4Scratch::streams, bytesFor<float>(g.streamWidth()), 0, true},
@@ -144,6 +145,12 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
     result.push_back({&Qwen4Scratch::pleSlots, bytesFor<uint32_t>(g.pleHeads()), 0, true});
     result.push_back({&Qwen4Scratch::pleStaging, uint64_t{g.pleHeads()} * pleRowBytes, 0, true});
   }
+  if (looped) {
+    result.push_back({&Qwen4Scratch::loopAnchor, bytesFor<float>(g.streamWidth()), 0, true});
+    result.push_back({&Qwen4Scratch::loopExit, bytesFor<float>(g.streamWidth()), 0, true});
+    result.push_back({&Qwen4Scratch::loopInput, bytesFor<uint16_t>(2 * g.streamWidth()), 0, false});
+    result.push_back({&Qwen4Scratch::loopDelta, bytesFor<float>(g.streamWidth()), 0, false});
+  }
   return result;
 }
 
@@ -158,12 +165,12 @@ struct Layout final {
   uint64_t decodeBytes = 0;
 };
 
-Layout layout(const QwenTargetGeometry &g, uint64_t pleRowBytes, uint32_t chunks) {
+Layout layout(const QwenTargetGeometry &g, uint64_t pleRowBytes, uint32_t chunks, bool looped) {
   Layout result;
-  for (const Tensor &tensor : tensors(g, pleRowBytes, false))
+  for (const Tensor &tensor : tensors(g, pleRowBytes, false, looped))
     result.prefillBlocks += alignUp(bytesOf(tensor, kChunkRows)) * (tensor.carried ? chunks : 1);
   result.prefillBytes = result.prefillBlocks + alignUp(chunkBlockBytes(g)) * chunks;
-  for (const Tensor &tensor : tensors(g, pleRowBytes, true)) result.decodeBlocks += alignUp(bytesOf(tensor, decodeStorageRows(g.lanes)));
+  for (const Tensor &tensor : tensors(g, pleRowBytes, true, looped)) result.decodeBlocks += alignUp(bytesOf(tensor, decodeStorageRows(g.lanes)));
   result.decodePrior = result.decodeBlocks + alignUp(g.lanes * kLaneBlockBytes);
   result.decodeBytes = result.decodePrior + alignUp(bytesFor<uint32_t>(g.lanes * priorCount(g)));
   return result;
@@ -196,23 +203,23 @@ uint64_t pleRowBytes(const Qwen4ExpWeights &weights) {
 Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry,
                        metal::MetalBackend &backend, uint32_t prefillChunks)
     : weights_(weights), geometry_(geometry), backend_(backend), prefillChunks_(prefillChunks),
-      pleRowBytes_(pleRowBytes(weights)) {
+      pleRowBytes_(pleRowBytes(weights)), looped_(weights.layout.looped()) {
   // The hash keeps at most NGRAM_EMBEDDING_MAXIMUM_NGRAM tokens of a row's n-grams.
   if (!prefillChunks_ || geometry_.pleNgram < 2 || geometry_.pleNgram > NGRAM_EMBEDDING_MAXIMUM_NGRAM)
     throw std::invalid_argument("invalid Qwen4 step geometry");
-  const Layout bytes = layout(geometry_, pleRowBytes_, prefillChunks_);
+  const Layout bytes = layout(geometry_, pleRowBytes_, prefillChunks_, looped_);
   prefill_ = backend_.allocateBuffer(bytes.prefillBytes, metal::BufferStorage::Shared, "qwen4-prefill-scratch");
   decode_ = backend_.allocateBuffer(bytes.decodeBytes, metal::BufferStorage::Shared, "qwen4-decode-scratch");
   prefillBlocksOffset_ = bytes.prefillBlocks;
   decodeBlocksOffset_ = bytes.decodeBlocks;
   decodePriorOffset_ = bytes.decodePrior;
   uint64_t cursor = 0;
-  for (const Tensor &tensor : tensors(geometry_, pleRowBytes_, false)) {
+  for (const Tensor &tensor : tensors(geometry_, pleRowBytes_, false, looped_)) {
     prefillTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, cursor});
     cursor += alignUp(bytesOf(tensor, kChunkRows)) * (tensor.carried ? prefillChunks_ : 1);
   }
   cursor = 0;
-  for (const Tensor &tensor : tensors(geometry_, pleRowBytes_, true)) {
+  for (const Tensor &tensor : tensors(geometry_, pleRowBytes_, true, looped_)) {
     decodeTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, cursor});
     cursor += alignUp(bytesOf(tensor, decodeStorageRows(geometry_.lanes)));
   }
@@ -223,8 +230,8 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
 }
 
 QwenTargetScratchBytes Qwen4Steps::scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,
-                                                uint32_t prefillChunks) {
-  const Layout bytes = layout(geometry, tableRowBytes, prefillChunks);
+                                                uint32_t prefillChunks, bool looped) {
+  const Layout bytes = layout(geometry, tableRowBytes, prefillChunks, looped);
   return {bytes.prefillBytes, bytes.decodeBytes};
 }
 
@@ -391,11 +398,15 @@ void Qwen4Steps::addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInpu
                                params, input.step, heads);
   // A verify step stages a few rows per lane, most of them already in the
   // cache, so its host step is short and keeps the GPU awake
-  // (metal::HostStepGpu::Awake).
+  // (metal::HostStepGpu::Awake). The work after it that reads no staged row
+  // runs beside it, up to their gather (Qwen4ExpTarget::addPleGather): the
+  // step's RoPE tables and embedding, the streams' start and the layers
+  // before the PLE layer, about 0.55 ms of a 16-row stage's 0.9 ms on a
+  // 16-core M5 Pro, which the GPU spun through.
   if (weights_.streamedTable)
-    graph.host([store = weights_.streamedTable, rowBytes = pleRowBytes_, scratch,
-                count = rows * heads] { stage(*store, rowBytes, scratch, count, false); },
-               {}, metal::HostStepGpu::Awake);
+    graph.hostBeside([store = weights_.streamedTable, rowBytes = pleRowBytes_, scratch,
+                      count = rows * heads] { stage(*store, rowBytes, scratch, count, false); },
+                     metal::HostStepGpu::Awake, {scratch.pleSlots, scratch.pleStaging});
 }
 
 std::vector<uint32_t> Qwen4Steps::verifyPleRows(const ops::LaneRows &rows) const {

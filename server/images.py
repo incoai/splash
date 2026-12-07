@@ -11,6 +11,7 @@ import base64
 import hashlib
 import io
 import math
+import re
 import struct
 import threading
 from collections.abc import Callable, Mapping
@@ -36,8 +37,16 @@ MAX_PIXELS = 4_194_304
 # An image's longer side over its shorter one, at most (Qwen2-VL's smart resize).
 MAX_ASPECT = 200
 # Bound codec work before full-resolution decode, independently of the model's
-# resized input budget. Ordinary screenshots and up to 32 MP photos fit here.
+# resized input budget, together with a JPEG's scans (MAX_JPEG_SCANS). Ordinary
+# screenshots and up to 32 MP photos fit here.
 MAX_SOURCE_PIXELS = 32 * 1024 * 1024
+# A JPEG decoder passes over every block of a scan's components for each of its
+# scans, however few bytes a scan holds: one that codes each block's band as
+# zeros in EOB runs takes about 50 bytes, so pixels alone let a file of a few
+# megabytes ask for minutes and one at the byte limit for hours. libjpeg's
+# default progressive scripts write 6 scans for grey, 10 for YCbCr, 14 for RGB
+# and 18 for CMYK.
+MAX_JPEG_SCANS = 100
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 
@@ -172,6 +181,47 @@ def smart_resize(
     return h_bar, w_bar
 
 
+# A JPEG marker that a segment's length follows, or EOI: 0xFF and a code from
+# 0xC0 to 0xFE but RSTn and SOI. TEM, RSTn and SOI stand alone, and so does a
+# reserved code (0x02 to 0xBF): libjpeg refuses one between segments, and at a
+# restart in a scan passes over it to the next marker without reading a length.
+_JPEG_SEGMENT = re.compile(rb"\xff[\xc0-\xcf\xd9-\xfe]")
+
+
+def _jpeg_scans(payload: bytes) -> int:
+    """The scans a JPEG's decoder reads, as libjpeg finds them: its SOS
+    markers before its EOI, stepping over each segment by its length. An
+    0xFF in a scan's entropy-coded data is stuffed with a zero, so the next
+    marker ends it. Bytes inside a segment, such as an EXIF thumbnail's, and
+    data after the image, such as a gain map or a motion photo's video, are
+    not its scans."""
+    scans = 0
+    position = 2
+    while marker := _JPEG_SEGMENT.search(payload, position):
+        code = payload[marker.start() + 1]
+        if code == 0xD9:
+            break
+        if code == 0xDA:
+            scans += 1
+        length = payload[marker.end() : marker.end() + 2]
+        position = marker.end() + int.from_bytes(length, "big")
+    return scans
+
+
+def _open(payload: bytes):
+    """A payload's image, opened from its header and not yet decoded, once
+    the work its decode asks for is bounded: by its scans if it is a JPEG,
+    and by its pixels."""
+    from PIL import Image
+
+    if payload.startswith(b"\xff\xd8") and _jpeg_scans(payload) > MAX_JPEG_SCANS:
+        raise ImageError(UNPROCESSABLE)
+    decoded = Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS)
+    if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
+        raise ImageError("source image exceeds the pixel limit")
+    return decoded
+
+
 def _upright(decoded):
     """Turns a decoded image upright in place and reports whether its sides
     swapped. Cameras store the sensor's orientation and an EXIF tag that
@@ -197,24 +247,24 @@ def _digest(grid_height, grid_width, pixels, content=None):
 
 
 def prepare(
-    payload: bytes, max_pixels: int = MAX_PIXELS, image_format=None
+    payload: bytes,
+    max_pixels: int = MAX_PIXELS,
+    *,
+    min_pixels: int = MIN_PIXELS,
+    rounding: Callable[[int], int] = round_to_factor,
+    resample: str = "BICUBIC",
+    newline: bool = False,
 ) -> PreparedImage:
-    """Decode, convert to RGB, resize into the grid as image_format states
-    (Qwen's by default: QWEN_IMAGES), and digest the pixels."""
+    """Decode, convert to RGB, resize into the grid, and digest the pixels:
+    at least min_pixels, the sides rounded by `rounding` (smart_resize) and
+    resampled by the PIL filter named `resample`. newline: the tower ends
+    each merged row with a newline token (PreparedImage.newline)."""
     from PIL import Image
 
-    resize = image_format or QWEN_IMAGES
-
     try:
-        with Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS) as decoded:
-            if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
-                raise ImageError("source image exceeds the pixel limit")
+        with _open(payload) as decoded:
             height, width = smart_resize(
-                decoded.height,
-                decoded.width,
-                max_pixels,
-                resize.min_pixels,
-                resize.rounding,
+                decoded.height, decoded.width, max_pixels, min_pixels, rounding
             )
             if _upright(decoded):
                 height, width = width, height
@@ -227,8 +277,7 @@ def prepare(
             else:
                 image = decoded.convert("RGB")
             if (image.height, image.width) != (height, width):
-                resample = Image.Resampling[resize.resample]
-                image = image.resize((width, height), resample)
+                image = image.resize((width, height), Image.Resampling[resample])
             pixels = image.tobytes()
     except ImageError:
         raise
@@ -237,7 +286,26 @@ def prepare(
     grid_height, grid_width = height // PATCH, width // PATCH
     digest_lo, digest_hi = _digest(grid_height, grid_width, pixels)
     return PreparedImage(
-        grid_height, grid_width, pixels, digest_lo, digest_hi, newline=resize.newline
+        grid_height, grid_width, pixels, digest_lo, digest_hi, newline=newline
+    )
+
+
+# llama.cpp's hy_v4_flash preprocessing upscales an image to at least 4,096
+# pixels, its processor_config.json's min_pixels.
+HY4_MIN_PIXELS = 4_096
+
+
+def prepare_hy4(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
+    """prepare as llama.cpp's hy_v4_flash preprocessing resizes: Lanczos, at
+    least HY4_MIN_PIXELS, sides rounded half up; and a newline token after
+    each merged row."""
+    return prepare(
+        payload,
+        max_pixels,
+        min_pixels=HY4_MIN_PIXELS,
+        rounding=round_half_up,
+        resample="LANCZOS",
+        newline=True,
     )
 
 
@@ -319,9 +387,7 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
     from PIL import Image
 
     try:
-        with Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS) as decoded:
-            if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
-                raise ImageError("source image exceeds the pixel limit")
+        with _open(payload) as decoded:
             _upright(decoded)
             height, width = inkling_size(decoded.height, decoded.width, max_pixels)
             # A transparent image is resized first, its alpha premultiplied,
@@ -359,57 +425,45 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
 @dataclass(frozen=True)
 class ImageFormat:
     """How a family's vision tower takes an image: the side of its grid's
-    patches in pixels (the engine's ImageSpan counts them), whether its
-    preparation pads an image at its own size (prepare_inkling) or resizes
-    it into the grid (prepare), and whether a checkpoint may leave its
+    patches in pixels (the engine's ImageSpan counts them), the preparation
+    of a payload within a pixel cap, and whether a checkpoint may leave its
     processor's configuration out (defaulted): Inkling2ImageProcessor's is its
     class's defaults alone, which an MLX conversion does not save, while a
-    Qwen processor's sizes are its checkpoint's. A resized image has at least
-    min_pixels, its sides rounded by `rounding` and resampled by the PIL
-    filter named `resample`; a tower with newline ends each merged row with
-    a newline token. processor: the values its processor configuration must
-    state besides patch, merge, mean and std (upstream._validate_processor)."""
+    Qwen processor's sizes are its checkpoint's. processor: the values its
+    processor configuration must state besides patch, merge, mean and std
+    (upstream._validate_processor)."""
 
     name: str
     patch: int
-    pads: bool = False
+    prepare: Callable[[bytes, int], PreparedImage]
     defaulted: bool = False
-    min_pixels: int = MIN_PIXELS
-    rounding: Callable[[int], int] = round_to_factor
-    resample: str = "BICUBIC"
-    newline: bool = False
     processor: Mapping[str, object] = field(default=MappingProxyType({}), hash=False)
-
-    def prepare(self, payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
-        """payload prepared within max_pixels as this format's tower takes it."""
-        if self.pads:
-            return prepare_inkling(payload, max_pixels)
-        return prepare(payload, max_pixels, self)
 
 
 QWEN_IMAGES = ImageFormat(
-    "qwen", PATCH, processor=MappingProxyType({"temporal_patch_size": 2})
+    "qwen", PATCH, prepare, processor=MappingProxyType({"temporal_patch_size": 2})
 )
-# llama.cpp's hy_v4_flash preprocessing: Lanczos, at least 4,096 pixels (its
-# processor_config.json's min_pixels), sides rounded half up.
 HY4_IMAGES = ImageFormat(
     "hy4",
     PATCH,
-    min_pixels=4_096,
-    rounding=round_half_up,
-    resample="LANCZOS",
-    newline=True,
+    prepare_hy4,
     processor=MappingProxyType(
-        {"temporal_patch_size": 1, "min_pixels": 4_096, "max_pixels": MAX_PIXELS}
+        {
+            "temporal_patch_size": 1,
+            "min_pixels": HY4_MIN_PIXELS,
+            "max_pixels": MAX_PIXELS,
+        }
     ),
 )
-INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, pads=True, defaulted=True)
+INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
 
 
 class PreparedImages(list):
     """Append-only request batch, charged against the in-flight image budget
-    until it is dropped: the request drops it once its frame is written, the
-    last copy of its pixels in the server.
+    until it is released or dropped. The request releases it once its frame
+    is written, the last copy of its pixels in the server, or once its
+    template fails to render: a reference cycle through the request's frames
+    can hold the batch long after.
 
     Charge each occurrence, even cache hits: concatenation and the frame
     repeat those pixels.
@@ -429,9 +483,13 @@ class PreparedImages(list):
             self._bytes += size
         super().append(image)
 
-    def __del__(self):
+    def release(self):
         with self._cache._lock:
             self._cache._request_bytes -= self._bytes
+            self._bytes = 0
+
+    def __del__(self):
+        self.release()
 
 
 class ImageCache:

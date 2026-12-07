@@ -3,6 +3,7 @@
 #include "model/GgufTarget.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsImage.hpp"
+#include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 
 #include <algorithm>
@@ -38,7 +39,7 @@ Qwen4HyperWeights readHyper(WeightFile &file, const BlockTargetFormat &format, c
 
 // The indexer's projections are float segments (Qwen4ExpTarget.cpp
 // addIndexerProjections): a GGUF's F32 or BF16 values, an MLX checkpoint's
-// native rows.
+// native rows, a transformers checkpoint's BF16 values.
 Qwen4IndexerWeights readIndexer(WeightFile &file, const BlockTargetFormat &format, const Qwen4ExpLayout &layout) {
   const auto floatProjection = [&](uint32_t outputSize, std::string_view label) {
     ops::QuantizedSegment segment = readFloatSegment(file, label);
@@ -126,17 +127,18 @@ Qwen4PleHash readPleHash(const GgufFile &file, const Qwen4ExpLayout &layout) {
 
 // The PLE hash a safetensors checkpoint holds (checkedPleHash): its ngram
 // embedding's buffers (I64 layer_multipliers [pleNgram], ngram_heads_offsets
-// and ngram_heads_vocab_sizes [heads]), which mlx-community's Flash-Next
-// conversions keep and which equal its GGUF's metadata (the 48 GB M5 Pro); or,
-// of a table stored a module a head without them (mlx-community's
-// Qwen4-35B-A3B conversions), the heads' rows its modules hold, their
-// offsets those rows' prefix sums and the multipliers the reference derives
-// (qwen4PleMultipliers). Its table's rows are its modules'
-// (safetensors::pleTableModules), each a head's where it keeps them apart.
-// Its end-of-sequence token is the config's, which the configuration check
-// holds to the layout's (model/ModelDescriptor.mm); its image token is the
-// layout's (pleImageToken), as no buffer states one and the check reads only
-// the text config, which holds none.
+// and ngram_heads_vocab_sizes [heads]), which Qwen4's releases and the
+// checkpoints made of them keep, as mlx-community's Flash-Next conversions do
+// (theirs equal to its GGUF's metadata, the 48 GB M5 Pro); or, of a table
+// stored a module a head without them (mlx-community's Qwen4-35B-A3B
+// conversions), the heads' rows its modules hold, their offsets those rows'
+// prefix sums and the multipliers the reference derives (qwen4PleMultipliers).
+// Its table's rows are its modules' (safetensors::pleTableModules), each a
+// head's where it keeps them apart. Its end-of-sequence token is the config's,
+// which the configuration check holds to the layout's
+// (model/ModelDescriptor.mm); its image token is the layout's (pleImageToken),
+// as no buffer states one and the check reads only the text config, which
+// holds none.
 Qwen4PleHash readPleHash(const SafetensorsCheckpoint &checkpoint, const Qwen4ExpLayout &layout) {
   const std::string embedding = safetensors::layerPrefix(safetensors::moduleNames(checkpoint), layout.pleLayer) +
                                 "ple.ple_embedding.";
@@ -208,19 +210,32 @@ std::vector<uint64_t> qwen4PleMultipliers(const Qwen4ExpLayout &layout) {
   return multipliers;
 }
 
+GgufTargetPlan ggufTargetPlan(const Qwen4ExpLayout &layout) {
+  return ggufTargetPlan<Qwen4ExpLayout>(layout.weightLayout());
+}
+
+SafetensorsTargetPlan safetensorsTargetPlan(const Qwen4ExpLayout &layout) {
+  return safetensorsTargetPlan<Qwen4ExpLayout>(layout.weightLayout());
+}
+
 Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout layout,
-                                    const QwenTargetFiles &files) {
+                                    const QwenTargetFiles &files, Qwen4LoopFiles *adapter) {
   requireQwen4Layout(layout);
+  if (layout.looped() != (adapter != nullptr))
+    throw WeightStoreError("a looped Qwen4 layout loads with its loop adapter, and only it");
+  // Its weight layers load as a layout without a loop does; the weights keep
+  // the layout its target runs.
+  const Qwen4ExpLayout weightLayout = layout.weightLayout();
   return loadQwenTarget<Qwen4ExpWeights>(
-      backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
+      backend, weightLayout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
         Qwen4ExpWeights result;
         result.layout = layout;
         // The PLE hash first, from the GGUF's metadata or the checkpoint's
         // buffers, before any image loads.
         result.pleHash = readPleHash(loader, layout);
-        result.layers.reserve(layout.layers);
+        result.layers.reserve(weightLayout.layers);
         const uint32_t streams = layout.streamWidth();
-        for (uint32_t index = 0; index < layout.layers; ++index) {
+        for (uint32_t index = 0; index < weightLayout.layers; ++index) {
           const bool fullAttention = layout.isFullAttentionLayer(index);
           WeightFile file = loader.layer(index);
           Qwen4ExpLayerWeights &layer = result.layers.emplace_back();
@@ -268,6 +283,11 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
           result.pleTable = readBlockEmbedding(file, static_cast<uint32_t>(result.pleHash.tableRows),
                                                layout.pleHeadDimension, "ple-table");
           file.finish();
+          result.files.push_back(file.record());
+        }
+        if (adapter) {
+          WeightFile file = adapter->open();
+          result.loop = readQwen4Loop(file, layout);
           result.files.push_back(file.record());
         }
         return result;

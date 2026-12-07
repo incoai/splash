@@ -136,15 +136,18 @@ static_assert(sizeof(BlockIndexerPendingParams) == 8,
 // first_position[l]; a layer's keys and block keys `layer_rows` rows after
 // the layer's before it, from the step's row 0; attention layer a's index
 // a * index_layer_bytes bytes into every index entry's plane
-// (kv::PageStorage::indexLayerBytes).
+// (kv::PageStorage::indexLayerBytes). With fold_rows set (a decode capture's
+// fold), the pending keys after each path's first fold_rows rows alone, and
+// none of the index.
 struct BlockIndexerCommitParams {
   uint32_t lanes;
   uint32_t layer_rows;
   uint32_t index_layer_bytes;
+  uint32_t fold_rows;
   uint32_t first_position[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(BlockIndexerCommitParams) == 12 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(BlockIndexerCommitParams) == 16 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "block indexer commit parameters are the same size on both sides");
 
 // One block to pool: its first token's logical position and RoPE position
