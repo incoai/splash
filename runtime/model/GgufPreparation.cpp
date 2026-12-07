@@ -123,6 +123,26 @@ StoredBlock storedBlock(uint32_t id, const QuantFormat &format) {
 // (NVFP4_64's 4), its row's tensor scale and its codes as stored; an fp8
 // tensor's row's tensor scale and its E4M3 values; an mxfp8 tensor's exponent
 // and its E4M3 values (metal/abi/QuantFormat.h).
+// Inline-backed byte scratch: avoids per-row heap allocations when reader
+// threads call readSafetensorsRows for single streamed PLE or expert rows
+// (at most 512 code bytes for a 512-dim 8-bit row), falling back to the heap
+// for larger multi-row reads.
+template <size_t InlineBytes> class ScratchBytes final {
+public:
+  explicit ScratchBytes(uint64_t bytes) : size_(static_cast<size_t>(bytes)) {
+    if (size_ > InlineBytes) heap_.resize(size_);
+  }
+  [[nodiscard]] std::span<uint8_t> span() noexcept {
+    return {size_ > InlineBytes ? heap_.data() : inline_.data(), size_};
+  }
+  [[nodiscard]] const uint8_t *data() const noexcept { return size_ > InlineBytes ? heap_.data() : inline_.data(); }
+
+private:
+  size_t size_ = 0;
+  std::array<uint8_t, InlineBytes> inline_;
+  std::vector<uint8_t> heap_;
+};
+
 void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
                  uint8_t *to) {
   const QuantFormat &format = nativeFormat(rows);
@@ -134,18 +154,20 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
     throw GgufError("quantized safetensors rows are read by whole blocks: " + rows.name);
   // One read of each tensor per run of rows when they are read whole, else per row.
   const uint64_t perRead = span == rows.rowBytes ? count : 1, spanBlocks = span / block;
-  std::vector<uint8_t> codeBytes(perRead * spanBlocks * codes), scales(perRead * spanBlocks * scaleBytes),
-      biases(affine ? perRead * spanBlocks * 2 : 0);
-  const std::vector<float> g = tensorScales(rows, start, count);
+  ScratchBytes<512> codeBytes(perRead * spanBlocks * codes);
+  ScratchBytes<64> scales(perRead * spanBlocks * scaleBytes);
+  ScratchBytes<64> biases(affine ? perRead * spanBlocks * 2 : 0);
+  const bool unitScale = rows.scale.rowsPerValue == 0;
+  const std::vector<float> g = unitScale ? std::vector<float>{} : tensorScales(rows, start, count);
   for (uint64_t row = 0; row < count; row += perRead) {
     const uint64_t at = (start + row) * groups + column / block;
-    rows.safetensors.codes->read(at * codes, codeBytes);
-    if (scaleBytes) rows.safetensors.scales->read(at * scaleBytes, scales);
-    if (affine) rows.safetensors.biases->read(at * 2, biases);
+    rows.safetensors.codes->read(at * codes, codeBytes.span());
+    if (scaleBytes) rows.safetensors.scales->read(at * scaleBytes, scales.span());
+    if (affine) rows.safetensors.biases->read(at * 2, biases.span());
     for (uint64_t b = 0; b < perRead * spanBlocks; ++b) {
       uint8_t *out = to + row * span + b * block;
       const uint8_t *in = codeBytes.data() + b * codes;
-      const float scale = g[row + b / spanBlocks];
+      const float scale = unitScale ? 1.0F : g[row + b / spanBlocks];
       if (affine) {
         std::memcpy(out, scales.data() + 2 * b, 2);
         std::memcpy(out + 2, biases.data() + 2 * b, 2);
@@ -158,10 +180,10 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
         std::memcpy(out, &scale, 4);
         std::memcpy(out + QUANT_FP8_VALUES, in, codes);
       } else if (id == GGUF_FMT_MXFP8) {
-        out[0] = scales[b];
+        out[0] = scales.data()[b];
         std::memcpy(out + 1, in, codes);
       } else {
-        out[0] = scales[b];
+        out[0] = scales.data()[b];
         for (uint64_t j = 0; j < 16; ++j)
           out[1 + j] = uint8_t(((in[j / 2] >> (4 * (j % 2))) & 15) | ((in[8 + j / 2] >> (4 * (j % 2))) & 15) << 4);
       }
