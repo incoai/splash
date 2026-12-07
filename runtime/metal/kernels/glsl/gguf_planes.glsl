@@ -86,3 +86,44 @@ float q40_weight(uint column, uint k, uint K) {
                      (4u * ((s % 8u) / 2u) + 16u * (s % 2u))) & 15u;
   return fp16f(mrd16(meta_byte(column, g, K, 1u, 2u))) * (float(code) - 8.0f);
 }
+
+// A Q4_K row's element: 4-bit codes, the 16-byte block header of its meta
+// unit (d | dmin halves, then the 12 packed 6-bit scale/min bytes —
+// quant_k4_coef of common/quant_formats.h): value = (d sc) q - dmin mn
+// with sc, mn of its 32-group j in the unit's eight.
+float q4k_weight(uint column, uint k, uint K) {
+  const uint g = k / 32u, s = quant_slot(k % 32u);
+  const uint code = (w0rd32(plane_byte(column, g, K, 16u, 4u * (s / 8u))) >>
+                     (4u * ((s % 8u) / 2u) + 16u * (s % 2u))) & 15u;
+  const uint64_t m = meta_byte(column, g, K, 8u, 16u);
+  const uint j = g % 8u;
+  uint sc, mn;
+  if (j < 4u) {
+    const uint sh = 8u * j;
+    sc = (mrd32(m + 4u) >> sh) & 63u;
+    mn = (mrd32(m + 8u) >> sh) & 63u;
+  } else {
+    const uint sh = 8u * (j - 4u), w = mrd32(m + 12u) >> sh;
+    sc = (w & 15u) | ((((mrd32(m + 4u) >> sh) >> 6u) & 3u) << 4u);
+    mn = ((w >> 4u) & 15u) | ((((mrd32(m + 8u) >> sh) >> 6u) & 3u) << 4u);
+  }
+  return fma(fp16f(mrd16(m)) * float(sc), float(code), -(fp16f(mrd16(m + 2u)) * float(mn)));
+}
+
+// A Q6_K row's element: low 4 bits in plane0, high 2 in plane1 (a 16-byte
+// int8 scale field then half d in the meta unit — FmtQ6K of
+// common/quant_formats.h): value = d * sc * (q - 32), sc its 16-group's.
+float q6k_weight(uint column, uint k, uint K) {
+  const uint g = k / 32u, s = quant_slot(k % 32u);
+  const uint c = s / 8u, e8 = s % 8u;
+  const uint lo = (w0rd32(plane_byte(column, g, K, 16u, 4u * c)) >>
+                   (4u * (e8 / 2u) + 16u * (e8 % 2u))) & 15u;
+  const uint hi =
+      (w1rd8(plane_byte(column, g, K, 8u, 2u * c + (e8 >> 2u))) >>
+       (2u * (e8 & 3u))) &
+      3u;
+  const uint64_t m = meta_byte(column, g, K, 8u, 20u);
+  const uint j = (k % 256u) / 16u;
+  const int sc = (int((mrd16(m + (j & ~1u)) >> (8u * (j & 1u))) & 0xffu) << 24) >> 24;
+  return fp16f(mrd16(m + 16u)) * float(sc) * (float(lo | (hi << 4u)) - 32.0f);
+}

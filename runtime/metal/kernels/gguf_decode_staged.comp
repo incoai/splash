@@ -83,6 +83,8 @@ float weight(uint fmt, uint column, uint k, uint K) {
     const uint mg = uint[3](1u, 2u, 4u)[(fmt - 19u) % 3u];
     return affine_weight(column, k, K, bits, mg);
   }
+  if (fmt == 0u) return q4k_weight(column, k, K);
+  if (fmt == 4u) return q6k_weight(column, k, K);
   return 0.0f;
 }
 #endif
@@ -128,6 +130,9 @@ void main() {
       for (uint k = g * 32u; k < g * 32u + 32u; ++k)
 #ifdef FUSED
         acc += weight(gfmt, col, k, K) * bf16v(input_.e[uint(xrow) + k]);
+#elif defined(KFMT)
+        acc += (KFMT == 0u ? q4k_weight(col, k, K) : q6k_weight(col, k, K)) *
+               bf16v(input_.e[uint(xrow) + k]);
 #else
         acc += affine_weight(col, k, K, BITS, MG) * bf16v(input_.e[uint(xrow) + k]);
 #endif

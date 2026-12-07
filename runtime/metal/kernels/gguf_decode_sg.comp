@@ -93,6 +93,8 @@ float weight(uint fmt, uint column, uint k, uint K) {
     const uint mg = uint[3](1u, 2u, 4u)[(fmt - 19u) % 3u];
     return affine_weight(column, k, K, bits, mg);
   }
+  if (fmt == 0u) return q4k_weight(column, k, K);
+  if (fmt == 4u) return q6k_weight(column, k, K);
   return 0.0f;
 }
 #endif

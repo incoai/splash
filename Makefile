@@ -589,6 +589,9 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_decode_sg_fused_l1 gguf_decode_sg_fused_l2 \
 	gguf_decode_sg_fused_l3 gguf_decode_sg_fused_l4 \
 	gguf_decode_fused_m48 gguf_decode_fused_m64 \
+	gguf_decode_q4k_m48_a gguf_decode_q4k_m64_a \
+	gguf_decode_q6k_m48_a gguf_decode_q6k_m64_a \
+	gguf_prefill_q4k_a gguf_prefill_q6k_a \
 	verify_gdn_fused_vh32_f32 verify_gdn_fused_vh32_f32_r16 \
 	verify_gdn_fused_table16_vh32_f32 verify_gdn_fused_table16_vh32_f32_r16 \
 	draft_select_top16_sharded draft_select_edges \
@@ -613,6 +616,18 @@ gguf_decode_af6g64_m48_a_f32_SRC := gguf_decode_staged
 gguf_decode_af6g64_m48_a_f32_DEFS := -DBITS=6 -DMG=2 -DR=48 -DOUT_F32
 gguf_decode_af6g64_m64_a_f32_SRC := gguf_decode_staged
 gguf_decode_af6g64_m64_a_f32_DEFS := -DBITS=6 -DMG=2 -DR=64 -DOUT_F32
+gguf_decode_q4k_m48_a_SRC := gguf_decode_staged
+gguf_decode_q4k_m48_a_DEFS := -DR=48 -DKFMT=0
+gguf_decode_q4k_m64_a_SRC := gguf_decode_staged
+gguf_decode_q4k_m64_a_DEFS := -DR=64 -DKFMT=0
+gguf_decode_q6k_m48_a_SRC := gguf_decode_staged
+gguf_decode_q6k_m48_a_DEFS := -DR=48 -DKFMT=4
+gguf_decode_q6k_m64_a_SRC := gguf_decode_staged
+gguf_decode_q6k_m64_a_DEFS := -DR=64 -DKFMT=4
+gguf_prefill_q4k_a_SRC := gguf_prefill
+gguf_prefill_q4k_a_DEFS := -DKFMT=0
+gguf_prefill_q6k_a_SRC := gguf_prefill
+gguf_prefill_q6k_a_DEFS := -DKFMT=4
 gguf_decode_sg_af8g64_l1_a_SRC := gguf_decode_sg
 gguf_decode_sg_af8g64_l1_a_DEFS := -DBITS=8 -DMG=2 -DL=1
 gguf_decode_sg_af8g64_l2_a_SRC := gguf_decode_sg

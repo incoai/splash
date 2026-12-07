@@ -80,7 +80,11 @@ void main() {
   float acc[32];
   for (uint i = 0u; i < 32u; ++i) acc[i] = 0.0f;
   for (uint k = 0u; k < K; ++k) {
+#ifdef KFMT
+    const float w = KFMT == 0u ? q4k_weight(column, k, K) : q6k_weight(column, k, K);
+#else
     const float w = affine_weight(column, k, K, AF_BITS, AF_MG);
+#endif
     for (uint i = 0u; i < 32u; ++i) {
       const uint r = slice * 32u + i;
       if (r >= live) break;

@@ -72,6 +72,8 @@ float weight(uint fmt, uint column, uint k, uint K) {
   }
   if (fmt == 41u || fmt == 46u) return f16_weight(column, k, K, fmt == 46u ? 2u : 8u, true);
   if (fmt == 42u || fmt == 47u) return f16_weight(column, k, K, fmt == 47u ? 2u : 8u, false);
+  if (fmt == 0u) return q4k_weight(column, k, K);
+  if (fmt == 4u) return q6k_weight(column, k, K);
   if (fmt == 6u) return q80_weight(column, k, K);
   if (fmt == 15u) return q40_weight(column, k, K);
   return 0.0;
