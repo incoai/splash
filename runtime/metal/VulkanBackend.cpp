@@ -412,6 +412,16 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
   for (int attempt = 0; attempt < 8; ++attempt) {
     VkResult result = vkAllocateMemory(device, &allocateInfo, nullptr, &allocation->memory);
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+      static const bool logAllocs = std::getenv("SPLASH_VULKAN_LOG_ALLOCS") != nullptr;
+      if (logAllocs) {
+        std::ostringstream line;
+        line << "splash-vulkan: alloc FAILED " << (allocateInfo.allocationSize >> 20)
+             << " MiB " << (storage == BufferStorage::Shared ? "shared" : "device-local")
+             << " heap" << memoryProperties.memoryTypes[allocateInfo.memoryTypeIndex].heapIndex
+             << " type" << allocateInfo.memoryTypeIndex << " result " << result << ", "
+             << (allocatedBytes >> 20) << " MiB live, " << allocCount << " allocs";
+        writeStderrLine(line.str());
+      }
       // A device-local request on a card whose local heap cannot hold the plan
       // still runs from a host-visible heap: the GPU reads it over the bus and
       // the buffer maps like a Shared one, only slower.
@@ -429,8 +439,10 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
         }
       }
       throw MetalAllocationError(
-          "Vulkan memory allocation failed (VK_ERROR_OUT_OF_*_MEMORY, " +
-          std::to_string(allocateInfo.allocationSize >> 20) + " MiB, " +
+          "Vulkan memory allocation failed (" +
+          std::string(result == VK_ERROR_OUT_OF_DEVICE_MEMORY ? "VK_ERROR_OUT_OF_DEVICE_MEMORY"
+                                                             : "VK_ERROR_OUT_OF_HOST_MEMORY") +
+          ", " + std::to_string(allocateInfo.allocationSize >> 20) + " MiB, " +
           (storage == BufferStorage::Shared ? "shared" : "device-local") + " heap " +
           std::to_string(memoryProperties.memoryTypes[allocateInfo.memoryTypeIndex].heapIndex) +
           ")");
@@ -486,7 +498,8 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
          << " in " << millisecondsSince(started) << " ms, " << (allocatedBytes >> 20) << " MiB live";
     writeStderrLine(line.str());
   }
-  if (std::getenv("SPLASH_VULKAN_LOG_ALLOCS")) {
+  static const bool logAllocs = std::getenv("SPLASH_VULKAN_LOG_ALLOCS") != nullptr;
+  if (logAllocs && allocation->bytes >= (32u << 20)) {
     std::ostringstream line;
     line << "splash-vulkan: alloc " << (bytes >> 20) << " MiB "
          << (storage == BufferStorage::Shared ? "shared" : "device-local") << " heap"
