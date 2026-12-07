@@ -611,5 +611,45 @@ class FailureKindTest(unittest.TestCase):
                 self.assertTrue(str(caught.exception).startswith("cannot install"))
 
 
+class SystemProxyTest(unittest.TestCase):
+    def test_the_hub_s_clients_take_the_system_proxy_where_the_environment_names_none(
+        self,
+    ):
+        system = {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"}
+        settings = {"exclude_simple": False, "exceptions": ["*.local", "169.254/16"]}
+        with (
+            mock.patch("urllib.request.getproxies_macosx_sysconf", return_value=system),
+            mock.patch("_scproxy._get_proxy_settings", return_value=settings),
+        ):
+            environment = {"PATH": "/bin"}
+            hub.take_system_proxy(environment)
+            self.assertEqual(
+                environment,
+                {
+                    "PATH": "/bin",
+                    "http_proxy": "http://127.0.0.1:7890",
+                    "https_proxy": "http://127.0.0.1:7890",
+                    "no_proxy": "127.0.0.1,localhost,::1,*.local,169.254/16",
+                },
+            )
+            # A NO_PROXY of the user's keeps its hosts, loopback added.
+            environment = {"NO_PROXY": ".corp,localhost"}
+            hub.take_system_proxy(environment)
+            self.assertEqual(
+                environment["no_proxy"],
+                ".corp,localhost,127.0.0.1,::1,*.local,169.254/16",
+            )
+            # An environment that names a proxy, in either case, stays as it is.
+            for name in ("https_proxy", "ALL_PROXY"):
+                environment = {name: "http://proxy.corp:3128"}
+                hub.take_system_proxy(environment)
+                self.assertEqual(environment, {name: "http://proxy.corp:3128"})
+        # A Mac without a system proxy changes nothing.
+        with mock.patch("urllib.request.getproxies_macosx_sysconf", return_value={}):
+            environment = {"PATH": "/bin"}
+            hub.take_system_proxy(environment)
+            self.assertEqual(environment, {"PATH": "/bin"})
+
+
 if __name__ == "__main__":
     unittest.main()

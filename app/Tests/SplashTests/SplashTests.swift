@@ -172,7 +172,7 @@ struct ServeSettingsTests {
     /// sparse KV, Neural Engine or thinking switch.
     static let flint = ModelFamily(unusable: ["--language-only", "--state-format", "--cached-states", "--ple-memory", "--sparse-kv-memory",
                                               "--disable-ane", "--recalibrate-ane", "--max-image-pixels", "--default-reasoning-effort",
-                                              "--thinking-token-budget", "--thinking-end-text"],
+                                              "--thinking-token-budget", "--thinking-end-text", "--strict-thinking"],
                                    contextTokens: 262_144, maxContextTokens: 262_144)
     static let moe = ModelFamily(unusable: ["--ple-memory", "--sparse-kv-memory", "--disable-ane", "--recalibrate-ane"],
                                  contextTokens: 262_144, maxContextTokens: 1_010_000)
@@ -1758,7 +1758,7 @@ struct ChatTests {
 
     @Test func saysWhenAChatOutgrowsTheContext() {
         // As the server refuses a prompt longer than the context, before it streams anything.
-        let overflow = Data(#"{"error":{"message":"prompt exceeds the context window","type":"invalid_request_error","code":"context_length_exceeded"}}"#.utf8)
+        let overflow = Data(#"{"error":{"message":"prompt exceeds the context window: 300000 tokens > 262143 maximum input tokens","type":"invalid_request_error","code":"context_length_exceeded"}}"#.utf8)
         let chat = [ChatMessage(role: .user, text: "Hi"), ChatMessage(role: .assistant, text: "Hello"),
                     ChatMessage(role: .user, text: "And then?")]
         var target = ChatTarget(url: URL(string: "http://127.0.0.1:8000")!, model: "a/b", acceptsImages: false, effort: "", context: 262_144)
@@ -1770,6 +1770,14 @@ struct ChatTests {
         #expect(ChatClient.message(of: overflow, for: [chat[0]], server: target) == "This message is longer than the model’s 57,337-token context.")
         target.context = nil
         #expect(ChatClient.message(of: overflow, for: chat, server: target) == "This chat is longer than the model’s context. Start a new chat to continue.")
+        // The server gives the code to a request that does not fit in its memory, or in its SSD
+        // cache's quota, as well: its message says why, and what helps.
+        target.context = 262_144
+        let fit = "prompt does not fit in this server's memory: 66 tokens > 40 tokens it holds for this request now; "
+            + "send a smaller image, or restart the server with a larger --max-memory or a smaller --max-image-pixels"
+        let capacity = Data(#"{"error":{"message":"\#(fit)","type":"invalid_request_error","code":"context_length_exceeded"}}"#.utf8)
+        #expect(ChatClient.message(of: capacity, for: chat, server: target) == fit)
+        #expect(ChatClient.message(of: capacity, for: [chat[0]], server: target) == fit)
         let other = Data(#"{"error":{"message":"engine is recovering; retry shortly","code":"engine_recovering"}}"#.utf8)
         #expect(ChatClient.message(of: other, for: chat, server: target) == "engine is recovering; retry shortly")
         #expect(ChatClient.message(of: Data("Bad Gateway".utf8), for: chat, server: target) == nil)
@@ -1829,15 +1837,18 @@ struct ChatTests {
 
     /// What the model can't take stays in the draft, which says why: a kind it doesn't take, a PDF
     /// over its bytes or pages, PDFs over their bytes together, an image over its bytes, more
-    /// images and pages than a request takes, or more bytes than it takes once encoded.
+    /// images and pages than a request takes, or more bytes than it takes once encoded; the PDFs'
+    /// bytes, the images and pages, and the encoded bytes also with the attachments of the chat's
+    /// earlier messages, which each message sends again, as the chat's.
     @Test func attachmentsTheModelCannotTakeSayWhy() {
         let limits = Server.Limits(request_bytes: 800, images: 4, image_bytes: 300, pdf_bytes: 400, pdf_pages: 3)
         func pdf(_ name: String, bytes: Int = 100, pages: Int? = 1) -> Splash.Attachment {
             Splash.Attachment(kind: .pdf, type: "application/pdf", bytes: bytes, name: name, pages: pages)
         }
         let image = Splash.Attachment(kind: .image, type: "image/png", bytes: 100)
-        func problem(_ attachments: [Splash.Attachment], vision: Bool = true, limits: Server.Limits? = limits) -> String? {
-            AppState.attachmentProblem(attachments, vision: vision, limits: limits)
+        func problem(_ attachments: [Splash.Attachment], earlier: [Splash.Attachment] = [], vision: Bool = true,
+                     limits: Server.Limits? = limits) -> String? {
+            AppState.attachmentProblem(attachments, earlier: earlier, vision: vision, limits: limits)
         }
         #expect(problem([]) == nil && problem([], vision: false) == nil)
         #expect(problem([image], vision: false) == "This model can’t see images")
@@ -1855,6 +1866,17 @@ struct ChatTests {
         #expect(problem([image, image, pdf("a.pdf", pages: 3)]) == "The images and PDF pages are more than the model’s 4")
         // Sent as base64, a third larger: 700 bytes are 936.
         #expect(problem([image, image, image, pdf("a.pdf", bytes: 400)]) == "The attachments are larger than one message to the model takes")
+        // With the chat's earlier attachments, which a new chat leaves behind; the draft's own
+        // problem first, and none for a message that attaches nothing.
+        #expect(problem([image], earlier: [image, pdf("a.pdf", pages: 2)]) == nil)
+        #expect(problem([pdf("b.pdf", bytes: 200)], earlier: [pdf("a.pdf", bytes: 250)])
+            == "This chat’s PDFs are larger together than the model’s \(Format.size(400)) limit. Start a new chat to attach more.")
+        #expect(problem([pdf("b.pdf", pages: 3)], earlier: [image, pdf("a.pdf")])
+            == "This chat’s images and PDF pages are more than the model’s 4. Start a new chat to attach more.")
+        #expect(problem([image, image, image], earlier: [pdf("a.pdf", bytes: 400)])
+            == "This chat’s attachments are larger than one message to the model takes. Start a new chat to attach more.")
+        #expect(problem([image, image, pdf("a.pdf", pages: 3)], earlier: [image]) == "The images and PDF pages are more than the model’s 4")
+        #expect(problem([], earlier: [image, image, image, image, image]) == nil)
     }
 
     /// A conversation keeps its attachments as files of their own: once the app adopts the files

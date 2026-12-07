@@ -154,8 +154,14 @@ class ReasoningSplitter:
     which begins the answer. The tags that frame the answer's text
     (text_frames, text_close) are dropped from it, and where they are, a
     call, from its call_tag through its call_close, is the answer's as it is
-    written, for the projector to read. A text completion, which has no chat
-    format, reasons only where thinking says so, and calls no tool."""
+    written, for the projector to read. Where the frames and think_open
+    begin with the call_tag, which opens each of the model's messages
+    (Inkling 2's), the model may name a message between its call_tag and its
+    kind, as the format's own parser reads it: a name, text without "<" as
+    long as a tool's at most, is dropped with the frame or think_open its
+    kind completes, and a message of any other kind is a call. A text
+    completion, which has no chat format, reasons only where thinking says
+    so, and calls no tool."""
 
     def __init__(self, thinking, tool_calls=False, chat_format=None):
         self.reasoning = thinking
@@ -188,6 +194,9 @@ class ReasoningSplitter:
         self.content_tags = ()
         self.call_tag = self.call_close = None
         self.in_call = False
+        # The kinds after the call_tag of the tags it begins, which a message
+        # the model names holds after its name.
+        self.kinds = ()
         if chat_format is not None:
             self.content_tags = (
                 chat_format.text_frames
@@ -197,6 +206,11 @@ class ReasoningSplitter:
             if chat_format.text_frames:
                 syntax = chat_format.call_syntax
                 self.call_tag, self.call_close = syntax.call_tag, syntax.call_close
+                self.kinds = tuple(
+                    tag[len(self.call_tag) :]
+                    for tag in self.content_tags
+                    if tag.startswith(self.call_tag)
+                )
                 self.content_tags += (self.call_tag,)
 
     def put(self, text):
@@ -272,6 +286,24 @@ class ReasoningSplitter:
             if index:
                 output.append(("content", self.pending[:index]))
             self.pending = self.pending[index:]
+            if tag == self.call_tag:
+                # The message's name, up to its kind: a name that may go on,
+                # or that the start of a frame's or think_open's kind follows,
+                # waits for the rest, and one their kind follows is dropped.
+                end = self.pending.find("<", len(tag), len(tag) + MAX_NAME_LENGTH + 1)
+                if end < 0:
+                    if len(self.pending) <= len(tag) + MAX_NAME_LENGTH:
+                        return output
+                else:
+                    rest = self.pending[end:]
+                    if any(
+                        len(rest) < len(kind) and kind.startswith(rest)
+                        for kind in self.kinds
+                    ):
+                        return output
+                    if any(rest.startswith(kind) for kind in self.kinds):
+                        self.pending = tag + rest
+                        continue
             # A tag that a longer one begins, at the text's end, waits for
             # the text that tells them apart.
             if any(
@@ -294,6 +326,14 @@ class ReasoningSplitter:
             return []
         kind = "reasoning_content" if self.reasoning else "content"
         text, self.pending = self.pending, ""
+        # A message the output ends in before its kind, held at its call_tag
+        # (_content): one that names nothing is neither text nor a call, and
+        # one that names something goes on as a call's opening, which the
+        # projector reads as a call cut or closed at its name.
+        if self.call_tag and text.startswith(self.call_tag):
+            name = text[len(self.call_tag) :].split("<", 1)[0]
+            if not name.strip(NAME_SPACE):
+                return []
         return [(kind, text)]
 
 

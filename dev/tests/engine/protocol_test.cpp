@@ -29,6 +29,7 @@ using splash::ConstraintMode;
 using splash::ImageSpan;
 using splash::kNoMaskParent;
 using splash::RequestIgnoreEndOfSequence;
+using splash::RequestStrictThinking;
 using splash::SamplingParameters;
 using splash::ThinkingBudget;
 using splash::engine::EngineFinishReason;
@@ -962,17 +963,25 @@ void testRequestFlags() {
   RequestFrame progress = request;
   progress.flags |= kReturnProgressFlag;
   CHECK(test, roundTrip(progress) == progress);
-  for (const uint32_t flags : {1U << 2, 1U << 31, 0xffffffffU}) {
+  // Unconstrained generation with a thinking budget thinks strictly.
+  RequestFrame strict = request;
+  strict.flags = RequestStrictThinking;
+  CHECK(test, roundTrip(strict) == strict);
+  for (const uint32_t flags : {1U << 3, 1U << 31, 0xffffffffU}) {
     RequestFrame undefined = request;
     undefined.flags = flags;
     expectRequestIssue(test, undefined, IssueCode::InvalidEnumValue);
   }
-  RequestFrame constrained = exampleRequest();
-  constrained.flags = RequestIgnoreEndOfSequence;
-  expectRequestIssue(test, constrained, IssueCode::InvalidConstraint);
-  RequestFrame score = exampleScoreRequest();
-  score.flags = RequestIgnoreEndOfSequence;
-  expectRequestIssue(test, score, IssueCode::InvalidConstraint);
+  for (const uint32_t flag : {uint32_t{RequestIgnoreEndOfSequence}, uint32_t{RequestStrictThinking}}) {
+    RequestFrame constrained = exampleRequest();
+    constrained.flags = flag;
+    expectRequestIssue(test, constrained, IssueCode::InvalidConstraint);
+    RequestFrame score = exampleScoreRequest();
+    score.flags = flag;
+    expectRequestIssue(test, score, IssueCode::InvalidConstraint);
+  }
+  strict.thinkingBudget.reset();
+  expectRequestIssue(test, strict, IssueCode::InvalidConstraint);
 }
 
 // A thinking budget's tokens, end token count and alsoEnds follow the cache
