@@ -368,8 +368,25 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
   }
   for (int attempt = 0; attempt < 8; ++attempt) {
     VkResult result = vkAllocateMemory(device, &allocateInfo, nullptr, &allocation->memory);
-    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY)
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+      // A device-local request on a card whose local heap cannot hold the plan
+      // still runs from a host-visible heap: the GPU reads it over the bus and
+      // the buffer maps like a Shared one, only slower.
+      if (storage != BufferStorage::Shared && allocateInfo.memoryTypeIndex == type) {
+        try {
+          const uint32_t spill = memoryType(
+              requirements.memoryTypeBits,
+              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+              VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+          if (spill != type) {
+            allocateInfo.memoryTypeIndex = spill;
+            continue;
+          }
+        } catch (const MetalAllocationError &) {
+        }
+      }
       throw MetalAllocationError("Vulkan memory allocation failed (VK_ERROR_OUT_OF_*_MEMORY)");
+    }
     vkCheck(result, "vkAllocateMemory failed");
     if (!needsAddress) break;
     // The memory's base address, probed through a one-byte buffer bound at
@@ -396,7 +413,8 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
   vkCheck(vkBindBufferMemory(device, allocation->buffer, allocation->memory, allocation->offset),
           "vkBindBufferMemory failed");
   allocation->bytes = requirements.size + slack;
-  const VkMemoryPropertyFlags flags = memoryProperties.memoryTypes[type].propertyFlags;
+  const VkMemoryPropertyFlags flags =
+      memoryProperties.memoryTypes[allocateInfo.memoryTypeIndex].propertyFlags;
   allocation->hostVisible = (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
   if (deviceAddresses && addressed) {
     VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
