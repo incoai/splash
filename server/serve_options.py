@@ -16,7 +16,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from . import images, origins, request_fields, unix_socket
-from .chat_format import REASONING_EFFORTS
+from .chat_format import REASONING_EFFORTS, named_effort
 from .http_security import validate_api_key
 from .protocol import MAX_THINKING_END_TOKENS, SAMPLING_FIELDS
 
@@ -226,6 +226,43 @@ def parse_cache_dir(value):
     return Path(value).expanduser().absolute()
 
 
+# A loop adapter's files, as Looped-Qwen4-35B-A3B ships each of its adapters
+# in a folder of its own (mlx/default_t2, mlx/default_t3).
+LOOP_ADAPTER_FILES = ("loop_adapter_mlx.json", "loop_adapter_mlx.safetensors")
+
+
+@dataclass(frozen=True)
+class HubLoopAdapter:
+    """A loop adapter's folder in a Hub repository, OWNER/REPO:FOLDER, which
+    the launcher downloads into the Hub cache and starts the server with as
+    a local folder (launcher._loop_adapter_folder)."""
+
+    repo: str
+    folder: str
+
+    def __str__(self):
+        return f"{self.repo}:{self.folder}"
+
+
+def parse_loop_adapter(value):
+    path = Path(value).expanduser().absolute()
+    if value.strip() and (path / LOOP_ADAPTER_FILES[0]).is_file():
+        return path
+    repo, colon, folder = value.partition(":")
+    folder = folder.strip("/")
+    if (
+        colon
+        and re.fullmatch(r"[A-Za-z0-9][\w.-]*/[\w.-]+", repo)
+        and folder
+        and ".." not in folder.split("/")
+    ):
+        return HubLoopAdapter(repo, folder)
+    raise argparse.ArgumentTypeError(
+        "must name a folder holding loop_adapter_mlx.json, or one of a Hub "
+        "repository as OWNER/REPO:FOLDER"
+    )
+
+
 def parse_chat_template_file(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a Jinja chat template file")
@@ -403,11 +440,12 @@ def parse_api_key(value):
 
 
 def parse_reasoning_effort(value):
-    if value not in REASONING_EFFORTS:
+    effort = named_effort(value)
+    if effort is None:
         raise argparse.ArgumentTypeError(
             f"must be one of {', '.join(REASONING_EFFORTS)}"
         )
-    return value
+    return effort
 
 
 def parse_sampling_default(value):
@@ -831,8 +869,8 @@ SERVE_OPTIONS = (
             help="effort of every Chat, Responses and Messages request, whatever "
             "the request asks: "
             + ", ".join(REASONING_EFFORTS[:-1])
-            + f" or {REASONING_EFFORTS[-1]}; none turns thinking off (default: "
-            "SPLASH_REASONING_EFFORT, else each request's own)",
+            + f" or {REASONING_EFFORTS[-1]}; none (or off) turns thinking off "
+            "(default: SPLASH_REASONING_EFFORT, else each request's own)",
         ),
         environment="SPLASH_REASONING_EFFORT",
         needs="reasoning_switch",
@@ -845,7 +883,7 @@ SERVE_OPTIONS = (
             metavar="EFFORT",
             help="effort of Chat and Responses requests that set none: "
             + ", ".join(REASONING_EFFORTS[:-1])
-            + f" or {REASONING_EFFORTS[-1]} (default: "
+            + f" or {REASONING_EFFORTS[-1]}, off being none (default: "
             "SPLASH_DEFAULT_REASONING_EFFORT, else the model template's)",
         ),
         environment="SPLASH_DEFAULT_REASONING_EFFORT",
@@ -862,6 +900,20 @@ SERVE_OPTIONS = (
             "SPLASH_THINKING_TOKEN_BUDGET, else no cap)",
         ),
         environment="SPLASH_THINKING_TOKEN_BUDGET",
+        needs="prompt_switches_reasoning",
+    ),
+    ServeOption(
+        "--strict-thinking",
+        "api",
+        dict(
+            action="store_true",
+            default=False,
+            help="while a request's thinking is open, never end its output on "
+            "a stop token: some reasoning models end a turn inside their "
+            "thinking, which leaves an answer of reasoning alone (default: "
+            "SPLASH_STRICT_THINKING, else off)",
+        ),
+        environment="SPLASH_STRICT_THINKING",
         needs="prompt_switches_reasoning",
     ),
     ServeOption(
@@ -1019,10 +1071,28 @@ SERVE_OPTIONS = (
             "less time to the first token) and Q8_0 ones, rotated PQ2_0 decode "
             "and attention over the INT8 KV cache; bf16 keeps every activation "
             "bf16, for evaluations and bf16 parity (default: the model's: bf16 "
-            "for Inkling-2, whose prompts gain little from auto, and auto for "
+            "for Inkling-2 and Qwen4-35B-A3B, and auto for "
             "every other model)",
         ),
         engine=EngineArgument("--activations"),
+    ),
+    ServeOption(
+        "--loop-adapter",
+        "requests",
+        dict(
+            type=parse_loop_adapter,
+            default=None,
+            metavar="FOLDER",
+            help="a looped Qwen4 adapter's folder (loop_adapter_mlx.json and "
+            ".safetensors, as Looped-Qwen4-35B-A3B ships them), local or of a "
+            "Hub repository as OWNER/REPO:FOLDER, such as "
+            "sliderforthewin/Looped-Qwen4-35B-A3B:mlx/default_t2, which runs "
+            "the loop it names over a Qwen4-35B-A3B target: its middle layers "
+            "two or three times a token, with the KV and state of each pass "
+            "(default: none)",
+        ),
+        engine=EngineArgument("--loop-adapter"),
+        needs="loops",
     ),
     ServeOption(
         "--verify-rows",

@@ -21,6 +21,10 @@ LAUNCHER_ARGS = ["serve", "--model", "owner/repo"]
 PARSERS = ((api.parse_args, SERVER_ARGS), (launcher.parse_args, LAUNCHER_ARGS))
 
 
+# Looped-Qwen4-35B-A3B's adapter manifest (mlx/default_t3), as released.
+LOOP_ADAPTER = Path(__file__).resolve().parents[1] / "fixtures" / "loop-adapter"
+
+
 def values(flag, accepted, refused, repeatable=False):
     """Arguments that give `flag` each accepted value, with the value both
     parsers parse it to, and arguments that give it each refused value."""
@@ -85,10 +89,12 @@ OPTIONS = {
         [["--announce-served-name"]],
     ),
     "--reasoning-effort": (
-        [([f"--reasoning-effort={effort}"], effort) for effort in REASONING_EFFORTS],
+        [([f"--reasoning-effort={effort}"], effort) for effort in REASONING_EFFORTS]
+        # Qwen4's template's and SGLang's name for none.
+        + [(["--reasoning-effort=off"], "none")],
         [
             ["--reasoning-effort="],
-            ["--reasoning-effort=off"],
+            ["--reasoning-effort=OFF"],
             ["--reasoning-effort=XHIGH"],
             # It leaves no request for a default effort to set.
             ["--reasoning-effort=none", "--default-reasoning-effort=low"],
@@ -96,7 +102,7 @@ OPTIONS = {
     ),
     "--default-reasoning-effort": values(
         "--default-reasoning-effort",
-        {effort: effort for effort in REASONING_EFFORTS},
+        {**{effort: effort for effort in REASONING_EFFORTS}, "off": "none"},
         ("", "turbo", "XHIGH"),
     ),
     "--thinking-token-budget": values(
@@ -114,6 +120,26 @@ OPTIONS = {
             "~/template.jinja": Path.home() / "template.jinja",
         },
         ("", " "),
+    ),
+    "--loop-adapter": values(
+        "--loop-adapter",
+        {
+            str(LOOP_ADAPTER): LOOP_ADAPTER,
+            "owner/looped:mlx/default_t2": serve_options.HubLoopAdapter(
+                "owner/looped", "mlx/default_t2"
+            ),
+            "owner/looped:/mlx/default_t3/": serve_options.HubLoopAdapter(
+                "owner/looped", "mlx/default_t3"
+            ),
+        },
+        (
+            "",
+            str(LOOP_ADAPTER.parent),
+            "owner/looped",
+            "owner/looped:",
+            "owner/looped:../mlx",
+            "looped:mlx/default_t2",
+        ),
     ),
     "--weights": values(
         "--weights",
@@ -294,6 +320,7 @@ OPTIONS = {
     ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
+    "--strict-thinking": ([(["--strict-thinking"], True)], []),
 }
 
 
@@ -385,6 +412,12 @@ class ServeOptionsTests(unittest.TestCase):
                 "SPLASH_DEFAULT_REASONING_EFFORT",
                 "low",
                 "low",
+                "--default-reasoning-effort",
+            ),
+            (
+                "SPLASH_DEFAULT_REASONING_EFFORT",
+                "off",
+                "none",
                 "--default-reasoning-effort",
             ),
             ("SPLASH_THINKING_TOKEN_BUDGET", "4096", 4096, "--thinking-token-budget"),
@@ -563,6 +596,23 @@ class ServeOptionsTests(unittest.TestCase):
                     ),
                     [args.binary, "serve-native", args.model_root, *arguments],
                 )
+
+    def test_a_hub_loop_adapter_serves_from_its_files_in_the_hub_cache(self):
+        names = [f"mlx/default_t2/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
+        cached = Path("/cache/snapshots/abc")
+        with mock.patch("install.hub.Repository.resolve") as resolve:
+            resolve.return_value.download.return_value = {
+                name: cached / name for name in names
+            }
+            folder = api._loop_adapter_folder(
+                serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
+            )
+        resolve.assert_called_once_with("owner/looped")
+        resolve.return_value.download.assert_called_once_with(names)
+        self.assertEqual(folder, cached / "mlx/default_t2")
+        # A local folder serves as it is.
+        self.assertEqual(api._loop_adapter_folder(LOOP_ADAPTER), LOOP_ADAPTER)
+        self.assertIsNone(api._loop_adapter_folder(None))
 
     def test_a_relaunch_asks_for_the_first_context_as_relaunch_context(self):
         """A relaunch after --max-context asks for the first engine's context

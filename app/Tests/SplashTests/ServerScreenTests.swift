@@ -963,6 +963,22 @@ struct ServerPictures {
             try? await Task.sleep(for: .seconds(0.3))
         }
     }
+
+    /// A Qwen4-35B-A3B model's options, its Loop among them, which another family's model lacks.
+    @Test func aLoopedModelsOptions() async throws {
+        let fake = try FakeRuntime("splash-server-loop", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let qwen4 = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+        try fake.install(qwen4, family: "Qwen4-35B-A3B", bytes: Format.gigabytes(24))
+        let state = try await ServerScreenTests.launchedWithModels(
+            fake, families: #"{"Qwen4-35B-A3B": {"unusable": []}, "Qwen3.8-27B": {"unusable": ["--loop-adapter"]}, "Qwen3.6-35B-A3B": {"unusable": ["--loop-adapter"]}, "Flint": {"unusable": ["--loop-adapter"]}}"#)
+        defer { state.quit() }
+        state.selection = qwen4
+        state.options["--loop-adapter"] = "\(LaunchOption.loopedQwen4):mlx/default_t2"
+        await Snapshot.save("server-loop", size: CGSize(width: 1120, height: 1100), ServerView(advanced: true).environment(state))
+        state.selection = "mlx-community/Qwen3.8-27B-4bit"
+        await Snapshot.save("server-no-loop", size: CGSize(width: 1120, height: 1100), ServerView(advanced: true).environment(state))
+    }
 }
 
 /// A switch of models on the Server screen drawn to `switch-*.png` in `SPLASH_APP_SNAPSHOTS`,

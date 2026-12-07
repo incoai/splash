@@ -270,9 +270,9 @@ inline constexpr uint32_t quant_float16_form(uint32_t format, uint64_t columns) 
 // Whether a format's values enter a bf16 matrix multiply exactly, as the
 // Apple9 register tile takes them (kernels/decode/linear_gguf_sgmatrix.metal):
 // every format's but F16's (either form), whose 11-bit significands bf16 does
-// not hold.
+// not hold. An id no format names, as a float segment's, is none.
 inline constexpr bool quant_register_format(uint32_t format) {
-  return format != GGUF_FMT_F16 && format != GGUF_FMT_F1664;
+  return format < GGUF_FMT_COUNT && format != GGUF_FMT_F16 && format != GGUF_FMT_F1664;
 }
 // Whether the int8 decode tiles (kernels/shared/gguf_linear.metal
 // gguf_decode_int8_*) take a format: PQ2_0, whose two-bit codes q stand for

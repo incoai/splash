@@ -67,6 +67,7 @@ class LocalModelTest(unittest.TestCase):
             ("huggingface_hub.HfFileSystem", offline("HfFileSystem")),
             ("huggingface_hub.snapshot_download", offline("snapshot_download")),
             ("huggingface_hub.hf_hub_download", offline("hf_hub_download")),
+            ("install.hub.PIN_OWNERS", self.root / "pin-owners"),
         ):
             patch = mock.patch(name, replacement)
             patch.start()

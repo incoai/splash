@@ -51,16 +51,19 @@ Completions, text completions, Responses and Messages share these fields:
   scheduled one priority higher until its next step, and one more after
   another 10 s; time in which none of a higher priority runs, such as a wait
   beside requests of its own priority for a lane or memory, adds nothing and
-  takes nothing away. Beside steady `foreground` work a `normal` request takes
-  a step every 10 s and a `background` one every 20 s, each plus the step
-  under way, so a lower priority is slower, never stopped. A prompt's step on
-  a model whose prefill runs in passes can take seconds, and the higher
-  priority waits for it. A request that makes progress is never promoted, so
-  long `background` runs leave newer `background` requests their turn. A
-  promoted request still yields memory and its lane as its own priority: a
-  start of a higher one that the lanes or memory cannot hold beside it
-  suspends it, and the promoted request, waiting for a lane or memory itself,
-  holds no such start back.
+  takes nothing away. Beside steady `foreground` work that leaves it a lane and
+  memory, a `normal` request takes a step every 10 s and a `background` one
+  every 20 s, each plus the step under way: there a lower priority is slower,
+  not stopped. A prompt's step on a model whose prefill runs in passes can take
+  seconds, and the higher priority waits for it. A request that makes progress
+  is never promoted, so long `background` runs leave newer `background`
+  requests their turn. A promoted request still yields memory and its lane as
+  its own priority: a start of a higher one that the lanes or memory cannot
+  hold beside it suspends it, and the promoted request, waiting for a lane
+  itself, holds no such start back; refused memory, it can keep one waiting
+  until it starts or its wait for memory ends. So while requests of a higher
+  priority take every lane, or memory a lower one needs, it waits as long as
+  they do.
 - `timeout`: the seconds a request may take from its arrival; it can only
   shorten `--request-timeout`. A request that runs out returns 504
   `request_timeout`.
@@ -77,9 +80,9 @@ Completions, text completions, Responses and Messages share these fields:
   structured answer is not validated.
 - `return_progress`, with `stream` true: prompt progress before the output
   ([output limits and streaming](#output-limits-and-streaming)).
-- `cache_salt`: a nonempty string. A request shares cached prompts, their KV and
-  states, only with requests of the same salt, and a request without one only
-  with others without one. A salt no other request uses
+- `cache_salt`: a nonempty string. A request shares cached prompts, their
+  tokens, KV and states, only with requests of the same salt, and a request
+  without one only with others without one. A salt no other request uses
   makes it compute its whole prompt itself, except its images' encoded rows,
   which it may take from one cache the runtime keeps for every request, keyed
   by the image and not the salt.
@@ -87,8 +90,10 @@ Completions, text completions, Responses and Messages share these fields:
 Chat Completions also takes `messages`, whose system and developer messages may
 carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`
 ([tool calls](#tool-calls)), `response_format`
-([structured output](#structured-output)), `reasoning_effort` and
-`chat_template_kwargs` ([default reasoning effort](server.md#default-reasoning-effort)),
+([structured output](#structured-output)), `reasoning_effort` (`none`,
+`minimal`, `low`, `medium`, `high`, `xhigh` or `max`; `off` is the same as
+`none`, as Qwen4's template and SGLang name it) and `chat_template_kwargs`
+([default reasoning effort](server.md#default-reasoning-effort)),
 `enable_thinking`, which is `chat_template_kwargs`' `enable_thinking` sent at
 the top level (the two may not differ),
 `thinking_token_budget` ([thinking token budget](server.md#thinking-token-budget)),
@@ -129,7 +134,8 @@ below, `seed`, `stop`, `priority`, `timeout` and `stream` with
 
 Responses takes `input` and `instructions`, function `tools` and `namespace`
 groups of them, custom (freeform) `tools`, `tool_choice`,
-`parallel_tool_calls`, `reasoning.effort`, `thinking_token_budget`,
+`parallel_tool_calls`, `reasoning.effort` (Chat's `reasoning_effort` values),
+`thinking_token_budget`,
 `text.format` for structured output, `max_output_tokens`, the sampling fields,
 Chat's `ignore_eos`, `chat_template_kwargs` and `preserve_thinking`, and `store`
 and `previous_response_id` ([Responses state](#responses-state)). Reasoning
@@ -196,7 +202,9 @@ Both endpoints run without inference and share bounded preparation capacity with
 tools and reasoning options as Chat Completions and returns `{"input_tokens": N}`.
 The count includes the chat template and image embeddings, even when the prompt
 exceeds the serving context. It does not generate an answer or reserve output
-tokens.
+tokens. Both count endpoints and `/apply-template` take `cache_salt` as the
+generation APIs do ([request fields](#request-fields)): the tokenized history
+a prompt reuses and keeps is that salt's.
 
 ## Request limits and timeouts
 
@@ -450,9 +458,7 @@ reasoning or a text the model generated as tokens the text does not encode to
 (`Any` `where` for `Anywhere`), resumes from the state before the generation
 prompt. A response cancelled, failed or ended by a `stop` sequence keeps the
 state at the last boundary its generation crossed, which a next prompt that
-renders back the text up to it resumes from. The Qwen4 architecture,
-Qwen3.8-Flash-Next and Qwen4-35B-A3B alike, keeps no such state
-([internals](internals.md#replay-points-and-checkpoints)).
+renders back the text up to it resumes from.
 
 Such a state is opportunistic: memory that runs short drops it first, and the
 SSD cache never writes it, so a client that never sends a reply back as it came
@@ -638,16 +644,18 @@ first `\n</parameter>\n`, and an enumerated value that holds one returns 400.
 
 A strict tool's schema must pass that check, nest at most 64 levels of JSON
 objects and arrays, in which an object's `properties` map is a level of its
-own, and reference no remote document, or the request returns 400. Any other
-tool is declared as sent, and its parameters take the types its schema
-declares, valid or not; the arguments of one whose schema nests deeper or
-allows no object, whose references form a cycle, or whose framing exceeds the
-budget stay text, as those of a parameter it does not declare. In framing, a
-keyword that holds another kind of value than it takes, such as the `null` Go
-writes for a nil slice, constrains nothing, as one its dialect does not define,
-and so do a value that is not a schema where one belongs, a type name that
-stands for no JSON type, such as Draft 3's `any`, and a reference to nothing in
-the document.
+own, and reference no remote document, or the request returns 400, as it does
+for one whose local references chain deeper than the server can follow in
+framing its grammar, but under Inkling, whose grammar takes the schema as JSON,
+unframed. Any other tool is declared as sent, and its parameters take the types
+its schema declares, valid or not; the arguments of one whose schema nests
+deeper or allows no object, whose references form a cycle or chain deeper than
+the server can follow, or whose framing exceeds the budget stay text, as those
+of a parameter it does not declare. In framing, a keyword that holds another
+kind of value than it takes, such as the `null` Go writes for a nil slice,
+constrains nothing, as one its dialect does not define, and so do a value that
+is not a schema where one belongs, a type name that stands for no JSON type,
+such as Draft 3's `any`, and a reference to nothing in the document.
 
 A tool's name is written in its calls' tags and read back from them, so it
 holds 1 to 256 characters in Unicode NFC, which a tokenizer such as Qwen's
@@ -686,9 +694,24 @@ Messages takes a schema in `output_config.format` (or
 `output_format`) as `{"type": "json_schema", "schema": ...}`. A schema nests at
 most 64 levels of JSON objects and arrays, as a strict tool's does, cannot
 reference a remote document, and cannot combine `unevaluatedProperties` with
-`patternProperties`. `response_format` constrains generation and validates
-final output; it does not inject formatting instructions into the prompt.
+`patternProperties`. Validation matches an answer's strings, with the `regex`
+module, to the patterns of the schemas it can reach: where a schema can stand
+or a `$ref` leads. The `regex` module writes out what a counted repeat repeats
+once more than its minimum count (`a{3}` four times, `a+` twice, `a*` once),
+nested repeats multiplying, and the patterns of a schema may write out at most
+10,000 items of their parse more than they spell: a character, a class and each
+of its members, a group and each of its branches (`[0-9]{4}` writes out four
+more, `[0-9a-f]{4}` twelve). A group is written out again for each direction
+and fuzziness other than its own that a call reaches it in, as a call in a
+look-behind to a group outside one does, and `\X` counts as six items. A
+pattern that turns on full case folding (`(?i)` with `(?f)` or `(?V1)`) is
+refused.
+`response_format` constrains generation and validates final output; it does
+not inject formatting instructions into the prompt.
 Clients should describe their output requirements in their own messages.
+Matching one of an answer's strings to a pattern stops after 50 ms, and all of
+its matches after ten seconds of processor time: the answer then fails with
+`output_validation_failed`, a 500, or an error event in a stream.
 
 Some keywords the output grammar does not enforce: `not`, `if`/`then`/`else`,
 `dependentSchemas`, `dependentRequired`, `dependencies`, `propertyNames`,
@@ -713,6 +736,13 @@ strictness the request asks for, as in the API it speaks:
   `structured_output.keywords_not_enforced` and
   `splash_schema_keywords_not_enforced_total{keyword}`.
 
+Both look for these keywords only where a schema can stand. In an object that
+only a `$ref` reaches, such as one under `components`, strict mode accepts
+them, and the answer is checked there against `oneOf` as `anyOf`, not against
+`not`, `if`/`then`/`else`, `contains`, `uniqueItems`, `unevaluatedProperties`,
+`unevaluatedItems`, `$dynamicRef`, `$recursiveRef` or `disallow`, and against
+the others as the schema writes them.
+
 A strict tool's schema is never refused for such a keyword: its grammar leaves
 the keyword out, and calls are not validated.
 
@@ -728,9 +758,11 @@ call starts the same way.
 
 Images arrive inline as base64 `data:` URLs: Chat `image_url` parts, Responses
 `input_image` items and Messages `image` blocks with a `base64` source; an image
-URL to fetch returns 400. JPEG, PNG, WebP and GIF decode; any other image, or
-one cut short, returns 400 `Could not process image`, the words of Anthropic's
-API, on which Claude Code takes the image out of the conversation and goes on.
+URL to fetch returns 400. JPEG, PNG, WebP and GIF decode; any other image, one
+cut short, or a JPEG of more than 100 scans (libjpeg's default progressive
+scripts write at most 18) returns 400 `Could not process image`, the words of
+Anthropic's API, on which Claude Code takes the image out of the conversation
+and goes on.
 An image file may hold up to 32 MiB and 33,554,432 pixels, with an aspect ratio
 up to 200:1, and is resized to at most `--max-image-pixels` (4,194,304 by
 default). Inkling 2
@@ -746,6 +778,14 @@ Code, which keeps up to 100 images in a conversation, takes an image out and
 sends the request again, at one refused request for each round that brings an
 image past the 64th. It answers from the new image, then keeps the first 64
 and a note in place of the later one.
+The images' pixels travel to the engine with the request, three bytes a pixel
+at the size the model takes them (Inkling 2's padding included), and a request
+holds at most 256 MiB: at the default `--max-image-pixels`, 21 images of the
+largest size (13 on Inkling 2, whose largest takes 19.7 MB), 22 of 2000x2000
+and 55 to 57 of 1568x980. A request of more returns 400 `images exceed the
+request size limit`; a Messages request's refusal names its oldest image
+block, as past 64 images, and Claude Code takes that image out and sends the
+request again.
 
 PDFs arrive inline too: Chat `file` parts with `file_data`, Responses
 `input_file` items and Messages `document` blocks with a base64
@@ -907,7 +947,7 @@ fields; additional fields may be added:
 | `disk.write_behind.waiting`, `durable`, `unneeded`, `refused` | The restore points the [SSD cache](server.md#ssd-cache) copies ahead: those queued for their copies, the one being copied among them (`waiting`), and since engine start those copied (`durable`), gone on from first (`unneeded`) and not copied for want of room or a file that takes writes, or left at a clean stop while the write budget is spent (`refused`). An idle engine can report points waiting. Without `--persistent-cache` a point is copied only while a reclaim has reached cached KV or a state with no copy on the SSD within the last minute, 10 s after its publication once its request has ended; otherwise it waits for memory to run short, which may never happen, and is not work the engine owes. With it a point is written once it falls due, 2,048 tokens past its conversation's last point written or being written, and the newest at a clean stop (up to 6 s), so there `waiting` is SSD work still to come and the newest point of each conversation short of that |
 | `kv.window` | For a target with sliding-window layers, its [windows](internals.md#sliding-windows): the `window_pages` a row's window and a state's tail read, the `pinned_blocks` states' tails hold, the `window_units` blocks hold (a block holds its window unit while a state's tail holds it), the `upgrades` of blocks that took the page of a writer that computed them again, and the `refused_states` not published because a block of their tail held no window unit; absent for other targets |
 | `memory_plan.budget.kv_window` | For a target with sliding-window layers, the `floor_pages` of window units a lane holds whole beside its blocks' base pages (its window, its command and one block more), by which one request's KV capacity is counted; absent for other targets |
-| `memory_plan.budget.concurrent_requests` | The requests the planned memory runs at once beside one request of the served context: the lanes, up to `maximum_batch_width` (`--max-concurrent-requests`), whose states fit beside its KV in `dynamic_budget_bytes`. Where it is less, further requests wait for a lane's memory although lanes are free, and the start logs it; `more_requests_context_tokens` is then the most context that leaves room for one more lane's state (`--max-context`), and `more_requests_bytes` what the state and KV budget lacks for one more beside the served context (a larger `--max-memory`, or a smaller `--expert-memory` where the routed experts stream); both 0 where every lane fits |
+| `memory_plan.budget.concurrent_requests` | The requests the planned memory runs at once beside one request of the served context: the lanes, up to `maximum_batch_width` (`--max-concurrent-requests`), whose states fit beside its KV and what a spilling target holds from its start, in `dynamic_budget_bytes`; on a target whose KV spills, where the served context is past the resident one (`context_bounds.resident`), beside what that request holds in memory with its KV on the [SSD cache](server.md#kv-on-the-ssd), as the engine runs it: its floor, its lookup index and its readers. Where it is less, further requests wait for a lane's memory although lanes are free, and the start logs it; `more_requests_context_tokens` is then the most context that leaves room for one more lane's state (`--max-context`), and `more_requests_bytes` what the state and KV budget lacks for one more beside the served context (a larger `--max-memory`, or a smaller `--expert-memory` where the routed experts stream); both 0 where every lane fits |
 | `memory_plan.budget.kv_smallest_extent_pages` | The KV layout's smallest extent, in pages, to which the startup runway (`minimum_dynamic_bytes`) rounds its warmup blocks' pages up |
 | `memory_plan.model.memory.page_table_bytes`, `window_table_bytes` | The decode arena's page tables of one page a lane, in whole host pages, as a target without a window holds them, and what a windowed target's tables of its window unit's pages add to them; `shared_decode_bytes` counts both |
 | `memory_plan.budget.context_bounds` | What bounds `maximum_context_tokens` ([memory and context](server.md#memory-and-context)): the model's `window`, one request's KV in memory (`resident`), the longest context a block-sparse target's floors hold (`spilled`) and its SSD cache's room holds (`disk`), and the `bound` that sets the limit: `model`, `memory` or `disk` |
@@ -1003,7 +1043,8 @@ with images and with tags a message quotes as without, where the family's
 boundary is one added token of the tokenizer and no other holds it. This
 process-local cache retains the newest prefix of up to sixteen conversations,
 in storage sized for four prompts of the served context however Python stores
-their text (24 bytes a token).
+their text (24 bytes a token), and a request reuses only the history of
+requests of its own `cache_salt`.
 `/status.tokenizer_cache` reports its usage: `hits` and `misses` count the
 prompts long enough to look up (4,096 characters through their last message
 end) that found a cached prefix and that did not, and `evictions` the prefixes

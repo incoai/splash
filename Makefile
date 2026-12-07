@@ -344,6 +344,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Vision.cpp \
 	runtime/metal/DeviceCapabilities.cpp \
 	runtime/metal/VulkanBackend.cpp \
+	runtime/metal/VulkanChecks.cpp \
 	runtime/engine/MemoryPlan.cpp \
 	runtime/engine/StreamedMemoryPlan.cpp \
 	runtime/engine/AneFfnStartup.cpp \
@@ -390,6 +391,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen3_6Moe.cpp \
 	runtime/model/Qwen3_8.cpp \
 	runtime/model/Qwen4Exp.cpp \
+	runtime/model/Qwen4Loop.cpp \
 	runtime/model/Qwen4Steps.cpp \
 	runtime/model/Qwen4ExpTarget.cpp \
 	runtime/model/Flint.cpp \

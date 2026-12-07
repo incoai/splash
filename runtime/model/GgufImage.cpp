@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -89,11 +90,9 @@ bool routerType(uint32_t type) { return floatProjectionType(type) || (quantizedT
 // A projection of fewer rows than a plane tile (smallProjection): a float
 // projection's type, or a quantized one.
 bool smallProjectionType(uint32_t type) { return floatProjectionType(type) || quantizedType(type); }
-// A tensor of F32 rows (floatRows): F32, or BF16 or Q8_0, which widen or
-// decode to it.
-bool floatRowType(uint32_t type) { return floatProjectionType(type) || type == ggml::kQ8_0; }
-// A tensor the float projection runs (floatTensor): a float projection's
-// type, or any of a format, which decodes to F32.
+// A tensor the float projection runs (floatTensor) or of F32 rows
+// (floatRows): a float projection's type, or any of a format, which decodes
+// to F32.
 bool floatTensorType(uint32_t type) { return floatProjectionType(type) || quantizedType(type); }
 
 // Throws unless a [rows, columns] tensor in format is whole plane tiles,
@@ -143,26 +142,26 @@ public:
     const size_t dot = tensor.starts_with("blk.") ? tensor.find('.', 4) : std::string_view::npos;
     const bool layered = dot != std::string_view::npos;
     if (layered) tensor.remove_prefix(dot + 1);
-    const auto found = std::find_if(faults_.begin(), faults_.end(),
-                                    [&](const Fault &f) { return f.tensor == tensor && f.fault == fault; });
-    Fault &entry = found != faults_.end() ? *found : faults_.emplace_back(Fault{std::string(tensor), std::move(fault)});
-    entry.layers += layered;
+    const auto [entry, added] = layers_.try_emplace({std::string(tensor), std::move(fault)}, 0);
+    if (added) faults_.push_back(entry);
+    entry->second += layered;
   }
   [[nodiscard]] bool empty() const noexcept { return faults_.empty(); }
   [[nodiscard]] std::string text() const {
     std::string result;
-    for (const Fault &f : faults_) {
-      result += (result.empty() ? "" : ", ") + f.tensor + " (" + f.fault + ")";
-      if (f.layers) result += " in " + std::to_string(f.layers) + (f.layers == 1 ? " layer" : " layers");
+    for (const auto &entry : faults_) {
+      const auto &[tensor, fault] = entry->first;
+      result += (result.empty() ? "" : ", ") + tensor + " (" + fault + ")";
+      if (const uint32_t layers = entry->second)
+        result += " in " + std::to_string(layers) + (layers == 1 ? " layer" : " layers");
     }
     return result;
   }
 
 private:
-  struct Fault {
-    std::string tensor, fault;
-    uint32_t layers = 0; // 0 for a tensor of no layer
-  };
+  // The faults, each a tensor and what is wrong with it, and the layers each
+  // is in (0 for a tensor of no layer).
+  using Layers = std::map<std::pair<std::string, std::string>, uint32_t>;
   // Whether `name` is a tensor of a block blk.N. with first <= N < end.
   static bool inBlocks(std::string_view name, uint64_t first, uint64_t end) {
     if (!name.starts_with("blk.")) return false;
@@ -171,7 +170,12 @@ private:
     const auto [at, error] = std::from_chars(name.data() + 4, last, block);
     return error == std::errc{} && at != last && *at == '.' && block >= first && block < end;
   }
-  std::vector<Fault> faults_;
+  // An add finds its fault here by key: a split GGUF's parts may list any
+  // number of tensors no block reads, and comparing each with every fault
+  // found before it would cost the square of their number.
+  Layers layers_;
+  // The faults in the order first found.
+  std::vector<Layers::const_iterator> faults_;
   std::set<std::string, std::less<>> read_, added_;
 };
 
@@ -470,24 +474,25 @@ public:
     copiedRows(*tensor, storedRowBytes(*tensor));
   }
 
-  // An F32, BF16 or Q8_0 tensor [rows, columns] as F32 rows: as stored, or
-  // the F32 values BF16 widens to and Q8_0 decodes to exactly (the
-  // hyper-connections' injection weights and the MoE shared-expert scalar
-  // gate, which the select kernel reads). withDescriptor makes it a float
-  // tensor a projection or the MoE block reads, else it is its rows alone.
+  // A tensor [rows, columns] as F32 rows (the hyper-connections' injection
+  // weights and the MoE shared-expert scalar gate, which the select kernel
+  // reads): F32 as stored, BF16 widened, and another type of a format as
+  // the F32 values the GPU decodes from its rows as stored, as floatTensor's.
+  // A part of a fused tensor (sources) is whole rows as stored, so whole
+  // blocks of any format. withDescriptor makes it a float tensor a
+  // projection or the MoE block reads, else it is its rows alone.
   void floatRows(const Source &source, uint64_t rows, uint64_t columns, bool withDescriptor) {
-    const GgufTensor *tensor = find(source.name, floatRowType);
+    const GgufTensor *tensor = find(source.name, floatTensorType);
     if (!tensor) return;
     if (!holds(*tensor, source, rows) || tensor->columns() != columns)
-      throw GgufError("expected an F32, BF16 or Q8_0 [" + std::to_string(rows) + ", " + std::to_string(columns) +
-                      "] tensor: " + source.name);
-    const bool widen = tensor->type == ggml::kBF16, dequantize = tensor->type == ggml::kQ8_0;
+      throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] tensor: " +
+                      source.name);
     if (withDescriptor)
       image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, source.name);
-    image_.copy(sliced(tensorRows(*tensor, tensor->rows(), tensor->bytes / tensor->rows()), source, rows),
-                widen        ? Conversion::WidenToFloat32
-                : dequantize ? Conversion::DequantizeToFloat32
-                             : Conversion::None);
+    image_.copy(sliced(tensorRows(*tensor, tensor->rows(), storedRowBytes(*tensor)), source, rows),
+                floatType(tensor->type)       ? Conversion::None
+                : tensor->type == ggml::kBF16 ? Conversion::WidenToFloat32
+                                              : Conversion::DequantizeToFloat32);
   }
 
   // A table's rows [rows, columns] in a GGUF format, after their descriptor
@@ -1059,9 +1064,9 @@ bool mxfp8Block(std::span<const float, 32> values, std::span<uint8_t, 33> block)
 uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_t sourceBytes) {
   switch (conversion) {
   case Conversion::NarrowToBfloat16: return sourceBytes / 2;
-  case Conversion::WidenToFloat32: case Conversion::CenteredNorm: return sourceBytes * 2;
-  case Conversion::TransposeToFloat32: return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
-  case Conversion::Decay: return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
+  case Conversion::WidenToFloat32: return sourceBytes * 2;
+  case Conversion::CenteredNorm: case Conversion::TransposeToFloat32: case Conversion::Decay:
+    return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
   case Conversion::DequantizeToFloat32: {
     const uint64_t columns = decodedColumns(source);
     if (sourceBytes % source.rowBytes) throw GgufError("decoded bytes are not whole rows: " + source.name);

@@ -1,6 +1,8 @@
 import contextlib
+import fcntl
 import io
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -17,7 +19,7 @@ from dev.tests.installer_fixtures import (
     prepared_towers,
     selection,
 )
-from install import assembly, cached, models, upstream
+from install import assembly, cached, hub, models, upstream
 
 
 def vision_target(root):
@@ -136,6 +138,42 @@ class CachedTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             upstream.prepare(chosen[0])
         self.assertIn("is already installed", output.getvalue())
+
+    def test_the_launch_removes_the_partial_files_killed_downloads_left(self):
+        """The app's Cancel and Quit kill a download, of a model that may
+        never download again, and no download reuses its partial files: what
+        the app runs as it launches removes them in every repository, but
+        those a live download writes, which holds its lock. The files a
+        killed download finished stay."""
+        fake_hub(self, self.cache)
+        cached_snapshot(self.cache, "someone/notes", "b" * 40, readme)
+        blobs = self.cache / hub.folder_name("someone/notes") / "blobs"
+        finished = sorted(blobs.iterdir())
+        # The blob each repository's killed download was writing.
+        writing = {MODEL: "e", "someone/notes": "f", DENSE.draft_repo: "c"}
+        partial = {}
+        for repo, blob in writing.items():
+            folder = self.cache / hub.folder_name(repo) / "blobs"
+            folder.mkdir(parents=True, exist_ok=True)
+            partial[repo] = folder / f"{blob * 64}.0a1b.incomplete"
+            partial[repo].write_bytes(b"partial")
+        # The draft's download goes on, holding its lock as huggingface_hub
+        # does.
+        locks = self.cache / ".locks" / hub.folder_name(DENSE.draft_repo)
+        locks.mkdir(parents=True)
+        lock = os.open(locks / f"{'c' * 64}.lock", os.O_CREAT)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
+        ):
+            cached.main(["--models", str(self.root / "app")])
+        self.assertEqual(
+            {repo: path.exists() for repo, path in partial.items()},
+            {MODEL: False, "someone/notes": False, DENSE.draft_repo: True},
+        )
+        self.assertEqual(sorted(blobs.iterdir()), finished)
 
     def test_an_installation_whose_files_are_gone_installs_again(self):
         """An installation whose snapshot was deleted from the cache, which
