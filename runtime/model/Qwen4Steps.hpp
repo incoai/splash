@@ -85,6 +85,12 @@ struct Qwen4Scratch final {
 void qwen4PleRows(const Qwen4ExpWeights &weights, uint64_t position, std::span<const uint32_t> tokens,
                   std::span<const uint32_t> history, uint32_t *out);
 
+// When `weights` streams its PLE table, prefetches the rows of each lane's
+// known verify tokens (up to one verify block per lane) in one batch,
+// reusing `scratch`.
+void prefetchQwen4VerifyRows(const Qwen4ExpWeights &weights, std::span<const QwenVerifyPrefetch> lanes,
+                             std::vector<uint32_t> &scratch);
+
 // The QSA blocks a prefill sequence's rows complete, which its attention
 // layers pool: `count` BlockIndexerBlock records (none without a block).
 struct Qwen4Blocks final {
@@ -136,6 +142,9 @@ public:
   // the tokens before them and the records of the QSA blocks a path of a
   // verify block's most rows from it may complete.
   void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request);
+  // When the table streams, starts reading ahead the PLE rows of each lane's
+  // known verify tokens before the cycle's draft command runs on the GPU.
+  void prefetchVerify(std::span<const QwenVerifyPrefetch> lanes);
   // The blocks prepareVerifyLane wrote for each lane of a step, whose rows
   // start at positions[lane].
   [[nodiscard]] Qwen4LaneBlocks verifyBlocks(std::span<const uint32_t> positions) const;

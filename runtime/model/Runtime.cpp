@@ -4237,6 +4237,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
                                   .floor = choice.floor});
   }
 #endif
+  std::array<std::array<uint32_t, kDecodeRows>, kLaneCount> prefetchTokens{};
+  std::array<QwenVerifyPrefetch, kLaneCount> prefetches{};
   for (uint32_t lane = 0; lane < width; ++lane) {
     const ModelBatchItem &item = items[lane];
     Impl::Request &entry = *requests[lane];
@@ -4254,12 +4256,29 @@ Runtime::decodeAsync(const BatchPlan &plan,
     }
 
     impl_->prepareDecodeLane(entry, item, lane);
+    auto &known = prefetchTokens[lane];
+    known[0] = *entry.pendingToken;
+    uint32_t chain = laneResult.maximumRetained > 1
+                         ? std::min(proposals[lane].chain, laneResult.maximumRetained - 1)
+                         : 0U;
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    if (impl_->plainRows) chain = 0;
+#endif
+    if (chain) {
+      const auto *chainTokens =
+          contents<const uint32_t>(impl_->decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens");
+      std::copy_n(chainTokens, chain, known.data() + 1);
+    }
+    prefetches[lane] = {item.logicalPosition, {known.data(), 1 + chain}, entry.tokens};
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (!impl_->plainRows)
 #endif
       impl_->prepareDecodeCapture(entry, item, laneResult);
     maximumRetained[lane] = laneResult.maximumRetained;
   }
+  // Start reading streamed table rows for known verify tokens before the
+  // draft command runs on the GPU, overlapping storage reads with the draft.
+  impl_->targetModel->prefetchVerify(std::span(prefetches).first(width));
 
   const std::span<Impl::Request *const> entries(requests.data(), width);
   CommandGraph draft = impl_->newGraph(Impl::GraphSite::DecodeDraft);

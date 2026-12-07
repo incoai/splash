@@ -3,8 +3,11 @@
 #include "TestModel.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/ModelFactory.hpp"
+#include "model/Qwen4Steps.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "model/SparseRowStore.hpp"
+#include "model/SsdReaders.hpp"
 
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
@@ -909,6 +912,75 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
   }
 }
 
+void checkDecodePlePrefetch() {
+  constexpr uint32_t kRowBytes = 90;
+  constexpr uint32_t kHeadVocab = 64;
+  constexpr uint32_t kHeads = model::kQwen4_35BLayout.pleHeads();
+  constexpr uint64_t kTableRows = uint64_t{kHeads} * kHeadVocab;
+  class MemoryRowReader final : public model::RowReader {
+  public:
+    void read(uint64_t offset, std::span<uint8_t> bytes) override {
+      for (size_t i = 0; i < bytes.size(); ++i)
+        bytes[i] = static_cast<uint8_t>((offset + i) * 131u + 17u);
+    }
+    void checkUnchanged() override {}
+    [[nodiscard]] uint64_t size() const override { return kTableRows * kRowBytes; }
+  };
+
+  model::Qwen4ExpWeights weights;
+  weights.layout = model::kQwen4_35BLayout;
+  weights.pleHash.multipliers = {131u, 137u, 149u};
+  weights.pleHash.headVocabularies.assign(kHeads, kHeadVocab);
+  weights.pleHash.headOffsets.resize(kHeads);
+  for (uint32_t h = 0; h < kHeads; ++h)
+    weights.pleHash.headOffsets[h] = h * kHeadVocab;
+
+  // Null streamed table is a clean no-op.
+  std::vector<uint32_t> scratch;
+  const std::vector<uint32_t> history{10, 20, 30, 40};
+  const std::vector<uint32_t> lane0Tokens{50, 60, 70};
+  const std::array<model::QwenVerifyPrefetch, 1> single{{{history.size(), lane0Tokens, history}}};
+  model::prefetchQwen4VerifyRows(weights, single, scratch);
+  require(scratch.empty(), "prefetch with no streamed table touched scratch");
+
+  auto readers = std::make_shared<model::SsdReaders>(2);
+  auto store = std::make_shared<model::SparseRowStore>(
+      model::SparseRowTable{"ple", kTableRows, kRowBytes}, std::make_unique<MemoryRowReader>(),
+      model::SparseRowStoreOptions{.cacheBytes = 4 * 1024 * 1024,
+                                   .readers = readers,
+                                   .prefetchRows = 512,
+                                   .stageRows = 512});
+  weights.streamedTable = store;
+
+  // Two lanes, one exceeding kBlockRows (clamped) and one sharing overlapping n-grams.
+  std::vector<uint32_t> longChain(model::ExecutionLimits::targetVerifyRows + 4);
+  for (size_t i = 0; i < longChain.size(); ++i)
+    longChain[i] = 100 + static_cast<uint32_t>(i);
+  const std::array<model::QwenVerifyPrefetch, 3> lanes{{
+      {history.size(), lane0Tokens, history},
+      {history.size(), longChain, history},
+      {history.size(), {}, history},
+  }};
+  model::prefetchQwen4VerifyRows(weights, lanes, scratch);
+  store->drainPrefetch();
+
+  // Compute the expected row IDs for lane 0 and the first kBlockRows of lane 1.
+  std::vector<uint32_t> expected((lane0Tokens.size() + model::ExecutionLimits::targetVerifyRows) * kHeads);
+  model::qwen4PleRows(weights, history.size(), lane0Tokens, history, expected.data());
+  model::qwen4PleRows(weights, history.size(),
+                      std::span(longChain).first(model::ExecutionLimits::targetVerifyRows), history,
+                      expected.data() + lane0Tokens.size() * kHeads);
+  require(scratch == expected, "prefetchQwen4VerifyRows hashed different rows than qwen4PleRows");
+
+  // Staging those rows in decode mode (adoptPrefetch = false) now hits 100% in cache.
+  std::vector<uint8_t> staged(expected.size() * kRowBytes);
+  std::vector<uint32_t> slots(expected.size());
+  const model::SparseRowStageResult result =
+      store->stage(expected, staged, slots, model::SparseRowUse::Decode, false);
+  require(result.readRows == 0 && result.hitRows == result.uniqueRows && result.uniqueRows > 0,
+          "decode stage missed rows that prefetchQwen4VerifyRows should have warmed");
+}
+
 } // namespace
 
 // A prefill chunk's attention plan follows the history its chunk committed:
@@ -982,6 +1054,7 @@ int main() {
     checkDecodeStepMoe(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     checkDecodeStepMoe(loadedModel<model::Qwen4ExpWeights>());
     checkDecodeStepMoe(loadedModel<model::Inkling2LoopWeights>());
+    checkDecodePlePrefetch();
     std::cout << "model execution plans: PASS (four paired geometries)\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

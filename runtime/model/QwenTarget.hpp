@@ -388,6 +388,15 @@ struct QwenVerifyInput final {
   ops::StepRows step{};
 };
 
+// One lane's known verify tokens (its anchor and any forced or lookup chain)
+// at `position`, before the cycle's draft runs, for prefetching a streamed
+// table's rows while the GPU runs the draft.
+struct QwenVerifyPrefetch final {
+  uint64_t position = 0;
+  std::span<const uint32_t> tokens;
+  std::span<const uint32_t> history;
+};
+
 // The auxiliary state after the rows each lane of a verify retained, which
 // its commit writes from the state before the step (addStateCommit). The GDN
 // state folds the rows into the lane's next step instead (ops::GdnTapeLane).
@@ -548,6 +557,10 @@ public:
   // verify rows, those from `position` on of `request`, before the cycle's
   // commands are encoded.
   virtual void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request);
+  // Starts reading ahead a streamed table's rows for the cycle's known verify
+  // tokens (each lane's anchor and host chain) before the draft command goes
+  // to the GPU.
+  virtual void prefetchVerify(std::span<const QwenVerifyPrefetch> lanes);
   // The head over `rows` rows of the last layer's output: one sweep of the
   // vocabulary projection, over the rows of the first tokens after prompts
   // (Runtime's initial selections), not a decode step's, whose forward ends

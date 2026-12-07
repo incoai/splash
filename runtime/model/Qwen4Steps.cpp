@@ -346,6 +346,10 @@ void Qwen4Steps::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenT
                                                           kLaneBlockBytes)));
 }
 
+void Qwen4Steps::prefetchVerify(std::span<const QwenVerifyPrefetch> lanes) {
+  prefetchQwen4VerifyRows(weights_, lanes, ahead_);
+}
+
 Qwen4LaneBlocks Qwen4Steps::verifyBlocks(std::span<const uint32_t> positions) const {
   if (positions.empty() || positions.size() > geometry_.lanes)
     throw std::invalid_argument("invalid Qwen4 lanes");
@@ -444,6 +448,21 @@ void qwen4PleRows(const Qwen4ExpWeights &weights, uint64_t position, std::span<c
       }
     }
   }
+}
+
+void prefetchQwen4VerifyRows(const Qwen4ExpWeights &weights, std::span<const QwenVerifyPrefetch> lanes,
+                             std::vector<uint32_t> &scratch) {
+  if (!weights.streamedTable || lanes.empty()) return;
+  const uint32_t heads = weights.layout.pleHeads();
+  scratch.clear();
+  for (const QwenVerifyPrefetch &lane : lanes) {
+    const size_t count = std::min<size_t>(lane.tokens.size(), kBlockRows);
+    if (!count) continue;
+    const size_t base = scratch.size();
+    scratch.resize(base + count * heads);
+    qwen4PleRows(weights, lane.position, lane.tokens.first(count), lane.history, scratch.data() + base);
+  }
+  if (!scratch.empty()) weights.streamedTable->prefetch(scratch);
 }
 
 // The command that reads the staged rows waits for the stage: a prefill's is

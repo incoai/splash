@@ -95,6 +95,8 @@ void QwenTarget::addInsideCapture(metal::CommandGraph &, metal::MetalBuffer, met
 
 void QwenTarget::prepareVerifyLane(uint32_t, uint64_t, const QwenTargetRequest &) {}
 
+void QwenTarget::prefetchVerify(std::span<const QwenVerifyPrefetch>) {}
+
 std::vector<uint32_t> QwenTarget::verifyTableRows(const ops::LaneRows &) const { return {}; }
 
 void QwenTarget::addVerifyInput(metal::CommandGraph &, const QwenVerifyInput &) const {}

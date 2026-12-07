@@ -421,6 +421,8 @@ void Qwen4ExpTarget::prepareVerifyLane(uint32_t lane, uint64_t position, const Q
   steps_.prepareVerifyLane(lane, position, request);
 }
 
+void Qwen4ExpTarget::prefetchVerify(std::span<const QwenVerifyPrefetch> lanes) { steps_.prefetchVerify(lanes); }
+
 void Qwen4ExpTarget::addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const {
   steps_.addVerifyInput(graph, input);
 }
