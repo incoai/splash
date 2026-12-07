@@ -4,7 +4,8 @@
 // tile*64 + e%64) as the dot of the table16 input row and the plane's codes
 // times their meta coefficients — out = sum_k (s*code+z) * x. Variants via
 // -D: BITS (weight bits), MG (meta groups), L (1..4), OUT_F32, GATE (_g),
-// FUSED (three-segment planes).
+// RESID (_r), KFMT (0=q4k, 4=q6k non-fused formats), FUSED (three-segment
+// planes).
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
@@ -143,6 +144,10 @@ void main() {
     for (uint k = u * 256u; k < u * 256u + 256u; ++k)
 #ifdef FUSED
       acc += weight(fmt, tid % 64u + seg_tile * 64u, k, K) * x_at(tid / 64u, k, K);
+#elif defined(KFMT)
+      acc += (KFMT == 0u ? q4k_weight(tid % 64u + col0, k, K)
+                         : q6k_weight(tid % 64u + col0, k, K)) *
+             x_at(tid / 64u, k, K);
 #else
       acc += affine_weight(tid % 64u + col0, k, K, BITS, MG) * x_at(tid / 64u, k, K);
 #endif
@@ -169,6 +174,9 @@ void main() {
   }
 #ifdef GATE
   acc = bf16v(bf16Of(acc)) * silu(bf16v(aux.e[uint(at)]));
+#endif
+#ifdef RESID
+  acc += bf16v(aux.e[uint(at)]);
 #endif
 #ifdef OUT_F32
   out_.e[uint(at)] = acc;

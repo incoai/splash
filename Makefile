@@ -598,6 +598,22 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_decode_sg_af6g64_l3_a_f32 gguf_decode_sg_af6g64_l4_a_f32 \
 	gguf_decode_sg_fused_l1 gguf_decode_sg_fused_l2 \
 	gguf_decode_sg_fused_l3 gguf_decode_sg_fused_l4 \
+	gguf_decode_sg_q4k_l1_a gguf_decode_sg_q4k_l2_a \
+	gguf_decode_sg_q4k_l3_a gguf_decode_sg_q4k_l4_a \
+	gguf_decode_sg_q4k_l1_a_f32 gguf_decode_sg_q4k_l2_a_f32 \
+	gguf_decode_sg_q4k_l3_a_f32 gguf_decode_sg_q4k_l4_a_f32 \
+	gguf_decode_sg_q4k_l1_r gguf_decode_sg_q4k_l2_r \
+	gguf_decode_sg_q4k_l3_r gguf_decode_sg_q4k_l4_r \
+	gguf_decode_sg_q4k_l1_g gguf_decode_sg_q4k_l2_g \
+	gguf_decode_sg_q4k_l3_g gguf_decode_sg_q4k_l4_g \
+	gguf_decode_sg_q6k_l1_a gguf_decode_sg_q6k_l2_a \
+	gguf_decode_sg_q6k_l3_a gguf_decode_sg_q6k_l4_a \
+	gguf_decode_sg_q6k_l1_a_f32 gguf_decode_sg_q6k_l2_a_f32 \
+	gguf_decode_sg_q6k_l3_a_f32 gguf_decode_sg_q6k_l4_a_f32 \
+	gguf_decode_sg_q6k_l1_r gguf_decode_sg_q6k_l2_r \
+	gguf_decode_sg_q6k_l3_r gguf_decode_sg_q6k_l4_r \
+	gguf_decode_sg_q6k_l1_g gguf_decode_sg_q6k_l2_g \
+	gguf_decode_sg_q6k_l3_g gguf_decode_sg_q6k_l4_g \
 	gguf_decode_fused_m48 gguf_decode_fused_m64 \
 	gguf_decode_q4k_m48_a gguf_decode_q4k_m64_a \
 	gguf_decode_q6k_m48_a gguf_decode_q6k_m64_a \
@@ -756,6 +772,70 @@ gguf_decode_sg_af6g64_l4_a_f32_SRC := gguf_decode_sg
 gguf_decode_sg_af6g64_l4_a_f32_DEFS := -DBITS=6 -DMG=2 -DL=4 -DOUT_F32
 gguf_decode_sg_fused_l4_SRC := gguf_decode_sg
 gguf_decode_sg_fused_l4_DEFS := -DFUSED -DL=4
+gguf_decode_sg_q4k_l1_a_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l1_a_DEFS := -DKFMT=0 -DL=1
+gguf_decode_sg_q4k_l2_a_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l2_a_DEFS := -DKFMT=0 -DL=2
+gguf_decode_sg_q4k_l3_a_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l3_a_DEFS := -DKFMT=0 -DL=3
+gguf_decode_sg_q4k_l4_a_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l4_a_DEFS := -DKFMT=0 -DL=4
+gguf_decode_sg_q4k_l1_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l1_a_f32_DEFS := -DKFMT=0 -DL=1 -DOUT_F32
+gguf_decode_sg_q4k_l2_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l2_a_f32_DEFS := -DKFMT=0 -DL=2 -DOUT_F32
+gguf_decode_sg_q4k_l3_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l3_a_f32_DEFS := -DKFMT=0 -DL=3 -DOUT_F32
+gguf_decode_sg_q4k_l4_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l4_a_f32_DEFS := -DKFMT=0 -DL=4 -DOUT_F32
+gguf_decode_sg_q4k_l1_r_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l1_r_DEFS := -DKFMT=0 -DL=1 -DRESID
+gguf_decode_sg_q4k_l2_r_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l2_r_DEFS := -DKFMT=0 -DL=2 -DRESID
+gguf_decode_sg_q4k_l3_r_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l3_r_DEFS := -DKFMT=0 -DL=3 -DRESID
+gguf_decode_sg_q4k_l4_r_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l4_r_DEFS := -DKFMT=0 -DL=4 -DRESID
+gguf_decode_sg_q4k_l1_g_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l1_g_DEFS := -DKFMT=0 -DL=1 -DGATE
+gguf_decode_sg_q4k_l2_g_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l2_g_DEFS := -DKFMT=0 -DL=2 -DGATE
+gguf_decode_sg_q4k_l3_g_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l3_g_DEFS := -DKFMT=0 -DL=3 -DGATE
+gguf_decode_sg_q4k_l4_g_SRC := gguf_decode_sg
+gguf_decode_sg_q4k_l4_g_DEFS := -DKFMT=0 -DL=4 -DGATE
+gguf_decode_sg_q6k_l1_a_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l1_a_DEFS := -DKFMT=4 -DL=1
+gguf_decode_sg_q6k_l2_a_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l2_a_DEFS := -DKFMT=4 -DL=2
+gguf_decode_sg_q6k_l3_a_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l3_a_DEFS := -DKFMT=4 -DL=3
+gguf_decode_sg_q6k_l4_a_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l4_a_DEFS := -DKFMT=4 -DL=4
+gguf_decode_sg_q6k_l1_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l1_a_f32_DEFS := -DKFMT=4 -DL=1 -DOUT_F32
+gguf_decode_sg_q6k_l2_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l2_a_f32_DEFS := -DKFMT=4 -DL=2 -DOUT_F32
+gguf_decode_sg_q6k_l3_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l3_a_f32_DEFS := -DKFMT=4 -DL=3 -DOUT_F32
+gguf_decode_sg_q6k_l4_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l4_a_f32_DEFS := -DKFMT=4 -DL=4 -DOUT_F32
+gguf_decode_sg_q6k_l1_r_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l1_r_DEFS := -DKFMT=4 -DL=1 -DRESID
+gguf_decode_sg_q6k_l2_r_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l2_r_DEFS := -DKFMT=4 -DL=2 -DRESID
+gguf_decode_sg_q6k_l3_r_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l3_r_DEFS := -DKFMT=4 -DL=3 -DRESID
+gguf_decode_sg_q6k_l4_r_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l4_r_DEFS := -DKFMT=4 -DL=4 -DRESID
+gguf_decode_sg_q6k_l1_g_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l1_g_DEFS := -DKFMT=4 -DL=1 -DGATE
+gguf_decode_sg_q6k_l2_g_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l2_g_DEFS := -DKFMT=4 -DL=2 -DGATE
+gguf_decode_sg_q6k_l3_g_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l3_g_DEFS := -DKFMT=4 -DL=3 -DGATE
+gguf_decode_sg_q6k_l4_g_SRC := gguf_decode_sg
+gguf_decode_sg_q6k_l4_g_DEFS := -DKFMT=4 -DL=4 -DGATE
 verify_gdn_fused_vh32_f32_SRC := verify_gdn_fused
 verify_gdn_fused_vh32_f32_DEFS := -DVH=32u -DCONV=8192u -DPW=12544u -DROWS_=8u
 verify_gdn_fused_vh32_f32_r16_SRC := verify_gdn_fused
