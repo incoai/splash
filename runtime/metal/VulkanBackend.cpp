@@ -756,7 +756,14 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, cached.pipeline);
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, cached.layout, 0, 1, &set,
                             0, nullptr);
-    if (dispatch.indirectThreadgroups.buffer) {
+    // An indirect grid runs as its cap (threadgroups), which its writer keeps
+    // it within and the kernels guard (moe_end_tile), unless
+    // SPLASH_VULKAN_INDIRECT asks for vkCmdDispatchIndirect: on the 16-inch
+    // M1 Max (Borealis, 2026-12-06) the first indirect dispatch after the
+    // grouping, moe_expert_gguf_m8_gate_up, wedged the GPU at random in 5 of
+    // 6 warmups with sane inputs and a barrier before it, the m32 twin never.
+    static const bool indirect = std::getenv("SPLASH_VULKAN_INDIRECT") != nullptr;
+    if (dispatch.indirectThreadgroups.buffer && indirect) {
       const MetalBuffer::Impl &view = *dispatch.indirectThreadgroups.buffer.impl_;
       vkCmdDispatchIndirect(commandBuffer, view.allocation->buffer, view.offset +
                             dispatch.indirectThreadgroups.offsetBytes);
