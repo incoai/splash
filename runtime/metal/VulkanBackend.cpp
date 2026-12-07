@@ -139,24 +139,61 @@ VulkanImpl::VulkanImpl(std::string path, double keepAlive, double timeout)
   vkCheck(vkEnumeratePhysicalDevices(instance, &deviceCount, devices.data()),
           "vkEnumeratePhysicalDevices failed");
 
-  physicalDevice = VK_NULL_HANDLE;
-  for (const VkPhysicalDevice candidate : devices) {
+  // The device is a choice, not the enumeration's first: SPLASH_VULKAN_DEVICE
+  // pins an index or a name substring, otherwise the best class wins —
+  // discrete, then integrated, then virtual, then CPU.
+  const char *const devicePin = getenv("SPLASH_VULKAN_DEVICE");
+  auto computeFamily = [&](VkPhysicalDevice candidate) -> int {
     uint32_t familyCount = 0;
     auto families = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
         setupFn("vkGetPhysicalDeviceQueueFamilyProperties"));
     families(candidate, &familyCount, nullptr);
     std::vector<VkQueueFamilyProperties> queueFamilies(familyCount);
     families(candidate, &familyCount, queueFamilies.data());
-    for (uint32_t family = 0; family < familyCount; ++family) {
-      if (queueFamilies[family].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-        physicalDevice = candidate;
-        queueFamily = family;
-        break;
-      }
+    for (uint32_t family = 0; family < familyCount; ++family)
+      if (queueFamilies[family].queueFlags & VK_QUEUE_COMPUTE_BIT) return family;
+    return -1;
+  };
+  auto deviceClass = [](VkPhysicalDeviceType type) -> int {
+    switch (type) {
+      case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 3;
+      case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 2;
+      case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return 1;
+      default: return 0;
     }
-    if (physicalDevice) break;
+  };
+  VkPhysicalDeviceProperties candidateProperties{};
+  physicalDevice = VK_NULL_HANDLE;
+  int bestClass = -1;
+  for (const VkPhysicalDevice candidate : devices) {
+    const int family = computeFamily(candidate);
+    if (family < 0) continue;
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(candidate, &props);
+    if (devicePin) {
+      bool match = false;
+      try {
+        match = devices[std::stoul(devicePin)] == candidate;
+      } catch (...) {
+        match = std::string(props.deviceName).find(devicePin) != std::string::npos;
+      }
+      if (!match) continue;
+    }
+    const int cls = deviceClass(props.deviceType);
+    if (physicalDevice && cls <= bestClass) continue;
+    physicalDevice = candidate;
+    queueFamily = family;
+    bestClass = cls;
+    candidateProperties = props;
   }
-  if (!physicalDevice) throw MetalBackendError("no Vulkan device has a compute queue");
+  if (!physicalDevice)
+    throw MetalBackendError(devicePin ? "no Vulkan device matches SPLASH_VULKAN_DEVICE"
+                                      : "no Vulkan device has a compute queue");
+  {
+    std::ostringstream line;
+    line << "splash-vulkan: device " << candidateProperties.deviceName;
+    writeStderrLine(line.str());
+  }
 
   // Buffer device addresses, for Addressed buffers and their tables; an
   // allocation that needs one on a device without it is refused, the rest
@@ -189,6 +226,9 @@ VulkanImpl::VulkanImpl(std::string path, double keepAlive, double timeout)
   enabled11.storageBuffer16BitAccess = features11.storageBuffer16BitAccess;
   VkPhysicalDeviceVulkan12Features enabled12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
   enabled12.bufferDeviceAddress = deviceAddresses ? VK_TRUE : VK_FALSE;
+  // The params UBOs are packed C structs; scalar layout is what makes their
+  // member offsets the struct's, which every kernel's Params block assumes.
+  enabled12.scalarBlockLayout = features12.scalarBlockLayout;
   deviceInfo.pNext = &enabled11;
   enabled11.pNext = &enabled12;
   vkCheck(vkCreateDevice(physicalDevice, &deviceInfo, nullptr, &device), "vkCreateDevice failed");
@@ -337,7 +377,10 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
   bufferInfo.size = bytes;
   bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                      VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
-  if (deviceAddresses && addressed)
+  // Every buffer gets a device address when the device offers them: address
+  // tables name Bound buffers too, so the usage bit and flag are not
+  // Addressed-only, only the 16 KiB placement is.
+  if (deviceAddresses)
     bufferInfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
   bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   vkCheck(vkCreateBuffer(device, &bufferInfo, nullptr, &allocation->buffer), "vkCreateBuffer failed");
@@ -362,7 +405,7 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
   VkMemoryAllocateInfo allocateInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
   allocateInfo.allocationSize = requirements.size + slack;
   allocateInfo.memoryTypeIndex = type;
-  if (needsAddress) {
+  if (deviceAddresses) {
     flagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     allocateInfo.pNext = &flagsInfo;
   }
@@ -421,10 +464,15 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
   const VkMemoryPropertyFlags flags =
       memoryProperties.memoryTypes[allocateInfo.memoryTypeIndex].propertyFlags;
   allocation->hostVisible = (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
-  if (deviceAddresses && addressed) {
+  if (deviceAddresses) {
     VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     addressInfo.buffer = allocation->buffer;
     allocation->deviceAddress = vkGetBufferDeviceAddress(device, &addressInfo);
+    // The probe fixed the memory's base, not the buffer's; the page index's
+    // low bits corrupt silently if a driver placed it differently.
+    if (addressed && (allocation->deviceAddress & (kAddressAlignment - 1)))
+      throw MetalAllocationError("Vulkan device placed an addressed buffer off its 16 KiB "
+                                 "boundary");
   }
   allocatedBytes += allocation->bytes;
   peakAllocatedBytes = std::max(peakAllocatedBytes, allocatedBytes);
@@ -720,7 +768,18 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
       }
     }
   };
+  // A fence wait covers device access only: the last dispatch's writes reach
+  // the host through an explicit HOST_READ barrier, which Shared buffers'
+  // mapped reads then see.
+  const auto hostBarrier = [&]() {
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+  };
   const auto stepThrough = [&](const ComputeDispatch &dispatch) {
+    hostBarrier();
     vkCheck(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer failed");
     logSubmit(dispatch);
     const auto started = AwakeClock::now();
@@ -806,9 +865,7 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
         const MetalBuffer::Impl &view = *buffer.impl_;
         if (!view.allocation || !view.allocation->buffer)
           throw MetalBackendError("an address table names a buffer of no memory");
-        VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
-        addressInfo.buffer = view.allocation->buffer;
-        addresses.push_back(vkGetBufferDeviceAddress(device, &addressInfo) + view.offset);
+        addresses.push_back(view.allocation->deviceAddress + view.offset);
         touched.push_back(view.allocation);
       }
       write(dispatch.addresses.index, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, arena.transient.buffer,
@@ -840,6 +897,7 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
   }
   // The command's last dispatch goes with the caller's submit: on record too.
   if (step && previous) logSubmit(*previous);
+  hostBarrier();
   vkCheck(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer failed");
   *poolOut = pool;
   return commandBuffer;

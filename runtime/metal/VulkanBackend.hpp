@@ -196,7 +196,7 @@ class VulkanImpl {
   std::string unhealthyWhy;
 
   // One command in flight, as MetalBackend.hpp's contract states.
-  bool inFlight = false;
+  std::atomic<bool> inFlight{false};
   std::weak_ptr<CommandTicket::State> current;
   std::shared_ptr<SharedEventQueue> eventQueue;
 
