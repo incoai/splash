@@ -1303,7 +1303,6 @@ class SpelledTagTests(fixtures.HarnessTestCase):
                     {"reasoning": "", "text": "It writes ", "call": ""},
                 )
 
-
     def test_a_tag_spelled_across_two_frames_of_the_answer_stays_text(self):
         # The answer's first text frame ends with the start of a tag the model
         # spells and its next begins with the rest: the frames' tags are
@@ -1326,10 +1325,19 @@ class SpelledTagTests(fixtures.HarnessTestCase):
                 with self.subTest(family.name, stream=stream):
                     self.assertEqual(
                         self.respond(
-                            family, output, "/v1/chat/completions", stream, thinking=False
+                            family,
+                            output,
+                            "/v1/chat/completions",
+                            stream,
+                            thinking=False,
                         ),
-                        {"reasoning": "", "text": f"It writes {close} here.", "call": ""},
+                        {
+                            "reasoning": "",
+                            "text": f"It writes {close} here.",
+                            "call": "",
+                        },
                     )
+
 
 if __name__ == "__main__":
     unittest.main()
