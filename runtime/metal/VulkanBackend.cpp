@@ -385,7 +385,12 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
         } catch (const MetalAllocationError &) {
         }
       }
-      throw MetalAllocationError("Vulkan memory allocation failed (VK_ERROR_OUT_OF_*_MEMORY)");
+      throw MetalAllocationError(
+          "Vulkan memory allocation failed (VK_ERROR_OUT_OF_*_MEMORY, " +
+          std::to_string(allocateInfo.allocationSize >> 20) + " MiB, " +
+          (storage == BufferStorage::Shared ? "shared" : "device-local") + " heap " +
+          std::to_string(memoryProperties.memoryTypes[allocateInfo.memoryTypeIndex].heapIndex) +
+          ")");
     }
     vkCheck(result, "vkAllocateMemory failed");
     if (!needsAddress) break;
