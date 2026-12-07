@@ -1196,7 +1196,7 @@ the BF16 release's.
 Image rows take sequential RoPE positions, as text rows do (Qwen's M-RoPE
 spreads its images over three axes).
 
-Muse Glimmer's images (`GLIMMER_IMAGES` in `server/images.py`) are resized
+Muse Glimmer's images (`GLIMMER_IMAGES` in `server/glimmer_images.py`) are resized
 with Lanczos to the grid of 28-pixel merge units nearest the image's aspect
 ratio among the floors and ceilings of its size in them, scaled down first to
 at most 4096 merged tokens, or a quarter of the patches the image cap gives

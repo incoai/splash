@@ -10,7 +10,7 @@ namespace splash::ops {
 
 // Muse Glimmer's vision tower (kMuseGlimmerVisionLayout), from an image
 // resized to whole 28-pixel merge units (the frontend's preparation,
-// server/images.py) to bf16 language embeddings:
+// server/glimmer_images.py) to bf16 language embeddings:
 //  - patchify: 14-pixel RGB patches of two equal frames in the tower's
 //    window-major order, normalized by the processor's mean and deviation;
 //  - their embedding (no bias) added to the learned 32x32 position table

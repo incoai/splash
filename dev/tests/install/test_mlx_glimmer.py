@@ -40,7 +40,7 @@ TEXT_SHARDS = [f"model-0000{n}-of-00004.safetensors" for n in (1, 2, 3)]
 VISION_SHARDS = [f"model-0000{n}-of-00004.safetensors" for n in (3, 4)]
 # The release's image processor (processor_config.json): 14-pixel patches of
 # two frames merged 2x2, at most 4096 merged tokens an image, as Splash
-# prepares Muse Glimmer's images (server/images.py, GLIMMER_IMAGES).
+# prepares Muse Glimmer's images (server/glimmer_images.py, GLIMMER_IMAGES).
 PROCESSOR = {
     "image_processor": {
         "image_mean": [0.5, 0.5, 0.5],

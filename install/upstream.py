@@ -25,7 +25,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from server.images import GLIMMER_MAX_TOKENS
+from server.glimmer_images import GLIMMER_MAX_TOKENS
 
 from . import assembly, families, gguf, hub, models
 

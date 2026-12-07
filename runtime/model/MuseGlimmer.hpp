@@ -46,6 +46,7 @@
 namespace splash::model {
 
 struct SafetensorsTargetPlan;
+struct SparseRowStoreOptions;
 
 // Its sliding layers, a bit per layer (every layer attends): all but every
 // fourth (3, 7, ..., 51), which attend every key without RoPE.
@@ -136,5 +137,7 @@ using MuseGlimmerWeights = QwenTargetWeights<MuseGlimmerLayout, MuseGlimmerLayer
 
 [[nodiscard]] const ops::BlockMoeWeights *qwenMoeBlock(const MuseGlimmerLayerWeights &layer) noexcept;
 [[nodiscard]] ops::SwiGluProjections denseFfn(const MuseGlimmerLayerWeights &layer) noexcept;
+// It has no table to stream.
+[[nodiscard]] SparseRowStoreOptions streamedTableRows(const MuseGlimmerLayout &layout);
 
 } // namespace splash::model

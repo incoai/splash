@@ -17,7 +17,7 @@ from transformers import PreTrainedTokenizerFast
 from dev.tests import server_fixtures as fixtures
 from dev.tests.tool_output import project, tool_policy
 from server import backend as backend_api
-from server import chat_templates, constraints, images, tool_schema
+from server import chat_templates, constraints, glimmer_images, images, tool_schema
 from server import output as model_output
 from server import protocol as wire
 from server.chat_format import ATEM, GLIMMER, ToolCallSyntax
@@ -799,7 +799,7 @@ class GlimmerImageTests(unittest.TestCase):
             2,
             vision=True,
             chat_format=chat_format,
-            image_format=images.GLIMMER_IMAGES,
+            image_format=glimmer_images.GLIMMER_IMAGES,
             **options,
         )
         constraints.check_capabilities(
@@ -848,7 +848,7 @@ class GlimmerImageTests(unittest.TestCase):
         ):
             with self.subTest(size=(height, width)):
                 self.assertEqual(
-                    images.glimmer_resize(height, width, images.MIN_PIXELS),
+                    glimmer_images.glimmer_resize(height, width, images.MIN_PIXELS),
                     (grid[0] * 14, grid[1] * 14),
                 )
                 buffer = io.BytesIO()
@@ -890,7 +890,7 @@ class GlimmerImageTests(unittest.TestCase):
             ):
                 with self.subTest(size=(height, width), budget=budget):
                     self.assertEqual(
-                        images.glimmer_resize(height, width, budget), expected
+                        glimmer_images.glimmer_resize(height, width, budget), expected
                     )
 
 

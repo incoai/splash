@@ -98,12 +98,6 @@ public:
     normWeight(name, elements, norms_ == Conversion::None ? Conversion::None : Conversion::WidenToFloat32);
   }
 
-  // A norm every checkpoint stores as the norm multiplies by, widened to F32
-  // (Muse Glimmer's final norm, a plain RMSNorm's w).
-  void plainNorm(const std::string &name, uint64_t elements) {
-    normWeight(name, elements, Conversion::WidenToFloat32);
-  }
-
   // The F32 weight of a norm a checkpoint stores none of, `elements` values
   // `value`: Muse Glimmer's q/k norms, which have no weight, the queries'
   // `value` its q scale, which multiplies the normed queries.
@@ -1104,7 +1098,8 @@ std::vector<gguf::Image> planMuseGlimmerImages(const SafetensorsCheckpoint &chec
                                               const QwenTargetDimensions &geometry, gguf::PlanOptions options) {
   const ModuleNames names = moduleNames(checkpoint);
   // Its layers' centered norms as the F32 1 + w (mlx-vlm computes 1 + w by
-  // MLX names too); its final norm widened (plainNorm).
+  // MLX names too); its final norm, stored as it multiplies by as the GDN's
+  // gated norm is, widened as that is in images of F32 norms (gatedNorm).
   const auto builder = [&](std::string name, uint32_t layer, uint32_t type) {
     return Builder(checkpoint, geometry, names, Conversion::CenteredNorm, std::move(name), layer, type, options);
   };
@@ -1115,7 +1110,7 @@ std::vector<gguf::Image> planMuseGlimmerImages(const SafetensorsCheckpoint &chec
     images.push_back(b.finish());
   }
   Builder head = builder("head.bin", geometry.layers, 2u);
-  head.plainNorm(modelPrefix(names) + "norm", geometry.hiddenSize);
+  head.gatedNorm(modelPrefix(names) + "norm", geometry.hiddenSize);
   head.projection(headName(names), geometry.vocabularySize, geometry.hiddenSize);
   images.push_back(head.finish());
   Builder embedding = builder("embedding.bin", geometry.vocabularySize, geometry.hiddenSize);

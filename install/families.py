@@ -27,7 +27,8 @@ if __name__ == "__main__" and not __package__:
 
 from server import serve_options
 from server.chat_format import FLINT, GLIMMER, INKLING2, QWEN, ChatFormat
-from server.images import GLIMMER_IMAGES, INKLING_IMAGES, QWEN_IMAGES, ImageFormat
+from server.glimmer_images import GLIMMER_IMAGES
+from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
 

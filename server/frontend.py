@@ -872,9 +872,7 @@ class Frontend:
         try:
             template_messages = self._template_messages(messages)
             try:
-                rendered = self._apply_chat_template(
-                    template_messages, source, options
-                )
+                rendered = self._apply_chat_template(template_messages, source, options)
             except TemplateError:
                 # The server's default effort reaches the template as its
                 # enable_thinking too, which a template may refuse beside the
@@ -890,9 +888,7 @@ class Frontend:
                 ):
                     raise
                 del options["enable_thinking"]
-                rendered = self._apply_chat_template(
-                    template_messages, source, options
-                )
+                rendered = self._apply_chat_template(template_messages, source, options)
             with self.latencies.measure("tokenization"):
                 tokens = self.prompt_tokenizer.encode(rendered, cache_salt)
         except APIError:
