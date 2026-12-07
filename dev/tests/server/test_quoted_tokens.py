@@ -1337,6 +1337,41 @@ class SpelledTagTests(fixtures.HarnessTestCase):
                             {"reasoning": "", "text": text, "call": ""},
                         )
 
+    def test_a_tag_spelled_across_two_frames_of_the_answer_stays_text(self):
+        # The answer's first text frame ends with the start of a tag the model
+        # spells and its next begins with the rest: the frames' tags are
+        # dropped, and the text the model wrote is returned whole.
+        for family in served():
+            chat_format = family.chat_format
+            if not chat_format.text_frames:
+                continue
+            frame, close = chat_format.text_frames[0], chat_format.text_close
+            first, rest = close[:-4], close[-4:]
+            output = (
+                self.written(family, frame)
+                + self.written(family, f"It writes {first}")
+                + self.written(family, close)
+                + self.written(family, frame)
+                + self.written(family, f"{rest} here.")
+                + self.written(family, close)
+            )
+            for stream in (False, True):
+                with self.subTest(family.name, stream=stream):
+                    self.assertEqual(
+                        self.respond(
+                            family,
+                            output,
+                            "/v1/chat/completions",
+                            stream,
+                            thinking=False,
+                        ),
+                        {
+                            "reasoning": "",
+                            "text": f"It writes {close} here.",
+                            "call": "",
+                        },
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
