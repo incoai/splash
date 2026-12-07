@@ -1,0 +1,274 @@
+// attention_q8_split (shared/paged_attention.metal,
+// splash_paged_attention_tile): one 256-thread workgroup per (KV head,
+// tile) x history split, over the tile's sequential pages, writing fp32
+// partials and {max, sum} statistics for attention_reduce. Geometry
+// KVHeads=4, 6 query heads a KV head, HeadDim 256, no window; keys and
+// dimension-major values int8-quantized in the pages' slabs (BDA through
+// SplashKvPage), one fp32 scale per (KV head, token) after each page's keys
+// and values. Metal's cooperative matmul2d is serial here: each thread owns
+// one fused row's quarter of the page's tokens (QK) and of the head
+// dimensions (PV); the softmax is serial per fused row over the page's 32
+// tokens, key-scaled scores and value-scaled bf16 probabilities as
+// splash_attention_page_softmax. Pages past the tile's first row's page are
+// causal- (and for a tree's tile, path-) masked; earlier pages the tile sees
+// wholly.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifndef HEADS
+#define HEADS 4u
+#endif
+#ifndef GROUP
+#define GROUP 6u
+#endif
+#define HEADDIM 256u
+#define TILE_ROWS 8u
+#define PAGE_TOKENS 32u
+#define PAGE_INDEX_MASK 0x3fffu
+#define M (TILE_ROWS * GROUP)
+#define MAXBATCH 8u
+#define MAX_SPLITS 128u
+#define BUDGET 2048u
+#define MAXPHYS 1048591u
+#define SCALE 0.0625
+#define NEG_INF -1e38
+// Page slab bytes for int8: Data = KVHeads*PAGETOKENS*HEADDIM, Scale =
+// KVHeads*PAGETOKENS*4.
+#define DATA_BYTES (HEADS * PAGE_TOKENS * HEADDIM)
+#define SCALE_BYTES (HEADS * PAGE_TOKENS * 4u)
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Extent {
+  uint v[134217728];
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer Q { uint16_t e[]; } queries;
+layout(set = 0, binding = 1, std430) writeonly buffer Partials { float e[]; } partials;
+layout(set = 0, binding = 2, std430) writeonly buffer Stats { float e[]; } statistics;
+layout(set = 0, binding = 3, std430) readonly buffer PT0 { uint64_t e[]; } pt0;
+layout(set = 0, binding = 4, std430) readonly buffer PT1 { uint64_t e[]; } pt1;
+layout(set = 0, binding = 5, std430) readonly buffer PT2 { uint64_t e[]; } pt2;
+layout(set = 0, binding = 6, std430) readonly buffer PT3 { uint64_t e[]; } pt3;
+layout(set = 0, binding = 7, std430) readonly buffer PT4 { uint64_t e[]; } pt4;
+layout(set = 0, binding = 8, std430) readonly buffer PT5 { uint64_t e[]; } pt5;
+layout(set = 0, binding = 9, std430) readonly buffer PT6 { uint64_t e[]; } pt6;
+layout(set = 0, binding = 10, std430) readonly buffer PT7 { uint64_t e[]; } pt7;
+// SplashTreeRow pairs {ancestors, parent | depth << 16}.
+layout(set = 0, binding = 11, std430) readonly buffer Tree { uint e[]; } treeBuf;
+// SplashLaneRows pairs {first, rows}.
+layout(set = 0, binding = 12, std430) readonly buffer Layout { uvec2 e[]; } layoutBuf;
+// SplashAttentionParams: sequences, first_sequence, rows, tiles, trees,
+// last_rows, kv{extent_pages, offset}, then 8x SplashAttentionSequence (11
+// uints: committed_tokens, row_bound, layout_row, stage_row, chunk_stride,
+// page_table_entries, split_count, first_tile, first_slot, block_stride,
+// block_list).
+layout(set = 0, binding = 13, std140) uniform Params { uvec4 p[24]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+shared float scores[M * PAGE_TOKENS];
+shared uint16_t probabilities[M * PAGE_TOKENS];
+shared float key_scales[PAGE_TOKENS];
+shared float value_scales[PAGE_TOKENS];
+shared float row_max[M];
+shared float row_sum[M];
+shared float previous_scale[M];
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t bf16u(float v) {
+  uint u = floatBitsToUint(v);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+uint seqField(uint s, uint f) { return param(8u + s * 11u + f); }
+
+uint64_t pageEntry(uint s, uint page) {
+  if (s == 0u) return pt0.e[page];
+  if (s == 1u) return pt1.e[page];
+  if (s == 2u) return pt2.e[page];
+  if (s == 3u) return pt3.e[page];
+  if (s == 4u) return pt4.e[page];
+  if (s == 5u) return pt5.e[page];
+  if (s == 6u) return pt6.e[page];
+  return pt7.e[page];
+}
+
+// The byte address of a page's tensor slab (SPLASH_KV_KEYS .. VALUE_SCALES)
+// in the dispatch's layer region.
+uint64_t slabAddress(uint64_t entry, uint tensor) {
+  uint index = uint(entry) & PAGE_INDEX_MASK;
+  uint64_t ep = uint64_t(param(6));
+  uint64_t before = uint64_t((tensor + 1u) / 2u) * DATA_BYTES + uint64_t(tensor / 2u) * SCALE_BYTES;
+  uint64_t per_page = (tensor % 2u == 1u) ? SCALE_BYTES : DATA_BYTES;
+  return (entry - index) + uint64_t(param(7)) + ep * before + uint64_t(index) * per_page;
+}
+
+// The signed int8 at byte `b` of word `w`.
+float int8At(uint w, uint b) { return float(int(w << (24u - 8u * b)) >> 24); }
+
+void main() {
+  // The sequence of this dispatch tile: the last whose first tile is at
+  // most it.
+  uint s = 0u;
+  for (uint i = 1u; i < MAXBATCH; ++i)
+    s = i < param(0) && gl_WorkGroupID.y >= seqField(i, 7u) ? i : s;
+
+  uvec2 lay = layoutBuf.e[param(1) + s];
+  uint seq_rows = lay.y - min(lay.y, seqField(s, 2u));
+  uint rows_first = lay.x + seqField(s, 2u), rows_rows = seq_rows;
+  if (seq_rows > seqField(s, 1u) || uint64_t(lay.x) + lay.y > uint64_t(param(2))) {
+    rows_first = 0u;
+    rows_rows = 0u;
+  }
+  uint kv_head = gl_WorkGroupID.x;
+  uint split = gl_WorkGroupID.z;
+  uint tile_index = gl_WorkGroupID.y - seqField(s, 7u);
+  uint start = tile_index * TILE_ROWS;
+  // Contract: row bound, staging and splits within bounds.
+  bool valid = seqField(s, 1u) > 0u && seqField(s, 1u) <= BUDGET &&
+               seqField(s, 4u) >= seqField(s, 1u) && seqField(s, 4u) <= BUDGET &&
+               seqField(s, 4u) % PAGE_TOKENS == 0u &&
+               uint64_t(seqField(s, 0u)) + seqField(s, 1u) <= uint64_t(MAXPHYS) &&
+               seqField(s, 5u) * PAGE_TOKENS >= seqField(s, 0u) + seqField(s, 1u) &&
+               param(6) > 0u && seqField(s, 6u) > 0u && seqField(s, 6u) <= MAX_SPLITS;
+  if (!valid || kv_head >= HEADS || start >= rows_rows)
+    return;
+  uint committed = seqField(s, 0u);
+  uint first_position = committed + start;
+  uint active_rows = min(TILE_ROWS, rows_rows - start);
+  uint splits = seqField(s, 6u);
+  if (split >= splits)
+    return;
+  uint64_t first_slot = uint64_t(seqField(s, 8u)) +
+                        (uint64_t(tile_index) * HEADS + kv_head) * splits;
+  uint64_t qoff = (uint64_t(seqField(s, 3u)) + uint64_t(kv_head) * seqField(s, 4u) +
+                   uint64_t(start)) * GROUP * HEADDIM;
+
+  uint visible = first_position + active_rows;
+  uint pages = (visible + PAGE_TOKENS - 1u) / PAGE_TOKENS;
+  uint per_split = (pages + splits - 1u) / splits;
+  uint page_begin = split * per_split;
+  if (page_begin >= pages)
+    return;
+  uint page_end = min(pages, page_begin + per_split);
+
+  bool trees = param(4) != 0u;
+  uint tree_base = rows_first + (first_position - committed);
+  uint anchor = committed;
+  // Pages below the one holding the tile's first row need no token test.
+  uint masked_from = (trees ? anchor : first_position) / PAGE_TOKENS;
+
+  uint tid = gl_LocalInvocationIndex;
+  if (tid < M) {
+    row_max[tid] = NEG_INF;
+    row_sum[tid] = 0.0;
+    previous_scale[tid] = 1.0;
+  }
+  barrier();
+
+  uint m = tid / 4u;          // this thread's fused row
+  uint part = tid % 4u;       // its quarter of the token/dim space
+  bool worker = m < M;
+  float acc[64];
+  for (uint d = 0u; d < 64u; ++d)
+    acc[d] = 0.0;
+
+  for (uint page = page_begin; page < page_end; ++page) {
+    uint token_start = page * PAGE_TOKENS;
+    uint64_t entry = pageEntry(s, page);
+    // The page's key and value scales, one thread a token.
+    if (tid < PAGE_TOKENS) {
+      uint64_t scale = uint64_t(kv_head * PAGE_TOKENS + tid) * 4ul;
+      key_scales[tid] = uintBitsToFloat(Extent(slabAddress(entry, 1u) + scale).v[0]);
+      value_scales[tid] = uintBitsToFloat(Extent(slabAddress(entry, 3u) + scale).v[0]);
+    }
+    // QK: thread computes its row's scores of its eight page tokens.
+    if (worker) {
+      Extent keys = Extent(slabAddress(entry, 0u) +
+                           uint64_t(kv_head * PAGE_TOKENS + part * 8u) * HEADDIM);
+      for (uint j = 0u; j < 8u; ++j) {
+        uint n = part * 8u + j;
+        uint64_t kbase = uint64_t(n % 8u) * HEADDIM;
+        float dot = 0.0;
+        for (uint w = 0u; w < HEADDIM / 4u; ++w) {
+          uint word = keys.v[uint(kbase / 4u) + w];
+          for (uint b = 0u; b < 4u; ++b)
+            dot += bf16w(queries.e[uint(qoff) + m * HEADDIM + w * 4u + b]) * int8At(word, b);
+        }
+        scores[m * PAGE_TOKENS + n] = dot;
+      }
+    }
+    barrier();
+
+    // Softmax, serial over the fused row's page tokens; thread `tid` of the
+    // first M owns fused row tid.
+    if (tid < M) {
+      uint srow = min(tid / GROUP, active_rows - 1u);
+      uint causal_end = first_position + srow + 1u;
+      uint limit = min(visible, causal_end);
+      uint sans = 0u;
+      if (trees)
+        sans = treeBuf.e[(tree_base + srow) * 2u];
+      bool masked = page >= masked_from;
+      float lmax = NEG_INF;
+      float lsum = 0.0;
+      uint seen_mask = 0u;
+      for (uint n = 0u; n < PAGE_TOKENS; ++n) {
+        uint slot = token_start + n;
+        bool seen = !masked ||
+                    (slot < limit &&
+                     (!trees || slot < anchor ||
+                      ((sans >> min(slot - anchor, 31u)) & 1u) != 0u));
+        if (seen)
+          seen_mask |= 1u << n;
+        float score = seen ? scores[tid * PAGE_TOKENS + n] * key_scales[n] * SCALE : NEG_INF;
+        lmax = max(lmax, score);
+      }
+      float prev = row_max[tid];
+      float nmax = max(prev, lmax);
+      for (uint n = 0u; n < PAGE_TOKENS; ++n) {
+        bool seen = ((seen_mask >> n) & 1u) != 0u;
+        float prob = seen ? exp(scores[tid * PAGE_TOKENS + n] * key_scales[n] * SCALE - nmax) : 0.0;
+        probabilities[tid * PAGE_TOKENS + n] = bf16u(seen ? prob * value_scales[n] : 0.0);
+        lsum += prob;
+      }
+      float scale = nmax == NEG_INF || nmax == prev ? 1.0 : exp(prev - nmax);
+      previous_scale[tid] = scale;
+      row_sum[tid] = row_sum[tid] * scale + lsum;
+      row_max[tid] = nmax;
+    }
+    barrier();
+
+    // PV: thread's row, its 64 dims, serial over the page's tokens. Values
+    // are dimension-major: dim d's tokens are the 32 bytes at
+    // (kv_head * HEADDIM + d) * PAGETOKENS.
+    if (worker) {
+      float scale = previous_scale[m];
+      for (uint d = 0u; d < 64u; ++d)
+        acc[d] *= scale;
+      for (uint d = 0u; d < 64u; ++d) {
+        Extent values = Extent(slabAddress(entry, 2u) +
+                               uint64_t(kv_head * HEADDIM + part * 64u + d) * PAGE_TOKENS);
+        float pacc = 0.0;
+        for (uint n = 0u; n < PAGE_TOKENS; ++n) {
+          float prob = bf16w(probabilities[m * PAGE_TOKENS + n]);
+          if (prob != 0.0)
+            pacc += prob * int8At(values.v[n / 4u], n % 4u);
+        }
+        acc[d] += pacc;
+      }
+    }
+    barrier();
+  }
+
+  uint64_t slot = first_slot + split;
+  if (worker)
+    for (uint d = 0u; d < 64u; ++d)
+      partials.e[uint(slot * M * HEADDIM + m * HEADDIM + part * 64u + d)] = acc[d];
+  if (tid < M) {
+    statistics.e[uint((slot * M + tid) * 2u)] = row_max[tid];
+    statistics.e[uint((slot * M + tid) * 2u + 1u)] = row_sum[tid];
+  }
+}

@@ -570,6 +570,7 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	block_indexer_score block_indexer_select \
 	attention_block_lists attention_sparse_reduce_kv2_g8_vt \
 	attention_q8_qkv_kv2_g8_vt_f32 attention_q8_qkv_f32 \
+	attention_q8_split attention_reduce attention_reduce_table16 \
 	hyper_connection_norm_quarters_2048 decode_linear_gguf_prepare \
 	hyper_connection_low_table16 hyper_connection_mix_table16 \
 	norm_rms_table16_decode norm_rms_table16_decode_f32 \
@@ -930,3 +931,5 @@ attention_q8_qkv_f32_SRC := attention_q8_qkv
 attention_q8_qkv_f32_DEFS := -DQHEADS=24u -DKHEADS=4u
 moe_group_routes_verified_SRC := moe_group_routes
 moe_group_routes_verified_DEFS := -DVERIFIED
+attention_reduce_table16_SRC := attention_reduce
+attention_reduce_table16_DEFS := -DTABLE

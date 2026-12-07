@@ -1,0 +1,179 @@
+// attention_reduce and attention_reduce_table16 (shared/paged_attention.metal,
+// splash_attention_reduce_phase): a workgroup of HeadDim threads per fused
+// row of one KV head's tile combines the splits' partials and statistics in
+// split order (splash_attention_combine_splits), gates the row by its query
+// head's packed gate (Gated), and writes it as the out-projection's input
+// row — and, for _table16, the Table16 input and sums too. Geometry
+// KVHeads=4, 6 query heads a KV head, HeadDim 256, no window, no sinks.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifndef HEADS
+#define HEADS 4u
+#endif
+#ifndef GROUP
+#define GROUP 6u
+#endif
+#define HEADDIM 256u
+#define TILE_ROWS 8u
+#define PAGE_TOKENS 32u
+#define M (TILE_ROWS * GROUP)
+#define MAXBATCH 8u
+#define MAX_SPLITS 128u
+#define BUDGET 2048u
+#define MAXPHYS 1048591u
+#define NEG_INF -1e38
+#define WIDTH (HEADS * GROUP * HEADDIM)
+#define PACKED_STRIDE (GROUP * 2u * HEADDIM + 2u * HEADS * HEADDIM)
+
+layout(set = 0, binding = 0, std430) readonly buffer Partials { float e[]; } partials;
+layout(set = 0, binding = 1, std430) readonly buffer Stats { float e[]; } statistics;
+layout(set = 0, binding = 2, std430) readonly buffer Packed { uint16_t e[]; } packed_qkv;
+layout(set = 0, binding = 3, std430) writeonly buffer Hidden { uint16_t e[]; } hidden;
+#ifdef TABLE
+layout(set = 0, binding = 4, std430) writeonly buffer Table { uint16_t e[]; } tableBuf;
+layout(set = 0, binding = 5, std430) writeonly buffer Sums { float e[]; } sums;
+#else
+layout(set = 0, binding = 4, std430) readonly buffer Table { uint16_t e[]; } tableBuf;
+layout(set = 0, binding = 5, std430) readonly buffer Sums { float e[]; } sums;
+#endif
+// SplashLaneRows pairs {first, rows}.
+layout(set = 0, binding = 6, std430) readonly buffer Layout { uvec2 e[]; } layoutBuf;
+// SplashAttentionParams as in attention_q8_split.
+layout(set = 0, binding = 7, std140) uniform Params { uvec4 p[24]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+uint seqField(uint s, uint f) { return param(8u + s * 11u + f); }
+
+shared float weights[MAX_SPLITS];
+shared float group_values[HEADDIM / 32u];
+shared uint16_t pairs[HEADDIM];
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t bf16u(float v) {
+  uint u = floatBitsToUint(v);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+#ifdef TABLE
+// gguf_sg::xt_offset: fragment j, row-pair k', table row m.
+uint xt_off(uint j, uint kp, uint m) {
+  return (((j >> 2u) * 8u + kp) * 4u + (m >> 1u)) * 8u + (j & 3u) * 2u + (m & 1u);
+}
+#endif
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint fused = gl_WorkGroupID.y;
+  uint kv_head = gl_WorkGroupID.x;
+  // The sequence of this dispatch tile: the last whose first tile is at
+  // most it.
+  uint s = 0u;
+  for (uint i = 1u; i < MAXBATCH; ++i)
+    s = i < param(0) && gl_WorkGroupID.z >= seqField(i, 7u) ? i : s;
+
+  uvec2 lay = layoutBuf.e[param(1) + s];
+  uint seq_rows = lay.y - min(lay.y, seqField(s, 2u));
+  uint rows_first = lay.x + seqField(s, 2u), rows_rows = seq_rows;
+  if (seq_rows > seqField(s, 1u) || uint64_t(lay.x) + lay.y > uint64_t(param(2))) {
+    rows_first = 0u;
+    rows_rows = 0u;
+  }
+  uint tile_index = gl_WorkGroupID.z - seqField(s, 7u);
+  uint start = tile_index * TILE_ROWS;
+  bool valid = seqField(s, 1u) > 0u && seqField(s, 1u) <= BUDGET &&
+               seqField(s, 4u) >= seqField(s, 1u) && seqField(s, 4u) <= BUDGET &&
+               seqField(s, 4u) % PAGE_TOKENS == 0u &&
+               uint64_t(seqField(s, 0u)) + seqField(s, 1u) <= uint64_t(MAXPHYS) &&
+               seqField(s, 5u) * PAGE_TOKENS >= seqField(s, 0u) + seqField(s, 1u) &&
+               param(6) > 0u && seqField(s, 6u) > 0u && seqField(s, 6u) <= MAX_SPLITS;
+  bool live = valid && kv_head < HEADS && start < rows_rows;
+  if (!live || fused >= M || tid >= HEADDIM)
+    return;
+
+  uint committed = seqField(s, 0u);
+  uint first_position = committed + start;
+  uint active_rows = min(TILE_ROWS, rows_rows - start);
+  uint splits = seqField(s, 6u);
+  uint64_t first_slot = uint64_t(seqField(s, 8u)) +
+                        (uint64_t(tile_index) * HEADS + kv_head) * splits;
+
+  // The splits that ran: the balanced page partition of the tile's history.
+  uint pages = (first_position + active_rows + PAGE_TOKENS - 1u) / PAGE_TOKENS;
+  uint per_split = (pages + splits - 1u) / splits;
+  uint written = (pages + per_split - 1u) / per_split;
+
+  // splash_attention_combine_splits: the splits' maxima by one thread each,
+  // the maximum over them by subgroup reduction.
+  float maximum = tid < written ? statistics.e[uint((first_slot + tid) * M + fused) * 2u] : NEG_INF;
+  float gmax = subgroupMax(maximum);
+  uint lane = tid % 32u, sg = tid / 32u;
+  if (lane == 0u)
+    group_values[sg] = gmax;
+  barrier();
+  float row_maximum = subgroupMax(lane < HEADDIM / 32u ? group_values[lane] : NEG_INF);
+  if (tid < written)
+    weights[tid] = exp(maximum - row_maximum);
+  barrier();
+
+  // The splits combine in their order; a row past the tile's live rows is
+  // zero.
+  float numerator = 0.0, denominator = 0.0;
+  if (fused / GROUP < active_rows) {
+    for (uint split = 0u; split < written; ++split) {
+      float weight = weights[split];
+      numerator += weight * partials.e[uint((first_slot + split) * M + fused) * HEADDIM + tid];
+      denominator += weight * statistics.e[uint((first_slot + split) * M + fused) * 2u + 1u];
+    }
+  }
+  float value = denominator > 0.0 ? numerator / denominator : 0.0;
+
+  // splash_attention_output: the row's packed and out_row rows and whether it
+  // writes.
+  uint row = start + fused / GROUP;
+  uint64_t packed_row = uint64_t(rows_first) + row;
+  uint64_t out_row = param(5u) != 0u ? uint64_t(param(1)) + s : packed_row;
+  bool writes = live && row < rows_rows && (param(5u) == 0u || row + 1u == rows_rows);
+
+  uint query_head = kv_head * GROUP + fused % GROUP;
+  float element = value;
+  if (writes) {
+    // The head's gate: the second half of its queries in its packed row.
+    float gate = bf16w(packed_qkv.e[uint(packed_row * PACKED_STRIDE + query_head * 2u * HEADDIM +
+                                         HEADDIM + tid)]);
+    element *= 1.0 / (1.0 + exp(-gate));
+    hidden.e[uint(out_row * WIDTH + query_head * HEADDIM + tid)] = bf16u(element);
+  }
+#ifdef TABLE
+  pairs[tid] = bf16u(element);
+  barrier();
+  // One simdgroup writes a 64-element span of the row's Table16 tile.
+  if (writes && tid < HEADDIM / 2u) {
+    uint first = query_head * HEADDIM + 2u * tid;
+    uint span = first / 64u;
+    uint table_row = uint(out_row) % TILE_ROWS;
+    uint64_t table_base = (out_row / TILE_ROWS) * WIDTH * TILE_ROWS;
+    uint64_t sums_base = (out_row / TILE_ROWS) * ((uint64_t(WIDTH) / 16u + uint64_t(WIDTH) / 32u) * TILE_ROWS);
+    float a = bf16w(pairs[2u * tid]), b = bf16w(pairs[2u * tid + 1u]);
+    uint k = 2u * (tid % 32u);
+    uint j = 4u * (k >> 5u) + 2u * ((k >> 4u) & 1u) + ((k >> 1u) & 1u);
+    uint kp = 2u * ((k >> 2u) & 3u) + (k & 1u);
+    tableBuf.e[uint(table_base) + span * 512u + xt_off(j, kp, table_row)] = bf16u(a);
+    tableBuf.e[uint(table_base) + span * 512u + xt_off(j, kp + 1u, table_row)] = bf16u(b);
+    float sm = a + b;
+    sm += subgroupShuffleXor(sm, 1u);
+    sm += subgroupShuffleXor(sm, 2u);
+    sm += subgroupShuffleXor(sm, 4u);
+    if ((tid % 32u & 7u) == 0u)
+      sums.e[uint(sums_base) + (span * 4u + (tid % 32u) / 8u) * TILE_ROWS + table_row] = -160.0 * sm;
+    float s32 = sm + subgroupShuffleXor(sm, 8u);
+    if ((tid % 32u & 15u) == 0u)
+      sums.e[uint(sums_base + uint64_t(WIDTH) / 16u * 8u +
+                  uint64_t(span * 2u + (tid % 32u) / 16u) * TILE_ROWS + table_row)] = s32;
+  }
+#endif
+}
