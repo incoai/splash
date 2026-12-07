@@ -762,6 +762,12 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
         line << std::dec << "]";
       }
       if (dispatch.addresses.buffers) line << " addresses@" << dispatch.addresses.index << " n=" << dispatch.addresses.buffers->size();
+      if (std::getenv("SPLASH_VULKAN_WATCH_FINITE"))
+        for (const BufferBinding &b : dispatch.buffers) {
+          const MetalBuffer::Impl &view = *b.buffer.impl_;
+          line << " b" << b.index << "=" << view.allocation.get() << "+" << std::hex << view.offset
+               << "+" << view.size << std::dec;
+        }
       writeStderrLine(line.str());
       // SPLASH_VULKAN_DUMP=<pipeline>: that pipeline's bound buffers' first
       // 1024 words (hex), read from their host mapping before the submit.
@@ -818,9 +824,11 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
         for (uint64_t i = 0; i < n; ++i)
           if ((words[i] & 0x7F80) == 0x7F80) ++bad;
         if (bad) {
+          const MetalBuffer::Impl &view = *b.buffer.impl_;
           std::ostringstream row;
           row << "splash-vulkan: finite-watch " << dispatch.pipelineName << " buffer" << b.index
-              << " nonfinite " << bad << " of " << n;
+              << " nonfinite " << bad << " of " << n << " at " << view.allocation.get() << "+"
+              << std::hex << view.offset << "+" << view.size << std::dec;
           writeStderrLine(row.str());
         }
       }
