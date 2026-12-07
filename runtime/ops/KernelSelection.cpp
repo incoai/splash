@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <variant>
 
 namespace splash::ops {
@@ -520,6 +521,13 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
                               routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
                           ? MoeExpertTile::M64
                           : MoeExpertTile::M32;
+  // SPLASH_MOE_EXPERT_TILE=8|16|32|64 pins every plan's tile (diagnosis: on
+  // Borealis the 8-row narrow passes wedge the GPU where the 32-row prefill
+  // passes of the same source never did).
+  if (const char *pinned = std::getenv("SPLASH_MOE_EXPERT_TILE")) {
+    const int tile = std::atoi(pinned);
+    if (tile == 8 || tile == 16 || tile == 32 || tile == 64) config.expertTile = MoeExpertTile(tile);
+  }
   // A decode step's pass on 8-row tiles splits K by its grid's threadgroups a
   // core (MoeCalibration): gate/up's of intermediate / 32 column tiles a tile,
   // down's of hidden / 64. Its tiles are the step's distinct experts,
