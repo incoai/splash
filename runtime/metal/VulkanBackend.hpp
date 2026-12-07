@@ -95,6 +95,10 @@ struct CommandTicket::State {
   std::mutex mutex;
   std::condition_variable done;
   bool finished = false;
+  // A command whose fence never signaled (a timeout) may still run: its
+  // objects are leaked, never destroyed under the GPU (lavapipe read a freed
+  // transient arena and crashed; a driver would fault on a freed BO).
+  bool abandoned = false;
   CommandTiming timing;
   std::string error;
   CommandCompletion completion;

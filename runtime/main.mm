@@ -223,6 +223,7 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " vulkan-sparse-q8 PRODUCTION_SPV [COMMITTED ROWS SPLITS]");
   writeStderrLine("       " + command + " vulkan-submits PRODUCTION_SPV [COUNT]");
   writeStderrLine("       " + command + " vulkan-tree PRODUCTION_SPV");
+  writeStderrLine("       " + command + " vulkan-moe-m8 PRODUCTION_SPV [COUNT [ROWS]]");
   writeStderrLine("       " + command +
                   " vulkan-indexer LINKED_SPV [FIRST ROWS TOP_BLOCKS]");
 #endif
@@ -2110,6 +2111,115 @@ int checkVulkanTree(int argc, char **argv) {
   return 0;
 }
 
+// The narrow expert pass in isolation: the production module's
+// moe_expert_gguf_m8_gate_up at a warmup row class's shape (25 rows of 9
+// routes, 81 live tiles of 1 to 5 rows under a 139-tile cap, af4g64 routed
+// planes of one chunk through the address table, af8g128 shared planes
+// bound), dispatched COUNT times. On the 16-inch M1 Max this dispatch wedged
+// the GPU at random in 6 of 7 warmups of 2026-12-06 with sane inputs.
+int checkVulkanMoeM8(int argc, char **argv) {
+  if (argc < 3 || argc > 6)
+    throw engine::UsageError("vulkan-moe-m8 takes the production SPIR-V module and optional COUNT [ROWS]");
+  const uint32_t count = argc > 3 ? std::stoul(argv[3]) : 300;
+  const uint32_t rows = argc > 4 ? std::stoul(argv[4]) : 25;
+  constexpr uint32_t K = 2048, N = 512, Experts = 256, Routes = 9, Cap = 256, Groups = K / 32;
+  constexpr uint32_t RoutedFormat = 26, SharedFormat = 36; // af4g64, af8g128 (GGUF_FMT_* ids)
+  constexpr uint64_t RoutedPlane0 = uint64_t(Experts) * N * Groups * 16, RoutedMeta = uint64_t(Experts) * N * (Groups / 2) * 4;
+  constexpr uint64_t SharedPlane0 = uint64_t(N) * Groups * 32, SharedMeta = uint64_t(N) * (Groups / 4) * 4;
+  if (!rows || rows * Routes > Cap) throw engine::UsageError("vulkan-moe-m8 takes 1 to 28 rows");
+  const uint32_t routes = rows * Routes;
+  // Tiles as the grouping writes them for rows of differing routing: each
+  // route its own tile of 1 row but every fifth expert, which takes up to
+  // 5; the shared expert (id Experts) last, every row in tiles of 8.
+  std::vector<uint32_t> tiles(Cap * 3, 0xeeeeeeeeu);
+  uint32_t t = 0, first = 0;
+  for (uint32_t r = 0; r < routes - rows;) {
+    const uint32_t expert = 1 + (t * 37) % (Experts - 1);
+    const uint32_t n = expert % 5 == 0 ? std::min<uint32_t>(5, routes - rows - r) : 1;
+    tiles[3 * t] = expert;
+    tiles[3 * t + 1] = n;
+    tiles[3 * t + 2] = first;
+    first += n;
+    r += n;
+    ++t;
+  }
+  for (uint32_t r = 0; r < rows; r += 8, ++t) {
+    tiles[3 * t] = Experts;
+    tiles[3 * t + 1] = std::min<uint32_t>(8, rows - r);
+    tiles[3 * t + 2] = first + r;
+  }
+  const uint32_t live = argc > 5 ? std::min<uint32_t>(t, std::stoul(argv[5])) : t;
+  uint32_t tileCount[20] = {live, live, 16, live, 1, 32, live, 1, 16, live, 1, 32, live, 1, 16, 0, 1, 32, 0, 1};
+  if (std::getenv("SPLASH_MOE_M8_TILES"))
+    for (uint32_t i = 0; i < live; ++i)
+      std::printf("tile %u: expert %u rows %u first_row %u\n", i, tiles[3 * i], tiles[3 * i + 1], tiles[3 * i + 2]);
+  std::vector<uint32_t> slots(Experts);
+  for (uint32_t e = 0; e < Experts; ++e) slots[e] = e;
+  std::vector<float> scales(3 * Experts, 1.0f);
+  std::vector<uint32_t> routesBuf(Cap);
+  for (uint32_t r = 0; r < Cap; ++r) routesBuf[r] = r;
+  const auto bits = [](float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+  };
+  std::vector<uint16_t> input(size_t(Cap) * K);
+  for (size_t i = 0; i < input.size(); ++i) input[i] = bits(float(int(i * 7 + 3) % 97 - 48) / 64.0f);
+  const uint32_t params[12] = {K, N, Experts, RoutedFormat, SharedFormat, RoutedFormat, SharedFormat,
+                               Experts, Experts, 0, 0, Routes};
+  metal::MetalBackend backend(argv[2], metal::kResidencyKeepAliveSeconds, 600.0);
+  const auto buffer = [&](const void *data, size_t bytes) {
+    metal::MetalBuffer b = backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "vulkan-moe-m8");
+    std::memcpy(b.contents(), data, bytes);
+    return b;
+  };
+  const auto filled = [&](size_t bytes, metal::BufferReach reach) {
+    metal::MetalBuffer b = backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "vulkan-moe-m8", reach);
+    auto *words = static_cast<uint32_t *>(b.contents());
+    for (size_t i = 0; i < bytes / 4; ++i) words[i] = 0x3c003c00u ^ uint32_t(i * 2654435761u);
+    return b;
+  };
+  metal::MetalBuffer inputB = buffer(input.data(), input.size() * 2), tilesB = buffer(tiles.data(), tiles.size() * 4),
+                     countB = buffer(tileCount, sizeof(tileCount)),
+                     gsw0 = filled(SharedPlane0, metal::BufferReach::Bound),
+                     gsmeta = filled(SharedMeta, metal::BufferReach::Bound),
+                     usw0 = filled(SharedPlane0, metal::BufferReach::Bound),
+                     usmeta = filled(SharedMeta, metal::BufferReach::Bound),
+                     outputB = backend.allocateBuffer(size_t(Cap) * N * 2, metal::BufferStorage::Shared, "vulkan-moe-m8"),
+                     slotsB = buffer(slots.data(), slots.size() * 4), scalesB = buffer(scales.data(), scales.size() * 4),
+                     routesB = buffer(routesBuf.data(), routesBuf.size() * 4),
+                     plane0 = filled(RoutedPlane0, metal::BufferReach::Addressed),
+                     meta = filled(RoutedMeta, metal::BufferReach::Addressed);
+  // Neither format has a plane1: its entry names the meta region.
+  const auto chunks = std::make_shared<std::vector<metal::MetalBuffer>>(
+      std::vector<metal::MetalBuffer>{plane0, meta, meta, plane0, meta, meta, plane0, meta, meta});
+  metal::ComputeDispatch gateUp;
+  gateUp.pipelineName = "moe_expert_gguf_m8_gate_up";
+  gateUp.buffers = {{.index = 0, .buffer = inputB}, {.index = 1, .buffer = tilesB}, {.index = 2, .buffer = countB},
+                    {.index = 3, .buffer = gsw0},   {.index = 4, .buffer = gsmeta}, {.index = 5, .buffer = gsmeta},
+                    {.index = 6, .buffer = usw0},   {.index = 7, .buffer = usmeta}, {.index = 8, .buffer = usmeta},
+                    {.index = 9, .buffer = outputB}, {.index = 10, .buffer = slotsB}, {.index = 11, .buffer = scalesB},
+                    {.index = 12, .buffer = routesB}};
+  gateUp.bytes = {{.index = 13, .data = params, .sizeBytes = sizeof(params)}};
+  gateUp.addresses = {.index = 14, .buffers = chunks, .writes = false};
+  gateUp.constants = {RoutedFormat, SharedFormat, RoutedFormat, SharedFormat};
+  gateUp.threadgroups = metal::DispatchSize{N / GGUF_STAGED_COLUMNS, Cap, 1};
+  gateUp.threadsPerThreadgroup = metal::DispatchSize{GGUF_STAGED_THREADS, 1, 1};
+  const auto started = AwakeClock::now();
+  double longest = 0;
+  for (uint32_t i = 1; i <= count; ++i) {
+    const metal::CommandTiming timing =
+        backend.submitCommandAsync(std::span<const metal::ComputeDispatch>(&gateUp, 1)).wait();
+    longest = std::max(longest, timing.wallSeconds * 1000.0);
+    if (i % 50 == 0 || i == count)
+      std::printf("vulkan-moe-m8: %u dispatches of %u live tiles (%u rows) in %.1f s, longest %.1f ms (%s)\n", i, live,
+                  rows, millisecondsSince(started) / 1000.0, longest, backend.capabilities().deviceName.c_str());
+  }
+  const uint16_t *out = static_cast<const uint16_t *>(outputB.contents());
+  std::printf("vulkan-moe-m8: output[0..3] %04x %04x %04x %04x\n", out[0], out[1], out[2], out[3]);
+  return 0;
+}
+
 int checkVulkanSubmits(int argc, char **argv) {
   if (argc < 3 || argc > 4)
     throw engine::UsageError("vulkan-submits takes the production SPIR-V module and optional COUNT");
@@ -3120,6 +3230,8 @@ int main(int argc, char **argv) {
         return splash::checkVulkanSubmits(argc, argv);
       if (command == "vulkan-tree")
         return splash::checkVulkanTree(argc, argv);
+      if (command == "vulkan-moe-m8")
+        return splash::checkVulkanMoeM8(argc, argv);
       if (command == "vulkan-indexer")
         return splash::checkVulkanIndexer(argc, argv);
 #endif

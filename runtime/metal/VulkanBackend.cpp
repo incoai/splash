@@ -844,6 +844,7 @@ void VulkanImpl::startRunner() {
 }
 
 void VulkanImpl::ticketCleanup(const std::shared_ptr<CommandTicket::State> &state) {
+  if (state->abandoned) return;
   for (const vk::Transient &transient : state->transients) {
     if (transient.buffer) vkDestroyBuffer(device, transient.buffer, nullptr);
     if (transient.memory) vkFreeMemory(device, transient.memory, nullptr);
@@ -907,13 +908,19 @@ void VulkanImpl::runCommand(const Command &command, std::shared_ptr<CommandTicke
     for (const EventStep *step : events) {
       VkFence before = segment(step->before);
       if (step->kind == EventStep::Kind::Signal) {
-        if (before && !waitFence(*this, before)) throw MetalBackendError("a command timed out");
+        if (before && !waitFence(*this, before)) {
+          state->abandoned = true;
+          throw MetalBackendError("a command timed out");
+        }
         step->event.signal(step->value);
       } else if (step->kind == EventStep::Kind::Wait) {
         if (!awaitEventValue(step->event, step->value))
           throw MetalBackendError("a command's wait on a shared event timed out");
       } else {
-        if (before && !waitFence(*this, before)) throw MetalBackendError("a command timed out");
+        if (before && !waitFence(*this, before)) {
+          state->abandoned = true;
+          throw MetalBackendError("a command timed out");
+        }
         if (step->gpu == HostStepGpu::Awake)
           writeStderrLine("splash: the Vulkan backend runs awake host steps as plain ones");
         step->work();
@@ -923,7 +930,10 @@ void VulkanImpl::runCommand(const Command &command, std::shared_ptr<CommandTicke
     }
     VkFence last = segment(command.dispatches.size());
     if (last) {
-      if (!waitFence(*this, last)) throw MetalBackendError("a command timed out");
+      if (!waitFence(*this, last)) {
+        state->abandoned = true;
+        throw MetalBackendError("a command timed out");
+      }
       vkDestroyFence(device, last, nullptr);
     }
   } catch (const std::exception &failure) {

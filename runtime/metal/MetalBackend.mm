@@ -2961,7 +2961,7 @@ CommandTicket::~CommandTicket() {
   VulkanImpl &impl = *state_->backend;
   // An unconsumed ticket still waits for its command, as MetalBackend.hpp
   // states; the watchdog bounds that wait on the runner path.
-  if (state_->fence) waitFence(impl, state_->fence);
+  if (state_->fence) state_->abandoned |= !waitFence(impl, state_->fence);
   else {
     std::unique_lock lock(state_->mutex);
     state_->done.wait(lock, [&] { return state_->finished; });
@@ -3004,6 +3004,7 @@ CommandTiming CommandTicket::wait() {
       } else {
         impl.fail("a command timed out or the process is shutting down");
         state_->error = "a command timed out";
+        state_->abandoned = true;
       }
       timing = state_->timing;
       error = state_->error;
