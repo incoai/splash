@@ -432,9 +432,7 @@ def validate_systemone(body):
         not isinstance(debias, str) or debias not in _DEBIAS_MODES
     ):
         details.append(
-            field_error(
-                ["debias"], "debias must be none, reverse, or independent"
-            )
+            field_error(["debias"], "debias must be none, reverse, or independent")
         )
     state = body.get("state", _MISSING)
     if state is _MISSING:
@@ -824,7 +822,11 @@ def prepare_systemone(app, body, *, deadline, disconnected):
                         )
                     ]
                 )
-            if debias == "independent" and spec.kind == "choice" and len(spec.labels) >= 2:
+            if (
+                debias == "independent"
+                and spec.kind == "choice"
+                and len(spec.labels) >= 2
+            ):
                 # Execute independent binary checks in canonical label order so
                 # prompt submission, prefix cache hits, and reductions are strictly
                 # permutation-invariant (bitwise |dp| == 0.0 across option reorderings).
@@ -832,7 +834,10 @@ def prepare_systemone(app, body, *, deadline, disconnected):
                 binary_labels = slots[:2]
                 for label, desc in sorted(
                     zip(spec.labels, spec.descriptions),
-                    key=lambda item: (item[0], json.dumps(item[1], sort_keys=True, ensure_ascii=False)),
+                    key=lambda item: (
+                        item[0],
+                        json.dumps(item[1], sort_keys=True, ensure_ascii=False),
+                    ),
                 ):
                     msgs = independent_option_messages(
                         state, spec, label, desc, binary_labels
@@ -841,7 +846,9 @@ def prepare_systemone(app, body, *, deadline, disconnected):
                 jobs.append((qid, spec, ("independent", tuple(sub_jobs))))
                 continue
             labels = slots[: len(spec.labels)]
-            fwd_job = _make_score_job(qid, systemone_messages(state, spec, labels), labels)
+            fwd_job = _make_score_job(
+                qid, systemone_messages(state, spec, labels), labels
+            )
             if debias in ("reverse", "independent") and len(spec.labels) >= 2:
                 rev_spec = SystemOneQuestion(
                     spec.kind,

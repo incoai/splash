@@ -16,9 +16,7 @@ import re
 from ..errors import APIError, RequestValidationError, field_error
 
 _FIELD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
-_SCALAR_TYPES = frozenset(
-    {"text", "number", "date", "time", "datetime", "duration"}
-)
+_SCALAR_TYPES = frozenset({"text", "number", "date", "time", "datetime", "duration"})
 _ALL_TYPES = _SCALAR_TYPES | {"list", "estimate", "forecast"}
 _LIST_ITEM_TYPES = frozenset({"text", "number", "date"})
 _QUANT_BUCKETS = 12
@@ -125,14 +123,20 @@ def _validate_request(app, body):
             loc = ["fields", str(name)]
             if not isinstance(name, str) or not _FIELD_NAME_RE.fullmatch(name):
                 details.append(
-                    field_error(loc, "field name must match ^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+                    field_error(
+                        loc, "field name must match ^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"
+                    )
                 )
                 continue
             if not isinstance(spec, dict):
                 details.append(field_error(loc, "field spec must be an object"))
                 continue
             for key in ("instructions", "description"):
-                if key in spec and spec[key] is not None and not isinstance(spec[key], str):
+                if (
+                    key in spec
+                    and spec[key] is not None
+                    and not isinstance(spec[key], str)
+                ):
                     details.append(field_error([*loc, key], f"{key} must be a string"))
             ftype = spec.get("type")
             if not isinstance(ftype, str) or ftype not in _ALL_TYPES:
@@ -177,9 +181,7 @@ def _validate_request(app, body):
                     )
                 elif scale == "log" and _is_finite(lo) and float(lo) <= 0.0:
                     details.append(
-                        field_error(
-                            [*loc, "min"], "log scale requires min > 0"
-                        )
+                        field_error([*loc, "min"], "log scale requires min > 0")
                     )
                 if ftype == "forecast":
                     horizon = spec.get("horizon", 1)
@@ -216,7 +218,9 @@ def _field_json_schema(spec):
     ftype = spec["type"]
     if ftype == "list":
         item_type = spec.get("items", "text")
-        item_schema = {"type": "number"} if item_type == "number" else {"type": "string"}
+        item_schema = (
+            {"type": "number"} if item_type == "number" else {"type": "string"}
+        )
         return {"type": "array", "items": item_schema}
     return _scalar_json_schema(spec)
 
@@ -344,7 +348,9 @@ def _fmt_bound(val):
     return f"{val:.4g}"
 
 
-def _run_chat_json(exchange, messages, schema, max_tokens, deadline, *, priority, cache_salt):
+def _run_chat_json(
+    exchange, messages, schema, max_tokens, deadline, *, priority, cache_salt
+):
     body = {
         "model": exchange.app.response_model,
         "messages": messages,
@@ -405,7 +411,14 @@ def _extract_images_mode(
                     "p_above": {"type": "number"},
                     "confidence": {"type": "number"},
                 },
-                "required": ["median", "p10", "p90", "p_below", "p_above", "confidence"],
+                "required": [
+                    "median",
+                    "p10",
+                    "p90",
+                    "p_below",
+                    "p_above",
+                    "confidence",
+                ],
                 "additionalProperties": False,
             }
         else:
@@ -504,7 +517,9 @@ def _extract_images_mode(
             items_out = val if isinstance(val, list) else []
             if spec.get("items", "text") == "number":
                 items_out = [
-                    n for n in (_normalize_number(x, spec) for x in items_out) if n is not None
+                    n
+                    for n in (_normalize_number(x, spec) for x in items_out)
+                    if n is not None
                 ]
             present = bool(raw.get("present")) and len(items_out) > 0
             if not present and p_null < 0.5:
@@ -529,7 +544,11 @@ def _extract_images_mode(
         conf = p_null if absent else max(0.0, min(1.0, 1.0 - p_null))
         if guess is None and not absent:
             guess = val
-        elif isinstance(guess, str) and "confidence" in guess.lower() and not (state and guess in state):
+        elif (
+            isinstance(guess, str)
+            and "confidence" in guess.lower()
+            and not (state and guess in state)
+        ):
             guess = None if absent else val
         ans = {
             "type": ftype,
@@ -555,11 +574,7 @@ def post_clairic(exchange, body, deadline, *, run_systemone):
     state, parsed_fields, images, reference_date, options = _validate_request(
         exchange.app, body
     )
-    extra = {
-        key: body[key]
-        for key in ("priority", "cache_salt")
-        if key in body
-    }
+    extra = {key: body[key] for key in ("priority", "cache_salt") if key in body}
 
     if images:
         answers, in_tok, out_tok, passes = _extract_images_mode(
@@ -647,7 +662,11 @@ def post_clairic(exchange, body, deadline, *, run_systemone):
             hint = {
                 "field": name,
                 "type": spec["type"],
-                **({"items": spec.get("items", "text")} if spec["type"] == "list" else {}),
+                **(
+                    {"items": spec.get("items", "text")}
+                    if spec["type"] == "list"
+                    else {}
+                ),
                 **({"instructions": desc} if desc else {}),
             }
             field_hints.append(hint)
@@ -759,9 +778,7 @@ def post_clairic(exchange, body, deadline, *, run_systemone):
         if spec["type"] == "list" and len(cand) == 0:
             continue
         desc = _field_desc(spec) or name.replace("_", " ")
-        ref_hint = (
-            f" (reference_date={reference_date})" if reference_date else ""
-        )
+        ref_hint = f" (reference_date={reference_date})" if reference_date else ""
         verify_questions[f"verify_{name}"] = {
             "type": "noul",
             "instructions": (
@@ -810,7 +827,9 @@ def post_clairic(exchange, body, deadline, *, run_systemone):
                 "confidence": conf,
             }
             if spec.get("items", "text") == "text":
-                ans["spans"] = [] if p_null >= threshold else span_candidates.get(name, [])
+                ans["spans"] = (
+                    [] if p_null >= threshold else span_candidates.get(name, [])
+                )
             answers[name] = ans
             continue
 
@@ -855,7 +874,11 @@ def post_clairic(exchange, body, deadline, *, run_systemone):
             horizon = spec.get("horizon", 1) if ftype == "forecast" else 1
             for h in range(horizon):
                 qid = f"q_{name}_{h}"
-                step_hint = f" (step {h + 1} of {horizon})" if ftype == "forecast" and horizon > 1 else ""
+                step_hint = (
+                    f" (step {h + 1} of {horizon})"
+                    if ftype == "forecast" and horizon > 1
+                    else ""
+                )
                 q_questions[qid] = {
                     "type": "choice",
                     "instructions": (
@@ -892,7 +915,9 @@ def post_clairic(exchange, body, deadline, *, run_systemone):
             p_below = float(probs[0])
             p_above = float(probs[-1])
             conf = float(sys1_quant["answers"][qid]["confidence"])
-            grouped.setdefault(name, []).append((med, p10, p90, p_below, p_above, conf, spec, horizon))
+            grouped.setdefault(name, []).append(
+                (med, p10, p90, p_below, p_above, conf, spec, horizon)
+            )
 
         for name, items in grouped.items():
             spec = items[0][6]

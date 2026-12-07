@@ -1,4 +1,5 @@
 """Unit and HTTP integration tests for /v1/systemone debiasing and /v1/clairic + /v1/extract."""
+
 from __future__ import annotations
 
 import base64
@@ -16,8 +17,7 @@ class RenderingCharTokenizer(CharTokenizer):
     def apply_chat_template(self, messages, **kwargs):
         self.templates.append((messages, kwargs))
         rendered = "".join(
-            f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
-            for m in messages
+            f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages
         )
         if kwargs.get("add_generation_prompt"):
             rendered += "<|im_start|>assistant\n<think>\n"
@@ -39,16 +39,26 @@ class SystemOneDebiasAndClairicTests(HarnessTestCase):
                 payload = json.loads(prompt[idx : prompt.find("<|im_end|>", idx)])
                 if "candidate_option" in payload:
                     lbl = payload["candidate_option"]["label"]
-                    table = {"alpha": (3.2, 0.4), "beta": (1.1, 1.5), "gamma": (-0.4, 2.1)}
+                    table = {
+                        "alpha": (3.2, 0.4),
+                        "beta": (1.1, 1.5),
+                        "gamma": (-0.4, 2.1),
+                    }
                     logits = table[lbl]
                 else:
                     logits = []
                     for pos_i, opt in enumerate(payload["options"]):
                         bias = 0.4 if pos_i == 0 else 0.0
-                        base = 2.0 if opt["label"] == "true" or opt["label"] == "alpha" else 0.0
+                        base = (
+                            2.0
+                            if opt["label"] == "true" or opt["label"] == "alpha"
+                            else 0.0
+                        )
                         logits.append(base + bias)
                 self.plans.append(Plan(logits=tuple(logits)))
-                return super().submit(request, on_event=on_event, on_complete=on_complete)
+                return super().submit(
+                    request, on_event=on_event, on_complete=on_complete
+                )
 
         harness = self.harness(ScoringRuntime(), tokenizer=tokenizer, max_context=8192)
 
@@ -86,7 +96,11 @@ class SystemOneDebiasAndClairicTests(HarnessTestCase):
                     "state": "Evidence text",
                     "debias": "independent",
                     "questions": {
-                        "pick": {"type": "choice", "instructions": "Best option?", "criteria": criteria}
+                        "pick": {
+                            "type": "choice",
+                            "instructions": "Best option?",
+                            "criteria": criteria,
+                        }
                     },
                 },
             )
@@ -121,14 +135,18 @@ class SystemOneDebiasAndClairicTests(HarnessTestCase):
                     idx = prompt.rfind('{"evidence":')
                     payload = json.loads(prompt[idx : prompt.find("<|im_end|>", idx)])
                     logits = [
-                        4.0 if "Bob paid >>>$100<<<" in opt.get("description", "") else -2.0
+                        4.0
+                        if "Bob paid >>>$100<<<" in opt.get("description", "")
+                        else -2.0
                         for opt in payload["options"]
                     ]
                 elif "Estimate the numeric range" in crit:
                     idx = prompt.rfind('{"evidence":')
                     payload = json.loads(prompt[idx : prompt.find("<|im_end|>", idx)])
                     logits = [
-                        3.5 if opt["label"] == "b6" else (1.5 if opt["label"] in ("b5", "b7") else -2.0)
+                        3.5
+                        if opt["label"] == "b6"
+                        else (1.5 if opt["label"] in ("b5", "b7") else -2.0)
                         for opt in payload["options"]
                     ]
                 else:
@@ -139,16 +157,32 @@ class SystemOneDebiasAndClairicTests(HarnessTestCase):
                         for opt in payload["options"]
                     ]
                 self.plans.append(Plan(logits=tuple(logits)))
-                return super().submit(request, on_event=on_event, on_complete=on_complete)
+                return super().submit(
+                    request, on_event=on_event, on_complete=on_complete
+                )
 
-        harness = self.harness(ClairicScoreRuntime(), tokenizer=tokenizer, max_context=8192, vision=True)
+        harness = self.harness(
+            ClairicScoreRuntime(), tokenizer=tokenizer, max_context=8192, vision=True
+        )
 
-        def fake_chat_json(exchange, messages, schema, max_tokens, deadline, *, priority, cache_salt):
+        def fake_chat_json(
+            exchange, messages, schema, max_tokens, deadline, *, priority, cache_salt
+        ):
             if any(isinstance(m.get("content"), list) for m in messages):
                 return (
                     {
-                        "color": {"present": True, "value": "Red", "present_probability": 0.99, "guess": "Red"},
-                        "phone_number": {"present": False, "value": None, "present_probability": 0.02, "guess": None},
+                        "color": {
+                            "present": True,
+                            "value": "Red",
+                            "present_probability": 0.99,
+                            "guess": "Red",
+                        },
+                        "phone_number": {
+                            "present": False,
+                            "value": None,
+                            "present_probability": 0.02,
+                            "guess": None,
+                        },
                     },
                     220,
                     24,
@@ -175,9 +209,22 @@ class SystemOneDebiasAndClairicTests(HarnessTestCase):
                     "fields": {
                         "bob_paid": {"type": "text", "description": "Bob's amount"},
                         "due": {"type": "date", "instructions": "Due date"},
-                        "phone": {"type": "text", "instructions": "Telephone number", "null_threshold": 0.5},
-                        "guests": {"type": "list", "items": "text", "instructions": "People listed"},
-                        "conf": {"type": "estimate", "min": 0, "max": 100, "instructions": "Confidence score"},
+                        "phone": {
+                            "type": "text",
+                            "instructions": "Telephone number",
+                            "null_threshold": 0.5,
+                        },
+                        "guests": {
+                            "type": "list",
+                            "items": "text",
+                            "instructions": "People listed",
+                        },
+                        "conf": {
+                            "type": "estimate",
+                            "min": 0,
+                            "max": 100,
+                            "instructions": "Confidence score",
+                        },
                     },
                 },
             )
@@ -207,7 +254,10 @@ class SystemOneDebiasAndClairicTests(HarnessTestCase):
                     "state": "Swatch.",
                     "fields": {
                         "color": {"type": "text", "instructions": "Color"},
-                        "phone_number": {"type": "text", "description": "Telephone number"},
+                        "phone_number": {
+                            "type": "text",
+                            "description": "Telephone number",
+                        },
                     },
                 },
             )
@@ -219,7 +269,9 @@ class SystemOneDebiasAndClairicTests(HarnessTestCase):
             self.assertGreater(mm["phone_number"]["p_null"], 0.9)
 
         # Text-only harness rejects images cleanly with HTTP 400
-        no_vis = self.harness(FakeRuntime(), tokenizer=CharTokenizer(), max_context=8192, vision=False)
+        no_vis = self.harness(
+            FakeRuntime(), tokenizer=CharTokenizer(), max_context=8192, vision=False
+        )
         code_400, _, _ = no_vis.request(
             "POST",
             "/v1/clairic",
