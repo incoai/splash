@@ -162,7 +162,7 @@ struct ServeSettings: Equatable {
 /// and how its value is chosen. `all` holds every option `splash serve` takes but those the app
 /// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
 /// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--chat-template-file`,
-/// `--loop-adapter`) and `--reasoning-effort`, which it leaves to the command line.
+/// `--loop-adapter`) and `--reasoning-effort` and `--opencc`, which it leaves to the command line.
 struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"

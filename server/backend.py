@@ -1269,14 +1269,18 @@ class NativeBackend:
         def emit(text):
             job.events.put(("text", text))
 
+        streamer_kwargs = (
+            {"opencc": self.opencc, "call_tags": _call_tags_for(job.chat_format)}
+            if self.opencc is not None
+            else {}
+        )
         streamer = CallbackStreamer(
             self.tokenizer,
             emit,
             job.stop_sequences,
             stop_matched,
             () if job.chat_format is None else job.chat_format.tags,
-            opencc=self.opencc,
-            call_tags=_call_tags_for(job.chat_format),
+            **streamer_kwargs,
         )
         state = _JobState(job, streamer)
         request = self._generation_request(job)
