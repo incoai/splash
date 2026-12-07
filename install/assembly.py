@@ -453,7 +453,8 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
                 gone.update(_hub_entries(record))
             with models.freeing():
                 for snapshot, _ in pins(record) if record else ():
-                    hub.unpin(hub.pinned(snapshot, assembly))
+                    for ref in hub.pins_of(snapshot, assembly):
+                        hub.unpin(ref)
                 shutil.rmtree(assembly)
             continue
         remaining.append(assembly)
@@ -482,7 +483,7 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
             shutil.rmtree(stage)
     if not known:
         return 0
-    owners = {hub.pin_owner(path) for path in (*links, *remaining)}
+    owners = {owner for path in (*links, *remaining) for owner in hub.pin_owners(path)}
     # A failure to tell the files kept apart frees none of them. What a
     # removal asks for goes first, so that the files the others link are
     # told apart from another tool's by what is left (hub._holds_others).

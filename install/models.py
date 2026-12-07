@@ -206,11 +206,15 @@ def sha256(path: Path) -> str:
 
 
 def read_json(path: Path):
+    """The JSON object at path; a ModelError where it cannot be read, as
+    where Python's JSON reader refuses it past its own bounds: an integer of
+    more digits than it converts (ValueError), or arrays nested deeper than
+    it recurses (RecursionError)."""
     try:
         if path.stat().st_size > MAX_JSON_BYTES:
             raise ModelError(f"JSON metadata is too large: {path}")
         value = json.loads(path.read_text())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise ModelError(f"could not read {path}: {error}") from error
     if not isinstance(value, dict):
         raise ModelError(f"expected a JSON object in {path}")

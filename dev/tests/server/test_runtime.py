@@ -1573,11 +1573,12 @@ class RuntimeTests(unittest.TestCase):
             pending = executor.submit(runtime.status, 0.5, fail_unanswered=True)
             factory.processes[1].stdin.wait_for(wire.StatusRequestFrame)
             factory.processes[1].kill()
-            with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "EOF"):
+            with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "SIGKILL"):
                 pending.result(1)
         self.assertTrue(runtime.wait_ready(1))
         self.assertEqual(
-            [str(failure) for failure in failures[1:]], ["native protocol reached EOF"]
+            [str(failure) for failure in failures[1:]],
+            ["the engine was killed by SIGKILL, likely because memory ran out"],
         )
         self.assertTrue(runtime.ready)
 
@@ -1627,6 +1628,59 @@ class RuntimeTests(unittest.TestCase):
         runtime.close()
         with self.assertRaises(engine_runtime.RuntimeClosed):
             runtime.submit(request(150))
+
+    def test_an_engines_failure_says_how_it_ended(self):
+        """An engine's output ends as it exits: its failure says how it
+        ended, by the signal or its exit status, to the failure listener after
+        Ready and from wait_ready before it, whence the console, the serve
+        record and the app take it."""
+        ready = (
+            f"sys.stdout.buffer.write(n.serialize_event({READY_SOURCE})); "
+            "sys.stdout.buffer.flush(); "
+        )
+        killed = "the engine was killed by SIGKILL, likely because memory ran out"
+        for start, end, message in (
+            (ready, "os.kill(os.getpid(), signal.SIGKILL)", killed),
+            (
+                ready,
+                "os.kill(os.getpid(), signal.SIGSEGV)",
+                "the engine crashed with SIGSEGV",
+            ),
+            (ready, "os._exit(3)", "the engine exited with status 3"),
+            ("", "os.kill(os.getpid(), signal.SIGKILL)", killed),
+        ):
+            engine = (
+                "import os, signal, sys; from dev.tests import native_peer as n; "
+                "from server import protocol as w; " + start + end
+            )
+
+            def spawn(engine=engine):
+                process = subprocess.Popen(
+                    (sys.executable, "-c", engine),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    bufsize=0,
+                )
+                self.addCleanup(process.stdout.close)
+                return process
+
+            with self.subTest(ready=bool(start), end=end):
+                runtime = engine_runtime.MultiplexedRuntime(process_factory=spawn)
+                self.addCleanup(runtime.close)
+                failed = threading.Event()
+                failures = []
+                runtime.on_engine_failure = lambda error, *_: (
+                    failures.append(str(error)),
+                    failed.set(),
+                )
+                if start:
+                    runtime.wait_ready(10)
+                    self.assertTrue(failed.wait(10))
+                    self.assertEqual(failures, [message])
+                else:
+                    with self.assertRaises(engine_runtime.EngineUnhealthy) as ended:
+                        runtime.wait_ready(10)
+                    self.assertEqual(str(ended.exception), message)
 
     def test_failed_call_releases_its_request_when_the_caller_drops_it(self):
         factory = FakeFactory()
@@ -1694,6 +1748,43 @@ class RuntimeTests(unittest.TestCase):
             self.assertIsNotNone(path)
             self.assertTrue(Path(path).is_file())
             runtime.close()
+
+    def test_a_start_that_fails_leaves_the_crash_trace_of_the_engine_before(self):
+        """A start that fails was sent nothing, writes waiting for Ready, so
+        it writes no trace: relaunches the host refuses memory, retried
+        without limit, leave the trace of the crash before them, which the
+        ring would otherwise drop for the newest four."""
+        factory = FakeFactory()
+        refused = wire.StartFailedEvent(
+            wire.StartFailureKind.HOST_MEMORY,
+            wire.ShortfallBound.DEVICE_MEMORY,
+            0,
+            0,
+            0,
+            b"not enough free memory to start",
+        )
+        with (
+            TemporaryDirectory() as temporary,
+            mock.patch.dict(os.environ, {"SPLASH_CRASH_TRACE": "1"}),
+            mock.patch.object(crash_trace, "DEFAULT_TRACE_DIRECTORY", Path(temporary)),
+        ):
+            runtime = engine_runtime.MultiplexedRuntime(
+                command=("fake-native", "serve-native"),
+                process_factory=factory,
+                eager_start=True,
+            )
+            self.addCleanup(runtime.close)
+            call = runtime.submit(request(130))
+            factory.initial_output = native_peer.serialize_event(refused)
+            factory.processes[0].kill()
+            with self.assertRaises(engine_runtime.EngineUnhealthy):
+                call.result(1.0)
+            crash = runtime.last_crash_trace
+            for _ in range(crash_trace.MAX_TRACE_FILES):
+                with self.assertRaises(engine_runtime.EngineStartFailed):
+                    runtime.wait_ready(1)
+            self.assertEqual(runtime.last_crash_trace, crash)
+            self.assertEqual(list(Path(temporary).iterdir()), [Path(crash)])
 
     def test_a_crash_trace_not_written_still_ends_the_generation(self):
         factory = FakeFactory()
@@ -2713,7 +2804,7 @@ class RuntimeTests(unittest.TestCase):
                 call.result(1.0)
         self.assertEqual(heard, [frozenset({call.fingerprint})])
         # The call ends with the reader's failure.
-        self.assertEqual(str(ended.exception), "native protocol reached EOF")
+        self.assertEqual(str(ended.exception), "the engine crashed with SIGSEGV")
 
     def test_a_write_waits_for_the_reader_no_longer_than_its_deadline(self):
         """A write that finds the engine gone waits for the reader at most

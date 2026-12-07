@@ -82,6 +82,9 @@ KvMode Engine::placement(const Request &active) const {
                         std::max(model_.stagingShortfall(id, pages), model_.hotFloorShortfall(std::span(&id, 1)));
   if (resident <= peak)
     return KvMode::Resident;
+  // A start its images would refuse in memory spills.
+  if (imagesFit(active, active.admissionProbe ? active.admissionProbe->cachedTokens() : 0))
+    return KvMode::Spill;
   // Its Resident KV beside what the lanes still grow into, from what a
   // start may take: the room, what lands, the cache, the pools that cost
   // only their rebuild and the releases of Spill lanes of its priority or a
@@ -384,9 +387,11 @@ Engine::SpillAdmission Engine::admitSpill(Request &active, bool resuming, uint64
   if (room >= uint64_t{spillPages(active, copies.copied)} + copies.unheld)
     return SpillAdmission::Commit;
   // Short of its projection, a start goes on in memory where memory allows,
-  // as without the SSD cache, unless every request spills.
+  // as without the SSD cache, unless every request spills or its images
+  // would refuse it there (placement).
   InMemory memory;
-  if (!resuming && !config_.spill.always) {
+  if (!resuming && !config_.spill.always &&
+      !imagesFit(active, active.admissionProbe ? active.admissionProbe->cachedTokens() : 0)) {
     memory = inMemory(active, spec);
     if (memory.admission)
       return goInMemory(memory);
