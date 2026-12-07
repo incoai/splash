@@ -5,12 +5,17 @@
 // - the hyper-connection mix at Flash-Next's shape: per-stream RMS norm,
 //   injection weights, the low-rank gate and the stream average; the combine
 //   and the streams' start; the norm's two kernels against each other, bit
-//   for bit;
+//   for bit; a mix whose norm combines the block output before it against
+//   the combine and the norm apart, bit for bit, at 1 to 512 rows; a down
+//   projection that applies the low step against the low step apart, bit for
+//   bit, at 1 to 128 rows;
 // - the PLE gate, its dilated convolution over a history, the history after
-//   a sequence's rows and after a verify step's retained rows;
+//   a sequence's rows and after a verify step's retained rows, and a decode
+//   capture's fold of a path's first rows;
 // - QSA: the indexer's normalized, rotated queries (bf16) and raw keys,
 //   pooled keys (bf16) of blocks prefill steps of several sizes and a verify
-//   step complete, the pending keys a step and a verify's commit keep, a
+//   step complete, the pending keys a step and a verify's commit keep and a
+//   decode capture's fold of a path's first rows, a
 //   block a rejected row completed, and each row's block bitmap (dense below
 //   the budget; above it the top blocks, ties towards the earlier block, and
 //   the tail block after the row's complete ones), with YaRN too, to the end
@@ -20,6 +25,7 @@
 // - each buffer the hyper-connection and PLE kernels reach, at its extent and
 //   one element short, and their refusal of norms not F32.
 #include "ChainRows.hpp"
+#include "GgufFormatReference.hpp"
 #include "../../../runtime/metal/CommandGraph.hpp"
 #include "../../../runtime/metal/MetalBackend.hpp"
 #include "../../../runtime/model/Qwen4Exp.hpp"
@@ -37,6 +43,7 @@
 #include "metal/abi/HyperConnection.h"
 #include "metal/abi/NgramEmbedding.h"
 #include "ops/LaneRows.hpp"
+#include "ops/Linear.hpp"
 
 #import <Foundation/Foundation.h>
 
@@ -113,6 +120,25 @@ std::vector<uint16_t> bf16s(const std::vector<float> &v) {
 // |got - want| within a bf16 step of want plus a small absolute floor.
 bool closeBf16(double got, double want, double floor = 1e-3) {
   return std::fabs(got - want) <= std::fabs(want) * (1.0 / 128) + floor;
+}
+
+// The first `bytes` of two buffers: equal bytes or, not `exact` (under shader
+// validation, whose instrumentation compiles kernels apart and can move a
+// bf16 value by its last bit), bf16 values (`floats` false) within their last
+// bit and floats (sums of them) within 1e-4 relative.
+bool sameValues(bool exact, const MetalBuffer &a, const MetalBuffer &b, uint64_t bytes, bool floats = false) {
+  if (!std::memcmp(a.contents(), b.contents(), bytes)) return true;
+  if (exact) return false;
+  if (floats) {
+    const auto *x = static_cast<const float *>(a.contents()), *y = static_cast<const float *>(b.contents());
+    for (uint64_t i = 0; i < bytes / 4; ++i)
+      if (!(std::fabs(x[i] - y[i]) <= 1e-4f * (1.0f + std::fabs(y[i])))) return false;
+    return true;
+  }
+  const auto *x = static_cast<const uint16_t *>(a.contents()), *y = static_cast<const uint16_t *>(b.contents());
+  for (uint64_t i = 0; i < bytes / 2; ++i)
+    if (std::abs(int(x[i]) - int(y[i])) > 1) return false;
+  return true;
 }
 
 // A shared scratch buffer of `bytes` bytes.
@@ -326,21 +352,8 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
   for (float &v : normPlus) v += 1.0f;
   const NormWeights nw{upload(backend, normPlus), true};
   const MetalBuffer xs = upload(backend, x), inject = upload(backend, randoms(rng, streams * width, 0.02f));
-  // Equal bytes or, inexact, bf16 values (`floats` false) within their last
-  // bit and floats (sums of them) within 1e-4 relative.
   const auto same = [exact](const MetalBuffer &a, const MetalBuffer &b, uint64_t bytes, bool floats = false) {
-    if (!std::memcmp(a.contents(), b.contents(), bytes)) return true;
-    if (exact) return false;
-    if (floats) {
-      const auto *x = static_cast<const float *>(a.contents()), *y = static_cast<const float *>(b.contents());
-      for (uint64_t i = 0; i < bytes / 4; ++i)
-        if (!(std::fabs(x[i] - y[i]) <= 1e-4f * (1.0f + std::fabs(y[i])))) return false;
-      return true;
-    }
-    const auto *x = static_cast<const uint16_t *>(a.contents()), *y = static_cast<const uint16_t *>(b.contents());
-    for (uint64_t i = 0; i < bytes / 2; ++i)
-      if (std::abs(int(x[i]) - int(y[i])) > 1) return false;
-    return true;
+    return sameValues(exact, a, b, bytes, floats);
   };
   const auto zeroed = [&](uint64_t bytes) {
     MetalBuffer buffer = scratch(backend, bytes);
@@ -359,7 +372,7 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
     MetalBuffer normalizedPlain = zeroed(rows * width * 2);
     CommandGraph graph;
     ops::HyperConnection::addNorm(graph, xs, nw, inject, normalized, weights, shape, rows);
-    graph.add(other, {xs, nw.buffer, inject, normalizedOther, weightsOther}, params, {rows, 1, 1},
+    graph.add(other, {xs, nw.buffer, inject, normalizedOther, weightsOther, nw.buffer}, params, {rows, 1, 1},
               {otherThreads, 1, 1});
     ops::HyperConnection::addNorm(graph, xs, nw, MetalBuffer{}, normalizedPlain, MetalBuffer{}, shape, rows);
     run(backend, graph);
@@ -375,6 +388,222 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
   const std::string at = " at hidden " + std::to_string(hidden);
   check(okKernels, "hyper norm: the quarters and loaded kernels' output and weights " + how + at);
   check(okPlain, "hyper norm without injection: normalized rows " + how + " the injecting mix's" + at);
+}
+
+// A mix's norm that first combines the block output before it
+// (ops::HyperConnection::addNorm with a branch, the
+// hyper_connection_combine_norm kernels) against the combine and the norm
+// apart (addCombine, then addNorm): the streams after, the normalized rows and
+// the injection weights, bit for bit (`exact`; under shader validation as
+// hyperNormKernelsTest compares), at decode's row counts on the quarters
+// kernel and past them on the loaded one, the combining pair's other kernel on
+// the same rows too, and for a mix that injects nothing (the last), which
+// leaves the weights before it as they were.
+void hyperCombineNormTest(MetalBackend &backend, bool exact, uint32_t hidden) {
+  std::mt19937 rng(17);
+  const uint32_t streams = kStreams, rank = kRank, width = hidden * streams;
+  const ops::HyperShape shape{hidden, streams, rank};
+  const uint32_t maximumRows = 512;
+  const auto x = randoms(rng, maximumRows * width, 1.5f);
+  const auto branch = bf16s(randoms(rng, maximumRows * hidden, 1.0f));
+  // The mix before's injection weights, 2 sigmoid of a dot.
+  std::vector<float> before = randoms(rng, maximumRows * streams, 1.0f);
+  for (float &w : before) w = float(2 * sigmoid(w));
+  std::vector<float> normPlus = randoms(rng, width, 0.3f);
+  for (float &v : normPlus) v += 1.0f;
+  const NormWeights nw{upload(backend, normPlus), true};
+  const MetalBuffer inject = upload(backend, randoms(rng, streams * width, 0.02f));
+  const MetalBuffer branches = upload(backend, branch);
+  const auto first = [](const std::vector<float> &values, uint64_t count) {
+    return std::vector<float>(values.begin(), values.begin() + count);
+  };
+  const auto zeroed = [&](uint64_t bytes) {
+    MetalBuffer buffer = scratch(backend, bytes);
+    std::memset(buffer.contents(), 0, bytes);
+    return buffer;
+  };
+  bool ok = true;
+  for (const uint32_t rows : {1u, 2u, 3u, 5u, 8u, 13u, 16u, 24u, 32u, 40u, 48u, 63u, 64u, 65u, 128u, 512u})
+    for (const bool injects : {true, false}) {
+      const uint64_t streamBytes = uint64_t{rows} * width * 4, rowBytes = uint64_t{rows} * width * 2,
+                     weightBytes = uint64_t{rows} * streams * 4;
+      // Apart, combined, and on the combining pair's other kernel.
+      std::array<MetalBuffer, 3> state, weights, normalized;
+      for (uint32_t copy = 0; copy < 3; ++copy) {
+        state[copy] = upload(backend, first(x, uint64_t{rows} * width));
+        weights[copy] = upload(backend, first(before, uint64_t{rows} * streams));
+        normalized[copy] = zeroed(rowBytes);
+      }
+      const MetalBuffer injection = injects ? inject : MetalBuffer{};
+      CommandGraph graph;
+      ops::HyperConnection::addCombine(graph, state[0], branches, weights[0], shape, rows);
+      ops::HyperConnection::addNorm(graph, state[0], nw, injection, normalized[0], injects ? weights[0] : MetalBuffer{},
+                                    shape, rows);
+      ops::HyperConnection::addNorm(graph, state[1], nw, injection, normalized[1], weights[1], shape, rows, branches);
+      const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
+      if (injects)
+        graph.add(ops::hyperNormKernel(!quarters, hidden, true),
+                  {state[2], nw.buffer, inject, normalized[2], weights[2], branches},
+                  HyperConnectionParams{rows, hidden, streams, rank, 1}, {rows, 1, 1},
+                  {quarters ? HYPER_CONNECTION_ROW_THREADS : HYPER_CONNECTION_NORM_QUARTER_THREADS, 1, 1});
+      run(backend, graph);
+      for (uint32_t copy = 1; copy < (injects ? 3u : 2u); ++copy) {
+        const bool same = sameValues(exact, state[0], state[copy], streamBytes, true) &&
+                          sameValues(exact, normalized[0], normalized[copy], rowBytes) &&
+                          sameValues(exact, weights[0], weights[copy], weightBytes, true);
+        ok &= same;
+        if (!same)
+          std::cout << "  the combining " << (copy == 1 ? "norm" : "pair's other kernel") << " differs at " << rows
+                    << " rows" << (injects ? "" : " without injection") << '\n';
+      }
+    }
+  check(ok, std::string("hyper norm combining the block output: streams, rows and weights ") +
+                (exact ? "bit for bit" : "close to (instrumented)") + " the combine and norm apart at hidden " +
+                std::to_string(hidden));
+}
+
+// A mix's down projection that applies the low step as its epilogue
+// (ops::LinearEpilogue::HyperLow: gguf_column_l, gguf_matrix_l_m*) against its
+// plain projection and the low step apart (hyper_connection_low): the same
+// bf16 rows, bit for bit (`exact`; under shader validation as sameValues
+// compares), for both families' down projections in the formats their
+// checkpoints hold them (Q8_0 in the GGUFs, MLX's affine 4-bit), at 1 to 128
+// rows on the policy's plan where it takes the epilogue and on each tile that
+// does at every K split it takes (the matrix tile where the device's family
+// runs it).
+void hyperLowTest(MetalBackend &backend, bool exact) {
+  std::mt19937 rng(19);
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
+  const bool matrixRuns = linear.calibration().projection.matrixSplits.has_value();
+  constexpr uint32_t kMostRows = ops::kMaximumStagedRows;
+  const auto zeroed = [&](uint64_t bytes) {
+    MetalBuffer buffer = scratch(backend, std::max<uint64_t>(bytes, 16));
+    std::memset(buffer.contents(), 0, buffer.sizeBytes());
+    return buffer;
+  };
+  bool ok = true;
+  uint32_t runs = 0;
+  for (const model::Qwen4ExpLayout &layout : {model::Qwen4ExpLayout{}, model::kQwen4_35BLayout})
+    for (const uint32_t format : {uint32_t{GGUF_FMT_Q80}, uint32_t{GGUF_FMT_AF4G64}}) {
+      const uint32_t rank = layout.hyperRank, inputs = layout.streamWidth();
+      const auto f = gguf_reference::Fmt(format);
+      const gguf_reference::Packed planes =
+          gguf_reference::repack(f, gguf_reference::makeNative(f, rank, inputs, rng), rank, inputs, nullptr);
+      ops::BlockWeights blocks;
+      blocks.segments.push_back(ops::QuantizedSegment::planes(
+          format, rank, inputs, upload(backend, planes.w0),
+          kQuantFormats[format].plane1_bytes ? upload(backend, planes.w1) : MetalBuffer{},
+          upload(backend, planes.meta)));
+      const ops::Projection down(rank, inputs, std::move(blocks));
+      const ops::HyperShape shape{layout.hiddenSize, kStreams, rank};
+      const MetalBuffer input = upload(backend, bf16s(randoms(rng, uint64_t{kMostRows} * inputs, 1.0f)));
+      for (uint32_t rows = 1; rows <= kMostRows; rows += rows < 16 ? 1 : rows < 64 ? 8 : 16) {
+        std::vector<ops::LinearConfig> configs;
+        const ops::LinearPlan policy = linear.plan(down, rows);
+        if (ops::Linear::takesHyperLow(policy, down)) configs.push_back(policy.configuration());
+        for (uint32_t splits = 1;
+             splits <= ops::LinearConfig::kMaximumSplits && inputs / 32 >= splits * GGUF_COLUMN_SPLITS; splits *= 2) {
+          if (rows <= GGUF_COLUMN_ROWS) configs.push_back({.tile = ops::LinearTile::GgufColumn, .splits = splits});
+          if (matrixRuns) configs.push_back({.tile = ops::LinearTile::GgufMatrix, .splits = splits});
+        }
+        for (const ops::LinearConfig &config : configs) {
+          const ops::LinearMatrix matrix{rank, inputs};
+          const ops::LinearPlan plain =
+              ops::Linear::plan({matrix, rows, ops::LinearEpilogue::None}, config, ops::FloatOutput::BFloat16);
+          const ops::LinearPlan low =
+              ops::Linear::plan({matrix, rows, ops::LinearEpilogue::HyperLow}, config, ops::FloatOutput::BFloat16);
+          const ops::LinearScratchSize size = plain.scratchSize();
+          const ops::LinearScratch split{{}, {}, zeroed(size.partials), zeroed(size.counters)};
+          const uint64_t outputBytes = uint64_t{plain.storageRows()} * rank * 2;
+          const MetalBuffer apart = zeroed(outputBytes), applied = zeroed(outputBytes);
+          CommandGraph graph;
+          linear.add(graph, {.input = input, .output = apart, .scratch = split}, down, plain);
+          ops::HyperConnection::addLow(graph, apart, shape, rows);
+          linear.add(graph, {.input = input, .output = applied, .scratch = split}, down, low);
+          run(backend, graph);
+          ++runs;
+          if (sameValues(exact, apart, applied, uint64_t{rows} * rank * 2)) continue;
+          ok = false;
+          std::cout << "  " << kQuantFormats[format].name << " [" << rank << " x " << inputs << "] on the "
+                    << (config.tile == ops::LinearTile::GgufMatrix ? "matrix" : "column") << " tile, "
+                    << config.splits << " splits, differs at " << rows << " rows\n";
+        }
+      }
+    }
+  check(ok && runs, "hyper low applied by the down projection: rows " +
+                        std::string(exact ? "bit for bit" : "close to (instrumented)") + " the low step apart, " +
+                        std::to_string(runs) + " plans");
+}
+
+// A looped Qwen4's entry and mixer (kernels/shared/loop_adapter.metal)
+// against an fp64 reference of the release's open-channel recurrence
+// (model/Qwen4Loop.hpp), on rows of random streams with one of tiny values,
+// where the RMS epsilon counts; identity gates give their input bit for bit.
+void loopAdapterTest(MetalBackend &backend, uint32_t hidden) {
+  std::mt19937 rng(29);
+  const uint32_t streams = kStreams, width = hidden * streams;
+  const ops::HyperShape shape{hidden, streams, kRank};
+  const auto rms = [&](const std::vector<double> &v, uint32_t row, uint32_t s) {
+    double sum = 0;
+    for (uint32_t c = 0; c < hidden; ++c) sum += v[uint64_t{row} * width + s * hidden + c] * v[uint64_t{row} * width + s * hidden + c];
+    return std::sqrt(sum / hidden + 1e-6);
+  };
+  const auto doubles = [](const std::vector<float> &v) { return std::vector<double>(v.begin(), v.end()); };
+  const auto close = [](const std::vector<float> &got, const std::vector<double> &want) {
+    for (size_t i = 0; i < want.size(); ++i)
+      if (!(std::fabs(got[i] - want[i]) <= 2e-5 * (1.0 + std::fabs(want[i])))) return false;
+    return true;
+  };
+  bool okEntry = true, okExit = true, okMixer = true, okIdentity = true;
+  for (const uint32_t rows : {1u, 7u, 33u}) {
+    std::vector<float> exit = randoms(rng, rows * width, 1.5f), anchor = randoms(rng, rows * width, 2.0f);
+    std::vector<float> delta = randoms(rng, rows * width, 0.05f), norm = randoms(rng, width, 0.2f);
+    for (float &v : norm) v += 1.0f;
+    for (uint32_t c = 0; c < width; ++c) exit[c] *= 1e-4f, delta[c] *= 1e-4f;
+    const std::vector<float> state = randoms(rng, width, 0.05f), mix = randoms(rng, width, 0.01f);
+    std::vector<float> kappa = randoms(rng, width, 0.01f);
+    for (float &v : kappa) v += 1.0f;
+    const std::vector<float> gamma = randoms(rng, width, 0.01f);
+    const std::vector<double> e = doubles(exit), a = doubles(anchor), d = doubles(delta);
+    std::vector<double> entry(e.size()), mixed(e.size()), normed(e.size());
+    for (uint32_t row = 0; row < rows; ++row)
+      for (uint32_t s = 0; s < streams; ++s) {
+        const double inverse = 1.0 / rms(e, row, s);
+        for (uint32_t c = 0; c < hidden; ++c) {
+          const uint64_t i = uint64_t{row} * width + s * hidden + c;
+          normed[i] = e[i] * inverse * norm[s * hidden + c];
+        }
+        const double stateScale = rms(a, row, s) / rms(normed, row, s), deltaScale = rms(a, row, s) / rms(d, row, s);
+        const double mixScale = rms(e, row, s) / rms(d, row, s);
+        for (uint32_t c = 0; c < hidden; ++c) {
+          const uint64_t i = uint64_t{row} * width + s * hidden + c, g = s * hidden + c;
+          entry[i] = a[i] + state[g] * (normed[i] * stateScale - a[i]) + mix[g] * d[i] * deltaScale;
+          mixed[i] = kappa[g] * e[i] + gamma[g] * d[i] * mixScale;
+        }
+      }
+    const MetalBuffer entryStreams = upload(backend, exit), exits = scratch(backend, uint64_t{rows} * width * 4);
+    const MetalBuffer mixerStreams = upload(backend, exit), identityEntry = upload(backend, exit);
+    const MetalBuffer identityMixer = upload(backend, exit), identityExits = scratch(backend, uint64_t{rows} * width * 4);
+    const MetalBuffer anchors = upload(backend, anchor), deltas = upload(backend, delta);
+    const MetalBuffer zeros = upload(backend, std::vector<float>(width, 0.0f)), ones = upload(backend, std::vector<float>(width, 1.0f));
+    const NormWeights normWeights{upload(backend, norm), true};
+    CommandGraph graph;
+    ops::HyperConnection::addLoopEntry(graph, {entryStreams, exits, anchors, deltas, normWeights, upload(backend, state), upload(backend, mix)}, shape, rows);
+    ops::HyperConnection::addLoopMixer(graph, mixerStreams, deltas, upload(backend, kappa), upload(backend, gamma), shape, rows);
+    ops::HyperConnection::addLoopEntry(graph, {identityEntry, identityExits, anchors, deltas, normWeights, zeros, zeros}, shape, rows);
+    ops::HyperConnection::addLoopMixer(graph, identityMixer, deltas, ones, zeros, shape, rows);
+    run(backend, graph);
+    const size_t count = size_t{rows} * width;
+    okEntry &= close(download<float>(entryStreams, count), entry);
+    okExit &= download<float>(exits, count) == exit;
+    okMixer &= close(download<float>(mixerStreams, count), mixed);
+    okIdentity &= download<float>(identityEntry, count) == anchor && download<float>(identityMixer, count) == exit;
+  }
+  const std::string at = " at hidden " + std::to_string(hidden);
+  check(okEntry, "loop entry: the anchor moved toward the exit's norm plus the RMS-matched delta" + at);
+  check(okExit, "loop entry: keeps the pass before's exit bit for bit" + at);
+  check(okMixer, "loop mixer: kappa streams plus the RMS-matched delta" + at);
+  check(okIdentity, "loop adapter: identity gates give the anchor and the streams bit for bit" + at);
 }
 
 void pleTest(MetalBackend &backend) {
@@ -489,9 +718,11 @@ void pleTest(MetalBackend &backend) {
 // convolution inputs (and the history before the anchor), as the chain of its
 // path computes it, and the commit of the accepted path to each of `leaves`
 // writes the history after that path's rows, a chain's history after the
-// same tokens. With `whole`, the tree has rows deep enough that every tap is
-// their path's, and a leaf's path holds the whole history, which the commit
-// takes from the path alone.
+// same tokens; a decode capture's fold of the path's first rows, of each
+// count it holds, the history after those rows alone, and one of more rows
+// than it holds nothing. With `whole`, the tree has rows deep enough that
+// every tap is their path's, and a leaf's path holds the whole history,
+// which the commit takes from the path alone.
 void pleTreeTest(MetalBackend &backend, std::span<const uint32_t> parents, uint32_t taps, uint32_t dilation,
                  std::span<const uint32_t> leaves, bool whole) {
   std::mt19937 rng(41);
@@ -562,6 +793,28 @@ void pleTreeTest(MetalBackend &backend, std::span<const uint32_t> parents, uint3
       for (uint32_t c = 0; c < width; ++c)
         ok &= f32(got[j * width + c]) == input(leaf, int(tree[leaf].depth) + 1 - int(history) + int(j), c);
     check(ok, scope + ": the history after the accepted path to row " + std::to_string(leaf));
+    const uint32_t pathRows = tree[leaf].depth + 1;
+    for (uint32_t taken = 1; taken <= pathRows + 1; ++taken) {
+      // Bytes no history holds, which a fold past the path leaves.
+      const std::vector<uint16_t> untouched(history * width, 0x7F7F);
+      MetalBuffer folded = upload(backend, untouched);
+      CommandGraph fold;
+      ops::NgramEmbedding::addFold(fold, convBuffer, histIn, folded,
+                                   upload(backend, std::vector<uint32_t>{tree[leaf].ancestors}), shape,
+                                   laneRowsOf(backend, block), rows, taken);
+      run(backend, fold);
+      const auto gotFold = download<uint16_t>(folded, history * width);
+      bool okFold = true;
+      if (taken > pathRows) {
+        okFold = gotFold == untouched;
+      } else {
+        for (uint32_t j = 0; j < history; ++j)
+          for (uint32_t c = 0; c < width; ++c)
+            okFold &= f32(gotFold[j * width + c]) == input(leaf, int(taken) - int(history) + int(j), c);
+      }
+      check(okFold, scope + ": the fold of the first " + std::to_string(taken) + " rows of the path to row " +
+                        std::to_string(leaf));
+    }
   }
 }
 
@@ -1234,6 +1487,10 @@ void qsaChainAsSequential(MetalBackend &backend, uint32_t anchor, uint32_t rows,
 // accepted path of qsaTreeAsChains' tree to row 14, which completes two
 // blocks of its own at an anchor 2 past a block, each layer's index region
 // and pending keys are its path's chain's committed alone into that layer.
+// A decode capture's fold of the path's first rows, of each count it holds,
+// writes the pending keys of both layers the commit of exactly those rows
+// writes, bit for bit, and no index; one of more rows than the path holds
+// writes nothing.
 void qsaCommitLayers(MetalBackend &backend) {
   constexpr uint32_t D = kQsaDimension, H = BLOCK_INDEXER_HEADS, rows = 16, layers = 2, anchor = 2046, top = 512;
   std::mt19937 rng(61);
@@ -1293,11 +1550,12 @@ void qsaCommitLayers(MetalBackend &backend) {
   const std::array<ops::LaneRows, 1> laneRows{{{0, rows}}};
   const std::array<uint32_t, 1> anchors{anchor};
   const std::array<MetalBuffer, 1> in{upload(backend, pendingIn)}, out{pendingOut}, tables{history[0].tableBuffer};
+  const MetalBuffer keysBuffer = upload(backend, keys), blockKeysBuffer = upload(backend, blockKeys),
+                    laneRowsBuffer = laneRowsOf(backend, laneRows);
+  const auto pathOf = [&](uint32_t mask) { return upload(backend, std::vector<uint32_t>{mask}); };
   CommandGraph graph;
-  ops::BlockIndexer::addCommit(graph, {upload(backend, keys), upload(backend, blockKeys), layers, rows,
-                                       upload(backend, std::vector<uint32_t>{tree[leaf].ancestors}),
-                                       laneRowsOf(backend, laneRows), anchors, in, out, tables,
-                                       static_cast<uint32_t>(layerBytes)});
+  ops::BlockIndexer::addCommit(graph, {keysBuffer, blockKeysBuffer, layers, rows, pathOf(tree[leaf].ancestors),
+                                       laneRowsBuffer, anchors, in, out, tables, static_cast<uint32_t>(layerBytes)});
   run(backend, graph);
   const std::vector<uint8_t> treeIndex = download<uint8_t>(index, index.sizeBytes());
   const std::vector<uint16_t> treePending = download<uint16_t>(pendingOut, layers * kQsaPendingBytes / 2);
@@ -1322,6 +1580,47 @@ void qsaCommitLayers(MetalBackend &backend) {
             region(treeIndex, 1) != region(before, 1),
         "QSA commit of a tree's path in two layers: each layer's index region its path's chain's");
   check(pendingSame, "QSA commit of a tree's path in two layers: each layer's pending keys its path's chain's");
+
+  // The fold of the path's first `taken` rows, beside the commit of a path
+  // of exactly those rows: anchor + taken crosses the block the anchor's
+  // tokens leave open, reaches the next block's end (2048, which leaves no
+  // pending key) and goes past it.
+  const auto pathRows = static_cast<uint32_t>(committed.size());
+  for (uint32_t taken = 1; taken <= pathRows + 1; ++taken) {
+    const std::vector<uint16_t> untouched(layers * kQsaPendingBytes / 2, 0x7F7F);
+    const std::array<MetalBuffer, 1> folded{upload(backend, untouched)};
+    std::memcpy(index.contents(), before.data(), before.size());
+    CommandGraph fold;
+    ops::BlockIndexer::addFold(fold,
+                               {.keys = keysBuffer,
+                                .blockKeys = blockKeysBuffer,
+                                .layers = layers,
+                                .layerRows = rows,
+                                .paths = pathOf(tree[leaf].ancestors),
+                                .laneRows = laneRowsBuffer,
+                                .anchors = anchors,
+                                .pendingIn = in,
+                                .pendingOut = folded},
+                               taken);
+    run(backend, fold);
+    const std::vector<uint16_t> gotFold = download<uint16_t>(folded[0], layers * kQsaPendingBytes / 2);
+    const bool indexKept = download<uint8_t>(index, index.sizeBytes()) == before;
+    const std::string scope = "QSA fold of the first " + std::to_string(taken) + " rows of a tree's path in two layers";
+    check(indexKept, scope + ": the index as it was");
+    if (taken > pathRows) {
+      check(gotFold == untouched, scope + ": nothing written past the path's rows");
+      continue;
+    }
+    uint32_t prefix = 0;
+    for (uint32_t depth = 0; depth < taken; ++depth) prefix |= 1u << committed[depth];
+    const std::array<MetalBuffer, 1> exact{upload(backend, std::vector<uint16_t>(layers * kQsaPendingBytes / 2, 0))};
+    CommandGraph commit;
+    ops::BlockIndexer::addCommit(commit, {keysBuffer, blockKeysBuffer, layers, rows, pathOf(prefix), laneRowsBuffer,
+                                          anchors, in, exact, tables, static_cast<uint32_t>(layerBytes)});
+    run(backend, commit);
+    check(gotFold == download<uint16_t>(exact[0], layers * kQsaPendingBytes / 2),
+          scope + ": the pending keys the commit of exactly those rows writes");
+  }
 }
 
 // A full batch of lanes whose verify blocks hold different row counts,
@@ -1655,7 +1954,7 @@ void plePackedCommit(MetalBackend &backend) {
 // from row 0, each from its own tokens before it, bit for bit; the step's
 // three rows of no lane after them, each holding lane 0's anchor
 // (VerifyRowsParams) and a tree row no kernel may read, take lane 0's anchor
-// row's table rows.
+// row's table rows; a row past the step's keeps what it held.
 void pleHashPackedLanes(MetalBackend &backend) {
   const uint32_t heads = 16, eos = 248044;
   NgramHashParams params{};
@@ -1677,7 +1976,7 @@ void pleHashPackedLanes(MetalBackend &backend) {
   const std::vector<uint32_t> before = {40, 41, NGRAM_EMBEDDING_NONE, NGRAM_EMBEDDING_NONE, eos, 77, 3, eos,
                                         NGRAM_EMBEDDING_NONE, NGRAM_EMBEDDING_NONE, eos, 9, 100, 101,
                                         NGRAM_EMBEDDING_NONE, 4};
-  MetalBuffer indices = scratch(backend, uint64_t{tokens.size()} * heads * 4);
+  MetalBuffer indices = scratch(backend, (uint64_t{tokens.size()} + 1) * heads * 4);
   std::memset(indices.contents(), 0xff, indices.sizeBytes());
   ops::StepRows step = stepOf(packed);
   step.rows += kNoLane;
@@ -1690,11 +1989,13 @@ void pleHashPackedLanes(MetalBackend &backend) {
                                 upload(backend, before), indices},
                                params, step, heads);
   run(backend, graph);
-  const auto got = download<uint32_t>(indices, tokens.size() * heads);
+  const auto got = download<uint32_t>(indices, (tokens.size() + 1) * heads);
   bool noLane = true;
   for (uint32_t row = step.rows - kNoLane; row < step.rows; ++row)
     noLane &= std::equal(got.begin(), got.begin() + heads, got.begin() + uint64_t{row} * heads);
   check(noLane, "PLE hash of the rows of no lane: lane 0's anchor row's");
+  check(std::all_of(got.end() - heads, got.end(), [](uint32_t index) { return index == 0xffffffffu; }),
+        "PLE hash of a step's rows: nothing past them");
   bool ok = true;
   for (uint32_t lane = 0; lane < packed.size(); ++lane) {
     const ops::LaneRows block = packed[lane];
@@ -2100,6 +2401,17 @@ void hyperExtentsTest(MetalBackend &backend) {
                                  ops::HyperConnection::addNorm(graph, b[0], {b[1], true}, b[2], b[3], b[4], shape,
                                                                rows);
                                });
+  splash::test::requireExtents(backend,
+                               Extents{{0, streamBytes, 4, "hyper-connection streams"},
+                                       {1, uint64_t{width} * 4, 4, "hyper-connection norm"},
+                                       {2, uint64_t{streams} * width * 4, 4, "hyper-connection injection"},
+                                       {3, normalizedBytes, 2, "hyper-connection normalized"},
+                                       {4, weightBytes, 4, "hyper-connection weight"},
+                                       {5, hiddenBytes, 2, "hyper-connection branch"}},
+                               [&](CommandGraph &graph, const Buffers &b) {
+                                 ops::HyperConnection::addNorm(graph, b[0], {b[1], true}, b[2], b[3], b[4], shape,
+                                                               rows, b[5]);
+                               });
   splash::test::requireExtents(backend, Extents{{0, uint64_t{rows} * rank * 2, 2, "hyper-connection low"}},
                                [&](CommandGraph &graph, const Buffers &b) {
                                  ops::HyperConnection::addLow(graph, b[0], shape, rows);
@@ -2262,14 +2574,21 @@ int main(int argc, const char *argv[]) {
       if (bitwise) {
         // Uninstrumented: the norm's kernels alone, exact.
         if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
-        for (const uint32_t hidden : kNormWidths)
+        for (const uint32_t hidden : kNormWidths) {
           hyperNormKernelsTest(backend, true, hidden);
+          hyperCombineNormTest(backend, true, hidden);
+        }
+        hyperLowTest(backend, true);
       } else {
         hyperTest(backend, kHidden, kRank);
         hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
         hyperTableTest(backend);
-        for (const uint32_t hidden : kNormWidths)
+        for (const uint32_t hidden : kNormWidths) {
           hyperNormKernelsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
+          hyperCombineNormTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
+          loopAdapterTest(backend, hidden);
+        }
+        hyperLowTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
         pleTest(backend);
         // A chain of four, a branch off row 1 and one off the anchor,
         // committing the paths of row 6 (rows 0, 1, 5 and 6) and row 4 (a

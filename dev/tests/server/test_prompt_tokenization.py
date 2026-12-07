@@ -2,6 +2,7 @@ import random
 import unicodedata
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -17,10 +18,14 @@ from tokenizers import (
 )
 from transformers import PreTrainedTokenizerFast
 
-from dev.tests.server_fixtures import NATIVE_CONTEXT
+from dev.tests.server_fixtures import NATIVE_CONTEXT, HarnessTestCase
 from server.chat_format import QWEN
 from server.dialects import scoring
 from server.tokenization import PromptTokenizer, tokenizable, unquoted
+
+QWEN38_TEMPLATE = (
+    Path(__file__).resolve().parents[1] / "fixtures/chat_templates/qwen38.jinja"
+)
 
 
 def tokenizer():
@@ -54,8 +59,8 @@ class PromptTokenizationTests(unittest.TestCase):
         )
         self.assertTrue(self.cache.enabled)
 
-    def assert_encoding(self, text, cache=None):
-        actual = (cache or self.cache).encode(text)
+    def assert_encoding(self, text, cache=None, salt=0):
+        actual = (cache or self.cache).encode(text, salt)
         expected = self.tokenizer(text, add_special_tokens=False)["input_ids"]
         self.assertEqual(actual, expected)
         return actual
@@ -254,6 +259,27 @@ class PromptTokenizationTests(unittest.TestCase):
                 len(call.args[0]) < self.cache.MIN_PREFIX_CHARS
                 for call in encode.call_args_list
             )
+        )
+
+    def test_a_prompt_reuses_and_replaces_only_prompts_of_its_own_salt(self):
+        # Another salt's request, or one without a salt, neither extends a
+        # cached prompt nor shares its messages, so what it reuses tells it
+        # nothing of what the prompt holds, and its extension replaces none.
+        head = "<|im_start|>system\n" + "Hello world!" * 400 + "<|im_end|>\n"
+        history = head + "<|im_start|>user\nPIN 4821<|im_end|>"
+        turn = history + "\n<|im_start|>assistant\nNoted.<|im_end|>"
+        self.assert_encoding(history, salt=1)
+        self.assert_encoding(head + "<|im_start|>user\nPIN 1234<|im_end|>", salt=2)
+        self.assert_encoding(turn, salt=0)
+        stats = self.cache.stats()
+        self.assertEqual((stats["hits"], stats["misses"], stats["entries"]), (0, 3, 3))
+        # Its own salt's next turn still finds it, whole.
+        self.assert_encoding(turn, salt=1)
+        stats = self.cache.stats()
+        self.assertEqual((stats["hits"], stats["entries"]), (1, 3))
+        self.assertEqual(
+            stats["reused_tokens"],
+            len(self.tokenizer(history, add_special_tokens=False)["input_ids"]),
         )
 
     def test_a_shortened_history_reuses_the_conversation_that_extends_it(self):
@@ -491,3 +517,46 @@ class PromptTokenizationTests(unittest.TestCase):
                     t.decode(tokens),
                     unicodedata.normalize("NFC", unquoted(rendered)),
                 )
+
+
+class SaltedRequestTests(HarnessTestCase):
+    def test_each_route_that_encodes_a_prompt_keys_it_by_its_salt(self):
+        # Each route's request with a salt finds nothing of the same prompt
+        # sent without one, and its repeat finds its own. Each refuses an
+        # empty salt.
+        t = tokenizer()
+        t.chat_template = QWEN38_TEMPLATE.read_text()
+        harness = self.harness(tokenizer=t, max_context=32768)
+        system = "Release notes. " * 400
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": "PIN 4821"},
+        ]
+        chat = {"model": "test-model", "messages": messages}
+        anthropic = {"model": "test-model", "system": system, "messages": messages[1:]}
+        routes = {
+            "/v1/chat/completions": chat | {"max_tokens": 1},
+            "/v1/responses": {
+                "model": "test-model",
+                "instructions": system,
+                "input": "PIN 4821",
+            },
+            "/v1/messages": anthropic | {"max_tokens": 1},
+            "/v1/chat/completions/count_tokens": chat,
+            "/v1/messages/count_tokens": anthropic,
+            "/apply-template": chat,
+        }
+        for path, body in routes.items():
+            with self.subTest(path):
+                salted = body | {"cache_salt": path}
+                hits = []
+                for sent in (body, salted, salted):
+                    status, _, payload = harness.request("POST", path, sent)
+                    self.assertEqual(status, 200, payload)
+                    hits.append(harness.app.prompt_tokenizer.stats()["hits"])
+                self.assertEqual(hits[1:], [hits[0], hits[0] + 1])
+                status, _, payload = harness.request(
+                    "POST", path, body | {"cache_salt": ""}
+                )
+                self.assertEqual(status, 400, payload)
+                self.assertIn("cache_salt must be a non-empty string", payload.decode())

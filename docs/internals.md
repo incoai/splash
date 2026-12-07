@@ -30,9 +30,13 @@ error shape of OpenAI's APIs, which also answers on paths of no API;
 generated text as it arrives, one parser serving streamed and complete
 responses alike, in the family's chat format (`chat_format.py`), and
 `constraints.py` compiles token constraints. Messages and
-Responses build streamed and complete responses from the same block sequence;
-the one difference is a call cut by the token limit or a stop sequence, which a
-complete Messages response leaves out. `make architecture-check` prevents lower
+Responses build streamed and complete responses from the same block sequence.
+Streamed and complete answers differ where a streamed call cannot be taken
+back ([Tool calls](api.md#tool-calls)): a call cut by the token limit or a
+stop sequence ends with the arguments it sent, which every complete response
+leaves out, and a call whose JSON arguments, which the model writes (Inkling),
+do not read as an object at its close ends as sent, which a complete response
+returns as the model's text. `make architecture-check` prevents lower
 layers from importing the HTTP entry module and a dialect from importing
 another, and keeps one import style in
 `server/` and `install/`: a module imports its package's modules relatively.
@@ -45,7 +49,9 @@ standard library, since the launcher parses them before `.venv` exists.
 
 The two hyper-connection norm kernels of each compiled width
 (`HYPER_CONNECTION_NORM_WIDTHS`, the Qwen4 families' hidden sizes), which split
-a mix's rows between them, must write the same bits, which only an uninstrumented run of
+a mix's rows between them, must write the same bits, and so must their combining
+pair and the combine and norm it stands for, and a down projection's low-step
+epilogue and the low step apart, which only an uninstrumented run of
 the production metallib on the release GPU and toolchain shows
 (`build/engine-tests/qwen4-kernels build/splash.metallib bitwise`, which
 `make test-engine-metal` runs). Shader validation is a separate bounds and
@@ -101,13 +107,21 @@ Installation resolves each source's revision to a commit once, downloads by
 that commit and records it in `model.json`, so a repository update cannot mix
 files from different revisions. It pins those snapshots in the Hub cache
 (`refs/splash/<installation>/<commit>`), so pruning the cache cannot remove files
-an installed model links. Publishing a new assembly retires the installation's
+an installed model links, and once its selection link is published, records
+whose the pins are, that link and the UUID of its volume, in
+`~/Library/Application Support/Splash/pin-owners`, for every models root of the
+account; a link not there yet has no record as it pins, not even one the link
+left when it was removed. Publishing a new assembly retires the installation's
 other pins, in the repositories it links and in those its predecessor linked;
-the assembly it replaces goes, at this publish or, if a server holds it, at the
-next publish or `remove`, with the files of its Hub snapshots no remaining
-assembly links, as for `remove`; a publish leaves whole a snapshot another tool
-has downloaded into, one holding a file no assembly links beyond the JSON
-metadata the installer reads.
+a predecessor a server holds, whose files the server opens again to relaunch
+its engine, keeps its snapshots pinned in its own name
+(`refs/splash/<assembly>/<commit>`), which another models root's installations
+and pruning the cache respect. The assembly replaced goes, at this publish or,
+if a server holds it, at the next publish or `remove` once the server stops,
+with those pins and the files of its Hub snapshots no remaining assembly links,
+as for `remove`, except that, whichever of these takes it, it leaves whole a
+snapshot another tool has downloaded into, one holding a file no assembly links
+beyond the JSON metadata the installer reads.
 
 `remove` takes an installation away under the installation lock, refusing one
 a server holds; the model named alone takes every selection of it, Text only's
@@ -117,7 +131,17 @@ its record names in Hub snapshots that no remaining assembly links, the blobs
 those named once no snapshot names them, the references to a snapshot that
 went, and a repository folder left empty of all but the Hub's own. A snapshot
 pinned by an installation of another models root, which this root's records
-don't describe, keeps all its files. It reports
+don't describe, keeps all its files, unless that installation went: its
+recorded selection link is not there, on a volume that is (the nearest folder
+of its path that is there lies on the volume of the recorded UUID), as when a
+source checkout or a data directory is deleted. Its pins of the snapshot then
+go too, as they would keep it from `hf cache prune`. A pin of no record, as an
+earlier release wrote, an installation being published writes before its link
+or a held assembly has in its own name, one of a volume not mounted and one
+whose link cannot be looked at, as in a folder the user has not let the app
+read (Documents, Desktop, Downloads), keep their snapshots. To tell, a removal
+or an update looks at those links, and in the app macOS may first ask the user
+to let it read such a folder. It reports
 `{"event": "removed", "bytes": FREED}` on stdout; it fails as `prepare` does
 until a link is gone, and a failure to free files after that is a warning.
 `prepare --json-progress` reports what it did last as
@@ -126,7 +150,11 @@ until a link is gone, and a failure to free files after that is a warning.
 
 `hub.Repository.download` first removes the partial files
 (`<blob>.<random>.incomplete`) killed downloads left in the repository's blobs
-folder, of any blob, each under huggingface_hub's lock on its blob. Front ends
+folder, of any blob, each under huggingface_hub's lock on its blob, and
+`install/cached.py`, which the desktop app runs as it launches, removes them in
+every repository's: the app's Cancel and Quit kill a download, of a model that
+may never download again, whose finished files stay for its next download to
+go on from. Front ends
 such as the desktop app run `install/models.py --model ID prepare
 --json-progress`, with which each download also reports its progress as JSON
 lines on stdout, `{"event": "download", "repo": REPO, "done": BYTES, "total":
@@ -144,13 +172,16 @@ its own (`hub._interruptible`) and Ctrl+C or SIGTERM stops the installer
 within a fraction of a second: it unwinds its temporary files, its
 `splash-target-*` folder in `$TMPDIR` among them, and ends without waiting
 for those threads (a launcher that takes the stop passes it on as SIGTERM and
-kills an installer still running 2 s later), and the repository's next download removes the partial
-files they leave. A launcher run without writing bytecode (`-B` or
+kills an installer still running 2 s later), and the repository's next download, or the desktop app's
+next launch, removes the partial files they leave. A launcher run without writing bytecode (`-B` or
 `PYTHONDONTWRITEBYTECODE`) sets `PYTHONDONTWRITEBYTECODE=1` in its environment
 before `serve` starts anything, so the installer and the server write none
 either, nor do the server's PDF workers, which start with `-B` and no
 environment, and a packaged runtime inside a signed app gains no bytecode
-beside what it ships.
+beside what it ships. A packaged launcher, which the `splash` commands start
+with `-s` and the app with `-I`, sets `PYTHONNOUSERSITE=1` there too: the
+bundled Python would read the user's site-packages ahead of the packages the
+runtime pins. The agents the agent commands start do not inherit it.
 
 `hub.Repository.resolve` alone decides whether a start asks the Hub
 ([Revisions](server.md#revisions)), each request within `hub.HUB_TIMEOUT`:
@@ -186,8 +217,10 @@ all stands in, named in the log (`upstream._cached_holding`); a selection that
 names no variant, or another revision, never takes another snapshot. Splash downloads by
 commit, which records no branch, so when the Hub names the commit of a
 default branch, Splash records it as `refs/main`, as a download of the branch
-does, once the cache holds that commit, when the Hub names it or a download of
-it ends: a model another Splash, such as a source checkout, installed from the
+does, once the cache holds that commit's files: when a download of them ends,
+or when the Hub names the commit an installation records. A snapshot folder
+alone is no sign of them, as a download that failed leaves the files it read
+first. A model another Splash, such as a source checkout, installed from the
 default branch installs here too. Another installation's pins stand in
 only so, for a variant the recorded snapshot lacks, as a pin does not say
 which revision it was installed for. Only files
@@ -195,7 +228,7 @@ downloaded before are available, which is enough to rebuild a damaged or
 deleted assembly. `install/cached.py` installs this way every model the Hub
 cache holds whole that Splash serves, leaving out what the installer refuses,
 for the desktop app to offer: a GGUF by the ID `install/suggested-models.tsv`
-gives it, or else by its split parts' folder or by its name past the model's,
+gives it, or else by its folder or by its name past the model's,
 `MODEL-VARIANT.gguf` as `OWNER/MODEL-GGUF:VARIANT`, an ID that selects it from
 the Hub's listing too. The installer never rewrites upstream files.
 
@@ -264,7 +297,8 @@ target's quantized shared-expert gate, and its quantized GDN alpha
 or beta beside one of another format or an unquantized one, an MLX target's
 ([MLX targets](models.md#mlx-targets)) or a Model Optimizer or compressed-tensors
 target's in NVFP4 or FP8, and a GGUF's quantized alpha or beta beside one of
-another type and its quantized tensors of a float projection (Inkling 2's
+another type, its quantized shared-expert gate and hyper-connection injection
+weights, and its quantized tensors of a float projection (Inkling 2's
 message gates, which its fused gate kernels read as F32 rows, and its sink
 projections), which the GPU decodes as GGML does.
 In the second conversion, a
@@ -1739,8 +1773,8 @@ none asked any), whatever the split then takes, so that without
 `--max-context` every start of a model on a Mac serves the same automatic
 context, which the log line names beside the context without the split
 (`context 61,433 tokens (73,721 with --disable-ane)`); once the Neural Engine
-refused this Mac's split of the model twice the plan holds none, and the start
-serves the GPU alone's. A split that fails leaves the GPU alone at
+refused this Mac's split of the model twice in a row the plan holds none, and
+the start serves the GPU alone's. A split that fails leaves the GPU alone at
 the same context, and the memory the split would hold stays with the KV cache.
 The server's relaunch of the engine after a failure keeps the first engine's
 context: the server passes that context
@@ -1866,16 +1900,22 @@ units and 0.65 in two steps, whose next quiet start read the record's mixer
 steps). The warmup's mixer repeats within 0.7% from one start to the next on
 every Mac measured, a cold first start beside the ANE compiler's work
 included. A start busier than its calibration's never drops it.
-Beside it the start keeps how often the Neural Engine refused a split
-(`ane::Refused`: its service did not compile, load or run the program, or the
-check below failed): the first refusal of a remembered split leaves the next
-start to calibrate again, and the second, of a split calibrated, remembered or
-calibrated again, leaves the GPU alone, uncalibrated, until the key changes.
+Beside it the start keeps how many starts in a row the Neural Engine refused
+a split (`ane::Refused`: its service did not compile, load or run the program,
+in calibration's timings too, or the check below failed): a start whose split
+serves keeps the record with none, the first refusal of a remembered split
+leaves the next start to calibrate again, and the second in a row, of a split
+calibrated, remembered or calibrated again, leaves the GPU alone, uncalibrated,
+until the key changes. A split refused now and then stays on; one the Neural
+Engine refuses each time, as one whose every evaluation fails, costs two
+calibrations at most.
 Any other failure to build the split, as Metal refusing memory, keeps the
 calibration: that start runs the GPU alone, and the log says what the next
 start does. A start with `--recalibrate-ane` reads no record: it
 calibrates as a first start does and replaces the record with what it finds,
-its refusals counted from none; no gain leaves the record as it was.
+its refusals counted from none; no gain leaves the record as it was. A start
+that two refusals leave on the GPU alone names it in its warning, beside the
+app's Recalibrate Neural Engine setting, which passes it.
 Across many starts over hours of prefill on those three Macs the timings chose
 the same units within their noise, while timing every start cost 3-8 s, and a
 start whose timings strayed could change the share, each share compiling a
@@ -2071,17 +2111,18 @@ threw, and must not throw: the command may have completed by then, so a
 those right after it (`EventStep::beside`), run while its work runs, in a
 buffer of their own after its signal, and the work after them waits for the
 step (a streamed MoE layer's passes over its resident experts beside its
-load). They write nothing the work reads and use no 128-byte line, the GPU's
-cache line, of the buffers the step names as its work's writes, which the
-backend checks as the command is submitted: a line the GPU read while the step
-ran is unproven fresh after it. So those MoE passes read the grouping's copy of
-the slot table, and the passes after the load a table of their own. Only
-Metal's tracking of the buffers they use orders the work after the step, and
-the command's end, after them, so that work reads what they write (the MoE
-combine reads those passes' outputs). A step's work may run after
-submitCommandAsync or wait() threw (its encoding failed after its first
-buffers were committed, or the watchdog or a shutdown gave the command up),
-so the work owns what it touches.
+load; a Qwen4 verify's dispatches before its PLE layer beside the stage of its
+rows, which `CommandGraph::hostBeside` adds before they are encoded). They
+write nothing the work reads and use no 128-byte line, the GPU's cache line, of
+the buffers the step names as its work's writes, which the backend checks as
+the command is submitted: a line the GPU read while the step ran is unproven
+fresh after it. So those MoE passes read the grouping's copy of the slot table,
+and the passes after the load a table of their own. Only Metal's tracking of
+the buffers they use orders the work after the step, and the command's end,
+after them, so that work reads what they write (the MoE combine reads those
+passes' outputs). A step's work may run after submitCommandAsync or wait()
+threw (its encoding failed after its first buffers were committed, or the
+watchdog or a shutdown gave the command up), so the work owns what it touches.
 
 Metal fails a command buffer whose event wait is still unmet 5 s after its
 queue reached the wait ("Caused GPU Timeout Error"), and with it the command
@@ -3139,7 +3180,15 @@ rows alone, which its commit writes after the retained rows from the inputs
 its verify left on its own tape, and its fold is that dispatch over the
 path's first rows into the state's auxiliary state
 (`ops::ShortConvolution::addFold`), bit for bit what the commit writes where
-the lane retained exactly those rows. Each such state is a rolling
+the lane retained exactly those rows. The Qwen4 architecture's auxiliary
+state, Qwen3.8-Flash-Next's and Qwen4-35B-A3B's alike, is its PLE history and
+its indexer's pending keys, which its commit writes after the retained rows
+from the convolution inputs and raw keys its verify left in the step's
+scratch; its fold is the commit's own dispatches over the path's first rows
+(`ops::NgramEmbedding::addFold`, `ops::BlockIndexer::addFold`), bit for bit
+what the commit writes where the lane retained exactly those rows, and leaves
+the indexer's blocks to the lane's commit; a page ends an indexer block, so a
+state's pending keys are zeros. Each such state is a rolling
 checkpoint of the reply that retires the one before it, which a preempted lane
 resumes from once its KV holds a token past it, and the last, once the request
 ends, is the reply's state: the point a next request whose prompt renders the
@@ -3157,9 +3206,16 @@ distribution lay at KL 3.0e-3 on Qwen3.6-35B-A3B UD-Q4_K_M through its codes
 (6.4e-3 in the running format, 5.8e-5 from a bf16 state) and 1.0e-5 on
 Qwen3.8-27B UD-Q4_K_M (16-core M5 Pro), where a state a prefill captured lies
 within the release logits check's noise floor (1.2e-3) and Inkling-2-Mini's,
-whose decode leaves no recurrence in its state, at 1e-6 to 7e-6.
-model-runtime-oracle's reply_state_cold holds a GDN target's to twice the
-largest of these, 1.3e-2, and every other state to 1.2e-3.
+whose decode leaves no recurrence in its state, at 1e-6 to 7e-6. The Qwen4
+architecture's decode drifts further from its prefill, though its state is the
+lane's bit for bit: Qwen4-35B-A3B's lay at 1.36e-2 on its MLX 4-bit checkpoint
+through its codes (2.85e-2 in the running format, 6.0e-3 from a bf16 state)
+and 8.2e-3 on UD-Q4_K_M (2.6e-3, 1.5e-3), and Qwen3.8-Flash-Next GSQ-RCO Q2_0's
+at 1.6e-3 (1.1e-3, 5.8e-4), on the 16-core M5 Pro, and at 4.3e-3 after a
+103-token reply on a 24 GB M6, its experts streamed. model-runtime-oracle's
+reply_state_cold holds a GDN target's to twice the largest of the other
+families', 1.3e-2, the Qwen4 architecture's to twice the largest measured on
+it, 5.7e-2, and every other state to 1.2e-3.
 
 A reply's state is opportunistic (`StateCache::markReply`): reclaim takes it
 among the units that free for nothing, a checkpoint first in the cache's order,
@@ -3200,10 +3256,7 @@ reservation, so once the lanes end the pool holds those reservations' cached
 cells beside the lanes' cells (`state.idle_cached_cells` 2 beside
 `idle_gdn_cells` 8 after four lanes' 300-token replies at a 22 GB limit, where
 1.6.2 leaves 8 cells), which a claim takes first (step 1 above). A target
-whose state commit alone writes auxiliary state after its retained rows
-(Qwen3.8-Flash-Next's PLE history and its indexer's pending keys) folds none
-and captures none in decode (`Model::capturesInDecode`), and its decode writes
-the rings alone. A target without GDN layers or auxiliary state keeps no
+without GDN layers or auxiliary state keeps no
 state in its cells: they have no bytes, every lane and state shares one empty cell
 that holds no memory, so a lane holds the draft's rings and window and a
 cached state the window alone, and `state.idle_gdn_cells` and
@@ -4046,7 +4099,12 @@ the SSD cache's room bounded it), configuration, the model's files, the
 device, a start command short of GPU memory, or internal. The server ends the
 start with its message (`Error · …`, or `Engine restart failed · …` for a
 relaunch). An engine that ends before either, as a crashed one does, ends it
-with `native protocol reached EOF`.
+with how it exited, which a serving engine's failure (`Engine failed · …`)
+says too: `the engine crashed with SIGSEGV` (or with whichever signal other
+than SIGKILL ended it), `the engine was killed by SIGKILL, likely because
+memory ran out` (macOS kills a process so when memory runs out), or `the
+engine exited with status N`; one whose output ends while it still runs, with
+`native protocol reached EOF`.
 
 The time limits the processes hold each other to live in
 `runtime/Supervision.hpp`: Metal's 5 s event wait, the 120 s command watchdog,
@@ -4084,11 +4142,12 @@ stored (0 × NaN is NaN). GPU faults and broken engine invariants stay fatal and
 still mark the runtime unhealthy.
 
 Request logs omit bodies; full crash traces require explicit
-`SPLASH_CRASH_TRACE=1` and can contain private conversation data. With it, a
-failed engine's last frames, at most 512 and 16 MiB, are written to
-`~/Library/Logs/Splash/crash/`, which keeps the newest four traces within
-64 MiB. A frame over 16 MiB, such as a request with large images, is kept only
-as a marker with its size and SHA-256 (`omitted_frames` counts them), and a
-trace missing engine input that way cannot be replayed.
+`SPLASH_CRASH_TRACE=1` and can contain private conversation data. With it, the
+last frames of an engine that fails after Ready, at most 512 and 16 MiB, are
+written to `~/Library/Logs/Splash/crash/`, which keeps the newest four traces
+within 64 MiB; a start that fails was sent nothing to replay, and writes none.
+A frame over 16 MiB, such as a request with large images, is kept only as a
+marker with its size and SHA-256 (`omitted_frames` counts them), and a trace
+missing engine input that way cannot be replayed.
 `python -m server.crash_trace <trace>`, run from the checkout root, replays a
 trace.

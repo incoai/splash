@@ -8,6 +8,7 @@ import struct
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -17,6 +18,7 @@ from dev.tests.server_fixtures import (
     HarnessTestCase,
     ImagePadTokenizer,
     Plan,
+    TemplateTokenizer,
     anthropic_body,
     chat_body,
     document_block,
@@ -27,7 +29,7 @@ from dev.tests.server_fixtures import (
     response_events,
     responses_body,
 )
-from server import chat_messages, documents, errors, images
+from server import chat_messages, chat_templates, documents, errors, images
 from server import protocol as native_wire
 from server import server as api
 from server.chat_format import QWEN
@@ -127,6 +129,44 @@ class PrepareTest(unittest.TestCase):
             with self.assertRaisesRegex(images.ImageError, "aspect ratio"):
                 images.prepare(wide)
             convert.assert_not_called()
+
+    def test_a_jpeg_of_more_scans_than_the_bound_is_refused_before_decode(self):
+        from PIL import Image, ImageFile
+
+        # A progressive JPEG that restarts every 8 blocks, with its last scan
+        # repeated, each repeat another pass of the decoder over every block.
+        buffer = io.BytesIO()
+        Image.new("L", (64, 64), 128).save(
+            buffer, "JPEG", progressive=True, restart_marker_blocks=8
+        )
+        encoded = buffer.getvalue()
+        last = encoded[encoded.rindex(b"\xff\xda") : -2]
+
+        def repeated(scans):
+            extra = last * (scans - encoded.count(b"\xff\xda"))
+            return encoded[:-2] + extra + b"\xff\xd9"
+
+        # Scans' bytes inside a segment, as an EXIF thumbnail's, or after the
+        # image, as a motion photo's video, are not the image's scans.
+        hidden = last * images.MAX_JPEG_SCANS
+        length = (len(hidden) + 2).to_bytes(2, "big")
+        carrying = encoded[:2] + b"\xff\xfe" + length + hidden + encoded[2:] + hidden
+        # A reserved code has no length: in a scan whose data starts with one,
+        # libjpeg passes over it at the first restart and reads the scans after.
+        header = last[: 2 + int.from_bytes(last[2:4], "big")]
+        reserved = encoded[:-2] + header + b"\xff\x02" + length + hidden + b"\xff\xd9"
+        for prepare, tokens in ((images.prepare, 64), (images.prepare_inkling, 4)):
+            with self.subTest(prepare=prepare.__name__):
+                self.assertEqual(
+                    prepare(repeated(images.MAX_JPEG_SCANS)).tokens, tokens
+                )
+                self.assertEqual(prepare(carrying).tokens, tokens)
+                for crafted in (repeated(images.MAX_JPEG_SCANS + 1), reserved):
+                    with mock.patch.object(ImageFile.ImageFile, "load") as load:
+                        with self.assertRaises(images.ImageError) as refused:
+                            prepare(crafted)
+                        load.assert_not_called()
+                    self.assertEqual(str(refused.exception), images.UNPROCESSABLE)
 
     def test_exif_orientation_is_applied_before_resizing(self):
         from PIL import Image
@@ -284,6 +324,19 @@ class ImageCacheTest(unittest.TestCase):
         # A different serving cap is a different preparation.
         cache.prepare(png_bytes(64, 64), 65_536)
         self.assertEqual(cache.stats()["entries"], 2)
+
+
+class Qwen4ImageTokenizer(TemplateTokenizer, ImagePadTokenizer):
+    """Renders Qwen4-35B-A3B's template, whose image placeholders it encodes
+    as ImagePadTokenizer does."""
+
+    def __init__(self):
+        super().__init__(
+            (
+                Path(__file__).resolve().parents[1]
+                / "fixtures/chat_templates/qwen4.jinja"
+            ).read_text()
+        )
 
 
 def image_message(url=None):
@@ -733,6 +786,79 @@ class ImageRequestTest(HarnessTestCase):
         del job
         self.assertEqual(app.images.stats()["request_bytes"], 0)
 
+    def test_an_image_request_leaves_no_charge_once_it_ends(self):
+        # Qwen4's template rejects the medium effort, and none with thinking
+        # off, which Splash then renders as high and as thinking off: a
+        # Messages request without thinking renders so too. Jinja keeps the
+        # frames of each error it raises in reference cycles, which hold the
+        # request's: with the cycle collector off, as it is between its runs,
+        # each such request left its image charged, and a budget of one image
+        # refused the next. So did a template's refusal, and a generation
+        # whose effort, set in chat_template_kwargs, the template rejected
+        # for the first time.
+        enabled = gc.isenabled()
+        gc.disable()
+        if enabled:
+            self.addCleanup(gc.enable)
+        self.enterContext(
+            mock.patch.object(images.ImageCache, "REQUEST_BUDGET_BYTES", 256 * 256 * 3)
+        )
+        # The rejections the startup probe has met, and nothing else.
+        self.enterContext(mock.patch.object(chat_templates, "_REJECTED_EFFORTS", set()))
+        harness = self.harness(
+            FakeRuntime(), tokenizer=Qwen4ImageTokenizer(), max_context=4096
+        )
+        image = {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": png_data_url().split(",", 1)[1],
+            },
+        }
+        messages = anthropic_body(messages=[{"role": "user", "content": [image]}])
+        for path, ask, body, expected in (
+            (
+                "/v1/chat/completions",
+                "medium",
+                chat_body(messages=[image_message()], reasoning_effort="medium"),
+                200,
+            ),
+            (
+                "/v1/chat/completions",
+                "thinking off",
+                chat_body(
+                    messages=[image_message()],
+                    chat_template_kwargs={"enable_thinking": False},
+                ),
+                200,
+            ),
+            ("/v1/messages", "thinking off", messages, 200),
+            ("/v1/messages/count_tokens", "thinking off", messages, 200),
+            (
+                "/v1/chat/completions",
+                "medium in chat_template_kwargs",
+                chat_body(
+                    messages=[image_message()],
+                    chat_template_kwargs={"reasoning_effort": "medium"},
+                ),
+                200,
+            ),
+            (
+                "/v1/chat/completions",
+                "a preserve_thinking the template refuses",
+                chat_body(
+                    messages=[image_message()],
+                    chat_template_kwargs={"preserve_thinking": "x"},
+                ),
+                400,
+            ),
+        ):
+            with self.subTest(path=path, ask=ask):
+                status, _, payload = harness.request("POST", path, body)
+                self.assertEqual(status, expected, payload)
+                self.assertEqual(harness.app.images.stats()["request_bytes"], 0)
+
     def test_an_image_that_cannot_be_decoded_is_refused_in_anthropic_s_words(self):
         # Half of a PNG, as a file cut short on its way: each tower's
         # preparation refuses it in the words Claude Code acts on, and a
@@ -833,11 +959,12 @@ class ImageRequestTest(HarnessTestCase):
             runtime.requests[1].frame.image_spans, runtime.requests[0].frame.image_spans
         )
 
-    def test_a_messages_request_of_too_many_images_names_its_oldest(self):
+    def test_a_messages_request_past_an_image_limit_names_its_oldest(self):
         # 65 images, the oldest in a tool result as Claude Code's Read sends
         # one: the refusal names that block, which Claude Code then replaces
-        # with a note. 64 are taken, as before.
-        runtime = FakeRuntime(Plan([[4]]))
+        # with a note. 64 are taken, as before. The same holds past the
+        # request frame's limit on the images' pixels.
+        runtime = FakeRuntime(Plan([[4]]), Plan([[4]]))
         harness = self.harness(
             runtime, tokenizer=ImagePadTokenizer(), max_context=65536
         )
@@ -910,6 +1037,33 @@ class ImageRequestTest(HarnessTestCase):
             json.loads(refused)["error"]["message"],
             "messages.2.content.1.image: requests support at most 64 images",
         )
+        # Three images where the frame holds the pixels of two; two PDF pages
+        # alone have no image block to name.
+        pixel_bytes = len(images.prepare(base64.b64decode(data)).pixels)
+        with mock.patch.object(
+            native_wire, "MAX_FRAME_PAYLOAD_BYTES", 5 * pixel_bytes // 2
+        ):
+            for path in ("/v1/messages", "/v1/messages/count_tokens"):
+                with self.subTest(path=path):
+                    status, _, refused = harness.request("POST", path, body(3))
+                    self.assertEqual(status, 400, refused)
+                    self.assertEqual(
+                        json.loads(refused)["error"]["message"],
+                        "messages.2.content.0.tool_result.content.1.image: "
+                        "images exceed the request size limit",
+                    )
+            pages = {"role": "user", "content": [document_block(pdf_bytes(pages=2))]}
+            status, _, refused = harness.request(
+                "POST", "/v1/messages", anthropic_body(messages=[pages])
+            )
+            self.assertEqual(status, 400, refused)
+            self.assertEqual(
+                json.loads(refused)["error"]["message"],
+                "images exceed the request size limit",
+            )
+            status, _, taken = harness.request("POST", "/v1/messages", body(2))
+        self.assertEqual(status, 200, taken)
+        self.assertEqual(len(runtime.requests[1].frame.image_spans), 2)
 
     def test_tool_results_carry_images_like_user_content(self):
         runtime = FakeRuntime(Plan([[4]]), Plan([[4]]))

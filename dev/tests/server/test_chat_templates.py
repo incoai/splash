@@ -1,6 +1,7 @@
 import copy
 import json
 import tempfile
+import time
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -285,6 +286,20 @@ class ChatTemplateProbeTests(unittest.TestCase):
             " Done.\n</think>",
         )
         self.assertIsNone(ChatTemplates(tokenizer(BY_EFFORT)).select(None).thinking_end)
+
+    def test_a_template_that_frames_each_text_part_is_found(self):
+        # Inkling 2's writes each part as a message of its own; Qwen's join
+        # the parts themselves, and Flint's reads text alone.
+        for name, frames in (
+            *((name, False) for name in UPSTREAM),
+            ("flint", False),
+            ("inkling2", True),
+        ):
+            with self.subTest(name=name):
+                templates = ChatTemplates(
+                    tokenizer(source(name)), opens_own_message=name == "inkling2"
+                )
+                self.assertIs(templates.frames_text_parts, frames)
 
     def test_original_templates_reject_or_drop_what_the_patch_renders(self):
         for name in UPSTREAM:
@@ -1230,7 +1245,8 @@ class ChatTemplateFrontendTests(unittest.TestCase):
     def test_template_kwargs_are_template_variables(self):
         """A request's chat_template_kwargs reach the template: its own
         enable_thinking outranks the reasoning effort and the server default,
-        and a variable only another template reads is probed when first set."""
+        and a variable only another template reads, whatever it holds, is
+        probed when first set."""
         messages = [{"role": "user", "content": "Hi"}]
         qwen = source("qwen36_gguf")
         off, on = {"enable_thinking": False}, {"enable_thinking": True}
@@ -1239,6 +1255,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             ({"default_reasoning_effort": "high"}, {}, off, False, 7),
             ({}, {"reasoning_effort": "high"}, off, False, 7),
             ({}, {"reasoning_effort": "none"}, on, True, 5),
+            ({}, {}, {"reasoning_effort": ["high"]}, True, 5),
         ):
             with self.subTest(options=options, extra=extra, kwargs=kwargs):
                 job = chat_frontend(qwen, **options).prepare(
@@ -1590,6 +1607,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                 chat, None, deadline=fixtures.FOREVER, without_slot=nullcontext
             ),
             float("inf"),
+            0,
             check_context=False,
         ).text
         self.assertTrue(
@@ -1850,6 +1868,21 @@ class CustomChatTemplateTests(unittest.TestCase):
 
 
 class LeadingSystemMergeTests(unittest.TestCase):
+    def test_many_leading_system_messages_merge_without_copying_again(self):
+        """A join at each message copied the text so far again: 20,000
+        messages of 1,000 characters took 4.5 s on an M5 Pro, where one join
+        takes 6 ms, and preparation checks the request's deadline only after
+        them."""
+        text = "x" * 1000
+        started = time.monotonic()
+        merged = chat_messages.normalize_messages(
+            [{"role": "system", "content": text}] * 20_000
+            + [{"role": "user", "content": "Ask"}],
+            vision=True,
+        )
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(merged[0]["content"], "\n\n".join([text] * 20_000))
+
     def test_leading_system_and_developer_messages_merge_into_one(self):
         merged = chat_messages.normalize_messages(
             [
@@ -1977,6 +2010,130 @@ class LeadingSystemMergeTests(unittest.TestCase):
                         {"role": "user", "content": "Ask"},
                     ],
                 )
+
+
+def text_parts(*texts, kind="text"):
+    return [{"type": kind, "text": text} for text in texts]
+
+
+class TextPartTests(unittest.TestCase):
+    def test_every_api_keeps_text_parts_apart_for_a_template_that_frames_them(self):
+        """And joins them for any other, as before: the same conversation in
+        Chat, Messages and Responses, every role's text in two parts."""
+        call = {
+            "id": "c",
+            "type": "function",
+            "function": {"name": "read", "arguments": {}},
+        }
+        chat = [
+            {"role": "system", "content": text_parts("A", "B")},
+            {"role": "developer", "content": "C"},
+            {"role": "user", "content": text_parts("D", "E")},
+            {
+                "role": "assistant",
+                "content": text_parts("F", "G"),
+                "reasoning_content": text_parts("R", "S"),
+                "tool_calls": [call],
+            },
+            {"role": "tool", "tool_call_id": "c", "content": text_parts("H", "I")},
+        ]
+        anthropic = anthropic_dialect.to_chat_prompt(
+            {
+                "model": "m",
+                "system": text_parts("A", "B"),
+                "messages": [
+                    {"role": "system", "content": "C"},
+                    {"role": "user", "content": text_parts("D", "E")},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "R"},
+                            {"type": "thinking", "thinking": "S"},
+                            *text_parts("F", "G"),
+                            {
+                                "type": "tool_use",
+                                "id": "c",
+                                "name": "read",
+                                "input": {},
+                            },
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "c",
+                                "content": text_parts("H", "I"),
+                            }
+                        ],
+                    },
+                ],
+            },
+            thinking_resolver=fixtures.no_signed_thinking,
+        )["messages"]
+        responses = responses_dialect.to_chat_body(
+            {},
+            [
+                {
+                    "role": "developer",
+                    "content": text_parts("A", "B", kind="input_text"),
+                },
+                {"role": "developer", "content": "C"},
+                {"role": "user", "content": text_parts("D", "E", kind="input_text")},
+                {
+                    "type": "reasoning",
+                    "content": text_parts("R", "S", kind="reasoning_text"),
+                },
+                {"role": "assistant", "content": text_parts("F", kind="output_text")},
+                {"role": "assistant", "content": text_parts("G", kind="output_text")},
+                {
+                    "type": "function_call",
+                    "call_id": "c",
+                    "name": "read",
+                    "arguments": "{}",
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "c",
+                    "output": text_parts("H", "I", kind="input_text"),
+                },
+            ],
+        )[0]["messages"]
+        for frames, (system, user, answer, result) in (
+            (
+                True,
+                (
+                    text_parts("A", "B\n\nC"),
+                    text_parts("D", "E"),
+                    text_parts("F", "G"),
+                    text_parts("H", "I"),
+                ),
+            ),
+            (False, ("AB\n\nC", "DE", "FG", "HI")),
+        ):
+            for api, messages in (
+                ("chat", chat),
+                ("messages", anthropic),
+                ("responses", responses),
+            ):
+                with self.subTest(frames=frames, api=api):
+                    self.assertEqual(
+                        chat_messages.normalize_messages(
+                            messages, vision=True, frames_text_parts=frames
+                        ),
+                        [
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": user},
+                            {
+                                "role": "assistant",
+                                "content": answer,
+                                "reasoning_content": "RS",
+                                "tool_calls": [call],
+                            },
+                            {"role": "tool", "tool_call_id": "c", "content": result},
+                        ],
+                    )
 
 
 if __name__ == "__main__":

@@ -12,9 +12,10 @@
 // it: Q8_0's, quantized from its values as the reference GGUF quantization of
 // Q8_0 rounds them, or with --weights original its own format's, its values
 // as stored (experts exactly MXFP8's take MXFP8's, lossless); an unquantized
-// token table is copied as its bf16 rows. Norms are bf16 as stored, or the
-// F32 1 + w of a w stored 1 below, or widened (float32Norms); the convolution and
-// dt_bias are copied as stored, and the GDN decay is
+// token table is copied as its bf16 rows, and a PLE table of E4M3 values
+// takes the bf16 rows of their products by its scale. Norms are bf16 as
+// stored, or the F32 1 + w of a w stored 1 below, or widened (float32Norms);
+// the convolution and dt_bias are copied as stored, and the GDN decay is
 // float(-exp(double(A_log))). The MoE router keeps the format it is stored
 // in, as native rows when quantized, which the float projection decodes; the
 // shared-expert gate, which the MoE selection reads in F32, becomes the F32
@@ -60,10 +61,12 @@ enum class ModuleNames : uint8_t { Mlx, MlxLm, Transformers };
 [[nodiscard]] std::string layerPrefix(ModuleNames names, uint32_t layer);
 
 // The modules that hold the rows of layer `layer`'s PLE n-gram table, in the
-// table's order, as the checkpoint names them: mlx-vlm's split_ngram_parts
-// shards (ple.ple_embedding.ngram_embedding.shards.S, equal shares of the
-// rows: Qwen3.8-Flash-Next's MLX conversions), or a module a head
-// (ngram_embedding.H, each head's rows: mlx-community's and unsloth's
+// table's order, as the checkpoint names them: its split_ngram_parts shards,
+// equal shares of the rows, as mlx-vlm names them
+// (ple.ple_embedding.ngram_embedding.shards.S: Qwen3.8-Flash-Next's MLX
+// conversions) or as transformers does (ngram_embedding.shard_S: Qwen4's
+// releases and the Model Optimizer checkpoints made of them); or a module a
+// head (ngram_embedding.H, each head's rows: mlx-community's and unsloth's
 // Qwen4-35B-A3B conversions, perHead). The table is their rows back to back
 // either way, the heads' in head order. None where it holds neither.
 struct PleTableModules final {

@@ -9,7 +9,7 @@ from functools import partial
 
 from .. import json_codec, request_fields
 from .. import protocol as wire
-from ..chat_messages import image_part, media_content
+from ..chat_messages import field_value, image_part, media_content
 from ..errors import APIError
 from ..lru import LRUCache
 from ..metrics import timings_dict
@@ -176,11 +176,12 @@ class ResponseStore:
             }
 
 
-def _text(value, kinds=("input_text", "output_text", "text")):
+def _text_parts(value, kinds=("input_text", "output_text", "text")):
+    """Text content as canonical text parts: a string as one."""
     if value is None:
-        return ""
+        return []
     if isinstance(value, str):
-        return value
+        return [{"type": "text", "text": value}]
     if not isinstance(value, list):
         raise APIError(400, "Responses content must be text")
     if any(
@@ -190,7 +191,11 @@ def _text(value, kinds=("input_text", "output_text", "text")):
         for part in value
     ):
         raise APIError(400, "only text Responses content is supported")
-    return "".join(part["text"] for part in value)
+    return [{"type": "text", "text": part["text"]} for part in value]
+
+
+def _text(value, kinds=("input_text", "output_text", "text")):
+    return media_content(_text_parts(value, kinds), apart=False)
 
 
 def _content(content):
@@ -218,7 +223,7 @@ def _content(content):
             raise APIError(
                 400, "only text, image and inline PDF Responses content is supported"
             )
-    return media_content(parts)
+    return media_content(parts, apart=True)
 
 
 def normalize_input(instructions, items):
@@ -232,20 +237,27 @@ def normalize_input(instructions, items):
         messages.append({"role": "system", "content": instructions})
 
     def assistant():
+        """The assistant message consecutive items make, its content a list
+        of their text parts but empty ones and its reasoning one of their
+        texts, until flush makes each the message's once: adding each item's
+        text would copy the text so far again."""
         nonlocal pending
-        pending = pending or {"role": "assistant", "content": ""}
+        pending = pending or {"role": "assistant", "content": []}
         return pending
 
     def flush():
         nonlocal pending
         if pending is not None:
+            pending["content"] = media_content(pending["content"], apart=True)
+            if "reasoning_content" in pending:
+                pending["reasoning_content"] = "".join(pending["reasoning_content"])
             messages.append(pending)
             pending = None
 
     for item in items:
         if not isinstance(item, dict):
             raise APIError(400, "each input item must be an object")
-        kind = item.get("type", "message")
+        kind = field_value(item, "type", "message")
         if kind == "message":
             role = item.get("role")
             if role == "user":
@@ -254,12 +266,14 @@ def normalize_input(instructions, items):
                     {"role": role, "content": _content(item.get("content"))}
                 )
                 continue
-            text = _text(item.get("content"))
+            parts = _text_parts(item.get("content"))
             if role in ("system", "developer"):
                 flush()
-                messages.append({"role": "system", "content": text})
+                messages.append(
+                    {"role": "system", "content": media_content(parts, apart=True)}
+                )
             elif role == "assistant":
-                assistant()["content"] += text
+                assistant()["content"] += (part for part in parts if part["text"])
             else:
                 raise APIError(400, f"unsupported message role: {role}")
         elif kind == "reasoning":
@@ -271,10 +285,7 @@ def normalize_input(instructions, items):
             )
             text = text or _text(item.get("summary", []), ("summary_text",))
             if text:
-                current = assistant()
-                current["reasoning_content"] = (
-                    current.get("reasoning_content", "") + text
-                )
+                assistant().setdefault("reasoning_content", []).append(text)
         elif kind == "function_call":
             call_id, name, arguments = (
                 item.get("call_id"),
@@ -390,7 +401,7 @@ def _custom_function(tool):
     name = tool.get("name")
     if not is_tag_name(name):
         raise APIError(400, f"custom tool name must be {TAG_NAME_RULE}")
-    description = tool.get("description", "")
+    description = field_value(tool, "description", "")
     if not isinstance(description, str):
         raise APIError(400, f"custom tool {name} description must be a string")
     form = tool.get("format")
@@ -572,6 +583,7 @@ def complete(exchange, job, *, conversation):
         "incomplete" if incomplete else "completed",
         output,
         result=result,
+        called=collected.called,
     )
     persist(app, conversation, response, output)
     exchange.send_json(200, response)
@@ -734,7 +746,7 @@ def stream(exchange, job, *, conversation):
         incomplete = result.reason == "length"
         sequencer.finish(collected.cut, collected.reasoning_open)
         status = "incomplete" if incomplete else "completed"
-        response = snapshot(status, output, result=result)
+        response = snapshot(status, output, result=result, called=collected.called)
         persist(app, conversation, response, output)
         send(f"response.{status}", response=response)
 
@@ -749,7 +761,9 @@ def stream(exchange, job, *, conversation):
     exchange.guarded_stream(job, run, send_error)
 
 
-def response_object(model, job, conversation, status, output, result=None, error=None):
+def response_object(
+    model, job, conversation, status, output, result=None, error=None, called=False
+):
     usage = None
     if result is not None:
         cache = result.cache
@@ -792,11 +806,10 @@ def response_object(model, job, conversation, status, output, result=None, error
         "usage": usage,
         # Once complete, Chat's timings (timings_dict).
         **({} if result is None else {"timings": timings_dict(result)}),
-        "end_turn": result is not None
-        and result.reason == "stop"
-        and not any(
-            item["type"] in ("function_call", "custom_tool_call") for item in output
-        ),
+        # The model ended its turn: it stopped, and the output's calls do not
+        # count as made (Collected.called), as Chat's finish_reason and
+        # Messages' stop_reason say.
+        "end_turn": result is not None and result.reason == "stop" and not called,
     }
 
 

@@ -406,8 +406,30 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # request is scheduled at in its snapshot, which engine-sim's release guard
 # reads. 35,196 adds 21, raised by the owner on 2026-12-03, for the hot block
 # cache's automatic target, which grows into the readers' memory the history
-# staging already sets aside (planParts' growHotTarget).
-ENGINE_LINE_BUDGET = 35_196
+# staging already sets aside (planParts' growHotTarget). 35,201 adds 5, raised
+# by the owner on 2026-12-05, for serve-native's --loop-adapter, which the
+# model's inspection applies (model::withLoopAdapter). 35,206 adds 5 for a
+# lane free to run, which keeps no retry time (Engine::tick). 35,212 adds 6 for
+# a lane's window-part read that has not started when a failed read poisons
+# its block, which fails with it (Cache::pollTierTransfers). 35,218 adds 6 for
+# the native protocol's check of a strictly thinking request, which needs an
+# unconstrained one with a thinking budget (RequestStrictThinking). 35,229 adds
+# 11 for admission that plans, while every lane is resident, only the starts
+# with a lane below their own priority to take, so that a promoted start with
+# none no longer leads them (Engine::admitQueued). 35,240 adds 11 for an image
+# start that spills where its images cannot fit beside its KV in memory, short
+# of the SSD cache's quota too, and is refused at once where it starts in
+# memory, however placed (Engine::placement, Engine::admitSpill,
+# Engine::admit). 35,268 adds 28 for the requests a spilling target's plan runs
+# at once, counted beside a request of a served context past its resident one
+# with its KV on the SSD cache, as the engine runs it
+# (EngineMemoryPlan::noteConcurrentRequests). 35,272 adds 4 for the Neural
+# Engine's refusals counted in a row: a start whose split serves keeps its
+# record with none (engine::finishAneFfn). 35,321 adds 49 for a state's tail
+# held through its publication, which its lane's retired checkpoint and the
+# room made for it left without units of blocks another writer took over
+# (Cache::TailHold).
+ENGINE_LINE_BUDGET = 35_321
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

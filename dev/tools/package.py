@@ -181,9 +181,13 @@ def build_runtime(destination, version):
     with tarfile.open(distribution) as python:
         python.extractall(destination, filter="data")
     python = destination / "python/bin/python3"
+    # Without the build Mac's user site-packages, which the standalone Python
+    # reads: pip would take a pinned version it found there for installed and
+    # leave it out of the stage.
     subprocess.run(
         [
             str(python),
+            "-s",
             "-m",
             "pip",
             "install",
@@ -201,17 +205,20 @@ def build_runtime(destination, version):
     subprocess.run(
         [str(python), "-I", "-B", "-c", SMOKE_IMPORTS], cwd=destination, check=True
     )
-    # The server's entry point as the launcher starts it, which the
-    # import above does not run. Not isolated: -I would ignore PYTHONPATH.
+    # The server's entry point as the launcher starts it, which the import
+    # above does not run, and the launcher as the commands start it. -s
+    # keeps the build Mac's user site-packages from standing in for the
+    # stage's pins, as PYTHONNOUSERSITE=1 and -s do when Splash runs them.
+    # Not isolated: -I would ignore PYTHONPATH.
     subprocess.run(
-        [str(python), "-B", "-P", "-m", "server.server", "--help"],
+        [str(python), "-B", "-s", "-P", "-m", "server.server", "--help"],
         cwd=destination,
         env={**os.environ, "PYTHONPATH": str(destination)},
         check=True,
         stdout=subprocess.DEVNULL,
     )
     subprocess.run(
-        [str(python), "-B", str(destination / "install/launcher.py"), "--help"],
+        [str(python), "-B", "-s", str(destination / "install/launcher.py"), "--help"],
         cwd=destination,
         check=True,
     )
@@ -264,6 +271,9 @@ def formula(version, url, checksum, macos_min):
         escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("#{", "\\#{")
         return '"' + escaped + '"'
 
+    # The command runs the launcher as install.sh's does, with -s: the
+    # bundled Python reads the user's site-packages ahead of its own
+    # (launcher.serve).
     return f"""class SplashMacOSRequirement < Requirement
   fatal true
   satisfy(build_env: false) {{ OS.mac? && MacOS.full_version >= {quote(macos_min)} }}
@@ -289,7 +299,7 @@ class Splash < Formula
     (bin/"splash").write <<~SH
       #!/bin/sh
       export PYTHONDONTWRITEBYTECODE=1
-      exec "#{{opt_libexec}}/python/bin/python3" -u "#{{opt_libexec}}/install/launcher.py" "$@"
+      exec "#{{opt_libexec}}/python/bin/python3" -s -u "#{{opt_libexec}}/install/launcher.py" "$@"
     SH
     chmod 0755, bin/"splash"
     zsh_completion.install_symlink libexec/"install/completions/_splash"

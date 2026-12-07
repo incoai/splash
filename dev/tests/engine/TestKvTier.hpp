@@ -131,6 +131,8 @@ public:
           std::function<void()>) override {
     ++restoreCalls;
     if (!canRestore()) return {};
+    // The real tier refuses a missing copy as one not its own (BasicKvPageTier::diskSlot).
+    if (!copy) throw std::invalid_argument("a test tier restores no copy");
     requireParts(*copy, parts, engine::KvDiskSlot::Presence::Landed);
     ++restores;
     restoredPages.push_back(pages.front());

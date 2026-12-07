@@ -15,20 +15,27 @@ ROOT = Path(__file__).resolve().parents[3]
 # The options of `splash serve` the models of each family cannot use, as the
 # engine's facts of its layout and the family's release give them.
 UNUSABLE = {
-    "Qwen3.8-27B": {"--expert-memory", "--ple-memory", "--sparse-kv-memory"},
+    "Qwen3.8-27B": {
+        "--expert-memory",
+        "--ple-memory",
+        "--sparse-kv-memory",
+        "--loop-adapter",
+    },
     "Qwen3.6-35B-A3B": {
         "--ple-memory",
         "--sparse-kv-memory",
         "--disable-ane",
         "--recalibrate-ane",
+        "--loop-adapter",
     },
     "Qwen3.5-122B-A10B": {
         "--ple-memory",
         "--sparse-kv-memory",
         "--disable-ane",
         "--recalibrate-ane",
+        "--loop-adapter",
     },
-    "Qwen3.8-Flash-Next": {"--disable-ane", "--recalibrate-ane"},
+    "Qwen3.8-Flash-Next": {"--disable-ane", "--recalibrate-ane", "--loop-adapter"},
     "Qwen4-35B-A3B": {"--disable-ane", "--recalibrate-ane"},
     "Flint": {
         "--language-only",
@@ -43,6 +50,8 @@ UNUSABLE = {
         "--default-reasoning-effort",
         "--thinking-token-budget",
         "--thinking-end-text",
+        "--strict-thinking",
+        "--loop-adapter",
     },
     # Its effort reaches its template, which tells the model, but the model
     # opens its reasoning itself, which no thinking budget caps; it has no
@@ -56,6 +65,8 @@ UNUSABLE = {
         "--recalibrate-ane",
         "--thinking-token-budget",
         "--thinking-end-text",
+        "--strict-thinking",
+        "--loop-adapter",
     },
 }
 # The context each family's models serve: their native window, and the most

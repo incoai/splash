@@ -168,12 +168,15 @@ void testFamilies(const std::filesystem::path &fixtures) {
   otherBlocks.capabilities.sparseKv->denseHistoryTokens = 4'096;
   require(!otherBlocks.valid(), "a target whose blocks are not the attention kernels' was valid");
   // Qwen4-35B-A3B, the architecture's family of Qwen3.6-35B-A3B's sizes, from
-  // its GGUF config and from its MLX config, whose model type is
-  // qwen4_moe_text: its own layout, block-sparse attention over an index of
-  // its pages, hyper-connected streams, and RadixArk's draft; Flash-Next's
-  // config still makes Flash-Next's layout.
+  // its GGUF config, from its MLX config, whose model type is qwen4_moe_text,
+  // and from RadixArk's Model Optimizer one (RadixArk/Qwen4-35B-A3B-NVFP4 at
+  // 7d83fac3c8f038eebf69d6373e332853fb5001a7: NVFP4 experts and the PLE table
+  // FP8, the rest left bf16): its own layout, block-sparse attention over an
+  // index of its pages, hyper-connected streams, and RadixArk's draft;
+  // Flash-Next's config still makes Flash-Next's layout.
   for (const auto &[file, source] : {std::pair{"config.json", model::TargetSource::Gguf},
-                                     std::pair{"mlx-config.json", model::TargetSource::Safetensors}}) {
+                                     std::pair{"mlx-config.json", model::TargetSource::Safetensors},
+                                     std::pair{"modelopt-config.json", model::TargetSource::Safetensors}}) {
     SourceModel qwen4 = mlxModel(fixtures, "qwen4-35b-a3b");
     qwen4.config = text(fixtures / "qwen4-35b-a3b" / file);
     if (source == model::TargetSource::Gguf) qwen4 = qwen4.with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
@@ -1302,6 +1305,66 @@ void testNextLayerMix(const std::filesystem::path &fixtures) {
           "a Qwen4-35B-A3B draft reading its last layer's next mix was accepted");
 }
 
+// Looped-Qwen4-35B-A3B's adapter manifest (mlx/default_t3), as released.
+constexpr std::string_view kLoopManifest =
+    R"({"format": "mlx_serve_looped_qwen4_exp_v1", "num_passes": 3, "core_start": 12, "core_end": 28,)"
+    R"( "hc_count": 4, "hidden_size": 2048, "mixer_layers": [15, 19, 23, 27], "mixer_source": "core_exit",)"
+    R"( "s_hat_mode": "rms_match", "delta_rms_match": true, "sushi_compat": false, "strip_zero_loras": true,)"
+    R"( "max_trained_passes": 3, "coda_lora_layers": 0, "gate_lora_rank": 16, "loop_cd_omega": 0.0,)"
+    R"( "loop_cd_ref": "first", "has_dflash_bridges": false, "dtype": "bfloat16", "tensor_count": 54})";
+
+// A loop adapter over Qwen4-35B-A3B (withLoopAdapter): its layout runs 72
+// layer applications of its 40 weight layers, KV and state of each, its
+// draft reads the last pass's rows and its source identity counts the
+// adapter's files; a manifest of another loop or recurrence, and a target of
+// another family, are refused.
+void testLoopAdapter(const std::filesystem::path &fixtures) {
+  const std::filesystem::path family = fixtures / "qwen4-35b-a3b";
+  const model::ModelDescriptor base = inspect(SourceModel{
+      R"({"version":1,"model":"community/qwen4","target_format":"mlx-affine","vision_format":"none"})",
+      text(family / "mlx-config.json"), text(family / "draft" / "config.json")});
+  const test::TemporaryDirectory adapter("splash-loop-adapter");
+  const auto withManifest = [&](std::string_view from, std::string_view to) {
+    std::string manifest(kLoopManifest);
+    if (!from.empty()) manifest.replace(manifest.find(from), from.size(), to);
+    test::writeFile(adapter.path() / "loop_adapter_mlx.json", manifest);
+    test::writeFile(adapter.path() / "loop_adapter_mlx.safetensors", "weights");
+    return model::withLoopAdapter(base, adapter.path());
+  };
+  const model::ModelDescriptor looped = withManifest("", "");
+  const auto &layout = std::get<model::Qwen4ExpLayout>(looped.target);
+  constexpr std::array<uint32_t, 5> lastPass{51, 55, 59, 63, 67};
+  require(looped.valid() && layout.layers == 72 && layout.weightLayout() == model::kQwen4_35BLayout &&
+              looped.targetKvLayout == layout.kvLayout() && looped.targetKvLayout.attentionLayers == 18 &&
+              looped.stateLayout.target.layers == 54 && looped.loopAdapter == adapter.path() &&
+              std::ranges::equal(looped.draft.targetLayerIds(), lastPass) &&
+              looped.sourceIdentity != base.sourceIdentity,
+          "a loop adapter over Qwen4-35B-A3B made another descriptor");
+  require(!base.loopAdapter && std::get<model::Qwen4ExpLayout>(base.target) == model::kQwen4_35BLayout,
+          "a Qwen4-35B-A3B without an adapter is not its family's");
+  model::ModelDescriptor unlooped = looped;
+  unlooped.loopAdapter.reset();
+  require(!unlooped.valid(), "a looped target without its adapter was valid");
+  for (const auto &[from, to, error] : std::initializer_list<std::array<std::string_view, 3>>{
+           {"mlx_serve_looped_qwen4_exp_v1", "mlx_serve_looped_qwen4_exp_v2", "loop adapter format mismatch"},
+           {R"("hidden_size": 2048)", R"("hidden_size": 2560)", "loop adapter hidden_size mismatch"},
+           {R"("loop_cd_omega": 0.0)", R"("loop_cd_omega": 0.15)", "loop adapter loop_cd_omega mismatch"},
+           {R"("core_exit")", R"("layer_tap")", "loop adapter mixer_source mismatch"},
+           {R"("delta_rms_match": true)", R"("delta_rms_match": false)", "delta_rms_match must be true"},
+           {R"("sushi_compat": false)", R"("sushi_compat": true)", "sushi_compat must be false"},
+           {R"("num_passes": 3)", R"("num_passes": 1)", "does not fit"},
+           {R"("core_end": 28)", R"("core_end": 27)", "does not fit"},
+           {R"("core_start": 12)", R"("core_start": 0)", "does not fit"},
+           {"[15, 19, 23, 27]", "[15, 19, 23, 31]", "does not fit"}})
+    rejects([&] { static_cast<void>(withManifest(from, to)); }, error,
+            "a loop adapter manifest with " + std::string(to) + " was accepted");
+  rejects([&] { static_cast<void>(model::withLoopAdapter(looped, adapter.path())); }, "does not fit",
+          "a loop adapter over a looped target was accepted");
+  const model::ModelDescriptor dense = inspect(mlxModel(fixtures, "qwen3.8-27b"));
+  rejects([&] { static_cast<void>(model::withLoopAdapter(dense, adapter.path())); }, "a Qwen4 target alone",
+          "a loop adapter over Qwen3.8-27B was accepted");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
@@ -1316,9 +1379,10 @@ int main(int argc, char **argv) {
     testFlint(argv[1]);
     testInkling2(argv[1]);
     testNextLayerMix(argv[1]);
+    testLoopAdapter(argv[1]);
     testDraftHeads(argv[1]);
     std::cout << "model configuration: every family, sources, one rule per value, quantization, vision, pruned "
-                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, draft heads PASS\n";
+                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, loop adapters, draft heads PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;
