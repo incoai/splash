@@ -1,12 +1,16 @@
 import random
+import threading
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 from tokenizers import Tokenizer, decoders, models
 
-from dev.tests.server_fixtures import byte_alphabet
+from dev.tests.server_fixtures import READY, FakeRuntime, byte_alphabet, make_job
 from server import backend as backend_api
 from server.chat_format import INKLING2, QWEN, THINK_END, THINK_START
 from server.opencc_filter import (
+    OpenCCConverter,
     OpenCCError,
     OpenCCStreamFilter,
     libopencc_available,
@@ -272,6 +276,61 @@ class CallbackStreamerOpenCCTests(unittest.TestCase):
         streamer.end()
         self.assertEqual("".join(chunks), "後山")
         self.assertEqual(streamer.stop_sequence, "STOP")
+
+    def test_convert_failure_raises_opencc_error(self):
+        conv = OpenCCConverter.__new__(OpenCCConverter)
+        conv._lock = threading.Lock()
+        conv._py_converter = None
+        conv._handle = 1
+        conv._lib = SimpleNamespace(
+            opencc_convert_utf8=lambda *_a: 0,
+            opencc_error=lambda: b"mock convert failure",
+        )
+        with self.assertRaisesRegex(OpenCCError, "mock convert failure"):
+            conv.convert("皇后")
+
+    def test_native_backend_bypasses_opencc_for_structured_json(self):
+        captured = {}
+
+        class _CapturingStreamer:
+            def __init__(self, *args, **kwargs):
+                captured["kwargs"] = kwargs
+                self.stop_sequence = None
+
+            def put_tokens(self, _tokens):
+                pass
+
+            def end(self):
+                pass
+
+        fake_rt = FakeRuntime(manual=True)
+        fake_rt.capabilities = READY
+        tok = SimpleNamespace(
+            backend_tokenizer=None,
+            decode=lambda _ids, **_kw: "",
+            convert_tokens_to_ids=lambda _t: None,
+        )
+        conv = FakeGreedyConverter()
+        backend = backend_api.NativeBackend(
+            fake_rt, tok, lambda _rec: None, opencc=conv
+        )
+        self.addCleanup(backend.close)
+
+        # Unstructured request enables opencc.
+        plain_job = make_job()
+        plain_job.chat_format = QWEN
+        with mock.patch.object(backend_api, "CallbackStreamer", _CapturingStreamer):
+            backend.submit(plain_job)
+        self.assertIs(captured["kwargs"].get("opencc"), conv)
+
+        # Structured response_format bypasses opencc so schema keys stay intact.
+        captured.clear()
+        json_job = make_job()
+        json_job.chat_format = QWEN
+        json_job.response_format = {"type": "json_schema"}
+        with mock.patch.object(backend_api, "CallbackStreamer", _CapturingStreamer):
+            backend.submit(json_job)
+        self.assertNotIn("opencc", captured["kwargs"])
 
 
 @unittest.skipUnless(libopencc_available(), "libopencc shared library not installed")

@@ -457,7 +457,8 @@ def parse_opencc_config(value):
     if (
         not isinstance(value, str)
         or not value
-        or any(not c.isprintable() or c.isspace() for c in value)
+        or value != value.strip()
+        or any(not c.isprintable() or c in "\r\n\t\v\f" for c in value)
     ):
         raise argparse.ArgumentTypeError(
             "must be 'none', an OpenCC config name (such as s2tw), or a .json path"

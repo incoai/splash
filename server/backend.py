@@ -1269,9 +1269,13 @@ class NativeBackend:
         def emit(text):
             job.events.put(("text", text))
 
+        structured_response = job.response_validator is not None or (
+            isinstance(job.response_format, dict)
+            and job.response_format.get("type") in ("json_object", "json_schema")
+        )
         streamer_kwargs = (
             {"opencc": self.opencc, "call_tags": _call_tags_for(job.chat_format)}
-            if self.opencc is not None
+            if self.opencc is not None and not structured_response
             else {}
         )
         streamer = CallbackStreamer(

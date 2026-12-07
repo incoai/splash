@@ -218,7 +218,7 @@ class OpenCCConverter:
             ptr = self._lib.opencc_convert_utf8(self._handle, encoded, len(encoded))
             if not ptr:
                 detail = _opencc_error_message(self._lib)
-                raise RuntimeError(f"opencc_convert_utf8 failed: {detail}")
+                raise OpenCCError(f"opencc_convert_utf8 failed: {detail}")
             try:
                 return ctypes.string_at(ptr).decode("utf-8")
             finally:
