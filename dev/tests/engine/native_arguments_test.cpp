@@ -458,6 +458,21 @@ void testSteerArguments() {
               parsed.model.steer[1].tauShift == -0.05f && parsed.model.steer[1].preserveNorm == false,
           "repeatable --steer specs did not parse into Qwen4 descriptor");
 
+  // Changing alpha or tau_shift must change ModelDescriptor::sourceIdentity.
+  auto parseSingleSpec = [&](const std::string &specArg) {
+    const std::vector<std::string> cmd{"splash", "serve-native", qwen4Root.string(), "auto", "auto", "0",
+                                       "--steer", specArg};
+    std::vector<const char *> cmdArgv;
+    cmdArgv.reserve(cmd.size());
+    for (const auto &s : cmd) cmdArgv.push_back(s.c_str());
+    return splash::engine::parseNativeArguments(static_cast<int>(cmdArgv.size()), cmdArgv.data());
+  };
+  const std::string baseId = parseSingleSpec(f2.string() + ":alpha=0.5,tau_shift=-0.05").model.sourceIdentity;
+  require(parseSingleSpec(f2.string() + ":alpha=0.75,tau_shift=-0.05").model.sourceIdentity != baseId,
+          "alpha modifier did not change sourceIdentity");
+  require(parseSingleSpec(f2.string() + ":alpha=0.5,tau_shift=0.05").model.sourceIdentity != baseId,
+          "tau_shift modifier did not change sourceIdentity");
+
   // Composing --loop-adapter (T=3 -> 72 application layers, 40 physical weight layers) + --steer (40 layers).
   const std::filesystem::path loopFixture = dir.path() / "loop-adapter";
   std::filesystem::create_directories(loopFixture);

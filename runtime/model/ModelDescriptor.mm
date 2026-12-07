@@ -1197,7 +1197,8 @@ ModelDescriptor withSteer(ModelDescriptor model, std::vector<SteerSpec> specs) {
       return v ? std::to_string(*v) : std::string("-");
     };
     identity += ":" + optFloat(spec.scale) + ":" + optFloat(spec.attn) + ":" + optFloat(spec.ffn) + ":" +
-                (spec.preserveNorm ? (*spec.preserveNorm ? "1" : "0") : "-");
+                (spec.preserveNorm ? (*spec.preserveNorm ? "1" : "0") : "-") + ":" +
+                optFloat(spec.alpha) + ":" + optFloat(spec.tauShift);
   }
   model.sourceIdentity = weightDigest(identity);
   model.steer = std::move(resolved);
