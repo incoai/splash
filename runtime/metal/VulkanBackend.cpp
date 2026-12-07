@@ -863,6 +863,31 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
           writeStderrLine(prow.str());
         }
     }
+    // The kernel's output is what the engine's invalidSelection check reads:
+    // the retained tokens packed at each lane's first row.
+    if (std::getenv("SPLASH_VULKAN_WATCH_SAMPLE") && dispatch.pipelineName == "decode_accept_tree") {
+      const uint32_t *toks = static_cast<const uint32_t *>(dispatch.buffers[2].buffer.contents());
+      const uint32_t *ret = static_cast<const uint32_t *>(dispatch.buffers[3].buffer.contents());
+      const uint32_t *lr = static_cast<const uint32_t *>(dispatch.buffers[6].buffer.contents());
+      const uint32_t ntok =
+          toks ? std::min<uint64_t>(64, dispatch.buffers[2].buffer.sizeBytes() / 4) : 0;
+      const uint32_t nret =
+          ret ? std::min<uint64_t>(8, dispatch.buffers[3].buffer.sizeBytes() / 4) : 0;
+      const uint32_t nlr =
+          lr ? std::min<uint64_t>(16, dispatch.buffers[6].buffer.sizeBytes() / 4) : 0;
+      std::ostringstream trow;
+      trow << "splash-vulkan: accept-watch tokens";
+      for (uint32_t i = 0; i < ntok; ++i) trow << " " << toks[i];
+      writeStderrLine(trow.str());
+      std::ostringstream rrow;
+      rrow << "splash-vulkan: accept-watch retained";
+      for (uint32_t i = 0; i < nret; ++i) rrow << " " << ret[i];
+      writeStderrLine(rrow.str());
+      std::ostringstream lrow;
+      lrow << "splash-vulkan: accept-watch lane_rows";
+      for (uint32_t i = 0; i < nlr; ++i) lrow << " " << lr[i];
+      writeStderrLine(lrow.str());
+    }
     vkDestroyFence(device, fence, nullptr);
     vkFreeCommandBuffers(device, commandPool, 1, &commandBuffer);
     vkCheck(vkAllocateCommandBuffers(device, &bufferInfo, &commandBuffer), "vkAllocateCommandBuffers failed");
