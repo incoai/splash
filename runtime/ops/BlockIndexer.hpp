@@ -95,7 +95,8 @@ struct IndexerTreeRows final {
 // (`laneRows`), its anchor and its pending keys of every layer before and
 // after the step; and each lane's index table, the index of attention layer
 // a a * indexLayerBytes into every entry's plane
-// (kv::PageStorage::indexLayerBytes).
+// (kv::PageStorage::indexLayerBytes). A fold (BlockIndexer::addFold) names
+// one lane and no index table.
 struct IndexerCommit final {
   metal::MetalBuffer keys;
   metal::MetalBuffer blockKeys;
@@ -166,6 +167,13 @@ struct BlockIndexer final {
   // the blocks the path's rows complete into each layer's index, and the
   // lane's pending keys of each layer after the path.
   static void addCommit(metal::CommandGraph &graph, const IndexerCommit &commit);
+  // A decode capture's fold of `fold`'s one lane: its pending keys of each
+  // layer after its path's first `pathRows` rows, from its pending keys
+  // before the step into fold.pendingOut, bit for bit those addCommit
+  // writes where the lane retained exactly those rows, by the same kernel.
+  // The index is the lane's commit's to write. A path of fewer rows leaves
+  // the fold as it was.
+  static void addFold(metal::CommandGraph &graph, const IndexerCommit &fold, uint32_t pathRows);
 };
 
 } // namespace splash::ops

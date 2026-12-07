@@ -186,6 +186,10 @@ public:
   [[nodiscard]] static uint32_t embeddingRows(const VisionLayout &layout, ImageGrid grid) noexcept {
     return grid.tokens(layout.tower == VisionTower::Hy4);
   }
+  // Creates the pipelines an image of any size encodes with, encoding none,
+  // on an encoder of the fewest patches (MetalBackend::preparePipelines);
+  // none for a tower its kernels do not take.
+  static void preparePipelines(metal::MetalBackend &backend, const VisionWeights &model);
 
   // Its scratch arena as Metal allocates it (MetalBuffer::allocatedBytes).
   [[nodiscard]] virtual uint64_t arenaBytes() const noexcept = 0;

@@ -408,14 +408,19 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # request is scheduled at in its snapshot, which engine-sim's release guard
 # reads. 35,196 adds 21, raised by the owner on 2026-12-03, for the hot block
 # cache's automatic target, which grows into the readers' memory the history
-# staging already sets aside (planParts' growHotTarget). 35,211 adds 15 for
+# staging already sets aside (planParts' growHotTarget). 35,201 adds 5, raised
+# by the owner on 2026-12-05, for serve-native's --loop-adapter, which the
+# model's inspection applies (model::withLoopAdapter). 35,206 adds 5 for a
+# lane free to run, which keeps no retry time (Engine::tick). 35,212 adds 6 for
+# a lane's window-part read that has not started when a failed read poisons
+# its block, which fails with it (Cache::pollTierTransfers). 35,227 adds 15 for
 # Hy4-flash: a start without a draft (--draft-model none), the Engram table
 # that only streams (StreamedPart::streamsOnly), the model's own default KV
 # format, a pass's layers capped by its rows' tile budget
 # (ExecutionLimits::layersPerPass) and the newline token an image span counts
 # after each merged row, less a root's draft/ check, which the model's family
 # makes (model::inspectModelRoot).
-ENGINE_LINE_BUDGET = 35_211
+ENGINE_LINE_BUDGET = 35_227
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

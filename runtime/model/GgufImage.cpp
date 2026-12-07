@@ -90,11 +90,9 @@ bool routerType(uint32_t type) { return floatProjectionType(type) || (quantizedT
 // A projection of fewer rows than a plane tile (smallProjection): a float
 // projection's type, or a quantized one.
 bool smallProjectionType(uint32_t type) { return floatProjectionType(type) || quantizedType(type); }
-// A tensor of F32 rows (floatRows): F32, or BF16 or Q8_0, which widen or
-// decode to it.
-bool floatRowType(uint32_t type) { return floatProjectionType(type) || type == ggml::kQ8_0; }
-// A tensor the float projection runs (floatTensor): a float projection's
-// type, or any of a format, which decodes to F32.
+// A tensor the float projection runs (floatTensor) or of F32 rows
+// (floatRows): a float projection's type, or any of a format, which decodes
+// to F32.
 bool floatTensorType(uint32_t type) { return floatProjectionType(type) || quantizedType(type); }
 
 // Throws unless a [rows, columns] tensor in format is whole plane tiles,
@@ -504,45 +502,25 @@ public:
     copiedRows(*tensor, storedRowBytes(*tensor));
   }
 
-  // An F32, BF16 or Q8_0 tensor [rows, columns] as F32 rows: as stored, or
-  // the F32 values BF16 widens to and Q8_0 decodes to exactly (the
-  // hyper-connections' injection weights and the MoE shared-expert scalar
-  // gate, which the select kernel reads). withDescriptor makes it a float
-  // tensor a projection or the MoE block reads, else it is its rows alone.
+  // A tensor [rows, columns] as F32 rows (the hyper-connections' injection
+  // weights and the MoE shared-expert scalar gate, which the select kernel
+  // reads): F32 as stored, BF16 widened, and another type of a format as
+  // the F32 values the GPU decodes from its rows as stored, as floatTensor's.
+  // A part of a fused tensor (sources) is whole rows as stored, so whole
+  // blocks of any format. withDescriptor makes it a float tensor a
+  // projection or the MoE block reads, else it is its rows alone.
   void floatRows(const Source &source, uint64_t rows, uint64_t columns, bool withDescriptor) {
-    const GgufTensor *tensor = find(source.name, floatRowType);
+    const GgufTensor *tensor = find(source.name, floatTensorType);
     if (!tensor) return;
     if (!holds(*tensor, source, rows) || tensor->columns() != columns)
-      throw GgufError("expected an F32, BF16 or Q8_0 [" + std::to_string(rows) + ", " + std::to_string(columns) +
-                      "] tensor: " + source.name);
-    floatRowsOf(*tensor, source, rows, columns, withDescriptor);
-  }
-
-  // A tensor [rows, columns] as F32 rows, of any type: floatRows' types as
-  // it takes them, or a format's rows decoded to the F32 values they hold
-  // as the model loads (Hy4-flash's hyper-connection mixes, which AngelSlim's
-  // SPARK-4Bit-Fast stores as NVFP4).
-  void decodedRows(const std::string &name, uint64_t rows, uint64_t columns) {
-    const GgufTensor *tensor = find(name, floatTensorType);
-    if (!tensor) return;
-    if (tensor->rows() != rows || tensor->columns() != columns)
-      throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] tensor: " + name);
-    if (floatRowType(tensor->type))
-      floatRowsOf(*tensor, name, rows, columns, false);
-    else
-      image_.copy(tensorRows(*tensor, rows, storedRowBytes(*tensor)), Conversion::DequantizeToFloat32);
-  }
-
-  void floatRowsOf(const GgufTensor &found, const Source &source, uint64_t rows, uint64_t columns,
-                   bool withDescriptor) {
-    const GgufTensor *tensor = &found;
-    const bool widen = tensor->type == ggml::kBF16, dequantize = tensor->type == ggml::kQ8_0;
+      throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] tensor: " +
+                      source.name);
     if (withDescriptor)
       image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, source.name);
-    image_.copy(sliced(tensorRows(*tensor, tensor->rows(), tensor->bytes / tensor->rows()), source, rows),
-                widen        ? Conversion::WidenToFloat32
-                : dequantize ? Conversion::DequantizeToFloat32
-                             : Conversion::None);
+    image_.copy(sliced(tensorRows(*tensor, tensor->rows(), storedRowBytes(*tensor)), source, rows),
+                floatType(tensor->type)       ? Conversion::None
+                : tensor->type == ggml::kBF16 ? Conversion::WidenToFloat32
+                                              : Conversion::DequantizeToFloat32);
   }
 
   // A table's rows [rows, columns] in a GGUF format, after their descriptor
@@ -973,7 +951,7 @@ struct Hy4Gguf final {
   }
 
   static void mix(Builder &b, const std::string &stem, uint64_t width, uint64_t mixes, uint64_t scales) {
-    b.decodedRows(stem + "_fn.weight", mixes, width);
+    b.floatRows(stem + "_fn.weight", mixes, width, false);
     b.floatNorm(stem + "_scale.weight", scales);
     b.floatNorm(stem + "_base.weight", mixes);
   }
@@ -1268,9 +1246,9 @@ uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_
   switch (conversion) {
   case Conversion::RoundToBfloat16:
   case Conversion::NarrowToBfloat16: return sourceBytes / 2;
-  case Conversion::WidenToFloat32: case Conversion::CenteredNorm: return sourceBytes * 2;
-  case Conversion::TransposeToFloat32: return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
-  case Conversion::Decay: return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
+  case Conversion::WidenToFloat32: return sourceBytes * 2;
+  case Conversion::CenteredNorm: case Conversion::TransposeToFloat32: case Conversion::Decay:
+    return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
   case Conversion::DequantizeToBfloat16:
   case Conversion::DequantizeToFloat32: {
     const uint64_t columns = decodedColumns(source);
