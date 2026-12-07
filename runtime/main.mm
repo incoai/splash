@@ -2191,8 +2191,16 @@ int checkVulkanMoeM8(int argc, char **argv) {
                      plane0 = filled(RoutedPlane0, metal::BufferReach::Addressed),
                      meta = filled(RoutedMeta, metal::BufferReach::Addressed);
   // Neither format has a plane1: its entry names the meta region.
+  // SPLASH_MOE_M8_BALLAST_GB: that many 1 GiB Addressed buffers named as
+  // further chunks, which no slot reaches: the serve's GPU VM holds ~28 GB
+  // of expert planes the warmup's wedges may need.
   const auto chunks = std::make_shared<std::vector<metal::MetalBuffer>>(
       std::vector<metal::MetalBuffer>{plane0, meta, meta, plane0, meta, meta, plane0, meta, meta});
+  const char *ballastEnv = std::getenv("SPLASH_MOE_M8_BALLAST_GB");
+  for (uint32_t g = ballastEnv ? std::stoul(ballastEnv) : 0; g; --g) {
+    const metal::MetalBuffer ballast = filled(uint64_t{1} << 30, metal::BufferReach::Addressed);
+    for (uint32_t i = 0; i < MOE_EXPERT_CHUNK_ADDRESSES; ++i) chunks->push_back(ballast);
+  }
   metal::ComputeDispatch gateUp;
   gateUp.pipelineName = "moe_expert_gguf_m8_gate_up";
   gateUp.buffers = {{.index = 0, .buffer = inputB}, {.index = 1, .buffer = tilesB}, {.index = 2, .buffer = countB},
@@ -2205,9 +2213,14 @@ int checkVulkanMoeM8(int argc, char **argv) {
   gateUp.constants = {RoutedFormat, SharedFormat, RoutedFormat, SharedFormat};
   gateUp.threadgroups = metal::DispatchSize{N / GGUF_STAGED_COLUMNS, Cap, 1};
   gateUp.threadsPerThreadgroup = metal::DispatchSize{GGUF_STAGED_THREADS, 1, 1};
+  // SPLASH_MOE_M8_GAP_MS: the GPU idles that long between dispatches (the
+  // warmup's wedges followed the host's gap after a 0.15 ms gather).
+  const char *gapEnv = std::getenv("SPLASH_MOE_M8_GAP_MS");
+  const uint32_t gapMs = gapEnv ? std::stoul(gapEnv) : 0;
   const auto started = AwakeClock::now();
   double longest = 0;
   for (uint32_t i = 1; i <= count; ++i) {
+    if (gapMs) std::this_thread::sleep_for(std::chrono::milliseconds(gapMs));
     const metal::CommandTiming timing =
         backend.submitCommandAsync(std::span<const metal::ComputeDispatch>(&gateUp, 1)).wait();
     longest = std::max(longest, timing.wallSeconds * 1000.0);
