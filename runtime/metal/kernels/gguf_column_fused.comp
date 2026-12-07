@@ -94,7 +94,7 @@ void main() {
     acc += p.cols[1] / 32u;
     segSel = 1;
     if (tile >= acc) {
-      local -= acc - p.cols[1] / 32u;
+      local -= p.cols[1] / 32u;
       segSel = 2;
     }
   }
