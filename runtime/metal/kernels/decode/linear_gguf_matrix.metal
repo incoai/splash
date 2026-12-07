@@ -28,11 +28,12 @@ struct Planes {
 // A threadgroup's memory: the codebook formats' pair table, each simdgroup's sums of one fragment, and the split's
 // arrival. (Folding them in two rounds through half of it, the upper simdgroups' sums added into the lower ones'
 // first, took 6% more time over Inkling-2-Mini's k, o and k|v at 3 to 16 rows on a 12-core M6.)
-struct Shared {
+union Shared {
   half2 table[kQuantPairTableEntries];
   float parts[GGUF_COLUMN_SPLITS][kMatrixFragmentRows][GGUF_COLUMN_COLUMNS];
   uint arrival;
 };
+static_assert(sizeof(Shared) == 16384, "the matrix tile must fit in 16 KiB");
 
 // The outputs a thread folds of a fi: elements t and t + 256 of its 16 x 32.
 constant constexpr uint kOutputs = kMatrixFragmentRows * GGUF_COLUMN_COLUMNS / GGUF_COLUMN_THREADS;
@@ -63,6 +64,7 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
           // The fragment's live rows, which alone meet: a plan's rows past them are padding.
           const uint first = uint(fi) * kMatrixFragmentRows,
                      rows = live > first ? min(live - first, uint(kMatrixFragmentRows)) : 0;
+          // Reuse the table on the first fragment and the previous fragment's parts thereafter.
           threadgroup_barrier(mem_flags::mem_threadgroup);
           elements([&](uint row, uint column, float v) __attribute__((always_inline)) {
             if (row < rows) shared.parts[sg][row][column] = v;
@@ -82,6 +84,8 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
         });
   });
   if (p.splits == 1) return;
+  // Finish reading the last fragment before thread zero reuses its storage for arrival.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   // One counter per 32 destination columns of each row group.
   device atomic_uint *counter =
       counters + rows_group * (p.out_stride / GGUF_COLUMN_COLUMNS) + destination0 / GGUF_COLUMN_COLUMNS;
