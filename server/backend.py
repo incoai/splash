@@ -21,6 +21,7 @@ from .diagnostics import print_status
 from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
 from .latency import RequestLatency
 from .metrics import metrics_dict
+from .opencc_filter import OpenCCStreamFilter
 from .output import StopSearch, mark_spelled_tags
 from .tool_schema import ToolPolicy
 
@@ -241,6 +242,16 @@ class Job:
         )
 
 
+def _call_tags_for(chat_format):
+    """Return ``(call_open, call_close)`` framing tool-call payloads."""
+    if chat_format is None:
+        return ("<tool_call>", "</tool_call>")
+    syntax = chat_format.call_syntax
+    if chat_format.text_frames and syntax.arguments == "json":
+        return (syntax.name_close, syntax.call_close)
+    return (syntax.call_tag, syntax.call_close)
+
+
 class CallbackStreamer:
     def __init__(
         self,
@@ -249,11 +260,18 @@ class CallbackStreamer:
         stop_sequences=(),
         on_stop=None,
         tags=(),
+        opencc=None,
+        call_tags=None,
     ):
         self.tokenizer = tokenizer
         self.callback = callback
         self.stops = StopSearch(stop_sequences) if stop_sequences else None
         self.on_stop = on_stop
+        self.opencc = (
+            None
+            if opencc is None
+            else OpenCCStreamFilter(opencc, *(call_tags or _call_tags_for(None)))
+        )
         self.backend = tokenizer.backend_tokenizer
         # The tags the text holds as tags, by ID: each of the chat format's
         # tags (ChatFormat.tags) that the tokenizer holds as one token, its
@@ -294,10 +312,7 @@ class CallbackStreamer:
     def pending_text(self):
         return "".join(text for text, _ in self.pending)
 
-    def _send(self, text, tag=False):
-        if not text:
-            return
-        self.emitted.append(text)
+    def _forward(self, text, tag=False):
         if tag or not self.spelled:
             # A tag's token ends any spelling of one before it.
             text, self.unmarked = self.unmarked + text, ""
@@ -306,8 +321,30 @@ class CallbackStreamer:
         if text:
             self.callback(text)
 
+    def _send(self, text, tag=False):
+        if not text:
+            return
+        self.emitted.append(text)
+        if self.opencc is None:
+            self._forward(text, tag=tag)
+            return
+        if tag:
+            flushed = self.opencc.flush()
+            if flushed:
+                self._forward(flushed, tag=False)
+            self.opencc.notify_tag(text)
+            self._forward(text, tag=True)
+            return
+        converted = self.opencc.feed(text)
+        if converted:
+            self._forward(converted, tag=False)
+
     def _flush(self):
-        """Send the end of the output held for a tag it might have begun."""
+        """Send the end of the output held for OpenCC or a tag it might have begun."""
+        if self.opencc is not None:
+            flushed = self.opencc.flush()
+            if flushed:
+                self._forward(flushed, tag=False)
         text, self.unmarked = self.unmarked, ""
         if text:
             self.callback(text)
@@ -556,7 +593,9 @@ class NativeBackend:
         wire.FinishReason.CANCELLED: "cancelled",
     }
 
-    def __init__(self, runtime, tokenizer, request_logger, thinking_end=None):
+    def __init__(
+        self, runtime, tokenizer, request_logger, thinking_end=None, opencc=None
+    ):
         self.runtime = runtime
         self.tokenizer = tokenizer
         self.request_logger = request_logger
@@ -564,6 +603,7 @@ class NativeBackend:
         # (thinking_end_tokens); None for the close of thinking alone, in
         # each job's chat format.
         self.thinking_end = thinking_end
+        self.opencc = opencc
         self.active = {}
         # Admitted requests whose engine failed before their first token,
         # waiting under self.lock for the relaunch that resubmits them, by
@@ -1235,6 +1275,8 @@ class NativeBackend:
             job.stop_sequences,
             stop_matched,
             () if job.chat_format is None else job.chat_format.tags,
+            opencc=self.opencc,
+            call_tags=_call_tags_for(job.chat_format),
         )
         state = _JobState(job, streamer)
         request = self._generation_request(job)
