@@ -75,6 +75,7 @@ UNUSABLE = {
         "--sparse-kv-memory",
         "--disable-ane",
         "--recalibrate-ane",
+        "--loop-adapter",
     },
 }
 # The KV format each family's models take without --kv-format: INT8, and
