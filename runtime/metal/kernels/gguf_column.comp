@@ -17,9 +17,16 @@ layout(set = 0, binding = 4, std430) writeonly buffer OutBuf { float v[]; } outp
 #else
 layout(set = 0, binding = 4, std430) writeonly buffer OutBuf { uint16_t v[]; } outputBuf;
 #endif
+#ifdef EP_R
+layout(set = 0, binding = 5, std430) readonly buffer Residual { uint16_t v[]; } residual;
+layout(set = 0, binding = 6, std430) coherent buffer Partials { float v[]; } partials;
+layout(set = 0, binding = 7, std430) coherent buffer Counters { uint v[]; } counters;
+layout(set = 0, binding = 8, std140) uniform Params {
+#else
 layout(set = 0, binding = 5, std430) coherent buffer Partials { float v[]; } partials;
 layout(set = 0, binding = 6, std430) coherent buffer Counters { uint v[]; } counters;
 layout(set = 0, binding = 7, std140) uniform Params {
+#endif
   uint rows;
   uint input_size;
   uint out_stride;
@@ -133,6 +140,8 @@ void main() {
     const uint64_t at = uint64_t(r) * p.out_stride + destination;
 #ifdef OUT_F32
     outputBuf.v[uint(at)] = sums[r];
+#elif defined(EP_R)
+    outputBuf.v[uint(at)] = bf16Of(sums[r] + bf16val(residual.v[uint(at)]));
 #else
     outputBuf.v[uint(at)] = bf16Of(sums[r]);
 #endif
