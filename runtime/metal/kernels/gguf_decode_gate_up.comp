@@ -5,7 +5,7 @@
 // row: out = bf16(bf16(up) * silu(bf16(gate))). Splits>1 publish fp32
 // partials [split][R][2*stride] — gate at column, up at column+stride —
 // and the last-arriving split adds each in split order.
-// -D: R (8,16,32), KFMT (0=q4k, 4=q6k).
+// -D: R (8,16,32), KFMT (0=q4k, 4=q6k) or BITS+MG (affine).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
@@ -82,10 +82,18 @@ uint16_t bf16Of(float f) {
 }
 float silu(float x) { return x / (1.0f + exp2(-1.44269504089f * x)); }
 float gweight(uint column, uint k, uint K) {
+#ifdef KFMT
   return KFMT == 0u ? q4k_weight(column, k, K) : q6k_weight(column, k, K);
+#else
+  return affine_weight(column, k, K, BITS, MG);
+#endif
 }
 float uweight(uint column, uint k, uint K) {
+#ifdef KFMT
   return KFMT == 0u ? u_q4k_weight(column, k, K) : u_q6k_weight(column, k, K);
+#else
+  return u_affine_weight(column, k, K, BITS, MG);
+#endif
 }
 
 uint param(uint i) { return params.p[i >> 2u][i & 3u]; }

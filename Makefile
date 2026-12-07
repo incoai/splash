@@ -643,6 +643,39 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_decode_q4k_m8_gate_up gguf_decode_q4k_m16_gate_up \
 	gguf_decode_q4k_m32_gate_up gguf_decode_q6k_m8_gate_up \
 	gguf_decode_q6k_m16_gate_up gguf_decode_q6k_m32_gate_up \
+	gguf_decode_af4g64_m8_gate_up gguf_decode_af4g64_m16_gate_up \
+	gguf_decode_af4g64_m32_gate_up gguf_decode_af8g64_m8_gate_up \
+	gguf_decode_af8g64_m16_gate_up gguf_decode_af8g64_m32_gate_up \
+	gguf_decode_af4g64_m8_a gguf_decode_af4g64_m16_a \
+	gguf_decode_af4g64_m32_a gguf_decode_af8g64_m8_a \
+	gguf_decode_af8g64_m16_a gguf_decode_af8g64_m32_a \
+	gguf_decode_af4g64_m8_a_f32 gguf_decode_af4g64_m16_a_f32 \
+	gguf_decode_af4g64_m32_a_f32 gguf_decode_af4g64_m48_a_f32 \
+	gguf_decode_af4g64_m64_a_f32 gguf_decode_af8g64_m8_a_f32 \
+	gguf_decode_af8g64_m16_a_f32 gguf_decode_af8g64_m32_a_f32 \
+	gguf_decode_af8g64_m48_a_f32 gguf_decode_af8g64_m64_a_f32 \
+	gguf_decode_af4g64_m8_r gguf_decode_af4g64_m16_r \
+	gguf_decode_af4g64_m32_r gguf_decode_af8g64_m8_r \
+	gguf_decode_af8g64_m16_r gguf_decode_af8g64_m32_r \
+	gguf_decode_af4g64_m8_g gguf_decode_af4g64_m16_g \
+	gguf_decode_af4g64_m32_g gguf_decode_af8g64_m8_g \
+	gguf_decode_af8g64_m16_g gguf_decode_af8g64_m32_g \
+	gguf_decode_sg_af8g64_l1_a_f32 gguf_decode_sg_af8g64_l2_a_f32 \
+	gguf_decode_sg_af8g64_l3_a_f32 gguf_decode_sg_af8g64_l4_a_f32 \
+	gguf_decode_sg_af8g64_l1_r gguf_decode_sg_af8g64_l2_r \
+	gguf_decode_sg_af8g64_l3_r gguf_decode_sg_af8g64_l4_r \
+	gguf_decode_sg_af8g64_l1_g gguf_decode_sg_af8g64_l2_g \
+	gguf_decode_sg_af8g64_l3_g gguf_decode_sg_af8g64_l4_g \
+	gguf_decode_sg_af4g64_l1_a_f32 gguf_decode_sg_af4g64_l2_a_f32 \
+	gguf_decode_sg_af4g64_l3_a_f32 gguf_decode_sg_af4g64_l4_a_f32 \
+	gguf_decode_sg_af4g64_l1_r gguf_decode_sg_af4g64_l2_r \
+	gguf_decode_sg_af4g64_l3_r gguf_decode_sg_af4g64_l4_r \
+	gguf_decode_sg_af6g64_l1_a gguf_decode_sg_af6g64_l2_a \
+	gguf_decode_sg_af6g64_l3_a gguf_decode_sg_af6g64_l4_a \
+	gguf_decode_sg_af6g64_l1_r gguf_decode_sg_af6g64_l2_r \
+	gguf_decode_sg_af6g64_l3_r gguf_decode_sg_af6g64_l4_r \
+	gguf_decode_sg_af6g64_l1_g gguf_decode_sg_af6g64_l2_g \
+	gguf_decode_sg_af6g64_l3_g gguf_decode_sg_af6g64_l4_g \
 	gguf_prefill_q4k_a gguf_prefill_q6k_a \
 	gguf_prefill_q4k_r gguf_prefill_q6k_r \
 	gguf_prefill_q4k_g gguf_prefill_q6k_g \
@@ -1130,3 +1163,135 @@ moe_group_routes_verified_SRC := moe_group_routes
 moe_group_routes_verified_DEFS := -DVERIFIED
 attention_reduce_table16_SRC := attention_reduce
 attention_reduce_table16_DEFS := -DTABLE
+gguf_decode_af4g64_m8_gate_up_SRC := gguf_decode_gate_up
+gguf_decode_af4g64_m8_gate_up_DEFS := -DR=8 -DBITS=4 -DMG=2
+gguf_decode_af4g64_m16_gate_up_SRC := gguf_decode_gate_up
+gguf_decode_af4g64_m16_gate_up_DEFS := -DR=16 -DBITS=4 -DMG=2
+gguf_decode_af4g64_m32_gate_up_SRC := gguf_decode_gate_up
+gguf_decode_af4g64_m32_gate_up_DEFS := -DR=32 -DBITS=4 -DMG=2
+gguf_decode_af8g64_m8_gate_up_SRC := gguf_decode_gate_up
+gguf_decode_af8g64_m8_gate_up_DEFS := -DR=8 -DBITS=8 -DMG=2
+gguf_decode_af8g64_m16_gate_up_SRC := gguf_decode_gate_up
+gguf_decode_af8g64_m16_gate_up_DEFS := -DR=16 -DBITS=8 -DMG=2
+gguf_decode_af8g64_m32_gate_up_SRC := gguf_decode_gate_up
+gguf_decode_af8g64_m32_gate_up_DEFS := -DR=32 -DBITS=8 -DMG=2
+gguf_decode_af4g64_m8_a_SRC := gguf_decode_staged
+gguf_decode_af4g64_m8_a_DEFS := -DR=8 -DBITS=4 -DMG=2
+gguf_decode_af4g64_m8_a_f32_SRC := gguf_decode_staged
+gguf_decode_af4g64_m8_a_f32_DEFS := -DR=8 -DBITS=4 -DMG=2 -DOUT_F32
+gguf_decode_af4g64_m8_r_SRC := gguf_decode_staged
+gguf_decode_af4g64_m8_r_DEFS := -DR=8 -DBITS=4 -DMG=2 -DEP_R
+gguf_decode_af4g64_m8_g_SRC := gguf_decode_staged
+gguf_decode_af4g64_m8_g_DEFS := -DR=8 -DBITS=4 -DMG=2 -DEP_G
+gguf_decode_af4g64_m16_a_SRC := gguf_decode_staged
+gguf_decode_af4g64_m16_a_DEFS := -DR=16 -DBITS=4 -DMG=2
+gguf_decode_af4g64_m16_a_f32_SRC := gguf_decode_staged
+gguf_decode_af4g64_m16_a_f32_DEFS := -DR=16 -DBITS=4 -DMG=2 -DOUT_F32
+gguf_decode_af4g64_m16_r_SRC := gguf_decode_staged
+gguf_decode_af4g64_m16_r_DEFS := -DR=16 -DBITS=4 -DMG=2 -DEP_R
+gguf_decode_af4g64_m16_g_SRC := gguf_decode_staged
+gguf_decode_af4g64_m16_g_DEFS := -DR=16 -DBITS=4 -DMG=2 -DEP_G
+gguf_decode_af4g64_m32_a_SRC := gguf_decode_staged
+gguf_decode_af4g64_m32_a_DEFS := -DR=32 -DBITS=4 -DMG=2
+gguf_decode_af4g64_m32_a_f32_SRC := gguf_decode_staged
+gguf_decode_af4g64_m32_a_f32_DEFS := -DR=32 -DBITS=4 -DMG=2 -DOUT_F32
+gguf_decode_af4g64_m32_r_SRC := gguf_decode_staged
+gguf_decode_af4g64_m32_r_DEFS := -DR=32 -DBITS=4 -DMG=2 -DEP_R
+gguf_decode_af4g64_m32_g_SRC := gguf_decode_staged
+gguf_decode_af4g64_m32_g_DEFS := -DR=32 -DBITS=4 -DMG=2 -DEP_G
+gguf_decode_af4g64_m48_a_f32_SRC := gguf_decode_staged
+gguf_decode_af4g64_m48_a_f32_DEFS := -DR=48 -DBITS=4 -DMG=2 -DOUT_F32
+gguf_decode_af4g64_m64_a_f32_SRC := gguf_decode_staged
+gguf_decode_af4g64_m64_a_f32_DEFS := -DR=64 -DBITS=4 -DMG=2 -DOUT_F32
+gguf_decode_af8g64_m8_a_SRC := gguf_decode_staged
+gguf_decode_af8g64_m8_a_DEFS := -DR=8 -DBITS=8 -DMG=2
+gguf_decode_af8g64_m8_a_f32_SRC := gguf_decode_staged
+gguf_decode_af8g64_m8_a_f32_DEFS := -DR=8 -DBITS=8 -DMG=2 -DOUT_F32
+gguf_decode_af8g64_m8_r_SRC := gguf_decode_staged
+gguf_decode_af8g64_m8_r_DEFS := -DR=8 -DBITS=8 -DMG=2 -DEP_R
+gguf_decode_af8g64_m8_g_SRC := gguf_decode_staged
+gguf_decode_af8g64_m8_g_DEFS := -DR=8 -DBITS=8 -DMG=2 -DEP_G
+gguf_decode_af8g64_m16_a_SRC := gguf_decode_staged
+gguf_decode_af8g64_m16_a_DEFS := -DR=16 -DBITS=8 -DMG=2
+gguf_decode_af8g64_m16_a_f32_SRC := gguf_decode_staged
+gguf_decode_af8g64_m16_a_f32_DEFS := -DR=16 -DBITS=8 -DMG=2 -DOUT_F32
+gguf_decode_af8g64_m16_r_SRC := gguf_decode_staged
+gguf_decode_af8g64_m16_r_DEFS := -DR=16 -DBITS=8 -DMG=2 -DEP_R
+gguf_decode_af8g64_m16_g_SRC := gguf_decode_staged
+gguf_decode_af8g64_m16_g_DEFS := -DR=16 -DBITS=8 -DMG=2 -DEP_G
+gguf_decode_af8g64_m32_a_SRC := gguf_decode_staged
+gguf_decode_af8g64_m32_a_DEFS := -DR=32 -DBITS=8 -DMG=2
+gguf_decode_af8g64_m32_a_f32_SRC := gguf_decode_staged
+gguf_decode_af8g64_m32_a_f32_DEFS := -DR=32 -DBITS=8 -DMG=2 -DOUT_F32
+gguf_decode_af8g64_m32_r_SRC := gguf_decode_staged
+gguf_decode_af8g64_m32_r_DEFS := -DR=32 -DBITS=8 -DMG=2 -DEP_R
+gguf_decode_af8g64_m32_g_SRC := gguf_decode_staged
+gguf_decode_af8g64_m32_g_DEFS := -DR=32 -DBITS=8 -DMG=2 -DEP_G
+gguf_decode_af8g64_m48_a_f32_SRC := gguf_decode_staged
+gguf_decode_af8g64_m48_a_f32_DEFS := -DR=48 -DBITS=8 -DMG=2 -DOUT_F32
+gguf_decode_af8g64_m64_a_f32_SRC := gguf_decode_staged
+gguf_decode_af8g64_m64_a_f32_DEFS := -DR=64 -DBITS=8 -DMG=2 -DOUT_F32
+gguf_decode_sg_af8g64_l1_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l1_a_f32_DEFS := -DBITS=8 -DMG=2 -DL=1 -DOUT_F32
+gguf_decode_sg_af8g64_l1_r_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l1_r_DEFS := -DBITS=8 -DMG=2 -DL=1 -DRESID
+gguf_decode_sg_af8g64_l1_g_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l1_g_DEFS := -DBITS=8 -DMG=2 -DL=1 -DGATE
+gguf_decode_sg_af8g64_l2_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l2_a_f32_DEFS := -DBITS=8 -DMG=2 -DL=2 -DOUT_F32
+gguf_decode_sg_af8g64_l2_r_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l2_r_DEFS := -DBITS=8 -DMG=2 -DL=2 -DRESID
+gguf_decode_sg_af8g64_l2_g_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l2_g_DEFS := -DBITS=8 -DMG=2 -DL=2 -DGATE
+gguf_decode_sg_af8g64_l3_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l3_a_f32_DEFS := -DBITS=8 -DMG=2 -DL=3 -DOUT_F32
+gguf_decode_sg_af8g64_l3_r_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l3_r_DEFS := -DBITS=8 -DMG=2 -DL=3 -DRESID
+gguf_decode_sg_af8g64_l3_g_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l3_g_DEFS := -DBITS=8 -DMG=2 -DL=3 -DGATE
+gguf_decode_sg_af8g64_l4_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l4_a_f32_DEFS := -DBITS=8 -DMG=2 -DL=4 -DOUT_F32
+gguf_decode_sg_af8g64_l4_r_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l4_r_DEFS := -DBITS=8 -DMG=2 -DL=4 -DRESID
+gguf_decode_sg_af8g64_l4_g_SRC := gguf_decode_sg
+gguf_decode_sg_af8g64_l4_g_DEFS := -DBITS=8 -DMG=2 -DL=4 -DGATE
+gguf_decode_sg_af4g64_l1_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l1_a_f32_DEFS := -DBITS=4 -DMG=2 -DL=1 -DOUT_F32
+gguf_decode_sg_af4g64_l1_r_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l1_r_DEFS := -DBITS=4 -DMG=2 -DL=1 -DRESID
+gguf_decode_sg_af4g64_l2_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l2_a_f32_DEFS := -DBITS=4 -DMG=2 -DL=2 -DOUT_F32
+gguf_decode_sg_af4g64_l2_r_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l2_r_DEFS := -DBITS=4 -DMG=2 -DL=2 -DRESID
+gguf_decode_sg_af4g64_l3_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l3_a_f32_DEFS := -DBITS=4 -DMG=2 -DL=3 -DOUT_F32
+gguf_decode_sg_af4g64_l3_r_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l3_r_DEFS := -DBITS=4 -DMG=2 -DL=3 -DRESID
+gguf_decode_sg_af4g64_l4_a_f32_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l4_a_f32_DEFS := -DBITS=4 -DMG=2 -DL=4 -DOUT_F32
+gguf_decode_sg_af4g64_l4_r_SRC := gguf_decode_sg
+gguf_decode_sg_af4g64_l4_r_DEFS := -DBITS=4 -DMG=2 -DL=4 -DRESID
+gguf_decode_sg_af6g64_l1_a_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l1_a_DEFS := -DBITS=6 -DMG=2 -DL=1
+gguf_decode_sg_af6g64_l1_r_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l1_r_DEFS := -DBITS=6 -DMG=2 -DL=1 -DRESID
+gguf_decode_sg_af6g64_l1_g_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l1_g_DEFS := -DBITS=6 -DMG=2 -DL=1 -DGATE
+gguf_decode_sg_af6g64_l2_a_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l2_a_DEFS := -DBITS=6 -DMG=2 -DL=2
+gguf_decode_sg_af6g64_l2_r_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l2_r_DEFS := -DBITS=6 -DMG=2 -DL=2 -DRESID
+gguf_decode_sg_af6g64_l2_g_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l2_g_DEFS := -DBITS=6 -DMG=2 -DL=2 -DGATE
+gguf_decode_sg_af6g64_l3_a_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l3_a_DEFS := -DBITS=6 -DMG=2 -DL=3
+gguf_decode_sg_af6g64_l3_r_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l3_r_DEFS := -DBITS=6 -DMG=2 -DL=3 -DRESID
+gguf_decode_sg_af6g64_l3_g_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l3_g_DEFS := -DBITS=6 -DMG=2 -DL=3 -DGATE
+gguf_decode_sg_af6g64_l4_a_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l4_a_DEFS := -DBITS=6 -DMG=2 -DL=4
+gguf_decode_sg_af6g64_l4_r_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l4_r_DEFS := -DBITS=6 -DMG=2 -DL=4 -DRESID
+gguf_decode_sg_af6g64_l4_g_SRC := gguf_decode_sg
+gguf_decode_sg_af6g64_l4_g_DEFS := -DBITS=6 -DMG=2 -DL=4 -DGATE
