@@ -2225,6 +2225,14 @@ private:
   KvCache kv_;
   StateCache states_;
   std::unordered_map<uint64_t, Request> requests_;
+  // followMoves' moved-page destinations, stamped by generation so each
+  // page probe is an array read instead of a binary search over the moves:
+  // moveDest_[page] is where it went in moveGeneration_, whose stamps are
+  // rebuilt per followMoves call (zeroed wholesale before the counter
+  // wraps). Sized to the pool's page count on first use.
+  std::vector<uint32_t> moveDest_;
+  std::vector<uint32_t> moveStamp_;
+  uint32_t moveGeneration_ = 0;
   // The chains requests waiting to start restore (setWantedChains).
   RestoredChains wanted_;
   // Window parts being read into lanes' unit pages (UnitRead).

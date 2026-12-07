@@ -307,15 +307,23 @@ size_t Cache::extendMatch(std::vector<uint64_t> &blocks, std::span<const uint32_
   const size_t maximumBlocks = (prompt.size() - 1) / KvCache::pageTokens;
   blocks.reserve(maximumBlocks);
   size_t hashed = 0;
+  // The parent's chained hash threads the match (the four-argument find),
+  // saving a parent find per block. A resumed match (blocks already
+  // matched, e.g. a refreshed probe) has no hash for its first step, which
+  // uses the finding overload once and threads from there.
+  std::optional<uint64_t> parentHash = blocks.empty() ? std::optional<uint64_t>{0} : std::nullopt;
   for (size_t index = blocks.size(); index < maximumBlocks; ++index) {
     const size_t begin = index * KvCache::pageTokens;
     const uint64_t parent = blocks.empty() ? 0 : blocks.back();
     identity.images = spansFrom(identity.images, begin);
     ++hashed;
-    auto match = kv_.find(parent, prompt.subspan(begin, KvCache::pageTokens),
-                          blockIdentity(begin, KvCache::pageTokens, identity.images, identity.salt));
+    const BlockIdentity identityOfBlock = blockIdentity(begin, KvCache::pageTokens, identity.images, identity.salt);
+    auto match = parentHash ? kv_.find(parent, prompt.subspan(begin, KvCache::pageTokens), identityOfBlock,
+                                       *parentHash)
+                            : kv_.find(parent, prompt.subspan(begin, KvCache::pageTokens), identityOfBlock);
     if (!match)
       break;
+    parentHash = match->indexHash;
     blocks.push_back(match->id);
   }
   return hashed;
@@ -376,28 +384,46 @@ CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
     blocks = fallback;
   }
   if (!blocks.empty()) {
+    // One reverse pass reads lookupFacts per block and collects what the
+    // separate scans used to: the deepest resident block, whether any
+    // block renders a reply, and the first lost state from the tip (had a
+    // state, entry gone). The pass stops once all three are settled: each
+    // is monotone in a reverse walk (first resident, first lost, reply OR).
+    uint64_t deepestResident = 0, lostAt = 0;
+    bool renders = false;
+    for (auto block = blocks.rbegin(); block != blocks.rend(); ++block) {
+      const KvCache::LookupFacts facts = kv_.lookupFacts(*block);
+      if (!deepestResident && facts.page != KvCache::noPage)
+        deepestResident = *block;
+      renders = renders || facts.heldReply;
+      if (!lostAt && facts.hadState && !states_.contains(*block))
+        lostAt = *block;
+      if (deepestResident && renders && lostAt)
+        break;
+    }
     kv_.touch(blocks.back());
     // A chain with a disk suffix keeps its resident boundary as warm as its
     // tip: a restore adopts the disk blocks below it.
-    const auto resident =
-        std::find_if(blocks.rbegin(), blocks.rend(), [&](uint64_t block) {
-          return kv_.page(block) != KvCache::noPage;
-        });
-    if (resident != blocks.rbegin() && resident != blocks.rend())
-      kv_.touch(*resident);
+    if (deepestResident && deepestResident != blocks.back())
+      kv_.touch(deepestResident);
     result.kvBoundary = static_cast<uint32_t>(blocks.size() * KvCache::pageTokens);
     result.state = states_.acquireDeepest(blocks);
     if (result.kvBoundary > result.resumeBoundary() && kv_.stateBelow(blocks.back()))
       result.junctionBoundary = result.kvBoundary;
-  }
-  result.rendersReply = std::ranges::any_of(blocks, [&](uint64_t block) { return kv_.heldReply(block); });
-  const uint64_t stateBlock = result.state ? result.state->kvBlock() : 0;
-  for (auto block = blocks.rbegin(); block != blocks.rend(); ++block) {
-    if (*block == stateBlock) break;
-    if (kv_.hadState(*block) && !states_.contains(*block)) {
-      result.lostState = true;
-      break;
-    }
+    result.rendersReply = renders;
+    // The lost state counts only above the acquired one, as the scan that
+    // stopped at it did: a pointer walk to whichever comes first from the
+    // tip (the acquired block is never lostAt: it has an entry).
+    const uint64_t stateBlock = result.state ? result.state->kvBlock() : 0;
+    if (lostAt)
+      for (auto block = blocks.rbegin(); block != blocks.rend(); ++block) {
+        if (*block == stateBlock)
+          break;
+        if (*block == lostAt) {
+          result.lostState = true;
+          break;
+        }
+      }
   }
   return result;
 }
@@ -573,14 +599,15 @@ std::optional<KvCache::TailUnits> Cache::tailUnits(uint64_t kvBlock, std::option
   // with it: a base page and its unit are written and taken together.
   // Disk-only, a block holds no unit.
   for (uint64_t block = kvBlock, index = 0; block && index < window_->windowPages;
-       ++index, block = kv_.key(block).parent) {
-    if (kv_.page(block) == KvCache::noPage || kv_.holdsUnit(block))
+       ++index, block = kv_.parent(block)) {
+    const uint32_t page = kv_.page(block);
+    if (page == KvCache::noPage || kv_.holdsUnit(block))
       continue;
     const uint32_t at = kv_.chainLength(block) - 1;
     if (found == requests_.end())
       return std::nullopt;
     const Request &holder = found->second;
-    if (at >= holder.cachedBlocks.size() || holder.cachedBlocks[at] != block || holder.pages[at] != kv_.page(block) ||
+    if (at >= holder.cachedBlocks.size() || holder.cachedBlocks[at] != block || holder.pages[at] != page ||
         holder.windows.front()[at] == KvCache::noPage)
       return std::nullopt;
     units.emplace_back(block, windowAt(holder, at));
@@ -2676,6 +2703,25 @@ void Cache::demoteChainsAbove(const Walk &walk, size_t firstWrite, const std::fu
 }
 
 void Cache::setWantedChains(std::vector<std::span<const uint64_t>> chains) {
+  // A chain is the unique ancestor path of its last block, so the wanted
+  // set -- its blocks and the countWanted calls below -- is a function of
+  // the lasts multiset alone. When it is unchanged (the usual case on the
+  // ~500 ms control pass), rebuild and recount nothing. states() keeps its
+  // previous order then; its readers are order-insensitive (keptStates
+  // collects then sorts, certainReuse searches, checkInvariants counts).
+  {
+    std::vector<uint64_t> lasts;
+    lasts.reserve(chains.size());
+    for (const std::span<const uint64_t> chain : chains)
+      if (!chain.empty())
+        lasts.push_back(chain.back());
+    std::vector<uint64_t> sorted = lasts;
+    std::ranges::sort(sorted);
+    std::vector<uint64_t> current(wanted_.states().begin(), wanted_.states().end());
+    std::ranges::sort(current);
+    if (sorted == current)
+      return;
+  }
   RestoredChains wanted;
   for (const std::span<const uint64_t> chain : chains)
     wanted.add(chain);
@@ -3041,12 +3087,32 @@ std::vector<uint32_t> Cache::pagesInTransfer() const {
 
 void Cache::followMoves(const KvPageMoves &moves) {
   kv_.followPages(moves);
+  // The moves stamped by generation: each table entry probes the stamp
+  // array in O(1) instead of binary-searching the moves (the absent
+  // sentinel in window tables is out of range and never stamped).
+  if (moveStamp_.size() < pool_.pageCount()) {
+    moveDest_.assign(pool_.pageCount(), 0);
+    moveStamp_.assign(pool_.pageCount(), 0);
+    moveGeneration_ = 0;
+  }
+  if (++moveGeneration_ == 0) {
+    std::ranges::fill(moveStamp_, 0);
+    moveGeneration_ = 1;
+  }
+  for (const kv::PageCopy &move : moves.moved)
+    if (move.from < moveStamp_.size()) {
+      moveStamp_[move.from] = moveGeneration_;
+      moveDest_[move.from] = move.to;
+    }
+  const auto follow = [&](uint32_t page) {
+    return page < moveStamp_.size() && moveStamp_[page] == moveGeneration_ ? moveDest_[page] : page;
+  };
   for (auto &[_, active] : requests_) {
     const size_t pages = active.pages.size();
     size_t first = pages;
     for (size_t index = 0; index < pages; ++index) {
       uint32_t &page = active.pages[index];
-      const uint32_t destination = moves.follow(page);
+      const uint32_t destination = follow(page);
       if (destination == page)
         continue;
       active.indexPages += pool_.form(destination) == kv::PageForm::Index;
@@ -3057,7 +3123,7 @@ void Cache::followMoves(const KvPageMoves &moves) {
     // A window page moves on its own, and its table with it.
     for (std::vector<uint32_t> &table : active.windows)
       for (size_t index = 0; index < table.size(); ++index)
-        if (const uint32_t destination = moves.follow(table[index]); destination != table[index]) {
+        if (const uint32_t destination = follow(table[index]); destination != table[index]) {
           table[index] = destination;
           first = std::min(first, index);
         }

@@ -68,6 +68,10 @@ public:
     // From insert(): the page the block left for the writer's (upgrades),
     // which whoever held it keeps; noPage otherwise.
     uint32_t previousPage = noPage;
+    // The matched block's chained index hash, so a caller walking a chain
+    // (Cache::extendMatch) passes it as the next block's parentHash instead
+    // of finding the parent block again per block.
+    uint64_t indexHash = 0;
   };
 
   // What moves a block's page from or to the tier: a restore, whose bytes
@@ -93,6 +97,11 @@ public:
           uint32_t windowPages = 0, uint32_t unitPages = 0)
       : pool_(pool), recency_(recency), spill_(spill), persistent_(persistent), windowPages_(windowPages),
         unitPages_(unitPages), blockOnPage_(pool.pageCount()) {
+    // Resident blocks are bounded by the pool's pages, so the maps start
+    // sized for them and early publishes pay no rehash; disk-only blocks
+    // may grow past this and rehash as before.
+    blocks_.reserve(pool.pageCount());
+    index_.reserve(pool.pageCount());
     pool_.observeActivity([this](uint32_t page) { pageActivity(page); });
   }
   KvCache(const KvCache &) = delete;
@@ -105,6 +114,17 @@ public:
   [[nodiscard]] std::optional<BlockMatch> find(uint64_t parentBlock,
                                                std::span<const uint32_t> tokens,
                                                BlockIdentity identity) const;
+  // find() with the parent's indexHash supplied (0 when parentBlock is 0):
+  // the caller that just matched the parent threads its BlockMatch hash
+  // through, saving a hash-map find of the parent per probed block. The
+  // hash must be the parent's; a wrong one finds nothing, never a wrong
+  // block (equality still checks parent, identity and tokens).
+  [[nodiscard]] std::optional<BlockMatch> find(uint64_t parentBlock,
+                                               std::span<const uint32_t> tokens,
+                                               BlockIdentity identity,
+                                               uint64_t parentIndexHash) const;
+  // The parent block, for chain walks that need nothing else of the block.
+  [[nodiscard]] uint64_t parent(uint64_t blockId) const { return block(blockId).parent; }
   // Existing content is returned as is: the writer moves onto its page,
   // Full or Index, unless a restore is filling it, and then keeps its own. A
   // disk-only block adopts the writer's page instead and keeps its copy,
@@ -208,6 +228,14 @@ public:
   // Tiers. A block in transfer is moving between them and is neither
   // evicted nor dropped until the transfer is cleared.
   [[nodiscard]] uint32_t page(uint64_t blockId) const;
+  // The facts Cache::lookup reads per matched block, from one find instead
+  // of one find per fact (page, heldReply, hadState).
+  struct LookupFacts final {
+    uint32_t page = noPage;
+    bool heldReply = false;
+    bool hadState = false;
+  };
+  [[nodiscard]] LookupFacts lookupFacts(uint64_t blockId) const;
   // The block's window unit's pages, none while it holds no unit, and all
   // its pages, base page first, what the tier reads and writes.
   [[nodiscard]] std::span<const uint32_t> window(uint64_t blockId) const { return block(blockId).window; }
@@ -691,6 +719,14 @@ private:
     // An unwrittenUnit block: the reasons it counts under in
     // unwrittenCounts_; noCount for none.
     uint16_t unwrittenCounted = noCount;
+    // countReach's visited marks, one stamp per set it used to keep in hash
+    // sets: the generation (KvCache::reachGeneration_) of the reach that
+    // last passed, cut out of reach, cut out of now, or wrote the block.
+    // Mutable because a reach walks const blocks.
+    mutable uint32_t reachPassed = 0;
+    mutable uint32_t reachOut = 0;
+    mutable uint32_t reachNow = 0;
+    mutable uint32_t reachWritten = 0;
   };
   // keepCounts_'s index of a resident block's form, unit, reasons and
   // idleness.
@@ -856,6 +892,10 @@ private:
   RecencyOrder unwritten_;
   RecencyOrder unneededWindows_;
   mutable uint64_t reachVisits_ = 0;
+  // The next countReach generation's stamps (four per reach: passed, out
+  // of reach, out of now, written chain). Starts past the blocks' zero
+  // stamps; countReach zeroes every stamp before it could wrap.
+  mutable uint32_t reachGeneration_ = 4;
   bool checkReaches_ = false;
   mutable std::vector<HistoryChange> historyChanges_;
   mutable bool historyOverflow_ = false;

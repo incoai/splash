@@ -15,6 +15,15 @@ namespace splash::engine {
 class RecencyOrder final {
 public:
   class Node final {
+  public:
+    // Whether the member owns its tree node yet: a block allocates the
+    // nodes for the orders it actually enters (RecencyOrder::allocate),
+    // never inside link(), which must not allocate under pressure. A linked
+    // node's handle is empty (the tree holds it), so ownership is having
+    // the handle or being linked; either alone would misreport the other
+    // state and allocate over a live node.
+    [[nodiscard]] bool allocated() const noexcept { return !handle_.empty() || linked(); }
+
   private:
     friend class RecencyOrder;
     [[nodiscard]] bool linked() const noexcept { return owner_ != nullptr; }
