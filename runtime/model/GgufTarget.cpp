@@ -1,5 +1,6 @@
 #include "model/GgufTarget.hpp"
 #include "model/GgufPreparation.hpp"
+#include "model/WeightSource.hpp"
 
 #include <algorithm>
 #include <regex>
@@ -71,10 +72,12 @@ std::optional<TargetImages::StreamedTable> GgufTargetLoader::streamTable() const
   const WeightSource &source = file().source(rows.file);
   // The file the metadata was parsed from, unwritten since.
   source.checkUnchanged();
+  // The table's rows are read one at a time as its memory is restored, so
+  // its reads go through the page cache, not around it as loading does.
+  std::shared_ptr<const WeightSource> reading = reopenWeightSource(source, WeightReads::PageCache);
   return StreamedTable{
       std::make_shared<SparseRowStore>(SparseRowTable{rows.tensor, rows.rows, rows.rowBytes, rows.offset},
-                                       openRowReader(std::shared_ptr<const WeightSource>(planned_, &source)),
-                                       tableOptions()),
+                                       openRowReader(std::move(reading)), tableOptions()),
       rows.format, tableRecord(*plan)};
 }
 
