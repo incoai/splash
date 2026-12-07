@@ -595,6 +595,21 @@ bool Cache::stateTailPresent(uint64_t kvBlock, std::optional<uint64_t> lane) {
   return false;
 }
 
+Cache::TailHold::TailHold(Cache &cache, uint64_t kvBlock, std::optional<uint64_t> lane) : cache_(cache) {
+  const std::optional<KvCache::TailUnits> units = cache.tailUnits(kvBlock, lane);
+  if (!units) {
+    ++cache.refusedStates_;
+    return;
+  }
+  cache.kv_.holdTail(kvBlock, true, *units);
+  block_ = kvBlock;
+}
+
+Cache::TailHold::~TailHold() {
+  if (block_)
+    cache_.kv_.holdTail(block_, false);
+}
+
 void Cache::publishCompositeState(uint64_t kvBlock,
                                   std::shared_ptr<const CompositeState> state,
                                   bool checkpoint, std::optional<uint64_t> lane) {

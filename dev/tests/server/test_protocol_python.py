@@ -933,18 +933,32 @@ class ProtocolPythonTests(unittest.TestCase):
             struct.unpack_from("<I", wire, p.FRAME_HEADER_BYTES + OFFSET["flags"])[0], 1
         )
         self.assertEqual(decode_client(wire), request)
-        # An undefined bit, or ignoring end-of-sequence where a grammar or
-        # scoring decides the output, fails the request.
-        cases = [
-            (replace(request, flags=flags), p.IssueCode.INVALID_ENUM_VALUE)
-            for flags in (1 << 2, 1 << 31, 0xFFFFFFFF, True, -1, 1 << 32, 1.0)
-        ] + [
-            (
-                replace(base, flags=p.RequestFlag.IGNORE_END_OF_SEQUENCE),
-                p.IssueCode.INVALID_CONSTRAINT,
-            )
-            for base in (example_request(), example_score_request())
-        ]
+        # Unconstrained generation with a thinking budget thinks strictly.
+        strict = replace(request, flags=p.RequestFlag.STRICT_THINKING)
+        self.assertEqual(decode_client(p.serialize_message(strict)), strict)
+        # An undefined bit, ignoring end-of-sequence where a grammar or
+        # scoring decides the output, or thinking strictly there or without a
+        # thinking budget, fails the request.
+        cases = (
+            [
+                (replace(request, flags=flags), p.IssueCode.INVALID_ENUM_VALUE)
+                for flags in (1 << 3, 1 << 31, 0xFFFFFFFF, True, -1, 1 << 32, 1.0)
+            ]
+            + [
+                (replace(base, flags=flag), p.IssueCode.INVALID_CONSTRAINT)
+                for base in (example_request(), example_score_request())
+                for flag in (
+                    p.RequestFlag.IGNORE_END_OF_SEQUENCE,
+                    p.RequestFlag.STRICT_THINKING,
+                )
+            ]
+            + [
+                (
+                    replace(strict, thinking_budget=None),
+                    p.IssueCode.INVALID_CONSTRAINT,
+                )
+            ]
+        )
         for invalid, code in cases:
             with self.subTest(flags=invalid.flags, code=code):
                 issue = self.assert_protocol_error(

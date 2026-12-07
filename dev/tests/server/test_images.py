@@ -959,11 +959,12 @@ class ImageRequestTest(HarnessTestCase):
             runtime.requests[1].frame.image_spans, runtime.requests[0].frame.image_spans
         )
 
-    def test_a_messages_request_of_too_many_images_names_its_oldest(self):
+    def test_a_messages_request_past_an_image_limit_names_its_oldest(self):
         # 65 images, the oldest in a tool result as Claude Code's Read sends
         # one: the refusal names that block, which Claude Code then replaces
-        # with a note. 64 are taken, as before.
-        runtime = FakeRuntime(Plan([[4]]))
+        # with a note. 64 are taken, as before. The same holds past the
+        # request frame's limit on the images' pixels.
+        runtime = FakeRuntime(Plan([[4]]), Plan([[4]]))
         harness = self.harness(
             runtime, tokenizer=ImagePadTokenizer(), max_context=65536
         )
@@ -1036,6 +1037,33 @@ class ImageRequestTest(HarnessTestCase):
             json.loads(refused)["error"]["message"],
             "messages.2.content.1.image: requests support at most 64 images",
         )
+        # Three images where the frame holds the pixels of two; two PDF pages
+        # alone have no image block to name.
+        pixel_bytes = len(images.prepare(base64.b64decode(data)).pixels)
+        with mock.patch.object(
+            native_wire, "MAX_FRAME_PAYLOAD_BYTES", 5 * pixel_bytes // 2
+        ):
+            for path in ("/v1/messages", "/v1/messages/count_tokens"):
+                with self.subTest(path=path):
+                    status, _, refused = harness.request("POST", path, body(3))
+                    self.assertEqual(status, 400, refused)
+                    self.assertEqual(
+                        json.loads(refused)["error"]["message"],
+                        "messages.2.content.0.tool_result.content.1.image: "
+                        "images exceed the request size limit",
+                    )
+            pages = {"role": "user", "content": [document_block(pdf_bytes(pages=2))]}
+            status, _, refused = harness.request(
+                "POST", "/v1/messages", anthropic_body(messages=[pages])
+            )
+            self.assertEqual(status, 400, refused)
+            self.assertEqual(
+                json.loads(refused)["error"]["message"],
+                "images exceed the request size limit",
+            )
+            status, _, taken = harness.request("POST", "/v1/messages", body(2))
+        self.assertEqual(status, 200, taken)
+        self.assertEqual(len(runtime.requests[1].frame.image_spans), 2)
 
     def test_tool_results_carry_images_like_user_content(self):
         runtime = FakeRuntime(Plan([[4]]), Plan([[4]]))

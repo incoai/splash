@@ -123,8 +123,23 @@ OPTIONS = {
     ),
     "--loop-adapter": values(
         "--loop-adapter",
-        {str(LOOP_ADAPTER): LOOP_ADAPTER},
-        ("", str(LOOP_ADAPTER.parent)),
+        {
+            str(LOOP_ADAPTER): LOOP_ADAPTER,
+            "owner/looped:mlx/default_t2": serve_options.HubLoopAdapter(
+                "owner/looped", "mlx/default_t2"
+            ),
+            "owner/looped:/mlx/default_t3/": serve_options.HubLoopAdapter(
+                "owner/looped", "mlx/default_t3"
+            ),
+        },
+        (
+            "",
+            str(LOOP_ADAPTER.parent),
+            "owner/looped",
+            "owner/looped:",
+            "owner/looped:../mlx",
+            "looped:mlx/default_t2",
+        ),
     ),
     "--weights": values(
         "--weights",
@@ -305,6 +320,7 @@ OPTIONS = {
     ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
+    "--strict-thinking": ([(["--strict-thinking"], True)], []),
 }
 
 
@@ -580,6 +596,23 @@ class ServeOptionsTests(unittest.TestCase):
                     ),
                     [args.binary, "serve-native", args.model_root, *arguments],
                 )
+
+    def test_a_hub_loop_adapter_serves_from_its_files_in_the_hub_cache(self):
+        names = [f"mlx/default_t2/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
+        cached = Path("/cache/snapshots/abc")
+        with mock.patch("install.hub.Repository.resolve") as resolve:
+            resolve.return_value.download.return_value = {
+                name: cached / name for name in names
+            }
+            folder = api._loop_adapter_folder(
+                serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
+            )
+        resolve.assert_called_once_with("owner/looped")
+        resolve.return_value.download.assert_called_once_with(names)
+        self.assertEqual(folder, cached / "mlx/default_t2")
+        # A local folder serves as it is.
+        self.assertEqual(api._loop_adapter_folder(LOOP_ADAPTER), LOOP_ADAPTER)
+        self.assertIsNone(api._loop_adapter_folder(None))
 
     def test_a_relaunch_asks_for_the_first_context_as_relaunch_context(self):
         """A relaunch after --max-context asks for the first engine's context

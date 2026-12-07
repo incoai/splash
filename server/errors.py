@@ -36,6 +36,15 @@ class RequestValidationError(APIError):
         self.details = list(details)
 
 
+class FrameSizeError(APIError):
+    """Images whose pixels, with the rest of the request, exceed the frame
+    that carries a request to the engine (wire.MAX_FRAME_PAYLOAD_BYTES).
+    Messages names its oldest image block in the refusal."""
+
+    def __init__(self):
+        super().__init__(400, "images exceed the request size limit")
+
+
 def remaining_request_time(deadline):
     """The seconds left before `deadline`; a 504 once it has passed."""
     remaining = deadline - time.monotonic()

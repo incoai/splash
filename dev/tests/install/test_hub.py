@@ -546,6 +546,21 @@ class PinTest(unittest.TestCase):
         hub.retire_other_pins([new])
         self.assertEqual([os.path.lexists(dangling), new.exists()], [False, True])
 
+    def test_another_spelling_pins_as_its_link_does_while_its_folder_changes(self):
+        """A folder of the link's path can list a file another process
+        removes before it is looked at, as the temporary folder a test's
+        models root is made in does: the owner by another spelling of the
+        link is still the link's own."""
+        self.installation.parent.mkdir(parents=True)
+        self.installation.symlink_to(self.cache)
+        other = self.installation.with_name(self.installation.name.upper())
+        if not os.path.lexists(other):
+            self.skipTest("the file system tells these spellings apart")
+        owner = hub.pin_owner(self.installation)
+        listing = os.listdir
+        with mock.patch("os.listdir", lambda folder: ["gone", *listing(folder)]):
+            self.assertEqual(hub.pin_owner(other), owner)
+
 
 class FailureKindTest(unittest.TestCase):
     def test_hub_failures_carry_their_kind(self):
@@ -594,6 +609,46 @@ class FailureKindTest(unittest.TestCase):
                         raise error
                 self.assertEqual(caught.exception.kind, kind)
                 self.assertTrue(str(caught.exception).startswith("cannot install"))
+
+
+class SystemProxyTest(unittest.TestCase):
+    def test_the_hub_s_clients_take_the_system_proxy_where_the_environment_names_none(
+        self,
+    ):
+        system = {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"}
+        settings = {"exclude_simple": False, "exceptions": ["*.local", "169.254/16"]}
+        with (
+            mock.patch("urllib.request.getproxies_macosx_sysconf", return_value=system),
+            mock.patch("_scproxy._get_proxy_settings", return_value=settings),
+        ):
+            environment = {"PATH": "/bin"}
+            hub.take_system_proxy(environment)
+            self.assertEqual(
+                environment,
+                {
+                    "PATH": "/bin",
+                    "http_proxy": "http://127.0.0.1:7890",
+                    "https_proxy": "http://127.0.0.1:7890",
+                    "no_proxy": "127.0.0.1,localhost,::1,*.local,169.254/16",
+                },
+            )
+            # A NO_PROXY of the user's keeps its hosts, loopback added.
+            environment = {"NO_PROXY": ".corp,localhost"}
+            hub.take_system_proxy(environment)
+            self.assertEqual(
+                environment["no_proxy"],
+                ".corp,localhost,127.0.0.1,::1,*.local,169.254/16",
+            )
+            # An environment that names a proxy, in either case, stays as it is.
+            for name in ("https_proxy", "ALL_PROXY"):
+                environment = {name: "http://proxy.corp:3128"}
+                hub.take_system_proxy(environment)
+                self.assertEqual(environment, {name: "http://proxy.corp:3128"})
+        # A Mac without a system proxy changes nothing.
+        with mock.patch("urllib.request.getproxies_macosx_sysconf", return_value={}):
+            environment = {"PATH": "/bin"}
+            hub.take_system_proxy(environment)
+            self.assertEqual(environment, {"PATH": "/bin"})
 
 
 if __name__ == "__main__":

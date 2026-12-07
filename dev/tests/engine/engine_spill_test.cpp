@@ -1741,6 +1741,59 @@ void testAStartThatCannotSpillStartsResidentWhereMemoryHoldsIt() {
     }
 }
 
+// An image start whose images do not fit beside its prompt's KV in what the memory plan holds a lone
+// request spills, and is served, where memory holds its projection: placed in memory, it was refused at
+// its start, though a longer prompt, which memory did not hold, spilled and was served. A second beside
+// it, short of the quota the first holds, waits for that quota: in memory it would be refused. Where the
+// SSD cache cannot take it, the tier closed, it goes in memory, under --kv-spill always too, and is
+// refused there before it begins. The same prompt without its image starts as its KV alone places it.
+void testAnImageThatCannotFitBesideItsKvSpills() {
+  // The plan's lone request holds the KV of 1,000 tokens beside the images' 600 KiB, 3,200 beside nothing.
+  const auto beside = [](uint64_t bytes) { return bytes ? uint64_t{1'000} : uint64_t{3'200}; };
+  // A prompt of 40 pages and a token, its 8 tokens of output projecting 41 pages, which memory holds.
+  const auto prompt = [](uint64_t id, bool image) {
+    EngineRequest value = Spilling::prompt(id, static_cast<uint32_t>(id), 40, 8);
+    if (image) {
+      value.images = {{0, 16, 8, 8, id, id}};
+      value.imagePixels.assign(value.images.front().pixelBytes(ops::kImagePatchPixels), 1);
+    }
+    return value;
+  };
+  for (const bool closed : {false, true})
+    for (const bool always : {false, true}) {
+      // Memory holds 200 pages, the resident context 100, and the quota 60: one start's 40, not two.
+      Spilling spill(60, always, 100 * 100, 0, {4}, {}, {.limitBytes = 200 * 100}, false, {},
+                     kResourceWaitTimeoutMilliseconds, beside);
+      spill.tier.writableFile = !closed;
+      spill.model.imageBytes = 600 * 1024;
+      const std::string when = std::string(always ? " under --kv-spill always" : "") +
+                               (closed ? " while the tier took no writes" : "");
+      spill.engine.submit(prompt(1, true));
+      if (!closed) {
+        spill.engine.submit(prompt(3, true));
+        spill.runUntil([&] { return spill.engine.resourceWaitSnapshot(spill.now).diskQuota == 1; },
+                       "an image start short of the quota did not wait for it");
+      }
+      spill.runUntilIdle();
+      if (closed)
+        require(spill.events.failures == std::vector<std::string>{"capacity_exhausted"} &&
+                    spill.events.capacities.front() == CapacityShortfall{CapacityLimit::ImageMemory, 999} &&
+                    !spill.model.requests.contains(1),
+                "an image start in memory whose images do not fit beside its KV was not refused before it began" +
+                    when + failureDetail(spill.events));
+      else
+        require(spill.events.completedCount == 2 && spill.events.failures.empty() &&
+                    spill.engine.snapshot().spill.spill == 2,
+                "image starts whose images do not fit beside their KV in memory did not spill and complete" + when +
+                    failureDetail(spill.events));
+      spill.engine.submit(prompt(2, false));
+      spill.runUntilIdle();
+      const SpillRequestsSnapshot counts = spill.engine.snapshot().spill;
+      require(spill.events.usage.contains(2) && counts.resident == (always && !closed ? 0 : 1),
+              "the prompt without its image did not start as its KV alone places it" + when);
+    }
+}
+
 // A Spill start the write budget cannot cover is refused (kv_write_budget) with a Retry-After of
 // when the budget will cover it.
 void testWriteBudgetRefusalSaysWhenToRetry() {
@@ -4821,6 +4874,7 @@ std::span<const test::TestCase> spillTests() {
       {"testASpillStartCountsTheCopiesItRestores", testASpillStartCountsTheCopiesItRestores},
       {"testAStartThatCannotSpillStartsResidentWhereMemoryHoldsIt",
        testAStartThatCannotSpillStartsResidentWhereMemoryHoldsIt},
+      {"testAnImageThatCannotFitBesideItsKvSpills", testAnImageThatCannotFitBesideItsKvSpills},
       {"testWriteBudgetRefusalSaysWhenToRetry", testWriteBudgetRefusalSaysWhenToRetry},
       {"testPrefillGroupsFollowIndexPages", testPrefillGroupsFollowIndexPages},
       {"testALaneThatTakesSpilledBlocksAsItPrefillsRunsPrefillGroups",
