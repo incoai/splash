@@ -626,8 +626,13 @@ void testHotBlockCacheIsDefinedOnce() {
   const KvSpillPlan spill = requirePlan(kFlashNext.inputs(kM5Pro)).spill;
   const kv::Layout layout = test::sparseKvLayout();
   require(spill.enabled && spill.laneSlots == 8'192 && spill.hotFloorBytes == 6 * 256 * layout.kvBytesPerModelPage() &&
-              spill.hotFloorBytes == 613'416'960 && spill.hotTargetBytes == spill.hotFloorBytes,
+              spill.hotFloorBytes == 613'416'960,
           "the hot floor is not requiredSlots(1) in whole extents");
+  // Without --sparse-kv-memory its target is what the readers' memory holds,
+  // up to its limit, never below its floor.
+  require(spill.hotTargetBytes >= spill.hotFloorBytes && spill.hotTargetBytes <= spill.hotLimitBytes &&
+              spill.hotTargetBytes == std::min(spill.hotLimitBytes, spill.readerBytes()),
+          "the hot cache's automatic target is not the readers' memory up to its limit");
   require(spill.indexRunwayBytes == 256 * layout.indexBytesPerModelPage() && spill.densePages == 64 &&
               spill.windowPages == 64 && spill.groupPages == 256,
           "the spill floors' pages are not the shape's");

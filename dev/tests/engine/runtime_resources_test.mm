@@ -1209,6 +1209,72 @@ void testAPreparedWidthCreatesNothingWhileServing(const char *metallibPath) {
   }
 }
 
+// A model whose draft has 16 query heads over 2 KV heads and causal block
+// rows (RadixArk's Qwen4-35B-A3B draft's attention) serves through the one
+// draft path: its start warms every decode width up to its two lanes, and a
+// cycle of one lane and cycles of two, after each lane's prompt, run without
+// a failure or a pipeline created while serving, its draft's own kernels
+// among those the warmups made.
+void testANarrowCausalDraftServes(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-narrow-draft");
+  RuntimeResourcesConfig config =
+      loadableConfig(metallibPath, root.path(), "narrow-draft-test", {.query = 16, .kv = 2, .causal = true});
+  config.lanes = 2;
+  require(config.model.draft.attentionShape() == ops::DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, true},
+          "the narrow causal draft made another attention");
+  std::unique_ptr<RuntimeResources> resources;
+  static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
+  const EngineMemoryBreakdown &budget = resources->memoryPlan().breakdown();
+  std::unique_ptr<model::RuntimeModel> runtime;
+  require(static_cast<bool>(resources->memoryGovernor().allocationAdmission()(
+              budget.sharedPrefillBytes + budget.sharedDecodeBytes,
+              [&] { runtime = model::createRuntime(resources->modelContext()); })),
+          "the narrow draft runtime's arenas were refused");
+  const KvPool::RunwayHold runway(resources->kvPool());
+  static_cast<void>(runtime->warmupPrefill(model::ExecutionLimits::prefillTokenBudget));
+  for (const uint32_t rows : runtime->prefillRowClasses()) static_cast<void>(runtime->warmupPrefill(rows));
+  for (uint32_t width = 1; width <= config.lanes; ++width) static_cast<void>(runtime->warmupDecodeBatch(width));
+  static_cast<void>(test::capturedStderr([&] { static_cast<void>(runtime->warmupCompositeStateRestore()); }));
+  metal::MetalBackend &backend = resources->backend();
+  backend.beginServing();
+  auto &executor = dynamic_cast<model::Runtime &>(*runtime);
+  const std::vector<uint32_t> prompt{11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
+  const std::string log = test::capturedStderr([&] {
+    std::vector<ModelBatchItem> items;
+    for (uint32_t lane = 0; lane < config.lanes; ++lane) {
+      const uint64_t id = 700 + lane;
+      const std::vector<uint32_t> pages{2 * lane, 2 * lane + 1};
+      executor.beginColdRequest({.id = id, .prompt = prompt, .maxNewTokens = 64}, lane);
+      ModelBatchItem item{.requestId = id,
+                          .logicalPosition = 0,
+                          .tokenCount = static_cast<uint32_t>(prompt.size()),
+                          .pageTable = pages,
+                          .pageTableRevision = 1};
+      item.inputTokens = prompt;
+      const auto prefilled =
+          executor.prefill({.kind = WorkKind::Prefill, .items = {{id, static_cast<uint32_t>(prompt.size())}}},
+                           std::span<const ModelBatchItem>(&item, 1));
+      require(prefilled.size() == 1 && prefilled[0].failure.empty(), "a narrow draft lane's prompt failed");
+      items.push_back(
+          {.requestId = id, .logicalPosition = prompt.size(), .pageTable = pages, .pageTableRevision = 1});
+    }
+    for (const uint32_t width : {1u, 2u, 2u}) {
+      BatchPlan plan{.kind = WorkKind::Decode};
+      for (uint32_t lane = 0; lane < width; ++lane) plan.items.push_back({items[lane].requestId, 0});
+      const auto decoded = executor.decode(plan, std::span(items).first(width));
+      require(decoded.size() == width, "a narrow draft cycle failed");
+      for (uint32_t lane = 0; lane < width; ++lane) {
+        require(decoded[lane].failure.empty() && !decoded[lane].outputTokens.empty(),
+                "a narrow draft lane's cycle failed: " + decoded[lane].failure);
+        items[lane].logicalPosition += decoded[lane].outputTokens.size() - decoded[lane].outputTokensWithoutKv;
+      }
+    }
+    for (const ModelBatchItem &item : items) executor.end(item.requestId);
+  });
+  require(backend.pipelinesCreatedWhileServing() == 0,
+          "the narrow causal draft created pipelines while serving: " + log);
+}
+
 // Where eight lanes leave less context than four would, the start says so
 // (EngineMemoryBreakdown::defaultLanesContextTokens), and a relaunch, which
 // serves its first engine's context, says it again: four's context is capped
@@ -2478,6 +2544,7 @@ int main(int argc, char **argv) {
       testDenseRuntimeBoundary(argv[1]);
       testRuntimesOfOtherLanesWarm(argv[1]);
       testAPreparedWidthCreatesNothingWhileServing(argv[1]);
+      testANarrowCausalDraftServes(argv[1]);
       testARelaunchKeepsTheLanesNote(argv[1]);
       testSpilledRuntimeBoundary(argv[1]);
       testThePlanCountsTheSpilledKvReadersTables(argv[1]);

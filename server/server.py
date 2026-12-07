@@ -70,6 +70,7 @@ from .output import (
     ReasoningSplitter,
     StreamingToolCallProjector,
     rejected_calls_line,
+    unmark,
     validate_response_content,
 )
 from .protocol import MAX_IMAGE_SPANS
@@ -871,6 +872,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         content, tool_calls, events = projector.finish(
             result.reason == "length" or cut_in_call
         )
+        content, tool_calls = unmark(content), unmark(tool_calls)
         if ended and not tool_calls:
             validate_response_content(content, job.response_validator)
         return content, tool_calls, events
@@ -917,31 +919,36 @@ class FrontendHandler(BaseHTTPRequestHandler):
         content_logprobs = []
         prompt_logprobs = {}
 
+        # The text the splitter and the projector read keeps the marks of the
+        # tags the model spelled (CallbackStreamer), and nothing they return
+        # does (unmark).
         def publish(events):
             for kind, value in events:
                 if kind == "tool":
                     if aligner is not None and projector is not None:
                         aligner.advance_before_pending(len(projector.pending))
                     if on_tool_delta is not None:
-                        on_tool_delta(value)
+                        on_tool_delta(unmark(value))
                 elif kind == "reasoning_content":
+                    text = unmark(value)
                     if aligner is not None:
-                        aligner.skip(value)
-                    if on_text is not None:
-                        on_text(kind, value)
+                        aligner.skip(text)
+                    if text and on_text is not None:
+                        on_text(kind, text)
                 else:
-                    matched = aligner.take(value) if aligner is not None else []
+                    text = unmark(value)
+                    matched = aligner.take(text) if aligner is not None else []
                     if matched:
                         content_logprobs.extend(matched)
                     if on_content_logprobs is not None:
-                        on_content_logprobs(value, matched)
-                    elif on_text is not None:
-                        on_text(kind, value)
+                        on_content_logprobs(text, matched)
+                    elif text and on_text is not None:
+                        on_text(kind, text)
 
         def append(field, text):
             if field == "content" and projector is not None:
                 publish(projector.put(text))
-            else:
+            elif text := unmark(text):
                 (reasoning if field == "reasoning_content" else content).append(text)
                 publish([(field, text)])
 

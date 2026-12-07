@@ -56,9 +56,9 @@ class LogprobsServerTests(unittest.TestCase):
         return harness, runtime
 
     def test_chat_completions_logprobs_non_streaming_and_reasoning_filter(self):
-        # Fragments: 1="because ", 2="</thi", 3="nk>answer\n".
+        # Fragments: 1="because ", 26="</think>", 27="answer\n".
         # ReasoningSplitter drops reasoning ("because ") and "</think>",
-        # leaving only content ("answer\n") from token 3.
+        # leaving only content ("answer\n") from token 27.
         lps = [
             [
                 wire.TokenLogprob(
@@ -67,16 +67,16 @@ class LogprobsServerTests(unittest.TestCase):
             ],
             [
                 wire.TokenLogprob(
-                    -0.2, (wire.TopLogprob(2, -0.2), wire.TopLogprob(4, -1.3))
+                    -0.2, (wire.TopLogprob(26, -0.2), wire.TopLogprob(4, -1.3))
                 )
             ],
             [
                 wire.TokenLogprob(
-                    -0.3, (wire.TopLogprob(3, -0.3), wire.TopLogprob(14, -1.4))
+                    -0.3, (wire.TopLogprob(27, -0.3), wire.TopLogprob(14, -1.4))
                 )
             ],
         ]
-        harness, runtime = self.make_harness(Plan([[1], [2], [3]], logprobs=lps))
+        harness, runtime = self.make_harness(Plan([[1], [26], [27]], logprobs=lps))
         status, _, payload = harness.request(
             "POST",
             "/v1/chat/completions",
@@ -98,9 +98,9 @@ class LogprobsServerTests(unittest.TestCase):
         content_lps = choice["logprobs"]["content"]
         self.assertIsNone(choice["logprobs"]["refusal"])
         self.assertEqual(len(content_lps), 1)
-        self.assertEqual(content_lps[0]["token"], "nk>answer\n")
+        self.assertEqual(content_lps[0]["token"], "answer\n")
         self.assertAlmostEqual(content_lps[0]["logprob"], -0.3, places=5)
-        self.assertEqual(content_lps[0]["bytes"], list(b"nk>answer\n"))
+        self.assertEqual(content_lps[0]["bytes"], list(b"answer\n"))
         self.assertEqual(len(content_lps[0]["top_logprobs"]), 2)
         self.assertEqual(content_lps[0]["top_logprobs"][1]["token"], "first ")
         self.assertAlmostEqual(

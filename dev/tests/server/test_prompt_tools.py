@@ -146,6 +146,24 @@ class PromptToolsTests(unittest.TestCase):
                 self.assertEqual("<think>" in rendered, effort != "none")
         self.assertFalse(self.runtime.requests)
 
+    def test_message_tools_join_the_top_level_tools_where_none_render_in_place(self):
+        # This template declares tools after the conversation, where no
+        # declaration can follow the turns before a later one: its tools
+        # render with the top-level tools, as the count of the prompt's
+        # tokens does.
+        ask = {"role": "user", "content": "hello"}
+        weather = {"type": "function", "function": {"name": "weather"}}
+        time = {"type": "function", "function": {"name": "time"}}
+        late = {
+            "messages": [ask, {"role": "system", "tools": [weather]}, ask],
+            "tools": [time],
+        }
+        top_level = {"messages": [ask, ask], "tools": [time, weather]}
+        for path in ("/apply-template", "/v1/chat/completions/count_tokens"):
+            with self.subTest(path=path):
+                self.assertEqual(self.post(path, late), self.post(path, top_level))
+        self.assertIn('"name": "weather"', self.post("/apply-template", late)["prompt"])
+
     def test_template_without_generation_prefix_and_with_tools(self):
         body = {
             "messages": [{"role": "user", "content": "hello"}],

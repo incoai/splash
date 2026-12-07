@@ -102,6 +102,14 @@ FAMILIES = (
         QWEN,
         QWEN_SAMPLING,
     ),
+    # Flash-Next's architecture at Qwen3.6-35B-A3B's sizes. Its DFlash2
+    # draft is RadixArk's, whose attention is causal over 16 query heads.
+    ModelFamily(
+        "Qwen4-35B-A3B",
+        "RadixArk/Qwen4-35B-A3B-Dflash2",
+        QWEN,
+        QWEN_SAMPLING,
+    ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
     # Its vision tower is its release's and its MLX conversions' own, and an

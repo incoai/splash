@@ -20,11 +20,14 @@ GGUF and vision sources and the GGUF kernels on synthetic tensors. On macOS
 `MTL_SHADER_VALIDATION_GLOBAL_MEMORY=0`: validation with several GPU processes
 at once corrupts the int8 prefill tile's registers there. `make
 check-native-build` builds every native test, benchmark and tool and runs
-none. Hosted CI runs the CPU checks, `check-native-build` and `check-app` in
-one job and `test-sanitizers` in another beside it. `make test-sanitizers`
-runs the CPU tests that start threads, the control plane's (`engine`,
-`native-engine-loop`, the cache, protocol and transport tests) among them,
-under AddressSanitizer with UndefinedBehavior and under ThreadSanitizer.
+none. Hosted CI runs the CPU checks and `check-native-build` in one job,
+`check-app` in another and `test-sanitizers` in four beside them, a part
+each (`test-sanitizers-asan`, `test-sanitizers-tsan`,
+`test-sanitizers-engine-sim-tsan` and `test-sanitizers-cache-property-tsan`).
+`make test-sanitizers` runs the CPU tests that start threads, the control
+plane's (`engine`, `native-engine-loop`, the cache, protocol and transport
+tests) among them, under AddressSanitizer with UndefinedBehavior and under
+ThreadSanitizer.
 `make test-sanitizers-metal` runs the Metal tests of the backend
 (`metal-backend`'s `behaviour` tests: its host-step runner shares each
 command's steps with the thread that encodes it) and of the
@@ -146,6 +149,14 @@ streams the PLE table unless `--ple-memory off`, the oracle loads it whole
 unless `--ple-memory` streams it, and its weights then need 37555 MiB, which
 it refuses at once on the M6 (11-03); `237M` is the row cache `splash serve`
 gives the table there, with which the 32K check passed.
+Qwen4-35B-A3B's UD-Q4_K_M target is 33555 MiB of GGUF, of which its PLE table
+is 10986 MiB and its routed experts 19233 MiB (12-03). `splash serve` leaves
+the table on the SSD behind a row cache of 2097152 rows in 198 MiB
+(`--ple-memory` auto, 64 GB M5 Pro, 12-03), but the oracle would load it
+whole, so every run takes `ORACLE_ARGS="--ple-memory 198M"`, and, on a Mac
+whose memory does not hold the experts beside the other 3336 MiB of weights and
+a check's need (any 24 GB Mac), the `--expert-memory` that the spill check
+names as well.
 
 The engine's `--kv-spill always`, which `splash serve` never passes, keeps
 the KV of every request of a block-sparse target on the SSD cache

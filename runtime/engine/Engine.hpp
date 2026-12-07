@@ -140,6 +140,9 @@ struct ActiveRequestSnapshot final {
   uint64_t id = 0;
   Phase phase = Phase::Queued;
   RequestPriority priority = RequestPriority::Normal;
+  // The priority it is scheduled at, above its own while it starves
+  // (Scheduler::promoteStarved); /status reports its own.
+  RequestPriority scheduledPriority = RequestPriority::Normal;
   uint32_t promptTokens = 0;
   uint32_t promptProcessed = 0;
   uint32_t generatedTokens = 0;
@@ -236,7 +239,7 @@ struct EngineSnapshot final {
   // Resident lanes suspended for a request of a strictly higher priority.
   uint64_t prioritySuspensions = 0;
   uint64_t resourceResumptions = 0;
-  // All prefill rows after preemption, including an unfinished prompt suffix.
+  // Prefill rows after preemption that recompute tokens processed before it, not the rest of a prompt.
   uint64_t resourceReplayTokens = 0;
   // The copies of the newest restore points ahead of need (WriteBehind).
   WriteBehindSnapshot writeBehind;
@@ -434,6 +437,7 @@ private:
     uint32_t promptTokens = 0;
     uint32_t reportedPromptTokens = 0;
     uint32_t replayTokens = 0;
+    uint32_t replayCountEnd = 0;  // the deepest completedTokens at any suspension; replay rows below it count
     // The blocks it restored or published in any residency end at this
     // token. A resume after a suspension counts the blocks it restores past
     // them as KV another request computed (completeAdmission). The blocks
@@ -516,8 +520,6 @@ private:
     // out (EngineEventSink::firstTokenParts).
     TtftParts held{};
     std::optional<double> heldSince;
-    // A Background request's first tick, from which it ages to Normal (age).
-    std::optional<double> backgroundSince;
     TtftPart heldBy = TtftPart::Rest;
     bool firstTokenSent = false;
     // Its last token event, and since then what a decode gap past the bound
@@ -1025,16 +1027,6 @@ private:
   // unit's wait for a decoder (unitWait_), the rest. Before a
   // request's first tokens, firstTokens sends what held it.
   void holds(double nowMilliseconds) noexcept;
-  // Background requests kBackgroundAgeMilliseconds past their first tick run
-  // as Normal from then on: in admission, prefill and decode order, and in
-  // what their claims may take.
-  void age(double nowMilliseconds);
-  // The priority a request yields memory and its lane as: an aged request's
-  // Background. It runs as Normal but ranks below attended work (rankOf), a
-  // Normal start suspends it (preemptBelow), and suspended it holds no new
-  // Normal start back (suspendedTier): with one lane state the host admits,
-  // an attended start waited 8.4 s for each step of a run to end.
-  [[nodiscard]] static RequestPriority yieldsAs(const Request &request) noexcept;
   [[nodiscard]] TtftPart holderOf(const Request &request) const;
   void firstTokens(Request &request);
   // A lane's token event at `now`: a gap past G since its last counts under
@@ -1395,9 +1387,9 @@ private:
   // behind (Request::heldBehind) still waits refused: it is neither
   // finalized nor started since.
   [[nodiscard]] bool holdsBack(std::optional<uint64_t> refused) const;
-  // Whether the request is below the highest priority that prefills or
-  // decodes: the scheduler plans none of its work, and admission starts it
-  // in no lane.
+  // Whether the request is scheduled below the highest priority that
+  // prefills or decodes (Scheduler::priority): the scheduler plans none of
+  // its work, and admission starts it in no lane.
   [[nodiscard]] bool belowRunnable(const Request &request) const;
   std::function<void()> completionNotifier_;
   std::optional<Pending> pending_;

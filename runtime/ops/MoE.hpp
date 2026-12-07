@@ -416,6 +416,10 @@ struct MoeConfig final {
   // each summing half of K (selectMoe).
   uint8_t gateUpPartitions = 1;
   uint8_t downPartitions = 1;
+  // The most rows of a narrow step (MoePlan::narrow), the device's
+  // (MoeCalibration::narrowRows; selectMoe), at most MOE_NARROW_ROWS, the
+  // rows its in-place matmul is compiled for.
+  uint32_t narrowRows = MOE_NARROW_ROWS;
   bool operator==(const MoeConfig &) const = default;
 };
 
@@ -429,14 +433,15 @@ public:
     return static_cast<uint32_t>(config_.expertTile);
   }
   [[nodiscard]] uint32_t maximumTiles() const noexcept { return maximumTiles_; }
-  // Whether the step is narrow, of at most MOE_NARROW_ROWS rows (a verify
-  // block): its gate/up pass reads its input rows in place, a column tile
-  // each route's row through the grouped routes, a staged tile all of the
-  // step's rows in one 8- or 16-row matmul (inputRows) whose routes' rows it
-  // stores, the bits of the gathered rows' (a row's sums are the same bits on
-  // every tile's matmul), so the step runs no gather: one dependent dispatch
-  // and the copy of its routed rows fewer (MoE::addRouted).
-  [[nodiscard]] bool narrow() const noexcept { return rows_ <= MOE_NARROW_ROWS; }
+  // Whether the step is narrow, of at most MoeConfig::narrowRows rows (a
+  // verify block on Apple10 and Apple11): its gate/up pass reads its input
+  // rows in place, a column tile each route's row through the grouped routes,
+  // a staged tile all of the step's rows in one 8- or 16-row matmul
+  // (inputRows) whose routes' rows it stores, the bits of the gathered rows'
+  // (a row's sums are the same bits on every tile's matmul), so the step runs
+  // no gather: one dependent dispatch and the copy of its routed rows fewer
+  // (MoE::addRouted).
+  [[nodiscard]] bool narrow() const noexcept { return rows_ <= config_.narrowRows; }
   // The rows of the input the plan reads: its rows, or the rows of a narrow
   // step's in-place matmul (moe_matmul_rows), past its rows those of no
   // route, whose sums it discards.

@@ -71,6 +71,7 @@ automatically:
 
 | Model | GGUF example | MLX 4-bit |
 | --- | --- | --- |
+| Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | `mlx-community/Qwen4-35B-A3B-4bit` |
 | Qwen3.8-27B | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M` | `mlx-community/Qwen3.8-27B-4bit` |
 | Qwen3.6-35B-A3B | `unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M` | `mlx-community/Qwen3.6-35B-A3B-4bit` |
 | Ornith-1.5-122B | `unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL` | `ornith-ai/Ornith-1.5-122B-MLX-4bit` |
@@ -83,19 +84,22 @@ up to `UD-Q8_K_XL`, whose BF16 tensors load too. Whole-BF16 and F16 models are
 not supported: the installer refuses a GGUF whose projections and experts are
 all BF16, F16 or F32.
 [Prism ML Ternary Bonsai 2](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf)
-is also supported in PQ2_0 (7.2 GB), including vision. Inkling-2-Mini also loads
+and [2.5](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) are also
+supported in PQ2_0 (7.2 GB), including vision. Inkling-2-Mini also loads
 from its release, `thinkingmachines/Inkling-2-Mini`. Pass
 `OWNER/REPO:VARIANT` to `--model`, as in the quick start. MLX targets can be
 affine 2–8-bit, including mixed precision, mxfp4, mxfp8 or nvfp4. NVIDIA's and
 unsloth's NVFP4 checkpoints and NVFP4 GGUFs also load. Smaller Qwen3.8-27B,
-Qwen3.6-35B-A3B and Inkling-2-Mini variants run on
+Qwen3.6-35B-A3B and Inkling-2-Mini variants, and Qwen4-35B-A3B UD-Q4_K_M, run on
 [24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs).
 [27B variants](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) ·
 [35B variants](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) ·
 [Ornith-1.5-122B variants](https://huggingface.co/unsloth/Ornith-1.5-122B-GGUF/tree/main) ·
 [Flash-Next variants](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main) ·
+[Qwen4-35B-A3B variants](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main) ·
 [Inkling-2-Mini variants](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main)
 
+Qwen4-35B-A3B uses [RadixArk's draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
 Vision and the tokenizer come from the target model's source.
 [Model loading and compatibility](docs/models.md#upstream-model-loading) ·
 [Supported formats](docs/models.md#gguf-targets)

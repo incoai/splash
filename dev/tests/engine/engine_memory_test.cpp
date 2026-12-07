@@ -2754,6 +2754,104 @@ void testGrowthYieldsLowerPriorityResidentOutsideBatch() {
           "priority preemption failed to finish both requests");
 }
 
+constexpr double kPeerSuspensionTicks = 16;
+constexpr double kSuspensionPointTickLimit = 64;
+
+// Suspends request 48 once it has prefilled `suspendAt` tokens, by admitting a
+// foreground peer `peerId` with a `peerTokens` prompt that leaves no room for
+// both lanes.
+void suspendPrefillForForegroundPeer(engine::Engine &engine, engine::Cache &resources,
+                                     Executor &executor, uint64_t peerId, uint32_t peerTokens,
+                                     uint32_t suspendAt, double &now) {
+  for (; now < kSuspensionPointTickLimit &&
+         !(executor.requests.contains(48) && executor.requests.at(48).resident &&
+           executor.requests.at(48).position == suspendAt);
+       ++now)
+    static_cast<void>(engine.tick(now));
+  require(executor.requests.at(48).position == suspendAt,
+          "replay fixture did not reach the suspension point");
+  // An earlier peer's idle cached pages go first; extents stay allocated, as
+  // releasing one with a command in flight is refused, so a later peer's
+  // prompt must outgrow those free pages to displace request 48.
+  while (test::evictStep(resources, ReclaimClass::Ordinary).gave()) {
+  }
+  const uint32_t suspensions = executor.suspensions;
+  auto foreground = request(peerId, std::vector<uint32_t>(peerTokens, static_cast<uint32_t>(peerId)));
+  foreground.priority = RequestPriority::Foreground;
+  engine.submit(std::move(foreground));
+  // The peer is admitted first; its growth then displaces request 48.
+  const double deadline = now + kPeerSuspensionTicks;
+  for (; now < deadline && executor.suspensions == suspensions; ++now) {
+    require(executor.requests.at(48).position == suspendAt,
+            "prefilling lane advanced past the suspension point");
+    static_cast<void>(engine.tick(now));
+  }
+  require(executor.suspensions == suspensions + 1 && !executor.requests.at(48).resident,
+          "foreground peer did not suspend the prefilling lane");
+}
+
+void testMidPrefillSuspensionCountsOnlyProcessedTokensAsReplay() {
+  test::TestKvStorage storage(512, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache resources(pool, nullptr, nullptr);
+  Executor executor(2);
+  // No state is kept, so the resume replays from the first token.
+  executor.deniedReservations = std::numeric_limits<uint32_t>::max();
+  Events events;
+  engine::Engine engine(test::engineConfig(), resources, executor, events);
+  guardReleases(storage, engine);
+  storage.growthAllowed = [&](uint32_t) {
+    return std::count_if(executor.requests.begin(), executor.requests.end(),
+                         [](const auto &entry) { return entry.second.resident; }) < 2;
+  };
+  engine.submit(request(48, std::vector<uint32_t>(4096, 48)));
+  double now = 1;
+
+  suspendPrefillForForegroundPeer(engine, resources, executor, 49, 8192, 2048, now);
+  runUntilIdle(engine);
+
+  require(engine.idle() && events.completedCount == 2 && events.failedCount == 0 &&
+              executor.restored == 0 && engine.snapshot().resourceResumptions == 1,
+          "mid-prefill replay fixture did not finish both requests");
+  // The 2048 prompt tokens never processed before the suspension are
+  // ordinary prefill, not replay.
+  require(engine.snapshot().resourceReplayTokens == 2048,
+          "unprocessed prompt suffix was counted as cache replay");
+}
+
+void testRepeatedSuspensionKeepsTheFirstReplayEnd() {
+  // Page ids for the second peer's 16384-token prompt beside request 48.
+  test::TestKvStorage storage(1024, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache resources(pool, nullptr, nullptr);
+  Executor executor(2);
+  // No state is kept, so every resume replays from the first token.
+  executor.deniedReservations = std::numeric_limits<uint32_t>::max();
+  Events events;
+  engine::Engine engine(test::engineConfig(), resources, executor, events);
+  guardReleases(storage, engine);
+  storage.growthAllowed = [&](uint32_t) {
+    return std::count_if(executor.requests.begin(), executor.requests.end(),
+                         [](const auto &entry) { return entry.second.resident; }) < 2;
+  };
+  engine.submit(request(48, std::vector<uint32_t>(8192, 48)));
+  double now = 1;
+
+  suspendPrefillForForegroundPeer(engine, resources, executor, 49, 8192, 4096, now);
+  // The second suspension lands inside the replay, below the first end. The
+  // peer's prompt outgrows the pages request 49 left free.
+  suspendPrefillForForegroundPeer(engine, resources, executor, 50, 16384, 2048, now);
+  runUntilIdle(engine);
+
+  require(engine.idle() && events.completedCount == 3 && events.failedCount == 0 &&
+              executor.restored == 0 && engine.snapshot().resourceResumptions == 2,
+          "repeated suspension fixture did not finish every request");
+  // First partial replay: 2048 rows. Second replay: the 4096 rows processed
+  // before the first suspension; the rest of the prompt is ordinary prefill.
+  require(engine.snapshot().resourceReplayTokens == 2048 + 4096,
+          "a second suspension lowered the replay end of the first");
+}
+
 void testPrefillGrowthPreservesAnActiveDecodePeer() {
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
@@ -3082,7 +3180,7 @@ void testDecodePreemptionReplaysCommittedHistoryWithoutRepeatingOutput() {
   // continuation has reserved both pages. Neither replays generated output.
   require(executor.resumedPrompts ==
               std::vector<std::vector<uint32_t>>{committedHistory, {252}} &&
-              engine.snapshot().resourceReplayTokens == committedHistory.size() + 1,
+              engine.snapshot().resourceReplayTokens == committedHistory.size(),
           "replay omitted or duplicated committed generated history");
   require(events.outputs.at(250) == std::vector<uint32_t>(4, 42) &&
               events.outputs.at(251) == std::vector<uint32_t>(4, 42) &&
@@ -4102,7 +4200,7 @@ void testRecoveryAdmitsFailedKvTargetBeforeReplaying() {
             "prefill recovery duplicated or regressed progress");
     require(idle(engine) && engine.snapshot().resourceResumptions == 1 &&
                 executor.restored == restored + 128 &&
-                engine.snapshot().resourceReplayTokens == 1 &&
+                engine.snapshot().resourceReplayTokens == 0 &&
                 events.outputs.at(280) == std::vector<uint32_t>{42} &&
                 resources.snapshot().activeRequests == 0 &&
                 resources.snapshot().pool.pagesActive == 0 &&
@@ -6482,6 +6580,9 @@ std::span<const test::TestCase> memoryTests() {
       {"testGrowthKeepsPrefillProgressWhenAnUnstartedPeerCanYield",
        testGrowthKeepsPrefillProgressWhenAnUnstartedPeerCanYield},
       {"testGrowthYieldsLowerPriorityResidentOutsideBatch", testGrowthYieldsLowerPriorityResidentOutsideBatch},
+      {"testMidPrefillSuspensionCountsOnlyProcessedTokensAsReplay",
+       testMidPrefillSuspensionCountsOnlyProcessedTokensAsReplay},
+      {"testRepeatedSuspensionKeepsTheFirstReplayEnd", testRepeatedSuspensionKeepsTheFirstReplayEnd},
       {"testPrefillGrowthPreservesAnActiveDecodePeer", testPrefillGrowthPreservesAnActiveDecodePeer},
       {"testARefusedDecodeLeavesThePromptOutsideItsCommand", testARefusedDecodeLeavesThePromptOutsideItsCommand},
       {"testKvPressureSuspendsInsteadOfKillingActiveWork", testKvPressureSuspendsInsteadOfKillingActiveWork},

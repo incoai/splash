@@ -1,6 +1,7 @@
 """Incremental model-output parsing, output blocks and final answer
 validation."""
 
+import functools
 import re
 import threading
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from .tool_schema import (
     MAX_NAME_LENGTH,
     NAME_SPACE,
     ParameterTypes,
+    is_tag_name,
 )
 
 TOOL_ARGUMENT_DELTA_CHARS = 16 * 1024
@@ -44,6 +46,46 @@ def hold_partial(text, *markers):
         ):
             return text[:-length], text[-length:]
     return text, ""
+
+
+# The character set inside a chat format's tag that the model spelled with
+# tokens other than the tag's own, after the tag's first character, so that
+# the readers of the output (ReasoningSplitter, StreamingToolCallProjector)
+# take a tag only where the model wrote its token and read a spelled one as
+# text, as a request's text that spells a tag stays text; collect removes it
+# from all it returns (unmark). U+FDD0 is a Unicode noncharacter, which no
+# text a client is sent holds.
+SPELLED_TAG_MARK = "﷐"
+
+
+@functools.cache
+def _spelling(tags):
+    return re.compile("|".join(map(re.escape, sorted(tags, key=len, reverse=True))))
+
+
+def mark_spelled_tags(text, tags):
+    """`text`, which the model wrote with tokens other than the tags', with
+    each of `tags` it spells marked (SPELLED_TAG_MARK after the tag's first
+    character), split before its longest end that may begin one of them,
+    which more text may complete."""
+    if not tags:
+        return text, ""
+    marked = _spelling(tuple(tags)).sub(
+        lambda match: match[0][0] + SPELLED_TAG_MARK + match[0][1:], text
+    )
+    return hold_partial(marked, *tags)
+
+
+def unmark(value):
+    """`value` without the marks mark_spelled_tags sets: a text, or the texts
+    of a tool call or of one of its deltas."""
+    if isinstance(value, str):
+        return value.replace(SPELLED_TAG_MARK, "")
+    if isinstance(value, dict):
+        return {key: unmark(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [unmark(item) for item in value]
+    return value
 
 
 class StopSearch:
@@ -316,6 +358,17 @@ def convert_value(text, types):
     return value
 
 
+def _call_name(value):
+    """The function a call's name as the model wrote it, `value`, names: the
+    name without the space around it, where a tool could be declared under
+    it (tool_schema.is_tag_name), as each tool a request declares is; None
+    for any other value. A call's header and Inkling's object are read by
+    this one rule, so a client is never returned a name it could not
+    declare, such as 10 KB of text or a line break."""
+    name = value.strip(NAME_SPACE) if isinstance(value, str) else None
+    return name if is_tag_name(name) else None
+
+
 class StreamingToolCallProjector:
     """Parse the tool calls a model writes in its chat template's layout
     (syntax, a ToolCallSyntax) out of the output as it arrives into OpenAI
@@ -332,12 +385,13 @@ class StreamingToolCallProjector:
     written after the object's name and ends at the call's close; one whose
     header names no function, its name's close straight after the call's
     opening, is held until it closes and named by its object, as a header
-    names one. Names lose the space around them; any other opening that
-    names no function, or a name too long to be one, reads as text; other
-    text inside a call is dropped,
-    and a repeated parameter keeps its first value. A value typed as string
-    alone, or untyped, streams as written; any other converts at its end
-    (convert_value). Text outside calls streams as it arrives, and the
+    names one. Names lose the space around them, and a call's name, from its
+    header or its object, is one a tool could be declared under
+    (_call_name); any other opening that names no function reads as text,
+    as does a call whose object names none; other text inside a call is
+    dropped, and a repeated parameter keeps its first value. A value typed
+    as string alone, or untyped, streams as written; any other converts at
+    its end (convert_value). Text outside calls streams as it arrives, and the
     reasoning's close there (think_close) is dropped: a model may write one
     again after its reasoning has ended, or with thinking off.
 
@@ -358,10 +412,9 @@ class StreamingToolCallProjector:
     ):
         # The types of the tools its calls name, read as they name them.
         self.tool_types = ParameterTypes(policy) if policy is not None else None
-        # The tools a call may name: those the request declares, whose names
-        # its calls are returned under (ToolPolicy.declared_name).
+        # The request's tools, under whose names its calls are returned where
+        # they name one (ToolPolicy.declared_name).
         self.policy = policy
-        self.declared = policy.names if policy is not None else frozenset()
         # The output from the open call on (put), and where in it the call's
         # opening begins: a call that is not returned is the text the model
         # wrote.
@@ -372,12 +425,12 @@ class StreamingToolCallProjector:
         # was not (REJECTED_CALL_REASONS).
         self.rejected_call = None
         self.rejections = []
-        # Whether the output streams: a call of a declared tool then streams
-        # once its arguments begin as an object (_start_call), as OpenAI
-        # and Anthropic stream them; otherwise a call is held
-        # until it closes. The open call streams (call_streams), whether its
-        # JSON arguments' start has been read (arguments_read), and the id of
-        # a streamed call the output cut, which ends incomplete.
+        # Whether the output streams: a call then streams once its arguments
+        # begin as an object (_start_call), as OpenAI and Anthropic stream
+        # them; otherwise a call is held until it closes. The open call
+        # streams (call_streams), whether its JSON arguments' start has been
+        # read (arguments_read), and the id of a streamed call the output
+        # cut, which ends incomplete.
         self.streaming = streaming
         self.call_streams = False
         self.arguments_read = False
@@ -394,7 +447,8 @@ class StreamingToolCallProjector:
         self.state = "output" if structured else "content"
         self.call_index = 0
         # The open call, None while the text names none: the declared tool it
-        # names, else its name as written, and its name as written.
+        # names (ToolPolicy.declared_name), else its name as written, and its
+        # name as written.
         self.call_id = None
         self.function_name = None
         self.written_name = None
@@ -488,22 +542,27 @@ class StreamingToolCallProjector:
         self._emit_content(self.syntax.call_open + name, events)
 
     def _begin_call(self, name, events):
-        # A call of the "json" kind whose header names no function may name
-        # it in its object, once the header closes (body_open, _end_body).
-        if not name.strip(NAME_SPACE) and self.syntax.arguments != "json":
+        # A header names its function by the one rule (_call_name): an
+        # opening whose header holds no such name is text, but for a call of
+        # the "json" kind whose header is space alone, which its object may
+        # name once the header closes (body_open, _end_body).
+        written = _call_name(name)
+        if written is None and (
+            name.strip(NAME_SPACE) or self.syntax.arguments != "json"
+        ):
             self._not_a_call(name, events)
             return
         self.state = "arguments"
         self.argument_fragments = []
         self.parameter_count = 0
         self.parameter_names = set()
-        self.written_name = name.strip(NAME_SPACE)
+        self.written_name = written or ""
         name = self.policy.declared_name(self.written_name) or self.written_name
         self.function_name = name
         self.call_id = f"call_{self.request_id}_{self.call_index}"
         self.parameter_types, self.other_types = self.tool_types.of(name)
         self.arguments_read = False
-        if self.streaming and name in self.declared and self.syntax.arguments != "json":
+        if self.streaming and self.syntax.arguments != "json":
             # Arguments the projector writes are an object from their start.
             self._start_call(events)
         if self.syntax.arguments == "json":
@@ -587,38 +646,35 @@ class StreamingToolCallProjector:
             if isinstance(arguments, dict):
                 text = json_codec.dumps(arguments)
             # A call whose header names no function is the call of the
-            # declared tool its object names, as a header's name would be
-            # (ToolPolicy.declared_name); one that names none is its text.
+            # function its object names, under the rule a header's name
+            # follows (_call_name); one whose object names none is its text.
             named = (
-                value.get(self.syntax.json_name_key)
+                _call_name(value.get(self.syntax.json_name_key))
                 if isinstance(value, dict)
                 else None
             )
-            if not self.written_name and isinstance(named, str):
-                self.function_name = self.policy.declared_name(named) or ""
+            if not self.written_name and named is not None:
+                self.function_name = self.policy.declared_name(named) or named
             self._emit_argument(text.strip() or "{}", events)
         self._finish_call(events)
 
     def _finish_call(self, events):
         """Close the open call. One that has streamed (_start_call) ends as
-        sent; arguments that turned out not to be JSON are counted. A held
-        one is returned, and streamed whole, where it names a declared tool
-        (ToolPolicy.declared_name) and its arguments read as a JSON object;
-        otherwise it is the text the model wrote, once the text after it
-        shows where the call ends (_settle_rejected)."""
+        sent. A held one is returned, and streamed whole, where it names a
+        function and its arguments read as a JSON object; otherwise it is the
+        text the model wrote, once the text after it shows where the call
+        ends (_settle_rejected): a call of the "json" kind whose header and
+        object name no function is no call, as an opening that names none is
+        not (_not_a_call). Arguments that are not a JSON object are
+        counted."""
         if self.syntax.arguments != "json":
             self._emit_argument("}", events)
         arguments = "".join(self.argument_fragments)
-        if self.function_name not in self.declared:
-            reason = "undeclared"
-        elif not _arguments_object(arguments):
-            reason = "invalid_arguments"
-        else:
-            reason = None
-        if self.call_streams and reason is not None:
-            self.rejections.append(reason)
-            reason = None
-        elif reason is None and not self.call_streams:
+        readable = _arguments_object(arguments)
+        if not readable:
+            self.rejections.append("invalid_arguments")
+        returned = self.call_streams or (readable and bool(self.function_name))
+        if returned and not self.call_streams:
             if not self.streamed_count:
                 # Whitespace before the first text only framed the calls.
                 self.content_fragments.clear()
@@ -627,7 +683,7 @@ class StreamingToolCallProjector:
                 ("tool", {"index": self.call_index, "function": {"arguments": chunk}})
                 for chunk in argument_deltas(arguments)
             )
-        if reason is None:
+        if returned:
             self.closed_calls.append(
                 {
                     "id": self.call_id,
@@ -639,7 +695,6 @@ class StreamingToolCallProjector:
             self.text_visible = False
             self.call_start = None
         else:
-            self.rejections.append(reason)
             self.rejected_call = self.call_start
         self.call_id = None
         self.function_name = None
@@ -743,10 +798,11 @@ class StreamingToolCallProjector:
                 self.state == "body_arguments"
                 and self.streaming
                 and not self.arguments_read
-                and self.function_name in self.declared
+                and self.function_name
             ):
                 # A streaming call starts once its arguments begin as an
-                # object; any other is held, and is text once it closes.
+                # object; any other is held, and is text once it closes, as
+                # one that names no function is.
                 first = self.pending.lstrip()
                 if not first:
                     break
@@ -761,10 +817,12 @@ class StreamingToolCallProjector:
                     continue
                 if self.state == "body_arguments":
                     # The object's own close, the last character before the
-                    # call's, waits for the text after it.
+                    # call's but for whitespace, waits with that whitespace
+                    # for the text after it.
                     ready, held = hold_partial(self.pending, syntax.call_close)
-                    if ready.endswith("}"):
-                        ready, held = ready[:-1], "}" + held
+                    close = len(ready.rstrip()) - 1
+                    if close >= 0 and ready[close] == "}":
+                        ready, held = ready[:close], ready[close:] + held
                     if ready:
                         self._emit_argument(ready, events)
                     self.pending = held
@@ -877,10 +935,8 @@ class StreamingToolCallProjector:
             self.argument_fragments = []
         if not incomplete:
             if self.state == "name":
-                # A name too long to be one stays text, as the content reads it.
-                name = ""
-                if len(self.pending) <= MAX_NAME_LENGTH:
-                    name, self.pending = self.pending, ""
+                # Output that ends in a call's name ends the name there.
+                name, self.pending = self.pending, ""
                 self._begin_call(name, events)
             if self.state == "value":
                 self.pending = ""
@@ -927,14 +983,14 @@ class StreamingToolCallProjector:
         return content, calls, events
 
 
-# Why a call the model wrote was not returned whole: it named a tool the
-# request does not declare (returned as text), its arguments are not a JSON
-# object (as text where it was held, as sent where it had streamed), or the
-# output ended before it closed (dropped where it was held, ended incomplete
-# where it had streamed).
-REJECTED_CALL_REASONS = ("undeclared", "invalid_arguments", "cut")
+# Why a call the model wrote was not returned whole: its arguments are not a
+# JSON object (as text where it was held, as sent where it had streamed), or
+# the output ended before it closed (dropped where it was held, ended
+# incomplete where it had streamed). A call is returned whatever tool it
+# names: a client answers one it does not have, as it answers any call that
+# fails, and the model goes on, where text in its place ends the turn.
+REJECTED_CALL_REASONS = ("invalid_arguments", "cut")
 _REJECTED_CALL_WORDS = {
-    "undeclared": "undeclared tool",
     "invalid_arguments": "arguments not a JSON object",
     "cut": "cut before its close",
 }

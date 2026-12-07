@@ -161,8 +161,8 @@ struct ServeSettings: Equatable {
 /// A `splash serve` option the Server screen offers: its flag, its words, its part of the screen,
 /// and how its value is chosen. `all` holds every option `splash serve` takes but those the app
 /// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
-/// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--chat-template-file`)
-/// and `--reasoning-effort`, which it leaves to the command line.
+/// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--chat-template-file`,
+/// `--loop-adapter`) and `--reasoning-effort`, which it leaves to the command line.
 struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"
@@ -479,11 +479,11 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "16G"))),
         LaunchOption(
             flag: "--ple-memory", title: "PLE table",
-            help: "Memory for Qwen3.8-Flash-Next’s per-layer n-gram embedding table; the rest is read from the SSD. All loads the whole table, tens of GB.",
+            help: "Memory for the per-layer n-gram embedding table of Qwen3.8-Flash-Next and Qwen4-35B-A3B; the rest is read from the SSD. All loads the whole table: 11.5 GB for Qwen4-35B-A3B's 4-bit GGUF, 28.8 GB for Flash-Next's.",
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "2G"))),
         LaunchOption(
             flag: "--sparse-kv-memory", title: "Sparse KV cache",
-            help: "Memory for the sparse-attention KV blocks Qwen3.8-Flash-Next reads back from the SSD; never below its floor.",
+            help: "Memory for the sparse-attention KV blocks Qwen3.8-Flash-Next and Qwen4-35B-A3B read back from the SSD; never below its floor.",
             section: .memory, kind: .choice(standard: "Auto", choices: [], custom: size(example: "1200M")),
             requires: [ssdCache]),
     ]
@@ -501,6 +501,18 @@ extension LaunchOption {
             section: .cache,
             kind: .choice(standard: "No Limit", choices: [("100G", "100 GB"), ("200G", "200 GB"), ("500G", "500 GB")],
                           custom: size(example: "300G")),
+            requires: [ssdCache]),
+        LaunchOption(
+            flag: "--cache-history-spacing", title: "Earlier turns",
+            help: "How far apart the SSD cache keeps points in a conversation’s earlier turns. A turn regenerated or edited there reads again from the nearest one, so closer points read less again and write more to the SSD.",
+            section: .cache,
+            kind: .choice(standard: "Every \(ContextLength.figure(HistorySpacing.standard)) tokens",
+                          choices: [HistorySpacing.floor, 16 * 1024].map {
+                              (ContextLength.text($0), "Every \(ContextLength.figure($0)) tokens")
+                          },
+                          custom: Value(prompt: "12K",
+                                        message: "A token count from \(ContextLength.figure(HistorySpacing.floor)) up, such as 12K.",
+                                        parse: { ContextLength.parse($0).flatMap { $0 >= HistorySpacing.floor ? ContextLength.text($0) : nil } })),
             requires: [ssdCache]),
         LaunchOption(
             flag: "--persistent-cache", title: "Keep after stopping",
@@ -764,6 +776,15 @@ enum Sampling {
     }
 }
 
+/// How far apart, in tokens, the SSD cache writes a conversation's earlier turns
+/// (`--cache-history-spacing`): `splash serve`'s default and floor, serve_options.py's
+/// DEFAULT_CACHE_HISTORY_SPACING and MIN_CACHE_HISTORY_SPACING, which a test holds these to
+/// (ServeSettingsTests), and dev/tests/server/test_serve_options.py those to the engine's.
+enum HistorySpacing {
+    static let standard = 8192
+    static let floor = 4096
+}
+
 /// How long a model's context may grow, in tokens, as `--max-context` takes it; the server fits
 /// it to memory on Auto.
 enum ContextLength {
@@ -805,10 +826,10 @@ enum ContextLength {
         "Past the model’s own window\(window.map { ", \(figure($0))," } ?? "") it stretches it with YaRN, which changes answers at every length."
     }
 
-    /// The most context `splash serve` takes, its MAX_YARN_CONTEXT_TOKENS, which a test holds this
+    /// The most context `splash serve` takes, its MAX_CONTEXT_TOKENS, which a test holds this
     /// to (ServeSettingsTests); dev/tests/install/test_families.py holds that to the most any
     /// family serves.
-    static let ceiling = 1_010_000
+    static let ceiling = 1_048_576
 
     /// A length typed as `--max-context` takes it: a token count, with K for 1024 tokens or M for
     /// a million, up to `ceiling`; nil for anything else.

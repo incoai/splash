@@ -383,10 +383,20 @@ class SmokeRealTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             self.closed_cache(Path(temporary))
             smoke_real.require_closed_cache(Path(temporary))
+        # A windowed model's cache (Inkling-2-Mini's, Flint's) keeps its KV
+        # pages' window parts in a pair of their own.
+        with TemporaryDirectory() as temporary:
+            directory = self.closed_cache(Path(temporary))
+            for name in smoke_real.WINDOW_FILES:
+                (directory / name).touch()
+            smoke_real.require_closed_cache(Path(temporary))
         for name, change in {
             "serving": lambda directory: (directory / "serving").touch(),
             "probation": lambda directory: (directory / "probation").touch(),
             "missing file": lambda directory: (directory / "state.slots").unlink(),
+            "half a window pair": lambda directory: (
+                directory / "kv-window.slots"
+            ).touch(),
             "open to others": lambda directory: directory.chmod(0o755),
             "another namespace": lambda directory: (directory.parent / "fe").mkdir(),
             "no namespace": lambda directory: directory.rename(

@@ -9,6 +9,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -146,15 +147,19 @@ void baselinePlans() {
         for (uint32_t rows = 1; rows <= most; ++rows)
           covers(bound, plans.moe(shape, kRouterFormat, rows, StepKind::Prefill).workspace(), 1, kMoeWorkspaceFields);
       }
-      // A decode step's plan is its rows': a verify block's 9 to 16 rows on
-      // 16-row tiles, each expert's routes one tile; otherwise 8-row tiles
-      // while they route at most once per expert, as the routed shape's 32
-      // rows do and the tiny shapes' 8 do not.
+      // A decode step's plan is its rows': a verify block's 9 to 16 rows in
+      // place on 16-row tiles on Apple10 and Apple11, each expert's routes one
+      // tile; otherwise, Apple9's verify block among them (its narrow steps
+      // hold 8 rows), gathered onto 8-row tiles while they route at most once
+      // per expert, as the routed shape's 32 rows do and the tiny shapes' 8 do
+      // not.
       for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
         const auto selected = plans.moe(shape, kRouterFormat, lanes * 8, StepKind::Decode);
-        require(selected.tileRows() == (lanes == 2                                         ? 16U
+        const bool verifyBlock = lanes == 2 && family != 9;
+        require(selected.tileRows() == (verifyBlock                                        ? 16U
                                         : lanes * 8 * shape.expertsPerToken > shape.experts ? 32U
-                                                                                            : 8U),
+                                                                                            : 8U) &&
+                    selected.narrow() == (lanes == 1 || verifyBlock),
                 "MoE decode baseline changed");
       }
     }
@@ -265,8 +270,9 @@ void decodeStepsRoundNoActivations() {
 }
 
 // MoE plans run the three expert passes on staged tiles on every GPU: a
-// verify block's 9 to 16 rows on 16-row tiles, each expert's routes one tile;
-// otherwise 8-row tiles while a step's routes average at most one row per
+// verify block's 9 to 16 rows in place on 16-row tiles on Apple10 and
+// Apple11, each expert's routes one tile; otherwise, Apple9's verify block
+// among them, 8-row tiles while a step's routes average at most one row per
 // expert, as a decode step's of up to four lanes do, 32-row tiles past that.
 void ggufMoePlans() {
   const MoeShape shape = routedShape;
@@ -277,7 +283,9 @@ void ggufMoePlans() {
     ExecutionPlans plans(capabilities, Int8Activations::On);
     for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
       const MoePlan plan = plans.moe(shape, kRouterFormat, lanes * 8, StepKind::Decode);
-      require(plan.tileRows() == (lanes == 2 ? 16U : 8U) && plan.configuration().ggufRouterTile == FloatTile::Simdgroup,
+      const bool verifyBlock = lanes == 2 && family != 9;
+      require(plan.tileRows() == (verifyBlock ? 16U : 8U) && plan.narrow() == (lanes == 1 || verifyBlock) &&
+                  plan.configuration().ggufRouterTile == FloatTile::Simdgroup,
               "GGUF MoE decode plan left its 8-row tiles");
       covers(plans.moeWorkspace(shape, kRouterFormat, kStepRows, StepKind::Decode), plan.workspace(), 1, kMoeWorkspaceFields);
     }
@@ -400,6 +408,53 @@ void unknownCoreCount() {
                   planned.moe(routedShape, kRouterFormat, lanes * 8, StepKind::Decode).configuration(),
               "an unknown core count planned a MoE decode step for other than the assumed cores");
   }
+}
+
+// A GPU core count its family does not list reads at the rate a core of the
+// count listed nearest below it times its cores, no faster than the count
+// listed nearest above (DeviceCapabilities::classMemoryBytesPerSecond): the
+// listed counts keep their rates, every other count of each family has a
+// rate, never less than a smaller count's, and a device that reports no
+// count has none. A 64-core M5 Ultra reads twice the 32-core M5 Max, so the
+// matrix tile splits a 2048 x 2048 Q4_K projection of 8 rows, whose 64
+// threadgroups keep 295 KB in flight against the 541 KB of 600 ns of that
+// rate, in two, where without a rate it ran unsplit.
+void memoryRates() {
+  constexpr uint64_t m4 = 109'553'136'383, m6 = 161'859'877'733, pro = 290'677'085'356, m5Max = 450'935'564'252;
+  for (const auto &[gpu, cores, rate] : {std::tuple{GpuClass::Apple9, 10U, m4}, {GpuClass::Apple10, 16U, pro},
+                                        {GpuClass::Apple10, 20U, pro}, {GpuClass::Apple10, 32U, m5Max},
+                                        {GpuClass::Apple11, 12U, m6}})
+    require(DeviceCapabilities::classMemoryBytesPerSecond(gpu, cores) == rate, "a listed GPU's memory rate moved");
+  for (const GpuClass gpu : {GpuClass::Apple9, GpuClass::Apple10, GpuClass::Apple11}) {
+    require(DeviceCapabilities::classMemoryBytesPerSecond(gpu, 0) == 0, "a device of no core count has a rate");
+    uint64_t previous = 0;
+    for (uint32_t cores = 1; cores <= 256; ++cores) {
+      const uint64_t rate = DeviceCapabilities::classMemoryBytesPerSecond(gpu, cores);
+      require(rate && rate >= previous, "a GPU of " + std::to_string(cores) + " cores reads no faster than one of " +
+                                            std::to_string(cores - 1) + " or at no rate");
+      previous = rate;
+    }
+  }
+  require(DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 64) == 2 * m5Max &&
+              DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 80) == m5Max * 80 / 32 &&
+              DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 40) == m5Max * 40 / 32 &&
+              DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 24) == pro * 24 / 20 &&
+              DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 18) == pro &&
+              DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 10) == pro * 10 / 16 &&
+              DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple9, 80) == m4 * 8 &&
+              DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple11, 24) == m6 * 2,
+          "an unlisted GPU's memory rate is not its family's scaled per core");
+  const auto split = [](uint64_t bytesPerSecond) {
+    DeviceCapabilities capabilities = device(10);
+    capabilities.gpuCoreCount = 64;
+    capabilities.memoryBytesPerSecond = bytesPerSecond;
+    return selectProjection(KernelCalibration::of(capabilities), Int8Activations::On, StepKind::Decode,
+                            {{2048, 2048}, 8}, {.formatClass = FormatClass::FourBitsOrMore, .weightBits16 = 72});
+  };
+  const LinearConfig unrated = split(0), rated = split(DeviceCapabilities::classMemoryBytesPerSecond(GpuClass::Apple10, 64));
+  require(unrated.tile == LinearTile::GgufMatrix && rated.tile == LinearTile::GgufMatrix && unrated.splits == 1 &&
+              rated.splits == 2,
+          "a 64-core Apple10 GPU's matrix tile does not split by its rate");
 }
 
 void workspaceBounds() {
@@ -612,12 +667,13 @@ int main() {
     ggufMoePlans();
     decodeStepsRoundNoActivations();
     unknownCoreCount();
+    memoryRates();
     prefillSplitsFollowTheDeviceRow();
     workspaceBounds();
     draftGateUpScratch();
     invalidLookupsAndContextEdges();
     std::cout << "PASS execution plans: device policies, int8 activations on and off, the draft's bf16 prefill, "
-                 "device MoE tiles, B1-B4 and prefill workspace bounds (CPU only)\n";
+                 "device MoE tiles, memory rates, B1-B4 and prefill workspace bounds (CPU only)\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "FAIL execution plans: " << error.what() << '\n';

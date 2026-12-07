@@ -29,9 +29,14 @@ from dev.tests.fixture_files import (  # noqa: E402
 )
 
 DTYPES = ("BF16", "F16", "F32")
-# The name prefix of each safetensors source's tower: MLX's, and transformers'
-# (as Model Optimizer keeps it).
-TOWER = {"mlx": "vision_tower.", "transformers": "model.visual."}
+# The name prefix of each safetensors source's tower: MLX's, transformers'
+# (as Model Optimizer keeps it), and mlx-community's Qwen4-35B-A3B
+# conversions', whose patch embedding is transformers' flattened.
+TOWER = {
+    "mlx": "vision_tower.",
+    "transformers": "model.visual.",
+    "mlx-community": "model.vision_tower.",
+}
 GGML_TYPES = {"F32": 0, "F16": 1, "Q4_0": 2, "Q8_0": 8, "BF16": 30}
 VISION_SHARD = "model-00001-of-00002.safetensors"
 TEXT_SHARD = "model-00002-of-00002.safetensors"
@@ -52,7 +57,8 @@ def encode(values, dtype):
 
 def fixture(root, source, shift=0, case=None):
     """Writes a tiny tower (depth 2, width 8, 2x2 patches) of source "mlx",
-    "transformers" or "gguf" whose tensors cycle through BF16, F16 and F32,
+    "transformers", "mlx-community" or "gguf" whose tensors cycle through
+    BF16, F16 and F32,
     and the vision/model.bin it must prepare."""
     tensors = {}
     sections = []
@@ -89,9 +95,9 @@ def fixture(root, source, shift=0, case=None):
                     dtype,
                     encode(values, dtype),
                 )
-            elif source == "transformers":
+            elif source in ("transformers", "mlx-community"):
                 tensors[TOWER[source] + mlx] = (
-                    [rows, 3, 2, 2, 2],
+                    [rows, 3, 2, 2, 2] if source == "transformers" else [rows, 24],
                     dtype,
                     encode(image, dtype),
                 )
@@ -168,9 +174,10 @@ def fixture(root, source, shift=0, case=None):
         if case == "quantized":
             tensors[quantized_scales(source)] = ([24, 1], "BF16", bytes(48))
         write_safetensors(root / VISION_SHARD, tensors)
-        norm = {"mlx": "language_model.model.norm.weight"}.get(
-            source, "model.language_model.norm.weight"
-        )
+        norm = {
+            "mlx": "language_model.model.norm.weight",
+            "mlx-community": "model.norm.weight",
+        }.get(source, "model.language_model.norm.weight")
         write_safetensors(root / TEXT_SHARD, {norm: ([8], "BF16", bytes(16))})
         return
     metadata = {
@@ -589,12 +596,12 @@ def check_inkling(binary, root):
 
 
 def quantized_scales(source):
-    scales = "scales" if source == "mlx" else "weight_scale"
+    scales = "scales" if source in ("mlx", "mlx-community") else "weight_scale"
     return TOWER[source] + "blocks.0.attn.qkv." + scales
 
 
 def prepare(binary, directory, source):
-    # MLX's and transformers' towers are both the loader's safetensors source.
+    # Every safetensors naming is the loader's safetensors source.
     loader = "gguf" if source == "gguf" else "safetensors"
     command = [binary, loader, str(directory), str(directory / "expected.bin")]
     return subprocess.run(command, text=True, capture_output=True)
@@ -607,7 +614,7 @@ def main():
     golden = json.loads(Path(sys.argv[2]).read_text())["vision_image"]
     with tempfile.TemporaryDirectory(prefix="splash-vision-preparation-") as temp:
         root = Path(temp)
-        for source in ("mlx", "transformers", "gguf"):
+        for source in ("mlx", "transformers", "mlx-community", "gguf"):
             safetensors = source in TOWER
             file = VISION_SHARD if safetensors else "mmproj.gguf"
             # Every tensor as BF16, F16 and F32; BF16 is copied and exact F32
@@ -677,7 +684,8 @@ def main():
         assert result.returncode == 0, result.stderr
         check_inkling(binary, root)
         print(
-            "Vision layouts from MLX, transformers and GGUF, exact BF16 conversion, "
+            "Vision layouts from MLX, transformers, mlx-community's Qwen4 and GGUF, "
+            "exact BF16 conversion, "
             "rejected sources and zero padding, and Inkling's tower from an mmproj "
             "with Q8_0 matrices and from its release's and transformers' "
             "checkpoints and oMLX's and an nvfp4 conversion's under vision_tower. PASS"

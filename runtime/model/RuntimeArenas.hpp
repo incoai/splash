@@ -318,10 +318,105 @@ struct TargetRows final {
   return false;
 }
 
+// The phase of a layer whose dispatches use a target step tensor: a GDN or an
+// attention mixer, then a dense FFN (whose GPU channels complete before AneFfn
+// returns) or a MoE block (its routing scores and expert passes). The phases'
+// tensors share one page-aligned region past the carried ones, each phase's
+// from its start (214.6 MiB less prefill scratch on Qwen3.6-35B-A3B), so a
+// later phase writes over an earlier one's tensors. A tensor read after its
+// phase, by a later one or, in a prefill group, by its chunk's expert passes
+// once the other chunks' mixers ran, must not be overlaid: it is Carried, a
+// group tensor (targetGroupTensor). Each tensor names its phase, a MoE scratch
+// field by name, and a tensor that names none does not compile.
+enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Count };
+
+[[nodiscard]] constexpr TargetPhase targetTensorPhase(TargetTensor tensor) {
+  if (targetGroupTensor(tensor)) return TargetPhase::Carried;
+  switch (tensor) {
+  case TargetTensor::GdnPacked:
+  case TargetTensor::GdnQueries:
+  case TargetTensor::GdnKeys:
+  case TargetTensor::GdnValues:
+  case TargetTensor::GdnDecay:
+  case TargetTensor::GdnBeta:
+  case TargetTensor::Recurrent:
+  case TargetTensor::GdnHidden:
+    return TargetPhase::Gdn;
+  case TargetTensor::FullPacked:
+  case TargetTensor::FullQueries:
+  case TargetTensor::AttentionPartials:
+  case TargetTensor::AttentionStatistics:
+  case TargetTensor::AttentionHidden:
+    return TargetPhase::Attention;
+  case TargetTensor::Intermediate:
+    return TargetPhase::DenseFfn;
+  // Carried above, or a MoE scratch field of the expert passes below.
+  case TargetTensor::Hidden0:
+  case TargetTensor::Hidden1:
+  case TargetTensor::Normalized:
+  case TargetTensor::GdnOutput:
+  case TargetTensor::AttentionOutput:
+  case TargetTensor::RopeCos:
+  case TargetTensor::RopeSin:
+  case TargetTensor::MoeScratch:
+  case TargetTensor::MoeScratchLast:
+  case TargetTensor::Count:
+    break;
+  }
+  for (const auto pass : {&ops::MoeScratch::groupedInput, &ops::MoeScratch::expertIntermediate,
+                          &ops::MoeScratch::expertOutput, &ops::MoeScratch::inputCodes,
+                          &ops::MoeScratch::inputScales, &ops::MoeScratch::groupedCodes,
+                          &ops::MoeScratch::groupedScales})
+    for (size_t field = 0; field < ops::kMoeScratchFields.size(); ++field)
+      if (ops::kMoeScratchFields[field].buffer == pass && tensor == moeScratchTensor<TargetTensor>(field))
+        return TargetPhase::MoeFfn;
+  throw std::logic_error("a target tensor names no layer phase");
+}
+// Each tensor's phase as a constant: a tensor that names none throws, which
+// does not compile.
+static_assert([] {
+  for (uint32_t index = 0; index < targetTensorCount; ++index)
+    (void)targetTensorPhase(static_cast<TargetTensor>(index));
+  return true;
+}(), "every target tensor names its layer phase");
+
 // The bytes of each target tensor of commands of `shape`, a group tensor's
 // holding every chunk's rows, each chunk's aligned.
 [[nodiscard]] std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeometry &target,
                                                                        const TargetRows &shape);
+
+// The placed offsets and sizes of a TargetArena's tensors and its total bytes.
+struct TargetArenaLayout final {
+  std::array<uint64_t, targetTensorCount> sizes{};
+  std::array<uint64_t, targetTensorCount> offsets{};
+  uint64_t bytes = 0;
+};
+
+// Places carried tensors one after another and overlays each transient phase
+// from the same aligned offset past them.
+[[nodiscard]] inline TargetArenaLayout targetArenaLayout(const QwenTargetGeometry &target, const TargetRows &shape) {
+  TargetArenaLayout layout;
+  layout.sizes = targetTensorBytes(target, shape);
+  uint64_t carried = 0;
+  for (uint32_t index = 0; index < targetTensorCount; ++index) {
+    if (targetTensorPhase(static_cast<TargetTensor>(index)) != TargetPhase::Carried) continue;
+    layout.offsets[index] = carried;
+    carried = checkedAdd(carried, alignUp(layout.sizes[index]), "target arena");
+  }
+  std::array<uint64_t, static_cast<uint32_t>(TargetPhase::Count)> cursors{};
+  cursors.fill(carried);
+  uint64_t total = carried;
+  for (uint32_t index = 0; index < targetTensorCount; ++index) {
+    const TargetPhase phase = targetTensorPhase(static_cast<TargetTensor>(index));
+    if (phase == TargetPhase::Carried) continue;
+    uint64_t &cursor = cursors[static_cast<uint32_t>(phase)];
+    layout.offsets[index] = cursor;
+    cursor = checkedAdd(cursor, alignUp(layout.sizes[index]), "target arena");
+    total = std::max(total, cursor);
+  }
+  layout.bytes = total;
+  return layout;
+}
 
 // The target step tensors of a command (TargetRows), views of an arena's
 // allocation from `offset` on: a prompt's (the prefill arena's) or a decode
@@ -332,24 +427,19 @@ struct TargetRows final {
 class TargetArena final {
 public:
   [[nodiscard]] static uint64_t bytes(const QwenTargetGeometry &target, const TargetRows &shape) {
-    uint64_t total = 0;
-    for (const uint64_t value : targetTensorBytes(target, shape))
-      total = checkedAdd(total, alignUp(value), "target arena");
-    return total;
+    return targetArenaLayout(target, shape).bytes;
   }
 
   TargetArena(metal::MetalBackend &backend, const metal::MetalBuffer &base, uint64_t offset,
               const QwenTargetGeometry &target, const TargetRows &shape)
       : shape_(shape) {
-    const auto sizes = targetTensorBytes(target, shape);
-    uint64_t cursor = offset;
-    for (uint32_t index = 0; index < sizes.size(); ++index) {
-      if (sizes[index]) {
-        tensors_[index] = backend.view(base, cursor, sizes[index]);
-        if (shape.chunks > 1 && targetGroupTensor(static_cast<TargetTensor>(index)))
-          chunkViews_[index] = groupViews(backend, base, cursor, sizes[index], shape.chunks);
-      }
-      cursor += alignUp(sizes[index]);
+    const TargetArenaLayout layout = targetArenaLayout(target, shape);
+    for (uint32_t index = 0; index < layout.sizes.size(); ++index) {
+      if (!layout.sizes[index]) continue;
+      const uint64_t at = checkedAdd(offset, layout.offsets[index], "target arena");
+      tensors_[index] = backend.view(base, at, layout.sizes[index]);
+      if (shape.chunks > 1 && targetGroupTensor(static_cast<TargetTensor>(index)))
+        chunkViews_[index] = groupViews(backend, base, at, layout.sizes[index], shape.chunks);
     }
   }
 

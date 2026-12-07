@@ -9,6 +9,10 @@
 
 namespace splash::ops {
 
+// A draft's attention: its widths, its heads (one of the pairs the kernels
+// are compiled for, metal/abi/DraftAttention.h) and whether a block row sees
+// only the block rows up to its own (causal) or all of them; every row sees
+// the ring window it reaches either way.
 struct DraftAttentionShape final {
   uint32_t hiddenSize = 0;
   uint32_t dynamicSize = 0;
@@ -17,6 +21,7 @@ struct DraftAttentionShape final {
   uint32_t queryHeads = 0;
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
+  bool causal = false;
 
   bool operator==(const DraftAttentionShape &) const = default;
 };
@@ -37,7 +42,7 @@ class DraftAttentionPlan final {
 public:
   [[nodiscard]] DraftAttentionShape shape() const noexcept { return shape_; }
   [[nodiscard]] uint32_t lanes() const noexcept { return lanes_; }
-  // The attention core's history splits of each (lane, KV head).
+  // The attention core's history splits of each (lane, query group).
   [[nodiscard]] uint32_t splits() const noexcept { return splits_; }
   [[nodiscard]] DraftAttentionWorkspace workspace() const noexcept;
 
@@ -86,8 +91,8 @@ struct DraftDecodeAttentionBuffers final {
 
 class DraftAttention final {
 public:
-  // `lanes` lanes' plan whose attention core splits each (lane, KV head)'s
-  // history `splits` ways (1 to SPLASH_DRAFT_ATTENTION_MOST_SPLITS).
+  // `lanes` lanes' plan whose attention core splits each (lane, query
+  // group)'s history `splits` ways (1 to SPLASH_DRAFT_ATTENTION_MOST_SPLITS).
   [[nodiscard]] static DraftAttentionPlan plan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits);
 
   static void addConvolution(metal::CommandGraph &graph,

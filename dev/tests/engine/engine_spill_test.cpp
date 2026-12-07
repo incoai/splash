@@ -311,6 +311,77 @@ void testAUnitsWaitRunsOutWithoutACommand() {
   spill.runUntilIdle();
 }
 
+// A lane free to run keeps no retry time. A Normal prompt whose unit meets the wall, where its pages' copies start,
+// takes a retry time 100 ms on (Engine::refuse), and a Foreground decoder and prompt sent then hold it off past that
+// time. Once the decoder's step right after a unit of the Foreground prompt meets the wall, its own copies on their
+// way, the prompt's next unit waits for it and no command runs (Scheduler::waitsUntil). The engine asked to be woken at
+// once, for the Normal lane's retry long past, which no tick acts on before that wait ends: its loop polled without
+// blocking meanwhile.
+void testALaneFreeToRunKeepsNoRetryTime() {
+  Spilling spill(100'000, true, 1'000'000, 0, {4}, {}, {}, false, {.count = 8192});
+  spill.model.decodeTokens = KvCache::pageTokens;
+  spill.model.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
+    return test::CommandTimes{.wallMilliseconds = 10.0};
+  };
+  const auto submit = [&](uint64_t id, uint32_t tokens, uint32_t output, RequestPriority priority) {
+    EngineRequest sent = request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
+    sent.maxNewTokens = output;
+    sent.deadlineMilliseconds = 1e9;
+    sent.priority = priority;
+    spill.engine.submit(std::move(sent));
+  };
+  const auto fullPages = [&] {
+    return static_cast<uint32_t>(spill.storage.allocatedBytes() / spill.storage.bytesPerPage(kv::PageForm::Full));
+  };
+  const auto processed = [&](uint64_t id) {
+    for (const ActiveRequestSnapshot &active : spill.engine.snapshot().activeRequests)
+      if (active.id == id)
+        return active.promptProcessed;
+    return 0u;
+  };
+  // The Normal prompt's first unit runs and leaves the wall; its second meets it and takes a retry time.
+  submit(3, 512 + 12 * 2048, 8, RequestPriority::Normal);
+  for (uint32_t step = 0; step < 10 && !spill.engine.commandInFlight(); ++step)
+    static_cast<void>(spill.engine.tick(spill.now++));
+  spill.storage.budgetPages = fullPages();
+  for (uint32_t step = 0; step < 10 && (spill.engine.tick(spill.now) || spill.engine.commandInFlight()); ++step)
+    spill.now += 1.0;
+  const double retry = spill.now + kResourceRetryBackoffMilliseconds;
+  require(processed(3) == 2048 && spill.engine.nextWakeupMilliseconds() == retry,
+          "the Normal prompt's second unit took no retry time at the wall");
+  // Room again for the Foreground decoder and prompt; past the Normal lane's retry, the wall stands again once a
+  // unit of the prompt is in flight and no Full page is free.
+  spill.storage.budgetPages = 8192;
+  submit(1, 7 * KvCache::pageTokens + 25, 4'000, RequestPriority::Foreground);
+  submit(2, 512 + 40 * 2048, 8, RequestPriority::Foreground);
+  uint64_t units = spill.engine.snapshot().scheduler.prefillBatches;
+  bool walled = false;
+  uint32_t idleTicks = 0, past = 0;
+  for (uint32_t step = 0; step < 300; ++step) {
+    const bool progressed = spill.engine.tick(spill.now);
+    const uint64_t planned = spill.engine.snapshot().scheduler.prefillBatches;
+    if (!walled && spill.now > retry && planned > units && spill.engine.commandInFlight() &&
+        spill.events.outputs.contains(1) && !spill.pool.freePageCount(kv::PageForm::Full)) {
+      spill.storage.budgetPages = fullPages();
+      walled = true;
+    }
+    units = planned;
+    const std::optional<double> wakeup = spill.engine.nextWakeupMilliseconds();
+    const bool nothing = !progressed && !spill.engine.commandInFlight();
+    idleTicks += walled && nothing;
+    past += nothing && wakeup && *wakeup <= spill.now;
+    spill.now += 1.0;
+  }
+  require(walled && idleTicks > 50 && processed(3) == 2048,
+          "the Foreground lanes did not meet the wall, or the Normal lane ran");
+  require(!past, "after " + std::to_string(past) + " ticks that did nothing the engine asked to be woken at a time "
+                 "already past");
+  spill.storage.budgetPages = 8192;
+  for (const uint64_t id : {1, 2, 3})
+    spill.engine.cancel(id, 0.0);
+  spill.runUntilIdle();
+}
+
 // The prompt's TTFT shows its unit's wait for the decoder whose memory lands (TtftPart::UnitWait), all of it, which
 // it counted as the rest's idle time.
 void testAUnitsWaitCountsInItsPromptsTtft() {
@@ -1015,10 +1086,10 @@ void testAStartMemoryCannotHoldBesideALowerLaneMakesItYield() {
           "it, or the two did not decode");
 }
 
-// A Background lane aged to Normal still yields to a Normal start memory cannot hold beside it: it is
-// suspended, goes back to Background, and stays suspended while the start prefills in full chunks, so the
-// start's first token comes before the lane's third. Both then decode in full.
-void testAnAgedLaneYieldsToANormalStartMemoryCannotHoldBesideIt() {
+// A Background lane yields to a Normal start memory cannot hold beside it: it is suspended and stays
+// suspended while the start prefills in full chunks, so the start's first token comes before the lane's
+// third. Both then decode in full.
+void testABackgroundLaneYieldsToANormalStartMemoryCannotHoldBesideIt() {
   ShortOfBoth both(1'200ULL << 20);
   Spilling &spill = both.spill;
   EngineRequest background = Spilling::prompt(1, 1, 1'000, 100);
@@ -1026,9 +1097,6 @@ void testAnAgedLaneYieldsToANormalStartMemoryCannotHoldBesideIt() {
   background.deadlineMilliseconds = 1e9;
   spill.engine.submit(std::move(background));
   spill.runUntil([&] { return spill.events.outputs.contains(1); }, "the Background lane did not decode");
-  spill.now += 11'000;
-  static_cast<void>(spill.engine.tick(spill.now++));
-  spill.tier.complete();
   EngineRequest normal = Spilling::prompt(2, 2, 2'046, 50);
   normal.priority = RequestPriority::Normal;
   normal.deadlineMilliseconds = 1e9;
@@ -1044,7 +1112,7 @@ void testAnAgedLaneYieldsToANormalStartMemoryCannotHoldBesideIt() {
   require(spill.engine.snapshot().prioritySuspensions == 1 && laneTokensBeforeStart <= 2 &&
               spill.events.completedCount == 2 && spill.events.failures.empty() &&
               spill.events.usage.at(2).second == 50 && spill.events.usage.at(1).second == 100,
-          "an aged Background lane did not yield to a Normal start memory could not hold beside it, or the two "
+          "a Background lane did not yield to a Normal start memory could not hold beside it, or the two "
           "did not decode");
 }
 
@@ -1291,11 +1359,14 @@ void testADeclinedQuotaRefusalKeepsItsScope() {
 
 // A Resident start submitted after a start refused the SSD cache's quota, holding none of the
 // quota, does not keep that start's wait open though admitted ahead of it: the wait expires at its
-// limit while the Resident start still works.
+// limit while the Resident start still works. The limit is 5 s here, inside the 10 s the quota's
+// holder waits behind the higher priority before it is promoted and works again
+// (Scheduler::promoteStarved), which would keep the wait open.
 void testAResidentStartDoesNotHoldAQuotaWaitOpen() {
   // As in testAQuotaWaitHoldsBackOnlyStartsCompetingForIt: the first
   // request commits the whole quota and the second waits for it.
-  Spilling spill(10, false, 0, KvCache::pageTokens, {4}, {}, {.limitBytes = 20 * 100});
+  constexpr double kLimit = 5'000.0;
+  Spilling spill(10, false, 0, KvCache::pageTokens, {4}, {}, {.limitBytes = 20 * 100}, false, {}, kLimit);
   const auto submit = [&](uint64_t id, uint32_t tokens, uint32_t output, RequestPriority priority) {
     EngineRequest value = request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
     value.maxNewTokens = output;
@@ -1313,7 +1384,7 @@ void testAResidentStartDoesNotHoldAQuotaWaitOpen() {
     require(done(), message);
   };
   // The quota's holder runs below the others' priority: it does not run
-  // while they do. It is Normal, as a Background one ages to Normal in 10 s.
+  // while they do.
   submit(1, 33, 4000, RequestPriority::Normal);
   run([&] { return spill.events.outputs.contains(1); }, "the first request did not decode");
   submit(2, 8, 4000, RequestPriority::Foreground);
@@ -1331,7 +1402,7 @@ void testAResidentStartDoesNotHoldAQuotaWaitOpen() {
               spill.events.failureDetails.back().first.find("SSD cache's room for active KV") != std::string::npos &&
               spill.events.failureDetails.back().second,
           "a wait for the quota outlived its limit while a Resident start admitted beside it worked");
-  require(spill.now <= startedAt + kResourceWaitTimeoutMilliseconds && !spill.events.usage.contains(3) &&
+  require(spill.now <= startedAt + kLimit && !spill.events.usage.contains(3) &&
               spill.events.outputs.at(1).size() == held,
           "the wait did not expire at its limit, or the quota's holder ran meanwhile");
   spill.engine.cancel(1, 0.0);
@@ -4706,6 +4777,7 @@ std::span<const test::TestCase> spillTests() {
        testAConversionWithCopiesRunsInTheCommandItConvertsFor},
       {"testAUnitsWaitEndsWithItsLanes", testAUnitsWaitEndsWithItsLanes},
       {"testAUnitsWaitRunsOutWithoutACommand", testAUnitsWaitRunsOutWithoutACommand},
+      {"testALaneFreeToRunKeepsNoRetryTime", testALaneFreeToRunKeepsNoRetryTime},
       {"testAUnitsWaitCountsInItsPromptsTtft", testAUnitsWaitCountsInItsPromptsTtft},
       {"testAConvertedLaneResumesUnderTheSpillRules", testAConvertedLaneResumesUnderTheSpillRules},
       {"testAConvertedLanesMovesReleaseTheExtentsTheyEmpty", testAConvertedLanesMovesReleaseTheExtentsTheyEmpty},
@@ -4728,8 +4800,8 @@ std::span<const test::TestCase> spillTests() {
       {"testAStartMemoryNeverHoldsIsDecidedOnceTheLaneEnds", testAStartMemoryNeverHoldsIsDecidedOnceTheLaneEnds},
       {"testAStartMemoryCannotHoldBesideALowerLaneMakesItYield",
        testAStartMemoryCannotHoldBesideALowerLaneMakesItYield},
-      {"testAnAgedLaneYieldsToANormalStartMemoryCannotHoldBesideIt",
-       testAnAgedLaneYieldsToANormalStartMemoryCannotHoldBesideIt},
+      {"testABackgroundLaneYieldsToANormalStartMemoryCannotHoldBesideIt",
+       testABackgroundLaneYieldsToANormalStartMemoryCannotHoldBesideIt},
       {"testALanesGrowthConvertsNoOtherLane", testALanesGrowthConvertsNoOtherLane},
       {"testAStartWaitingForALaneOfItsPriorityLeavesLowerLanesRunning",
        testAStartWaitingForALaneOfItsPriorityLeavesLowerLanesRunning},

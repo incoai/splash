@@ -1,6 +1,7 @@
 import copy
 import json
 import tempfile
+import time
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -14,9 +15,11 @@ from dev.tests import server_fixtures as fixtures
 from server import chat_messages, chat_templates
 from server.chat_format import FLINT, QWEN, REASONING_EFFORTS
 from server.chat_templates import (
+    IN_PLACE,
     LATER_SYSTEM_UNSUPPORTED,
     NATIVE,
     PATCHED,
+    TOP_LEVEL,
     UNSUPPORTED,
     ChatTemplateError,
     ChatTemplates,
@@ -76,6 +79,35 @@ AGENT_TURNS = [
 
 def source(name):
     return (FIXTURES / f"{name}.jinja").read_text()
+
+
+def replaced(text, old, new):
+    assert text.count(old) == 1, old
+    return text.replace(old, new)
+
+
+# Qwen3.6's template with the system prompt in a system turn of its own after
+# the tools' one, where its tools block writes it at the block's end.
+QWEN36_PROMPT_APART = replaced(
+    source("qwen36"),
+    "    {%- if messages[0].role == 'system' %}\n"
+    "        {%- set content = render_content(messages[0].content, false, true)|trim %}\n"
+    "        {%- if content %}\n"
+    "            {{- '\\n\\n' + content }}\n"
+    "        {%- endif %}\n"
+    "    {%- endif %}\n"
+    "    {{- '<|im_end|>\\n' }}\n"
+    "{%- else %}\n",
+    "    {{- '<|im_end|>\\n' }}\n{%- endif %}\n{%- if true %}\n",
+)
+# Flint's template with its tools block opening with the system prompt, as
+# Qwen's ends with it.
+FLINT_PROMPT_IN_BLOCK = replaced(
+    source("flint"),
+    "{%- if tools %}<|system|>\n",
+    "{%- if tools %}<|system|>"
+    "{{ messages[0].content if messages[0].role == 'system' else '' }}\n",
+)
 
 
 # Nex-N2.5's generation prompt: thinking unless reasoning_effort is "none",
@@ -215,12 +247,16 @@ class ChatTemplateProbeTests(unittest.TestCase):
                 chosen = templates.select(None)
                 self.assertEqual(chosen.original, ORIGINAL[name])
                 self.assertEqual(chosen.later_system, PATCHED)
-                self.assertEqual(templates.status(), {"later_system": PATCHED})
+                self.assertEqual(
+                    templates.status(),
+                    {"later_system": PATCHED, "later_tools": TOP_LEVEL},
+                )
                 # This tokenizer reads any text as one token.
                 self.assertEqual(
                     templates.describe(),
                     "patched to render later system messages in place "
                     f"(the original template {ORIGINAL[name]} them), "
+                    "declares later tools with the top-level tools, "
                     "generation prompt 1 token",
                 )
 
@@ -232,6 +268,8 @@ class ChatTemplateProbeTests(unittest.TestCase):
             ("qwen36_gguf", "\n</think>"),
             ("qwen38", "\n</think>"),
             ("qwen38_gguf", "\n</think>"),
+            ("qwen4", "</think>"),
+            ("qwen4_gguf", "</think>"),
             ("flint", "</think>"),
         ):
             with self.subTest(name=name):
@@ -455,6 +493,35 @@ class ChatTemplateProbeTests(unittest.TestCase):
                     (chosen.later_system, chosen.source), (UNSUPPORTED, text)
                 )
 
+    def test_later_tools_are_declared_in_place_where_the_copied_block_adds_only_them(
+        self,
+    ):
+        """The block a template declares tools with, copied to where a later
+        system message declares them, is kept where it adds those tools'
+        declaration alone. Inkling 2's and Flint's blocks do. The Qwen
+        templates' block also writes the system prompt, and Qwen3.8's the
+        reasoning instructions, which a copy would write again, so their
+        later tools join the top-level ones; with the system prompt in a turn
+        of its own, Qwen3.6's block declares in place, and Flint's, made to
+        write the system prompt, no longer does. /status and the startup line
+        report which."""
+        for name, text, later_tools in (
+            ("inkling2", source("inkling2"), IN_PLACE),
+            ("flint", source("flint"), IN_PLACE),
+            *((name, source(name), TOP_LEVEL) for name in UPSTREAM),
+            ("qwen36, system prompt apart", QWEN36_PROMPT_APART, IN_PLACE),
+            ("flint, block writes the system prompt", FLINT_PROMPT_IN_BLOCK, TOP_LEVEL),
+        ):
+            with self.subTest(name=name):
+                templates = ChatTemplates(tokenizer(text))
+                self.assertEqual(templates.status()["later_tools"], later_tools)
+                self.assertIn(
+                    "declares later tools in place"
+                    if later_tools == IN_PLACE
+                    else "declares later tools with the top-level tools",
+                    templates.describe(),
+                )
+
     def test_a_tokenizer_on_disk_reports_its_templates_reasoning(self):
         """What the installer records for the app before any server starts:
         the report of the default template of the tokenizer in a directory,
@@ -477,7 +544,8 @@ class ChatTemplateProbeTests(unittest.TestCase):
 
     def test_reasoning_names_the_efforts_a_template_tells_apart(self):
         """Qwen3.8's templates tell three efforts apart, the others rendering
-        as their aliases, and reason at xhigh by default; Qwen3.6's reason or
+        as their aliases, and reason at xhigh by default; Qwen4's tell low,
+        high and xhigh apart and reason at high; Qwen3.6's reason or
         not, at any effort; a template without reasoning tells none apart,
         and one that rejects an effort without an alias it renders leaves
         that effort out. The server's own default effort stands in for the
@@ -488,11 +556,14 @@ class ChatTemplateProbeTests(unittest.TestCase):
             "default": "xhigh",
         }
         switch = {"thinks": True, "efforts": [], "default": None}
+        qwen4 = {"thinks": True, "efforts": ["low", "high", "xhigh"], "default": "high"}
         for name, reasoning in (
             ("qwen36", switch),
             ("qwen36_gguf", switch),
             ("qwen38", levels),
             ("qwen38_gguf", levels),
+            ("qwen4", qwen4),
+            ("qwen4_gguf", qwen4),
         ):
             with self.subTest(name=name):
                 template = ChatTemplates(tokenizer(source(name))).select(None)
@@ -536,6 +607,71 @@ class ChatTemplateProbeTests(unittest.TestCase):
                 )
                 self.assertEqual(frontend.reasoning, reasoning)
 
+    def test_every_effort_renders_on_qwen4_s_templates(self):
+        """Qwen4's templates take low, high, xhigh and off alone, and refuse
+        thinking off with any other effort: each effort a request may name
+        renders as the alias the template takes, none as off, while
+        Qwen3.8's still render its own medium."""
+        told = {
+            "none": "off",
+            "minimal": "low",
+            "low": "low",
+            "medium": "high",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "xhigh",
+        }
+        self.assertEqual(set(told), set(REASONING_EFFORTS))
+        ask = [{"role": "user", "content": "Hi"}]
+
+        def rendered(name, effort):
+            options = template_options(
+                reasoning_effort=effort,
+                preserve_thinking=None,
+                tools=None,
+                add_generation_prompt=True,
+            )
+            return chat_templates.render_chat_template(
+                tokenizer(source(name)), ask, {**options, "tokenize": False}
+            )
+
+        for name in ("qwen4", "qwen4_gguf"):
+            for effort, level in told.items():
+                with self.subTest(name=name, effort=effort):
+                    text = rendered(name, effort)
+                    self.assertIn(f"Reasoning effort is set to {level}.", text)
+                    self.assertTrue(
+                        text.endswith(
+                            "<|im_start|>assistant\n<think>"
+                            + ("</think>" if level == "off" else "")
+                        )
+                    )
+        self.assertNotEqual(rendered("qwen38", "medium"), rendered("qwen38", "high"))
+
+    def test_qwen4_renders_later_system_messages_and_tool_results_in_place(self):
+        """Qwen4's templates render a later system message where it occurs,
+        unpatched, and a tool's result in a tool turn of its own; the copy
+        mlx-community ships, with CRLF line ends, renders the same."""
+        for name in ("qwen4", "qwen4_gguf"):
+            with self.subTest(name=name):
+                templates = ChatTemplates(tokenizer(source(name)))
+                self.assertEqual(
+                    templates.status(),
+                    {"later_system": NATIVE, "later_tools": TOP_LEVEL},
+                )
+                rendered = render(tokenizer(source(name)), AGENT_TURNS)
+                self.assertIn(
+                    "<|im_start|>tool\ndef test(): ...\n<|im_end|>\n"
+                    "<|im_start|>system\nApproval mode changed: never ask.<|im_end|>\n"
+                    "<|im_start|>user\nContinue<|im_end|>",
+                    rendered,
+                )
+        crlf = source("qwen4").replace("\n", "\r\n")
+        self.assertEqual(
+            render(tokenizer(crlf), AGENT_TURNS),
+            render(tokenizer(source("qwen4")), AGENT_TURNS),
+        )
+
     def test_named_templates_are_probed_and_selected_like_the_tokenizer(self):
         native = (
             "{%- for message in messages %}{{- message.role + ': ' + message.content"
@@ -547,13 +683,18 @@ class ChatTemplateProbeTests(unittest.TestCase):
         self.assertEqual(templates.select(TOOLS).later_system, PATCHED)
         self.assertEqual(
             templates.status(),
-            {"later_system": {"default": NATIVE, "tool_use": PATCHED}},
+            {
+                "later_system": {"default": NATIVE, "tool_use": PATCHED},
+                "later_tools": {"default": TOP_LEVEL, "tool_use": TOP_LEVEL},
+            },
         )
         self.assertEqual(
             templates.describe(),
-            "default renders later system messages in place, generation prompt "
-            "unknown · tool_use patched to render later system messages in place "
-            "(the original template rejects them), generation prompt 1 token",
+            "default renders later system messages in place, declares later "
+            "tools with the top-level tools, generation prompt unknown · tool_use "
+            "patched to render later system messages in place (the original "
+            "template rejects them), declares later tools with the top-level "
+            "tools, generation prompt 1 token",
         )
         for defined, message in (
             (None, "defines no chat template"),
@@ -593,7 +734,8 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         chosen = harness.app.chat_templates.select(None)
         status, _, payload = harness.request("GET", "/status")
         self.assertEqual(
-            json.loads(payload)["chat_template"], {"later_system": PATCHED}
+            json.loads(payload)["chat_template"],
+            {"later_system": PATCHED, "later_tools": TOP_LEVEL},
         )
         messages = [
             {"role": "user", "content": "Hi"},
@@ -1089,7 +1231,8 @@ class ChatTemplateFrontendTests(unittest.TestCase):
     def test_template_kwargs_are_template_variables(self):
         """A request's chat_template_kwargs reach the template: its own
         enable_thinking outranks the reasoning effort and the server default,
-        and a variable only another template reads is probed when first set."""
+        and a variable only another template reads, whatever it holds, is
+        probed when first set."""
         messages = [{"role": "user", "content": "Hi"}]
         qwen = source("qwen36_gguf")
         off, on = {"enable_thinking": False}, {"enable_thinking": True}
@@ -1098,6 +1241,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             ({"default_reasoning_effort": "high"}, {}, off, False, 7),
             ({}, {"reasoning_effort": "high"}, off, False, 7),
             ({}, {"reasoning_effort": "none"}, on, True, 5),
+            ({}, {}, {"reasoning_effort": ["high"]}, True, 5),
         ):
             with self.subTest(options=options, extra=extra, kwargs=kwargs):
                 job = chat_frontend(qwen, **options).prepare(
@@ -1342,6 +1486,95 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             [app.chat_templates.select(None).source] * 2,
         )
 
+    def test_later_tools_render_in_place_or_with_the_top_level_tools(self):
+        """Where the template declares tools in place, a later system
+        message's tools render where it occurs: the prompt is the one
+        without them, with the template's own declaration of them after the
+        turns before it, whose tokens stay the prompt's start. Elsewhere
+        they render with the top-level tools, as though the request had sent
+        them there. Its text renders as a later system message either way,
+        and every tool is offered."""
+        qwen = ("<|im_start|>", "<|im_end|>")
+        flint = ("<|system|>", "<|user|>", "<|assistant|>", "<|observation|>")
+        read = {"type": "function", "function": {"name": "read", "parameters": {}}}
+        weather = {
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+        first = [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+        ]
+        text = {"role": "system", "content": "Use metric units."}
+        ask = {"role": "user", "content": "Weather in Paris?"}
+        for name, template, special, chat_format, in_place in (
+            *((name, source(name), qwen, QWEN, False) for name in UPSTREAM),
+            ("qwen36, system prompt apart", QWEN36_PROMPT_APART, qwen, QWEN, True),
+            ("flint", source("flint"), flint, FLINT, True),
+            (
+                "flint, block writes the system prompt",
+                FLINT_PROMPT_IN_BLOCK,
+                flint,
+                FLINT,
+                False,
+            ),
+        ):
+            app = fixtures.make_frontend(
+                chat_tokenizer(template, *special),
+                None,
+                "test-model",
+                4096,
+                10,
+                2,
+                vision=False,
+                chat_format=chat_format,
+            )
+
+            def request(messages, tools, **options):
+                # Qwen3.6's template renders earlier turns' reasoning only
+                # with preserve_thinking, as it renders the turns after the
+                # last question.
+                return {
+                    "messages": messages,
+                    "tools": tools,
+                    "preserve_thinking": True,
+                    **options,
+                }
+
+            def render(messages, tools, **options):
+                return app.apply_template(
+                    request(messages, tools, **options), deadline=fixtures.FOREVER
+                )
+
+            body = request([*first, {**text, "tools": [weather]}, ask], [read])
+            with self.subTest(name=name):
+                prompt = app.apply_template(body, deadline=fixtures.FOREVER)
+                job = app.prepare(body, deadline=fixtures.FOREVER)
+                self.assertEqual(set(job.tool_policy.schemas), {"read", "weather"})
+                if not in_place:
+                    self.assertEqual(
+                        prompt, render([*first, text, ask], [read, weather])
+                    )
+                    continue
+                history = render(first, [read], add_generation_prompt=False)
+                plain = render([*first, text, ask], [read])
+                bare = render([ask], None, add_generation_prompt=False)
+                headed = render([ask], [weather], add_generation_prompt=False)
+                self.assertTrue(plain.startswith(history))
+                self.assertTrue(headed.endswith(bare) and len(headed) > len(bare))
+                declaration = headed[: -len(bare)]
+                self.assertEqual(prompt, history + declaration + plain[len(history) :])
+                earlier = app.prepare(request(first, [read]), deadline=fixtures.FOREVER)
+                cached = earlier.prompt_tokens[: -earlier.generation_prompt_tokens]
+                self.assertEqual(job.prompt_tokens[: len(cached)], cached)
+
     def test_codex_shaped_responses_render_instructions_first_and_later_in_place(self):
         harness = self.harness(source("qwen36_gguf"), fixtures.FakeRuntime())
         body = {
@@ -1360,6 +1593,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                 chat, None, deadline=fixtures.FOREVER, without_slot=nullcontext
             ),
             float("inf"),
+            0,
             check_context=False,
         ).text
         self.assertTrue(
@@ -1417,6 +1651,27 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             {"messages": [{"role": "system", "content": "First"}, later[0]]},
         )["prompt"]
         self.assertTrue(prompt.startswith("<|im_start|>system\nFirst<|im_end|>"))
+        # Nor is a later one's declaration of tools, which are offered; its
+        # text is.
+        tool = {"type": "function", "function": {"name": "weather"}}
+        declared = {"role": "developer", "tools": [tool]}
+        self.assertEqual(
+            self.post(
+                harness, "/apply-template", {"messages": [later[0], declared, later[2]]}
+            ),
+            self.post(
+                harness,
+                "/apply-template",
+                {"messages": [later[0], later[2]], "tools": [tool]},
+            ),
+        )
+        error = self.post(
+            harness,
+            "/apply-template",
+            {"messages": [later[0], {**later[1], "tools": [tool]}, later[2]]},
+            400,
+        )["error"]
+        self.assertEqual(error["message"], LATER_SYSTEM_UNSUPPORTED)
 
 
 class CustomChatTemplateTests(unittest.TestCase):
@@ -1443,7 +1698,9 @@ class CustomChatTemplateTests(unittest.TestCase):
                 chosen = templates.select(tools)
                 self.assertEqual(chosen.source, self.CUSTOM)
                 self.assertEqual(chosen.later_system, NATIVE)
-        self.assertEqual(templates.status(), {"later_system": NATIVE})
+        self.assertEqual(
+            templates.status(), {"later_system": NATIVE, "later_tools": TOP_LEVEL}
+        )
         self.assertEqual(
             render(upstream, AGENT_TURNS, templates.select(TOOLS).source),
             "[system] You are a coding agent.\n\nWork in /repo.\n"
@@ -1597,6 +1854,21 @@ class CustomChatTemplateTests(unittest.TestCase):
 
 
 class LeadingSystemMergeTests(unittest.TestCase):
+    def test_many_leading_system_messages_merge_without_copying_again(self):
+        """A join at each message copied the text so far again: 20,000
+        messages of 1,000 characters took 4.5 s on an M5 Pro, where one join
+        takes 3 ms, and preparation checks the request's deadline only after
+        them."""
+        text = "x" * 1000
+        started = time.monotonic()
+        merged = chat_messages.normalize_messages(
+            [{"role": "system", "content": text}] * 20_000
+            + [{"role": "user", "content": "Ask"}],
+            vision=True,
+        )
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(merged[0]["content"], "\n\n".join([text] * 20_000))
+
     def test_leading_system_and_developer_messages_merge_into_one(self):
         merged = chat_messages.normalize_messages(
             [
@@ -1629,6 +1901,72 @@ class LeadingSystemMergeTests(unittest.TestCase):
             )[0],
             {"role": "system", "content": "  Only  "},
         )
+
+    def test_a_system_message_s_tools_are_a_declaration_ahead_of_its_text(self):
+        """Its text leads or follows as any system message's, and none is
+        left of a message that only declares tools."""
+
+        def tool(name):
+            return {"type": "function", "function": {"name": name}}
+
+        self.assertEqual(
+            chat_messages.normalize_messages(
+                [
+                    {"role": "system", "content": "One", "tools": [tool("a")]},
+                    {"role": "developer", "tools": [tool("b")]},
+                    {"role": "system", "content": "Two", "tools": []},
+                    {"role": "user", "content": "Ask"},
+                    {"role": "developer", "content": "Later", "tools": [tool("c")]},
+                    {"role": "system", "content": None, "tools": [tool("d")]},
+                    {"role": "system", "content": "", "tools": None},
+                ],
+                vision=True,
+            ),
+            [
+                {"role": "system", "tools": [tool("a")]},
+                {"role": "system", "content": "One\n\nTwo"},
+                {"role": "system", "tools": [tool("b")]},
+                {"role": "user", "content": "Ask"},
+                {"role": "system", "tools": [tool("c")]},
+                {"role": "system", "content": "Later"},
+                {"role": "system", "tools": [tool("d")]},
+                {"role": "system", "content": ""},
+            ],
+        )
+
+    def test_leading_declarations_join_the_top_level_tools(self):
+        """As a leading system message's text leads as the one system
+        message a template renders first, its tools are declared with the
+        top-level ones, after them, whether or not the template declares
+        later tools in place."""
+        tools = [
+            {"type": "function", "function": {"name": name, "parameters": {}}}
+            for name in ("read", "weather", "time")
+        ]
+        ask = {"role": "user", "content": "Hi"}
+        for name in ("qwen36", "flint"):
+            app = chat_frontend(source(name))
+            sent = {
+                "messages": [
+                    {"role": "system", "content": "Be brief.", "tools": tools[1:2]},
+                    {"role": "developer", "tools": tools[2:]},
+                    ask,
+                ],
+                "tools": tools[:1],
+            }
+            top_level = {
+                "messages": [{"role": "system", "content": "Be brief."}, ask],
+                "tools": tools,
+            }
+            with self.subTest(name=name):
+                self.assertEqual(
+                    app.apply_template(sent, deadline=fixtures.FOREVER),
+                    app.apply_template(top_level, deadline=fixtures.FOREVER),
+                )
+                self.assertEqual(
+                    app.prepare(sent, deadline=fixtures.FOREVER).head_tokens,
+                    app.prepare(top_level, deadline=fixtures.FOREVER).head_tokens,
+                )
 
     def test_every_api_shape_leads_with_one_system_message(self):
         responses = responses_dialect.to_chat_body(

@@ -7,6 +7,7 @@
 
 #include "metal/DeviceCapabilities.hpp"
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/MoE.h"
 #include "ops/Weights.hpp"
 
 #include <array>
@@ -98,8 +99,9 @@ struct ColumnLaw final {
 // (matrixBytesInFlight). A grid of g threadgroups splits while g times those
 // bytes fall short of what the device's DRAM delivers in latencyNanoseconds
 // (KernelCalibration::memoryBytesPerSecond), into partitions of at least
-// partitionInputs inputs, maximumSplits at most; a device whose class has no
-// rate (DeviceCapabilities::classMemoryBytesPerSecond) runs unsplit.
+// partitionInputs inputs, maximumSplits at most; a device that reports no
+// core count, which has no rate (DeviceCapabilities::classMemoryBytesPerSecond),
+// runs unsplit.
 struct MatrixLaw final {
   uint32_t latencyNanoseconds;
   uint32_t partitionInputs;
@@ -213,7 +215,8 @@ struct AttentionCalibration final {
   // no device made.
   uint32_t cores = 0;
   // The memory rate of the device's class in bytes a second
-  // (KernelCalibration::memoryBytesPerSecond); 0 for a class without one.
+  // (KernelCalibration::memoryBytesPerSecond); 0 for a device that reports no
+  // core count.
   uint64_t memoryBytesPerSecond = 0;
 };
 
@@ -235,6 +238,12 @@ struct MoeCalibration final {
   // The decode passes' K partitions, the device's law (KernelCalibration::of)
   // rather than a row's.
   MoePartitionLaw partitions{};
+  // A step of at most this many rows reads its rows in place (MoePlan::narrow),
+  // and a decode step of more than an 8-row tile's up to them runs 16-row
+  // expert tiles: the device's family's (KernelCalibration::of), at most
+  // MOE_NARROW_ROWS, the rows the in-place matmul is compiled for, which is
+  // also the default, as MoeConfig's.
+  uint32_t narrowRows = MOE_NARROW_ROWS;
   // A prefill chunk on the staged expert passes whose routes average at least
   // this many an expert runs 64-row expert tiles (MoeExpertTile::M64); kNever
   // never.
@@ -260,7 +269,8 @@ struct KernelCalibration final {
   MoeCalibration moe;
   DraftKernelCalibration draft;
   // The memory rate of the device's class (DeviceCapabilities::memoryBytesPerSecond: a plain read in bytes a
-  // second, by GPU family and core count), which the laws take per core over `cores`; 0 for a class without one.
+  // second, by GPU family and core count), which the laws take per core over `cores`; 0 for a device that reports
+  // no core count.
   uint64_t memoryBytesPerSecond = 0;
 
   [[nodiscard]] static KernelCalibration of(const DeviceCapabilities &device) noexcept;
@@ -675,6 +685,19 @@ inline constexpr MoePartitionLaw kApple10MoePartitions{kApple10StagedLaw.tile, 1
 // than the Max's. 1.7.5: derive the edge per core.
 inline constexpr MoePartitionLaw kApple10ProMoePartitions{kApple10StagedLaw.tile, 2, 12};
 
+// A step of at most MoeCalibration::narrowRows rows reads its rows in place,
+// each staged expert tile multiplying all of them (16 at 9 to 16 rows) however
+// few route to its expert, and a decode step of 9 rows up to them runs 16-row
+// expert tiles. Apple10 and Apple11 take MOE_NARROW_ROWS: their neural
+// accelerators multiply beside the dequantization, so the gather the step
+// saves is worth more. Apple9 takes an 8-row tile's: it multiplies on the FP32
+// pipe that dequantizes, so its steps of 9 to 16 rows gather their routed rows
+// onto 8-row tiles, the same bits; Qwen3.6-35B-A3B UD-Q4_K_M's 16-row decode
+// step took 19.18 ms so against 20.10 in place on 16-row tiles (80-core M3
+// Ultra).
+inline constexpr uint32_t kApple10MoeNarrowRows = MOE_NARROW_ROWS;
+inline constexpr uint32_t kApple9MoeNarrowRows = 8;
+
 // ---- The DFlash2 draft --------------------------------------------------------
 
 // Six of the top-16 pass's threadgroups every four cores (draft-selector-sweep,
@@ -705,6 +728,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                        : cores < kApple10ProMoeFromCores ? kApple10SixteenCoreMoe
                                                          : kApple10ProMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
+  moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
   if (gpu != GpuClass::Apple9)
     return {cores,
             gpu == GpuClass::Apple11            ? kApple11Projection

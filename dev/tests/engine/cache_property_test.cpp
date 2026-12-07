@@ -1022,6 +1022,9 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
   // spacing.
   bool sparse = true;
   const auto check = [&](uint32_t seed, Kind kind, bool usedStates) {
+    // take or take-used alone leaves the other's seeds, the pinned ones too.
+    if (seeds.usedStates.value_or(usedStates) != usedStates)
+      return;
     Run run(seed, kind.windowed, true, usedStates, kind.tight, kind.forked, false, sparse);
     run.inPlaceNeeds_ = inPlaceNeeds;
     try {
@@ -1116,7 +1119,8 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
   sparse = false;
   check(15667, {.windowed = true, .tight = true}, false);
   inPlaceNeeds = false;
-  std::cout << "cache take runs ok: " << seeds.plain << " plain seeds, " << seeds.windowed
+  std::cout << "cache take runs ok: " << (!seeds.usedStates ? "" : *seeds.usedStates ? "take-used " : "take ")
+            << seeds.plain << " plain seeds, " << seeds.windowed
             << " windowed, tight and forked, sparse history every 4 to 8 pages, the pinned seeds; "
             << steps
             << " reclaim steps taken as the ledger takes, each that gave something changing the cache and freeing no "
@@ -1132,9 +1136,11 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
 
 // cache-property [plainSeeds windowedSeeds]: 8000 and 400 by default (a plain run costs a fifth of a windowed one), every
 // kind and test with the pinned seeds.
-// cache-property TEST KIND FIRST [LAST]: one test (runs, take, or take-used: the take test with requests using
-// their states) of one kind (plain, windowed, tight, forked), seeds FIRST to LAST (FIRST alone by default), so that
-// a scan splits across cores and a failing seed runs again alone.
+// cache-property TEST: one test (runs, take, or take-used: the take test with requests using their states) of every
+// kind, with its pinned seeds, so that the three, a third of the time each, run apart
+// (test-sanitizers-cache-property-tsan); take and take-used together are the take test.
+// cache-property TEST KIND FIRST [LAST]: one test of one kind (plain, windowed, tight, forked), seeds FIRST to LAST
+// (FIRST alone by default), so that a scan splits across cores and a failing seed runs again alone.
 int main(int argc, char **argv) {
   const std::array<std::pair<std::string_view, Kind>, 4> kinds{
       std::pair{std::string_view{"plain"}, kKinds[0]}, std::pair{std::string_view{"windowed"}, kKinds[1]},
@@ -1142,14 +1148,24 @@ int main(int argc, char **argv) {
   const std::array<std::string_view, 3> tests{"runs", "take", "take-used"};
   const auto kind = argc >= 4 ? std::ranges::find(kinds, std::string_view{argv[2]}, &decltype(kinds)::value_type::first)
                               : kinds.end();
-  const auto test = argc >= 4 ? std::ranges::find(tests, std::string_view{argv[1]}) : tests.end();
-  if ((argc != 1 && argc != 3 && argc != 4 && argc != 5) || (argc >= 4 && (kind == kinds.end() || test == tests.end()))) {
+  const auto test = argc == 2 || argc >= 4 ? std::ranges::find(tests, std::string_view{argv[1]}) : tests.end();
+  if (argc > 5 || (argc == 2 && test == tests.end()) ||
+      (argc >= 4 && (kind == kinds.end() || test == tests.end()))) {
     std::cerr << "usage: cache-property [plainSeeds windowedSeeds] | cache-property runs|take|take-used "
-                 "plain|windowed|tight|forked FIRST [LAST]\n";
+                 "[plain|windowed|tight|forked FIRST [LAST]]\n";
     return 2;
   }
   try {
     Seeds seeds;
+    if (argc == 2) {
+      if (*test == "runs") {
+        testRandomRuns(seeds);
+      } else {
+        seeds.usedStates = *test == "take-used";
+        testTakeNeverExceedsPeek(seeds);
+      }
+      return 0;
+    }
     if (argc == 3) {
       seeds.plain = static_cast<uint32_t>(std::stoul(argv[1]));
       seeds.windowed = static_cast<uint32_t>(std::stoul(argv[2]));

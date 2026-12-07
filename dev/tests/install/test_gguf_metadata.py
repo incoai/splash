@@ -21,6 +21,7 @@ from dev.tests.installer_fixtures import (
     GGML,
     MOE,
     NORMAL,
+    QWEN4,
     UNKNOWN,
     FakeHub,
     draft_dir,
@@ -228,6 +229,36 @@ class GgufMetadataTests(unittest.TestCase):
                 with self.assertRaises(models.ModelError):
                     gguf.tokenizer_files(self.metadata(values))
 
+    def test_the_qwen4_profile_neither_normalizes_nor_merges_a_whole_piece(self):
+        """Qwen4's GGUFs (tokenizer.ggml.pre qwen4) split text as Qwen3.5's
+        do, but as its tiktoken tokenizer and tokenizer-compat tokenizer.json
+        encode it: without NFC, and taking a piece its vocabulary holds whole
+        as that token before any merge."""
+        values = fixture()
+        values["tokenizer.ggml.tokens"] = values["tokenizer.ggml.tokens"] + ["xyz"]
+        values["tokenizer.ggml.token_type"] = values["tokenizer.ggml.token_type"] + [
+            NORMAL
+        ]
+        xyz = len(values["tokenizer.ggml.tokens"]) - 1
+
+        def backend(pre):
+            files = gguf.tokenizer_files(
+                self.metadata(values | {"tokenizer.ggml.pre": pre})
+            )
+            return Tokenizer.from_str(files["tokenizer/tokenizer.json"].decode())
+
+        qwen4, qwen35 = backend("qwen4"), backend("qwen35")
+        self.assertEqual(qwen4.encode("xyz").ids, [xyz])
+        self.assertEqual(len(qwen35.encode("xyz").ids), 3)
+        self.assertNotEqual(qwen4.encode("e\u0301").ids, qwen4.encode("é").ids)
+        self.assertEqual(qwen35.encode("e\u0301").ids, qwen35.encode("é").ids)
+        # The same pattern: combining marks stay with letters, digits apart.
+        for text in ("क्", "a\u035c", "123", " it's 中文\n\n"):
+            self.assertEqual(
+                qwen4.pre_tokenizer.pre_tokenize_str(text),
+                qwen35.pre_tokenizer.pre_tokenize_str(text),
+            )
+
     def test_a_target_quantized_in_its_experts_alone_is_served(self):
         # The routed experts hold most of a MoE's values: quantized alone, as
         # in llmfan46's Qwen3.6-35B-A3B NVFP4-Experts-Only, they make a
@@ -334,6 +365,16 @@ class GgufMetadataTests(unittest.TestCase):
                 ),
             ):
                 gguf.model_config(self.metadata(values))
+
+    def test_qwen4_s_config_leaves_out_its_mtp_layer(self):
+        # unsloth's Qwen4-35B-A3B GGUF holds its MTP layer as a 41st block.
+        values = fixture(family=QWEN4, native=True)
+        self.assertEqual(values["qwen4exp.block_count"], 41)
+        self.assertEqual(values["qwen4exp.nextn_predict_layers"], 1)
+        config = gguf.model_config(self.metadata(values))
+        self.assertEqual(config, family_config(QWEN4))
+        self.assertEqual(config["text_config"]["num_hidden_layers"], 40)
+        self.assertEqual(config["text_config"]["max_position_embeddings"], 1048576)
 
     def test_vision_config_derives_the_position_grid_and_rejects_other_towers(self):
         vision = self.metadata(vision_fixture())
@@ -587,58 +628,68 @@ class GgufMetadataTests(unittest.TestCase):
             ),
         )
 
-    def flash_next_repository(self, repo):
-        """A Qwen3.8-Flash-Next GGUF in repo on a FakeHub, of a real file's
-        tensors (tensor_table), with the family's DFlash2 draft repository, of
-        the fixture's made-up sizes."""
+    def qwen4exp_repository(self, repo, family):
+        """A GGUF of family's (one of the qwen4exp architecture's) in repo on a
+        FakeHub, of a real file's tensors (tensor_table), with the family's
+        DFlash2 draft repository, of the fixture's made-up sizes."""
 
         def build(root):
             root.mkdir(parents=True)
             write_target(
                 root / "model-Q2_0.gguf",
-                fixture(native=True, family=FLASH_NEXT),
-                tensor_table(FLASH_NEXT),
+                fixture(native=True, family=family),
+                tensor_table(family),
             )
 
         fake = FakeHub(self, self.root / "hub")
         fake.publish(repo, "a" * 40, build)
         fake.publish(
-            FLASH_NEXT.draft_repo,
+            family.draft_repo,
             DRAFT_COMMIT,
-            lambda root: draft_dir(root, FLASH_NEXT),
+            lambda root: draft_dir(root, family),
         )
         return fake
 
-    def test_flash_next_drafts_with_its_released_draft(self):
-        repo, draft = "someone/Flash-Next-GGUF", FLASH_NEXT.draft_repo
-        fake = self.flash_next_repository(repo)
-        chosen = selection(self.root, repo + ":Q2_0")
-        output = self.prepare(chosen)
-        self.assertIn(f"Selected model-Q2_0.gguf from {repo}.", output)
-        self.assertEqual(fake.requests, [(repo, None), (draft, None)])
-        # The target and the draft alone are downloaded.
-        self.assertEqual(
-            sorted(fake.downloads),
-            sorted(
-                [
-                    f"{repo}/model-Q2_0.gguf",
-                    f"{draft}/config.json",
-                    f"{draft}/model.safetensors",
-                ]
-            ),
-        )
-        record = assembly.verify(chosen.link, full=True)
-        self.assertEqual(record["family"], FLASH_NEXT.name)
-        # None of its tensors is 16-bit: --weights auto loads it as the
-        # default does, as the engine's check of its headers says.
-        self.assertIs(record["quantizable_weights"], False)
-        self.assertEqual(
-            record["sources"]["draft"], {"repo": draft, "revision": DRAFT_COMMIT}
-        )
-        self.assertEqual(
-            models.read_json(chosen.link / "draft" / "config.json"),
-            family_config(FLASH_NEXT, "draft/config.json"),
-        )
+    def test_each_qwen4exp_family_drafts_with_its_released_draft(self):
+        """Each qwen4exp family's GGUF (Qwen3.8-Flash-Next's and
+        Qwen4-35B-A3B's) installs with the draft released for it."""
+        base = self.root
+        for family in (FLASH_NEXT, QWEN4):
+            with self.subTest(family=family.name):
+                # Each family's hub and installation apart.
+                self.root = base / family.name
+                repo, draft = f"someone/{family.name}-GGUF", family.draft_repo
+                fake = self.qwen4exp_repository(repo, family)
+                chosen = selection(self.root, repo + ":Q2_0")
+                output = self.prepare(chosen)
+                self.assertIn(f"Selected model-Q2_0.gguf from {repo}.", output)
+                self.assertEqual(fake.requests, [(repo, None), (draft, None)])
+                # The target and the draft alone are downloaded.
+                self.assertEqual(
+                    sorted(fake.downloads),
+                    sorted(
+                        [
+                            f"{repo}/model-Q2_0.gguf",
+                            f"{draft}/config.json",
+                            f"{draft}/model.safetensors",
+                        ]
+                    ),
+                )
+                record = assembly.verify(chosen.link, full=True)
+                self.assertEqual(record["family"], family.name)
+                # Flash-Next's file holds no 16-bit tensor, so --weights auto
+                # loads it as the default does; Qwen4-35B-A3B's keeps its PLE
+                # projections BF16, which auto loads as Q8_0, as the engine's
+                # check of its headers says.
+                self.assertIs(record["quantizable_weights"], family is QWEN4)
+                self.assertEqual(
+                    record["sources"]["draft"],
+                    {"repo": draft, "revision": DRAFT_COMMIT},
+                )
+                self.assertEqual(
+                    models.read_json(chosen.link / "draft" / "config.json"),
+                    family_config(family, "draft/config.json"),
+                )
 
     def test_a_start_gives_an_older_record_what_weights_auto_changes(self):
         fake = self.gguf_repository()

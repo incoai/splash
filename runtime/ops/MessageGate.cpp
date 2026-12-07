@@ -124,8 +124,7 @@ PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuff
   }
   requireBytes(buffers.low, uint64_t{count} * rows * rank * sizeof(uint16_t), "message gate rank values");
   requireBytes(buffers.forget, uint64_t{count} * rows * hidden * sizeof(float), "message gate gated rows");
-  requireBytes(buffers.gain, uint64_t{count} * groups * slices * group * sizeof(float),
-               "message gate partial sums");
+  requireBytes(buffers.gain, partialSumsBytes(count, hidden, rows), "message gate partial sums");
   requireBytes(buffers.counters, uint64_t{count} * groups * sizeof(uint32_t), "message gate counters");
   graph.add("message_gate_down" + grouped,
             {buffers.normalizedX, buffers.normalizedMessage, slot(0).weights.down.plane0,

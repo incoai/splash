@@ -30,18 +30,20 @@ namespace splash::model {
 // taps a row); a prompt chunk's relative states and row
 // sinks the attention's projection stages for its split (fp32, in the
 // queries' staged rows); the mixes' and the messages' rows normalized for the
-// fused gates (bf16, of their layouts, for ops::MessageGate::kFusedRows rows
-// alone, the most a call of those gates takes), a message gate's low rank
-// (loopGateRank, three gates' in a row) and forget and gain rows (fp32; a
-// decode step's forget rows three fused gates' gated rows; a longer prompt
-// chunk's forget, gain and concatenation rows, the last a prompt chunk's
-// alone (2 hiddenSize bf16), its three tiled gates' gated rows, fp32 of
-// hiddenSize each), and the fused gates' counters
-// (ops::MessageGate::kCountersBytes, zero between calls); zero rows, which
-// the MoE adds its weighted sum to (ops::MoeBuffers::residual); and a decode
-// step's convolution inputs of every application, rows of stateColumns() values,
-// which its commit reads, and its relative attention's counters
-// (ops::RelativeAttention::kCountersBytes, zero between layers).
+// fused gates (bf16, of their layouts, for up to ops::MessageGate::kFusedRows
+// rows), a message gate's rank values (loopGateRank, three gates' in a row, up
+// to ops::MessageGate::kFusedRows rows), forget and gain rows (fp32; a decode
+// step's forget rows three fused gates' gated rows and its gain rows their
+// partial sums; a prompt chunk's forget, gain and concatenation rows, the last
+// a prompt chunk's alone (2 hiddenSize bf16) sharing bytes with normalizedMixed
+// and gateLow, its three tiled gates' gated rows, fp32 of hiddenSize each),
+// and the fused gates' counters (ops::MessageGate::kCountersBytes, zero
+// between calls); zero rows, which the MoE adds its weighted sum to
+// (ops::MoeBuffers::residual); and a decode step's convolution inputs of every
+// application, rows of stateColumns() values, which its commit reads, and its
+// relative attention's counters (ops::RelativeAttention::kCountersBytes, zero
+// between layers). Non-overlapping mix/gate and attention tensors share one
+// page-aligned transient region past the persistent tensors.
 struct Inkling2LoopScratch final {
   metal::MetalBuffer stack;
   metal::MetalBuffer previous;

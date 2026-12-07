@@ -84,6 +84,13 @@ starts, with its vision tower loaded and its experts, 10.2 GiB, all in memory;
 prose answers decoded at 53 to 59 tokens a second, and a 2,890-token prompt
 prefilled in 2.6 s.
 
+`Qwen4-35B-A3B-GGUF:UD-Q4_K_M`, the desktop app's recommended model from 24 GB
+Macs up, serves on them too: its routed experts and its 11.5 GB PLE table
+stream from the SSD (`--expert-memory` and `--ple-memory` auto), so it decodes
+more slowly than on a Mac of 36 GB or more.
+It has no row above, as it has not been measured on a 24 GB Mac; measured under
+a 24 GB Mac's memory budget on an M5 Max, it loaded and passed every check.
+
 The context column reports capacity, not the prompt length of the decode
 measurement. The SSD cache, on by default, sets its state staging aside within
 this memory: on the M6 it costs the 27B 4,096 tokens of advertised context,

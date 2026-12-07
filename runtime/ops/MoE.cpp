@@ -211,6 +211,9 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
   for (const uint8_t partitions : {config.gateUpPartitions, config.downPartitions})
     if (partitions != 1 && (partitions != 2 || config.expertTile != MoeExpertTile::M8))
       throw std::invalid_argument("invalid MoE K partitions: 1, or 2 on 8-row expert tiles");
+  // A narrow step's in-place matmul is compiled for MOE_NARROW_ROWS rows.
+  if (config.narrowRows > MOE_NARROW_ROWS)
+    throw std::invalid_argument("invalid MoE narrow rows: past the in-place matmul's");
   workspace_ = workspaceFor(shape, rows, tileRows(), config.int8Passes, narrow());
   maximumTiles_ = moeMaximumTiles(rows, shape, tileRows());
 }

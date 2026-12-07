@@ -2,33 +2,50 @@
 #include "metal/kernels/common/draft_context_kv.h"
 #include "metal/kernels/common/draft_context_window.h"
 
-kernel void
-prefill_draft_context_kv(device const bfloat *context_kv [[buffer(0)]],
-                         device const bfloat *k_norm [[buffer(1)]],
-                         device const float *rope_cos [[buffer(2)]],
-                         device const float *rope_sin [[buffer(3)]],
-                         device bfloat *keys [[buffer(4)]],
-                         device bfloat *values [[buffer(5)]],
-                         constant DraftContextParams &params [[buffer(6)]],
-                         uint task [[threadgroup_position_in_grid]],
-                         uint thread_index [[thread_index_in_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]],
-                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint KVHeads = SPLASH_DRAFT_KV_HEADS;
+// A grid of (row, KV head) tasks of a draft of KVHeads KV heads.
+template <uint KVHeads>
+inline void prefill_draft_context_kv_body(
+    device const bfloat *context_kv, device const bfloat *k_norm,
+    device const float *rope_cos, device const float *rope_sin,
+    device bfloat *keys, device bfloat *values,
+    constant DraftContextParams &params, uint task, uint thread_index,
+    uint lane, uint simd_group, threadgroup float *reductions,
+    threadgroup bfloat *normalized) {
   constexpr uint RowWidth = 2 * KVHeads * SPLASH_DRAFT_HEAD_DIMENSION;
-  threadgroup float reductions[8];
-  threadgroup bfloat normalized[SPLASH_DRAFT_HEAD_DIMENSION];
-  // A grid of (row, KV head) tasks.
   const uint row = task / KVHeads;
   if (row >= params.tokens)
     return;
-  draft_context_kv_phase(context_kv + ulong(row) * RowWidth, k_norm,
-                         rope_cos + ulong(row) * SPLASH_DRAFT_ROPE_PAIRS,
-                         rope_sin + ulong(row) * SPLASH_DRAFT_ROPE_PAIRS, keys,
-                         values, params.start_position + row, task % KVHeads,
-                         thread_index, lane, simd_group, reductions,
-                         normalized);
+  draft_context_kv_phase<KVHeads>(
+      context_kv + ulong(row) * RowWidth, k_norm,
+      rope_cos + ulong(row) * SPLASH_DRAFT_ROPE_PAIRS,
+      rope_sin + ulong(row) * SPLASH_DRAFT_ROPE_PAIRS, keys, values,
+      params.start_position + row, task % KVHeads, thread_index, lane,
+      simd_group, reductions, normalized);
 }
+
+#define SPLASH_PREFILL_DRAFT_CONTEXT_KV(NAME, KV_HEADS)                        \
+  kernel void NAME(device const bfloat *context_kv [[buffer(0)]],              \
+                   device const bfloat *k_norm [[buffer(1)]],                  \
+                   device const float *rope_cos [[buffer(2)]],                 \
+                   device const float *rope_sin [[buffer(3)]],                 \
+                   device bfloat *keys [[buffer(4)]],                          \
+                   device bfloat *values [[buffer(5)]],                        \
+                   constant DraftContextParams &params [[buffer(6)]],          \
+                   uint task [[threadgroup_position_in_grid]],                 \
+                   uint thread_index [[thread_index_in_threadgroup]],          \
+                   uint lane [[thread_index_in_simdgroup]],                    \
+                   uint simd_group [[simdgroup_index_in_threadgroup]]) {       \
+    threadgroup float reductions[8];                                           \
+    threadgroup bfloat normalized[SPLASH_DRAFT_HEAD_DIMENSION];                \
+    prefill_draft_context_kv_body<KV_HEADS>(                                   \
+        context_kv, k_norm, rope_cos, rope_sin, keys, values, params, task,    \
+        thread_index, lane, simd_group, reductions, normalized);               \
+  }
+
+#define SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR(q, kv, suffix, kv_suffix)        \
+  SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv##kv_suffix, kv)
+SPLASH_DRAFT_HEAD_PAIRS(SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR)
+#undef SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR
 
 kernel void
 prefill_draft_context_store(device const bfloat *context [[buffer(0)]],

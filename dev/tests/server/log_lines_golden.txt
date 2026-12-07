@@ -7,3 +7,4 @@
 12:02:00 Cancelled · request 8 · input 69 · cached 0 · output 12
 12:03:00 Error · request 9 · runtime_unavailable
 12:04:00 Error · invalid_request_error
+12:05:00 Retry · request 10 · after the engine restart

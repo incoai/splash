@@ -26,6 +26,15 @@ TOOL_CALL_CLOSE = "</tool_call>"
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
+def named_effort(name):
+    """The one of the REASONING_EFFORTS that a request or the CLI names by
+    `name`, None where it names no effort. "off" is "none": Qwen4's template names
+    it so, and SGLang takes it."""
+    if name == "off":
+        return "none"
+    return name if name in REASONING_EFFORTS else None
+
+
 @dataclass(frozen=True, kw_only=True)
 class ToolCallSyntax:
     """How a family's chat template lays a tool call out between call_tag
@@ -272,6 +281,36 @@ class ChatFormat:
         return tuple(tags)
 
     @property
+    def tags(self):
+        """The tags the server reads its model's output by, each of which a
+        family's tokenizer may hold as one token: the reasoning's opening and
+        close, a call's tag and close, a call's other tags where they are
+        tokens (call_syntax.tags_are_tokens) and the visible tags. Where the
+        tokenizer holds one as a token, the server takes it only where the
+        model wrote that token, and text that spells it is text
+        (backend.CallbackStreamer), as a request's text that spells one is
+        (tokenization.added_tokens)."""
+        syntax = self.call_syntax
+        tags = [
+            self.think_open,
+            self.think_close,
+            syntax.call_tag,
+            syntax.call_close,
+            *self.visible_tags,
+        ]
+        if syntax.tags_are_tokens:
+            tags += [
+                syntax.name_open,
+                syntax.name_close,
+                syntax.key_open,
+                syntax.key_close,
+                syntax.value_open,
+                syntax.value_close,
+                syntax.arguments_close,
+            ]
+        return tuple(dict.fromkeys(tag for tag in tags if tag))
+
+    @property
     def prompt_switches_reasoning(self):
         """Whether a request's effort turns the model's reasoning on and off:
         where it reaches the model through the generation prompt, which opens
@@ -294,8 +333,9 @@ QWEN = ChatFormat(
     reasoning_switch=True,
     calls_end_reasoning=True,
     message_boundary="<|im_end|>",
-    # A tool result is a user turn.
-    turn_openings=("<|im_start|>user", "<|im_start|>assistant"),
+    # Qwen3.x's templates render a tool result in a user turn, Qwen4's in a
+    # turn of its own.
+    turn_openings=("<|im_start|>user", "<|im_start|>assistant", "<|im_start|>tool"),
     image_pad="<|image_pad|>",
 )
 # Flint's: <|end_of_text|> and the role tokens <|user|>, <|observation|> and

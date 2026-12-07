@@ -11,9 +11,10 @@
 // (ops::columnSplits, grid.y), simdgroup s summing its share [b + s P / S, b + (s + 1) P / S) of the partition's P
 // groups from group b for every live row (column_dot), then simdgroup 0 adding the parts in simdgroup order, so a
 // column's value depends on its K partitions alone, not on the other columns or rows. Unsplit, simdgroup 0 stores it
-// as the tiles do (kernels/common/gguf_tile.h): bf16, or fp32 (the plain epilogue's logits), plus the residual, or a
-// one-pass gate/up's bf16(up) * silu(bf16(gate)); split, it stores its fp32 partials and the last partition to arrive
-// adds them in partition order (kernels/common/split_reduce.h) and stores the sum so.
+// as the tiles do (kernels/common/gguf_tile.h): bf16, or fp32 (the plain epilogue's logits), plus the residual, a
+// one-pass gate/up's bf16(up) * silu(bf16(gate)), or a hyper-connection mix's low step of it (_l); split, it stores
+// its fp32 partials and the last partition to arrive adds them in partition order (kernels/common/split_reduce.h) and
+// stores the sum so.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_column_tile.h"
@@ -119,15 +120,16 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
 #define GGUF_COLUMN_THREAD_ARGS                                                                                \
   uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                    \
       uint lane [[thread_index_in_simdgroup]]
-#define GGUF_COLUMN_PLAIN(Name, Out)                                                                           \
+#define GGUF_COLUMN_PLAIN(Name, Ep, Out)                                                                       \
   kernel void Name(GGUF_COLUMN_ARGS, device Out *output [[buffer(4)]], GGUF_COLUMN_SPLIT_ARGS(5),              \
                    constant GgufColumnParams &p [[buffer(7)]], GGUF_COLUMN_THREAD_ARGS) {                      \
     threadgroup gguf_column::Shared<false> shared;                                                             \
-    gguf_column::project<EpNone, false, Out>(input, {w0, w1, meta}, {w0, w1, meta}, input, output, partials,   \
-                                             counters, p, group.x, group.y, sg, lane, shared);                 \
+    gguf_column::project<Ep, false, Out>(input, {w0, w1, meta}, {w0, w1, meta}, input, output, partials,       \
+                                         counters, p, group.x, group.y, sg, lane, shared);                     \
   }
-GGUF_COLUMN_PLAIN(gguf_column_a, bfloat)
-GGUF_COLUMN_PLAIN(gguf_column_a_f32, float)
+GGUF_COLUMN_PLAIN(gguf_column_a, EpNone, bfloat)
+GGUF_COLUMN_PLAIN(gguf_column_a_f32, EpNone, float)
+GGUF_COLUMN_PLAIN(gguf_column_l, EpHyperLow, bfloat)
 kernel void gguf_column_gate_up(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],
                                 device uchar *up_w0 [[buffer(5)]], device uchar *up_w1 [[buffer(6)]],
                                 device uchar *up_meta [[buffer(7)]], GGUF_COLUMN_SPLIT_ARGS(8),

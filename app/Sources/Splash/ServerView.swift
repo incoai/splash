@@ -419,8 +419,9 @@ struct RequestLog: View {
 
 /// A request as a line: when it came; while it runs, a spinner and how far it has got, reading
 /// its prompt or answering, or why it waits; once it ended, the tokens it wrote, how fast, how soon
-/// and from how much prompt, or that it was cancelled, or why it failed, the server's line a hover
-/// away, or that it ended, where that line never came.
+/// and from how much prompt, or that it was cancelled, or why it failed, or that it runs again on
+/// the restarted engine, in a row of its own, the server's line a hover away, or that it ended,
+/// where that line never came.
 private struct RequestRow: View {
     let request: ServedRequest
 
@@ -431,6 +432,8 @@ private struct RequestRow: View {
                 switch end.outcome {
                 case .cancelled:
                     Text("Cancelled").foregroundStyle(.secondary)
+                case .retried:
+                    Text("Run again after the engine restart").foregroundStyle(.secondary)
                 case .error:
                     Image(systemName: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor).font(.system(size: 11))
                     Text(end.message ?? "").foregroundStyle(.secondary)

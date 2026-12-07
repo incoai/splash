@@ -117,8 +117,8 @@ int main(int argc, char **argv) {
     constexpr uint32_t hidden = 2304;
     const DraftAttentionShape shape{hidden,
                                     draft_dynamic_width(hidden),
-                                    SPLASH_DRAFT_QKV_WIDTH,
-                                    SPLASH_DRAFT_ATTENTION_WIDTH,
+                                    draft_qkv_width(SPLASH_DRAFT_QUERY_HEADS, SPLASH_DRAFT_KV_HEADS),
+                                    draft_attention_width(SPLASH_DRAFT_QUERY_HEADS),
                                     SPLASH_DRAFT_QUERY_HEADS,
                                     SPLASH_DRAFT_KV_HEADS,
                                     SPLASH_DRAFT_HEAD_DIMENSION};

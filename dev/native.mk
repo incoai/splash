@@ -862,7 +862,8 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 # (docs/validate.md). Without --ple-memory the oracle loads
 # Qwen3.8-Flash-Next's PLE table whole (the weights then need 37555 MiB, M6
 # 11-03) where splash serve streams it; 237M is the row cache splash serve
-# gives it on the M6.
+# gives it on the M6. Qwen4-35B-A3B's runs take --ple-memory 198M, the row
+# cache splash serve gives its 10986 MiB table (docs/validate.md).
 ORACLE_ARGS ?=
 VISION_FIXTURE_FAMILY := import json, pathlib, sys; \
 	model = json.loads((pathlib.Path(sys.argv[1]) / "model.json").read_text()); \
@@ -1039,7 +1040,10 @@ $(SANITIZER_CONFIG_TARGETS): | $(ENGINE_SANITIZER_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_SANITIZER_CXXFLAGS) -fsanitize=$(SANITIZERS) \
 		$(TEST_INPUTS) -o $@
 
-.PHONY: test-sanitizers
+.PHONY: test-sanitizers test-sanitizers-asan test-sanitizers-tsan test-sanitizers-engine-sim-tsan \
+	test-sanitizers-engine-sim-tsan-apart test-sanitizers-engine-sim-tsan-rest \
+	test-sanitizers-cache-property-tsan $(addprefix test-sanitizers-cache-property-,\
+	$(foreach test,runs take take-used,asan-$(test) tsan-$(test)))
 ASAN_TEST_ENV := ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 \
 	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
 TSAN_TEST_ENV := TSAN_OPTIONS=halt_on_error=1
@@ -1050,58 +1054,92 @@ TSAN_TEST_ENV := TSAN_OPTIONS=halt_on_error=1
 # test-engine-cpu runs every scenario.
 ENGINE_SIM_SANITIZER_SKIPPED := sim/testRegrowthAfterABurstTakesOnlyCacheThatFreesNow \
 	sim/testChurnKeepsItsBoundsWhereLanesConvert
-# The names of sim binary $(1)'s scenarios but the skipped ones, for --filter.
-engine_sim_sanitizer_scenarios = "$$($(1) --list | grep -v -x -F $(foreach name,$(ENGINE_SIM_SANITIZER_SKIPPED),-e $(name)) | paste -s -d , -)"
-test-sanitizers: $(SANITIZER_CONFIG_TARGETS)
+# The names of sim binary $(1)'s scenarios but the skipped ones and those
+# $(2) names, for --filter.
+engine_sim_sanitizer_scenarios = "$$($(1) --list | grep -v -x -F $(foreach name,$(ENGINE_SIM_SANITIZER_SKIPPED) $(2),-e $(name)) | paste -s -d , -)"
+# test-sanitizers runs the CPU tests that start threads under AddressSanitizer
+# with UndefinedBehavior (test-sanitizers-asan) and under ThreadSanitizer
+# (test-sanitizers-tsan), the two longest runs under ThreadSanitizer in parts
+# of their own (test-sanitizers-engine-sim-tsan and
+# test-sanitizers-cache-property-tsan). Each part builds only what it runs, so
+# hosted CI runs the four on runners of their own beside one another; and the
+# longest runs split, to run beside one another under make -j: cache-property's
+# three tests (a third of its time each) and, under ThreadSanitizer,
+# engine-sim's longest scenario (more than half its time) and the rest. Each
+# part takes at most 10 minutes there, where the 54 minutes of tests ran one
+# after another (12-02).
+SANITIZER_TSAN_ALONE := $(TEST_ENGINE_SIM_TSAN) $(TEST_CACHE_PROPERTY_TSAN)
+CACHE_PROPERTY_ASAN_TESTS := $(addprefix test-sanitizers-cache-property-asan-,runs take take-used)
+test-sanitizers: test-sanitizers-asan test-sanitizers-tsan test-sanitizers-engine-sim-tsan \
+	test-sanitizers-cache-property-tsan
+
+test-sanitizers-asan: $(filter %-asan-ubsan,$(SANITIZER_CONFIG_TARGETS)) \
+	$(CACHE_PROPERTY_ASAN_TESTS)
 	$(ASAN_TEST_ENV) $(TEST_SLOT_FILE_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_SLOT_FILE_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_KV_SLOT_FORMAT_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_KV_PAGE_TIER_HOST_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_KV_PAGE_TIER_HOST_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_DISK_SPACE_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_DISK_SPACE_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_CACHE_DIRECTORY_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_CACHE_DIRECTORY_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_PERSISTENT_CACHE_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_PERSISTENT_CACHE_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_ENGINE_CACHE_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_ENGINE_CACHE_TSAN)
-	$(ASAN_TEST_ENV) $(TEST_CACHE_PROPERTY_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_CACHE_PROPERTY_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_PROTOCOL_ASAN) dev/tests/engine/protocol_golden.txt
-	$(TSAN_TEST_ENV) $(TEST_PROTOCOL_TSAN) dev/tests/engine/protocol_golden.txt
 	$(ASAN_TEST_ENV) $(TEST_ENGINE_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_ENGINE_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_RAGGED_SCHEDULER_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_RAGGED_SCHEDULER_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_MODEL_BOUNDARY_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_MODEL_BOUNDARY_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_FAKE_MEMORY_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_FAKE_MEMORY_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_TIMING_PROFILE_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_TIMING_PROFILE_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_FD_TRANSPORT_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_FD_TRANSPORT_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_NATIVE_LOOP_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_NATIVE_LOOP_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_ENGINE_SIM_ASAN) --filter $(call engine_sim_sanitizer_scenarios,$(TEST_ENGINE_SIM_ASAN))
-	$(TSAN_TEST_ENV) $(TEST_ENGINE_SIM_TSAN) --filter $(call engine_sim_sanitizer_scenarios,$(TEST_ENGINE_SIM_TSAN))
 	$(ASAN_TEST_ENV) $(TEST_ANE_FFN_CALIBRATION_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_ANE_FFN_CALIBRATION_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_ANE_FFN_BREAKER_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_SPARSE_ROW_STORE_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_SPARSE_ROW_STORE_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_SSD_READERS_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_SSD_READERS_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_ELASTIC_KV_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_ELASTIC_KV_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_SLOT_RECYCLER_ASAN)
-	$(TSAN_TEST_ENV) $(TEST_SLOT_RECYCLER_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_MEMORY_PLAN_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_MEMORY_AUDIT_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_STATUS_ASAN) dev/tests/engine/status_golden.json dev/tests/engine/status_variants_golden.jsonl
 	$(ASAN_TEST_ENV) $(TEST_JSON_WRITER_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_MEMORY_LEDGER_ASAN)
+
+test-sanitizers-tsan: $(filter-out $(SANITIZER_TSAN_ALONE),$(filter %-tsan,$(SANITIZER_CONFIG_TARGETS)))
+	$(TSAN_TEST_ENV) $(TEST_SLOT_FILE_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_KV_PAGE_TIER_HOST_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_DISK_SPACE_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_CACHE_DIRECTORY_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_PERSISTENT_CACHE_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_ENGINE_CACHE_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_PROTOCOL_TSAN) dev/tests/engine/protocol_golden.txt
+	$(TSAN_TEST_ENV) $(TEST_ENGINE_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_RAGGED_SCHEDULER_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_MODEL_BOUNDARY_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_FAKE_MEMORY_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_TIMING_PROFILE_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_FD_TRANSPORT_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_NATIVE_LOOP_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_ANE_FFN_CALIBRATION_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_SPARSE_ROW_STORE_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_SSD_READERS_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_ELASTIC_KV_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_SLOT_RECYCLER_TSAN)
+
+# A renamed scenario fails the run of the old name, which then runs none.
+ENGINE_SIM_TSAN_APART := sim/testRandomSchedulesWithReleasesEndAsWithoutThem
+test-sanitizers-engine-sim-tsan: test-sanitizers-engine-sim-tsan-apart \
+	test-sanitizers-engine-sim-tsan-rest
+test-sanitizers-engine-sim-tsan-apart: $(TEST_ENGINE_SIM_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_ENGINE_SIM_TSAN) --filter $(ENGINE_SIM_TSAN_APART)
+test-sanitizers-engine-sim-tsan-rest: $(TEST_ENGINE_SIM_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_ENGINE_SIM_TSAN) \
+		--filter $(call engine_sim_sanitizer_scenarios,$(TEST_ENGINE_SIM_TSAN),$(ENGINE_SIM_TSAN_APART))
+
+$(CACHE_PROPERTY_ASAN_TESTS): test-sanitizers-cache-property-asan-%: $(TEST_CACHE_PROPERTY_ASAN)
+	$(ASAN_TEST_ENV) $(TEST_CACHE_PROPERTY_ASAN) $*
+CACHE_PROPERTY_TSAN_TESTS := $(addprefix test-sanitizers-cache-property-tsan-,runs take take-used)
+test-sanitizers-cache-property-tsan: $(CACHE_PROPERTY_TSAN_TESTS)
+$(CACHE_PROPERTY_TSAN_TESTS): test-sanitizers-cache-property-tsan-%: $(TEST_CACHE_PROPERTY_TSAN)
+	$(TSAN_TEST_ENV) $(TEST_CACHE_PROPERTY_TSAN) $*
 
 # The Metal tests of the backend, whose host-step runner shares each command's
 # steps with the thread that encodes it (its behaviour tests: its latency
