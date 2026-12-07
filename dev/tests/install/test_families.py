@@ -80,6 +80,8 @@ UNUSABLE = {
         "--recalibrate-ane",
         "--thinking-token-budget",
         "--thinking-end-text",
+        "--strict-thinking",
+        "--loop-adapter",
     },
 }
 # The context each family's models serve: their native window, and the most
