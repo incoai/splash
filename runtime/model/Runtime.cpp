@@ -3995,6 +3995,26 @@ Runtime::prefillAsync(const BatchPlan &plan,
     std::array<bool, kLaneCount> finite{};
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       finite[lane] = Impl::finiteRow(outputs.lastRows[lane]);
+    // SPLASH_DEBUG_FINITE: report which lanes' rows fail and where.
+    if (std::getenv("SPLASH_DEBUG_FINITE"))
+      for (uint32_t lane = 0; lane < items.size(); ++lane) {
+        if (finite[lane]) continue;
+        const uint16_t *bits = contents<uint16_t>(outputs.lastRows[lane], "debug finite");
+        const uint64_t n = outputs.lastRows[lane].sizeBytes() / 2;
+        uint64_t count = 0, first = n, last = 0, infs = 0;
+        for (uint64_t i = 0; i < n; ++i)
+          if ((bits[i] & 0x7F80) == 0x7F80) {
+            ++count;
+            if (!(bits[i] & 0x007F)) ++infs;
+            if (first == n) first = i;
+            last = i;
+          }
+        std::fprintf(stderr,
+                     "splash-debug: lane %u non-finite %llu of %llu bf16 (%llu inf, %llu nan), first %llu last %llu\n",
+                     lane, (unsigned long long)count, (unsigned long long)n,
+                     (unsigned long long)infs, (unsigned long long)(count - infs),
+                     (unsigned long long)first, (unsigned long long)last);
+      }
 
     std::vector<ModelStepResult> results;
     results.reserve(items.size());
