@@ -9,8 +9,9 @@ namespace {
 
 // The native rows of a table that streams from a checkpoint, its shards'
 // rows in order (the copies of its image), as one file of rows back to back
-// that SparseRowStore reads: each read builds whole rows from their codes,
-// scales and biases (readRepackRows).
+// that SparseRowStore reads: each read builds whole rows (readRepackRows)
+// from their codes, scales and biases, or from E4M3 values and the table's
+// scale.
 class TableReader final : public RowReader {
 public:
   TableReader(gguf::Repack table, std::shared_ptr<const void> planned, const SafetensorsCheckpoint &checkpoint)

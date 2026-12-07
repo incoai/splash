@@ -125,6 +125,45 @@ class DefaultReasoningTests(unittest.TestCase):
             self.assertEqual(harness.tokenizer.templates[-1][1], template)
             self.assert_effort(harness, effort or "none")
 
+    def test_template_effort_with_a_server_default(self):
+        templates = Path(__file__).resolve().parents[1] / "fixtures/chat_templates"
+        for family, default, effort, thinks in (
+            ("qwen4", "low", "off", False),
+            ("qwen4", "none", "high", True),
+            ("qwen38", "none", "none", False),
+        ):
+            for name in (family, f"{family}_gguf"):
+                with self.subTest(template=name, default=default, effort=effort):
+                    harness = self.harness(
+                        default,
+                        tokenizer=fixtures.TemplateTokenizer(
+                            (templates / f"{name}.jinja").read_text()
+                        ),
+                    )
+                    body = fixtures.chat_body(
+                        chat_template_kwargs={"reasoning_effort": effort}
+                    )
+                    status, _, payload = harness.request(
+                        "POST", "/apply-template", body
+                    )
+                    self.assertEqual(status, 200, payload)
+                    job = harness.app.prepare(body, deadline=fixtures.FOREVER)
+                    self.assertEqual(job.thinking, thinks)
+        # A request that the template refuses without the default too reads
+        # that refusal, not the default's.
+        harness = self.harness(
+            "low",
+            tokenizer=fixtures.TemplateTokenizer(
+                (templates / "qwen4.jinja").read_text()
+            ),
+        )
+        body = fixtures.chat_body(
+            chat_template_kwargs={"reasoning_effort": "off", "preserve_thinking": "yes"}
+        )
+        status, _, payload = harness.request("POST", "/apply-template", body)
+        self.assertEqual(status, 400, payload)
+        self.assertIn(b"Unexpected preserve_thinking yes", payload)
+
     def test_unset_preserves_model_template_including_thinking_off(self):
         for default in (False, True):
             tokenizer = fixtures.TemplateTokenizer(
@@ -169,7 +208,7 @@ class DefaultReasoningTests(unittest.TestCase):
         self.assertEqual(jobs, [jobs[0]] * 3)
 
     def test_invalid_server_defaults_fail_before_startup(self):
-        for value in ("", "off", "None", "HIGH", " low"):
+        for value in ("", "OFF", "None", "HIGH", " low"):
             for parse, args in (
                 (api.parse_args, SERVER_ARGS),
                 (launcher.parse_args, ["serve", "--model", "owner/repo"]),

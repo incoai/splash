@@ -10,6 +10,10 @@ options it has:
 
 A repository it cannot serve installs nothing: a model of no family Splash
 serves, one missing files, or no model at all, such as a draft.
+
+Before it installs, it removes the partial files killed downloads left in
+the cache (hub.remove_abandoned_downloads), as the app's Cancel and Quit
+leave them.
 """
 
 from __future__ import annotations
@@ -46,7 +50,7 @@ def candidates(name, files, suggested_models):
     """The model IDs repository name's cached files may install as, one for
     each GGUF target they hold whole: the first of its suggested IDs that
     selects it (upstream.select_gguf), or else its own if that does: its
-    split parts' folder (upstream.folder_targets), or its root target's name
+    folder (upstream.folder_targets), or its root target's name
     (upstream.root_targets) past the leading words of the repository's model
     name (without -GGUF), at least the first, which selects the same
     MODEL-VARIANT from the Hub's full listing. Without any, the repository
@@ -133,6 +137,9 @@ def main(argv=None):
     with contextlib.redirect_stdout(io.StringIO()):
         upstream.bring_records_current(args.models, args.first)
     if not args.records:
+        from . import hub
+
+        hub.remove_abandoned_downloads()
         install_cached(args.models)
     return 0
 

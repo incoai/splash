@@ -56,6 +56,13 @@ UNSUPPORTED = (
 )
 
 
+def gguf_variants(root):
+    """A GGUF repository of two variants, :Q4_K_M and :Q8_0, at root."""
+    root.mkdir(parents=True, exist_ok=True)
+    for name in ("model-Q4_K_M.gguf", "model-Q8_0.gguf"):
+        write_target(root / name, fixture(native=True), tensor_table())
+
+
 class UpstreamTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -337,6 +344,155 @@ class UpstreamTest(unittest.TestCase):
             (["Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00001.gguf"], False),
         )
 
+    def test_gguf_selection_takes_the_one_name_ending_in_dot_variant(self):
+        # mradermacher/Qwen4-35B-A3B-GGUF's files, named MODEL.QUANT.gguf:
+        # each quant's name is the only one ending in .QUANT, which selects
+        # it as a choice by its ending, reported; the variant past the words
+        # the names share still names it.
+        quants = (
+            *("IQ4_XS", "Q2_K", "Q3_K_L", "Q3_K_M", "Q3_K_S", "Q4_K_M"),
+            *("Q4_K_S", "Q5_K_M", "Q5_K_S", "Q6_K", "Q8_0"),
+        )
+        files = {f"Qwen4-35B-A3B.{quant}.gguf" for quant in quants}
+        files |= {".gitattributes", "README.md"}
+        for quant in quants:
+            selected = [f"Qwen4-35B-A3B.{quant}.gguf"]
+            with self.subTest(quant=quant):
+                for variant in (quant, quant.lower()):
+                    self.assertEqual(
+                        upstream.select_gguf(files, variant), (selected, True)
+                    )
+                self.assertEqual(
+                    upstream.select_gguf(files, f"A3B.{quant}"), (selected, False)
+                )
+        # Only a whole word after the dot is the ending; a repository of one
+        # name needs no report.
+        for variant in ("K_M", "4_K_M", "Q4_K"):
+            with (
+                self.subTest(variant=variant),
+                self.assertRaisesRegex(
+                    models.ModelError, f"^no single GGUF matches :{variant} "
+                ),
+            ):
+                upstream.select_gguf(files, variant)
+        self.assertEqual(
+            upstream.select_gguf({"Qwen4-35B-A3B.Q8_0.gguf"}, "Q8_0"),
+            (["Qwen4-35B-A3B.Q8_0.gguf"], False),
+        )
+        # A dash ending wins over dot endings, as before them; never one of
+        # several names ending so after a dot.
+        self.assertEqual(
+            upstream.select_gguf(files | {"Qwen4-35B-A3B-UD-Q4_K_M.gguf"}, "Q4_K_M"),
+            (["Qwen4-35B-A3B-UD-Q4_K_M.gguf"], True),
+        )
+        other = "Qwen4-35B-A3B-Base.Q4_K_M.gguf"
+        with self.assertRaisesRegex(
+            models.ModelError,
+            rf"^no single GGUF matches :Q4_K_M .*{re.escape(other[:-5])}, ",
+        ):
+            upstream.select_gguf(files | {other}, "Q4_K_M")
+
+    def test_an_importance_matrix_named_after_its_model_is_no_target(self):
+        # mradermacher/Qwen4-35B-A3B-i1-GGUF's files: its importance matrix,
+        # MODEL.imatrix.gguf, is no target, so the repository holds none.
+        files = {".gitattributes", "Qwen4-35B-A3B.imatrix.gguf", "README.md"}
+        self.assertEqual(upstream.root_targets(files), [])
+        for variant in (None, "imatrix"):
+            with (
+                self.subTest(variant=variant),
+                self.assertRaisesRegex(models.ModelError, r"\(GGUF targets: none\)$"),
+            ):
+                upstream.select_gguf(files, variant)
+        # A name whose last word, after a dot or a dash, is imatrix is one;
+        # a model whose name holds the word elsewhere is not.
+        for name, companion in (
+            ("Qwen4-35B-A3B.imatrix.gguf", True),
+            ("Qwen4-35B-A3B-imatrix.gguf", True),
+            ("imatrix-Qwen4-35B-A3B.gguf", True),
+            ("Qwen3.8-27B-iMatrix-NVFP4.gguf", False),
+            ("Qwen4-35B-A3B.Q4_K_M.gguf", False),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(upstream.companion_named(name), companion)
+        # The repository is refused for holding no target, before any
+        # header is read.
+        fake = FakeHub(self, self.cache)
+
+        def repository(root):
+            root.mkdir(parents=True)
+            (root / "Qwen4-35B-A3B.imatrix.gguf").write_bytes(b"not a GGUF")
+            (root / "README.md").touch()
+
+        fake.publish("owner/model-i1-GGUF", "a" * 40, repository)
+        with self.assertRaisesRegex(models.ModelError, r"\(GGUF targets: none\)$"):
+            self.prepare(selection(self.root, "owner/model-i1-GGUF"))
+        self.assertEqual(fake.range_reads, [])
+
+    def test_a_variant_folder_of_one_whole_gguf_is_its_target(self):
+        # DevQuasar/Qwen.Qwen4-35B-A3B-GGUF's files: each variant's folder
+        # holds one whole GGUF, but Q8_0's, which holds a split GGUF's parts;
+        # the projector and MTP head at the root are no targets.
+        whole = ("Q2_K", "Q3_K_M", "Q4_K_M", "Q5_K_M", "Q6_K")
+        q8_0 = [
+            f"Q8_0/Qwen.Qwen4-35B-A3B.f16.gguf.Q8_0.gguf-0000{n}-of-00005.gguf"
+            for n in range(1, 6)
+        ]
+        files = {f"{quant}/Qwen.Qwen4-35B-A3B.f16.gguf.{quant}.gguf" for quant in whole}
+        files |= {
+            *q8_0,
+            ".gitattributes",
+            "README.md",
+            "mmproj-Qwen.Qwen4-35B-A3B.f16.gguf",
+            "mtp-Qwen.Qwen4-35B-A3B.f16.gguf",
+        }
+        for quant in whole:
+            with self.subTest(quant=quant):
+                self.assertEqual(
+                    upstream.select_gguf(files, quant),
+                    ([f"{quant}/Qwen.Qwen4-35B-A3B.f16.gguf.{quant}.gguf"], False),
+                )
+        self.assertEqual(upstream.select_gguf(files, "Q8_0"), (q8_0, False))
+        listed = "Q2_K, Q3_K_M, Q4_K_M, Q5_K_M, Q6_K, Q8_0 (split, 5 parts)"
+        for variant, choice in (
+            (None, "select a GGUF with OWNER/REPO:VARIANT"),
+            ("MTP", "no single GGUF matches :MTP"),
+        ):
+            with (
+                self.subTest(variant=variant),
+                self.assertRaisesRegex(
+                    models.ModelError,
+                    f"^{re.escape(f'{choice} (GGUF targets: {listed})')}$",
+                ),
+            ):
+                upstream.select_gguf(files, variant)
+        # A projector, MTP head or importance matrix beside the whole GGUF in
+        # its folder leaves it the folder's target, as beside a split GGUF's
+        # parts.
+        one = "Q4_K_M/Model.Q4_K_M.gguf"
+        parts = [f"Q4_K_M/Model-Q4_K_M-0000{n}-of-00002.gguf" for n in (1, 2)]
+        for companion in ("mmproj-F16.gguf", "mtp-Model.gguf", "Model.imatrix.gguf"):
+            for target in ([one], parts):
+                with self.subTest(companion=companion, target=target):
+                    self.assertEqual(
+                        upstream.select_gguf(
+                            {*target, f"Q4_K_M/{companion}"}, "Q4_K_M"
+                        ),
+                        (target, False),
+                    )
+        # A folder of several GGUF files that are not one split GGUF's parts
+        # is still refused, and not among the targets a refusal lists.
+        for other in ("Q4_K_M/Model-v2.Q4_K_M.gguf", parts[0]):
+            with (
+                self.subTest(other=other),
+                self.assertRaisesRegex(
+                    models.ModelError,
+                    "is not one part of the split GGUF in Q4_K_M/ "
+                    r"\(NAME-0000K-of-0000N\.gguf\)$",
+                ),
+            ):
+                upstream.select_gguf({one, other}, "Q4_K_M")
+        self.assertEqual(upstream.selectable_folders({one, parts[0]}), [])
+
     def test_gguf_selection_is_exact_and_takes_split_variant_folders(self):
         files = {
             "Qwen3.8-27B-UD-Q4_K_M.gguf",
@@ -390,7 +546,8 @@ class UpstreamTest(unittest.TestCase):
             upstream.select_gguf(
                 files | {"BF16/Qwen3.8-27B-BF16-00002-of-00002.gguf"}, "IQ2_XXS"
             )
-        with self.assertRaisesRegex(models.ModelError, "is not one part of"):
+        # An MTP head's folder holds no target for :MTP to name.
+        with self.assertRaisesRegex(models.ModelError, "^no single GGUF matches :MTP "):
             upstream.select_gguf(files, "MTP")
         # A projector is never a target, however its publisher names it.
         self.assertEqual(
@@ -1291,6 +1448,44 @@ class UpstreamTest(unittest.TestCase):
         )
         self.assertFalse((chosen.link / "vision").exists())
 
+    def test_an_mlx_target_takes_its_tokenizer_from_tokenizer_compat(self):
+        # Qwen4's release, and the checkpoints made of it such as
+        # RadixArk/Qwen4-35B-A3B-NVFP4, keep the tiktoken tokenizer at their
+        # root and a transformers one, whole, in tokenizer-compat/: with no
+        # tokenizer.json at the root, every tokenizer file comes from there,
+        # the root's tokenizer_config.json too, and the tiktoken files stay
+        # behind.
+        fake = FakeHub(self, self.cache)
+
+        def release(root):
+            mlx_target(root, DENSE)
+            compat = root / "tokenizer-compat"
+            compat.mkdir()
+            for name in ("tokenizer.json", "tokenizer_config.json"):
+                (root / name).rename(compat / name)
+            (compat / "chat_template.jinja").write_text("{{ messages }}")
+            (root / "tokenizer_config.json").write_text('{"auto_map": {}}')
+            (root / "tiktoken.model").write_text("tiktoken")
+
+        fake.publish(MODEL, "a" * 40, release)
+        fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        snapshot = fake.snapshot(MODEL, "a" * 40)
+        self.assertEqual(
+            {p.name: p.readlink() for p in (chosen.link / "tokenizer").iterdir()},
+            {
+                "config.json": snapshot / "config.json",
+                "tokenizer.json": snapshot / "tokenizer-compat/tokenizer.json",
+                "tokenizer_config.json": snapshot
+                / "tokenizer-compat/tokenizer_config.json",
+                "chat_template.jinja": snapshot
+                / "tokenizer-compat/chat_template.jinja",
+            },
+        )
+        self.assertNotIn(f"{MODEL}/tiktoken.model", fake.downloads)
+        self.assertNotIn(f"{MODEL}/tokenizer_config.json", fake.downloads)
+
     def test_a_cached_file_is_read_from_the_cache(self):
         fake = FakeHub(self, self.cache)
         fake.publish(MODEL, "a" * 40, lambda p: mlx_target(p, DENSE))
@@ -2040,6 +2235,56 @@ class UpstreamTest(unittest.TestCase):
         self.assertTrue(any(snapshot.iterdir()))
         self.assertFalse(draft.exists())
 
+    def test_an_assembly_a_server_holds_keeps_its_snapshots_pinned(self):
+        # Two models roots install commit a. A server of the first serves it
+        # while a start there installs b: the assembly it holds keeps a's
+        # snapshots pinned, so the second root's update to b leaves their
+        # files, as pruning the cache does; once its server stops, the
+        # assembly goes with its pins.
+        fake = fake_hub(self, self.cache)
+        first, second = selection(self.root / "A"), selection(self.root / "B")
+        self.prepare(first)
+        self.prepare(second)
+        _, server = assembly.hold(first.link)
+        self.addCleanup(server.close)
+        held = first.link.resolve()
+        fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))
+        self.prepare(first)
+        self.prepare(second)
+        assembly.verify(held)
+        self.assertEqual(
+            pins(self.cache), sorted(["a" * 40, *["b" * 40] * 2, *[DRAFT_COMMIT] * 3])
+        )
+        server.close()
+        self.remove(first)
+        self.assertFalse(fake.snapshot(MODEL, "a" * 40).exists())
+        self.assertEqual(pins(self.cache), sorted(["b" * 40, DRAFT_COMMIT]))
+
+    def test_a_removal_beside_a_held_assembly_frees_what_it_alone_linked(self):
+        # A GGUF repository's two variants at one commit: an update replaces
+        # one while a server holds it, which keeps the commit pinned in its
+        # own name, and meanwhile the other's removal frees its own file of
+        # the commit's snapshot. The pins in the held assembly's name are its
+        # models root's, not another root's, which would keep the snapshot
+        # whole.
+        fake = FakeHub(self, self.cache)
+        fake.publish("owner/model", "a" * 40, gguf_variants)
+        fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
+        served = selection(self.root, "owner/model:Q4_K_M")
+        other = selection(self.root, "owner/model:Q8_0")
+        self.prepare(served)
+        self.prepare(other)
+        _, server = assembly.hold(served.link)
+        self.addCleanup(server.close)
+        held = served.link.resolve()
+        fake.publish("owner/model", "b" * 40, gguf_variants)
+        self.prepare(served)
+        self.remove(other)
+        earlier = fake.snapshot("owner/model", "a" * 40)
+        self.assertTrue(hub.pinned(earlier, held).is_file())
+        self.assertEqual(listing(earlier), ["model-Q4_K_M.gguf"])
+        assembly.verify(held)
+
     def test_removing_a_model_takes_its_other_selections(self):
         # A start with Text only has a selection of its own, which the app's
         # list does not show: its weights would stay with nothing to delete
@@ -2099,6 +2344,45 @@ class UpstreamTest(unittest.TestCase):
         fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))
         self.prepare(chosen)
         self.assertEqual(sorted(p.name for p in earlier.iterdir()), files)
+
+    def test_an_update_a_server_defers_leaves_a_shared_snapshot_whole(self):
+        # The assemblies updates replaced while servers held them go at the
+        # next collection, here the removal of a GGUF repository's :Q8_0, as
+        # the updates would have left them: whole where another tool
+        # downloaded into their snapshot, and gone where nothing else uses
+        # it, as :Q4_K_M of the removal's own commit. The removal's own
+        # files go first; left, they would pass for another tool's download.
+        fake = fake_hub(self, self.cache)
+        fake.publish(
+            MODEL,
+            "a" * 40,
+            lambda p: (mlx_target(p, DENSE) / "README.md").write_text("notes"),
+        )
+        fake.publish("owner/model", "a" * 40, gguf_variants)
+        chosen = selection(self.root)
+        served = selection(self.root, "owner/model:Q4_K_M")
+        other = selection(self.root, "owner/model:Q8_0")
+        for each in (chosen, served, other):
+            self.prepare(each)
+        fake.hf_hub_download(MODEL, "README.md", revision="a" * 40)
+        earlier = fake.snapshot(MODEL, "a" * 40)
+        files = listing(earlier)
+        servers = [assembly.hold(each.link)[1] for each in (chosen, served)]
+        for server in servers:
+            self.addCleanup(server.close)
+        fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))
+        fake.publish("owner/model", "b" * 40, gguf_variants)
+        self.prepare(chosen)
+        self.prepare(served)
+        for server in servers:
+            server.close()
+        self.remove(other)
+        self.assertEqual(
+            sorted((chosen.models_root / ".resolved").iterdir()),
+            sorted([chosen.link.resolve(), served.link.resolve()]),
+        )
+        self.assertEqual(listing(earlier), files)
+        self.assertFalse(fake.snapshot("owner/model", "a" * 40).exists())
 
     def test_a_commit_removed_leaves_no_reference_to_it(self):
         # The Hub's cache scan refuses a repository with a reference to a
@@ -2644,22 +2928,34 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual((fake.requests, fake.downloads), ([], []))
 
     def test_a_gguf_taken_by_its_ending_is_named_before_it_is_checked(self):
-        def repository(root):
-            root.mkdir(parents=True)
-            (root / "m-UD-Q4_K_M.gguf").write_bytes(b"not a GGUF")
-            (root / "m-Q8_0.gguf").touch()
-
-        FakeHub(self, self.cache).publish("owner/model", "a" * 40, repository)
-        with (
-            contextlib.redirect_stdout(io.StringIO()) as output,
-            self.assertRaisesRegex(models.ModelError, "unsupported GGUF header"),
+        # The ending is the one its name has: -VARIANT, or .VARIANT.
+        fake = FakeHub(self, self.cache)
+        for repo_id, chosen, other, ending in (
+            ("owner/model", "m-UD-Q4_K_M.gguf", "m-Q8_0.gguf", "-Q4_K_M"),
+            ("owner/dotted", "m.Q4_K_M.gguf", "m.Q8_0.gguf", ".Q4_K_M"),
         ):
-            upstream.prepare(selection(self.root, "owner/model:Q4_K_M"))
-        self.assertIn(
-            "No GGUF is named for :Q4_K_M alone; using m-UD-Q4_K_M.gguf, the only "
-            "one whose name ends in -Q4_K_M.",
-            output.getvalue(),
-        )
+
+            def repository(root, chosen=chosen, other=other):
+                root.mkdir(parents=True)
+                (root / chosen).write_bytes(b"not a GGUF")
+                (root / other).touch()
+
+            fake.publish(repo_id, "a" * 40, repository)
+            with self.subTest(chosen=chosen):
+                with (
+                    contextlib.redirect_stdout(io.StringIO()) as output,
+                    self.assertRaisesRegex(
+                        models.ModelError, "unsupported GGUF header"
+                    ),
+                ):
+                    upstream.prepare(
+                        selection(self.root / repo_id, f"{repo_id}:Q4_K_M")
+                    )
+                self.assertIn(
+                    f"No GGUF is named for :Q4_K_M alone; using {chosen}, the only "
+                    f"one whose name ends in {ending}.",
+                    output.getvalue(),
+                )
 
     def test_hub_failures_reading_a_header_are_model_errors(self):
         def gguf_repository(root):

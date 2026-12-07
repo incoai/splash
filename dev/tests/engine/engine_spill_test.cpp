@@ -311,6 +311,77 @@ void testAUnitsWaitRunsOutWithoutACommand() {
   spill.runUntilIdle();
 }
 
+// A lane free to run keeps no retry time. A Normal prompt whose unit meets the wall, where its pages' copies start,
+// takes a retry time 100 ms on (Engine::refuse), and a Foreground decoder and prompt sent then hold it off past that
+// time. Once the decoder's step right after a unit of the Foreground prompt meets the wall, its own copies on their
+// way, the prompt's next unit waits for it and no command runs (Scheduler::waitsUntil). The engine asked to be woken at
+// once, for the Normal lane's retry long past, which no tick acts on before that wait ends: its loop polled without
+// blocking meanwhile.
+void testALaneFreeToRunKeepsNoRetryTime() {
+  Spilling spill(100'000, true, 1'000'000, 0, {4}, {}, {}, false, {.count = 8192});
+  spill.model.decodeTokens = KvCache::pageTokens;
+  spill.model.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
+    return test::CommandTimes{.wallMilliseconds = 10.0};
+  };
+  const auto submit = [&](uint64_t id, uint32_t tokens, uint32_t output, RequestPriority priority) {
+    EngineRequest sent = request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
+    sent.maxNewTokens = output;
+    sent.deadlineMilliseconds = 1e9;
+    sent.priority = priority;
+    spill.engine.submit(std::move(sent));
+  };
+  const auto fullPages = [&] {
+    return static_cast<uint32_t>(spill.storage.allocatedBytes() / spill.storage.bytesPerPage(kv::PageForm::Full));
+  };
+  const auto processed = [&](uint64_t id) {
+    for (const ActiveRequestSnapshot &active : spill.engine.snapshot().activeRequests)
+      if (active.id == id)
+        return active.promptProcessed;
+    return 0u;
+  };
+  // The Normal prompt's first unit runs and leaves the wall; its second meets it and takes a retry time.
+  submit(3, 512 + 12 * 2048, 8, RequestPriority::Normal);
+  for (uint32_t step = 0; step < 10 && !spill.engine.commandInFlight(); ++step)
+    static_cast<void>(spill.engine.tick(spill.now++));
+  spill.storage.budgetPages = fullPages();
+  for (uint32_t step = 0; step < 10 && (spill.engine.tick(spill.now) || spill.engine.commandInFlight()); ++step)
+    spill.now += 1.0;
+  const double retry = spill.now + kResourceRetryBackoffMilliseconds;
+  require(processed(3) == 2048 && spill.engine.nextWakeupMilliseconds() == retry,
+          "the Normal prompt's second unit took no retry time at the wall");
+  // Room again for the Foreground decoder and prompt; past the Normal lane's retry, the wall stands again once a
+  // unit of the prompt is in flight and no Full page is free.
+  spill.storage.budgetPages = 8192;
+  submit(1, 7 * KvCache::pageTokens + 25, 4'000, RequestPriority::Foreground);
+  submit(2, 512 + 40 * 2048, 8, RequestPriority::Foreground);
+  uint64_t units = spill.engine.snapshot().scheduler.prefillBatches;
+  bool walled = false;
+  uint32_t idleTicks = 0, past = 0;
+  for (uint32_t step = 0; step < 300; ++step) {
+    const bool progressed = spill.engine.tick(spill.now);
+    const uint64_t planned = spill.engine.snapshot().scheduler.prefillBatches;
+    if (!walled && spill.now > retry && planned > units && spill.engine.commandInFlight() &&
+        spill.events.outputs.contains(1) && !spill.pool.freePageCount(kv::PageForm::Full)) {
+      spill.storage.budgetPages = fullPages();
+      walled = true;
+    }
+    units = planned;
+    const std::optional<double> wakeup = spill.engine.nextWakeupMilliseconds();
+    const bool nothing = !progressed && !spill.engine.commandInFlight();
+    idleTicks += walled && nothing;
+    past += nothing && wakeup && *wakeup <= spill.now;
+    spill.now += 1.0;
+  }
+  require(walled && idleTicks > 50 && processed(3) == 2048,
+          "the Foreground lanes did not meet the wall, or the Normal lane ran");
+  require(!past, "after " + std::to_string(past) + " ticks that did nothing the engine asked to be woken at a time "
+                 "already past");
+  spill.storage.budgetPages = 8192;
+  for (const uint64_t id : {1, 2, 3})
+    spill.engine.cancel(id, 0.0);
+  spill.runUntilIdle();
+}
+
 // The prompt's TTFT shows its unit's wait for the decoder whose memory lands (TtftPart::UnitWait), all of it, which
 // it counted as the rest's idle time.
 void testAUnitsWaitCountsInItsPromptsTtft() {
@@ -4706,6 +4777,7 @@ std::span<const test::TestCase> spillTests() {
        testAConversionWithCopiesRunsInTheCommandItConvertsFor},
       {"testAUnitsWaitEndsWithItsLanes", testAUnitsWaitEndsWithItsLanes},
       {"testAUnitsWaitRunsOutWithoutACommand", testAUnitsWaitRunsOutWithoutACommand},
+      {"testALaneFreeToRunKeepsNoRetryTime", testALaneFreeToRunKeepsNoRetryTime},
       {"testAUnitsWaitCountsInItsPromptsTtft", testAUnitsWaitCountsInItsPromptsTtft},
       {"testAConvertedLaneResumesUnderTheSpillRules", testAConvertedLaneResumesUnderTheSpillRules},
       {"testAConvertedLanesMovesReleaseTheExtentsTheyEmpty", testAConvertedLanesMovesReleaseTheExtentsTheyEmpty},

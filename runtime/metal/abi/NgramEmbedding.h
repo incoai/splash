@@ -25,7 +25,9 @@
 // ngram_embedding_conv writes each sequence's history after its rows when
 // write_history is set; ngram_embedding_history writes the history after a
 // sequence's first `rows` rows, and ngram_embedding_commit the history after
-// a lane's accepted path of its verify block, a row mask the GPU wrote. With
+// a lane's accepted path of its verify block, a row mask the GPU wrote, or
+// with fold_rows set (a decode capture's fold) after the path's first
+// fold_rows rows alone. With
 // `tree` set the convolution's sequences are verify blocks of at most 32
 // rows, trees (metal/abi/VerifyTree.h) whose row's taps follow its path: the
 // input `back` rows before a row is its path's row at its depth less back,
@@ -39,10 +41,11 @@ struct NgramEmbeddingParams {
   uint32_t write_history;
   uint32_t tree;
   uint32_t sequences;
+  uint32_t fold_rows;
 };
 
-static_assert(sizeof(NgramEmbeddingParams) == 32,
-              "n-gram embedding parameters are 32 bytes on both sides");
+static_assert(sizeof(NgramEmbeddingParams) == 36,
+              "n-gram embedding parameters are 36 bytes on both sides");
 
 // The table rows (the n-gram hash, model/Qwen4Steps.hpp qwen4PleRows) of each
 // of `lanes` lanes' rows of a verify step on the GPU (ngram_embedding_hash):

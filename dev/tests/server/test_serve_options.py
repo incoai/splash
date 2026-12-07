@@ -21,6 +21,10 @@ LAUNCHER_ARGS = ["serve", "--model", "owner/repo"]
 PARSERS = ((api.parse_args, SERVER_ARGS), (launcher.parse_args, LAUNCHER_ARGS))
 
 
+# Looped-Qwen4-35B-A3B's adapter manifest (mlx/default_t3), as released.
+LOOP_ADAPTER = Path(__file__).resolve().parents[1] / "fixtures" / "loop-adapter"
+
+
 def values(flag, accepted, refused, repeatable=False):
     """Arguments that give `flag` each accepted value, with the value both
     parsers parse it to, and arguments that give it each refused value."""
@@ -85,10 +89,12 @@ OPTIONS = {
         [["--announce-served-name"]],
     ),
     "--reasoning-effort": (
-        [([f"--reasoning-effort={effort}"], effort) for effort in REASONING_EFFORTS],
+        [([f"--reasoning-effort={effort}"], effort) for effort in REASONING_EFFORTS]
+        # Qwen4's template's and SGLang's name for none.
+        + [(["--reasoning-effort=off"], "none")],
         [
             ["--reasoning-effort="],
-            ["--reasoning-effort=off"],
+            ["--reasoning-effort=OFF"],
             ["--reasoning-effort=XHIGH"],
             # It leaves no request for a default effort to set.
             ["--reasoning-effort=none", "--default-reasoning-effort=low"],
@@ -96,7 +102,7 @@ OPTIONS = {
     ),
     "--default-reasoning-effort": values(
         "--default-reasoning-effort",
-        {effort: effort for effort in REASONING_EFFORTS},
+        {**{effort: effort for effort in REASONING_EFFORTS}, "off": "none"},
         ("", "turbo", "XHIGH"),
     ),
     "--thinking-token-budget": values(
@@ -114,6 +120,11 @@ OPTIONS = {
             "~/template.jinja": Path.home() / "template.jinja",
         },
         ("", " "),
+    ),
+    "--loop-adapter": values(
+        "--loop-adapter",
+        {str(LOOP_ADAPTER): LOOP_ADAPTER},
+        ("", str(LOOP_ADAPTER.parent)),
     ),
     "--weights": values(
         "--weights",
@@ -385,6 +396,12 @@ class ServeOptionsTests(unittest.TestCase):
                 "SPLASH_DEFAULT_REASONING_EFFORT",
                 "low",
                 "low",
+                "--default-reasoning-effort",
+            ),
+            (
+                "SPLASH_DEFAULT_REASONING_EFFORT",
+                "off",
+                "none",
                 "--default-reasoning-effort",
             ),
             ("SPLASH_THINKING_TOKEN_BUDGET", "4096", 4096, "--thinking-token-budget"),

@@ -197,8 +197,11 @@ def _thinking_budget(thinking):
 
 def to_chat_prompt(body, *, thinking_resolver):
     """The prompt of a Messages request as a Chat body, as count_tokens
-    counts it."""
-    return _chat(body, thinking_resolver)[0]
+    counts it, with the cache_salt its tokens are cached under."""
+    chat = _chat(body, thinking_resolver)[0]
+    if "cache_salt" in body:
+        chat["cache_salt"] = body["cache_salt"]
+    return chat
 
 
 def _chat(body, thinking_resolver):
