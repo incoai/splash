@@ -1,6 +1,7 @@
 // A weight source reads the file it opened for as long as the model is loaded:
 // a write to that file fails the next image written from it, while a new
-// file at its path changes nothing. Its failures name it.
+// file at its path changes nothing. Its failures name it. A reopened source
+// reads the same file the same way, or is refused once it is another one.
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
 #include "model/WeightSource.hpp"
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -55,6 +57,32 @@ void aNewFileAtThePathChangesNothing(const std::filesystem::path &path) {
   require(byte[0] == kBytes[1], "a source read the file that replaced it");
 }
 
+void aReopenReadsTheSameBytesAtTheSameOffset(const std::filesystem::path &path) {
+  WeightSource source(path);
+  source.setDataOffset(2);
+  const std::shared_ptr<const WeightSource> reopened = reopenWeightSource(source, WeightReads::PageCache);
+  require(reopened->dataOffset() == source.dataOffset(), "the reopened source lost its data offset");
+  std::array<uint8_t, 3> bytes{}, expected{};
+  source.readData(1, expected);
+  reopened->readData(1, bytes);
+  require(bytes == expected, "the reopened source read different bytes");
+}
+
+void aReopenNamesTheSourceReplacedOrWritten(const std::filesystem::path &path) {
+  WeightSource source(path);
+  const int file = open(path.c_str(), O_WRONLY);
+  const uint8_t value = 9;
+  require(file >= 0 && pwrite(file, &value, 1, 0) == 1, "write the reopen fixture");
+  close(file);
+  rejects([&] { static_cast<void>(reopenWeightSource(source, WeightReads::PageCache)); },
+          "changed while the model is loaded", "a written source was reopened");
+  const auto replacement = path.parent_path() / "replacement";
+  splash::test::writeFile(replacement, kBytes);
+  std::filesystem::rename(replacement, path);
+  rejects([&] { static_cast<void>(reopenWeightSource(source, WeightReads::PageCache)); },
+          "changed while the model is loaded", "a replaced source was reopened");
+}
+
 void aFailingSourceIsNamed(const std::filesystem::path &path) {
   const auto missing = path.parent_path() / "missing.gguf";
   rejects([&] { static_cast<void>(WeightSource(missing)); }, "unable to open " + missing.string(),
@@ -76,11 +104,14 @@ int main() {
     const auto path = directory.path() / "source.bin";
     splash::test::writeFile(path, kBytes);
     readsTensorDataAfterItsOffset(path);
+    aReopenReadsTheSameBytesAtTheSameOffset(path);
     aWriteToTheOpenFileIsRejected(path);
     splash::test::writeFile(path, kBytes);
     aNewFileAtThePathChangesNothing(path);
+    splash::test::writeFile(path, kBytes);
+    aReopenNamesTheSourceReplacedOrWritten(path);
     aFailingSourceIsNamed(path);
-    std::cout << "weight source: reads, writes to the open file, replacement and naming PASS\n";
+    std::cout << "weight source: reads, writes, replacement, reopening and naming PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

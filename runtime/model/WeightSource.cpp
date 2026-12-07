@@ -39,12 +39,14 @@ struct WeightSource::Impl {
   int file = -1;
   struct stat state{};
   uint64_t dataOffset = 0;
-  explicit Impl(const std::filesystem::path &path) : path(path) {
+  Impl(const std::filesystem::path &path, WeightReads reads) : path(path) {
     file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (file < 0) fail("unable to open", path);
     // Loading reads each tensor once into memory: through the page cache it
-    // would leave another copy of the model there.
-    if (fstat(file, &state) || fcntl(file, F_NOCACHE, 1)) {
+    // would leave another copy of the model there. Reads that go through it
+    // (WeightReads::PageCache) leave clean file pages the system keeps while
+    // memory is free and drops under pressure.
+    if (fstat(file, &state) || (reads == WeightReads::Uncached && fcntl(file, F_NOCACHE, 1))) {
       const int error = errno;
       close(file);
       errno = error;
@@ -58,7 +60,8 @@ struct WeightSource::Impl {
   ~Impl() { close(file); }
 };
 
-WeightSource::WeightSource(const std::filesystem::path &path) : impl_(std::make_unique<Impl>(path)) {}
+WeightSource::WeightSource(const std::filesystem::path &path, WeightReads reads)
+    : impl_(std::make_unique<Impl>(path, reads)) {}
 WeightSource::~WeightSource() = default;
 const std::filesystem::path &WeightSource::path() const noexcept { return impl_->path; }
 int WeightSource::descriptor() const noexcept { return impl_->file; }
@@ -92,6 +95,14 @@ void WeightSource::checkUnchanged() const {
   if (current.st_size != opened.st_size || current.st_mtimespec.tv_sec != opened.st_mtimespec.tv_sec ||
       current.st_mtimespec.tv_nsec != opened.st_mtimespec.tv_nsec)
     throw std::runtime_error("weight source was written while the model is loaded: " + impl_->path.string());
+}
+
+std::shared_ptr<const WeightSource> reopenWeightSource(const WeightSource &source, WeightReads reads) {
+  auto reopened = std::make_shared<WeightSource>(source.path(), reads);
+  if (reopened->identity() != source.identity())
+    throw std::runtime_error("weight source changed while the model is loaded: " + source.path().string());
+  reopened->setDataOffset(source.dataOffset());
+  return reopened;
 }
 
 void SourceTensor::read(uint64_t at, std::span<uint8_t> destination) const {

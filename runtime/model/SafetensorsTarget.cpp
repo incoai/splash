@@ -1,11 +1,16 @@
 #include "model/SafetensorsTarget.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/SafetensorsImage.hpp"
+#include "model/WeightSource.hpp"
 #include "metal/abi/QuantFormat.h"
 
+#include <deque>
+#include <map>
 
 namespace splash::model {
 namespace {
+
+struct ReopenedSources;
 
 // The native rows of a table that streams from a checkpoint, its shards'
 // rows in order (the copies of its image), as one file of rows back to back
@@ -14,9 +19,10 @@ namespace {
 // scale.
 class TableReader final : public RowReader {
 public:
-  TableReader(gguf::Repack table, std::shared_ptr<const void> planned, const SafetensorsCheckpoint &checkpoint)
-      : table_(std::move(table)), planned_(std::move(planned)), checkpoint_(checkpoint),
-        rowBytes_(ggufRowBytes(kQuantFormats[table_.format], table_.columns)) {}
+  TableReader(gguf::Repack table, std::shared_ptr<const void> planned, const SafetensorsCheckpoint &checkpoint,
+              std::shared_ptr<const ReopenedSources> reopened)
+      : table_(std::move(table)), planned_(std::move(planned)), reopened_(std::move(reopened)),
+        checkpoint_(checkpoint), rowBytes_(ggufRowBytes(kQuantFormats[table_.format], table_.columns)) {}
   void read(uint64_t offset, std::span<uint8_t> bytes) override {
     if (offset % rowBytes_ || bytes.size() % rowBytes_)
       throw SparseRowError("a streamed table is read by whole rows");
@@ -28,8 +34,46 @@ public:
 private:
   gguf::Repack table_;
   std::shared_ptr<const void> planned_; // holds the checkpoint
+  std::shared_ptr<const ReopenedSources> reopened_; // holds the sources table_ reads
   const SafetensorsCheckpoint &checkpoint_;
   uint64_t rowBytes_;
+};
+
+// The table's files opened again for page-cached reads, and copies of the
+// tensors its rows name that read them.
+struct ReopenedSources final {
+  std::map<const WeightSource *, std::shared_ptr<const WeightSource>> files;
+  std::map<const SourceTensor *, const SourceTensor *> tensors;
+  std::deque<SourceTensor> copies; // stable addresses
+
+  const WeightSource *file(const WeightSource *source) {
+    if (!source) return nullptr;
+    std::shared_ptr<const WeightSource> &reopened = files[source];
+    if (!reopened) reopened = reopenWeightSource(*source, WeightReads::PageCache);
+    return reopened.get();
+  }
+  const SourceTensor *tensor(const SourceTensor *source) {
+    if (!source) return nullptr;
+    const SourceTensor *&copy = tensors[source];
+    if (!copy) {
+      copies.push_back(*source);
+      copies.back().file = file(source->file);
+      copy = &copies.back();
+    }
+    return copy;
+  }
+  // Points every read of `table` at the reopened files.
+  void reroute(gguf::Repack &table) {
+    for (gguf::TensorRows &rows : table.sources) {
+      rows.file = file(rows.file);
+      rows.scale.file = file(rows.scale.file);
+      gguf::SafetensorsSource &source = rows.safetensors;
+      source.codes = tensor(source.codes);
+      source.scales = tensor(source.scales);
+      source.biases = tensor(source.biases);
+      source.bfloat16 = tensor(source.bfloat16);
+    }
+  }
 };
 
 } // namespace
@@ -66,10 +110,14 @@ std::optional<TargetImages::StreamedTable> SafetensorsTargetLoader::streamTable(
   table.columns = rows.rowBytes / format.block_bytes * format.block_elements;
   for (const gguf::Copy &copy : plan->copies) table.sources.push_back(copy.source);
   planned_->checkpoint.checkUnchanged();
+  // The table's rows are read one at a time as its memory is restored, so
+  // its reads go through the page cache, not around it as loading does.
+  std::shared_ptr<ReopenedSources> reopened = std::make_shared<ReopenedSources>();
+  reopened->reroute(table);
   return StreamedTable{
-      std::make_shared<SparseRowStore>(SparseRowTable{rows.tensor, rows.rows, rows.rowBytes, 0},
-                                       std::make_unique<TableReader>(std::move(table), planned_, planned_->checkpoint),
-                                       tableOptions()),
+      std::make_shared<SparseRowStore>(
+          SparseRowTable{rows.tensor, rows.rows, rows.rowBytes, 0},
+          std::make_unique<TableReader>(std::move(table), planned_, planned_->checkpoint, reopened), tableOptions()),
       rows.format, tableRecord(*plan)};
 }
 
