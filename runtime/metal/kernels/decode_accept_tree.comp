@@ -15,8 +15,9 @@ layout(set = 0, binding = 3, std430) writeonly buffer Retained { uint e[]; } ret
 layout(set = 0, binding = 4, std430) writeonly buffer Accepted { uint e[]; } accepted_count;
 layout(set = 0, binding = 5, std430) writeonly buffer RetainedRows { uint e[]; } retained_rows;
 layout(set = 0, binding = 6, std430) readonly buffer LaneRows { uvec2 e[]; } lane_rows;
-// AcceptBatchParams: remaining[8], stop_tokens[4].
-layout(set = 0, binding = 7, std140) uniform Params { uvec4 p[3]; } params;
+// AcceptBatchParams: remaining[8], stop_tokens[4], thinking_close[8],
+// thinking_also_ends[8].
+layout(set = 0, binding = 7, std140) uniform Params { uvec4 p[7]; } params;
 uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
 
 bool stop_token(uint token) {
@@ -50,7 +51,9 @@ void main() {
   for (uint i = 0u; i < kept; ++i) {
     uint token = tokens.e[first + path[i]];
     tokens.e[first + i] = token;
-    if (stop_token(token))
+    if (stop_token(token) ||
+        (token != 0xffffffffu &&
+         (token == param(12u + batch) || token == param(20u + batch))))
       kept = i + 1u;
   }
   accepted_count.e[batch] = min(accepted, kept);
