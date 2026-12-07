@@ -1371,10 +1371,13 @@ Inkling 2's template renders as shipped, and tells the model the request's
 effort in a system message before the first message that is not one
 (`Thinking effort level: 0.9` unless the request names one; none and
 `enable_thinking: false` render 0): `/v1/models` lists its efforts, and
-`--reasoning-effort` sets every request's. A thinking budget caps only
-reasoning the generation prompt opens, so it caps nothing here, as for Flint.
-Reasoning the model writes after text stays where it is in Messages and
-Responses, and joins the rest in Chat Completions' `reasoning_content`.
+`--reasoning-effort` sets every request's. A thinking budget caps all the
+reasoning the model writes: each block it opens with `<|content_thinking|>`,
+after `<|message_model|>` and any name, counts against it, and once it has
+run out, the engine closes the open block with `<|end_message|>` and the model
+opens no other, so it answers or calls a tool next. Reasoning the model writes
+after text stays where it is in Messages and Responses, and joins the rest in
+Chat Completions' `reasoning_content`.
 
 Flint's template renders as shipped: its roles, the tools block it adds before
 the first message that is not a system message, and where a later system

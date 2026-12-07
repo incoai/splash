@@ -418,13 +418,14 @@ class Frontend:
             raise ContextLengthError(
                 tokens, self.max_context - 1, image_tokens_only=image_tokens_only
             )
-        # A thinking budget's end tokens follow, at most this many.
+        # A thinking budget's end tokens follow, at most this many, and the
+        # tokens a model that opens its reasoning itself opens it with.
         frame_bytes = (
             wire.REQUEST_FIXED_BYTES
             + 4 * tokens
             + wire.IMAGE_SPAN_BYTES * image_count
             + pixel_bytes
-            + 4 * wire.MAX_THINKING_END_TOKENS
+            + 4 * (wire.MAX_THINKING_END_TOKENS + len(self.chat_format.think_start_ids))
         )
         if frame_bytes > wire.MAX_FRAME_PAYLOAD_BYTES:
             raise FrameSizeError()
@@ -1036,7 +1037,13 @@ class Frontend:
                 prompt.template_effort,
             ),
             chat_format=self.chat_format,
-            thinking_token_budget=options.thinking_token_budget if thinking else None,
+            # A generation prompt that opens the reasoning (thinking) or a
+            # model that opens it itself (think_start_ids) is a budget's.
+            thinking_token_budget=(
+                options.thinking_token_budget
+                if thinking or self.chat_format.think_start_ids
+                else None
+            ),
             tool_policy=tool_policy,
             response_validator=response_validator,
             response_format=body.get("response_format"),

@@ -11,7 +11,7 @@ from dev.tests import server_fixtures as fixtures
 from server import protocol as wire
 from server import server
 from server.backend import ThinkingEndError, thinking_end_tokens
-from server.chat_format import QWEN
+from server.chat_format import INKLING2, QWEN
 
 THINK_END_TOKEN_ID, TOOL_CALL_OPEN_TOKEN_ID = QWEN.think_end_id, QWEN.call_open_id
 
@@ -440,6 +440,32 @@ class ThinkingEndTextTests(unittest.TestCase):
         self.assertEqual(
             str(raised.exception),
             "the thinking end 'too long' takes 65 tokens; the most is 64",
+        )
+
+    def test_a_text_s_think_end_is_the_close_of_a_model_that_closes_otherwise(self):
+        # The app passes one text to every model: Inkling 2 closes its
+        # thinking with <|end_message|>, which the text's </think> stands
+        # for, as does that close written out.
+        close = INKLING2.think_end_id
+        encodings = {
+            "Time is up.\n<|end_message|>": [14, 15, close],
+            "Time is up.": [14, 15],
+        }
+        tokenizer = mock.Mock(
+            encode=mock.Mock(side_effect=lambda text, **_: encodings[text]),
+            added_tokens_decoder=dict.fromkeys((close,)),
+        )
+        for text in ("Time is up.\n</think>", "Time is up.\n<|end_message|>"):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    thinking_end_tokens(tokenizer, text, INKLING2), (14, 15, close)
+                )
+        with self.assertRaises(ThinkingEndError) as raised:
+            thinking_end_tokens(tokenizer, "Time is up.", INKLING2)
+        self.assertEqual(
+            str(raised.exception),
+            "the thinking end 'Time is up.' must end with </think> and hold no "
+            "other special token",
         )
 
     def start(self, *flags):
