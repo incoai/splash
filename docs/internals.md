@@ -197,8 +197,10 @@ runtime pins. The agents the agent commands start do not inherit it.
   images, and has not recorded why (`upstream._lacks_tower`: Inkling-2-Mini's
   from 1.7.2), is assembled again from the Hub's listing of its commit, to
   take its tower in ([Vision](models.md#vision)).
-- A new commit: only changed files are downloaded, and the new assembly
-  replaces the installed one atomically once published.
+- A new commit: only changed files are downloaded, and of a GGUF or
+  safetensors file another cached commit holds, only the tensors that changed
+  (`install/delta.py`), the file checked against the SHA-256 the Hub lists;
+  the new assembly replaces the installed one atomically once published.
 - No answer, or a new commit that cannot be installed: the installed assembly
   starts, with one line naming the Hub's reason or, on stderr, the
   installation attempt that failed.

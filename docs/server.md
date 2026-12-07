@@ -1340,7 +1340,10 @@ Each start follows the model's default branch, or the branch or tag
 commit, and when the Hub answered, another asks for the commit of the draft
 repository's default branch, or of the branch or tag `--draft-revision` names
 ([Drafts](models.md#drafts)). A new commit downloads only
-the files that changed and replaces the installed model once it is installed,
+the files that changed, and of a GGUF or safetensors file the earlier commit's
+copy holds, only the tensors that changed: the rest is taken from that copy, and
+the file is kept only once its SHA-256 is the one the Hub lists, else it
+downloads whole. It replaces the installed model once it is installed,
 freeing the earlier commit's files, unless another tool's files share its
 snapshot. An older `--revision` downloads them again, as a new commit that then
 fails to load would need. There is no update flag; to stay on one commit,
