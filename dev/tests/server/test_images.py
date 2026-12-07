@@ -90,7 +90,7 @@ class Hy4ImagesTest(unittest.TestCase):
     32-pixel blocks, at least one; scaled into 4,096 to 4,194,304 pixels)."""
 
     def test_sides_round_as_llama_cpp_does(self):
-        hy4 = images.HY4_IMAGES
+        floor, rounding = images.HY4_MIN_PIXELS, images.round_half_up
         for shape, grid in (
             # Odd multiples of 16 sit on a half: Python's round would go to
             # even, as Qwen's does (192 x 384).
@@ -106,15 +106,13 @@ class Hy4ImagesTest(unittest.TestCase):
         ):
             with self.subTest(shape=shape):
                 self.assertEqual(
-                    images.smart_resize(
-                        *shape, images.MAX_PIXELS, hy4.min_pixels, hy4.rounding
-                    ),
+                    images.smart_resize(*shape, images.MAX_PIXELS, floor, rounding),
                     grid,
                 )
         self.assertEqual(images.smart_resize(208, 400, images.MAX_PIXELS), (192, 384))
         # A cap down to Hy4's floor is a budget its resize takes.
         self.assertEqual(
-            images.smart_resize(64, 64, hy4.min_pixels, hy4.min_pixels, hy4.rounding),
+            images.smart_resize(64, 64, floor, floor, rounding),
             (64, 64),
         )
 

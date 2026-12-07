@@ -247,22 +247,24 @@ def _digest(grid_height, grid_width, pixels, content=None):
 
 
 def prepare(
-    payload: bytes, max_pixels: int = MAX_PIXELS, image_format=None
+    payload: bytes,
+    max_pixels: int = MAX_PIXELS,
+    *,
+    min_pixels: int = MIN_PIXELS,
+    rounding: Callable[[int], int] = round_to_factor,
+    resample: str = "BICUBIC",
+    newline: bool = False,
 ) -> PreparedImage:
-    """Decode, convert to RGB, resize into the grid as image_format states
-    (Qwen's by default: QWEN_IMAGES), and digest the pixels."""
+    """Decode, convert to RGB, resize into the grid, and digest the pixels:
+    at least min_pixels, the sides rounded by `rounding` (smart_resize) and
+    resampled by the PIL filter named `resample`. newline: the tower ends
+    each merged row with a newline token (PreparedImage.newline)."""
     from PIL import Image
-
-    resize = image_format or QWEN_IMAGES
 
     try:
         with _open(payload) as decoded:
             height, width = smart_resize(
-                decoded.height,
-                decoded.width,
-                max_pixels,
-                resize.min_pixels,
-                resize.rounding,
+                decoded.height, decoded.width, max_pixels, min_pixels, rounding
             )
             if _upright(decoded):
                 height, width = width, height
@@ -275,8 +277,7 @@ def prepare(
             else:
                 image = decoded.convert("RGB")
             if (image.height, image.width) != (height, width):
-                resample = Image.Resampling[resize.resample]
-                image = image.resize((width, height), resample)
+                image = image.resize((width, height), Image.Resampling[resample])
             pixels = image.tobytes()
     except ImageError:
         raise
@@ -285,7 +286,26 @@ def prepare(
     grid_height, grid_width = height // PATCH, width // PATCH
     digest_lo, digest_hi = _digest(grid_height, grid_width, pixels)
     return PreparedImage(
-        grid_height, grid_width, pixels, digest_lo, digest_hi, newline=resize.newline
+        grid_height, grid_width, pixels, digest_lo, digest_hi, newline=newline
+    )
+
+
+# llama.cpp's hy_v4_flash preprocessing upscales an image to at least 4,096
+# pixels, its processor_config.json's min_pixels.
+HY4_MIN_PIXELS = 4_096
+
+
+def prepare_hy4(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
+    """prepare as llama.cpp's hy_v4_flash preprocessing resizes: Lanczos, at
+    least HY4_MIN_PIXELS, sides rounded half up; and a newline token after
+    each merged row."""
+    return prepare(
+        payload,
+        max_pixels,
+        min_pixels=HY4_MIN_PIXELS,
+        rounding=round_half_up,
+        resample="LANCZOS",
+        newline=True,
     )
 
 
@@ -405,51 +425,37 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
 @dataclass(frozen=True)
 class ImageFormat:
     """How a family's vision tower takes an image: the side of its grid's
-    patches in pixels (the engine's ImageSpan counts them), whether its
-    preparation pads an image at its own size (prepare_inkling) or resizes
-    it into the grid (prepare), and whether a checkpoint may leave its
+    patches in pixels (the engine's ImageSpan counts them), the preparation
+    of a payload within a pixel cap, and whether a checkpoint may leave its
     processor's configuration out (defaulted): Inkling2ImageProcessor's is its
     class's defaults alone, which an MLX conversion does not save, while a
-    Qwen processor's sizes are its checkpoint's. A resized image has at least
-    min_pixels, its sides rounded by `rounding` and resampled by the PIL
-    filter named `resample`; a tower with newline ends each merged row with
-    a newline token. processor: the values its processor configuration must
-    state besides patch, merge, mean and std (upstream._validate_processor)."""
+    Qwen processor's sizes are its checkpoint's. processor: the values its
+    processor configuration must state besides patch, merge, mean and std
+    (upstream._validate_processor)."""
 
     name: str
     patch: int
-    pads: bool = False
+    prepare: Callable[[bytes, int], PreparedImage]
     defaulted: bool = False
-    min_pixels: int = MIN_PIXELS
-    rounding: Callable[[int], int] = round_to_factor
-    resample: str = "BICUBIC"
-    newline: bool = False
     processor: Mapping[str, object] = field(default=MappingProxyType({}), hash=False)
-
-    def prepare(self, payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
-        """payload prepared within max_pixels as this format's tower takes it."""
-        if self.pads:
-            return prepare_inkling(payload, max_pixels)
-        return prepare(payload, max_pixels, self)
 
 
 QWEN_IMAGES = ImageFormat(
-    "qwen", PATCH, processor=MappingProxyType({"temporal_patch_size": 2})
+    "qwen", PATCH, prepare, processor=MappingProxyType({"temporal_patch_size": 2})
 )
-# llama.cpp's hy_v4_flash preprocessing: Lanczos, at least 4,096 pixels (its
-# processor_config.json's min_pixels), sides rounded half up.
 HY4_IMAGES = ImageFormat(
     "hy4",
     PATCH,
-    min_pixels=4_096,
-    rounding=round_half_up,
-    resample="LANCZOS",
-    newline=True,
+    prepare_hy4,
     processor=MappingProxyType(
-        {"temporal_patch_size": 1, "min_pixels": 4_096, "max_pixels": MAX_PIXELS}
+        {
+            "temporal_patch_size": 1,
+            "min_pixels": HY4_MIN_PIXELS,
+            "max_pixels": MAX_PIXELS,
+        }
     ),
 )
-INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, pads=True, defaulted=True)
+INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
 
 
 class PreparedImages(list):

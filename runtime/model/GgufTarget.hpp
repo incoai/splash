@@ -56,7 +56,7 @@ public:
                    SparseRowStoreOptions table = {}, ExpertStoreOptions experts = {},
                    gguf::Float16Weights weights = gguf::Float16Weights::Published);
   // The images `plan` makes of the GGUF at `paths` instead (Hy4's MTP block's
-  // or DFly2 draft's, gguf::planHy4MtpImages): each of `layers` layers' image,
+  // or DFly2 draft's, planHy4MtpImages): each of `layers` layers' image,
   // then the head's and the embedding's, every routed expert loading with its
   // layer, each a component of `directory` of the model.
   GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,

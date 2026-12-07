@@ -15,6 +15,7 @@
 #include "metal/abi/Gguf.h"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/Hy4Gguf.hpp"
 #include "model/Hy4Vision.hpp"
 #include "model/Inkling2Loop.hpp"
 #include "model/ModelDescriptor.hpp"
@@ -2518,7 +2519,7 @@ void checkHy4(const std::filesystem::path &directory) {
     splash::test::writeFile(paths[1], test_gguf::file(last, table));
     const model::OpenGguf file(paths, model::GgufContents::Headers);
     const std::vector<model::gguf::Image> images =
-        model::gguf::planImages(file.file(), layout.ggufArchitecture, layout, options);
+        model::ggufTargetPlan(layout).images(file.file(), options);
     const auto engram = model::hy4EngramTable(file.file(), layout.hy4);
     check(engram.format == GGUF_ROW_F8_E4M3 && engram.table.rowBytes == 96 &&
               engram.table.rows == 660'006'416, "Hy4 preserves F8 Engram row dimensions");
@@ -2530,7 +2531,7 @@ void checkHy4(const std::filesystem::path &directory) {
         "Hy4 plans all trunk weights, omitting the MTP block and the SSD table");
   {
     const model::OpenGguf file(paths, model::GgufContents::Headers);
-    const auto draft = model::gguf::planHy4MtpImages(file.file(), layout);
+    const auto draft = model::planHy4MtpImages(file.file(), layout);
     check(draft.size() == 3 && draft.front().layer == layout.layers && draft.front().name == "mtp.bin" &&
               !draft.front().experts && draft.front().residentBytes >= 3'850'371'072 &&
               draft.front().residentBytes < 7'247'757'312 && model::hy4MtpHeads(file.file(), layout) == 32,
@@ -2550,7 +2551,7 @@ void checkHy4(const std::filesystem::path &directory) {
     check(table.format == GGUF_FMT_Q40 && table.table.rowBytes == 54 &&
               file.file().require("per_layer_token_embd.weight").file == 0,
           "Hy4 streams Q4_0 Engram from a part with other weights");
-    check(model::gguf::planImages(file.file(), layout.ggufArchitecture, layout).size() == 44,
+    check(model::ggufTargetPlan(layout).images(file.file(), {}).size() == 44,
           "Hy4 plans a table sharing a split with trunk weights");
   }
   trunk.pop_back();

@@ -12,7 +12,7 @@
 namespace splash::model {
 
 class GgufFile;
-class GgufTargetLoader;
+struct GgufTargetPlan;
 
 inline constexpr uint32_t kHy4PrefillTileRows = 256;
 
@@ -228,11 +228,8 @@ struct Hy4EngramTable final {
 [[nodiscard]] Hy4EngramTable hy4EngramTable(const GgufFile &target, const Hy4Dimensions &dims);
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const Hy4Layout &layout);
 [[nodiscard]] Hy4Weights loadHy4Weights(metal::MetalBackend &backend, Hy4Layout layout, const QwenTargetFiles &files);
-
-// The MTP block from the images of gguf::planHy4MtpImages.
-void loadHy4MtpWeights(metal::MetalBackend &backend, Hy4Weights &weights, GgufTargetLoader &loader);
-// The DFly2 drafter from the images of gguf::planHy4DflyImages.
-void loadHy4DflyWeights(metal::MetalBackend &backend, Hy4Weights &weights, GgufTargetLoader &loader);
+// Its GGUFs' plan (model/Hy4Gguf.cpp); its drafts' are in model/Hy4Gguf.hpp.
+[[nodiscard]] GgufTargetPlan ggufTargetPlan(const Hy4Layout &layout);
 
 [[nodiscard]] QwenTargetGeometry qwenTargetGeometry(const Hy4Weights &weights,
                                                      std::span<const uint32_t> captureLayers);

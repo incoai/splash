@@ -1,6 +1,7 @@
 #include "model/Hy4.hpp"
 
 #include "model/GgufTarget.hpp"
+#include "model/Hy4Gguf.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/WeightSource.hpp"
@@ -265,6 +266,9 @@ Hy4Weights loadHy4Weights(metal::MetalBackend &backend, Hy4Layout layout, const 
   return result;
 }
 
+namespace {
+
+// The MTP block from the images of planHy4MtpImages.
 void loadHy4MtpWeights(metal::MetalBackend &backend, Hy4Weights &result, GgufTargetLoader &loader) {
   Hy4Layout layout = Hy4MtpSource::layout(result.layout);
   requireHy4Layout(layout);
@@ -303,6 +307,7 @@ void loadHy4MtpWeights(metal::MetalBackend &backend, Hy4Weights &result, GgufTar
   result.actualAllocatedBytes += result.mtp->actualAllocatedBytes;
 }
 
+// The DFly2 drafter from the images of planHy4DflyImages.
 void loadHy4DflyWeights(metal::MetalBackend &backend, Hy4Weights &result, GgufTargetLoader &loader) {
   const Hy4Layout &layout = result.layout;
   const Hy4Dimensions &d = layout.hy4;
@@ -363,6 +368,43 @@ void loadHy4DflyWeights(metal::MetalBackend &backend, Hy4Weights &result, GgufTa
     dfly.files.push_back(file.record());
   }
   dfly.actualAllocatedBytes = metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
+}
+
+} // namespace
+
+void loadHy4Drafts(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &root,
+                   const Hy4Layout &layout, bool expertsStream, gguf::Float16Weights weights, Hy4Weights &target) {
+  if (Hy4MtpSource::loads(layout, expertsStream)) {
+    GgufTargetLoader mtp(
+        backend, images, findTargetGgufs(root / (layout.hy4.mtpExternal ? Hy4MtpSource::directory : "target")),
+        [&](const GgufFile &file, gguf::PlanOptions plan) {
+          return planHy4MtpImages(file, Hy4MtpSource::layout(layout), plan);
+        },
+        1, weights, "mtp");
+    loadHy4MtpWeights(backend, target, mtp);
+  }
+  if (layout.hy4.dflyEnabled) {
+    GgufTargetLoader dfly(
+        backend, images, {root / Hy4DflyLayout::directory / Hy4DflyLayout::fileName},
+        [&](const GgufFile &file, gguf::PlanOptions plan) { return planHy4DflyImages(file, layout, plan); },
+        Hy4DflyLayout::layers, weights, "dfly");
+    loadHy4DflyWeights(backend, target, dfly);
+  }
+}
+
+DFlashDraftWeights takeHy4Drafts(Hy4Weights &target, DFlashDraftLayout &layout) {
+  DFlashDraftWeights draft;
+  draft.layout = layout;
+  // The MTP block's weights, where the GGUF holds one (DFly2 drafts alone
+  // on one without).
+  draft.actualAllocatedBytes = target.mtp ? target.mtp->actualAllocatedBytes : 0;
+  target.actualAllocatedBytes -= draft.actualAllocatedBytes;
+  if (target.dfly) {
+    draft.actualAllocatedBytes += target.dfly->actualAllocatedBytes;
+    draft.files = target.dfly->files;
+  }
+  if (!target.mtp && !target.dfly) layout = draft.layout = {};
+  return draft;
 }
 
 } // namespace splash::model

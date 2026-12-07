@@ -2,6 +2,7 @@
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/Hy4Gguf.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsTarget.hpp"
@@ -83,6 +84,17 @@ TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, con
   return loadQwen4ExpWeights(backend, layout, files, adapter ? &*adapter : nullptr);
 }
 
+// The drafts a family's GGUF target loads beside it: Hy4's MTP block and
+// DFly2 draft (loadHy4Drafts), none of another family's.
+template <class Layout>
+void loadGgufDrafts(metal::MetalBackend &, WeightImages &, const std::filesystem::path &, const Layout &,
+                    const ModelLoadOptions &, TargetWeights &) {}
+void loadGgufDrafts(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &root,
+                    const Hy4Layout &layout, const ModelLoadOptions &options, TargetWeights &weights) {
+  loadHy4Drafts(backend, images, root, layout, options.expertMemoryBytes != 0, options.weights,
+                std::get<Hy4Weights>(weights));
+}
+
 } // namespace
 
 SparseRowStoreOptions streamedTableRows(const Qwen3_8Layout &) { return {}; }
@@ -124,31 +136,9 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
                                   experts, options.weights);
-          if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, Hy4Layout>) {
-            auto weights = loadHy4Weights(backend, layout, std::ref(loader));
-            if (Hy4MtpSource::loads(layout, options.expertMemoryBytes != 0)) {
-              // The block of its own GGUF, or of the one in mtp/ (Hy4MtpSource).
-              GgufTargetLoader mtp(
-                  backend, images,
-                  findTargetGgufs(layout.hy4.mtpExternal ? root / Hy4MtpSource::directory : directory),
-                  [&](const GgufFile &file, gguf::PlanOptions plan) {
-                    return gguf::planHy4MtpImages(file, Hy4MtpSource::layout(layout), plan);
-                  },
-                  1, options.weights, "mtp");
-              loadHy4MtpWeights(backend, weights, mtp);
-            }
-            if (layout.hy4.dflyEnabled) {
-              GgufTargetLoader dfly(backend, images, {root / Hy4DflyLayout::directory / Hy4DflyLayout::fileName},
-                                   [&](const GgufFile &file, gguf::PlanOptions plan) {
-                                     return gguf::planHy4DflyImages(file, layout, plan);
-                                   },
-                                   Hy4DflyLayout::layers, options.weights, "dfly");
-              loadHy4DflyWeights(backend, weights, dfly);
-            }
-            return weights;
-          } else {
-            return readTarget(backend, images, descriptor, layout, std::ref(loader));
-          }
+          TargetWeights weights = readTarget(backend, images, descriptor, layout, std::ref(loader));
+          loadGgufDrafts(backend, images, root, layout, options, weights);
+          return weights;
         }
         }
         throw std::invalid_argument("unknown target source");
@@ -189,20 +179,8 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   if (result.descriptor.draft.dflash())
     draft.emplace(backend, images, root / "draft", result.descriptor.draft);
   result.target = loadTarget(backend, images, root, result.descriptor, options);
-  if (result.descriptor.draft.mtp()) {
-    auto &hy4 = std::get<Hy4Weights>(result.target);
-    result.draft.layout = result.descriptor.draft;
-    // The MTP block's weights, where the GGUF holds one (DFly2 drafts alone
-    // on one without).
-    result.draft.actualAllocatedBytes = hy4.mtp ? hy4.mtp->actualAllocatedBytes : 0;
-    hy4.actualAllocatedBytes -= result.draft.actualAllocatedBytes;
-    if (hy4.dfly) {
-      result.draft.actualAllocatedBytes += hy4.dfly->actualAllocatedBytes;
-      result.draft.files = hy4.dfly->files;
-    }
-    // Without its MTP block or DFly2 the model decodes without a draft.
-    if (!hy4.mtp && !hy4.dfly) result.descriptor.draft = result.draft.layout = {};
-  }
+  if (result.descriptor.draft.mtp())
+    result.draft = takeHy4Drafts(std::get<Hy4Weights>(result.target), result.descriptor.draft);
   if (draft)
     result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
   result.vision = loadVisionWeights(backend, images, vision.get());
