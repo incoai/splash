@@ -7095,6 +7095,68 @@ void testACompactionLeavesThePagesAWindowPartsReadTouches() {
   cache.checkInvariants();
 }
 
+// Two lanes that resume one point each read its tail's window parts into their own units. When one lane's read of a
+// block fails while the other's waits for the tier, the waiting read fails with it, as a restore's waiters do: the
+// poisoned block's copy went (KvCache::poison), and the tier is asked for nothing of it. Its unit pages come back, and
+// the place the failed read held goes to the next waiting read, of the other block, which lands.
+void testAWindowPartsReadThatWaitsFailsWithAnotherLanesReadOfItsBlock() {
+  test::TestKvTier tier(false, 200);
+  tier.capacity = 16;
+  tier.transferLimit = 8;
+  Windowed windowed(&tier);
+  engine::Cache &cache = windowed.cache;
+  auto control = std::make_shared<TransferControl>();
+  control->ready = true;
+  const std::vector<uint32_t> prompt = Windowed::prompt(4100, 4);
+  cache.beginRequest(1);
+  windowed.run(1, prompt, 4);
+  cache.publishCompositeState(cache.blockAt(1, 4 * KvCache::pageTokens), std::make_shared<TieredState>(control), false,
+                              1);
+  cache.endRequest(1);
+  require(test::stateStep(cache).gave(), "fixture: the state did not leave memory");
+  static_cast<void>(cache.pollTransfers());
+  for (int step = 0; step < 8 && cache.snapshot().window->windowUnits; ++step) {
+    static_cast<void>(test::takeStep(cache, test::kInServiceGrowth, {.pages = 2 * Windowed::kUnitPages}));
+    tier.complete();
+    static_cast<void>(cache.pollTransfers());
+  }
+  require(!cache.snapshot().window->windowUnits && cache.snapshot().pool.pagesPrefix == 4,
+          "fixture: the tail's units did not leave for their window parts");
+  const uint32_t free = windowed.pool.freePageCount();
+  cache.beginRequest(2);
+  CacheLookup first = cache.lookup(prompt, {});
+  require(first.state && admitRestore(cache, 2, first).granted() && tier.restores == 2,
+          "fixture: the first lane did not read its tail's two window parts");
+  const std::shared_ptr<test::TestKvTier::Transfer> failing = tier.transfers[tier.transfers.size() - 2];
+  const uint32_t other = tier.restoredPages.back();
+  // The tier is full: the second lane's reads of the same blocks wait.
+  tier.transferLimit = tier.inFlight();
+  cache.beginRequest(3);
+  CacheLookup second = cache.lookup(prompt, {});
+  require(second.state && admitRestore(cache, 3, second).granted() && tier.restores == 2 &&
+              cache.kvRestoreStatus(3) == KvRestoreStatus::Pending,
+          "fixture: the second lane's reads did not wait for the tier");
+  // The first lane's read of the first block fails, which frees its place.
+  failing->ready = true;
+  failing->success = false;
+  static_cast<void>(cache.pollTransfers());
+  require(cache.kvRestoreStatus(2) == KvRestoreStatus::Failed && cache.kvRestoreStatus(3) == KvRestoreStatus::Failed &&
+              tier.restores == 3 && tier.restoredPages.back() == other &&
+              cache.snapshot().kvTier.restoreFailures == 1,
+          "the waiting read of the block whose read failed did not fail with it, or the other block's did not start (" +
+              std::to_string(tier.restores) + " reads started)");
+  tier.complete();
+  require(cache.pollTransfers() && cache.snapshot().kvTier.restores == 2, "the other block's reads did not land");
+  first = {};
+  second = {};
+  cache.endRequest(2);
+  cache.endRequest(3);
+  require(windowed.pool.freePageCount() == free + 2 && cache.snapshot().pool.pagesPrefix == 2,
+          "the read that failed waiting kept its unit pages, or the poisoned block and the one below it kept their "
+          "base pages");
+  cache.checkInvariants();
+}
+
 // A promotion's copy is a claim that may reclaim (Engine::promotedCopy): here it moves another state to the SSD,
 // whose tail shared a block with the promoted state's, and that block gives its unit up, its window part on the
 // SSD. The promoted state's tail takes the units it needs once its copy is made, the lane's for that block too:
@@ -10107,6 +10169,7 @@ int main() {
     testADurablePointIsHistoryOnlyOnceTheNextHasLandedWhole();
     testAPointOnTheSsdHoldsItsWindowAsPartsOrUnits();
     testACompactionLeavesThePagesAWindowPartsReadTouches();
+    testAWindowPartsReadThatWaitsFailsWithAnotherLanesReadOfItsBlock();
     testAPromotionTakesItsTailAfterItsCopyReclaims();
     testAWriteMakesNoRoomFromItsOwnCopy();
     testACopyAheadWritesItsOwnTailOnAPersistentTierAlone();

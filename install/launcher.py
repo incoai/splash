@@ -468,6 +468,15 @@ def serve(args):
         # inside a signed app gains no bytecode beside what it ships, which
         # would break its signature.
         os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    if paths.PACKAGED:
+        # The bundled Python, unlike a checkout's .venv, reads the user's
+        # site-packages ahead of its own, where a package of another version
+        # would stand in for the one install/requirements.txt pins. The
+        # commands run the launcher with -s (the app with -I), which a child
+        # does not inherit. Set here rather than exported by them, the
+        # variable reaches the installer and the server but not the agents
+        # the launcher starts, nor their Python tools.
+        os.environ["PYTHONNOUSERSITE"] = "1"
     # Keep both locks across exec until the foreground server exits.
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     record = _serve_record(args.port)

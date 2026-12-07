@@ -399,6 +399,12 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
     return invalid(IssueCode::InvalidConstraint,
                    "only unconstrained generation can ignore end-of-sequence");
   }
+  // Strict thinking ends where the thinking budget's end does.
+  if ((request.flags & RequestStrictThinking) &&
+      (scoring || request.constraint != ConstraintMode::None || !request.thinkingBudget)) {
+    return invalid(IssueCode::InvalidConstraint,
+                   "only unconstrained generation with a thinking budget can think strictly");
+  }
   return std::nullopt;
 }
 

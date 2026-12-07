@@ -161,8 +161,8 @@ struct ServeSettings: Equatable {
 /// A `splash serve` option the Server screen offers: its flag, its words, its part of the screen,
 /// and how its value is chosen. `all` holds every option `splash serve` takes but those the app
 /// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
-/// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--chat-template-file`)
-/// and `--reasoning-effort`, which it leaves to the command line.
+/// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--chat-template-file`,
+/// `--loop-adapter`) and `--reasoning-effort`, which it leaves to the command line.
 struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"
@@ -582,6 +582,10 @@ extension LaunchOption {
             help: "What closes thinking where its budget runs out, such as a sentence that turns to the answer.",
             section: .api,
             kind: .text(Value(prompt: "Model’s Default", message: "", parse: { $0.isEmpty ? nil : $0 }), list: false)),
+        LaunchOption(
+            flag: "--strict-thinking", title: "Finish thinking",
+            help: "The model can’t end a reply while it is still thinking. Some models stop mid-thought, which leaves a coding agent a reply of reasoning alone.",
+            section: .api, kind: .toggle(on: true)),
         LaunchOption(
             flag: "--served-model-name", title: "Served model names",
             help: "More names requests may give the model, such as gpt-4o for an app that asks for it.",

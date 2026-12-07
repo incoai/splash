@@ -223,7 +223,7 @@ class PackageTests(unittest.TestCase):
             def run(command, **options):
                 # pip installs a console script naming the stage, and its own
                 # run leaves bytecode.
-                if command[1:3] == ["-m", "pip"]:
+                if "pip" in command:
                     (stage / "python/bin/hf").write_text(
                         f"#!{stage}/python/bin/python3\n"
                     )
@@ -259,12 +259,15 @@ class PackageTests(unittest.TestCase):
                     for source in stage.rglob("*.py")
                 },
             )
-            # The smoke tests run the stage as Splash does, writing no bytecode.
+            # pip installs every pin into the stage, whatever the build Mac's
+            # user site-packages hold, and the smoke tests run the stage as
+            # Splash does, without them and writing no bytecode.
             pip, *smoke, _ = (call.args[0] for call in runs.call_args_list)
-            self.assertEqual(pip[1:4], ["-m", "pip", "install"])
+            self.assertEqual(pip[1:5], ["-s", "-m", "pip", "install"])
             self.assertEqual(len(smoke), 3)
             for command in smoke:
                 self.assertIn("-B", command)
+                self.assertTrue({"-I", "-s"} & set(command), command)
 
     def test_every_installer_and_server_module_and_the_suggested_models_ship(self):
         # The packaged launcher, installer and server import these by module
@@ -322,7 +325,7 @@ class PackageTests(unittest.TestCase):
         self.assertLess(
             text.index("satisfy(build_env: false)"), text.index("def install")
         )
-        self.assertIn("python/bin/python3", text)
+        self.assertIn('/python/bin/python3" -s -u "', text)
         self.assertIn("install/launcher.py", text)
         self.assertNotIn("make", text)
         self.assertNotIn("pip install", text)
@@ -530,14 +533,20 @@ class InstallerTests(unittest.TestCase):
         (release / "python/bin").mkdir(parents=True)
         (release / "install").mkdir()
         (release / "release.json").write_text(f'{{"version": "{version}"}}\n')
+        # The program the installer pipes in (-) runs in this Python, with
+        # the flags it is given; any other run stands for launcher.py --help.
         interpreter = release / "python/bin/python3"
         interpreter.write_text(
             "#!/bin/sh\n"
-            f'if [ "$1" = - ]; then exec {shlex.quote(sys.executable)} "$@"; fi\n'
+            "for argument; do\n"
+            f'    [ "$argument" = - ] && exec {shlex.quote(sys.executable)} "$@"\n'
+            "done\n"
             f"exit {help_status}\n"
         )
         interpreter.chmod(0o755)
         (release / "install/launcher.py").write_text("# stub\n")
+        (release / "engine").mkdir()
+        (release / "engine/splash").write_text("# stub\n")
         if completions:
             assets = release / "install/completions"
             assets.mkdir()
@@ -559,9 +568,10 @@ class InstallerTests(unittest.TestCase):
         )
         (self.releases / "latest").write_text(f"{version}\n")
 
-    def install(self):
+    def install(self, cwd=None):
         return subprocess.run(
             ["/bin/sh", str(package.ROOT / "dev/tools/install.sh")],
+            cwd=cwd,
             env={
                 "PATH": str(self.root / "commands") + os.pathsep + os.environ["PATH"],
                 "HOME": str(self.root / "home"),
@@ -612,6 +622,9 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.installed(), ["splash-1.0-arm64-macos26"])
         self.assertEqual(self.current(), "splash-1.0-arm64-macos26")
         self.assertIn("app/current/install/launcher.py", self.command.read_text())
+        self.assertIn(
+            'app/current/python/bin/python3" -s -u "', self.command.read_text()
+        )
         self.assertTrue(os.access(self.command, os.X_OK))
         self.assertEqual(self.completion_version(), "1.0")
         self.assertIn(
@@ -698,6 +711,49 @@ class InstallerTests(unittest.TestCase):
         with lock.open("a+") as descriptor:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertFalse(old.exists())
+
+    def test_the_lock_program_imports_nothing_from_the_working_directory(self):
+        # Testers run the installer wherever their shell is. A pathlib.py
+        # there, taken for the standard library's, would run with the token
+        # and could end the program before it installs anything.
+        self.publish("1.0")
+        folder = self.root / "downloads"
+        folder.mkdir()
+        (folder / "pathlib.py").write_text("raise SystemExit(0)\n")
+        result = self.install(cwd=folder)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.current(), "splash-1.0-arm64-macos26")
+
+    def test_an_upgrade_cut_short_leaves_no_version_a_rerun_takes_for_downloaded(
+        self,
+    ):
+        # The home folder on a volume of its own, as on an external drive: mv
+        # into it from elsewhere copies, and here the volume fills as it
+        # copies engine/, after release.json and what --help runs. However
+        # the upgrade ends, a rerun installs 2.0 whole.
+        self.publish("1.0")
+        self.assertEqual(self.install().returncode, 0)
+        self.publish("2.0")
+        commands = self.root / "commands"
+        commands.mkdir()
+        shim = commands / "mv"
+        shim.write_text(
+            f"#!{sys.executable}\n"
+            "import shutil, subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"home = Path({str(self.root / 'home')!r})\n"
+            "source, target = map(Path, sys.argv[-2:])\n"
+            "if target.is_relative_to(home) and not source.is_relative_to(home):\n"
+            "    shutil.copytree(source, target, ignore=shutil.ignore_patterns('engine'))\n"
+            "    sys.exit('mv: No space left on device')\n"
+            "sys.exit(subprocess.call(['/bin/mv', *sys.argv[1:]]))\n"
+        )
+        shim.chmod(0o755)
+        self.install()
+        rerun = self.install()
+        self.assertEqual(rerun.returncode, 0, rerun.stderr)
+        self.assertEqual(self.current(), "splash-2.0-arm64-macos26")
+        self.assertTrue((self.app / "current/engine/splash").is_file())
 
     def test_older_release_without_completions_does_not_print_a_broken_source_command(
         self,

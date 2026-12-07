@@ -26,6 +26,15 @@ TOOL_CALL_CLOSE = "</tool_call>"
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
+def named_effort(name):
+    """The one of the REASONING_EFFORTS that a request or the CLI names by
+    `name`, None where it names no effort. "off" is "none": Qwen4's template names
+    it so, and SGLang takes it."""
+    if name == "off":
+        return "none"
+    return name if name in REASONING_EFFORTS else None
+
+
 @dataclass(frozen=True, kw_only=True)
 class ToolCallSyntax:
     """How a family's chat template lays a tool call out between call_tag
@@ -348,12 +357,14 @@ FLINT = ChatFormat(
 # Inkling 2's (Inkling2Loop.hpp), as its template and its tokenizer_config's
 # response_template lay a turn out: the model opens each of its messages
 # itself, <|message_model|> then a content kind, its text and
-# <|end_message|>, every tag a special token; reasoning (<|content_thinking|>)
-# may come again after text, the answer's text is <|content_text|>, and a
-# tool error or a text-invoked tool's text is the answer's too, and a call is
-# INKLING2_JSON. A turn ends with <|content_model_end_sampling|>, its EOS. The
-# template tells the model the request's effort in a system message (none
-# renders 0).
+# <|end_message|>, every tag a special token, and may name a message between
+# its opening and its kind, as the template names a tool's, which the
+# response_template reads past whatever the kind; reasoning
+# (<|content_thinking|>) may come again after text, the answer's text is
+# <|content_text|>, and a tool error or a text-invoked tool's text is the
+# answer's too, and a call is INKLING2_JSON. A turn ends with
+# <|content_model_end_sampling|>, its EOS. The template tells the model the
+# request's effort in a system message (none renders 0).
 INKLING2 = ChatFormat(
     stop_tokens=("<|content_model_end_sampling|>",),
     think_open="<|message_model|><|content_thinking|>",

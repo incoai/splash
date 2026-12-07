@@ -63,6 +63,13 @@ struct Qwen4Scratch final {
   metal::MetalBuffer qsaListCounts;
   metal::MetalBuffer qsaBlockKeys;
   metal::MetalBuffer qsaRowMasks;
+  // A looped layout's adapter steps' (Qwen4ExpTarget::addLoop): the streams
+  // entering the loop's first pass and the pass before's exit, each a row's
+  // through the loop, and the entry's projection input and a step's delta.
+  metal::MetalBuffer loopAnchor;
+  metal::MetalBuffer loopExit;
+  metal::MetalBuffer loopInput;
+  metal::MetalBuffer loopDelta;
   uint32_t scoreRows = 0;
   uint32_t scoreStride = 0;
   uint32_t maskWords = 0;
@@ -100,9 +107,9 @@ public:
   Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
              uint32_t prefillChunks);
   // The scratch of a target whose streamed table's rows are `tableRowBytes`
-  // each (zero: the table loads).
+  // each (zero: the table loads), and with a loop adapter's when `looped`.
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,
-                                                           uint32_t prefillChunks);
+                                                           uint32_t prefillChunks, bool looped);
   // What the constructor allocated, scratchBytes' of its geometry.
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
 
@@ -140,7 +147,7 @@ public:
                                               uint32_t layers = 1) const;
   // The GPU's PLE rows of a verify step's rows, each from its token and the
   // tokens before it on its path, and, when the table streams, the host step
-  // that stages them.
+  // that stages them, beside the work after it up to their gather.
   void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const;
   // The PLE rows of a lane's rows of the last step (`rows`), each row's
   // heads' in order.
@@ -171,6 +178,7 @@ private:
   // The bytes of a row of a streamed PLE table, which a step stages; zero
   // for a table in memory.
   uint64_t pleRowBytes_ = 0;
+  bool looped_ = false;
   // The prefill scratch: its tensors, a carried one's per chunk, then each
   // chunk's QSA blocks from byte prefillBlocksOffset_. The decode scratch:
   // its tensors for a step's most rows, then each lane's QSA blocks from byte

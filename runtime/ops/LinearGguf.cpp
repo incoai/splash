@@ -61,14 +61,17 @@ uint32_t segmentColumns(const Projection &p) {
 
 // The kernel name suffix of an epilogue and the buffer it reads besides the
 // input (the output for a plain projection, which reads none): 'r' adds the
-// residual, 'g' multiplies silu(gate) from the gate scratch.
+// residual, 'g' multiplies silu(gate) from the gate scratch, 'l' (the
+// hyper-connection low step) reads none either.
 char epilogueSuffix(LinearEpilogue epilogue) noexcept {
-  return epilogue == LinearEpilogue::None ? 'a' : epilogue == LinearEpilogue::Residual ? 'r' : 'g';
+  return epilogue == LinearEpilogue::None       ? 'a'
+         : epilogue == LinearEpilogue::Residual ? 'r'
+         : epilogue == LinearEpilogue::HyperLow ? 'l'
+                                                : 'g';
 }
 const metal::MetalBuffer &epilogueInput(const LinearBuffers &b, LinearEpilogue epilogue) noexcept {
-  return epilogue == LinearEpilogue::Residual ? b.residual
-       : epilogue == LinearEpilogue::None     ? b.output
-                                              : b.gateScratch;
+  if (epilogue == LinearEpilogue::Residual) return b.residual;
+  return epilogue == LinearEpilogue::None || epilogue == LinearEpilogue::HyperLow ? b.output : b.gateScratch;
 }
 
 // The segment slots of a fused dispatch's parameters (GgufDecodeFusedParams,
@@ -167,6 +170,9 @@ void LinearPlan::requireConfiguration() const {
   const bool decodeTiles = workload_.rows <= kMaximumStagedRows;
   if (c.spread && c.tile != LinearTile::GgufStaged)
     throw std::invalid_argument("only the staged block tile spreads its walks");
+  if (workload_.epilogue == LinearEpilogue::HyperLow && c.tile != LinearTile::GgufColumn &&
+      c.tile != LinearTile::GgufMatrix)
+    throw std::invalid_argument("only the column and matrix block tiles run the hyper-connection low step");
   if (c.oneGateUpPass && ((c.tile != LinearTile::GgufStaged && c.tile != LinearTile::GgufColumn) ||
                           workload_.rows > kMaximumPairRows || workload_.epilogue != LinearEpilogue::GateUp))
     throw std::invalid_argument("only a staged or column block gate/up of up to 32 rows runs gate and up in one pass");
@@ -617,7 +623,8 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
       add("gguf_column_r", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual}, s);
       continue;
     }
-    add(kernelInstance("gguf_column_a", plan.destination()), {b.input, s.plane0, s.plane1Slot(), s.meta, b.output}, s);
+    add(w.epilogue == LinearEpilogue::HyperLow ? "gguf_column_l" : kernelInstance("gguf_column_a", plan.destination()),
+        {b.input, s.plane0, s.plane1Slot(), s.meta, b.output}, s);
   }
 }
 
@@ -642,7 +649,7 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
     std::vector<metal::MetalBuffer> bindings{b.input, s.plane0, s.plane1Slot(), s.meta, output};
-    if (epilogue != 'a') bindings.push_back(aux);
+    if (epilogue != 'a' && epilogue != 'l') bindings.push_back(aux);
     bindings.insert(bindings.end(), {partials, counters});
     graph.add((epilogue == 'a' ? kernelInstance("gguf_matrix_a", plan.destination())
                                : std::string("gguf_matrix_") + epilogue) +
@@ -681,6 +688,14 @@ void Linear::addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffer
     if (s.isFloat())
       addGgufFloat(graph, b.input, s, b.output, w.rows, w.matrix.outputSize, s.columnOffset, plan.destination(),
                    ggufFloatTile(w.rows, s.outputSize, s.formatId));
+}
+
+bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept {
+  const LinearTile tile = plan.configuration().tile;
+  const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix) &&
+         plan.destination() == FloatOutput::BFloat16 &&
+         std::none_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); });
 }
 
 FloatTile Linear::ggufFloatTile(uint32_t rows, uint32_t outputSize, uint32_t formatId) const noexcept {

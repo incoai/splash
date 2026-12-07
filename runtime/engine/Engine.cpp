@@ -386,11 +386,15 @@ bool Engine::tick(double now) {
   // whose lanes all wait adds them, and each plan prepare sends back adds
   // those it refused or held back, so each attempt plans without at least
   // one more lane, or with a lane's rows cut at a state boundary, or after a
-  // lane's one conversion.
+  // lane's one conversion. A lane free to run keeps no retry time, which once
+  // past would wake the loop at once though no plan takes the lane: what lets
+  // one take it wakes the loop through a completion or nextWakeupMilliseconds.
   std::vector<uint64_t> excluded, refused;
-  for (const auto &[id, active] : requests_)
+  for (auto &[id, active] : requests_)
     if (active.lane && active.resourceWait.pending && !resourceRetryReady(active, now))
       excluded.push_back(id);
+    else if (active.lane)
+      active.resourceWait.retryMilliseconds = 0.0;
   // However the tick ends, the states plans sent back kept for their lanes
   // go back, and the lanes' row caps clear: the next tick's admission plans
   // each lane's command uncut, as its planning does.
@@ -613,8 +617,9 @@ std::optional<double> Engine::nextWakeupMilliseconds() const {
   }
   // Admission retries run only between commands, and only for the requests
   // admission tries; those held behind one refused memory have no retry time
-  // (admitQueued). Other retry times would wake the loop with nothing to do;
-  // the command completion or resumption wakes it instead.
+  // (admitQueued), nor have lanes free to run (tick). Other retry times would
+  // wake the loop with nothing to do; the command completion or resumption
+  // wakes it instead.
   const std::optional<RequestPriority> tier = suspendedTier();
   for (const auto &[_, active] : requests_) {
     if (active.finalized || active.pendingEnd)

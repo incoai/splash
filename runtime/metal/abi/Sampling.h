@@ -338,7 +338,13 @@ static_assert(sizeof(VerifyRowsParams) == 16, "Verify rows parameters are 16 byt
 struct AcceptBatchParams {
   uint32_t remaining[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t stop_tokens[SPLASH_STOP_TOKENS];
+  // The tokens that end a strictly thinking lane's thinking (Model.hpp
+  // RequestStrictThinking): its path retains none of its rows past either,
+  // whose selections excluded the stop tokens. SPLASH_NO_TOKEN for others,
+  // which ends no path, as it is no stop token.
+  uint32_t thinking_close[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t thinking_also_ends[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(AcceptBatchParams) == 16 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(AcceptBatchParams) == 16 + 12 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Batched acceptance parameters are the same size on both sides");

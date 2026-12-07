@@ -25,6 +25,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -190,9 +191,19 @@ struct LoopFixture {
   // once the awake clock reaches the earliest of the command in flight's
   // end, the loop's next wakeup, the tier's next landing and the host's next
   // event, or 1 ms on; until done() or `steps` ticks, then requires done().
+  // It fails at once where the engine failed, and where 1,000 ticks in a row
+  // left the awake clock where it stood: an instant due that no tick acts on
+  // freezes the clock for good, where the native loop would poll without
+  // blocking until real time reaches the next instant a tick acts on
+  // (FdTransport). engine-sim's longest stand is 3 ticks.
   void run(const std::function<bool()> &done, std::string_view what, uint32_t steps = 100'000) {
+    constexpr uint32_t kStandingTicks = 1'000;
+    uint32_t standing = 0;
     for (uint32_t step = 0; step < steps && !done(); ++step) {
+      const double stood = monotonic;
       const bool progressed = loop.tick();
+      if (!loop.engineHealthy())
+        throw std::runtime_error(std::string(what) + ": the engine failed: " + loop.engineFailure());
       if (control && !loop.commandInFlight())
         static_cast<void>(control->run(memory->pressure()));
       if (memory)
@@ -203,21 +214,25 @@ struct LoopFixture {
                      .governor = &*governor});
       if (!loop.commandInFlight())
         cache.checkInvariants();
-      if (progressed)
-        continue;
-      const std::optional<double> wakeup = loop.millisecondsUntilNextWakeup();
-      double next = std::numeric_limits<double>::infinity();
-      for (const std::optional<double> &instant :
-           {executor.commandEnd(), wakeup ? std::optional<double>(monotonic + *wakeup) : std::nullopt,
-            tier ? tier->nextLanding() : std::nullopt, memory ? memory->nextEvent() : std::nullopt})
-        if (instant)
-          next = std::min(next, *instant);
-      monotonic = next == std::numeric_limits<double>::infinity() ? monotonic + 1.0 : std::max(monotonic, next);
-      if (memory)
-        memory->advanceTo(monotonic);
-      if (tier)
-        tier->land(monotonic);
-      executor.land(monotonic);
+      if (!progressed) {
+        const std::optional<double> wakeup = loop.millisecondsUntilNextWakeup();
+        double next = std::numeric_limits<double>::infinity();
+        for (const std::optional<double> &instant :
+             {executor.commandEnd(), wakeup ? std::optional<double>(monotonic + *wakeup) : std::nullopt,
+              tier ? tier->nextLanding() : std::nullopt, memory ? memory->nextEvent() : std::nullopt})
+          if (instant)
+            next = std::min(next, *instant);
+        monotonic = next == std::numeric_limits<double>::infinity() ? monotonic + 1.0 : std::max(monotonic, next);
+        if (memory)
+          memory->advanceTo(monotonic);
+        if (tier)
+          tier->land(monotonic);
+        executor.land(monotonic);
+      }
+      standing = monotonic == stood ? standing + 1 : 0;
+      if (standing == kStandingTicks)
+        throw std::runtime_error(std::string(what) + ": the clock stood at " + std::to_string(monotonic) +
+                                 " ms for " + std::to_string(kStandingTicks) + " ticks");
     }
     require(done(), what);
   }
