@@ -501,6 +501,15 @@ struct Runtime::Impl {
   struct PageTableBinding final {
     uint64_t requestId = 0;
     uint64_t revision = 0;
+    // The extents each of the lane's tables reached at `revision`, as
+    // writeEntries/writeIndexEntries returned them: the base table's, one
+    // per window table, and the index table's. An incremental write (the
+    // next revision of the same request, first > 0) passes its table's set
+    // as the reach before the changed tail, so the write walks only the
+    // tail; any other write recomputes and replaces them.
+    std::vector<uint32_t> reachedBase;
+    std::vector<std::vector<uint32_t>> reachedWindows;
+    std::vector<uint32_t> reachedIndex;
   };
 
   // A lane's GPU tables: its page tables, one per page of a block
@@ -1344,13 +1353,31 @@ struct Runtime::Impl {
         first = std::min(item.pageTableFirstChanged, size);
     }
     if (first < size) {
-      kvPages.writeEntries(item.pageTable, first, tables.pages.front());
+      // first > 0 only on the incremental path above (same request, next
+      // revision), where the binding's cached reaches are the previous
+      // write's, for entries below firstChanged unchanged. A full write
+      // (first == 0) passes no cache and replaces every set.
+      const bool incremental = first != 0 && binding.reachedWindows.size() == item.windowTables.size();
+      std::vector<uint32_t> reachedBase = kvPages.writeEntries(
+          item.pageTable, first, tables.pages.front(),
+          incremental ? std::span<const uint32_t>(binding.reachedBase) : std::span<const uint32_t>{});
+      if (binding.reachedWindows.size() != item.windowTables.size())
+        binding.reachedWindows.assign(item.windowTables.size(), {});
       for (uint32_t table = 0; table < item.windowTables.size(); ++table)
-        kvPages.writeEntries(item.windowTables[table], first, tables.pages[1 + table]);
+        binding.reachedWindows[table] = kvPages.writeEntries(
+            item.windowTables[table], first, tables.pages[1 + table],
+            incremental ? std::span<const uint32_t>(binding.reachedWindows[table])
+                        : std::span<const uint32_t>{});
+      std::vector<uint32_t> reachedIndex;
       if (tables.index)
-        kvPages.writeIndexEntries(item.pageTable, first, tables.index);
+        reachedIndex = kvPages.writeIndexEntries(
+            item.pageTable, first, tables.index,
+            incremental ? std::span<const uint32_t>(binding.reachedIndex) : std::span<const uint32_t>{});
+      binding.reachedBase = std::move(reachedBase);
+      binding.reachedIndex = std::move(reachedIndex);
     }
-    binding = {entry.id, item.pageTableRevision};
+    binding.requestId = entry.id;
+    binding.revision = item.pageTableRevision;
     return tables;
   }
 

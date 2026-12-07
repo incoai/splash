@@ -118,6 +118,8 @@ public:
   virtual void giveUp(const std::shared_ptr<KvDiskSlot> &copy, kv::Components parts) = 0;
   // Starts the restores queued since the last call, in batches that each
   // run their first restore's completion once all of theirs have landed.
+  // A whole restore past the tier's concurrent whole-restore cap stays
+  // queued for the next call; the engine submits again every poll.
   virtual void submitRestores() = 0;
   // The copy's base part as reads of spilled K/V reach it
   // (model::KvPageSource), on any thread, for as long as they hold it.

@@ -110,9 +110,11 @@ bool holdsPage(const std::vector<std::byte> &slot, const std::vector<std::byte> 
 // Drives the tier the way the engine does: restores asked for go out
 // together, and polls retire what the worker and the readers did.
 void runUntilReady(KvPageTier &tier, KvTransfer &transfer) {
-  tier.submitRestores();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
   while (std::chrono::steady_clock::now() < deadline) {
+    // As the engine: submit on every poll (whole restores past the tier's
+    // concurrent cap stay queued until the next call).
+    tier.submitRestores();
     tier.poll();
     if (transfer.ready()) return;
     std::this_thread::yield();
@@ -419,6 +421,40 @@ void closedFileRefusesDemotion(metal::MetalBackend &backend, engine::MemoryGover
               tier.demote(std::array<uint32_t, 1>{2}, tier.acquireSlot(kBase, cached, nullptr), kBase, WriteClass::Reclaim, {}) == nullptr,
           "a closed file took a demotion");
   std::cout << "closed file tests passed\n";
+}
+
+// An incremental table write (from the first changed entry, with the
+// previous write's reached extents) names the same reach and writes the
+// same tail entries as a full write, and leaves the kept prefix untouched.
+void incrementalPageTable(metal::MetalBackend &backend, engine::MemoryGovernor &governor, kv::Format format) {
+  const kv::Layout layout{10, 2, 256, format};
+  const uint32_t extent = layout.minimumExtentPages();
+  kv::PageStorage pages(backend, governor.allocationAdmission(), layout, 2 * extent, extent);
+  {
+    const test::ClaimScope start(governor, engine::ClaimClass::Floor);
+    require(static_cast<bool>(pages.allocateExtent(0)) && static_cast<bool>(pages.allocateExtent(1)),
+            "the test extents were not allocated");
+  }
+  const std::array<uint32_t, 3> prefix{0, 1, extent};
+  const std::array<uint32_t, 6> all{0, 1, extent, 2, extent + 1, kv::kAbsentPage};
+  metal::MetalBuffer full = test::sharedBuffer(backend, all.size() * sizeof(SplashKvPage));
+  const std::vector<uint32_t> reachedFull = pages.writeEntries(all, 0, full, {});
+
+  metal::MetalBuffer incremental = test::sharedBuffer(backend, all.size() * sizeof(SplashKvPage));
+  const std::vector<uint32_t> reachedPrefix = pages.writeEntries(prefix, 0, incremental, {});
+  // Scribble the kept prefix: the incremental write must not rewrite it.
+  auto *entries = static_cast<SplashKvPage *>(incremental.contents());
+  for (uint32_t index = 0; index < prefix.size(); ++index)
+    entries[index] = 0x5a5a;
+  const std::vector<uint32_t> reachedIncremental =
+      pages.writeEntries(all, static_cast<uint32_t>(prefix.size()), incremental, reachedPrefix);
+  const auto *expected = static_cast<const SplashKvPage *>(full.contents());
+  require(reachedIncremental == reachedFull, "an incremental write reached other extents than a full one");
+  require(entries[0] == 0x5a5a && entries[1] == 0x5a5a && entries[2] == 0x5a5a,
+          "an incremental write rewrote the kept prefix");
+  for (size_t index = prefix.size(); index < all.size(); ++index)
+    require(entries[index] == expected[index], "an incremental write's tail entry differs from a full write's");
+  std::cout << "incremental page table passed\n";
 }
 
 // The worker and readers move a page while a command writes the pages around it in the same extent;
@@ -782,6 +818,7 @@ void run(const std::string &metallib) {
     demotionsDrawOnTheWriteBudget(backend, governor, readers, format);
     closedFileRefusesDemotion(backend, governor, readers, format);
     besideACommand(backend, governor, readers, format);
+    incrementalPageTable(backend, governor, format);
     teardown(backend, governor, readers, format);
     windowReadBesideARelease(backend, governor, readers, format);
   }

@@ -57,11 +57,13 @@ std::vector<std::shared_ptr<SlotFile>> slotFiles(const kv::SlotFormat &format, u
   return files;
 }
 
-// Drives the tier as the engine does until every transfer is ready.
+// Drives the tier as the engine does until every transfer is ready: the
+// engine submits restores on every poll (whole restores past the tier's
+// concurrent cap stay queued until the next call), so this loop does too.
 void runUntilReady(Tier &tier, std::span<const std::unique_ptr<KvTransfer>> transfers) {
-  tier.submitRestores();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
   for (;;) {
+    tier.submitRestores();
     tier.poll();
     bool ready = true;
     for (const std::unique_ptr<KvTransfer> &transfer : transfers)
@@ -140,7 +142,10 @@ void roundTrips(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout la
                 (index ? indexOf(pages, into) == indexOf(pages, page) : contentOf(pages, into) == contentOf(pages, page)),
             "a block did not come back from its slot byte for byte");
   }
-  require(wakes.load() == (layout.spillable() ? 2u : 1u), "a batch of restores did not wake the engine once");
+  // At least once per batch submitted: whole restores now submit in
+  // cap-sized chunks across polls (the concurrent whole-restore cap is
+  // global), so the wake count is the chunk count, not one per queue.
+  require(wakes.load() >= (layout.spillable() ? 2u : 1u), "a batch of restores did not wake the engine");
   std::cout << "round trips " << kv::formatName(layout.format) << " slot format v" << format.version() << '\n';
 }
 

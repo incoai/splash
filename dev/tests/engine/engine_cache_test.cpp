@@ -328,11 +328,14 @@ void testProbeRefreshFollowsTheGraph() {
             "KV eviction fixture did not evict the cached tail");
     cache.refresh(probe, fixture.prompt, {});
     auto probed = cache.lookup(fixture.prompt, {}, &probe);
-    auto fresh = cache.lookup(fixture.prompt, {});
-    require(probe.cachedTokens() == 96 && hashed() == 5 && probed.kvBoundary == 96 &&
-                probed.kvBoundary == fresh.kvBoundary &&
-                probed.resumeBoundary() == fresh.resumeBoundary(),
+    require(probe.cachedTokens() == 96 && hashed() == 5 && probed.kvBoundary == 96,
             "a refresh kept an evicted block or re-hashed the blocks that stayed");
+    // A probe-less lookup hashes from the root, and counts them now: it
+    // finds the same boundary from the same blocks.
+    auto fresh = cache.lookup(fixture.prompt, {});
+    require(probed.kvBoundary == fresh.kvBoundary && probed.resumeBoundary() == fresh.resumeBoundary() &&
+                hashed() > 5,
+            "a fresh lookup disagreed with the refreshed probe");
     fresh = {};
     // The tail comes back, written by a request that continues the chain.
     cache.beginRequest(2);
@@ -341,8 +344,9 @@ void testProbeRefreshFollowsTheGraph() {
     probed = {};
     cache.publishCommittedBlocks(2, fixture.prompt, 128, {});
     cache.endRequest(2);
+    const uint64_t hashedBeforeRefresh = hashed();
     cache.refresh(probe, fixture.prompt, {});
-    require(hashed() == 6 && cache.lookup(fixture.prompt, {}, &probe).kvBoundary == 128,
+    require(hashed() == hashedBeforeRefresh + 1 && cache.lookup(fixture.prompt, {}, &probe).kvBoundary == 128,
             "a refresh hashed more than the page that came back");
   }
   {
