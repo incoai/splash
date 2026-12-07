@@ -166,6 +166,7 @@ void NgramEmbedding::addHash(metal::CommandGraph &graph, NgramHashBuffers buffer
   // The kernel finds a row's lane by the lanes' first rows on the device.
   requireStepRows(step);
   params.lanes = step.lanes;
+  params.rows = step.rows;
   // Each lane reads the ngram - 1 tokens before its first row.
   const uint64_t rows = step.rows;
   requireBytes(buffers.tokens, rows * sizeof(uint32_t), "n-gram hash token");

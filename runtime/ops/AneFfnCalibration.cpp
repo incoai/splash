@@ -205,12 +205,13 @@ Calibration refused(const std::optional<Calibration> &recalled, Calibration kept
 std::string Calibration::nextStart(const std::optional<Calibration> &record) {
   if (record && record->aneUnits) return "the next start sets it up as calibrated";
   if (record && record->refusals == kRefusals)
-    return "starts leave the GPU alone until Splash, macOS or the model changes";
+    return "starts leave the GPU alone until Splash, macOS or the model changes, or until a start with splash serve "
+           "--recalibrate-ane, or the app's Recalibrate Neural Engine setting, calibrates the split again";
   return "the next start calibrates again";
 }
 
 std::string Calibration::withoutSplit() const {
-  return "the Neural Engine refused its split twice; " + nextStart(*this);
+  return "the Neural Engine refused its split twice in a row; " + nextStart(*this);
 }
 
 std::string Calibration::text() const {

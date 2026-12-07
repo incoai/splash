@@ -227,6 +227,38 @@ struct ChatContextFlowTests {
         }
     }
 
+    /// Each message of a chat sends its earlier attachments again, which the model's limits count
+    /// with the draft's: a PDF within the model's pages that takes the chat past its images stays
+    /// in the draft, which says so, and goes with a new chat, where it can go.
+    @Test func aChatsEarlierAttachmentsCountTowardTheModelsLimits() async throws {
+        try await withServer { fixture in
+            let state = fixture.state
+            state.chats.newChat()
+            #expect(state.server.limits?.images == 4 && state.server.limits?.pdf_pages == 3)
+            let folder = fixture.root.appending(path: "documents")
+            let plan = try Showcase.pdf(pages: 2, at: folder.appending(path: "Plan.pdf"))
+            let appendix = try Showcase.pdf(pages: 3, at: folder.appending(path: "Appendix.pdf"))
+            state.draft.attach(pdfs: [plan])
+            try await waitFor(!state.draft.attachments.isEmpty)
+            state.sendDraft()
+            try await waitFor(state.chats.streaming == nil && !((try? fixture.sent()) ?? []).isEmpty)
+            state.draft.attach(pdfs: [appendix])
+            try await waitFor(!state.draft.attachments.isEmpty)
+            #expect(state.attachmentProblem
+                == "This chat’s images and PDF pages are more than the model’s 4. Start a new chat to attach more.")
+            #expect(!state.canSendDraft)
+            let held = state.draft.attachments, chat = state.chats.selection
+            state.sendDraft()
+            #expect(state.draft.attachments == held && state.chats.streaming == nil)
+            #expect(try fixture.sent().count == 1)
+            // A new chat, as the note says, takes the draft along and leaves the chat with none.
+            state.newChat()
+            #expect(state.draft.attachments == held && state.attachmentProblem == nil && state.canSendDraft)
+            state.chats.selection = chat
+            #expect(state.draft.isEmpty)
+        }
+    }
+
     /// A message the server refuses goes back to the composer, its attachments with it, and says
     /// why until it is sent; the chat stays as it was, and a new one stays new.
     @Test func aRefusedMessageGoesBackToTheComposer() async throws {

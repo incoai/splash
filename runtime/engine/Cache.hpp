@@ -850,6 +850,23 @@ public:
   // counting each refusal, and a publication where it is not is a logic
   // error. A layout without a window needs no lane.
   [[nodiscard]] bool stateTailPresent(uint64_t kvBlock, std::optional<uint64_t> lane = std::nullopt);
+  // Holds the tail of the state that `lane` publishes at the block, where it
+  // is present (stateTailPresent, which counts it where not), until the
+  // publication ends: retiring the lane's checkpoint, or making room for the
+  // state, can take the last pin off a block of the tail whose unit the lane
+  // cannot give again, as a block another writer took over.
+  class TailHold final {
+  public:
+    TailHold(Cache &cache, uint64_t kvBlock, std::optional<uint64_t> lane);
+    ~TailHold();
+    TailHold(const TailHold &) = delete;
+    TailHold &operator=(const TailHold &) = delete;
+    [[nodiscard]] explicit operator bool() const noexcept { return block_ != 0; }
+
+  private:
+    Cache &cache_;
+    uint64_t block_ = 0;
+  };
   void publishCompositeState(uint64_t kvBlock,
                              std::shared_ptr<const CompositeState> state,
                              bool checkpoint, std::optional<uint64_t> lane = std::nullopt);

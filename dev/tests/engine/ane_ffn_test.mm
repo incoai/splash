@@ -17,7 +17,8 @@
 //   release;
 // - faults: each fault of the ANE's evaluations (ane/ProgramInstrumentation.hpp) at each layer of chunks of three
 //   sizes, and a program that does not load again after the idle release, stop the split without failing the Metal
-//   command or throwing, and the GPU alone then computes what it computes on its own; a Neural Engine slower than the
+//   command or throwing, and the GPU alone then computes what it computes on its own; a failed evaluation in
+//   calibration's timing throws the Neural Engine's refusal, as verify() does; a Neural Engine slower than the
 //   GPU alone pauses the split at its first command, whose results stay usable, and the probe after the pause stops
 //   it; a command whose submission throws starts no evaluation and stops the split; an evaluation that signals the
 //   shared event below its value leaves the value as it is;
@@ -44,6 +45,7 @@
 #include "metal/abi/AneFfn.h"
 #include "metal/abi/QuantFormat.h"
 #include "ops/AneFfn.hpp"
+#include "ops/AneFfnMeasurement.hpp"
 #include "ops/Linear.hpp"
 
 #include <algorithm>
@@ -1145,6 +1147,17 @@ void faults(MetalBackend &backend) {
       }
     section(std::string("faults: ") + kind.name + " at each layer of chunks of 512, 700 and 2048 rows");
   }
+
+  // Calibration's timing (ane_ffn::Measurement) of a split whose evaluation fails, on the program of a split of one
+  // step, throws the Neural Engine's refusal, as verify() does, which a start counts (engine::finishAneFfn).
+  ane::ProgramInstrumentation::arm({.failingEvaluation = 1});
+  const std::string timed = test::thrown<ane::Refused>([&] {
+    static_cast<void>(ane_ffn::Measurement(backend, linear, model.layers, buffers.ffn, buffers.hidden, nullptr)
+                          .chunks({kAneUnits, 0}));
+  });
+  if (timed != "ANE FFN split of 2048 rows failed (an evaluation failed)")
+    fail("a failed evaluation in calibration's timing threw " + timed);
+  section("faults: a failed evaluation in calibration's timing is the Neural Engine's refusal");
 
   // A program that does not load again after the idle release.
   ane::ProgramInstrumentation::arm({.failingLoad = true});

@@ -1954,7 +1954,7 @@ void plePackedCommit(MetalBackend &backend) {
 // from row 0, each from its own tokens before it, bit for bit; the step's
 // three rows of no lane after them, each holding lane 0's anchor
 // (VerifyRowsParams) and a tree row no kernel may read, take lane 0's anchor
-// row's table rows.
+// row's table rows; a row past the step's keeps what it held.
 void pleHashPackedLanes(MetalBackend &backend) {
   const uint32_t heads = 16, eos = 248044;
   NgramHashParams params{};
@@ -1976,7 +1976,7 @@ void pleHashPackedLanes(MetalBackend &backend) {
   const std::vector<uint32_t> before = {40, 41, NGRAM_EMBEDDING_NONE, NGRAM_EMBEDDING_NONE, eos, 77, 3, eos,
                                         NGRAM_EMBEDDING_NONE, NGRAM_EMBEDDING_NONE, eos, 9, 100, 101,
                                         NGRAM_EMBEDDING_NONE, 4};
-  MetalBuffer indices = scratch(backend, uint64_t{tokens.size()} * heads * 4);
+  MetalBuffer indices = scratch(backend, (uint64_t{tokens.size()} + 1) * heads * 4);
   std::memset(indices.contents(), 0xff, indices.sizeBytes());
   ops::StepRows step = stepOf(packed);
   step.rows += kNoLane;
@@ -1989,11 +1989,13 @@ void pleHashPackedLanes(MetalBackend &backend) {
                                 upload(backend, before), indices},
                                params, step, heads);
   run(backend, graph);
-  const auto got = download<uint32_t>(indices, tokens.size() * heads);
+  const auto got = download<uint32_t>(indices, (tokens.size() + 1) * heads);
   bool noLane = true;
   for (uint32_t row = step.rows - kNoLane; row < step.rows; ++row)
     noLane &= std::equal(got.begin(), got.begin() + heads, got.begin() + uint64_t{row} * heads);
   check(noLane, "PLE hash of the rows of no lane: lane 0's anchor row's");
+  check(std::all_of(got.end() - heads, got.end(), [](uint32_t index) { return index == 0xffffffffu; }),
+        "PLE hash of a step's rows: nothing past them");
   bool ok = true;
   for (uint32_t lane = 0; lane < packed.size(); ++lane) {
     const ops::LaneRows block = packed[lane];

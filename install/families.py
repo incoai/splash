@@ -101,6 +101,8 @@ class ModelFamily:
     # names as the option's default: int8, and bf16 for Hy4-flash, whose
     # INT8 pages cost a little quality on long texts (docs/server.md).
     kv_format: str = "int8"
+    # Whether its models run a looped adapter's passes (--loop-adapter).
+    loops: bool = False
 
 
 FAMILIES = (
@@ -126,6 +128,7 @@ FAMILIES = (
         "RadixArk/Qwen4-35B-A3B-Dflash2",
         QWEN,
         QWEN_SAMPLING,
+        loops=True,
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
@@ -191,6 +194,7 @@ def option_report(engine_facts):
             "vision": family.vision,
             "reasoning_switch": family.chat_format.reasoning_switch,
             "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,
+            "loops": family.loops,
         }
         report[family.name] = {
             "unusable": [flag for flag, fact in needs.items() if not facts[fact]],

@@ -33,11 +33,13 @@ class InstallerTest(unittest.TestCase):
         self.fixture_number = 0
         # Never use real user credentials or contact the network in these
         # tests. huggingface_hub read HF_HUB_OFFLINE when it was imported, so
-        # clearing os.environ leaves the caller's setting in force.
+        # clearing os.environ leaves the caller's setting in force. Whose each
+        # pin is goes beside the test's caches, not in Application Support.
         for patch in (
             mock.patch.dict(os.environ, {}, clear=True),
             mock.patch("huggingface_hub.get_token", return_value=None),
             mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", False),
+            mock.patch.object(hub, "PIN_OWNERS", self.root / "pin-owners"),
         ):
             patch.start()
             self.addCleanup(patch.stop)

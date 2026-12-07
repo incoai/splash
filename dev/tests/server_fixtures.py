@@ -953,6 +953,7 @@ def main_args(**overrides):
             "default_reasoning_effort": None,
             "thinking_token_budget": None,
             "thinking_end_text": None,
+            "strict_thinking": False,
             "chat_template_file": None,
             "max_context": None,
             "max_memory": None,

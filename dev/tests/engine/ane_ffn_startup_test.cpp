@@ -40,6 +40,11 @@ using splash::test::require;
 
 constexpr std::string_view kSettingUp =
     "Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).";
+// What the log says later starts do once the Neural Engine refused a split twice in a row, and how to calibrate the
+// split again.
+constexpr std::string_view kLeft =
+    "starts leave the GPU alone until Splash, macOS or the model changes, or until a start with splash serve "
+    "--recalibrate-ane, or the app's Recalibrate Neural Engine setting, calibrates the split again";
 
 DeviceCapabilities device() {
   DeviceCapabilities result;
@@ -681,8 +686,9 @@ void testRelaunchContext() {
           "a relaunch's context the GPU alone does not hold was logged: " + started.log);
 }
 
-// A failure of the timings or of the prepared split leaves the GPU alone, the start's plan as it was and nothing
-// remembered, and warns; cancellation, an interrupted wait and a backend that stopped serving end the finish.
+// A failure of the timings or of the prepared split other than the Neural Engine's refusal
+// (testARefusedSplitIsNotCalibratedInALoop) leaves the GPU alone, the start's plan as it was and nothing remembered,
+// and warns; cancellation, an interrupted wait and a backend that stopped serving end the finish.
 void testFailures() {
   Fake fake;
   fake.time = []() -> Timings { throw std::runtime_error("calibration timings are not usable"); };
@@ -697,13 +703,12 @@ void testFailures() {
           "a timing that failed did not warn: " + ran.log);
   fake = {};
   fake.prepare = [](AneFfn::Shares, bool) -> AneFfnPrepared {
-    throw std::runtime_error("ANE FFN split of 640 rows failed (the Neural Engine's output or its scales were not "
-                             "finite)");
+    throw metal::MetalAllocationError("Metal buffer allocation failed");
   };
   ran = run(fake);
   require(ran.outcome().kind == Kind::Unavailable && !ran.split() && !fake.remembered &&
-              has(ran.log, "unavailable (ANE FFN split of 640 rows failed"),
-          "a split that failed verify() was not unavailable");
+              has(ran.log, "unavailable (Metal buffer allocation failed)"),
+          "a split whose memory Metal refused was not unavailable: " + ran.log);
   // Chunks that were not timed are not read.
   fake.prepare = [](AneFfn::Shares, bool) { return AneFfnPrepared{}; };
   ran = run(fake);
@@ -1263,12 +1268,14 @@ void testAFirstSplitThatDoesNotPrepareAgainIsRemembered() {
           "the next start did not set up the remembered first units: " + ran.log);
 }
 
-// A split the Neural Engine refuses (ane::Refused) counts beside the calibration, and the second refusal leaves the
-// GPU alone, uncalibrated, until the calibration's key changes: it was forgotten at each refusal, so that a split the
-// Neural Engine refused each time was calibrated every other start. A calibration whose first split does not prepare
+// A split the Neural Engine refuses (ane::Refused) counts beside the calibration, and the second refusal in a row leaves
+// the GPU alone, uncalibrated, until the calibration's key changes: it was forgotten at each refusal, so that a split
+// the Neural Engine refused each time was calibrated every other start. A calibration whose first split does not prepare
 // again is kept with the refusal and refused again by the next start (testAFirstSplitThatDoesNotPrepareAgainIsRemembered's
-// timings); a remembered split refused once is calibrated again, and that split refused; a split refused while it is
-// calibrated is calibrated once more. The log says what the next start does, as what stayed remembered says.
+// timings); a split refused while it is calibrated is calibrated once more; and so is one refused in calibration's
+// timings, which Measurement throws as AneFfn::verify does: they counted nothing, so that a Neural Engine that failed
+// every evaluation cost every start a calibration and the context the largest split holds. The log says what the next
+// start does, as what stayed remembered says.
 void testARefusedSplitIsNotCalibratedInALoop() {
   const auto refusedUntimed = [](AneFfn::Shares shares, bool timed) {
     if (!timed)
@@ -1279,7 +1286,6 @@ void testARefusedSplitIsNotCalibratedInALoop() {
     if (shares.oneStep == 7) prepared.chunks.functions[11].split = 6.0;
     return prepared;
   };
-  constexpr std::string_view kLeft = "starts leave the GPU alone until Splash, macOS or the model changes";
   Fake fake;
   fake.time = [] { return refitting(); };
   fake.timeAt = [](uint32_t) { return 13.84; };
@@ -1298,36 +1304,9 @@ void testARefusedSplitIsNotCalibratedInALoop() {
     ran = run(fake);
     require(ran.outcome().kind == Kind::Unavailable && !ran.finished && fake.timings == 1 &&
                 fake.preparedUnits.empty() && ran.outcome().context == contextWith(0) &&
-                has(ran.log, std::string("the Neural Engine refused its split twice; ") + kLeft.data()),
+                has(ran.log, std::string("the Neural Engine refused its split twice in a row; ") + kLeft.data()),
             "a start after a split refused twice calibrated or set a split up: " + ran.log);
   }
-
-  const std::array<ChunkTimings::Gpu, 2> gpu{{{512, 5.0}, {2048, 20.0}}};
-  fake = {};
-  fake.stored = Calibration{9, 700, gpu};
-  fake.prepare = [](AneFfn::Shares shares, bool timed) -> AneFfnPrepared {
-    if (shares.oneStep == 9) throw ane::Refused("ANE compilation failed");
-    return Fake{}.prepare(shares, timed);
-  };
-  fake.keeps = false;
-  ran = run(fake);
-  require(ran.outcome().kind == Kind::Unavailable && fake.stored && fake.stored->aneUnits == 9 &&
-              has(ran.log, "ANE compilation failed; the next start sets it up as calibrated"),
-          "a refusal that could not be remembered said the next start would not set the split up: " + ran.log);
-  fake.keeps = true;
-  ran = run(fake);
-  require(ran.outcome().kind == Kind::Unavailable && fake.stored && !fake.stored->aneUnits &&
-              fake.stored->refusals == 1 && has(ran.log, "ANE compilation failed; the next start calibrates again"),
-          "a remembered split refused once was not left to calibrate again: " + ran.log);
-  ran = run(fake);
-  require(ran.outcome().kind == Kind::Split && fake.timings == 1 && fake.stored && fake.stored->aneUnits == 8 &&
-              fake.stored->refusals == 1,
-          "the start after a refusal did not calibrate again, keeping the refusal: " + ran.log);
-  fake.prepare = [](AneFfn::Shares, bool) -> AneFfnPrepared { throw ane::Refused("ANE load failed"); };
-  ran = run(fake);
-  require(ran.outcome().kind == Kind::Unavailable && fake.stored && fake.stored->refusals == 2 &&
-              has(ran.log, std::string("ANE load failed; ") + kLeft.data()),
-          "a split calibrated again after a refusal and refused did not leave the GPU alone: " + ran.log);
 
   fake = {};
   fake.prepare = [](AneFfn::Shares, bool) -> AneFfnPrepared { throw ane::Refused("ANE load failed"); };
@@ -1338,8 +1317,71 @@ void testARefusedSplitIsNotCalibratedInALoop() {
   ran = run(fake);
   ran = run(fake);
   require(fake.timings == 2 && fake.stored && fake.stored->refusals == 2 &&
-              has(ran.log, std::string("the Neural Engine refused its split twice; ") + kLeft.data()),
+              has(ran.log, std::string("the Neural Engine refused its split twice in a row; ") + kLeft.data()),
           "a split refused each time it was calibrated was calibrated more than twice: " + ran.log);
+
+  fake = {};
+  fake.time = []() -> Timings { throw ane::Refused("ANE FFN split of 2048 rows failed (an evaluation failed)"); };
+  for (const uint32_t refusals : {1u, 2u}) {
+    ran = run(fake);
+    require(ran.outcome().kind == Kind::Unavailable && fake.timings == refusals && fake.stored &&
+                fake.stored->refusals == refusals,
+            "a refusal in calibration's timings was not counted: " + ran.log);
+  }
+  ran = run(fake);
+  require(ran.outcome().kind == Kind::Unavailable && !ran.finished && fake.timings == 2 &&
+              ran.outcome().context == contextWith(0) && has(ran.log, kLeft),
+          "a split refused in calibration's timings twice in a row did not leave the GPU alone: " + ran.log);
+}
+
+// The Neural Engine's refusals count in a row: a start whose split serves, calibrated or remembered, keeps its record
+// with none, so that a refusal after it is the first again and leaves the next start to calibrate, and only a second in
+// a row leaves the GPU alone. A calibration kept the refusals it recalled, and a remembered split kept with a refusal
+// (its split refused when prepared again) kept it while it served, so that two refusals any number of starts apart
+// left the GPU alone until the calibration's key changed.
+void testRefusalsCountInARow() {
+  const std::array<ChunkTimings::Gpu, 2> gpu{{{512, 5.0}, {2048, 20.0}}};
+  Fake fake;
+  fake.stored = Calibration{9, 700, gpu};
+  fake.prepare = [](AneFfn::Shares shares, bool timed) -> AneFfnPrepared {
+    if (shares.oneStep == 9) throw ane::Refused("ANE compilation failed");
+    return Fake{}.prepare(shares, timed);
+  };
+  fake.keeps = false;
+  Ran ran = run(fake);
+  require(ran.outcome().kind == Kind::Unavailable && fake.stored && fake.stored->aneUnits == 9 &&
+              has(ran.log, "ANE compilation failed; the next start sets it up as calibrated"),
+          "a refusal that could not be remembered said the next start would not set the split up: " + ran.log);
+  fake.keeps = true;
+  ran = run(fake);
+  require(ran.outcome().kind == Kind::Unavailable && fake.stored && !fake.stored->aneUnits &&
+              fake.stored->refusals == 1 && has(ran.log, "ANE compilation failed; the next start calibrates again"),
+          "a remembered split refused once was not left to calibrate again: " + ran.log);
+  ran = run(fake);
+  require(ran.outcome().kind == Kind::Split && fake.timings == 1 && fake.stored && fake.stored->aneUnits == 8 &&
+              !fake.stored->refusals,
+          "a split calibrated again after a refusal kept the refusal while it served: " + ran.log);
+  fake.prepare = [](AneFfn::Shares, bool) -> AneFfnPrepared { throw ane::Refused("ANE load failed"); };
+  ran = run(fake);
+  require(ran.outcome().kind == Kind::Unavailable && fake.stored && !fake.stored->aneUnits &&
+              fake.stored->refusals == 1 && has(ran.log, "ANE load failed; the next start calibrates again"),
+          "a refusal after a split that served did not leave the next start to calibrate: " + ran.log);
+  ran = run(fake);
+  require(ran.outcome().kind == Kind::Unavailable && fake.timings == 2 && fake.stored && fake.stored->refusals == 2 &&
+              has(ran.log, std::string("ANE load failed; ") + kLeft.data()),
+          "a split refused twice in a row after one that served did not leave the GPU alone: " + ran.log);
+
+  fake = {};
+  fake.stored = Calibration{6, 553, gpu, 1};
+  ran = run(fake);
+  require(ran.outcome().kind == Kind::Split && !fake.timings && fake.remembered && fake.remembered->aneUnits == 6 &&
+              fake.remembered->minimumRows == 553 && !fake.remembered->refusals,
+          "a remembered split kept with a refusal kept it while it served: " + ran.log);
+  fake.prepare = [](AneFfn::Shares, bool) -> AneFfnPrepared { throw ane::Refused("ANE load failed"); };
+  ran = run(fake);
+  require(ran.outcome().kind == Kind::Unavailable && fake.stored && !fake.stored->aneUnits &&
+              fake.stored->refusals == 1 && has(ran.log, "ANE load failed; the next start calibrates again"),
+          "a refusal after a remembered split that served did not leave the next start to calibrate: " + ran.log);
 }
 
 // A remembered split that fails to prepare for another reason than the Neural Engine's refusal, as Metal refusing an
@@ -1410,8 +1452,7 @@ void testRemembered() {
   Ran ran = run(fake);
   require(ran.outcome().kind == Kind::Unavailable && !ran.finished && !fake.timings && !fake.prepared &&
               !fake.remembered && !ran.started.start.plan &&
-              has(ran.log, "the Neural Engine refused its split twice; starts leave the GPU alone until Splash, "
-                           "macOS or the model changes"),
+              has(ran.log, std::string("the Neural Engine refused its split twice in a row; ") + kLeft.data()),
           "a remembered calibration of no split did not leave the GPU alone: " + ran.log);
   for (const Calibration &unusable :
        {Calibration{34, 700, gpu}, Calibration{9, AneFfn::kMinimumRows - 1, gpu},
@@ -1589,6 +1630,7 @@ int main() {
     testARefittedSplitThatFailsKeepsTheFirst();
     testAFirstSplitThatDoesNotPrepareAgainIsRemembered();
     testARefusedSplitIsNotCalibratedInALoop();
+    testRefusalsCountInARow();
     testAFailureThatIsNotARefusalKeepsTheCalibration();
     testRemembered();
     testABusierCalibrationIsTakenAgain();

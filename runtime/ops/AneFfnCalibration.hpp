@@ -143,12 +143,13 @@ struct ChunkTimings final {
 // a full chunk beside that (the mixer), which the breaker judges the split
 // against. A calibration that finds no split gains enough is not kept: one
 // start beside other work, or on a GPU whose pace moved, would decide for
-// every later one. Beside it, how often the Neural Engine refused a split of
-// the model (ane::Refused) since the start that first calibrated it, kept
-// without a split too: a record of one refusal calibrates again, and the
-// next refusal leaves kRefusals, the GPU alone, so that a split the Neural
-// Engine refuses each time costs two calibrations at most, not one every
-// other start.
+// every later one. Beside it, how many starts in a row the Neural Engine
+// refused a split of the model (ane::Refused, in calibration's timings as in
+// the split's check), kept without a split too: a start whose split serves
+// keeps its record with none, a record of one refusal calibrates again, and
+// the next refusal leaves kRefusals, the GPU alone, so that a split the
+// Neural Engine refuses each time costs two calibrations at most, not one
+// every other start, and one it refuses now and then stays on.
 struct Calibration final {
   static constexpr uint32_t kRefusals = 2;
   uint32_t aneUnits = 0, minimumRows = 0;
@@ -158,10 +159,11 @@ struct Calibration final {
   double mixer = 0.0;
 
   // What the next start does with `record`, as remembered, in a log's words:
-  // sets its split up, calibrates again or leaves the GPU alone.
+  // sets its split up, calibrates again, or leaves the GPU alone and names
+  // what calibrates the split again.
   [[nodiscard]] static std::string nextStart(const std::optional<Calibration> &record);
   // Why a start that takes this record, of no split, leaves the GPU alone, in
-  // a log's words: the Neural Engine refused its split twice.
+  // a log's words: the Neural Engine refused its split twice in a row.
   [[nodiscard]] std::string withoutSplit() const;
   // As one line of text, and back: none for text that is not such a line.
   [[nodiscard]] std::string text() const;

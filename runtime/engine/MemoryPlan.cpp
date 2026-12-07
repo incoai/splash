@@ -387,7 +387,33 @@ uint64_t EngineMemoryPlan::residentTokensBeside(uint64_t besideBytes) const noex
 
 uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcept {
   EngineMemoryBreakdown &budget = breakdown_;
-  const auto holds = [&](uint64_t besideBytes) { return residentTokensBeside(besideBytes) >= servedTokens; };
+  // The most context of one request beside `besideBytes` more. A start
+  // within the resident context keeps its KV in memory when it starts alone,
+  // and the starts after it wait for its lane where their states do not fit
+  // beside that KV, so a served context within it counts its KV in memory.
+  // Past it, on a target that spills, no start holds its KV in memory
+  // (Engine::placement), which holds then its floor, its tokens' lookup
+  // index and its readers, up to what the SSD cache's room holds.
+  const KvSpillPlan &spill = model_.spill;
+  const SpillGeometry geometry = spillGeometry();
+  const auto contextBeside = [&](uint64_t besideBytes) {
+    const uint64_t resident = residentTokensBeside(besideBytes);
+    if (!spill.enabled || servedTokens <= budget.contextBounds.resident)
+      return resident;
+    const uint64_t room = saturatingSubtract(budget.dynamicBudgetBytes, budget.laneStateBytes + budget.cachedStatesBytes +
+                                                                            spill.heldBytes() + besideBytes);
+    uint64_t low = 0, high = std::min(model_.maximumContextTokens, spill.diskTokens);
+    while (low < high) {
+      const uint64_t middle = high - (high - low) / 2;
+      const uint64_t kvTokens = middle + model::ExecutionLimits::speculativeScratchTokens;
+      if (geometry.spillFloorBytes(kvTokens) + kvTokens * model::kLookupIndexTokenBytes + spill.readerBytes() <= room)
+        low = middle;
+      else
+        high = middle - 1;
+    }
+    return low > budget.contextBounds.resident ? low : resident;
+  };
+  const auto holds = [&](uint64_t besideBytes) { return contextBeside(besideBytes) >= servedTokens; };
   uint32_t requests = 1;
   while (requests < budget.maximumBatchWidth && holds(uint64_t{requests} * budget.laneStateBytes))
     ++requests;
@@ -396,8 +422,8 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
   budget.moreRequestsBytes = 0;
   if (requests < budget.maximumBatchWidth) {
     const uint64_t beside = uint64_t{requests} * budget.laneStateBytes;
-    budget.moreRequestsContextTokens = static_cast<uint32_t>(
-        std::min<uint64_t>(residentTokensBeside(beside), std::numeric_limits<uint32_t>::max()));
+    budget.moreRequestsContextTokens =
+        static_cast<uint32_t>(std::min<uint64_t>(contextBeside(beside), std::numeric_limits<uint32_t>::max()));
     // The fewest bytes more that hold one more lane's state beside the
     // served context: beside its whole state, nothing more holds that
     // context, as the plan does.

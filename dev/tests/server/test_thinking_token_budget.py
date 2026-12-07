@@ -95,6 +95,41 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
             )
         self.assertEqual(self.frames(runtime), [None, None, budget(5)])
 
+    def test_strict_thinking_ends_a_thinking_request_s_thinking_at_its_close(self):
+        strict = wire.RequestFlag.STRICT_THINKING
+
+        def sent(runtime):
+            return [
+                (request.frame.flags & strict, request.frame.thinking_budget)
+                for request in runtime.requests
+            ]
+
+        harness, runtime = self.harness(strict_thinking=True)
+        # Without a budget, the thinking takes one of the whole output, which
+        # gives the engine its end; a budget of its own stands.
+        for fields in ({}, {"thinking_token_budget": 7}):
+            self.post(
+                harness,
+                "/v1/chat/completions",
+                fixtures.chat_body(max_tokens=32, **fields),
+            )
+        # Thinking off, and output that ignores its stop tokens, think as the
+        # model does.
+        for fields in ({"reasoning_effort": "none"}, {"ignore_eos": True}):
+            self.post(
+                harness,
+                "/v1/chat/completions",
+                fixtures.chat_body(max_tokens=32, **fields),
+            )
+        self.assertEqual(
+            sent(runtime),
+            [(strict, budget(32)), (strict, budget(7)), (0, None), (0, None)],
+        )
+        # Off by default.
+        harness, runtime = self.harness()
+        self.post(harness, "/v1/chat/completions", fixtures.chat_body(max_tokens=32))
+        self.assertEqual(sent(runtime), [(0, None)])
+
     def test_thinking_keeps_its_share_of_the_room_the_context_leaves(self):
         harness, runtime = self.harness()
         self.post(harness, "/v1/chat/completions", fixtures.chat_body())
