@@ -209,7 +209,7 @@ inline void relative_attention_page_softmax(
     threadgroup const Score *scores, float score_scale, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
-    device const float4 *key_scales, device const float4 *value_scales,
+    threadgroup const float *key_scales, threadgroup const float *value_scales,
     uint token_start,
     uint visible_tokens, uint committed_tokens, uint active_rows,
     bool tree, uint anchor, uint ancestors, uint depth,
@@ -256,8 +256,9 @@ inline void relative_attention_page_softmax(
   {
     float4 low = float4(scores4[0]), high = float4(scores4[1]);
     if constexpr (Quantized) {
-      low *= key_scales[vector];
-      high *= key_scales[vector + 1];
+      const threadgroup float4 *key4 = reinterpret_cast<const threadgroup float4 *>(key_scales);
+      low *= key4[vector];
+      high *= key4[vector + 1];
     }
     low *= score_scale;
     high *= score_scale;
@@ -297,8 +298,9 @@ inline void relative_attention_page_softmax(
   }
   float4 low_scales(1.0f), high_scales(1.0f);
   if constexpr (Quantized) {
-    low_scales = value_scales[vector];
-    high_scales = value_scales[vector + 1];
+    const threadgroup float4 *value4 = reinterpret_cast<const threadgroup float4 *>(value_scales);
+    low_scales = value4[vector];
+    high_scales = value4[vector + 1];
   }
   const float4 low(seen[0] ? probability[0] * low_scales.x : 0.0f,
                    seen[1] ? probability[1] * low_scales.y : 0.0f,
@@ -320,19 +322,18 @@ template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Window, bool Quantize
 inline void relative_attention_page(
     bool masked, threadgroup const Score *scores, float score_scale, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum, threadgroup float *previous_scale,
-    threadgroup atomic_uint *rescale, device const float *key_scales, device const float *value_scales,
-    uint token_start, uint visible_tokens, uint committed_tokens, uint active_rows, bool tree, uint anchor,
-    uint ancestors, uint depth, RelativeAttentionLane relative, uint thread_index) {
+    threadgroup atomic_uint *rescale, threadgroup const float *key_scales,
+    threadgroup const float *value_scales, uint token_start, uint visible_tokens, uint committed_tokens,
+    uint active_rows, bool tree, uint anchor, uint ancestors, uint depth, RelativeAttentionLane relative,
+    uint thread_index) {
   if (masked)
     relative_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true, Biased>(
-        scores, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
-        reinterpret_cast<device const float4 *>(key_scales), reinterpret_cast<device const float4 *>(value_scales),
+        scores, score_scale, probabilities, row_max, row_sum, previous_scale, rescale, key_scales, value_scales,
         token_start, visible_tokens, committed_tokens, active_rows, tree, anchor, ancestors, depth, relative,
         thread_index);
   else
     relative_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false, Biased>(
-        scores, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
-        reinterpret_cast<device const float4 *>(key_scales), reinterpret_cast<device const float4 *>(value_scales),
+        scores, score_scale, probabilities, row_max, row_sum, previous_scale, rescale, key_scales, value_scales,
         token_start, visible_tokens, committed_tokens, active_rows, tree, anchor, ancestors, depth, relative,
         thread_index);
 }
@@ -384,6 +385,7 @@ inline void relative_attention_page_loop(
     threadgroup float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
+    threadgroup float *page_key_scales, threadgroup float *page_value_scales,
     SplashAttentionTree tree, uint thread_index, Store store) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
   constexpr ushort MM = relative_attention_matmul_rows(M);
@@ -488,6 +490,17 @@ inline void relative_attention_page_loop(
     uint token_start = page * N;
     auto kt = tensor(tensors.keys, dextents<int, 2>{D, N}, array<int, 2>{1, D});
     auto vt = tensor(tensors.values, dextents<int, 2>{N, D}, array<int, 2>{1, N});
+    // The page's scales staged once for every fused row's softmax lanes,
+    // which otherwise each load the same float4s from device per page; the
+    // barrier after the QK store orders the stage before the softmax reads.
+    // Identical f32 bits and multiply order in the softmax, as in the dense
+    // paged kernel's staging.
+    if constexpr (Quantized) {
+      if (thread_index < N) {
+        page_key_scales[thread_index] = tensors.key_scales[thread_index];
+        page_value_scales[thread_index] = tensors.value_scales[thread_index];
+      }
+    }
 
     auto page_scores = qk.template get_destination_cooperative_tensor<
         decltype(q0), decltype(k0), Score>();
@@ -501,12 +514,12 @@ inline void relative_attention_page_loop(
     if (page >= biased_page)
       relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true>(
           masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
-          tensors.key_scales, tensors.value_scales, token_start, visible_tokens, committed_tokens, active_rows,
+          page_key_scales, page_value_scales, token_start, visible_tokens, committed_tokens, active_rows,
           in_tree, tree.anchor, ancestors, depth, lane, thread_index);
     else
       relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false>(
           masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
-          tensors.key_scales, tensors.value_scales, token_start, visible_tokens, committed_tokens, active_rows,
+          page_key_scales, page_value_scales, token_start, visible_tokens, committed_tokens, active_rows,
           in_tree, tree.anchor, ancestors, depth, lane, thread_index);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // The running output's rescale, every element by its row's scale. The
