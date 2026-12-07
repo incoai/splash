@@ -2,8 +2,10 @@ import contextlib
 import dataclasses
 import errno
 import fcntl
+import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import stat
@@ -40,6 +42,7 @@ from dev.tests.installer_fixtures import (
     missing_repository,
     missing_revision,
     mlx_target,
+    pin_owners,
     pins,
     prepared_towers,
     selection,
@@ -1760,6 +1763,31 @@ class UpstreamTest(unittest.TestCase):
         self.assertIn("is already installed", output)
         self.assertEqual((fake.requests, fake.downloads), ([], []))
 
+    def test_a_family_this_release_renamed_is_assembled_again_without_a_request(self):
+        # An installation of a family this release names otherwise is
+        # assembled again from the snapshots it links, as the family the
+        # engine finds; the Hub, which did not list the commit, is not asked
+        # for the draft either.
+        fake = fake_hub(self, self.cache)
+        pinned = selection(self.root, revision="a" * 40)
+        build = assembly.build
+
+        def renamed(models_root, record, files):
+            return build(models_root, record | {"family": "Qwen3.7-27B"}, files)
+
+        with mock.patch.object(assembly, "build", renamed):
+            self.prepare(pinned)
+        installed = assembly.verify(pinned.link)
+        fake.requests.clear(), fake.downloads.clear()
+        output, _ = self.prepare(pinned)
+        self.assertIn(
+            f"Updating {MODEL}: no supported family is named Qwen3.7-27B.", output
+        )
+        record = assembly.verify(pinned.link)
+        self.assertEqual(record["family"], DENSE.name)
+        self.assertEqual(record["sources"], installed["sources"])
+        self.assertEqual((fake.requests, fake.downloads), ([], []))
+
     def test_an_offline_start_of_an_installed_model_imports_no_hub_client(self):
         # As the launcher runs it for every start: the installer finds the
         # model installed without httpx or the Hub's API, which only a
@@ -1837,6 +1865,41 @@ class UpstreamTest(unittest.TestCase):
         # Nothing installed: the rejection is the error.
         with self.assertRaisesRegex(models.ModelError, "timed out"):
             self.prepare(selection(self.root, revision="c" * 40))
+
+    def test_json_past_the_reader_s_bounds_is_refused_as_unreadable(self):
+        """An integer of more digits than Python's JSON reader converts, or
+        arrays nested deeper than it recurses, cannot be read, as a syntax
+        error cannot: a new commit whose shard index holds one keeps the
+        installed commit, and a single checkpoint's header is no header.
+        Python 3.14 recurses as deep as its stack holds, which a build of it
+        takes past 100,000 arrays: a million is past its default stack."""
+        unreadable = ("1" * 5000, "[" * 1_000_000 + "]" * 1_000_000)
+        fake = fake_hub(self, self.cache)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        installed = chosen.link.resolve()
+        for commit, value in zip(("b" * 40, "c" * 40), unreadable):
+            fake.publish(
+                MODEL,
+                commit,
+                lambda p, value=value: (
+                    mlx_target(p, DENSE) / "model.safetensors.index.json"
+                ).write_text(f'{{"weight_map": {value}}}'),
+            )
+            _, warnings = self.prepare(chosen)
+            self.assertIn(
+                f"keeping the installed {MODEL}@{'a' * 12}; cannot install "
+                f"{MODEL}@{commit}: could not read ",
+                warnings,
+            )
+            self.assertEqual(chosen.link.resolve(), installed)
+        path = self.root / "model.safetensors"
+        repo = hub.Repository.local_files("local", {path.name: path})
+        for value in unreadable:
+            header = f'{{"w": {value}}}'.encode()
+            path.write_bytes(len(header).to_bytes(8, "little") + header)
+            with self.assertRaisesRegex(models.ModelError, "invalid safetensors"):
+                upstream._safetensors_tensors(repo, path.name)
 
     def test_a_moved_draft_reassembles_the_installed_target(self):
         fake = fake_hub(self, self.cache)
@@ -2282,8 +2345,9 @@ class UpstreamTest(unittest.TestCase):
             self.remove(chosen)
         held.close()
         assembly.verify(chosen.link)
-        # An installation of another models root pins its snapshot: its
-        # files stay; the draft's, which nothing else pins, go.
+        # An installation of another models root pins its snapshot, of which
+        # this account keeps no record, as of one an earlier release pinned
+        # for: its files stay; the draft's, which nothing else pins, go.
         snapshot = next((self.cache / hub.folder_name(MODEL) / "snapshots").iterdir())
         elsewhere = hub.pinned(snapshot, self.root / "elsewhere" / "models" / MODEL)
         elsewhere.parent.mkdir(parents=True)
@@ -2343,6 +2407,162 @@ class UpstreamTest(unittest.TestCase):
         self.assertTrue(hub.pinned(earlier, held).is_file())
         self.assertEqual(listing(earlier), ["model-Q4_K_M.gguf"])
         assembly.verify(held)
+
+    def test_the_pins_of_a_models_root_that_went_keep_nothing(self):
+        # A source checkout installed the model, then the app from the cache.
+        # While the checkout is there, or on a volume that is not mounted
+        # now, another volume mounted in its place, its pins keep the files
+        # the app's removal would free; once it is gone from its volume, the
+        # removal frees them, and the checkout's pins go too.
+        fake_hub(self, self.cache)
+        checkout = selection(self.root / "checkout")
+        app = selection(self.root / "app")
+        self.prepare(checkout)
+        self.prepare(app)
+        size = blob_bytes(self.cache)
+        self.assertEqual(self.remove(app), 0)
+        record = pin_owners(self.cache) / hub.pin_owner(checkout.link)
+        written = json.loads(record.read_text())
+        (self.root / "checkout").rename(self.root / "unmounted")
+        another = "00000000-0000-0000-0000-000000000000"
+        record.write_text(json.dumps(written | {"volume": another}))
+        self.prepare(app)
+        self.assertEqual(self.remove(app), 0)
+        record.write_text(json.dumps(written))
+        self.prepare(app)
+        self.assertEqual(self.remove(app), size)
+        self.assertEqual(pins(self.cache), [])
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_an_update_frees_a_commit_only_a_models_root_that_went_pins(self):
+        fake = fake_hub(self, self.cache)
+        checkout = selection(self.root / "checkout")
+        app = selection(self.root / "app")
+        self.prepare(checkout)
+        self.prepare(app)
+        shutil.rmtree(self.root / "checkout")
+        fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))
+        self.prepare(app)
+        self.assertFalse(fake.snapshot(MODEL, "a" * 40).exists())
+        self.assertEqual(pins(self.cache), sorted(["b" * 40, DRAFT_COMMIT]))
+
+    def test_a_removal_keeps_what_an_installation_being_published_pins(self):
+        # An installation of another models root pins its snapshots before
+        # it publishes its link, and records whose the pins are once the link
+        # is there, the record of its link removed earlier gone before the
+        # pins: a removal meanwhile keeps the files it is about to link.
+        fake_hub(self, self.cache)
+        app = selection(self.root / "app")
+        checkout = selection(self.root / "checkout")
+        self.prepare(checkout)
+        self.remove(checkout)
+        self.prepare(app)
+        link_selection, freed = models.link_selection, []
+
+        def removal_first(link, published):
+            freed.append(self.remove(app))
+            link_selection(link, published)
+
+        with mock.patch.object(models, "link_selection", removal_first):
+            self.prepare(checkout)
+        self.assertEqual(freed, [0])
+        assembly.verify(checkout.link, full=True)
+
+    def test_a_models_root_that_cannot_be_looked_at_keeps_only_what_it_pins(self):
+        # The app cannot look into the checkout's folder, as where macOS
+        # keeps it out: the checkout's pin of the target keeps that snapshot,
+        # and the app's removal frees the draft's, which the checkout does
+        # not pin, blobs and all, without a warning.
+        fake = fake_hub(self, self.cache)
+        checkout = selection(self.root / "checkout")
+        app = selection(self.root / "app")
+        self.prepare(checkout)
+        self.prepare(app)
+        draft = fake.snapshot(DENSE.draft_repo, DRAFT_COMMIT)
+        hub.pinned(draft, checkout.link).unlink()
+        size = blob_bytes(self.cache, DENSE.draft_repo)
+        (self.root / "checkout").chmod(0)
+        self.addCleanup((self.root / "checkout").chmod, 0o755)
+        with contextlib.redirect_stderr(io.StringIO()) as warnings:
+            self.assertEqual(self.remove(app), size)
+        self.assertEqual(warnings.getvalue(), "")
+        self.assertFalse(draft.parent.parent.exists())
+        self.assertTrue(any(fake.snapshot(MODEL, "a" * 40).iterdir()))
+
+    def test_another_spelling_of_a_selection_pins_as_its_link_does(self):
+        """A case-insensitive volume (APFS) finds a selection link by its
+        model's ID in any case, and the models root by any case of its path:
+        a start or a removal by another spelling pins and unpins as the
+        link's own name does, never as another models root's installation."""
+        fake = fake_hub(self, self.cache)
+        fake.publish(MODEL, "d" * 40, vision_target)
+        chosen = selection(self.root, language_only=False)
+        other = selection(
+            self.root.with_name(self.root.name.upper()),
+            MODEL.lower(),
+            language_only=False,
+        )
+        self.prepare(chosen)
+        if not other.link.is_symlink():
+            self.skipTest("the file system tells these spellings apart")
+        # What a removal frees by the link's own spelling throughout: the
+        # files the installation links.
+        freed = self.remove(chosen)
+        self.prepare(chosen)
+        # A start by the other spelling, which the installed commit serves
+        # without the Hub, then a removal by the link's own.
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.prepare(other)
+        self.assertEqual(self.remove(chosen), freed)
+        # A removal by the other spelling.
+        self.prepare(chosen)
+        self.assertEqual(self.remove(other), freed)
+        # An update by the other spelling, which the Hub answers too: its
+        # link keeps the name the volume lists, which a rename over it does
+        # not change, then a removal by that name.
+        self.prepare(chosen)
+        fake.publish(other.repo_id, "e" * 40, vision_target)
+        self.prepare(other)
+        self.assertEqual(self.remove(chosen), freed)
+        self.assertEqual(pins(self.cache), [])
+
+    def test_a_models_root_s_pins_by_its_given_spelling_stay_its_own(self):
+        """An earlier release named the pins of a models root given in a case
+        its folders do not list by that spelling: a removal through it frees
+        what the installation links, as by the root's own spelling."""
+        fake = fake_hub(self, self.cache)
+        fake.publish(MODEL, "d" * 40, vision_target)
+        chosen = selection(self.root, language_only=False)
+        self.prepare(chosen)
+        freed = self.remove(chosen)
+        given = selection(
+            self.root.with_name(self.root.name.upper()), language_only=False
+        )
+        self.prepare(given)
+        if not chosen.link.is_symlink():
+            self.skipTest("the file system tells these spellings apart")
+        owner = hub.pin_owner(given.link)
+        earlier = hashlib.sha256(
+            os.fsencode(given.link.parent.resolve() / given.link.name)
+        ).hexdigest()
+        self.assertNotEqual(owner, earlier)
+
+        def named_as_earlier():
+            for folder in self.cache.glob(f"*/refs/splash/{owner}"):
+                folder.rename(folder.with_name(earlier))
+
+        named_as_earlier()
+        self.assertEqual(self.remove(given), freed)
+        self.assertEqual(pins(self.cache), [])
+        # An update through it retires the pins of the commit before as its
+        # own, and they keep its files no longer.
+        self.prepare(given)
+        named_as_earlier()
+        fake.publish(MODEL, "e" * 40, vision_target)
+        self.prepare(given)
+        model = "models--" + MODEL.replace("/", "--")
+        self.assertEqual(list(self.cache.glob(f"{model}/refs/splash/*/{'d' * 40}")), [])
+        self.assertEqual(list(fake.snapshot(MODEL, "d" * 40).glob("*.safetensors")), [])
 
     def test_removing_a_model_takes_its_other_selections(self):
         # A start with Text only has a selection of its own, which the app's
@@ -2649,6 +2869,13 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(outcome(), "kept")
         fake.download_failure = None
         self.assertEqual(outcome(), "updated")
+        # A draft that moved alone and cannot be fetched leaves the installed
+        # one assembled again: kept too.
+        fake.publish(DENSE.draft_repo, "e" * 40, lambda p: draft_dir(p, DENSE))
+        fake.download_failure = httpx.ReadTimeout("timed out")
+        self.assertEqual(outcome(), "kept")
+        fake.download_failure = None
+        self.assertEqual(outcome(), "updated")
         # Without JSON progress, none.
         status, events, _ = self.run_installer("prepare")
         self.assertEqual((status, events), (0, []))
@@ -2873,9 +3100,9 @@ class UpstreamTest(unittest.TestCase):
         fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE), branch="v2")
         refs = self.cache / hub.folder_name(MODEL) / "refs"
         # Only the default branch is recorded, and only once the cache holds
-        # its commit: a resolve whose download fails or never runs, or an
-        # installation whose links may name another cache's files, records
-        # nothing.
+        # its commit's files: a resolve whose download fails or never runs,
+        # or an installation whose links may name another cache's files,
+        # records nothing.
         branch = hub.Repository.resolve(MODEL, "v2")
         branch.download(["config.json"])
         default = hub.Repository.resolve(MODEL)
@@ -2893,14 +3120,50 @@ class UpstreamTest(unittest.TestCase):
         # A record that holds the commit is not written again, so a
         # read-only cache that holds it is left alone.
         with mock.patch.object(hub, "_publish") as publish:
-            hub.Repository.resolve(MODEL)
+            hub.Repository.resolve(MODEL, installed="a" * 40)
         publish.assert_not_called()
-        # The branch moves to a commit the cache holds: the record follows.
+        # The branch moves on. Its commit's snapshot holds what a download
+        # that failed read before it: no record follows it there,
         fake.publish(MODEL, "c" * 40, lambda p: mlx_target(p, DENSE))
-        cached_snapshot(self.cache, MODEL, "c" * 40, lambda p: mlx_target(p, DENSE))
+        hub.Repository.resolve(MODEL).file("config.json")
         hub.Repository.resolve(MODEL, installed="a" * 40)
+        self.assertEqual((refs / "main").read_text(), "a" * 40)
+        # while the record of the commit an installation records does.
+        cached_snapshot(self.cache, MODEL, "c" * 40, lambda p: mlx_target(p, DENSE))
+        hub.Repository.resolve(MODEL, installed="c" * 40)
         self.assertEqual(listing(refs), ["main"])
         self.assertEqual((refs / "main").read_text(), "c" * 40)
+
+    def test_a_new_draft_that_failed_to_download_is_not_its_branch_s_record(self):
+        """A moved draft whose weights cannot download, here for want of
+        room, leaves in its commit's snapshot the config.json checked before
+        them: starts keep the installed draft, and the Hub cache's record of
+        the draft's default branch keeps naming the commit it holds whole,
+        which a new selection installs without the Hub."""
+        fake = fake_hub(self, self.cache)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        fake.publish(
+            DENSE.draft_repo,
+            "e" * 40,
+            lambda p: (draft_dir(p, DENSE) / "model.safetensors").write_bytes(b"new"),
+        )
+        with mock.patch.object(hub, "_available_bytes", return_value=0):
+            for _ in range(2):
+                _, warnings = self.prepare(chosen)
+                self.assertIn("keeping the installed one: not enough disk", warnings)
+        self.assertEqual(
+            listing(fake.snapshot(DENSE.draft_repo, "e" * 40)), ["config.json"]
+        )
+        refs = self.cache / hub.folder_name(DENSE.draft_repo) / "refs"
+        self.assertEqual((refs / "main").read_text(), DRAFT_COMMIT)
+        pinned = selection(self.root, revision="a" * 40)
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.prepare(pinned)
+        self.assertEqual(
+            assembly.verify(pinned.link)["sources"]["draft"],
+            {"repo": DENSE.draft_repo, "revision": DRAFT_COMMIT},
+        )
 
     def test_offline_rebuild_uses_the_recorded_or_pinned_snapshot(self):
         fake = fake_hub(self, self.cache)

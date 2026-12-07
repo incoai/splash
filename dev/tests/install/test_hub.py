@@ -546,6 +546,21 @@ class PinTest(unittest.TestCase):
         hub.retire_other_pins([new])
         self.assertEqual([os.path.lexists(dangling), new.exists()], [False, True])
 
+    def test_another_spelling_pins_as_its_link_does_while_its_folder_changes(self):
+        """A folder of the link's path can list a file another process
+        removes before it is looked at, as the temporary folder a test's
+        models root is made in does: the owner by another spelling of the
+        link is still the link's own."""
+        self.installation.parent.mkdir(parents=True)
+        self.installation.symlink_to(self.cache)
+        other = self.installation.with_name(self.installation.name.upper())
+        if not os.path.lexists(other):
+            self.skipTest("the file system tells these spellings apart")
+        owner = hub.pin_owner(self.installation)
+        listing = os.listdir
+        with mock.patch("os.listdir", lambda folder: ["gone", *listing(folder)]):
+            self.assertEqual(hub.pin_owner(other), owner)
+
 
 class FailureKindTest(unittest.TestCase):
     def test_hub_failures_carry_their_kind(self):

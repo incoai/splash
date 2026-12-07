@@ -250,7 +250,8 @@ class FakeHub:
     whose branches name commits, and downloads that fill the test's Hub cache
     as huggingface_hub does, with snapshots of only the files requested, each
     a link to its blob (link_blob). It patches huggingface_hub for the test's
-    duration."""
+    duration, and keeps the records of whose each pin is beside the test's
+    Hub cache (pin_owners), not in the account's Application Support."""
 
     def __init__(self, test, cache):
         self.cache = cache
@@ -268,6 +269,7 @@ class FakeHub:
             ("huggingface_hub.hf_hub_download", self.hf_hub_download),
             ("huggingface_hub.HfFileSystem", lambda: self),
             ("huggingface_hub.try_to_load_from_cache", self.try_to_load_from_cache),
+            ("install.hub.PIN_OWNERS", pin_owners(cache)),
         ):
             patch = mock.patch(name, replacement)
             patch.start()
@@ -395,3 +397,9 @@ def blob_bytes(cache, repo_id=None):
 
 def pins(cache):
     return sorted(ref.name for ref in cache.glob("*/refs/splash/*/*"))
+
+
+def pin_owners(cache):
+    """Where a test whose Hub cache is cache keeps the records of whose each
+    pin is (hub.PIN_OWNERS)."""
+    return cache.parent / "pin-owners"

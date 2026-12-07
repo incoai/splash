@@ -107,7 +107,11 @@ Installation resolves each source's revision to a commit once, downloads by
 that commit and records it in `model.json`, so a repository update cannot mix
 files from different revisions. It pins those snapshots in the Hub cache
 (`refs/splash/<installation>/<commit>`), so pruning the cache cannot remove files
-an installed model links. Publishing a new assembly retires the installation's
+an installed model links, and once its selection link is published, records
+whose the pins are, that link and the UUID of its volume, in
+`~/Library/Application Support/Splash/pin-owners`, for every models root of the
+account; a link not there yet has no record as it pins, not even one the link
+left when it was removed. Publishing a new assembly retires the installation's
 other pins, in the repositories it links and in those its predecessor linked;
 a predecessor a server holds, whose files the server opens again to relaunch
 its engine, keeps its snapshots pinned in its own name
@@ -127,7 +131,17 @@ its record names in Hub snapshots that no remaining assembly links, the blobs
 those named once no snapshot names them, the references to a snapshot that
 went, and a repository folder left empty of all but the Hub's own. A snapshot
 pinned by an installation of another models root, which this root's records
-don't describe, keeps all its files. It reports
+don't describe, keeps all its files, unless that installation went: its
+recorded selection link is not there, on a volume that is (the nearest folder
+of its path that is there lies on the volume of the recorded UUID), as when a
+source checkout or a data directory is deleted. Its pins of the snapshot then
+go too, as they would keep it from `hf cache prune`. A pin of no record, as an
+earlier release wrote, an installation being published writes before its link
+or a held assembly has in its own name, one of a volume not mounted and one
+whose link cannot be looked at, as in a folder the user has not let the app
+read (Documents, Desktop, Downloads), keep their snapshots. To tell, a removal
+or an update looks at those links, and in the app macOS may first ask the user
+to let it read such a folder. It reports
 `{"event": "removed", "bytes": FREED}` on stdout; it fails as `prepare` does
 until a link is gone, and a failure to free files after that is a warning.
 `prepare --json-progress` reports what it did last as
@@ -203,8 +217,10 @@ all stands in, named in the log (`upstream._cached_holding`); a selection that
 names no variant, or another revision, never takes another snapshot. Splash downloads by
 commit, which records no branch, so when the Hub names the commit of a
 default branch, Splash records it as `refs/main`, as a download of the branch
-does, once the cache holds that commit, when the Hub names it or a download of
-it ends: a model another Splash, such as a source checkout, installed from the
+does, once the cache holds that commit's files: when a download of them ends,
+or when the Hub names the commit an installation records. A snapshot folder
+alone is no sign of them, as a download that failed leaves the files it read
+first. A model another Splash, such as a source checkout, installed from the
 default branch installs here too. Another installation's pins stand in
 only so, for a variant the recorded snapshot lacks, as a pin does not say
 which revision it was installed for. Only files
