@@ -163,8 +163,10 @@ where the model takes them, and is held back where the limits `/v1/models`
 gives leave them out. Each chat keeps its own draft, the new chat too, kept in
 that folder's `Drafts.plist` a second after the typing pauses and as the app
 quits, so that the drafts come back as the app opens again; New Chat
-takes along a draft the open chat's context cannot hold, as the composer says to
-start a new chat for it, unless the new chat holds a draft of its own. A
+takes along a draft the open chat's context cannot hold, or whose attachments
+the limits leave out only with the chat's earlier ones, which each message
+sends again, as the composer says to start a new chat for it, unless the new
+chat holds a draft of its own. A
 message is its chat's once the server takes it, which
 it does by starting its response: until then the chat's file and its place in
 the list stay as they were, and a new chat is no conversation yet, listed,

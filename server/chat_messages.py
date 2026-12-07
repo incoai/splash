@@ -30,7 +30,7 @@ def _part_text(part):
     return text
 
 
-def _text_content(content):
+def _text_content(content, apart=False):
     if content is None:
         return ""
     if isinstance(content, str):
@@ -41,8 +41,8 @@ def _text_content(content):
             kind = part.get("type") if isinstance(part, dict) else None
             if kind not in TEXT_PARTS:
                 raise APIError(400, "only text message content is supported")
-            parts.append(_part_text(part))
-        return "".join(parts)
+            parts.append({"type": "text", "text": _part_text(part)})
+        return media_content(parts, apart=apart)
     raise APIError(400, "message content must be text")
 
 
@@ -52,9 +52,13 @@ def image_part(url):
     return {"type": "image_url", "image_url": {"url": url}}
 
 
-def media_content(parts):
-    """Canonical parts, or their text when they carry no image or file."""
-    if any(part["type"] != "text" for part in parts):
+def media_content(parts, *, apart):
+    """Canonical parts, or their text when they carry no image or file and
+    are not several text parts kept `apart`, for a template that frames each
+    on its own (ChatTemplate.frames_text_parts). The dialects keep them
+    apart; normalize_messages keeps them so or joins them, as the template
+    takes them."""
+    if (apart and len(parts) > 1) or any(part["type"] != "text" for part in parts):
         return parts
     return "".join(part["text"] for part in parts)
 
@@ -65,9 +69,10 @@ def _require_vision(modality, vision):
         raise APIError(400, f"{modality} input is not supported: {VISION_UNAVAILABLE}")
 
 
-def _user_content(content, vision):
+def _user_content(content, vision, apart):
     """Text for plain user content; a canonical parts list when it carries
-    images or PDFs, so the chat template places each where the author put it.
+    images or PDFs, so the chat template places each where the author put it,
+    or is several text parts kept `apart` (media_content).
 
     The one place media is accepted or rejected: every API shape converts its
     image and PDF parts to image_url and file parts that reach this point
@@ -95,7 +100,7 @@ def _user_content(content, vision):
             raise APIError(400, f"{kind} content is not supported")
         else:
             raise APIError(400, "unsupported message content part")
-    return media_content(parts)
+    return media_content(parts, apart=apart)
 
 
 def _call_arguments(arguments):
@@ -115,25 +120,52 @@ def _call_arguments(arguments):
     return arguments if isinstance(arguments, dict) else json_codec.dumps(arguments)
 
 
-def normalize_messages(messages, *, vision):
+def _merged(contents, apart):
+    """The leading system messages' contents as one message's: their texts
+    a blank line apart. A message whose text parts stay `apart` keeps them,
+    the blank lines joining its first part to the text before it and its
+    last to the text after it. Each part is joined once: a join at each
+    message would copy the text so far again."""
+    pieces = [[]]
+    for content in contents:
+        texts = (
+            [content]
+            if isinstance(content, str)
+            else [part["text"] for part in content]
+        )
+        if any(texts):
+            if pieces[-1]:
+                pieces[-1].append("\n\n")
+            pieces[-1].append(texts[0])
+            pieces += ([text] for text in texts[1:])
+    return media_content(
+        [{"type": "text", "text": "".join(piece)} for piece in pieces], apart=apart
+    )
+
+
+def normalize_messages(messages, *, vision, frames_text_parts=False):
     """`messages` checked and in canonical form, each PDF a file part of its
     checked data, not yet rendered. The tools a system or developer message
     carries are a declaration of their own, {"role": "system", "tools":
-    [...]}, ahead of its text, which is left out where it is empty."""
+    [...]}, ahead of its text, which is left out where it is empty. A
+    message's text parts stay apart where `frames_text_parts`, for a
+    template that frames each on its own (ChatTemplates.frames_text_parts),
+    and are joined into its text otherwise; an assistant's reasoning is
+    always text."""
     if not isinstance(messages, list) or not messages:
         raise APIError(400, "messages must be a non-empty array")
     normalized = []
     has_user = False
     # Whether a message of another role has come, and until then the system
-    # message the others lead with and the texts it joins once one comes.
+    # message the others lead with and the contents it merges once one comes.
     begun = False
-    leading, texts = None, []
+    leading, contents = None, []
     for message in messages:
         if not isinstance(message, dict):
             raise APIError(400, "each message must be an object")
         role = message.get("role")
         if role in ("system", "developer"):
-            text = _text_content(message.get("content"))
+            text = _text_content(message.get("content"), frames_text_parts)
             tools = field_value(message, "tools", [])
             if not isinstance(tools, list):
                 raise APIError(400, "system message tools must be an array")
@@ -142,25 +174,24 @@ def normalize_messages(messages, *, vision):
             if leading is not None:
                 # Responses instructions and developer items, or an Anthropic
                 # system and a system message, lead as one system message.
-                texts.append(text)
+                contents.append(text)
             elif text or not tools:
                 normalized.append({"role": "system", "content": text})
                 if not begun:
-                    leading, texts = normalized[-1], [text]
+                    leading, contents = normalized[-1], [text]
             continue
         if role not in ("user", "assistant", "tool"):
             raise APIError(400, f"unsupported message role: {role}")
         if leading is not None:
-            # Joined once: a join per message copies the text so far again.
-            leading["content"] = "\n\n".join(text for text in texts if text)
+            leading["content"] = _merged(contents, frames_text_parts)
         begun, leading = True, None
         has_user |= role == "user"
         content = message.get("content")
         item = {
             "role": role,
-            "content": _user_content(content, vision)
+            "content": _user_content(content, vision, frames_text_parts)
             if role in ("user", "tool")
-            else _text_content(content),
+            else _text_content(content, frames_text_parts),
         }
         if role == "assistant":
             # Clients send an assistant's reasoning back as Splash's

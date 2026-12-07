@@ -641,16 +641,18 @@ first `\n</parameter>\n`, and an enumerated value that holds one returns 400.
 
 A strict tool's schema must pass that check, nest at most 64 levels of JSON
 objects and arrays, in which an object's `properties` map is a level of its
-own, and reference no remote document, or the request returns 400. Any other
-tool is declared as sent, and its parameters take the types its schema
-declares, valid or not; the arguments of one whose schema nests deeper or
-allows no object, whose references form a cycle, or whose framing exceeds the
-budget stay text, as those of a parameter it does not declare. In framing, a
-keyword that holds another kind of value than it takes, such as the `null` Go
-writes for a nil slice, constrains nothing, as one its dialect does not define,
-and so do a value that is not a schema where one belongs, a type name that
-stands for no JSON type, such as Draft 3's `any`, and a reference to nothing in
-the document.
+own, and reference no remote document, or the request returns 400, as it does
+for one whose local references chain deeper than the server can follow in
+framing its grammar, but under Inkling, whose grammar takes the schema as JSON,
+unframed. Any other tool is declared as sent, and its parameters take the types
+its schema declares, valid or not; the arguments of one whose schema nests
+deeper or allows no object, whose references form a cycle or chain deeper than
+the server can follow, or whose framing exceeds the budget stay text, as those
+of a parameter it does not declare. In framing, a keyword that holds another
+kind of value than it takes, such as the `null` Go writes for a nil slice,
+constrains nothing, as one its dialect does not define, and so do a value that
+is not a schema where one belongs, a type name that stands for no JSON type,
+such as Draft 3's `any`, and a reference to nothing in the document.
 
 A tool's name is written in its calls' tags and read back from them, so it
 holds 1 to 256 characters in Unicode NFC, which a tokenizer such as Qwen's
@@ -773,6 +775,14 @@ Code, which keeps up to 100 images in a conversation, takes an image out and
 sends the request again, at one refused request for each round that brings an
 image past the 64th. It answers from the new image, then keeps the first 64
 and a note in place of the later one.
+The images' pixels travel to the engine with the request, three bytes a pixel
+at the size the model takes them (Inkling 2's padding included), and a request
+holds at most 256 MiB: at the default `--max-image-pixels`, 21 images of the
+largest size (13 on Inkling 2, whose largest takes 19.7 MB), 22 of 2000x2000
+and 55 to 57 of 1568x980. A request of more returns 400 `images exceed the
+request size limit`; a Messages request's refusal names its oldest image
+block, as past 64 images, and Claude Code takes that image out and sends the
+request again.
 
 PDFs arrive inline too: Chat `file` parts with `file_data`, Responses
 `input_file` items and Messages `document` blocks with a base64

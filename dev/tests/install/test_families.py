@@ -50,6 +50,7 @@ UNUSABLE = {
         "--default-reasoning-effort",
         "--thinking-token-budget",
         "--thinking-end-text",
+        "--strict-thinking",
         "--loop-adapter",
     },
     # Its effort reaches its template, which tells the model, but the model
@@ -64,6 +65,7 @@ UNUSABLE = {
         "--recalibrate-ane",
         "--thinking-token-budget",
         "--thinking-end-text",
+        "--strict-thinking",
         "--loop-adapter",
     },
 }

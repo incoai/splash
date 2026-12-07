@@ -39,7 +39,11 @@ engine keeps a turn's reusable state before it, since the next turn may
 render it differently. It is found without assuming any chat format's
 markers. The probe records too what a template writes from a reply's
 reasoning through ``</think>``, which ends thinking where a budget runs out
-unless --thinking-end-text sets the end.
+unless --thinking-end-text sets the end, and whether a template frames each
+text part of a message on its own, as Inkling 2's writes each as a message:
+request preparation keeps a message's text parts apart for it, and joins
+them for a template that renders them as their text joined or reads text
+alone.
 
 Requests and the probe share the reasoning efforts, template options and
 alias retry defined here, so the probe renders exactly as requests do.
@@ -254,6 +258,9 @@ class ChatTemplate:
     # carries where it occurs (_declaring); None where the template cannot,
     # and those tools render with the top-level ones.
     declaring_source: str | None
+    # Whether it frames each text part of a message on its own
+    # (_frames_text_parts).
+    frames_text_parts: bool
 
     @property
     def later_tools(self):
@@ -349,6 +356,13 @@ class ChatTemplates:
         if tools and "tool_use" in self.templates:
             return self.templates["tool_use"]
         return self.templates["default"]
+
+    @property
+    def frames_text_parts(self):
+        """Whether a message's text parts reach the template apart: where
+        every template frames each on its own, as request preparation
+        decides before the request's tools choose among named ones."""
+        return all(template.frames_text_parts for template in self.templates.values())
 
     def status(self):
         """What /status reports of the templates: where a later system
@@ -485,6 +499,7 @@ def _prepare(render, encode, source, opens_own_message):
         _thinking_end(render, source),
         _reads_effort(source),
         _declaring(render, source),
+        _frames_text_parts(render, source),
     )
 
 
@@ -530,6 +545,45 @@ def _thinking_end(render, source):
     if end < 0:
         return None
     return rendered[start + len(reasoning) : end + len(THINK_END)]
+
+
+def _frames_text_parts(render, source):
+    """Whether the template frames each text part of a message on its own:
+    it renders a message's text as one part as it renders the text, and as
+    two parts otherwise than their text joined, as Inkling 2's writes each
+    part as a message of its own. Request preparation keeps a message's text
+    parts apart for such a template and joins them for any other
+    (normalize_messages), as Qwen's templates join them themselves and
+    Flint's reads text alone."""
+    options = template_options(
+        reasoning_effort=None,
+        preserve_thinking=None,
+        tools=_TOOLS,
+        add_generation_prompt=False,
+    )
+
+    def rendered(content):
+        messages = [_SYSTEM, _ASK, _CALL, _RESULT, _THOUGHT, _NEXT]
+        return _outcome(
+            render,
+            source,
+            [
+                {**message, "content": content(message["content"])}
+                if message["content"]
+                else message
+                for message in messages
+            ],
+            options,
+        )
+
+    text = rendered(lambda text: text)
+    parted = rendered(lambda text: [{"type": "text", "text": text}] * 2)
+    return (
+        isinstance(text, str)
+        and rendered(lambda text: [{"type": "text", "text": text}]) == text
+        and isinstance(parted, str)
+        and parted != rendered(lambda text: text * 2)
+    )
 
 
 # Probe conversations. Leading system messages are already merged, as request
