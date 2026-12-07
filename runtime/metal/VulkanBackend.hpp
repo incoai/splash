@@ -175,6 +175,7 @@ class VulkanImpl {
   VkPhysicalDeviceProperties properties{};
   DeviceCapabilities capabilities{};
   VkPhysicalDeviceMemoryProperties memoryProperties{};
+  uint32_t allocCount = 0;
   VkDevice device = VK_NULL_HANDLE;
   uint32_t queueFamily = 0;
   VkQueue queue = VK_NULL_HANDLE;

@@ -438,6 +438,14 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
          << " in " << millisecondsSince(started) << " ms, " << (allocatedBytes >> 20) << " MiB live";
     writeStderrLine(line.str());
   }
+  if (std::getenv("SPLASH_VULKAN_LOG_ALLOCS")) {
+    std::ostringstream line;
+    line << "splash-vulkan: alloc " << (bytes >> 20) << " MiB "
+         << (storage == BufferStorage::Shared ? "shared" : "device-local") << " heap"
+         << memoryProperties.memoryTypes[allocateInfo.memoryTypeIndex].heapIndex << ", "
+         << ++allocCount << " allocs, " << (allocatedBytes >> 20) << " MiB live";
+    writeStderrLine(line.str());
+  }
   return allocation;
 }
 
