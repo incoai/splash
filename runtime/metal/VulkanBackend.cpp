@@ -832,6 +832,37 @@ VkCommandBuffer VulkanImpl::encode(std::span<const ComputeDispatch> dispatches,
           writeStderrLine(row.str());
         }
       }
+    // SPLASH_VULKAN_WATCH_SAMPLE: after decode_sample_argmax_reduce, dump the
+    // tokens, lane_rows and per-row partials for a sentinel hunt.
+    if (std::getenv("SPLASH_VULKAN_WATCH_SAMPLE") &&
+        dispatch.pipelineName == "decode_sample_argmax_reduce") {
+      const uint32_t *toks = static_cast<const uint32_t *>(dispatch.buffers[2].buffer.contents());
+      const uint32_t *lr = static_cast<const uint32_t *>(dispatch.buffers[3].buffer.contents());
+      const float *pv = static_cast<const float *>(dispatch.buffers[0].buffer.contents());
+      const uint32_t *pi = static_cast<const uint32_t *>(dispatch.buffers[1].buffer.contents());
+      const uint32_t ntok =
+          toks ? std::min<uint64_t>(64, dispatch.buffers[2].buffer.sizeBytes() / 4) : 0;
+      const uint32_t nlr =
+          lr ? std::min<uint64_t>(16, dispatch.buffers[3].buffer.sizeBytes() / 4) : 0;
+      const uint32_t nrow = (pv && pi)
+          ? std::min<uint64_t>(16, dispatch.buffers[0].buffer.sizeBytes() / 64) : 0;
+      std::ostringstream row;
+      row << "splash-vulkan: sample-watch tokens";
+      for (uint32_t i = 0; i < ntok; ++i) row << " " << toks[i];
+      writeStderrLine(row.str());
+      std::ostringstream lrow;
+      lrow << "splash-vulkan: sample-watch lane_rows";
+      for (uint32_t i = 0; i < nlr; ++i) lrow << " " << lr[i];
+      writeStderrLine(lrow.str());
+      if (pv && pi)
+        for (uint32_t r = 0; r < nrow; ++r) {
+          std::ostringstream prow;
+          prow << "splash-vulkan: sample-watch partial row" << r;
+          for (uint32_t s2 = 0; s2 < 16; ++s2)
+            prow << " {" << pv[r * 16 + s2] << "," << pi[r * 16 + s2] << "}";
+          writeStderrLine(prow.str());
+        }
+    }
     vkDestroyFence(device, fence, nullptr);
     vkFreeCommandBuffers(device, commandPool, 1, &commandBuffer);
     vkCheck(vkAllocateCommandBuffers(device, &bufferInfo, &commandBuffer), "vkAllocateCommandBuffers failed");
