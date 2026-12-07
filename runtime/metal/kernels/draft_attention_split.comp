@@ -225,7 +225,12 @@ void main() {
     barrier();
     for (uint b = 0u; b < M; b += 8u) {
       const uint m = b + sgroup;
-      const bool visible = lane < ROWS && lane <= m % ROWS;
+      const bool visible = lane < ROWS &&
+#ifdef CAUSAL
+                           lane <= m % ROWS;
+#else
+                           true;
+#endif
       const float score =
           visible ? score_storage[m * N + lane] * 0.08838834765 : NEG_INF;
       const float tile_max = laneMax(score);
