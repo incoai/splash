@@ -541,6 +541,7 @@ $(ENGINE_BUILD)/blockindexer.spv: $(INDEXER_PARTS)
 # local_size_x: lavapipe applies the module's last LocalSize to every entry.
 SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_embed_af4g32 gguf_embed_af8g64 gguf_embed_f32_af8g64 \
+	gguf_embed_q4k gguf_embed_q6k gguf_embed_f32_q4k gguf_embed_f32_q6k \
 	rope_build_tables rope_build_draft_range_tables rope_build_tree_tables \
 	decode_sample_first_rows \
 	hyper_connection_init hyper_connection_low hyper_connection_mix \
@@ -672,6 +673,14 @@ gguf_embed_af8g64_SRC := gguf_embed
 gguf_embed_af8g64_DEFS := -DGGUF_BITS=8 -DGGUF_GROUP=64
 gguf_embed_f32_af8g64_SRC := gguf_embed
 gguf_embed_f32_af8g64_DEFS := -DGGUF_BITS=8 -DGGUF_GROUP=64 -DGGUF_F32=1
+gguf_embed_q4k_SRC := gguf_embed
+gguf_embed_q4k_DEFS := -DGGUF_FORMAT=1
+gguf_embed_q6k_SRC := gguf_embed
+gguf_embed_q6k_DEFS := -DGGUF_FORMAT=2
+gguf_embed_f32_q4k_SRC := gguf_embed
+gguf_embed_f32_q4k_DEFS := -DGGUF_FORMAT=1 -DGGUF_F32=1
+gguf_embed_f32_q6k_SRC := gguf_embed
+gguf_embed_f32_q6k_DEFS := -DGGUF_FORMAT=2 -DGGUF_F32=1
 SPLASH_PARTS := $(foreach e,$(SPLASH_ENTRIES),$(ENGINE_BUILD)/prod/$(e).entry.spv)
 # Every entry follows every kernel source: the whole module recompiles in
 # seconds, and no edited .comp is left out of build/splash.metallib (a stale
