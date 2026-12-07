@@ -308,7 +308,7 @@ LinearConfig config(LinearTile tile, uint32_t splits) {
 void updates(MetalBackend &backend, const Linear &linear) {
   constexpr uint32_t K = 1024, N = 192;
   const Fmt affine = Fmt(GGUF_FMT_AF4G64);
-  for (const Fmt f : {Q4K, affine}) {
+  for (const Fmt f : {Q4K, affine, IQ2XXS}) {
     Projection p = projection({tensor(backend, f, N, K)});
     const Update update = attach(backend, p, 32, {true});
     for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual}) {
@@ -318,6 +318,13 @@ void updates(MetalBackend &backend, const Linear &linear) {
           checkPlan(backend, linear, Linear::plan({{N, K}, rows, epilogue}, config(LinearTile::GgufStaged, splits),
                                                   FloatOutput::BFloat16),
                     p, update, "staged " + kind + " rows " + std::to_string(rows) + " splits " + std::to_string(splits));
+      if (linear.calibration().projection.matrixSplits)
+        for (const uint32_t rows : {8u, 24u, 64u, 72u, 128u})
+          for (const uint32_t splits : {1u, 4u})
+            checkPlan(backend, linear, Linear::plan({{N, K}, rows, epilogue}, config(LinearTile::GgufMatrix, splits),
+                                                    FloatOutput::BFloat16),
+                      p, update,
+                      "matrix " + kind + " rows " + std::to_string(rows) + " splits " + std::to_string(splits));
       if (quant_register_tensor(f, K))
         checkPlan(backend, linear,
                   Linear::plan({{N, K}, 24, epilogue}, config(LinearTile::GgufRegister, 1), FloatOutput::BFloat16), p,
@@ -332,9 +339,9 @@ void updates(MetalBackend &backend, const Linear &linear) {
                   "device plan " + kind + " rows " + std::to_string(rows));
     }
   }
-  section("update: one tensor, Q4_K and af4g64, plain and residual, on the staged tile at 8-64 rows and in two row "
-          "groups at 80 and 128, at 1 and 4 splits, the register tile, the prefill tile at 200 rows and the device's "
-          "plans");
+  section("update: one tensor, Q4_K, af4g64 and IQ2_XXS, plain and residual, on the staged and matrix tiles at 8-128 "
+          "rows in one and two row groups at 1 and 4 splits, the register tile, the prefill tile at 200 rows and the "
+          "device's plans");
 
   // Three tensors of one input, the middle one without a module, at rank 64: a fused projection, which takes no
   // epilogue.
@@ -375,30 +382,34 @@ void updates(MetalBackend &backend, const Linear &linear) {
 
 void zeroUpdate(MetalBackend &backend, const Linear &linear) {
   constexpr uint32_t K = 1024, N = 192;
-  Projection p = projection({tensor(backend, Q4K, N, K)});
-  static_cast<void>(attach(backend, p, 32, {true}, 0.0f));
-  for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual})
-    for (const uint32_t rows : {24u, 96u})
-      for (const uint32_t splits : {1u, 4u}) {
-        const LinearPlan plan =
-            Linear::plan({{N, K}, rows, epilogue}, config(LinearTile::GgufStaged, splits), FloatOutput::BFloat16);
-        const std::vector<float> x = activations(rows, K);
-        std::vector<float> residual;
-        if (epilogue == LinearEpilogue::Residual) residual = activations(rows, N, kResidualMagnitude);
-        if (run(backend, linear, plan, p, x, residual, "zero") !=
-            run(backend, linear, plan, withoutUpdate(p), x, residual, "zero"))
-          fail("an update of zeros changes the staged tile's rows at " + std::to_string(rows) + " rows and splits " +
-               std::to_string(splits));
-        if (linear.calibration().projection.matrixSplits) {
-          const LinearPlan mplan =
-              Linear::plan({{N, K}, rows, epilogue}, config(LinearTile::GgufMatrix, splits), FloatOutput::BFloat16);
-          if (run(backend, linear, mplan, p, x, residual, "zero matrix") !=
-              run(backend, linear, mplan, withoutUpdate(p), x, residual, "zero matrix"))
-            fail("an update of zeros changes the matrix tile's rows at " + std::to_string(rows) + " rows and splits " +
-                 std::to_string(splits));
+  for (const Fmt f : {Q4K, IQ2XXS}) {
+    Projection p = projection({tensor(backend, f, N, K)});
+    static_cast<void>(attach(backend, p, 32, {true}, 0.0f));
+    const std::string name = fmtName(f);
+    for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual})
+      for (const uint32_t rows : {24u, 72u, 96u})
+        for (const uint32_t splits : {1u, 4u}) {
+          const LinearPlan plan =
+              Linear::plan({{N, K}, rows, epilogue}, config(LinearTile::GgufStaged, splits), FloatOutput::BFloat16);
+          const std::vector<float> x = activations(rows, K);
+          std::vector<float> residual;
+          if (epilogue == LinearEpilogue::Residual) residual = activations(rows, N, kResidualMagnitude);
+          if (run(backend, linear, plan, p, x, residual, "zero " + name) !=
+              run(backend, linear, plan, withoutUpdate(p), x, residual, "zero " + name))
+            fail("an update of zeros changes the staged tile's " + name + " rows at " + std::to_string(rows) +
+                 " rows and splits " + std::to_string(splits));
+          if (linear.calibration().projection.matrixSplits) {
+            const LinearPlan mplan =
+                Linear::plan({{N, K}, rows, epilogue}, config(LinearTile::GgufMatrix, splits), FloatOutput::BFloat16);
+            if (run(backend, linear, mplan, p, x, residual, "zero matrix " + name) !=
+                run(backend, linear, mplan, withoutUpdate(p), x, residual, "zero matrix " + name))
+              fail("an update of zeros changes the matrix tile's " + name + " rows at " + std::to_string(rows) +
+                   " rows and splits " + std::to_string(splits));
+          }
         }
-      }
-  section("zero: an update whose B is zero changes no bit of the staged decode tile's rows, in one row group and two");
+  }
+  section("zero: an update whose B is zero changes no bit of the staged or matrix decode tile's Q4_K and IQ2_XXS rows, "
+          "in one row group and two");
 }
 
 double silu(double x) { return x / (1.0 + std::exp(-x)); }
