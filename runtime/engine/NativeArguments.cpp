@@ -205,6 +205,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "auto" && value != "all")
         throw UsageError("--verify-rows requires auto or all");
       result.verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
+    } else if (option == "--suffix-draft") {
+      if (value != "0" && !parsePositive(value, result.suffixDraftBytes))
+        throw UsageError("--suffix-draft requires a nonnegative integer byte count");
     } else if (option == "--max-concurrent-requests") {
       if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +

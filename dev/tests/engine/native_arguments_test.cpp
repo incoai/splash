@@ -160,6 +160,8 @@ void testServerCommandLines(const char *path) {
       // The defaults the server leaves out are the engine's: each meaning
       // names the value, so a change of the engine's default fails it.
       {"verify_rows_auto", [](NativeArguments &read) { read.verifyRows = model::VerifyRows::Auto; }},
+      {"suffix_draft", [](NativeArguments &read) { read.suffixDraftBytes = 268435456; }},
+      {"suffix_draft_off", [](NativeArguments &read) { read.suffixDraftBytes = 0; }},
       {"activations_auto", [](NativeArguments &read) { read.int8Activations = ops::Int8Activations::On; }},
       {"max_concurrent_requests", [](NativeArguments &read) { read.lanes = 8; }},
       {"max_concurrent_requests_default", [](NativeArguments &read) { read.lanes = 4; }},
@@ -321,6 +323,8 @@ void testRefusals() {
             "--max-concurrent-requests requires an integer in [1, 8]");
   for (const char *rows : {"budget", "every", "ALL", ""})
     refuses({"auto", "auto", "--verify-rows", rows}, "--verify-rows requires auto or all");
+  for (const char *size : {"-1", "256M", "off", ""})
+    refuses({"auto", "auto", "--suffix-draft", size}, "--suffix-draft requires a nonnegative integer byte count");
   // The server passes bytes, auto or off.
   for (const char *size : {"0", "2G", "OFF", ""})
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");

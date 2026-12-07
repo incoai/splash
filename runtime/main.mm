@@ -154,7 +154,7 @@ void printUsage(std::string_view executable) {
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off]"
       " [--expert-memory BYTES|auto|off] [--sparse-kv-memory BYTES|auto]"
-      " [--kv-spill always] [--verify-rows auto|all]"
+      " [--kv-spill always] [--verify-rows auto|all] [--suffix-draft BYTES]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
@@ -241,6 +241,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.sparseKvMemory = arguments.sparseKvMemory;
   config.resources.kvSpillAlways = arguments.kvSpillAlways;
   config.resources.verifyRows = arguments.verifyRows;
+  config.resources.suffixDraftBytes = arguments.suffixDraftBytes;
   config.resources.lanes = arguments.lanes;
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;

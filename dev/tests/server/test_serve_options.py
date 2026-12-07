@@ -166,6 +166,11 @@ OPTIONS = {
         {"auto": "auto", "all": "all"},
         ("", "budget", "every", "ALL"),
     ),
+    "--suffix-draft": values(
+        "--suffix-draft",
+        {"off": 0, "0": 0, "OFF": 0, "256M": 256 * 1024**2, "1G": 1024**3},
+        ("", "auto", "bad", "-1M"),
+    ),
     "--ple-memory": values(
         "--ple-memory",
         {
