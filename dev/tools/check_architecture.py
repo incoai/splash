@@ -439,8 +439,13 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # withinLimit). 35,378 adds 1 for /status's KV identity, which reads a format's
 # words from its facts (kv::formatFacts). 35,382 adds 4 for a KV format the
 # model's family does not take, which stops a start before anything is planned
-# of it (RuntimeResources::create, model::kvFormatRefusal).
-ENGINE_LINE_BUDGET = 35_382
+# of it (RuntimeResources::create, model::kvFormatRefusal). 35,591 adds 209 for
+# KV cache bookkeeping that places, counts and scans once where it did twice
+# (#1045): a block's disk slot read once a reindex (KvCache::SlotView), relinks
+# of only the orders a touch or a restore moves, the counts a release frees
+# without its lists (KvCache::freedCounts), a price of the present alone and
+# counted writes (Cache::price, Cache::writes).
+ENGINE_LINE_BUDGET = 35_591
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
