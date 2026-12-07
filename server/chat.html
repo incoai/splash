@@ -250,24 +250,34 @@
     success: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>',
     error: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>'
   };
+  // The code the last render highlighted and the code this one does, by language and source: a
+  // reply renders again for each piece of it that streams, and each block it has closed is
+  // highlighted once.
+  let highlightedBefore = new Map();
+  let highlighted = new Map();
   const markdown = window.markdownit({
     html: false,
     breaks: true,
     highlight(source, language) {
       if (language && window.hljs?.getLanguage(language)) {
-        return window.hljs.highlight(source, {language, ignoreIllegals: true}).value;
+        const key = language + '\n' + source;
+        const html = highlightedBefore.get(key) ?? window.hljs.highlight(source, {language, ignoreIllegals: true}).value;
+        highlighted.set(key, html);
+        return html;
       }
       return ''; // Markdown escapes code for unknown or omitted languages.
     }
   }).use(markdownLinks);
   for (const rule of ['fence', 'code_block']) {
     const renderCode = markdown.renderer.rules[rule];
-    markdown.renderer.rules[rule] = (tokens, index, ...args) => {
+    markdown.renderer.rules[rule] = (tokens, index, options, env, self) => {
       const language = markdown.utils.escapeHtml(markdown.utils.unescapeAll(tokens[index].info || '').trim().split(/\s+/)[0] || 'text');
       tokens[index].attrJoin('class', 'hljs');
+      // The fence that still streams shows its code as it is (renderMarkdown).
+      const code = renderCode(tokens, index, index === env.open ? {...options, highlight: null} : options, env, self);
       return '<div class="code-block"><div class="code-toolbar"><span class="code-language">' + language +
         '</span><button type="button" class="copy-code" title="Copy code" aria-label="Copy code" aria-live="polite">' + copyIcons.copy + '</button></div>' +
-        renderCode(tokens, index, ...args) + '</div>';
+        code + '</div>';
     };
   }
   // A wide table scrolls inside the message instead of widening it. There
@@ -516,12 +526,37 @@
   }
 
   function displayContent(content) {
-    // Remove surrounding blank lines without stripping the first line's indentation.
-    return content.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
+    // Remove surrounding blank lines without stripping the first line's indentation or the last
+    // line's trailing spaces. The trailing ones are walked back from the end: a pattern anchored
+    // there is tried at each line break, which takes time quadratic in a run of blank lines that
+    // more text follows, and a reply renders again for each piece of it that streams.
+    const text = content.replace(/^(?:[ \t]*\r?\n)+/, '');
+    let end = text.length;
+    while (true) {
+      let at = end;
+      while (text[at - 1] === ' ' || text[at - 1] === '\t') at--;
+      if (text[at - 1] !== '\n') break;
+      end = text[at - 2] === '\r' ? at - 2 : at - 1;
+    }
+    return text.slice(0, end);
   }
 
-  function renderMarkdown(element, content) {
-    element.innerHTML = markdown.render(displayContent(content));
+  // While a reply streams, its last fence shows its code as it is until the fence's closing line
+  // comes: highlighting the block for each piece would take time growing with it on every piece,
+  // and several languages' highlighting (bash, C, Java, JavaScript, ini) is quadratic in one long
+  // word. A fence is still open when its lines are its opening line and its code alone and no
+  // block follows it. The reply renders whole once it has ended (complete).
+  function renderMarkdown(element, content, streaming = false) {
+    [highlightedBefore, highlighted] = [highlighted, new Map()];
+    const env = {};
+    const tokens = markdown.parse(displayContent(content), env);
+    const last = tokens.findLastIndex(token => token.map);
+    const fence = tokens[last];
+    if (streaming && fence?.type === 'fence') {
+      const code = fence.content === '' ? 0 : fence.content.replace(/\n$/, '').split('\n').length;
+      if (fence.map[1] - fence.map[0] === code + 1) env.open = last;
+    }
+    element.innerHTML = markdown.renderer.render(tokens, markdown.options, env);
   }
 
   async function copyText(button, text, label) {
@@ -896,7 +931,7 @@
     }
     if (delta.content) {
       assistant.content += delta.content;
-      renderMarkdown(box.querySelector('.content'), assistant.content);
+      renderMarkdown(box.querySelector('.content'), assistant.content, true);
       box.querySelector('.copy-markdown').hidden = false;
       box.querySelector('.message-footer').hidden = false;
     }
@@ -951,6 +986,8 @@
       }
       if (buffer) doneEvent ||= consume(buffer, assistant, box);
       if (!doneEvent) throw new Error('Connection closed early');
+      // Whole, the reply highlights a fence it left open.
+      renderMarkdown(box.querySelector('.content'), assistant.content);
       box.querySelector('.waiting').hidden = true;
       messages.push(assistant);
       persist(text || pendingAttachments[0]?.name || 'Image');

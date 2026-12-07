@@ -80,8 +80,16 @@ class SuggestedModelsTests(unittest.TestCase):
                 upstream.check_model("mlx-affine", "none", config)
         supported = str(refused.exception).partition("; supported: ")[2]
         self.assertTrue(supported, refused.exception)
-        names = set(re.findall(r"[^,() ][^,()]*[^,() ]", supported))
-        self.assertEqual([row[0] for row in readme_table() if row[0] not in names], [])
+        # Each name the refusal or a README row gives, such as a family and
+        # its fine-tune in "Qwen3.5-122B-A10B (including Ornith-1.5-122B)".
+        name = re.compile(r"[^,() ][^,()]*[^,() ]")
+        names = set(name.findall(supported))
+        listed = [
+            each
+            for row in readme_table()
+            for each in name.findall(row[0].replace("including ", ""))
+        ]
+        self.assertEqual([each for each in listed if each not in names], [])
 
 
 if __name__ == "__main__":

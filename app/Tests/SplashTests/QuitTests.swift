@@ -55,4 +55,26 @@ struct QuitTests {
         try await waitFor(state.quitCost.requests == 1, "the request the status says runs")
         #expect(state.quitCost.message == "\(state.displayName(of: model)) is answering a request.")
     }
+
+    /// A quit while the launch reads the records of earlier installations stops them and installs
+    /// none of the Hugging Face cache's models after: the quit, which waits for the app's programs,
+    /// waited for that installation to end on its own.
+    @Test func aQuitDuringTheRecordsInstallsNothingAfter() async throws {
+        let fake = try FakeRuntime("splash-quit-records", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        // A cached.py that marks which of its steps runs, and runs until it is stopped.
+        try """
+        import sys, time
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        (root / ("records" if "--records" in sys.argv else "installations")).touch()
+        time.sleep(60)
+        """.write(to: fake.root.appending(path: "install/cached.py"), atomically: true, encoding: .utf8)
+        let state = fake.state()
+        await state.launch()
+        try await waitFor(FileManager.default.fileExists(atPath: fake.root.appending(path: "records").path), "the records")
+        state.quit()
+        try await waitFor(!state.busy, "the quit")
+        #expect(!FileManager.default.fileExists(atPath: fake.root.appending(path: "installations").path))
+    }
 }

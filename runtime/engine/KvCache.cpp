@@ -428,6 +428,14 @@ void KvCache::countRamState(uint64_t blockId, bool added, const TailUnits &units
   }
 }
 
+void KvCache::holdTail(uint64_t blockId, bool added, const TailUnits &units) noexcept {
+  const auto found = blocks_.find(blockId);
+  if (found == blocks_.end())
+    std::terminate();
+  added ? ++found->second.tailHolds : --found->second.tailHolds;
+  countRamState(blockId, added, units);
+}
+
 void KvCache::reunit(Block &entry, const TailUnits &units) noexcept {
   if (!unitPages_)
     return;
@@ -1558,16 +1566,16 @@ void KvCache::checkInvariants(const std::function<bool(uint64_t blockId)> &state
         "the counts of copies and spilled blocks, and what copies and held copies take of the quota");
   check(!persistent_ || static_cast<bool>(stateOnDisk),
         "a persistent cache's check names the states on disk");
-  // With a window each block counts the tails of the states with a RAM copy
-  // and of those with a disk copy that hold it.
+  // With a window each block counts the tails of the states with a RAM copy,
+  // and the publications' holds, and of those with a disk copy that hold it.
   std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> pins;
   for (const auto &[id, entry] : blocks_) {
-    if (!entry.statesHere || !windowPages_)
+    if ((!entry.statesHere && !entry.tailHolds) || !windowPages_)
       continue;
     const bool onDisk = stateOnDisk && stateOnDisk(id);
     uint64_t above = id;
     for (uint32_t index = 0; above && index < windowPages_; ++index, above = blocks_.at(above).parent) {
-      pins[above].first += entry.stateInRam ? 1 : 0;
+      pins[above].first += (entry.stateInRam ? 1 : 0) + entry.tailHolds;
       pins[above].second += onDisk ? 1 : 0;
     }
   }

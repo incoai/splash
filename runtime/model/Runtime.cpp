@@ -1572,8 +1572,21 @@ struct Runtime::Impl {
     }
     return {entry.sampling.topK, entry.sampling.temperature,
             entry.sampling.topP, entry.constraint == ConstraintMode::TokenMask,
-            (entry.flags & RequestIgnoreEndOfSequence) != 0,
+            (entry.flags & RequestIgnoreEndOfSequence) != 0 || thinksStrictly(entry),
             samplingPenalties(entry), entry.sampling.minP, cutoff};
+  }
+
+  // A strictly thinking request selects no stop token while its thinking is
+  // open (RequestStrictThinking), and its acceptance retains no row past a
+  // token that ends it (thinkingEnds).
+  static bool thinksStrictly(const Request &entry) noexcept {
+    return (entry.flags & RequestStrictThinking) != 0 && entry.thinking.has_value();
+  }
+  static ops::ThinkingEnds thinkingEnds(const Request &entry) noexcept {
+    if (!thinksStrictly(entry))
+      return {};
+    const ThinkingBudget &budget = entry.thinking->budget;
+    return {budget.end.back(), budget.alsoEnds};
   }
 
   ops::SamplingBuffers samplingBuffers(uint32_t lanes) const {
@@ -3063,6 +3076,9 @@ struct Runtime::Impl {
       throw std::invalid_argument("invalid DFlash acceptance batch");
     }
     const uint32_t width = static_cast<uint32_t>(lanes.size());
+    std::array<ops::ThinkingEnds, kLaneCount> ends{};
+    for (uint32_t lane = 0; lane < width; ++lane)
+      ends[lane] = thinkingEnds(*lanes[lane]);
     sampling.addAcceptance(
         graph,
         {decodeArena->batchSlice(DecodeTensor::InputTokens, width),
@@ -3072,7 +3088,7 @@ struct Runtime::Impl {
          decodeArena->batchSlice(DecodeTensor::AcceptedCount, width),
          decodeArena->batchSlice(DecodeTensor::RetainedRows, width),
          decodeArena->batchSlice(DecodeTensor::LaneLayout, width)},
-        step, maximumRetained, geometry.target.stopTokens);
+        step, maximumRetained, geometry.target.stopTokens, std::span(ends).first(width));
   }
 
   // Each lane's accepted path's K/V at the slots of their depths, through the
