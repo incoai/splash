@@ -637,6 +637,9 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_decode_q4k_m8_g gguf_decode_q4k_m16_g \
 	gguf_decode_q4k_m32_g gguf_decode_q6k_m8_g \
 	gguf_decode_q6k_m16_g gguf_decode_q6k_m32_g \
+	gguf_decode_q4k_m8_gate_up gguf_decode_q4k_m16_gate_up \
+	gguf_decode_q4k_m32_gate_up gguf_decode_q6k_m8_gate_up \
+	gguf_decode_q6k_m16_gate_up gguf_decode_q6k_m32_gate_up \
 	gguf_prefill_q4k_a gguf_prefill_q6k_a \
 	gguf_prefill_q4k_r gguf_prefill_q6k_r \
 	gguf_prefill_q4k_g gguf_prefill_q6k_g \
@@ -790,6 +793,18 @@ gguf_decode_q6k_m16_g_SRC := gguf_decode_staged
 gguf_decode_q6k_m16_g_DEFS := -DR=16 -DKFMT=4 -DEP_G
 gguf_decode_q6k_m32_g_SRC := gguf_decode_staged
 gguf_decode_q6k_m32_g_DEFS := -DR=32 -DKFMT=4 -DEP_G
+gguf_decode_q4k_m8_gate_up_SRC := gguf_decode_gate_up
+gguf_decode_q4k_m8_gate_up_DEFS := -DR=8 -DKFMT=0
+gguf_decode_q4k_m16_gate_up_SRC := gguf_decode_gate_up
+gguf_decode_q4k_m16_gate_up_DEFS := -DR=16 -DKFMT=0
+gguf_decode_q4k_m32_gate_up_SRC := gguf_decode_gate_up
+gguf_decode_q4k_m32_gate_up_DEFS := -DR=32 -DKFMT=0
+gguf_decode_q6k_m8_gate_up_SRC := gguf_decode_gate_up
+gguf_decode_q6k_m8_gate_up_DEFS := -DR=8 -DKFMT=4
+gguf_decode_q6k_m16_gate_up_SRC := gguf_decode_gate_up
+gguf_decode_q6k_m16_gate_up_DEFS := -DR=16 -DKFMT=4
+gguf_decode_q6k_m32_gate_up_SRC := gguf_decode_gate_up
+gguf_decode_q6k_m32_gate_up_DEFS := -DR=32 -DKFMT=4
 gguf_prefill_q4k_a_SRC := gguf_prefill
 gguf_prefill_q4k_a_DEFS := -DKFMT=0
 gguf_prefill_q6k_a_SRC := gguf_prefill
