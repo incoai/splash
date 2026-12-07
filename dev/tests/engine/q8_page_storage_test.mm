@@ -61,7 +61,7 @@ constexpr kv::Layout windowedBf16Layout{49, 4, 128, kv::Format::BFloat16, 0, fal
 void requireSpansTileExtent(const kv::PageStorage &storage, uint32_t firstPage) {
     const kv::Layout layout = storage.layout();
     const kv::PageForm form = storage.form(firstPage);
-    const bool scaled = layout.format == kv::Format::Int8;
+    const bool scaled = layout.scaleBytesPerLayerPage() != 0;
     const uint32_t tensors = scaled ? 4 : 2;
     const uint32_t kvSpans = layout.regions(form) * tensors;
     std::byte *const extent = storage.spans(firstPage).front().data();
@@ -353,7 +353,7 @@ void windowedLayersTakeTheirBlocksPages(metal::MetalBackend &backend, MemoryGove
             require(storage.layers()[layer].offset == splash_kv_layer(extent, data, scale, layout.slot(layer)).offset,
                     "a windowed layout's layer is not where its slot places it");
         requireSpansTileExtent(storage, 0);
-        require(storage.spans(3).size() == 14 * (layout.format == kv::Format::Int8 ? 4u : 2u),
+        require(storage.spans(3).size() == 14 * (layout.scaleBytesPerLayerPage() ? 4u : 2u),
                 "a page's spans are not its slots'");
         const std::array<uint32_t, 4> block{3, 9, 4, 20};
         const std::vector<std::span<std::byte>> spans = storage.blockSpans(block);

@@ -787,9 +787,9 @@ int main(int argc, const char *argv[]) {
       else if (option == "--extent-pages")
         extentPages = parseCount(value, 1, SPLASH_KV_PAGE_INDEX_MASK, option);
       else if (option == "--kv-format") {
-        if (value != "int8" && value != "bf16")
-          throw std::invalid_argument("--kv-format takes int8 or bf16");
-        format = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+        const std::optional<kv::Format> parsed = kv::parseFormat(value);
+        if (!parsed) throw std::invalid_argument("--kv-format takes " + kv::formatChoices());
+        format = *parsed;
       }
       else if (option == "--compare-metallib") comparisonLibrary = value;
       else if (option == "--qsa") {

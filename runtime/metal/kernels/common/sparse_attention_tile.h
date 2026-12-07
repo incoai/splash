@@ -36,8 +36,7 @@ template <typename CacheElement> struct SplashSparseStep {
   // A step's staged keys or values take 8 KiB in either format, which leaves
   // the 96-row tile's scores and probabilities room in 32 KiB: 32 INT8 tokens
   // or 16 BF16 ones.
-  static constexpr constant uint Blocks =
-      is_same<CacheElement, int8_t>::value ? 8 : 4;
+  static constexpr constant uint Blocks = sizeof(typename SplashKvFormat<CacheElement>::Staged) == 1 ? 8 : 4;
   static constexpr constant uint Tokens = Blocks * SplashSparseBlockTokens;
 };
 
@@ -85,7 +84,7 @@ template <typename CacheElement, uint M, uint HeadDim> struct SplashSparseScratc
   static constexpr constant uint Tokens = SplashSparseStep<CacheElement>::Tokens;
   uint entries[Blocks];
   SplashKvPage pages[Blocks];
-  alignas(16) CacheElement stage[Tokens * HeadDim];
+  alignas(16) typename SplashKvFormat<CacheElement>::Staged stage[Tokens * HeadDim];
   alignas(16) float key_scales[Tokens];
   alignas(16) float value_scales[Tokens];
   alignas(16) float scores[M * Tokens];
@@ -111,10 +110,11 @@ inline uint splash_sparse_place(threadgroup const uint *entries, threadgroup con
 // past the list's end are zero, so that their products are too.
 template <uint KVHeads, uint HeadDim, typename CacheElement, uint Tokens, bool Located>
 inline void splash_sparse_gather(
-    threadgroup CacheElement *stage, threadgroup const uint *entries,
+    threadgroup typename SplashKvFormat<CacheElement>::Staged *stage, threadgroup const uint *entries,
     threadgroup const SplashKvPage *pages, threadgroup const uint *places,
     const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing, bool values,
     uint thread_index) {
+  static_assert(splash_kv_element_per_dimension<CacheElement>(), "a format of one element a dimension");
   constexpr uint D = HeadDim;
   constexpr uint RowChunks = D * sizeof(CacheElement) / 16;
   for (uint chunk = thread_index; chunk < Tokens * RowChunks; chunk += 256) {
@@ -253,7 +253,8 @@ inline void splash_sparse_attention_tile(
   constexpr ushort N = SplashSparseStep<CacheElement>::Tokens;
   constexpr uint Blocks = SplashSparseStep<CacheElement>::Blocks;
   constexpr ushort D = HeadDim;
-  constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
+  constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
+  using Staged = typename SplashKvFormat<CacheElement>::Staged;
   constexpr uint AllRows = (1u << RowsPerTile) - 1u;
   static_assert(RowsPerTile <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "an entry has a bit per row");
   const uint per_split = splash_sparse_split_entries(count, splits);
@@ -271,7 +272,7 @@ inline void splash_sparse_attention_tile(
   auto st = tensor(scratch.scores, dextents<int, 2>{N, M}, array<int, 2>{1, N});
   auto pt = tensor(scratch.probabilities, dextents<int, 2>{N, M}, array<int, 2>{1, N});
   // The stage holds the step's keys, then its values, both [token][dimension].
-  tensor<threadgroup CacheElement, dextents<int, 2>, tensor_inline> kv_stage(
+  tensor<threadgroup Staged, dextents<int, 2>, tensor_inline> kv_stage(
       scratch.stage, dextents<int, 2>{D, N}, array<int, 2>{1, D});
   auto q0 = qt.slice<D, M>(0, 0);
   auto p0 = pt.template slice<N, M>(0, 0);

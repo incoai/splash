@@ -296,9 +296,9 @@ int main(int argc, char **argv) {
           (option == "--captures" ? captures : draft) = true;
         }
         else if (option == "--kv-format") {
-          if (value != "int8" && value != "bf16")
-            throw std::invalid_argument("--kv-format takes int8 or bf16");
-          format = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+          const std::optional<kv::Format> parsed = kv::parseFormat(value);
+          if (!parsed) throw std::invalid_argument("--kv-format takes " + kv::formatChoices());
+          format = *parsed;
         } else if (option == "--state-format") {
           if (value != "fp32" && value != "bf16")
             throw std::invalid_argument("--state-format takes fp32 or bf16");
@@ -362,7 +362,7 @@ int main(int argc, char **argv) {
         for (uint32_t page = 0; page < lanePages; ++page)
           windowTables[table].push_back(page + (table + 1) * lanePages);
       std::printf("device %s, %s KV, %s state, %zu ids\n", backend.capabilities().deviceName.c_str(),
-                  format == kv::Format::Int8 ? "int8" : "bf16", std::string(ops::formatName(stateFormat)).c_str(),
+                  std::string(kv::formatName(format)).c_str(), std::string(ops::formatName(stateFormat)).c_str(),
                   tokens.size());
       // The rows its draft reads in place of its target's, as bf16.
       const uint32_t rowWidth = model.draft.layout.targetHiddenSize();

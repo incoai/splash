@@ -114,7 +114,8 @@ metal::DispatchSize RelativeAttentionPlan::directGroups(const Dispatch &dispatch
 }
 
 bool RelativeAttention::stores(kv::Layout layout) noexcept {
-  return layout.valid() && layout.kvHeads == kKvHeads && layout.headDimension == kHeadDimension &&
+  return layout.valid() && (kv::formatBit(layout.format) & kv::kElementFormats) && layout.kvHeads == kKvHeads &&
+         layout.headDimension == kHeadDimension &&
          layout.reads == kv::Reads::EveryPage && !layout.valuesTokenMajor && !layout.indexDimension;
 }
 

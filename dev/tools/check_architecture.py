@@ -436,8 +436,9 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # functions some Neural Engines refuse, past the 16,384 channels an M3 Max's
 # compiles (#1062): its start takes the units within them before the refusal
 # counts, where an M6's keeps the 33 units it compiles (engine::finishAneFfn,
-# withinLimit).
-ENGINE_LINE_BUDGET = 35_377
+# withinLimit). 35,378 adds 1 for /status's KV identity, which reads a format's
+# words from its facts (kv::formatFacts).
+ENGINE_LINE_BUDGET = 35_378
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

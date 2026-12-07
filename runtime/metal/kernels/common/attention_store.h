@@ -67,9 +67,10 @@ __attribute__((always_inline)) inline void splash_store_kv_slot(
   const SplashKvPageTensors<CacheElement> slab =
       SplashKvAddressing<KVHeads, HeadDim, CacheElement>(kv, head).page(page);
   const uint page_token = (sequence.committed_tokens + row) % SplashKvPageTokens;
+  static_assert(splash_kv_element_per_dimension<CacheElement>(), "a format of one element a dimension");
   const ulong key_index = splash_kv_key_index<KVHeads, HeadDim>(0, 0, page_token, dimension);
   const ulong value_index = splash_kv_value_index<KVHeads, HeadDim, ValuesTokenMajor>(0, 0, page_token, dimension);
-  if constexpr (is_same<CacheElement, bfloat>::value) {
+  if constexpr (!SplashKvFormat<CacheElement>::TokenScales) {
     slab.keys[key_index] = key;
     slab.values[value_index] = value;
   } else {

@@ -761,9 +761,9 @@ int main(int argc, char **argv) {
         }
         else if (option == "--kv-format") {
           const std::string_view value(argv[index + 1]);
-          if (value != "int8" && value != "bf16")
-            throw std::invalid_argument("--kv-format takes int8 or bf16");
-          format = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+          const std::optional<kv::Format> parsed = kv::parseFormat(value);
+          if (!parsed) throw std::invalid_argument("--kv-format takes " + kv::formatChoices());
+          format = *parsed;
           textOptions = true;
         } else if (option == "--state-format") {
           const std::string_view value(argv[index + 1]);

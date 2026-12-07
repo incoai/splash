@@ -379,7 +379,8 @@ inline void splash_paged_attention_tile(
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
     SplashAttentionTree tree, uint thread_index) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
-  constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
+  static_assert(splash_kv_element_per_dimension<CacheElement>(), "the page loop reads one element a dimension");
+  constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   constexpr ushort N = SplashKvPageTokens;
   constexpr ushort D = HeadDim;
   const bool in_tree = tree.rows != nullptr;

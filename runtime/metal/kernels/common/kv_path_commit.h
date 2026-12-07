@@ -22,6 +22,7 @@
 template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor>
 inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint path, uint committed,
                                      SplashKvLayer kv, uint head, uint dimension) {
+  static_assert(splash_kv_element_per_dimension<CacheElement>(), "a format of one element a dimension");
   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, head);
   for (uint depth = 0, rows = path; rows; ++depth, rows &= rows - 1) {
     const uint row = ctz(rows);
@@ -35,7 +36,7 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
         source.keys[splash_kv_key_index<KVHeads, HeadDim>(0, 0, source_place, dimension)];
     target.values[splash_kv_value_index<KVHeads, HeadDim, ValuesTokenMajor>(0, 0, target_place, dimension)] =
         source.values[splash_kv_value_index<KVHeads, HeadDim, ValuesTokenMajor>(0, 0, source_place, dimension)];
-    if constexpr (is_same<CacheElement, int8_t>::value) {
+    if constexpr (SplashKvFormat<CacheElement>::TokenScales) {
       if (dimension == 0) {
         target.key_scales[splash_q8_scale_index<KVHeads>(0, 0, target_place)] =
             source.key_scales[splash_q8_scale_index<KVHeads>(0, 0, source_place)];

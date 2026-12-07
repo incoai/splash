@@ -95,6 +95,9 @@ ops::AttentionPlan planOf(kv::ChunkedPrefillParams sequence, uint32_t queryHeads
   return planOf(std::span(&sequence, 1), queryHeads, layout, int8, ops::kAttentionSequenceSplits, calibration);
 }
 
+// A layout's format as its kernels' names hold it.
+std::string kernelPrefix(kv::Layout layout) { return std::string(kv::formatFacts(layout.format)->kernelPrefix); }
+
 // A layout's split or reduce pipeline.
 std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
   const bool sparse = selectsBlocks(layout);
@@ -103,7 +106,7 @@ std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
   const std::string suffix = layout.kvHeads == 4 ? "" : "_kv" + std::to_string(layout.kvHeads) + "_g" +
                                                             std::to_string(queryHeads / layout.kvHeads) +
                                                             (sparse ? "_vt" : "");
-  const std::string format = layout.format == kv::Format::Int8 ? "q8_" : "bf16_";
+  const std::string format = kernelPrefix(layout) + "_";
   return "attention_" + (split ? format + (sparse ? "sparse" : "split") : std::string(sparse ? "sparse_reduce" : "reduce")) +
          suffix;
 }
@@ -111,7 +114,7 @@ std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
 // The split that reads a sparse layout's listed blocks where their locations
 // name (ops::AttentionBlocks::locations).
 std::string locatedSplitName(uint32_t queryHeads, kv::Layout layout) {
-  return std::string("attention_") + (layout.format == kv::Format::Int8 ? "q8" : "bf16") + "_sparse_located_kv" +
+  return "attention_" + kernelPrefix(layout) + "_sparse_located_kv" +
          std::to_string(layout.kvHeads) + "_g" + std::to_string(queryHeads / layout.kvHeads) + "_vt";
 }
 
@@ -368,23 +371,24 @@ struct Case final {
   uint32_t page(uint32_t lane, uint32_t token) const { return pages[lane][token / 32]; }
 
   float key(uint32_t lane, uint32_t head, uint32_t token, uint32_t dimension) const {
-    const uint32_t id = page(lane, token);
-    const uint64_t index = splash_kv_key_element(head, token % 32, dimension);
-    const uint64_t scale = splash_kv_scale_element(head, token % 32);
-    if (layout.format == kv::Format::BFloat16)
-      return bf16ToFloat(pool.slab<uint16_t>(kLayer, SPLASH_KV_KEYS, id)[index]);
-    return pool.slab<int8_t>(kLayer, SPLASH_KV_KEYS, id)[index] *
-           pool.slab<float>(kLayer, SPLASH_KV_KEY_SCALES, id)[scale];
+    return stored(SPLASH_KV_KEYS, lane, head, token, dimension);
+  }
+  float value(uint32_t lane, uint32_t head, uint32_t token, uint32_t dimension) const {
+    return stored(SPLASH_KV_VALUES, lane, head, token, dimension);
   }
 
-  float value(uint32_t lane, uint32_t head, uint32_t token, uint32_t dimension) const {
-    const uint32_t id = page(lane, token);
-    const uint64_t index = pool.valueElement(head, token % 32, dimension);
-    const uint64_t scale = splash_kv_scale_element(head, token % 32);
-    if (layout.format == kv::Format::BFloat16)
-      return bf16ToFloat(pool.slab<uint16_t>(kLayer, SPLASH_KV_VALUES, id)[index]);
-    return pool.slab<int8_t>(kLayer, SPLASH_KV_VALUES, id)[index] *
-           pool.slab<float>(kLayer, SPLASH_KV_VALUE_SCALES, id)[scale];
+  // A key or value as its page holds it (SPLASH_KV_KEYS or SPLASH_KV_VALUES).
+  float stored(uint32_t tensor, uint32_t lane, uint32_t head, uint32_t token, uint32_t dimension) const {
+    const uint32_t id = page(lane, token), place = token % 32;
+    const uint64_t index =
+        tensor == SPLASH_KV_KEYS ? splash_kv_key_element(head, place, dimension) : pool.valueElement(head, place, dimension);
+    switch (layout.format) {
+    case kv::Format::BFloat16: return bf16ToFloat(pool.slab<uint16_t>(kLayer, tensor, id)[index]);
+    case kv::Format::Int8:
+      return pool.slab<int8_t>(kLayer, tensor, id)[index] *
+             pool.slab<float>(kLayer, tensor + 1, id)[splash_kv_scale_element(head, place)];
+    }
+    throw std::logic_error("a page of no format");
   }
 };
 
@@ -1103,29 +1107,15 @@ void checkMixed(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout)
 void checkPackedLanes(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout) {
   constexpr uint8_t kSlotFill = 0x5a;
   const bool masks = selectsBlocks(layout);
-  const uint64_t element = layout.format == kv::Format::Int8 ? 1 : 2;
   // Each byte of a lane's slots past its rows within its bound.
   const auto spareSlotBytes = [&](Case &data, uint32_t lane, const std::function<void(uint8_t &)> &visit) {
     const uint32_t first = data.stores[lane].committed_tokens + data.rows[lane],
                    end = data.stores[lane].committed_tokens + data.stores[lane].chunk_tokens;
-    for (uint32_t token = first; token < end; ++token) {
-      const uint32_t id = data.page(lane, token), place = token % kv::kPageTokens;
-      for (uint32_t head = 0; head < layout.kvHeads; ++head) {
-        for (uint32_t dimension = 0; dimension < 256; ++dimension)
-          for (uint64_t byte = 0; byte < element; ++byte) {
-            visit(data.pool.slab<uint8_t>(kLayer, SPLASH_KV_KEYS, id)[splash_kv_key_element(head, place, dimension) *
-                                                                          element +
-                                                                      byte]);
-            visit(data.pool.slab<uint8_t>(kLayer, SPLASH_KV_VALUES,
-                                          id)[data.pool.valueElement(head, place, dimension) * element + byte]);
-          }
-        if (layout.format == kv::Format::Int8)
-          for (const uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
-            for (uint64_t byte = 0; byte < sizeof(float); ++byte)
-              visit(data.pool.slab<uint8_t>(kLayer, tensor, id)[splash_kv_scale_element(head, place) * sizeof(float) +
-                                                                byte]);
-      }
-    }
+    for (uint32_t token = first; token < end; ++token)
+      for (uint32_t head = 0; head < layout.kvHeads; ++head)
+        for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor)
+          for (std::byte *byte : data.pool.tokenBytes(kLayer, tensor, data.page(lane, token), head, token % kv::kPageTokens))
+            visit(reinterpret_cast<uint8_t &>(*byte));
   };
   for (const std::vector<Lane> &command :
        {std::vector<Lane>{{1, 300, 0, 8}, {8, 4093, 1, 8}, {5, 0, 2, 8}, {3, 1023, 3, 8}, {8, 0, 15, 8},
@@ -1591,8 +1581,8 @@ void bufferExtents(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layout
 void stageEncoding(metal::MetalBackend &backend) {
   constexpr uint32_t firstPage = 5, pages = 7;
   constexpr SplashKvLayer pool{256, 1u << 20}, staged{256, 0};
-  for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
-    const kv::Layout layout{.attentionLayers = 12, .kvHeads = 2, .headDimension = 256, .format = format,
+  for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+    const kv::Layout layout{.attentionLayers = 12, .kvHeads = 2, .headDimension = 256, .format = facts.format,
                             .valuesTokenMajor = true};
     const metal::MetalBuffer poolTable = test::sharedBuffer(backend, (firstPage + pages) * sizeof(SplashKvPage)),
                              stagedTable = test::sharedBuffer(backend, (firstPage + pages) * sizeof(SplashKvPage));
@@ -2113,14 +2103,11 @@ void checkPathCommit(metal::MetalBackend &backend, kv::Layout layout) {
   std::vector<std::vector<std::byte>> expected;
   for (uint32_t extent = 0; extent < pool.extentCount(); ++extent)
     expected.emplace_back(pool.bytes(extent).begin(), pool.bytes(extent).end());
-  // The host's moves, from the bytes before them, into `expected`.
-  const uint64_t element = layout.format == kv::Format::Int8 ? 1 : 2;
-  const auto at = [&](std::vector<std::vector<std::byte>> &bytes, uint32_t lane, uint32_t layer, uint32_t tensor,
-                      uint32_t token, uint64_t offset) -> std::byte * {
-    const uint32_t page = pages[lane][token / kv::kPageTokens];
-    const std::byte *slab = pool.slab<std::byte>(layer, tensor, page);
+  // The host's moves, from the bytes before them, into `expected`: every
+  // byte a row's token holds of each tensor (HostKvExtents::tokenBytes).
+  const auto at = [&](std::vector<std::vector<std::byte>> &bytes, const std::byte *pooled, uint32_t page) {
     const uint32_t extent = page / pool.extentPages();
-    return bytes[extent].data() + (slab - pool.bytes(extent).data()) + offset;
+    return bytes[extent].data() + (pooled - pool.bytes(extent).data());
   };
   const std::vector<std::vector<std::byte>> before = expected;
   auto source = before;
@@ -2129,29 +2116,15 @@ void checkPathCommit(metal::MetalBackend &backend, kv::Layout layout) {
       const uint32_t row = static_cast<uint32_t>(std::countr_zero(rows));
       if (row == depth) continue;
       const uint32_t from = committed[lane] + row, to = committed[lane] + depth;
+      const uint32_t fromPage = pages[lane][from / kv::kPageTokens], toPage = pages[lane][to / kv::kPageTokens];
       for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
-        for (uint32_t head = 0; head < layout.kvHeads; ++head) {
-          for (uint32_t dimension = 0; dimension < layout.headDimension; ++dimension) {
-            const uint64_t key = splash_kv_key_element(head, 0, dimension, layout.headDimension) * element;
-            std::copy_n(at(source, lane, layer, SPLASH_KV_KEYS, from,
-                           key + uint64_t{from % kv::kPageTokens} * layout.headDimension * element),
-                        element,
-                        at(expected, lane, layer, SPLASH_KV_KEYS, to,
-                           key + uint64_t{to % kv::kPageTokens} * layout.headDimension * element));
-            std::copy_n(at(source, lane, layer, SPLASH_KV_VALUES, from,
-                           pool.valueElement(head, from % kv::kPageTokens, dimension) * element),
-                        element,
-                        at(expected, lane, layer, SPLASH_KV_VALUES, to,
-                           pool.valueElement(head, to % kv::kPageTokens, dimension) * element));
+        for (uint32_t head = 0; head < layout.kvHeads; ++head)
+          for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
+            const auto moved = pool.tokenBytes(layer, tensor, fromPage, head, from % kv::kPageTokens);
+            const auto target = pool.tokenBytes(layer, tensor, toPage, head, to % kv::kPageTokens);
+            for (size_t byte = 0; byte < moved.size(); ++byte)
+              *at(expected, target[byte], toPage) = *at(source, moved[byte], fromPage);
           }
-          if (layout.format == kv::Format::Int8)
-            for (const uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
-              std::copy_n(at(source, lane, layer, tensor, from,
-                             splash_kv_scale_element(head, from % kv::kPageTokens) * sizeof(float)),
-                          sizeof(float),
-                          at(expected, lane, layer, tensor, to,
-                             splash_kv_scale_element(head, to % kv::kPageTokens) * sizeof(float)));
-        }
     }
   const metal::MetalBuffer pathBuffer = test::sharedBuffer(backend, sizeof(paths));
   std::memcpy(pathBuffer.contents(), paths.data(), sizeof(paths));

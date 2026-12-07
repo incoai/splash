@@ -57,21 +57,19 @@ std::vector<std::byte> gather(const SlotFormat &format, const test::HostKvPages 
 }
 
 // Record (layer, block) as the kernels address its tokens: per tensor, each
-// head's tokens of the block, keys and token-major values by
-// splash_kv_key_element, scales by splash_kv_scale_element.
+// head's tokens of the block, keys, token-major values and scales each a row
+// of the format's bytes a (KV head, token) (SplashKvAddressing).
 std::vector<std::byte> expectedRecord(const kv::Layout &layout, const test::HostKvPages &pages, uint32_t page,
                                       uint32_t layer, uint32_t block) {
   const SlotFormat::LayerSpans tensors = pages.layerSpans(page, layer);
-  const uint64_t element = layout.format == kv::Format::Int8 ? 1 : 2;
   std::vector<std::byte> record;
   for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
-    const bool scales = tensor % 2;
-    if (scales && layout.format != kv::Format::Int8) continue;
+    const uint64_t width = tensor % 2 ? layout.scaleBytesPerTokenHead() : layout.dataBytesPerTokenHead();
+    if (!width) continue;
     for (uint32_t head = 0; head < layout.kvHeads; ++head) {
       const uint32_t token = block * kBlockTokens;
-      const uint64_t first = scales ? splash_kv_scale_element(head, token) * sizeof(float)
-                                    : splash_kv_key_element(head, token, 0) * element;
-      const uint64_t bytes = kBlockTokens * (scales ? sizeof(float) : SPLASH_KV_HEAD_DIMENSION * element);
+      const uint64_t first = (uint64_t{head} * kv::kPageTokens + token) * width;
+      const uint64_t bytes = kBlockTokens * width;
       const auto run = tensors[tensor].subspan(first, bytes);
       record.insert(record.end(), run.begin(), run.end());
     }

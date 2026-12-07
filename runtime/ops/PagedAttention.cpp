@@ -47,7 +47,8 @@ uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
 // Its q/k norm kernels take the norm types its families store (normKernel):
 // F32 and bf16, or F32 alone for the geometries of families whose norms load
 // as F32 from GGUFs and MLX images alike (Qwen3.8-Flash-Next's, Flint's:
-// model/SafetensorsImage.hpp float32Norms).
+// model/SafetensorsImage.hpp float32Norms). Its kernels are compiled for the
+// page formats `formats` holds: INT8 and BF16 for every geometry.
 struct CompiledAttention final {
   uint32_t queryHeads;
   uint32_t kvHeads;
@@ -60,6 +61,7 @@ struct CompiledAttention final {
   uint32_t windowTokens;
   std::string_view suffix;
   std::string_view commitSuffix;
+  kv::Formats formats = kv::kElementFormats;
 };
 constexpr std::array kCompiledAttention{
     CompiledAttention{24, 4, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "", ""},
@@ -71,10 +73,11 @@ constexpr std::array kCompiledAttention{
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head
-// dimension and value order.
+// dimension and value order, in a format it is compiled for.
 bool storesLayout(const CompiledAttention &compiled, kv::Layout layout) {
   return compiled.kvHeads == layout.kvHeads && compiled.headDimension == layout.headDimension &&
-         kv::valuesTokenMajorFor(compiled.reads) == layout.valuesTokenMajor;
+         kv::valuesTokenMajorFor(compiled.reads) == layout.valuesTokenMajor &&
+         (compiled.formats & kv::formatBit(layout.format));
 }
 
 // The KV path commit kernels' suffix of a layout's KV heads, head dimension

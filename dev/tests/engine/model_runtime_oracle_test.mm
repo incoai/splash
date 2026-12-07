@@ -4709,14 +4709,16 @@ void requireGrammarChainsAreVerified(model::Runtime &executor, const model::Mode
 }
 
 // Every attention layer's K/V in the slot of `position` of a lane's pages, as
-// stored: of each KV head its keys, values, and with INT8 pages the key and
-// value scales of its row, layer by layer.
+// stored: of each KV head its keys, values, and their scales where its format
+// has them, layer by layer.
 std::vector<uint8_t> slotBytes(const kv::PageStorage &pages, std::span<const uint32_t> pageTable, uint64_t position) {
   const kv::Layout layout = pages.layout();
   require(position / kv::kPageTokens < pageTable.size(), "a K/V slot past its lane's pages");
   const auto token = static_cast<uint32_t>(position % kv::kPageTokens);
   const uint32_t dimension = layout.headDimension;
-  const uint64_t element = layout.format == kv::Format::Int8 ? 1 : sizeof(uint16_t);
+  const uint64_t row = layout.dataBytesPerTokenHead(), scaleRow = layout.scaleBytesPerTokenHead();
+  // Dimension-major values, of a format of one element a dimension.
+  const uint64_t element = row / dimension;
   std::vector<uint8_t> bytes;
   for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer) {
     const std::array<std::span<std::byte>, 4> spans =
@@ -4726,16 +4728,16 @@ std::vector<uint8_t> slotBytes(const kv::PageStorage &pages, std::span<const uin
       bytes.insert(bytes.end(), data, data + count);
     };
     for (uint32_t head = 0; head < layout.kvHeads; ++head) {
-      append(SPLASH_KV_KEYS, splash_kv_key_element(head, token, 0, dimension) * element, dimension * element);
-      for (uint32_t at = 0; at < dimension; ++at)
-        append(SPLASH_KV_VALUES,
-               (layout.valuesTokenMajor ? splash_kv_key_element(head, token, at, dimension)
-                                        : splash_kv_value_element(head, token, at, dimension)) *
-                   element,
-               element);
-      if (layout.format == kv::Format::Int8)
+      const uint64_t place = uint64_t{head} * kv::kPageTokens + token;
+      append(SPLASH_KV_KEYS, place * row, row);
+      if (layout.valuesTokenMajor)
+        append(SPLASH_KV_VALUES, place * row, row);
+      else
+        for (uint32_t at = 0; at < dimension; ++at)
+          append(SPLASH_KV_VALUES, splash_kv_value_element(head, token, at, dimension) * element, element);
+      if (scaleRow)
         for (const uint32_t scales : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
-          append(scales, splash_kv_scale_element(head, token) * sizeof(float), sizeof(float));
+          append(scales, place * scaleRow, scaleRow);
     }
   }
   return bytes;
@@ -7503,8 +7505,9 @@ int main(int argc, char **argv) {
       }
       else if (option == "--kv-format" && i + 1 < argc) {
         const std::string_view value(argv[++i]);
-        if (value != "int8" && value != "bf16") fail("invalid KV format");
-        format = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+        const std::optional<kv::Format> parsed = kv::parseFormat(value);
+        if (!parsed) fail("invalid KV format");
+        format = *parsed;
       } else if (option == "--state-format" && i + 1 < argc) {
         const std::string_view value(argv[++i]);
         if (value != "fp32" && value != "bf16") fail("invalid state format");
