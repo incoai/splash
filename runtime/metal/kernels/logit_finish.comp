@@ -1,0 +1,24 @@
+// logit_finish (shared/logit_finish.metal): the finish of a row's logits,
+// in place, a thread a logit — softcap tanh or -inf past p.tokens.
+// Threadgroup (column group, row).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) buffer Logits { float e[]; } logits;
+// LogitFinishParams: rows, vocabulary, tokens, softcap.
+layout(set = 0, binding = 1, std140) uniform Params { uvec4 p[1]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+void main() {
+  const uint token = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+  const uint row = gl_WorkGroupID.y;
+  if (token >= param(1u) || row >= param(0u)) return;
+  const uint64_t at = uint64_t(row) * param(1u) + token;
+  if (token >= param(2u))
+    logits.e[uint(at)] = uintBitsToFloat(0xff800000u);
+  else {
+    const float softcap = uintBitsToFloat(param(3u));
+    if (softcap != 0.0)
+      logits.e[uint(at)] = softcap * tanh(logits.e[uint(at)] / softcap);
+  }
+}

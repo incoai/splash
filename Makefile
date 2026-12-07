@@ -555,7 +555,7 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_prefill_af8g64_r gguf_prefill_af4g64_r \
 	gguf_prefill_af8g64_g gguf_prefill_af4g64_g \
 	moe_route_select_f32 moe_gather_rows moe_combine \
-	state_quantize state_dequantize \
+	state_quantize state_dequantize state_copy logit_finish \
 	gguf_column_a gguf_column_a_f32 gguf_column_r gguf_column_l \
 	gguf_column_gate_up gguf_column_fused \
 	norm_rms norm_rms_f32 norm_rms_staged norm_rms_staged_f32 \
