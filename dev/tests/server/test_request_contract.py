@@ -90,12 +90,43 @@ class RequestContractTests(HarnessTestCase):
                 },
             ),
             (
+                "/v1/chat/completions",
+                {
+                    "messages": messages,
+                    "response_format": {"type": "text", "json_schema": None},
+                },
+            ),
+            (
                 "/v1/responses",
                 {
                     "input": "Hi",
                     **dict.fromkeys(
                         ("model", "instructions", "tools", "reasoning", "truncation")
                     ),
+                },
+            ),
+            (
+                # openai-python's EasyInputMessage and CustomTool as
+                # model_dump() writes them.
+                "/v1/responses",
+                {
+                    "input": [
+                        {"content": "Hi", "role": "user", "phase": None, "type": None}
+                    ],
+                    "tools": [
+                        {
+                            "name": "apply_patch",
+                            "type": "custom",
+                            **dict.fromkeys(
+                                (
+                                    "allowed_callers",
+                                    "defer_loading",
+                                    "description",
+                                    "format",
+                                )
+                            ),
+                        }
+                    ],
                 },
             ),
             (

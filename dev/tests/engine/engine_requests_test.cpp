@@ -2619,8 +2619,9 @@ void testTerminalAnchorWithoutKvIsNotCached() {
 // The engine below ticks every 100 ms and its commands end at the tick after
 // they start, so a request waits at most 10 s and a step: the tick that
 // promotes it, the command in flight then and its own, 400 ms here. Its
-// requests' 40-token prompts send their first token from their prefill, and
-// they decode without end, each decode step sending a token past those sent.
+// requests' prompts, 40 tokens unless a test gives another, send their first
+// token from their prefill, and they decode without end, each decode step
+// sending a token past those sent.
 constexpr double kStarvation = 10'000.0;
 constexpr double kStarvationStep = 400.0;
 
@@ -2633,8 +2634,9 @@ struct Starving final {
     h.model.decodeTokens = 2;
   }
   // A constrained request selects each token under a mask the test answers.
-  double submit(uint64_t id, RequestPriority priority, uint32_t output = 1'000'000, bool constrained = false) {
-    auto value = request(id, std::vector<uint32_t>(40, static_cast<uint32_t>(id)));
+  double submit(uint64_t id, RequestPriority priority, uint32_t output = 1'000'000, bool constrained = false,
+                uint32_t prompt = 40) {
+    auto value = request(id, std::vector<uint32_t>(prompt, static_cast<uint32_t>(id)));
     value.priority = priority;
     value.maxNewTokens = output;
     value.deadlineMilliseconds = 1e9;
@@ -2874,33 +2876,40 @@ void testBackToBackRequestsAboveStillPromoteAStarvedOne() {
               std::to_string(waited / 1000.0) + " s, not once it had starved 10 s and a step");
 }
 
-// While every lane is resident, each start the scheduler wants that waits for
-// a lane takes one from a resident below its own priority if there is one,
-// whatever starts it orders before it. Beside a Foreground lane and three
-// Normal ones a Background start promoted to Foreground leads, with no lane
-// below its own priority to take, and a Foreground start behind it takes a
-// Normal lane in its first pass. On rc/1.7.5 only the first start that waited
-// for a lane sought one, and the Foreground start waited for a lane to end.
+// While every lane is resident, a start that waits for a lane takes one from
+// a resident below its own priority if there is one, whatever starts a
+// promotion orders before it. Beside a Foreground lane and three Normal ones
+// a Background start promoted to Foreground waits for a lane, with none below
+// its own priority to take, and a Foreground start behind it takes a Normal
+// lane in its first pass, its prompt of 40 tokens, which joins the promoted
+// start's command, or of 600, too long to join it in the 512-row unit beside
+// the Foreground decode. On rc/1.7.5 only the first start that waited for a
+// lane sought one, and the Foreground start waited for a lane to end. On
+// 1.7.5 the 600-token one did: the promoted start led the plan, which left
+// it waiting for scheduling.
 void testAStartBehindAPromotedOneTakesALaneBelowIt() {
-  Starving s;
-  for (uint64_t id = 2; id <= 4; ++id)
-    s.submit(id, RequestPriority::Normal);
-  s.runFor(1'000.0, [&] { return !s.progress(2).empty() && !s.progress(3).empty() && !s.progress(4).empty(); });
-  s.submit(1, RequestPriority::Foreground);
-  s.runFor(1'000.0, [&] { return !s.progress(1).empty(); });
-  s.submit(5, RequestPriority::Background);
-  s.runFor(2 * kStarvation + kStarvationStep);
-  require(s.progress(5).empty() && s.h.engine.resourceWaitSnapshot(s.h.now()).concurrency == 1 &&
-              s.h.engine.snapshot().prioritySuspensions == 0,
-          "the Background start promoted to Foreground did not wait for a lane");
-  const double arrived = s.submit(6, RequestPriority::Foreground);
-  s.runFor(kStarvationStep, [&] { return !s.progress(6).empty(); });
-  const std::vector<uint64_t> &suspended = s.h.model.suspendedIds;
-  require(!s.progress(6).empty() && suspended.size() == 1 && suspended.front() != 1 && s.progress(5).empty(),
-          "a Foreground start behind a promoted Background start waiting for a lane did not take a Normal "
-          "lane at once: " +
-              (s.progress(6).empty() ? "no progress in " + std::to_string(s.h.now() - arrived) + " ms"
-                                     : std::to_string(suspended.size()) + " lanes suspended"));
+  for (const uint32_t prompt : {40u, 600u}) {
+    Starving s;
+    for (uint64_t id = 2; id <= 4; ++id)
+      s.submit(id, RequestPriority::Normal);
+    s.runFor(1'000.0, [&] { return !s.progress(2).empty() && !s.progress(3).empty() && !s.progress(4).empty(); });
+    s.submit(1, RequestPriority::Foreground);
+    s.runFor(1'000.0, [&] { return !s.progress(1).empty(); });
+    s.submit(5, RequestPriority::Background);
+    s.runFor(2 * kStarvation + kStarvationStep);
+    require(s.progress(5).empty() && s.h.engine.resourceWaitSnapshot(s.h.now()).concurrency == 1 &&
+                s.h.engine.snapshot().prioritySuspensions == 0,
+            "the Background start promoted to Foreground did not wait for a lane");
+    const double arrived = s.submit(6, RequestPriority::Foreground, 1'000'000, false, prompt);
+    s.runFor(kStarvationStep, [&] { return !s.progress(6).empty(); });
+    const std::vector<uint64_t> &suspended = s.h.model.suspendedIds;
+    require(!s.progress(6).empty() && suspended.size() == 1 && suspended.front() != 1 && s.progress(5).empty(),
+            "a Foreground start of " + std::to_string(prompt) +
+                " tokens behind a promoted Background start waiting for a lane did not take a Normal lane at "
+                "once: " +
+                (s.progress(6).empty() ? "no progress in " + std::to_string(s.h.now() - arrived) + " ms"
+                                       : std::to_string(suspended.size()) + " lanes suspended"));
+  }
 }
 
 // A start refused memory holds back only the starts after it whose own

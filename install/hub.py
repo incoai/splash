@@ -6,7 +6,9 @@ installation pins every snapshot it links with a ref of its
 own, refs/splash/<installation>/<commit>, so neither pruning the cache nor
 another installation can remove its files; an assembly a server holds when
 another replaces it keeps its snapshots pinned in its own name until it goes
-(upstream.publish, assembly.collect_garbage). The commit the Hub names for a
+(upstream.publish, assembly.collect_garbage). An installation also records
+whose its pins are (PIN_OWNERS), so that those of one whose models root went
+no longer keep its files. The commit the Hub names for a
 default branch is recorded as refs/main, as huggingface_hub records a branch
 it downloads, for installs without the Hub.
 
@@ -32,10 +34,52 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from . import models
+from .paths import PIN_OWNERS
 
 # Seconds the Hub may take to resolve a revision before the installed
 # assembly starts without it.
 HUB_TIMEOUT = 5
+# The variables that name a proxy, in either case (clients.PROXY_VARIABLES),
+# and the hosts a proxy taken from the system never receives.
+PROXY_VARIABLES = ("http_proxy", "https_proxy", "all_proxy")
+DIRECT_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def take_system_proxy(environment=os.environ):
+    """Name the macOS system proxy, as System Settings and the proxy apps set
+    it, in an environment that names none: the Hub's clients, httpx and
+    hf-xet, take their proxy from the environment alone, so without it a Mac
+    that reaches the Hub only through that proxy cannot download. Loopback and
+    the hosts the system exempts stay direct (no_proxy). An environment that
+    names a proxy, or a Mac without one, is left as it is."""
+    if any(
+        value and name.lower() in PROXY_VARIABLES for name, value in environment.items()
+    ):
+        return
+    try:
+        import _scproxy
+        import urllib.request
+
+        proxies = urllib.request.getproxies_macosx_sysconf()
+        exceptions = _scproxy._get_proxy_settings().get("exceptions", [])
+    except (ImportError, AttributeError, OSError):
+        return
+    named = {s: proxies[s] for s in ("http", "https") if proxies.get(s)}
+    if not named:
+        return
+    for scheme, url in named.items():
+        environment[f"{scheme}_proxy"] = url
+    exempt = [
+        h
+        for h in (
+            environment.get("no_proxy") or environment.get("NO_PROXY") or ""
+        ).split(",")
+        if h
+    ]
+    exempt += [h for h in (*DIRECT_HOSTS, *exceptions) if h not in exempt]
+    environment["no_proxy"] = ",".join(exempt)
+
+
 # Seconds between two measurements of a download's progress.
 PROGRESS_INTERVAL = 0.25
 # Seconds after which a log gets a download's progress line even short of
@@ -203,17 +247,70 @@ def snapshot_of(path) -> Path | None:
 def pin_owner(installation: Path) -> str:
     """The refs/splash folder holding an installation's pins, named by its
     selection link's path, or, for an assembly a server held when another
-    replaced it, by the assembly's own path (upstream.publish). Each
+    replaced it, by the assembly's own path (upstream.publish), its folders
+    resolved, with each part as its folder lists it (_listed): a
+    case-insensitive volume (APFS) finds the link by its model's ID in any
+    case, and the models root by any case of its path, and a start or a
+    removal by another spelling must pin and unpin as the link's own name
+    does, which garbage collection lists (assembly.collect_garbage). Each
     installation owns its references; Hub branch updates and other
     installations must not unpin this installation's current weights."""
-    owner = installation.parent.resolve() / installation.name
-    return hashlib.sha256(os.fsencode(owner)).hexdigest()
+    return hashlib.sha256(os.fsencode(_owner_link(installation))).hexdigest()
+
+
+def _owner_link(installation: Path) -> Path:
+    """The path pin_owner names installation's pins by."""
+    owner = Path("/")
+    for part in (installation.parent.resolve() / installation.name).parts[1:]:
+        owner /= _listed(owner, part)
+    return owner
+
+
+def pin_owners(installation: Path) -> set[str]:
+    """The owners whose pins are installation's own: pin_owner's, and the
+    one an earlier release named them by, its path with the models root
+    resolved as given and the link's own name, as it named every pin of a
+    models root given in a case its folders do not list (SPLASH_DATA_DIR or
+    --models). Where the two differ a case-insensitive volume finds both as
+    the one link, so the earlier owner is no other installation's."""
+    earlier = installation.parent.resolve() / installation.name
+    return {pin_owner(installation), hashlib.sha256(os.fsencode(earlier)).hexdigest()}
+
+
+def _listed(folder: Path, name: str) -> str:
+    """name as folder lists it: itself, or the name of the entry a case- or
+    normalization-insensitive volume finds by it (_file); name itself where
+    folder lists no such entry, as before a link is made, or cannot be
+    listed. An entry that goes between the listing and the look at it, as
+    another process's file in a shared folder can, is passed over. The
+    listing, not the kernel's path of the entry (F_GETPATH), which keeps
+    the spelling a rename over it gave, as publishing a selection link by
+    another spelling does (models.link_selection)."""
+    try:
+        names = os.listdir(folder)
+        if name in names:
+            return name
+        entry = _file(folder / name)
+        for listed in names:
+            with suppress(FileNotFoundError):
+                if _file(folder / listed) == entry:
+                    return listed
+    except OSError:
+        pass
+    return name
 
 
 def pinned(path: Path, installation: Path) -> Path:
     """installation's pin of the snapshot at path, the reference pin writes:
     refs/splash/<installation>/<commit> in its repository's folder."""
     return path.parent.parent / "refs" / "splash" / pin_owner(installation) / path.name
+
+
+def pins_of(path: Path, installation: Path) -> list[Path]:
+    """installation's pins of the snapshot at path by each of its owners
+    (pin_owners): the one pin writes, and one an earlier release wrote."""
+    folder = path.parent.parent / "refs" / "splash"
+    return [folder / owner / path.name for owner in sorted(pin_owners(installation))]
 
 
 def pin(path: Path, repo_id: str, installation: Path) -> Path:
@@ -241,6 +338,76 @@ def unpin(ref: Path):
         ref.parent.rmdir()
 
 
+def record_owner(installation: Path):
+    """Record in PIN_OWNERS whose installation's pins are, under the name of
+    the folder they lie in (pin_owner): its selection link, and the UUID of
+    the volume that holds it (_volume), unless recorded so already; or,
+    where the link is not there or its volume has no UUID, remove that
+    record. Call it before pinning and once the link is published: until
+    then another models root takes the pins for an installation's that is
+    there (_went), as it must while one is published, its pins written
+    before its link, even where a link removed earlier left its record. A
+    record that cannot be written or removed stays as it was."""
+    link = _owner_link(installation)
+    record = PIN_OWNERS / hashlib.sha256(os.fsencode(link)).hexdigest()
+    with suppress(OSError):
+        volume = _volume(link.parent) if os.path.lexists(link) else None
+        if volume is None:
+            record.unlink(missing_ok=True)
+            return
+        content = json.dumps({"link": str(link), "volume": volume})
+        if not (record.is_file() and record.read_text() == content):
+            _publish(record, content)
+
+
+def _went(owner: str) -> bool:
+    """Whether the installation whose pins lie in refs/splash/<owner> went:
+    its record (record_owner) names a selection link that is not there, on
+    the volume recorded, which holds the nearest folder of the link's path
+    that is there. One without a record, which an earlier release, another
+    account or a held assembly in its own name (upstream.publish) pinned
+    for, is there, and so is one whose volume is not mounted, and one whose
+    link cannot be looked at, as in a folder the user has not let the app
+    read (Documents, Desktop, Downloads)."""
+    try:
+        record = models.read_json(PIN_OWNERS / owner)
+    except models.ModelError:
+        return False
+    link = Path(record["link"])
+    try:
+        os.lstat(link)
+    except (FileNotFoundError, NotADirectoryError):
+        return _volume(link.parent) == record["volume"]
+    except OSError:
+        pass
+    return False
+
+
+def _volume(path: Path) -> str | None:
+    """The UUID of the volume that holds the nearest of path and its folders
+    that is there: it names that volume wherever and whenever it is mounted,
+    where a device number names the disk attached last at its place. None
+    for a volume that has none, as devfs."""
+    import ctypes
+
+    def text(cf, string):
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFStringGetCString.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_long,
+            ctypes.c_uint32,
+        )
+        buffer = ctypes.create_string_buffer(64)
+        utf8 = 0x08000100  # kCFStringEncodingUTF8
+        if cf.CFStringGetCString(string, buffer, len(buffer), utf8):
+            return buffer.value.decode()
+        return None
+
+    folder = next(p for p in (path, *path.parents) if p.exists())
+    return _volume_property(folder, "kCFURLVolumeUUIDStringKey", text)
+
+
 def release(entries, kept, owners, *, keep_shared=False) -> int:
     """Remove the Hub cache files an assembly that went linked, entries (the
     snapshot files its record names), and return the bytes freed: each entry
@@ -252,7 +419,8 @@ def release(entries, kept, owners, *, keep_shared=False) -> int:
     Hub's folders of a repository whose snapshots and blobs are empty, with
     the repository's own unless something else lies in it. A snapshot an
     installation of another models root pins (a pin whose owner is not in
-    owners) keeps every entry, and with keep_shared, as an update asks, so
+    owners and did not go: _pinned_elsewhere) keeps every entry, and with
+    keep_shared, as an update asks, so
     does one another tool has downloaded into (_holds_others), which may use
     the rest, and nobody asked for them to go as a deletion does. Nothing
     else is touched: no
@@ -271,10 +439,7 @@ def release(entries, kept, owners, *, keep_shared=False) -> int:
     named = {}
     for snapshot, paths in sorted(snapshots.items()):
         folder = snapshot.parent.parent
-        if any(
-            ref.parent.name not in owners
-            for ref in (folder / "refs" / "splash").glob(f"*/{snapshot.name}")
-        ):
+        if _pinned_elsewhere(snapshot, owners):
             continue
         if keep_shared and _holds_others(snapshot, paths, kept_entries):
             continue
@@ -308,6 +473,24 @@ def release(entries, kept, owners, *, keep_shared=False) -> int:
             ):
                 _remove_repository(folder)
     return freed
+
+
+def _pinned_elsewhere(snapshot, owners):
+    """Whether an installation of another models root than owners name pins
+    snapshot. The pins of one that went (_went) are removed: they hold
+    nothing for anyone, and `hf cache prune`, which counts every reference,
+    would keep the snapshot for them."""
+    elsewhere = False
+    for ref in (snapshot.parent.parent / "refs" / "splash").glob(f"*/{snapshot.name}"):
+        owner = ref.parent.name
+        if owner in owners:
+            continue
+        if not _went(owner):
+            elsewhere = True
+            continue
+        with models.freeing():
+            unpin(ref)
+    return elsewhere
 
 
 def _holds_others(snapshot, entries, kept):
@@ -417,9 +600,10 @@ def _file(path, status=os.lstat):
 
 def repair_pins(installation: Path, snapshots):
     """Pin a verified installation's (snapshot, repository ID) pairs again,
-    restoring a pin that was lost or never written, and retire its older
-    pins. Only local files are written; a read-only cache leaves the verified
-    model usable, with a warning."""
+    restoring a pin that was lost or never written, and the record of whose
+    they are (record_owner), which one an earlier release pinned for lacks,
+    and retire its older pins. Only local files are written; a read-only
+    cache leaves the verified model usable, with a warning."""
     try:
         pins = [pin(path, repo_id, installation) for path, repo_id in snapshots]
     except OSError as error:
@@ -430,6 +614,8 @@ def repair_pins(installation: Path, snapshots):
             f"not be retained; protect this snapshot from external cache pruning: {error}"
         )
         return
+    if pins:
+        record_owner(installation)
     retire_other_pins(pins)
 
 
@@ -466,6 +652,13 @@ class Repository:
         # stand-in was needed.
         self.unreachable_reason = unreachable_reason
         self.unreachable_kind = unreachable_kind
+
+    @property
+    def listed(self):
+        """Whether the Hub listed this source this start (resolve): not local
+        files or a cached snapshot (paths), nor a commit known without a
+        listing (no files)."""
+        return self.paths is None and bool(self.files)
 
     @classmethod
     def local_directory(cls, path):
@@ -520,10 +713,11 @@ class Repository:
         wherever HF_HUB_CACHE points now; with it, a commit revision (which
         never moves) or HF_HUB_OFFLINE returns that commit, unlisted, without a
         request or a look at the Hub cache. Otherwise one request resolves
-        revision, and the default branch's commit is recorded once the cache
-        holds it (_record_default_branch). When the Hub cannot answer,
-        installed stands in the same way, with unreachable_reason and its class
-        (unreachable_kind, failure_kind); without it, a cached snapshot does
+        revision; a default branch's commit is recorded here where it is
+        installed, else once a download of it ends (_record_default_branch).
+        When the Hub cannot answer, installed stands in the same way, with
+        unreachable_reason and its class (unreachable_kind, failure_kind);
+        without it, a cached snapshot does
         (_cached_commits); without either, the ModelError carries that class
         for the app. unreachable and unreachable_kind, from another repository
         this start, stand for the Hub's answer without a request. A different
@@ -548,7 +742,9 @@ class Repository:
         else:
             # Only a request needs the client and the Hub's API: an offline
             # or pinned start of an installed model imports neither (httpx
-            # alone took 67 ms of that start's 0.14 s).
+            # alone took 67 ms of that start's 0.14 s). The clients take the
+            # system's proxy from the environment (take_system_proxy).
+            take_system_proxy()
             import httpx
             from huggingface_hub import HfApi
 
@@ -563,7 +759,7 @@ class Repository:
                     raise models.ModelError(
                         f"the Hub did not resolve {name} to a commit"
                     )
-                if revision is None:
+                if revision is None and info.sha == installed:
                     _record_default_branch(name, info.sha)
                 return cls(
                     name,
@@ -719,14 +915,14 @@ def _cached_commits(name, revision, installation):
                 for source in sources.values()
                 if isinstance(source, dict) and source.get("repo") == name
             ]
-        pins = folder(name) / "refs" / "splash" / pin_owner(installation)
-        if pins.is_dir():
-            commits += [
-                ref.name
-                for ref in sorted(
-                    pins.iterdir(), key=lambda ref: ref.stat().st_mtime_ns, reverse=True
-                )
-            ]
+        refs = [
+            ref
+            for owner in pin_owners(installation)
+            if (pins := folder(name) / "refs" / "splash" / owner).is_dir()
+            for ref in pins.iterdir()
+        ]
+        refs.sort(key=lambda ref: ref.stat().st_mtime_ns, reverse=True)
+        commits += [ref.name for ref in refs]
     try:
         commits.append(
             (folder(name) / "refs" / (revision or "main")).read_text().strip()
@@ -740,9 +936,15 @@ def _record_default_branch(name, commit):
     """Record commit as name's default branch in the Hub cache, refs/main, as
     huggingface_hub does when it downloads the branch (Splash downloads by
     commit, which records no branch), so a new selection of it installs without
-    the Hub (_cached_commits). It is recorded only once the cache holds the
-    commit's snapshot, so no record names what the cache lacks, and written
-    only when it changes, so a read-only cache is left alone."""
+    the Hub (_cached_commits). It is recorded only where the cache holds the
+    commit's files, so no record names what the cache lacks: once a download
+    of them ends (Repository.download), or when the Hub names the commit a
+    verified installation records and its snapshot is here (resolve). A
+    snapshot folder alone is no sign: a download that failed leaves the files
+    read before it, such as a draft's config.json (upstream.draft_files),
+    whose commit would then stand in for the older one the cache holds
+    whole. It is written only when it changes, so a read-only cache is left
+    alone."""
     if not snapshot(name, commit).is_dir():
         return
     ref = folder(name) / "refs" / "main"
@@ -800,6 +1002,29 @@ def _available_bytes(path):
     import ctypes
     import shutil
 
+    def number(cf, value):
+        cf.CFNumberGetValue.restype = ctypes.c_bool
+        cf.CFNumberGetValue.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_long,
+            ctypes.POINTER(ctypes.c_int64),
+        )
+        important = ctypes.c_int64()
+        sint64 = 4  # kCFNumberSInt64Type
+        cf.CFNumberGetValue(value, sint64, ctypes.byref(important))
+        return important.value
+
+    key = "kCFURLVolumeAvailableCapacityForImportantUsageKey"
+    important = _volume_property(path, key, number) or 0
+    return max(important, shutil.disk_usage(path).free)
+
+
+def _volume_property(path, key, read):
+    """read(cf, value) of the value Core Foundation (cf) gives of key, the
+    name of a kCFURLVolume…Key, for the volume of path, which must be there;
+    None where it gives none."""
+    import ctypes
+
     cf = ctypes.CDLL(
         "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
     )
@@ -817,30 +1042,21 @@ def _available_bytes(path):
         ctypes.POINTER(ctypes.c_void_p),
         ctypes.c_void_p,
     )
-    cf.CFNumberGetValue.restype = ctypes.c_bool
-    cf.CFNumberGetValue.argtypes = (
-        ctypes.c_void_p,
-        ctypes.c_long,
-        ctypes.POINTER(ctypes.c_int64),
-    )
     cf.CFRelease.argtypes = (ctypes.c_void_p,)
-    key = ctypes.c_void_p.in_dll(
-        cf, "kCFURLVolumeAvailableCapacityForImportantUsageKey"
-    )
-    important = ctypes.c_int64()
     name = os.fsencode(path)
     url = cf.CFURLCreateFromFileSystemRepresentation(None, name, len(name), True)
-    if url:
-        value = ctypes.c_void_p()
-        if (
-            cf.CFURLCopyResourcePropertyForKey(url, key, ctypes.byref(value), None)
-            and value
-        ):
-            sint64 = 4  # kCFNumberSInt64Type
-            cf.CFNumberGetValue(value, sint64, ctypes.byref(important))
-            cf.CFRelease(value)
-        cf.CFRelease(url)
-    return max(important.value, shutil.disk_usage(path).free)
+    if not url:
+        return None
+    value = ctypes.c_void_p()
+    found = cf.CFURLCopyResourcePropertyForKey(
+        url, ctypes.c_void_p.in_dll(cf, key), ctypes.byref(value), None
+    )
+    cf.CFRelease(url)
+    if not (found and value):
+        return None
+    result = read(cf, value)
+    cf.CFRelease(value)
+    return result
 
 
 def remove_abandoned_downloads():

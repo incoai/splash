@@ -80,9 +80,9 @@ struct EngineConfig final {
   std::optional<WeightResidencyConfig> weights;
   // The tokens of KV the memory plan holds a lone request beside so many
   // bytes more than its lane's state (EngineMemoryPlan::
-  // residentTokensBeside), by which a start refuses at once the images whose
-  // vision memory and prompt cannot fit together (Engine::imagesFit); none
-  // checks nothing.
+  // residentTokensBeside), by which a start whose images' vision memory and
+  // prompt cannot fit together spills, or else is refused at once
+  // (Engine::imagesFit); none checks nothing.
   std::function<uint64_t(uint64_t)> residentTokensBeside;
 };
 
@@ -650,11 +650,13 @@ private:
   // spill, Spill only when its projection's Resident KV is more than its
   // Spill peak (its floor, and the larger of the staging its prompt's
   // history takes and its lane's hot block floor, priced as laneDemand
-  // prices it), and memory for the Resident KV, less the pages in memory of
-  // the chain it restores (Cache::residentChainPages), beside every lane's
-  // projected growth (laneDemand) is not there for its start without the
-  // expert store, as the governor finds it keeping that chain, the releases
-  // of the Spill lanes of its priority or a lower one counted
+  // prices it), and either its images do not fit beside its prompt's
+  // Resident KV in what a lone request may take (imagesFit, its probe's
+  // cached tokens restored) or memory for the Resident KV, less the pages in
+  // memory of the chain it restores (Cache::residentChainPages), beside
+  // every lane's projected growth (laneDemand) is not there for its start
+  // without the expert store, as the governor finds it keeping that chain,
+  // the releases of the Spill lanes of its priority or a lower one counted
   // (MemoryGovernor::available, TakeRights::lanes); for every request under
   // --kv-spill always; Resident otherwise. A start alone is priced so too,
   // keeping what only work in service takes, the pooled buffers the next
@@ -716,8 +718,9 @@ private:
   // refused either, it goes on in memory where memory allows (inMemory), and
   // is refused otherwise. Then the SSD cache's quota of active KV
   // (Cache::spillRoom) must hold the pages it publishes up to its
-  // projection. Short of that, unless every request spills, a start goes on
-  // in memory where memory allows; otherwise the quota bounds its output to
+  // projection. Short of that, unless every request spills or its images
+  // would refuse it in memory (imagesFit), a start goes on in memory where
+  // memory allows; otherwise the quota bounds its output to
   // what it holds, if that leaves a token of it past what the request holds,
   // the anchor of a resume that holds one included; it waits while other
   // requests' active KV (the copies of the blocks they hold, and their
@@ -1331,7 +1334,8 @@ private:
   // held or encoded, its vision scratch and image buffers, its lane's state
   // and its prompt's KV. Its refusal otherwise, which takes nothing: the
   // vision scratch would make the governor reclaim every cached prefix
-  // before the request failed for its KV.
+  // before the request failed for its KV. One whose KV the SSD cache holds in
+  // less memory spills instead (placement).
   [[nodiscard]] std::optional<LaneEnd> imagesFit(const Request &request, uint32_t restoredTokens) const;
   // The end of a request that cannot fit even alone: what it could not
   // allocate and why, and its memoryShortfall; for a Resident lane, the

@@ -133,7 +133,8 @@ function createChat(storage = new Map(), writable = true, models = null,
   });
   context.window = context;
   scripts.forEach(script => vm.runInContext(script, context));
-  return {elements, requests, reads, modelRequests, clipboard, copied, timers, dialog, scrolls: () => scrolls,
+  return {elements, requests, reads, modelRequests, clipboard, copied, timers, dialog, hljs: context.hljs,
+    scrolls: () => scrolls,
     scrollBehavior: () => scrollBehavior,
     scrollTo(y) { context.scrollY = y; handlers.scroll?.(); },
     scrollEvent() { handlers.scroll?.(); },
@@ -781,10 +782,12 @@ for (const [name, overrides, shouldSend] of [
   }
   await chunk({content: '```python\ndef greet():\n    return "你好"'});
   let content = chat.elements.chat.children.at(-1).querySelector('.content');
-  assert.match(content.innerHTML, /hljs-keyword/);
+  assert.match(content.innerHTML, /<code class="hljs language-python">def greet\(\):\n    return &quot;你好&quot;<\/code>/,
+    'a fence still streaming shows its code as it is');
   await chunk({content: '\n```\n\n```unknown-lang\n<b>literal</b>\n```\n\n' +
     '<img src=x onerror=alert(1)>\n\n[bad](javascript:alert(1))\n\n[app](x-app:open)\n\n[good](https://example.com)\n\n' +
     '![x](https://example.com/a.png)'});
+  assert.match(content.innerHTML, /hljs-keyword/, 'a closed fence is highlighted');
   assert.match(content.innerHTML, /&lt;b&gt;literal&lt;\/b&gt;/);
   assert.doesNotMatch(content.innerHTML, /href="(javascript|x-app):/, 'only web and mail links are links');
   assert.match(content.innerHTML, /<p>app<\/p>/, 'another link keeps its text');
@@ -803,6 +806,75 @@ for (const [name, overrides, shouldSend] of [
   chat.elements.recents.children[0].querySelector('.recent-open').handlers.click();
   assert.equal(chat.elements.chat.children.at(-1).querySelector('details')
     .querySelector('.reasoning').textContent, reasoning);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_a_streaming_reply_highlights_each_closed_fence_once(self):
+        # A reply renders again for each piece of it that streams, and
+        # highlighting is quadratic in one long word in several languages.
+        # Each piece highlighted every fence again, the open one too.
+        self.run_chat(r"""
+(async () => {
+  const storage = new Map();
+  const chat = createChat(storage);
+  const highlighted = [];
+  const highlight = chat.hljs.highlight;
+  chat.hljs.highlight = (source, options) => {
+    highlighted.push(source);
+    return highlight(source, options);
+  };
+  setText(chat, 'show code');
+  submit(chat);
+  let deliver;
+  chat.requests[0].resolve({ok: true, body: {getReader: () => ({
+    read: () => new Promise(resolve => { deliver = resolve; }),
+  })}});
+  await flush();
+  async function chunk(content) {
+    deliver({done: false, value: Buffer.from('data: ' + JSON.stringify({choices: [{delta: {content}}]}) + '\n\n')});
+    await flush();
+  }
+  const content = chat.elements.chat.children.at(-1).querySelector('.content');
+  for (const piece of ['```bash\n', 'echo hi', ' | wc -c\n']) {
+    await chunk(piece);
+    assert.doesNotMatch(content.innerHTML, /hljs-/, 'a fence still streaming shows its code as it is');
+  }
+  for (const piece of ['```', '\n\nThat counts', ' them.\n\n', '```python\n', 'print(1)']) await chunk(piece);
+  assert.match(content.innerHTML, /hljs-built_in">echo/);
+  assert.doesNotMatch(content.innerHTML, /hljs-built_in">print/);
+  deliver({done: false, value: Buffer.from('data: [DONE]\n\n')});
+  await flush();
+  deliver({done: true});
+  await flush();
+  assert.match(content.innerHTML, /hljs-built_in">print/, 'the reply highlights a fence it left open once it ends');
+  assert.deepEqual(highlighted, ['echo hi | wc -c\n', 'print(1)'], 'each closed fence is highlighted once');
+  const rendered = content.innerHTML;
+  chat.elements.recents.children[0].querySelector('.recent-open').handlers.click();
+  assert.equal(chat.elements.chat.children.at(-1).querySelector('.content').innerHTML, rendered);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_a_long_run_of_blank_lines_before_more_text_renders_at_once(self):
+        # The blank lines around a reply are trimmed for each piece of it that
+        # streams. A pattern anchored at the end, tried at each of these line
+        # breaks, took over a minute for each piece after them, past
+        # run_chat's timeout.
+        self.run_chat(r"""
+(async () => {
+  const chat = createChat();
+  setText(chat, 'prompt');
+  submit(chat);
+  let deliver;
+  chat.requests[0].resolve({ok: true, body: {getReader: () => ({
+    read: () => new Promise(resolve => { deliver = resolve; }),
+  })}});
+  await flush();
+  for (const content of ['Sure.' + '\n'.repeat(200000), 'Do', 'ne', '\n \n']) {
+    deliver({done: false, value: Buffer.from('data: ' + JSON.stringify({choices: [{delta: {content}}]}) + '\n\n')});
+    await flush();
+  }
+  assert.equal(chat.elements.chat.children.at(-1).querySelector('.content').innerHTML,
+    '<p>Sure.</p>\n<p>Done</p>\n');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 

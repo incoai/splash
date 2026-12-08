@@ -161,8 +161,9 @@ struct ServeSettings: Equatable {
 /// A `splash serve` option the Server screen offers: its flag, its words, its part of the screen,
 /// and how its value is chosen. `all` holds every option `splash serve` takes but those the app
 /// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
-/// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--chat-template-file`,
-/// `--loop-adapter`) and `--reasoning-effort`, which it leaves to the command line.
+/// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--chat-template-file`)
+/// and `--reasoning-effort`, which it leaves to the command line. `--loop-adapter` takes the
+/// adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs.
 struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"
@@ -454,7 +455,18 @@ extension LaunchOption {
             flag: "--language-only", title: "Text only",
             help: "Leaves the model’s vision out: it loads less, and refuses images and PDFs.",
             section: .main, kind: .toggle(on: true)),
+        LaunchOption(
+            flag: "--loop-adapter", title: "Loop",
+            help: "Runs the model’s middle layers two or three times a token with Looped-Qwen4-35B-A3B’s adapter, a 24 MB download: each answer comes about a quarter slower with two passes and about two fifths slower with three.",
+            section: .main,
+            kind: .choice(standard: "Off",
+                          choices: [("\(LaunchOption.loopedQwen4):mlx/default_t2", "2 Passes"),
+                                    ("\(LaunchOption.loopedQwen4):mlx/default_t3", "3 Passes")],
+                          custom: nil)),
     ]
+
+    /// The repository of the loop adapters the app offers (`--loop-adapter`).
+    static let loopedQwen4 = "sliderforthewin/Looped-Qwen4-35B-A3B"
 
     private static let memory: [LaunchOption] = [
         LaunchOption(
@@ -582,6 +594,10 @@ extension LaunchOption {
             help: "What closes thinking where its budget runs out, such as a sentence that turns to the answer.",
             section: .api,
             kind: .text(Value(prompt: "Model’s Default", message: "", parse: { $0.isEmpty ? nil : $0 }), list: false)),
+        LaunchOption(
+            flag: "--strict-thinking", title: "Finish thinking",
+            help: "The model can’t end a reply while it is still thinking. Some models stop mid-thought, which leaves a coding agent a reply of reasoning alone.",
+            section: .api, kind: .toggle(on: true)),
         LaunchOption(
             flag: "--served-model-name", title: "Served model names",
             help: "More names requests may give the model, such as gpt-4o for an app that asks for it.",

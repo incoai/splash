@@ -294,6 +294,12 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request, const 
   // A grammar decides where constrained output ends.
   if ((request.flags & RequestIgnoreEndOfSequence) && (scoring || request.constraint != ConstraintMode::None))
     return invalid(IssueCode::InvalidConstraint, "only unconstrained generation can ignore end-of-sequence");
+  // Strict thinking ends where the thinking budget's end does.
+  if ((request.flags & RequestStrictThinking) &&
+      (scoring || request.constraint != ConstraintMode::None || !request.thinkingBudget)) {
+    return invalid(IssueCode::InvalidConstraint,
+                   "only unconstrained generation with a thinking budget can think strictly");
+  }
   if (!request.returnLogprobs && request.topLogprobs != 0)
     return invalid(IssueCode::InvalidCount, "top_logprobs requires return_logprobs");
   if (request.topLogprobs > kMaximumTopLogprobs)
