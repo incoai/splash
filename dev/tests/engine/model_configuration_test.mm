@@ -1213,7 +1213,7 @@ void testInkling2(const std::filesystem::path &fixtures) {
 // which read as absent. Its config also states what the draft kernels run,
 // which each must be: a key stating another is refused. It reads a target of
 // Qwen3.6-35B-A3B's width, vocabulary and mask token, which Qwen4-35B-A3B
-// shares. The incoai drafts keep 32 over 8, the whole block seen.
+// shares. The other families' drafts keep 32 over 8, the whole block seen.
 void testDraftHeads(const std::filesystem::path &fixtures) {
   SourceModel source = mlxModel(fixtures, "qwen3.6-35b-a3b");
   const model::ModelDescriptor incoai = inspect(source);

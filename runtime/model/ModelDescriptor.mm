@@ -748,7 +748,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                   {"rms_norm_eps", SPLASH_RMS_EPSILON}});
   // Its attention heads, a pair the kernels are built for (draftLayout
   // refuses another), and whether its block rows attend causally
-  // (is_causal): RadixArk's Qwen4-35B-A3B draft's do, the incoai drafts'
+  // (is_causal): Qwen4-35B-A3B's drafts' do, the other families' drafts'
   // see the whole block.
   const DraftAttentionHeads heads{
       .query = requireWhole(draft[@"num_attention_heads"], "draft config num_attention_heads"),

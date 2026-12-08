@@ -25,14 +25,15 @@ engine refuses with its reason; no weight file is downloaded for either. An MLX
 target's tensor shapes are checked only when the model loads; an MLX vision
 tower's weights, which must not be quantized (`VisionLoader.cpp`), once its
 files have downloaded ([Vision](#vision)) and at every load.
-`families.FAMILIES` names the draft trained for each family (RadixArk's
-`RadixArk/Qwen4-35B-A3B-Dflash2` for Qwen4-35B-A3B, incoai's for the others);
-repository names and model-card `base_model` fields play no part. Families of
-one model type, Qwen3.6-35B-A3B and Qwen3.5-122B-A10B (`qwen3_5_moe_text`,
-GGUF `qwen35moe`), are told apart by their sizes, and a fine-tune of either,
-such as Ornith-1.5-35B-A3B or Ornith-1.5-122B, is its family; so are
-Qwen3.8-Flash-Next and Qwen4-35B-A3B, of one architecture (GGUF `qwen4exp`;
-`qwen4_exp_text` and `qwen4_moe_text` checkpoints). A layout type
+`families.FAMILIES` names the draft trained for each family (incoai's;
+`incoai/Qwen4-35B-A3B-DFlash2` is a fine-tune of RadixArk's
+`RadixArk/Qwen4-35B-A3B-Dflash2`); repository names and model-card `base_model`
+fields play no part. Families of one model type, Qwen3.6-35B-A3B and
+Qwen3.5-122B-A10B (`qwen3_5_moe_text`, GGUF `qwen35moe`), are told apart by
+their sizes, and a fine-tune of either, such as Ornith-1.5-35B-A3B or
+Ornith-1.5-122B, is its family; so are Qwen3.8-Flash-Next and Qwen4-35B-A3B, of
+one architecture (GGUF `qwen4exp`; `qwen4_exp_text` and `qwen4_moe_text`
+checkpoints). A layout type
 (`Qwen3_8.hpp`, `Qwen3_6Moe.hpp`, `Qwen4Exp.hpp`, `Flint.hpp`,
 `Inkling2Loop.hpp` in `runtime/model/`) is an architecture, whose code its
 families share, and each family is a value of it in one list,
@@ -678,12 +679,12 @@ target's (Flint's vocabulary keeps no mask token: a Flint draft chooses one of
 its reserved special tokens, 150019 to 150143, as its
 `dflash_config.mask_token_id`, which the target's layout then holds,
 `QwenTargetDimensions::firstDraftMaskToken`), and its attention (32 query and
-8 KV heads of 128, as the incoai drafts have, or 16 and 2, as RadixArk's
-Qwen4-35B-A3B draft has), selector (rank 256, 16 candidates) and 2048-token
+8 KV heads of 128, as the other families' drafts have, or 16 and 2, as
+Qwen4-35B-A3B's have), selector (rank 256, 16 candidates) and 2048-token
 window in every layer (its `layer_types` all `sliding_attention`) are
 those the kernels are built for. Its block rows see each other, or, where its
-`is_causal` is true (RadixArk's), each only those up to its own; either way
-every row sees the window of context it reaches. A key its config states as
+`is_causal` is true (Qwen4-35B-A3B's), each only those up to its own; either
+way every row sees the window of context it reaches. A key its config states as
 `null` reads as absent. Its block is at least the kernels' 8 rows, of which a
 cycle drafts the first (the Qwen3.5-122B-A10B draft was trained to fill 16;
 `readDraftLayout` in `ModelDescriptor.mm`); the kernels take any hidden width of
@@ -905,7 +906,7 @@ streaming](api.md#output-limits-and-streaming)) count the proposals a cycle veri
 The target writes the rows of the layers the draft reads, as its family names
 them, for each row it reads; Qwen3.8-Flash-Next's, whose layers carry four
 hyper-connection streams, as the streams' mean, summed in fp32 and stored as
-bf16, as the draft was trained on it. Qwen4-35B-A3B's draft (RadixArk's)
+bf16, as the draft was trained on it. Qwen4-35B-A3B's draft
 reads at each id instead the mix of those streams the next layer's mixer
 reads, its streams normalized, gated and averaged into its block input, as
 SGLang's capture of a Qwen4 target records it (it captures each id's next
@@ -979,13 +980,14 @@ state per token, and its decode work, are about 1.8 times the base model's.
 On a 32-core M5 Max, Looped-Qwen4-35B-A3B decodes Qwen4-35B-A3B MLX 4-bit
 at 137 tok/s with three passes and 178 with two, where the base model runs
 230 (greedy, thinking off, 12 short prompts). A draft reads the last pass's rows of each
-layer it reads (RadixArk's draft layers 19, 23, 27, 31 and 35 become
+layer it reads (layers 19, 23, 27, 31 and 35, which its drafts read, become
 applications 51, 55, 59, 63 and 67); though trained on the base model,
-RadixArk's draft accepted 54% of its tokens there against the base model's
-47%. An adapter of identity gates (state and mix gates and gamma 0, kappa 1)
-gives the base model's tokens exactly, three passes and all. The adapter's files
-count in the model's identity, so neither the base model nor another adapter
-reuses its cached prefixes.
+RadixArk's draft, from which incoai's was fine-tuned, accepted 54% of its
+tokens there against the base model's 47%. An adapter of identity gates
+(state and mix gates and gamma 0, kappa 1) gives the base model's tokens
+exactly, three passes and all. The adapter's files count in the model's
+identity, so neither the base model nor another adapter reuses its cached
+prefixes.
 
 Splash runs the release's open-channel recurrence alone: a manifest with
 `loop_cd_omega` other than 0 (LoopCD), `mixer_source` other than `core_exit`,
