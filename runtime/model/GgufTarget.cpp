@@ -7,14 +7,18 @@
 #include <string>
 
 namespace splash::model {
-std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &directory) {
-  std::vector<std::filesystem::path> found;
+TargetGgufFiles findTargetGgufs(const std::filesystem::path &directory) {
+  TargetGgufFiles files;
+  std::vector<std::filesystem::path> &found = files.parts;
   std::error_code error;
-  for (const auto &entry : std::filesystem::directory_iterator(directory, error))
+  for (const auto &entry : std::filesystem::directory_iterator(directory, error)) {
     if (entry.path().extension() == ".gguf") found.push_back(entry.path());
+    // The table file's name is no .gguf's, so that it is none of the parts.
+    if (entry.path().filename() == "ple-table") files.table = entry.path();
+  }
   if (error) throw GgufError("cannot list target directory: " + directory.string());
   if (found.empty()) throw GgufError("target directory holds no GGUF: " + directory.string());
-  if (found.size() == 1) return found;
+  if (found.size() == 1) return files;
   // A split GGUF is the parts of one name, NAME-0000K-of-0000N.gguf, K = 1..N,
   // as the installer holds it (upstream.split_order); any other second file is
   // an error. Of one name, name order is split order.
@@ -43,14 +47,14 @@ std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &
   }
   for (size_t index = 0; index < parts.size(); ++index)
     if (parts[index].number != index + 1 || parts[index].count != parts.size()) throw GgufError(notSplit);
-  return found;
+  return files;
 }
 
 GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
-                                   const std::vector<std::filesystem::path> &paths, const GgufTargetPlan &plan,
+                                   const TargetGgufFiles &files, const GgufTargetPlan &plan,
                                    SparseRowStoreOptions table, ExpertStoreOptions experts,
                                    gguf::Float16Weights weights)
-    : GgufTargetLoader(backend, images, std::make_shared<Planned>(paths), plan, std::move(table), experts, weights) {}
+    : GgufTargetLoader(backend, images, std::make_shared<Planned>(files), plan, std::move(table), experts, weights) {}
 
 GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                                    std::shared_ptr<Planned> planned, const GgufTargetPlan &plan,

@@ -253,10 +253,13 @@ def selection_link(
     return models / f"{repo_id}{serve_options.VARIANT_SEPARATOR}{variant}"
 
 
-def local_selection_link(models: Path, target, draft, mmproj, language_only) -> Path:
+def local_selection_link(
+    models: Path, target, draft, mmproj, language_only, ple=None
+) -> Path:
     """The selection link of a model prepared from local files (local.py):
     .selections/<hash of its paths and options>, apart from every Hub
-    selection's, whose hashed form is a list."""
+    selection's, whose hashed form is a list. A table file (ple) is hashed
+    only where one is given, so a selection without one keeps its link."""
     return _hashed_link(
         models,
         {
@@ -264,7 +267,8 @@ def local_selection_link(models: Path, target, draft, mmproj, language_only) -> 
             "draft": draft and str(draft),
             "mmproj": mmproj and str(mmproj),
             "language_only": language_only,
-        },
+        }
+        | ({"ple": str(ple)} if ple else {}),
     )
 
 

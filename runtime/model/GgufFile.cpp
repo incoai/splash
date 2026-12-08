@@ -160,7 +160,7 @@ uint64_t GgufTensor::elements() const {
 
 GgufFile::GgufFile(WeightSource &source) : GgufFile(std::array<WeightSource *, 1>{&source}) {}
 
-GgufFile::GgufFile(std::span<WeightSource *const> sources, GgufContents contents)
+GgufFile::GgufFile(std::span<WeightSource *const> sources, GgufContents contents, WeightSource *table)
     : sources_(sources.begin(), sources.end()) {
   if (sources_.empty()) throw GgufError("a GGUF needs at least one file");
   for (uint32_t file = 0; file < sources_.size(); ++file) parse(*sources_[file], file, contents);
@@ -172,6 +172,25 @@ GgufFile::GgufFile(std::span<WeightSource *const> sources, GgufContents contents
                     (sources_.size() == 1 ? " file" : " files"));
   if (metadata_.unsignedValue("split.tensors.count").value_or(tensors_.size()) != tensors_.size())
     throw GgufError("the GGUF's split files hold another number of tensors than split.tensors.count");
+  // The table file is a GGUF of its own, parsed apart: its alignment places
+  // its tensors, and nothing else of its metadata is kept, so its split.*
+  // keys, the stamp of the split it was cut from, are held to nothing. A
+  // refusal names no path: the model check reads a copy of its header.
+  if (table) {
+    GgufFile held;
+    held.parse(*table, 0, contents);
+    if (held.tensors_.empty()) throw GgufError("the table file holds no tensor");
+    for (GgufTensor &tensor : held.tensors_) {
+      const auto replaced = index_.find(tensor.name);
+      if (replaced == index_.end())
+        throw GgufError("the table file holds " + tensor.name + ", which the GGUF does not");
+      if (tensors_[replaced->second].dims != tensor.dims)
+        throw GgufError("the table file holds " + tensor.name + " in another shape than the GGUF");
+      tensor.file = static_cast<uint32_t>(sources_.size());
+      tensors_[replaced->second] = std::move(tensor);
+    }
+    sources_.push_back(table);
+  }
   rotation_ = readRotation();
 }
 
@@ -404,6 +423,10 @@ const GgufTensor &GgufFile::require(std::string_view name) const {
 
 OpenGguf::OpenGguf(const std::vector<std::filesystem::path> &paths, GgufContents contents)
     : file_(openSources(sources_, paths), contents) {}
+
+OpenGguf::OpenGguf(const TargetGgufFiles &files, GgufContents contents)
+    : file_(openSources(sources_, files.parts), contents,
+            files.table ? &sources_.emplace_back(*files.table) : nullptr) {}
 
 void OpenGguf::checkUnchanged() const {
   for (const WeightSource &source : sources_) source.checkUnchanged();

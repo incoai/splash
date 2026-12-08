@@ -21,8 +21,9 @@ namespace splash::model {
 
 // The .gguf files of a target directory: its one GGUF, or every part of a
 // split one, the parts of one name (NAME-0000K-of-0000N.gguf, K = 1..N), in
-// split order.
-[[nodiscard]] std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &directory);
+// split order; and their table file, ple-table, where `splash serve --ple
+// FILE` linked FILE (install/assembly.py GGUF_TABLE).
+[[nodiscard]] TargetGgufFiles findTargetGgufs(const std::filesystem::path &directory);
 
 // How a family's GGUFs plan (GgufTargetLoader): its images, from a GGUF's
 // metadata with what streams, its layer images first, `layerImages` of them,
@@ -51,7 +52,7 @@ public:
   // (streamedExperts()) instead of loading with their layers. 16-bit
   // projections load as `weights` says (gguf::float16Planes).
   GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
-                   const std::vector<std::filesystem::path> &paths, const GgufTargetPlan &plan,
+                   const TargetGgufFiles &files, const GgufTargetPlan &plan,
                    SparseRowStoreOptions table = {}, ExpertStoreOptions experts = {},
                    gguf::Float16Weights weights = gguf::Float16Weights::Published);
 
@@ -68,7 +69,7 @@ public:
 private:
   // The GGUF's files and its images, which their writers share.
   struct Planned {
-    explicit Planned(const std::vector<std::filesystem::path> &paths) : source(paths) {}
+    explicit Planned(const TargetGgufFiles &files) : source(files) {}
     OpenGguf source;
     std::vector<gguf::Image> images;
   };

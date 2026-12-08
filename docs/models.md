@@ -1462,6 +1462,28 @@ combined with `--model-dir`, and `--mmproj` requires `--model-dir` and cannot be
 `--language-only`. Files are linked, and each start prepares them again under
 the same validation, publication and lifetime rules described below.
 
+`--ple` supplies a local GGUF file that holds the n-gram table
+(`per_layer_token_embd.weight`) of a Qwen4-35B-A3B or Qwen3.8-Flash-Next GGUF,
+which the target loads in place of its own, as llama.cpp's `--ple` does: a
+quant that ships an IQ4_NL table serves with the Q8_0 or BF16 one its
+publisher keeps beside it, as Unsloth does in `engram/`:
+
+```sh
+splash serve --model local/qwen4 \
+  --model-dir /models/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --ple /models/Qwen4-35B-A3B-GGUF/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file
+```
+
+The file may have any name and be stamped as a part of any split: its
+metadata is not the target's. It loads in every type a table of the target's
+own loads in, and [streams](server.md#ple-table-streaming) as one does. The
+engine's model check refuses a file that holds no tensor, or a tensor the
+target does not hold in the same shape. The target keeps all its own files:
+a split GGUF without the part that holds its table is incomplete, as it is
+without `--ple`, though that part's table is not read. `--ple` requires
+`--model-dir`, and an MLX target, whose table is in its checkpoint, refuses
+one.
+
 An application that downloads models itself prepares them for the server
 with `install.local.prepare_local_model`, the installer's one public
 interface, and starts the server on the directory it returns. It runs in
@@ -1506,6 +1528,8 @@ or have no use.
   one, a GGUF target serves text only, and a target of a family without a
   vision tower refuses one. An MLX target serves images with the tower in
   its checkpoint unless `language_only=True`.
+- `ple`: a GGUF file that holds a GGUF target's n-gram table, which the
+  target loads in place of its own, as `--ple` above.
 - `models_dir`: where prepared models are kept, Splash's own models
   directory by default ([files Splash writes](server.md#files-splash-writes)).
 

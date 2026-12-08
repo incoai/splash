@@ -952,9 +952,10 @@ void checkPleTable(const std::filesystem::path &directory) {
 
 // The dense target split in two as GGUF's split files store it, half
 // its tensors in each part, last part written first: findTargetGgufs takes
-// the parts in split order, past a file that is not a GGUF, and refuses
-// another GGUF beside them, parts of another count, or parts of several
-// names, as the installer does (upstream.split_order). The plan of the parts
+// the parts in split order, past a file that is not a GGUF, and their table
+// file (`splash serve --ple`) apart from them, and refuses another GGUF
+// beside them, parts of another count, or parts of several names, as the
+// installer does (upstream.split_order). The plan of the parts
 // writes the whole file's images, each tensor read from the part that holds
 // it, at its offset in that part.
 void checkSplit(const std::filesystem::path &directory) {
@@ -977,7 +978,14 @@ void checkSplit(const std::filesystem::path &directory) {
     for (const Tensor &tensor : held[number]) partOf[tensor.name] = number;
   }
   splash::test::writeFile(split / "target-00002-of-00002.gguf.incomplete", "a download in progress");
-  check(model::findTargetGgufs(split) == parts, "findTargetGgufs takes a split GGUF's parts in split order");
+  model::TargetGgufFiles found = model::findTargetGgufs(split);
+  check(found.parts == parts && !found.table, "findTargetGgufs takes a split GGUF's parts in split order");
+  const auto table = split / "ple-table";
+  std::filesystem::copy_file(parts[1], table);
+  found = model::findTargetGgufs(split);
+  check(found.parts == parts && found.table == table,
+        "findTargetGgufs takes ple-table beside a split GGUF's parts as their table file");
+  std::filesystem::remove(table);
   const auto refused = [&] {
     try {
       (void)model::findTargetGgufs(split);
