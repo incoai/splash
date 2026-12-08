@@ -2,6 +2,7 @@
 
 #include "model/DFlashDraft.hpp"
 #include "model/Flint.hpp"
+#include "model/Gemma4.hpp"
 #include "model/Inkling2Loop.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
@@ -62,6 +63,13 @@ namespace splash::test {
   constexpr model::Inkling2LoopLayout target;
   constexpr std::array<uint32_t, 4> targetLayers{5, 23, 41, 48};
   return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 6912, 10'000.0F, targetLayers);
+}
+
+// A draft of made-up sizes for Gemma 4 26B-A4B: one layer, reading the rows of target layers 0, 1, 5, 6, 11, 17, 23 and 29.
+[[nodiscard]] inline model::DFlashDraftLayout gemma4Draft() {
+  constexpr model::Gemma4Layout target;
+  constexpr std::array<uint32_t, 8> targetLayers{0, 1, 5, 6, 11, 17, 23, 29};
+  return model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 512, 10'000.0F, targetLayers);
 }
 
 // The vision tower of Qwen3.8-27B, projecting into its hidden width.

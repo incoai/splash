@@ -125,7 +125,8 @@ struct DraftStateLayout final {
     return uint64_t{layers} * 2 * tensorBytes();
   }
   [[nodiscard]] constexpr uint64_t windowBytes() const noexcept {
-    return draft_context_window_bytes(contextWidth);
+    // A family loaded without a draft keeps no context window (no layers).
+    return layers ? draft_context_window_bytes(contextWidth) : 0;
   }
 
   bool operator==(const DraftStateLayout &) const = default;
@@ -142,7 +143,9 @@ struct CompositeStateLayout final {
   DraftStateLayout draft;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
-    return target.valid() && draft.valid();
+    // A family loaded without a draft (ModelDescriptor::draftOptional) holds
+    // no draft state: its draft layout has no layers.
+    return target.valid() && (!draft.layers || draft.valid());
   }
   [[nodiscard]] constexpr uint64_t laneBytes() const noexcept {
     return kLaneGdnCells * target.cellBytes() + draft.ringBytes() +

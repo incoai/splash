@@ -1,0 +1,78 @@
+#include "model/Gemma4.hpp"
+
+#include "model/QwenTargetLoader.hpp"
+
+#include <stdexcept>
+
+namespace splash::model {
+
+// A layer image holds, in order (GgufImage.cpp Gemma4Gguf): attn_norm; the
+// attention's q, k and (a sliding layer's) v as one fused projection, its q
+// and k norms of its head dimension and its output projection;
+// post_attention_norm; ffn_norm, the dense gate, up and down, post_ffw_norm_1;
+// pre_ffw_norm_2, the router's input scale, the MoE block (readMoeBlock:
+// router, routed experts, expert scales); post_ffw_norm_2; post_ffw_norm;
+// layer_output_scale. The head image holds output_norm, rope_freqs and the
+// logits projection.
+Gemma4Weights loadGemma4Weights(metal::MetalBackend &backend, Gemma4Layout layout, const QwenTargetFiles &files) {
+  if (!std::holds_alternative<std::reference_wrapper<GgufTargetLoader>>(files))
+    throw std::invalid_argument("Gemma 4 loads from a GGUF alone");
+  return loadQwenTarget<Gemma4Weights>(
+      backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
+        Gemma4Weights result;
+        result.layout = layout;
+        result.layers.reserve(layout.layers);
+        const uint32_t hidden = layout.hiddenSize;
+        for (uint32_t index = 0; index < layout.layers; ++index) {
+          const auto attention = layout.attentionGeometry(index);
+          WeightFile file = loader.layer(index);
+          Gemma4LayerWeights &layer = result.layers.emplace_back();
+          layer.inputNorm = format.norm(file, hidden, "input-norm");
+          layer.mixer.inputProjection =
+              attention.sharedKv ? format.fused(file, attention.projectedWidth(), hidden, {"attn-q", "attn-k"})
+                                 : format.fused(file, attention.projectedWidth(), hidden, {"attn-q", "attn-k", "attn-v"});
+          layer.mixer.queryNorm = format.norm(file, attention.headDimension, "query-norm");
+          layer.mixer.keyNorm = format.norm(file, attention.headDimension, "key-norm");
+          layer.mixer.outputProjection = format.projection(file, hidden, attention.queryWidth(), "attention-output");
+          layer.attentionOutputNorm = format.norm(file, hidden, "post-attention-norm");
+          layer.denseNorm = format.norm(file, hidden, "dense-ffn-norm");
+          layer.dense = Gemma4DenseFfnWeights{format.projection(file, layout.intermediateSize, hidden, "mlp-gate"),
+                                              format.projection(file, layout.intermediateSize, hidden, "mlp-up"),
+                                              format.projection(file, hidden, layout.intermediateSize, "mlp-down")};
+          layer.denseOutputNorm = format.norm(file, hidden, "dense-ffn-output-norm");
+          layer.moeNorm = format.norm(file, hidden, "moe-norm");
+          layer.routerInputScale = format.norm(file, hidden, "router-input-scale");
+          layer.moe = readMoeBlock(file, layout, experts, layout.moeBlock(index));
+          layer.moeOutputNorm = format.norm(file, hidden, "moe-output-norm");
+          layer.ffnOutputNorm = format.norm(file, hidden, "ffn-output-norm");
+          layer.layerOutputScale = file.section(kFloat32Bytes, "layer-output-scale");
+          file.finish();
+          result.files.push_back(file.record());
+        }
+        {
+          WeightFile file = loader.head();
+          result.finalNorm = format.norm(file, hidden, "final-norm");
+          result.ropeFactors = file.section(uint64_t{layout.fullAttentionRotaryPairs} * kFloat32Bytes, "rope-factors");
+          result.logitsProjection = format.projection(file, layout.vocabularySize, hidden, "logits");
+          // bf16 logits would round near-ties together (readQwenTargetHead).
+          result.logitsProjection.destination = ops::FloatOutput::Float32;
+          file.finish();
+          result.files.push_back(file.record());
+        }
+        {
+          WeightFile file = loader.embedding();
+          result.tokenEmbedding = format.embedding(file, layout.vocabularySize, hidden);
+          file.finish();
+          result.files.push_back(file.record());
+        }
+        return result;
+      });
+}
+
+const ops::BlockMoeWeights *qwenMoeBlock(const Gemma4LayerWeights &layer) noexcept { return &layer.moe; }
+
+std::optional<ops::SwiGluProjections> denseFfn(const Gemma4LayerWeights &layer) noexcept {
+  return layer.dense.projections();
+}
+
+} // namespace splash::model

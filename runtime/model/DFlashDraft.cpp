@@ -99,6 +99,10 @@ DFlashDraftRing::DFlashDraftRing(
     : tracker_(std::move(tracker)), layers_(layout.layers) {
   if (!tracker_)
     throw std::invalid_argument("draft state allocation tracker is empty");
+  // A family loaded without a draft (ModelDescriptor::draftOptional) has no
+  // draft layers: its rings hold nothing and take no memory.
+  if (!layout.layers)
+    return;
   const uint64_t before = backend.memoryStats().allocatedBytes;
   const metal::MetalBuffer base = backend.allocateBuffer(
       layout.ringBytes(), metal::BufferStorage::Shared, label);
@@ -128,6 +132,9 @@ DFlashContextWindow::DFlashContextWindow(
     : tracker_(std::move(tracker)) {
   if (!tracker_)
     throw std::invalid_argument("draft state allocation tracker is empty");
+  // Nor, without a draft, its context window.
+  if (!layout.layers)
+    return;
   const uint64_t before = backend.memoryStats().allocatedBytes;
   buffer_ = backend.allocateBuffer(layout.windowBytes(), metal::BufferStorage::Shared, label);
   actualAllocatedBytes_ =
@@ -152,6 +159,9 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
       finish_(finish), subsetHead_(subsetRows(backend, head, subset)),
       narrowSubsetHead_(subsetRows(backend, head, narrowSubset).plannedAs(subsetHead_.outputSize)),
       contextKvProjections_(contextKvRows(backend, weights)) {
+  // A model loaded without a draft keeps one that is never encoded.
+  if (weights.layout.absent())
+    return;
   if (head.outputSize != weights.layout.vocabularySize)
     throw std::invalid_argument("a draft's head is its vocabulary's");
   if (!finish.tokens || finish.tokens > head.outputSize || !(finish.softcap >= 0.0F) ||

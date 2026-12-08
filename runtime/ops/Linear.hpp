@@ -38,9 +38,11 @@ namespace splash::ops {
 enum class FloatTile : uint8_t { Simdgroup, NeuralAccelerator };
 // out[r][outOffset + n] = sum_k input[r][k] W[n][k] for rows r < `rows` of a
 // float segment, into a destination of `outStride` columns (LinearGguf.cpp).
+// An fp32 `inputType` (Gemma 4's router input) runs on the simdgroup tile alone
+// (gguf_float_<weights>_<output>_xf32): the accelerator's matmul takes bf16 operands.
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weights,
                   metal::MetalBuffer output, uint32_t rows, uint32_t outStride, uint32_t outOffset,
-                  FloatOutput type, FloatTile tile);
+                  FloatOutput type, FloatTile tile, FloatInput inputType = FloatInput::BFloat16);
 // One of several float projections of an input, each into its own
 // destination on its own tile, as the QSA indexer projects its query and key.
 struct FloatProjection final {
@@ -54,7 +56,7 @@ struct FloatProjection final {
 // GGUF_FLOAT_PROJECTIONS (metal/abi/Gguf.h) consecutive ones of one value
 // type and tile, so that each one's outputs are those of its own dispatch.
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::span<const FloatProjection> projections,
-                  uint32_t rows, FloatOutput type);
+                  uint32_t rows, FloatOutput type, FloatInput inputType = FloatInput::BFloat16);
 // The int8 prefill tile's input (gguf_prefill_int8_quantize): `rows` bf16
 // rows of `inputSize` as int8 codes, a byte an input, and a float2 of scales
 // per GGUF_PREFILL_INT8_GROUP inputs of each row, at row stride

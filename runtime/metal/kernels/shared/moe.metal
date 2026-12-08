@@ -166,7 +166,8 @@ inline void moe_route_select_biased(device const float *scores, device const flo
 // scalar gate, each routing a compiled routing (ops::kCompiledMoeRoutings)
 // under its select suffix: the softmax one on SPLASH_MOE_EXPERT_SLOTS slots
 // or (_e512) SPLASH_MOE_WIDE_EXPERT_SLOTS, Qwen3.8-Flash-Next's 512 experts,
-// and Flint's on SPLASH_MOE_EXPERT_SLOTS, its 256.
+// and Flint's on SPLASH_MOE_EXPERT_SLOTS, its 256, and Gemma 4's (_s0) there,
+// its 128.
 #define MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, SharedGate, input, shared_gate) \
     threadgroup float row_scores[Slots];                                       \
     threadgroup float ordered[Slots];                                          \
@@ -206,6 +207,8 @@ MOE_ROUTE_SELECT_ENTRY(moe_route_select_f32, SPLASH_MOE_EXPERT_SLOTS, MoeRouter:
 MOE_ROUTE_SELECT_ENTRY(moe_route_select_f32_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, MoeRouter::Softmax, 1)
 MOE_ROUTE_SELECT_UNGATED_ENTRY(moe_route_select_f32_sigmoid_s2, SPLASH_MOE_EXPERT_SLOTS,
                                MoeRouter::SigmoidNormalized, 2)
+// Gemma 4's: softmax weights of the top k, no shared expert.
+MOE_ROUTE_SELECT_UNGATED_ENTRY(moe_route_select_f32_s0, SPLASH_MOE_EXPERT_SLOTS, MoeRouter::Softmax, 0)
 #undef MOE_ROUTE_SELECT_UNGATED_ENTRY
 #undef MOE_ROUTE_SELECT_ENTRY
 #undef MOE_ROUTE_SELECT_BODY

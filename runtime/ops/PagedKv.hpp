@@ -265,12 +265,47 @@ struct Layout final {
   uint64_t windowedLayers = 0;
   // How an attention reads the pages.
   Reads reads = Reads::EveryPage;
+  // A view: the layers no window bounds,
+  // those of a block's base page, store baseKvHeads heads of
+  // baseHeadDimension inside each of their slots, which keep the geometry
+  // above (Gemma 4: 2 heads of 512 in a slot of 8 of 256), so that every page
+  // is still one size. A head's keys are its rows of baseHeadDimension
+  // ([head][token][dimension], the first baseKvHeads x baseHeadDimension /
+  // headDimension heads' slabs of keys), its values dimension-major (byte for
+  // byte the same heads' slabs of values), and with INT8 its scales one per
+  // (head, token) in the first baseKvHeads scale rows. Zero: no view.
+  // baseView() is the layout the base layers' attention takes, whose
+  // pageKvHeads and pageHeadDimension are the pages' geometry; zero for the
+  // pages' own layout. Every byte count below is the pages'.
+  uint32_t baseKvHeads = 0;
+  uint32_t baseHeadDimension = 0;
+  uint32_t pageKvHeads = 0;
+  uint32_t pageHeadDimension = 0;
+
+  // The geometry the pages are laid out in: a view's pages', or
+  // the layout's own.
+  [[nodiscard]] constexpr uint32_t storedKvHeads() const noexcept { return pageKvHeads ? pageKvHeads : kvHeads; }
+  [[nodiscard]] constexpr uint32_t storedHeadDimension() const noexcept {
+    return pageHeadDimension ? pageHeadDimension : headDimension;
+  }
+  [[nodiscard]] constexpr bool hasBaseView() const noexcept { return baseKvHeads != 0; }
+  [[nodiscard]] constexpr bool isView() const noexcept { return pageKvHeads != 0; }
 
   // A block-selecting reader gathers token-major values, and only it reads
   // a block index.
   // A window bounds some layers but not all, and a block index lives in a
   // block's one page, so a windowed layout has none.
+  // A view of heads (a base view's, or a view's own of its pages)
+  // fits the pages' slot: its heads are at most theirs, each a whole number of
+  // their heads, its keys and values no more than theirs; it sits in a dense
+  // reader's dimension-major pages, and with a base view the base page holds
+  // the layers no window bounds alone.
   [[nodiscard]] constexpr bool valid() const noexcept {
+    const auto fits = [](uint32_t heads, uint32_t dimension, uint32_t inHeads, uint32_t inDimension) {
+      return heads && dimension && heads <= inHeads && dimension % inDimension == 0 &&
+             uint64_t{heads} * dimension <= uint64_t{inHeads} * inDimension;
+    };
+    const bool viewed = hasBaseView() || isView();
     return attentionLayers && kvHeads && headDimension && validFormat(format) &&
            (!formatFacts(format)->tokenMajorValuesOnly || valuesTokenMajor) &&
            (!formatFacts(format)->scaleBlock || headDimension % formatFacts(format)->scaleBlock == 0) &&
@@ -278,7 +313,34 @@ struct Layout final {
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
            (!windowedLayers || !indexDimension) && (reads != Reads::SelectedBlocks || valuesTokenMajor) &&
-           (!indexDimension || reads == Reads::SelectedBlocks);
+           (!indexDimension || reads == Reads::SelectedBlocks) &&
+           (!baseKvHeads == !baseHeadDimension) && (!pageKvHeads == !pageHeadDimension) &&
+           !(hasBaseView() && isView()) &&
+           (!hasBaseView() || (windowedLayers && fits(baseKvHeads, baseHeadDimension, kvHeads, headDimension))) &&
+           (!isView() || fits(kvHeads, headDimension, pageKvHeads, pageHeadDimension)) &&
+           (!viewed || (reads == Reads::EveryPage && !valuesTokenMajor && !indexDimension));
+  }
+  // The layout the base layers' attention reads and stores in:
+  // the view's heads, in pages of this layout's geometry. A layout without a
+  // base view has none (an invalid layout).
+  [[nodiscard]] constexpr Layout baseView() const noexcept {
+    Layout view = *this;
+    view.kvHeads = baseKvHeads;
+    view.headDimension = baseHeadDimension;
+    view.baseKvHeads = view.baseHeadDimension = 0;
+    view.pageKvHeads = hasBaseView() ? kvHeads : 0;
+    view.pageHeadDimension = hasBaseView() ? headDimension : 0;
+    return view;
+  }
+  // The layout layer `layer` attends in: its base view where it is
+  // a base layer (not windowed) of a layout with one, else this one; and the
+  // layout block page `page` holds its regions in (page 0 the base page), by
+  // which its path commit moves their rows.
+  [[nodiscard]] constexpr Layout layerLayout(uint32_t layer) const noexcept {
+    return hasBaseView() && !windowed(layer) ? baseView() : *this;
+  }
+  [[nodiscard]] constexpr Layout pageLayout(uint32_t page) const noexcept {
+    return hasBaseView() && page == 0 ? baseView() : *this;
   }
   [[nodiscard]] constexpr bool windowed(uint32_t layer) const noexcept {
     return layer < 64 && (windowedLayers >> layer & 1);
@@ -335,10 +397,11 @@ struct Layout final {
   // a block's for NVFP4, none for BF16.
   [[nodiscard]] constexpr uint32_t elementsPerScale() const noexcept {
     const FormatFacts *facts = formatFacts(format);
-    return !facts ? 0 : facts->tokenScaleBytes ? headDimension : facts->scaleBlock;
+    return !facts ? 0 : facts->tokenScaleBytes ? storedHeadDimension() : facts->scaleBlock;
   }
+  // The pages' geometry (storedKvHeads), a view's too.
   [[nodiscard]] constexpr uint64_t elementsPerLayerPage() const noexcept {
-    return uint64_t{kPageTokens} * kvHeads * headDimension;
+    return uint64_t{kPageTokens} * storedKvHeads() * storedHeadDimension();
   }
   [[nodiscard]] constexpr uint64_t scalesPerTensorLayerPage() const noexcept {
     return elementsPerScale() ? elementsPerLayerPage() / elementsPerScale() : 0;
@@ -355,11 +418,19 @@ struct Layout final {
                                                : 0;
   }
   // Keys and values share one data and one scale geometry per layer page.
+  // By the pages' geometry (storedKvHeads, storedHeadDimension): a view's
+  // regions are its pages' (a token scale a page head, as INT8's).
   [[nodiscard]] constexpr uint64_t dataBytesPerLayerPage() const noexcept {
-    return uint64_t{kPageTokens} * kvHeads * dataBytesPerTokenHead();
+    const FormatFacts *facts = formatFacts(format);
+    return facts ? uint64_t{kPageTokens} * storedKvHeads() * storedHeadDimension() * facts->dataBits / 8 : 0;
   }
   [[nodiscard]] constexpr uint64_t scaleBytesPerLayerPage() const noexcept {
-    return uint64_t{kPageTokens} * kvHeads * scaleBytesPerTokenHead();
+    const FormatFacts *facts = formatFacts(format);
+    return !facts ? 0
+           : facts->tokenScaleBytes
+               ? uint64_t{kPageTokens} * storedKvHeads() * facts->tokenScaleBytes
+           : facts->scaleBlock ? uint64_t{kPageTokens} * storedKvHeads() * storedHeadDimension() / facts->scaleBlock
+                               : 0;
   }
   // The K/V bytes of one layer's page; the index bytes are apart.
   [[nodiscard]] constexpr uint64_t bytesPerLayerPage() const noexcept {

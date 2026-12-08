@@ -2,7 +2,7 @@
 
 // Plans the images (model/GgufImageLayout.hpp) of a target read straight
 // from a GGUF of its family's architecture (each layout's ggufArchitecture:
-// qwen35, qwen35moe, qwen4exp or flint), from its metadata alone: section
+// qwen35, qwen35moe, qwen4exp, flint or gemma4), from its metadata alone: section
 // offsets, the header and descriptor bytes, and the source rows each tensor
 // section is written from (model/GgufPreparation.hpp). A 3-D expert tensor
 // is one quantized tensor of experts * N rows.

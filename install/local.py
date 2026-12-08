@@ -154,7 +154,8 @@ def _prepare(target, draft, mmproj, lora, language_only, models_root):
                 source, inspected.tokenizer, lambda: _release(inspected.tokenizer)
             )
         repo = _draft(inspected.family, draft)
-        files |= upstream.draft_files(repo, inspected)
+        if repo is not None:
+            files |= upstream.draft_files(repo, inspected)
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
     files |= adapter
     record = upstream.assembly_record(
@@ -424,9 +425,17 @@ def _draft(family, draft):
     draft released for family at the commit the Hugging Face cache records
     for its default branch, or where the cache lacks it or holds it in part
     a draft the family named before that it holds (upstream.family_draft),
-    with no request to the Hub (hub.Repository.resolve)."""
+    with no request to the Hub (hub.Repository.resolve), or None for a family
+    whose models run without one (draft_optional)."""
     if draft:
         return hub.Repository.local_directory(draft)
+    if family.draft_optional:
+        return None
+    if family.draft_repo is None:
+        raise ModelError(
+            f"no DFlash2 draft is released for {family.name}; pass the directory "
+            f"of a {family.name} DFlash2 draft as draft"
+        )
     # Splash ships no hf command: Hugging Face's own package installs it.
     download = (
         f"run 'hf download {family.draft_repo}' "

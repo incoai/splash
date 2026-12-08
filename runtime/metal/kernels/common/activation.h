@@ -22,6 +22,12 @@ inline float splash_gelu_tanh(float x) {
   return 0.5f * x *
       (1.0f + precise::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
 }
+// A GELU-gated value of bf16 up u and gate g, u * gelu_pytorch_tanh(g) in fp32 (ops::MoeActivation::GeluTanh,
+// llama.cpp's ggml_geglu_split(g, u)): the MoE experts' gate/up pass (moe_gguf.metal) and Gemma 4's dense FFN
+// (gemma4_ffn.metal gemma4_geglu), and gguf-moe's reference pass, one expression.
+struct GeluTanhGate {
+  static float value(float up, float gate) { return up * splash_gelu_tanh(gate); }
+};
 inline float splash_erf(float x) {
   float sign = x < 0.0f ? -1.0f : 1.0f;
   x = fabs(x);

@@ -66,6 +66,11 @@ TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout 
   return loadInkling2LoopWeights(backend, layout, files);
 }
 
+// Gemma 4 reads its GGUF alone (loadGemma4Weights).
+TargetWeights readTarget(metal::MetalBackend &backend, const Gemma4Layout &layout, const QwenTargetFiles &files) {
+  return loadGemma4Weights(backend, layout, files);
+}
+
 // A family's target, and a looped Qwen4's with its adapter.
 template <class Layout>
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,
@@ -163,13 +168,20 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   // the vision tower's, the draft's and the LoRA adapter's here, the target's
   // by its loader.
   const auto vision = planVisionLoader(root, result.descriptor);
-  DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
+  // A family that may run without a draft (ModelDescriptor::draftOptional)
+  // and whose root has none loads no draft: its layout stays absent().
+  std::optional<DraftCheckpointLoader> draft;
+  if (!result.descriptor.draft.absent())
+    draft.emplace(backend, images, root / "draft", result.descriptor.draft);
   if (result.descriptor.lora)
     static_cast<void>(loraAdapterBytes(root / "lora", *result.descriptor.lora,
                                        std::visit([](const auto &layout) { return loraTargetShapes(layout); },
                                                   result.descriptor.target)));
   result.target = loadTarget(backend, images, root, result.descriptor, options);
-  result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  if (draft)
+    result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
+  else
+    result.draft.layout = result.descriptor.draft;
   result.vision = loadVisionWeights(backend, images, vision.get());
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),

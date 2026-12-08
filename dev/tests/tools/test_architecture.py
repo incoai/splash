@@ -705,7 +705,11 @@ class ArchitectureTests(unittest.TestCase):
     def test_family_words_are_brands_and_what_a_concrete_model_goes_by(self):
         self.assertEqual(
             check_architecture.family_words(
-                [("Gemma4-12B-Flash", "incoai/Opal-2-12B-DFlash2")],
+                [
+                    ("Gemma4-12B-Flash", "incoai/Opal-2-12B-DFlash2"),
+                    # A family no draft is released for goes by its name.
+                    ("Gemma4-4B", None),
+                ],
                 (
                     "model/Gemma4Target.hpp",
                     "model/DFlashDraft.hpp",

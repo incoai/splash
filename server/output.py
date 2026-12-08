@@ -409,6 +409,136 @@ def _call_name(value):
     return name if is_tag_name(name) else None
 
 
+# What Gemma 4 writes for a value that is neither a string nor a container:
+# JSON's number and literals, and Python's, as a template's string filter
+# spells them.
+_GEMMA_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_GEMMA_LITERALS = {
+    "true": True,
+    "false": False,
+    "null": None,
+    "True": True,
+    "False": False,
+    "None": None,
+}
+_GEMMA_SPACE = " \t\n\r"
+# A key written without quotes: the grammar's GEMMA_KEY (tool_schema.py).
+_GEMMA_BARE_KEY = re.compile(r"[^\s:{}\[\],<]+")
+
+
+class _GemmaReader:
+    """Reads Gemma 4's argument notation (ToolCallSyntax "gemma"), as
+    llama.cpp's gemma4 parser reads it: a string between two `quote`
+    tokens, an object `{key:value,...}` whose keys are bare, in the quotes
+    or in JSON's or Python's quotes, a list `[value,...]`, a JSON number,
+    true, false or null; whitespace after an opening, a comma or a colon
+    and before a close. Raises ValueError for any other text."""
+
+    def __init__(self, text, quote):
+        self.text, self.quote, self.at = text, quote, 0
+
+    def space(self):
+        while self.at < len(self.text) and self.text[self.at] in _GEMMA_SPACE:
+            self.at += 1
+
+    def expect(self, text):
+        if not self.text.startswith(text, self.at):
+            raise ValueError(f"expected {text!r}")
+        self.at += len(text)
+
+    def quoted(self, quote):
+        end = self.text.find(quote, self.at + len(quote))
+        if not self.text.startswith(quote, self.at) or end < 0:
+            raise ValueError("unclosed string")
+        value = self.text[self.at + len(quote) : end]
+        self.at = end + len(quote)
+        if _SURROGATE.search(value):
+            raise ValueError("string holds a surrogate")
+        return value
+
+    def key(self):
+        for quote in (self.quote, '"', "'"):
+            if self.text.startswith(quote, self.at):
+                key = self.quoted(quote)
+                break
+        else:
+            end = self.at
+            while end < len(self.text) and self.text[end] not in ":}":
+                end += 1
+            key = self.text[self.at : end].strip(_GEMMA_SPACE)
+            if not _GEMMA_BARE_KEY.fullmatch(key) or _SURROGATE.search(key):
+                raise ValueError("not a key")
+            self.at = end
+        self.space()
+        self.expect(":")
+        return key
+
+    def members(self, close, item, depth):
+        """The items of a container at level `depth` whose opening has been
+        read, through its close: the arguments object is level 1, as
+        _json_value counts levels."""
+        if depth > MAX_ARGUMENTS_DEPTH:
+            raise ValueError("arguments nest too deep")
+        items = []
+        self.space()
+        if self.text.startswith(close, self.at):
+            self.at += len(close)
+            return items
+        while True:
+            items.append(item(depth + 1))
+            self.space()
+            if self.text.startswith(close, self.at):
+                self.at += len(close)
+                return items
+            self.expect(",")
+            self.space()
+
+    def pair(self, depth):
+        """A key and its value, at `depth`, the value's level."""
+        key = self.key()
+        self.space()
+        return key, self.value(depth)
+
+    def object(self, depth):
+        result = {}
+        for key, value in self.members("}", self.pair, depth):
+            # A repeated key keeps its first value, as a repeated parameter does.
+            result.setdefault(key, value)
+        return result
+
+    def value(self, depth):
+        if self.text.startswith(self.quote, self.at):
+            return self.quoted(self.quote)
+        if self.text.startswith("{", self.at):
+            self.at += 1
+            return self.object(depth)
+        if self.text.startswith("[", self.at):
+            self.at += 1
+            return self.members("]", self.value, depth)
+        if number := _GEMMA_NUMBER.match(self.text, self.at):
+            self.at = number.end()
+            return json_codec.loads(number.group())
+        for literal, value in _GEMMA_LITERALS.items():
+            if self.text.startswith(literal, self.at):
+                self.at += len(literal)
+                return value
+        raise ValueError("not a value")
+
+
+def gemma_arguments(text, quote):
+    """The arguments object of a call of the "gemma" kind, `text` its
+    arguments after the header's "{" through the object's "}" (Gemma 4's
+    `key:value,...}`), with whitespace around it; None where it is not one,
+    within the depth arguments may nest (MAX_ARGUMENTS_DEPTH)."""
+    reader = _GemmaReader(text, quote)
+    try:
+        arguments = reader.object(1)
+        reader.space()
+    except (ValueError, RecursionError):
+        return None
+    return arguments if reader.at == len(text) else None
+
+
 class StreamingToolCallProjector:
     """Parse the tool calls a model writes in its chat template's layout
     (syntax, a ToolCallSyntax) out of the output as it arrives into OpenAI
@@ -602,11 +732,12 @@ class StreamingToolCallProjector:
         self.call_id = f"call_{self.request_id}_{self.call_index}"
         self.parameter_types, self.other_types = self.tool_types.of(name)
         self.arguments_read = False
-        if self.streaming and self.syntax.arguments != "json":
+        if self.streaming and self.syntax.arguments == "tags":
             # Arguments the projector writes are an object from their start.
             self._start_call(events)
-        if self.syntax.arguments == "json":
-            # The name's close, then the call's JSON object.
+        if self.syntax.arguments != "tags":
+            # The name's close, then the call's JSON object, or a "gemma"
+            # call's arguments, which are read whole at its close.
             self.state = "body_open"
         else:
             self._emit_argument("{", events)
@@ -673,7 +804,15 @@ class StreamingToolCallProjector:
         otherwise is read whole: its arguments, under the syntax's
         json_arguments_key, or its text as written where it holds none, as a
         cut call keeps its text."""
-        if self.state == "body_arguments":
+        if self.syntax.arguments == "gemma":
+            # Gemma 4's notation, as the JSON it stands for; text that is not
+            # an object in it is the call's arguments as written, which
+            # _finish_call then does not return.
+            arguments = gemma_arguments(text, self.syntax.string_quote)
+            self._emit_argument(
+                text if arguments is None else json_codec.dumps(arguments), events
+            )
+        elif self.state == "body_arguments":
             text = text.rstrip()
             self._emit_argument(text.removesuffix("}"), events)
         else:
@@ -705,9 +844,9 @@ class StreamingToolCallProjector:
         text the model wrote, once the text after it shows where the call
         ends (_settle_rejected): a call of the "json" kind whose header and
         object name no function is no call, as an opening that names none is
-        not (_not_a_call). Arguments that are not a JSON object are
-        counted."""
-        if self.syntax.arguments != "json":
+        not (_not_a_call). Gemma's notation (the "gemma" kind) is held
+        as "json" is. Arguments that are not a JSON object are counted."""
+        if self.syntax.arguments == "tags":
             self._emit_argument("}", events)
         arguments = "".join(self.argument_fragments)
         readable = _arguments_object(arguments)
@@ -741,8 +880,8 @@ class StreamingToolCallProjector:
         self.written_name = None
         self.call_streams = False
         self.argument_fragments = []
-        # A call of the "json" kind ended at its call_close.
-        self.state = "content" if self.syntax.arguments == "json" else "closing"
+        # A call of the "json" or "gemma" kind ended at its call_close.
+        self.state = "content" if self.syntax.arguments != "tags" else "closing"
 
     def _settle_rejected(self, events):
         """The text of the call _finish_call did not return, as content, once
@@ -819,7 +958,8 @@ class StreamingToolCallProjector:
                     self._not_a_call("", events)
                     continue
                 self.pending = self.pending.removeprefix(close)
-                self.state = "body_prefix"
+                # A "gemma" call's arguments follow its header's "{".
+                self.state = "body" if syntax.arguments == "gemma" else "body_prefix"
                 continue
             if self.state == "body_prefix":
                 # The object's name, as the template writes it, before the
