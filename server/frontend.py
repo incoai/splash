@@ -640,7 +640,7 @@ class Frontend:
             prompt = self._prepare_prompt(
                 body, None, deadline=deadline, without_slot=without_slot
             )
-            rendered = self._render_prompt(prompt, deadline)
+            rendered = self._render_prompt(prompt, deadline, cache_salt)
             if rendered.thinking:
                 raise APIError(
                     400,
@@ -658,7 +658,7 @@ class Frontend:
             ids = list(rendered.tokens)
             if prefix:
                 with self.latencies.measure("tokenization"):
-                    extended = list(self.prompt_tokenizer.encode(text))
+                    extended = list(self.prompt_tokenizer.encode(text, cache_salt))
                 if extended[: len(ids)] != ids or len(extended) == len(ids):
                     raise APIError(
                         400,
@@ -672,7 +672,7 @@ class Frontend:
                 with self.latencies.measure("tokenization"):
                     labels, token_ids = scoring.resolve_labels(
                         self.tokenizer,
-                        self.prompt_tokenizer.encode,
+                        lambda text: self.prompt_tokenizer.encode(text, cache_salt),
                         text,
                         ids,
                         options,
