@@ -671,6 +671,17 @@ extension LaunchOption {
             section: .api,
             kind: .choice(standard: "Off", choices: [("auto", "When Tools Are Available"), ("on", "Always")], custom: nil)),
         LaunchOption(
+            flag: "--web-search", title: "Web search",
+            help: "Lets the model search the web itself: it calls a built-in tool, the server searches without a key, and the answer is built from the results with their links cited. Requests can still ask for a search or leave it out per call, and the chat page offers the choice.",
+            section: .api, kind: .toggle(on: true)),
+        LaunchOption(
+            flag: "--web-search-engine", title: "Search engine",
+            help: "The engine the built-in search uses; Auto tries the engines in order until one answers. Which engines answer varies by network — the chat page shows the ones this server can reach.",
+            section: .api,
+            kind: .choice(standard: "Auto",
+                          choices: [("bing", "Bing"), ("duckduckgo", "DuckDuckGo"), ("google", "Google"), ("baidu", "Baidu")],
+                          custom: nil)),
+        LaunchOption(
             flag: "--served-model-name", title: "Model aliases",
             help: "Additional names apps can use to request this model.",
             section: .api,

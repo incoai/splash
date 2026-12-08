@@ -79,7 +79,8 @@ struct ServeSettingsTests {
             "--language-only": "true", "--kv-format": "bf16", "--cached-states": "exact", "--max-cache-disk": "16G",
             "--persistent-cache": "true", "--disable-ane": "true",
             "--host": "0.0.0.0", "--allowed-origin": "a.example, b.example", "--no-webui": "true",
-            "--thinking-end-text": "Now the answer. </think>",
+            "--thinking-end-text": "Now the answer. </think>", "--web-search": "true",
+            "--web-search-engine": "bing",
         ], apiKey: "secret")
         #expect(settings.serveArguments(model: "a/b", localName: nil)
             == ["serve", "--model", "a/b", "--port", "8100", "--offline", "--max-context", "131072",
@@ -87,7 +88,8 @@ struct ServeSettingsTests {
                 "--cached-states", "exact", "--max-cache-disk", "16G", "--persistent-cache", "--disable-ane",
                 "--host", "0.0.0.0",
                 "--allowed-origin", "a.example", "--allowed-origin", "b.example", "--no-webui",
-                "--thinking-end-text", "Now the answer. </think>"])
+                "--thinking-end-text", "Now the answer. </think>", "--web-search",
+                "--web-search-engine", "bing"])
         // The key reaches the server in its environment, never its command line.
         #expect(settings.environment == ["SPLASH_API_KEY": "secret"])
         #expect(settings.request("status").value(forHTTPHeaderField: "Authorization") == "Bearer secret")
@@ -2864,14 +2866,16 @@ struct ChatTests {
         #expect(ChatClient.title(in: "\"\"") == nil)
     }
 
-    /// A title is asked of the start of the first exchange, in the background, without thinking, in a
-    /// few tokens and not streamed.
+    /// A title is asked of the start of the first exchange, in the background, without thinking or
+    /// searching, in a few tokens and not streamed.
     @Test func aTitleIsAskedOfTheFirstExchangeWithoutThinking() throws {
         let body = try JSONSerialization.jsonObject(with: ChatClient.titleBody(question: "Hi", answer: String(repeating: "x", count: 3000))) as! [String: Any]
         #expect(body["reasoning_effort"] as? String == "none" && body["thinking_token_budget"] as? Int == 0)
         #expect(body["priority"] as? String == "background")
         #expect(body["max_tokens"] as? Int == 32)
         #expect(body["stream"] == nil)
+        // A title never searches, whatever the server's default is.
+        #expect(body["web_search"] as? Bool == false)
         let content = try #require(((body["messages"] as? [[String: Any]])?.first?["content"]) as? String)
         #expect(content.contains("User: Hi\n\nAssistant: " + String(repeating: "x", count: 1000)) && !content.contains(String(repeating: "x", count: 1001)))
     }
