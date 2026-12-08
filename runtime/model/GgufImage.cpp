@@ -885,7 +885,7 @@ std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions
   }
   Builder headImage(file, g, problems, "head.bin", layerImages, 2, options);
   head(headImage);
-  headImage.quantized("output.weight", g.vocabularySize, g.hiddenSize);
+  headImage.quantized(g.tiedEmbeddings ? "token_embd.weight" : "output.weight", g.vocabularySize, g.hiddenSize);
   images.push_back(headImage.finish());
   Builder embedding(file, g, problems, "embedding.bin", g.vocabularySize, g.hiddenSize, options);
   embedding.embeddingRows("token_embd.weight");

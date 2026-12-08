@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace splash::model {
@@ -127,6 +128,10 @@ struct QwenTargetDimensions {
   // selector_softcap_mode after_correction).
   float logitSoftcap = 0.0F;
   uint32_t vocabularyTokens = 0;
+  // Whether its head is its token table (tie_word_embeddings): the head's
+  // projection reads the table's tensor, as a checkpoint of it holds no
+  // other (no GGUF output.weight, no lm_head). Qwen3.5-4B's is.
+  bool tiedEmbeddings = false;
   // How its DFlash2 drafts read it, as their producer captured it. At each
   // target layer id they read (DFlashDraftLayout::targetLayers), the rows
   // that layer writes; with draftReadsLayerInputs, the rows passed into that
@@ -321,6 +326,10 @@ struct QwenHybridLayout : QwenTargetDimensions {
 
   // The family's name, as the installer pairs its draft (install/families.py).
   std::string_view family;
+  // Its vision tower's geometry, where the family's differs from its tower's
+  // (visionTower): Qwen3.5-4B's is Qwen's at 24 blocks of 1024
+  // (ops::kQwen3_5SmallVisionLayout).
+  std::optional<ops::VisionLayout> visionGeometry{};
 
   // Its layers attend through the shared attention: no variant of relative
   // attention.

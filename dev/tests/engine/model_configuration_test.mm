@@ -201,26 +201,39 @@ void testFamilies(const std::filesystem::path &fixtures) {
                       .with(&SourceModel::draft, "61\n", "61,\n      63\n"))
                   .draft == model::draftLayout(5120, 248320, 3, 8192, 1e6F, ownLayers),
           "a draft's own sizes were not its descriptor's");
-  // Qwen3.5-9B's model type is the Qwen3.8-27B's: its sizes name its
-  // family. Its conversion states tie_word_embeddings beside its
-  // text_config, not in it.
-  {
-    const model::ModelDescriptor descriptor = inspect(mlxModel(fixtures, "qwen3.5-9b"));
-    require(descriptor.target == model::TargetLayout{model::kQwen3_5_9BLayout} &&
-                descriptor.draft == test::qwen3_5_9BDraft(),
-            "an MLX Qwen3.5-9B made another descriptor");
+  // Qwen3.5-9B's and Qwen3.5-4B's model type is the Qwen3.8-27B's: their
+  // sizes name their families. The 4B's head is its token table
+  // (tiedEmbeddings), which its config states; the 9B's conversion states
+  // tie_word_embeddings beside its text_config, not in it.
+  for (const auto &[family, layout, draft] :
+       {std::tuple{"qwen3.5-9b", model::kQwen3_5_9BLayout, test::qwen3_5_9BDraft()},
+        std::tuple{"qwen3.5-4b", model::kQwen3_5_4BLayout, test::qwen3_5_4BDraft()}}) {
+    const model::ModelDescriptor descriptor = inspect(mlxModel(fixtures, family));
+    require(descriptor.target == model::TargetLayout{layout} && descriptor.draft == draft,
+            std::string("an MLX ") + layout.family.data() + " made another descriptor");
   }
-  // With its vision tower: the 27-block one, projecting into the 9B's width,
-  // its Q, K and V fp32.
-  {
-    ops::VisionLayout tower;
-    tower.outputHiddenSize = 4096;
-    tower.fp32Attention = true;
+  // With their vision towers: the 9B's is the 27-block one, its Q, K and V
+  // fp32, the 4B's its 24 blocks of 1024, each projecting into its text
+  // model's width.
+  ops::VisionLayout largeTower;
+  largeTower.outputHiddenSize = 4096;
+  largeTower.fp32Attention = true;
+  ops::VisionLayout smallTower = ops::kQwen3_5SmallVisionLayout;
+  smallTower.outputHiddenSize = 2560;
+  for (const auto &[family, tower] : {std::pair{"qwen3.5-9b", largeTower}, std::pair{"qwen3.5-4b", smallTower}}) {
     const model::ModelDescriptor descriptor =
-        inspect(mlxModel(fixtures, "qwen3.5-9b").with(&SourceModel::record, R"("none")", R"("safetensors")"));
+        inspect(mlxModel(fixtures, family).with(&SourceModel::record, R"("none")", R"("safetensors")"));
     require(descriptor.visionSource == model::VisionSource::Safetensors && descriptor.vision == tower,
-            "an MLX Qwen3.5-9B with its vision tower made another descriptor");
+            std::string("an MLX ") + family + " with its vision tower made another descriptor");
   }
+  // A 4B config naming the 27-block tower is refused.
+  refuses(mlxModel(fixtures, "qwen3.5-4b")
+              .with(&SourceModel::record, R"("none")", R"("safetensors")")
+              .with(&SourceModel::config, R"("depth": 24)", R"("depth": 27)"),
+          "vision config depth", "a Qwen3.5-4B with another vision tower was accepted");
+  refuses(mlxModel(fixtures, "qwen3.5-4b").with(&SourceModel::config, R"("tie_word_embeddings": true)",
+                                                R"("tie_word_embeddings": false)"),
+          "text config tie_word_embeddings must be true", "a Qwen3.5-4B of its own head was accepted");
   refuses(mlxModel(fixtures, "qwen3.5-9b").with(&SourceModel::config, R"("tie_word_embeddings": false)",
                                                 R"("tie_word_embeddings": true)"),
           "text config tie_word_embeddings must be false", "a Qwen3.5-9B of a tied head was accepted");

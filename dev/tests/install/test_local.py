@@ -203,7 +203,7 @@ class LocalModelTest(unittest.TestCase):
             self.prepare(target, draft, mmproj=mmproj, language_only=True)
 
     def test_a_family_without_a_released_draft_needs_a_draft(self):
-        # Qwen3.5-9B's family names no draft: its files
+        # Qwen3.5-9B's and Qwen3.5-4B's families name no draft: their files
         # prepare with a draft directory and are refused without one.
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
         patched = tuple(

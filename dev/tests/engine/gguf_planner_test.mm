@@ -16,6 +16,7 @@
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/Inkling2Loop.hpp"
+#include "model/Qwen3_8.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/WeightStore.hpp"
@@ -2425,6 +2426,85 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
   }
 }
 
+// A target whose head is its token table (tiedEmbeddings, Qwen3.5-4B's)
+// holds no output.weight: its head reads token_embd.weight, at the token
+// table's rows and width, and an untied target without output.weight is
+// refused, naming it.
+void checkTiedHead(const std::filesystem::path &directory) {
+  SmallTarget target = smallTarget(false);
+  const model::QwenTargetDimensions &g = target.geometry;
+  std::vector<Tensor> tensors;
+  for (const Tensor &tensor : target.tensors)
+    if (tensor.name != "output.weight") tensors.push_back(tensor);
+  const auto path = directory / "tied.gguf";
+  writeGguf(path, tensors, g);
+  model::QwenTargetDimensions tied = g;
+  tied.tiedEmbeddings = true;
+  const Plan result = plan(path, tied);
+  check(!result.error, "planner plans a tied target" + (result.error ? ": " + *result.error : std::string()));
+  if (result.error) return;
+  const auto *head = repackIn(result, "token_embd.weight");
+  check(head && head->rows == g.vocabularySize && head->columns == g.hiddenSize,
+        "planner reads a tied head from token_embd.weight");
+  check(names(plan(path, g), {"output.weight"}), "planner refuses an untied target without output.weight");
+}
+
+// The same of an MLX checkpoint (model/SafetensorsImage.cpp): a small Qwen
+// hybrid saved without language_model.lm_head, as mlx-community's tied
+// Qwen3.5-4B is, plans its head from language_model.model.embed_tokens, at
+// the token table's rows and width, and the same checkpoint planned untied is
+// refused, naming the missing head.
+void checkSafetensorsTiedHead(const std::filesystem::path &directory) {
+  model::Qwen3_8Layout g;
+  g.layers = 4;
+  g.hiddenSize = 256;
+  g.vocabularySize = 256;
+  g.draftVocabulary = {};
+  g.convolutionDimension = 512;
+  g.gdnKeyHeads = 2;
+  g.gdnValueHeads = 4;
+  g.gdnHeadDimension = 64;
+  g.attentionWidth = 256;
+  g.packedGdnWidth = 1024;
+  g.attentionQueryHeads = 4;
+  g.attentionKvHeads = 4;
+  g.attentionHeadDimension = 64;
+  g.packedFullWidth = 1024;
+  g.intermediateSize = 256;
+  g.fullAttentionPeriod = 4;
+  const auto bitsAndGroup = [](const std::string &) { return std::pair{4u, 64u}; };
+  std::vector<splash::test::SyntheticTensor> tensors;
+  for (splash::test::SyntheticTensor &tensor : splash::test::mlxTargetTensors(g, bitsAndGroup))
+    if (!tensor.name.starts_with("language_model.lm_head.")) tensors.push_back(std::move(tensor));
+  const std::filesystem::path root = directory / "safetensors-tied";
+  std::filesystem::create_directories(root);
+  splash::test::writeSyntheticShard(root / "model.safetensors", tensors);
+  const model::SafetensorsCheckpoint checkpoint(root);
+  const auto planned = [&](const model::Qwen3_8Layout &geometry) -> Plan {
+    try {
+      return {model::safetensors::planImages(checkpoint, geometry, model::safetensors::normStorage(checkpoint, geometry)),
+              std::nullopt};
+    } catch (const std::exception &error) {
+      return {{}, error.what()};
+    }
+  };
+  model::Qwen3_8Layout tied = g;
+  tied.tiedEmbeddings = true;
+  const Plan result = planned(tied);
+  check(!result.error,
+        "planner plans a tied MLX target" + (result.error ? ": " + *result.error : std::string()));
+  if (result.error) return;
+  const model::gguf::Repack *head = nullptr;
+  for (const model::gguf::Image &image : result.images)
+    if (image.name == "head.bin")
+      for (const model::gguf::Repack &repack : image.repacks)
+        if (!repack.sources.empty() && repack.sources.front().name == "language_model.model.embed_tokens")
+          head = &repack;
+  check(head && head->rows == g.vocabularySize && head->columns == g.hiddenSize,
+        "planner reads a tied MLX head from language_model.model.embed_tokens");
+  check(names(planned(g), {"lm_head"}), "planner refuses an untied MLX target without lm_head");
+}
+
 } // namespace
 
 int main() {
@@ -2451,6 +2531,8 @@ int main() {
             [&] { checkSafetensorsAffineGroups128(directory.path()); });
     guarded("planner on 16-bit weights under --weights", [&] { checkFloat16Weights(directory.path()); });
     guarded("planner on Qwen4's transformers layout", [&] { checkQwen4Transformers(directory.path()); });
+    guarded("planner on a tied head", [&] { checkTiedHead(directory.path()); });
+    guarded("planner on a tied MLX head", [&] { checkSafetensorsTiedHead(directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF planner tests FAILED" : "GGUF planner tests passed", failures);
     return failures ? 1 : 0;
   }

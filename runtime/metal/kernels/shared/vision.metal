@@ -17,11 +17,12 @@
 
 using namespace metal;
 
+// The position and Q/K/V kernels are templated on the
+// tower's width and head dimension (16 heads either way): the 27-block tower's
+// 1152 / 72 (Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-9B) keep their names, and
+// Qwen3.5-4B's 24-block tower of 1024 / 64 gets the _h1024_d64 instantiations.
+// Q/K are stored padded as the dense attention reads them (72 -> 80, 64 as is).
 constant ushort kVisionHeads = 16;
-constant ushort kVisionHeadDim = 72;
-// Q/K are stored padded as the dense attention reads them (80 dimensions).
-constant ushort kVisionQkDim = splash_dense_attention_padded(kVisionHeadDim);
-constant ushort kVisionHidden = 1152;
 constant ushort kVisionPatch = 16;
 constant ushort kVisionMerge = 2;
 constant ushort kVisionPatchDim = 1536;  // 3 channels x 2 temporal x 16 x 16
@@ -83,6 +84,7 @@ inline void vision_bilinear_taps(uint index, uint size, thread uint *tap,
     }
 }
 
+template <ushort kVisionHidden, ushort kVisionHeadDim>
 kernel void vision_prepare_positions(
     device const bfloat *table [[buffer(0)]],
     device float *hidden [[buffer(1)]],
@@ -123,14 +125,21 @@ kernel void vision_prepare_positions(
     }
 }
 
+template [[host_name("vision_prepare_positions")]] kernel void vision_prepare_positions<1152, 72>(
+    device const bfloat *, device float *, device float *, device float *,
+    constant VisionGridParams &, uint, uint);
+template [[host_name("vision_prepare_positions_h1024_d64")]] kernel void vision_prepare_positions<1024, 64>(
+    device const bfloat *, device float *, device float *, device float *,
+    constant VisionGridParams &, uint, uint);
+
 // QKV preparation: apply 2D rope to Q and K, scatter into per-head layouts.
-// Q, K: (heads, padded_tokens, 80); V: (heads, key_tile, 128, 72). Padded
+// Q, K: (heads, padded_tokens, kVisionQkDim); V: (heads, key_tile, 128, kVisionHeadDim). Padded
 // tokens are written as zeros so full 128-key tiles are always readable and
 // hold finite values under the softmax mask. T is the projection's and the
 // planes' type: bf16, or fp32 for a tower whose layout keeps them fp32
 // (VisionLayout::fp32Attention, ops/Vision.cpp).
 
-template <typename T>
+template <typename T, ushort kVisionHidden, ushort kVisionHeadDim>
 kernel void vision_qkv_prepare(
     device const T *qkv [[buffer(0)]],
     device const float *rope_cos [[buffer(1)]],
@@ -142,6 +151,7 @@ kernel void vision_qkv_prepare(
     uint token [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]])
 {
+    constexpr ushort kVisionQkDim = splash_dense_attention_padded(kVisionHeadDim);
     constexpr ushort half_dim = kVisionHeadDim / 2;
     const bool valid = token < params.tokens;
     device const T *row =
@@ -182,13 +192,15 @@ kernel void vision_qkv_prepare(
     }
 }
 
-template [[host_name("vision_qkv_prepare")]] kernel void
-vision_qkv_prepare<bfloat>(device const bfloat *, device const float *,
-                           device const float *, device bfloat *,
-                           device bfloat *, device bfloat *,
-                           constant VisionQkvParams &, uint, uint);
-template [[host_name("vision_qkv_prepare_f32")]] kernel void
-vision_qkv_prepare<float>(device const float *, device const float *,
-                          device const float *, device float *, device float *,
-                          device float *, constant VisionQkvParams &, uint,
-                          uint);
+template [[host_name("vision_qkv_prepare")]] kernel void vision_qkv_prepare<bfloat, 1152, 72>(
+    device const bfloat *, device const float *, device const float *,
+    device bfloat *, device bfloat *, device bfloat *,
+    constant VisionQkvParams &, uint, uint);
+template [[host_name("vision_qkv_prepare_f32")]] kernel void vision_qkv_prepare<float, 1152, 72>(
+    device const float *, device const float *, device const float *,
+    device float *, device float *, device float *,
+    constant VisionQkvParams &, uint, uint);
+template [[host_name("vision_qkv_prepare_h1024_d64")]] kernel void vision_qkv_prepare<bfloat, 1024, 64>(
+    device const bfloat *, device const float *, device const float *,
+    device bfloat *, device bfloat *, device bfloat *,
+    constant VisionQkvParams &, uint, uint);

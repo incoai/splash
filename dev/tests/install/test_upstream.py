@@ -2437,8 +2437,8 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(list(moved.iterdir()), [])
 
     def test_a_family_without_a_released_draft_installs_with_draft_model(self):
-        # Qwen3.5-9B's family names no draft: without
-        # --draft-model its models are refused before any weight downloads,
+        # Qwen3.5-9B's and Qwen3.5-4B's families name no draft: without
+        # --draft-model their models are refused before any weight downloads,
         # and with one they install as any family's do.
         fake = fake_hub(self, self.cache)
         unreleased = dataclasses.replace(DENSE, draft_repo=None)
