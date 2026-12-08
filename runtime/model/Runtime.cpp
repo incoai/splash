@@ -4228,6 +4228,20 @@ Runtime::decodeAsync(const BatchPlan &plan,
     depths[lane] = std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
     proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane]);
     curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
+    // Seppia cuts its draft walk by the same ratio it prices a cycle by, and
+    // the rows a lane would draft past this depth are GPU time its rows are
+    // not going to verify (StepCosts::draftDepth). Only where costs choose
+    // the cycle's rows in the first place: under --verify-rows all a cycle's
+    // shape and outputs repeat whatever its draft proposes, so a draft cut
+    // here would break that and buy nothing.
+    if (impl_->stepCosts || impl_->costLine) {
+      const uint32_t drafted = std::max(1U, std::min(depths[lane], StepCosts::draftDepth(curves[lane])));
+      if (drafted < depths[lane]) {
+        depths[lane] = drafted;
+        proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane]);
+        curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
+      }
+    }
     // The rows the lane holds: its anchor and its tree to its depth, or, for
     // a forced chain, which grows no tree beside it, the chain.
     holds[lane] = 1 + (proposals[lane].forced ? std::min(proposals[lane].chain, depths[lane]) : depths[lane]);

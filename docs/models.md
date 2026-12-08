@@ -891,6 +891,14 @@ proposals at each position, where this rule keeps 0.701, and 0.785 and 0.841
 of its proposals with two and four children. A fixed shorter block would do
 worse: in agentic use about one cycle in six accepts all seven proposals and
 one in five accepts none.
+How deep a lane's draft runs is the same ratio's answer over that lane's own
+chances (`model::StepCosts::draftDepth`, seppia's DFlash2 walk): a chain is
+drafted as far as its survivals earn, cut where a deeper slot would return
+less than it costs, and never below one row, so that the draft does not
+compute rows the cycle will not verify. Under `--verify-rows all` every lane
+drafts whole, since there a cycle's shape and outputs repeat whatever its
+draft proposes. The ratio's two constants are seppia's and no Mac has
+measured them.
 The step costs are those the Mac measured at a start, the cost of history
 they add follows the cycles served, and its acceptance
 model follows every request's labels, so the rows a cycle verifies depend on
