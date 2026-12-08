@@ -302,6 +302,7 @@ def _prepare_local_model(args, locks, *, installed=None):
         ("--draft-model", draft),
         ("--mmproj", args.mmproj),
         ("--lora", args.lora),
+        ("--ple", args.ple),
     ):
         if value is not None:
             command = [*command, flag, value]
@@ -874,6 +875,13 @@ def parse_args(argv=None):
         "applied at runtime without changing its weights",
     )
     model.add_argument(
+        "--ple",
+        type=_local_path,
+        metavar="FILE",
+        help="local GGUF file whose n-gram table a GGUF target loads in place of its own "
+        "(requires --model-dir)",
+    )
+    model.add_argument(
         "--revision",
         metavar="REVISION",
         help="model branch, tag or commit (default: the repository's default branch)",
@@ -945,6 +953,8 @@ def parse_args(argv=None):
                 )
         elif args.mmproj is not None:
             parser.error("--mmproj requires --model-dir")
+        elif args.ple is not None:
+            parser.error("--ple requires --model-dir")
         elif args.draft_revision is not None and model_artifacts.local_draft(
             args.draft_model
         ):

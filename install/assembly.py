@@ -16,6 +16,10 @@ The paths an assembly links, and what reads each:
                          the engine's model-check names a tower's prefixes)
   target/<name>.gguf     the GGUF target, or the parts of a split one
                          (GgufTarget.cpp findTargetGgufs)
+  target/ple-table       the GGUF file whose n-gram table a GGUF target
+                         loads in place of its own (`splash serve --ple`;
+                         GgufTarget.cpp findTargetGgufs), named without
+                         .gguf, as none of the target's files is
   tokenizer/config.json  the same configuration again, from which the
                          server's AutoTokenizer.from_pretrained chooses the
                          tokenizer class
@@ -52,6 +56,7 @@ from . import families, gguf, hub, models
 
 GGUF_VISION = "vision/mmproj.gguf"
 LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
+GGUF_TABLE = "target/ple-table"
 TARGET_FORMATS = ("mlx-affine", "gguf")
 VISION_FORMATS = ("none", "safetensors", "gguf")
 RECORD_KEYS = {
