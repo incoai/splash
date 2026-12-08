@@ -547,7 +547,7 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
   const menu = chat.elements['web-search-engine'];
   assert.deepEqual(
     menu.options.map(option => [option.value, option.textContent]),
-    [['', 'Auto'], ['bing', 'Bing'], ['duckduckgo', 'DuckDuckGo — unreachable']]);
+    [['', 'Auto'], ['bing', 'Bing'], ['duckduckgo', '✗ DuckDuckGo']]);
 
   // Choosing an engine that cannot answer warns beside the menu; a live one
   // does not, and neither does Off.
