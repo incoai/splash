@@ -290,16 +290,12 @@ def g8_failures(run: Run) -> list[str]:
     wait limit, an exit, a start not ready in time or a failed request that
     ended the run, or a stop other than CLEAN_STOP."""
     failures = []
-    restarts = [
-        r
-        for r in (value(s["status"], "transport.restarts") for s in run.samples)
-        if r is not None
-    ]
-    if len(set(restarts)) > 1:
-        failures.append(
-            f"G8: the engine restarted (transport.restarts {restarts[0]} -> {max(restarts)})"
-        )
-    # A ttft run's servers each start afresh: the largest count is the run's.
+    # Each benchmark server starts fresh, including each ttft concurrency.
+    restarts = max(
+        (value(s["status"], "transport.restarts", 0) for s in run.samples), default=0
+    )
+    if restarts:
+        failures.append(f"G8: the engine restarted (transport.restarts {restarts})")
     failed = max(
         (value(s["status"], "requests.failed", 0) for s in run.samples), default=0
     )
