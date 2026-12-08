@@ -303,6 +303,22 @@ class ClientTests(unittest.TestCase):
             },
         )
 
+    def test_claude_websearch_lifts_only_when_the_server_runs_search(self):
+        argv, _ = self.command("claude")
+        self.assertEqual(argv[1:3], ["--disallowedTools", "WebSearch"])
+        argv, _ = clients.command(
+            "claude",
+            "/bin/claude",
+            "http://127.0.0.1:8000/",
+            MODEL,
+            102400,
+            {},
+            input_modalities=["text"],
+            web_search=True,
+        )
+        self.assertNotIn("--disallowedTools", argv)
+        self.assertIn("--model", argv)
+
     def test_opencode_launch_registers_the_served_model_for_every_agent(self):
         argv, env = self.command("opencode", env={"PATH": "/bin"})
         self.assertEqual(argv, ["/bin/opencode"])

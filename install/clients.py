@@ -132,6 +132,7 @@ def command(
     client_version=None,
     hermes_profile=None,
     later_system=False,
+    web_search=False,
 ):
     """Return argv and a private environment; never mutate the caller's env.
     input_modalities is what the served model accepts, as /v1/models
@@ -163,7 +164,7 @@ def command(
     # Each launch configures the private environment copy in place.
     match name:
         case "claude":
-            argv = _claude(path, server, environment, client_args)
+            argv = _claude(path, server, environment, client_args, web_search)
         case "opencode":
             argv = _opencode(path, server, environment, client_args, client_version)
         case "codex":
@@ -209,7 +210,7 @@ def _reach_loopback_directly(environment):
             environment[name] = ",".join(hosts + missing)
 
 
-def _claude(path, server, environment, arguments):
+def _claude(path, server, environment, arguments, web_search=False):
     environment.update(
         ANTHROPIC_BASE_URL=server.base_url,
         ANTHROPIC_AUTH_TOKEN=server.api_key,
@@ -237,16 +238,20 @@ def _claude(path, server, environment, arguments):
     environment["CLAUDE_CODE_AUTO_MODE_SERVER"] = "0"
     # Auto mode adds classifier inference to tool approval. Start in the
     # normal approval mode, even if the user's global default is auto.
-    return [
+    command = [
         path,
-        "--disallowedTools",
-        "WebSearch",
         "--model",
         server.model,
         "--permission-mode",
         "default",
         *arguments,
     ]
+    if not web_search:
+        # The server this launch names runs no search of its own, so a
+        # hosted WebSearch call would fail at the API; keep the tool out
+        # until a server that answers it serves the port.
+        command[1:1] = ["--disallowedTools", "WebSearch"]
+    return command
 
 
 def _opencode(path, server, environment, arguments, version):
