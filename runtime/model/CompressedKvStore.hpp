@@ -22,9 +22,11 @@
 namespace splash::model {
 
 // Persistent variable-size cold KV store backed by Apple's hardware VideoToolbox
-// 10-bit HEVC codec. Uses a bounded worker pool with per-worker reusable hardware
-// encoder/decoder sessions, APFS hole punching on slot release, and atomic record
-// persistence compatible with CacheDirectory adoption across restarts.
+// 10-bit HEVC codec (with optional block-32 4-bit CPU codec). Coalesces bursts of
+// consecutive cold HEVC pages into multi-page macro-frames (up to 16 pages / 512
+// tokens) aligned to 64x64 HEVC CTUs, deduplicates extent decodes on restore,
+// punches APFS holes when the last slot referencing an extent is released, and
+// supports atomic record persistence compatible with CacheDirectory adoption.
 class CompressedKvStore final {
 public:
   enum class Codec : uint8_t { Hevc10, Q4 };
@@ -32,7 +34,8 @@ public:
   static constexpr uint32_t kMaxPendingRestores = 4096;
   static constexpr uint32_t kEncodeWorkers = 2;
   static constexpr uint32_t kDecodeWorkers = 4;
-  static constexpr uint32_t kDecodeBatchSize = 16;
+  static constexpr uint32_t kHevcGroupPages = 16;
+  static constexpr uint32_t kHevcDecodeExtentsBatch = 2;
 
   struct Persistence final {
     std::filesystem::path blobPath;
@@ -48,6 +51,8 @@ public:
     uint32_t compressedBytes = 0;
     uint32_t alignedBytes = 0;
     uint64_t rawBytes = 0;
+    uint32_t pageIndex = 0;
+    uint32_t extentPageCount = 1;
   };
 
   struct Stats final {
@@ -67,13 +72,25 @@ public:
     std::function<void()> completion;
   };
 
-  struct Slot final {
-    uint64_t id = 0;
-    uint64_t quotaBytes = 0;
+  struct Extent final {
     uint64_t blobOffset = 0;
     uint32_t compressedBytes = 0;
     uint32_t alignedBytes = 0;
     uint64_t rawBytes = 0;
+    uint32_t pageCount = 1;
+    CompressedKvStore *owner = nullptr;
+
+    Extent() = default;
+    Extent(const Extent &) = delete;
+    Extent &operator=(const Extent &) = delete;
+    ~Extent();
+  };
+
+  struct Slot final {
+    uint64_t id = 0;
+    uint64_t quotaBytes = 0;
+    std::shared_ptr<Extent> extent;
+    uint32_t pageIndex = 0;
     bool landed = false;
     bool freed = false;
     bool budgetReleased = false;
@@ -83,6 +100,15 @@ public:
     mutable std::mutex mu;
 
     ~Slot();
+  };
+
+  using ScatterFn = std::function<void(const kv::KvBatchInput &, uint32_t, const std::vector<std::vector<std::byte>> &)>;
+
+  struct DecodeTask final {
+    std::shared_ptr<Slot> slot;
+    bool indexOnly = false;
+    ScatterFn scatter;
+    std::shared_ptr<Operation> op;
   };
 
   CompressedKvStore(kv::Layout layout, kv::VideoToolboxKvConfig codecConfig, uint64_t slotQuotaBytes,
@@ -108,29 +134,19 @@ public:
   void label(const std::shared_ptr<Slot> &slot, std::vector<std::byte> label);
   void release(const std::shared_ptr<Slot> &slot);
 
-  struct DecodeTask final {
-    std::shared_ptr<Slot> slot;
-    bool indexOnly = false;
-    std::function<void(const kv::KvBatchInput &, const std::vector<std::vector<std::byte>> &)> scatter;
-    std::shared_ptr<Operation> op;
-  };
-
   [[nodiscard]] std::shared_ptr<Operation> enqueueEncode(std::shared_ptr<Slot> slot, kv::KvBatchInput batch,
                                                          std::function<void()> completion);
-  [[nodiscard]] bool enqueueDecode(
-      std::shared_ptr<Slot> slot, bool indexOnly,
-      std::function<void(const kv::KvBatchInput &, const std::vector<std::vector<std::byte>> &)> scatter,
-      std::shared_ptr<Operation> op);
-  // Enqueues an entire batch under a single lock and wakes all decode workers once.
-  // Any tasks beyond kMaxPendingRestores are immediately marked failed + ready.
+  [[nodiscard]] bool enqueueDecode(std::shared_ptr<Slot> slot, bool indexOnly, ScatterFn scatter,
+                                   std::shared_ptr<Operation> op);
+  // Groups restores sharing a multi-page extent, enqueues under one lock, and wakes workers once.
   void enqueueDecodeBatch(std::vector<DecodeTask> tasks);
 
   // Retires completed operations on the engine thread, marking them ready.
   void poll();
 
-  // Stops accepting writes and waits up to drainEnd for in-flight encodes.
+  // Stops accepting writes, flushes partial encode groups immediately, and waits up to drainEnd.
   void seal(AwakeClock::time_point drainEnd = {});
-  // Flushes blob data and atomically writes the persistent records table.
+  // Flushes partial encode groups + blob data and atomically writes the persistent records table.
   [[nodiscard]] bool synchronize();
 
   [[nodiscard]] Stats stats() const;
@@ -140,6 +156,18 @@ private:
     std::shared_ptr<Slot> slot;
     kv::KvBatchInput batch;
     std::shared_ptr<Operation> op;
+  };
+
+  struct QueuedDecodeItem final {
+    uint32_t pageIndex = 0;
+    ScatterFn scatter;
+    std::shared_ptr<Operation> op;
+  };
+
+  struct DecodeExtentGroup final {
+    std::shared_ptr<Extent> extent;
+    bool indexOnly = false;
+    std::vector<QueuedDecodeItem> items;
   };
 
   struct FreeRange final {
@@ -153,6 +181,7 @@ private:
   uint64_t allocateBlobSpace(uint32_t alignedBytes);
   void freeBlobSpace(uint64_t offset, uint32_t alignedBytes);
   void releaseSlotInternal(Slot &slot) noexcept;
+  void releaseExtentInternal(Extent &extent) noexcept;
 
   kv::Layout layout_;
   kv::VideoToolboxKvConfig codecConfig_;
@@ -171,19 +200,21 @@ private:
   uint64_t blobEnd_ = 0;
   std::vector<FreeRange> freeRanges_;
   std::unordered_map<uint64_t, std::weak_ptr<Slot>> liveSlots_;
+  std::unordered_map<uint64_t, std::weak_ptr<Extent>> liveExtents_;
   std::vector<Record> pendingAdopt_;
-  std::unordered_map<uint64_t, bool> adoptedIds_;
+  std::unordered_map<uint64_t, std::shared_ptr<Extent>> adoptedExtents_;
 
   mutable std::mutex encMu_;
   std::condition_variable encCv_;
   std::condition_variable drainCv_;
   std::deque<EncodeTask> encQueue_;
   bool encStopping_ = false;
+  bool encFlushing_ = false;
   uint32_t activeEncodes_ = 0;
 
   mutable std::mutex decMu_;
   std::condition_variable decCv_;
-  std::deque<DecodeTask> decQueue_;
+  std::deque<DecodeExtentGroup> decQueue_;
   bool decStopping_ = false;
 
   mutable std::mutex doneMu_;

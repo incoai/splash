@@ -9,6 +9,7 @@
 #include <arm_acle.h>
 #endif
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -17,8 +18,9 @@ namespace splash::model {
 namespace {
 
 constexpr uint32_t kRecordsMagic = 0x52544B56u; // "VKTR"
-constexpr uint32_t kRecordsVersion = 1;
+constexpr uint32_t kRecordsVersion = 2;
 constexpr uint32_t kBlockAlign = 4096;
+constexpr auto kCoalesceWait = std::chrono::milliseconds(2);
 
 uint32_t alignUp(uint32_t bytes) noexcept { return (bytes + kBlockAlign - 1u) & ~(kBlockAlign - 1u); }
 
@@ -109,9 +111,27 @@ struct DiskRecordEntry final {
   uint32_t compressedBytes;
   uint32_t alignedBytes;
   uint64_t rawBytes;
+  uint32_t pageIndex;
+  uint32_t extentPageCount;
 };
 
+void failOpNow(const std::shared_ptr<CompressedKvStore::Operation> &op) {
+  if (!op)
+    return;
+  auto notify = op->completion;
+  op->success.store(false, std::memory_order_release);
+  op->done.store(true, std::memory_order_release);
+  op->ready.store(true, std::memory_order_release);
+  if (notify)
+    notify();
+}
+
 } // namespace
+
+CompressedKvStore::Extent::~Extent() {
+  if (owner)
+    owner->releaseExtentInternal(*this);
+}
 
 CompressedKvStore::Slot::~Slot() {
   if (owner)
@@ -160,6 +180,7 @@ CompressedKvStore::~CompressedKvStore() {
     std::lock_guard lock(encMu_);
     writable_.store(false, std::memory_order_release);
     encStopping_ = true;
+    encFlushing_ = true;
   }
   encCv_.notify_all();
   {
@@ -177,17 +198,34 @@ CompressedKvStore::~CompressedKvStore() {
       t.join();
   }
 
-  // Detach any surviving external Slot handles so they don't call back into a destroyed store.
+  // Detach any surviving external Slot and Extent handles so they never call back into a destroyed store.
+  std::vector<std::shared_ptr<Slot>> keepSlots;
+  std::vector<std::shared_ptr<Extent>> keepExtents;
   {
     std::lock_guard lock(blobMu_);
     for (auto &[id, weak] : liveSlots_) {
       if (auto sp = weak.lock()) {
         std::lock_guard sl(sp->mu);
         sp->owner = nullptr;
+        keepSlots.push_back(std::move(sp));
       }
     }
     liveSlots_.clear();
+    for (auto &[off, weak] : liveExtents_) {
+      if (auto ep = weak.lock()) {
+        ep->owner = nullptr;
+        keepExtents.push_back(std::move(ep));
+      }
+    }
+    liveExtents_.clear();
+    for (auto &[off, ep] : adoptedExtents_) {
+      if (ep)
+        ep->owner = nullptr;
+    }
+    adoptedExtents_.clear();
   }
+  keepSlots.clear();
+  keepExtents.clear();
 
   if (blobFd_ >= 0) {
     ::close(blobFd_);
@@ -258,7 +296,8 @@ void CompressedKvStore::loadPersistentRecords() {
     DiskRecordEntry e{};
     std::memcpy(&e, raw.data() + off, sizeof(e));
     off += sizeof(e);
-    if (e.blobOffset + e.compressedBytes > blobSize || e.alignedBytes < e.compressedBytes) {
+    if (e.blobOffset + e.compressedBytes > blobSize || e.alignedBytes < e.compressedBytes || e.extentPageCount == 0 ||
+        e.pageIndex >= e.extentPageCount) {
       off += hdr.labelBytes;
       continue;
     }
@@ -268,6 +307,8 @@ void CompressedKvStore::loadPersistentRecords() {
     rec.compressedBytes = e.compressedBytes;
     rec.alignedBytes = e.alignedBytes;
     rec.rawBytes = e.rawBytes;
+    rec.pageIndex = e.pageIndex;
+    rec.extentPageCount = e.extentPageCount;
     rec.label.resize(hdr.labelBytes);
     if (hdr.labelBytes > 0) {
       std::memcpy(rec.label.data(), raw.data() + off, hdr.labelBytes);
@@ -289,42 +330,62 @@ std::vector<CompressedKvStore::Record> CompressedKvStore::records() const {
 std::shared_ptr<CompressedKvStore::Slot> CompressedKvStore::adopt(const Record &record) {
   if (budget_ && !budget_->reserve(slotQuotaBytes_, DiskBudget::Draw::Cache))
     return nullptr;
+
+  std::shared_ptr<Extent> ext;
+  bool newExtent = false;
   auto slot = std::make_shared<Slot>();
   slot->id = record.slotId;
   slot->quotaBytes = slotQuotaBytes_;
-  slot->blobOffset = record.blobOffset;
-  slot->compressedBytes = record.compressedBytes;
-  slot->alignedBytes = record.alignedBytes;
-  slot->rawBytes = record.rawBytes;
+  slot->pageIndex = record.pageIndex;
   slot->landed = true;
   slot->label = record.label;
   slot->owner = this;
   slot->budget = budget_;
   {
     std::lock_guard lock(blobMu_);
+    auto it = adoptedExtents_.find(record.blobOffset);
+    if (it != adoptedExtents_.end()) {
+      ext = it->second;
+    } else {
+      ext = std::make_shared<Extent>();
+      ext->blobOffset = record.blobOffset;
+      ext->compressedBytes = record.compressedBytes;
+      ext->alignedBytes = record.alignedBytes;
+      ext->rawBytes = record.rawBytes;
+      ext->pageCount = record.extentPageCount;
+      ext->owner = this;
+      adoptedExtents_.emplace(record.blobOffset, ext);
+      liveExtents_.emplace(record.blobOffset, ext);
+      newExtent = true;
+    }
+    slot->extent = ext;
     liveSlots_[slot->id] = slot;
-    adoptedIds_[slot->id] = true;
   }
   {
     std::lock_guard lock(statsMu_);
     stats_.liveSlots += 1;
-    stats_.liveCompressedBytes += record.compressedBytes;
+    if (newExtent)
+      stats_.liveCompressedBytes += record.compressedBytes;
   }
   return slot;
 }
 
 void CompressedKvStore::finishAdoption() {
   std::vector<FreeRange> toPunch;
+  std::unordered_map<uint64_t, uint32_t> seenUnadopted;
+  std::unordered_map<uint64_t, std::shared_ptr<Extent>> releaseAdopted;
   {
     std::lock_guard lock(blobMu_);
     for (const Record &rec : pendingAdopt_) {
-      if (!adoptedIds_.contains(rec.slotId)) {
-        toPunch.push_back({rec.blobOffset, rec.alignedBytes});
-      }
+      if (!adoptedExtents_.contains(rec.blobOffset))
+        seenUnadopted.emplace(rec.blobOffset, rec.alignedBytes);
     }
+    for (const auto &[off, aligned] : seenUnadopted)
+      toPunch.push_back({off, aligned});
     pendingAdopt_.clear();
-    adoptedIds_.clear();
+    releaseAdopted.swap(adoptedExtents_);
   }
+  releaseAdopted.clear();
   for (const FreeRange &r : toPunch)
     freeBlobSpace(r.offset, r.alignedBytes);
 }
@@ -378,11 +439,9 @@ void CompressedKvStore::release(const std::shared_ptr<Slot> &slot) {
 }
 
 void CompressedKvStore::releaseSlotInternal(Slot &slot) noexcept {
-  uint64_t offset = 0;
-  uint32_t aligned = 0;
-  uint32_t compBytes = 0;
   uint64_t quotaToRelease = 0;
   std::shared_ptr<DiskBudget> budget;
+  std::shared_ptr<Extent> ext;
   uint64_t id = 0;
   bool wasLanded = false;
   {
@@ -392,14 +451,8 @@ void CompressedKvStore::releaseSlotInternal(Slot &slot) noexcept {
     slot.freed = true;
     id = slot.id;
     wasLanded = slot.landed;
-    if (slot.landed && slot.alignedBytes > 0) {
-      offset = slot.blobOffset;
-      aligned = slot.alignedBytes;
-      compBytes = slot.compressedBytes;
-    }
     slot.landed = false;
-    slot.compressedBytes = 0;
-    slot.alignedBytes = 0;
+    ext = std::move(slot.extent);
     if (!slot.budgetReleased && slot.budget && slot.quotaBytes > 0) {
       slot.budgetReleased = true;
       quotaToRelease = slot.quotaBytes;
@@ -411,17 +464,33 @@ void CompressedKvStore::releaseSlotInternal(Slot &slot) noexcept {
     std::lock_guard lock(blobMu_);
     liveSlots_.erase(id);
   }
-  if (aligned > 0 && (!persistence_ || writable_.load(std::memory_order_acquire)))
-    freeBlobSpace(offset, aligned);
+  // Drop Extent outside slot.mu & blobMu_; the final sibling Slot punches the APFS hole.
+  ext.reset();
   if (wasLanded) {
     std::lock_guard lock(statsMu_);
     if (stats_.liveSlots > 0)
       stats_.liveSlots -= 1;
-    if (stats_.liveCompressedBytes >= compBytes)
-      stats_.liveCompressedBytes -= compBytes;
   }
   if (budget && quotaToRelease > 0)
     budget->release(quotaToRelease);
+}
+
+void CompressedKvStore::releaseExtentInternal(Extent &extent) noexcept {
+  {
+    std::lock_guard lock(blobMu_);
+    auto it = liveExtents_.find(extent.blobOffset);
+    if (it != liveExtents_.end() && it->second.expired())
+      liveExtents_.erase(it);
+  }
+  if (extent.alignedBytes > 0 && (!persistence_ || writable_.load(std::memory_order_acquire)))
+    freeBlobSpace(extent.blobOffset, extent.alignedBytes);
+  {
+    std::lock_guard lock(statsMu_);
+    if (stats_.liveCompressedBytes >= extent.compressedBytes)
+      stats_.liveCompressedBytes -= extent.compressedBytes;
+    else
+      stats_.liveCompressedBytes = 0;
+  }
 }
 
 uint64_t CompressedKvStore::allocateBlobSpace(uint32_t alignedBytes) {
@@ -465,60 +534,87 @@ CompressedKvStore::enqueueEncode(std::shared_ptr<Slot> slot, kv::KvBatchInput ba
   auto op = std::make_shared<Operation>();
   op->completion = std::move(completion);
   pendingWrites_.fetch_add(1, std::memory_order_relaxed);
+  size_t qSize = 0;
   {
     std::lock_guard lock(encMu_);
     encQueue_.push_back(EncodeTask{std::move(slot), std::move(batch), op});
+    qSize = encQueue_.size();
   }
-  encCv_.notify_one();
+  if (codecKind_ == Codec::Q4 || qSize == 1 || qSize >= kHevcGroupPages)
+    encCv_.notify_one();
   return op;
 }
 
-bool CompressedKvStore::enqueueDecode(
-    std::shared_ptr<Slot> slot, bool indexOnly,
-    std::function<void(const kv::KvBatchInput &, const std::vector<std::vector<std::byte>> &)> scatter,
-    std::shared_ptr<Operation> op) {
+bool CompressedKvStore::enqueueDecode(std::shared_ptr<Slot> slot, bool indexOnly, ScatterFn scatter,
+                                      std::shared_ptr<Operation> op) {
   if (!canDecode() || !slot || !op)
     return false;
-  pendingRestores_.fetch_add(1, std::memory_order_relaxed);
-  {
-    std::lock_guard lock(decMu_);
-    decQueue_.push_back(DecodeTask{std::move(slot), indexOnly, std::move(scatter), std::move(op)});
-  }
-  decCv_.notify_one();
+  std::vector<DecodeTask> single;
+  single.push_back(DecodeTask{std::move(slot), indexOnly, std::move(scatter), std::move(op)});
+  enqueueDecodeBatch(std::move(single));
   return true;
 }
 
 void CompressedKvStore::enqueueDecodeBatch(std::vector<DecodeTask> tasks) {
   if (tasks.empty())
     return;
-  size_t accepted = 0;
-  {
-    std::lock_guard lock(decMu_);
-    const uint32_t current = pendingRestores_.load(std::memory_order_relaxed);
-    const size_t room = current < kMaxPendingRestores ? static_cast<size_t>(kMaxPendingRestores - current) : 0;
-    const size_t count = std::min(tasks.size(), room);
-    for (size_t i = 0; i < count; ++i) {
-      if (!tasks[i].slot || !tasks[i].op)
-        break;
-      decQueue_.push_back(std::move(tasks[i]));
-      ++accepted;
-    }
-    if (accepted > 0)
-      pendingRestores_.fetch_add(static_cast<uint32_t>(accepted), std::memory_order_relaxed);
-  }
-  if (accepted == 1)
-    decCv_.notify_one();
-  else if (accepted > 1)
-    decCv_.notify_all();
-  for (size_t i = accepted; i < tasks.size(); ++i) {
-    if (!tasks[i].op)
+
+  std::vector<DecodeExtentGroup> groups;
+  std::unordered_map<uint64_t, size_t> groupIdx;
+  std::vector<std::shared_ptr<Operation>> rejected;
+  size_t acceptedTasks = 0;
+
+  const uint32_t current = pendingRestores_.load(std::memory_order_relaxed);
+  const size_t room = current < kMaxPendingRestores ? static_cast<size_t>(kMaxPendingRestores - current) : 0;
+
+  for (auto &task : tasks) {
+    if (acceptedTasks >= room || !task.slot || !task.op) {
+      rejected.push_back(std::move(task.op));
       continue;
-    tasks[i].op->success.store(false, std::memory_order_release);
-    tasks[i].op->done.store(true, std::memory_order_release);
-    tasks[i].op->ready.store(true, std::memory_order_release);
-    if (tasks[i].op->completion)
-      tasks[i].op->completion();
+    }
+    std::shared_ptr<Extent> ext;
+    uint32_t pageIndex = 0;
+    {
+      std::lock_guard sl(task.slot->mu);
+      if (!task.slot->landed || task.slot->freed || !task.slot->extent || task.slot->extent->compressedBytes == 0) {
+        rejected.push_back(std::move(task.op));
+        continue;
+      }
+      ext = task.slot->extent;
+      pageIndex = task.slot->pageIndex;
+    }
+
+    const uint64_t key = (ext->blobOffset << 1) | (task.indexOnly ? 1ull : 0ull);
+    auto it = groupIdx.find(key);
+    if (it == groupIdx.end()) {
+      const size_t idx = groups.size();
+      groupIdx.emplace(key, idx);
+      DecodeExtentGroup grp;
+      grp.extent = std::move(ext);
+      grp.indexOnly = task.indexOnly;
+      grp.items.push_back(QueuedDecodeItem{pageIndex, std::move(task.scatter), std::move(task.op)});
+      groups.push_back(std::move(grp));
+    } else {
+      groups[it->second].items.push_back(QueuedDecodeItem{pageIndex, std::move(task.scatter), std::move(task.op)});
+    }
+    ++acceptedTasks;
   }
+
+  if (acceptedTasks > 0) {
+    {
+      std::lock_guard lock(decMu_);
+      for (auto &grp : groups)
+        decQueue_.push_back(std::move(grp));
+      pendingRestores_.fetch_add(static_cast<uint32_t>(acceptedTasks), std::memory_order_relaxed);
+    }
+    if (groups.size() == 1)
+      decCv_.notify_one();
+    else
+      decCv_.notify_all();
+  }
+
+  for (const auto &op : rejected)
+    failOpNow(op);
 }
 
 void CompressedKvStore::encodeWorkerLoop() {
@@ -526,27 +622,83 @@ void CompressedKvStore::encodeWorkerLoop() {
   if (codecKind_ == Codec::Hevc10)
     hevcCodec.emplace(layout_, codecConfig_);
   const kv::Q4KvCodec q4Codec(layout_);
+  const uint32_t layers = layout_.attentionLayers;
 
   for (;;) {
-    EncodeTask task;
+    std::vector<EncodeTask> group;
     {
       std::unique_lock lock(encMu_);
       encCv_.wait(lock, [&] { return encStopping_ || !encQueue_.empty(); });
       if (encStopping_ && encQueue_.empty())
         return;
-      task = std::move(encQueue_.front());
-      encQueue_.pop_front();
-      ++activeEncodes_;
+
+      if (codecKind_ == Codec::Hevc10 && !encStopping_ && !encFlushing_ && encQueue_.size() < kHevcGroupPages) {
+        encCv_.wait_until(lock, AwakeClock::now() + kCoalesceWait,
+                          [&] { return encStopping_ || encFlushing_ || encQueue_.size() >= kHevcGroupPages; });
+      }
+      if (encStopping_ && encQueue_.empty())
+        return;
+
+      const size_t maxPop = codecKind_ == Codec::Hevc10 ? kHevcGroupPages : 1u;
+      const size_t nPop = std::min(encQueue_.size(), maxPop);
+      group.reserve(nPop);
+      for (size_t i = 0; i < nPop; ++i) {
+        group.push_back(std::move(encQueue_.front()));
+        encQueue_.pop_front();
+      }
+      activeEncodes_ += static_cast<uint32_t>(group.size());
     }
 
-    bool ok = false;
+    const uint32_t pageCount = static_cast<uint32_t>(group.size());
+    std::vector<bool> okFlags(group.size(), false);
     try {
+      kv::KvBatchInput combined;
+      if (pageCount == 1) {
+        combined = std::move(group[0].batch);
+      } else {
+        combined.pageCount = pageCount;
+        combined.preserveSinks = group[0].batch.preserveSinks;
+        combined.keys.resize(layers);
+        combined.values.resize(layers);
+        combined.kScales.resize(layers);
+        combined.vScales.resize(layers);
+        combined.index.resize(layers);
+        for (uint32_t l = 0; l < layers; ++l) {
+          size_t kBytes = 0, vBytes = 0, ksBytes = 0, vsBytes = 0, idxBytes = 0;
+          for (const auto &t : group) {
+            kBytes += t.batch.keys[l].size();
+            vBytes += t.batch.values[l].size();
+            if (l < t.batch.kScales.size())
+              ksBytes += t.batch.kScales[l].size();
+            if (l < t.batch.vScales.size())
+              vsBytes += t.batch.vScales[l].size();
+            if (l < t.batch.index.size())
+              idxBytes += t.batch.index[l].size();
+          }
+          combined.keys[l].reserve(kBytes);
+          combined.values[l].reserve(vBytes);
+          combined.kScales[l].reserve(ksBytes);
+          combined.vScales[l].reserve(vsBytes);
+          combined.index[l].reserve(idxBytes);
+          for (const auto &t : group) {
+            combined.keys[l].insert(combined.keys[l].end(), t.batch.keys[l].begin(), t.batch.keys[l].end());
+            combined.values[l].insert(combined.values[l].end(), t.batch.values[l].begin(), t.batch.values[l].end());
+            if (l < t.batch.kScales.size() && !t.batch.kScales[l].empty())
+              combined.kScales[l].insert(combined.kScales[l].end(), t.batch.kScales[l].begin(), t.batch.kScales[l].end());
+            if (l < t.batch.vScales.size() && !t.batch.vScales[l].empty())
+              combined.vScales[l].insert(combined.vScales[l].end(), t.batch.vScales[l].begin(), t.batch.vScales[l].end());
+            if (l < t.batch.index.size() && !t.batch.index[l].empty())
+              combined.index[l].insert(combined.index[l].end(), t.batch.index[l].begin(), t.batch.index[l].end());
+          }
+        }
+      }
+
       uint64_t rawBytes = 0;
       std::vector<std::byte> wire;
       if (codecKind_ == Codec::Q4) {
-        wire = q4Codec.encodeToWire(task.batch, rawBytes);
+        wire = q4Codec.encodeToWire(combined, rawBytes);
       } else {
-        const kv::CompressedKvChunk chunk = hevcCodec->encode(task.batch);
+        const kv::CompressedKvChunk chunk = hevcCodec->encode(combined);
         rawBytes = chunk.rawBytes;
         wire = chunk.serialize();
       }
@@ -558,45 +710,62 @@ void CompressedKvStore::encodeWorkerLoop() {
         throw std::runtime_error("CompressedKvStore: pwrite failed");
       }
 
-      bool slotFreed = false;
-      {
-        std::lock_guard sl(task.slot->mu);
-        if (task.slot->freed) {
-          slotFreed = true;
-        } else {
-          task.slot->blobOffset = offset;
-          task.slot->compressedBytes = compBytes;
-          task.slot->alignedBytes = aligned;
-          task.slot->rawBytes = rawBytes;
-          task.slot->landed = true;
+      auto ext = std::make_shared<Extent>();
+      ext->blobOffset = offset;
+      ext->compressedBytes = compBytes;
+      ext->alignedBytes = aligned;
+      ext->rawBytes = rawBytes;
+      ext->pageCount = pageCount;
+      ext->owner = this;
+      uint32_t landedCount = 0;
+      for (uint32_t i = 0; i < pageCount; ++i) {
+        std::lock_guard sl(group[i].slot->mu);
+        if (!group[i].slot->freed) {
+          group[i].slot->extent = ext;
+          group[i].slot->pageIndex = i;
+          group[i].slot->landed = true;
+          okFlags[i] = true;
+          ++landedCount;
         }
       }
-      if (slotFreed) {
+
+      if (landedCount == 0) {
+        ext->owner = nullptr;
         freeBlobSpace(offset, aligned);
       } else {
-        std::lock_guard sl(statsMu_);
-        stats_.compressedWrites += 1;
-        stats_.totalRawBytes += rawBytes;
-        stats_.totalCompressedBytes += compBytes;
-        stats_.liveSlots += 1;
-        stats_.liveCompressedBytes += compBytes;
-        ok = true;
+        {
+          std::lock_guard lock(blobMu_);
+          liveExtents_.emplace(offset, ext);
+        }
+        {
+          std::lock_guard sl(statsMu_);
+          stats_.compressedWrites += landedCount;
+          stats_.totalRawBytes += rawBytes;
+          stats_.totalCompressedBytes += compBytes;
+          stats_.liveSlots += landedCount;
+          stats_.liveCompressedBytes += compBytes;
+        }
       }
     } catch (...) {
-      ok = false;
+      std::fill(okFlags.begin(), okFlags.end(), false);
     }
 
-    auto notify = task.op->completion;
-    task.op->success.store(ok, std::memory_order_release);
-    task.op->done.store(true, std::memory_order_release);
+    std::function<void()> notify;
     {
       std::lock_guard lock(doneMu_);
-      completedOps_.push_back(std::move(task.op));
+      completedOps_.reserve(completedOps_.size() + group.size());
+      for (size_t i = 0; i < group.size(); ++i) {
+        if (!notify && group[i].op->completion)
+          notify = group[i].op->completion;
+        group[i].op->success.store(okFlags[i], std::memory_order_release);
+        group[i].op->done.store(true, std::memory_order_release);
+        completedOps_.push_back(std::move(group[i].op));
+      }
     }
-    pendingWrites_.fetch_sub(1, std::memory_order_relaxed);
+    pendingWrites_.fetch_sub(pageCount, std::memory_order_release);
     {
       std::lock_guard lock(encMu_);
-      --activeEncodes_;
+      activeEncodes_ -= pageCount;
       if (encQueue_.empty() && activeEncodes_ == 0)
         drainCv_.notify_all();
     }
@@ -612,80 +781,80 @@ void CompressedKvStore::decodeWorkerLoop() {
   const kv::Q4KvCodec q4Codec(layout_);
   std::vector<std::byte> wire;
 
-  auto finishBatch = [&](std::vector<DecodeTask> &doneBatch, const std::vector<bool> &okFlags) {
+  auto finishGroups = [&](std::vector<DecodeExtentGroup> &doneGroups, const std::vector<bool> &groupOk) {
     std::function<void()> notify;
+    uint32_t totalTasks = 0;
     {
       std::lock_guard lock(doneMu_);
-      completedOps_.reserve(completedOps_.size() + doneBatch.size());
-      for (size_t i = 0; i < doneBatch.size(); ++i) {
-        if (!notify && doneBatch[i].op->completion)
-          notify = doneBatch[i].op->completion;
-        doneBatch[i].op->success.store(okFlags[i], std::memory_order_release);
-        doneBatch[i].op->done.store(true, std::memory_order_release);
-        completedOps_.push_back(std::move(doneBatch[i].op));
+      for (size_t g = 0; g < doneGroups.size(); ++g) {
+        const bool ok = groupOk[g];
+        for (auto &item : doneGroups[g].items) {
+          if (!notify && item.op->completion)
+            notify = item.op->completion;
+          item.op->success.store(ok, std::memory_order_release);
+          item.op->done.store(true, std::memory_order_release);
+          completedOps_.push_back(std::move(item.op));
+          ++totalTasks;
+        }
       }
     }
-    pendingRestores_.fetch_sub(static_cast<uint32_t>(doneBatch.size()), std::memory_order_release);
+    pendingRestores_.fetch_sub(totalTasks, std::memory_order_release);
     if (notify)
       notify();
   };
 
   for (;;) {
-    std::vector<DecodeTask> batch;
+    std::vector<DecodeExtentGroup> groups;
     {
       std::unique_lock lock(decMu_);
       decCv_.wait(lock, [&] { return decStopping_ || !decQueue_.empty(); });
       if (decStopping_ && decQueue_.empty())
         return;
-      const size_t maxPop = codecKind_ == Codec::Hevc10 ? kDecodeBatchSize : 8u;
-      while (!decQueue_.empty() && batch.size() < maxPop) {
-        if (!batch.empty() && decQueue_.front().indexOnly != batch.front().indexOnly)
+      const size_t maxPop =
+          (codecKind_ == Codec::Hevc10 && !decQueue_.front().indexOnly) ? kHevcDecodeExtentsBatch : 8u;
+      while (!decQueue_.empty() && groups.size() < maxPop) {
+        if (!groups.empty() && decQueue_.front().indexOnly != groups.front().indexOnly)
           break;
-        batch.push_back(std::move(decQueue_.front()));
+        groups.push_back(std::move(decQueue_.front()));
         decQueue_.pop_front();
       }
     }
 
-    std::vector<bool> okFlags(batch.size(), false);
+    std::vector<bool> okFlags(groups.size(), false);
 
     // Fast path: Q4 or Index-only restores (zero VideoToolbox involvement).
-    if (codecKind_ == Codec::Q4 || batch.front().indexOnly) {
+    if (codecKind_ == Codec::Q4 || groups.front().indexOnly) {
       uint64_t okIdx = 0;
       uint64_t okFull = 0;
-      for (size_t i = 0; i < batch.size(); ++i) {
-        auto &task = batch[i];
+      for (size_t g = 0; g < groups.size(); ++g) {
+        auto &grp = groups[g];
         try {
-          uint64_t offset = 0;
-          uint32_t compBytes = 0;
-          {
-            std::lock_guard sl(task.slot->mu);
-            if (!task.slot->landed || task.slot->freed || task.slot->compressedBytes == 0)
-              throw std::runtime_error("CompressedKvStore: slot not landed");
-            offset = task.slot->blobOffset;
-            compBytes = task.slot->compressedBytes;
-          }
-          wire.resize(compBytes);
-          if (!preadAll(blobFd_, wire.data(), wire.size(), offset))
+          wire.resize(grp.extent->compressedBytes);
+          if (!preadAll(blobFd_, wire.data(), wire.size(), grp.extent->blobOffset))
             throw std::runtime_error("CompressedKvStore: pread failed");
 
-          if (task.indexOnly) {
+          if (grp.indexOnly) {
             const auto indices =
                 codecKind_ == Codec::Q4
                     ? kv::Q4KvCodec::decodeIndexFromWire(wire, layout_.attentionLayers)
                     : kv::CompressedKvChunk::decodeIndexFromWire(wire, layout_.attentionLayers);
             const kv::KvBatchInput emptyBatch;
-            if (task.scatter)
-              task.scatter(emptyBatch, indices);
-            ++okIdx;
+            for (const auto &item : grp.items) {
+              if (item.scatter)
+                item.scatter(emptyBatch, item.pageIndex, indices);
+            }
+            okIdx += grp.items.size();
           } else {
             const kv::KvBatchInput restored = q4Codec.decodeFromWire(wire);
-            if (task.scatter)
-              task.scatter(restored, restored.index);
-            ++okFull;
+            for (const auto &item : grp.items) {
+              if (item.scatter)
+                item.scatter(restored, item.pageIndex, restored.index);
+            }
+            okFull += grp.items.size();
           }
-          okFlags[i] = true;
+          okFlags[g] = true;
         } catch (...) {
-          okFlags[i] = false;
+          okFlags[g] = false;
         }
       }
       if (okIdx > 0 || okFull > 0) {
@@ -693,67 +862,64 @@ void CompressedKvStore::decodeWorkerLoop() {
         stats_.indexOnlyRestores += okIdx;
         stats_.compressedRestores += okFull;
       }
-      finishBatch(batch, okFlags);
+      finishGroups(groups, okFlags);
       continue;
     }
 
-    // Pipelined VideoToolbox HEVC10 batch decode: 1 Media Engine drain per up to 16 pages.
+    // Pipelined VideoToolbox HEVC10 multi-page extent decode: 1 Media Engine drain per batch of extents.
     std::vector<kv::CompressedKvChunk> chunks;
     std::vector<size_t> validIdx;
-    chunks.reserve(batch.size());
-    validIdx.reserve(batch.size());
+    chunks.reserve(groups.size());
+    validIdx.reserve(groups.size());
 
-    for (size_t i = 0; i < batch.size(); ++i) {
+    for (size_t g = 0; g < groups.size(); ++g) {
       try {
-        uint64_t offset = 0;
-        uint32_t compBytes = 0;
-        {
-          std::lock_guard sl(batch[i].slot->mu);
-          if (!batch[i].slot->landed || batch[i].slot->freed || batch[i].slot->compressedBytes == 0)
-            throw std::runtime_error("CompressedKvStore: slot not landed");
-          offset = batch[i].slot->blobOffset;
-          compBytes = batch[i].slot->compressedBytes;
-        }
-        wire.resize(compBytes);
-        if (!preadAll(blobFd_, wire.data(), wire.size(), offset))
+        wire.resize(groups[g].extent->compressedBytes);
+        if (!preadAll(blobFd_, wire.data(), wire.size(), groups[g].extent->blobOffset))
           throw std::runtime_error("CompressedKvStore: pread failed");
         chunks.push_back(kv::CompressedKvChunk::deserialize(wire));
-        validIdx.push_back(i);
+        validIdx.push_back(g);
       } catch (...) {
-        okFlags[i] = false;
+        okFlags[g] = false;
       }
     }
 
     if (!chunks.empty()) {
       try {
         const auto decoded = hevcCodec->decodeBatch(chunks);
+        uint64_t restoredItems = 0;
         for (size_t k = 0; k < validIdx.size(); ++k) {
-          const size_t i = validIdx[k];
-          if (batch[i].scatter)
-            batch[i].scatter(decoded[k], decoded[k].index);
-          okFlags[i] = true;
+          const size_t g = validIdx[k];
+          for (const auto &item : groups[g].items) {
+            if (item.scatter)
+              item.scatter(decoded[k], item.pageIndex, decoded[k].index);
+          }
+          okFlags[g] = true;
+          restoredItems += groups[g].items.size();
         }
         std::lock_guard sl(statsMu_);
-        stats_.compressedRestores += validIdx.size();
+        stats_.compressedRestores += restoredItems;
       } catch (...) {
-        // Fallback per-chunk so one corrupt frame doesn't fail valid neighbors.
+        // Fallback per-chunk so one corrupt extent doesn't fail valid neighbors.
         for (size_t k = 0; k < validIdx.size(); ++k) {
-          const size_t i = validIdx[k];
+          const size_t g = validIdx[k];
           try {
             const auto restored = hevcCodec->decode(chunks[k]);
-            if (batch[i].scatter)
-              batch[i].scatter(restored, restored.index);
-            okFlags[i] = true;
+            for (const auto &item : groups[g].items) {
+              if (item.scatter)
+                item.scatter(restored, item.pageIndex, restored.index);
+            }
+            okFlags[g] = true;
             std::lock_guard sl(statsMu_);
-            stats_.compressedRestores += 1;
+            stats_.compressedRestores += groups[g].items.size();
           } catch (...) {
-            okFlags[i] = false;
+            okFlags[g] = false;
           }
         }
       }
     }
 
-    finishBatch(batch, okFlags);
+    finishGroups(groups, okFlags);
   }
 }
 
@@ -770,6 +936,8 @@ void CompressedKvStore::poll() {
 void CompressedKvStore::seal(AwakeClock::time_point drainEnd) {
   std::unique_lock lock(encMu_);
   writable_.store(false, std::memory_order_release);
+  encFlushing_ = true;
+  encCv_.notify_all();
   auto drained = [&] { return encQueue_.empty() && activeEncodes_ == 0; };
   if (drainEnd == AwakeClock::time_point{}) {
     drainCv_.wait(lock, drained);
@@ -783,7 +951,11 @@ bool CompressedKvStore::synchronize() {
     return true;
   {
     std::unique_lock lock(encMu_);
+    encFlushing_ = true;
+    encCv_.notify_all();
     drainCv_.wait(lock, [&] { return encQueue_.empty() && activeEncodes_ == 0; });
+    if (writable_.load(std::memory_order_acquire))
+      encFlushing_ = false;
   }
   if (blobFd_ >= 0 && ::fsync(blobFd_) != 0)
     return false;
@@ -795,8 +967,9 @@ bool CompressedKvStore::synchronize() {
     for (const auto &[id, weak] : liveSlots_) {
       if (auto sp = weak.lock()) {
         std::lock_guard sl(sp->mu);
-        if (sp->landed && !sp->freed && sp->label.size() == persistence_->labelBytes) {
-          live.push_back(Record{sp->id, sp->label, sp->blobOffset, sp->compressedBytes, sp->alignedBytes, sp->rawBytes});
+        if (sp->landed && !sp->freed && sp->extent && sp->label.size() == persistence_->labelBytes) {
+          live.push_back(Record{sp->id, sp->label, sp->extent->blobOffset, sp->extent->compressedBytes,
+                                sp->extent->alignedBytes, sp->extent->rawBytes, sp->pageIndex, sp->extent->pageCount});
         }
       }
     }
@@ -813,7 +986,8 @@ bool CompressedKvStore::synchronize() {
     off += persistence_->tag.size();
   }
   for (const Record &r : live) {
-    DiskRecordEntry e{r.slotId, r.blobOffset, r.compressedBytes, r.alignedBytes, r.rawBytes};
+    DiskRecordEntry e{r.slotId, r.blobOffset, r.compressedBytes, r.alignedBytes, r.rawBytes, r.pageIndex,
+                      r.extentPageCount};
     std::memcpy(out.data() + off, &e, sizeof(e));
     off += sizeof(e);
     if (!r.label.empty()) {

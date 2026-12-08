@@ -367,7 +367,7 @@ struct VideoToolboxKvCodec::Impl final {
     VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main10_AutoLevel);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-    const int32_t gop = 1;
+    const int32_t gop = 32;
     CFNumberRef gopNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &gop);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gopNum);
     CFRelease(gopNum);
@@ -448,6 +448,7 @@ std::vector<std::byte> CompressedKvChunk::serialize() const {
   hdr.metaUncompressedBytes = metaUncompressedBytes;
   hdr.indexBytes = static_cast<uint32_t>(indexPayload.size());
   hdr.indexUncompressedBytes = indexUncompressedBytes;
+  hdr.reserved = pagesPerFrame;
 
   std::vector<std::byte> wire;
   wire.reserve(sizeof(WireHeader) + sliceByteLengths.size() * sizeof(uint32_t) + indexPayload.size() +
@@ -485,6 +486,7 @@ CompressedKvChunk CompressedKvChunk::deserialize(std::span<const std::byte> wire
   chunk.width = hdr.width;
   chunk.sliceHeight = hdr.sliceHeight;
   chunk.sliceCount = hdr.sliceCount;
+  chunk.pagesPerFrame = hdr.reserved;
   chunk.sinkTokens = hdr.sinkTokens;
   chunk.rawBytes = hdr.rawBytes;
   chunk.metaUncompressedBytes = hdr.metaUncompressedBytes;
@@ -537,11 +539,26 @@ CompressedKvChunk VideoToolboxKvCodec::encode(const KvBatchInput &input) {
     throw std::invalid_argument("VideoToolboxKvCodec::encode: layer count mismatch");
   const uint32_t tokens = input.pageCount * kPageTokens;
   const uint32_t width = layout_.kvHeads * layout_.headDimension;
-  const uint32_t rowsPerLayer = 2 * tokens; // K rows followed by V rows
-  const uint32_t totalRows = layers * rowsPerLayer;
-  const uint32_t maxLayersPerSlice = std::max<uint32_t>(1, kMaxSliceHeight / rowsPerLayer);
-  const uint32_t sliceCount = (layers + maxLayersPerSlice - 1) / maxLayersPerSlice;
-  const uint32_t sliceHeight = std::min(totalRows, maxLayersPerSlice * rowsPerLayer);
+  // Prefer temporal HEVC video GOPs (I + P frames) kept at Apple Silicon Media Engine's
+  // <=1280px/<=2048px high-throughput sweet spot (2 pages = 64 rows K + 64 rows V = exact
+  // 64x64 HEVC CTU alignment when height fits <=1280). Fall back to spatial layer slices
+  // only for very deep models (>32 attention layers) where 1 page exceeds 2048 rows.
+  const uint32_t singlePageHeight = layers * 2 * kPageTokens;
+  uint32_t pagesPerFrame = 0;
+  uint32_t sliceCount = 0;
+  uint32_t sliceHeight = 0;
+  uint32_t maxLayersPerSlice = layers;
+  if (singlePageHeight <= 2048) {
+    pagesPerFrame = (singlePageHeight * 2 <= 1280 && input.pageCount >= 2 && (input.pageCount % 2 == 0)) ? 2u : 1u;
+    sliceCount = input.pageCount / pagesPerFrame;
+    sliceHeight = layers * 2 * pagesPerFrame * kPageTokens;
+  } else {
+    const uint32_t rowsPerLayer = 2 * tokens;
+    const uint32_t totalRows = layers * rowsPerLayer;
+    maxLayersPerSlice = std::max<uint32_t>(1, kMaxSliceHeight / rowsPerLayer);
+    sliceCount = (layers + maxLayersPerSlice - 1) / maxLayersPerSlice;
+    sliceHeight = std::min(totalRows, maxLayersPerSlice * rowsPerLayer);
+  }
 
   CompressedKvChunk chunk;
   chunk.format = layout_.format;
@@ -552,7 +569,26 @@ CompressedKvChunk VideoToolboxKvCodec::encode(const KvBatchInput &input) {
   chunk.width = width;
   chunk.sliceHeight = sliceHeight;
   chunk.sliceCount = sliceCount;
-  chunk.sinkTokens = input.preserveSinks ? std::min(config_.sinkTokens, tokens) : 0;
+  chunk.pagesPerFrame = pagesPerFrame;
+  // Auto-detect BOS/attention sink spikes on BF16 chunks so multi-page macro-frames
+  // never let token 0..3 outliers crush dynamic range across the remaining 508 tokens.
+  bool needSinks = input.preserveSinks;
+  if (!needSinks && layout_.format == Format::BFloat16 && config_.sinkTokens > 0 && tokens > config_.sinkTokens) {
+    const size_t sinkElems = static_cast<size_t>(config_.sinkTokens) * width;
+    const size_t totalElems = static_cast<size_t>(tokens) * width;
+    for (uint32_t l = 0; l < layers && !needSinks; ++l) {
+      const auto *kp = reinterpret_cast<const uint16_t *>(input.keys[l].data());
+      float sinkMax = 0.0f;
+      float bodyMax = 0.0f;
+      for (size_t i = 0; i < sinkElems; ++i)
+        sinkMax = std::max(sinkMax, std::fabs(bf16ToFloat(kp[i])));
+      for (size_t i = sinkElems; i < totalElems; ++i)
+        bodyMax = std::max(bodyMax, std::fabs(bf16ToFloat(kp[i])));
+      if (bodyMax > 0.0f && sinkMax > 2.5f * bodyMax)
+        needSinks = true;
+    }
+  }
+  chunk.sinkTokens = needSinks ? std::min(config_.sinkTokens, tokens) : 0;
 
   // Compute raw byte total and lossless metadata (ranges, INT8 scales, optional sinks).
   std::vector<LayerRange> ranges(layers);
@@ -650,7 +686,11 @@ CompressedKvChunk VideoToolboxKvCodec::encode(const KvBatchInput &input) {
   CFDictionaryRef frameProps = CFDictionaryCreate(kCFAllocatorDefault, fpKeys, fpVals, 1,
                                                   &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 
+  std::vector<std::unique_ptr<EncodeCapture>> captures;
+  captures.reserve(sliceCount);
+
   try {
+    const uint32_t frameTokens = pagesPerFrame > 0 ? (pagesPerFrame * kPageTokens) : tokens;
     for (uint32_t s = 0; s < sliceCount; ++s) {
       CVPixelBufferRef pb = nullptr;
       const CVReturn cr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
@@ -660,8 +700,10 @@ CompressedKvChunk VideoToolboxKvCodec::encode(const KvBatchInput &input) {
       CVPixelBufferLockBaseAddress(pb, 0);
       auto *yBase = static_cast<uint16_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
       const size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0) / sizeof(uint16_t);
-      const uint32_t firstLayer = s * maxLayersPerSlice;
-      const uint32_t endLayer = std::min(layers, firstLayer + maxLayersPerSlice);
+      const uint32_t firstLayer = pagesPerFrame > 0 ? 0u : (s * maxLayersPerSlice);
+      const uint32_t endLayer = pagesPerFrame > 0 ? layers : std::min(layers, firstLayer + maxLayersPerSlice);
+      const uint32_t firstTok = pagesPerFrame > 0 ? (s * frameTokens) : 0u;
+      const uint32_t endTok = firstTok + frameTokens;
       uint32_t outRow = 0;
 
       for (uint32_t l = firstLayer; l < endLayer; ++l) {
@@ -672,17 +714,20 @@ CompressedKvChunk VideoToolboxKvCodec::encode(const KvBatchInput &input) {
           const float kInv = (ranges[l].kMax > kMin) ? (1023.0f / (ranges[l].kMax - kMin)) : 0.0f;
           const float vMin = ranges[l].vMin;
           const float vInv = (ranges[l].vMax > vMin) ? (1023.0f / (ranges[l].vMax - vMin)) : 0.0f;
-          for (uint32_t t = 0; t < tokens; ++t) {
+          const uint32_t srcStartTok = chunk.sinkTokens < tokens ? chunk.sinkTokens : 0;
+          for (uint32_t t = firstTok; t < endTok; ++t) {
             uint16_t *dst = yBase + static_cast<size_t>(outRow++) * yStride;
-            const uint16_t *src = kp + static_cast<size_t>(t) * width;
+            const uint32_t srcTok = t < chunk.sinkTokens ? srcStartTok : t;
+            const uint16_t *src = kp + static_cast<size_t>(srcTok) * width;
             for (uint32_t x = 0; x < width; ++x) {
               const int32_t q = std::clamp(static_cast<int32_t>(std::lround((bf16ToFloat(src[x]) - kMin) * kInv)), 0, 1023);
               dst[x] = static_cast<uint16_t>(q << 6);
             }
           }
-          for (uint32_t t = 0; t < tokens; ++t) {
+          for (uint32_t t = firstTok; t < endTok; ++t) {
             uint16_t *dst = yBase + static_cast<size_t>(outRow++) * yStride;
-            const uint16_t *src = vp + static_cast<size_t>(t) * width;
+            const uint32_t srcTok = t < chunk.sinkTokens ? srcStartTok : t;
+            const uint16_t *src = vp + static_cast<size_t>(srcTok) * width;
             for (uint32_t x = 0; x < width; ++x) {
               const int32_t q = std::clamp(static_cast<int32_t>(std::lround((bf16ToFloat(src[x]) - vMin) * vInv)), 0, 1023);
               dst[x] = static_cast<uint16_t>(q << 6);
@@ -691,7 +736,7 @@ CompressedKvChunk VideoToolboxKvCodec::encode(const KvBatchInput &input) {
         } else {
           const auto *kp = reinterpret_cast<const int8_t *>(input.keys[l].data());
           const auto *vp = reinterpret_cast<const int8_t *>(input.values[l].data());
-          for (uint32_t t = 0; t < tokens; ++t) {
+          for (uint32_t t = firstTok; t < endTok; ++t) {
             uint16_t *dst = yBase + static_cast<size_t>(outRow++) * yStride;
             const int8_t *src = kp + static_cast<size_t>(t) * width;
             for (uint32_t x = 0; x < width; ++x) {
@@ -699,7 +744,7 @@ CompressedKvChunk VideoToolboxKvCodec::encode(const KvBatchInput &input) {
               dst[x] = static_cast<uint16_t>(q10 << 6);
             }
           }
-          for (uint32_t t = 0; t < tokens; ++t) {
+          for (uint32_t t = firstTok; t < endTok; ++t) {
             uint16_t *dst = yBase + static_cast<size_t>(outRow++) * yStride;
             const int8_t *src = vp + static_cast<size_t>(t) * width;
             for (uint32_t x = 0; x < width; ++x) {
@@ -716,22 +761,30 @@ CompressedKvChunk VideoToolboxKvCodec::encode(const KvBatchInput &input) {
       fillNeutralChroma(pb);
       CVPixelBufferUnlockBaseAddress(pb, 0);
 
-      EncodeCapture capture;
+      auto cap = std::make_unique<EncodeCapture>();
       const CMTime pts = CMTimeMake(impl_->ptsCounter++, 30);
-      const OSStatus st = VTCompressionSessionEncodeFrame(impl_->encSession, pb, pts, kCMTimeInvalid, frameProps,
-                                                          &capture, nullptr);
+      // Keyframe on frame 0 (so every chunk is independently seekable); P-frames on 1..N-1.
+      CFDictionaryRef thisFrameProps = (pagesPerFrame == 0 || s == 0) ? frameProps : nullptr;
+      const OSStatus st = VTCompressionSessionEncodeFrame(impl_->encSession, pb, pts, kCMTimeInvalid, thisFrameProps,
+                                                          cap.get(), nullptr);
       CVPixelBufferRelease(pb);
       if (st != noErr)
         throw std::runtime_error("VideoToolboxKvCodec: VTCompressionSessionEncodeFrame failed (" + std::to_string(st) +
                                  ")");
-      const OSStatus fl = VTCompressionSessionCompleteFrames(impl_->encSession, kCMTimeInvalid);
-      if (fl != noErr || capture.status != noErr || capture.annexB.empty())
-        throw std::runtime_error("VideoToolboxKvCodec: HEVC encode completion failed");
+      captures.push_back(std::move(cap));
+    }
 
-      chunk.sliceByteLengths.push_back(static_cast<uint32_t>(capture.annexB.size()));
-      chunk.hevcPayload.insert(chunk.hevcPayload.end(), capture.annexB.begin(), capture.annexB.end());
+    const OSStatus fl = VTCompressionSessionCompleteFrames(impl_->encSession, kCMTimeInvalid);
+    if (fl != noErr)
+      throw std::runtime_error("VideoToolboxKvCodec: HEVC encode completion failed");
+    for (const auto &cap : captures) {
+      if (cap->status != noErr || cap->annexB.empty())
+        throw std::runtime_error("VideoToolboxKvCodec: HEVC encode slice failed");
+      chunk.sliceByteLengths.push_back(static_cast<uint32_t>(cap->annexB.size()));
+      chunk.hevcPayload.insert(chunk.hevcPayload.end(), cap->annexB.begin(), cap->annexB.end());
     }
   } catch (...) {
+    VTCompressionSessionCompleteFrames(impl_->encSession, kCMTimeInvalid);
     CFRelease(frameProps);
     throw;
   }
@@ -758,6 +811,8 @@ std::vector<KvBatchInput> VideoToolboxKvCodec::decodeBatch(std::span<const Compr
 
   struct MetaState final {
     std::vector<LayerRange> ranges;
+    std::vector<std::array<uint16_t, 1024>> kLuts;
+    std::vector<std::array<uint16_t, 1024>> vLuts;
     std::vector<std::vector<std::byte>> sinkK;
     std::vector<std::vector<std::byte>> sinkV;
   };
@@ -791,6 +846,10 @@ std::vector<KvBatchInput> VideoToolboxKvCodec::decodeBatch(std::span<const Compr
 
     MetaState &meta = metas[ci];
     meta.ranges.resize(layers);
+    if (chunk.format == Format::BFloat16) {
+      meta.kLuts.resize(layers);
+      meta.vLuts.resize(layers);
+    }
     meta.sinkK.resize(layers);
     meta.sinkV.resize(layers);
 
@@ -803,6 +862,14 @@ std::vector<KvBatchInput> VideoToolboxKvCodec::decodeBatch(std::span<const Compr
       out.values[l].resize(layerTensorBytes);
       if (chunk.format == Format::BFloat16) {
         meta.ranges[l] = readPod<LayerRange>(rawMeta, metaOff);
+        const float kMin = meta.ranges[l].kMin;
+        const float kScale = (meta.ranges[l].kMax - kMin) / 1023.0f;
+        const float vMin = meta.ranges[l].vMin;
+        const float vScale = (meta.ranges[l].vMax - vMin) / 1023.0f;
+        for (uint32_t q = 0; q < 1024; ++q) {
+          meta.kLuts[l][q] = floatToBf16(kMin + static_cast<float>(q) * kScale);
+          meta.vLuts[l][q] = floatToBf16(vMin + static_cast<float>(q) * vScale);
+        }
       } else {
         const uint32_t ksLen = readPod<uint32_t>(rawMeta, metaOff);
         const uint32_t vsLen = readPod<uint32_t>(rawMeta, metaOff);
@@ -894,8 +961,9 @@ std::vector<KvBatchInput> VideoToolboxKvCodec::decodeBatch(std::span<const Compr
       const uint32_t layers = chunk.attentionLayers;
       const uint32_t tokens = chunk.pageCount * kPageTokens;
       const uint32_t width = chunk.width;
-      const uint32_t rowsPerLayer = 2 * tokens;
-      const uint32_t maxLayersPerSlice = std::max<uint32_t>(1, chunk.sliceHeight / rowsPerLayer);
+      const bool temporal = chunk.pagesPerFrame > 0;
+      const uint32_t frameTokens = temporal ? (chunk.pagesPerFrame * kPageTokens) : tokens;
+      const uint32_t maxLayersPerSlice = temporal ? layers : std::max<uint32_t>(1, chunk.sliceHeight / (2 * tokens));
       const size_t elemBytes = chunk.format == Format::BFloat16 ? sizeof(uint16_t) : sizeof(int8_t);
       const size_t sinkBytes = static_cast<size_t>(chunk.sinkTokens) * width * elemBytes;
 
@@ -903,8 +971,10 @@ std::vector<KvBatchInput> VideoToolboxKvCodec::decodeBatch(std::span<const Compr
       const auto *yBase = static_cast<const uint16_t *>(CVPixelBufferGetBaseAddressOfPlane(ps->capture.pixelBuffer, 0));
       const size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(ps->capture.pixelBuffer, 0) / sizeof(uint16_t);
 
-      const uint32_t firstLayer = ps->sliceIdx * maxLayersPerSlice;
-      const uint32_t endLayer = std::min(layers, firstLayer + maxLayersPerSlice);
+      const uint32_t firstLayer = temporal ? 0u : (ps->sliceIdx * maxLayersPerSlice);
+      const uint32_t endLayer = temporal ? layers : std::min(layers, firstLayer + maxLayersPerSlice);
+      const uint32_t firstTok = temporal ? (ps->sliceIdx * frameTokens) : 0u;
+      const uint32_t endTok = firstTok + frameTokens;
       uint32_t inRow = 0;
 
       static const auto kInt8Lut = []() {
@@ -918,23 +988,15 @@ std::vector<KvBatchInput> VideoToolboxKvCodec::decodeBatch(std::span<const Compr
         if (chunk.format == Format::BFloat16) {
           auto *kp = reinterpret_cast<uint16_t *>(out.keys[l].data());
           auto *vp = reinterpret_cast<uint16_t *>(out.values[l].data());
-          const float kMin = meta.ranges[l].kMin;
-          const float kScale = (meta.ranges[l].kMax - kMin) / 1023.0f;
-          const float vMin = meta.ranges[l].vMin;
-          const float vScale = (meta.ranges[l].vMax - vMin) / 1023.0f;
-          std::array<uint16_t, 1024> kLut{};
-          std::array<uint16_t, 1024> vLut{};
-          for (uint32_t q = 0; q < 1024; ++q) {
-            kLut[q] = floatToBf16(kMin + static_cast<float>(q) * kScale);
-            vLut[q] = floatToBf16(vMin + static_cast<float>(q) * vScale);
-          }
-          for (uint32_t t = 0; t < tokens; ++t) {
+          const auto &kLut = meta.kLuts[l];
+          const auto &vLut = meta.vLuts[l];
+          for (uint32_t t = firstTok; t < endTok; ++t) {
             const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
             uint16_t *dst = kp + static_cast<size_t>(t) * width;
             for (uint32_t x = 0; x < width; ++x)
               dst[x] = kLut[src[x] >> 6];
           }
-          for (uint32_t t = 0; t < tokens; ++t) {
+          for (uint32_t t = firstTok; t < endTok; ++t) {
             const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
             uint16_t *dst = vp + static_cast<size_t>(t) * width;
             for (uint32_t x = 0; x < width; ++x)
@@ -943,20 +1005,20 @@ std::vector<KvBatchInput> VideoToolboxKvCodec::decodeBatch(std::span<const Compr
         } else {
           auto *kp = reinterpret_cast<int8_t *>(out.keys[l].data());
           auto *vp = reinterpret_cast<int8_t *>(out.values[l].data());
-          for (uint32_t t = 0; t < tokens; ++t) {
+          for (uint32_t t = firstTok; t < endTok; ++t) {
             const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
             int8_t *dst = kp + static_cast<size_t>(t) * width;
             for (uint32_t x = 0; x < width; ++x)
               dst[x] = kInt8Lut[src[x] >> 6];
           }
-          for (uint32_t t = 0; t < tokens; ++t) {
+          for (uint32_t t = firstTok; t < endTok; ++t) {
             const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
             int8_t *dst = vp + static_cast<size_t>(t) * width;
             for (uint32_t x = 0; x < width; ++x)
               dst[x] = kInt8Lut[src[x] >> 6];
           }
         }
-        if (sinkBytes > 0) {
+        if (firstTok == 0 && sinkBytes > 0) {
           std::memcpy(out.keys[l].data(), meta.sinkK[l].data(), sinkBytes);
           std::memcpy(out.values[l].data(), meta.sinkV[l].data(), sinkBytes);
         }

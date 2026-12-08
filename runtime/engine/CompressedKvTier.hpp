@@ -108,8 +108,9 @@ public:
       tasks.push_back(model::CompressedKvStore::DecodeTask{
           std::move(req.slot), indexOnly,
           [this, targetPages = std::move(targetPages), indexOnly](
-              const kv::KvBatchInput &batch, const std::vector<std::vector<std::byte>> &indices) {
-            indexOnly ? scatterIndex(indices, targetPages.front()) : scatterPages(batch, targetPages);
+              const kv::KvBatchInput &batch, uint32_t pageIndex, const std::vector<std::vector<std::byte>> &indices) {
+            indexOnly ? scatterIndex(indices, pageIndex, targetPages.front())
+                      : scatterPages(batch, pageIndex, targetPages);
           },
           std::move(req.op)});
     }
@@ -192,26 +193,28 @@ private:
     return batch;
   }
 
-  void scatterIndex(const std::vector<std::vector<std::byte>> &indices, uint32_t basePage) const {
+  void scatterIndex(const std::vector<std::vector<std::byte>> &indices, uint32_t pageIndex, uint32_t basePage) const {
     const auto idxSpans = pages_.indexSpans(basePage);
+    const size_t ib = pages_.layout().indexBytesPerLayerPage();
     for (size_t l = 0; l < idxSpans.size() && l < indices.size(); ++l) {
-      if (indices[l].size() == idxSpans[l].size())
-        std::memcpy(idxSpans[l].data(), indices[l].data(), idxSpans[l].size());
+      if (ib > 0 && static_cast<size_t>(pageIndex + 1) * ib <= indices[l].size())
+        std::memcpy(idxSpans[l].data(), indices[l].data() + static_cast<size_t>(pageIndex) * ib, idxSpans[l].size());
     }
   }
 
-  void scatterPages(const kv::KvBatchInput &restored, std::span<const uint32_t> blockPages) const {
+  void scatterPages(const kv::KvBatchInput &restored, uint32_t pageIndex, std::span<const uint32_t> blockPages) const {
     const kv::Layout layout = pages_.layout();
+    const size_t db = layout.dataBytesPerLayerPage(), sb = layout.scaleBytesPerLayerPage();
     for (uint32_t l = 0; l < layout.attentionLayers; ++l) {
       const auto spans = pages_.layerSpans(blockPages[layout.blockPage(l)], l);
-      std::memcpy(spans[SPLASH_KV_KEYS].data(), restored.keys[l].data(), spans[SPLASH_KV_KEYS].size());
-      std::memcpy(spans[SPLASH_KV_VALUES].data(), restored.values[l].data(), spans[SPLASH_KV_VALUES].size());
+      std::memcpy(spans[SPLASH_KV_KEYS].data(), restored.keys[l].data() + static_cast<size_t>(pageIndex) * db, db);
+      std::memcpy(spans[SPLASH_KV_VALUES].data(), restored.values[l].data() + static_cast<size_t>(pageIndex) * db, db);
       if (!spans[SPLASH_KV_KEY_SCALES].empty()) {
-        std::memcpy(spans[SPLASH_KV_KEY_SCALES].data(), restored.kScales[l].data(), spans[SPLASH_KV_KEY_SCALES].size());
-        std::memcpy(spans[SPLASH_KV_VALUE_SCALES].data(), restored.vScales[l].data(), spans[SPLASH_KV_VALUE_SCALES].size());
+        std::memcpy(spans[SPLASH_KV_KEY_SCALES].data(), restored.kScales[l].data() + static_cast<size_t>(pageIndex) * sb, sb);
+        std::memcpy(spans[SPLASH_KV_VALUE_SCALES].data(), restored.vScales[l].data() + static_cast<size_t>(pageIndex) * sb, sb);
       }
     }
-    scatterIndex(restored.index, blockPages.front());
+    scatterIndex(restored.index, pageIndex, blockPages.front());
   }
 
   Pages &pages_;

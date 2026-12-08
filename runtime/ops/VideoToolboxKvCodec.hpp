@@ -42,6 +42,7 @@ struct CompressedKvChunk final {
   uint32_t width = 0;
   uint32_t sliceHeight = 0;
   uint32_t sliceCount = 0;
+  uint32_t pagesPerFrame = 0; // >0: temporal HEVC GOP (I+P frames); 0: spatial layer slices
   uint32_t sinkTokens = 0;
   uint64_t rawBytes = 0;
 
