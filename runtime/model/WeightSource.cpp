@@ -23,28 +23,31 @@ namespace {
   throw std::system_error(errno, std::generic_category(), std::string(operation) + " " + path.string());
 }
 
-// The block a Blocks read takes (SourceRead), and the most bytes a span's
-// blocks cover.
+// The block a Blocks read takes (SourceRead).
 constexpr uint64_t kBlockBytes = 4096;
-constexpr uint64_t kBlockBufferBytes = kBlockReadBytes + 2 * kBlockBytes;
 
 // Bytes [offset, offset + size) of the file open at `fd`, of `fileBytes`
 // bytes, as the aligned blocks they lie in, into the reading thread's buffer
-// (its first such read allocates it), copied out; false when the span's
-// blocks do not fit it, or the span ends past the file.
+// (grown to blockReadBufferBytes of the span when it is smaller), copied out;
+// false when the span is wider than kBlockReadBytes or ends past the file.
 bool readBlocks(int fd, uint64_t fileBytes, uint64_t offset, std::span<uint8_t> bytes) {
   const uint64_t first = offset / kBlockBytes * kBlockBytes;
   const uint64_t end = std::min((offset + bytes.size() + kBlockBytes - 1) / kBlockBytes * kBlockBytes, fileBytes);
-  if (end < offset + bytes.size() || end - first > kBlockBufferBytes) return false;
-  thread_local const std::unique_ptr<uint8_t, decltype(&std::free)> buffer(
-      [] {
-        void *memory = nullptr;
-        if (posix_memalign(&memory, 16384, kBlockBufferBytes)) throw std::bad_alloc();
-        return static_cast<uint8_t *>(memory);
-      }(),
-      &std::free);
-  readWeightBytes(fd, first, {buffer.get(), end - first});
-  std::memcpy(bytes.data(), buffer.get() + (offset - first), bytes.size());
+  if (bytes.size() > kBlockReadBytes || end < offset + bytes.size()) return false;
+  struct Buffer final {
+    std::unique_ptr<uint8_t, decltype(&std::free)> memory{nullptr, &std::free};
+    uint64_t bytes = 0;
+  };
+  thread_local Buffer buffer;
+  if (buffer.bytes < end - first) {
+    const uint64_t grown = blockReadBufferBytes(bytes.size());
+    void *memory = nullptr;
+    if (posix_memalign(&memory, 16384, grown)) throw std::bad_alloc();
+    buffer.memory.reset(static_cast<uint8_t *>(memory));
+    buffer.bytes = grown;
+  }
+  readWeightBytes(fd, first, {buffer.memory.get(), end - first});
+  std::memcpy(bytes.data(), buffer.memory.get() + (offset - first), bytes.size());
   return true;
 }
 

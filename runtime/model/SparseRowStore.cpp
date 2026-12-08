@@ -122,11 +122,12 @@ uint64_t SparseRowStore::cacheBytesFor(uint64_t rows, uint32_t rowBytes) noexcep
 uint64_t SparseRowStore::workingBytes(uint32_t rowBytes, uint32_t prefetchRows, uint32_t stageRows) noexcept {
   // A prefetched row's bytes, id and destination; a stage's dedupe map (three
   // words in each of twice as many buckets), distinct and missing ids, and
-  // its read job's id and destination per row.
+  // its read job's id and destination per row; a reading thread's buffer for
+  // a row's widest piece, the row.
   const uint64_t prefetch = uint64_t{prefetchRows} * (uint64_t{rowBytes} + sizeof(uint32_t) + sizeof(uint8_t *));
   const uint64_t stage = uint64_t{stageRows} * (6 * sizeof(uint32_t) + 2 * sizeof(uint32_t) +
                                                 sizeof(uint32_t) + sizeof(uint8_t *));
-  return prefetch + stage;
+  return prefetch + stage + uint64_t{kSparseRowReadingThreads} * blockReadBufferBytes(rowBytes);
 }
 
 uint64_t SparseRowStore::cacheRowsFor(uint64_t cacheBytes, uint32_t rowBytes) noexcept {

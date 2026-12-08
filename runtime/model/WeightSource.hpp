@@ -24,8 +24,16 @@ void readWeightBytes(int descriptor, uint64_t offset, std::span<uint8_t> bytes);
 // span whose blocks exceed kBlockReadBytes reads as Plain.
 enum class SourceRead : uint8_t { Plain, Blocks };
 // The widest span a Blocks read takes as blocks, a streamed table's widest
-// row (kSparseRowMaximumBytes); its buffer holds two blocks more.
+// row (kSparseRowMaximumBytes).
 inline constexpr uint64_t kBlockReadBytes = 64 << 10;
+// The buffer a thread that read spans of at most `bytes` as Blocks holds
+// until it ends: the blocks such a span lies in, in whole 16 KiB pages. It
+// grows to the widest span the thread read; a streamed table counts its
+// readers' (SparseRowStore::workingBytes).
+[[nodiscard]] constexpr uint64_t blockReadBufferBytes(uint64_t bytes) noexcept {
+  constexpr uint64_t block = 4096, page = 16384;
+  return ((bytes + block - 1) / block * block + block + page - 1) / page * page;
+}
 
 // A source file of a model's weights, open until the model is unloaded: its
 // images are written from it again whenever their memory is restored

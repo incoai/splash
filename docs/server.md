@@ -554,7 +554,9 @@ whole table loads it with the weights instead, as `--ple-memory off` does. A
 table whose rows the GGUF does not store as the gathers read them (NVFP4,
 which the loader rebuilds, or any table of a rotated GGUF) loads with the
 weights, and the engine refuses a SIZE for it.
-This reservation is not a strict bound on host allocations: prefetch scratch,
+The reservation holds the buffer each thread that reads rows (the 32 readers
+and the two that stage) reads a row's blocks into, 16 KiB for rows up to
+8 KiB. It is not a strict bound on host allocations: prefetch scratch,
 excess vector capacity, job metadata, allocator overhead and reader stacks are
 additional, and oversized stages grow their scratch. Other models ignore a
 size with a warning.
