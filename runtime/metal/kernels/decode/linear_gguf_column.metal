@@ -107,15 +107,6 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
   }
 }
 
-#pragma clang fp reassociate(on)
-inline float hyper_mix_accum(float sum, float normalized_value, float gate) {
-  return sum + normalized_value * splash_sigmoid(gate);
-}
-inline bfloat hyper_mix_finish(float sum) {
-  return bfloat(sum / float(HYPER_CONNECTION_MAXIMUM_STREAMS));
-}
-#pragma clang fp reassociate(off)
-
 // Fused hyper-connection up projection + stream average (LinearEpilogue::HyperMix):
 // all GGUF_COLUMN_SPLITS simdgroups walk K in parallel (matching gguf_column_a
 // bit for bit) for each stream s = 0..3 over the tile's 32 output columns,

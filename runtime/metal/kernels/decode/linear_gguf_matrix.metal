@@ -100,15 +100,6 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
   split_release(counter, tid);
 }
 
-#pragma clang fp reassociate(on)
-inline float hyper_mix_accum(float sum, float normalized_value, float gate) {
-  return sum + normalized_value * splash_sigmoid(gate);
-}
-inline bfloat hyper_mix_finish(float sum) {
-  return bfloat(sum / float(HYPER_CONNECTION_MAXIMUM_STREAMS));
-}
-#pragma clang fp reassociate(off)
-
 // Fused hyper-connection up projection + stream average (LinearEpilogue::HyperMix):
 // all GGUF_COLUMN_SPLITS simdgroups (256 threads) run one 16-row fragment per
 // threadgroup (grid.z = ceil(rows / 16)) over the 32 output columns of `mixed`,

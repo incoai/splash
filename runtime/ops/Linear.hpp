@@ -436,10 +436,11 @@ public:
   // plan's bit for bit.
   [[nodiscard]] static bool takesHyperLow(const LinearPlan &plan, const Projection &projection) noexcept;
   // Whether a plain `plan` of `projection` takes the HyperMix epilogue: unsplit
-  // into bf16 on the column or matrix tile of a single quantized segment whose
-  // columns are HYPER_CONNECTION_MAXIMUM_STREAMS streams of whole 64-column
-  // tiles. The policy plans a HyperMix workload as it plans the plain one, so
-  // its gate sums and stream average match the two dispatches bit for bit.
+  // from plain rows into bf16 on the column, matrix or prefill tile of a single
+  // quantized segment of whole rows whose columns are
+  // HYPER_CONNECTION_MAXIMUM_STREAMS streams of whole 64-column tiles. The
+  // policy plans a HyperMix workload as it plans the plain one, so its gate
+  // sums and stream average match the two dispatches bit for bit.
   [[nodiscard]] static bool takesHyperMix(const LinearPlan &plan, const Projection &projection) noexcept;
   // Returns what the scratch table describes after the dispatch.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,

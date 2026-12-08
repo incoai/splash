@@ -176,10 +176,10 @@ void LinearPlan::requireConfiguration() const {
       c.tile != LinearTile::GgufMatrix)
     throw std::invalid_argument("only the column and matrix block tiles run the hyper-connection low step");
   if (workload_.epilogue == LinearEpilogue::HyperMix &&
-      ((c.tile != LinearTile::GgufColumn && c.tile != LinearTile::GgufMatrix) || c.splits != 1 ||
-       workload_.matrix.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS)))
+      ((c.tile != LinearTile::GgufColumn && c.tile != LinearTile::GgufMatrix && c.tile != LinearTile::GgufPrefill) ||
+       c.splits != 1 || workload_.matrix.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS)))
     throw std::invalid_argument(
-        "only unsplit column and matrix block tiles of whole stream tiles run the hyper-connection mix");
+        "only unsplit column, matrix and prefill block tiles of whole stream tiles run the hyper-connection mix");
   if (c.oneGateUpPass && ((c.tile != LinearTile::GgufStaged && c.tile != LinearTile::GgufColumn) ||
                           workload_.rows > kMaximumPairRows || workload_.epilogue != LinearEpilogue::GateUp))
     throw std::invalid_argument("only a staged or column block gate/up of up to 32 rows runs gate and up in one pass");
@@ -454,9 +454,11 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
 // dispatch per format, over the column tiles of its segments of that format
 // (a fused projection's segments otherwise run as small grids of their own),
 // 32-column tiles where 64-column ones leave cores idle (prefillColumns),
-// a projection with an epilogue in one dispatch per segment. Rows past the
-// chunk's stay inside the budget-sized prefill buffers, and the simdgroups of
-// a tile that only hold them skip their matmuls.
+// a projection with an epilogue in one dispatch per segment, a
+// hyper-connection mix's up projection with the mix (HyperMix) over tiles of
+// every stream's columns. Rows past the chunk's stay inside the budget-sized
+// prefill buffers, and the simdgroups of a tile that only hold them skip
+// their matmuls.
 void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
                             const Projection &p, const LinearPlan &plan) const {
   const LinearWorkload w = plan.workload();
@@ -492,6 +494,18 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
       graph.add(prefillKernel(group.front()->name(), epilogue) + (tile == GGUF_TILE_COLUMNS ? "" : "_n32"),
                 std::move(bindings), params, {rowTiles, columns / tile, 1}, {GGUF_PREFILL_THREADS, 1, 1});
     }
+    return;
+  }
+  if (w.epilogue == LinearEpilogue::HyperMix) {
+    const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+    if (segments.size() != 1 || p.planeInputs())
+      throw std::invalid_argument("hyper-connection mix takes a single quantized segment of whole rows");
+    const QuantizedSegment &s = segments.front();
+    // A threadgroup's 64 columns are 16 hidden columns of each stream.
+    graph.add("gguf_prefill_u", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},
+              GgufColumnParams{w.rows, k, n, s.columnOffset, s.formatId, 1}, {rowTiles, n / GGUF_TILE_COLUMNS, 1},
+              {GGUF_PREFILL_THREADS, 1, 1});
+    specializeFormats(graph, std::array{&s});
     return;
   }
   for (const QuantizedSegment &s : p.blocks().segments) {
@@ -734,8 +748,9 @@ bool Linear::takesHyperMix(const LinearPlan &plan, const Projection &p) noexcept
   const LinearConfig &config = plan.configuration();
   const LinearTile tile = config.tile;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix) && config.splits == 1 &&
-         plan.destination() == FloatOutput::BFloat16 && segments.size() == 1 && !segments.front().isFloat() &&
+  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill) &&
+         config.splits == 1 && plan.input() == LinearInput::Plain && plan.destination() == FloatOutput::BFloat16 &&
+         segments.size() == 1 && !segments.front().isFloat() && !p.planeInputs() &&
          p.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;
 }
 
