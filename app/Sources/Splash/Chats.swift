@@ -663,14 +663,14 @@ enum ChatClient {
     }
 
     /// The request for a title: the start of a chat's first exchange and what to answer, in the
-    /// background, where a request of the user's comes first, without thinking, in a few tokens and
-    /// not streamed.
+    /// background, where a request of the user's comes first, without thinking or searching, in a
+    /// few tokens and not streamed.
     static func titleBody(question: String, answer: String) throws -> Data {
         let ask = "Give the chat below a title of at most six words, in the chat's language. Reply with the title alone."
             + "\n\nUser: \(question.prefix(1000))\n\nAssistant: \(answer.prefix(1000))"
         return try JSONSerialization.data(withJSONObject: [
             "messages": [["role": "user", "content": ask]], "priority": "background", "reasoning_effort": "none",
-            "thinking_token_budget": 0, "max_tokens": 32, "temperature": 0.2,
+            "thinking_token_budget": 0, "max_tokens": 32, "temperature": 0.2, "web_search": false,
         ] as [String: Any])
     }
 
