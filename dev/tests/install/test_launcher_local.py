@@ -156,6 +156,8 @@ class LocalServeTests(unittest.TestCase):
             vision_fixture(),
             [("v.patch_embd.weight", GGML["F32"])],
         )
+        # A table file holds any of the target's tensors.
+        table = write_target(self.root / "my table.gguf", {}, tensor_table()[:1])
         draft = draft_dir(self.root / "draft", MOE)
         with (
             mock.patch("os.getcwd", return_value=str(self.root)),
@@ -167,6 +169,8 @@ class LocalServeTests(unittest.TestCase):
                 str(draft),
                 "--mmproj",
                 "my projector.gguf",
+                "--ple",
+                "my table.gguf",
             )
         self.assertIsNone(result)
         prepared = Path(server_arguments(execute.call_args.args[1])[0])
@@ -174,6 +178,7 @@ class LocalServeTests(unittest.TestCase):
         self.assertEqual(record["sources"]["target"]["repo"], str(target))
         self.assertEqual(record["vision_format"], "gguf")
         self.assertEqual((prepared / assembly.GGUF_VISION).readlink(), projector)
+        self.assertEqual((prepared / assembly.GGUF_TABLE).readlink(), table)
 
     def test_local_mlx_directory_and_language_only_are_forwarded(self):
         target = mlx_target(self.root / "MLX model", DENSE)
@@ -210,6 +215,7 @@ class LocalServeTests(unittest.TestCase):
     def test_conflicting_local_options_are_refused_before_setup(self):
         for options, reason in (
             (["--mmproj", "tower.gguf"], "--mmproj requires --model-dir"),
+            (["--ple", "table.gguf"], "--ple requires --model-dir"),
             (
                 ["--model-dir", "model", "--revision", "main"],
                 "--revision cannot be used with --model-dir",
@@ -280,6 +286,8 @@ class LocalPreparationCommandTests(unittest.TestCase):
                     "/projector",
                     "--lora",
                     "/adapter",
+                    "--ple",
+                    "/table",
                     "--models",
                     "/models",
                 ]
@@ -288,7 +296,13 @@ class LocalPreparationCommandTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "/prepared/model with spaces\n")
         self.assertEqual(progress.getvalue(), "Preparing the model...\n")
         prepare_model.assert_called_once_with(
-            Path("/target"), "/draft", "/projector", "/adapter", False, Path("/models")
+            Path("/target"),
+            "/draft",
+            "/projector",
+            "/adapter",
+            False,
+            Path("/models"),
+            "/table",
         )
 
     def test_helper_reports_refusals_and_interruptions_without_a_traceback(self):

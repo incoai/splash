@@ -119,6 +119,42 @@ void checkMetadataPart(const std::filesystem::path &directory) {
             "split GGUF tensor " + expected.name + " is not read from the part after the metadata");
   }
 }
+
+// A table file (`splash serve --ple`), stamped the one part of a split, after a split GGUF's parts: its tensor replaces
+// the parts' one of that name, from whole files and from headers alike.
+void checkTable(const std::filesystem::path &directory) {
+  const std::vector<std::filesystem::path> paths{directory / "table-00001-of-00002.gguf",
+                                                 directory / "table-00002-of-00002.gguf",
+                                                 directory / splash::model::kGgufTableFile};
+  splash::test::writeFile(
+      paths[0], part({gguf::stringKey("general.architecture", "fixture")}, 0, 2, 3, {filled("a", 8, 0xa1)}));
+  splash::test::writeFile(paths[1], part({}, 1, 2, 3, {filled("c", 8, 0xc3), filled("d", 24, 0xd4)}));
+  const gguf::Tensor replacement{"d", {24}, splash::model::ggml::kF16, gguf::Bytes(24 * 2, 0xe5)};
+  const auto writeTable = [&](const std::vector<gguf::Tensor> &held) {
+    splash::test::writeFile(paths[2], part({gguf::stringKey("general.architecture", "table")}, 0, 1, 3, held));
+  };
+  writeTable({replacement});
+  for (const auto contents : {splash::model::SourceContents::Files, splash::model::SourceContents::Headers}) {
+    const splash::model::OpenGguf split(paths, contents);
+    const splash::model::GgufFile &file = split.file();
+    const splash::model::GgufTensor &d = file.require("d");
+    require(file.tensors().size() == 3 && d.file == 2 && d.type == splash::model::ggml::kF16 &&
+                d.bytes == replacement.data.size() && file.require("c").file == 1 &&
+                file.metadata().architecture() == "fixture" && file.metadata().unsignedValue("split.count") == 2,
+            "a table file's tensor did not take the place of the parts' tensor of its name");
+    if (contents == splash::model::SourceContents::Headers) continue;
+    gguf::Bytes read(d.bytes);
+    file.source(d.file).readData(d.offset, read);
+    require(read == replacement.data, "a table file's tensor is not read from the table file");
+  }
+  const auto refused = [&](const std::vector<gguf::Tensor> &held, const std::string &expected) {
+    writeTable(held);
+    splash::test::rejects([&] { splash::model::OpenGguf split(paths); }, expected, "not refused: " + expected);
+  };
+  refused({filled("e", 8, 0xe6)}, "the table file holds e, which the GGUF does not");
+  refused({filled("d", 16, 0xe7)}, "the table file holds d in another shape than the GGUF");
+  refused({}, "the table file holds no tensor");
+}
 } // namespace
 
 int main() {
@@ -180,6 +216,7 @@ int main() {
     rejects("excessive nesting", array(nested), "nesting is too deep");
     checkSplit(directory.path());
     checkMetadataPart(directory.path());
+    checkTable(directory.path());
     std::cout << "GGUF parser bounds tests passed\n";
     return 0;
   } catch (const std::exception &error) {

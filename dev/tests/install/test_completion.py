@@ -18,6 +18,7 @@ LOCAL_PATH_OPTIONS = (
     "--draft-model",
     "--mmproj",
     "--lora",
+    "--ple",
     "--chat-template-file",
     "--cache-dir",
     "--loop-adapter",

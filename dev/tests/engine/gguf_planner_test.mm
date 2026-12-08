@@ -953,6 +953,11 @@ void checkSplit(const std::filesystem::path &directory) {
   }
   splash::test::writeFile(split / "target-00002-of-00002.gguf.incomplete", "a download in progress");
   check(model::findTargetGgufs(split) == parts, "findTargetGgufs takes a split GGUF's parts in split order");
+  auto tabled = parts;
+  tabled.push_back(split / model::kGgufTableFile);
+  std::filesystem::copy_file(parts[1], tabled.back());
+  check(model::findTargetGgufs(split) == tabled, "findTargetGgufs takes a target's table file after its parts");
+  std::filesystem::remove(tabled.back());
   const auto refused = [&] {
     try {
       (void)model::findTargetGgufs(split);

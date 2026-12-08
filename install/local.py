@@ -55,6 +55,7 @@ def prepare_local_model(
     *,
     mmproj=None,
     lora=None,
+    ple=None,
     language_only=False,
     models_dir=paths.MODELS,
 ):
@@ -85,6 +86,8 @@ def prepare_local_model(
     applies to the target's projections as it runs, the quantized weights
     unchanged. For the modules it accepts and their ranks and scales, see
     docs/models.md, LoRA adapters.
+    ple: a GGUF file whose n-gram table a GGUF target (Qwen4-35B-A3B,
+    Qwen3.8-Flash-Next) loads in place of its own.
     language_only: serve text only.
     models_dir: where prepared models are kept, Splash's own models
     directory by default. Preparations there run one at a time, beside the
@@ -110,17 +113,20 @@ def prepare_local_model(
     """
     target = _path(target)
     try:
-        return _prepare_paths(target, draft, mmproj, lora, language_only, models_dir)
+        return _prepare_paths(
+            target, draft, mmproj, lora, language_only, models_dir, ple
+        )
     except ModelError as error:
         raise type(error)(f"cannot prepare {target}: {error}") from None
 
 
-def _prepare_paths(target, draft, mmproj, lora, language_only, models_dir):
+def _prepare_paths(target, draft, mmproj, lora, language_only, models_dir, ple):
     """prepare_local_model of an absolute target, whose ModelError gives the
     reason alone."""
     draft = None if draft is None else _path(draft)
     mmproj = None if mmproj is None else _path(mmproj)
     lora = None if lora is None else _path(lora)
+    ple = None if ple is None else _path(ple)
     models_root = Path(models_dir).expanduser().resolve()
     if mmproj and language_only:
         raise ModelError(
@@ -136,12 +142,14 @@ def _prepare_paths(target, draft, mmproj, lora, language_only, models_dir):
         raise ModelError(
             f"mmproj {mmproj} is not a file: a vision projector is a GGUF file"
         )
+    if ple and not ple.is_file():
+        raise ModelError(f"ple {ple} is not a file: an n-gram table is a GGUF file")
     adapter = _lora_files(lora) if lora else {}
     link = models.local_selection_link(
-        models_root, target, draft, mmproj, language_only, lora
+        models_root, target, draft, mmproj, language_only, lora, ple
     )
     with tempfile.TemporaryDirectory(prefix="splash-target-") as scratch:
-        source, inspected = _inspect(target, mmproj, language_only, Path(scratch))
+        source, inspected = _inspect(target, mmproj, language_only, Path(scratch), ple)
         inspected = _prepared_tower(target, mmproj, source, inspected, Path(scratch))
         tokenizer, files = None, {}
         if inspected.tokenizer is not None:
@@ -260,7 +268,7 @@ def _path(value) -> Path:
     return path.parent.resolve() / path.name
 
 
-def _inspect(target, mmproj, language_only, scratch):
+def _inspect(target, mmproj, language_only, scratch, ple):
     """target's files (hub.Repository) and the target upstream finds in
     them, its configuration and headers written into scratch."""
     if target.is_dir():
@@ -272,6 +280,11 @@ def _inspect(target, mmproj, language_only, scratch):
                 raise ModelError(
                     f"{mmproj} is a GGUF target's vision projector; an MLX "
                     "target keeps its vision tower in its checkpoint"
+                )
+            if ple:
+                raise ModelError(
+                    f"{ple} is a GGUF target's n-gram table; an MLX target "
+                    "keeps its table in its checkpoint"
                 )
             try:
                 inspected = upstream.with_text_fallback(
@@ -303,9 +316,15 @@ def _inspect(target, mmproj, language_only, scratch):
             raise ModelError(f"{mmproj} is named as one of the target's files")
         files[mmproj.name] = mmproj
         projector = functools.partial(_projector, mmproj)
+    if ple:
+        if ple.name in files:
+            raise ModelError(f"{ple} is named as one of the target's files")
+        files[ple.name] = ple
     repo = hub.Repository.local_files(str(target), files)
     try:
-        inspected = upstream.gguf_target(repo, names, scratch, projector=projector)
+        inspected = upstream.gguf_target(
+            repo, names, scratch, projector=projector, table=ple and ple.name
+        )
     except models.VisionError as error:
         raise models.VisionError(f"{error}; omit mmproj to serve text only") from None
     if mmproj and not inspected.family.vision:
@@ -433,6 +452,7 @@ def _main(argv=None):
     parser.add_argument("--draft-model")
     parser.add_argument("--mmproj")
     parser.add_argument("--lora")
+    parser.add_argument("--ple")
     parser.add_argument("--language-only", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -448,6 +468,7 @@ def _main(argv=None):
                     args.lora,
                     args.language_only,
                     args.models,
+                    args.ple,
                 )
         print(prepared)
     except ModelError as error:

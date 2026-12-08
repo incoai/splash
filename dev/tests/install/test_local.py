@@ -206,6 +206,55 @@ class LocalModelTest(unittest.TestCase):
         ):
             self.prepare(target, draft, mmproj=mmproj, language_only=True)
 
+    def test_a_gguf_table_file_is_loaded_when_ple_names_it(self):
+        target = self.gguf(self.root / "model" / "qwen4-Q4_K_M.gguf", QWEN4)
+        draft = draft_dir(self.root / "draft", QWEN4)
+        name = "per_layer_token_embd.weight"
+        held = family_config(QWEN4, "gguf-tensors.json")
+        _, extents = held[name]
+
+        def table(file, extents):
+            """A table file stamped as one published apart is: the one part
+            of a split of all the model's tensors."""
+            stamp = {"split.no": 0, "split.count": 1, "split.tensors.count": len(held)}
+            return write_target(
+                self.root / file, stamp, [(name, extents, GGML["Q8_0"])]
+            )
+
+        # A table file may lie anywhere, under any name, in another type.
+        ple = table("table-Q8_0.gguf_file", extents)
+        prepared = self.prepare(target, draft, ple=ple)
+        assembly.verify(prepared, full=True)
+        self.assertEqual((prepared / assembly.GGUF_TABLE).readlink(), ple)
+        # It is another model than the target with its own table.
+        self.assertNotEqual(self.prepare(target, draft), prepared)
+        junk = self.root / "junk.gguf"
+        junk.write_bytes(b"not a GGUF")
+        absent = self.root / "absent.gguf"
+        for path, refusal in (
+            # The engine's model check reads the table file's header.
+            (
+                table("short.gguf", [extents[0], 32]),
+                f"the table file holds {name} in another shape than the GGUF$",
+            ),
+            (junk, "table file junk.gguf: unsupported GGUF header"),
+            (absent, f"ple {absent} is not a file"),
+            (target, f"{target} is named as one of the target's files"),
+        ):
+            with (
+                self.subTest(ple=path.name),
+                self.assertRaisesRegex(models.ModelError, refusal),
+            ):
+                self.prepare(target, draft, ple=path)
+        with self.assertRaisesRegex(
+            models.ModelError, f"{ple} is a GGUF target's n-gram table; an MLX target"
+        ):
+            self.prepare(
+                mlx_target(self.root / "mlx", DENSE),
+                draft_dir(self.root / "dense", DENSE),
+                ple=ple,
+            )
+
     def test_without_a_draft_the_familys_is_taken_from_the_hub_cache(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
         # Splash ships no hf command, so the remedy says where it comes from.
