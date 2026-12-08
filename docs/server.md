@@ -211,6 +211,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--state-format` | `fp32` | Recurrent state storage: `fp32` or `bf16`. See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
+| `--ple-file-cache` | `off` | An MLX checkpoint's streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B): `on` reads its rows' scales and biases through the macOS file cache while the Mac has room for their pages, 1.28 GB of Qwen4-35B-A3B's, outside `--max-memory`, so that a row the row cache lacks is one SSD read instead of three; `off` reads every row uncached. A GGUF's rows read uncached either way. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor; auto takes the memory the history staging already sets aside. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights and the cache. See [weight loading](internals.md#weight-loading). |
@@ -563,13 +564,29 @@ size with a warning.
 
 - A step's rows are staged before its PLE layer gathers them: the CPU copies
   each distinct row the step reads once into a small Shared buffer of the
-  step's scratch, from the cache or, for the rows it lacks, with uncached
-  (`F_NOCACHE`) row reads (90 bytes for IQ4_NL, 170 for Q8_0) by the engine's
-  32 SSD readers, which streamed experts share (`SsdReaders`,
+  step's scratch, from the cache or, for the rows it lacks, with row reads
+  by the engine's 32 SSD readers, which streamed experts share (`SsdReaders`,
   `runtime/model/SsdReaders.hpp`), and the staging thread itself
-  (`SparseRowStore`, `runtime/model/SparseRowStore.hpp`). The gather then
-  reads them with the table's own kernel, so a row's values are computed
-  exactly as from the table.
+  (`SparseRowStore`, `runtime/model/SparseRowStore.hpp`). A GGUF's row is one
+  uncached (`F_NOCACHE`) read of the 4 KiB blocks it lies in (90 bytes for
+  IQ4_NL, 170 for Q8_0). An MLX checkpoint's row reads its codes so, and its
+  scales and biases, which lie in planes of their own, the same way, so that
+  a row is three reads of the SSD. With `--ple-file-cache on` the scales and
+  biases read through the file cache while the host has room for their
+  pages: the pages kept of those planes (a ninth of a 4-bit table in groups of
+  64, 1.28 GB of Qwen4-35B-A3B's, more with smaller groups or bits) make a row
+  one read of the SSD. Those pages are the system's file cache, outside the
+  process, `--max-memory` and the plan. macOS takes them back by age with the
+  other file pages, without writing them, while the file cache is above its
+  floor (`vm.vm_page_filecache_min`, which macOS moves with its memory); below
+  it, it compresses other memory, the engine's too, to keep them. So the
+  planes read through the cache only while macOS reports normal pressure and
+  its file-backed pages are at least the planes' bytes above the floor, so
+  that other file pages fill it, sampled every 100 ms while rows are read;
+  otherwise they read uncached and the pages kept of them are dropped
+  (`CachedSpans`, `runtime/model/WeightSource.hpp`). Off, the default, they
+  read uncached. The gather then reads the rows with the table's own kernel,
+  so a row's values are computed exactly as from the table.
 - A prefill knows its rows on the CPU and stages them before its command is
   submitted. A decode cycle's rows are those of the draft's proposals, which
   only the GPU has: the verify hashes them on the GPU, and a host step of the

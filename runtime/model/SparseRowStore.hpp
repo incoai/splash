@@ -96,6 +96,11 @@ struct SparseRowStoreOptions final {
   // The ids of a stage whose scratch the working memory holds; a larger
   // stage grows its scratch past that.
   uint32_t stageRows = 0;
+  // --ple-file-cache on: an MLX checkpoint's table reads its rows' scales and
+  // biases through the file cache while the host has room for their pages
+  // (SafetensorsTarget's TableReader); off, every read is uncached. The store
+  // itself reads as its reader does.
+  bool fileCache = false;
 };
 
 // What a stage or prefetch was for, which its statistics are kept by.

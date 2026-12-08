@@ -947,6 +947,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // cap, which starts at its floor.
   const auto storesOf = [&](const StreamedMemoryPlan &plan) {
     return model::ModelLoadOptions{.streamedTableBytes = plan.tableBytes,
+                                   .tableFileCache = config.pleFileCache,
                                    .expertMemoryBytes = plan.expertBytes,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
