@@ -126,7 +126,10 @@
   #scroll-bottom[hidden] { display: none }
   #scroll-bottom:hover { background: var(--hover) }
   body.empty form { top: 50%; bottom: auto }
-  .composer { min-width: 150px; flex: 1 }
+  /* The composer is a column: the textarea on top, its control row below.
+     The controls live inside the input's own width, so nothing they add can
+     squeeze the textarea — the old layout let a wide toolbar starve it. */
+  .composer { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px }
   #attachments { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 8px }
   #attachments:empty { display: none }
   .attachment { position: relative; width: 58px; height: 58px; flex: none }
@@ -137,10 +140,10 @@
   .remove-attachment { position: absolute; top: -5px; right: -5px; display: grid; width: 20px; height: 20px; place-items: center; border-radius: 50%; color: #fff; background: #333; font-size: 15px; line-height: 1 }
   textarea { display: block; width: 100%; max-height: 180px; padding: 6px 0; resize: none; border: 0; outline: 0; background: transparent }
   textarea::placeholder { color: var(--muted) }
-  /* The toolbar shrinks and wraps rather than starving the composer of
-     width: the search controls join the effort's, and a narrow bar takes
-     them to a second line instead of crushing the textarea. */
-  .toolbar { display: flex; flex: 0 1 auto; flex-wrap: wrap; align-items: center; gap: 5px }
+  /* The composer's control row: attach at the left, the mode menus between,
+     send at the right; it wraps to a second line only where the bar is too
+     narrow for them, and the warning with it. */
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 0 2px }
   #attach[hidden] { display: none }
   #attach { display: grid; width: 34px; height: 34px; place-items: center; border-radius: 50%; color: var(--muted) }
   #attach:hover { color: var(--text); background: var(--hover) }
@@ -158,7 +161,7 @@
   #search-refresh { width: 28px; height: 28px; flex: none; border-radius: 8px; color: var(--muted); font-size: 15px; line-height: 1 }
   #search-refresh:hover { color: var(--text); background: var(--hover) }
   #search-warning { max-width: 220px; overflow: hidden; color: #d33; font-size: 11px; line-height: 24px; text-overflow: ellipsis; white-space: nowrap; cursor: help }
-  #send { width: 34px; height: 34px; flex: none; border-radius: 50%; color: var(--bg); background: var(--text); font-size: 17px }
+  #send { width: 34px; height: 34px; flex: none; margin-left: auto; border-radius: 50%; color: var(--bg); background: var(--text); font-size: 17px }
   #send:disabled { color: var(--muted); background: var(--hover) }
   #mobile-header, #scrim { display: none }
 
@@ -223,15 +226,14 @@
 <main><div id="chat"></div></main>
 <form id="form">
   <button id="scroll-bottom" type="button" hidden aria-label="Jump to latest message">&#8595; Jump to latest</button>
-  <button id="attach" type="button" aria-label="Add images or PDFs" title="Add images or PDFs">
-    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-  </button>
   <input id="file-input" type="file" accept="image/*,application/pdf" multiple hidden>
   <div class="composer">
     <div id="attachments" aria-label="Attachments"></div>
     <textarea id="input" rows="1" placeholder="Message Splash" autofocus></textarea>
-  </div>
-  <div class="toolbar">
+    <div class="toolbar">
+      <button id="attach" type="button" aria-label="Add images or PDFs" title="Add images or PDFs">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
     <label class="effort" id="thinking"><span>Thinking</span>
       <select id="effort" aria-label="Thinking effort">
         <option value="">Auto</option>
@@ -256,6 +258,7 @@
     <button id="search-refresh" type="button" hidden title="Re-check which engines answer from this server" aria-label="Refresh engine status">&#8635;</button>
     <span id="search-warning" hidden></span>
     <button id="send" aria-label="Send">&#8593;</button>
+    </div>
   </div>
 </form>
 
