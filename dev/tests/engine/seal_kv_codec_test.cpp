@@ -125,6 +125,8 @@ void testBlockCodec(uint32_t bits) {
 void testFramePolicy() {
   require(SealKvPolicy::prefillSealEnd(64) == 64,
           "SealKV prefill end exceeded a short context's length");
+  require(SealKvPolicy::prefillSealCount(64) == 0,
+          "SealKV prefill count underflowed below the prefix");
   constexpr auto shortFrame = SealKvPolicy::frame(383);
   static_assert(shortFrame.dense && shortFrame.prefixEnd == 383 && shortFrame.middleEnd == 383 &&
                 shortFrame.tailBegin == 383);

@@ -102,7 +102,8 @@ public:
   // sidecar without rebuilding the frame arithmetic in its host or Metal
   // dispatch code.
   [[nodiscard]] static constexpr uint32_t prefillSealCount(uint32_t contextTokens) noexcept {
-    return (prefillSealEnd(contextTokens) - kPrefixTokens) / kBlockTokens;
+    const uint32_t end = prefillSealEnd(contextTokens);
+    return end > kPrefixTokens ? (end - kPrefixTokens) / kBlockTokens : 0u;
   }
 
   [[nodiscard]] static constexpr bool prefillSeal(uint32_t contextTokens, uint32_t index,
