@@ -77,8 +77,10 @@
                 ValuesTokenMajor)
 ATTENTION_QKV_FORMATS(, 24, 4, 256, 32, true, bfloat, false)
 ATTENTION_QKV_FORMATS(_kv2_g8, 16, 2, 256, 32, true, bfloat, false)
+ATTENTION_QKV_FORMATS(_kv4_g4, 16, 4, 256, 32, true, bfloat, false)
 ATTENTION_QKV_FORMATS(_f32, 24, 4, 256, 32, true, float, false)
 ATTENTION_QKV_FORMATS(_kv2_g8_f32, 16, 2, 256, 32, true, float, false)
+ATTENTION_QKV_FORMATS(_kv4_g4_f32, 16, 4, 256, 32, true, float, false)
 ATTENTION_QKV_FORMATS(_kv2_g12_vt_f32, 24, 2, 256, 32, true, float, true)
 ATTENTION_QKV_FORMATS(_kv2_g8_vt_f32, 16, 2, 256, 32, true, float, true)
 // Qwen4-35B-A3B's NVFP4 pages (kv_nvfp4.h), its alone.

@@ -39,6 +39,7 @@ std::array<uint64_t, 11> scratchLayout(const VisionLayout &layout,
   const uint64_t mergedRows = DenseLinear::paddedRows(maximumPatches / 4);
   const uint64_t hidden = layout.hiddenSize;
   const uint64_t headRows = uint64_t{layout.heads} * padded;
+  const uint64_t qkvBytes = layout.fp32Attention ? kFloatBytes : kBf16Bytes;
   return {
       rows * layout.patchDimension * kBf16Bytes,                 // Patches
       uint64_t{maximumPatches} * layout.headDimension * kFloatBytes, // RopeCos
@@ -46,12 +47,12 @@ std::array<uint64_t, 11> scratchLayout(const VisionLayout &layout,
       rows * hidden * kFloatBytes,                               // Hidden
       std::max(rows * hidden, mergedRows * layout.mergedHiddenSize) *
           kBf16Bytes,                                            // Normalized
-      std::max(rows * 3 * hidden, mergedRows * layout.mergedHiddenSize) *
-          kBf16Bytes,                                            // Qkv
+      std::max(rows * 3 * hidden * qkvBytes,
+               mergedRows * layout.mergedHiddenSize * kBf16Bytes), // Qkv
       rows * layout.paddedIntermediateSize * kBf16Bytes,         // Intermediate
-      headRows * kQkDimension * kBf16Bytes,                      // Queries
-      headRows * kQkDimension * kBf16Bytes,                      // Keys
-      headRows * layout.headDimension * kBf16Bytes,              // Values
+      headRows * kQkDimension * qkvBytes,                        // Queries
+      headRows * kQkDimension * qkvBytes,                        // Keys
+      headRows * layout.headDimension * qkvBytes,                // Values
       rows * hidden * kBf16Bytes,                                // Context
   };
 }
@@ -61,6 +62,7 @@ void requireLayout(const VisionLayout &layout) {
   // projection width varies with the text model.
   VisionLayout tower = layout;
   tower.outputHiddenSize = kTower.outputHiddenSize;
+  tower.fp32Attention = kTower.fp32Attention;
   if (tower != kTower || !layout.outputHiddenSize) {
     throw std::invalid_argument(
         "vision kernels are specialized for the Qwen3.5 27-block tower");
@@ -215,16 +217,23 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
 
   for (const VisionBlock &block : model_.blocks) {
     Normalization::addLayer(graph, hidden, block.norm1, normalized, hiddenSize, tokens, epsilon);
-    dense_.add(graph, block.qkv, 3 * hiddenSize, hiddenSize, normalized, qkv, tokens);
+    // Qwen3.5-9B's Q, K and V stay fp32 up to the attention's output
+    // (VisionLayout::fp32Attention): its tower turns their bf16 rounding into
+    // up to 0.033 relative error of its embeddings from the fp32 reference
+    // over five images, 0.027 with them fp32 (a CPU emulation of the
+    // engine's roundings). The other towers keep bf16, and their bits.
+    const bool fp32 = layout.fp32Attention;
+    dense_.add(graph, block.qkv, 3 * hiddenSize, hiddenSize, normalized, qkv, tokens,
+               fp32 ? DenseEpilogue::Fp32 : DenseEpilogue::None);
     // Padded key tokens are zeroed by the prepare pass so every 128-key tile
     // is finite under the softmax mask.
-    graph.add("vision_qkv_prepare",
+    graph.add(fp32 ? "vision_qkv_prepare_f32" : "vision_qkv_prepare",
               {qkv, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin),
                scratch(Scratch::Queries), scratch(Scratch::Keys),
                scratch(Scratch::Values)},
               qkvParams, {padded, 1, 1});
     // Every patch attends every patch of the image.
-    DenseAttention::add(graph, attention, layout.heads, layout.headDimension, tokens, scale);
+    DenseAttention::add(graph, attention, layout.heads, layout.headDimension, tokens, scale, fp32);
     dense_.add(graph, block.projection, hiddenSize, hiddenSize, context, hidden, tokens, DenseEpilogue::Residual);
     Normalization::addLayer(graph, hidden, block.norm2, normalized, hiddenSize, tokens, epsilon);
     dense_.add(graph, block.upProjection, layout.paddedIntermediateSize, hiddenSize, normalized,

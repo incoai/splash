@@ -24,12 +24,14 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-// dense_attention_{D}: heads of D dimensions.
-template <ushort D>
+// dense_attention_{D}: heads of D dimensions, queries, keys and values bf16;
+// dense_attention_{D}_f32: fp32, and the probabilities fp32 in the scores'
+// own storage (fp32 beside it would outgrow the threadgroup memory).
+template <ushort D, typename T>
 kernel void dense_attention(
-    device bfloat *queries [[buffer(0)]],
-    device bfloat *keys [[buffer(1)]],
-    device bfloat *values [[buffer(2)]],
+    device T *queries [[buffer(0)]],
+    device T *keys [[buffer(1)]],
+    device T *values [[buffer(2)]],
     device bfloat *output [[buffer(3)]],
     constant DenseAttentionParams &params [[buffer(4)]],
     uint2 group [[threadgroup_position_in_grid]],
@@ -48,8 +50,12 @@ kernel void dense_attention(
                       LanesPerRow * M == Simdgroups * 32,
                   "whole simdgroups whose lanes own whole rows");
     static_assert(LanesPerRow == 4, "two xor shuffles reduce a row");
+    constexpr bool InPlace = is_same_v<T, float>;
     alignas(16) threadgroup float score_storage[M * N];
-    alignas(16) threadgroup bfloat probabilities[M * N];
+    alignas(16) threadgroup T probability_storage[InPlace ? 1 : M * N];
+    threadgroup T *probabilities = InPlace
+        ? reinterpret_cast<threadgroup T *>(score_storage)
+        : probability_storage;
     threadgroup float row_sum[M];
     threadgroup float previous_scale[M];
     const ushort row = thread_index / LanesPerRow;
@@ -64,10 +70,10 @@ kernel void dense_attention(
     const int q_stride = int(params.query_row_stride);
     const int k_stride = int(params.key_row_stride);
     const int v_stride = int(params.value_row_stride);
-    device bfloat *q = queries + ulong(head) * params.query_head_stride +
+    device T *q = queries + ulong(head) * params.query_head_stride +
         ulong(query_start) * params.query_row_stride;
-    device bfloat *k = keys + ulong(head) * params.key_head_stride;
-    device bfloat *v = values + ulong(head) * params.value_head_stride;
+    device T *k = keys + ulong(head) * params.key_head_stride;
+    device T *v = values + ulong(head) * params.value_head_stride;
     device bfloat *out = output + ulong(head) * params.output_head_stride +
         ulong(query_start) * params.output_row_stride;
 
@@ -101,16 +107,20 @@ kernel void dense_attention(
     }
     threadgroup const float4 *row_scores =
         reinterpret_cast<threadgroup const float4 *>(score_storage + row * N);
-    threadgroup bfloat4 *row_probabilities =
-        reinterpret_cast<threadgroup bfloat4 *>(probabilities + row * N);
+    threadgroup vec<T, 4> *row_probabilities =
+        reinterpret_cast<threadgroup vec<T, 4> *>(probabilities + row * N);
     for (uint tile = 0; tile < end_tile; ++tile) {
-        device bfloat *tile_k = k + ulong(tile) * N * k_stride;
+        device T *tile_k = k + ulong(tile) * N * k_stride;
         auto kt = tensor(tile_k, dextents<int, 2>{DQ, N},
                          array<int, 2>{1, k_stride});
         auto k0 = kt.template slice<DQ, N>(0, 0);
         auto scores = qk.template get_destination_cooperative_tensor<
             decltype(q0), decltype(k0), float>();
         qk.run(q0, k0, scores);
+        // The last tile's values may still be reading the probabilities the
+        // scores overwrite.
+        if (InPlace)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         scores.store(s0);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -140,7 +150,8 @@ kernel void dense_attention(
                 exponents[j] = fast::exp(logits[r * 4 + j] - next_max);
                 tile_sum += exponents[j];
             }
-            row_probabilities[r * LanesPerRow + part] = bfloat4(exponents);
+            // Each lane writes the runs of its row it read alone.
+            row_probabilities[r * LanesPerRow + part] = vec<T, 4>(exponents);
         }
         tile_sum += simd_shuffle_xor(tile_sum, 1);
         tile_sum += simd_shuffle_xor(tile_sum, 2);
@@ -158,7 +169,7 @@ kernel void dense_attention(
             auto index = running.get_multidimensional_index(i);
             running[i] *= previous_scale[index[1]];
         }
-        device bfloat *tile_v = v + ulong(tile) * N * v_stride;
+        device T *tile_v = v + ulong(tile) * N * v_stride;
         auto vt = tensor(tile_v, dextents<int, 2>{D, N},
                          array<int, 2>{1, v_stride});
         auto v0 = vt.template slice<D, N>(0, 0);
@@ -184,10 +195,19 @@ kernel void dense_attention(
 
 #define DENSE_ATTENTION_KERNEL(dimensions)                                    \
 template [[host_name("dense_attention_" #dimensions)]] kernel void            \
-dense_attention<dimensions>(device bfloat *, device bfloat *, device bfloat *, \
-                            device bfloat *, constant DenseAttentionParams &, \
-                            uint2, uint);
+dense_attention<dimensions, bfloat>(device bfloat *, device bfloat *,         \
+                                    device bfloat *, device bfloat *,         \
+                                    constant DenseAttentionParams &, uint2,   \
+                                    uint);
+#define DENSE_ATTENTION_F32_KERNEL(dimensions)                                \
+template [[host_name("dense_attention_" #dimensions "_f32")]] kernel void     \
+dense_attention<dimensions, float>(device float *, device float *,            \
+                                   device float *, device bfloat *,           \
+                                   constant DenseAttentionParams &, uint2,    \
+                                   uint);
 
 // Qwen3.5's vision tower's heads of 72, Inkling 2's of 64.
 DENSE_ATTENTION_KERNEL(72)
 DENSE_ATTENTION_KERNEL(64)
+// Qwen3.5's tower in fp32 (ops/Vision.cpp gives the reason).
+DENSE_ATTENTION_F32_KERNEL(72)
