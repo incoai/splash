@@ -1706,10 +1706,11 @@ server's default under its Advanced launch options, and
 `GET /v1/web_search/engines` tells a client which engines answer from this
 server's network.
 
-One request searches at most three times; the calls of one round all run, each
-counting. Where the searches are spent and the model would call again, the
-server forces the answer — the last round offers no callable tool — so a
-client always gets an answer, never a loop. A round that calls the built-in
+One request searches at most three times, however many calls the model
+makes: a call past the limit is told to answer from the results it has.
+Where the searches are spent and the model would call again, the server
+forces the answer — the last round offers no callable tool — so a client
+always gets an answer, never a loop. A round that calls the built-in
 beside one of the client's own tools goes back to the client unrun, its
 results the client's to produce. A search that fails reaches the model as the
 tool's answer ("web search failed: …"), which works around it or says so, and
