@@ -43,7 +43,7 @@ For LM Studio Bionic, follow its [Splash setup guide](https://lmstudio.ai/blog/s
 ## Use the API
 
 OpenAI Chat Completions, Responses and Completions, and Anthropic Messages,
-with streaming, tool calls, JSON Schema output, and base64 images and PDFs:
+with streaming, token logprobs, tool calls, JSON Schema output, and base64 images and PDFs:
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -59,6 +59,7 @@ to disable it on models with a thinking switch. Flint decides for itself, and
 Inkling-2-Mini may still reason briefly. In Anthropic Messages, use `thinking`.
 
 [Reasoning settings](docs/server.md#default-reasoning-effort) ·
+[Logprobs](docs/api.md#logprobs) ·
 [Tool calls](docs/api.md#tool-calls) ·
 [API details](docs/api.md)
 

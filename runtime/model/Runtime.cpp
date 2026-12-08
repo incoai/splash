@@ -22,6 +22,7 @@
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Logprobs.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/PagedKv.hpp"
 #include "ops/RoPE.hpp"
@@ -371,7 +372,11 @@ struct Runtime::Impl {
     ConstraintMode constraint = ConstraintMode::None;
     // RequestFlag bits.
     uint32_t flags = 0;
+    bool returnLogprobs = false;
+    uint8_t topLogprobs = 0;
+    bool echoPromptLogprobs = false;
     std::optional<uint32_t> pendingToken;
+    std::optional<TokenLogprob> pendingTokenLogprob;
     // While the request thinks under a budget (ModelRequest::thinkingBudget),
     // that budget with the thinking tokens it may still select and, once
     // they ran out, the tokens of its end it selected; none once thinking
@@ -379,6 +384,8 @@ struct Runtime::Impl {
     struct Thinking final {
       ThinkingBudget budget;
       uint32_t endSelected = 0;
+      uint32_t startMatched = 0;
+      bool inThinking = true;
     };
     std::optional<Thinking> thinking;
     // A constrained request's final prompt row, held from its prompt's end
@@ -491,6 +498,9 @@ struct Runtime::Impl {
     // Why the lane's selection is unusable (invalidSelection), found before
     // any lane commits.
     std::string failure;
+    // Logprobs for each retained row's selected token (empty unless
+    // returnLogprobs is set).
+    std::vector<TokenLogprob> rowLogprobs;
   };
 
   // What a lane's GPU tables were last written from. Their entries stay
@@ -574,6 +584,12 @@ struct Runtime::Impl {
                                                 std::memory_order_relaxed);
   }
   ops::Sampling sampling;
+  ops::Logprobs logprobsOp;
+  MetalBuffer logprobsRowIndices;
+  MetalBuffer logprobsSelectedTokens;
+  MetalBuffer logprobsOutputs;
+  uint32_t logprobsCapacity = 0;
+  bool logprobsGpuUsed = false;
   std::unique_ptr<QwenTarget> targetModel;
   DFlashDraft draftModel;
   // The acceptance model and costs a decode cycle's rows follow
@@ -777,6 +793,7 @@ struct Runtime::Impl {
         kvPages(value.kvPages),
         states(value.stateStorage),
         sampling(geometry.target.vocabularySize),
+        logprobsOp(backend),
         targetModel(std::visit(
                         [&](const auto &weights) {
                           return makeQwenTarget(weights, geometry.target, value.backend, operators,
@@ -1546,6 +1563,7 @@ struct Runtime::Impl {
   // tokens are text, which the grammar admits after its first.
   static bool thinkingEndWaits(const Request &entry) noexcept {
     return entry.constraint == ConstraintMode::TokenMask &&
+           entry.thinking && entry.thinking->inThinking &&
            !entry.thinking->endSelected;
   }
 
@@ -1556,12 +1574,14 @@ struct Runtime::Impl {
   // whose mask admits it.
   static ops::SamplingPolicy samplingPolicy(const Request &entry) noexcept {
     std::optional<ops::ThinkingCutoff> cutoff;
-    if (entry.thinking) {
+    if (entry.thinking && entry.thinking->inThinking) {
       const ThinkingBudget &budget = entry.thinking->budget;
+      const uint32_t closeToken =
+          budget.start.empty() ? budget.end.back() : budget.alsoEnds;
       cutoff = ops::ThinkingCutoff{
           budget.tokens,
           std::span(budget.end).subspan(entry.thinking->endSelected),
-          budget.alsoEnds, thinkingEndWaits(entry)};
+          budget.alsoEnds, thinkingEndWaits(entry), closeToken};
     }
     return {entry.sampling.topK, entry.sampling.temperature,
             entry.sampling.topP, entry.constraint == ConstraintMode::TokenMask,
@@ -1573,7 +1593,7 @@ struct Runtime::Impl {
   // open (RequestStrictThinking), and its acceptance retains no row past a
   // token that ends it (thinkingEnds).
   static bool thinksStrictly(const Request &entry) noexcept {
-    return (entry.flags & RequestStrictThinking) != 0 && entry.thinking.has_value();
+    return (entry.flags & RequestStrictThinking) != 0 && entry.thinking.has_value() && entry.thinking->inThinking;
   }
   static ops::ThinkingEnds thinkingEnds(const Request &entry) noexcept {
     if (!thinksStrictly(entry))
@@ -1657,18 +1677,58 @@ struct Runtime::Impl {
       throw std::logic_error("no selected token to commit");
     if (samplingPenalties(entry).active())
       ops::Sampling::countPenaltyTokens(penaltyWords(entry.stateLane), tokens);
+    const bool cutoffWasActive = entry.thinking && entry.thinking->inThinking;
     for (const uint32_t token : tokens) {
       if (!entry.thinking)
         break;
-      ThinkingBudget &budget = entry.thinking->budget;
-      if (token == budget.end.back() || token == budget.alsoEnds)
-        entry.thinking.reset();
-      else if (budget.tokens)
-        --budget.tokens;
-      else if (token == budget.end[entry.thinking->endSelected])
-        ++entry.thinking->endSelected;
-      else if (!thinkingEndWaits(entry))
+      auto &thinking = *entry.thinking;
+      ThinkingBudget &budget = thinking.budget;
+      const bool selfOpened = !budget.start.empty();
+      auto finishThinking = [&]() {
+        if (!selfOpened) {
+          entry.thinking.reset();
+        } else {
+          thinking.inThinking = false;
+          thinking.endSelected = 0;
+          thinking.startMatched = 0;
+        }
+      };
+      if (!thinking.inThinking) {
+        if (token == budget.start[thinking.startMatched]) {
+          if (++thinking.startMatched == budget.start.size()) {
+            thinking.inThinking = true;
+            thinking.startMatched = 0;
+            thinking.endSelected = 0;
+          }
+        } else {
+          thinking.startMatched = (token == budget.start[0]) ? 1U : 0U;
+        }
+        continue;
+      }
+      if (thinking.endSelected > 0) {
+        if (token != budget.end[thinking.endSelected])
+          throw std::logic_error("thinking went past its budget");
+        if (++thinking.endSelected == budget.end.size())
+          finishThinking();
+        continue;
+      }
+      const uint32_t closeToken =
+          selfOpened ? budget.alsoEnds : budget.end.back();
+      if (budget.tokens > 0) {
+        if (token == closeToken || token == budget.alsoEnds)
+          finishThinking();
+        else
+          --budget.tokens;
+        continue;
+      }
+      if (token == budget.end[0]) {
+        if (++thinking.endSelected == budget.end.size())
+          finishThinking();
+      } else if (token == closeToken || token == budget.alsoEnds) {
+        finishThinking();
+      } else if (cutoffWasActive && !thinkingEndWaits(entry)) {
         throw std::logic_error("thinking went past its budget");
+      }
     }
     // The previous anchor and every selection before the new one are now
     // read (Request::tokens); its lookup index, which holds the previous
@@ -1727,6 +1787,63 @@ struct Runtime::Impl {
     return "target logits had no selectable token: " + std::to_string(nan) +
            " NaN, " + std::to_string(positive) + " +inf and " +
            std::to_string(negative) + " -inf of " + std::to_string(vocabulary);
+  }
+
+  void ensureLogprobsBuffers(uint32_t rows) {
+    if (rows <= logprobsCapacity)
+      return;
+    const uint32_t cap = std::max<uint32_t>(rows, kDecodeRows);
+    logprobsRowIndices = backend.allocateBuffer(
+        uint64_t{cap} * sizeof(uint32_t), BufferStorage::Shared, "logprobs_row_indices");
+    logprobsSelectedTokens = backend.allocateBuffer(
+        uint64_t{cap} * sizeof(uint32_t), BufferStorage::Shared, "logprobs_selected_tokens");
+    logprobsOutputs = backend.allocateBuffer(
+        uint64_t{cap} * sizeof(LogprobsRowOutput), BufferStorage::Shared, "logprobs_outputs");
+    logprobsCapacity = cap;
+  }
+
+  void encodeGpuLogprobs(CommandGraph &graph, uint32_t rowCount, uint8_t maxTopK,
+                         const MetalBuffer &selectedTokens) {
+    logprobsGpuUsed = false;
+    if (!logprobsOp.gpuAvailable() || rowCount == 0)
+      return;
+    ensureLogprobsBuffers(rowCount);
+    uint32_t *indices = contents<uint32_t>(logprobsRowIndices, "logprobs row indices");
+    for (uint32_t row = 0; row < rowCount; ++row)
+      indices[row] = row;
+    logprobsOp.addRows(graph, decodeArena->all(DecodeTensor::Logits), logprobsRowIndices,
+                       selectedTokens, logprobsOutputs, geometry.target.tokens(), rowCount,
+                       maxTopK, geometry.target.vocabularySize);
+    logprobsGpuUsed = true;
+  }
+
+  // Exact log_softmax(logits) at temperature 1.0 over valid vocabulary entries
+  // `[0, geometry.target.tokens())` for `logitsRow`, plus up to `topK`
+  // highest-probability tokens (descending by logprob, ascending by token id on
+  // ties). Uses the GPU Metal kernel when available, or falls back to FP64 CPU.
+  [[nodiscard]] std::string extractTokenLogprob(uint32_t logitsRow, uint32_t selectedToken,
+                                                uint8_t topK, TokenLogprob &out) const {
+    ops::LogprobRowResult rowResult{};
+    std::string error;
+    if (logprobsGpuUsed) {
+      const auto *raw = contents<LogprobsRowOutput>(logprobsOutputs, "logprobs outputs");
+      error = ops::Logprobs::decodeOutput(raw[logitsRow], topK, rowResult);
+    } else {
+      const uint32_t stride = geometry.target.vocabularySize;
+      const uint32_t vocabulary = geometry.target.tokens();
+      const float *row =
+          contents<float>(decodeArena->all(DecodeTensor::Logits), "logprobs logits") +
+          uint64_t{logitsRow} * stride;
+      error = ops::Logprobs::extractCpu({row, vocabulary}, selectedToken, topK, rowResult);
+    }
+    if (!error.empty())
+      return error;
+    out.logprob = rowResult.logprob;
+    out.top.clear();
+    out.top.reserve(rowResult.topCount);
+    for (uint32_t i = 0; i < rowResult.topCount; ++i)
+      out.top.push_back(TopLogprob{rowResult.topTokens[i], rowResult.topLogprobs[i]});
+    return {};
   }
 
   // A lane of an initial selection, whose final prompt row is at its lane's
@@ -1798,6 +1915,19 @@ struct Runtime::Impl {
                         samplingBuffers(width), laneRowsOf(width),
                         geometry.target.stopTokens,
                         {penaltyTable, std::span(stateLanes).first(width)});
+    bool wantsLogprobs = false;
+    uint8_t maxTopK = 0;
+    for (const InitialSelection &lane : lanes) {
+      if (lane.select && lane.entry && lane.entry->returnLogprobs) {
+        wantsLogprobs = true;
+        maxTopK = std::max(maxTopK, lane.entry->topLogprobs);
+      }
+    }
+    logprobsGpuUsed = false;
+    if (wantsLogprobs) {
+      encodeGpuLogprobs(graph, width, maxTopK,
+                        decodeArena->all(DecodeTensor::OutputTokens));
+    }
   }
 
   // The first token encodeInitialSelections() selected for a batch lane: a
@@ -1849,6 +1979,15 @@ struct Runtime::Impl {
         if (!result.failure.empty()) {
           entry.resultInvalid = true;
           continue;
+        }
+        if (entry.returnLogprobs) {
+          TokenLogprob logprob;
+          result.failure = extractTokenLogprob(selection.lane, token, entry.topLogprobs, logprob);
+          if (!result.failure.empty()) {
+            entry.resultInvalid = true;
+            continue;
+          }
+          entry.pendingTokenLogprob = std::move(logprob);
         }
         commitSelected(entry, {&token, 1});
         keepGrammarChain(entry, 0, token);
@@ -2349,11 +2488,73 @@ struct Runtime::Impl {
   // `entries`: its draft captures, the states it captures, and the last row
   // of the target's final hidden it computed, which no later work in the
   // command writes.
+  struct EchoHiddenSpan final {
+    MetalBuffer hidden;
+    uint32_t startPosition = 0;
+    uint32_t count = 0;
+  };
+
   struct PrefillOutputs final {
     std::array<std::vector<DispatchDraftCaptureSpan>, kLaneCount> captures{};
     std::array<std::vector<PrefillStateCapture>, kLaneCount> stateCaptures{};
     std::array<MetalBuffer, kLaneCount> lastRows{};
+    std::array<std::vector<EchoHiddenSpan>, kLaneCount> echoSpans{};
   };
+
+  [[nodiscard]] std::string extractEchoPromptLogprobs(
+      const Request &entry, std::span<const EchoHiddenSpan> spans,
+      ModelStepResult &result, CommandTiming &timing) {
+    if (spans.empty())
+      return {};
+    // Keep the head slice independent of decodeArena->lanes() so echo prompt
+    // logprobs do not vary with --max-concurrent-requests.
+    const uint32_t maxRows = kDecodeRows;
+    result.promptLogprobsStart = spans.front().startPosition + 1;
+    uint32_t totalRows = 0;
+    for (const EchoHiddenSpan &span : spans)
+      totalRows += span.count;
+    result.promptLogprobs.reserve(totalRows);
+    for (const EchoHiddenSpan &span : spans) {
+      for (uint32_t offset = 0; offset < span.count; offset += maxRows) {
+        const uint32_t slice = std::min(maxRows, span.count - offset);
+        const MetalBuffer sliceHidden =
+            prefillU16(span.hidden, offset, slice, geometry.target.hiddenSize);
+        CommandGraph echoGraph;
+        targetModel->addHeadBatch(echoGraph, sliceHidden,
+                                  decodeArena->all(DecodeTensor::FinalHidden),
+                                  decodeArena->all(DecodeTensor::Logits), slice,
+                                  decodeArena->linearScratch());
+        if (logprobsOp.gpuAvailable()) {
+          ensureLogprobsBuffers(slice);
+          uint32_t *selected =
+              contents<uint32_t>(logprobsSelectedTokens, "echo selected tokens");
+          for (uint32_t r = 0; r < slice; ++r)
+            selected[r] = entry.tokens.at(span.startPosition + offset + r + 1);
+          encodeGpuLogprobs(echoGraph, slice, entry.topLogprobs,
+                            logprobsSelectedTokens);
+        } else {
+          logprobsGpuUsed = false;
+        }
+        const CommandTiming echoTiming =
+            backend.submitCommandAsync(echoGraph.command()).wait();
+        timing.gpuSeconds += echoTiming.gpuSeconds;
+        timing.wallSeconds += echoTiming.wallSeconds;
+        for (uint32_t r = 0; r < slice; ++r) {
+          const uint32_t targetToken =
+              entry.tokens.at(span.startPosition + offset + r + 1);
+          TokenLogprob lp;
+          if (std::string failure =
+                  extractTokenLogprob(r, targetToken, entry.topLogprobs, lp);
+              !failure.empty()) {
+            result.promptLogprobs.clear();
+            return failure;
+          }
+          result.promptLogprobs.push_back(std::move(lp));
+        }
+      }
+    }
+    return {};
+  }
 
   // Whether every value of a BF16 row is finite.
   static bool finiteRow(const MetalBuffer &row) {
@@ -2498,6 +2699,8 @@ struct Runtime::Impl {
         destination.auxiliaryIn = in.auxiliary;
         destination.auxiliaryOut = out.auxiliary;
         destination.imageRows = imageRows;
+        destination.everyOutputRow =
+            sequence.entry->echoPromptLogprobs && !sequence.entry->replayingGeneration && sequence.entry->promptTokens > 1;
         // A state at the part's end takes the codes of the state the part
         // writes, and the convolution rows and auxiliary state of the cell
         // it writes them to (above, or sealStates).
@@ -2540,6 +2743,18 @@ struct Runtime::Impl {
         outputs.captures[lane].insert(outputs.captures[lane].end(), part.captures.begin(), part.captures.end());
         outputs.stateCaptures[lane].insert(outputs.stateCaptures[lane].end(), part.stateCaptures.begin(),
                                            part.stateCaptures.end());
+        if (ends && entries[lane]->echoPromptLogprobs && !entries[lane]->replayingGeneration &&
+            entries[lane]->promptTokens > 1) {
+          const uint64_t posBegin = part.part.logicalPosition;
+          const uint64_t posEnd =
+              std::min<uint64_t>(posBegin + part.part.tokenCount, entries[lane]->promptTokens - 1);
+          if (posEnd > posBegin) {
+            const uint32_t count = static_cast<uint32_t>(posEnd - posBegin);
+            outputs.echoSpans[lane].push_back(
+                {prefillU16(finalHidden[partChunk], part.rowBegin, count, geometry.target.hiddenSize),
+                 static_cast<uint32_t>(posBegin), count});
+          }
+        }
       }
     }
     if (selectionCount) encodeInitialSelections(graph, std::span(selections).first(selectionCount), lanes);
@@ -3023,6 +3238,19 @@ struct Runtime::Impl {
 #endif
     sampling.addVerify(graph, std::span(policies).first(lanes), samplingBuffers(lanes), step,
                        geometry.target.stopTokens, {penaltyTable, std::span(stateLanes).first(lanes)});
+    bool wantsLogprobs = false;
+    uint8_t maxTopK = 0;
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      if (entries[lane]->returnLogprobs) {
+        wantsLogprobs = true;
+        maxTopK = std::max(maxTopK, entries[lane]->topLogprobs);
+      }
+    }
+    logprobsGpuUsed = false;
+    if (wantsLogprobs) {
+      encodeGpuLogprobs(graph, step.rows, maxTopK,
+                        decodeArena->all(DecodeTensor::OutputTokens));
+    }
   }
 
   void encodeDraftStateCommitBatch(CommandGraph &graph,
@@ -3237,6 +3465,11 @@ struct Runtime::Impl {
     if (!stop && entry.maxNewTokens - entry.generatedTokens != 1)
       return false;
     result.outputTokens.push_back(*entry.pendingToken);
+    if (entry.returnLogprobs) {
+      if (!entry.pendingTokenLogprob)
+        throw std::logic_error("missing pending token logprob");
+      result.outputLogprobs.push_back(*entry.pendingTokenLogprob);
+    }
     result.outputTokensWithoutKv = 1;
     result.finished = stop;
     ++entry.generatedTokens;
@@ -3286,8 +3519,25 @@ struct Runtime::Impl {
       // The retained target tokens, from the lane's first row, end with the
       // next anchor. A non-finite target row can also accept a sentinel draft
       // proposal as an interior token, so every retained token is checked.
-      laneResult.failure = invalidSelection({retainedTokens(laneResult), laneResult.retained}, laneResult.rows.first,
+      const uint32_t *targetTokens = retainedTokens(laneResult);
+      laneResult.failure = invalidSelection({targetTokens, laneResult.retained}, laneResult.rows.first,
                                             laneResult.retainedRows);
+      if (laneResult.failure.empty() && laneResult.request->returnLogprobs) {
+        laneResult.rowLogprobs.resize(laneResult.retained);
+        uint32_t path = laneResult.retainedRows;
+        for (uint32_t i = 0; i < laneResult.retained; ++i) {
+          const uint32_t logitsRow =
+              laneResult.rows.first + static_cast<uint32_t>(std::countr_zero(path));
+          path &= path - 1;
+          laneResult.failure = extractTokenLogprob(logitsRow, targetTokens[i],
+                                                   laneResult.request->topLogprobs,
+                                                   laneResult.rowLogprobs[i]);
+          if (!laneResult.failure.empty()) {
+            laneResult.rowLogprobs.clear();
+            break;
+          }
+        }
+      }
     }
     // A cycle whose every lane commits teaches the verify budget its lanes'
     // labels and its cost, and the lookup rates what it verified of its
@@ -3371,6 +3621,16 @@ struct Runtime::Impl {
       output.push_back(laneResult.currentAnchor);
       output.insert(output.end(), targetTokens,
                     targetTokens + (laneResult.retained - 1));
+      std::vector<TokenLogprob> outputLogprobs;
+      if (entry.returnLogprobs) {
+        if (!entry.pendingTokenLogprob || laneResult.rowLogprobs.size() != laneResult.retained)
+          throw std::logic_error("missing decode token logprobs");
+        outputLogprobs.reserve(laneResult.retained);
+        outputLogprobs.push_back(std::move(*entry.pendingTokenLogprob));
+        for (uint32_t i = 0; i + 1 < laneResult.retained; ++i)
+          outputLogprobs.push_back(std::move(laneResult.rowLogprobs[i]));
+        entry.pendingTokenLogprob = std::move(laneResult.rowLogprobs[laneResult.retained - 1]);
+      }
 
       // The lane's next step folds the path of rows acceptance retained.
       states.swapDecodeParity(entry.stateLane, laneResult.retainedRows);
@@ -3408,6 +3668,7 @@ struct Runtime::Impl {
                          verified - std::min(verified, laneResult.endDrafts),
                          accepted - std::min(accepted, laneResult.endDrafts)});
       ModelStepResult &result = results.back();
+      result.outputLogprobs = std::move(outputLogprobs);
       if (entry.generatedTokens < entry.maxNewTokens)
         emitTerminalAnchor(entry, result);
       if (laneResult.capture && laneResult.captureLengths.targetTokens <= nextLength)
@@ -3778,8 +4039,14 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.sampling = request.sampling;
   entry.constraint = request.constraint;
   entry.flags = request.flags;
-  if (request.thinkingBudget)
-    entry.thinking = Impl::Request::Thinking{*request.thinkingBudget};
+  entry.returnLogprobs = request.returnLogprobs;
+  entry.topLogprobs = request.topLogprobs;
+  entry.echoPromptLogprobs = request.echoPromptLogprobs;
+  if (request.thinkingBudget) {
+    Impl::Request::Thinking state{*request.thinkingBudget};
+    state.inThinking = state.budget.start.empty();
+    entry.thinking = std::move(state);
+  }
   entry.scoreTokens.assign(request.scoreTokens.begin(),
                            request.scoreTokens.end());
   std::vector<Impl::ImageState> images;
@@ -3841,6 +4108,7 @@ void Runtime::finishRestore(uint64_t requestId, uint32_t restoredPrefixLength,
   if (!entry.replayingGeneration) {
     entry.finalTargetHidden.clear();
     entry.pendingToken.reset();
+    entry.pendingTokenLogprob.reset();
   }
   entry.draftContextPlan.reset();
   entry.draftRebuild.reset();
@@ -3909,7 +4177,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
   }
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
   CommandGraph encodes;
-  const auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
+  auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
   impl_->recordGraph(Impl::GraphSite::Prefill, graph);
   // A state captured inside the command starts from the lane's context
   // window as the command finds it, whose older rows the command's own rows
@@ -3949,8 +4217,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
         entries[lane]->rngCounter = draws[lane];
       reads->end();
       CommandGraph again, encodes;
-      static_cast<void>(
-          impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers));
+      outputs = impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers);
       const CommandTiming rerun = impl->backend.submitCommandAsync(again.command()).wait();
       timing.gpuSeconds += rerun.gpuSeconds;
       timing.wallSeconds += rerun.wallSeconds;
@@ -4010,6 +4277,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
       }
       // The anchor this chunk selects when it completes a generation prompt.
       std::optional<uint32_t> selected;
+      std::optional<TokenLogprob> selectedLogprob;
       if (nextLength == entry.promptTokens && !entry.replayingGeneration &&
           entry.scoreTokens.empty() && entry.constraint == ConstraintMode::None) {
         selected = impl->initialToken(lane);
@@ -4022,6 +4290,19 @@ Runtime::prefillAsync(const BatchPlan &plan,
                              .consumedPromptTokens = item.tokenCount,
                              .failure = std::move(failure)});
           continue;
+        }
+        if (entry.returnLogprobs) {
+          TokenLogprob logprob;
+          if (std::string failure =
+                  impl->extractTokenLogprob(lane, *selected, entry.topLogprobs, logprob);
+              !failure.empty()) {
+            entry.resultInvalid = true;
+            results.push_back({.requestId = entry.id,
+                               .consumedPromptTokens = item.tokenCount,
+                               .failure = std::move(failure)});
+            continue;
+          }
+          selectedLogprob = std::move(logprob);
         }
       }
       impl->states.swapParity(entry.stateLane);
@@ -4048,6 +4329,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
                              DecodeStage::Regular, 0, 0};
       if (entry.promptComplete && !entry.replayingGeneration) {
         entry.pendingToken.reset();
+        entry.pendingTokenLogprob.reset();
         if (!entry.scoreTokens.empty()) {
           // Score-only: read the raw fp32 logits at the final prompt position
           // (the lane's row) in requested order.
@@ -4069,11 +4351,16 @@ Runtime::prefillAsync(const BatchPlan &plan,
           }
           result.finished = true;
         } else if (selected) {
+          if (selectedLogprob)
+            entry.pendingTokenLogprob = std::move(*selectedLogprob);
           impl->commitSelected(entry, {&*selected, 1});
           // Unless it ends the request, the first token waits for the first
           // decode cycle; the engine sends it to the client now.
-          if (!impl->emitTerminalAnchor(entry, result))
+          if (!impl->emitTerminalAnchor(entry, result)) {
             result.firstToken = entry.pendingToken;
+            if (entry.returnLogprobs)
+              result.firstTokenLogprob = entry.pendingTokenLogprob;
+          }
         } else {
           // The first token waits for the request's first mask. A replay
           // never gets here: it keeps its stage, and a request that holds
@@ -4088,6 +4375,19 @@ Runtime::prefillAsync(const BatchPlan &plan,
       if (result.failure.empty())
         result.capturedStates = impl->sealStates(entry, outputs.stateCaptures[lane]);
       results.push_back(std::move(result));
+    }
+    // Run echo prompt logprobs after all lanes finish reading DecodeTensor::Logits
+    // for their own initial selections or score logits.
+    for (uint32_t lane = 0; lane < items.size(); ++lane) {
+      if (results[lane].failure.empty() && !outputs.echoSpans[lane].empty()) {
+        if (std::string failure = impl->extractEchoPromptLogprobs(
+                *entries[lane], outputs.echoSpans[lane], results[lane], timing);
+            !failure.empty()) {
+          entries[lane]->resultInvalid = true;
+          results[lane].failure = std::move(failure);
+          results[lane].capturedStates.clear();
+        }
+      }
     }
 
     // The images of the lanes whose rows are finite are encoded, and an
@@ -4225,7 +4525,13 @@ Runtime::decodeAsync(const BatchPlan &plan,
     const ops::SamplingPolicy policy = Impl::samplingPolicy(entry);
     const std::optional<ops::ThinkingCutoff> &cutoff = policy.thinkingCutoff;
     const uint32_t left = impl_->verifyBudget ? remaining : kDecodeRows;
-    depths[lane] = std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
+    const bool enteringZeroBudgetThinking =
+        entry.thinking && !entry.thinking->inThinking &&
+        entry.thinking->budget.tokens == 0 &&
+        entry.thinking->startMatched + 1 == entry.thinking->budget.start.size();
+    depths[lane] = enteringZeroBudgetThinking
+                       ? 0
+                       : std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
     proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane]);
     curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
     // The rows the lane holds: its anchor and its tree to its depth, or, for

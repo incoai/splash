@@ -508,11 +508,22 @@ class Frontend:
         with self.preparation(deadline):
             self.check_model(body)
             # A request generates one text and returns only that text.
-            for field in ("suffix", "logprobs"):
-                if field in body:
-                    raise APIError(400, f"{field} is not supported")
-            if body.get("echo", False) is not False:
-                raise APIError(400, "echo is not supported")
+            if "suffix" in body:
+                raise APIError(400, "suffix is not supported")
+            logprobs = body.get("logprobs")
+            if logprobs is None:
+                return_logprobs, top_logprobs = False, 0
+            elif (
+                isinstance(logprobs, bool)
+                or not isinstance(logprobs, int)
+                or not 0 <= logprobs <= 5
+            ):
+                raise APIError(400, "logprobs must be an integer between 0 and 5")
+            else:
+                return_logprobs, top_logprobs = True, logprobs
+            echo = body.get("echo", False)
+            if not isinstance(echo, bool):
+                raise APIError(400, "echo must be a boolean")
             for field in ("best_of", "n"):
                 value = body.get(field, 1)
                 if not isinstance(value, int) or isinstance(value, bool) or value != 1:
@@ -524,7 +535,15 @@ class Frontend:
                 raise APIError(
                     400, "thinking_token_budget is not supported for text completions"
                 )
-            prompt_tokens = self._completion_prompt(body.get("prompt"))
+            prompt_raw = body.get("prompt")
+            prompt_tokens = self._completion_prompt(prompt_raw)
+            echo_prompt_text = None
+            if echo:
+                echo_prompt_text = (
+                    prompt_raw
+                    if isinstance(prompt_raw, str)
+                    else self.tokenizer.decode(prompt_tokens, skip_special_tokens=False)
+                )
             remaining_request_time(deadline)
             requested = body.get("max_tokens")
             max_new = self._output_budget(
@@ -533,7 +552,15 @@ class Frontend:
                 "max_tokens",
             )
             return self._generation_job(
-                options, prompt_tokens, max_new, deadline, flags
+                options,
+                prompt_tokens,
+                max_new,
+                deadline,
+                flags,
+                return_logprobs=return_logprobs,
+                top_logprobs=top_logprobs,
+                echo=echo,
+                echo_prompt_text=echo_prompt_text,
             )
 
     def _completion_prompt(self, prompt):
@@ -934,17 +961,31 @@ class Frontend:
         # can render documents and build validators.
         options = self._generation_options(body, stop_field)
         n = body.get("n", 1)
+        if not isinstance(n, int) or isinstance(n, bool) or n != 1:
+            raise APIError(400, "n is not currently supported")
         logprobs = body.get("logprobs")
-        if (
-            not isinstance(n, int)
-            or isinstance(n, bool)
-            or n != 1
-            or (logprobs is not None and (not isinstance(logprobs, bool) or logprobs))
-            or body.get("top_logprobs") is not None
+        if logprobs is None:
+            return_logprobs = False
+        elif isinstance(logprobs, bool):
+            return_logprobs = logprobs
+        else:
+            raise APIError(400, "logprobs must be a boolean")
+        top_logprobs_raw = body.get("top_logprobs")
+        if top_logprobs_raw is None:
+            top_logprobs = 0
+        elif (
+            isinstance(top_logprobs_raw, bool)
+            or not isinstance(top_logprobs_raw, int)
+            or not 0 <= top_logprobs_raw <= wire.MAX_TOP_LOGPROBS
         ):
             raise APIError(
-                400, "n, logprobs and top_logprobs are not currently supported"
+                400,
+                f"top_logprobs must be an integer between 0 and {wire.MAX_TOP_LOGPROBS}",
             )
+        elif not return_logprobs:
+            raise APIError(400, "top_logprobs requires logprobs to be true")
+        else:
+            top_logprobs = top_logprobs_raw
         prompt = self._prepare_prompt(
             body, tool_namespaces, deadline=deadline, without_slot=without_slot
         )
@@ -1013,6 +1054,28 @@ class Frontend:
                 else "max_tokens"
             )
         max_new = self._output_budget(requested, prompt_tokens, output_field)
+        # Self-opened reasoning-switch models (Inkling 2) do not open thinking
+        # in the generation prompt, so `thinking` is False even when the model
+        # reasons. Bound them with the budget too, and cap effort "none" /
+        # enable_thinking=False at 0 thinking tokens so any self-opened
+        # thinking block closes immediately into the answer channel.
+        self_opened_thinking = self.chat_format.reasoning_switch and bool(
+            self.chat_format.think_start_ids
+        )
+        effective_effort = (
+            prompt.template_effort
+            if prompt.template_effort is not None
+            else prompt.reasoning_effort
+        )
+        effort_none = prompt.enable_thinking is False or (
+            prompt.enable_thinking is None and effective_effort == "none"
+        )
+        if self_opened_thinking and effort_none:
+            effective_budget = 0 if max_new > 0 else None
+        elif thinking or self_opened_thinking:
+            effective_budget = options.thinking_token_budget
+        else:
+            effective_budget = None
         # Output a grammar ends, or that ignores its stop tokens, thinks as
         # the model does.
         if (
@@ -1036,7 +1099,7 @@ class Frontend:
                 prompt.template_effort,
             ),
             chat_format=self.chat_format,
-            thinking_token_budget=options.thinking_token_budget if thinking else None,
+            thinking_token_budget=effective_budget,
             tool_policy=tool_policy,
             response_validator=response_validator,
             response_format=body.get("response_format"),
@@ -1048,6 +1111,8 @@ class Frontend:
             generation_prompt_tokens=rendered.generation_prompt_tokens,
             head_tokens=rendered.head_tokens,
             requested_max_new_tokens=requested,
+            return_logprobs=return_logprobs,
+            top_logprobs=top_logprobs,
         )
 
     def _call_openings(self, policy, thinking):

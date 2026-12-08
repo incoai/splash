@@ -14,6 +14,7 @@ from ..errors import APIError
 from ..lru import LRUCache
 from ..metrics import timings_dict
 from ..output import BlockSequencer
+from ..tokenization import token_piece_bytes
 from ..tool_schema import TAG_NAME_RULE, is_tag_name
 
 RESPONSE_PATH = re.compile(r"/v1/responses/(resp_[A-Za-z0-9_]+)")
@@ -560,21 +561,88 @@ def to_chat_body(body, items):
     ):
         if field_name in body and body[field_name] is not None:
             chat[aliases.get(field_name, field_name)] = body[field_name]
+    include = body.get("include")
+    include_logprobs = False
+    if include is not None:
+        if not isinstance(include, list) or not all(
+            isinstance(item, str) for item in include
+        ):
+            raise APIError(400, "include must be an array of strings")
+        include_logprobs = "message.output_text.logprobs" in include
+    top_logprobs = body.get("top_logprobs")
+    if top_logprobs is not None:
+        if (
+            isinstance(top_logprobs, bool)
+            or not isinstance(top_logprobs, int)
+            or not 0 <= top_logprobs <= wire.MAX_TOP_LOGPROBS
+        ):
+            raise APIError(
+                400,
+                f"top_logprobs must be an integer between 0 and {wire.MAX_TOP_LOGPROBS}",
+            )
+        chat["logprobs"] = True
+        chat["top_logprobs"] = top_logprobs
+    elif include_logprobs:
+        chat["logprobs"] = True
     return chat, namespaces
+
+
+def _response_logprobs(tokenizer, records):
+    entries = []
+    for token_id, lp, _offset in records:
+        token_str, token_bytes = token_piece_bytes(tokenizer, token_id)
+        top = []
+        for alt in lp.top:
+            alt_str, alt_bytes = token_piece_bytes(tokenizer, alt.token)
+            top.append(
+                {
+                    "token": alt_str,
+                    "logprob": alt.logprob,
+                    "bytes": alt_bytes,
+                }
+            )
+        entries.append(
+            {
+                "token": token_str,
+                "logprob": lp.logprob,
+                "bytes": token_bytes,
+                "top_logprobs": top,
+            }
+        )
+    return entries
 
 
 def complete(exchange, job, *, conversation):
     app = exchange.app
-    sequencer = BlockSequencer()
+    tokenizer = app.tokenizer
+    block_logprobs = {}
+    pending_lps = []
+
+    def on_delta(index, block, _text):
+        nonlocal pending_lps
+        if block.kind == "text" and pending_lps:
+            block_logprobs.setdefault(index, []).extend(pending_lps)
+            pending_lps = []
+
+    sequencer = BlockSequencer(on_delta=on_delta)
+
+    def on_content_logprobs(text, records):
+        nonlocal pending_lps
+        pending_lps = _response_logprobs(tokenizer, records)
+        sequencer.text("content", text)
+
     collected = exchange.collect(
         job,
         on_text=sequencer.text,
         on_tool_delta=sequencer.tool,
+        on_content_logprobs=on_content_logprobs if job.return_logprobs else None,
     )
     result = collected.result
     incomplete = result.reason == "length"
     output = output_items(
-        job, sequencer.finish(collected.cut, collected.reasoning_open)
+        job,
+        sequencer.finish(collected.cut, collected.reasoning_open),
+        block_logprobs=block_logprobs if job.return_logprobs else None,
     )
     response = response_object(
         app.response_model,
@@ -599,6 +667,10 @@ def stream(exchange, job, *, conversation):
         )
 
     output, sequence = [], 0
+    return_logprobs = bool(getattr(job, "return_logprobs", False))
+    tokenizer = getattr(app, "tokenizer", None)
+    block_logprobs = {}
+    pending_lps = []
 
     def send(event, **payload):
         nonlocal sequence
@@ -635,6 +707,7 @@ def stream(exchange, job, *, conversation):
             )
 
     def item_delta(index, block, text):
+        nonlocal pending_lps
         if is_custom_call(job, block):
             # A custom tool's input is the string inside the arguments;
             # it streams whole when the call closes.
@@ -647,9 +720,13 @@ def stream(exchange, job, *, conversation):
                 {"summary_index": 0},
             )
         else:
+            delta_lps = pending_lps if return_logprobs else []
+            pending_lps = []
+            if delta_lps:
+                block_logprobs.setdefault(index, []).extend(delta_lps)
             event, extra = (
                 "response.output_text.delta",
-                {"content_index": 0, "logprobs": []},
+                {"content_index": 0, "logprobs": delta_lps},
             )
         send(
             event,
@@ -660,7 +737,8 @@ def stream(exchange, job, *, conversation):
         )
 
     def close_item(index, block):
-        item = output_item(job, block, index)
+        text_lps = block_logprobs.get(index, []) if return_logprobs else None
+        item = output_item(job, block, index, logprobs=text_lps)
         if is_custom_call(job, block):
             for event, field in (("delta", "delta"), ("done", "input")):
                 send(
@@ -703,7 +781,7 @@ def stream(exchange, job, *, conversation):
                 output_index=index,
                 content_index=0,
                 text=part["text"],
-                logprobs=[],
+                logprobs=text_lps if text_lps is not None else [],
             )
             send(
                 "response.content_part.done",
@@ -716,6 +794,11 @@ def stream(exchange, job, *, conversation):
         output.append(item)
 
     sequencer = BlockSequencer(open_item, item_delta, close_item)
+
+    def on_content_logprobs(text, records):
+        nonlocal pending_lps
+        pending_lps = _response_logprobs(tokenizer, records)
+        sequencer.text("content", text)
 
     def keepalive():
         begin()
@@ -741,6 +824,7 @@ def stream(exchange, job, *, conversation):
                 response=snapshot("in_progress", []),
                 prompt_progress=progress,
             ),
+            on_content_logprobs=on_content_logprobs if return_logprobs else None,
         )
         result = collected.result
         incomplete = result.reason == "length"
@@ -849,7 +933,7 @@ def custom_input(arguments):
     return arguments
 
 
-def output_item(job, block, index):
+def output_item(job, block, index, logprobs=None):
     """The Responses output item of `block` at `index`. An item in progress
     carries no text or arguments yet."""
     status = block.status
@@ -874,16 +958,15 @@ def output_item(job, block, index):
             "encrypted_content": None,
         }
     if block.kind == "text":
+        part = {"type": "output_text", "text": text, "annotations": []}
+        if logprobs is not None:
+            part["logprobs"] = logprobs
         return {
             "id": item_id,
             "type": "message",
             "status": status,
             "role": "assistant",
-            "content": (
-                []
-                if status == "in_progress"
-                else [{"type": "output_text", "text": text, "annotations": []}]
-            ),
+            "content": [] if status == "in_progress" else [part],
         }
     namespaced = job.tool_policy.namespaces.get(block.name) if job.tool_policy else None
     item = {
@@ -899,5 +982,15 @@ def output_item(job, block, index):
     return item
 
 
-def output_items(job, blocks):
-    return [output_item(job, block, index) for index, block in enumerate(blocks)]
+def output_items(job, blocks, block_logprobs=None):
+    return [
+        output_item(
+            job,
+            block,
+            index,
+            logprobs=block_logprobs.get(index, [])
+            if block_logprobs is not None
+            else None,
+        )
+        for index, block in enumerate(blocks)
+    ]

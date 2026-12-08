@@ -294,6 +294,9 @@ struct QwenTargetPrefillSequence final {
   metal::MetalBuffer auxiliaryIn;
   metal::MetalBuffer auxiliaryOut;
   std::span<const QwenTargetImageRows> imageRows;
+  // Whether the runtime reads every row of the last layer's output (echo
+  // prompt logprobs), not just the sequence's last row (planOutputRows).
+  bool everyOutputRow = false;
 };
 
 struct QwenTargetPrefillBuffers final {
@@ -521,7 +524,8 @@ public:
   // what the layers before left in the chunks' buffers and the target's
   // prefill scratch the layers after read on, from another command, with no
   // other prefill between. With the last layer, returns each chunk's buffer
-  // of its last layer's output rows, and else nothing; of those only each
+  // of its last layer's output rows, and else nothing; unless a sequence asks
+  // for every row (QwenTargetPrefillSequence::everyOutputRow), only each
   // sequence's last row is sure to be computed (planOutputRows). A decode
   // step's one chunk (QwenTargetPrefillChunk::decode) ends in its own head
   // over every row and captures every row the draft reads, in the step's

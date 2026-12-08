@@ -16,7 +16,7 @@ from dataclasses import dataclass, fields
 from enum import IntEnum, IntFlag
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 17
+PROTOCOL_VERSION = 19
 # A frame is its header, the magic, the protocol version, the frame type and
 # the payload length, then the payload.
 FRAME_HEADER_BYTES = 16
@@ -26,8 +26,12 @@ STATUS_SCHEMA_VERSION = 8
 # final-position logit per requested token, in request order.
 MIN_SCORE_TOKENS = 2
 MAX_SCORE_TOKENS = 255
-# A thinking budget's end holds 1 to this many tokens.
+# Maximum alternative logprobs per emitted token (OpenAI's top_logprobs cap).
+MAX_TOP_LOGPROBS = 20
+# A thinking budget's end holds 1 to this many tokens; its optional start
+# sequence (for self-opened thinking like Inkling 2) holds up to 8 tokens.
 MAX_THINKING_END_TOKENS = 64
+MAX_THINKING_START_TOKENS = 8
 # Patches per image, the most the vision encoder takes; the server's pixel
 # cap may allow fewer.
 MAX_IMAGE_PATCHES = 16384
@@ -52,7 +56,7 @@ _MAGIC = b"SPLH"
 _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIII")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIBBBI")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
@@ -66,7 +70,10 @@ _READY = struct.Struct("<IIBIII")
 # state, reuse end, reuse end tokens.
 _START = struct.Struct("<QIIIBBBI")
 _PROMPT_PROGRESS = struct.Struct("<QIQ")
-_TOKENS = struct.Struct("<QII")
+_TOKENS = struct.Struct("<QIIB")
+_PROMPT_LOGPROBS = struct.Struct("<QII")
+_TOKEN_LOGPROB_HEAD = struct.Struct("<fB")
+_TOP_LOGPROB = struct.Struct("<If")
 _MASK_REQUEST = struct.Struct("<QQII")
 _DONE = struct.Struct("<QBBIIQQQIIIII")
 # Failure class, retryable, retry after, request, capacity limit, fits tokens,
@@ -84,7 +91,8 @@ assert (
     and sys.byteorder == "little"
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
-assert _REQUEST.size == 118
+assert _REQUEST.size == 125
+assert _PROMPT_LOGPROBS.size == 16
 assert _IMAGE_SPAN.size == 40
 assert _READY.size == 21
 assert _START.size == 27
@@ -116,6 +124,7 @@ class FrameType(IntEnum):
     PROMPT_PROGRESS = 0x0108
     START_FAILED = 0x0109
     WARMING = 0x010A
+    PROMPT_LOGPROBS = 0x010B
 
 
 # The frame types the engine sends; the others are the server's.
@@ -131,6 +140,7 @@ _EVENT_TYPES = frozenset(
         FrameType.PROMPT_PROGRESS,
         FrameType.START_FAILED,
         FrameType.WARMING,
+        FrameType.PROMPT_LOGPROBS,
     }
 )
 
@@ -280,13 +290,16 @@ class ImageSpan:
 class ThinkingBudget:
     """A request that generates inside a thinking block may select at most
     `tokens` thinking tokens; the engine then selects the `end` tokens in
-    order, the last of which closes the block. Thinking also ends where the
-    request selects that close or `also_ends` first, such as a tool call's
-    opening that follows thinking directly; no other end token is either."""
+    order, closing the block (and, for self-opened thinking such as Inkling 2,
+    optionally opening the answer channel immediately after). Thinking also
+    ends where the request selects that close or `also_ends` first. When
+    `start` is non-empty, thinking begins only after the model emits `start`
+    in order rather than starting inside thinking at token 0."""
 
     tokens: int
     end: tuple[int, ...]
     also_ends: int
+    start: tuple[int, ...] = ()
 
 
 # The request frame's thinking budget tokens without one.
@@ -325,6 +338,11 @@ class RequestFrame:
     # Where the prompt's head (its system prompt and tools) ends; zero
     # without one. It must leave at least one prompt token.
     head_tokens: int = 0
+    # Output token logprobs (score requests leave both False/0).
+    return_logprobs: bool = False
+    top_logprobs: int = 0
+    # Echo prompt token logprobs (requires return_logprobs and non-scoring).
+    echo_prompt_logprobs: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -441,10 +459,30 @@ class PromptProgressEvent:
 
 
 @dataclass(slots=True, frozen=True)
+class TopLogprob:
+    token: int
+    logprob: float
+
+
+@dataclass(slots=True, frozen=True)
+class TokenLogprob:
+    logprob: float
+    top: tuple[TopLogprob, ...] = ()
+
+
+@dataclass(slots=True, frozen=True)
 class TokensEvent:
     request_id: int
     sequence_offset: int
     tokens: tuple[int, ...]
+    logprobs: tuple[TokenLogprob, ...] = ()
+
+
+@dataclass(slots=True, frozen=True)
+class PromptLogprobsEvent:
+    request_id: int
+    start_position: int
+    logprobs: tuple[TokenLogprob, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -593,6 +631,7 @@ EngineEvent: TypeAlias = (
     | StatusJsonEvent
     | StartFailedEvent
     | WarmingEvent
+    | PromptLogprobsEvent
 )
 
 
@@ -768,7 +807,12 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
         case FrameType.START:
             bounds = (_START.size, _START.size)
         case FrameType.TOKENS:
-            bounds = (_TOKENS.size, _TOKENS.size + MAX_TOKEN_BATCH * 4)
+            bounds = (
+                _TOKENS.size,
+                _TOKENS.size
+                + MAX_TOKEN_BATCH
+                * (4 + _TOKEN_LOGPROB_HEAD.size + MAX_TOP_LOGPROBS * _TOP_LOGPROB.size),
+            )
         case FrameType.MASK_REQUEST:
             # A token and its parent each.
             bounds = (
@@ -785,6 +829,13 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
             bounds = (_START_FAILED.size, _START_FAILED.size + MAX_ERROR_STRING_BYTES)
         case FrameType.WARMING:
             bounds = (_WARMING.size, _WARMING.size)
+        case FrameType.PROMPT_LOGPROBS:
+            bounds = (
+                _PROMPT_LOGPROBS.size,
+                _PROMPT_LOGPROBS.size
+                + MAX_PROMPT_TOKENS
+                * (_TOKEN_LOGPROB_HEAD.size + MAX_TOP_LOGPROBS * _TOP_LOGPROB.size),
+            )
     return bounds[0], min(bounds[1], MAX_FRAME_PAYLOAD_BYTES)
 
 
@@ -946,20 +997,43 @@ def _validated_request(
         _fail_request(IssueCode.INVALID_SAMPLING, str(error), request_id)
     thinking = request.thinking_budget
     end = array.array("I")
+    start = array.array("I")
     if thinking is not None:
         try:
             if scores:
                 raise ValueError("score requests take no thinking budget")
             _integer(thinking.tokens, 0, _NO_THINKING_BUDGET - 1, "thinking budget")
             end = _words(thinking.end, "thinking end tokens")
+            start = _words(thinking.start, "thinking start tokens")
             also_ends = _u32(thinking.also_ends, "thinking end token")
             if not 1 <= len(end) <= MAX_THINKING_END_TOKENS:
                 raise ValueError(
                     f"thinking end token count must be in [1, {MAX_THINKING_END_TOKENS}]"
                 )
-            # Thinking ends where its end does, and nowhere inside it.
-            if end[-1] in end[:-1] or also_ends in end[:-1]:
-                raise ValueError("only the last thinking end token may end thinking")
+            if len(start) > MAX_THINKING_START_TOKENS:
+                raise ValueError(
+                    f"thinking start token count must be at most "
+                    f"{MAX_THINKING_START_TOKENS}"
+                )
+            if not start:
+                # Thinking ends where its end does, and nowhere inside it.
+                if end[-1] in end[:-1] or also_ends in end[:-1]:
+                    raise ValueError(
+                        "only the last thinking end token may end thinking"
+                    )
+            else:
+                if also_ends in start:
+                    raise ValueError(
+                        "thinking start tokens cannot include the thinking close token"
+                    )
+                if end[-1] in end[:-1]:
+                    raise ValueError(
+                        "only the last thinking end token may end thinking"
+                    )
+                if also_ends not in end:
+                    raise ValueError(
+                        "self-opened thinking end must include the thinking close token"
+                    )
         except (AttributeError, ValueError) as error:
             _fail_request(IssueCode.INVALID_COUNT, str(error), request_id)
     if scores and constraint is not ConstraintMode.NONE:
@@ -991,7 +1065,43 @@ def _validated_request(
         _integer(request.cache_salt, 0, (1 << 128) - 1, "cache salt")
     except ValueError as error:
         _fail_request(IssueCode.INTEGER_OVERFLOW, str(error), request_id)
-    return prompt, scores, sampling, end
+    if not isinstance(request.return_logprobs, bool):
+        _fail_request(
+            IssueCode.INVALID_ENUM_VALUE,
+            "return_logprobs must be a boolean",
+            request_id,
+        )
+    try:
+        top_logprobs = _integer(
+            request.top_logprobs, 0, MAX_TOP_LOGPROBS, "top_logprobs"
+        )
+    except ValueError as error:
+        _fail_request(IssueCode.LIMIT_EXCEEDED, str(error), request_id)
+    if not request.return_logprobs and top_logprobs:
+        _fail_request(
+            IssueCode.INVALID_COUNT,
+            "top_logprobs requires return_logprobs",
+            request_id,
+        )
+    if scores and request.return_logprobs:
+        _fail_request(
+            IssueCode.INVALID_COUNT,
+            "score requests cannot return logprobs",
+            request_id,
+        )
+    if not isinstance(request.echo_prompt_logprobs, bool):
+        _fail_request(
+            IssueCode.INVALID_ENUM_VALUE,
+            "echo_prompt_logprobs must be a boolean",
+            request_id,
+        )
+    if request.echo_prompt_logprobs and not request.return_logprobs:
+        _fail_request(
+            IssueCode.INVALID_COUNT,
+            "echo_prompt_logprobs requires return_logprobs",
+            request_id,
+        )
+    return prompt, scores, sampling, end, start
 
 
 def _mask_payload(values):
@@ -1014,13 +1124,14 @@ def _frame(frame_type: FrameType, payload_bytes: int) -> bytearray:
 def _request_frame(request: RequestFrame) -> bytearray:
     """The whole request frame, header included, in one buffer that each part
     is copied into once: image pixels run to hundreds of MiB."""
-    prompt, scores, sampling, end = _validated_request(request)
+    prompt, scores, sampling, end, start = _validated_request(request)
     prompt_offset = FRAME_HEADER_BYTES + _REQUEST.size
     spans_offset = prompt_offset + 4 * len(prompt)
     pixels_offset = spans_offset + _IMAGE_SPAN.size * len(request.image_spans)
     scores_offset = pixels_offset + len(request.image_pixels)
     end_offset = scores_offset + 4 * len(scores)
-    payload_bytes = end_offset + 4 * len(end) - FRAME_HEADER_BYTES
+    start_offset = end_offset + 4 * len(end)
+    payload_bytes = start_offset + 4 * len(start) - FRAME_HEADER_BYTES
     if issue := _payload_length_issue(FrameType.REQUEST, payload_bytes):
         _fail_request(issue.code, issue.message, request.request_id)
     frame = _frame(FrameType.REQUEST, payload_bytes)
@@ -1052,6 +1163,10 @@ def _request_frame(request: RequestFrame) -> bytearray:
             )
         ),
         request.head_tokens,
+        1 if request.return_logprobs else 0,
+        request.top_logprobs,
+        1 if request.echo_prompt_logprobs else 0,
+        len(start),
     )
     for index, span in enumerate(request.image_spans):
         _IMAGE_SPAN.pack_into(
@@ -1071,7 +1186,8 @@ def _request_frame(request: RequestFrame) -> bytearray:
         view[prompt_offset:spans_offset] = memoryview(prompt).cast("B")
         view[pixels_offset:scores_offset] = request.image_pixels
         view[scores_offset:end_offset] = memoryview(scores).cast("B")
-        view[end_offset:] = memoryview(end).cast("B")
+        view[end_offset:start_offset] = memoryview(end).cast("B")
+        view[start_offset:] = memoryview(start).cast("B")
     return frame
 
 
@@ -1358,23 +1474,164 @@ def _decode_event(frame: Frame) -> EngineEvent:
             )
         return PromptProgressEvent(request_id, processed, elapsed)
     if frame_type is FrameType.TOKENS:
-        request_id, offset, count = _TOKENS.unpack_from(payload)
-        tokens = _tail(payload, _TOKENS.size, count, "I", "token", request_id)
+        request_id, offset, count, has_logprobs = _TOKENS.unpack_from(payload)
         if not request_id:
             _fatal(
                 IssueCode.INVALID_REQUEST_ID, "tokens event request id must be non-zero"
             )
-        if not tokens:
+        if has_logprobs > 1:
             _fatal(
-                IssueCode.LIMIT_EXCEEDED, "tokens event carries no token", request_id
+                IssueCode.INVALID_ENUM_VALUE,
+                "tokens event has_logprobs must be 0 or 1",
+                request_id,
             )
+        if not count or count > MAX_TOKEN_BATCH:
+            _fatal(
+                IssueCode.LIMIT_EXCEEDED,
+                "tokens event batch size is invalid",
+                request_id,
+            )
+        tokens_end = _TOKENS.size + count * 4
+        if len(payload) < tokens_end:
+            _fatal(
+                IssueCode.INVALID_PAYLOAD_LENGTH,
+                "tokens event token payload is truncated",
+                request_id,
+            )
+        token_values = array.array("I")
+        token_values.frombytes(payload[_TOKENS.size : tokens_end])
+        tokens = tuple(token_values)
         if offset + len(tokens) > 0xFFFFFFFF:
             _fatal(
                 IssueCode.INTEGER_OVERFLOW,
                 "tokens event sequence range overflows uint32",
                 request_id,
             )
-        return TokensEvent(request_id, offset, tokens)
+        if not has_logprobs:
+            if len(payload) != tokens_end:
+                _fatal(
+                    IssueCode.INVALID_PAYLOAD_LENGTH,
+                    "tokens event carries trailing bytes",
+                    request_id,
+                )
+            return TokensEvent(request_id, offset, tokens)
+        pos = tokens_end
+        logprobs = []
+        for _ in range(count):
+            if pos + _TOKEN_LOGPROB_HEAD.size > len(payload):
+                _fatal(
+                    IssueCode.INVALID_PAYLOAD_LENGTH,
+                    "tokens event logprob entry is truncated",
+                    request_id,
+                )
+            lp, top_count = _TOKEN_LOGPROB_HEAD.unpack_from(payload, pos)
+            pos += _TOKEN_LOGPROB_HEAD.size
+            if not math.isfinite(lp):
+                _fatal(
+                    IssueCode.INVALID_COUNT,
+                    "tokens event logprob must be finite",
+                    request_id,
+                )
+            if top_count > MAX_TOP_LOGPROBS:
+                _fatal(
+                    IssueCode.LIMIT_EXCEEDED,
+                    "tokens event top_logprobs exceeds its limit",
+                    request_id,
+                )
+            alts_end = pos + top_count * _TOP_LOGPROB.size
+            if alts_end > len(payload):
+                _fatal(
+                    IssueCode.INVALID_PAYLOAD_LENGTH,
+                    "tokens event top_logprobs entries are truncated",
+                    request_id,
+                )
+            alts = []
+            for _ in range(top_count):
+                alt_token, alt_lp = _TOP_LOGPROB.unpack_from(payload, pos)
+                pos += _TOP_LOGPROB.size
+                if not math.isfinite(alt_lp):
+                    _fatal(
+                        IssueCode.INVALID_COUNT,
+                        "tokens event top logprob must be finite",
+                        request_id,
+                    )
+                alts.append(TopLogprob(alt_token, alt_lp))
+            logprobs.append(TokenLogprob(lp, tuple(alts)))
+        if pos != len(payload):
+            _fatal(
+                IssueCode.INVALID_PAYLOAD_LENGTH,
+                "tokens event carries trailing bytes",
+                request_id,
+            )
+        return TokensEvent(request_id, offset, tokens, tuple(logprobs))
+    if frame_type is FrameType.PROMPT_LOGPROBS:
+        request_id, start_position, count = _PROMPT_LOGPROBS.unpack_from(payload)
+        if not request_id:
+            _fatal(
+                IssueCode.INVALID_REQUEST_ID,
+                "prompt logprobs event request id must be non-zero",
+            )
+        if start_position == 0 or count == 0 or count > MAX_PROMPT_TOKENS:
+            _fatal(
+                IssueCode.INVALID_COUNT,
+                "prompt logprobs event range is invalid",
+                request_id,
+            )
+        if start_position + count > MAX_PROMPT_TOKENS:
+            _fatal(
+                IssueCode.LIMIT_EXCEEDED,
+                "prompt logprobs event exceeds prompt limit",
+                request_id,
+            )
+        pos = _PROMPT_LOGPROBS.size
+        logprobs = []
+        for _ in range(count):
+            if pos + _TOKEN_LOGPROB_HEAD.size > len(payload):
+                _fatal(
+                    IssueCode.INVALID_PAYLOAD_LENGTH,
+                    "prompt logprobs event entry is truncated",
+                    request_id,
+                )
+            lp, top_count = _TOKEN_LOGPROB_HEAD.unpack_from(payload, pos)
+            pos += _TOKEN_LOGPROB_HEAD.size
+            if not math.isfinite(lp):
+                _fatal(
+                    IssueCode.INVALID_COUNT,
+                    "prompt logprobs event logprob must be finite",
+                    request_id,
+                )
+            if top_count > MAX_TOP_LOGPROBS:
+                _fatal(
+                    IssueCode.LIMIT_EXCEEDED,
+                    "prompt logprobs event top_logprobs exceeds its limit",
+                    request_id,
+                )
+            alts_end = pos + top_count * _TOP_LOGPROB.size
+            if alts_end > len(payload):
+                _fatal(
+                    IssueCode.INVALID_PAYLOAD_LENGTH,
+                    "prompt logprobs event top_logprobs entries are truncated",
+                    request_id,
+                )
+            alts = []
+            for _ in range(top_count):
+                alt_token, alt_lp = _TOP_LOGPROB.unpack_from(payload, pos)
+                pos += _TOP_LOGPROB.size
+                if not math.isfinite(alt_lp):
+                    _fatal(
+                        IssueCode.INVALID_COUNT,
+                        "prompt logprobs event top logprob must be finite",
+                        request_id,
+                    )
+                alts.append(TopLogprob(alt_token, alt_lp))
+            logprobs.append(TokenLogprob(lp, tuple(alts)))
+        if pos != len(payload):
+            _fatal(
+                IssueCode.INVALID_PAYLOAD_LENGTH,
+                "prompt logprobs event carries trailing bytes",
+                request_id,
+            )
+        return PromptLogprobsEvent(request_id, start_position, tuple(logprobs))
     if frame_type is FrameType.MASK_REQUEST:
         request_id, mask_request_id, words_per_mask, count = _MASK_REQUEST.unpack_from(
             payload

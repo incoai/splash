@@ -237,6 +237,9 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.flags = request.flags & kRequestFlagBits;
     engineRequest.thinkingBudget = request.thinkingBudget;
     engineRequest.cacheSalt = request.cacheSalt;
+    engineRequest.returnLogprobs = request.returnLogprobs;
+    engineRequest.topLogprobs = request.topLogprobs;
+    engineRequest.echoPromptLogprobs = request.echoPromptLogprobs;
     engineRequest.returnProgress =
         request.flags & protocol::kReturnProgressFlag;
     engineRequest.deadlineMilliseconds =
@@ -435,7 +438,8 @@ void NativeRuntime::firstTokenParts(uint64_t requestId, const TtftParts &parts) 
 }
 
 void NativeRuntime::tokens(uint64_t requestId,
-                           std::span<const uint32_t> values) {
+                           std::span<const uint32_t> values,
+                           std::span<const TokenLogprob> logprobs) {
   RequestTelemetry &telemetry = telemetry_.at(requestId);
   double now = config_.monotonicMilliseconds();
   if (!telemetry.firstTokenMilliseconds) {
@@ -460,7 +464,15 @@ void NativeRuntime::tokens(uint64_t requestId,
                           static_cast<uint32_t>(values.size()), now);
   telemetry.lastTokenMilliseconds = now;
   send(protocol::TokensEvent{
-      requestId, offset, std::vector<uint32_t>(values.begin(), values.end())});
+      requestId, offset, std::vector<uint32_t>(values.begin(), values.end()),
+      std::vector<TokenLogprob>(logprobs.begin(), logprobs.end())});
+}
+
+void NativeRuntime::promptLogprobs(uint64_t requestId, uint32_t startPosition,
+                                   std::span<const TokenLogprob> logprobs) {
+  send(protocol::PromptLogprobsEvent{
+      requestId, startPosition,
+      std::vector<TokenLogprob>(logprobs.begin(), logprobs.end())});
 }
 
 void NativeRuntime::maskRequested(const ModelMaskRequest &request) {

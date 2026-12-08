@@ -45,6 +45,11 @@ struct ThinkingCutoff final {
   std::span<const uint32_t> end{};
   uint32_t alsoEnds = 0;
   bool waitsForMask = false;
+  // Token that naturally closes thinking (when 0, defaults to end.back()).
+  // For self-opened thinking formats (Inkling 2) where `end` closes thinking
+  // and then opens the answer channel, `close` is the thinking close token
+  // (`<|end_message|>`) rather than `end.back()` (`<|content_text|>`).
+  uint32_t close = 0;
 
   // How many of the lane's proposals, from the first, the end makes: tokens
   // the draft did not propose.

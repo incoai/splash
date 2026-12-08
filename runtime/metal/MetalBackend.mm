@@ -2478,6 +2478,20 @@ const DeviceCapabilities &MetalBackend::capabilities() const noexcept {
     return impl_->capabilities;
 }
 
+bool MetalBackend::hasFunction(std::string_view name) const noexcept {
+    @autoreleasepool {
+        if (!impl_ || !impl_->library || name.empty())
+            return false;
+        NSString *key = [[NSString alloc] initWithBytes:name.data()
+                                                 length:name.size()
+                                               encoding:NSUTF8StringEncoding];
+        if (!key)
+            return false;
+        id<MTLFunction> function = [impl_->library newFunctionWithName:key];
+        return function != nil;
+    }
+}
+
 DeviceCapabilities probeDeviceCapabilities() {
     @autoreleasepool {
         DeviceCapabilities capabilities;

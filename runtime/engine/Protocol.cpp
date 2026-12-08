@@ -32,7 +32,8 @@ constexpr uint64_t kReleaseRequestFixedBytes = 8;
 constexpr uint64_t kReadyFixedBytes = 21;
 constexpr uint64_t kStartFixedBytes = 27;
 constexpr uint64_t kPromptProgressFixedBytes = 20;
-constexpr uint64_t kTokensFixedBytes = 16;
+constexpr uint64_t kTokensFixedBytes = 17;
+constexpr uint64_t kPromptLogprobsFixedBytes = 16;
 constexpr uint64_t kMaskRequestFixedBytes = 24;
 constexpr uint64_t kDoneFixedBytes = 62;
 constexpr uint64_t kErrorFixedBytes = 27;
@@ -45,42 +46,26 @@ uint64_t forcedWords(const ProtocolLimits &limits) {
 }
 constexpr uint64_t kWarmingFixedBytes = 8;
 
-struct PayloadBounds {
-  uint64_t minimum = 0;
-  uint64_t maximum = 0;
-};
+struct PayloadBounds { uint64_t minimum = 0, maximum = 0; };
 
-ProtocolIssue makeIssue(FailureClass failureClass, IssueCode code,
-                        uint64_t requestId, std::string message) {
+ProtocolIssue makeIssue(FailureClass failureClass, IssueCode code, uint64_t requestId, std::string message) {
   return {failureClass, code, requestId, std::move(message)};
 }
 
 // A client frame's failure rejects the request it names. One that names none
 // cannot be answered as a request's error: the stream closes.
-ProtocolIssue requestIssue(IssueCode code, uint64_t requestId,
-                           std::string message) {
-  return makeIssue(requestId ? FailureClass::RequestError
-                             : FailureClass::ProtocolFatal,
+ProtocolIssue requestIssue(IssueCode code, uint64_t requestId, std::string message) {
+  return makeIssue(requestId ? FailureClass::RequestError : FailureClass::ProtocolFatal,
                    code, requestId, std::move(message));
 }
 
-template <typename T> ProtocolResult<T> success(T value) {
-  return {std::move(value), std::nullopt};
-}
+template <typename T> ProtocolResult<T> success(T value) { return {std::move(value), std::nullopt}; }
+template <typename T> ProtocolResult<T> failure(ProtocolIssue issue) { return {std::nullopt, std::move(issue)}; }
 
-template <typename T> ProtocolResult<T> failure(ProtocolIssue issue) {
-  return {std::nullopt, std::move(issue)};
-}
-
-std::optional<PayloadBounds> payloadBounds(FrameType type,
-                                           const ProtocolLimits &limits) {
-  uint64_t variable = 0;
-  uint64_t maximum = 0;
-  auto bounded =
-      [&](uint64_t minimum,
-          uint64_t requestedMaximum) -> std::optional<PayloadBounds> {
-    return PayloadBounds{
-        minimum, std::min(requestedMaximum, limits.maxFramePayloadBytes)};
+std::optional<PayloadBounds> payloadBounds(FrameType type, const ProtocolLimits &limits) {
+  uint64_t variable = 0, maximum = 0;
+  auto bounded = [&](uint64_t minimum, uint64_t requestedMaximum) -> std::optional<PayloadBounds> {
+    return PayloadBounds{minimum, std::min(requestedMaximum, limits.maxFramePayloadBytes)};
   };
   switch (type) {
   case FrameType::Request:
@@ -91,42 +76,35 @@ std::optional<PayloadBounds> payloadBounds(FrameType type,
     return bounded(kRequestEndFixedBytes, kRequestEndFixedBytes);
   case FrameType::MaskResponse:
     if (!checkedMultiply(limits.maxMaskWords + forcedWords(limits), sizeof(uint32_t), variable) ||
-        !checkedAdd(kMaskResponseFixedBytes, variable, maximum)) {
+        !checkedAdd(kMaskResponseFixedBytes, variable, maximum))
       return std::nullopt;
-    }
     return bounded(kMaskResponseFixedBytes, maximum);
   case FrameType::StatusRequest:
     return bounded(kStatusRequestFixedBytes, kStatusRequestFixedBytes);
   case FrameType::ReleaseRequest:
     return bounded(kReleaseRequestFixedBytes, kReleaseRequestFixedBytes);
   default:
-    // The engine never receives an event.
     return std::nullopt;
   }
 }
 
-std::optional<ProtocolIssue>
-validatePayloadLength(FrameType type, uint64_t payloadBytes,
-                      const ProtocolLimits &limits) {
+std::optional<ProtocolIssue> validatePayloadLength(FrameType type, uint64_t payloadBytes,
+                                                   const ProtocolLimits &limits) {
   auto bounds = payloadBounds(type, limits);
-  if (!bounds) {
-    return makeIssue(
-        FailureClass::ProtocolFatal, IssueCode::UnknownFrameType, 0,
-        "unknown frame type or overflow while deriving its bounds");
-  }
+  if (!bounds)
+    return makeIssue(FailureClass::ProtocolFatal, IssueCode::UnknownFrameType, 0,
+                     "unknown frame type or overflow while deriving its bounds");
   if (payloadBytes > bounds->maximum) {
     std::ostringstream message;
-    message << frameTypeName(type) << " payload length " << payloadBytes
-            << " exceeds its safe limit " << bounds->maximum;
-    return makeIssue(FailureClass::ProtocolFatal, IssueCode::FrameTooLarge, 0,
-                     message.str());
+    message << frameTypeName(type) << " payload length " << payloadBytes << " exceeds its safe limit "
+            << bounds->maximum;
+    return makeIssue(FailureClass::ProtocolFatal, IssueCode::FrameTooLarge, 0, message.str());
   }
   if (payloadBytes < bounds->minimum) {
     std::ostringstream message;
-    message << frameTypeName(type) << " payload length " << payloadBytes
-            << " is below its required minimum " << bounds->minimum;
-    return makeIssue(FailureClass::ProtocolFatal,
-                     IssueCode::InvalidPayloadLength, 0, message.str());
+    message << frameTypeName(type) << " payload length " << payloadBytes << " is below its required minimum "
+            << bounds->minimum;
+    return makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength, 0, message.str());
   }
   return std::nullopt;
 }
@@ -147,60 +125,38 @@ bool clientFrameType(uint16_t raw, FrameType &type) {
 }
 
 uint16_t loadU16(const uint8_t *bytes) {
-  return static_cast<uint16_t>(bytes[0]) |
-         (static_cast<uint16_t>(bytes[1]) << 8);
+  return static_cast<uint16_t>(bytes[0]) | (static_cast<uint16_t>(bytes[1]) << 8);
 }
 
 uint32_t loadU32(const uint8_t *bytes) {
-  return static_cast<uint32_t>(bytes[0]) |
-         (static_cast<uint32_t>(bytes[1]) << 8) |
-         (static_cast<uint32_t>(bytes[2]) << 16) |
-         (static_cast<uint32_t>(bytes[3]) << 24);
+  return static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
+         (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
 }
 
 uint64_t loadU64(const uint8_t *bytes) {
   uint64_t result = 0;
-  for (uint32_t index = 0; index < 8; ++index) {
-    result |= static_cast<uint64_t>(bytes[index]) << (index * 8);
-  }
+  for (uint32_t index = 0; index < 8; ++index) result |= static_cast<uint64_t>(bytes[index]) << (index * 8);
   return result;
 }
 
 class Writer {
 public:
   explicit Writer(size_t reserveBytes) { bytes_.reserve(reserveBytes); }
-
   void u8(uint8_t value) { bytes_.push_back(value); }
-
   void u16(uint16_t value) {
-    for (uint32_t index = 0; index < 2; ++index) {
-      u8(static_cast<uint8_t>(value >> (index * 8)));
-    }
+    for (uint32_t index = 0; index < 2; ++index) u8(static_cast<uint8_t>(value >> (index * 8)));
   }
-
   void u32(uint32_t value) {
-    for (uint32_t index = 0; index < 4; ++index) {
-      u8(static_cast<uint8_t>(value >> (index * 8)));
-    }
+    for (uint32_t index = 0; index < 4; ++index) u8(static_cast<uint8_t>(value >> (index * 8)));
   }
-
   void u64(uint64_t value) {
-    for (uint32_t index = 0; index < 8; ++index) {
-      u8(static_cast<uint8_t>(value >> (index * 8)));
-    }
+    for (uint32_t index = 0; index < 8; ++index) u8(static_cast<uint8_t>(value >> (index * 8)));
   }
-
   void f32(float value) { u32(std::bit_cast<uint32_t>(value)); }
-
-  void raw(std::span<const uint8_t> bytes) {
-    bytes_.insert(bytes_.end(), bytes.begin(), bytes.end());
-  }
-
+  void raw(std::span<const uint8_t> bytes) { bytes_.insert(bytes_.end(), bytes.begin(), bytes.end()); }
   void text(std::string_view value) {
-    raw(std::span<const uint8_t>(
-        reinterpret_cast<const uint8_t *>(value.data()), value.size()));
+    raw(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(value.data()), value.size()));
   }
-
   [[nodiscard]] std::vector<uint8_t> take() { return std::move(bytes_); }
 
 private:
@@ -222,54 +178,39 @@ public:
   explicit Reader(std::span<const uint8_t> bytes) : bytes_(bytes) {}
 
   bool u8(uint8_t &value) {
-    if (remaining() < 1)
-      return false;
+    if (remaining() < 1) return false;
     value = bytes_[offset_++];
     return true;
   }
-
   bool u32(uint32_t &value) {
-    if (remaining() < 4)
-      return false;
+    if (remaining() < 4) return false;
     value = loadU32(bytes_.data() + offset_);
     offset_ += 4;
     return true;
   }
-
   bool u64(uint64_t &value) {
-    if (remaining() < 8)
-      return false;
+    if (remaining() < 8) return false;
     value = loadU64(bytes_.data() + offset_);
     offset_ += 8;
     return true;
   }
-
   bool f32(float &value) {
     uint32_t bits = 0;
-    if (!u32(bits))
-      return false;
+    if (!u32(bits)) return false;
     value = std::bit_cast<float>(bits);
     return true;
   }
-
   bool skip(uint64_t count) {
-    if (count > remaining())
-      return false;
+    if (count > remaining()) return false;
     offset_ += static_cast<size_t>(count);
     return true;
   }
-
   bool words(uint32_t count, std::vector<uint32_t> &values) {
     uint64_t bytes = 0;
-    if (!checkedMultiply(count, sizeof(uint32_t), bytes) ||
-        bytes > remaining()) {
-      return false;
-    }
+    if (!checkedMultiply(count, sizeof(uint32_t), bytes) || bytes > remaining()) return false;
     values.resize(count);
-    for (uint32_t &value : values) {
-      if (!u32(value))
-        return false;
-    }
+    for (uint32_t &value : values)
+      if (!u32(value)) return false;
     return true;
   }
 
@@ -287,124 +228,86 @@ bool validEnum(uint8_t raw, std::initializer_list<Enum> values) {
   });
 }
 
-std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
-                                             const ProtocolLimits &limits) {
+std::optional<ProtocolIssue> validateRequest(const RequestFrame &request, const ProtocolLimits &limits) {
   auto invalid = [&](IssueCode code, std::string message) {
-    return std::optional<ProtocolIssue>(
-        requestIssue(code, request.requestId, std::move(message)));
+    return std::optional<ProtocolIssue>(requestIssue(code, request.requestId, std::move(message)));
   };
-  if (!request.requestId) {
-    return invalid(IssueCode::InvalidRequestId, "request id must be non-zero");
-  }
+  if (!request.requestId) return invalid(IssueCode::InvalidRequestId, "request id must be non-zero");
   if (!validEnum(static_cast<uint8_t>(request.priority),
-                 {RequestPriority::Foreground, RequestPriority::Normal,
-                  RequestPriority::Background})) {
-    return invalid(IssueCode::InvalidEnumValue,
-                   "request priority is not defined by native protocol");
-  }
-  if (!validEnum(static_cast<uint8_t>(request.constraint),
-                 {ConstraintMode::None, ConstraintMode::TokenMask})) {
-    return invalid(IssueCode::InvalidEnumValue,
-                   "constraint mode is not defined by native protocol");
-  }
-  if (request.flags & ~(kRequestFlagBits | kReturnProgressFlag)) {
-    return invalid(IssueCode::InvalidEnumValue,
-                   "request flags are not defined by native protocol");
-  }
-  if (!request.absoluteDeadlineUnixMicros || !request.remainingDeadlineMicros) {
-    return invalid(IssueCode::InvalidDeadline,
-                   "absolute and remaining deadlines must be non-zero");
-  }
+                 {RequestPriority::Foreground, RequestPriority::Normal, RequestPriority::Background}))
+    return invalid(IssueCode::InvalidEnumValue, "request priority is not defined by native protocol");
+  if (!validEnum(static_cast<uint8_t>(request.constraint), {ConstraintMode::None, ConstraintMode::TokenMask}))
+    return invalid(IssueCode::InvalidEnumValue, "constraint mode is not defined by native protocol");
+  if (request.flags & ~(kRequestFlagBits | kReturnProgressFlag))
+    return invalid(IssueCode::InvalidEnumValue, "request flags are not defined by native protocol");
+  if (!request.absoluteDeadlineUnixMicros || !request.remainingDeadlineMicros)
+    return invalid(IssueCode::InvalidDeadline, "absolute and remaining deadlines must be non-zero");
   const bool scoring = !request.scoreTokens.empty();
   if (scoring) {
-    if (request.logicalMaxOutputTokens != 0) {
-      return invalid(IssueCode::InvalidCount,
-                     "score requests must not produce output tokens");
-    }
-  } else if (!request.logicalMaxOutputTokens ||
-             request.logicalMaxOutputTokens > limits.maxLogicalOutputTokens) {
-    return invalid(IssueCode::LimitExceeded,
-                   "logical max output token count exceeds its limit");
+    if (request.logicalMaxOutputTokens != 0)
+      return invalid(IssueCode::InvalidCount, "score requests must not produce output tokens");
+  } else if (!request.logicalMaxOutputTokens || request.logicalMaxOutputTokens > limits.maxLogicalOutputTokens) {
+    return invalid(IssueCode::LimitExceeded, "logical max output token count exceeds its limit");
   }
-  if (request.promptTokens.empty() ||
-      request.promptTokens.size() > limits.maxPromptTokens) {
-    return invalid(IssueCode::LimitExceeded,
-                   "prompt token count exceeds its limit");
-  }
-  if (request.imageSpans.size() > limits.maxImageSpans) {
-    return invalid(IssueCode::LimitExceeded,
-                   "image span count exceeds its limit");
-  }
+  if (request.promptTokens.empty() || request.promptTokens.size() > limits.maxPromptTokens)
+    return invalid(IssueCode::LimitExceeded, "prompt token count exceeds its limit");
+  if (request.imageSpans.size() > limits.maxImageSpans)
+    return invalid(IssueCode::LimitExceeded, "image span count exceeds its limit");
   if (auto error = imageSpansValidationError(request.imageSpans, request.promptTokens.size(),
-                                             request.imagePixels.size(), limits.imagePatchPixels)) {
+                                             request.imagePixels.size(), limits.imagePatchPixels))
     return invalid(IssueCode::InvalidCount, std::string(*error));
-  }
-  if (request.generationPromptTokens >= request.promptTokens.size()) {
-    return invalid(IssueCode::InvalidCount,
-                   "generation prompt must leave a prompt token");
-  }
-  if (request.headTokens >= request.promptTokens.size()) {
+  if (request.generationPromptTokens >= request.promptTokens.size())
+    return invalid(IssueCode::InvalidCount, "generation prompt must leave a prompt token");
+  if (request.headTokens >= request.promptTokens.size())
     return invalid(IssueCode::InvalidCount, "head must leave a prompt token");
-  }
   if (scoring) {
-    if (!request.imageSpans.empty()) {
-      return invalid(IssueCode::InvalidCount,
-                     "score requests are text-only");
-    }
+    if (!request.imageSpans.empty()) return invalid(IssueCode::InvalidCount, "score requests are text-only");
     if (request.scoreTokens.size() < ExecutionLimits::minimumScoreOptions ||
-        request.scoreTokens.size() > ExecutionLimits::maximumScoreOptions) {
-      return invalid(IssueCode::InvalidCount,
-                     "score option count must be in [2, 255]");
-    }
-    std::vector<uint32_t> distinct(request.scoreTokens.begin(),
-                                   request.scoreTokens.end());
+        request.scoreTokens.size() > ExecutionLimits::maximumScoreOptions)
+      return invalid(IssueCode::InvalidCount, "score option count must be in [2, 255]");
+    std::vector<uint32_t> distinct(request.scoreTokens.begin(), request.scoreTokens.end());
     std::sort(distinct.begin(), distinct.end());
-    if (std::adjacent_find(distinct.begin(), distinct.end()) !=
-        distinct.end()) {
-      return invalid(IssueCode::InvalidCount,
-                     "score option token ids must be distinct");
-    }
+    if (std::adjacent_find(distinct.begin(), distinct.end()) != distinct.end())
+      return invalid(IssueCode::InvalidCount, "score option token ids must be distinct");
   }
-  if (auto error = request.sampling.validationError()) {
+  if (auto error = request.sampling.validationError())
     return invalid(IssueCode::InvalidSampling, std::string(*error));
-  }
   if (scoring) {
-    if (request.constraint != ConstraintMode::None) {
-      return invalid(IssueCode::InvalidConstraint,
-                     "score requests cannot carry a constraint");
-    }
-    if (!request.sampling.isNeutral()) {
-      return invalid(IssueCode::InvalidSampling,
-                     "score requests require greedy default sampling");
-    }
-    if (request.thinkingBudget) {
-      return invalid(IssueCode::InvalidCount,
-                     "score requests take no thinking budget");
-    }
+    if (request.constraint != ConstraintMode::None)
+      return invalid(IssueCode::InvalidConstraint, "score requests cannot carry a constraint");
+    if (!request.sampling.isNeutral())
+      return invalid(IssueCode::InvalidSampling, "score requests require greedy default sampling");
+    if (request.thinkingBudget)
+      return invalid(IssueCode::InvalidCount, "score requests take no thinking budget");
   }
   if (request.thinkingBudget) {
     const std::vector<uint32_t> &end = request.thinkingBudget->end;
-    if (end.empty() || end.size() > kMaximumThinkingEndTokens) {
+    if (end.empty() || end.size() > kMaximumThinkingEndTokens)
       return invalid(IssueCode::InvalidCount,
-                     "thinking end token count must be in [1, " +
-                         std::to_string(kMaximumThinkingEndTokens) + "]");
-    }
+                     "thinking end token count must be in [1, " + std::to_string(kMaximumThinkingEndTokens) + "]");
+    if (request.thinkingBudget->start.size() > kMaximumThinkingStartTokens)
+      return invalid(IssueCode::InvalidCount, "thinking start token count exceeds its limit");
     // Thinking ends where its end does, and nowhere inside it.
     if (const char *reason = request.thinkingBudget->unusable())
       return invalid(IssueCode::InvalidCount, reason);
   }
   // A grammar decides where constrained output ends.
-  if ((request.flags & RequestIgnoreEndOfSequence) &&
-      (scoring || request.constraint != ConstraintMode::None)) {
-    return invalid(IssueCode::InvalidConstraint,
-                   "only unconstrained generation can ignore end-of-sequence");
-  }
+  if ((request.flags & RequestIgnoreEndOfSequence) && (scoring || request.constraint != ConstraintMode::None))
+    return invalid(IssueCode::InvalidConstraint, "only unconstrained generation can ignore end-of-sequence");
   // Strict thinking ends where the thinking budget's end does.
   if ((request.flags & RequestStrictThinking) &&
       (scoring || request.constraint != ConstraintMode::None || !request.thinkingBudget)) {
     return invalid(IssueCode::InvalidConstraint,
                    "only unconstrained generation with a thinking budget can think strictly");
   }
+  if (!request.returnLogprobs && request.topLogprobs != 0)
+    return invalid(IssueCode::InvalidCount, "top_logprobs requires return_logprobs");
+  if (request.topLogprobs > kMaximumTopLogprobs)
+    return invalid(IssueCode::LimitExceeded, "top_logprobs exceeds its limit");
+  if (scoring && request.returnLogprobs)
+    return invalid(IssueCode::InvalidCount, "score requests cannot return logprobs");
+  if (request.echoPromptLogprobs && !request.returnLogprobs)
+    return invalid(IssueCode::InvalidCount, "echo_prompt_logprobs requires return_logprobs");
   return std::nullopt;
 }
 
@@ -473,23 +376,68 @@ validatePromptProgress(const PromptProgressEvent &event,
   return std::nullopt;
 }
 
-std::optional<ProtocolIssue> validateTokens(const TokensEvent &event,
-                                            const ProtocolLimits &limits) {
-  if (!event.requestId) {
-    return invalidEvent(IssueCode::InvalidRequestId, 0,
-                        "tokens event request id must be non-zero");
-  }
-  if (event.tokens.empty() || event.tokens.size() > limits.maxTokenBatch) {
-    return invalidEvent(IssueCode::LimitExceeded, event.requestId,
-                        "tokens event batch size exceeds its limit");
-  }
-  uint64_t end = 0;
-  if (!checkedAdd(event.sequenceOffset, event.tokens.size(), end) ||
-      end > std::numeric_limits<uint32_t>::max()) {
-    return invalidEvent(IssueCode::IntegerOverflow, event.requestId,
-                        "tokens event sequence range overflows uint32");
+std::optional<ProtocolIssue> validateLogprobs(std::span<const TokenLogprob> logprobs, uint64_t requestId,
+                                              uint64_t payloadBytes, const ProtocolLimits &limits,
+                                              std::string_view prefix) {
+  for (const TokenLogprob &entry : logprobs) {
+    if (!std::isfinite(entry.logprob))
+      return invalidEvent(IssueCode::InvalidCount, requestId, std::string(prefix) + " logprob must be finite");
+    if (entry.top.size() > kMaximumTopLogprobs)
+      return invalidEvent(IssueCode::LimitExceeded, requestId,
+                          std::string(prefix) + " top_logprobs exceeds its limit");
+    for (const TopLogprob &alt : entry.top)
+      if (!std::isfinite(alt.logprob))
+        return invalidEvent(IssueCode::InvalidCount, requestId, std::string(prefix) + " top logprob must be finite");
+    if (!checkedAdd(payloadBytes, 5 + entry.top.size() * 8, payloadBytes) || payloadBytes > limits.maxFramePayloadBytes)
+      return invalidEvent(IssueCode::LimitExceeded, requestId,
+                          std::string(prefix) + " payload exceeds its safe limit");
   }
   return std::nullopt;
+}
+
+uint64_t logprobsPayloadBytes(std::span<const TokenLogprob> logprobs) {
+  uint64_t bytes = 0;
+  for (const TokenLogprob &entry : logprobs) bytes += 5 + entry.top.size() * 8;
+  return bytes;
+}
+
+void writeLogprobs(Writer &writer, std::span<const TokenLogprob> logprobs) {
+  for (const TokenLogprob &entry : logprobs) {
+    writer.f32(entry.logprob);
+    writer.u8(static_cast<uint8_t>(entry.top.size()));
+    for (const TopLogprob &alt : entry.top) {
+      writer.u32(alt.token);
+      writer.f32(alt.logprob);
+    }
+  }
+}
+
+std::optional<ProtocolIssue> validateTokens(const TokensEvent &event, const ProtocolLimits &limits) {
+  if (!event.requestId)
+    return invalidEvent(IssueCode::InvalidRequestId, 0, "tokens event request id must be non-zero");
+  if (event.tokens.empty() || event.tokens.size() > limits.maxTokenBatch)
+    return invalidEvent(IssueCode::LimitExceeded, event.requestId, "tokens event batch size exceeds its limit");
+  uint64_t end = 0;
+  if (!checkedAdd(event.sequenceOffset, event.tokens.size(), end) || end > std::numeric_limits<uint32_t>::max())
+    return invalidEvent(IssueCode::IntegerOverflow, event.requestId, "tokens event sequence range overflows uint32");
+  if (!event.logprobs.empty()) {
+    if (event.logprobs.size() != event.tokens.size())
+      return invalidEvent(IssueCode::InvalidCount, event.requestId, "tokens event logprob count must match tokens");
+    return validateLogprobs(event.logprobs, event.requestId, kTokensFixedBytes + event.tokens.size() * sizeof(uint32_t),
+                            limits, "tokens event");
+  }
+  return std::nullopt;
+}
+
+std::optional<ProtocolIssue> validatePromptLogprobs(const PromptLogprobsEvent &event, const ProtocolLimits &limits) {
+  if (!event.requestId)
+    return invalidEvent(IssueCode::InvalidRequestId, 0, "prompt logprobs event request id must be non-zero");
+  if (event.startPosition == 0 || event.logprobs.empty() || event.logprobs.size() > limits.maxPromptTokens)
+    return invalidEvent(IssueCode::InvalidCount, event.requestId, "prompt logprobs event range is invalid");
+  uint64_t end = 0;
+  if (!checkedAdd(event.startPosition, event.logprobs.size(), end) || end > limits.maxPromptTokens)
+    return invalidEvent(IssueCode::LimitExceeded, event.requestId, "prompt logprobs event exceeds prompt limit");
+  return validateLogprobs(event.logprobs, event.requestId, kPromptLogprobsFixedBytes, limits, "prompt logprobs event");
 }
 
 std::optional<ProtocolIssue> validateMaskRequest(const MaskRequestEvent &event,
@@ -550,92 +498,61 @@ std::optional<ProtocolIssue> validateDone(const DoneEvent &event) {
   }
   if (!event.optionLogits.empty()) {
     if (event.optionLogits.size() < ExecutionLimits::minimumScoreOptions ||
-        event.optionLogits.size() > ExecutionLimits::maximumScoreOptions) {
+        event.optionLogits.size() > ExecutionLimits::maximumScoreOptions)
+      return invalidEvent(IssueCode::InvalidCount, event.requestId, "done option logit count must be in [2, 255]");
+    if (event.reason != EngineFinishReason::Stop || event.completionTokens != 0 || event.decodeMicros != 0 ||
+        speculation.draftedTokens != 0)
       return invalidEvent(IssueCode::InvalidCount, event.requestId,
-                          "done option logit count must be in [2, 255]");
-    }
-    if (event.reason != EngineFinishReason::Stop ||
-        event.completionTokens != 0 || event.decodeMicros != 0 ||
-        speculation.draftedTokens != 0) {
-      return invalidEvent(IssueCode::InvalidCount, event.requestId,
-                          "scored done events must stop and carry no "
-                          "completion or decode activity");
-    }
-    for (float logit : event.optionLogits) {
-      if (!std::isfinite(logit)) {
-        return invalidEvent(IssueCode::InvalidCount, event.requestId,
-                            "done option logits must be finite");
-      }
-    }
+                          "scored done events must stop and carry no completion or decode activity");
+    for (float logit : event.optionLogits)
+      if (!std::isfinite(logit))
+        return invalidEvent(IssueCode::InvalidCount, event.requestId, "done option logits must be finite");
   }
   return std::nullopt;
 }
 
-std::optional<ProtocolIssue> validateError(const ErrorEvent &event,
-                                           const ProtocolLimits &limits) {
+std::optional<ProtocolIssue> validateError(const ErrorEvent &event, const ProtocolLimits &limits) {
   if (!validEnum(static_cast<uint8_t>(event.failureClass),
-                 {FailureClass::RequestError, FailureClass::EngineUnhealthy,
-                  FailureClass::ProtocolFatal})) {
+                 {FailureClass::RequestError, FailureClass::EngineUnhealthy, FailureClass::ProtocolFatal}))
     return invalidEvent(IssueCode::InvalidErrorClassification, event.requestId,
                         "error event classification is invalid");
-  }
   if ((event.failureClass == FailureClass::RequestError && !event.requestId) ||
-      (event.failureClass != FailureClass::RequestError && event.requestId)) {
+      (event.failureClass != FailureClass::RequestError && event.requestId))
     return invalidEvent(IssueCode::InvalidErrorClassification, event.requestId,
                         "only request errors may carry a non-zero request id");
-  }
   if (event.code.empty() || event.code.size() > limits.maxErrorStringBytes ||
-      event.message.size() > limits.maxErrorStringBytes) {
-    return invalidEvent(IssueCode::LimitExceeded, event.requestId,
-                        "error code or message exceeds its safe limit");
-  }
-  if (event.retryAfterSeconds && !event.retryable) {
+      event.message.size() > limits.maxErrorStringBytes)
+    return invalidEvent(IssueCode::LimitExceeded, event.requestId, "error code or message exceeds its safe limit");
+  if (event.retryAfterSeconds && !event.retryable)
     return invalidEvent(IssueCode::InvalidErrorClassification, event.requestId,
                         "only a retryable error says when to retry");
-  }
   using Limit = engine::CapacityLimit;
   if (!validEnum(static_cast<uint8_t>(event.capacity.limit),
-                 {Limit::None, Limit::Memory, Limit::ImageMemory,
-                  Limit::ClosedDisk, Limit::DiskQuota})) {
-    return invalidEvent(IssueCode::InvalidEnumValue, event.requestId,
-                        "error event capacity limit is invalid");
-  }
-  if ((event.capacity.limit != Limit::None &&
-       event.failureClass != FailureClass::RequestError) ||
-      (event.capacity.fitsTokens && event.capacity.limit == Limit::None)) {
+                 {Limit::None, Limit::Memory, Limit::ImageMemory, Limit::ClosedDisk, Limit::DiskQuota}))
+    return invalidEvent(IssueCode::InvalidEnumValue, event.requestId, "error event capacity limit is invalid");
+  if ((event.capacity.limit != Limit::None && event.failureClass != FailureClass::RequestError) ||
+      (event.capacity.fitsTokens && event.capacity.limit == Limit::None))
     return invalidEvent(IssueCode::InvalidErrorClassification, event.requestId,
                         "only a request's capacity failure says what fits");
-  }
   return std::nullopt;
 }
 
-std::optional<ProtocolIssue>
-validateStartFailed(const StartFailedEvent &event,
-                    const ProtocolLimits &limits) {
+std::optional<ProtocolIssue> validateStartFailed(const StartFailedEvent &event, const ProtocolLimits &limits) {
   using Kind = StartFailureKind;
   using Bound = ShortfallBound;
   if (!validEnum(static_cast<uint8_t>(event.kind),
-                 {Kind::Internal, Kind::HostMemory, Kind::DriverAllocation,
-                  Kind::MemoryBudget, Kind::ContextBudget, Kind::Configuration,
-                  Kind::Model, Kind::Device, Kind::CommandMemory}) ||
-      !validEnum(static_cast<uint8_t>(event.shortfall.bound),
-                 {Bound::DeviceMemory, Bound::MaxMemory, Bound::Disk})) {
-    return invalidEvent(IssueCode::InvalidEnumValue, 0,
-                        "start failure kind or bound is invalid");
-  }
-  if (event.message.size() > limits.maxErrorStringBytes) {
-    return invalidEvent(IssueCode::LimitExceeded, 0,
-                        "start failure message exceeds its safe limit");
-  }
+                 {Kind::Internal, Kind::HostMemory, Kind::DriverAllocation, Kind::MemoryBudget, Kind::ContextBudget,
+                  Kind::Configuration, Kind::Model, Kind::Device, Kind::CommandMemory}) ||
+      !validEnum(static_cast<uint8_t>(event.shortfall.bound), {Bound::DeviceMemory, Bound::MaxMemory, Bound::Disk}))
+    return invalidEvent(IssueCode::InvalidEnumValue, 0, "start failure kind or bound is invalid");
+  if (event.message.size() > limits.maxErrorStringBytes)
+    return invalidEvent(IssueCode::LimitExceeded, 0, "start failure message exceeds its safe limit");
   return std::nullopt;
 }
 
-std::optional<ProtocolIssue> validateStatusJson(const StatusJsonEvent &event,
-                                                const ProtocolLimits &limits) {
-  if (event.json.empty() || event.json.size() > limits.maxStatusJsonBytes) {
-    return invalidEvent(IssueCode::LimitExceeded, 0,
-                        "status JSON byte count exceeds its safe limit");
-  }
+std::optional<ProtocolIssue> validateStatusJson(const StatusJsonEvent &event, const ProtocolLimits &limits) {
+  if (event.json.empty() || event.json.size() > limits.maxStatusJsonBytes)
+    return invalidEvent(IssueCode::LimitExceeded, 0, "status JSON byte count exceeds its safe limit");
   return std::nullopt;
 }
 
@@ -694,18 +611,28 @@ EncodedEvent encodePromptProgress(const PromptProgressEvent &event,
   return success(writer.take());
 }
 
-EncodedEvent encodeTokens(const TokensEvent &event,
-                          const ProtocolLimits &limits) {
-  if (auto issue = validateTokens(event, limits))
-    return failure<std::vector<uint8_t>>(std::move(*issue));
-  Writer writer =
-      frameWriter(FrameType::Tokens,
-                  kTokensFixedBytes + event.tokens.size() * sizeof(uint32_t));
+EncodedEvent encodeTokens(const TokensEvent &event, const ProtocolLimits &limits) {
+  if (auto issue = validateTokens(event, limits)) return failure<std::vector<uint8_t>>(std::move(*issue));
+  const bool hasLogprobs = !event.logprobs.empty();
+  const uint64_t payloadBytes =
+      kTokensFixedBytes + event.tokens.size() * sizeof(uint32_t) + logprobsPayloadBytes(event.logprobs);
+  Writer writer = frameWriter(FrameType::Tokens, payloadBytes);
   writer.u64(event.requestId);
   writer.u32(event.sequenceOffset);
   writer.u32(static_cast<uint32_t>(event.tokens.size()));
-  for (uint32_t token : event.tokens)
-    writer.u32(token);
+  writer.u8(hasLogprobs ? 1 : 0);
+  for (uint32_t token : event.tokens) writer.u32(token);
+  if (hasLogprobs) writeLogprobs(writer, event.logprobs);
+  return success(writer.take());
+}
+
+EncodedEvent encodePromptLogprobs(const PromptLogprobsEvent &event, const ProtocolLimits &limits) {
+  if (auto issue = validatePromptLogprobs(event, limits)) return failure<std::vector<uint8_t>>(std::move(*issue));
+  Writer writer = frameWriter(FrameType::PromptLogprobs, kPromptLogprobsFixedBytes + logprobsPayloadBytes(event.logprobs));
+  writer.u64(event.requestId);
+  writer.u32(event.startPosition);
+  writer.u32(static_cast<uint32_t>(event.logprobs.size()));
+  writeLogprobs(writer, event.logprobs);
   return success(writer.take());
 }
 
@@ -799,97 +726,71 @@ EncodedEvent encodeStatusJson(const StatusJsonEvent &event,
   return success(writer.take());
 }
 
-ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
-                                            const ProtocolLimits &limits) {
+ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload, const ProtocolLimits &limits) {
   Reader reader(payload);
   RequestFrame request;
-  uint8_t priority = 0;
-  uint8_t constraint = 0;
-  uint32_t promptCount = 0;
-  uint32_t imageSpanCount = 0;
-  uint32_t scoreCount = 0;
-  uint32_t thinkingEndCount = 0;
+  uint8_t priority = 0, constraint = 0, returnLogprobsRaw = 0, echoPromptLogprobsRaw = 0;
+  uint32_t promptCount = 0, imageSpanCount = 0, scoreCount = 0, thinkingEndCount = 0, thinkingStartCount = 0;
   ThinkingBudget thinking;
-  if (!reader.u64(request.requestId) || !reader.u8(priority) ||
-      !reader.u8(constraint) ||
-      !reader.u64(request.absoluteDeadlineUnixMicros) ||
-      !reader.u64(request.remainingDeadlineMicros) ||
-      !reader.u32(request.logicalMaxOutputTokens) || !reader.u32(promptCount) ||
-      !reader.u32(imageSpanCount) ||
-      !reader.f32(request.sampling.temperature) ||
-      !reader.f32(request.sampling.topP) ||
-      !reader.u32(request.sampling.topK) ||
-      !reader.f32(request.sampling.presencePenalty) ||
-      !reader.f32(request.sampling.frequencyPenalty) ||
-      !reader.f32(request.sampling.repetitionPenalty) ||
-      !reader.f32(request.sampling.minP) ||
-      !reader.u64(request.sampling.seed) || !reader.u32(scoreCount) ||
-      !reader.u32(request.generationPromptTokens) ||
-      !reader.u32(request.flags) || !reader.u64(request.cacheSalt.lo) ||
-      !reader.u64(request.cacheSalt.hi) || !reader.u32(thinking.tokens) ||
-      !reader.u32(thinkingEndCount) || !reader.u32(thinking.alsoEnds) ||
-      !reader.u32(request.headTokens)) {
+  if (!reader.u64(request.requestId) || !reader.u8(priority) || !reader.u8(constraint) ||
+      !reader.u64(request.absoluteDeadlineUnixMicros) || !reader.u64(request.remainingDeadlineMicros) ||
+      !reader.u32(request.logicalMaxOutputTokens) || !reader.u32(promptCount) || !reader.u32(imageSpanCount) ||
+      !reader.f32(request.sampling.temperature) || !reader.f32(request.sampling.topP) ||
+      !reader.u32(request.sampling.topK) || !reader.f32(request.sampling.presencePenalty) ||
+      !reader.f32(request.sampling.frequencyPenalty) || !reader.f32(request.sampling.repetitionPenalty) ||
+      !reader.f32(request.sampling.minP) || !reader.u64(request.sampling.seed) || !reader.u32(scoreCount) ||
+      !reader.u32(request.generationPromptTokens) || !reader.u32(request.flags) || !reader.u64(request.cacheSalt.lo) ||
+      !reader.u64(request.cacheSalt.hi) || !reader.u32(thinking.tokens) || !reader.u32(thinkingEndCount) ||
+      !reader.u32(thinking.alsoEnds) || !reader.u32(request.headTokens) || !reader.u8(returnLogprobsRaw) ||
+      !reader.u8(request.topLogprobs) || !reader.u8(echoPromptLogprobsRaw) || !reader.u32(thinkingStartCount))
     return failure<ClientMessage>(
-        makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
-                  0, "request fixed payload is truncated"));
-  }
+        makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength, 0, "request fixed payload is truncated"));
+  if (returnLogprobsRaw > 1 || echoPromptLogprobsRaw > 1)
+    return failure<ClientMessage>(requestIssue(IssueCode::InvalidEnumValue, request.requestId,
+                                               "return_logprobs and echo_prompt_logprobs must be 0 or 1"));
+  request.returnLogprobs = returnLogprobsRaw != 0;
+  request.echoPromptLogprobs = echoPromptLogprobsRaw != 0;
   request.priority = static_cast<RequestPriority>(priority);
   request.constraint = static_cast<ConstraintMode>(constraint);
-  if (thinking.tokens == kNoThinkingBudget &&
-      (thinkingEndCount || thinking.alsoEnds))
+  if (thinking.tokens == kNoThinkingBudget && (thinkingEndCount || thinking.alsoEnds || thinkingStartCount))
     return failure<ClientMessage>(
-        requestIssue(IssueCode::InvalidCount, request.requestId,
-                     "thinking end tokens need a thinking budget"));
-  if (thinkingEndCount > kMaximumThinkingEndTokens) {
+        requestIssue(IssueCode::InvalidCount, request.requestId, "thinking end tokens need a thinking budget"));
+  if (thinkingEndCount > kMaximumThinkingEndTokens)
     return failure<ClientMessage>(
-        requestIssue(IssueCode::InvalidCount, request.requestId,
-                     "thinking end token count exceeds its limit"));
-  }
-  if (scoreCount > ExecutionLimits::maximumScoreOptions) {
+        requestIssue(IssueCode::InvalidCount, request.requestId, "thinking end token count exceeds its limit"));
+  if (thinkingStartCount > kMaximumThinkingStartTokens)
     return failure<ClientMessage>(
-        requestIssue(IssueCode::InvalidCount, request.requestId,
-                     "score option count exceeds its limit"));
-  }
-  if (promptCount > limits.maxPromptTokens) {
+        requestIssue(IssueCode::InvalidCount, request.requestId, "thinking start token count exceeds its limit"));
+  if (scoreCount > ExecutionLimits::maximumScoreOptions)
     return failure<ClientMessage>(
-        requestIssue(IssueCode::LimitExceeded, request.requestId,
-                     "prompt token count exceeds its limit"));
-  }
-  if (imageSpanCount > limits.maxImageSpans) {
+        requestIssue(IssueCode::InvalidCount, request.requestId, "score option count exceeds its limit"));
+  if (promptCount > limits.maxPromptTokens)
     return failure<ClientMessage>(
-        requestIssue(IssueCode::LimitExceeded, request.requestId,
-                     "image span count exceeds its limit"));
-  }
-  if (!reader.words(promptCount, request.promptTokens)) {
+        requestIssue(IssueCode::LimitExceeded, request.requestId, "prompt token count exceeds its limit"));
+  if (imageSpanCount > limits.maxImageSpans)
     return failure<ClientMessage>(
-        requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
-                     "prompt count does not match the binary token payload"));
-  }
+        requestIssue(IssueCode::LimitExceeded, request.requestId, "image span count exceeds its limit"));
+  if (!reader.words(promptCount, request.promptTokens))
+    return failure<ClientMessage>(requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
+                                               "prompt count does not match the binary token payload"));
   request.imageSpans.resize(imageSpanCount);
   uint64_t pixelBytes = 0;
   for (ImageSpan &span : request.imageSpans) {
-    if (!reader.u32(span.offset) || !reader.u32(span.tokens) ||
-        !reader.u32(span.gridHeight) || !reader.u32(span.gridWidth) ||
-        !reader.u32(span.contentHeight) || !reader.u32(span.contentWidth) ||
+    if (!reader.u32(span.offset) || !reader.u32(span.tokens) || !reader.u32(span.gridHeight) ||
+        !reader.u32(span.gridWidth) || !reader.u32(span.contentHeight) || !reader.u32(span.contentWidth) ||
         !reader.u64(span.digestLo) || !reader.u64(span.digestHi) ||
-        !checkedAdd(pixelBytes, span.pixelBytes(limits.imagePatchPixels), pixelBytes)) {
+        !checkedAdd(pixelBytes, span.pixelBytes(limits.imagePatchPixels), pixelBytes))
       return failure<ClientMessage>(
-          requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
-                       "image span payload is malformed"));
-    }
+          requestIssue(IssueCode::InvalidPayloadLength, request.requestId, "image span payload is malformed"));
   }
   const size_t pixelsOffset = payload.size() - reader.remaining();
-  const uint64_t wordBytes =
-      (uint64_t{scoreCount} + thinkingEndCount) * sizeof(uint32_t);
-  if (reader.remaining() != pixelBytes + wordBytes ||
-      !reader.skip(pixelBytes) ||
-      !reader.words(scoreCount, request.scoreTokens) ||
-      !reader.words(thinkingEndCount, thinking.end)) {
-    return failure<ClientMessage>(
-        requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
-                     "image pixel, score or thinking end payload does not "
-                     "match its counts"));
-  }
+  const uint64_t wordBytes = (uint64_t{scoreCount} + thinkingEndCount + thinkingStartCount) * sizeof(uint32_t);
+  if (reader.remaining() != pixelBytes + wordBytes || !reader.skip(pixelBytes) ||
+      !reader.words(scoreCount, request.scoreTokens) || !reader.words(thinkingEndCount, thinking.end) ||
+      !reader.words(thinkingStartCount, thinking.start))
+    return failure<ClientMessage>(requestIssue(
+        IssueCode::InvalidPayloadLength, request.requestId,
+        "image pixel, score or thinking end payload does not match its counts"));
   if (thinking.tokens != kNoThinkingBudget)
     request.thinkingBudget = std::move(thinking);
   // The pixels are most of a large frame, so they stay in its buffer: the
@@ -1010,6 +911,8 @@ std::string_view frameTypeName(FrameType type) {
     return "start_failed";
   case FrameType::Warming:
     return "warming";
+  case FrameType::PromptLogprobs:
+    return "prompt_logprobs";
   }
   return "unknown";
 }
@@ -1170,6 +1073,8 @@ serializeEvent(const EngineEvent &event, const ProtocolLimits &limits) {
             return encodeStartFailed(value, limits);
           } else if constexpr (std::is_same_v<T, WarmingEvent>) {
             return encodeWarming(value);
+          } else if constexpr (std::is_same_v<T, PromptLogprobsEvent>) {
+            return encodePromptLogprobs(value, limits);
           } else {
             return encodeStatusJson(value, limits);
           }

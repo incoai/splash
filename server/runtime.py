@@ -242,6 +242,8 @@ class RuntimeCall:
         self._logical_max = frame.logical_max_output_tokens
         self._score_tokens = len(frame.score_tokens)
         self._return_progress = bool(frame.flags & wire.RequestFlag.RETURN_PROGRESS)
+        self._return_logprobs = frame.return_logprobs
+        self._echo_prompt_logprobs = frame.echo_prompt_logprobs
         self.fingerprint = request.fingerprint
         self.mask_provider = request.mask_provider
         self._on_event = on_event
@@ -365,6 +367,17 @@ class RuntimeCall:
         self._emit(event)
         return None
 
+    def _record_prompt_logprobs(self, event: wire.PromptLogprobsEvent) -> str | None:
+        with self._lock:
+            if not self._echo_prompt_logprobs:
+                return "unsolicited prompt logprobs"
+            if self._event.is_set() or self._start is None:
+                return "prompt logprobs outside active request"
+            if event.start_position + len(event.logprobs) > self._prompt_tokens:
+                return "prompt logprobs range exceeds prompt length"
+        self._emit(event)
+        return None
+
     def _record_tokens(self, event: wire.TokensEvent) -> str | None:
         with self._lock:
             if self._event.is_set():
@@ -387,6 +400,8 @@ class RuntimeCall:
                     f"TokensEvent stream length {next_offset} exceeds logical "
                     f"maximum {self._logical_max}"
                 )
+            if bool(event.logprobs) != self._return_logprobs:
+                return "TokensEvent logprobs presence does not match request"
             self._next_token_offset = next_offset
         self._emit(event)
         return None
@@ -1421,6 +1436,11 @@ class MultiplexedRuntime:
         if isinstance(message, wire.PromptProgressEvent):
             call = self._require_call(generation, message.request_id)
             if issue := call._record_progress(message):
+                raise ProtocolFatal(issue)
+            return
+        if isinstance(message, wire.PromptLogprobsEvent):
+            call = self._require_call(generation, message.request_id)
+            if issue := call._record_prompt_logprobs(message):
                 raise ProtocolFatal(issue)
             return
         if isinstance(message, wire.TokensEvent):

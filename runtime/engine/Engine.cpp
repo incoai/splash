@@ -120,6 +120,8 @@ void Engine::submit(EngineRequest value) {
       throw std::invalid_argument(reason);
     if (std::any_of(value.thinkingBudget->end.begin(),
                     value.thinkingBudget->end.end(), outOfVocabulary) ||
+        std::any_of(value.thinkingBudget->start.begin(),
+                    value.thinkingBudget->start.end(), outOfVocabulary) ||
         outOfVocabulary(value.thinkingBudget->alsoEnds))
       throw std::invalid_argument("thinking end token is out of vocabulary");
   }
@@ -995,11 +997,16 @@ bool Engine::admit(Request &active, double now) {
   const bool resuming = scheduler_.suspended(active.request.id);
   ModelRequest modelRequest = active.request.modelView();
   modelRequest.prompt = active.exactTokens;
-  CacheLookup lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
-                                     active.admissionProbe ? &*active.admissionProbe : nullptr);
+  const bool needsEcho = active.request.echoPromptLogprobs && active.reportedPromptLogprobs < active.promptTokens;
+  const auto echoLookup = [&](CacheProbe *probe) {
+    if (needsEcho && !resuming) return CacheLookup{};
+    CacheLookup found = cache_.lookup(modelRequest.prompt, promptIdentity(active.request), probe);
+    return needsEcho && found.resumeBoundary() >= active.reportedPromptLogprobs ? CacheLookup{} : std::move(found);
+  };
+  CacheLookup lookup = echoLookup(active.admissionProbe ? &*active.admissionProbe : nullptr);
   // Only unstarted requests wait for a resident producer. Recheck planned
   // boundaries each step so producer loss leaves no stale dependency or lease.
-  if (!resuming && pendingSharedPrefill(active, lookup.resumeBoundary())) {
+  if (!resuming && !needsEcho && pendingSharedPrefill(active, lookup.resumeBoundary())) {
     deferWait(active);
     scheduler_.waitForPrefix(active.request.id);
     return false;
@@ -1084,8 +1091,7 @@ bool Engine::admit(Request &active, double now) {
   cache_.beginRequest(requestId, active.kvMode);
   active.lane = *state.admission.lane;
   active.admission = ++admissions_;
-  if (droppedLease)
-    lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request));
+  if (droppedLease) lookup = echoLookup(nullptr);
   // The commitment covers the chain it restores too, once the lookup is
   // final, beside the copies on it the quota counts once the start holds
   // them. Writes a reclaim started may have taken the quota admitSpill
@@ -1974,23 +1980,43 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
         active.reportedPromptTokens = processed;
         events_.promptProgress(active.request.id, processed);
       }
+      if (!result.promptLogprobs.empty()) {
+        if (!active.request.echoPromptLogprobs)
+          throw std::logic_error("model returned unexpected prompt logprobs");
+        const uint32_t end = result.promptLogprobsStart + static_cast<uint32_t>(result.promptLogprobs.size());
+        if (end > active.reportedPromptLogprobs) {
+          const uint32_t skip = active.reportedPromptLogprobs > result.promptLogprobsStart
+                                    ? active.reportedPromptLogprobs - result.promptLogprobsStart
+                                    : 0;
+          active.reportedPromptLogprobs = end;
+          events_.promptLogprobs(active.request.id, result.promptLogprobsStart + skip,
+                                 std::span(result.promptLogprobs).subspan(skip));
+        }
+      }
     }
     if (!result.outputTokens.empty()) {
+      const bool wantsLogprobs = active.request.returnLogprobs;
+      if (wantsLogprobs ? result.outputLogprobs.size() != result.outputTokens.size()
+                        : !result.outputLogprobs.empty())
+        throw std::logic_error("model returned mismatched output logprobs");
       active.exactTokens.insert(active.exactTokens.end(),
                                 result.outputTokens.begin(),
                                 result.outputTokens.end());
       outputTokens += static_cast<uint32_t>(result.outputTokens.size());
       std::span<const uint32_t> unsent = result.outputTokens;
+      std::span<const TokenLogprob> unsentLogprobs = result.outputLogprobs;
       if (active.sentFirstToken) {
         if (unsent.front() != *active.sentFirstToken)
           throw std::logic_error(
               "model committed another first token than the one sent");
         unsent = unsent.subspan(1);
+        if (!unsentLogprobs.empty())
+          unsentLogprobs = unsentLogprobs.subspan(1);
         active.sentFirstToken.reset();
       }
       if (!unsent.empty()) {
         firstTokens(active);
-        events_.tokens(active.request.id, unsent);
+        events_.tokens(active.request.id, unsent, unsentLogprobs);
         decodeGap(active, sample, now);
       }
     }
@@ -1998,9 +2024,14 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       if (active.sentFirstToken || !result.outputTokens.empty())
         throw std::logic_error(
             "model reported a first token twice or beside output");
+      if (active.request.returnLogprobs != result.firstTokenLogprob.has_value())
+        throw std::logic_error("model returned mismatched first token logprob");
       active.sentFirstToken = result.firstToken;
       firstTokens(active);
-      events_.tokens(active.request.id, {&*result.firstToken, 1});
+      std::span<const TokenLogprob> firstLogprob =
+          result.firstTokenLogprob ? std::span(&*result.firstTokenLogprob, 1)
+                                   : std::span<const TokenLogprob>{};
+      events_.tokens(active.request.id, {&*result.firstToken, 1}, firstLogprob);
       decodeGap(active, sample, now);
     }
     if (plan.kind == WorkKind::Decode) {

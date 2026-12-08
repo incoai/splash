@@ -195,9 +195,10 @@ class TextCompletionTests(unittest.TestCase):
         harness, runtime = self.harness()
         cases = (
             ("suffix", "!", "suffix is not supported"),
-            ("echo", True, "echo is not supported"),
-            ("logprobs", 0, "logprobs is not supported"),
-            ("logprobs", 5, "logprobs is not supported"),
+            ("echo", "yes", "echo must be a boolean"),
+            ("logprobs", -1, "logprobs must be an integer between 0 and 5"),
+            ("logprobs", 6, "logprobs must be an integer between 0 and 5"),
+            ("logprobs", True, "logprobs must be an integer between 0 and 5"),
             ("best_of", 2, "best_of must be 1"),
             ("n", 2, "n must be 1"),
             ("n", True, "n must be 1"),

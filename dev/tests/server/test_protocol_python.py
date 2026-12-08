@@ -40,6 +40,10 @@ REQUEST_FIELDS = (
     "thinking_end_count",
     "thinking_also_ends",
     "head_tokens",
+    "return_logprobs",
+    "top_logprobs",
+    "echo_prompt_logprobs",
+    "thinking_start_count",
 )
 assert len(REQUEST_FIELDS) == len(p._REQUEST.format) - 1
 OFFSET = dict(
@@ -133,6 +137,23 @@ def example_progress_request():
     return replace(example_request(), flags=p.RequestFlag.RETURN_PROGRESS)
 
 
+def example_logprobs_request():
+    return replace(example_request(), return_logprobs=True, top_logprobs=3)
+
+
+def example_echo_logprobs_request():
+    return replace(example_logprobs_request(), echo_prompt_logprobs=True)
+
+
+def example_self_opened_thinking_request():
+    return replace(
+        example_request(),
+        thinking_budget=p.ThinkingBudget(
+            1024, (198, 200010, 200001, 200007), 200010, (200001, 200008)
+        ),
+    )
+
+
 def client_messages():
     return {
         "request": example_request(),
@@ -140,6 +161,9 @@ def client_messages():
         "request_score": example_score_request(),
         "request_ignore_eos": example_ignore_eos_request(),
         "request_progress": example_progress_request(),
+        "request_logprobs": example_logprobs_request(),
+        "request_echo_logprobs": example_echo_logprobs_request(),
+        "request_self_opened_thinking": example_self_opened_thinking_request(),
         "cancel": p.CancelFrame(91),
         # Mask row 1 forces two tokens after its path, row 2 one.
         "mask_response": p.MaskResponseFrame(
@@ -197,6 +221,25 @@ def engine_events():
         ),
         "prompt_progress": p.PromptProgressEvent(91, 2048, 123456),
         "tokens": p.TokensEvent(91, 17, (10, 11, 12)),
+        "tokens_logprobs": p.TokensEvent(
+            91,
+            17,
+            (10, 11),
+            (
+                p.TokenLogprob(
+                    -0.25, (p.TopLogprob(10, -0.25), p.TopLogprob(42, -1.5))
+                ),
+                p.TokenLogprob(-0.5, (p.TopLogprob(11, -0.5),)),
+            ),
+        ),
+        "prompt_logprobs": p.PromptLogprobsEvent(
+            91,
+            1,
+            (
+                p.TokenLogprob(-0.75, (p.TopLogprob(1, -0.75), p.TopLogprob(7, -1.25))),
+                p.TokenLogprob(-0.5, (p.TopLogprob(42, -0.5),)),
+            ),
+        ),
         "mask_request_initial": p.MaskRequestEvent(91, 6, 4, (), ()),
         # A verify block's tree: the anchor, and two rows that follow it.
         "mask_request_verify": p.MaskRequestEvent(
@@ -566,6 +609,10 @@ class ProtocolPythonTests(unittest.TestCase):
                 len(request.thinking_budget.end),
                 request.thinking_budget.also_ends,
                 request.head_tokens,
+                1 if request.return_logprobs else 0,
+                request.top_logprobs,
+                1 if request.echo_prompt_logprobs else 0,
+                len(request.thinking_budget.start),
             )
             + struct.pack(f"<{len(request.prompt_tokens)}I", *request.prompt_tokens)
             # The span's wire fields, in their order; its patch side is not one.

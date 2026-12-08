@@ -18,7 +18,7 @@
 // pins the bytes both sides agree on.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 17;
+inline constexpr uint16_t kProtocolVersion = 19;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -48,6 +48,7 @@ enum class FrameType : uint16_t {
   PromptProgress = 0x0108,
   StartFailed = 0x0109,
   Warming = 0x010A,
+  PromptLogprobs = 0x010B,
 };
 
 // Request errors reject one request while preserving the stream.  An
@@ -140,14 +141,20 @@ validateLimits(const ProtocolLimits &limits);
 //  106 u32 thinking end token count, u32 thinkingBudget.alsoEnds, zero
 //      without a budget
 //  114 u32 headTokens
+//  118 u8  returnLogprobs (0 or 1)
+//  119 u8  topLogprobs (0..20, 0 without returnLogprobs)
+//  120 u8  echoPromptLogprobs (0 or 1, 0 without returnLogprobs)
+//  121 u32 thinkingStartCount (0..8, 0 without a budget)
 // then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
-// low and high halves), the image pixels, the score tokens and the thinking
-// end tokens.
-inline constexpr uint64_t kRequestFixedBytes = 118;
+// low and high halves), the image pixels, the score tokens, the thinking end
+// tokens, and the thinking start tokens.
+inline constexpr uint64_t kRequestFixedBytes = 125;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
-// A thinking budget's end holds 1 to this many tokens.
+// A thinking budget's end holds 1 to this many tokens; its optional start
+// sequence (for self-opened thinking like Inkling 2) holds up to 8 tokens.
 inline constexpr uint32_t kMaximumThinkingEndTokens = 64;
+inline constexpr uint32_t kMaximumThinkingStartTokens = 8;
 
 // The request flags word holds the RequestFlag bits and this one, which asks
 // for PromptProgressEvents while the prompt prefills.
@@ -192,6 +199,11 @@ struct RequestFrame {
   // Only a request that generates inside a thinking block has one; a score
   // request never does.
   std::optional<ThinkingBudget> thinkingBudget;
+  // Output token logprobs (score requests leave both false/0).
+  bool returnLogprobs = false;
+  uint8_t topLogprobs = 0;
+  // Echo prompt token logprobs (requires returnLogprobs and non-scoring).
+  bool echoPromptLogprobs = false;
 
   bool operator==(const RequestFrame &) const = default;
 };
@@ -211,7 +223,9 @@ struct RequestFrame {
 //                  u32 prefixTokens, u8 stateSource, u8 lostState, u8 reuseEnd,
 //                  u32 reuseEndTokens
 //   PromptProgress u64 requestId, u32 processedTokens, u64 elapsedMicros
-//   Tokens         u64 requestId, u32 sequenceOffset, u32 count, u32 tokens
+//   Tokens         u64 requestId, u32 sequenceOffset, u32 count,
+//                  u8 hasLogprobs, u32 tokens, [for each token when
+//                  hasLogprobs: f32 logprob, u8 topCount, (u32 token, f32 lp)*]
 //   MaskRequest    u64 requestId, u64 maskRequestId, u32 wordsPerMask,
 //                  u32 count, u32 simulation tokens, u32 their parents
 //   Done           u64 requestId, u8 reason, u8 bounded, u32 promptTokens,
@@ -325,8 +339,19 @@ struct TokensEvent {
   uint64_t requestId = 0;
   uint32_t sequenceOffset = 0;
   std::vector<uint32_t> tokens;
+  // Parallel to tokens when returnLogprobs was requested; empty otherwise.
+  std::vector<TokenLogprob> logprobs{};
 
   bool operator==(const TokensEvent &) const = default;
+};
+
+struct PromptLogprobsEvent {
+  uint64_t requestId = 0;
+  // 1-based prompt token index of logprobs[0] (prompt token 0 has no prior context).
+  uint32_t startPosition = 0;
+  std::vector<TokenLogprob> logprobs{};
+
+  bool operator==(const PromptLogprobsEvent &) const = default;
 };
 
 struct MaskRequestEvent {
@@ -458,7 +483,7 @@ using ClientMessage = std::variant<RequestFrame, CancelFrame, MaskResponseFrame,
 using EngineEvent =
     std::variant<ReadyEvent, StartEvent, PromptProgressEvent, TokensEvent,
                  MaskRequestEvent, DoneEvent, ErrorEvent, StatusJsonEvent,
-                 StartFailedEvent, WarmingEvent>;
+                 StartFailedEvent, WarmingEvent, PromptLogprobsEvent>;
 
 struct Frame {
   FrameType type = FrameType::Request;

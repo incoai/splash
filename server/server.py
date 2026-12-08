@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -206,6 +206,10 @@ class Collected:
     # incomplete with the arguments it sent; None where the call was held,
     # and is not returned (a call that did not close is not one).
     cut_call: str | None = None
+    # Content token logprob records: (token_id, TokenLogprob, char_offset).
+    content_logprobs: list = field(default_factory=list)
+    # Prompt token logprobs for echo=True (map: 1-based pos -> TokenLogprob).
+    prompt_logprobs: dict = field(default_factory=dict)
 
     @property
     def cut(self):
@@ -226,6 +230,60 @@ class Collected:
             and not self.cut_in_call
             and self.result.reason != "length"
         )
+
+
+class _ContentLogprobAligner:
+    """Aligns emitted content slices back to raw decoded token logprob records."""
+
+    def __init__(self):
+        self._raw = ""
+        self._cursor = 0
+        self._records = []
+        self._index = 0
+
+    def add(self, text, records):
+        self._raw += text
+        self._records.extend(records)
+
+    def _advance_records(self, limit):
+        while self._index < len(self._records):
+            _tid, _lp, start, end = self._records[self._index]
+            if end < limit or (end == limit and start < limit):
+                self._index += 1
+            else:
+                break
+
+    def skip(self, text):
+        if not text:
+            return
+        pos = self._raw.find(text, self._cursor)
+        if pos >= 0:
+            self._cursor = pos + len(text)
+            self._advance_records(self._cursor)
+
+    def advance_before_pending(self, pending_chars):
+        target = max(self._cursor, len(self._raw) - pending_chars)
+        if target > self._cursor:
+            self._cursor = target
+            self._advance_records(self._cursor)
+
+    def take(self, text):
+        if not text:
+            return []
+        pos = self._raw.find(text, self._cursor)
+        if pos < 0:
+            return []
+        span_end = pos + len(text)
+        self._advance_records(pos)
+        matched = []
+        while self._index < len(self._records):
+            tid, lp, start, _end = self._records[self._index]
+            if start >= span_end:
+                break
+            matched.append((tid, lp, start))
+            self._index += 1
+        self._cursor = span_end
+        return matched
 
 
 class FrontendHandler(BaseHTTPRequestHandler):
@@ -828,6 +886,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
         on_tool_delta=None,
         on_idle=None,
         on_progress=None,
+        on_content_logprobs=None,
+        on_prompt_logprobs=None,
         streaming=False,
     ):
         """Gather a generation until it is done. The callbacks receive the
@@ -853,18 +913,37 @@ class FrontendHandler(BaseHTTPRequestHandler):
             else None
         )
         reasoning, content, result = [], [], None
+        aligner = (
+            _ContentLogprobAligner() if getattr(job, "return_logprobs", False) else None
+        )
+        content_logprobs = []
+        prompt_logprobs = {}
 
         # The text the splitter and the projector read keeps the marks of the
         # tags the model spelled (CallbackStreamer), and nothing they return
         # does (unmark).
         def publish(events):
-            if on_text is None:
-                return
             for kind, value in events:
                 if kind == "tool":
-                    on_tool_delta(unmark(value))
-                elif text := unmark(value):
-                    on_text(kind, text)
+                    if aligner is not None and projector is not None:
+                        aligner.advance_before_pending(len(projector.pending))
+                    if on_tool_delta is not None:
+                        on_tool_delta(unmark(value))
+                elif kind == "reasoning_content":
+                    text = unmark(value)
+                    if aligner is not None:
+                        aligner.skip(text)
+                    if text and on_text is not None:
+                        on_text(kind, text)
+                else:
+                    text = unmark(value)
+                    matched = aligner.take(text) if aligner is not None else []
+                    if matched:
+                        content_logprobs.extend(matched)
+                    if on_content_logprobs is not None:
+                        on_content_logprobs(text, matched)
+                    elif text and on_text is not None:
+                        on_text(kind, text)
 
         def append(field, text):
             if field == "content" and projector is not None:
@@ -880,8 +959,21 @@ class FrontendHandler(BaseHTTPRequestHandler):
             elif kind == "text":
                 for field, text in splitter.put(value):
                     append(field, text)
+            elif kind == "text_logprobs":
+                raw_text, records = value
+                if aligner is not None:
+                    aligner.add(raw_text, records)
+                if raw_text:
+                    for field, text in splitter.put(raw_text):
+                        append(field, text)
             elif kind == "progress" and on_progress is not None:
                 on_progress(value)
+            elif kind == "prompt_logprobs":
+                start_pos, lps = value
+                for offset, lp in enumerate(lps):
+                    prompt_logprobs[start_pos + offset] = lp
+                if on_prompt_logprobs is not None:
+                    on_prompt_logprobs(start_pos, lps)
             elif kind == "done":
                 result = value
         for field, text in splitter.finish():
@@ -907,6 +999,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
             splitter.reasoning,
             cut_in_call,
             None if projector is None else projector.cut_call,
+            content_logprobs,
+            prompt_logprobs,
         )
 
     @staticmethod

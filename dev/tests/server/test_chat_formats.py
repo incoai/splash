@@ -1689,22 +1689,98 @@ class InklingPromptTests(unittest.TestCase):
         frontend = self.frontend()
         question = "<|message_user|>" + TEXT + "hello" + END
         effort = "<|message_system|>" + TEXT + "Thinking effort level: "
-        for options, level in (
-            ({}, "0.9"),
-            ({"reasoning_effort": "none"}, "0"),
-            ({"chat_template_kwargs": {"enable_thinking": False}}, "0"),
-            ({"reasoning_effort": "low"}, "0.2"),
-            ({"reasoning_effort": "max"}, "0.99"),
+        for options, level, expected_budget in (
+            ({}, "0.9", None),
+            ({"reasoning_effort": "none"}, "0", 0),
+            ({"chat_template_kwargs": {"enable_thinking": False}}, "0", 0),
+            ({"reasoning_effort": "low"}, "0.2", None),
+            ({"reasoning_effort": "max"}, "0.99", None),
         ):
             with self.subTest(**options):
                 body = fixtures.chat_body(**options)
                 job = frontend.prepare(body, deadline=fixtures.FOREVER)
                 self.assertFalse(job.thinking)
-                self.assertIsNone(job.thinking_token_budget)
+                self.assertEqual(job.thinking_token_budget, expected_budget)
                 self.assertEqual(
                     frontend.apply_template(body, deadline=fixtures.FOREVER),
                     effort + level + END + question,
                 )
+
+    def test_thinking_budget_and_effort_none_force_answer_channel(self):
+        runtime = fixtures.FakeRuntime()
+        frontend = self.frontend(default_thinking_token_budget=1024)
+        tokenizer = frontend.tokenizer
+        chat_format = frontend.chat_format
+        end_text = "Enough." + END
+        thinking_end = backend_api.thinking_end_tokens(tokenizer, end_text, chat_format)
+        backend = backend_api.NativeBackend(
+            runtime, tokenizer, lambda _record: None, thinking_end=thinking_end
+        )
+        self.addCleanup(backend.close)
+        ids = tokenizer.convert_tokens_to_ids
+        model_id = ids("<|message_model|>")
+        think_id = ids("<|content_thinking|>")
+        text_id = ids("<|content_text|>")
+        end_id = ids("<|end_message|>")
+
+        # 1. effort="low" + default budget 1024 (no tools) -> closes thinking
+        #    with thinking_end and immediately forces the answer channel.
+        job_low = frontend.prepare(
+            fixtures.chat_body(reasoning_effort="low", max_tokens=2048),
+            deadline=fixtures.FOREVER,
+        )
+        self.assertEqual(job_low.thinking_token_budget, 1024)
+        budget_low = backend._thinking_budget(job_low)
+        self.assertEqual(
+            budget_low,
+            wire.ThinkingBudget(
+                1024,
+                thinking_end + (model_id, text_id),
+                end_id,
+                start=(model_id, think_id),
+            ),
+        )
+
+        # 2. effort="low" + budget 1024 WITH tools -> closes thinking without
+        #    forcing <|content_text|> so tool calls remain valid.
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "weather", "parameters": SCHEMAS["weather"]},
+            }
+        ]
+        job_tools = frontend.prepare(
+            fixtures.chat_body(reasoning_effort="low", max_tokens=2048, tools=tools),
+            deadline=fixtures.FOREVER,
+        )
+        budget_tools = backend._thinking_budget(job_tools)
+        self.assertEqual(
+            budget_tools,
+            wire.ThinkingBudget(
+                1024,
+                thinking_end,
+                end_id,
+                start=(model_id, think_id),
+            ),
+        )
+
+        # 3. effort="none" -> 0-token budget closing directly into answer
+        #    channel without injecting --thinking-end-text prose.
+        job_none = frontend.prepare(
+            fixtures.chat_body(reasoning_effort="none", max_tokens=2048),
+            deadline=fixtures.FOREVER,
+        )
+        self.assertEqual(job_none.thinking_token_budget, 0)
+        budget_none = backend._thinking_budget(job_none)
+        self.assertEqual(
+            budget_none,
+            wire.ThinkingBudget(
+                0,
+                (end_id, model_id, text_id),
+                end_id,
+                start=(model_id, think_id),
+            ),
+        )
 
     def test_models_report_the_efforts_its_template_renders(self):
         self.assertEqual(
