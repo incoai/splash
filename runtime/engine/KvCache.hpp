@@ -211,12 +211,6 @@ public:
   // The block's window unit's pages, none while it holds no unit, and all
   // its pages, base page first, what the tier reads and writes.
   [[nodiscard]] std::span<const uint32_t> window(uint64_t blockId) const { return block(blockId).window; }
-  // Whether the block has any child, without allocating the children list.
-  [[nodiscard]] bool hasChildren(uint64_t blockId) const { return block(blockId).children != 0; }
-  // What the block's disk copy takes of the quota (its cached copyBytes), for
-  // callers that need the number but not the slot handle itself: reading it
-  // here costs no shared_ptr copy.
-  [[nodiscard]] uint64_t copyBytes(uint64_t blockId) const { return block(blockId).copyBytes; }
   [[nodiscard]] std::vector<uint32_t> pages(uint64_t blockId) const;
   // The pages of a block that holds its unit: its base page and its window
   // unit.
