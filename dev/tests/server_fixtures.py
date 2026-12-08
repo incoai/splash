@@ -197,6 +197,22 @@ class FakeTokenizer:
                 "<tool_call>\n<function=weather>\n<parameter=city>\n"
                 "3\n</parameter>\n</function>\n</tool_call>\n"
             ),
+            29: (
+                "<tool_call>\n<function=web_search>\n<parameter=query>\n"
+                "weather in Paris\n</parameter>\n</function>\n</tool_call>\n"
+            ),
+            30: (
+                "<tool_call>\n<function=weather>\n<parameter=city>\n"
+                "Paris\n</parameter>\n</function>\n</tool_call>\n"
+                "<tool_call>\n<function=web_search>\n<parameter=query>\n"
+                "weather in Paris\n</parameter>\n</function>\n</tool_call>\n"
+            ),
+            31: (
+                "<tool_call>\n<function=web_search>\n<parameter=query>\n"
+                "first query\n</parameter>\n</function>\n</tool_call>\n"
+                "<tool_call>\n<function=web_search>\n<parameter=query>\n"
+                "second query\n</parameter>\n</function>\n</tool_call>\n"
+            ),
         }
         self.backend_tokenizer = byte_backend(self.fragments)
         self.templates = []
@@ -963,6 +979,8 @@ def main_args(**overrides):
             "thinking_token_budget": None,
             "thinking_end_text": None,
             "strict_thinking": False,
+            "web_search": False,
+            "web_search_engine": "auto",
             "chat_template_file": None,
             "max_context": None,
             "max_memory": None,

@@ -328,6 +328,15 @@ OPTIONS = {
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
     "--strict-thinking": ([(["--strict-thinking"], True)], []),
+    "--web-search": ([(["--web-search"], True)], []),
+    "--web-search-engine": (
+        [
+            (["--web-search-engine=auto"], "auto"),
+            (["--web-search-engine=bing"], "bing"),
+            (["--web-search-engine", "google"], "google"),
+        ],
+        [["--web-search-engine=yahoo"], ["--web-search-engine="]],
+    ),
 }
 
 
@@ -355,6 +364,8 @@ class ServeOptionsTests(unittest.TestCase):
             "SPLASH_DEFAULT_REASONING_EFFORT",
             "SPLASH_THINKING_TOKEN_BUDGET",
             "SPLASH_THINKING_END_TEXT",
+            "SPLASH_WEB_SEARCH",
+            "SPLASH_WEB_SEARCH_ENGINE",
         ):
             os.environ.pop(name, None)
 
@@ -429,6 +440,12 @@ class ServeOptionsTests(unittest.TestCase):
             ),
             ("SPLASH_THINKING_TOKEN_BUDGET", "4096", 4096, "--thinking-token-budget"),
             ("SPLASH_API_KEY", "environment-key", "environment-key", "--api-key"),
+            (
+                "SPLASH_WEB_SEARCH_ENGINE",
+                "bing",
+                "bing",
+                "--web-search-engine",
+            ),
         ):
             for parse, required in PARSERS:
                 with (
