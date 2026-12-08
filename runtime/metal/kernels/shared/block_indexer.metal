@@ -604,35 +604,10 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
           atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
       }
     } else {
-      uint zeros = 0;
-      const bool aligned = (reinterpret_cast<ulong>(s) & 15u) == 0;
-      if (aligned && prefix_mask == 0) {
-        const uint quads = complete / 4;
-        device const uint4 *s4 = reinterpret_cast<device const uint4 *>(s);
-        for (uint q = tid; q < quads; q += Threads) {
-          const uint4 vals = s4[q];
-#pragma unroll
-          for (uint c = 0; c < 4; ++c) {
-            const uint v = vals[c];
-            if (v == 0u) ++zeros;
-            else atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
-          }
-        }
-        const uint tail = quads * 4 + tid;
-        if (tail < complete) {
-          const uint v = as_type<uint>(s[tail]);
-          if (v == 0u) ++zeros;
-          else atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
-        }
-        zeros = simd_sum(zeros);
-        if (lane == 0 && zeros)
-          atomic_fetch_add_explicit(&x.histogram[0], zeros, memory_order_relaxed);
-      } else {
-        for (uint b = tid; b < complete; b += Threads) {
-          const uint v = as_type<uint>(s[b]);
-          if ((v & prefix_mask) == prefix)
-            atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
-        }
+      for (uint b = tid; b < complete; b += Threads) {
+        const uint v = as_type<uint>(s[b]);
+        if ((v & prefix_mask) == prefix)
+          atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
