@@ -636,8 +636,11 @@ void CompressedKvStore::encodeWorkerLoop() {
         encCv_.wait_until(lock, AwakeClock::now() + kCoalesceWait,
                           [&] { return encStopping_ || encFlushing_ || encQueue_.size() >= kHevcGroupPages; });
       }
-      if (encStopping_ && encQueue_.empty())
-        return;
+      if (encQueue_.empty()) {
+        if (encStopping_)
+          return;
+        continue;
+      }
 
       const size_t maxPop = codecKind_ == Codec::Hevc10 ? kHevcGroupPages : 1u;
       const size_t nPop = std::min(encQueue_.size(), maxPop);
