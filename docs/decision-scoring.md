@@ -99,6 +99,20 @@ readout.
      `cache_salt` that only score requests send keeps them apart.
    - A Chat request that shares a command with a score request runs
      split-free too.
+   - With int8 cached GDN states, where a prefill rounds through its codes
+     depends on the schedule as well as the prompt. The planned checkpoints
+     (`plannedCheckpoints`) start one prefill chunk past where a request
+     resumed, so which of them exist depends on what the cache held at
+     admission; a shared-prefill boundary exists only while a peer with the
+     same prefix is queued; and a disposable checkpoint is skipped when the
+     same command reaches a later boundary. A score can then move with how
+     the scheduler cuts and groups prompts: the same 64 letters sent as 16
+     single requests in flight and as batches of 16 gave identical scores
+     for 48-50 of them, up to 1.94 apart in a label logprob, with no label
+     flipped (Qwen3.6-35B-A3B, M3 Ultra; measured by Carlo Arpini). With
+     `--cached-states exact` a capture is a copy and all 64 were identical.
+     Scores that must be bit-identical under load need
+     `--cached-states exact`.
    - The staged expert pipelines are not warmed at start: the first score
      request after it compiles them (1-2 s).
    - Qwen3.8-Flash-Next takes these plans where they apply, but its float
@@ -302,5 +316,8 @@ rewording before its probabilities are trusted.
   from score prefills, or from prefill chunks of more than 32 rows. A prefix
   that a Chat request computed in small chunks carries its K-split rounding,
   which a score request resuming from it inherits.
+- With the default `--cached-states int8`, a score can also depend on how the
+  scheduler cuts and groups prompts (see Batch invariance); bit-identical
+  scores under load need `--cached-states exact`.
 - Score requests occupy a lane only during prefill. They follow the same
   priority and decode-share rules as Chat prefill.
