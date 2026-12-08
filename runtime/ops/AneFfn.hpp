@@ -118,6 +118,18 @@ public:
   // The units the split moves intermediate channels in, of `layers`, which
   // it takes: the ANE takes from one to all but one of them.
   [[nodiscard]] static uint32_t units(std::span<const SwiGluProjections> layers);
+  // The most channels of the ANE's a function takes on the M3 generation's
+  // Neural Engine: they are the only dimension of a function the share sets
+  // (AneFfn.cpp), and some Neural Engine compilers refuse a dimension past
+  // 16,384. An M3 Max's on macOS 27.2.1 compiles an int8 [1, 1, N, K] weight
+  // dequantized and multiplied at N = 16,384 and refuses N = 16,385 for K of
+  // 128, 512 and 2,560, and refuses every function of 16,896 channels, which
+  // compile once cut to 16,384 (#1062); an M6's on macOS 27.0 compiles them,
+  // and serves Qwen3.8-27B's two steps at 33 of its 34 units.
+  static constexpr uint32_t kMostAneChannels = 16384;
+  // The most of `units`, two or more, the ANE takes within
+  // kMostAneChannels: all but one of them at most.
+  [[nodiscard]] static uint32_t limitedUnits(uint32_t units) noexcept;
   // The Metal memory of the split of `layers` with the ANE taking `shares`.
   [[nodiscard]] static uint64_t plannedBytes(std::span<const SwiGluProjections> layers, Shares shares);
   // The rows of the functions of a split of `shares`, ascending, by kind of
