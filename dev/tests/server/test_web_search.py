@@ -618,13 +618,15 @@ class FrontendSearchTests(HarnessTestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(self.names(harness), ["weather"])
+        # The hosted tool is the built-in's: with the server's switch on it
+        # joins the prompt as the built-in, never as a function of it.
         status, _, payload = harness.request(
             "POST",
             "/v1/responses",
             responses_body(tools=[{"type": "web_search"}]),
         )
-        self.assertEqual(status, 400)
-        self.assertIn("Splash runs no tool", json.loads(payload)["error"]["message"])
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self.names(harness), ["web_search"])
 
 
 class SearchLoopTests(HarnessTestCase):
