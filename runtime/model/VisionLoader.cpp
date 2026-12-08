@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <string_view>
 #include <cerrno>
 #include <cmath>
 #include <functional>
@@ -74,17 +75,30 @@ vision::Input input(std::string name, SourceTensor tensor) {
   return {std::move(name), std::move(tensor)};
 }
 
-// A safetensors checkpoint's unquantized tower: MLX's vision_tower.*, whose
-// patch embedding is one Conv3d weight [output, frame, patch-row, patch-col,
-// channel], or transformers' model.visual.* (as Model Optimizer keeps it),
-// whose Conv3d weight [output, channel, frame, patch-row, patch-col] is in the
-// image's order already, so the writer copies it as stored.
+// The prefixes a safetensors checkpoint gives a Qwen tower's tensors: MLX's
+// vision_tower.*, transformers' model.visual.* (as Model Optimizer keeps it)
+// and model.vision_tower.* (mlx-community's Qwen4-35B-A3B conversions).
+constexpr std::string_view kTowerPrefixes[] = {"vision_tower.", "model.visual.", "model.vision_tower."};
+
+// A safetensors checkpoint's unquantized tower, under the prefix whose patch
+// embedding it holds (kTowerPrefixes). The patch embedding's order its shape
+// tells: MLX's Conv3d weight [output, frame, patch-row, patch-col, channel],
+// which preparation reorders, or transformers' [output, channel, frame,
+// patch-row, patch-col], in the image's order already, or that weight
+// flattened to [output, channel * frame * patch-row * patch-col]
+// (mlx-community's Qwen4-35B-A3B conversions, equal to the release's Conv3d
+// weight flattened, read 12-03), both of which the writer copies as stored.
 void bindCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLayout &layout, Plan &plan) {
   const uint64_t p = layout.patchSize;
-  const std::string mlxPrefix = "vision_tower.", transformersPrefix = "model.visual.";
-  const bool transformers = checkpoint.find(transformersPrefix + "patch_embed.proj.weight") != nullptr;
+  const std::string mlxPrefix = "vision_tower.";
+  const auto holds = [&](std::string_view prefix) {
+    return checkpoint.find(std::string(prefix) + "patch_embed.proj.weight") != nullptr;
+  };
+  // Of none, MLX's, which a refusal then names.
+  const auto found = std::ranges::find_if(kTowerPrefixes, holds);
+  const std::string prefix = found == std::ranges::end(kTowerPrefixes) ? mlxPrefix : std::string(*found);
   for (auto &s : plan.sections) {
-    const std::string name = transformers ? transformersPrefix + s.mlx.substr(mlxPrefix.size()) : s.mlx;
+    const std::string name = prefix + s.mlx.substr(mlxPrefix.size());
     // A quantized module keeps its scales beside the packed weight.
     const auto stem = name.substr(0, name.rfind('.'));
     for (const auto &scales : {stem + ".scales", stem + ".weight_scale"})
@@ -92,13 +106,15 @@ void bindCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLa
         throw WeightStoreError("the vision tower is quantized (" + scales + " in " + quantized->file->path().string() +
                                "); preparation needs BF16, F16 or F32 vision weights");
     const auto &tensor = checkpoint.require(name);
-    const std::vector<uint64_t> shape = s.patch          ? transformers ? std::vector<uint64_t>{s.rows, 3, 2, p, p}
-                                                                        : std::vector<uint64_t>{s.rows, 2, p, p, 3}
-                                        : s.columns == 1 ? std::vector<uint64_t>{s.rows}
-                                                         : std::vector<uint64_t>{s.rows, s.columns};
-    if (tensor.shape != shape) throw WeightStoreError("vision tensor shape mismatch: " + name);
-    // Transformers' patch embedding needs no reordering.
-    if (transformers) s.patch = false;
+    const std::vector<uint64_t> mlxPatch{s.rows, 2, p, p, 3}, imagePatch{s.rows, 3, 2, p, p},
+        flatPatch{s.rows, 3 * 2 * p * p};
+    const bool matches = s.patch            ? tensor.shape == mlxPatch || tensor.shape == imagePatch ||
+                                                  tensor.shape == flatPatch
+                         : s.columns == 1 ? tensor.shape == std::vector<uint64_t>{s.rows}
+                                          : tensor.shape == std::vector<uint64_t>{s.rows, s.columns};
+    if (!matches) throw WeightStoreError("vision tensor shape mismatch: " + name);
+    // A patch embedding in the image's order needs no reordering.
+    if (s.patch && tensor.shape != mlxPatch) s.patch = false;
     s.inputs.push_back(input(name, tensor));
   }
 }

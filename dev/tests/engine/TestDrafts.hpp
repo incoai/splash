@@ -41,6 +41,16 @@ namespace splash::test {
   constexpr std::array<uint32_t, 4> targetLayers{3, 17, 31, 47};
   return model::draftLayout(target.hiddenSize, target.vocabularySize, 3, 5120, 1'000'000.0F, targetLayers);
 }
+// RadixArk's released draft of Qwen4-35B-A3B
+// (qwen4-35b-a3b/draft/config.json): 16 query heads over 2 KV heads, its
+// block rows causal, reading the mixes the next layers' mixers read of the
+// target's layers 19 to 35 by fours (draftReadsNextMix).
+[[nodiscard]] inline model::DFlashDraftLayout qwen4_35bDraft() {
+  constexpr model::Qwen4ExpLayout target = model::kQwen4_35BLayout;
+  constexpr std::array<uint32_t, 5> targetLayers{19, 23, 27, 31, 35};
+  return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 6144, 10'000'000.0F, targetLayers,
+                            {.query = 16, .kv = 2, .causal = true});
+}
 
 [[nodiscard]] inline model::DFlashDraftLayout flintDraft() {
   constexpr model::FlintLayout target;

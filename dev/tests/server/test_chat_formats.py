@@ -271,6 +271,90 @@ def split(text, size, chat_format, thinking=False, tool_calls=True):
     )
 
 
+class Qwen4ReadingTests(unittest.TestCase):
+    """Qwen4 writes Qwen3.5's tags without the blank lines between them: its
+    reasoning straight after the generation prompt's <think>, its answer
+    straight after </think>, and its calls straight after the answer and
+    one another. The Qwen format reads each turn back as its template wrote
+    it, however the output is cut into pieces."""
+
+    TEMPLATE = (
+        Path(__file__).resolve().parents[1] / "fixtures/chat_templates/qwen4.jinja"
+    ).read_text()
+
+    def output(self, message):
+        """What Qwen4's template writes of an assistant `message` after the
+        generation prompt, up to its stop token: the text a model wrote."""
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=fixtures.byte_backend({0: "hello"})
+        )
+        ask = [{"role": "user", "content": "Weather?"}]
+        prompt = tokenizer.apply_chat_template(
+            ask, chat_template=self.TEMPLATE, tokenize=False, add_generation_prompt=True
+        )
+        turn = tokenizer.apply_chat_template(
+            [*ask, message], chat_template=self.TEMPLATE, tokenize=False
+        )
+        self.assertTrue(turn.startswith(prompt))
+        return turn[len(prompt) :].removesuffix("<|im_end|>\n")
+
+    def test_reasoning_answer_and_back_to_back_calls_read_as_written(self):
+        arguments = ({"city": "Paris", "days": 3}, {})
+        message = {
+            "role": "assistant",
+            "reasoning_content": "Check two tools.",
+            "content": "Let me look.",
+            "tool_calls": [
+                {"type": "function", "function": {"name": name, "arguments": value}}
+                for name, value in zip(("weather", "time"), arguments, strict=True)
+            ],
+        }
+        text = self.output(message)
+        self.assertEqual(
+            text,
+            "Check two tools.</think>Let me look."
+            + qwen_call("weather", arguments[0])
+            + qwen_call("time", arguments[1]),
+        )
+        policy = tool_policy(SCHEMAS)
+        for size in range(1, len(text) + 1):
+            with self.subTest(size=size):
+                reasoning, answer, reasoning_open = split(
+                    text, size, QWEN, thinking=True
+                )
+                self.assertEqual(reasoning, "Check two tools.")
+                self.assertFalse(reasoning_open)
+                content, calls, _ = project(answer, policy, "x", False, size)
+                self.assertEqual(content, "Let me look.")
+                self.assertEqual(
+                    [
+                        (
+                            call["function"]["name"],
+                            json.loads(call["function"]["arguments"]),
+                        )
+                        for call in calls
+                    ],
+                    list(zip(("weather", "time"), arguments, strict=True)),
+                )
+
+    def test_an_answer_after_reasoning_keeps_its_text_and_a_call_ends_reasoning(self):
+        text = self.output(
+            {"role": "assistant", "reasoning_content": "Easy.", "content": "Sunny."}
+        )
+        self.assertEqual(text, "Easy.</think>Sunny.")
+        call = qwen_call("weather", {"city": "Oslo"})
+        for size in range(1, len(text) + len(call) + 1):
+            with self.subTest(size=size):
+                self.assertEqual(
+                    split(text, size, QWEN, thinking=True), ("Easy.", "Sunny.", False)
+                )
+                # A call the model writes without closing its reasoning ends it.
+                self.assertEqual(
+                    split("Plan." + call, size, QWEN, thinking=True)[:2],
+                    ("Plan.", call),
+                )
+
+
 class GlmArgumentReadingTests(unittest.TestCase):
     """Flint's calls read as Qwen's read: the same content and calls from the
     same calls in either layout, however the output is cut into pieces."""
@@ -1164,6 +1248,38 @@ class InklingReadingTests(unittest.TestCase):
                         split(text, size, INKLING2, tool_calls=False)[:2], expected
                     )
 
+    def test_a_message_is_the_block_its_kind_opens_whatever_its_name(self):
+        # The model may name its message between <|message_model|> and its
+        # kind, as the vendor's response_template reads it: text without "<",
+        # here as long as a tool's name at most. The name is dropped with the
+        # frame its kind completes; a longer one begins a call, which the
+        # splitter leaves as it is written.
+        def named(name, kind, text):
+            return MODEL + name + kind + text + END
+
+        longest = "w" * tool_schema.MAX_NAME_LENGTH
+        longer = named(longest + "w", THINKING, "Plan.")
+        for text, expected in (
+            (
+                named("weather", THINKING, "Plan.") + block(TEXT, "Answer"),
+                ("Plan.", "Answer"),
+            ),
+            (
+                named(" ", THINKING, "Plan.") + named("assistant", TEXT, "Answer"),
+                ("Plan.", "Answer"),
+            ),
+            (named("ls", "<|content_tool_error|>", "No file."), ("", "No file.")),
+            (named("py", "<|content_invoke_tool_text|>", "print(1)"), ("", "print(1)")),
+            (named(longest, THINKING, "Plan."), ("Plan.", "")),
+            (longer, ("", longer)),
+        ):
+            for tool_calls, size in product((False, True), range(1, len(text) + 2)):
+                with self.subTest(text=text, tool_calls=tool_calls, size=size):
+                    self.assertEqual(
+                        split(text, size, INKLING2, tool_calls=tool_calls)[:2],
+                        expected,
+                    )
+
     def test_reasoning_after_text_is_its_own_part_in_order(self):
         splitter = model_output.ReasoningSplitter(False, False, INKLING2)
         text = block(TEXT, "b") + block(THINKING, "c") + block(TEXT, "d")
@@ -1180,16 +1296,23 @@ class InklingReadingTests(unittest.TestCase):
         )
 
     def test_reasoning_tokens_are_those_inside_its_blocks(self):
-        model, thinking, text, end = 200001, 200008, 200004, 200010
+        model, thinking, text, end, name = 200001, 200008, 200004, 200010, 4
+        texts = {model: MODEL, thinking: THINKING, text: TEXT, end: END}
+        texts |= {1: "a", 2: "b", 3: "c", name: "weather"}
         for token_ids, expected in (
             ([model, thinking, 1, 2, end, model, text, 3, end], 2),
             ([model, text, 3, end, model, thinking, 1, end, model, thinking, 2], 2),
             ([model, text, 1, 2, end], 0),
+            ([model, name, thinking, 1, 2, end, model, name, text, 3, end], 2),
             ([], 0),
         ):
             with self.subTest(token_ids=token_ids):
                 streamer = backend_api.CallbackStreamer(
-                    SimpleNamespace(backend_tokenizer=None), lambda *_: None
+                    SimpleNamespace(
+                        backend_tokenizer=None,
+                        decode=lambda ids: "".join(texts[token] for token in ids),
+                    ),
+                    lambda *_: None,
                 )
                 streamer.token_ids = token_ids
                 self.assertEqual(
@@ -1310,6 +1433,42 @@ class InklingCallReadingTests(unittest.TestCase):
         _, content, calls, events = self.read(cut, 4, incomplete=True)
         self.assertEqual((content, calls), ("", []))
         self.assertNotIn("tool", [kind for kind, _ in events])
+
+    def test_output_cut_at_a_message_s_opening_writes_nothing_of_it(self):
+        # Every message opens with <|message_model|>, so max_tokens 1 cuts
+        # there, as may a cut after any block. A message the output ends in
+        # before its name writes neither its tag in the answer nor a call
+        # cut before its close; from the name on, a call is cut, counted
+        # where tools may be called and the text the model wrote where not.
+        tokens = [
+            *(MODEL, THINKING, "Plan.", END, MODEL, TEXT, "Sunny.", END),
+            *(MODEL, "weather", "<|content_invoke_tool_json|>"),
+            *('{"name":"weather","args":{}}', END),
+        ]
+        named = tokens.index("weather")
+        for cut, tools in product(range(len(tokens) + 1), (False, True)):
+            splitter = model_output.ReasoningSplitter(False, tools, INKLING2)
+            projector = model_output.StreamingToolCallProjector(
+                self.POLICY if tools else None,
+                "r",
+                syntax=INKLING2_JSON,
+                think_close=END,
+            )
+            parts = [part for token in tokens[:cut] for part in splitter.put(token)]
+            for kind, value in parts + splitter.finish():
+                if kind == "content":
+                    projector.put(value)
+            content, _, _ = projector.finish(incomplete=True)
+            with self.subTest(cut=cut, tools=tools):
+                if tools or cut <= named:
+                    self.assertFalse(
+                        [tag for tag in INKLING2.visible_tags if tag in content]
+                    )
+                if tools:
+                    self.assertEqual(
+                        projector.rejections,
+                        ["cut"] if named < cut < len(tokens) else [],
+                    )
 
     def test_a_call_whose_header_names_no_function_takes_its_object_s_name(self):
         # Inkling at temperature 1 may leave the name out of a call's header:
@@ -1604,6 +1763,41 @@ class InklingPromptTests(unittest.TestCase):
             (True, False),
         )
 
+    def test_text_parts_render_as_its_template_frames_them(self):
+        # Each part a message of its own, in every role, as the shipped
+        # template writes them: joined into one, a system reminder and the
+        # question after it ran together.
+        def parts(*texts):
+            return [{"type": "text", "text": text} for text in texts]
+
+        call = {"name": "read", "arguments": {"path": "a.py"}}
+        messages = [
+            {"role": "system", "content": parts("You are an agent.", "Be brief.")},
+            {
+                "role": "user",
+                "content": parts(
+                    "<system-reminder>It is May.</system-reminder>", "Fix"
+                ),
+            },
+            {
+                "role": "assistant",
+                "content": parts("I will read it.", "Reading."),
+                "tool_calls": [{"id": "call_1", "type": "function", "function": call}],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": parts("Summarize this file.", "def f(): pass"),
+            },
+        ]
+        self.assertEqual(
+            self.frontend().apply_template(
+                {"model": "test-model", "messages": messages},
+                deadline=fixtures.FOREVER,
+            ),
+            inkling2_tokenizer().apply_chat_template(messages, tokenize=False),
+        )
+
     def test_tools_render_in_its_tool_declaration(self):
         tools = [
             {
@@ -1770,6 +1964,7 @@ class InklingServingTests(fixtures.HarnessTestCase):
         57: "weather",
         58: '{"name":"weather","args":{"ci',
         60: 'ty":"Paris"}}',
+        61: "Again.",
     }
     CALLED = [[50], [51], [52], [53], [50], [57], [59], [58], [60], [53]]
     # Inkling 2's format over the fake vocabulary's IDs.
@@ -1779,6 +1974,17 @@ class InklingServingTests(fixtures.HarnessTestCase):
     REASONED = [[50], [51], [52], [53], [50], [54], [55], [56], [53]]
     # A text block, then reasoning, then another text block.
     RETURNING = [[50], [54], [55], [53], [50], [51], [52], [53], [50], [54], [56], [53]]
+    # Reasoning, text, reasoning again, text.
+    REASONED_TWICE = [[50], [51], [52], [53], [50], [54], [55], [53]] + [
+        [50],
+        [51],
+        [61],
+        [53],
+        [50],
+        [54],
+        [56],
+        [53],
+    ]
 
     def harness(self, *plans, **options):
         tokenizer = fixtures.TemplateTokenizer(INKLING2_TEMPLATE)
@@ -1889,6 +2095,65 @@ class InklingServingTests(fixtures.HarnessTestCase):
             [item["type"] for item in json.loads(payload)["output"]],
             ["message", "reasoning", "message"],
         )
+
+    def test_each_hidden_thinking_block_is_signed_with_its_own_reasoning(self):
+        # Hidden, reasoning that returns after text is a block of its own
+        # whose signature holds that block's reasoning alone, streamed or
+        # not, so that history sent back restores each block's once.
+        harness = self.harness(
+            fixtures.Plan(self.REASONED_TWICE),
+            fixtures.Plan(self.REASONED_TWICE),
+            fixtures.Plan(self.REASONED),
+        )
+        thinking = {"type": "adaptive", "display": "omitted"}
+        signed = {}
+        for stream in (False, True):
+            status, _, payload = harness.request(
+                "POST",
+                "/v1/messages",
+                fixtures.anthropic_body(
+                    max_tokens=64, thinking=thinking, stream=stream
+                ),
+            )
+            self.assertEqual(status, 200, payload)
+            if stream:
+                signatures = [
+                    event["delta"]["signature"]
+                    for event in fixtures.stream_events(payload)
+                    if event.get("delta", {}).get("type") == "signature_delta"
+                ]
+            else:
+                content = json.loads(payload)["content"]
+                self.assertEqual(
+                    [block["type"] for block in content],
+                    ["thinking", "text", "thinking", "text"],
+                )
+                signatures = [
+                    block["signature"]
+                    for block in content
+                    if block["type"] == "thinking"
+                ]
+            signed[stream] = [
+                harness.app.thinking_codec.decode(signature) for signature in signatures
+            ]
+        self.assertEqual(
+            signed, {False: ["Check.", "Again."], True: ["Check.", "Again."]}
+        )
+        status, _, payload = harness.request(
+            "POST",
+            "/v1/messages",
+            fixtures.anthropic_body(
+                max_tokens=64,
+                messages=[
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": content},
+                    {"role": "user", "content": "and tomorrow?"},
+                ],
+            ),
+        )
+        self.assertEqual(status, 200, payload)
+        history = harness.tokenizer.templates[-1][0]
+        self.assertEqual(history[1]["reasoning_content"], "Check.Again.")
 
     def test_a_call_is_read_streamed_and_complete(self):
         harness = self.harness(fixtures.Plan(self.CALLED), fixtures.Plan(self.CALLED))

@@ -1,4 +1,6 @@
-// Draft sliding-window attention against a direct CPU reference. The kernel
+// Draft sliding-window attention against a direct CPU reference, for each
+// head pair the kernels are built for (32/8 and 16/2), each with block rows
+// that see the whole block and causal ones. The kernel
 // streams the 2048-slot ring in ring-aligned 128-token tiles over a fixed
 // number of splits and combines their partials in split order; these cases
 // cover an unaligned wrap, a wrap that starts exactly one slot before the ring
@@ -58,8 +60,7 @@ MetalBuffer laneRowsBuffer(MetalBackend &backend, std::span<const LaneRows> lane
 StepRows stepOf(std::span<const LaneRows> lanes) {
   return {static_cast<uint32_t>(lanes.size()), static_cast<uint32_t>(rowsEnd(lanes)), mostRows(lanes)};
 }
-constexpr uint32_t kKvHeads = 8;
-constexpr uint32_t kQueryHeadsPerKv = 4;
+constexpr uint32_t kGroupQueryHeads = 4;
 constexpr uint32_t kHeadDim = 128;
 constexpr uint32_t kWindow = 2048;
 constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
@@ -70,17 +71,35 @@ constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
 constexpr std::array<uint32_t, 5> kSplitCounts{1, 3, 4, 7, SPLASH_DRAFT_ATTENTION_MOST_SPLITS};
 constexpr uint32_t kSplits = 4;
 constexpr uint64_t kPartialBytes = uint64_t{32} * 130 * sizeof(float);
-constexpr uint32_t kAttention = kKvHeads * kQueryHeadsPerKv * kHeadDim;
-constexpr uint32_t kGroupRows = kQueryHeadsPerKv * kRows;
+// A query group's rows: four query heads of one KV head, eight proposal rows
+// each, the attention core's 32.
+constexpr uint32_t kGroupRows = kGroupQueryHeads * kRows;
 constexpr float kScale = 0.08838834765F;
 
 // The drafts of Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and
-// Qwen3.5-122B-A10B: one convolution kernel takes every hidden width.
+// Qwen3.5-122B-A10B (32 query heads over 8 KV heads, the block seen whole):
+// one convolution kernel takes every hidden width. Then RadixArk's
+// Qwen4-35B-A3B draft (16 over 2, causal), and the other two pairings of
+// heads and causality, so every attention core instantiation runs.
 constexpr std::array kShapes{
     DraftAttentionShape{5120, 1280, 6144, 4096, 32, 8, 128},
     DraftAttentionShape{2560, 640, 6144, 4096, 32, 8, 128},
     DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128},
-    DraftAttentionShape{3072, 768, 6144, 4096, 32, 8, 128}};
+    DraftAttentionShape{3072, 768, 6144, 4096, 32, 8, 128},
+    DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, true},
+    DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, false},
+    DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128, true}};
+
+// A shape's query groups, and the KV head whose keys and values group
+// `group`'s four query heads read.
+constexpr uint32_t groupsOf(DraftAttentionShape shape) { return shape.queryHeads / kGroupQueryHeads; }
+constexpr uint32_t kvHeadOf(DraftAttentionShape shape, uint32_t group) {
+  return group * kGroupQueryHeads / (shape.queryHeads / shape.kvHeads);
+}
+// One lane's ring of a layer's keys, or values, in elements.
+constexpr uint64_t ringElementsOf(DraftAttentionShape shape) {
+  return uint64_t{shape.kvHeads} * 2048 * kHeadDim;
+}
 
 using splash::test::rejects;
 using splash::test::require;
@@ -108,12 +127,13 @@ MetalBuffer randomBfloat(MetalBackend &backend, uint64_t count, Random &random,
   return buffer;
 }
 
-// Reference for one lane and kv head: every row attends to the ring window it
-// can see plus all eight current rows, exactly as the kernel's mask defines.
+// Reference for one lane and query group: every row attends to the ring
+// window it can see plus the eight current rows, those up to its own where
+// `causal`, exactly as the kernel's mask defines.
 void referenceRows(const uint16_t *queries, const uint16_t *keys,
                    const uint16_t *values, const uint16_t *queryKeys,
                    const uint16_t *queryValues, uint32_t cacheLength,
-                   std::vector<float> &output) {
+                   bool causal, std::vector<float> &output) {
   const uint32_t commonStart =
       cacheLength >= kWindow - 1 ? cacheLength - (kWindow - 1) : 0;
   const uint32_t oldCount = cacheLength - commonStart;
@@ -129,7 +149,7 @@ void referenceRows(const uint16_t *queries, const uint16_t *keys,
     double best = -INFINITY;
     for (uint32_t key = 0; key < oldCount + kRows; ++key) {
       double score = -INFINITY;
-      if (key >= oldCount) {
+      if (key >= oldCount && (!causal || key - oldCount <= proposal)) {
         const uint32_t current = key - oldCount;
         double dot = 0.0;
         for (uint32_t d = 0; d < kHeadDim; ++d) {
@@ -137,7 +157,7 @@ void referenceRows(const uint16_t *queries, const uint16_t *keys,
                  bf16ToFloat(queryKeys[current * kHeadDim + d]);
         }
         score = dot * kScale;
-      } else if (key >= hiddenPrefix) {
+      } else if (key < oldCount && key >= hiddenPrefix) {
         const uint32_t slot = (commonStart + key) % kWindow;
         double dot = 0.0;
         for (uint32_t d = 0; d < kHeadDim; ++d) {
@@ -170,17 +190,18 @@ void referenceRows(const uint16_t *queries, const uint16_t *keys,
   }
 }
 
-// Where the attention leaves row `row` of a KV head's 32 reference rows, its
-// four query heads' eight proposal rows each, in its lane's rows: they are in
-// [proposal row][query head][dim] order, the output projection's input.
-constexpr uint64_t attentionOffset(uint32_t head, uint64_t row) {
-  return (row % kRows * (kKvHeads * kQueryHeadsPerKv) + head * kQueryHeadsPerKv + row / kRows) * kHeadDim;
+// Where the attention leaves row `row` of a query group's 32 reference rows,
+// its four query heads' eight proposal rows each, in its lane's rows: they
+// are in [proposal row][query head][dim] order, the output projection's
+// input.
+constexpr uint64_t attentionOffset(DraftAttentionShape shape, uint32_t group, uint64_t row) {
+  return (row % kRows * shape.queryHeads + group * kGroupQueryHeads + row / kRows) * kHeadDim;
 }
 
 void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
              const std::array<uint32_t, kLanes> &cacheLengths, uint32_t splits) {
   Random random(0x5eed0000ULL + cacheLengths[0]);
-  const uint64_t ringElements = uint64_t{kKvHeads} * kWindow * kHeadDim;
+  const uint64_t ringElements = ringElementsOf(shape);
   // The grouped-queries tensor is sized by the plan so the split partials
   // behind the query rows end exactly at the allocation under validation.
   MetalBuffer queries = randomBfloat(
@@ -203,15 +224,15 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
                   tailElements, uint16_t{0x7FC0});
   }
   MetalBuffer queryKeys = randomBfloat(
-      backend, uint64_t{lanes} * kKvHeads * kRows * kHeadDim, random,
+      backend, uint64_t{lanes} * shape.kvHeads * kRows * kHeadDim, random,
       "draft query keys");
   MetalBuffer queryValues = randomBfloat(
-      backend, uint64_t{lanes} * kKvHeads * kHeadDim * kRows, random,
+      backend, uint64_t{lanes} * shape.kvHeads * kHeadDim * kRows, random,
       "draft query values");
   std::vector<uint16_t> input(
       static_cast<const uint16_t *>(queries.contents()),
       static_cast<const uint16_t *>(queries.contents()) +
-          uint64_t{lanes} * kRows * kAttention);
+          uint64_t{lanes} * kRows * shape.attentionSize);
 
   CommandGraph graph;
   DraftAttention::addDecode(graph,
@@ -219,10 +240,10 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
       std::span(cacheLengths).first(lanes), DraftAttention::plan(shape, lanes, splits));
   const auto dispatches = graph.dispatches();
   require(dispatches.size() == 2 &&
-              dispatches[0].threadgroups.x == kKvHeads &&
+              dispatches[0].threadgroups.x == groupsOf(shape) &&
               dispatches[0].threadgroups.y == lanes &&
               dispatches[0].threadgroups.z == splits &&
-              dispatches[1].threadgroups.x == kKvHeads &&
+              dispatches[1].threadgroups.x == groupsOf(shape) &&
               dispatches[1].threadgroups.y == lanes &&
               dispatches[1].threadgroups.z == 1,
           "draft attention core dispatch changed");
@@ -242,12 +263,13 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
   const auto *output = static_cast<const uint16_t *>(queries.contents());
   std::vector<float> reference(uint64_t{kGroupRows} * kHeadDim);
   for (uint32_t lane = 0; lane < lanes; ++lane) {
-    // Every head: the final one's ring is the one the NaN tile follows, and
-    // together the eight write every value of the lane's rows.
-    for (uint32_t head = 0; head < kKvHeads; ++head) {
-      const uint64_t laneOffset = uint64_t{lane} * kRows * kAttention;
+    // Every query group: the final KV head's ring is the one the NaN tile
+    // follows, and together the groups write every value of the lane's rows.
+    for (uint32_t group = 0; group < groupsOf(shape); ++group) {
+      const uint32_t head = kvHeadOf(shape, group);
+      const uint64_t laneOffset = uint64_t{lane} * kRows * shape.attentionSize;
       const uint64_t queryOffset =
-          laneOffset + uint64_t{head} * kGroupRows * kHeadDim;
+          laneOffset + uint64_t{group} * kGroupRows * kHeadDim;
       referenceRows(
           input.data() + queryOffset,
           static_cast<const uint16_t *>(keys[lane].contents()) +
@@ -255,19 +277,21 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
           static_cast<const uint16_t *>(values[lane].contents()) +
               uint64_t{head} * kWindow * kHeadDim,
           static_cast<const uint16_t *>(queryKeys.contents()) +
-              (uint64_t{lane} * kKvHeads + head) * kRows * kHeadDim,
+              (uint64_t{lane} * shape.kvHeads + head) * kRows * kHeadDim,
           static_cast<const uint16_t *>(queryValues.contents()) +
-              (uint64_t{lane} * kKvHeads + head) * kHeadDim * kRows,
-          cacheLengths[lane], reference);
+              (uint64_t{lane} * shape.kvHeads + head) * kHeadDim * kRows,
+          cacheLengths[lane], shape.causal, reference);
       for (uint64_t index = 0; index < reference.size(); ++index) {
         const uint64_t row = index / kHeadDim;
         const uint64_t dim = index % kHeadDim;
-        const float actual = bf16ToFloat(output[laneOffset + attentionOffset(head, row) + dim]);
+        const float actual = bf16ToFloat(output[laneOffset + attentionOffset(shape, group, row) + dim]);
         const float expected = reference[index];
         if (!std::isfinite(actual) ||
             std::fabs(actual - expected) >
                 0.02F + 0.02F * std::fabs(expected)) {
-          std::cerr << "lane " << lane << " head " << head << " length "
+          std::cerr << "heads " << shape.queryHeads << "/" << shape.kvHeads
+                    << (shape.causal ? " causal" : "") << " lane " << lane
+                    << " group " << group << " length "
                     << cacheLengths[lane] << " row " << row
                     << " dim " << dim << ": " << actual
                     << " vs " << expected << '\n';
@@ -287,12 +311,12 @@ void planGeometry() {
       const auto workspace = plan.workspace();
       require(plan.lanes() == lanes && plan.shape() == shape && plan.splits() == splits &&
                   workspace.convolutionBytes == rows * shape.hiddenSize * 2 &&
-                  workspace.qkvBytes == rows * 6144 * 2 &&
+                  workspace.qkvBytes == rows * shape.qkvSize * 2 &&
                   workspace.groupedQueriesBytes ==
-                      rows * 4096 * 2 +
-                          uint64_t{lanes} * kKvHeads * splits * kPartialBytes &&
-                  workspace.queryKeysBytes == rows * 8 * 128 * 2 &&
-                  workspace.queryValuesBytes == rows * 8 * 128 * 2,
+                      rows * shape.attentionSize * 2 +
+                          uint64_t{lanes} * groupsOf(shape) * splits * kPartialBytes &&
+                  workspace.queryKeysBytes == rows * shape.kvHeads * 128 * 2 &&
+                  workspace.queryValuesBytes == rows * shape.kvHeads * 128 * 2,
               "draft plan padded lanes or changed tensor storage");
       }
     }
@@ -309,6 +333,13 @@ void planGeometry() {
   rejects([&] { (void)DraftAttention::plan(unsupported, 1, kSplits); },
           "unsupported compiled draft attention shape",
           "a draft shape without a compiled kernel was accepted");
+  // Head pairs the kernels are not built for, with widths that agree with
+  // their heads: 16 over 8, 32 over 2 and 8 over 2.
+  for (const auto &[query, kv] : std::array<std::pair<uint32_t, uint32_t>, 3>{{{16, 8}, {32, 2}, {8, 2}}}) {
+    const DraftAttentionShape heads{2048, 512, (query + 2 * kv) * 128, query * 128, query, kv, 128};
+    rejects([&] { (void)DraftAttention::plan(heads, 1, kSplits); }, "unsupported compiled draft attention shape",
+            "a draft of " + std::to_string(query) + " query heads over " + std::to_string(kv) + " was accepted");
+  }
   // A hidden width of a partial convolution group.
   const DraftAttentionShape partialGroup{2056, 512, 6144, 4096, 32, 8, 128};
   rejects([&] { (void)DraftAttention::plan(partialGroup, 1, kSplits); },
@@ -419,7 +450,8 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
   // bf16 and rotated, and every value head copied. A rotated value is within
   // an ulp of the fp64 rotation of the bf16-rounded norms plus an ulp of the
   // larger input, which covers fp32 rounding a norm to its other neighbour.
-  constexpr uint32_t kPacked = 6144, kPairs = kHeadDim / 2;
+  const uint32_t kPacked = shape.qkvSize, kAttention = shape.attentionSize, kKvHeads = shape.kvHeads;
+  constexpr uint32_t kPairs = kHeadDim / 2;
   for (uint32_t lane = 0; lane < lanes; ++lane)
     for (uint32_t row = 0; row < kRows; ++row) {
       const uint64_t laneRow = uint64_t{lane} * kRows + row;
@@ -469,7 +501,7 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
   const auto preparedQueries = snapshot(queries, rows * kAttention * 2);
   const auto preparedKeys = snapshot(queryKeys, workspace.queryKeysBytes);
   const auto preparedValues = snapshot(queryValues, workspace.queryValuesBytes);
-  const uint64_t ringBytes = uint64_t{kKvHeads} * kWindow * kHeadDim * 2;
+  const uint64_t ringBytes = ringElementsOf(shape) * 2;
   const auto ring = allocate(ringBytes);
   auto *const empty = static_cast<uint16_t *>(ring.contents());
   std::fill_n(empty, ringBytes / 2, uint16_t{0x7FC0});
@@ -486,14 +518,14 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
   const auto *attended = static_cast<const uint16_t *>(queries.contents());
   std::vector<float> reference(uint64_t{kGroupRows} * kHeadDim);
   for (uint32_t lane = 0; lane < lanes; ++lane)
-    for (uint32_t head = 0; head < kKvHeads; ++head) {
-      const uint64_t kvHead = uint64_t{lane} * kKvHeads + head;
-      referenceRows(preparedQueries.data() + kvHead * kGroupRows * kHeadDim, empty, empty,
-                    preparedKeys.data() + kvHead * kRows * kHeadDim,
-                    preparedValues.data() + kvHead * kHeadDim * kRows, 0, reference);
+    for (uint32_t group = 0; group < groupsOf(shape); ++group) {
+      const uint64_t kvHead = uint64_t{lane} * kKvHeads + kvHeadOf(shape, group);
+      referenceRows(preparedQueries.data() + (uint64_t{lane} * groupsOf(shape) + group) * kGroupRows * kHeadDim,
+                    empty, empty, preparedKeys.data() + kvHead * kRows * kHeadDim,
+                    preparedValues.data() + kvHead * kHeadDim * kRows, 0, shape.causal, reference);
       for (uint64_t index = 0; index < reference.size(); ++index) {
         const float actual = bf16ToFloat(attended[uint64_t{lane} * kRows * kAttention +
-                                                  attentionOffset(head, index / kHeadDim) + index % kHeadDim]);
+                                                  attentionOffset(shape, group, index / kHeadDim) + index % kHeadDim]);
         require(std::isfinite(actual) &&
                     std::fabs(actual - reference[index]) <= 0.02F + 0.02F * std::fabs(reference[index]),
                 "draft attention over the prepared rows differs from the CPU reference");
@@ -509,10 +541,11 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
 // rows (at most eight). The buffers hold exactly what the writers read.
 void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   // A context row holds its keys, then its values.
-  constexpr uint32_t kRowWidth = 2048, kKeyColumn = 0, kValueColumn = 1024;
+  const uint32_t kKvHeads = shape.kvHeads, kRowWidth = shape.qkvSize - shape.attentionSize, kKeyColumn = 0,
+                 kValueColumn = kKvHeads * kHeadDim;
   constexpr uint16_t kUntouched = 0xC2C2;
-  const uint64_t ringElements = uint64_t{kKvHeads} * kWindow * kHeadDim;
-  Random random(0xc0de0000ULL + shape.hiddenSize);
+  const uint64_t ringElements = ringElementsOf(shape);
+  Random random(0xc0de0000ULL + shape.hiddenSize + shape.qkvSize);
   const MetalBuffer keyNorm =
       randomBfloat(backend, kHeadDim, random, "draft key norm");
   const auto *norm = static_cast<const uint16_t *>(keyNorm.contents());
@@ -660,10 +693,10 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
 // lane's RoPE rows are its verify block's, SPLASH_TARGET_VERIFY_ROWS a lane,
 // whichever rows it holds.
 void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
-  constexpr uint32_t kRowWidth = 2048;
+  const uint32_t kRowWidth = shape.qkvSize - shape.attentionSize;
   constexpr uint16_t kUntouched = 0xC2C2;
-  const uint64_t ringElements = uint64_t{kKvHeads} * kWindow * kHeadDim;
-  Random random(0x7061636bULL + shape.hiddenSize);
+  const uint64_t ringElements = ringElementsOf(shape);
+  Random random(0x7061636bULL + shape.hiddenSize + shape.qkvSize);
   const std::array<LaneRows, kLanes> packed{{{0, 5}, {5, 8}, {13, 1}, {14, 6}, {20, 3}, {23, 2}, {25, 7}, {32, 4}}};
   const std::array<uint32_t, kLanes> starts{2044, 0, 4101, 300, 6140, 17, 1023, 8190},
       retained{0xF, 0xFF, 0x1, 0x1FF, 0x7, 0x3, 0x7F, 0xF};
@@ -995,8 +1028,8 @@ void bufferExtents(MetalBackend &backend, DraftAttentionShape shape) {
   constexpr uint32_t lanes = 3, contextTokens = 37;
   const auto plan = DraftAttention::plan(shape, lanes, kSplits);
   const uint64_t rows = uint64_t{lanes} * kRows, hidden = rows * shape.hiddenSize * 2;
-  const uint64_t queryRows = rows * kAttention * 2, current = rows * kKvHeads * kHeadDim * 2;
-  const uint64_t ring = uint64_t{kKvHeads} * kWindow * kHeadDim * 2, norm = kHeadDim * 2;
+  const uint64_t queryRows = rows * shape.attentionSize * 2, current = rows * shape.kvHeads * kHeadDim * 2;
+  const uint64_t ring = ringElementsOf(shape) * 2, norm = kHeadDim * 2;
   const uint64_t ropeRow = kHeadDim / 2 * 4, contextRow = uint64_t{shape.qkvSize - shape.attentionSize} * 2;
   using Extents = std::initializer_list<splash::test::BufferExtent>;
   using Buffers = std::vector<MetalBuffer>;
@@ -1033,7 +1066,7 @@ void bufferExtents(MetalBackend &backend, DraftAttentionShape shape) {
     return result;
   };
   std::vector<splash::test::BufferExtent> extents{
-      {0, queryRows + uint64_t{lanes} * kKvHeads * kSplits * kPartialBytes, 4, "draft grouped queries"},
+      {0, queryRows + uint64_t{lanes} * groupsOf(shape) * kSplits * kPartialBytes, 4, "draft grouped queries"},
       {1, current, 2, "draft query keys"},
       {2, current, 2, "draft query values"}};
   for (uint32_t lane = 0; lane < lanes; ++lane) {

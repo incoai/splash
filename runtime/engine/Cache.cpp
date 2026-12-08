@@ -595,6 +595,21 @@ bool Cache::stateTailPresent(uint64_t kvBlock, std::optional<uint64_t> lane) {
   return false;
 }
 
+Cache::TailHold::TailHold(Cache &cache, uint64_t kvBlock, std::optional<uint64_t> lane) : cache_(cache) {
+  const std::optional<KvCache::TailUnits> units = cache.tailUnits(kvBlock, lane);
+  if (!units) {
+    ++cache.refusedStates_;
+    return;
+  }
+  cache.kv_.holdTail(kvBlock, true, *units);
+  block_ = kvBlock;
+}
+
+Cache::TailHold::~TailHold() {
+  if (block_)
+    cache_.kv_.holdTail(block_, false);
+}
+
 void Cache::publishCompositeState(uint64_t kvBlock,
                                   std::shared_ptr<const CompositeState> state,
                                   bool checkpoint, std::optional<uint64_t> lane) {
@@ -4354,20 +4369,24 @@ bool Cache::pollTierTransfers() {
     progressed = true;
   }
   // The window parts read into lanes' units: started in turn while the tier
-  // has room, each holding its pages until it lands.
+  // has room, each holding its pages until it lands. One that has not
+  // started when a read of its block failed fails with it, as a restore's
+  // waiters do: the poisoned block's copy is gone (KvCache::poison).
   for (auto read = unitReads_.begin(); read != unitReads_.end();) {
-    if (!read->transfer && !refused) {
+    const bool lost = !read->transfer && !kv_.matchable(read->block);
+    if (!read->transfer && !refused && !lost) {
       if (tier_->canRestore())
         read->transfer = tier_->restore(kv_.slot(read->block), kv::componentBit(kv::Component::Window), read->pages,
                                         completionNotifier_);
       refused = !read->transfer;
     }
-    if (!read->transfer || !read->transfer->ready()) {
+    if (!lost && (!read->transfer || !read->transfer->ready())) {
       ++read;
       continue;
     }
-    const bool restored = read->transfer->finish();
-    ++(restored ? kvTier_.restores : kvTier_.restoreFailures);
+    const bool restored = !lost && read->transfer->finish();
+    if (!lost)
+      ++(restored ? kvTier_.restores : kvTier_.restoreFailures);
     for (const uint32_t page : std::span(read->pages).subspan(1))
       pool_.releasePage(page, false);
     for (uint64_t requestId : read->waiters) {
@@ -4379,7 +4398,7 @@ bool Cache::pollTierTransfers() {
         waiter->second.restoreFailed = true;
     }
     // A copy that cannot be read leaves with its block, as a restore's.
-    if (!restored && kv_.contains(read->block)) {
+    if (!restored && kv_.matchable(read->block)) {
       states_.invalidate(read->block);
       kv_.poison(read->block);
       poisoned_.push_back(read->block);

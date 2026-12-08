@@ -98,9 +98,11 @@ ops::AttentionPlan planOf(kv::ChunkedPrefillParams sequence, uint32_t queryHeads
 // A layout's split or reduce pipeline.
 std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
   const bool sparse = selectsBlocks(layout);
-  // The kernels of four KV heads, the first compiled, have no suffix.
+  // The kernels of four KV heads, the first compiled, have no suffix; a
+  // sparse geometry's, which reads token-major values, end in _vt.
   const std::string suffix = layout.kvHeads == 4 ? "" : "_kv" + std::to_string(layout.kvHeads) + "_g" +
-                                                            std::to_string(queryHeads / layout.kvHeads);
+                                                            std::to_string(queryHeads / layout.kvHeads) +
+                                                            (sparse ? "_vt" : "");
   const std::string format = layout.format == kv::Format::Int8 ? "q8_" : "bf16_";
   return "attention_" + (split ? format + (sparse ? "sparse" : "split") : std::string(sparse ? "sparse_reduce" : "reduce")) +
          suffix;
@@ -108,8 +110,9 @@ std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
 
 // The split that reads a sparse layout's listed blocks where their locations
 // name (ops::AttentionBlocks::locations).
-std::string locatedSplitName(kv::Layout layout) {
-  return std::string("attention_") + (layout.format == kv::Format::Int8 ? "q8" : "bf16") + "_sparse_located_kv2_g12";
+std::string locatedSplitName(uint32_t queryHeads, kv::Layout layout) {
+  return std::string("attention_") + (layout.format == kv::Format::Int8 ? "q8" : "bf16") + "_sparse_located_kv" +
+         std::to_string(layout.kvHeads) + "_g" + std::to_string(queryHeads / layout.kvHeads) + "_vt";
 }
 
 // Each sequence's history splits follow its rows and the pages its tiles
@@ -1634,9 +1637,9 @@ void stageEncoding(metal::MetalBackend &backend) {
 }
 
 // Block lists (ops::AttentionBlocks): a layout of token-major values runs
-// the sparse kernels, compiled for the group of twelve over two KV heads
-// alone, and one of dimension-major values the page loop, which has no group
-// of twelve. A sparse split binds the lists and their counts after its
+// the sparse kernels, compiled for the groups of twelve and eight over two KV
+// heads alone (none for sixteen), and one of dimension-major values the page
+// loop, which has no group of twelve. A sparse split binds the lists and their counts after its
 // page tables and its reduce the counts, before their parameters, which hold
 // each sequence's lists' stride and its first list; without lists both bind
 // another buffer of the dispatch there, and a sequence without lists beside
@@ -1658,8 +1661,8 @@ void attentionBlocks(metal::MetalBackend &backend) {
   tokenMajor.reads = kv::Reads::SelectedBlocks;
   rejects([&] { (void)planOf(sequences, 24, dense); }, "no paged-attention kernel for layout",
           "the sparse kernels took dimension-major values");
-  rejects([&] { (void)planOf(sequences, 16, tokenMajor); }, "no sparse attention kernel for layout",
-          "the page loop took token-major values");
+  rejects([&] { (void)planOf(sequences, 32, tokenMajor); }, "no sparse attention kernel for layout",
+          "a group without sparse kernels took token-major values");
   const auto buffer = [&](uint64_t bytes) { return test::sharedBuffer(backend, bytes); };
   // Staging for every sequence's rows of every head of the widest group.
   const metal::MetalBuffer staging = buffer(uint64_t{dense.kvHeads} * (64 + 32 + 32) * 12 * 256 * 2),
@@ -1674,8 +1677,7 @@ void attentionBlocks(metal::MetalBackend &backend) {
   const metal::MetalBuffer listBuffer = buffer(uint64_t{lists} * entries * 4), counts = buffer(lists * 4);
   // Locations of every list the dispatches read, and a page table for them.
   const metal::MetalBuffer locations = buffer(uint64_t{lists} * entries * 4), locationPages = buffer(64);
-  for (const uint32_t queryHeads : {16U, 24U}) {
-    const bool sparse = queryHeads == 24;
+  for (const auto [queryHeads, sparse] : {std::pair{16U, false}, std::pair{24U, true}, std::pair{16U, true}}) {
     const kv::Layout layout = sparse ? tokenMajor : dense;
     const auto plan = planOf(sequences, queryHeads, layout);
     require(plan.sparse == sparse, "a plan's kernels do not take block lists as its group size states");
@@ -1748,7 +1750,7 @@ void attentionBlocks(metal::MetalBackend &backend) {
         attend(located, {listBuffer, counts, listStride, first, locations, locationPages});
         const metal::ComputeDispatch &split = located.dispatches()[0];
         require(bindsLists(split, located.dispatches()[1], 2) && split.buffers[8 + SPLASH_MAXIMUM_BATCH_WIDTH].buffer.sameView(locations) &&
-                    split.buffers[9 + SPLASH_MAXIMUM_BATCH_WIDTH].buffer.sameView(locationPages) && split.pipelineName == locatedSplitName(layout),
+                    split.buffers[9 + SPLASH_MAXIMUM_BATCH_WIDTH].buffer.sameView(locationPages) && split.pipelineName == locatedSplitName(queryHeads, layout),
                 "a located split does not bind its lists' locations and their pages before its parameters");
         rejects([&] { attend(refused, {listBuffer, counts, listStride, first, locations, {}}); },
                 "attention block locations need their pages", "block locations without pages were taken");

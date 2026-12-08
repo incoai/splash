@@ -311,6 +311,77 @@ void testAUnitsWaitRunsOutWithoutACommand() {
   spill.runUntilIdle();
 }
 
+// A lane free to run keeps no retry time. A Normal prompt whose unit meets the wall, where its pages' copies start,
+// takes a retry time 100 ms on (Engine::refuse), and a Foreground decoder and prompt sent then hold it off past that
+// time. Once the decoder's step right after a unit of the Foreground prompt meets the wall, its own copies on their
+// way, the prompt's next unit waits for it and no command runs (Scheduler::waitsUntil). The engine asked to be woken at
+// once, for the Normal lane's retry long past, which no tick acts on before that wait ends: its loop polled without
+// blocking meanwhile.
+void testALaneFreeToRunKeepsNoRetryTime() {
+  Spilling spill(100'000, true, 1'000'000, 0, {4}, {}, {}, false, {.count = 8192});
+  spill.model.decodeTokens = KvCache::pageTokens;
+  spill.model.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
+    return test::CommandTimes{.wallMilliseconds = 10.0};
+  };
+  const auto submit = [&](uint64_t id, uint32_t tokens, uint32_t output, RequestPriority priority) {
+    EngineRequest sent = request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
+    sent.maxNewTokens = output;
+    sent.deadlineMilliseconds = 1e9;
+    sent.priority = priority;
+    spill.engine.submit(std::move(sent));
+  };
+  const auto fullPages = [&] {
+    return static_cast<uint32_t>(spill.storage.allocatedBytes() / spill.storage.bytesPerPage(kv::PageForm::Full));
+  };
+  const auto processed = [&](uint64_t id) {
+    for (const ActiveRequestSnapshot &active : spill.engine.snapshot().activeRequests)
+      if (active.id == id)
+        return active.promptProcessed;
+    return 0u;
+  };
+  // The Normal prompt's first unit runs and leaves the wall; its second meets it and takes a retry time.
+  submit(3, 512 + 12 * 2048, 8, RequestPriority::Normal);
+  for (uint32_t step = 0; step < 10 && !spill.engine.commandInFlight(); ++step)
+    static_cast<void>(spill.engine.tick(spill.now++));
+  spill.storage.budgetPages = fullPages();
+  for (uint32_t step = 0; step < 10 && (spill.engine.tick(spill.now) || spill.engine.commandInFlight()); ++step)
+    spill.now += 1.0;
+  const double retry = spill.now + kResourceRetryBackoffMilliseconds;
+  require(processed(3) == 2048 && spill.engine.nextWakeupMilliseconds() == retry,
+          "the Normal prompt's second unit took no retry time at the wall");
+  // Room again for the Foreground decoder and prompt; past the Normal lane's retry, the wall stands again once a
+  // unit of the prompt is in flight and no Full page is free.
+  spill.storage.budgetPages = 8192;
+  submit(1, 7 * KvCache::pageTokens + 25, 4'000, RequestPriority::Foreground);
+  submit(2, 512 + 40 * 2048, 8, RequestPriority::Foreground);
+  uint64_t units = spill.engine.snapshot().scheduler.prefillBatches;
+  bool walled = false;
+  uint32_t idleTicks = 0, past = 0;
+  for (uint32_t step = 0; step < 300; ++step) {
+    const bool progressed = spill.engine.tick(spill.now);
+    const uint64_t planned = spill.engine.snapshot().scheduler.prefillBatches;
+    if (!walled && spill.now > retry && planned > units && spill.engine.commandInFlight() &&
+        spill.events.outputs.contains(1) && !spill.pool.freePageCount(kv::PageForm::Full)) {
+      spill.storage.budgetPages = fullPages();
+      walled = true;
+    }
+    units = planned;
+    const std::optional<double> wakeup = spill.engine.nextWakeupMilliseconds();
+    const bool nothing = !progressed && !spill.engine.commandInFlight();
+    idleTicks += walled && nothing;
+    past += nothing && wakeup && *wakeup <= spill.now;
+    spill.now += 1.0;
+  }
+  require(walled && idleTicks > 50 && processed(3) == 2048,
+          "the Foreground lanes did not meet the wall, or the Normal lane ran");
+  require(!past, "after " + std::to_string(past) + " ticks that did nothing the engine asked to be woken at a time "
+                 "already past");
+  spill.storage.budgetPages = 8192;
+  for (const uint64_t id : {1, 2, 3})
+    spill.engine.cancel(id, 0.0);
+  spill.runUntilIdle();
+}
+
 // The prompt's TTFT shows its unit's wait for the decoder whose memory lands (TtftPart::UnitWait), all of it, which
 // it counted as the rest's idle time.
 void testAUnitsWaitCountsInItsPromptsTtft() {
@@ -1667,6 +1738,59 @@ void testAStartThatCannotSpillStartsResidentWhereMemoryHoldsIt() {
                         std::vector<std::string>{closed ? "capacity_exhausted" : "kv_disk_quota"} &&
                     (closed ? counts.refusedClosed : counts.refusedQuota) == 1 && spill.model.prefillChunks[1] == 0,
                 "a start memory did not hold started" + when);
+    }
+}
+
+// An image start whose images do not fit beside its prompt's KV in what the memory plan holds a lone
+// request spills, and is served, where memory holds its projection: placed in memory, it was refused at
+// its start, though a longer prompt, which memory did not hold, spilled and was served. A second beside
+// it, short of the quota the first holds, waits for that quota: in memory it would be refused. Where the
+// SSD cache cannot take it, the tier closed, it goes in memory, under --kv-spill always too, and is
+// refused there before it begins. The same prompt without its image starts as its KV alone places it.
+void testAnImageThatCannotFitBesideItsKvSpills() {
+  // The plan's lone request holds the KV of 1,000 tokens beside the images' 600 KiB, 3,200 beside nothing.
+  const auto beside = [](uint64_t bytes) { return bytes ? uint64_t{1'000} : uint64_t{3'200}; };
+  // A prompt of 40 pages and a token, its 8 tokens of output projecting 41 pages, which memory holds.
+  const auto prompt = [](uint64_t id, bool image) {
+    EngineRequest value = Spilling::prompt(id, static_cast<uint32_t>(id), 40, 8);
+    if (image) {
+      value.images = {{0, 16, 8, 8, id, id}};
+      value.imagePixels.assign(value.images.front().pixelBytes(ops::kImagePatchPixels), 1);
+    }
+    return value;
+  };
+  for (const bool closed : {false, true})
+    for (const bool always : {false, true}) {
+      // Memory holds 200 pages, the resident context 100, and the quota 60: one start's 40, not two.
+      Spilling spill(60, always, 100 * 100, 0, {4}, {}, {.limitBytes = 200 * 100}, false, {},
+                     kResourceWaitTimeoutMilliseconds, beside);
+      spill.tier.writableFile = !closed;
+      spill.model.imageBytes = 600 * 1024;
+      const std::string when = std::string(always ? " under --kv-spill always" : "") +
+                               (closed ? " while the tier took no writes" : "");
+      spill.engine.submit(prompt(1, true));
+      if (!closed) {
+        spill.engine.submit(prompt(3, true));
+        spill.runUntil([&] { return spill.engine.resourceWaitSnapshot(spill.now).diskQuota == 1; },
+                       "an image start short of the quota did not wait for it");
+      }
+      spill.runUntilIdle();
+      if (closed)
+        require(spill.events.failures == std::vector<std::string>{"capacity_exhausted"} &&
+                    spill.events.capacities.front() == CapacityShortfall{CapacityLimit::ImageMemory, 999} &&
+                    !spill.model.requests.contains(1),
+                "an image start in memory whose images do not fit beside its KV was not refused before it began" +
+                    when + failureDetail(spill.events));
+      else
+        require(spill.events.completedCount == 2 && spill.events.failures.empty() &&
+                    spill.engine.snapshot().spill.spill == 2,
+                "image starts whose images do not fit beside their KV in memory did not spill and complete" + when +
+                    failureDetail(spill.events));
+      spill.engine.submit(prompt(2, false));
+      spill.runUntilIdle();
+      const SpillRequestsSnapshot counts = spill.engine.snapshot().spill;
+      require(spill.events.usage.contains(2) && counts.resident == (always && !closed ? 0 : 1),
+              "the prompt without its image did not start as its KV alone places it" + when);
     }
 }
 
@@ -4706,6 +4830,7 @@ std::span<const test::TestCase> spillTests() {
        testAConversionWithCopiesRunsInTheCommandItConvertsFor},
       {"testAUnitsWaitEndsWithItsLanes", testAUnitsWaitEndsWithItsLanes},
       {"testAUnitsWaitRunsOutWithoutACommand", testAUnitsWaitRunsOutWithoutACommand},
+      {"testALaneFreeToRunKeepsNoRetryTime", testALaneFreeToRunKeepsNoRetryTime},
       {"testAUnitsWaitCountsInItsPromptsTtft", testAUnitsWaitCountsInItsPromptsTtft},
       {"testAConvertedLaneResumesUnderTheSpillRules", testAConvertedLaneResumesUnderTheSpillRules},
       {"testAConvertedLanesMovesReleaseTheExtentsTheyEmpty", testAConvertedLanesMovesReleaseTheExtentsTheyEmpty},
@@ -4749,6 +4874,7 @@ std::span<const test::TestCase> spillTests() {
       {"testASpillStartCountsTheCopiesItRestores", testASpillStartCountsTheCopiesItRestores},
       {"testAStartThatCannotSpillStartsResidentWhereMemoryHoldsIt",
        testAStartThatCannotSpillStartsResidentWhereMemoryHoldsIt},
+      {"testAnImageThatCannotFitBesideItsKvSpills", testAnImageThatCannotFitBesideItsKvSpills},
       {"testWriteBudgetRefusalSaysWhenToRetry", testWriteBudgetRefusalSaysWhenToRetry},
       {"testPrefillGroupsFollowIndexPages", testPrefillGroupsFollowIndexPages},
       {"testALaneThatTakesSpilledBlocksAsItPrefillsRunsPrefillGroups",

@@ -162,7 +162,8 @@ struct ServeSettings: Equatable {
 /// and how its value is chosen. `all` holds every option `splash serve` takes but those the app
 /// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
 /// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--chat-template-file`)
-/// and `--reasoning-effort`, which it leaves to the command line.
+/// and `--reasoning-effort`, which it leaves to the command line. `--loop-adapter` takes the
+/// adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs.
 struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"
@@ -454,7 +455,18 @@ extension LaunchOption {
             flag: "--language-only", title: "Text only",
             help: "Leaves the model’s vision out: it loads less, and refuses images and PDFs.",
             section: .main, kind: .toggle(on: true)),
+        LaunchOption(
+            flag: "--loop-adapter", title: "Loop",
+            help: "Runs the model’s middle layers two or three times a token with Looped-Qwen4-35B-A3B’s adapter, a 24 MB download: each answer comes about a quarter slower with two passes and about two fifths slower with three.",
+            section: .main,
+            kind: .choice(standard: "Off",
+                          choices: [("\(LaunchOption.loopedQwen4):mlx/default_t2", "2 Passes"),
+                                    ("\(LaunchOption.loopedQwen4):mlx/default_t3", "3 Passes")],
+                          custom: nil)),
     ]
+
+    /// The repository of the loop adapters the app offers (`--loop-adapter`).
+    static let loopedQwen4 = "sliderforthewin/Looped-Qwen4-35B-A3B"
 
     private static let memory: [LaunchOption] = [
         LaunchOption(
@@ -479,11 +491,11 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "16G"))),
         LaunchOption(
             flag: "--ple-memory", title: "PLE table",
-            help: "Memory for Qwen3.8-Flash-Next’s per-layer n-gram embedding table; the rest is read from the SSD. All loads the whole table, tens of GB.",
+            help: "Memory for the per-layer n-gram embedding table of Qwen3.8-Flash-Next and Qwen4-35B-A3B; the rest is read from the SSD. All loads the whole table: 11.5 GB for Qwen4-35B-A3B's 4-bit GGUF, 28.8 GB for Flash-Next's.",
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "2G"))),
         LaunchOption(
             flag: "--sparse-kv-memory", title: "Sparse KV cache",
-            help: "Memory for the sparse-attention KV blocks Qwen3.8-Flash-Next reads back from the SSD; never below its floor.",
+            help: "Memory for the sparse-attention KV blocks Qwen3.8-Flash-Next and Qwen4-35B-A3B read back from the SSD; never below its floor.",
             section: .memory, kind: .choice(standard: "Auto", choices: [], custom: size(example: "1200M")),
             requires: [ssdCache]),
     ]
@@ -582,6 +594,10 @@ extension LaunchOption {
             help: "What closes thinking where its budget runs out, such as a sentence that turns to the answer.",
             section: .api,
             kind: .text(Value(prompt: "Model’s Default", message: "", parse: { $0.isEmpty ? nil : $0 }), list: false)),
+        LaunchOption(
+            flag: "--strict-thinking", title: "Finish thinking",
+            help: "The model can’t end a reply while it is still thinking. Some models stop mid-thought, which leaves a coding agent a reply of reasoning alone.",
+            section: .api, kind: .toggle(on: true)),
         LaunchOption(
             flag: "--served-model-name", title: "Served model names",
             help: "More names requests may give the model, such as gpt-4o for an app that asks for it.",
@@ -826,10 +842,10 @@ enum ContextLength {
         "Past the model’s own window\(window.map { ", \(figure($0))," } ?? "") it stretches it with YaRN, which changes answers at every length."
     }
 
-    /// The most context `splash serve` takes, its MAX_YARN_CONTEXT_TOKENS, which a test holds this
+    /// The most context `splash serve` takes, its MAX_CONTEXT_TOKENS, which a test holds this
     /// to (ServeSettingsTests); dev/tests/install/test_families.py holds that to the most any
     /// family serves.
-    static let ceiling = 1_010_000
+    static let ceiling = 1_048_576
 
     /// A length typed as `--max-context` takes it: a token count, with K for 1024 tokens or M for
     /// a million, up to `ceiling`; nil for anything else.

@@ -464,6 +464,49 @@ class SchemaFallbackTests(HarnessTestCase):
                 )
                 self.assertEqual(accepted, bound > limit)
 
+    def test_decimal_steps_are_judged_as_the_grammar_judges_them(self):
+        # The grammar holds a number to a decimal multipleOf exactly; in
+        # binary floating point 19.99 / 0.01 is 1998.9999999999998.
+        for step, multiples, others in (
+            (0.01, ("19.99", "0.07", "0.29", "1.15", "19.98", "100"), ("0.075",)),
+            (0.1, ("0.3", "0.7", "2.3"), ("0.35",)),
+            (2, ("4", "100"), ("3", "4.5")),
+        ):
+            schema = {
+                "type": "object",
+                "properties": {"price": {"type": "number", "multipleOf": step}},
+                "required": ["price"],
+                "additionalProperties": False,
+            }
+            grammar = tool_schema.json_grammar(schema, False, chat_format=QWEN)
+            for strict, (number, multiple) in product(
+                (True, False),
+                [(number, True) for number in multiples]
+                + [(number, False) for number in others],
+            ):
+                _, validator = tool_schema.normalize_response_format(
+                    {
+                        "type": "json_schema",
+                        "json_schema": {"schema": schema, "strict": strict},
+                    }
+                )
+                answer = f'{{"price":{number}}}'
+                with self.subTest(step=step, number=number, strict=strict):
+                    tokens = self.tokenizer.encode(answer).ids
+                    matcher = LLMatcher(self.guidance, grammar)
+                    self.assertEqual(
+                        matcher.validate_tokens(tokens) == len(tokens)
+                        and matcher.consume_tokens(tokens)
+                        and matcher.is_accepting(),
+                        multiple,
+                    )
+                    if multiple:
+                        model_output.validate_response_content(answer, validator)
+                    else:
+                        with self.assertRaises(api.APIError) as caught:
+                            model_output.validate_response_content(answer, validator)
+                        self.assertEqual(caught.exception.code, "invalid_model_output")
+
     def test_unenforced_assertions_refuse_strict_answers_only(self):
         # A strict response format whose grammar would leave a keyword out
         # is refused before generation, in each dialect's error shape (Chat

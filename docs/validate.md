@@ -149,6 +149,14 @@ streams the PLE table unless `--ple-memory off`, the oracle loads it whole
 unless `--ple-memory` streams it, and its weights then need 37555 MiB, which
 it refuses at once on the M6 (11-03); `237M` is the row cache `splash serve`
 gives the table there, with which the 32K check passed.
+Qwen4-35B-A3B's UD-Q4_K_M target is 33555 MiB of GGUF, of which its PLE table
+is 10986 MiB and its routed experts 19233 MiB (12-03). `splash serve` leaves
+the table on the SSD behind a row cache of 2097152 rows in 198 MiB
+(`--ple-memory` auto, 64 GB M5 Pro, 12-03), but the oracle would load it
+whole, so every run takes `ORACLE_ARGS="--ple-memory 198M"`, and, on a Mac
+whose memory does not hold the experts beside the other 3336 MiB of weights and
+a check's need (any 24 GB Mac), the `--expert-memory` that the spill check
+names as well.
 
 The engine's `--kv-spill always`, which `splash serve` never passes, keeps
 the KV of every request of a block-sparse target on the SSD cache

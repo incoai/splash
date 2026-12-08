@@ -39,6 +39,7 @@
 // check and its target (model/Inkling2LoopTarget.hpp) read. Its weights load
 // from a GGUF.
 
+#include "LayerLoop.hpp"
 #include "QwenHybridLayout.hpp"
 #include "QwenTarget.hpp"
 #include "QwenTargetFiles.hpp"
@@ -138,27 +139,19 @@ struct Inkling2LoopSchedule final {
            applications() <= 64 && s.convolutionTaps > 1 && s.hiddenSize && s.kvWidth;
   }
 
-  [[nodiscard]] constexpr uint32_t loopLayers() const noexcept { return shape.loopEndLayer - shape.loopFirstLayer; }
-  [[nodiscard]] constexpr bool isLoopLayer(uint32_t layer) const noexcept {
-    return layer >= shape.loopFirstLayer && layer < shape.loopEndLayer;
+  // Its applications (model/LayerLoop.hpp); the layers a step runs, one per
+  // application, are the family's shared QwenTargetDimensions::layers
+  // (Inkling2LoopLayout).
+  [[nodiscard]] constexpr LayerLoop loop() const noexcept {
+    return {shape.weightLayers, shape.loopFirstLayer, shape.loopEndLayer, shape.loopPasses};
   }
-  // The layers a step runs, one per application: the family's shared
-  // QwenTargetDimensions::layers (Inkling2LoopLayout).
-  [[nodiscard]] constexpr uint32_t applications() const noexcept {
-    return shape.weightLayers + (shape.loopPasses - 1) * loopLayers();
-  }
+  [[nodiscard]] constexpr uint32_t loopLayers() const noexcept { return loop().loopLayers(); }
+  [[nodiscard]] constexpr bool isLoopLayer(uint32_t layer) const noexcept { return loop().isLoopLayer(layer); }
+  [[nodiscard]] constexpr uint32_t applications() const noexcept { return loop().applications(); }
   [[nodiscard]] constexpr uint32_t weightLayer(uint32_t application) const noexcept {
-    if (application < shape.loopFirstLayer) return application;
-    const uint32_t looped = application - shape.loopFirstLayer;
-    if (looped < shape.loopPasses * loopLayers()) return shape.loopFirstLayer + looped % loopLayers();
-    return application - (shape.loopPasses - 1) * loopLayers();
+    return loop().weightLayer(application);
   }
-  // Its pass of the loop from 0; 0 outside the loop.
-  [[nodiscard]] constexpr uint32_t pass(uint32_t application) const noexcept {
-    if (application < shape.loopFirstLayer) return 0;
-    const uint32_t pass = (application - shape.loopFirstLayer) / loopLayers();
-    return pass < shape.loopPasses ? pass : 0;
-  }
+  [[nodiscard]] constexpr uint32_t pass(uint32_t application) const noexcept { return loop().pass(application); }
   // Whether the application pushes its input rows onto the block stack
   // (is_block_boundary): its mixer's output is then the residual alone.
   [[nodiscard]] constexpr bool boundary(uint32_t application) const noexcept {
@@ -347,10 +340,8 @@ struct Inkling2LoopLayout final : QwenHybridLayout {
 
   // Inkling-2-Mini's, its first family (kFamilies).
   constexpr Inkling2LoopLayout()
-      : QwenHybridLayout{{// Served up to Splash's serving ceiling of 1,010,000 tokens
-                          // (serve_options.MAX_YARN_CONTEXT_TOKENS, which every family's served
-                          // context stays within), below its own window (modelContextTokens) until
-                          // that ceiling is raised; it has no RoPE to stretch.
+      : QwenHybridLayout{{// Served up to 1,010,000 tokens, below its own window
+                          // (modelContextTokens); it has no RoPE to stretch.
                           .nativeContextTokens = 1'010'000,
                           // Its applications (applications()).
                           .layers = 48,

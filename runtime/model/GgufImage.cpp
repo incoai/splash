@@ -7,10 +7,12 @@
 #include "model/WeightLayout.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -88,11 +90,9 @@ bool routerType(uint32_t type) { return floatProjectionType(type) || (quantizedT
 // A projection of fewer rows than a plane tile (smallProjection): a float
 // projection's type, or a quantized one.
 bool smallProjectionType(uint32_t type) { return floatProjectionType(type) || quantizedType(type); }
-// A tensor of F32 rows (floatRows): F32, or BF16 or Q8_0, which widen or
-// decode to it.
-bool floatRowType(uint32_t type) { return floatProjectionType(type) || type == ggml::kQ8_0; }
-// A tensor the float projection runs (floatTensor): a float projection's
-// type, or any of a format, which decodes to F32.
+// A tensor the float projection runs (floatTensor) or of F32 rows
+// (floatRows): a float projection's type, or any of a format, which decodes
+// to F32.
 bool floatTensorType(uint32_t type) { return floatProjectionType(type) || quantizedType(type); }
 
 // Throws unless a [rows, columns] tensor in format is whole plane tiles,
@@ -135,30 +135,33 @@ public:
       if (!read_.contains(tensor.name) && !inBlocks(tensor.name, layers, layers + extraBlocks))
         add(tensor.name, "unused");
   }
+  // A tensor's fault counts once, however many times the plan reads it (the
+  // projections a fused tensor holds each read it).
   void add(std::string_view tensor, std::string fault) {
+    if (!added_.insert(std::string(tensor) + " (" + fault + ")").second) return;
     const size_t dot = tensor.starts_with("blk.") ? tensor.find('.', 4) : std::string_view::npos;
     const bool layered = dot != std::string_view::npos;
     if (layered) tensor.remove_prefix(dot + 1);
-    const auto found = std::find_if(faults_.begin(), faults_.end(),
-                                    [&](const Fault &f) { return f.tensor == tensor && f.fault == fault; });
-    Fault &entry = found != faults_.end() ? *found : faults_.emplace_back(Fault{std::string(tensor), std::move(fault)});
-    entry.layers += layered;
+    const auto [entry, added] = layers_.try_emplace({std::string(tensor), std::move(fault)}, 0);
+    if (added) faults_.push_back(entry);
+    entry->second += layered;
   }
   [[nodiscard]] bool empty() const noexcept { return faults_.empty(); }
   [[nodiscard]] std::string text() const {
     std::string result;
-    for (const Fault &f : faults_) {
-      result += (result.empty() ? "" : ", ") + f.tensor + " (" + f.fault + ")";
-      if (f.layers) result += " in " + std::to_string(f.layers) + (f.layers == 1 ? " layer" : " layers");
+    for (const auto &entry : faults_) {
+      const auto &[tensor, fault] = entry->first;
+      result += (result.empty() ? "" : ", ") + tensor + " (" + fault + ")";
+      if (const uint32_t layers = entry->second)
+        result += " in " + std::to_string(layers) + (layers == 1 ? " layer" : " layers");
     }
     return result;
   }
 
 private:
-  struct Fault {
-    std::string tensor, fault;
-    uint32_t layers = 0; // 0 for a tensor of no layer
-  };
+  // The faults, each a tensor and what is wrong with it, and the layers each
+  // is in (0 for a tensor of no layer).
+  using Layers = std::map<std::pair<std::string, std::string>, uint32_t>;
   // Whether `name` is a tensor of a block blk.N. with first <= N < end.
   static bool inBlocks(std::string_view name, uint64_t first, uint64_t end) {
     if (!name.starts_with("blk.")) return false;
@@ -167,8 +170,13 @@ private:
     const auto [at, error] = std::from_chars(name.data() + 4, last, block);
     return error == std::errc{} && at != last && *at == '.' && block >= first && block < end;
   }
-  std::vector<Fault> faults_;
-  std::set<std::string, std::less<>> read_;
+  // An add finds its fault here by key: a split GGUF's parts may list any
+  // number of tensors no block reads, and comparing each with every fault
+  // found before it would cost the square of their number.
+  Layers layers_;
+  // The faults in the order first found.
+  std::vector<Layers::const_iterator> faults_;
+  std::set<std::string, std::less<>> read_, added_;
 };
 
 // Plans one image. A missing tensor or one of a type this build cannot load
@@ -193,19 +201,45 @@ public:
                 floatType(tensor->type) ? Conversion::None : Conversion::WidenToFloat32);
   }
 
-  // Quantized rows [N, windows * K] repacked into planes (planeRows), rows in
-  // `order`, as `windows` column windows of K inputs, window w's N rows after
-  // window w - 1's (TensorRows::windows).
-  void quantized(const std::string &name, uint64_t rows, uint64_t columns, RowOrder order = {},
+  // The rows a projection's image takes of a GGUF tensor: the tensor `name`
+  // whole, or, where tensorRows is set, rows [first, first + its rows) of a
+  // tensor of tensorRows rows that holds several projections back to back
+  // (llama.cpp's fused attn_qkv_gate and ssm_beta_alpha; sources), which
+  // load as the projection's own tensor would.
+  struct Source {
+    Source(std::string tensor, uint64_t firstRow = 0, uint64_t allRows = 0)
+        : name(std::move(tensor)), first(firstRow), tensorRows(allRows) {}
+    Source(const char *tensor) : Source(std::string(tensor)) {}
+    std::string name;
+    uint64_t first = 0;
+    uint64_t tensorRows = 0;
+  };
+
+  // The sources of two projections a GGUF stores as the tensors `first` and
+  // `second`, of firstRows and secondRows rows: those tensors, or, in a GGUF
+  // that holds neither but `fused`, its first firstRows rows and the
+  // secondRows after them. A fused tensor beside either is left unread, so
+  // the plan refuses it as unused.
+  std::pair<Source, Source> sources(const std::string &fused, const std::string &first, uint64_t firstRows,
+                                    const std::string &second, uint64_t secondRows) const {
+    if (file_.find(first) || file_.find(second) || !file_.find(fused)) return {Source(first), Source(second)};
+    const uint64_t rows = firstRows + secondRows;
+    return {Source(fused, 0, rows), Source(fused, firstRows, rows)};
+  }
+
+  // Quantized rows [N, windows * K] of `source` repacked into planes
+  // (planeRows), rows in `order`, as `windows` column windows of K inputs,
+  // window w's N rows after window w - 1's (TensorRows::windows).
+  void quantized(const Source &source, uint64_t rows, uint64_t columns, RowOrder order = {},
                  uint32_t windows = 1) {
-    const GgufTensor *tensor = find(name, quantizedType);
+    const GgufTensor *tensor = find(source.name, quantizedType);
     if (!tensor) return;
-    if (tensor->rows() != rows || tensor->columns() != windows * columns)
-      throw GgufError("unexpected shape for " + name);
-    const TensorRows source = planeRows(*tensor, rows, columns, order);
-    Repack repack = image_.planes(gguf_format_of(source.type), windows * rows, columns, name);
+    if (!holds(*tensor, source, rows) || tensor->columns() != windows * columns)
+      throw GgufError("unexpected shape for " + source.name);
+    const TensorRows sourceRows = sliced(planeRows(*tensor, tensor->rows(), columns, order), source, rows);
+    Repack repack = image_.planes(gguf_format_of(sourceRows.type), windows * rows, columns, source.name);
     for (uint32_t window = 0; window < windows; ++window) {
-      TensorRows part = source;
+      TensorRows part = sourceRows;
       part.windows = windows;
       part.window = window;
       repack.sources.push_back(std::move(part));
@@ -302,26 +336,31 @@ public:
   // any other type decoded. A pair of BF16 or
   // F16 is a float tensor too: a float segment reads the input unrotated
   // (requireRotation), as Prism's BF16 alpha/beta need, and leaves the GDN
-  // input projection on Apple9's register tile, which takes no F16.
-  void alphaBeta(const std::string &betaName, const std::string &alphaName) {
-    const GgufTensor *beta = find(betaName, alphaBetaType), *alpha = find(alphaName, alphaBetaType);
+  // input projection on Apple9's register tile, which takes no F16. The two
+  // halves of one fused tensor (sources) are a pair of its type.
+  void alphaBeta(const Source &betaSource, const Source &alphaSource) {
+    const GgufTensor *beta = find(betaSource.name, alphaBetaType), *alpha = find(alphaSource.name, alphaBetaType);
     if (!beta || !alpha) return;
     const uint32_t heads = geometry_.gdnValueHeads, hidden = geometry_.hiddenSize;
-    for (const GgufTensor *t : {beta, alpha})
-      if (t->rows() != heads || t->columns() != hidden)
-        throw GgufError("alpha/beta must be [" + std::to_string(heads) + ", hidden]: " + t->name);
+    const std::array<std::pair<const GgufTensor *, const Source *>, 2> pair{{{beta, &betaSource}, {alpha, &alphaSource}}};
+    for (const auto &[t, source] : pair)
+      if (!holds(*t, *source, heads) || t->columns() != hidden)
+        throw GgufError("alpha/beta must be [" + std::to_string(heads) + ", hidden] rows: " + t->name);
+    // A source's heads rows of rowBytes each in grouped head order.
+    const auto rowsOf = [&](const GgufTensor &t, const Source &source, uint64_t rowBytes) {
+      return sliced(tensorRows(t, t.rows(), rowBytes, grouped(0, 1)), source, heads);
+    };
     if (beta->type != alpha->type || !quantizedType(beta->type) || float16Type(beta->type)) {
       const bool bfloat16 = floatRowsType(*beta) == ggml::kBF16 && floatRowsType(*alpha) == ggml::kBF16;
       const uint64_t rowBytes = uint64_t{hidden} * (bfloat16 ? sizeof(uint16_t) : sizeof(float));
       image_.descriptor(bfloat16 ? ggml::kBF16 : ggml::kF32, 2ull * heads, hidden, {}, {2 * heads * rowBytes, 0, 0},
-                        betaName);
+                        betaSource.name);
       uint64_t destination = image_.section(2 * heads * rowBytes);
-      for (const GgufTensor *t : {beta, alpha}) {
+      for (const auto &[t, source] : pair) {
         if (quantizedType(t->type) && !bfloat16) {
-          image_.copyAt(destination, tensorRows(*t, heads, storedRowBytes(*t), grouped(0, 1)),
-                        Conversion::DequantizeToFloat32);
+          image_.copyAt(destination, rowsOf(*t, *source, storedRowBytes(*t)), Conversion::DequantizeToFloat32);
         } else {
-          image_.copyAt(destination, tensorRows(*t, heads, t->bytes / heads, grouped(0, 1)),
+          image_.copyAt(destination, rowsOf(*t, *source, t->bytes / t->rows()),
                         bfloat16 && floatType(t->type) ? Conversion::NarrowToBfloat16 : Conversion::None);
         }
         destination += heads * rowBytes;
@@ -330,8 +369,8 @@ public:
     }
     const uint32_t format = imageFormat(*beta);
     const uint64_t rowBytes = ggufRowBytes(kQuantFormats[format], hidden);
-    Repack repack = image_.planes(format, tiledRows(2ull * heads), hidden, alphaName);
-    for (const GgufTensor *t : {beta, alpha}) repack.sources.push_back(tensorRows(*t, heads, rowBytes, grouped(0, 1)));
+    Repack repack = image_.planes(format, tiledRows(2ull * heads), hidden, alphaSource.name);
+    for (const auto &[t, source] : pair) repack.sources.push_back(rowsOf(*t, *source, rowBytes));
     image_.repack(std::move(repack));
   }
 
@@ -435,24 +474,25 @@ public:
     copiedRows(*tensor, storedRowBytes(*tensor));
   }
 
-  // An F32, BF16 or Q8_0 tensor [rows, columns] as F32 rows: as stored, or
-  // the F32 values BF16 widens to and Q8_0 decodes to exactly (the
-  // hyper-connections' injection weights and the MoE shared-expert scalar
-  // gate, which the select kernel reads). withDescriptor makes it a float
-  // tensor a projection or the MoE block reads, else it is its rows alone.
-  void floatRows(const std::string &name, uint64_t rows, uint64_t columns, bool withDescriptor) {
-    const GgufTensor *tensor = find(name, floatRowType);
+  // A tensor [rows, columns] as F32 rows (the hyper-connections' injection
+  // weights and the MoE shared-expert scalar gate, which the select kernel
+  // reads): F32 as stored, BF16 widened, and another type of a format as
+  // the F32 values the GPU decodes from its rows as stored, as floatTensor's.
+  // A part of a fused tensor (sources) is whole rows as stored, so whole
+  // blocks of any format. withDescriptor makes it a float tensor a
+  // projection or the MoE block reads, else it is its rows alone.
+  void floatRows(const Source &source, uint64_t rows, uint64_t columns, bool withDescriptor) {
+    const GgufTensor *tensor = find(source.name, floatTensorType);
     if (!tensor) return;
-    if (tensor->rows() != rows || tensor->columns() != columns)
-      throw GgufError("expected an F32, BF16 or Q8_0 [" + std::to_string(rows) + ", " + std::to_string(columns) +
-                      "] tensor: " + name);
-    const bool widen = tensor->type == ggml::kBF16, dequantize = tensor->type == ggml::kQ8_0;
+    if (!holds(*tensor, source, rows) || tensor->columns() != columns)
+      throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] tensor: " +
+                      source.name);
     if (withDescriptor)
-      image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, name);
-    image_.copy(tensorRows(*tensor, rows, tensor->bytes / rows),
-                widen        ? Conversion::WidenToFloat32
-                : dequantize ? Conversion::DequantizeToFloat32
-                             : Conversion::None);
+      image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, source.name);
+    image_.copy(sliced(tensorRows(*tensor, tensor->rows(), storedRowBytes(*tensor)), source, rows),
+                floatType(tensor->type)       ? Conversion::None
+                : tensor->type == ggml::kBF16 ? Conversion::WidenToFloat32
+                                              : Conversion::DequantizeToFloat32);
   }
 
   // A table's rows [rows, columns] in a GGUF format, after their descriptor
@@ -485,6 +525,20 @@ private:
     if (tensor && accepted(tensor->type)) return tensor;
     reject(name, tensor);
     return nullptr;
+  }
+
+  // Whether `tensor` holds the `rows` rows `source` takes of it: all its rows,
+  // or rows within the tensorRows it holds.
+  static bool holds(const GgufTensor &tensor, const Source &source, uint64_t rows) {
+    if (!source.tensorRows) return tensor.rows() == rows;
+    return tensor.rows() == source.tensorRows && source.first <= tensor.rows() && rows <= tensor.rows() - source.first;
+  }
+
+  // The `rows` rows of `all`, a tensor's rows, that `source` takes.
+  static TensorRows sliced(TensorRows all, const Source &source, uint64_t rows) {
+    all.first = source.first;
+    all.rows = rows;
+    return all;
   }
 
   const GgufTensor *floatVector(const std::string &name, uint64_t elements) {
@@ -603,9 +657,16 @@ void mixerImage(Builder &b, const QwenTargetDimensions &g, const std::string &p,
   } else {
     const uint32_t valueRows = g.gdnValueHeads * g.gdnHeadDimension;
     const uint32_t keyRows = g.convolutionDimension - valueRows; // q and k
-    b.quantized(p + "attn_qkv.weight", g.convolutionDimension, g.hiddenSize, b.grouped(keyRows, g.gdnHeadDimension));
-    b.quantized(p + "attn_gate.weight", valueRows, g.hiddenSize, b.grouped(0, g.gdnHeadDimension));
-    b.alphaBeta(p + "ssm_beta.weight", p + "ssm_alpha.weight");
+    // Each pair as two tensors, or as llama.cpp's fused one (ATTN_QKV_GATE,
+    // SSM_BETA_ALPHA_CAT: the first's rows, then the second's).
+    const auto [qkv, gate] =
+        b.sources(p + "attn_qkv_gate.weight", p + "attn_qkv.weight", g.convolutionDimension, p + "attn_gate.weight",
+                  valueRows);
+    b.quantized(qkv, g.convolutionDimension, g.hiddenSize, b.grouped(keyRows, g.gdnHeadDimension));
+    b.quantized(gate, valueRows, g.hiddenSize, b.grouped(0, g.gdnHeadDimension));
+    const auto [beta, alpha] = b.sources(p + "ssm_beta_alpha.weight", p + "ssm_beta.weight", g.gdnValueHeads,
+                                         p + "ssm_alpha.weight", g.gdnValueHeads);
+    b.alphaBeta(beta, alpha);
     b.convolution(p + "ssm_conv1d.weight", keyRows);
     b.headVector(p + "ssm_a", Conversion::None);
     b.headVector(p + "ssm_dt.bias", Conversion::NarrowToBfloat16);
@@ -638,10 +699,15 @@ void ffnImage(Builder &b, const QwenTargetDimensions &g, const std::string &p, u
 // its injection weights.
 void hyperImage(Builder &b, const QwenTargetDimensions &g, const std::string &stem, bool inject) {
   const uint64_t streams = g.streamWidth();
+  // The down projection and injection weights as two tensors, or as
+  // llama.cpp's fused one (HC_ATTN_DOWN_INJECT, HC_FFN_DOWN_INJECT: down's
+  // rows, then the injection's).
+  const auto [down, injection] = b.sources(stem + "_down_inject.weight", stem + "_down.weight", g.hyperRank,
+                                           stem + "_inject.weight", g.hyperConnections);
   b.floatNorm(stem + "_norm.weight", streams);
-  b.quantized(stem + "_down.weight", g.hyperRank, streams);
+  b.quantized(down, g.hyperRank, streams);
   b.quantized(stem + "_up.weight", streams, g.hyperRank);
-  if (inject) b.floatRows(stem + "_inject.weight", g.hyperConnections, streams, false);
+  if (inject) b.floatRows(injection, g.hyperConnections, streams, false);
 }
 
 // What a family's GGUFs hold beside the mixers and FFNs every family's layers
@@ -668,7 +734,7 @@ struct HybridGguf final {
                      std::vector<Image> &) {}
 };
 
-// Qwen3.8-Flash-Next's GGUFs (qwen4exp): hyper-connection mixes in place of
+// The Qwen4 architecture's GGUFs (qwen4exp): hyper-connection mixes in place of
 // the hybrid's norms, a QSA indexer after each full-attention mixer, and the
 // PLE n-gram embedding: its projections, norms and convolution after its
 // layer's FFN, and its table in an image of its own.
@@ -791,10 +857,10 @@ struct FlintGguf final {
                      std::vector<Image> &) {}
 };
 
-// Calls `use` with what the GGUFs of `architecture` hold: Qwen3.8-Flash-Next's
-// (Qwen4ExpGguf), Flint's (FlintGguf) or the Qwen3.5 hybrid's (HybridGguf).
-// Another architecture is refused, so a layout without a family here fails
-// by name rather than planning as the hybrid.
+// Calls `use` with what the GGUFs of `architecture` hold: the Qwen4
+// architecture's (Qwen4ExpGguf), Flint's (FlintGguf) or the Qwen3.5 hybrid's
+// (HybridGguf). Another architecture is refused, so a layout without a family
+// here fails by name rather than planning as the hybrid.
 template <class Use> decltype(auto) withFamily(std::string_view architecture, Use &&use) {
   if (architecture == Qwen4ExpGguf::architecture) return use(Qwen4ExpGguf{});
   if (architecture == FlintGguf::architecture) return use(FlintGguf{});
@@ -998,9 +1064,9 @@ bool mxfp8Block(std::span<const float, 32> values, std::span<uint8_t, 33> block)
 uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_t sourceBytes) {
   switch (conversion) {
   case Conversion::NarrowToBfloat16: return sourceBytes / 2;
-  case Conversion::WidenToFloat32: case Conversion::CenteredNorm: return sourceBytes * 2;
-  case Conversion::TransposeToFloat32: return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
-  case Conversion::Decay: return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
+  case Conversion::WidenToFloat32: return sourceBytes * 2;
+  case Conversion::CenteredNorm: case Conversion::TransposeToFloat32: case Conversion::Decay:
+    return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
   case Conversion::DequantizeToFloat32: {
     const uint64_t columns = decodedColumns(source);
     if (sourceBytes % source.rowBytes) throw GgufError("decoded bytes are not whole rows: " + source.name);

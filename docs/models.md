@@ -25,11 +25,14 @@ engine refuses with its reason; no weight file is downloaded for either. An MLX
 target's tensor shapes are checked only when the model loads; an MLX vision
 tower's weights, which must not be quantized (`VisionLoader.cpp`), once its
 files have downloaded ([Vision](#vision)) and at every load.
-`families.FAMILIES` names the draft trained for each family; repository names
-and model-card `base_model` fields play no part. Families of one model type,
-Qwen3.6-35B-A3B and Qwen3.5-122B-A10B (`qwen3_5_moe_text`, GGUF `qwen35moe`),
-are told apart by their sizes, and a fine-tune of either, such as
-Ornith-1.5-35B-A3B or Ornith-1.5-122B, is its family. A layout type
+`families.FAMILIES` names the draft trained for each family (RadixArk's
+`RadixArk/Qwen4-35B-A3B-Dflash2` for Qwen4-35B-A3B, incoai's for the others);
+repository names and model-card `base_model` fields play no part. Families of
+one model type, Qwen3.6-35B-A3B and Qwen3.5-122B-A10B (`qwen3_5_moe_text`,
+GGUF `qwen35moe`), are told apart by their sizes, and a fine-tune of either,
+such as Ornith-1.5-35B-A3B or Ornith-1.5-122B, is its family; so are
+Qwen3.8-Flash-Next and Qwen4-35B-A3B, of one architecture (GGUF `qwen4exp`;
+`qwen4_exp_text` and `qwen4_moe_text` checkpoints). A layout type
 (`Qwen3_8.hpp`, `Qwen3_6Moe.hpp`, `Qwen4Exp.hpp`, `Flint.hpp`,
 `Inkling2Loop.hpp` in `runtime/model/`) is an architecture, whose code its
 families share, and each family is a value of it in one list,
@@ -63,8 +66,9 @@ the shared attention, in the two variants its layout states, a full layer's
 and a sliding layer's (a layout's `relativeAttention`, none for a family of
 the shared attention): its target plans them, the start warms their kernels
 and the kernel tests take them from it, and the tests' shared-attention
-shapes leave it out. It is served up to Splash's serving ceiling,
-1,010,000 tokens, below its own window of 1,048,576. It loads from a GGUF or
+shapes leave it out. It is served up to 1,010,000 tokens, below its own
+window of 1,048,576, which is Splash's serving ceiling, the native window
+Qwen4-35B-A3B serves whole. It loads from a GGUF or
 from its release's checkpoint or an MLX conversion of it ([Inkling 2's
 checkpoints](#inkling-2s-checkpoints)); its configuration, under
 `text_config`, is held to its values key by key (its weight layers, its own
@@ -174,6 +178,27 @@ widened to F32). Their unquantized tensors (GDN alpha and beta, the router,
 the shared-expert gate, the bf16 token table) load as an MLX target's do, and
 their MTP modules are not read.
 
+Qwen4-35B-A3B's checkpoints in this layout, such as
+`RadixArk/Qwen4-35B-A3B-NVFP4` (NVFP4 routed experts, everything else but
+its PLE table left bf16), keep the architecture's own modules under
+transformers' names as Qwen4's release does: the hyper-connection mixes with
+their injection weights in `block_inject_weight`, the depthwise convolutions
+(GDN and PLE) as `[channels, 1, taps]`, the same bytes as MLX's
+`[channels, taps, 1]`, and the PLE hash's buffers beside its table. The QSA
+indexer's `index_qk_proj`, which the indexer's float projection runs, loads
+as its queries' and key's bf16 rows, as a GGUF's bf16 indexer does. The PLE
+table is its 128 `split_ngram_parts` shards back to back
+(`ngram_embedding.shard_<s>`, which mlx-vlm names `shards.<s>`), and
+RadixArk's quantizes it as one FP8 layer: E4M3 values under one
+`ngram_embedding.weight_scale` (0.005126953125). Its rows of 128 values are
+no whole 256-value FP8 block, so the table loads as the bf16 rows of `g *
+e4m3` (in BF16's form of 64-element blocks), the values the gather of FP8 rows
+would round them to, built from the checkpoint's bytes as they load or
+stream: 41.0 GB of rows for its 20.5 GB of FP8, which `splash serve` streams
+from the SSD by default ([PLE table streaming](server.md#ple-table-streaming)).
+A table of quantized modules, whose rows the gather reads as stored, takes a
+`weight_scale` of 1 alone.
+
 ## Compressed-tensors targets
 
 llm-compressor's checkpoints (`quantization_config` with `quant_method`
@@ -241,13 +266,20 @@ the same values, the images are the same bytes (`gguf-preparation`).
 target for that variant (`upstream.select_gguf`). A target is a root-level
 `.gguf` file (a lower-case extension, as the native loader requires), the
 parts of a split GGUF at the root named by their model
-(`MODEL-00001-of-0000N.gguf ...`, `upstream.root_targets`), or the parts of a
-split GGUF in a folder, as repositories publish files too large for one
-(`VARIANT/MODEL-VARIANT-00001-of-0000N.gguf`, `upstream.folder_targets`). The
-variant names, in this order: the root target named with the model name the
-root targets share, then `-UD-Q4_K_M`; the folder named `UD-Q4_K_M`, in any
-case; the only root target whose name ends in `-UD-Q4_K_M`, which the
-installer reports when the repository holds several targets. A whole file
+(`MODEL-00001-of-0000N.gguf ...`, `upstream.root_targets`), or a folder's
+GGUF: the parts of a split GGUF, as repositories publish files too large for
+one (`VARIANT/MODEL-VARIANT-00001-of-0000N.gguf`), or one whole file
+(`VARIANT/MODEL.VARIANT.gguf`, as DevQuasar publishes theirs;
+`upstream.folder_targets`). Vision projectors (named `mmproj`), MTP heads
+(`mtp-*.gguf`) and importance matrices (`imatrix*.gguf`, `*-imatrix.gguf`
+and `*.imatrix.gguf`) are never targets, at the root or in a folder
+(`upstream.companion_named`), so a repository of an importance matrix alone
+holds none. The variant names, in this order: the root target named with the
+model name the root targets share, then `-UD-Q4_K_M`; the folder named
+`UD-Q4_K_M`, in any case; the only root target whose name ends in
+`-UD-Q4_K_M`, or, if none does, in `.UD-Q4_K_M` (as `:Q4_K_M` selects
+mradermacher's `MODEL.Q4_K_M.gguf`), which the installer reports when the
+repository holds several targets. A whole file
 beside split parts of its name, such as their merge, is a target of its own,
 which the name selects before the parts, by the variant or, as a repository's
 or a local directory's only name, without one (`upstream.named_target`).
@@ -271,9 +303,11 @@ have it (`ffn_gate_exps.weight (Q8_1) in 40 layers`). The types it accepts:
   F16), which the float projection runs as stored (an F32 one of BF16's
   values as BF16, below), a quantized one as its native rows (as an MLX
   target's quantized router loads);
-- the shared-expert scalar gate: F32, BF16 or Q8_0, loaded as the F32 values
-  it holds;
-- the projections a family runs in fp32 (Qwen3.8-Flash-Next's QSA indexer
+- the shared-expert scalar gate and a hyper-connection mix's injection
+  weights: F32, BF16 or any of the linears' formats, loaded as the F32 values
+  they hold, every type but F32 and BF16 decoded on the GPU by its format's
+  gather;
+- the projections a family runs in fp32 (the Qwen4 families' QSA indexer
   projections, Inkling 2's message gates and sink projections): F32 or BF16
   as stored (an F32 one of BF16's values as BF16, below), or any of the
   linears' formats, loaded as the F32 values it
@@ -294,6 +328,16 @@ have it (`ffn_gate_exps.weight (Q8_1) in 40 layers`). The types it accepts:
   BF16 alpha and beta need, and leaves the GDN input projection on Apple9's
   register tile, which takes no F16;
 - Flint's attention sinks: F32, as llama.cpp writes them.
+
+A hybrid layer's projections may come fused, each tensor the first part's
+rows then the second's, as current llama.cpp writes them: `attn_qkv_gate`
+(`attn_qkv` and `attn_gate`), `ssm_beta_alpha` (`ssm_beta` and `ssm_alpha`)
+and a hyper-connection mix's `hc_*_down_inject` (`hc_*_down`, then the
+injection rows `hc_*_inject`). The planner reads each part as a row range of
+the fused tensor, of the types above for that part (the injection rows decode
+to the F32 values they hold), which makes the image the separate tensors
+make; a fused tensor beside one of its parts is refused as unused, and one of
+another shape by name.
 
 Flint's GGUFs (`flint`, as llama.cpp writes them from release b11803) differ
 from Qwen's beyond their tensor types: every layer attends, its norm before the
@@ -437,7 +481,9 @@ F32.
 Of Unsloth's files in September 2026 that covers every file of Qwen3.8-27B and
 Qwen3.6-35B-A3B from UD-IQ1_S to UD-Q8_K_XL. llama-quantize's default type
 selection stores alpha and beta in the file type's format (Q4_K in a Q4_K_M),
-as in lmstudio-community's files, so those load too. A format's image takes
+as in lmstudio-community's files, and the Qwen4 families' `hc_*_down_inject`
+in it or another K-quant (Q4_K and Q6_K in mradermacher's Qwen4-35B-A3B
+Q4_K_M), so those load too. A format's image takes
 the bits per weight of its GGUF blocks, but for Q3_K's and Q6_K's padded meta
 units (1/16 bit more), IQ3_S's chunk words (4.06 bits for its 3.44) and BF16's
 and F16's scales (1/8 bit more, 1/2 in their 64-element form).
@@ -526,10 +572,12 @@ experts whose values are exactly MXFP8's load as MXFP8, lossless at half the
 bytes ([GGUF targets](#gguf-targets)), a stack of them or each expert's
 module of its own alike, and every other tensor loads as it always does:
 norms, Flint's sinks, the token and PLE tables and GDN alpha and beta keep
-their stored values (widened to F32 where the kernels read F32). The tensors
+their stored values (widened to F32 where the kernels read F32; an FP8 PLE
+table its scaled values in bf16, [Model Optimizer
+targets](#model-optimizer-targets)). The tensors
 the float kernels read stay as stored under either mode too: routers, the
 shared-expert gate, Inkling 2's message gates and sink and tap projections,
-and Qwen3.8-Flash-Next's QSA indexer projections; under either, an F32
+and the Qwen4 families' QSA indexer projections; under either, an F32
 router, message gate, sink, tap or indexer projection, or GDN alpha and beta,
 whose every value is a BF16 value loads as BF16, the same values in half the
 bytes ([GGUF targets](#gguf-targets)). Routers and the indexer
@@ -630,9 +678,13 @@ target's (Flint's vocabulary keeps no mask token: a Flint draft chooses one of
 its reserved special tokens, 150019 to 150143, as its
 `dflash_config.mask_token_id`, which the target's layout then holds,
 `QwenTargetDimensions::firstDraftMaskToken`), and its attention (32 query and
-8 KV heads of 128), selector (rank 256, 16 candidates) and 2048-token window
-in every layer (its `layer_types` all `sliding_attention`) are
-those the kernels are built for, and its block at least their 8 rows, of which a
+8 KV heads of 128, as the incoai drafts have, or 16 and 2, as RadixArk's
+Qwen4-35B-A3B draft has), selector (rank 256, 16 candidates) and 2048-token
+window in every layer (its `layer_types` all `sliding_attention`) are
+those the kernels are built for. Its block rows see each other, or, where its
+`is_causal` is true (RadixArk's), each only those up to its own; either way
+every row sees the window of context it reaches. A key its config states as
+`null` reads as absent. Its block is at least the kernels' 8 rows, of which a
 cycle drafts the first (the Qwen3.5-122B-A10B draft was trained to fill 16;
 `readDraftLayout` in `ModelDescriptor.mm`); the kernels take any hidden width of
 whole 16-channel convolution groups. How a draft reads its target is its
@@ -853,9 +905,15 @@ streaming](api.md#output-limits-and-streaming)) count the proposals a cycle veri
 The target writes the rows of the layers the draft reads, as its family names
 them, for each row it reads; Qwen3.8-Flash-Next's, whose layers carry four
 hyper-connection streams, as the streams' mean, summed in fp32 and stored as
-bf16, as the draft was trained on it. `dflash_config.target_hidden_reduction` states that reduction
-(`stream_mean` for a hyper-connected target, `none` for another); a config
-without it takes its target's, and one that names another is refused. Native
+bf16, as the draft was trained on it. Qwen4-35B-A3B's draft (RadixArk's)
+reads at each id instead the mix of those streams the next layer's mixer
+reads, its streams normalized, gated and averaged into its block input, as
+SGLang's capture of a Qwen4 target records it (it captures each id's next
+layer at its attention input), so that its draft reads no id of the target's
+last layer. `dflash_config.target_hidden_reduction` states that reduction
+(`stream_mean` for Flash-Next, `next_layer_mix` for Qwen4-35B-A3B, `none` for
+a target without hyper-connections); a config without it takes its
+target's, and one that names another is refused. Native
 loading validates the configuration against the target again and loads the draft
 like a target ([Weight loading](internals.md#weight-loading)): `DraftCheckpointLoader`
 (`DraftCheckpoint.cpp`) plans the draft's `MDGG0001` images, one per layer and
@@ -892,6 +950,50 @@ that model, 1.5% and 1.0% on its UD-Q4_K_M GGUF, 2.3% and 1.7% on
 Qwen3.6-35B-A3B UD-Q4_K_M. Flint's vocabulary mixes its scripts through all
 its tokens (its first 98,304 hold 98.1% of English text's tokens and 88.5% of
 Russian text's), so its drafts propose from all of them.
+
+## Loop adapters
+
+`--loop-adapter FOLDER` runs a looped Qwen4-35B-A3B: an adapter folder of
+`loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors`, local or of a Hub
+repository as `OWNER/REPO:FOLDER` (such as
+`sliderforthewin/Looped-Qwen4-35B-A3B:mlx/default_t2`), whose two files the
+server fetches into the Hub cache when it starts, unless `HF_HUB_OFFLINE` is
+set, as
+[Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)
+(MIT) ships them in `mlx/default_t2` and `mlx/default_t3`, the recurrence of Jason
+Titus's [looped Qwen](https://github.com/jasontitus/loopedqwen-next)
+(see [third-party notices](../THIRD_PARTY_NOTICES)). Other Looped-Qwen4 releases,
+which store their loops otherwise (merged GGUFs or MLX checkpoints, PyTorch
+files, adapters without this manifest), do not load. Its manifest names the
+loop: layers 12 to 27 run `num_passes` times a token (two or three), layers 0
+to 11 and 28 to 39 once, and the base weights serve every pass. Each pass after
+the first starts from an entry that moves the streams that entered the loop
+toward the pass before's exit, and adjusts the inputs of layers 15, 19, 23
+and 27 by mixers of that exit; the norms, low-rank projections and gates of
+both, a file of 24 MB, load as one image (`loop/adapter.bin`) of about twice
+that, as the BF16 projections widen to F32.
+
+Each pass's layers keep their own KV and GDN state: the target runs every
+layer application as a layer of its own, 72 for three passes, so its KV and
+state per token, and its decode work, are about 1.8 times the base model's.
+On a 32-core M5 Max, Looped-Qwen4-35B-A3B decodes Qwen4-35B-A3B MLX 4-bit
+at 137 tok/s with three passes and 178 with two, where the base model runs
+230 (greedy, thinking off, 12 short prompts). A draft reads the last pass's rows of each
+layer it reads (RadixArk's draft layers 19, 23, 27, 31 and 35 become
+applications 51, 55, 59, 63 and 67); though trained on the base model,
+RadixArk's draft accepted 54% of its tokens there against the base model's
+47%. An adapter of identity gates (state and mix gates and gamma 0, kappa 1)
+gives the base model's tokens exactly, three passes and all. The adapter's files
+count in the model's identity, so neither the base model nor another adapter
+reuses its cached prefixes.
+
+Splash runs the release's open-channel recurrence alone: a manifest with
+`loop_cd_omega` other than 0 (LoopCD), `mixer_source` other than `core_exit`,
+`s_hat_mode` other than `rms_match`, `delta_rms_match` false, `sushi_compat`
+true (the release's `sushi` folders), LoRA layers or DFlash bridges, or a loop that is not whole periods of the attention layers
+after the PLE layer, is refused, as is any tensor the steps do not read and a
+target of another family. Without `--loop-adapter` nothing of the loop runs or
+is allocated: Qwen4-35B-A3B serves as before.
 
 ## Vision
 
@@ -1015,11 +1117,17 @@ launchers configure OpenCode, Hermes and Pi without attachments.
 ## Tokenizer and chat templates
 
 An MLX target's configuration, tokenizer files and chat template come from its
-resolved snapshot. For GGUF, `install/gguf.py` reads the selected file's
+resolved snapshot: its tokenizer files all from its root, or, where only
+`tokenizer-compat/` holds a `tokenizer.json`, all from there, as Qwen4's
+release and the checkpoints made of it keep a transformers tokenizer beside
+the tiktoken one at their root, whose remote code Splash does not run. For
+GGUF, `install/gguf.py` reads the selected file's
 metadata without mapping or decoding weight tensors. Vocabulary IDs, BPE merge
 ranks, control/user-defined token types, BOS/EOS/padding IDs and template text
 come from that file; the supported profiles supply the pre-tokenization
-algorithms: `gpt2/qwen35` NFC and Qwen's split, `gpt2/flint` Flint's three
+algorithms: `gpt2/qwen35` NFC and Qwen's split, `gpt2/qwen4` Qwen's split
+without a normalizer and with `ignore_merges` (as Qwen4's tiktoken tokenizer
+and its `tokenizer-compat/tokenizer.json` encode), `gpt2/flint` Flint's three
 splits (digits in runs of up to three, runs of Han and kana, then o200k's
 pattern) without a normalizer, `gpt2/inkling2` o200k's pattern alone without a
 normalizer, its BPE taking a piece its vocabulary holds whole as that token
@@ -1043,6 +1151,16 @@ markup. The tools a Chat system message carries ([tool calls](api.md#tool-calls)
 are declared after the top-level tools where it leads, and where it occurs,
 ahead of its text, where it follows another message and the template can
 declare tools there (below).
+
+A message whose content is several text parts, as Messages text blocks,
+Responses `input_text` parts or Chat text parts, reaches the template as those
+parts where the template frames each part on its own, as Inkling 2's writes
+each as a message of its own, and as their text joined with nothing between
+them where it does not: Qwen's templates join them so themselves, and Flint's
+reads text alone. The startup probe finds which: it renders a conversation
+with each message's text as one part, as two parts, and as those two joined. A
+merged system message keeps each merged message's parts so, with a blank line
+between one message's text and the next's as before.
 
 Responses and Messages history replay an assistant turn as one message whose
 text precedes its calls, the order the chat template renders, even where the
@@ -1208,9 +1326,11 @@ format of the family its installation found, which the assembly records:
   `<|developer|>` stop.
 - Inkling 2's (`INKLING2`): the template appends no generation prompt, and the
   model opens each of its messages itself, `<|message_model|>`, a content kind
-  and its text, closed by `<|end_message|>`: reasoning in
-  `<|content_thinking|>` blocks, which may come again after text, the answer in
-  `<|content_text|>` blocks (a `<|content_tool_error|>` or
+  and its text, closed by `<|end_message|>`; it may name a message before its
+  kind, `<|message_model|>NAME<|content_thinking|>`, and the kind decides the
+  block whatever the name, as the vendor's `response_template` reads it:
+  reasoning in `<|content_thinking|>` blocks, which may come again after text,
+  the answer in `<|content_text|>` blocks (a `<|content_tool_error|>` or
   `<|content_invoke_tool_text|>` block is the answer's too), every tag a
   special token; calls are a JSON object in the model's message named for the
   function (`INKLING2_JSON`),
@@ -1299,8 +1419,9 @@ An application that downloads models itself prepares them for the server
 with `install.local.prepare_local_model`, the installer's one public
 interface, and starts the server on the directory it returns. It runs in
 Splash's own Python (`.venv/bin/python` in a checkout, `python/bin/python3`
-in a release) with the checkout or release root on `PYTHONPATH`, and makes no
-network request:
+in a release) with the checkout or release root on `PYTHONPATH` and, since a
+release's Python reads the user's site-packages ahead of its own, with `-s`;
+it makes no network request:
 
 ```python
 from install.local import ModelError, prepare_local_model
@@ -1313,7 +1434,7 @@ model = prepare_local_model(
 ```
 
 ```sh
-PYTHONPATH="$ROOT" "$ROOT/python/bin/python3" -P -m server.server "$MODEL" \
+PYTHONPATH="$ROOT" "$ROOT/python/bin/python3" -s -P -m server.server "$MODEL" \
     --model unsloth/Qwen3.8-27B-GGUF --binary "$ROOT/engine/splash" --port 8000
 ```
 

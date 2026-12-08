@@ -1463,6 +1463,63 @@ class NativeBackendRetryTests(unittest.TestCase):
             ],
         )
 
+    def test_reruns_are_fitted_to_a_relaunch_serving_less_context(self):
+        """A relaunch whose plan holds less context serves less, and refuses a
+        request past it: a request waiting for its re-run is fitted to it as
+        a new one is, its output and its thinking's share of it to the room
+        its prompt leaves, and one whose prompt no longer fits ends as a new
+        one would, never sent."""
+        generation = dataclasses.replace(
+            make_job(101),
+            chat_format=QWEN,
+            thinking_token_budget=32,
+            requested_max_new_tokens=37,
+        )
+        outgrown = dataclasses.replace(make_job(102), prompt_tokens=[11] * 20)
+        scoring = dataclasses.replace(
+            make_job(103), prompt_tokens=[12] * 20, max_new_tokens=0, score_tokens=(5,)
+        )
+        for job in (generation, outgrown, scoring):
+            self.transport.submit(job)
+        failed = list(self.native.calls)
+        self.native.fail()
+        for call in failed:
+            call.complete(error=runtime.EngineUnhealthy("native protocol reached EOF"))
+            self.wait_for_retry(call)
+        self.assertFalse(generation.output_clamped_to_context)
+        self.native.capabilities = dataclasses.replace(READY, max_context_tokens=20)
+        self.relaunch()
+        first, _, scored = (request.frame for request in self.native.requests[:3])
+        # The generation's 37 tokens of output, its whole limit, become the
+        # 16 its 4-token prompt leaves, the context now ending it, and its
+        # thinking takes a new request's share of them,
+        # 32 * 16 // min(37, 32 + 16), not the 32 of 37; the scoring job's
+        # prompt fills the context, which it may.
+        self.assertEqual(first.thinking_budget.tokens, 32)
+        self.assertEqual(
+            [request.frame for request in self.native.requests[3:]],
+            [
+                dataclasses.replace(
+                    first,
+                    logical_max_output_tokens=16,
+                    thinking_budget=dataclasses.replace(
+                        first.thinking_budget, tokens=13
+                    ),
+                ),
+                scored,
+            ],
+        )
+        self.assertTrue(generation.output_clamped_to_context)
+        error = self.assert_error(outgrown, 400, "context_length_exceeded")
+        self.assertEqual(
+            error.message,
+            "prompt exceeds the context window: 20 tokens > 19 maximum input tokens",
+        )
+        self.assertEqual(
+            (self.records[-1]["request_id"], self.records[-1]["error_code"]),
+            (failed[1].request_id, "context_length_exceeded"),
+        )
+
     def test_failed_runs_late_tokens_never_reach_the_client(self):
         # A failure found off the reader thread (a status timeout) can end the
         # run while the reader still delivers its last events: they reach the
@@ -1525,6 +1582,168 @@ class NativeBackendRetryTests(unittest.TestCase):
         events = self.events_to_terminal(job)
         self.assertEqual([kind for kind, _ in events], ["start", "error"])
         self.assertEqual(events[-1][1].code, "runtime_unavailable")
+
+    def submit_held(self, job, error=None):
+        """Submit `job` on a thread of its own, whose first run's submit, once
+        written, returns, or raises `error`, only when the returned event is
+        set; the thread is returned too."""
+        native_submit = self.native.submit
+        written, release = threading.Event(), threading.Event()
+
+        def held(request, **listeners):
+            call = native_submit(request, **listeners)
+            if len(self.native.calls) == 1:
+                written.set()
+                release.wait(2)
+                if error is not None:
+                    raise error
+            return call
+
+        self.enterContext(mock.patch.object(self.native, "submit", side_effect=held))
+        submitter = threading.Thread(target=self.transport.submit, args=(job,))
+        submitter.start()
+        self.assertTrue(written.wait(2))
+        return submitter, release
+
+    def test_a_late_return_of_the_failed_runs_submit_keeps_the_reruns_call(self):
+        """The failed run's submit returns only after the run failed, was
+        parked and its re-run admitted: the request's call and engine id stay
+        the re-run's, so a stop or a cancel reaches the run in flight."""
+        job = make_job()
+        submitter, release = self.submit_held(job)
+        failed = self.native.calls[0]
+        self.fail_call(failed)
+        self.wait_for_retry(failed)
+        self.relaunch()
+        rerun = self.native.calls[1]
+        release.set()
+        submitter.join(2)
+        self.assertFalse(submitter.is_alive())
+        with self.transport.lock:
+            state = self.transport.active[job.request_id]
+            self.assertIs(state.call, rerun)
+        self.assertEqual(job.engine_request_id, rerun.request_id)
+
+    def test_a_late_return_while_the_run_waits_for_its_rerun_names_it(self):
+        """The failed run's submit returns once the run is parked, before the
+        relaunch, and its client then leaves: the request's line names the
+        failed run, as its Started and Retry lines did."""
+        job = make_job()
+        submitter, release = self.submit_held(job)
+        failed = self.native.calls[0]
+        self.fail_call(failed)
+        self.wait_for_retry(failed)
+        release.set()
+        submitter.join(2)
+        self.assertFalse(submitter.is_alive())
+        self.transport.cancel(job)
+        self.assertEqual(
+            [(record["outcome"], record.get("request_id")) for record in self.records],
+            [
+                ("started", failed.request_id),
+                ("retry", failed.request_id),
+                ("cancelled", failed.request_id),
+            ],
+        )
+
+    def test_a_late_return_before_the_reruns_submit_raises_names_it(self):
+        """The failed run's submit returns once its re-run was admitted, and
+        the re-run's then raises: the re-run has no id of its own, and the
+        request's line names the failed run, as its Started and Retry lines
+        did."""
+        job = make_job()
+        submitter, release = self.submit_held(job)
+        failed = self.native.calls[0]
+        self.fail_call(failed)
+        self.wait_for_retry(failed)
+
+        def raised_after_the_late_return(request, **listeners):
+            release.set()
+            submitter.join(2)
+            raise runtime.EngineUnhealthy("native protocol write failed: EPIPE")
+
+        self.enterContext(
+            mock.patch.object(
+                self.native, "submit", side_effect=raised_after_the_late_return
+            )
+        )
+        self.relaunch()
+        self.assertFalse(submitter.is_alive())
+        self.assert_error(job, 503, "runtime_unavailable")
+        self.assertEqual(
+            [(record["outcome"], record.get("request_id")) for record in self.records],
+            [
+                ("started", failed.request_id),
+                ("retry", failed.request_id),
+                ("error", failed.request_id),
+            ],
+        )
+
+    def test_a_late_raise_of_the_failed_runs_submit_leaves_the_rerun(self):
+        """The failed run's submit raises, its write having met the engine
+        gone, only once its re-run was admitted: the re-run runs on and
+        answers the request."""
+        job = make_job()
+        submitter, release = self.submit_held(
+            job, runtime.EngineUnhealthy("native protocol write failed: EPIPE")
+        )
+        failed = self.native.calls[0]
+        self.fail_call(failed)
+        self.wait_for_retry(failed)
+        self.relaunch()
+        rerun = self.native.calls[1]
+        release.set()
+        submitter.join(2)
+        self.assertFalse(submitter.is_alive())
+        rerun.emit(wire.StartEvent(rerun.request_id, 0, 0))
+        rerun.emit(wire.TokensEvent(rerun.request_id, 0, (7,)))
+        rerun.complete(result=success_result(rerun, tokens=(7,)))
+        events = self.events_to_terminal(job)
+        self.assertEqual([kind for kind, _ in events], ["start", "text", "done"])
+
+    def test_a_failed_runs_progress_is_published_before_it_is_parked(self):
+        """The reader takes the failed run's prompt progress just as the run
+        fails: its publication and the run's parking are one under the lock,
+        so the progress is published before the run is parked, never after
+        its Retry line."""
+        job = make_job()
+        self.transport.submit(job)
+        call = self.native.calls[0]
+        call.emit(wire.StartEvent(call.request_id, 0, 0))
+        deliver = self.transport._on_event
+        taken = threading.Event()
+        retry = {"outcome": "retry", "request_id": call.request_id}
+        # Whether the run's Retry line was logged before its progress was
+        # published.
+        retried_first = []
+
+        def deliver_late(state, event):
+            if isinstance(event, wire.PromptProgressEvent):
+                taken.set()
+                # Were the progress published outside the lock that parks the
+                # run, the run would be parked within milliseconds.
+                deadline = time.monotonic() + 0.05
+                while retry not in self.records and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                retried_first.append(retry in self.records)
+            deliver(state, event)
+
+        self.enterContext(
+            mock.patch.object(self.transport, "_on_event", side_effect=deliver_late)
+        )
+        reader = threading.Thread(
+            target=call.emit,
+            args=(
+                wire.PromptProgressEvent(call.request_id, 2, len(job.prompt_tokens)),
+            ),
+        )
+        reader.start()
+        self.assertTrue(taken.wait(2))
+        self.native.fail()
+        call.complete(error=runtime.EngineUnhealthy("native protocol reached EOF"))
+        self.wait_for_retry(call)
+        reader.join(2)
+        self.assertEqual(retried_first, [False])
 
     def test_request_with_output_is_not_rerun(self):
         job = make_job()

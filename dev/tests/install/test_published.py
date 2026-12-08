@@ -11,7 +11,7 @@ from pathlib import Path
 
 from tokenizers import Tokenizer
 
-from install import families, gguf, hub
+from install import families, gguf, hub, upstream
 
 REPO = Path(__file__).resolve().parents[3]
 # Repositories whose generation_config.json is the family's publisher's, as
@@ -23,6 +23,7 @@ GENERATION_CONFIGS = {
         "Qwen/Qwen3.8-Flash-Next",
         "nvidia/Qwen3.8-Flash-Next-NVFP4",
     ),
+    "Qwen4-35B-A3B": ("Qwen/Qwen4-35B-A3B",),
     "Flint": ("mlx-community/flint-mixed-3-4bit",),
     "Inkling-2-Mini": (
         "thinkingmachines/Inkling-2-Mini",
@@ -30,11 +31,13 @@ GENERATION_CONFIGS = {
     ),
 }
 # A GGUF repository of each family, and a repository holding the
-# publisher's tokenizer.json.
+# publisher's tokenizer.json: at its root, or in tokenizer-compat/ beside
+# the tiktoken tokenizer Qwen4's release keeps at its root.
 TOKENIZERS = (
     ("unsloth/Qwen3.8-27B-GGUF", "Qwen/Qwen3.8-27B"),
     ("unsloth/Qwen3.6-35B-A3B-GGUF", "Qwen/Qwen3.6-35B-A3B"),
     ("unsloth/Qwen3.8-Flash-Next-GGUF", "Qwen/Qwen3.8-Flash-Next"),
+    ("unsloth/Qwen4-35B-A3B-GGUF", "Qwen/Qwen4-35B-A3B"),
     ("unsloth/flint-GGUF", "mlx-community/flint-mixed-3-4bit"),
     ("unsloth/Inkling-2-Mini-GGUF", "mlx-community/Inkling-2-Mini-4bit"),
 )
@@ -42,12 +45,16 @@ TOKENIZERS = (
 
 def cached_file(repo_id, *patterns):
     """A file of repo_id's snapshots in the Hub cache that matches one of
-    patterns, not a GGUF projector (mmproj), from the newest snapshot that
-    holds one; None when the cache holds none."""
+    patterns, not a GGUF projector, MTP head or importance matrix, from the
+    newest snapshot that holds one; None when the cache holds none."""
     for commit in hub.cached_snapshots(repo_id):
         for pattern in patterns:
             for path in sorted(hub.snapshot(repo_id, commit).glob(pattern)):
-                if path.is_file() and not path.name.startswith("mmproj"):
+                if (
+                    path.is_file()
+                    and not upstream.projector_named(path.name)
+                    and not upstream.companion_named(path.name)
+                ):
                     return path
     return None
 
@@ -130,7 +137,9 @@ class PublishedTests(unittest.TestCase):
         for gguf_repo, publisher in TOKENIZERS:
             with self.subTest(gguf=gguf_repo, publisher=publisher):
                 target = cached_file(gguf_repo, "*.gguf", "*/*-00001-of-*.gguf")
-                published = cached_file(publisher, "tokenizer.json")
+                published = cached_file(
+                    publisher, "tokenizer.json", "tokenizer-compat/tokenizer.json"
+                )
                 if target is None or published is None:
                     self.skipTest(f"the Hub cache holds no {gguf_repo} or {publisher}")
                 files = gguf.tokenizer_files(gguf.Metadata(target))

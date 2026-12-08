@@ -470,9 +470,10 @@ class ServerMainTests(unittest.TestCase):
 
     def test_the_engines_refusals_before_it_plans_reach_the_serve_record(self):
         """The engine (build/splash, which make test-python builds) refuses a
-        MAX_CONTEXT past the model's, a root without the model's directories
-        and a model it cannot serve before it plans a start: the serve record
-        keeps each refusal's class and the words the engine reported."""
+        MAX_CONTEXT past the model's, a root without the model's directories,
+        a model it cannot serve and a loop adapter over a target other than
+        Qwen4's before it plans a start: the serve record keeps each refusal's
+        class and the words the engine reported."""
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         record = directory / "s.json"
 
@@ -500,15 +501,18 @@ class ServerMainTests(unittest.TestCase):
 
         bare = directory / "bare"
         bare.mkdir()
-        for root, max_context, kind, names in (
-            (model_root("served"), 1_010_001, "configuration", "1010000"),
-            (bare, None, "model", "target/"),
-            (model_root("unserved", model_type="llama"), None, "model", "llama"),
+        adapter = api.ROOT / "dev/tests/fixtures/loop-adapter"
+        for root, max_context, loop_adapter, kind, names in (
+            (model_root("served"), 1_010_001, None, "configuration", "1010000"),
+            (bare, None, None, "model", "target/"),
+            (model_root("unserved", model_type="llama"), None, None, "model", "llama"),
+            (model_root("looped"), None, adapter, "model", "a Qwen4 target alone"),
         ):
             with self.subTest(root=root.name):
                 args = main_args(
                     model_root=str(root),
                     max_context=max_context,
+                    loop_adapter=loop_adapter,
                     binary=str(api.ROOT / "build/splash"),
                     serve_record=record,
                 )

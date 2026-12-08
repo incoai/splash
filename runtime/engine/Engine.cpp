@@ -386,11 +386,15 @@ bool Engine::tick(double now) {
   // whose lanes all wait adds them, and each plan prepare sends back adds
   // those it refused or held back, so each attempt plans without at least
   // one more lane, or with a lane's rows cut at a state boundary, or after a
-  // lane's one conversion.
+  // lane's one conversion. A lane free to run keeps no retry time, which once
+  // past would wake the loop at once though no plan takes the lane: what lets
+  // one take it wakes the loop through a completion or nextWakeupMilliseconds.
   std::vector<uint64_t> excluded, refused;
-  for (const auto &[id, active] : requests_)
+  for (auto &[id, active] : requests_)
     if (active.lane && active.resourceWait.pending && !resourceRetryReady(active, now))
       excluded.push_back(id);
+    else if (active.lane)
+      active.resourceWait.retryMilliseconds = 0.0;
   // However the tick ends, the states plans sent back kept for their lanes
   // go back, and the lanes' row caps clear: the next tick's admission plans
   // each lane's command uncut, as its planning does.
@@ -613,8 +617,9 @@ std::optional<double> Engine::nextWakeupMilliseconds() const {
   }
   // Admission retries run only between commands, and only for the requests
   // admission tries; those held behind one refused memory have no retry time
-  // (admitQueued). Other retry times would wake the loop with nothing to do;
-  // the command completion or resumption wakes it instead.
+  // (admitQueued), nor have lanes free to run (tick). Other retry times would
+  // wake the loop with nothing to do; the command completion or resumption
+  // wakes it instead.
   const std::optional<RequestPriority> tier = suspendedTier();
   for (const auto &[_, active] : requests_) {
     if (active.finalized || active.pendingEnd)
@@ -705,17 +710,16 @@ bool Engine::admitQueued(double now) {
   };
   // A request starts only in a free lane. While every lane is resident,
   // record each wait of a request the scheduler would start as a failed
-  // admission would. The first wanted start that waits for a lane and has one
-  // to take, a resident below its own priority, takes the lowest-priority
-  // one: the order is by the priority each is scheduled at, which a
-  // promotion raises above its own (Scheduler::promoteStarved). The pass then
-  // runs again at once, in the engine as the suspension left it, and admits
-  // the start above the lane it suspended, so the tick's command is the
-  // start's: left to the next tick's pass, a Foreground prompt under four
-  // Background decodes waited out one more command of the three that
-  // remained, 63 ms at a 27B's command times on a 32-core M5 Max. A request
-  // waiting for a prefix takes none: it would leave the freed lane to the
-  // suspended one, which would resume into it and replay for nothing.
+  // admission would. The first wanted start that waits for a lane takes the
+  // lowest-priority resident if that is below its own priority; while any
+  // candidate can, only those are planned (below). The pass then runs again
+  // at once, in the engine as the suspension left it, and admits the start
+  // above the lane it suspended, so the tick's command is the start's: left
+  // to the next tick's pass, a Foreground prompt under four Background
+  // decodes waited out one more command of the three that remained, 63 ms at
+  // a 27B's command times on a 32-core M5 Max. A request waiting for a prefix
+  // takes none: it would leave the freed lane to the suspended one, which
+  // would resume into it and replay for nothing.
   const bool lanesFull =
       std::count_if(requests_.begin(), requests_.end(), [](const auto &entry) {
         return entry.second.lane.has_value();
@@ -760,6 +764,18 @@ bool Engine::admitQueued(double now) {
     }
     candidates.push_back({id, cached});
   }
+  // While every lane is resident, admission plans only the candidates with a
+  // resident below their own priority to take, if any has one. Planned
+  // beside them, a start a promotion orders first led though it had none, and
+  // a start too long to join its command waited for scheduling without
+  // reaching preemptBelow: a Normal prompt behind a Background start promoted
+  // to Normal waited for a lane to end while Background lanes decoded.
+  const Request *const yielding = lanesFull ? laneToYield() : nullptr;
+  const auto takesNone = [&](const PrefillAdmission &candidate) {
+    return yielding->request.priority <= request(candidate.requestId).request.priority;
+  };
+  if (yielding && !std::ranges::all_of(candidates, takesNone))
+    std::erase_if(candidates, takesNone);
   // The starts the scheduler wants in this pass
   // (Scheduler::prefillAdmissionOrder), in its lead order, each candidate
   // shaped by its placement in the memory as it is now (laneShapes). The
@@ -1000,11 +1016,6 @@ bool Engine::admit(Request &active, double now) {
     active.outputLimit = active.request.maxNewTokens;
   if (!resuming)
     active.kvMode = *active.placement;
-  if (!resuming && active.kvMode == KvMode::Resident)
-    if (std::optional<LaneEnd> refusal = imagesFit(active, lookup.resumeBoundary())) {
-      settle(active, std::move(*refusal));
-      return true;
-    }
   // A request is in service when no other lane is resident
   // (anotherResident): the host exempts it once nothing in place meets it,
   // and it takes up to what is in use. Beside a resident lane it is a start,
@@ -1027,6 +1038,13 @@ bool Engine::admit(Request &active, double now) {
       return false;
     }
   }
+  // A start in memory, placed so or turned so where the SSD cache cannot
+  // take it, is refused at once where its images cannot fit beside it.
+  if (!resuming && active.kvMode == KvMode::Resident)
+    if (std::optional<LaneEnd> refusal = imagesFit(active, lookup.resumeBoundary())) {
+      settle(active, std::move(*refusal));
+      return true;
+    }
   modelRequest.maxNewTokens = active.outputLimit;
   const auto begin = [&] {
     modelRequest.restoredTokens = lookup.resumeBoundary();
@@ -1490,8 +1508,10 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   const uint64_t block = cache_.blockAt(active.request.id, objective.tokens);
   // A windowed layout's state restores only through its tail's window
   // units, which the lane that computed them, or holds them in its window,
-  // gives the blocks that hold none.
-  if (!cache_.stateTailPresent(block, active.request.id)) {
+  // gives the blocks that hold none. The tail is held until the state holds
+  // it, through the checkpoint that retires below and the room made for it.
+  const Cache::TailHold tail(cache_, block, active.request.id);
+  if (!tail) {
     ++failures;
     return false;
   }

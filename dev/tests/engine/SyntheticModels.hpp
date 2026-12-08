@@ -38,7 +38,8 @@ struct PlannedModel final {
   ops::VisionLayout vision;
 };
 
-inline PlannedModel plannedModel() {
+// Its draft's attention heads are `draftHeads`, the incoai drafts' by default.
+inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
   PlannedModel result;
   model::Qwen3_8Layout &target = result.target;
   target.layers = 4;
@@ -49,7 +50,8 @@ inline PlannedModel plannedModel() {
   target.draftVocabulary = {};
   target.intermediateSize = 1024;
   constexpr std::array<uint32_t, 2> draftReads{1, 3};
-  result.draft = model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, 10'000'000.0F, draftReads);
+  result.draft =
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, 10'000'000.0F, draftReads, draftHeads);
   ops::VisionLayout &vision = result.vision;
   vision.depth = 2;
   vision.hiddenSize = 128;
@@ -65,10 +67,12 @@ inline PlannedModel plannedModel() {
 }
 
 // A model under root whose weights load, which nothing but the host
-// refuses: `name` names its descriptor and build.
+// refuses: `name` names its descriptor and build, and its draft's attention
+// heads are `draftHeads`.
 inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, const std::filesystem::path &root,
-                                                     const std::string &name) {
-  const PlannedModel planned = plannedModel();
+                                                     const std::string &name,
+                                                     model::DraftAttentionHeads draftHeads = {}) {
+  const PlannedModel planned = plannedModel(draftHeads);
   static_cast<void>(test::writeSyntheticModel(root, planned.target, planned.draft, planned.vision));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;

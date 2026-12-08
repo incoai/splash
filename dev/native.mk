@@ -862,7 +862,8 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 # (docs/validate.md). Without --ple-memory the oracle loads
 # Qwen3.8-Flash-Next's PLE table whole (the weights then need 37555 MiB, M6
 # 11-03) where splash serve streams it; 237M is the row cache splash serve
-# gives it on the M6.
+# gives it on the M6. Qwen4-35B-A3B's runs take --ple-memory 198M, the row
+# cache splash serve gives its 10986 MiB table (docs/validate.md).
 ORACLE_ARGS ?=
 VISION_FIXTURE_FAMILY := import json, pathlib, sys; \
 	model = json.loads((pathlib.Path(sys.argv[1]) / "model.json").read_text()); \

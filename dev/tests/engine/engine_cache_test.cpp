@@ -5939,6 +5939,53 @@ void testAUnitLeavesWhenNoLaneOrPointHoldsIt() {
   cache.checkInvariants();
 }
 
+// Two lanes that write the same blocks at once, as two requests of one prompt
+// do, share them, the later writer's base pages taking the blocks over. The
+// first lane then holds those blocks' units for its tail only through the
+// pins of its states, so retiring its checkpoint, as publishing the next
+// state does first (Engine::publishStateBoundary), leaves that state's tail
+// without them. Held through the publication (Cache::TailHold), the tail
+// keeps them and the state is published; a hold that ends unpublished gives
+// them up.
+void testATailHeldThroughItsPublicationKeepsTheUnitsOfBlocksAnotherWriterTookOver() {
+  for (const int run : {0, 1, 2}) {
+    const bool held = run > 0, published = run == 1;
+    Windowed windowed;
+    engine::Cache &cache = windowed.cache;
+    const std::vector<uint32_t> prompt = Windowed::prompt(9000, 10);
+    cache.beginRequest(1);
+    windowed.step(1, prompt, 4);
+    const StateCheckpoint point = cache.checkpointState(windowed.publish(1, 4, true));
+    cache.beginRequest(2);
+    windowed.step(2, prompt, 4);
+    windowed.step(1, prompt, 5);
+    const uint64_t five = cache.blockAt(1, 5 * KvCache::pageTokens);
+    require(cache.snapshot().window->upgrades == 4 && cache.stateTailPresent(five, 1),
+            "fixture: the second writer did not take the blocks over, or the first lane's tail was absent");
+    {
+      std::optional<engine::Cache::TailHold> hold;
+      if (held)
+        require(static_cast<bool>(hold.emplace(cache, five, 1)), "a present tail was not held");
+      require(cache.retireCheckpointState(point) && cache.stateTailPresent(five, 1) == held,
+              held ? "the retired checkpoint took units of a held tail"
+                   : "the retired checkpoint's pins were not what held the first lane's tail");
+      cache.checkInvariants();
+      if (published)
+        cache.publishCompositeState(five, std::make_shared<TestState>(100), true, 1);
+    }
+    const auto window = *cache.snapshot().window;
+    require(published ? cache.stateTailPresent(five) && cache.snapshot().stateCache.entries == 1
+                      : window.windowUnits == 0 && cache.snapshot().stateCache.entries == 0,
+            published ? "the state published through a hold did not keep its tail"
+                      : "a hold that ended unpublished kept units");
+    require(window.refusedStates == (held ? 0u : 1u), "a held tail's state was refused");
+    cache.checkInvariants();
+    cache.endRequest(2);
+    cache.endRequest(1);
+    cache.checkInvariants();
+  }
+}
+
 // A state is published only where each block of its tail holds its unit or takes it, in the same step, from a lane
 // that holds the block's base page with the unit's pages in its tables. A tail the lane's window passed is refused,
 // counted, and attaches nothing; a publication to the SSD that starts no write attaches nothing either. Two lanes
@@ -7092,6 +7139,68 @@ void testACompactionLeavesThePagesAWindowPartsReadTouches() {
   cache.checkInvariants();
   resume = {};
   cache.endRequest(2);
+  cache.checkInvariants();
+}
+
+// Two lanes that resume one point each read its tail's window parts into their own units. When one lane's read of a
+// block fails while the other's waits for the tier, the waiting read fails with it, as a restore's waiters do: the
+// poisoned block's copy went (KvCache::poison), and the tier is asked for nothing of it. Its unit pages come back, and
+// the place the failed read held goes to the next waiting read, of the other block, which lands.
+void testAWindowPartsReadThatWaitsFailsWithAnotherLanesReadOfItsBlock() {
+  test::TestKvTier tier(false, 200);
+  tier.capacity = 16;
+  tier.transferLimit = 8;
+  Windowed windowed(&tier);
+  engine::Cache &cache = windowed.cache;
+  auto control = std::make_shared<TransferControl>();
+  control->ready = true;
+  const std::vector<uint32_t> prompt = Windowed::prompt(4100, 4);
+  cache.beginRequest(1);
+  windowed.run(1, prompt, 4);
+  cache.publishCompositeState(cache.blockAt(1, 4 * KvCache::pageTokens), std::make_shared<TieredState>(control), false,
+                              1);
+  cache.endRequest(1);
+  require(test::stateStep(cache).gave(), "fixture: the state did not leave memory");
+  static_cast<void>(cache.pollTransfers());
+  for (int step = 0; step < 8 && cache.snapshot().window->windowUnits; ++step) {
+    static_cast<void>(test::takeStep(cache, test::kInServiceGrowth, {.pages = 2 * Windowed::kUnitPages}));
+    tier.complete();
+    static_cast<void>(cache.pollTransfers());
+  }
+  require(!cache.snapshot().window->windowUnits && cache.snapshot().pool.pagesPrefix == 4,
+          "fixture: the tail's units did not leave for their window parts");
+  const uint32_t free = windowed.pool.freePageCount();
+  cache.beginRequest(2);
+  CacheLookup first = cache.lookup(prompt, {});
+  require(first.state && admitRestore(cache, 2, first).granted() && tier.restores == 2,
+          "fixture: the first lane did not read its tail's two window parts");
+  const std::shared_ptr<test::TestKvTier::Transfer> failing = tier.transfers[tier.transfers.size() - 2];
+  const uint32_t other = tier.restoredPages.back();
+  // The tier is full: the second lane's reads of the same blocks wait.
+  tier.transferLimit = tier.inFlight();
+  cache.beginRequest(3);
+  CacheLookup second = cache.lookup(prompt, {});
+  require(second.state && admitRestore(cache, 3, second).granted() && tier.restores == 2 &&
+              cache.kvRestoreStatus(3) == KvRestoreStatus::Pending,
+          "fixture: the second lane's reads did not wait for the tier");
+  // The first lane's read of the first block fails, which frees its place.
+  failing->ready = true;
+  failing->success = false;
+  static_cast<void>(cache.pollTransfers());
+  require(cache.kvRestoreStatus(2) == KvRestoreStatus::Failed && cache.kvRestoreStatus(3) == KvRestoreStatus::Failed &&
+              tier.restores == 3 && tier.restoredPages.back() == other &&
+              cache.snapshot().kvTier.restoreFailures == 1,
+          "the waiting read of the block whose read failed did not fail with it, or the other block's did not start (" +
+              std::to_string(tier.restores) + " reads started)");
+  tier.complete();
+  require(cache.pollTransfers() && cache.snapshot().kvTier.restores == 2, "the other block's reads did not land");
+  first = {};
+  second = {};
+  cache.endRequest(2);
+  cache.endRequest(3);
+  require(windowed.pool.freePageCount() == free + 2 && cache.snapshot().pool.pagesPrefix == 2,
+          "the read that failed waiting kept its unit pages, or the poisoned block and the one below it kept their "
+          "base pages");
   cache.checkInvariants();
 }
 
@@ -10046,6 +10155,7 @@ int main() {
     testStateTailsCountOnTheirBlocks();
     testAUnitLeavesWhenNoLaneOrPointHoldsIt();
     testStatesNeedTheUnitsOfTheirTail();
+    testATailHeldThroughItsPublicationKeepsTheUnitsOfBlocksAnotherWriterTookOver();
     testHistoryThatSharesAUnitLeavesTogether();
     testFullShortfallsTakeTheTailsBeforeAnyLeafGoes();
     testFullShortfallsTakeTheHistoryTheSsdKeeps();
@@ -10107,6 +10217,7 @@ int main() {
     testADurablePointIsHistoryOnlyOnceTheNextHasLandedWhole();
     testAPointOnTheSsdHoldsItsWindowAsPartsOrUnits();
     testACompactionLeavesThePagesAWindowPartsReadTouches();
+    testAWindowPartsReadThatWaitsFailsWithAnotherLanesReadOfItsBlock();
     testAPromotionTakesItsTailAfterItsCopyReclaims();
     testAWriteMakesNoRoomFromItsOwnCopy();
     testACopyAheadWritesItsOwnTailOnAPersistentTierAlone();

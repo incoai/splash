@@ -241,7 +241,8 @@ final class Installer {
     }
 
     /// Stops the download: SIGINT, as Ctrl+C sends, then SIGKILL if it is still running 5 s later.
-    /// The installer removes what a killed download left behind the next time it downloads.
+    /// The files it finished stay in the Hugging Face cache, for the model's next download to go on
+    /// from; its partial files go at the app's next launch (`install/cached.py`), or at that download.
     func cancel() {
         guard let child else { return }
         cancelled = true

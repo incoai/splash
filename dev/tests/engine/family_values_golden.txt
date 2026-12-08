@@ -74,6 +74,19 @@ namespace bf16 fp32 8325839c2ceddbcfc4bed783e2c8078b
 state bf16 cell 59179008 lane 146472960 cached 35586048
 namespace int8 bf16 c1558e67db3c3430234d2d25815bf17f
 namespace bf16 bf16 8325839c2ceddbcfc4bed783e2c8078b
+family Qwen4-35B-A3B
+facts experts 1 recurrent-state 1 ple-table 1 sparse-kv 1 dense-ffn 0 context 1048576..1048576 activations bf16
+kv layers 10 heads 2 dimension 256 index 128 values-token-major
+kv int8 page 353280 index-page 20480 alignment 256 extents 256..512
+kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:256 257:256 511:256 512:256 1000:256 4095:256 4096:256 10000:256 65535:256 65536:256 100000:256 262144:256 1000000:256
+kv bf16 page 675840 index-page 20480 alignment 32 extents 128..288
+kv bf16 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:128 129:128 255:224 256:256 257:256 511:160 512:256 1000:192 4095:192 4096:256 10000:192 65535:192 65536:256 100000:160 262144:256 1000000:160
+state fp32 cell 64552960 lane 141950976 cached 20709376
+namespace int8 fp32 783101de422cc3a4a2185597eff3cbac
+namespace bf16 fp32 ff3941f0909d9e81c7936c9c69beefae
+state bf16 cell 33095680 lane 79036416 cached 20709376
+namespace int8 bf16 783101de422cc3a4a2185597eff3cbac
+namespace bf16 bf16 ff3941f0909d9e81c7936c9c69beefae
 family Flint
 facts experts 1 recurrent-state 0 ple-table 0 sparse-kv 0 dense-ffn 0 context 262144..262144 activations auto
 kv layers 49 heads 4 dimension 128 index 0 window 512 layers 0xdddddddddddc

@@ -2642,16 +2642,28 @@ void requireCacheHitMatchesCold(model::Runtime &executor, std::span<const uint32
 // 16-core M5 Pro (11-23): Qwen3.6-35B-A3B UD-Q4_K_M, an fp32 state through
 // its codes 3.0e-3 (the 8-lane runtime's too), in the running format
 // (--cached-states exact) 6.4e-3, a bf16 state through its codes 5.8e-5;
-// Qwen3.8-27B UD-Q4_K_M through its codes 1.0e-5.
+// Qwen3.8-27B UD-Q4_K_M through its codes 1.0e-5. The Qwen4 architecture's
+// decode drifts further from its prefill: its state is the lane's bit for bit
+// (requireDecodeCaptureMatchesTheLane checks its fold), and the next turn's
+// KL, the same in repeated runs, is that of its decode against its prefill.
+// kQwen4Bound is twice the largest KL measured on the architecture, on a
+// 16-core M5 Pro (12-05): Qwen4-35B-A3B MLX 4-bit, an fp32 state through its
+// codes 1.36e-2 (the 8-lane runtime's and the 32K spill run's too), in the
+// running format 2.85e-2, a bf16 state through its codes 6.0e-3; UD-Q4_K_M
+// 8.2e-3, 2.6e-3 and 1.5e-3; Qwen3.8-Flash-Next GSQ-RCO Q2_0 1.6e-3, 1.1e-3
+// and 5.8e-4; and Q8_0 on an M3 Ultra, Qwen3.8-Flash-Next 1.08e-2 and
+// Qwen4-35B-A3B 8.3e-3. Every other target keeps its bound.
 void requireReplyStateMatchesCold(model::Runtime &executor, const model::QwenStateStorage &states,
-                                  std::span<const uint32_t> chat, uint32_t vocabulary) {
+                                  std::span<const uint32_t> chat, const model::ModelDescriptor &descriptor) {
   if (!executor.capturesInDecode()) {
     std::cout << "reply_state_cold=SKIP (the target folds no state in decode)\n";
     return;
   }
   constexpr uint32_t kPrompt = 200, kReply = 100, kNextTurn = 9;
-  constexpr double kBound = 1.2e-3, kDecodedRecurrenceBound = 1.3e-2;
-  const double bound = states.layout().target.layers ? kDecodedRecurrenceBound : kBound;
+  constexpr double kBound = 1.2e-3, kDecodedRecurrenceBound = 1.3e-2, kQwen4Bound = 5.7e-2;
+  const bool qwen4 = std::holds_alternative<model::Qwen4ExpLayout>(descriptor.target);
+  const double bound = !states.layout().target.layers ? kBound : qwen4 ? kQwen4Bound : kDecodedRecurrenceBound;
+  const uint32_t vocabulary = descriptor.capabilities.vocabularySize;
   const std::vector<uint32_t> prompt = repeatedChat(chat, kPrompt);
   // A cycle verifies up to a block past the tokens it holds, and the output
   // limit leaves each cycle a block.
@@ -4900,6 +4912,23 @@ private:
 // 6e-8; a lane of Flint UD-Q4_K_XL, restored, sat 3.5e-3 from its chain at KL
 // 1.9 with the same best token, where its twin sat at 4e-4 (a 12-core M6 and
 // a 64 GB M5 Pro, 11-20).
+// A lane's selections are printed, not bounded, where its chain's selection
+// or a twin's, two computations of its context that no branch reaches, lies
+// past the gap below the other's best at some width: the target's own rounding
+// then moves the lane's selections that far, and a branched lane's away from
+// the chain's tells nothing of its context. On Qwen4-35B-A3B UD-Q4_K_M, the
+// computations of lane 0's next row, the same tokens at every width, select
+// tokens that a prefill's row puts 6.66 apart: its chain's best lay 6.54 below
+// its twin's best at B2, and its branched lane's 2.62 below the chain's; with
+// a bf16 GDN state the chain selected the prefill's token, and its B2 twin and
+// B3 branched lane the token the chain had selected before, 4.77 below it,
+// where B3's twin lay within the gap of the chain's best (0.98); on the MLX
+// 4-bit, B3 lane 0's branched lane and twin selected a token 4.31 below its
+// chain's best. Qwen4-35B-A3B's other lanes selected at most 0.17 below their
+// chains' best (a 48 GB M5 Pro, 12-04). The split is at most 0.12 on
+// Qwen3.6-35B-A3B MLX 4-bit, 0 on Qwen3.8-Flash-Next Q2_0 and 1.35 on
+// Qwen4-35B-A3B MLX 4-bit with a bf16 GDN state, whose selections stay
+// bounded.
 void requireBranchedPathsMatchChains(model::Runtime &executor, const kv::PageStorage &pages,
                                      const model::ModelDescriptor &descriptor, std::span<const uint32_t> seed,
                                      const model::QwenStateStorage &states) {
@@ -4938,15 +4967,19 @@ void requireBranchedPathsMatchChains(model::Runtime &executor, const kv::PageSto
     }
     return bytes;
   };
-  // A branched lane's selection in its row `branchedRow`, which lies within
-  // the near-tie gap of the best in the chain's row `chainRow`.
-  float largestGap = 0.0F;
-  const auto selects = [&](std::span<const float> branchedRow, std::span<const float> chainRow,
-                           const std::string &row) {
-    const float gap = gapBelowBest(chainRow, bestAdmitted(branchedRow, stops), stops);
-    largestGap = std::max(largestGap, gap);
-    require(gap <= kNearTieGap, row + " selects a token " + std::to_string(gap) + " below its chain's best, past " +
-                                    std::to_string(kNearTieGap));
+  // Lane `lane`'s branched selection in its row `branchedRow`: how far below
+  // the best of the chain's row `chainRow` it lies, bounded once every width
+  // ran unless the lane's chain and twin (`twinRow`) split one of its rows past
+  // the near-tie gap.
+  std::vector<std::tuple<uint32_t, std::string, float>> selections;
+  std::vector<float> splits(executor.commandLimits().lanes);
+  const auto selects = [&](uint32_t lane, std::span<const float> branchedRow, std::span<const float> chainRow,
+                           std::span<const float> twinRow, std::string row) {
+    const auto below = [&](std::span<const float> of, std::span<const float> in) {
+      return gapBelowBest(in, bestAdmitted(of, stops), stops);
+    };
+    splits[lane] = std::max({splits[lane], below(chainRow, twinRow), below(twinRow, chainRow)});
+    selections.emplace_back(lane, std::move(row), below(branchedRow, chainRow));
   };
   double nextLeast = 1.0, nextTwinLeast = 1.0, restoredLeast = 1.0, restoredTwinLeast = 1.0;
   uint64_t comparedRows = 0, movedRows = 0;
@@ -5099,22 +5132,33 @@ void requireBranchedPathsMatchChains(model::Runtime &executor, const kv::PageSto
       const std::vector<std::vector<float>> chainNext = paths.nextLogits(chained);
       executor.end(chain.id);
       const std::string who = label + ": lane " + std::to_string(original.index);
-      selects(branchedNext.at(original.index), chainNext.at(0), who + "'s next row");
+      selects(original.index, branchedNext.at(original.index), chainNext.at(0), twinNext.at(original.index),
+              who + "'s next row");
       nextLeast = std::min(nextLeast, cosine(branchedNext.at(original.index), chainNext.at(0)));
       nextTwinLeast = std::min(nextTwinLeast, cosine(twinNext.at(original.index), chainNext.at(0)));
       if (captures) {
         const std::vector<float> chainRestored = paths.restoredLogits(chain, 1021);
         const std::vector<float> branchedRestored = paths.restoredLogits(original, 1020);
-        selects(branchedRestored, chainRestored, who + "'s restored row");
+        const std::vector<float> twinRestored = paths.restoredLogits(twins.at(original.index), 1022);
+        selects(original.index, branchedRestored, chainRestored, twinRestored, who + "'s restored row");
         restoredLeast = std::min(restoredLeast, cosine(branchedRestored, chainRestored));
-        restoredTwinLeast =
-            std::min(restoredTwinLeast, cosine(paths.restoredLogits(twins.at(original.index), 1022), chainRestored));
+        restoredTwinLeast = std::min(restoredTwinLeast, cosine(twinRestored, chainRestored));
       }
     }
   }
+  float largestGap = 0.0F;
+  for (const auto &[lane, row, gap] : selections) {
+    largestGap = std::max(largestGap, gap);
+    require(splits[lane] > kNearTieGap || gap <= kNearTieGap,
+            row + " selects a token " + std::to_string(gap) + " below its chain's best, past " +
+                std::to_string(kNearTieGap));
+  }
   std::cout << "branched_paths_match_chains=PASS widths=2-" << executor.commandLimits().lanes << (captures ? "" : " (no decode captures)")
             << " kv_rows=" << comparedRows << " kv_moved=" << movedRows << " first_layer=" << (gdn.layers ? "gdn" : "attention")
-            << " largest_gap=" << largestGap << " next_least_cosine=" << nextLeast << '/' << nextTwinLeast;
+            << " largest_gap=" << largestGap << " split=" << std::ranges::max(splits);
+  for (uint32_t lane = 0; lane < splits.size(); ++lane)
+    if (splits[lane] > kNearTieGap) std::cout << " (lane " << lane << " not bounded)";
+  std::cout << " next_least_cosine=" << nextLeast << '/' << nextTwinLeast;
   if (captures) std::cout << " restored_least_cosine=" << restoredLeast << '/' << restoredTwinLeast;
   std::cout << '\n';
 }
@@ -5698,11 +5742,29 @@ void requireRowsOfNoLane(model::Runtime &executor, std::span<const uint32_t> see
 }
 
 // What requireArgmaxChain compared: the tokens, those the target ranked
-// first, and each token's gap below the one-row path's best logit.
+// first, and each token's gap below the one-row path's best logit; and the
+// rows whose gap passed kNearTieGap, computed again (Row).
 struct ArgmaxChain final {
+  // A row whose token lay `gap` below the one-row path's best, past
+  // kNearTieGap, as each of the target's computations of it took it
+  // (`computations`: the token's gap below the computation's best, and that
+  // best). Two computations are linked where the best of either lies within
+  // kNearTieGap below the other's best, in the other. `link` names the
+  // computations that link the one-row row to one that puts the token within
+  // kNearTieGap of its best, each linked to the one before it; none where no
+  // such chain does, and the row is not the target's own near tie
+  // (requireNearTies). `split`, the largest gap of one computation's best
+  // below another's.
+  struct Row final {
+    float gap = 0.0F;
+    std::string computations;
+    std::string link;
+    float split = 0.0F;
+  };
   uint32_t tokens = 0;
   uint32_t first = 0;
   std::vector<float> gaps;
+  std::vector<Row> rows;
 };
 
 // A greedy lane's `tokens`, which it emitted after `request`'s prompt, are
@@ -5719,7 +5781,13 @@ struct ArgmaxChain final {
 // bounds (requireNearTies). The end closes with a token the lane did not
 // emit, the only one that ends its thinking (ThinkingBudget::unusable), so
 // that the tokens may hold </think> anywhere; the decode ends before the
-// close.
+// close. Each row whose gap passes kNearTieGap is computed again, cold, by
+// computations of other shapes (rows): a prefill of the prompt and the
+// tokens before the row, and the tokens decoded 4, 8 and 16 rows a cycle,
+// forced steps teacher-forced as the one-row decode is by an end that closes
+// after the row's token, each cycle before the row's verifying and retaining
+// its rows whole. No row is computed again past the first that is not the
+// target's own near tie, which fails.
 ArgmaxChain requireArgmaxChain(model::Runtime &executor, const ops::StopTokens &stops, EngineRequest request,
                                uint32_t stateLane, const std::vector<uint32_t> &pages,
                                std::span<const uint32_t> checked) {
@@ -5730,13 +5798,16 @@ ArgmaxChain requireArgmaxChain(model::Runtime &executor, const ops::StopTokens &
   end.push_back(close);
   request.thinkingBudget = ThinkingBudget{0, end, close};
   ArgmaxChain chain;
+  // The rows whose gap passed kNearTieGap: the token each selected and its
+  // logits.
+  std::vector<std::pair<uint32_t, std::vector<float>>> wide;
   // Row `at`'s logits, which selected checked[at].
   const auto check = [&](uint32_t at, std::optional<uint32_t> selected) {
     std::vector<std::vector<float>> rows = model::RuntimeInstrumentation::takeTargetLogits(executor);
     require(rows.size() == 1 && !rows.front().empty() && selected == checked[at],
             "the target's direct decode did not select the greedy lane's token " + std::to_string(at) +
                 " as its thinking end forced it");
-    const std::vector<float> &logits = rows.front();
+    std::vector<float> &logits = rows.front();
     const uint32_t token = checked[at];
     const float gap = gapBelowBest(logits, token, stops);
     require(!stops.contains(token) && !test::unselectableLogit(logits[token]),
@@ -5745,6 +5816,8 @@ ArgmaxChain requireArgmaxChain(model::Runtime &executor, const ops::StopTokens &
     ++chain.tokens;
     chain.first += gap <= 0.0F;
     chain.gaps.push_back(gap);
+    if (gap > kNearTieGap)
+      wide.emplace_back(at, std::move(logits));
   };
   model::RuntimeInstrumentation::captureTargetLogits(executor, true);
   model::RuntimeInstrumentation::forceStepRows(executor, 1);
@@ -5762,19 +5835,154 @@ ArgmaxChain requireArgmaxChain(model::Runtime &executor, const ops::StopTokens &
   model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
   model::RuntimeInstrumentation::captureTargetLogits(executor, false);
   executor.end(request.id);
+  // The row that selects checked[at] computed again cold: by a prefill of the
+  // prompt and the tokens before it (`rows` 0), or by the tokens decoded
+  // `rows` rows a cycle, each cycle's row r selecting the token r + 1 past
+  // the cycle's first.
+  const auto again = [&](uint32_t at, uint32_t rows) {
+    EngineRequest cold = request;
+    if (rows) {
+      std::vector<uint32_t> upTo(checked.begin(), checked.begin() + at + 1);
+      upTo.push_back(close);
+      cold.thinkingBudget = ThinkingBudget{0, std::move(upTo), close};
+    } else {
+      cold.prompt.insert(cold.prompt.end(), checked.begin(), checked.begin() + at);
+      cold.thinkingBudget.reset();
+    }
+    model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+    beginCold(executor, cold, stateLane);
+    const ModelStepResult prefilled = prefillChunk(executor, cold.id, 0, cold.prompt, pages);
+    std::vector<std::vector<float>> logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+    require(prefilled.failure.empty() && (!rows || prefilled.outputTokens.empty()) && logits.size() == 1,
+            "a prefill of a greedy lane's tokens failed, emitted its first token or copied no logits");
+    std::vector<float> row = rows && at ? std::vector<float>{} : std::move(logits.front());
+    if (row.empty())
+      model::RuntimeInstrumentation::forceStepRows(executor, rows);
+    for (uint32_t emitted = 0; row.empty();) {
+      const ModelStepResult decoded = decodeOne(executor, cold.id, request.prompt.size() + emitted, pages);
+      logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+      const uint32_t verified = model::RuntimeInstrumentation::lastVerifyRows(executor, 0);
+      const bool reaches = emitted + verified >= at;
+      const size_t forced = std::min<size_t>(decoded.outputTokens.size(), at + 1 - emitted);
+      require(decoded.failure.empty() && logits.size() == 1 && !decoded.outputTokens.empty() &&
+                  (reaches || (verified == rows && decoded.outputTokens.size() == rows)) &&
+                  std::ranges::equal(std::span(decoded.outputTokens).first(forced), checked.subspan(emitted, forced)),
+              "a decode of a greedy lane's tokens " + std::to_string(rows) +
+                  " rows a cycle did not verify and retain them as its thinking end forced it");
+      if (reaches) {
+        const std::span<const float> step(logits.front());
+        const size_t vocabulary = step.size() / verified;
+        const std::span<const float> selecting = step.subspan((at - 1 - emitted) * vocabulary, vocabulary);
+        row.assign(selecting.begin(), selecting.end());
+      }
+      emitted += static_cast<uint32_t>(decoded.outputTokens.size());
+    }
+    model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+    model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+    executor.end(cold.id);
+    return row;
+  };
+  for (auto &[at, oneRow] : wide) {
+    const uint32_t token = checked[at];
+    std::vector<std::pair<std::string, std::vector<float>>> computed;
+    computed.emplace_back("one_row", std::move(oneRow));
+    computed.emplace_back("prefill", again(at, 0));
+    for (const uint32_t rows : {4U, 8U, 16U})
+      computed.emplace_back("rows" + std::to_string(rows), again(at, rows));
+    ArgmaxChain::Row &row = chain.rows.emplace_back();
+    row.gap = chain.gaps[at];
+    std::vector<uint32_t> bests;
+    std::ostringstream text;
+    text << "lane " << stateLane << "'s token " << at << " (" << token << "):";
+    for (const auto &[name, logits] : computed) {
+      bests.push_back(bestAdmitted(logits, stops));
+      text << ' ' << name << '=' << gapBelowBest(logits, token, stops) << " (" << bests.back() << ')';
+    }
+    row.computations = text.str();
+    // How far computation a's best lies below computation b's best.
+    const auto below = [&](size_t a, size_t b) { return gapBelowBest(computed[b].second, bests[a], stops); };
+    for (size_t a = 0; a < computed.size(); ++a)
+      for (size_t b = 0; b < computed.size(); ++b)
+        row.split = std::max(row.split, below(a, b));
+    // The computations linked to the one-row row, each reached from `from`,
+    // until one puts the token within kNearTieGap of its best.
+    std::vector<std::optional<size_t>> from(computed.size());
+    from[0] = 0;
+    std::vector<size_t> reached{0};
+    for (size_t next = 0; next < reached.size() && row.link.empty(); ++next) {
+      if (gapBelowBest(computed[reached[next]].second, token, stops) <= kNearTieGap)
+        for (size_t c = reached[next];; c = *from[c]) {
+          row.link = computed[c].first + (row.link.empty() ? "" : ">" + row.link);
+          if (!c)
+            break;
+        }
+      for (size_t c = 0; c < computed.size(); ++c)
+        if (!from[c] && std::min(below(reached[next], c), below(c, reached[next])) <= kNearTieGap) {
+          from[c] = reached[next];
+          reached.push_back(c);
+        }
+    }
+    if (row.link.empty())
+      break;
+  }
   return chain;
 }
 
-// A greedy chain's tokens lie within the rounding of its two paths, the
-// lanes' steps and the one-row decode, below the one-row path's best: each
-// gap at most kNearTieGap.
+// A greedy chain's tokens lie within the rounding of the target's paths
+// below the one-row path's best: each gap at most kNearTieGap, but in a row
+// that is the target's own near tie (ArgmaxChain::Row), whose gaps are
+// printed, not bounded: one whose computations link the one-row row, each
+// within kNearTieGap of the next, to one that puts the token within
+// kNearTieGap of its best. On Qwen4-35B-A3B MLX 4-bit, the lanes' verify row
+// selected lane 0's token 41 (318, the row at position 104) 5.17 below the
+// best of the one-row row (18, at 19.69); a prefill of the 105 tokens put it
+// 3.39 below its best (220), and the tokens decoded 4, 8 and 16 rows a cycle
+// 2.09 below 220, 1.09 below 1076 and at their best; 1076 lies 1.99 below 18
+// in the one-row row, which links it to the 8-row chain. Where a process ran
+// the row alone, the chains put it 1.55, 0.02 and 0 below their best, and
+// the six rows lay at cosine 0.939-0.968 of one another, none apart. The
+// paths agree to rounding until the experts' router takes another of its top
+// 8 at a margin of 1e-5 to 4e-4, where its scores' rounding reaches
+// 0.003-0.018, and the change carries on through the later layers.
+// Qwen4-35B-A3B's routes change about twice as often as Qwen3.6-35B-A3B's
+// and move a row about five times as far (a 36 GB M5 Max, 12-05).
+// kNearTieGap alone failed 1 of 18 runs of Qwen4-35B-A3B MLX 4-bit, at 2.74;
+// with changes that moved its rounding, this row in every run, and
+// UD-Q4_K_M once at 3.98.
+// A fault confined to some of the paths that moves their rows past
+// kNearTieGap of the others' both ways links none of the computations that
+// take it to one that does not. Where it reaches the one-row decode or the
+// lanes' path and not the other, as a fault in the one-row path does, or in
+// the lanes' path, or in every path of more than one row (the lanes' verify,
+// the chains and the prefill) or every decode of more than one row, nothing
+// links the one-row row to the lanes' token, and the row fails. Not caught:
+// a fault that moves rows no further than the target's rounding moves them
+// (on Qwen4-35B-A3B, 5.17 at token 41), which links across it; one that
+// raises a token the sound rows already hold within kNearTieGap of their
+// best; one that the one-row decode and the lanes' path share, which no gap
+// shows; or one in every path (the prompt's prefill).
 void requireNearTies(const ArgmaxChain &chains) {
   require(!chains.gaps.empty(), "the greedy chains checked no token");
+  float split = 0.0F;
+  for (const ArgmaxChain::Row &row : chains.rows) {
+    require(!row.link.empty(), "a greedy lane's token lies " + std::to_string(row.gap) +
+                                   " below the target's best logit, past " + std::to_string(kNearTieGap) +
+                                   ", as every computation of its row linked to the one-row row puts it: " +
+                                   row.computations + " split=" + std::to_string(row.split));
+    std::cout << "budgeted_greedy_chain near_tie " << row.computations << " link=" << row.link
+              << " split=" << row.split << '\n';
+    split = std::max(split, row.split);
+  }
   const auto largest = std::ranges::max_element(chains.gaps);
-  require(*largest <= kNearTieGap, "a greedy lane's token lies " + std::to_string(*largest) +
-                                       " below the target's best logit, past " + std::to_string(kNearTieGap));
+  require(std::ranges::count_if(chains.gaps, [](float gap) { return gap > kNearTieGap; }) ==
+              static_cast<std::ptrdiff_t>(chains.rows.size()),
+          "a greedy lane's token lies " + std::to_string(*largest) + " below the target's best logit, past " +
+              std::to_string(kNearTieGap) + ", in a row not computed again");
   std::cout << "budgeted_greedy_chain=PASS tokens=" << chains.tokens << " target_first=" << chains.first
-            << " largest_gap=" << *largest << " bound=" << kNearTieGap << '\n';
+            << " largest_gap=" << *largest << " bound=" << kNearTieGap;
+  if (!chains.rows.empty())
+    std::cout << " split=" << split << " (" << chains.rows.size() << " of " << chains.tokens << " rows not bounded)";
+  std::cout << '\n';
 }
 
 // Under --verify-rows auto a decode cycle's rows follow the step costs the
@@ -5988,6 +6196,7 @@ void requireBudgetedCyclesAreWellFormed(model::Runtime &executor, const model::Q
     chains.tokens += chain.tokens;
     chains.first += chain.first;
     chains.gaps.insert(chains.gaps.end(), chain.gaps.begin(), chain.gaps.end());
+    std::ranges::move(chain.rows, std::back_inserter(chains.rows));
   }
   requireNearTies(chains);
 
@@ -6687,13 +6896,14 @@ struct SpillRecord final {
 // prefill command that streams it, which commits nothing and gives the same
 // step on a retry, while the staging stays the prompt's until it ends; a
 // decode lane that resolves blocks of copies that cannot be read fails
-// alone, its state kept, its retry giving the same step; a request that
-// ends with its streamed prompt, or is suspended once its next command
-// reserved the staging, gives the staging back, and one that leaves while
-// another lane's command runs gives it back before the next command; a
-// command in passes keeps its staging until its last pass, whatever another
-// prompt reserved between them; and a verify over Index pages without block
-// lists, of rows that read their page table, is refused.
+// alone, its tokens and target state kept, and its request run again gives
+// the same steps; a request that ends with its streamed prompt, or is
+// suspended once its next command reserved the staging, gives the staging
+// back, and one that leaves while another lane's command runs gives it back
+// before the next command; a command in passes keeps its staging until its
+// last pass, whatever another prompt reserved between them; and a verify
+// over Index pages without block lists, of rows that read their page table,
+// is refused.
 void requireSpilledKvMatchesResident(metal::MetalBackend &backend, const model::LoadedModel &model,
                                       const std::filesystem::path &modelRoot, const ops::ExecutionPlans &operators,
                                       const metal::AllocationAdmission &admission, const MemoryGovernor &governor,
@@ -6860,8 +7070,9 @@ void requireSpilledKvMatchesResident(metal::MetalBackend &backend, const model::
           "an idle reclaim did not give back the hot block cache above its floors");
 
   // A copy that cannot be read fails the command that reads it, for its lane
-  // alone and as no failure of the model, and nothing of the lane is
-  // committed: a retry gives the step it gives without the failure.
+  // alone and as no failure of the model, and the lane commits none of its
+  // tokens or target state: a prefill command retried gives the step it gives
+  // without the failure.
   SpillRequest streamed{.id = 4021, .stateLane = 0, .spills = true, .prompt = prompts[0]};
   SpillRequest healthy{.id = 4022, .stateLane = 1, .spills = false, .prompt = prompts[1]};
   spill.begin(streamed);
@@ -6909,18 +7120,29 @@ void requireSpilledKvMatchesResident(metal::MetalBackend &backend, const model::
   for (const uint32_t end : ends[1]) static_cast<void>(spill.prefill(healthy, end));
   for (const auto &copy : streamed.copies)
     if (copy) copy->failAll = true;
-  const uint64_t committedTokens = spill.states().metadata(streamed.stateLane).lengths.targetTokens;
+  const model::QwenLaneMetadata before = spill.states().metadata(streamed.stateLane);
   const std::vector<SpillStep> mixed = spill.decode(std::array{&streamed, &healthy});
   const std::vector<ModelStepResult> &decoded = spill.lastResults();
+  const model::QwenLaneMetadata &after = spill.states().metadata(streamed.stateLane);
   require(!decoded[0].unreadableKvBlocks.empty() && decoded[0].failure.empty() && decoded[0].outputTokens.empty() &&
-              spill.states().metadata(streamed.stateLane).lengths.targetTokens == committedTokens &&
+              after.lengths == before.lengths && after.activeParity == before.activeParity &&
               decoded[1].unreadableKvBlocks.empty() && decoded[1].failure.empty() && !mixed[1].outputTokens.empty(),
           "a decode lane whose blocks could not be read did not fail alone, keeping its state");
-  for (const auto &copy : streamed.copies)
-    if (copy) copy->failAll = false;
-  require(spill.decode(std::array{&streamed}) == resident.steps[prompts.size()],
-          "a decode lane retried after its blocks could not be read gave another step");
+  // The lane does not go on. Its cycle's command also committed the draft's
+  // context: the rows the cycle retained went into the lane's draft rings,
+  // and in rings its tokens outgrew, each after the first took the place of
+  // a row that the window of the lane's next cycle reads. The engine ends
+  // the request (engine::LaneOutcome::KvUnreadable), and the request run
+  // again gives the steps it gives without the failure.
   spill.end(streamed);
+  SpillRequest again{.id = 4020, .stateLane = 0, .spills = true, .prompt = prompts[0]};
+  spill.begin(again);
+  for (size_t command = 0; command < ends[0].size(); ++command)
+    require(spill.prefill(again, ends[0][command]) == resident.steps[0][command],
+            "a request run again after its decode's blocks could not be read gave another prompt step");
+  require(spill.decode(std::array{&again}) == resident.steps[prompts.size()],
+          "a request run again after its decode's blocks could not be read gave another step");
+  spill.end(again);
   spill.end(healthy);
   require(backend.healthy(), "reads of spilled K/V that failed made the backend unhealthy");
 
@@ -7648,7 +7870,7 @@ int main(int argc, char **argv) {
     requireCaptureInsideItsPathMatchesExactRows(executor, states, samplingSeedTokens);
     requireCacheHitMatchesCold(executor, samplingSeedTokens, model.descriptor.capabilities.vocabularySize,
                                exactCachedStates);
-    requireReplyStateMatchesCold(executor, states, samplingSeedTokens, model.descriptor.capabilities.vocabularySize);
+    requireReplyStateMatchesCold(executor, states, samplingSeedTokens, model.descriptor);
     requirePrefillGroupMatchesItsChunks(executor, pages, states, samplingSeedTokens,
                                         model.descriptor.hasVision());
     requirePrefillPassesMatchWhole(executor, pages, states, samplingSeedTokens, model.descriptor.hasVision());
@@ -8533,6 +8755,7 @@ int main(int argc, char **argv) {
     const auto raggedRequest = [&](uint64_t id, uint32_t lane) {
       const bool sampled = lane % 2;
       auto value = makeRequest(id, raggedPrompts[lane], 16);
+      value.flags = RequestIgnoreEndOfSequence;
       value.sampling = {.temperature = sampled ? 0.8F : 0.0F,
                         .topP = 0.95F,
                         .topK = 20,

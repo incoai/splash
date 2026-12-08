@@ -11,6 +11,7 @@ import base64
 import hashlib
 import io
 import math
+import re
 import struct
 import threading
 from collections.abc import Callable
@@ -35,8 +36,16 @@ MAX_PIXELS = 4_194_304
 # An image's longer side over its shorter one, at most (Qwen2-VL's smart resize).
 MAX_ASPECT = 200
 # Bound codec work before full-resolution decode, independently of the model's
-# resized input budget. Ordinary screenshots and up to 32 MP photos fit here.
+# resized input budget, together with a JPEG's scans (MAX_JPEG_SCANS). Ordinary
+# screenshots and up to 32 MP photos fit here.
 MAX_SOURCE_PIXELS = 32 * 1024 * 1024
+# A JPEG decoder passes over every block of a scan's components for each of its
+# scans, however few bytes a scan holds: one that codes each block's band as
+# zeros in EOB runs takes about 50 bytes, so pixels alone let a file of a few
+# megabytes ask for minutes and one at the byte limit for hours. libjpeg's
+# default progressive scripts write 6 scans for grey, 10 for YCbCr, 14 for RGB
+# and 18 for CMYK.
+MAX_JPEG_SCANS = 100
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 
@@ -150,6 +159,47 @@ def smart_resize(height: int, width: int, max_pixels: int) -> tuple[int, int]:
     return h_bar, w_bar
 
 
+# A JPEG marker that a segment's length follows, or EOI: 0xFF and a code from
+# 0xC0 to 0xFE but RSTn and SOI. TEM, RSTn and SOI stand alone, and so does a
+# reserved code (0x02 to 0xBF): libjpeg refuses one between segments, and at a
+# restart in a scan passes over it to the next marker without reading a length.
+_JPEG_SEGMENT = re.compile(rb"\xff[\xc0-\xcf\xd9-\xfe]")
+
+
+def _jpeg_scans(payload: bytes) -> int:
+    """The scans a JPEG's decoder reads, as libjpeg finds them: its SOS
+    markers before its EOI, stepping over each segment by its length. An
+    0xFF in a scan's entropy-coded data is stuffed with a zero, so the next
+    marker ends it. Bytes inside a segment, such as an EXIF thumbnail's, and
+    data after the image, such as a gain map or a motion photo's video, are
+    not its scans."""
+    scans = 0
+    position = 2
+    while marker := _JPEG_SEGMENT.search(payload, position):
+        code = payload[marker.start() + 1]
+        if code == 0xD9:
+            break
+        if code == 0xDA:
+            scans += 1
+        length = payload[marker.end() : marker.end() + 2]
+        position = marker.end() + int.from_bytes(length, "big")
+    return scans
+
+
+def _open(payload: bytes):
+    """A payload's image, opened from its header and not yet decoded, once
+    the work its decode asks for is bounded: by its scans if it is a JPEG,
+    and by its pixels."""
+    from PIL import Image
+
+    if payload.startswith(b"\xff\xd8") and _jpeg_scans(payload) > MAX_JPEG_SCANS:
+        raise ImageError(UNPROCESSABLE)
+    decoded = Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS)
+    if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
+        raise ImageError("source image exceeds the pixel limit")
+    return decoded
+
+
 def _upright(decoded):
     """Turns a decoded image upright in place and reports whether its sides
     swapped. Cameras store the sensor's orientation and an EXIF tag that
@@ -179,9 +229,7 @@ def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
     from PIL import Image
 
     try:
-        with Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS) as decoded:
-            if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
-                raise ImageError("source image exceeds the pixel limit")
+        with _open(payload) as decoded:
             height, width = smart_resize(decoded.height, decoded.width, max_pixels)
             if _upright(decoded):
                 height, width = width, height
@@ -283,9 +331,7 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
     from PIL import Image
 
     try:
-        with Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS) as decoded:
-            if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
-                raise ImageError("source image exceeds the pixel limit")
+        with _open(payload) as decoded:
             _upright(decoded)
             height, width = inkling_size(decoded.height, decoded.width, max_pixels)
             # A transparent image is resized first, its alpha premultiplied,
@@ -341,8 +387,10 @@ INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulte
 
 class PreparedImages(list):
     """Append-only request batch, charged against the in-flight image budget
-    until it is dropped: the request drops it once its frame is written, the
-    last copy of its pixels in the server.
+    until it is released or dropped. The request releases it once its frame
+    is written, the last copy of its pixels in the server, or once its
+    template fails to render: a reference cycle through the request's frames
+    can hold the batch long after.
 
     Charge each occurrence, even cache hits: concatenation and the frame
     repeat those pixels.
@@ -362,9 +410,13 @@ class PreparedImages(list):
             self._bytes += size
         super().append(image)
 
-    def __del__(self):
+    def release(self):
         with self._cache._lock:
             self._cache._request_bytes -= self._bytes
+            self._bytes = 0
+
+    def __del__(self):
+        self.release()
 
 
 class ImageCache:
