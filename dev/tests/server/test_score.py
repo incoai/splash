@@ -156,6 +156,32 @@ class ScoreTests(HarnessTestCase):
                 self.assertIn("only reads its prompt", message)
         self.assertEqual(runtime.requests, [])
 
+    def test_score_read_takes_a_reasoning_prompt_as_chat_sends_it(self):
+        # An agent's requests reason: a read of one renders the think block
+        # its generation prompt opens and appends nothing, so the prompt is
+        # Chat's own. A read with an assistant prefix, which would follow the
+        # reasoning, is refused as a score is.
+        runtime = FakeRuntime(Plan(matched_tokens=5))
+        harness = self.harness(
+            runtime, tokenizer=self.ScoreTokenizer(), max_context=8192
+        )
+        read = self.score_body(reasoning_effort="high", assistant_prefix="")
+        read.pop("labels")
+        status, _, payload = harness.request("POST", "/v1/score", read)
+        self.assertEqual(status, 200, payload)
+        frame = runtime.requests[0].frame
+        self.assertEqual(frame.score_tokens, ())
+        self.assertEqual(frame.logical_max_output_tokens, 0)
+        text = harness.tokenizer.decode(frame.prompt_tokens)
+        self.assertNotIn("</think>", text)
+        self.assertTrue(text.rstrip().endswith("<think>"), text)
+        status, _, payload = harness.request(
+            "POST", "/v1/score", dict(read, assistant_prefix='{"same":')
+        )
+        self.assertEqual(status, 400, payload)
+        self.assertIn("think block", json.loads(payload)["error"]["message"])
+        self.assertEqual(len(runtime.requests), 1)
+
     def test_score_batch_mixes_a_read_and_a_score(self):
         runtime = FakeRuntime(Plan(), Plan(logits=(1.0, 0.0), normalizer=2.0))
         harness = self.harness(

@@ -637,7 +637,9 @@ class Frontend:
         prompt ends: there an empty think block in its format's own marks
         (think_open, think_close) comes first, after which it answers, unless
         the prefix opens the think block itself. Without labels and
-        label_token_ids it is a read, which resolves no label tokens."""
+        label_token_ids it is a read, which resolves no label tokens; a read
+        without a prefix takes the prompt as Chat would send it, a think block
+        it opens included, so an agent's reasoning request can be warmed."""
         try:
             options = scoring.validate_options(body, index=index)
         except scoring.ScoreRequestError as error:
@@ -649,17 +651,20 @@ class Frontend:
                 body, None, deadline=deadline, without_slot=without_slot
             )
             rendered = self._render_prompt(prompt, deadline, cache_salt)
-            if rendered.thinking:
+            read = options.labels is None and options.label_token_ids is None
+            prefix = options.assistant_prefix
+            if rendered.thinking and not (read and not prefix):
                 raise APIError(
                     400,
                     "scoring reads the answer after the reasoning block; the "
                     "rendered prompt opens a think block, so set "
                     '"reasoning_effort": "none"',
                 )
-            prefix = options.assistant_prefix
             chat_format = self.chat_format
-            if chat_format.think_start_ids and not prefix.startswith(
-                chat_format.think_open
+            if (
+                not rendered.thinking
+                and chat_format.think_start_ids
+                and not prefix.startswith(chat_format.think_open)
             ):
                 prefix = chat_format.think_open + chat_format.think_close + prefix
             text = rendered.text + prefix
@@ -676,7 +681,7 @@ class Frontend:
                 ids = extended
             prefix_tokens = len(ids) - len(rendered.tokens)
             remaining_request_time(deadline)
-            if options.labels is None and options.label_token_ids is None:
+            if read:
                 # A read resolves no label tokens: its job carries no score
                 # tokens and no answer metadata, and only warms the prompt.
                 token_ids = ()

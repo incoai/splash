@@ -46,8 +46,9 @@ readout.
    keep their bytes. CPU cost is about 1 ms per score request.
 2. **Rendering.** `prepare_score` calls `_prepare_prompt` and `_render_prompt`,
    the same calls Chat uses, so the template, reasoning default, images and
-   tokens are identical. A prompt that opens a think block is refused, because
-   the answer would sit inside it. A model that opens its reasoning itself
+   tokens are identical. A score of a prompt that opens a think block is
+   refused, because the answer would sit inside it; a read takes it (Reading a
+   prompt, below). A model that opens its reasoning itself
    (Flint: its template has no thinking switch, `/status` `reasoning_switch`
    false) would open it right after the generation prompt, so an empty think
    block, `<think></think>`, comes first, as `/v1/judgments` and
@@ -240,7 +241,11 @@ renders and prefills its prompt exactly as a score would, leaves its state in
 the prefix cache as a score does, and answers with `usage` and `timing` only.
 It runs the normal plan, not split-free: it reads no logits out, so nothing of
 it depends on the requests beside it. `temperature` and `return_top_k` shape a
-score's answer, so a read with either gets a 400.
+score's answer, so a read with either gets a 400. A read without
+`assistant_prefix` also takes a prompt that opens a think block, as an agent's
+requests at the default effort do: it prefills the prompt as Chat sends it and
+appends nothing, not even the empty think block. A read with a prefix, which
+would follow the reasoning, is refused as a score is.
 
 A client reads ahead with it: it sends the turn it is about to send, such as
 the draft a user is typing, and the real request finds that prompt cached and
