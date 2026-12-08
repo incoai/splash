@@ -166,6 +166,15 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value.empty())
         throw UsageError("--cache-dir requires a directory");
       result.cacheRoot = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--kv-cold-codec") {
+      if (value != "none" && value != "hevc10")
+        throw UsageError("--kv-cold-codec requires none or hevc10");
+      result.kvColdHevc = value == "hevc10";
+    } else if (option == "--kv-cold-quality") {
+      double q = 0.0;
+      if (!parseFinite(value, q) || q < 0.05 || q > 1.0)
+        throw UsageError("--kv-cold-quality requires a number in [0.05, 1.0]");
+      result.kvColdQuality = static_cast<float>(q);
     } else if (option == "--idle-release") {
       result.idleReleaseSeconds = parseIdleRelease(value);
     } else if (option == "--idle-sleep") {

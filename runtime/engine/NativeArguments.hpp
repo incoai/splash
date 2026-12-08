@@ -54,6 +54,10 @@ struct NativeArguments final {
   // --cache-dir: where persistent caches live; empty for the default,
   // ~/Library/Caches/Splash/prefix-cache.
   std::filesystem::path cacheRoot;
+  // --kv-cold-codec none|hevc10 and --kv-cold-quality [0.05, 1.0]: compress cold
+  // (Persist/Reclaim) KV blocks using VideoToolbox 10-bit monochrome HEVC.
+  bool kvColdHevc = false;
+  float kvColdQuality = 0.75f;
   kv::Format kvFormat = kv::Format::Int8;
   ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
   // --cached-states exact: cached states keep stateFormat, not codes.
