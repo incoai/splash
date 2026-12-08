@@ -631,7 +631,9 @@ def coding_client(args):
         )
     elif args.command == "codex":
         diagnostics.print_line(
-            "Codex hosted WebSearch is disabled: Splash does not provide "
+            "Codex's WebSearch runs through Splash's built-in web search."
+            if web_search
+            else "Codex hosted WebSearch is disabled: Splash does not provide "
             "OpenAI's search service. Local tools and MCP are unchanged."
         )
     _flush_console()

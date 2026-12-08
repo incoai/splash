@@ -1404,7 +1404,6 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         for tool_type in (
-            "web_search_20250305",
             "web_fetch_20250910",
             "code_execution_20250825",
             "computer_20250124",
@@ -1421,6 +1420,18 @@ class AnthropicHTTPContractTest(HarnessTestCase):
                     self.assertEqual(status, 400, payload)
                     self.assertIn(b"only custom function tools", payload)
         self.assertEqual(runtime.requests, [])
+        # The web_search server tool is the built-in's, never a typed tool
+        # the request fails on: with the server's switch off it stands
+        # aside and the model answers without it.
+        status, _, payload = harness.request(
+            "POST",
+            "/v1/messages",
+            request_body(
+                tools=[{"type": "web_search_20250305", "name": "web_search"}]
+            ),
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(len(runtime.requests), 1)
         for extra in ({}, {"type": "custom"}, {"type": None}):
             status, _, payload = harness.request(
                 "POST",
@@ -1436,7 +1447,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
                 ),
             )
             self.assertEqual(status, 200, payload)
-        self.assertEqual(len(runtime.requests), 3)
+        self.assertEqual(len(runtime.requests), 4)
 
     def test_unsupported_thinking_display_rejects_without_reasoning_leak(self):
         runtime = FakeRuntime()
@@ -1951,6 +1962,10 @@ class AnthropicWebSearchTests(HarnessTestCase):
             if block.get("type") == "text"
         )
         self.assertIn("plain answer", answer)
+        self.assertFalse(
+            any(block.get("type") == "tool_use" for block in message["content"]),
+            "the server ran the call itself; it is not the client's",
+        )
         self.assertEqual(len(runtime.calls), 2)
         self.assertEqual(searches, ["weather in Paris"])
         # The built-in joined the prompt; the server tool itself never

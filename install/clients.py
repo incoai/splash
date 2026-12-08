@@ -168,7 +168,7 @@ def command(
         case "opencode":
             argv = _opencode(path, server, environment, client_args, client_version)
         case "codex":
-            argv = _codex(path, server, environment, client_args)
+            argv = _codex(path, server, environment, client_args, web_search)
         case "hermes":
             argv = _hermes(path, server, environment, client_args, hermes_profile)
         case "pi":
@@ -334,11 +334,13 @@ def _selects_opencode_server(arguments):
     )
 
 
-def _codex(path, server, environment, arguments):
+def _codex(path, server, environment, arguments, web_search=False):
     environment["SPLASH_API_KEY"] = server.api_key
     settings = {
         "model": json.dumps(server.model),
-        "web_search": json.dumps("disabled"),
+        # Codex asks its server for the hosted search only when enabled; a
+        # server without the built-in search keeps the old refusal.
+        "web_search": json.dumps("enabled" if web_search else "disabled"),
         "model_provider": json.dumps("splash"),
         "model_providers.splash": (
             f'{{name="Splash",base_url={json.dumps(server.endpoint)},'
