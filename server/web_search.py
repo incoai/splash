@@ -764,6 +764,11 @@ def run_rounds(exchange, body, *, deadline, flags, job, engines, collect, on_sea
             remaining_request_time(deadline)
             turns = []
             for call in calls:
+                if searches >= MAX_ROUNDS:
+                    # The cap counts calls, not rounds: one past it is told
+                    # to answer from the results it has, not searched.
+                    turns.append(limit_turn(call))
+                    continue
                 query = parse_query(call)
                 if query is None:
                     turns.append(tool_turn(call, INVALID_ARGUMENTS_MESSAGE))

@@ -828,6 +828,31 @@ class SearchLoopTests(HarnessTestCase):
             [t.get("function", {}).get("name") for t in kwargs.get("tools") or []],
         )
 
+    def test_the_search_cap_counts_calls_of_one_round(self):
+        calls = []
+        # One call in the first two rounds, then a round carrying two: the
+        # second of those finds the cap spent and is told to answer, not run.
+        harness, runtime = self.loop_harness(
+            [Plan([[29]]), Plan([[29]]), Plan([[31]]), Plan([[4]])],
+            [fake_engine("bing", calls=calls)],
+        )
+        status, _, payload = harness.request(
+            "POST", "/v1/chat/completions", chat_body(reasoning_effort="none")
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(calls), web_search.MAX_ROUNDS)
+        response = json.loads(payload)
+        self.assertEqual(response["choices"][0]["message"]["content"], "plain answer\n")
+        self.assertEqual(response["choices"][0]["finish_reason"], "stop")
+        messages = harness.tokenizer.templates[-1][0]
+        self.assertTrue(
+            any(
+                "limit" in str(message.get("content", ""))
+                for message in messages
+                if message.get("role") == "tool"
+            )
+        )
+
     def test_a_mixed_round_goes_back_to_the_client(self):
         calls = []
         weather = {
