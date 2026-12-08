@@ -254,12 +254,13 @@ def selection_link(
 
 
 def local_selection_link(
-    models: Path, target, draft, mmproj, language_only, lora=None
+    models: Path, target, draft, mmproj, language_only, lora=None, ple=None
 ) -> Path:
     """The selection link of a model prepared from local files (local.py):
     .selections/<hash of its paths and options>, apart from every Hub
-    selection's, whose hashed form is a list. A selection without a LoRA
-    adapter hashes as it did before selections had one."""
+    selection's, whose hashed form is a list. A LoRA adapter or a table
+    file (ple) is hashed only where one is given, so a selection without
+    either keeps its link."""
     selection = {
         "target": str(target),
         "draft": draft and str(draft),
@@ -268,6 +269,8 @@ def local_selection_link(
     }
     if lora:
         selection["lora"] = str(lora)
+    if ple:
+        selection["ple"] = str(ple)
     return _hashed_link(models, selection)
 
 

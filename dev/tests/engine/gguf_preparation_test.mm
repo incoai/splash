@@ -95,7 +95,7 @@ void loadImages(MetalBackend &backend, model::WeightImages &images, const std::f
                                    [&](const model::GgufFile &file, model::gguf::PlanOptions options) {
                                      return model::gguf::planImages(file, architecture(geometry), geometry, options);
                                    }};
-  model::GgufTargetLoader loader(backend, images, {path}, plan, {}, {}, weights);
+  model::GgufTargetLoader loader(backend, images, {{path}, std::nullopt}, plan, {}, {}, weights);
   for (uint32_t layer = 0; layer < geometry.layers; ++layer) static_cast<void>(loader.layer(layer));
   static_cast<void>(loader.head());
   static_cast<void>(loader.embedding());
@@ -1174,7 +1174,7 @@ void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::p
     check(head.uniformQ4K == (form == MuseGlimmerForm::Int4), "only Muse's INT4 projections have uniform coefficients");
     if (form == MuseGlimmerForm::Int4) {
       model::WeightImages converted(backend, "fixture");
-      model::GgufTargetLoader input(backend, converted, {path}, model::ggufTargetPlan(g));
+      model::GgufTargetLoader input(backend, converted, {{path}, std::nullopt}, model::ggufTargetPlan(g));
       const auto gguf = model::loadMuseGlimmerWeights(backend, g, input);
       const auto &other = gguf.logitsProjection.blocks().segments.front();
       check(other.uniformQ4K && other.meta.sizeBytes() == head.meta.sizeBytes() &&
@@ -1199,7 +1199,7 @@ void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::p
       const auto fallback = directory / "different-subgroup.gguf";
       writeMuseGlimmerGguf(fallback, mixed, g);
       model::WeightImages alternate(backend, "fixture");
-      model::GgufTargetLoader mixedFiles(backend, alternate, {fallback}, model::ggufTargetPlan(g));
+      model::GgufTargetLoader mixedFiles(backend, alternate, {{fallback}, std::nullopt}, model::ggufTargetPlan(g));
       const auto changed = model::loadMuseGlimmerWeights(backend, g, mixedFiles);
       const auto &signedHead = changed.logitsProjection.blocks().segments.front();
       const float expected[] = {-15.75f, 4.625f};
@@ -1212,7 +1212,7 @@ void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::p
 
       model::WeightImages reserved(backend, "fixture");
       reserved.release();
-      model::GgufTargetLoader planned(backend, reserved, {path}, model::ggufTargetPlan(g));
+      model::GgufTargetLoader planned(backend, reserved, {{path}, std::nullopt}, model::ggufTargetPlan(g));
       const auto plain = model::loadMuseGlimmerWeights(backend, g, planned);
       check(!plain.logitsProjection.blocks().segments.front().uniformQ4K &&
                 plain.manifestFingerprintSha256 == gguf.manifestFingerprintSha256,

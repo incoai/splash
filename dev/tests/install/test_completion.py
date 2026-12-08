@@ -18,6 +18,7 @@ LOCAL_PATH_OPTIONS = (
     "--draft-model",
     "--mmproj",
     "--lora",
+    "--ple",
     "--chat-template-file",
 )
 SUGGESTED = ("suggested/Model-GGUF:UD-Q4_K_M", "suggested/Model-4bit")
