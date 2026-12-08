@@ -128,8 +128,10 @@ public:
   // A completed score-only request's logits, which no longer stay here.
   [[nodiscard]] std::vector<float> takeOptionLogits(uint64_t requestId) {
     auto found = observations_.find(requestId);
-    if (found == observations_.end() || !found->second.completed ||
-        !found->second.failure.empty())
+    if (found != observations_.end() && !found->second.failure.empty())
+      throw std::runtime_error("score request " + std::to_string(requestId) +
+                               " failed: " + found->second.failure);
+    if (found == observations_.end() || !found->second.completed)
       throw std::runtime_error("score request " + std::to_string(requestId) +
                                " did not complete");
     return std::move(found->second.optionLogits);
@@ -1656,7 +1658,12 @@ int main(int argc, char **argv) {
       }
       std::filesystem::create_directories(*logitsDirectory);
       writeLogitDump(*logitsDirectory, dump);
-      std::vector<uint32_t> vocabulary(capabilities.vocabularySize);
+      // The model's tokens, not every row of its head: a head padded past its
+      // tokens (Inkling 2's) has rows that are no token and whose logits are
+      // set to -inf.
+      const uint32_t scoreColumns = std::visit(
+          [](const auto &layout) { return layout.tokens(); }, config.model.target);
+      std::vector<uint32_t> vocabulary(scoreColumns);
       std::iota(vocabulary.begin(), vocabulary.end(), 0u);
       std::ofstream logits(*logitsDirectory / "logits.f32", std::ios::binary | std::ios::trunc);
       for (size_t first = 0; first < dump.records.size(); first += logitsWidth) {
