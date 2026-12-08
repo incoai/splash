@@ -26,66 +26,60 @@ struct Planes {
   device uchar *w0, *w1, *meta;
 };
 
-// A threadgroup's memory: the codebook formats' pair table, each simdgroup's sums of one fragment, and the split's
-// arrival. (Folding them in two rounds through half of it, the upper simdgroups' sums added into the lower ones'
-// first, took 6% more time over Inkling-2-Mini's k, o and k|v at 3 to 16 rows on a 12-core M6.)
+// A threadgroup's memory: the codebook formats' pair table, each simdgroup's sums of one fragment (reused by
+// matrix_lora_add's 3 KB bfloat4 stage once fused_formats() finishes, aligned to bfloat4 with no reinterpret_cast),
+// and the split's arrival. (Folding them in two rounds through half of it, the upper simdgroups' sums added into
+// the lower ones' first, took 6% more time over Inkling-2-Mini's k, o and k|v at 3 to 16 rows on a 12-core M6.)
 struct Shared {
   half2 table[kQuantPairTableEntries];
-  float parts[GGUF_COLUMN_SPLITS][kMatrixFragmentRows][GGUF_COLUMN_COLUMNS];
+  union {
+    float parts[GGUF_COLUMN_SPLITS][kMatrixFragmentRows][GGUF_COLUMN_COLUMNS];
+    struct {
+      bfloat4 b[GGUF_COLUMN_COLUMNS * (GGUF_STAGED_STEP / 4)];
+      bfloat4 t[kMatrixFragmentRows * (GGUF_STAGED_STEP / 4)];
+    } lora;
+  };
   uint arrival;
 };
 
 // The outputs a thread folds of a fi: elements t and t + 256 of its 16 x 32.
 constant constexpr uint kOutputs = kMatrixFragmentRows * GGUF_COLUMN_COLUMNS / GGUF_COLUMN_THREADS;
-static_assert(kOutputs == 2, "gguf_matrix::project folds two outputs per thread");
 
-// Adds one 16 x 32 LoRA correction B t directly to each thread's two reduced outputs (out0, out1),
-// reusing `shared.parts` (16 KB, dead after the cross-simdgroup reduction) so fused LoRA
-// adds zero threadgroup memory and zero matmul2d register pressure to the K-loop.
+// Adds one 16 x 32 LoRA correction B t directly to each thread's 2 reduced outputs `own`,
+// reusing `shared.lora` (aliased with `shared.parts`, dead after the cross-simdgroup reduction)
+// so fused LoRA adds zero threadgroup memory and zero matmul2d register pressure to the K-loop.
 inline void matrix_lora_add(device const bfloat *t, device const bfloat4 *lb, GgufLora l, uint term_index,
-                            uint row_first, uint rows, uint column0, uint tid,
-                            threadgroup float (&parts)[GGUF_COLUMN_SPLITS][kMatrixFragmentRows][GGUF_COLUMN_COLUMNS],
-                            thread float &out0, thread float &out1) {
-  threadgroup bfloat4 *b_stage = reinterpret_cast<threadgroup bfloat4 *>(&parts[0][0][0]);
-  threadgroup bfloat4 *t_stage = b_stage + GGUF_COLUMN_COLUMNS * (GGUF_STAGED_STEP / 4);
+                            uint row_first, uint rows, uint column0, uint tid, threadgroup Shared &shared,
+                            thread float (&own)[kOutputs]) {
   const uint col = tid % GGUF_COLUMN_COLUMNS;
   const uint b_row = tid >> 3, b_q = tid & 7;
   const uint t_row = tid >> 3, t_q = tid & 7;
   const uint rank4 = l.rank >> 2;
   const ulong t_off = l.t_offset[term_index];
-  const uint row0 = tid / GGUF_COLUMN_COLUMNS;
-  const uint row1 = (tid + GGUF_COLUMN_THREADS) / GGUF_COLUMN_COLUMNS;
   for (uint step = 0; step < l.rank; step += GGUF_STAGED_STEP) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    b_stage[tid] = lb[ulong(column0 + b_row) * rank4 + (step >> 2) + b_q];
+    shared.lora.b[tid] = lb[ulong(column0 + b_row) * rank4 + (step >> 2) + b_q];
     if (tid < kMatrixFragmentRows * (GGUF_STAGED_STEP / 4)) {
       bfloat4 tv(0.0bf);
       if (t_row < rows) {
         device const bfloat *tp = t + ulong(row_first + t_row) * l.t_stride + t_off + step + t_q * 4;
         tv = bfloat4(tp[0], tp[1], tp[2], tp[3]);
       }
-      t_stage[tid] = tv;
+      shared.lora.t[tid] = tv;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (row0 < rows) {
+#pragma unroll
+    for (uint o = 0; o < kOutputs; ++o) {
+      const uint row = (tid + o * GGUF_COLUMN_THREADS) / GGUF_COLUMN_COLUMNS;
+      if (row >= rows) continue;
       float delta = 0.0f;
 #pragma unroll
       for (uint q = 0; q < GGUF_STAGED_STEP / 4; ++q) {
-        const float4 tv = float4(t_stage[row0 * (GGUF_STAGED_STEP / 4) + q]);
-        const float4 bv = float4(b_stage[col * (GGUF_STAGED_STEP / 4) + q]);
+        const float4 tv = float4(shared.lora.t[row * (GGUF_STAGED_STEP / 4) + q]);
+        const float4 bv = float4(shared.lora.b[col * (GGUF_STAGED_STEP / 4) + q]);
         delta = fma(tv.x, bv.x, fma(tv.y, bv.y, fma(tv.z, bv.z, fma(tv.w, bv.w, delta))));
       }
-      out0 += delta;
-    }
-    if (row1 < rows) {
-      float delta = 0.0f;
-#pragma unroll
-      for (uint q = 0; q < GGUF_STAGED_STEP / 4; ++q) {
-        const float4 tv = float4(t_stage[row1 * (GGUF_STAGED_STEP / 4) + q]);
-        const float4 bv = float4(b_stage[col * (GGUF_STAGED_STEP / 4) + q]);
-        delta = fma(tv.x, bv.x, fma(tv.y, bv.y, fma(tv.z, bv.z, fma(tv.w, bv.w, delta))));
-      }
-      out1 += delta;
+      own[o] += delta;
     }
   }
 }
@@ -123,47 +117,40 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
             if (row < rows) shared.parts[sg][row][column] = v;
           });
           threadgroup_barrier(mem_flags::mem_threadgroup);
-          if constexpr (!HasLora) {
 #pragma unroll
-            for (uint o = 0; o < kOutputs; ++o) {
-              const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
-                         column = index % GGUF_COLUMN_COLUMNS, r = row0 + first + row;
-              if (row >= rows) continue;
-              float total = 0.0f;
-              for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][column];
-              own[fi][o] = total;
+          for (uint o = 0; o < kOutputs; ++o) {
+            const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
+                       column = index % GGUF_COLUMN_COLUMNS, r = row0 + first + row;
+            if (row >= rows) continue;
+            float total = 0.0f;
+            for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][column];
+            own[fi][o] = total;
+            if constexpr (!HasLora) {
               if (p.splits > 1) partials[partial(split, r, column)] = total;
               else output[at(r, column)] = gguf_epilogue<Ep, Out>(total, aux, at(r, column));
-            }
-          } else {
-            const uint col = tid % GGUF_COLUMN_COLUMNS;
-            const uint row_0 = tid / GGUF_COLUMN_COLUMNS;
-            const uint row_1 = (tid + GGUF_COLUMN_THREADS) / GGUF_COLUMN_COLUMNS;
-            float frag0 = 0.0f, frag1 = 0.0f;
-            if (row_0 < rows) {
-              for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) frag0 += shared.parts[s][row_0][col];
-            }
-            if (row_1 < rows) {
-              for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) frag1 += shared.parts[s][row_1][col];
-            }
-            if (split == 0 && rows > 0 && ((lora.flags >> lora_term) & 1u))
-              matrix_lora_add(lora_t, lora_b, lora, lora_term, row0 + first, rows, column0, tid, shared.parts, frag0,
-                              frag1);
-            if (row_0 < rows) {
-              const uint r = row0 + first + row_0;
-              own[fi][0] = frag0;
-              if (p.splits > 1) partials[partial(split, r, col)] = frag0;
-              else output[at(r, col)] = gguf_epilogue<Ep, Out>(frag0, aux, at(r, col));
-            }
-            if (row_1 < rows) {
-              const uint r = row0 + first + row_1;
-              own[fi][1] = frag1;
-              if (p.splits > 1) partials[partial(split, r, col)] = frag1;
-              else output[at(r, col)] = gguf_epilogue<Ep, Out>(frag1, aux, at(r, col));
             }
           }
         });
   });
+  if constexpr (HasLora) {
+    // Hoisted out of fused_formats() so LoRA + epilogue/partial stores are emitted once per kernel rather than
+    // duplicated across all 48 weight formats.
+#pragma unroll
+    for (ushort fi = 0; fi < Fragments; ++fi) {
+      const uint first = uint(fi) * kMatrixFragmentRows,
+                 rows = live > first ? min(live - first, uint(kMatrixFragmentRows)) : 0;
+      if (split == 0 && rows > 0 && ((lora.flags >> lora_term) & 1u))
+        matrix_lora_add(lora_t, lora_b, lora, lora_term, row0 + first, rows, column0, tid, shared, own[fi]);
+#pragma unroll
+      for (uint o = 0; o < kOutputs; ++o) {
+        const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
+                   column = index % GGUF_COLUMN_COLUMNS, r = row0 + first + row;
+        if (row >= rows) continue;
+        if (p.splits > 1) partials[partial(split, r, column)] = own[fi][o];
+        else output[at(r, column)] = gguf_epilogue<Ep, Out>(own[fi][o], aux, at(r, column));
+      }
+    }
+  }
   if (p.splits == 1) return;
   // One counter per 32 destination columns of each row group.
   device atomic_uint *counter =
