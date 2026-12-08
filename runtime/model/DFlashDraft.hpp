@@ -365,7 +365,9 @@ private:
   ops::DraftVocabulary subset_;
   ops::DraftVocabulary narrowSubset_;
   ops::LogitFinishValues finish_;
-  // The head's rows of the subset's tokens, and of the narrower subset's.
+  // The head's rows of the subset's tokens, and of the narrower subset's,
+  // planned as the subset's (ops::Projection::plannedAs), whose arenas then
+  // hold it on every device.
   ops::Projection subsetHead_;
   ops::Projection narrowSubsetHead_;
   // Each layer's key and value rows of its QKV projection, views of its

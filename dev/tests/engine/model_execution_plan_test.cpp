@@ -861,6 +861,40 @@ void checkDraftVocabulary() {
           "a narrower subset of part of a tile was accepted");
 }
 
+// A Qwen draft's narrower subset (96,064 head rows) costs no decode memory:
+// its view is planned as the subset's (148,608 rows, Projection::plannedAs),
+// so a layout's decode arenas with it are those without it on every family,
+// core count and lane count. Planned on its own, it split K on Apple9 from 47
+// to 72 cores (3,002 column tiles against 64 a core; the subset's 4,644 split
+// from 73), and its partials took 7.5-10.2 MiB more at one lane and
+// 29.9-40.8 MiB at four on a 60-core M3 Ultra.
+template <class Weights>
+void checkNarrowDraftArenas(const char *name, const decltype(Weights::layout) &layout,
+                            const model::DFlashDraftLayout &draft) {
+  auto without = layout;
+  without.narrowDraftVocabulary = {};
+  const model::LoadedModel narrow = loadedModel<Weights>(layout, draft), wide = loadedModel<Weights>(without, draft);
+  for (uint32_t family : {9U, 10U, 11U})
+    for (uint32_t cores = 1; cores <= 80; ++cores) {
+      DeviceCapabilities device;
+      device.appleGpuFamily = family;
+      device.gpuCoreCount = cores;
+      device.memoryBytesPerSecond = kBytesPerSecondPerCore * cores;
+      const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
+      for (uint32_t lanes = 1; lanes <= model::ExecutionLimits::maximumBatchWidth; ++lanes) {
+        const auto planned = [&](const model::LoadedModel &loaded) {
+          return model::plannedDecodeBytes(
+              model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,
+                                           model::StreamedParts::loaded(loaded), lanes),
+              plans);
+        };
+        require(planned(narrow) == planned(wide),
+                std::string(name) + "'s narrower draft subset grew the decode arena of " + std::to_string(lanes) +
+                    " lanes on " + std::to_string(cores) + " Apple" + std::to_string(family) + " cores");
+      }
+    }
+}
+
 // A target arena overlays mutually exclusive transient layer phases (GDN,
 // attention, dense FFN and MoE FFN) past the carried group tensors: every
 // carried tensor stays disjoint from every other tensor, every pair within one
@@ -951,6 +985,12 @@ int main() {
     checkCaptureLayers();
     checkGdnWidths();
     checkDraftVocabulary();
+    checkNarrowDraftArenas<model::Qwen3_8Weights>("Qwen3.8-27B", {}, test::qwen3_8Draft());
+    checkNarrowDraftArenas<model::Qwen3_6MoeWeights>("Qwen3.6-35B-A3B", {}, test::qwen3_6MoeDraft());
+    checkNarrowDraftArenas<model::Qwen3_6MoeWeights>("Qwen3.5-122B", model::kQwen3_5_122BLayout,
+                                                     test::qwen3_5_122BDraft());
+    checkNarrowDraftArenas<model::Qwen4ExpWeights>("Qwen3.8-Flash-Next", {}, test::flashNextDraft());
+    checkNarrowDraftArenas<model::Qwen4ExpWeights>("Qwen4-35B-A3B", model::kQwen4_35BLayout, test::qwen4_35bDraft());
     checkGateUpLayers();
     checkDraftGateScratch(loadedModel<model::Qwen3_8Weights>());
     checkDraftGateScratch(loadedModel<model::Qwen3_6MoeWeights>());

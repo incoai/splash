@@ -150,7 +150,7 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
     : weights_(weights), backend_(backend), operators_(operators),
       selector_(finish.tokens, stopTokens), head_(head), subset_(subset), narrowSubset_(narrowSubset),
       finish_(finish), subsetHead_(subsetRows(backend, head, subset)),
-      narrowSubsetHead_(subsetRows(backend, head, narrowSubset)),
+      narrowSubsetHead_(subsetRows(backend, head, narrowSubset).plannedAs(subsetHead_.outputSize)),
       contextKvProjections_(contextKvRows(backend, weights)) {
   if (head.outputSize != weights.layout.vocabularySize)
     throw std::invalid_argument("a draft's head is its vocabulary's");
