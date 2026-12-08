@@ -195,7 +195,7 @@ struct CacheFixture {
 
   // With running, the request that cached the chain stays unfinished, so
   // none of its KV is a victim, as for a request publishing its states.
-  explicit CacheFixture(engine::KvTier *tier = nullptr, bool running = false,
+  explicit CacheFixture(model::KvTier *tier = nullptr, bool running = false,
                         std::shared_ptr<model::DiskBudget> budget = nullptr)
       : cache(pool, tier, std::move(budget)) {
     storage.budgetPages = 4;
@@ -3475,7 +3475,7 @@ struct ExtentFixture {
   // Each prompt's last block.
   std::array<uint64_t, 3> lastBlocks{};
 
-  explicit ExtentFixture(uint32_t pages = 16, KvTier *tier = nullptr)
+  explicit ExtentFixture(uint32_t pages = 16, model::KvTier *tier = nullptr)
       : storage(pages, 100, 4), cache(pool, tier, nullptr) {
     for (uint32_t prompt = 0; prompt < 3; ++prompt) {
       for (uint32_t token = 0; token <= 3 * KvCache::pageTokens; ++token)
@@ -4230,7 +4230,7 @@ void testPendingDemotionLeavesOtherKvOpen() {
     const CacheLookup held = cache.lookup(prompts[0], {});
     tier.complete();
     require(cache.pollTransfers(), "the demotion did not land");
-    require(test::evictStep(cache).gave() && !tier.canDemote(WriteClass::Reclaim),
+    require(test::evictStep(cache).gave() && !tier.canDemote(model::WriteClass::Reclaim),
             "the second demotion did not fill the tier");
   }
   const uint64_t state = cacheChain(cache, 4, 1).second[0];
@@ -4418,7 +4418,7 @@ void testSpillMovesLandedPagesToTheIndexForm() {
           "the commitment did not lock the request's quota");
   require(spill.cache.writeThrough() == 6 && spill.tier.writes.size() == 6 &&
               std::ranges::all_of(spill.tier.writes,
-                                  [](const auto &write) { return write.write == WriteClass::Spill; }) &&
+                                  [](const auto &write) { return write.write == model::WriteClass::Spill; }) &&
               std::ranges::all_of(spill.tier.draws,
                                   [](auto draw) { return draw == model::DiskBudget::Draw::Commitment; }) &&
               spill.budget->committedBytes() == 0 && spill.budget->usedBytes() == 600,
@@ -5568,7 +5568,7 @@ void testBlocksAreWrittenOnce() {
 void testOwedCopiesReturnWhileAnyIsWritten() {
   // A dense history of four pages; one write at a time.
   Spilling spill(CacheSpillPolicy{4, 1, true});
-  spill.tier.writeLimits[static_cast<size_t>(WriteClass::Spill)] = 1;
+  spill.tier.writeLimits[static_cast<size_t>(model::WriteClass::Spill)] = 1;
   const std::vector<uint32_t> tokens = Spilling::prompt(1, 12);
   spill.start(1, tokens, 12);
   // Whether a claim of in-service work that lacks `pages` of the form beyond
@@ -5678,7 +5678,7 @@ struct Windowed final {
   KvPool pool{storage, 4};
   engine::Cache cache;
 
-  explicit Windowed(engine::KvTier *tier = nullptr)
+  explicit Windowed(model::KvTier *tier = nullptr)
       : cache(pool, tier, nullptr, std::nullopt, CacheWindowPolicy{kWindowPages, kUnitPages}) {}
 
   // `pages` pages of distinct tokens from `first`, and one token past them.
@@ -8430,7 +8430,7 @@ void testImmediateEvictionCountsNoLandingPage() {
 // started); per request.
 void testReturningSplitsLandingAndOwed() {
   Spilling spill(CacheSpillPolicy{1, 1, true});
-  spill.tier.writeLimits[static_cast<size_t>(WriteClass::Spill)] = 2;
+  spill.tier.writeLimits[static_cast<size_t>(model::WriteClass::Spill)] = 2;
   spill.start(1, Spilling::prompt(1000, 8), 8);
   spill.start(2, Spilling::prompt(5000, 4), 4);
   require(spill.cache.writeThrough() == 2, "the first copies were not written");

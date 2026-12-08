@@ -322,7 +322,7 @@ struct Spilling {
   // The slots the quota of active KV keeps for commitments now.
   [[nodiscard]] uint64_t committedSlots() const { return budget->committedBytes() / 100; }
   void allowSpillWrites(bool allowed) {
-    tier.writeLimits[static_cast<size_t>(engine::WriteClass::Spill)] = allowed ? 32 : 0;
+    tier.writeLimits[static_cast<size_t>(model::WriteClass::Spill)] = allowed ? 32 : 0;
   }
 
   test::TestKvStorage storage;

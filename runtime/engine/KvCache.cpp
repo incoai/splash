@@ -247,7 +247,7 @@ KvCache::BlockMatch KvCache::insert(uint64_t parentBlock,
 
 bool KvCache::adoptDiskBlock(uint64_t blockId, uint64_t parentBlock,
                              std::span<const uint32_t> tokens, BlockIdentity identity,
-                             std::shared_ptr<KvDiskSlot> slot, uint64_t lastUsed) {
+                             std::shared_ptr<model::KvDiskSlot> slot, uint64_t lastUsed) {
   if (!blockId || blockId == std::numeric_limits<uint64_t>::max() || blocks_.contains(blockId) ||
       tokens.size() != pageTokens || !slot)
     throw std::invalid_argument("invalid adopted KV cache block");
@@ -390,7 +390,7 @@ KvCache::LookupFacts KvCache::lookupFacts(uint64_t blockId) const {
 
 uint32_t KvCache::page(uint64_t blockId) const { return block(blockId).page; }
 
-std::shared_ptr<KvDiskSlot> KvCache::slot(uint64_t blockId) const {
+std::shared_ptr<model::KvDiskSlot> KvCache::slot(uint64_t blockId) const {
   return block(blockId).slot;
 }
 
@@ -1113,7 +1113,7 @@ void KvCache::setHeld(Block &entry, bool held) noexcept {
   reindex(entry);
 }
 
-void KvCache::setSlot(uint64_t blockId, std::shared_ptr<KvDiskSlot> slot) {
+void KvCache::setSlot(uint64_t blockId, std::shared_ptr<model::KvDiskSlot> slot) {
   Block &entry = block(blockId);
   if (!slot && entry.page == noPage)
     throw std::logic_error("a disk-only KV cache block is erased, not stripped");
@@ -1123,7 +1123,7 @@ void KvCache::setSlot(uint64_t blockId, std::shared_ptr<KvDiskSlot> slot) {
   reindex(entry);
 }
 
-void KvCache::giveDiskCopy(Block &entry, std::shared_ptr<KvDiskSlot> slot) {
+void KvCache::giveDiskCopy(Block &entry, std::shared_ptr<model::KvDiskSlot> slot) {
   // The copy orders' nodes come with the block's first copy, allocated here
   // (this path is not noexcept) rather than at insert, and never inside
   // link(). The window order's node comes too when the layout has a window
@@ -1493,7 +1493,7 @@ KvCache::Orders KvCache::orders(const Block &entry) const noexcept {
     result.leaf = leafOrder(leafKind(entry));
   result.unwritten = unwrittenUnit(entry);
   result.unneededWindow = windowCopied(entry) && !entry.copyPins && !used &&
-                          entry.slot->presence(kv::Component::Window) == KvDiskSlot::Presence::Landed;
+                          entry.slot->presence(kv::Component::Window) == model::KvDiskSlot::Presence::Landed;
   if (!entry.slot || (used && !entry.foreignCopy))
     return result;
   // A copy holds a block's only window K/V where a point on the SSD needs it
@@ -1583,7 +1583,7 @@ void KvCache::checkInvariants(const std::function<bool(uint64_t blockId)> &state
       // point in memory sits on a chain that holds a disk-only block.
       check(!unitPages_ || !entry.windowPins, "no RAM copy's tail holds a disk-only block");
       check(!unitPages_ || !entry.copyPins || !entry.slot ||
-                entry.slot->presence(kv::Component::Window) == KvDiskSlot::Presence::Landed,
+                entry.slot->presence(kv::Component::Window) == model::KvDiskSlot::Presence::Landed,
             "a disk-only block a disk copy's tail holds has its window part");
       check(entry.slot != nullptr || entry.poisoned, "a disk-only block has a copy");
       check(!entry.held && entry.transfer == Transfer::None,

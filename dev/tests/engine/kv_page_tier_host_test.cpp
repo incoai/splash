@@ -1,11 +1,11 @@
-// The KV tier over host-memory pages (engine::BasicKvPageTier) for the sanitizers: round trips,
+// The KV tier over host-memory pages (model::BasicKvPageTier) for the sanitizers: round trips,
 // failed restores, teardown with transfers in flight, and a windowed block's copy as two parts in two
 // files, each with its own slot, quota, write budget, presence and record. kv_page_tier_test covers the
 // GPU side.
 #include "AllocationFailure.hpp"
 #include "HostKvPages.hpp"
 #include "TestChecks.hpp"
-#include "engine/KvPageTier.hpp"
+#include "model/KvPageTier.hpp"
 #include "model/SlotFile.hpp"
 #include "model/SsdReaders.hpp"
 
@@ -29,15 +29,15 @@
 #include <unistd.h>
 
 using namespace splash;
-using engine::KvTransfer;
-using engine::WriteClass;
+using model::KvTransfer;
+using model::WriteClass;
 using model::DiskBudget;
 using model::SlotFile;
 using splash::test::require;
 
 namespace {
 
-using Tier = engine::BasicKvPageTier<test::HostKvPages>;
+using Tier = model::BasicKvPageTier<test::HostKvPages>;
 
 constexpr auto cached = DiskBudget::Draw::Cache;
 
@@ -60,13 +60,13 @@ std::vector<std::shared_ptr<SlotFile>> slotFiles(const kv::SlotFormat &format, u
 
 // Drives the tier as the engine does until every transfer is ready.
 template <class Pages>
-void runUntilReady(engine::BasicKvPageTier<Pages> &tier, std::span<const std::unique_ptr<KvTransfer>> transfers) {
+void runUntilReady(model::BasicKvPageTier<Pages> &tier, std::span<const std::unique_ptr<model::KvTransfer>> transfers) {
   tier.submitRestores();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
   for (;;) {
     tier.poll();
     bool ready = true;
-    for (const std::unique_ptr<KvTransfer> &transfer : transfers)
+    for (const std::unique_ptr<model::KvTransfer> &transfer : transfers)
       ready = ready && transfer->ready();
     if (ready)
       return;
@@ -112,20 +112,20 @@ void roundTrips(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout la
   std::shared_ptr<DiskBudget> budget;
   Tier tier(pages, format, slotFiles(format, kPages + 1, budget), readers);
   const kv::Components all = layout.components();
-  std::vector<std::shared_ptr<engine::KvDiskSlot>> slots;
-  std::vector<std::unique_ptr<KvTransfer>> writes;
+  std::vector<std::shared_ptr<model::KvDiskSlot>> slots;
+  std::vector<std::unique_ptr<model::KvTransfer>> writes;
   for (uint32_t page = 0; page < kPages; ++page) {
     fillBlock(pages, page, page + 1);
     slots.push_back(tier.acquireSlot(all, cached, nullptr));
-    writes.push_back(tier.demote(blockOf(layout, page), slots.back(), all, WriteClass::Reclaim, {}));
+    writes.push_back(tier.demote(blockOf(layout, page), slots.back(), all, model::WriteClass::Reclaim, {}));
     require(writes.back() != nullptr, "a write within the tier's bound was refused");
   }
   runUntilReady(tier, writes);
-  for (const std::unique_ptr<KvTransfer> &write : writes)
+  for (const std::unique_ptr<model::KvTransfer> &write : writes)
     require(write->finish(), "a write failed");
 
   std::atomic<uint32_t> wakes{0};
-  std::vector<std::unique_ptr<KvTransfer>> restores;
+  std::vector<std::unique_ptr<model::KvTransfer>> restores;
   for (uint32_t page = 0; page < kPages; ++page) {
     if (layout.spillable() && page % 2)
       pages.setForm(kPages + page, kv::PageForm::Index);
@@ -178,11 +178,11 @@ void restoreCleanupNeedsNoAllocation(const std::shared_ptr<model::SsdReaders> &r
     test::HostKvPages pages(layout, 2);
     CleanupFaultPages checked{pages};
     std::shared_ptr<DiskBudget> budget;
-    engine::BasicKvPageTier<CleanupFaultPages> tier(checked, format, slotFiles(format, 1, budget), readers);
+    model::BasicKvPageTier<CleanupFaultPages> tier(checked, format, slotFiles(format, 1, budget), readers);
     fillBlock(pages, 0, 7);
     const auto slot = tier.acquireSlot(layout.components(), cached, nullptr);
-    std::vector<std::unique_ptr<KvTransfer>> transfers;
-    transfers.push_back(tier.demote(blockOf(layout, 0), slot, layout.components(), WriteClass::Reclaim, {}));
+    std::vector<std::unique_ptr<model::KvTransfer>> transfers;
+    transfers.push_back(tier.demote(blockOf(layout, 0), slot, layout.components(), model::WriteClass::Reclaim, {}));
     runUntilReady(tier, transfers);
     require(transfers.back()->finish(), "cleanup test's copy was not written");
 
@@ -235,9 +235,9 @@ void adoptedCopiesRestore(const std::shared_ptr<model::SsdReaders> &readers, kv:
     for (const auto &file : files)
       file->finishAdoption();
     Tier tier(pages, format, files, readers);
-    const std::shared_ptr<engine::KvDiskSlot> slot = tier.acquireSlot(all, cached, nullptr);
-    std::vector<std::unique_ptr<KvTransfer>> write;
-    write.push_back(tier.demote(blockOf(layout, 0), slot, all, WriteClass::Reclaim, {}));
+    const std::shared_ptr<model::KvDiskSlot> slot = tier.acquireSlot(all, cached, nullptr);
+    std::vector<std::unique_ptr<model::KvTransfer>> write;
+    write.push_back(tier.demote(blockOf(layout, 0), slot, all, model::WriteClass::Reclaim, {}));
     tier.label(slot, all, std::vector<std::byte>(8, std::byte{2}));
     runUntilReady(tier, write);
     require(write.back()->finish() && slot->landed(all), "the block's copy was not written");
@@ -249,7 +249,7 @@ void adoptedCopiesRestore(const std::shared_ptr<model::SsdReaders> &readers, kv:
   {
     const std::vector<std::shared_ptr<SlotFile>> files = open();
     Tier tier(pages, format, files, readers);
-    std::shared_ptr<engine::KvDiskSlot> slot;
+    std::shared_ptr<model::KvDiskSlot> slot;
     for (size_t index = 0; index < files.size(); ++index) {
       require(files[index]->records().size() == 1 &&
                   files[index]->records()[0].label == std::vector<std::byte>(8, std::byte{2}),
@@ -259,7 +259,7 @@ void adoptedCopiesRestore(const std::shared_ptr<model::SsdReaders> &readers, kv:
     for (const auto &file : files)
       file->finishAdoption();
     require(slot->landed(all), "a copy taken back has a part that did not land");
-    std::vector<std::unique_ptr<KvTransfer>> restore;
+    std::vector<std::unique_ptr<model::KvTransfer>> restore;
     restore.push_back(tier.restore(slot, all, blockOf(layout, 1), {}));
     runUntilReady(tier, restore);
     require(restore.back()->finish() && contentOf(pages, 1) == contentOf(pages, 0),
@@ -303,29 +303,29 @@ void windowedCopiesAreTwoParts(const std::shared_ptr<model::SsdReaders> &readers
               tier.slotBytes(window) == files[1]->quotaBytesFor(format.payloadBytes(kv::Component::Window)) &&
               tier.slotBytes(base | window) == tier.slotBytes(base) + tier.slotBytes(window),
           "a copy's quota is not its parts'");
-  const std::shared_ptr<engine::KvDiskSlot> copy = tier.acquireSlot(base | window, cached, nullptr);
+  const std::shared_ptr<model::KvDiskSlot> copy = tier.acquireSlot(base | window, cached, nullptr);
   require(copy && copy->bytes(kv::Component::Base) == tier.slotBytes(base) &&
               copy->bytes(kv::Component::Window) == tier.slotBytes(window) &&
               budget->usedBytes() == copy->bytes() && copy->bytes() == tier.slotBytes(base | window) &&
-              copy->presence(kv::Component::Window) == engine::KvDiskSlot::Presence::Writing,
+              copy->presence(kv::Component::Window) == model::KvDiskSlot::Presence::Writing,
           "a copy's parts did not each take their own quota");
   const int64_t before = budget->writeBudgetBytes();
-  std::vector<std::unique_ptr<KvTransfer>> write;
-  write.push_back(tier.demote(blockOf(layout, 0), copy, base | window, WriteClass::Reclaim, {}));
+  std::vector<std::unique_ptr<model::KvTransfer>> write;
+  write.push_back(tier.demote(blockOf(layout, 0), copy, base | window, model::WriteClass::Reclaim, {}));
   require(before - budget->writeBudgetBytes() == static_cast<int64_t>(copy->bytes()),
           "a copy's write did not charge each part's bytes to the write budget");
   runUntilReady(tier, write);
   require(write.back()->finish() && copy->landed(base | window), "a copy's write did not land both parts");
 
   // A budget that holds one more base part but no window part takes neither.
-  const std::shared_ptr<engine::KvDiskSlot> second = tier.acquireSlot(base | window, cached, nullptr);
+  const std::shared_ptr<model::KvDiskSlot> second = tier.acquireSlot(base | window, cached, nullptr);
   budget->setLimitBytes(budget->usedBytes() + tier.slotBytes(base));
   require(second && !tier.acquireSlot(base | window, cached, nullptr) &&
               budget->usedBytes() == copy->bytes() + second->bytes(),
           "a copy took a part without the other");
 
   // A restore reads the parts it names: the base alone leaves the window unit as it was.
-  std::vector<std::unique_ptr<KvTransfer>> restore;
+  std::vector<std::unique_ptr<model::KvTransfer>> restore;
   restore.push_back(tier.restore(copy, base, blockOf(layout, 1), {}));
   runUntilReady(tier, restore);
   const std::vector<uint32_t> source = blockOf(layout, 0), into = blockOf(layout, 1);
@@ -367,9 +367,9 @@ void aPartThatFailsFailsItsCopy(const std::shared_ptr<model::SsdReaders> &reader
     const std::vector<std::shared_ptr<SlotFile>> files{std::make_shared<SlotFile>(baseBytes, budget),
                                                        std::make_shared<SlotFile>(windowBytes, budget)};
     Tier tier(pages, format, files, readers);
-    std::vector<std::unique_ptr<KvTransfer>> writes;
-    const std::shared_ptr<engine::KvDiskSlot> first = tier.acquireSlot(all, cached, nullptr);
-    writes.push_back(tier.demote(blockOf(layout, 0), first, all, WriteClass::Reclaim, {}));
+    std::vector<std::unique_ptr<model::KvTransfer>> writes;
+    const std::shared_ptr<model::KvDiskSlot> first = tier.acquireSlot(all, cached, nullptr);
+    writes.push_back(tier.demote(blockOf(layout, 0), first, all, model::WriteClass::Reclaim, {}));
     runUntilReady(tier, writes);
     require(writes.back()->finish(), "the first copy was not written");
     // Each file is one slot long: the next base part ends at two base slots, the window part past them.
@@ -377,22 +377,22 @@ void aPartThatFailsFailsItsCopy(const std::shared_ptr<model::SsdReaders> &reader
     require(::getrlimit(RLIMIT_FSIZE, &original) == 0, "file limit unavailable");
     rlimit limited = original;
     limited.rlim_cur = 2 * baseBytes;
-    std::shared_ptr<engine::KvDiskSlot> copy = tier.acquireSlot(all, cached, nullptr);
+    std::shared_ptr<model::KvDiskSlot> copy = tier.acquireSlot(all, cached, nullptr);
     const int64_t before = budget->writeBudgetBytes();
     require(::setrlimit(RLIMIT_FSIZE, &limited) == 0, "file limit could not be set");
-    writes.push_back(tier.demote(blockOf(layout, 0), copy, all, WriteClass::Reclaim, {}));
+    writes.push_back(tier.demote(blockOf(layout, 0), copy, all, model::WriteClass::Reclaim, {}));
     runUntilReady(tier, writes);
     require(::setrlimit(RLIMIT_FSIZE, &original) == 0, "file limit restore failed");
     require(!writes.back()->finish() && copy->landed(kv::componentBit(kv::Component::Base)) &&
-                copy->presence(kv::Component::Window) == engine::KvDiskSlot::Presence::Writing &&
+                copy->presence(kv::Component::Window) == model::KvDiskSlot::Presence::Writing &&
                 before - budget->writeBudgetBytes() == static_cast<int64_t>(copy->bytes()) &&
                 budget->usedBytes() == first->bytes() + copy->bytes(),
             "a write whose window part failed did not fail, or did not count both parts");
     copy.reset();
     require(budget->usedBytes() == first->bytes(), "a failed copy's parts did not return their bytes");
     require(files[0]->writable() && !files[1]->writable() && !tier.writable() &&
-                !tier.canDemote(WriteClass::Reclaim) &&
-                !tier.demote(blockOf(layout, 0), tier.acquireSlot(all, cached, nullptr), all, WriteClass::Reclaim, {}),
+                !tier.canDemote(model::WriteClass::Reclaim) &&
+                !tier.demote(blockOf(layout, 0), tier.acquireSlot(all, cached, nullptr), all, model::WriteClass::Reclaim, {}),
             "a tier whose window file stopped taking writes took one");
   }
   std::string name = (std::filesystem::temp_directory_path() / "splash-kv-tier-XXXXXX").string();
@@ -415,9 +415,9 @@ void aPartThatFailsFailsItsCopy(const std::shared_ptr<model::SsdReaders> &reader
     for (const auto &file : files)
       file->finishAdoption();
     Tier tier(pages, format, files, readers);
-    const std::shared_ptr<engine::KvDiskSlot> copy = tier.acquireSlot(all, cached, nullptr);
-    std::vector<std::unique_ptr<KvTransfer>> write;
-    write.push_back(tier.demote(blockOf(layout, 0), copy, all, WriteClass::Reclaim, {}));
+    const std::shared_ptr<model::KvDiskSlot> copy = tier.acquireSlot(all, cached, nullptr);
+    std::vector<std::unique_ptr<model::KvTransfer>> write;
+    write.push_back(tier.demote(blockOf(layout, 0), copy, all, model::WriteClass::Reclaim, {}));
     tier.label(copy, all, std::vector<std::byte>(8, std::byte{3}));
     runUntilReady(tier, write);
     require(write.back()->finish(), "the copy was not written");
@@ -434,12 +434,12 @@ void aPartThatFailsFailsItsCopy(const std::shared_ptr<model::SsdReaders> &reader
   {
     const std::vector<std::shared_ptr<SlotFile>> files = open();
     Tier tier(pages, format, files, readers);
-    std::shared_ptr<engine::KvDiskSlot> copy;
+    std::shared_ptr<model::KvDiskSlot> copy;
     for (size_t index = 0; index < files.size(); ++index)
       copy = tier.adopt(files[index]->records().at(0), kv::kAllComponents[index], copy);
     for (const auto &file : files)
       file->finishAdoption();
-    std::vector<std::unique_ptr<KvTransfer>> restore;
+    std::vector<std::unique_ptr<model::KvTransfer>> restore;
     restore.push_back(tier.restore(copy, kv::componentBit(kv::Component::Base), blockOf(layout, 1), {}));
     restore.push_back(tier.restore(copy, all, blockOf(layout, 2), {}));
     runUntilReady(tier, restore);
@@ -460,11 +460,11 @@ void teardown(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout layo
   const kv::Components all = layout.components();
   {
     Tier tier(pages, format, files, readers, 16);
-    std::vector<std::unique_ptr<KvTransfer>> transfers;
-    std::vector<std::shared_ptr<engine::KvDiskSlot>> slots;
+    std::vector<std::unique_ptr<model::KvTransfer>> transfers;
+    std::vector<std::shared_ptr<model::KvDiskSlot>> slots;
     for (uint32_t page = 0; page < 8; ++page) {
       slots.push_back(tier.acquireSlot(all, cached, nullptr));
-      transfers.push_back(tier.demote(blockOf(layout, page), slots.back(), all, WriteClass::Reclaim, {}));
+      transfers.push_back(tier.demote(blockOf(layout, page), slots.back(), all, model::WriteClass::Reclaim, {}));
       require(transfers.back() != nullptr, "a write within the tier's bound was refused");
       // The first four land before the tier goes, and are being restored when it does.
       if (page == 3)
@@ -479,9 +479,9 @@ void teardown(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout layo
     auto wakes = std::make_unique<std::atomic<uint32_t>>(0);
     {
       Tier tier(pages, format, files, readers);
-      const std::shared_ptr<engine::KvDiskSlot> slot = tier.acquireSlot(all, cached, nullptr);
-      std::vector<std::unique_ptr<KvTransfer>> transfers;
-      transfers.push_back(tier.demote(blockOf(layout, 0), slot, all, WriteClass::Reclaim, {}));
+      const std::shared_ptr<model::KvDiskSlot> slot = tier.acquireSlot(all, cached, nullptr);
+      std::vector<std::unique_ptr<model::KvTransfer>> transfers;
+      transfers.push_back(tier.demote(blockOf(layout, 0), slot, all, model::WriteClass::Reclaim, {}));
       runUntilReady(tier, transfers);
       // The completion takes a while, as a wake that waits for a lock does.
       transfers.push_back(tier.restore(slot, all, blockOf(layout, 1), [counter = wakes.get()] {

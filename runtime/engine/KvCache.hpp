@@ -2,9 +2,9 @@
 
 #include "engine/CacheRecency.hpp"
 #include "engine/KvPool.hpp"
-#include "engine/KvTier.hpp"
 #include "engine/RecencyOrder.hpp"
 #include "engine/Types.hpp"
+#include "model/KvTier.hpp"
 #include "model/Model.hpp"
 #include "ops/PagedKv.hpp"
 
@@ -147,7 +147,7 @@ public:
   // another block holds the key.
   [[nodiscard]] bool adoptDiskBlock(uint64_t blockId, uint64_t parentBlock,
                                     std::span<const uint32_t> tokens, BlockIdentity identity,
-                                    std::shared_ptr<KvDiskSlot> slot, uint64_t lastUsed);
+                                    std::shared_ptr<model::KvDiskSlot> slot, uint64_t lastUsed);
   // New ids continue after this one, which an earlier process recorded.
   void continueIdsAfter(uint64_t blockId) noexcept;
   // A block's key and recency, which a persistent tier records with its copy.
@@ -175,7 +175,7 @@ public:
   void unholdPage(uint32_t page);
   [[nodiscard]] bool held(uint64_t blockId) const;
   // What the copies of held blocks' K/V (kvCopied) take of the quota
-  // (KvDiskSlot::bytes): the copies of active KV (model::DiskBudget::commit),
+  // (model::KvDiskSlot::bytes): the copies of active KV (model::DiskBudget::commit),
   // each once however many requests hold its block. A copy of another
   // command's K/V beside a held page is a cached copy.
   [[nodiscard]] uint64_t heldCopyBytes() const noexcept { return heldCopyBytes_; }
@@ -252,7 +252,7 @@ public:
   [[nodiscard]] bool holdsUnit(uint64_t blockId) const { return !block(blockId).window.empty(); }
   // The block on a page, a base page or a window page; 0 for none.
   [[nodiscard]] uint64_t blockOn(uint32_t page) const { return blockOnPage_.at(page); }
-  [[nodiscard]] std::shared_ptr<KvDiskSlot> slot(uint64_t blockId) const;
+  [[nodiscard]] std::shared_ptr<model::KvDiskSlot> slot(uint64_t blockId) const;
   // The block's K/V has a copy: a slot that holds what its page holds, or
   // its only K/V, a part of each unit it holds. The copy a disk-only block
   // keeps beside the page a writer filled it with (insert) is none: a
@@ -516,7 +516,7 @@ public:
   // parts a copy it has gained. A block whose page holds its K/V may drop it
   // with null; one whose page holds only its index cannot, and a disk-only
   // block is erased instead.
-  void setSlot(uint64_t blockId, std::shared_ptr<KvDiskSlot> slot);
+  void setSlot(uint64_t blockId, std::shared_ptr<model::KvDiskSlot> slot);
   // Returns the page of a resident leaf that has a disk copy to the pool.
   void dropPage(uint64_t blockId);
   // Gives a disk-only block a page whose content follows, by restore or from
@@ -593,14 +593,14 @@ public:
   [[nodiscard]] std::vector<uint64_t> subtree(uint64_t blockId) const;
   // Only a block without children, users, holders or transfer can be
   // removed. Its copy goes with it, and the copy's slot once a reader that
-  // still holds it (KvTier::copy) lets go. The caller handles any composite
+  // still holds it (model::KvTier::copy) lets go. The caller handles any composite
   // state attached to it first.
   void erase(uint64_t blockId);
 
   // Blocks with a disk copy, resident or not; the pool counts the resident
   // blocks (KvPoolSnapshot::pagesPrefix).
   [[nodiscard]] uint32_t diskBlocks() const noexcept { return diskBlocks_; }
-  // What their copies take of the quota (KvDiskSlot::bytes).
+  // What their copies take of the quota (model::KvDiskSlot::bytes).
   [[nodiscard]] uint64_t diskBytes() const noexcept { return diskBytes_; }
   // Blocks whose page holds only their index: spilled blocks.
   [[nodiscard]] uint32_t indexBlocks() const noexcept { return indexBlocks_; }
@@ -652,8 +652,8 @@ private:
     BlockIdentity identity;
     uint32_t page = noPage;
     std::vector<uint32_t> window;
-    std::shared_ptr<KvDiskSlot> slot;
-    // What the copy took of the quota when last given (KvDiskSlot::bytes),
+    std::shared_ptr<model::KvDiskSlot> slot;
+    // What the copy took of the quota when last given (model::KvDiskSlot::bytes),
     // and the serial its parts are labelled with.
     uint64_t copyBytes = 0;
     uint64_t copySerial = 0;
@@ -806,7 +806,7 @@ private:
   // orders whose bits `orders` sets.
   [[nodiscard]] std::optional<CacheEvictionCandidate> oldestLeaf(uint32_t orders, uint64_t after) const;
   // Gives the block a copy, or none.
-  void giveDiskCopy(Block &entry, std::shared_ptr<KvDiskSlot> slot);
+  void giveDiskCopy(Block &entry, std::shared_ptr<model::KvDiskSlot> slot);
   // Marks the block's copy as one of another command's K/V, or of its own;
   // the caller reindexes it.
   void setForeignCopy(Block &entry, bool foreign) noexcept;

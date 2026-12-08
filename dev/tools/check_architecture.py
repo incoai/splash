@@ -98,6 +98,7 @@ ENGINE_MODEL_BOUNDARY = frozenset(
         "model/SlotFile.hpp",
         "model/SsdReaders.hpp",
         "model/KvCopyRead.hpp",
+        "model/KvTier.hpp",
         "model/StateTransfer.hpp",
         "model/WeightMemory.hpp",
     }
@@ -181,8 +182,6 @@ LAYER_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
         ("runtime/engine/AneFfnStartup.cpp", "ane/Program.hpp"),
         ("runtime/engine/AneFfnStartup.hpp", "ops/AneFfn.hpp"),
         ("runtime/engine/AneFfnStartup.hpp", "ops/AneFfnCalibration.hpp"),
-        ("runtime/engine/KvPageTier.hpp", "ops/KvSlotFormat.hpp"),
-        ("runtime/engine/KvPageTier.hpp", "ops/PageStorage.hpp"),
         ("runtime/engine/MemoryPlan.hpp", "metal/DeviceCapabilities.hpp"),
         ("runtime/engine/MemoryPlan.hpp", "ops/GDN.hpp"),
         # The status writer renders model, device and assembly telemetry.

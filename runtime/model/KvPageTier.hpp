@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/KvTier.hpp"
+#include "model/KvTier.hpp"
 #include "model/KvCopyRead.hpp"
 #include "model/Model.hpp"
 #include "model/SlotFile.hpp"
@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-namespace splash::engine {
+namespace splash::model {
 
 // Moves KV blocks between their pages' extents and slot files, each part of
 // a block (kv::Component) in a file of its own, laid out in its slot as
@@ -576,4 +576,4 @@ template <class Pages> void BasicKvPageTier<Pages>::poll() {
   }
 }
 
-} // namespace splash::engine
+} // namespace splash::model

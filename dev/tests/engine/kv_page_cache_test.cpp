@@ -423,7 +423,7 @@ void testSubtreeThroughChurn() {
 }
 
 // A copy of a base part alone that takes 100 of the quota, landed.
-struct FakeSlot final : engine::KvDiskSlot {
+struct FakeSlot final : model::KvDiskSlot {
   uint64_t bytes() const noexcept override { return 100; }
   uint64_t bytes(kv::Component part) const noexcept override { return part == kv::Component::Base ? 100 : 0; }
   Presence presence(kv::Component part) const noexcept override {
@@ -1152,8 +1152,8 @@ void testCopiesLeaveWithTheirBlocks() {
   cache.setSlot(root.id, nullptr);
   cache.setSlot(root.id, std::make_shared<FakeSlot>());
   require(cache.rewrites() == 1, "a block written again after its copy went was not counted");
-  std::shared_ptr<engine::KvDiskSlot> reader = cache.slot(root.id);
-  const std::weak_ptr<engine::KvDiskSlot> slot = reader;
+  std::shared_ptr<model::KvDiskSlot> reader = cache.slot(root.id);
+  const std::weak_ptr<model::KvDiskSlot> slot = reader;
   cache.checkInvariants();
   cache.unholdPage(acquired.pages[0]);
   rejects([&] { cache.checkInvariants(); }, "has no reader",

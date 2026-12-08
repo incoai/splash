@@ -6713,7 +6713,7 @@ public:
 
   // A Resident turn that holds the request's spilled pages alone: moves each
   // back to a Full page and restores it whole from its copy, as the cache
-  // and its tier do (engine::Cache::restoreRequest, KvPageTier's whole
+  // and its tier do (engine::Cache::restoreRequest, model::KvPageTier's whole
   // restore), the K/V the move left overwritten first; the request spills no
   // more.
   void unspill(SpillRequest &request) {

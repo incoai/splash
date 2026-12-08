@@ -603,7 +603,7 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
     canonical << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
   // How a slot holds a page; nothing for the spans' order, so the caches
   // written before slots had another order stay valid.
-  canonical << KvPageTier::slotFormatToken(kv) << '\n'
+  canonical << model::KvPageTier::slotFormatToken(kv) << '\n'
             << "gdn " << gdn.layers << ' ' << gdn.convolutionHistory << ' '
             << gdn.convolutionChannels << ' ' << gdn.recurrentGroups << ' ' << gdn.recurrentRows
             << ' ' << gdn.recurrentColumns
@@ -659,7 +659,7 @@ RuntimeResources::RuntimeResources(
     std::unique_ptr<MemoryGovernor::Scope> startScope,
     std::unique_ptr<kv::PageStorage> kvPages,
     std::unique_ptr<model::QwenStateStorage> stateStorage,
-    std::unique_ptr<KvPageTier> kvTier, std::unique_ptr<DiskSpace> diskSpace,
+    std::unique_ptr<model::KvPageTier> kvTier, std::unique_ptr<DiskSpace> diskSpace,
     std::unique_ptr<KvPool> kvPool, std::unique_ptr<engine::Cache> cache,
     AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
     std::unique_ptr<model::KvBlockCache> blockCache,
@@ -1346,9 +1346,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     auto stateStorage = std::make_unique<model::QwenStateStorage>(
         *backend, memoryGovernor->allocationAdmission(),
         loaded.stateLayout(config.stateFormat, !config.exactCachedStates), disk.states);
-    std::unique_ptr<KvPageTier> kvTier;
+    std::unique_ptr<model::KvPageTier> kvTier;
     if (!disk.kv.empty())
-      kvTier = std::make_unique<KvPageTier>(*kvPages, kvFormat, disk.kv, readers);
+      kvTier = std::make_unique<model::KvPageTier>(*kvPages, kvFormat, disk.kv, readers);
     std::optional<CacheSpillPolicy> spillPolicy;
     if (spill.enabled)
       spillPolicy = CacheSpillPolicy{
@@ -1459,7 +1459,7 @@ void RuntimeResources::adoptPersistentCache() {
     const kv::Component part = kv::kAllComponents[index];
     for (const model::SlotRecord &record : persistentCache_.kv[index]->records())
       blocks.push_back({record.label,
-                        [this, record, part](std::shared_ptr<KvDiskSlot> into) {
+                        [this, record, part](std::shared_ptr<model::KvDiskSlot> into) {
                           return kvTier_->adopt(record, part, std::move(into));
                         },
                         part});

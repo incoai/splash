@@ -1469,8 +1469,8 @@ void testAQuotaRefusalHoldsBackAStartRestoringUnheldCopies() {
   Spilling spill(48, false, 2'000, 0, {4}, {}, {.limitBytes = 2'000});
   spill.budget->setActiveLimitBytes(12 * 100);
   // Only Spill requests write copies: a Resident turn's chain stays without.
-  spill.tier.writeLimits[static_cast<size_t>(WriteClass::Persist)] = 0;
-  spill.tier.writeLimits[static_cast<size_t>(WriteClass::Reclaim)] = 0;
+  spill.tier.writeLimits[static_cast<size_t>(model::WriteClass::Persist)] = 0;
+  spill.tier.writeLimits[static_cast<size_t>(model::WriteClass::Reclaim)] = 0;
   const auto submit = [&](uint64_t id, std::vector<uint32_t> tokens, uint32_t output) {
     EngineRequest value = request(id, std::move(tokens));
     value.maxNewTokens = output;
@@ -1618,8 +1618,8 @@ void testASpillStartCountsTheCopiesItRestores() {
 void testAQuotaRefusalReadsOnlyTheChainAStartKeeps() {
   Spilling spill(10, false, 0, KvCache::pageTokens, {4}, {}, {.limitBytes = 20 * 100});
   // No cached copy is written: a cached chain stays without copies.
-  spill.tier.writeLimits[static_cast<size_t>(WriteClass::Persist)] = 0;
-  spill.tier.writeLimits[static_cast<size_t>(WriteClass::Reclaim)] = 0;
+  spill.tier.writeLimits[static_cast<size_t>(model::WriteClass::Persist)] = 0;
+  spill.tier.writeLimits[static_cast<size_t>(model::WriteClass::Reclaim)] = 0;
   const auto submit = [&](uint64_t id, std::vector<uint32_t> tokens, uint32_t output) {
     EngineRequest value = request(id, std::move(tokens));
     value.maxNewTokens = output;
@@ -1930,7 +1930,7 @@ void testADriverDeniedRefillKeepsWhatTheMovesReleased() {
   };
   spill.host.setPressure(MemoryPressure::Critical);
   // Every copy lands at once, so the first moves use the whole runway.
-  spill.tier.writeLimits[static_cast<size_t>(WriteClass::Spill)] = 1024;
+  spill.tier.writeLimits[static_cast<size_t>(model::WriteClass::Spill)] = 1024;
   spill.runUntil([&] { return spill.cache.spillSnapshot().spilledPages >= LandingLane::kPages; },
                  "a refill the driver denied lost what the moves had released: the landed pages stayed Full");
   require(denied && spill.events.failures.empty() && spill.engine.snapshot().resourceSuspensions == 0,
@@ -1964,7 +1964,7 @@ void testMovesThatEmptyNoFullExtentWaitAtCriticalPressure() {
   };
   spill.host.setPressure(MemoryPressure::Critical);
   // Every write starts at once, the held pages' among them.
-  spill.tier.writeLimits[static_cast<size_t>(WriteClass::Spill)] = 1024;
+  spill.tier.writeLimits[static_cast<size_t>(model::WriteClass::Spill)] = 1024;
   runUntil([&] { return spill.cache.spillSnapshot().spilledPages >= spill.pool.extentPages(); },
            "the landed pages did not take the Index runway");
   // A hundred ticks on, the moves still wait.
@@ -2008,7 +2008,7 @@ void testASpillingPromptKeepsNoFullExtentAtCriticalPressure() {
   };
   // Its copies land at once, and then no more: its KV outgrows its Full
   // pages, which critical pressure grows by none.
-  spill.tier.writeLimits[static_cast<size_t>(WriteClass::Spill)] = 1024;
+  spill.tier.writeLimits[static_cast<size_t>(model::WriteClass::Spill)] = 1024;
   spill.runUntil([&] { return yielded() || spill.cache.spillSnapshot().spilledPages > spill.pool.extentPages(); },
                  "the prompt's landed pages did not take the Index runway");
   const uint32_t moved = spill.cache.spillSnapshot().spilledPages;
@@ -2465,7 +2465,7 @@ void testALoneLaneWaitsForTheChainANeighbourLeft() {
                      : "a lone lane refused its floor failed while a cancelled neighbour's chain was written");
     require(std::ranges::count_if(spill.tier.writes,
                                   [](const test::TestKvTier::Write &write) {
-                                    return write.write == WriteClass::Reclaim;
+                                    return write.write == model::WriteClass::Reclaim;
                                   }) > 1,
             "the neighbour's chain left memory without writes one after another");
   }
@@ -2647,7 +2647,7 @@ void testAWaitingStartHoldsNoLane() {
   // The tier writes one demotion at a time, so that the chain's memory
   // comes back over many ticks and the start still waits for it when the
   // prompt's next command runs.
-  spill.tier.writeLimits[static_cast<size_t>(WriteClass::Reclaim)] = 1;
+  spill.tier.writeLimits[static_cast<size_t>(model::WriteClass::Reclaim)] = 1;
   // The start's state, three extents' bytes, finds an extent's room when it
   // is first refused: it fits once two extents have left memory since.
   bool limit = false;
@@ -2734,7 +2734,7 @@ void testAHeldLaneEndsItsCommandAtItsCapacity() {
   for (uint32_t step = 0; step < 100 && processed(4) == 498; ++step) {
     static_cast<void>(spill.engine.tick(spill.now += 50));
     for (const auto &transfer : spill.tier.transfers)
-      if (transfer->submitted && transfer->write != WriteClass::Reclaim)
+      if (transfer->submitted && transfer->write != model::WriteClass::Reclaim)
         transfer->ready = true;
   }
   require(spill.cache.holdsIndexPages(2) && spill.events.outputs.at(2).size() == 1,
@@ -2815,7 +2815,7 @@ void testAJoinerHeldBackLeavesACommandItsPasses() {
     const auto step = [&] {
       static_cast<void>(spill.engine.tick(spill.now += 50));
       for (const auto &transfer : spill.tier.transfers)
-        if (transfer->submitted && transfer->write != WriteClass::Reclaim)
+        if (transfer->submitted && transfer->write != model::WriteClass::Reclaim)
           transfer->ready = true;
     };
     for (uint32_t tick = 0; tick < 200 && !passesOf(3, 1) && passesOf(3, 0) < 2; ++tick)
@@ -2893,7 +2893,7 @@ void testAWaitThatNeverLandsHoldsLanesUpToItsLimit() {
     for (uint32_t step = 0; step < 4000 && !done(); ++step) {
       static_cast<void>(spill.engine.tick(spill.now += 50));
       for (const auto &transfer : spill.tier.transfers)
-        if (transfer->submitted && transfer->write != WriteClass::Reclaim)
+        if (transfer->submitted && transfer->write != model::WriteClass::Reclaim)
           transfer->ready = true;
     }
     require(done(), message);
@@ -2943,7 +2943,7 @@ void testALoneSpillLaneWaitsForItsOwnCopies() {
     spill.model.restoreControl->ready = true;
     // The tier writes a few of the lane's pages at a time, and lands none of
     // them before the lane decodes.
-    spill.tier.writeLimits[static_cast<size_t>(WriteClass::Spill)] = each.writes;
+    spill.tier.writeLimits[static_cast<size_t>(model::WriteClass::Spill)] = each.writes;
     bool land = false;
     const auto run = [&](const std::function<bool()> &done, const char *message) {
       for (uint32_t step = 0; step < 4000 && !done(); ++step) {
@@ -2993,7 +2993,7 @@ void testALaneRefusedBeforeItsFirstCommandWritesItsChain() {
   spill.model.stateTier = std::make_shared<OffloadControl>();
   spill.model.stateTier->ready = true;
   spill.model.restoreControl->ready = true;
-  spill.tier.writeLimits[static_cast<size_t>(WriteClass::Spill)] = 4;
+  spill.tier.writeLimits[static_cast<size_t>(model::WriteClass::Spill)] = 4;
   // The first turn ends after its first token, its copies owed no more, and
   // the writes it started land.
   spill.engine.submit(Spilling::prompt(1, 1, 60, 1));
@@ -3355,7 +3355,7 @@ void testALoneLaneFailsOnlyPastWhatItHoldsAlone() {
          spill.now < end && !idle(spill.engine); spill.now += 100) {
       static_cast<void>(spill.engine.tick(spill.now));
       if (copies == Copies::Fail && spill.tier.inFlight()) {
-        spill.tier.fail(WriteClass::Spill);
+        spill.tier.fail(model::WriteClass::Spill);
         spill.tier.writableFile = false;
       }
     }
@@ -3549,7 +3549,7 @@ void testACriticalPassPaysForTheFirstReadsOfALaneItReleases() {
 void testALoneRequestWaitsForTheCopiesAFinishedSpillLaneLeft() {
   FlashNextGoverned lanes;
   Spilling &spill = lanes.spill;
-  spill.tier.writeLimits[static_cast<size_t>(WriteClass::Spill)] = 32;
+  spill.tier.writeLimits[static_cast<size_t>(model::WriteClass::Spill)] = 32;
   bool land = false;
   const auto run = [&](const std::function<bool()> &done, const char *message) {
     for (uint32_t step = 0; step < 6000 && !done(); ++step) {

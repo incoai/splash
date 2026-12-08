@@ -3779,6 +3779,11 @@ whose state the 6 s did not reach, go only as later writes need room, and
 after a stop the next start leaves them behind. A temporary tier's copies go
 with the process.
 
+The engine reaches KV disk storage through `model::KvTier`, defined in
+`runtime/model/KvTier.hpp`. The slot-file and page-storage implementation in
+`runtime/model/KvPageTier.hpp` belongs to the model layer and is assembled by
+`RuntimeResources`; cache policy depends only on the interface.
+
 Otherwise writes happen when RAM reclamation selects a victim without a copy.
 States copy through one staging buffer, freeing their RAM immediately. KV
 leaves needed by a state on them or below them are written straight from their

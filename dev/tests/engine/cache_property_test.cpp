@@ -692,7 +692,7 @@ private:
   // The writes of one class in flight fail, whichever requests hold their
   // blocks.
   void failWrites() {
-    tier_.fail(std::array{WriteClass::Reclaim, WriteClass::Persist, WriteClass::Spill}[pick(0, 2)]);
+    tier_.fail(std::array{model::WriteClass::Reclaim, model::WriteClass::Persist, model::WriteClass::Spill}[pick(0, 2)]);
     static_cast<void>(cache_.pollTransfers());
   }
 
