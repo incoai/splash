@@ -148,6 +148,9 @@ struct RuntimeContext final {
   // The lanes its arenas hold, the most requests it runs at once, as its
   // start chose them (QwenTargetGeometry::lanes).
   uint32_t lanes = ExecutionLimits::defaultLanes;
+  // --suffix-draft: the bytes of the suffix cache every lane's host chain
+  // may copy from (SuffixCache); 0, the default, keeps none.
+  uint64_t suffixDraftBytes = 0;
 };
 
 // What the step costs a start's decode warmups measure follow

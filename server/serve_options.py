@@ -208,6 +208,20 @@ def _memory_size(value, example, choices):
         ) from None
 
 
+def parse_suffix_draft(value):
+    """off (0) or a byte count with an optional K, M or G suffix: the suffix
+    cache's cap."""
+    normalized = value.strip().lower()
+    if normalized in ("off", "0"):
+        return 0
+    try:
+        if normalized == "auto":
+            raise argparse.ArgumentTypeError(normalized)
+        return parse_max_memory(value)
+    except argparse.ArgumentTypeError:
+        raise argparse.ArgumentTypeError("use off, or a size such as 256M") from None
+
+
 def parse_ple_memory(value):
     return _memory_size(value, "2G", ("off",))
 
@@ -1110,6 +1124,23 @@ SERVE_OPTIONS = (
             "which is faster but lets those outputs differ from run to run)",
         ),
         engine=EngineArgument("--verify-rows"),
+    ),
+    ServeOption(
+        "--suffix-draft",
+        "requests",
+        dict(
+            type=parse_suffix_draft,
+            default=0,
+            metavar="SIZE",
+            help="memory of a suffix cache of the outputs of ended requests, "
+            "shared by every request, e.g. 256M: where a request's latest "
+            "tokens occurred in an earlier output, the tokens that most often "
+            "followed them there are verified beside the draft's, when they "
+            "promise more accepted tokens than the request's own prompt "
+            "lookup (suffix decoding); its oldest outputs leave first "
+            "(default: off)",
+        ),
+        engine=EngineArgument("--suffix-draft"),
     ),
     ServeOption(
         "--allow-idle-sleep",

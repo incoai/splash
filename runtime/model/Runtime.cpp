@@ -16,6 +16,7 @@
 #include "model/RuntimeArenas.hpp"
 #include "model/SpilledKvReads.hpp"
 #include "model/StepCosts.hpp"
+#include "model/SuffixCache.hpp"
 #include "model/VerifyBudget.hpp"
 #include "model/WorkFormulas.hpp"
 
@@ -440,6 +441,9 @@ struct Runtime::Impl {
     // the match's length and the chain's tokens, none without.
     uint32_t lookupLength = 0;
     std::vector<uint32_t> lookupChain;
+    // Whether that chain is the suffix cache's (SuffixCache), whose
+    // acceptance learns apart from its own lookup's.
+    bool lookupSuffix = false;
     // The estimates of the rows draft steps made or joined past its anchor
     // of its latest tree in which the draft made a child of the anchor, best
     // first (keepChances), for the choice of a cycle's rows (laneCurve):
@@ -609,6 +613,14 @@ struct Runtime::Impl {
   // The lookup chains' acceptance, which every unconstrained request's
   // cycles teach under --verify-rows auto, greedy and sampled lanes apart.
   LookupAcceptance lookupAcceptance;
+  // With --suffix-draft, the outputs of the requests that ended, shared by
+  // every lane (SuffixCache), which propose a lane's host chain where its
+  // proposal expects more accepted tokens than the lane's own lookup's; its
+  // chains' acceptance, apart from the lookup's, as a copy from another
+  // request is a weaker guess than one from the lane's own tokens.
+  std::unique_ptr<SuffixCache> suffixCache;
+  LookupAcceptance suffixAcceptance;
+  SuffixCache::Proposal suffixProposal;
   ops::AneFfn *aneFfn;
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
@@ -833,6 +845,8 @@ struct Runtime::Impl {
         },
         geometry.layout);
     prefillClasses = operators.prefillRowClasses(moe, relativeAttention, geometry.target.kvLayout);
+    if (value.suffixDraftBytes)
+      suffixCache = std::make_unique<SuffixCache>(value.suffixDraftBytes);
     if (value.verifyRows == VerifyRows::Auto) {
       verifyBudget.emplace();
       if (model.expertStore()) {
@@ -2796,6 +2810,7 @@ struct Runtime::Impl {
   // forces after its anchor, where it forces any, or its lookup chain.
   LaneProposals proposeChain(Request &entry, uint32_t lane, const ops::SamplingPolicy &policy, uint32_t depth) {
     entry.lookupChain.clear();
+    entry.lookupSuffix = false;
     if (const uint32_t forced = policy.thinkingCutoff ? policy.thinkingCutoff->replacedProposals() : 0)
       return proposeForcedChain(lane, policy.thinkingCutoff->end.first(forced), depth);
     return entry.grammarChain.empty() ? proposeLookup(entry, lane, depth)
@@ -2838,24 +2853,60 @@ struct Runtime::Impl {
     const LookupIndex &index = entry.lookup;
     if (index.tokens().size() != entry.tokens.size() + 1 || index.tokens().back() != *entry.pendingToken)
       throw std::logic_error("a lookup index does not hold its request's tokens");
-    const std::span<const uint32_t> chain = index.proposals(std::min(depth, SPLASH_TREE_CHAIN_TOKENS));
+    const uint32_t most = std::min(depth, SPLASH_TREE_CHAIN_TOKENS);
+    const std::span<const uint32_t> own = index.proposals(most);
+    const bool samples = samplingEnabled(entry);
+    // The expected accepted tokens of a chain: the sum of its prefixes'
+    // chances, each the product of its tokens' estimates for no known
+    // agreement.
+    const auto expected = [&](const LookupAcceptance &acceptance, uint32_t length, uint32_t size,
+                              const float *frequencies) {
+      float chance = 1.0F, sum = 0.0F;
+      for (uint32_t at = 0; at < size; ++at) {
+        float rate = acceptance.rate(samples, length, at, LookupAgreement::Unknown);
+        if (frequencies)
+          rate = std::min(rate, frequencies[at]);
+        chance *= rate;
+        sum += chance;
+      }
+      return sum;
+    };
+    // The suffix cache's proposal after the lane's latest tokens, where it
+    // expects more than the lane's own lookup; its match is at least
+    // LookupIndex::kMinimumMatch tokens, whose buckets estimate it.
+    bool suffix = false;
+    if (suffixCache) {
+      const std::span<const uint32_t> latest = index.tokens().last(
+          std::min<size_t>(index.tokens().size(), SuffixCache::kDepth - 1));
+      if (suffixCache->propose(latest, most, suffixProposal)) {
+        const auto size = static_cast<uint32_t>(suffixProposal.tokens.size());
+        suffix = expected(suffixAcceptance, suffixProposal.length, size, suffixProposal.frequencies.data()) >
+                 (own.empty() ? 0.0F
+                              : expected(lookupAcceptance, index.match().length, static_cast<uint32_t>(own.size()),
+                                         nullptr));
+      }
+    }
+    const std::span<const uint32_t> chain = suffix ? std::span<const uint32_t>(suffixProposal.tokens) : own;
     if (chain.empty())
       return {};
-    const uint32_t length = index.match().length;
-    const bool samples = samplingEnabled(entry);
+    const uint32_t length = suffix ? suffixProposal.length : index.match().length;
+    const LookupAcceptance &acceptance = suffix ? suffixAcceptance : lookupAcceptance;
     auto *tokens = contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens");
     auto *rates = contents<float>(decodeArena->get(lane, DecodeTensor::ChainRates), "chain rates");
     LaneProposals proposals{static_cast<uint32_t>(chain.size()), false, {}};
     float chance = 1.0F;
     for (uint32_t at = 0; at < chain.size(); ++at) {
+      // A suffix token's estimate is at most how often it followed its path.
+      const float cap = suffix ? suffixProposal.frequencies[at] : 1.0F;
       tokens[at] = chain[at];
       for (uint32_t agreement = 0; agreement < SPLASH_TREE_AGREEMENTS; ++agreement)
         rates[at * SPLASH_TREE_AGREEMENTS + agreement] =
-            lookupAcceptance.rate(samples, length, at, static_cast<LookupAgreement>(agreement));
-      chance *= lookupAcceptance.rate(samples, length, at, LookupAgreement::Unknown);
+            std::min(cap, acceptance.rate(samples, length, at, static_cast<LookupAgreement>(agreement)));
+      chance *= std::min(cap, acceptance.rate(samples, length, at, LookupAgreement::Unknown));
       proposals.chances.push_back(chance);
     }
     entry.lookupLength = length;
+    entry.lookupSuffix = suffix;
     // A copy: its index grows when the cycle's selections commit.
     entry.lookupChain.assign(chain.begin(), chain.end());
     return proposals;
@@ -3318,7 +3369,8 @@ struct Runtime::Impl {
           lookupOutcome(entry.lookupChain, treeTokens, tree, std::min(laneResult.rows.rows, size),
                         {retainedTokens(laneResult), laneResult.retained}, candidates);
       if (!outcome.verified.empty())
-        lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
+        (entry.lookupSuffix ? suffixAcceptance : lookupAcceptance)
+            .observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
     }
     if (verifyBudget && commits && !forcedStep) {
       std::array<VerifyBudget::Lane, kLaneCount> observed{};
@@ -4511,6 +4563,19 @@ void Runtime::end(uint64_t requestId) {
   impl_->releaseImages(found->second);
   if (found->second.resident)
     impl_->releaseLane(found->second);
+  // Its output, after its prompt's last tokens, joins the suffix cache,
+  // which adds it on a thread of its own: a request that scored or replays
+  // no output adds none.
+  const Impl::Request &ended = found->second;
+  if (impl_->suffixCache && ended.scoreTokens.empty() && ended.generatedTokens > SuffixCache::kMinimumMatch &&
+      ended.promptTokens <= ended.tokens.size()) {
+    const size_t first =
+        ended.promptTokens - std::min<size_t>(ended.promptTokens, SuffixCache::kPromptContext);
+    std::vector<uint32_t> document(ended.tokens.begin() + static_cast<std::ptrdiff_t>(first), ended.tokens.end());
+    if (ended.pendingToken)
+      document.push_back(*ended.pendingToken);
+    impl_->suffixCache->add(std::move(document));
+  }
   impl_->requests.erase(found);
   impl_->releaseLeftStaging();
 }

@@ -819,7 +819,22 @@ depth and whether the draft's candidates there hold it
 unconstrained cycle's outcome under `--verify-rows auto`, greedy and sampled
 lanes apart: a sampled lane accepts a copied token only as often as it draws
 it); a lookup token that is
-a draft row's joins that row. A
+a draft row's joins that row. With `--suffix-draft SIZE` (off by default), a suffix cache of
+the outputs of the requests that ended, each after its prompt's last 16
+tokens, shared by every lane (`model::SuffixCache`, after SuffixDecoding),
+can propose that chain instead: a trie of every string of at most 24 tokens
+of its outputs, each node counting where its string starts, capped at SIZE
+bytes with the oldest outputs leaving first and added on a thread of its own.
+From the match of the lane's latest 3 to 23 tokens whose proposal expects the
+most accepted tokens, it follows each node's most frequent child while the
+product of their frequencies stays at least 0.1, at most as many tokens as
+the match is long; the lane takes it where its expected tokens are more than
+its own lookup's, each token estimated by a `LookupAcceptance` of its own,
+at most how often that token followed its path. On a synthetic agent replay
+of eight code-edit sessions that each rewrite the same module, on a 128 GB
+M5 Studio whose experts streamed from a 10 GB store beside another server,
+it raised a cycle's acceptance from 0.46-0.56 to 0.85-0.91 at four requests
+at once and their throughput from 173-177 to 298-326 tokens per second. A
 constrained lane whose grammar forces the tokens after its anchor proposes
 those instead, each estimated at 1: the server finds, with a cycle's masks,
 the tokens the grammar forces after each row's path, and the next cycle takes
@@ -894,7 +909,8 @@ one in five accepts none.
 The step costs are those the Mac measured at a start, the cost of history
 they add follows the cycles served, and its acceptance
 model follows every request's labels, so the rows a cycle verifies depend on
-the machine and on what the server served before, and a MoE row's result
+the machine and on what the server served before (and, with `--suffix-draft`,
+under `--verify-rows all` too, the chains its cache proposes), and a MoE row's result
 depends on which rows share its expert tiles ([Kernels](internals.md#kernels)): under
 `--verify-rows auto` the same greedy (temperature 0) or seeded request can give
 different text from run to run, even alone on an idle server

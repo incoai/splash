@@ -331,6 +331,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/StepCosts.cpp \
 	runtime/model/VerifyBudget.cpp \
 	runtime/model/LookupProposals.cpp \
+	runtime/model/SuffixCache.cpp \
 	runtime/model/Qwen3_6Moe.cpp \
 	runtime/model/Qwen3_8.cpp \
 	runtime/model/Qwen4Exp.cpp \

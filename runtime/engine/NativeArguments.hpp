@@ -91,6 +91,10 @@ struct NativeArguments final {
   // --verify-rows auto|all: the rows of the draft's block a decode
   // cycle verifies (RuntimeResourcesConfig::verifyRows).
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
+  // --suffix-draft BYTES: the suffix cache's cap (model::SuffixCache), which
+  // proposes host chains from the outputs of ended requests; 0, the
+  // default, keeps none.
+  uint64_t suffixDraftBytes = 0;
   // --max-concurrent-requests REQUESTS: the lanes the runtime runs, 1 to
   // ExecutionLimits::maximumBatchWidth (RuntimeResourcesConfig::lanes).
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
