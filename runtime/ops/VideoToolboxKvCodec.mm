@@ -229,15 +229,21 @@ ParsedAnnexB parseAnnexB(std::span<const std::byte> data) {
   ParsedAnnexB parsed;
   const auto *bytes = reinterpret_cast<const uint8_t *>(data.data());
   const size_t n = data.size();
-  size_t i = 0;
+  parsed.hvccFrame.reserve(n);
   auto findStart = [&](size_t from) -> size_t {
-    for (size_t p = from; p + 4 <= n; ++p) {
-      if (bytes[p] == 0 && bytes[p + 1] == 0 && bytes[p + 2] == 0 && bytes[p + 3] == 1)
+    size_t p = from;
+    while (p + 4 <= n) {
+      const auto *hit = static_cast<const uint8_t *>(std::memchr(bytes + p, 0, n - p - 3));
+      if (!hit)
+        return n;
+      p = static_cast<size_t>(hit - bytes);
+      if (bytes[p + 1] == 0 && bytes[p + 2] == 0 && bytes[p + 3] == 1)
         return p;
+      ++p;
     }
     return n;
   };
-  i = findStart(0);
+  size_t i = findStart(0);
   while (i < n) {
     const size_t naluStart = i + 4;
     const size_t next = findStart(naluStart);
@@ -901,6 +907,13 @@ std::vector<KvBatchInput> VideoToolboxKvCodec::decodeBatch(std::span<const Compr
       const uint32_t endLayer = std::min(layers, firstLayer + maxLayersPerSlice);
       uint32_t inRow = 0;
 
+      static const auto kInt8Lut = []() {
+        std::array<int8_t, 1024> lut{};
+        for (int32_t q10 = 0; q10 < 1024; ++q10)
+          lut[static_cast<size_t>(q10)] = static_cast<int8_t>(std::clamp(((q10 + 2) >> 2) - 128, -128, 127));
+        return lut;
+      }();
+
       for (uint32_t l = firstLayer; l < endLayer; ++l) {
         if (chunk.format == Format::BFloat16) {
           auto *kp = reinterpret_cast<uint16_t *>(out.keys[l].data());
@@ -909,17 +922,23 @@ std::vector<KvBatchInput> VideoToolboxKvCodec::decodeBatch(std::span<const Compr
           const float kScale = (meta.ranges[l].kMax - kMin) / 1023.0f;
           const float vMin = meta.ranges[l].vMin;
           const float vScale = (meta.ranges[l].vMax - vMin) / 1023.0f;
+          std::array<uint16_t, 1024> kLut{};
+          std::array<uint16_t, 1024> vLut{};
+          for (uint32_t q = 0; q < 1024; ++q) {
+            kLut[q] = floatToBf16(kMin + static_cast<float>(q) * kScale);
+            vLut[q] = floatToBf16(vMin + static_cast<float>(q) * vScale);
+          }
           for (uint32_t t = 0; t < tokens; ++t) {
             const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
             uint16_t *dst = kp + static_cast<size_t>(t) * width;
             for (uint32_t x = 0; x < width; ++x)
-              dst[x] = floatToBf16(kMin + static_cast<float>(src[x] >> 6) * kScale);
+              dst[x] = kLut[src[x] >> 6];
           }
           for (uint32_t t = 0; t < tokens; ++t) {
             const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
             uint16_t *dst = vp + static_cast<size_t>(t) * width;
             for (uint32_t x = 0; x < width; ++x)
-              dst[x] = floatToBf16(vMin + static_cast<float>(src[x] >> 6) * vScale);
+              dst[x] = vLut[src[x] >> 6];
           }
         } else {
           auto *kp = reinterpret_cast<int8_t *>(out.keys[l].data());
@@ -927,18 +946,14 @@ std::vector<KvBatchInput> VideoToolboxKvCodec::decodeBatch(std::span<const Compr
           for (uint32_t t = 0; t < tokens; ++t) {
             const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
             int8_t *dst = kp + static_cast<size_t>(t) * width;
-            for (uint32_t x = 0; x < width; ++x) {
-              const int32_t q10 = static_cast<int32_t>(src[x] >> 6);
-              dst[x] = static_cast<int8_t>(std::clamp(((q10 + 2) >> 2) - 128, -128, 127));
-            }
+            for (uint32_t x = 0; x < width; ++x)
+              dst[x] = kInt8Lut[src[x] >> 6];
           }
           for (uint32_t t = 0; t < tokens; ++t) {
             const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
             int8_t *dst = vp + static_cast<size_t>(t) * width;
-            for (uint32_t x = 0; x < width; ++x) {
-              const int32_t q10 = static_cast<int32_t>(src[x] >> 6);
-              dst[x] = static_cast<int8_t>(std::clamp(((q10 + 2) >> 2) - 128, -128, 127));
-            }
+            for (uint32_t x = 0; x < width; ++x)
+              dst[x] = kInt8Lut[src[x] >> 6];
           }
         }
         if (sinkBytes > 0) {

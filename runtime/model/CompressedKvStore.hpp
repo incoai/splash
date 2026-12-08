@@ -108,14 +108,24 @@ public:
   void label(const std::shared_ptr<Slot> &slot, std::vector<std::byte> label);
   void release(const std::shared_ptr<Slot> &slot);
 
+  struct DecodeTask final {
+    std::shared_ptr<Slot> slot;
+    bool indexOnly = false;
+    std::function<void(const kv::KvBatchInput &, const std::vector<std::vector<std::byte>> &)> scatter;
+    std::shared_ptr<Operation> op;
+  };
+
   [[nodiscard]] std::shared_ptr<Operation> enqueueEncode(std::shared_ptr<Slot> slot, kv::KvBatchInput batch,
                                                          std::function<void()> completion);
   [[nodiscard]] bool enqueueDecode(
       std::shared_ptr<Slot> slot, bool indexOnly,
       std::function<void(const kv::KvBatchInput &, const std::vector<std::vector<std::byte>> &)> scatter,
       std::shared_ptr<Operation> op);
+  // Enqueues an entire batch under a single lock and wakes all decode workers once.
+  // Any tasks beyond kMaxPendingRestores are immediately marked failed + ready.
+  void enqueueDecodeBatch(std::vector<DecodeTask> tasks);
 
-  // Retires completed operations on the engine thread, firing ready + completions.
+  // Retires completed operations on the engine thread, marking them ready.
   void poll();
 
   // Stops accepting writes and waits up to drainEnd for in-flight encodes.
@@ -129,13 +139,6 @@ private:
   struct EncodeTask final {
     std::shared_ptr<Slot> slot;
     kv::KvBatchInput batch;
-    std::shared_ptr<Operation> op;
-  };
-
-  struct DecodeTask final {
-    std::shared_ptr<Slot> slot;
-    bool indexOnly = false;
-    std::function<void(const kv::KvBatchInput &, const std::vector<std::vector<std::byte>> &)> scatter;
     std::shared_ptr<Operation> op;
   };
 

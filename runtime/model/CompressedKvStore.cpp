@@ -488,6 +488,39 @@ bool CompressedKvStore::enqueueDecode(
   return true;
 }
 
+void CompressedKvStore::enqueueDecodeBatch(std::vector<DecodeTask> tasks) {
+  if (tasks.empty())
+    return;
+  size_t accepted = 0;
+  {
+    std::lock_guard lock(decMu_);
+    const uint32_t current = pendingRestores_.load(std::memory_order_relaxed);
+    const size_t room = current < kMaxPendingRestores ? static_cast<size_t>(kMaxPendingRestores - current) : 0;
+    const size_t count = std::min(tasks.size(), room);
+    for (size_t i = 0; i < count; ++i) {
+      if (!tasks[i].slot || !tasks[i].op)
+        break;
+      decQueue_.push_back(std::move(tasks[i]));
+      ++accepted;
+    }
+    if (accepted > 0)
+      pendingRestores_.fetch_add(static_cast<uint32_t>(accepted), std::memory_order_relaxed);
+  }
+  if (accepted == 1)
+    decCv_.notify_one();
+  else if (accepted > 1)
+    decCv_.notify_all();
+  for (size_t i = accepted; i < tasks.size(); ++i) {
+    if (!tasks[i].op)
+      continue;
+    tasks[i].op->success.store(false, std::memory_order_release);
+    tasks[i].op->done.store(true, std::memory_order_release);
+    tasks[i].op->ready.store(true, std::memory_order_release);
+    if (tasks[i].op->completion)
+      tasks[i].op->completion();
+  }
+}
+
 void CompressedKvStore::encodeWorkerLoop() {
   std::optional<kv::VideoToolboxKvCodec> hevcCodec;
   if (codecKind_ == Codec::Hevc10)
@@ -553,6 +586,7 @@ void CompressedKvStore::encodeWorkerLoop() {
       ok = false;
     }
 
+    auto notify = task.op->completion;
     task.op->success.store(ok, std::memory_order_release);
     task.op->done.store(true, std::memory_order_release);
     {
@@ -566,6 +600,8 @@ void CompressedKvStore::encodeWorkerLoop() {
       if (encQueue_.empty() && activeEncodes_ == 0)
         drainCv_.notify_all();
     }
+    if (notify)
+      notify();
   }
 }
 
@@ -574,15 +610,24 @@ void CompressedKvStore::decodeWorkerLoop() {
   if (codecKind_ == Codec::Hevc10)
     hevcCodec.emplace(layout_, codecConfig_);
   const kv::Q4KvCodec q4Codec(layout_);
+  std::vector<std::byte> wire;
 
-  auto finishOp = [&](std::shared_ptr<Operation> op, bool ok) {
-    op->success.store(ok, std::memory_order_release);
-    op->done.store(true, std::memory_order_release);
+  auto finishBatch = [&](std::vector<DecodeTask> &doneBatch, const std::vector<bool> &okFlags) {
+    std::function<void()> notify;
     {
       std::lock_guard lock(doneMu_);
-      completedOps_.push_back(std::move(op));
+      completedOps_.reserve(completedOps_.size() + doneBatch.size());
+      for (size_t i = 0; i < doneBatch.size(); ++i) {
+        if (!notify && doneBatch[i].op->completion)
+          notify = doneBatch[i].op->completion;
+        doneBatch[i].op->success.store(okFlags[i], std::memory_order_release);
+        doneBatch[i].op->done.store(true, std::memory_order_release);
+        completedOps_.push_back(std::move(doneBatch[i].op));
+      }
     }
-    pendingRestores_.fetch_sub(1, std::memory_order_relaxed);
+    pendingRestores_.fetch_sub(static_cast<uint32_t>(doneBatch.size()), std::memory_order_release);
+    if (notify)
+      notify();
   };
 
   for (;;) {
@@ -592,7 +637,7 @@ void CompressedKvStore::decodeWorkerLoop() {
       decCv_.wait(lock, [&] { return decStopping_ || !decQueue_.empty(); });
       if (decStopping_ && decQueue_.empty())
         return;
-      const size_t maxPop = codecKind_ == Codec::Hevc10 ? kDecodeBatchSize : 1u;
+      const size_t maxPop = codecKind_ == Codec::Hevc10 ? kDecodeBatchSize : 8u;
       while (!decQueue_.empty() && batch.size() < maxPop) {
         if (!batch.empty() && decQueue_.front().indexOnly != batch.front().indexOnly)
           break;
@@ -601,10 +646,14 @@ void CompressedKvStore::decodeWorkerLoop() {
       }
     }
 
+    std::vector<bool> okFlags(batch.size(), false);
+
     // Fast path: Q4 or Index-only restores (zero VideoToolbox involvement).
     if (codecKind_ == Codec::Q4 || batch.front().indexOnly) {
-      for (auto &task : batch) {
-        bool ok = false;
+      uint64_t okIdx = 0;
+      uint64_t okFull = 0;
+      for (size_t i = 0; i < batch.size(); ++i) {
+        auto &task = batch[i];
         try {
           uint64_t offset = 0;
           uint32_t compBytes = 0;
@@ -615,7 +664,7 @@ void CompressedKvStore::decodeWorkerLoop() {
             offset = task.slot->blobOffset;
             compBytes = task.slot->compressedBytes;
           }
-          std::vector<std::byte> wire(compBytes);
+          wire.resize(compBytes);
           if (!preadAll(blobFd_, wire.data(), wire.size(), offset))
             throw std::runtime_error("CompressedKvStore: pread failed");
 
@@ -627,21 +676,24 @@ void CompressedKvStore::decodeWorkerLoop() {
             const kv::KvBatchInput emptyBatch;
             if (task.scatter)
               task.scatter(emptyBatch, indices);
-            std::lock_guard sl(statsMu_);
-            stats_.indexOnlyRestores += 1;
+            ++okIdx;
           } else {
             const kv::KvBatchInput restored = q4Codec.decodeFromWire(wire);
             if (task.scatter)
               task.scatter(restored, restored.index);
-            std::lock_guard sl(statsMu_);
-            stats_.compressedRestores += 1;
+            ++okFull;
           }
-          ok = true;
+          okFlags[i] = true;
         } catch (...) {
-          ok = false;
+          okFlags[i] = false;
         }
-        finishOp(std::move(task.op), ok);
       }
+      if (okIdx > 0 || okFull > 0) {
+        std::lock_guard sl(statsMu_);
+        stats_.indexOnlyRestores += okIdx;
+        stats_.compressedRestores += okFull;
+      }
+      finishBatch(batch, okFlags);
       continue;
     }
 
@@ -650,7 +702,6 @@ void CompressedKvStore::decodeWorkerLoop() {
     std::vector<size_t> validIdx;
     chunks.reserve(batch.size());
     validIdx.reserve(batch.size());
-    std::vector<bool> okFlags(batch.size(), false);
 
     for (size_t i = 0; i < batch.size(); ++i) {
       try {
@@ -663,7 +714,7 @@ void CompressedKvStore::decodeWorkerLoop() {
           offset = batch[i].slot->blobOffset;
           compBytes = batch[i].slot->compressedBytes;
         }
-        std::vector<std::byte> wire(compBytes);
+        wire.resize(compBytes);
         if (!preadAll(blobFd_, wire.data(), wire.size(), offset))
           throw std::runtime_error("CompressedKvStore: pread failed");
         chunks.push_back(kv::CompressedKvChunk::deserialize(wire));
@@ -702,8 +753,7 @@ void CompressedKvStore::decodeWorkerLoop() {
       }
     }
 
-    for (size_t i = 0; i < batch.size(); ++i)
-      finishOp(std::move(batch[i].op), okFlags[i]);
+    finishBatch(batch, okFlags);
   }
 }
 
@@ -713,11 +763,8 @@ void CompressedKvStore::poll() {
     std::lock_guard lock(doneMu_);
     batch.swap(completedOps_);
   }
-  for (auto &op : batch) {
+  for (auto &op : batch)
     op->ready.store(true, std::memory_order_release);
-    if (op->completion)
-      op->completion();
-  }
 }
 
 void CompressedKvStore::seal(AwakeClock::time_point drainEnd) {

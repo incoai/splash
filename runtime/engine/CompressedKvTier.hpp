@@ -98,28 +98,23 @@ public:
 
   void submitRestores() override {
     rawTier_.submitRestores();
+    if (queuedRestores_.empty())
+      return;
+    std::vector<model::CompressedKvStore::DecodeTask> tasks;
+    tasks.reserve(queuedRestores_.size());
     for (auto &req : queuedRestores_) {
       auto targetPages = std::move(req.pages);
       const bool indexOnly = req.form == kv::PageForm::Index;
-      const bool queued = store_->enqueueDecode(
+      tasks.push_back(model::CompressedKvStore::DecodeTask{
           std::move(req.slot), indexOnly,
           [this, targetPages = std::move(targetPages), indexOnly](
               const kv::KvBatchInput &batch, const std::vector<std::vector<std::byte>> &indices) {
-            if (indexOnly)
-              scatterIndex(indices, targetPages.front());
-            else
-              scatterPages(batch, targetPages);
+            indexOnly ? scatterIndex(indices, targetPages.front()) : scatterPages(batch, targetPages);
           },
-          req.op);
-      if (!queued) {
-        req.op->success.store(false, std::memory_order_release);
-        req.op->done.store(true, std::memory_order_release);
-        req.op->ready.store(true, std::memory_order_release);
-        if (req.op->completion)
-          req.op->completion();
-      }
+          std::move(req.op)});
     }
     queuedRestores_.clear();
+    store_->enqueueDecodeBatch(std::move(tasks));
   }
 
   [[nodiscard]] std::shared_ptr<const model::KvCopy> copy(const std::shared_ptr<KvDiskSlot> &slot) const override {
