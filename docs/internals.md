@@ -3589,9 +3589,12 @@ The tails of the points the cache keeps are cache, not counted there. The cache
   history once, down each path below it, the nearest ordinary state a later
   request went on from is the only one, past which a later turn resumes. Such
   a state counts only if a request went on from it: an ordinary state lies
-  below it, a running request's chain reaches it, or it is a head; a
-  finished request's last point alone supersedes nothing, as that request
-  may be a side question, a retry or an edit. Two such states are
+  below it, a running request's chain reaches it and it is not the replay
+  point that request uses, or it is a head; a request's last point alone,
+  running or finished, supersedes nothing, as that request may be a side
+  question, a retry or an edit, or its next turn may leave its prompt before
+  the end (a message after the last user message that the next turn's
+  history drops) and resume above it. Two such states are
   conversations that part below it, and a running request that has reached
   none still resumes from it: either keeps it. A reply's end no prompt has
   rendered through supersedes nothing and keeps its prompt's replay point,
