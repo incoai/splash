@@ -300,8 +300,9 @@ def _draft(family, draft):
         )
     except ModelError as error:
         raise ModelError(
-            f"{error}; download {family.draft_repo}, or pass the directory of a "
-            f"{family.name} DFlash2 draft as draft"
+            f"{error}; run 'hf download {family.draft_repo}', or pass a local "
+            f"{family.name} DFlash2 draft directory with --draft-model on the "
+            "command line or draft= in Python"
         ) from None
 
 
