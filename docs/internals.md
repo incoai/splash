@@ -2321,7 +2321,13 @@ emptying of one (`extent_allocate_max_ms`, `extent_release_max_ms`,
 `extent_compact_max_ms`); the last includes re-pointing the cached blocks and
 requests on the moved pages. The counts and the longest allocation include the
 runway allocated at startup, before serving begins; how long a whole pass holds
-the loop shows in `loop.max_tick_ms`.
+the loop shows in `loop.max_tick_ms`. `allocated_bytes` is the high-water mark
+of the whole extents the lanes' pages came from, not the bytes of the tokens
+they hold: an extent stays allocated once its pages are free until a reclaim
+releases it, so what a request adds to it is the extents it took beyond the free
+pages already there. A token costs the model's KV width (16,896 bytes on
+Inkling-2-Mini with INT8 KV), which the held pages (`pages_allocated` less
+`pages_free`, at `memory_plan.model.kv_page_bytes` each) show as they grow.
 
 ## Admission and eviction
 
