@@ -4234,7 +4234,11 @@ Runtime::decodeAsync(const BatchPlan &plan,
     // the cycle's rows in the first place: under --verify-rows all a cycle's
     // shape and outputs repeat whatever its draft proposes, so a draft cut
     // here would break that and buy nothing.
-    if (impl_->stepCosts || impl_->costLine) {
+    // On an M5 Max with Qwen4-35B-A3B, this cut improved aggregate throughput
+    // only at four active lanes; at widths one through three it cost more in
+    // accepted tokens than it saved in cycle time. Keep the Seppia ratio at
+    // the measured width until its costs are calibrated for other widths.
+    if (width == 4 && (impl_->stepCosts || impl_->costLine)) {
       const uint32_t drafted = std::max(1U, std::min(depths[lane], StepCosts::draftDepth(curves[lane])));
       if (drafted < depths[lane]) {
         depths[lane] = drafted;
