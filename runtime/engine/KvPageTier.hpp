@@ -13,7 +13,6 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <mutex>
 #include <iterator>
@@ -209,11 +208,13 @@ private:
   // per restore when each brought its own. The pool is capped (see
   // returnReadBuffer) so the memory a whole restore holds stays bounded
   // near the reader cap however batches overlap, and a buffer returned on
-  // a failed task's unwind goes back too.
+  // a failed task's unwind goes back too. Fixed storage makes that return
+  // allocation-free, including when a restore failed for want of memory.
   mutable std::mutex readBuffersMutex_;
-  mutable std::deque<std::unique_ptr<model::KvReadBuffer>> readBuffers_;
+  mutable std::array<std::unique_ptr<model::KvReadBuffer>, 2 * kWholeRestoreReaders> readBuffers_;
+  mutable size_t readBufferCount_ = 0;
   [[nodiscard]] std::unique_ptr<model::KvReadBuffer> checkoutReadBuffer() const;
-  void returnReadBuffer(std::unique_ptr<model::KvReadBuffer> buffer) const;
+  void returnReadBuffer(std::unique_ptr<model::KvReadBuffer> buffer) const noexcept;
 };
 
 // The tier of the pool's extents.
@@ -464,23 +465,22 @@ template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
 
 template <class Pages>
 std::unique_ptr<model::KvReadBuffer> BasicKvPageTier<Pages>::checkoutReadBuffer() const {
-  std::unique_lock lock(readBuffersMutex_);
-  if (!readBuffers_.empty()) {
-    std::unique_ptr<model::KvReadBuffer> buffer = std::move(readBuffers_.front());
-    readBuffers_.pop_front();
-    return buffer;
+  {
+    const std::lock_guard lock(readBuffersMutex_);
+    if (readBufferCount_)
+      return std::move(readBuffers_[--readBufferCount_]);
   }
   return std::make_unique<model::KvReadBuffer>();
 }
 
 template <class Pages> void BasicKvPageTier<Pages>::returnReadBuffer(
-    std::unique_ptr<model::KvReadBuffer> buffer) const {
+    std::unique_ptr<model::KvReadBuffer> buffer) const noexcept {
   // Capped at twice the whole-restore reader cap: past it, a returning
   // buffer is freed instead of held, so overlapping batches cannot grow
   // the tier's read memory without bound.
-  std::unique_lock lock(readBuffersMutex_);
-  if (readBuffers_.size() < 2 * kWholeRestoreReaders)
-    readBuffers_.push_back(std::move(buffer));
+  const std::lock_guard lock(readBuffersMutex_);
+  if (readBufferCount_ < readBuffers_.size())
+    readBuffers_[readBufferCount_++] = std::move(buffer);
 }
 
 template <class Pages> void BasicKvPageTier<Pages>::read(const Restore &restore) const {

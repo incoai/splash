@@ -2,6 +2,7 @@
 // failed restores, teardown with transfers in flight, and a windowed block's copy as two parts in two
 // files, each with its own slot, quota, write budget, presence and record. kv_page_tier_test covers the
 // GPU side.
+#include "AllocationFailure.hpp"
 #include "HostKvPages.hpp"
 #include "TestChecks.hpp"
 #include "engine/KvPageTier.hpp"
@@ -58,7 +59,8 @@ std::vector<std::shared_ptr<SlotFile>> slotFiles(const kv::SlotFormat &format, u
 }
 
 // Drives the tier as the engine does until every transfer is ready.
-void runUntilReady(Tier &tier, std::span<const std::unique_ptr<KvTransfer>> transfers) {
+template <class Pages>
+void runUntilReady(engine::BasicKvPageTier<Pages> &tier, std::span<const std::unique_ptr<KvTransfer>> transfers) {
   tier.submitRestores();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
   for (;;) {
@@ -142,6 +144,63 @@ void roundTrips(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout la
   }
   require(wakes.load() == (layout.spillable() ? 2u : 1u), "a batch of restores did not wake the engine once");
   std::cout << "round trips " << kv::formatName(layout.format) << " slot format v" << format.version() << '\n';
+}
+
+// Refuses the next allocation after scatter, through cleanup and (on a
+// failed scatter) the reader's retry. The batch's completion resets it.
+struct CleanupFaultPages final {
+  test::HostKvPages &pages;
+  bool refuseAfterScatter = false;
+  bool failScatter = false;
+
+  [[nodiscard]] kv::Layout layout() const noexcept { return pages.layout(); }
+  [[nodiscard]] kv::PageForm form(uint32_t page) const { return pages.form(page); }
+  [[nodiscard]] auto indexSpans(uint32_t page) const { return pages.indexSpans(page); }
+  [[nodiscard]] auto layerSpans(uint32_t page, uint32_t layer) const { return pages.layerSpans(page, layer); }
+  [[nodiscard]] auto blockSpans(std::span<const uint32_t> block) const {
+    auto spans = pages.blockSpans(block);
+    if (refuseAfterScatter) {
+      allocationFailureAfter = 0;
+      if (failScatter)
+        throw std::bad_alloc();
+    }
+    return spans;
+  }
+};
+
+// A restore returns its read buffer without allocating, after success and
+// while unwinding a failure: neither path may terminate instead of ending
+// its one task and waking the engine.
+void restoreCleanupNeedsNoAllocation(const std::shared_ptr<model::SsdReaders> &readers) {
+  const kv::Layout layout{2, 2, 64, kv::Format::Int8};
+  const kv::SlotFormat format(layout);
+  for (const bool fail : {false, true}) {
+    test::HostKvPages pages(layout, 2);
+    CleanupFaultPages checked{pages};
+    std::shared_ptr<DiskBudget> budget;
+    engine::BasicKvPageTier<CleanupFaultPages> tier(checked, format, slotFiles(format, 1, budget), readers);
+    fillBlock(pages, 0, 7);
+    const auto slot = tier.acquireSlot(layout.components(), cached, nullptr);
+    std::vector<std::unique_ptr<KvTransfer>> transfers;
+    transfers.push_back(tier.demote(blockOf(layout, 0), slot, layout.components(), WriteClass::Reclaim, {}));
+    runUntilReady(tier, transfers);
+    require(transfers.back()->finish(), "cleanup test's copy was not written");
+
+    checked.refuseAfterScatter = true;
+    checked.failScatter = fail;
+    std::atomic<uint32_t> wakes{0};
+    transfers.clear();
+    transfers.push_back(tier.restore(slot, layout.components(), blockOf(layout, 1), [&] {
+      allocationFailureAfter = -1;
+      wakes.fetch_add(1);
+    }));
+    runUntilReady(tier, transfers);
+    require(transfers.back()->finish() == !fail && wakes.load() == 1,
+            "a restore did not report its outcome and wake once with cleanup allocations refused");
+    if (!fail)
+      require(contentOf(pages, 1) == contentOf(pages, 0), "cleanup allocation refusal changed restored bytes");
+  }
+  std::cout << "restore cleanup needs no allocation\n";
 }
 
 // The next process restores a block from the copy an earlier process wrote, each part from its own
@@ -441,6 +500,7 @@ void teardown(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout layo
 int main() {
   try {
     const auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+    restoreCleanupNeedsNoAllocation(readers);
     for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
       // Qwen3.6-35B's layout, which keeps its spans' order, a windowed one,
       // and Qwen3.8-Flash-Next's, whose slots hold block records.
