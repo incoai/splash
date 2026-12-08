@@ -428,8 +428,9 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # record with none (engine::finishAneFfn). 35,321 adds 49 for a state's tail
 # held through its publication, which its lane's retired checkpoint and the
 # room made for it left without units of blocks another writer took over
-# (Cache::TailHold).
-ENGINE_LINE_BUDGET = 35_321
+# (Cache::TailHold). 35,333 adds 12 for --suffix-draft's byte cap, carried from
+# the native arguments to the model's options (RuntimeResources::suffixDraftBytes_).
+ENGINE_LINE_BUDGET = 35_333
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

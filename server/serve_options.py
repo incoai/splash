@@ -219,9 +219,7 @@ def parse_suffix_draft(value):
             raise argparse.ArgumentTypeError(normalized)
         return parse_max_memory(value)
     except argparse.ArgumentTypeError:
-        raise argparse.ArgumentTypeError(
-            "use off, or a size such as 256M"
-        ) from None
+        raise argparse.ArgumentTypeError("use off, or a size such as 256M") from None
 
 
 def parse_ple_memory(value):

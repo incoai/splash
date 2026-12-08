@@ -661,6 +661,10 @@ extension LaunchOption {
             help: "Greedy and seeded answers repeat when a request runs alone with the same prompts cached, at some cost in speed. A prompt sent again reads from the cache, so its answer can differ.",
             section: .requests, kind: .choice(standard: "Off", choices: [("all", "On")], custom: nil)),
         LaunchOption(
+            flag: "--suffix-draft", title: "Reuse earlier answers",
+            help: "Speeds up answers that repeat text from earlier answers, such as tool calls and file edits, by keeping recent answers in memory.",
+            section: .requests, kind: .choice(standard: "Off", choices: [("64M", "64 MB"), ("256M", "256 MB"), ("1G", "1 GB")], custom: nil)),
+        LaunchOption(
             flag: "--disable-ane", title: "Neural Engine for long prompts",
             help: "Reads long prompts faster on models that can use it.",
             section: .requests, kind: .toggle(on: false)),

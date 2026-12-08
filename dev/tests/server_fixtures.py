@@ -970,6 +970,7 @@ def main_args(**overrides):
             "activations": None,
             "loop_adapter": None,
             "verify_rows": "auto",
+            "suffix_draft": 0,
             "max_image_pixels": images.MAX_PIXELS,
             "request_timeout": None,
             "shutdown_timeout": serve_options.DEFAULT_SHUTDOWN_TIMEOUT,
