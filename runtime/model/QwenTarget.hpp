@@ -122,6 +122,12 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // and a target's own scratch hold, as its start chose them
   // (RuntimeResourcesConfig::lanes).
   uint32_t lanes = ExecutionLimits::defaultLanes;
+  // Whether a lane's history may pass the QSA selection's sharding threshold
+  // in the context the runtime serves, where a decode step's scratch holds
+  // the sharded passes': its start's plan decides it from that context
+  // (ModelMemoryPlan::holdShardedSelection), and a runtime that cannot reach
+  // it reserves none and selects in one pass.
+  bool shardedSelection = true;
   // The most rows of its decode steps (ExecutionLimits::stepRows).
   [[nodiscard]] constexpr uint32_t stepRows() const noexcept { return ExecutionLimits::stepRows(lanes); }
   // The format of the sparse MoE blocks' routers, which their plans follow

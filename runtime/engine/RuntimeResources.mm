@@ -920,11 +920,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   ops::ExecutionPlans operators(device, config.int8Activations.value_or(config.model.activations()));
   // The arenas by what streams of the model, from the geometry its target's
   // files give: whatever streams, its projections are those of its formats.
+  const bool sharded = model::ModelMemoryPlan::plannedWithShardedSelection(requestedContextTokens);
   const auto planArenas = [&](const model::QwenTargetGeometry &target) {
     try {
       const auto arenas = [&](model::StreamedParts parts) {
         const model::ModelMemoryPlan streamed = model::plannedRuntimeMemory(
-            config.model, target, operators, config.kvFormat, config.stateFormat, parts, lanes);
+            config.model, target, operators, config.kvFormat, config.stateFormat, parts, lanes, sharded);
         return streamed.sharedPrefillPlannedAllocatedBytes + streamed.sharedDecodePlannedAllocatedBytes;
       };
       for (const bool table : {false, true}) {
@@ -1010,10 +1011,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   model::ModelMemoryPlan modelMemoryPlan, spillModelMemoryPlan;
   const auto planRuntime = [&] {
     modelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
-                                                  model::StreamedParts::loaded(loaded), lanes);
+                                                  model::StreamedParts::loaded(loaded), lanes, sharded);
     if (kvMaySpill)
       spillModelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
-                                                         model::StreamedParts::loaded(loaded, true), lanes);
+                                                         model::StreamedParts::loaded(loaded, true), lanes, sharded);
   };
   // Loads the model as loadOptions says, `again` where a store the plan sized
   // is laid out again (below), and plans its runtime memory as it loaded.
@@ -1077,6 +1078,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // plan beside them, with the arenas of a runtime whose K/V spills where it
   // spills. Floors that the spill plan refuses refuse it with the engine
   // plan's breakdown.
+  const uint32_t asked = config.relaunchContext ? config.relaunchContext : requestedContextTokens;
   const auto planWith = [&](uint64_t stagingBytes, uint64_t aneFfnBytes) -> EngineMemoryPlanResult {
     // The routed experts' store counts at its cap, as it loaded, and the PLE
     // row cache at the share the limit gives it: the context and the KV the
@@ -1107,6 +1109,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         loaded.name(), loaded.maximumContextTokens(), loaded.targetKvLayout(config.kvFormat), footprint,
         config.stateFormat, streamed.plan ? streamed.plan->spill : KvSpillPlan{}, commandPages};
     EngineMemoryPlanResult result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
+    while (result.plan && modelProfile.footprint.runtime.holdShardedSelection(
+                              asked, result.plan->maximumContextTokens(), modelProfile.maximumContextTokens))
+      result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
     if (streamed.plan || !result.plan)
       return result;
     BudgetValidationStatus &status = result.status;
@@ -1285,7 +1290,6 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       memoryPlan = std::move(*aneFfn.plan);
     // What this start serves (Bootstrap): a relaunch's or the asked
     // context where the plan holds it, else the automatic context.
-    const uint32_t asked = config.relaunchContext ? config.relaunchContext : requestedContextTokens;
     const uint32_t served = asked ? std::min(asked, memoryPlan.maximumContextTokens()) : aneFfn.outcome.context;
     // What lanes past the default's cost against a start of the default's
     // lanes with the same staging and split: the stores the parts stream
@@ -1583,7 +1587,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           historyStream_.get(), verifyRows_, [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
-          memoryPlan_.breakdown().maximumBatchWidth};
+          memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {

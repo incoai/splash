@@ -5,6 +5,7 @@
 #include "model/ModelFactory.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "ops/BlockIndexer.hpp"
 
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
@@ -618,6 +619,83 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
   }
 }
 
+// Block selection shards once a lane's anchor has more than 32,768 complete
+// blocks, past 128K tokens: a context of 128K cannot reach it, one token past
+// 131,075 can. Arenas planned without its scratch hold it only where a plan
+// of them holds such a context, or the one asked for where less, does:
+// Flash-Next's decode arena then grows by 131,104 B a row, 8.4 MB at four
+// lanes' 64 rows and 16.8 MB at eight lanes' 128, to its geometry's with the
+// scratch, and its prefill arena is the same. Where the plan with it no
+// longer holds such a context they give it back, and the plan holds 128K at
+// most. Arenas planned with it for --max-context past 128K keep it, and a
+// target without QSA indexers never takes it.
+void checkShardedSelectionScratch() {
+  static_assert(!ops::BlockIndexer::shardsSelection(131'072) && !ops::BlockIndexer::shardsSelection(131'075) &&
+                ops::BlockIndexer::shardsSelection(131'076) && ops::BlockIndexer::shardsSelection(163'840));
+  require(!model::ModelMemoryPlan::plannedWithShardedSelection(0) &&
+              !model::ModelMemoryPlan::plannedWithShardedSelection(131'072) &&
+              model::ModelMemoryPlan::plannedWithShardedSelection(163'840),
+          "arenas were planned with sharded selection's scratch for a context asked for that cannot reach it, or "
+          "without it for one that can");
+  DeviceCapabilities device;
+  device.appleGpuFamily = 10;
+  device.gpuCoreCount = 20;
+  device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
+  const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
+  // The bytes the scratch adds to `loaded`'s arenas of `lanes` lanes.
+  const auto scratch = [&](const model::LoadedModel &loaded, uint32_t lanes) {
+    const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
+    const auto sharded =
+        model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts, lanes, true);
+    const auto whole =
+        model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts, lanes, false);
+    const auto planned = [&](bool shardedSelection) {
+      return model::plannedRuntimeMemory(loaded, plans, kv::Format::Int8, ops::GdnStateFormat::Float32, parts,
+                                         lanes, shardedSelection);
+    };
+    model::ModelMemoryPlan without = planned(false), with = planned(true);
+    const uint64_t bytes = model::plannedDecodeBytes(sharded, plans) - model::plannedDecodeBytes(whole, plans);
+    const uint64_t decode = model::plannedDecodeBytes(whole, plans);
+    require(model::plannedPrefillBytes(sharded, plans) == model::plannedPrefillBytes(whole, plans) &&
+                without.sharedDecodePlannedAllocatedBytes == decode && !without.shardedSelection &&
+                !whole.target.shardedSelection && without.shardedSelectionBytes == bytes &&
+                with.sharedDecodePlannedAllocatedBytes == decode + bytes && with.shardedSelection &&
+                !with.shardedSelectionBytes,
+            "arenas planned with or without sharded selection's scratch are not their geometry's");
+    // None at 128K, asked for or held, and the window as it was.
+    uint32_t window = 262'144;
+    require(!without.holdShardedSelection(0, 131'072, window) &&
+                !without.holdShardedSelection(131'072, 262'144, window) &&
+                !without.holdShardedSelection(262'144, 131'072, window) && !without.shardedSelection &&
+                window == 262'144,
+            "arenas took sharded selection's scratch where a lane's history cannot reach that selection");
+    // Past it, asked for and held, once.
+    require(without.holdShardedSelection(163'840, 262'144, window) == (bytes != 0) &&
+                without.shardedSelection == (bytes != 0) &&
+                without.sharedDecodePlannedAllocatedBytes == decode + bytes &&
+                !without.holdShardedSelection(0, 262'144, window) && window == 262'144,
+            "arenas did not take sharded selection's scratch, once, where a lane's history may reach that selection");
+    // Given back where the plan with it holds 131,057 tokens: the window is
+    // 128K, which the plan made again holds without it.
+    require(without.holdShardedSelection(0, 131'057, window) == (bytes != 0) && !without.shardedSelection &&
+                without.sharedDecodePlannedAllocatedBytes == decode && window == (bytes ? 131'072 : 262'144) &&
+                !without.holdShardedSelection(0, 131'072, window) && !without.shardedSelection,
+            "arenas kept sharded selection's scratch where the plan with it cannot reach that selection");
+    // Planned with it, they keep it whatever the plan holds.
+    window = 262'144;
+    require(!with.holdShardedSelection(163'840, 131'057, window) && with.shardedSelection &&
+                with.sharedDecodePlannedAllocatedBytes == decode + bytes && window == 262'144,
+            "arenas planned with sharded selection's scratch gave it back");
+    return bytes;
+  };
+  const model::LoadedModel flash = loadedModel<model::Qwen4ExpWeights>();
+  require(scratch(flash, 4) == 8'404'992 && scratch(flash, 8) == 16'793'600,
+          "Flash-Next's sharded selection scratch is not 131,104 B a decode row (" +
+              std::to_string(scratch(flash, 4)) + " and " + std::to_string(scratch(flash, 8)) + " bytes)");
+  require(scratch(loadedModel<model::Qwen3_6MoeWeights>(), 4) == 0,
+          "a target without QSA indexers reserved sharded selection's scratch");
+}
+
 // A model served with YaRN reaches the runtime's geometry with its scaling
 // and the window it serves, which everything sized by the context follows; a
 // descriptor whose window is not the one its scaling serves is refused.
@@ -1018,6 +1096,7 @@ int main() {
                               {404'946'944, 397'017'088}, {815'464'448, 799'080'448, 799'080'448});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
                               {183'156'736, 179'830'784}, {598'278'144, 590'446'592, 590'233'600});
+    checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());
     checkTargetArenaTransientAliasing("Qwen3.5-122B",

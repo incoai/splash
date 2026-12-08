@@ -21,6 +21,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/BlockIndexer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/PagedKv.hpp"
@@ -779,7 +780,8 @@ struct Runtime::Impl {
       : backend(value.backend),
         model(value.model),
         geometry(RuntimeGeometry::from(value.model, value.kvPages.layout().format, value.stateStorage.layout().target,
-                                       StreamedParts::loaded(value.model, value.blockCache != nullptr), value.lanes)),
+                                       StreamedParts::loaded(value.model, value.blockCache != nullptr), value.lanes,
+                                       value.shardedSelection)),
         operators(value.operators),
         kvPages(value.kvPages),
         states(value.stateStorage),
@@ -5157,9 +5159,11 @@ void withPrefillArena(
 namespace {
 
 // The lane state of a model of `descriptor` in `stateFormat` and the arenas
-// of `geometry`.
+// of `geometry`, beside which `sharded` is that geometry with sharded
+// selection's scratch.
 ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFormat stateFormat,
-                             const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+                             const RuntimeGeometry &geometry, const RuntimeGeometry &sharded,
+                             const ops::ExecutionPlans &operators) {
   CompositeStateLayout states = descriptor.stateLayout;
   states.target.format = stateFormat;
   const uint64_t tables = decodePageTableBytes(geometry, operators, 1);
@@ -5168,7 +5172,9 @@ ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFor
           plannedDecodeBytes(geometry, operators),
           geometry.target.lanes,
           tables,
-          decodePageTableBytes(geometry, operators, geometry.target.kvLayout.blockPages()) - tables};
+          decodePageTableBytes(geometry, operators, geometry.target.kvLayout.blockPages()) - tables,
+          geometry.target.shardedSelection,
+          plannedDecodeBytes(sharded, operators) - plannedDecodeBytes(geometry, operators)};
 }
 
 } // namespace
@@ -5176,18 +5182,42 @@ ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFor
 ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
                                      const ops::ExecutionPlans &operators,
                                      kv::Format kvFormat,
-                                     ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes) {
+                                     ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
+                                     bool shardedSelection) {
   requireCompatibleModel(model);
-  return memoryPlanOf(model.descriptor, stateFormat, RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes),
-                      operators);
+  const auto geometry = [&](bool sharded) {
+    return RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes, sharded);
+  };
+  return memoryPlanOf(model.descriptor, stateFormat, geometry(shardedSelection), geometry(true), operators);
 }
 
 ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor, const QwenTargetGeometry &target,
                                      const ops::ExecutionPlans &operators, kv::Format kvFormat,
-                                     ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes) {
-  return memoryPlanOf(
-      descriptor, stateFormat,
-      RuntimeGeometry::from(descriptor, descriptor.draft, target, kvFormat, stateFormat, parts, lanes), operators);
+                                     ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
+                                     bool shardedSelection) {
+  const auto geometry = [&](bool sharded) {
+    return RuntimeGeometry::from(descriptor, descriptor.draft, target, kvFormat, stateFormat, parts, lanes, sharded);
+  };
+  return memoryPlanOf(descriptor, stateFormat, geometry(shardedSelection), geometry(true), operators);
+}
+
+bool ModelMemoryPlan::holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens, uint32_t &windowTokens) {
+  const bool reaches =
+      ops::BlockIndexer::shardsSelection(askedTokens ? std::min(askedTokens, heldTokens) : heldTokens);
+  if (!shardedSelectionBytes || reaches == shardedSelection)
+    return false;
+  shardedSelection = reaches;
+  if (reaches) {
+    sharedDecodePlannedAllocatedBytes += shardedSelectionBytes;
+  } else {
+    sharedDecodePlannedAllocatedBytes -= shardedSelectionBytes;
+    windowTokens = std::min<uint32_t>(windowTokens, ops::BlockIndexer::kShardedSelectBlocks * BLOCK_INDEXER_BLOCK);
+  }
+  return true;
+}
+
+bool ModelMemoryPlan::plannedWithShardedSelection(uint32_t requestedTokens) {
+  return ops::BlockIndexer::shardsSelection(requestedTokens);
 }
 
 std::unique_ptr<RuntimeModel> createRuntime(RuntimeContext context) {

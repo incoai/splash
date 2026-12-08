@@ -447,8 +447,13 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # counted writes (Cache::price, Cache::writes). 35,602 adds 11 for a lane's
 # growth that lets go of the window units it passed before it takes its new
 # blocks', so that a prefill's next chunk holds no more than the plan's floor
-# (Cache::leavePassedUnits).
-ENGINE_LINE_BUDGET = 35_602
+# (Cache::leavePassedUnits). 35,600 takes 2 back: the six lines of #1045's
+# accessors nothing called (KvCache::hasChildren, the one-argument
+# KvCache::copyBytes) less four for a plan that holds sharded selection's
+# scratch only where a lane's history may reach that selection, and sizes
+# the stores beside it where --max-context does
+# (model::ModelMemoryPlan::holdShardedSelection).
+ENGINE_LINE_BUDGET = 35_600
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
