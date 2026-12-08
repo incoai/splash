@@ -96,6 +96,7 @@ ENGINE_MODEL_BOUNDARY = frozenset(
         "model/ElasticPool.hpp",
         "model/LatencyHistogram.hpp",
         "model/SlotFile.hpp",
+        "model/CompressedKvStore.hpp",
         "model/SsdReaders.hpp",
         "model/KvCopyRead.hpp",
         "model/StateTransfer.hpp",
@@ -428,8 +429,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # record with none (engine::finishAneFfn). 35,321 adds 49 for a state's tail
 # held through its publication, which its lane's retired checkpoint and the
 # room made for it left without units of blocks another writer took over
-# (Cache::TailHold).
-ENGINE_LINE_BUDGET = 35_321
+# (Cache::TailHold). 35,636 adds 315 for the optional cold KV codecs
+# (--kv-cold-codec q4|hevc10) and their persistent CacheDirectory adoption
+# (BasicCompressedKvTier, RuntimeResources).
+ENGINE_LINE_BUDGET = 35_636
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

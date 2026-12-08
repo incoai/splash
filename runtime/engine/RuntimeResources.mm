@@ -659,7 +659,9 @@ RuntimeResources::RuntimeResources(
     std::unique_ptr<MemoryGovernor::Scope> startScope,
     std::unique_ptr<kv::PageStorage> kvPages,
     std::unique_ptr<model::QwenStateStorage> stateStorage,
-    std::unique_ptr<KvPageTier> kvTier, std::unique_ptr<DiskSpace> diskSpace,
+    std::unique_ptr<KvPageTier> kvTier,
+    std::unique_ptr<BasicCompressedKvTier<kv::PageStorage>> compressedKvTier,
+    std::unique_ptr<DiskSpace> diskSpace,
     std::unique_ptr<KvPool> kvPool, std::unique_ptr<engine::Cache> cache,
     AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
     std::unique_ptr<model::KvBlockCache> blockCache,
@@ -673,6 +675,7 @@ RuntimeResources::RuntimeResources(
       memoryGovernor_(std::move(memoryGovernor)), startClaim_(startClaim), startScope_(std::move(startScope)),
       kvPages_(std::move(kvPages)),
       stateStorage_(std::move(stateStorage)), kvTier_(std::move(kvTier)),
+      compressedKvTier_(std::move(compressedKvTier)),
       diskSpace_(std::move(diskSpace)), kvPool_(std::move(kvPool)),
       cache_(std::move(cache)), aneFfn_(std::move(aneFfn.split)),
       blockCache_(std::move(blockCache)), historyStream_(std::move(historyStream)),
@@ -1347,8 +1350,36 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         *backend, memoryGovernor->allocationAdmission(),
         loaded.stateLayout(config.stateFormat, !config.exactCachedStates), disk.states);
     std::unique_ptr<KvPageTier> kvTier;
-    if (!disk.kv.empty())
+    std::unique_ptr<BasicCompressedKvTier<kv::PageStorage>> compressedKvTier;
+    if (!disk.kv.empty()) {
       kvTier = std::make_unique<KvPageTier>(*kvPages, kvFormat, disk.kv, readers);
+      if (config.kvColdCodec && !kvLayout.windowedLayers) {
+        const bool isQ4 = *config.kvColdCodec == model::CompressedKvStore::Codec::Q4;
+        std::optional<model::CompressedKvStore::Persistence> coldPersistence;
+        if (disk.persistent.directory) {
+          const std::string tagStr = cacheNamespace + (isQ4 ? ":q4" : ":hevc10");
+          std::vector<std::byte> tag(tagStr.size());
+          std::memcpy(tag.data(), tagStr.data(), tagStr.size());
+          coldPersistence = model::CompressedKvStore::Persistence{
+              .blobPath = disk.persistent.directory->kvColdBlob(),
+              .recordsPath = disk.persistent.directory->kvColdRecords(),
+              .tag = std::move(tag),
+              .labelBytes = kvSlotLabelBytes(kvFiles.size() > 1)};
+        }
+        const uint64_t rawSlotBytes = kvTier->slotBytes(kv::componentBit(kv::Component::Base));
+        const uint64_t coldQuotaBytes = std::max<uint64_t>(4096, ((rawSlotBytes / 3) + 4095) & ~uint64_t{4095});
+        auto coldStore = std::make_shared<model::CompressedKvStore>(
+            kvLayout, kv::VideoToolboxKvConfig{.quality = config.kvColdQuality}, coldQuotaBytes, disk.budget,
+            std::move(coldPersistence), *config.kvColdCodec);
+        compressedKvTier =
+            std::make_unique<BasicCompressedKvTier<kv::PageStorage>>(*kvPages, *kvTier, std::move(coldStore));
+        logLine("KV cold codec: ", isQ4 ? "q4 (block-32 4-bit" : "hevc10 (VideoToolbox 10-bit HEVC, quality=",
+                isQ4 ? "" : std::to_string(config.kvColdQuality),
+                ", persistent=", compressedKvTier->persistent() ? "on" : "off", ").");
+      }
+    }
+    KvTier *activeKvTier = compressedKvTier ? static_cast<KvTier *>(compressedKvTier.get())
+                                            : static_cast<KvTier *>(kvTier.get());
     std::optional<CacheSpillPolicy> spillPolicy;
     if (spill.enabled)
       spillPolicy = CacheSpillPolicy{
@@ -1358,7 +1389,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     std::optional<CacheWindowPolicy> windowPolicy;
     if (kvLayout.windowedLayers)
       windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
-    auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), disk.budget, spillPolicy, windowPolicy);
+    auto cache = std::make_unique<engine::Cache>(*kvPool, activeKvTier, disk.budget, spillPolicy, windowPolicy);
     cache->sparseHistory(config.cacheHistorySpacingTokens);
     if (disk.space)
       cache->setDiskMeasure([space = disk.space.get()] { space->measure(); });
@@ -1415,7 +1446,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(disk.persistent), std::move(backend), std::move(readers), std::move(loaded),
         std::move(operators), std::move(memoryPlan), std::move(cacheIdentity),
         std::move(memoryGovernor), startClaim, std::move(startScope), std::move(kvPages), std::move(stateStorage),
-        std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
+        std::move(kvTier), std::move(compressedKvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
         std::move(historyStream), config.kvSpillAlways, config.verifyRows));
     result->adoptPersistentCache();
@@ -1441,6 +1472,20 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
 
 RuntimeResources::~RuntimeResources() {
   stopProbation();
+  if (compressedKvTier_) {
+    compressedKvTier_->seal();
+    const auto stats = compressedKvTier_->store().stats();
+    if (stats.compressedWrites > 0 || stats.compressedRestores > 0) {
+      const double ratio = stats.totalCompressedBytes
+                               ? static_cast<double>(stats.totalRawBytes) /
+                                     static_cast<double>(stats.totalCompressedBytes)
+                               : 0.0;
+      logLine("KV cold codec summary: ", stats.compressedWrites, " compressed writes, ",
+              stats.compressedRestores, " restores, ", stats.indexOnlyRestores,
+              " index-only restores, ", stats.totalRawBytes / kMiB, " MiB raw -> ",
+              stats.totalCompressedBytes / kMiB, " MiB HEVC (", ratio, "x).");
+    }
+  }
   if (persistentCache_.directory) {
     for (const auto &file : persistentCache_.kv)
       file->seal();
@@ -1455,14 +1500,23 @@ void RuntimeResources::adoptPersistentCache() {
   if (!directory.coldReason().empty())
     logLine("Persistent cache emptied: ", directory.coldReason(), ".");
   std::vector<PersistedKv> blocks;
-  for (size_t index = 0; index < persistentCache_.kv.size(); ++index) {
-    const kv::Component part = kv::kAllComponents[index];
-    for (const model::SlotRecord &record : persistentCache_.kv[index]->records())
+  if (compressedKvTier_ && compressedKvTier_->persistent()) {
+    for (const model::CompressedKvStore::Record &record : compressedKvTier_->store().records())
       blocks.push_back({record.label,
-                        [this, record, part](std::shared_ptr<KvDiskSlot> into) {
-                          return kvTier_->adopt(record, part, std::move(into));
+                        [this, record](std::shared_ptr<KvDiskSlot> into) {
+                          return compressedKvTier_->adopt(record, kv::Component::Base, std::move(into));
                         },
-                        part});
+                        kv::Component::Base});
+  } else {
+    for (size_t index = 0; index < persistentCache_.kv.size(); ++index) {
+      const kv::Component part = kv::kAllComponents[index];
+      for (const model::SlotRecord &record : persistentCache_.kv[index]->records())
+        blocks.push_back({record.label,
+                          [this, record, part](std::shared_ptr<KvDiskSlot> into) {
+                            return kvTier_->adopt(record, part, std::move(into));
+                          },
+                          part});
+    }
   }
   // The restore points the state file's records describe, those past the
   // end of a file cut short included, as it opened: finishAdoption() lets
@@ -1475,6 +1529,8 @@ void RuntimeResources::adoptPersistentCache() {
                         return stateStorage_->adopt(record, tokens);
                       }});
   const CacheAdoption adoption = cache_->adopt(std::move(blocks), std::move(states));
+  if (compressedKvTier_ && compressedKvTier_->persistent())
+    compressedKvTier_->store().finishAdoption();
   for (const auto &file : persistentCache_.kv)
     file->finishAdoption();
   persistentCache_.states->finishAdoption();
@@ -1557,11 +1613,16 @@ bool RuntimeResources::closePersistentCache() {
     file->seal(drainEnd);
     kv.push_back(file->synchronize({}));
   }
+  bool coldSynchronized = true;
+  if (compressedKvTier_ && compressedKvTier_->persistent()) {
+    compressedKvTier_->seal(drainEnd);
+    coldSynchronized = compressedKvTier_->synchronize();
+  }
   const auto states = persistentCache_.states->synchronize({});
   bool kvSynchronized = true;
   for (const auto &operation : kv)
     kvSynchronized = operation->wait() && kvSynchronized;
-  if (!states->wait() || !kvSynchronized)
+  if (!states->wait() || !kvSynchronized || !coldSynchronized)
     return false;
   try {
     persistentCache_.directory->close();

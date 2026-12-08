@@ -79,6 +79,8 @@ public:
   [[nodiscard]] const std::filesystem::path &path() const noexcept { return path_; }
   [[nodiscard]] std::filesystem::path kvSlots() const { return path_ / "kv.slots"; }
   [[nodiscard]] std::filesystem::path kvRecords() const { return path_ / "kv.records"; }
+  [[nodiscard]] std::filesystem::path kvColdBlob() const { return path_ / "kv-cold.blob"; }
+  [[nodiscard]] std::filesystem::path kvColdRecords() const { return path_ / "kv-cold.records"; }
   // A windowed layout's window parts of its KV copies (kv::Component).
   [[nodiscard]] std::filesystem::path kvWindowSlots() const { return path_ / "kv-window.slots"; }
   [[nodiscard]] std::filesystem::path kvWindowRecords() const { return path_ / "kv-window.records"; }

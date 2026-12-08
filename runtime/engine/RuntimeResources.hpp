@@ -8,6 +8,7 @@
 #include "engine/DiskSpace.hpp"
 #include "engine/Engine.hpp"
 #include "engine/MemoryGovernor.hpp"
+#include "engine/CompressedKvTier.hpp"
 #include "engine/KvPageTier.hpp"
 #include "ops/PageStorage.hpp"
 #include "model/KvBlockCache.hpp"
@@ -132,6 +133,9 @@ struct RuntimeResourcesConfig {
   // back (--persistent-cache), instead of temporary files that go with the
   // process.
   bool persistentCache = false;
+  // --kv-cold-codec q4|hevc10: compress cold (Persist/Reclaim) KV blocks.
+  std::optional<model::CompressedKvStore::Codec> kvColdCodec;
+  float kvColdQuality = 0.75f;
   // The volume a directory lives on (volumeOf), which the automatic quota
   // reads for each place the tier may keep its files before it opens them,
   // and the tier at each measure for the place they opened in (DiskSpace).
@@ -389,6 +393,7 @@ private:
                    std::unique_ptr<kv::PageStorage> kvPages,
                    std::unique_ptr<model::QwenStateStorage> stateStorage,
                    std::unique_ptr<KvPageTier> kvTier,
+                   std::unique_ptr<BasicCompressedKvTier<kv::PageStorage>> compressedKvTier,
                    std::unique_ptr<DiskSpace> diskSpace,
                    std::unique_ptr<KvPool> kvPool,
                    std::unique_ptr<engine::Cache> cache,
@@ -418,6 +423,7 @@ private:
   std::unique_ptr<kv::PageStorage> kvPages_;
   std::unique_ptr<model::QwenStateStorage> stateStorage_;
   std::unique_ptr<KvPageTier> kvTier_;
+  std::unique_ptr<BasicCompressedKvTier<kv::PageStorage>> compressedKvTier_;
   // What the cache measures the disk tier's volume with (Cache::keepDiskLimit).
   std::unique_ptr<DiskSpace> diskSpace_;
   std::unique_ptr<KvPool> kvPool_;

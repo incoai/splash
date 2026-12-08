@@ -149,6 +149,7 @@ void printUsage(std::string_view executable) {
       " MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto [MAX_CACHE_DISK_BYTES]"
       " [--kv-format int8|bf16] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
       " [--max-image-patches PATCHES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
+      " [--kv-cold-codec none|q4|hevc10] [--kv-cold-quality QUALITY]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off]"
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
@@ -224,6 +225,8 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.cacheDiskWritesPerDay = arguments.maxCacheDiskWritesBytes;
   config.resources.cacheHistorySpacingTokens = arguments.cacheHistorySpacingTokens;
   config.resources.persistentCache = arguments.persistentCache;
+  config.resources.kvColdCodec = arguments.kvColdCodec;
+  config.resources.kvColdQuality = arguments.kvColdQuality;
   config.resources.cacheRoot = arguments.cacheRoot;
   if (const std::filesystem::path caches = splashCaches();
       config.resources.cacheRoot.empty() && !caches.empty())
