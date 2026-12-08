@@ -115,7 +115,7 @@ class ToolPolicy:
         them. The grammars are built together, so one budget bounds them."""
         budget = [MAX_FRAMED_SCHEMA_BYTES]
         return {
-            name: tool_argument_schema(_strict_schema(_json_type_names(schema)), budget)
+            name: tool_argument_schema(_strict_tool_schema(schema), budget)
             for name, schema in self.schemas.items()
             if name in self.strict
         }
@@ -547,6 +547,22 @@ def _strict_schema(schema):
             elif not keys & {"items", "unevaluatedItems"}:
                 node["items"] = False
     return output
+
+
+def _strict_tool_schema(schema):
+    """The schema a strict tool's arguments are generated to: `_strict_schema`
+    of its parameters, except that parameters which say nothing but
+    annotations and identifiers (none, `{}`, a description, or only unused
+    `$defs`) are an object that takes no properties. Closed that way, such a
+    tool's arguments are `{}`; left to `_strict_schema`, which closes only a
+    node that says it is an object, they stayed any value, and an unused
+    `$defs` entry with an allOf stopped it closing anything."""
+    schema = _json_type_names(schema)
+    if isinstance(schema, dict) and not (
+        set(schema) - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS
+    ):
+        return {**schema, "type": "object", "additionalProperties": False}
+    return _strict_schema(schema)
 
 
 def _lookup_tool_reference(ref, root):
@@ -1486,9 +1502,7 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
     syntax = chat_format.call_syntax
     if syntax.arguments == "json":
         strict_arguments = {
-            name: _json_arguments(
-                _strict_schema(_json_type_names(policy.schemas[name]))
-            )
+            name: _json_arguments(_strict_tool_schema(policy.schemas[name]))
             for name in policy.strict
         }
     else:
