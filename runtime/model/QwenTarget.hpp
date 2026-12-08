@@ -546,8 +546,17 @@ public:
                                 metal::MetalBuffer captured) const;
   // Writes the inputs the target makes on the CPU of batch lane `lane`'s
   // verify rows, those from `position` on of `request`, before the cycle's
-  // commands are encoded.
-  virtual void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request);
+  // commands are encoded. `path`, the tokens of the lane's verify path from
+  // its first row on that the CPU knows before the draft runs (a decode
+  // step's anchor and its host chain, of which the step verifies some
+  // prefix; none for a warmup), lets the target read what those rows read
+  // while the draft runs (startVerifyReads).
+  virtual void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
+                                 std::span<const uint32_t> path);
+  // Starts the reads the cycle's prepareVerifyLane calls prepared, once its
+  // draft went to the GPU: waking the readers before, on the engine thread,
+  // delays the draft's part.
+  virtual void startVerifyReads();
   // The head over `rows` rows of the last layer's output: one sweep of the
   // vocabulary projection, over the rows of the first tokens after prompts
   // (Runtime's initial selections), not a decode step's, whose forward ends

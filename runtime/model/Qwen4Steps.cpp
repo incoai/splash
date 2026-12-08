@@ -334,10 +334,20 @@ Qwen4Scratch Qwen4Steps::verifyScratch(uint32_t rows) const {
   return scratch;
 }
 
-void Qwen4Steps::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request) {
+void Qwen4Steps::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
+                                   std::span<const uint32_t> path) {
   if (lane >= geometry_.lanes) throw std::invalid_argument("invalid Qwen4 verify lane");
   if (request.tokens.size() < position)
     throw std::logic_error("Qwen4 verify history is shorter than its position");
+  // The path's rows, as the step's hash computes them for the rows it
+  // verifies of it (ngram_embedding_hash: a row's token, then its parents'
+  // up to the anchor, then the history), after the lanes before it.
+  if (!lane) pathRows_.clear();
+  if (!path.empty() && weights_.streamedTable) {
+    const size_t at = pathRows_.size();
+    pathRows_.resize(at + path.size() * geometry_.pleHeads());
+    qwen4PleRows(weights_, position, path, request.tokens, pathRows_.data() + at);
+  }
   const uint32_t prior = priorCount(geometry_);
   uint32_t *before = contents<uint32_t>(priorTokens()) + lane * prior;
   // None before the sequence's start.
@@ -348,6 +358,14 @@ void Qwen4Steps::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenT
     writeBlocks(position, kBlockRows, request,
                 contents<BlockIndexerBlock>(backend_.view(decode_, decodeBlocksOffset_ + lane * kLaneBlockBytes,
                                                           kLaneBlockBytes)));
+}
+
+// The step's stage, after the draft, finds the rows in the cache: the draft's
+// GPU work, about 1 ms, outlasts their reads. A read ahead is a hint, and its
+// rows the same bytes.
+void Qwen4Steps::startVerifyReads() {
+  if (!pathRows_.empty() && weights_.streamedTable) weights_.streamedTable->prefetch(pathRows_);
+  pathRows_.clear();
 }
 
 Qwen4LaneBlocks Qwen4Steps::verifyBlocks(std::span<const uint32_t> positions) const {
