@@ -4209,6 +4209,63 @@ void testRecoveryAdmitsFailedKvTargetBeforeReplaying() {
   }
 }
 
+// An echo-prompt-logprobs request suspended mid-prefill neither jumps past
+// unemitted prompt positions via a deeper foreign cached prefix nor repeats
+// positions already emitted when its own checkpoint was evicted before resume.
+void testEchoPrefillRecoveryNeverSkipsOrRepeatsPromptLogprobs() {
+  for (const bool foreignDeeperCache : {false, true}) {
+    test::TestKvStorage storage(64, 4096, 4);
+    KvPool pool(storage, 0);
+    engine::Cache resources(pool, nullptr, nullptr);
+    Executor executor(2);
+    executor.unblockGrowthOnSuspend = false;
+    executor.kvGrowthBlocked = &storage.growthBlocked;
+    Events events;
+    engine::Engine engine(test::engineConfig(), resources, executor, events);
+    guardReleases(storage, engine);
+    const std::vector<uint32_t> prompt(193, 910);
+    storage.allocationFailure = metal::AllocationFailure::HostPressure;
+    // Extent 0 holds 4 pages (128 tokens), cutting and suspending 910 at 128.
+    storage.growthAllowed = [](uint32_t extent) { return extent == 0; };
+    auto input = request(910, prompt);
+    input.headTokens = 128;
+    input.returnLogprobs = true;
+    input.echoPromptLogprobs = true;
+    engine.submit(std::move(input));
+    require(engine.tick(1) && engine.tick(2) && engine.snapshot().captureCuts == 1,
+            "echo request did not prefill its first 128-token chunk");
+    require(events.promptLogprobPositions.at(910).size() == 128 &&
+                events.promptLogprobPositions.at(910).front() == 1 &&
+                events.promptLogprobPositions.at(910).back() == 128,
+            "first echo chunk did not emit positions 1..128");
+    storage.growthAllowed = {};
+    storage.growthBlocked = true;
+    require(engine.tick(3) && engine.snapshot().resourceSuspensions == 1,
+            "echo request did not suspend under KV host denial");
+    storage.growthBlocked = false;
+    if (foreignDeeperCache) {
+      // While 910 is suspended in retry backoff, 909 caches a 160-token prefix
+      // (deeper than 910's 128-token cut). On resume at tick 403, echoLookup
+      // must reject jumping to 160, replay from 0, and trim 1..128.
+      auto peer = request(909, std::vector<uint32_t>(161, 910));
+      peer.priority = engine::RequestPriority::Foreground;
+      engine.submit(std::move(peer));
+      for (double now = 4; now < 25 && events.completedCount == 0; ++now)
+        static_cast<void>(engine.tick(now));
+      require(events.completedCount == 1 && resources.lookup(prompt, {}).resumeBoundary() == 160,
+              "foreign prefix did not publish its 160-token checkpoint");
+    }
+    for (double now = 403; now < 440 && !idle(engine); ++now)
+      static_cast<void>(engine.tick(now));
+    require(idle(engine) && events.failedCount == 0 && events.completedCount == (foreignDeeperCache ? 2U : 1U),
+            "resumed echo request did not complete cleanly");
+    std::vector<uint32_t> expected(192);
+    std::iota(expected.begin(), expected.end(), 1U);
+    require(events.promptLogprobPositions.at(910) == expected,
+            "echo prefill recovery skipped or duplicated prompt logprob positions");
+  }
+}
+
 // A resumption whose disk state fails to load waits again with the same KV target, still needing the pages of the
 // dispatch that suspended it.
 void testFailedResumeRestoreKeepsTheKvTarget() {
@@ -6611,6 +6668,8 @@ std::span<const test::TestCase> memoryTests() {
       {"testRepeatedPreemptionRespectsBackoffAndCancellation", testRepeatedPreemptionRespectsBackoffAndCancellation},
       {"testAdmissionReopensAfterLastSuspendedRequestResumes", testAdmissionReopensAfterLastSuspendedRequestResumes},
       {"testRecoveryAdmitsFailedKvTargetBeforeReplaying", testRecoveryAdmitsFailedKvTargetBeforeReplaying},
+      {"testEchoPrefillRecoveryNeverSkipsOrRepeatsPromptLogprobs",
+       testEchoPrefillRecoveryNeverSkipsOrRepeatsPromptLogprobs},
       {"testFailedResumeRestoreKeepsTheKvTarget", testFailedResumeRestoreKeepsTheKvTarget},
       {"testBudgetDenialRetriesAfterRelease", testBudgetDenialRetriesAfterRelease},
       {"testAStartKeepsThePooledLaneBuffersItsKvTakesThemLast", testAStartKeepsThePooledLaneBuffersItsKvTakesThemLast},

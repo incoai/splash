@@ -43,6 +43,11 @@ public:
   void promptProgress(uint64_t id, uint32_t processed) override {
     progress[id].push_back(processed);
   }
+  void promptLogprobs(uint64_t id, uint32_t startPosition,
+                      std::span<const TokenLogprob> logprobs) override {
+    for (uint32_t i = 0; i < logprobs.size(); ++i)
+      promptLogprobPositions[id].push_back(startPosition + i);
+  }
   void tokens(uint64_t id, std::span<const uint32_t> values,
               std::span<const TokenLogprob> logprobs = {}) override {
     emitted += values.size();
@@ -88,6 +93,7 @@ public:
   // What held each request before its first token (the rest left out).
   std::unordered_map<uint64_t, engine::TtftParts> ttftParts;
   std::unordered_map<uint64_t, std::vector<uint32_t>> progress;
+  std::unordered_map<uint64_t, std::vector<uint32_t>> promptLogprobPositions;
   // The matched prompt tokens of each start, zero for a cold one.
   std::vector<uint32_t> starts;
   // What each start found in the cache, in order.

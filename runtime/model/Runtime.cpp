@@ -1799,15 +1799,15 @@ struct Runtime::Impl {
     for (uint32_t row = 0; row < rowCount; ++row)
       indices[row] = row;
     logprobsOp.addRows(graph, decodeArena->all(DecodeTensor::Logits), logprobsRowIndices,
-                       selectedTokens, logprobsOutputs, geometry.target.vocabularySize,
-                       rowCount, maxTopK);
+                       selectedTokens, logprobsOutputs, geometry.target.tokens(), rowCount,
+                       maxTopK, geometry.target.vocabularySize);
     logprobsGpuUsed = true;
   }
 
-  // Exact log_softmax(logits) at temperature 1.0 over finite vocabulary entries
-  // for `logitsRow`, plus up to `topK` highest-probability tokens (descending
-  // by logprob, ascending by token id on ties). Uses the Phase 2 GPU Metal
-  // kernel output when available, or falls back transparently to FP64 CPU.
+  // Exact log_softmax(logits) at temperature 1.0 over valid vocabulary entries
+  // `[0, geometry.target.tokens())` for `logitsRow`, plus up to `topK`
+  // highest-probability tokens (descending by logprob, ascending by token id on
+  // ties). Uses the GPU Metal kernel when available, or falls back to FP64 CPU.
   [[nodiscard]] std::string extractTokenLogprob(uint32_t logitsRow, uint32_t selectedToken,
                                                 uint8_t topK, TokenLogprob &out) const {
     ops::LogprobRowResult rowResult{};
@@ -1816,10 +1816,11 @@ struct Runtime::Impl {
       const auto *raw = contents<LogprobsRowOutput>(logprobsOutputs, "logprobs outputs");
       error = ops::Logprobs::decodeOutput(raw[logitsRow], topK, rowResult);
     } else {
-      const uint32_t vocabulary = geometry.target.vocabularySize;
+      const uint32_t stride = geometry.target.vocabularySize;
+      const uint32_t vocabulary = geometry.target.tokens();
       const float *row =
           contents<float>(decodeArena->all(DecodeTensor::Logits), "logprobs logits") +
-          uint64_t{logitsRow} * vocabulary;
+          uint64_t{logitsRow} * stride;
       error = ops::Logprobs::extractCpu({row, vocabulary}, selectedToken, topK, rowResult);
     }
     if (!error.empty())
@@ -2492,7 +2493,9 @@ struct Runtime::Impl {
       ModelStepResult &result, CommandTiming &timing) {
     if (spans.empty())
       return {};
-    const uint32_t maxRows = decodeArena->lanes() * kDecodeRows;
+    // Keep the head slice independent of decodeArena->lanes() so echo prompt
+    // logprobs do not vary with --max-concurrent-requests.
+    const uint32_t maxRows = kDecodeRows;
     result.promptLogprobsStart = spans.front().startPosition + 1;
     uint32_t totalRows = 0;
     for (const EchoHiddenSpan &span : spans)
@@ -2683,6 +2686,8 @@ struct Runtime::Impl {
         destination.auxiliaryIn = in.auxiliary;
         destination.auxiliaryOut = out.auxiliary;
         destination.imageRows = imageRows;
+        destination.everyOutputRow =
+            sequence.entry->echoPromptLogprobs && !sequence.entry->replayingGeneration && sequence.entry->promptTokens > 1;
         // A state at the part's end takes the codes of the state the part
         // writes, and the convolution rows and auxiliary state of the cell
         // it writes them to (above, or sealStates).
@@ -4156,7 +4161,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
   }
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
   CommandGraph encodes;
-  const auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
+  auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
   impl_->recordGraph(Impl::GraphSite::Prefill, graph);
   // A state captured inside the command starts from the lane's context
   // window as the command finds it, whose older rows the command's own rows
@@ -4196,8 +4201,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
         entries[lane]->rngCounter = draws[lane];
       reads->end();
       CommandGraph again, encodes;
-      static_cast<void>(
-          impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers));
+      outputs = impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers);
       const CommandTiming rerun = impl->backend.submitCommandAsync(again.command()).wait();
       timing.gpuSeconds += rerun.gpuSeconds;
       timing.wallSeconds += rerun.wallSeconds;

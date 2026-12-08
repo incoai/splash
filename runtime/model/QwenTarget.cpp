@@ -214,9 +214,11 @@ void QwenTarget::addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, 
 
 void QwenTarget::planOutputRows(PrefillStep &step, uint32_t index) const {
   step.readRows.clear();
-  // A decode step reads every row's logits.
+  // A decode step reads every row's logits, and an echo prompt sequence reads
+  // every row of the last layer's output.
   if (step.decode || index + 1 != geometry_.layers || !geometry_.isFullAttentionLayer(index) ||
-      geometry_.captureSlot(index) || step.sequences.size() == step.rows)
+      geometry_.captureSlot(index) || step.sequences.size() == step.rows ||
+      std::ranges::any_of(step.sequences, &QwenTargetPrefillSequence::everyOutputRow))
     return;
   for (const QwenTargetPrefillSequence &sequence : step.sequences)
     step.readRows.push_back(sequence.rowBegin + sequence.rows - 1);

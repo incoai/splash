@@ -436,6 +436,7 @@ private:
     std::optional<uint32_t> lane;
     uint32_t promptTokens = 0;
     uint32_t reportedPromptTokens = 0;
+    uint32_t reportedPromptLogprobs = 1;
     uint32_t replayTokens = 0;
     uint32_t replayCountEnd = 0;  // the deepest completedTokens at any suspension; replay rows below it count
     // The blocks it restored or published in any residency end at this

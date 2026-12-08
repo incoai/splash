@@ -3,9 +3,9 @@
 // Exact log_softmax(logits) at temperature = 1.0 and top-K extraction for
 // selected rows of FP32 DecodeTensor::Logits.
 //
-// Each threadgroup processes one requested row (256 threads = 8 simdgroups):
-//   1. Pass 1: online max + exp-sum over all finite logits (excluding -inf
-//      vocabulary padding), flagging NaN or +inf as invalid.
+// Each threadgroup processes one requested row (128 threads = 4 simdgroups):
+//   1. Pass 1: online max + exp-sum over all finite logits in [0, vocabulary),
+//      excluding -inf padding and flagging NaN or +inf as invalid.
 //   2. Pass 2 (when top_k > 0): per-thread register top-K merged through
 //      simdgroup-level staging into threadgroup memory so thread 0 emits the
 //      exact global top-K sorted by (logit descending, token_id ascending).
@@ -58,8 +58,9 @@ kernel void decode_logprobs_rows(
     return;
 
   const uint vocab = params.vocabulary;
+  const uint stride = params.row_stride != 0u ? params.row_stride : vocab;
   const uint top_k = min(params.top_k, SPLASH_LOGPROBS_MAX_TOP);
-  const ulong row_offset = ulong(row_indices[group_id]) * ulong(vocab);
+  const ulong row_offset = ulong(row_indices[group_id]) * ulong(stride);
   device const float *row = logits + row_offset;
 
   // Pass 1: online max + sum of exp(v - max) over finite logits.
@@ -96,7 +97,8 @@ kernel void decode_logprobs_rows(
   threadgroup float shared_sum[kLogprobsSimdGroups];
   threadgroup uint shared_invalid[kLogprobsSimdGroups];
   threadgroup uint shared_valid[kLogprobsSimdGroups];
-  threadgroup float shared_lse[1];  // mảng 1 phần tử: -Wsometimes-uninitialized không lần theo ghi của tid 0 qua barrier
+  // Single-element arrays silence -Wsometimes-uninitialized across barriers.
+  threadgroup float shared_lse[1];
   threadgroup uint shared_row_invalid[1];
 
   if (simd_lane == 0u) {
@@ -165,7 +167,7 @@ kernel void decode_logprobs_rows(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Reduce 256 -> 8 simdgroup leaders in parallel, then 8 -> 1 on thread 0.
+  // Reduce 128 -> 4 simdgroup leaders in parallel, then 4 -> 1 on thread 0.
   if (top_k > 0u && simd_lane == 0u) {
     LogprobCandidate sg_top[SPLASH_LOGPROBS_MAX_TOP];
     uint sg_count = 0u;

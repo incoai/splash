@@ -14,7 +14,7 @@ struct LogprobsRowParams {
   uint32_t vocabulary;
   uint32_t row_count;
   uint32_t top_k;
-  uint32_t reserved;
+  uint32_t row_stride;
 };
 
 static_assert(sizeof(LogprobsRowParams) == 16,

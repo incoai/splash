@@ -17,14 +17,18 @@ void Logprobs::addRows(metal::CommandGraph &graph,
                        const metal::MetalBuffer &rowIndices,
                        const metal::MetalBuffer &selectedTokens,
                        const metal::MetalBuffer &outputs, uint32_t vocabulary,
-                       uint32_t rowCount, uint32_t topK) const {
+                       uint32_t rowCount, uint32_t topK,
+                       uint32_t rowStride) const {
   if (!gpuAvailable_)
     throw std::logic_error("GPU logprobs kernel is not available in loaded metallib");
   if (rowCount == 0 || vocabulary == 0)
     return;
+  const uint32_t stride = rowStride ? rowStride : vocabulary;
+  if (stride < vocabulary)
+    throw std::invalid_argument("logprobs row stride is smaller than vocabulary");
   const uint32_t clampedTopK =
       std::min<uint32_t>(topK, SPLASH_LOGPROBS_MAX_TOP);
-  const LogprobsRowParams params{vocabulary, rowCount, clampedTopK, 0};
+  const LogprobsRowParams params{vocabulary, rowCount, clampedTopK, stride};
   graph.add(kKernelName, {logits, rowIndices, selectedTokens, outputs}, params,
             {rowCount, 1, 1}, {kThreadsPerGroup, 1, 1});
 }

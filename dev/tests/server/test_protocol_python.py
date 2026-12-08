@@ -236,9 +236,7 @@ def engine_events():
             91,
             1,
             (
-                p.TokenLogprob(
-                    -0.75, (p.TopLogprob(1, -0.75), p.TopLogprob(7, -1.25))
-                ),
+                p.TokenLogprob(-0.75, (p.TopLogprob(1, -0.75), p.TopLogprob(7, -1.25))),
                 p.TokenLogprob(-0.5, (p.TopLogprob(42, -0.5),)),
             ),
         ),

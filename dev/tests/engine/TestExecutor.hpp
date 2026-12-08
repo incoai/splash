@@ -253,6 +253,8 @@ public:
                     .resident = true,
                     .constrained =
                         request.constraint == ConstraintMode::TokenMask,
+                    .returnLogprobs = request.returnLogprobs,
+                    .echoPromptLogprobs = request.echoPromptLogprobs,
                     .scoreTokens = {request.scoreTokens.begin(),
                                     request.scoreTokens.end()}});
         prompts[request.id].assign(request.prompt.begin(), request.prompt.end());
@@ -398,11 +400,27 @@ public:
         // Prefill selected a stop token or the last budgeted token: emitted
         // now, without a KV row, and the request never decodes.
         step.outputTokens = {42};
+        if (state.returnLogprobs)
+          step.outputLogprobs = {TokenLogprob{-0.25f, {}}};
         step.outputTokensWithoutKv = 1;
         step.finished = *prefillAnchor;
       } else if (last && firstTokens && !state.constrained) {
         step.firstToken = 42;
+        if (state.returnLogprobs)
+          step.firstTokenLogprob = TokenLogprob{-0.25f, {}};
       }
+      const uint64_t promptLen = prompts.at(item.requestId).size();
+      if (state.echoPromptLogprobs && !state.promptCompleted && promptLen > 1) {
+        const uint64_t posBegin = item.logicalPosition;
+        const uint64_t posEnd = std::min<uint64_t>(end, promptLen - 1);
+        if (posEnd > posBegin) {
+          step.promptLogprobsStart = static_cast<uint32_t>(posBegin + 1);
+          for (uint64_t p = posBegin; p < posEnd; ++p)
+            step.promptLogprobs.push_back(TokenLogprob{-0.5f * static_cast<float>(p + 1), {}});
+        }
+      }
+      if (state.position == promptLen)
+        state.promptCompleted = true;
       // A step that fails commits nothing.
       if (step.failure.empty())
         step.capturedStates = std::move(captured);
@@ -446,6 +464,8 @@ public:
                 : std::vector<uint32_t>(emitted, 42);
         ModelStepResult step{item.requestId, 0, tokens, decodeFinishes,
                              DecodeStage::Regular, 0, 0};
+        if (state.returnLogprobs)
+          step.outputLogprobs.assign(tokens.size(), TokenLogprob{-0.25f, {}});
         step.outputTokensWithoutKv = decodeTokensWithoutKv;
         // A cycle seals the state it captures once the tokens it stores, all
         // it emits but a terminal anchor, reach its boundary.
@@ -834,6 +854,9 @@ public:
     bool resident = false;
     bool replaying = false;
     bool constrained = false;
+    bool returnLogprobs = false;
+    bool echoPromptLogprobs = false;
+    bool promptCompleted = false;
     std::vector<uint32_t> scoreTokens;
     // Waits for its first token's mask.
     bool awaitingMask = false;

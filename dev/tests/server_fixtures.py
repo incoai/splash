@@ -563,9 +563,7 @@ class FakeRuntime:
                             -0.4,
                             tuple(
                                 wire.TopLogprob(
-                                    token
-                                    if alt == 0
-                                    else ((token + alt) % 28) or 1,
+                                    token if alt == 0 else ((token + alt) % 28) or 1,
                                     -0.4 - 0.5 * alt,
                                 )
                                 for alt in range(top_k)

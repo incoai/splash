@@ -986,14 +986,16 @@ bool Engine::admit(Request &active, double now) {
   const bool resuming = scheduler_.suspended(active.request.id);
   ModelRequest modelRequest = active.request.modelView();
   modelRequest.prompt = active.exactTokens;
-  CacheLookup lookup = (!resuming && active.request.echoPromptLogprobs)
-                           ? CacheLookup{}
-                           : cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
-                                           active.admissionProbe ? &*active.admissionProbe : nullptr);
+  const bool needsEcho = active.request.echoPromptLogprobs && active.reportedPromptLogprobs < active.promptTokens;
+  const auto echoLookup = [&](CacheProbe *probe) {
+    if (needsEcho && !resuming) return CacheLookup{};
+    CacheLookup found = cache_.lookup(modelRequest.prompt, promptIdentity(active.request), probe);
+    return needsEcho && found.resumeBoundary() >= active.reportedPromptLogprobs ? CacheLookup{} : std::move(found);
+  };
+  CacheLookup lookup = echoLookup(active.admissionProbe ? &*active.admissionProbe : nullptr);
   // Only unstarted requests wait for a resident producer. Recheck planned
   // boundaries each step so producer loss leaves no stale dependency or lease.
-  if (!resuming && !active.request.echoPromptLogprobs &&
-      pendingSharedPrefill(active, lookup.resumeBoundary())) {
+  if (!resuming && !needsEcho && pendingSharedPrefill(active, lookup.resumeBoundary())) {
     deferWait(active);
     scheduler_.waitForPrefix(active.request.id);
     return false;
@@ -1076,8 +1078,7 @@ bool Engine::admit(Request &active, double now) {
   cache_.beginRequest(requestId, active.kvMode);
   active.lane = *state.admission.lane;
   active.admission = ++admissions_;
-  if (droppedLease && (resuming || !active.request.echoPromptLogprobs))
-    lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request));
+  if (droppedLease) lookup = echoLookup(nullptr);
   // The commitment covers the chain it restores too, once the lookup is
   // final, beside the copies on it the quota counts once the start holds
   // them. Writes a reclaim started may have taken the quota admitSpill
@@ -1967,8 +1968,15 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       if (!result.promptLogprobs.empty()) {
         if (!active.request.echoPromptLogprobs)
           throw std::logic_error("model returned unexpected prompt logprobs");
-        events_.promptLogprobs(active.request.id, result.promptLogprobsStart,
-                               result.promptLogprobs);
+        const uint32_t end = result.promptLogprobsStart + static_cast<uint32_t>(result.promptLogprobs.size());
+        if (end > active.reportedPromptLogprobs) {
+          const uint32_t skip = active.reportedPromptLogprobs > result.promptLogprobsStart
+                                    ? active.reportedPromptLogprobs - result.promptLogprobsStart
+                                    : 0;
+          active.reportedPromptLogprobs = end;
+          events_.promptLogprobs(active.request.id, result.promptLogprobsStart + skip,
+                                 std::span(result.promptLogprobs).subspan(skip));
+        }
       }
     }
     if (!result.outputTokens.empty()) {

@@ -1637,9 +1637,7 @@ class InklingPromptTests(unittest.TestCase):
         tokenizer = frontend.tokenizer
         chat_format = frontend.chat_format
         end_text = "Enough." + END
-        thinking_end = backend_api.thinking_end_tokens(
-            tokenizer, end_text, chat_format
-        )
+        thinking_end = backend_api.thinking_end_tokens(tokenizer, end_text, chat_format)
         backend = backend_api.NativeBackend(
             runtime, tokenizer, lambda _record: None, thinking_end=thinking_end
         )

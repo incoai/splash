@@ -32,14 +32,14 @@ public:
 
   [[nodiscard]] bool gpuAvailable() const noexcept { return gpuAvailable_; }
 
-  // Enqueues `decode_logprobs_rows` for `rowCount` rows into `graph`.
-  // `rowIndices` and `selectedTokens` hold `rowCount` uint32_t entries;
-  // `outputs` holds `rowCount` LogprobsRowOutput entries.
+  // Enqueues `decode_logprobs_rows` for `rowCount` rows into `graph`, scanning
+  // `[0, vocabulary)` of each row spaced by `rowStride` floats (`0` means
+  // `vocabulary`).
   void addRows(metal::CommandGraph &graph, const metal::MetalBuffer &logits,
                const metal::MetalBuffer &rowIndices,
                const metal::MetalBuffer &selectedTokens,
                const metal::MetalBuffer &outputs, uint32_t vocabulary,
-               uint32_t rowCount, uint32_t topK) const;
+               uint32_t rowCount, uint32_t topK, uint32_t rowStride = 0) const;
 
   // Validates and unpacks one GPU LogprobsRowOutput. Returns an empty string on
   // success or a diagnostic message on non-finite logits.
