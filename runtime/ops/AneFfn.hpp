@@ -129,6 +129,12 @@ public:
   // one program, which the ANE's service compiles once: calibration times
   // the program that serves.
   [[nodiscard]] static std::array<std::vector<uint32_t>, 2> programRows(Shares shares);
+  // The MIL text of the program of a split of `layers` with the ANE taking
+  // `shares`: a function of each of `functionRows` rows, by kind of command,
+  // its gate and up in blocks where `blocks` says so.
+  [[nodiscard]] static std::string programText(std::span<const SwiGluProjections> layers, Shares shares,
+                                               const std::array<std::vector<uint32_t>, 2> &functionRows,
+                                               bool blocks);
   // What tells this Mac's calibrations of a split of `layers` apart for one
   // macOS version, engine build and most units its plan holds: the layers'
   // shapes and formats, and the Int8Activations of `linear`, whose plans run

@@ -54,6 +54,12 @@ constexpr uint32_t kOutputBlock = 1024;
 // first start takes two minutes. Every family compiles 30-45% longer with
 // them.
 constexpr bool gateUpInBlocks(uint32_t appleGpuFamily) noexcept { return appleGpuFamily >= 11; }
+// The most channels a function whose gate and up run whole holds as the
+// rows of [1, 1, channels, rows] tensors from gate's scaled output to the
+// quantized intermediate rows: an M3 Max's compiler (macOS 27.2.1) refuses
+// a function of 16,385 and takes it as [1, channels, 1, rows], the
+// rotation's layout, whose outputs at 14,336 channels are the same bits.
+constexpr uint32_t kMostTensorRows = 16384;
 
 // The hidden channels ane_ffn_rotate's simdgroups rotate a block each of.
 constexpr uint32_t kRotateGroup = ANE_FFN_INPUT_BLOCK * (ANE_FFN_ROTATE_THREADS / 32);
@@ -400,7 +406,23 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
   };
   // The ANE's channels through gate and up, their scales, SiLU and product:
   // where the chip runs them in blocks (gateUpInBlocks), a block at a time;
-  // else each projection whole, as 1.7.0's program does.
+  // else each projection whole, as 1.7.0's program does, past kMostTensorRows
+  // channels in the rotation's layout from the scaled projections on.
+  const bool wide = !blocks && channels > kMostTensorRows;
+  const std::string c = std::to_string(channels), r = std::to_string(rows),
+                    block = std::to_string(ANE_FFN_INTERMEDIATE_BLOCK),
+                    channelMajor = "[1, " + c + ", 1, " + r + "]";
+  // A value of the ANE's channels: in the rotation's layout where `wide`.
+  const auto value = [&](const std::string &name, const std::string &expression) {
+    if (wide)
+      line("tensor<fp16, " + channelMajor + "> " + name + " = " + expression);
+    else
+      f16(name, channels, rows, expression);
+  };
+  const auto channelMajorOf = [&](const std::string &name, const std::string &source) {
+    line("tensor<fp16, " + channelMajor + "> " + name + " = reshape(x = " + source +
+         ", shape = tensor<int32, [4]>(" + channelMajor + "))");
+  };
   if (blocks) {
     std::vector<Matmul> gate, up;
     for (uint32_t k = 0; k < segmentCount; ++k) {
@@ -443,17 +465,18 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
                shape.inputSegments[k]);
       f16(p + "s", channels, rows, "mul(x = " + sum(p + "m", segmentCount, channels) + ", y = s" + p + "_t)");
     }
-    f16("gt", channels, rows, "mul(x = gs, y = tx_t)");
-    f16("gh", channels, rows, "mul(x = gt, y = " + fp16(0.5) + ")");
-    f16("th", channels, rows, "tanh(x = gh)");
-    f16("tp", channels, rows, "add(x = th, y = " + fp16(1.0) + ")");
-    f16("silu", channels, rows, "mul(x = gh, y = tp)");
-    f16("h", channels, rows, "mul(x = silu, y = us)");
+    if (wide) {
+      channelMajorOf("gs4", "gs");
+      channelMajorOf("us4", "us");
+    }
+    value("gt", std::string("mul(x = ") + (wide ? "gs4" : "gs") + ", y = tx_t)");
+    value("gh", "mul(x = gt, y = " + fp16(0.5) + ")");
+    value("th", "tanh(x = gh)");
+    value("tp", "add(x = th, y = " + fp16(1.0) + ")");
+    value("silu", "mul(x = gh, y = tp)");
+    value(wide ? "h4" : "h", std::string("mul(x = silu, y = ") + (wide ? "us4" : "us") + ")");
   }
-  const std::string c = std::to_string(channels), r = std::to_string(rows),
-                    block = std::to_string(ANE_FFN_INTERMEDIATE_BLOCK);
-  line("tensor<fp16, [1, " + c + ", 1, " + r + "]> h4 = reshape(x = h, shape = tensor<int32, [4]>([1, " + c + ", 1, " +
-       r + "]))");
+  if (!wide) channelMajorOf("h4", "h");
   line("tensor<fp16, [" + c + ", " + block +
        ", 1, 1]> rotation = const()[name = string(\"rotation\"), val = tensor<fp16, [" + c + ", " + block +
        ", 1, 1]>(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(" +
@@ -462,14 +485,20 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
        std::to_string(channels / ANE_FFN_INTERMEDIATE_BLOCK) +
        "), pad = tensor<int32, [4]>([0, 0, 0, 0]), pad_type = string(\"valid\"), strides = tensor<int32, [2]>([1, "
        "1]), weight = rotation, x = h4)");
-  f16("hr", channels, rows, "reshape(x = hr4, shape = tensor<int32, [4]>(" + dimensions(channels, rows) + "))");
-  f16("habs", channels, rows, "abs(x = hr)");
-  f16("peak", 1, rows, "reduce_max(x = habs, axes = tensor<int32, [1]>([2]), keep_dims = bool(true))");
+  const std::string hr = wide ? "hr4" : "hr";
+  const std::string rowMajor = "shape = tensor<int32, [4]>(" + dimensions(channels, rows) + "))";
+  if (!wide) f16("hr", channels, rows, "reshape(x = hr4, " + rowMajor);
+  value("habs", "abs(x = " + hr + ")");
+  f16("peak", 1, rows,
+      std::string("reduce_max(x = habs, axes = tensor<int32, [1]>([") + (wide ? "1" : "2") +
+          "]), keep_dims = bool(true))");
   f16("floor", 1, rows, "maximum(x = peak, y = " + fp16(kIntermediateFloor) + ")");
   f16("inverse", 1, rows, "real_div(x = " + fp16(ANE_FFN_INT8_PEAK) + ", y = floor)");
-  f16("hs", channels, rows, "mul(x = hr, y = inverse)");
-  line(tensor("int8", channels, rows) + " hq = quantize(input = hs, scale = fp16(1), output_dtype = string(\"int8\"))");
-  f16("hd", channels, rows, "dequantize(input = hq, scale = " + unit + ")");
+  value("hs", "mul(x = " + hr + ", y = inverse)");
+  line((wide ? "tensor<int8, " + channelMajor + ">" : tensor("int8", channels, rows)) +
+       " hq = quantize(input = hs, scale = fp16(1), output_dtype = string(\"int8\"))");
+  value(wide ? "hq_d" : "hd", "dequantize(input = hq, scale = " + unit + ")");
+  if (wide) f16("hd", channels, rows, "reshape(x = hq_d, " + rowMajor);
   f16("hscale", 1, rows, "mul(x = floor, y = " + fp16(double(ANE_FFN_INT8_UNIT) / ANE_FFN_INT8_PEAK) + ")");
   if (blocks) {
     std::vector<Matmul> down;
@@ -511,6 +540,33 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
 std::array<std::vector<uint32_t>, 2> AneFfn::programRows(Shares shares) {
   if (!shares.twoSteps) return {shares.oneStep ? functionRows(kMaximumRows) : std::vector<uint32_t>{}, {}};
   return {shares.oneStep ? functionRows(kTwoStepRows) : std::vector<uint32_t>{}, functionRows(kMaximumRows / 2)};
+}
+
+std::string AneFfn::programText(std::span<const SwiGluProjections> layers, Shares shares,
+                                const std::array<std::vector<uint32_t>, 2> &functionRows, bool blocks) {
+  // The surfaces as the constructor allocates them, of which the text takes
+  // the elements and row strides alone.
+  const Memory memory = allocate(
+      shapeOf(layers, shares.most()), [](uint64_t, const char *) { return metal::MetalBuffer{}; },
+      [](uint32_t, uint32_t width, Element element) {
+        ane::Surface surface;
+        surface.element = element;
+        surface.strideBytes = ane::Surface::rowBytes(width, element);
+        return surface;
+      });
+  std::string text = "program(1.3)\n{\n";
+  for (const Steps steps : {Steps::One, Steps::Two}) {
+    const auto kind = static_cast<size_t>(steps);
+    const uint32_t units = steps == Steps::One ? shares.oneStep : shares.twoSteps;
+    if (!units) continue;
+    const Shape shape = shapeOf(layers, units);
+    const std::vector<Input> inputs = programInputs(shape, memory);
+    // Shares of the same channels share the functions of the same rows.
+    for (const uint32_t rows : functionRows[kind])
+      if (text.find(" " + functionName(shape.ane, rows) + "<") == std::string::npos)
+        text += function(shape, inputs, memory.partial, rows, blocks);
+  }
+  return text + "}\n";
 }
 
 void AneFfn::setRows(Rows rows) {
@@ -557,8 +613,7 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
 
   for (const SwiGluProjections &source : layers) planes_.push_back({Planes(*source.gate), Planes(*source.up),
                                                                     Planes(*source.down)});
-  // Each share's GPU parts and program text, a function of each of its rows.
-  std::string text = "program(1.3)\n{\n";
+  // Each share's GPU parts and program inputs.
   std::array<std::vector<Input>, 2> inputs;
   for (const Steps steps : {Steps::One, Steps::Two}) {
     const auto kind = static_cast<size_t>(steps);
@@ -574,14 +629,11 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
                               source.up->rows(backend_, {{0, share.shape.gpu}}),
                               source.down->leadingInputs(share.shape.gpu)});
     inputs[kind] = programInputs(share.shape, memory_);
-    // Shares of the same channels share the functions of the same rows.
-    for (const uint32_t rows : functionRows[kind])
-      if (text.find(" " + functionName(share.shape.ane, rows) + "<") == std::string::npos)
-        text += function(share.shape, inputs[kind], memory_.partial, rows,
-                         blocks.value_or(gateUpInBlocks(backend.capabilities().appleGpuFamily)));
   }
-  program_ = std::make_unique<ane::Program>(text + "}\n", rotationBlob(shape_.ane, signs),
-                                            ane::Program::Limits{kProgramLimit, std::move(interrupted)});
+  program_ = std::make_unique<ane::Program>(
+      programText(layers, shares, functionRows,
+                  blocks.value_or(gateUpInBlocks(backend.capabilities().appleGpuFamily))),
+      rotationBlob(shape_.ane, signs), ane::Program::Limits{kProgramLimit, std::move(interrupted)});
   for (size_t kind = 0; kind < shares_.size(); ++kind) {
     if (!shares_[kind]) continue;
     for (const uint32_t rows : functionRows[kind]) {

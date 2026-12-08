@@ -25,7 +25,8 @@
 // - the program (runtime/ane/Program.mm): an invalid MIL, a function it lacks and a binding short of an input fail as
 //   std::exceptions; a limit that runs out and an interrupted wait end the wait, after which a program still comes up;
 //   unload() and load() round-trip, and load() does not compile; the cache writes a file of other bytes again and
-//   leaves no partial file when it cannot write one.
+//   leaves no partial file when it cannot write one; a function of a share past 16,384 channels compiles where
+//   gate and up run whole.
 // The kernels round where the CPU may not (fast-math rsqrt and division, fused multiply-adds), so an int8 value may
 // differ by one and a scale by its last bit. The split runs on the Neural Engine, which every Apple Silicon Mac has.
 // Metal's validation layer wraps the shared event that orders the split's GPU and ANE work in one the ANE cannot
@@ -1332,12 +1333,37 @@ void cacheFiles(AneSum &sum) {
   section("cache: a source of the same size and other bytes is written again; a failed write leaves no partial file");
 }
 
+// A share past 16,384 of the ANE's channels, as a calibration chooses of Qwen3.8-27B's 34 units for two steps (33):
+// the compiler takes its program where gate and up run whole, the form an M3 Max's refused every function of.
+void wideShare() {
+  constexpr uint32_t kWide = 34 * 512, kUnits = 33;
+  const auto projection = [](uint32_t outputs, uint32_t inputs) {
+    return Projection(outputs, inputs,
+                      BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, outputs, inputs, {}, {}, {})}});
+  };
+  const Projection gate = projection(kWide, kHidden), down = projection(kHidden, kWide);
+  const std::vector<SwiGluProjections> layers{{&gate, &gate, &down}};
+  const AneFfn::Shares shares{0, kUnits};
+  const std::vector<_Float16> rotation(uint64_t{kUnits} * 512 * 512);
+  const test::TemporaryDirectory cache("splash-ane-program");
+  try {
+    Program wide(AneFfn::programText(layers, shares, {{{}, {1024}}}, false), ane::constantBlob(rotation), kLimits,
+                 cache.path());
+    static_cast<void>(wide.procedure("ffn16896_1024"));
+  } catch (const std::runtime_error &error) {
+    fail(std::string("a share of 16,896 channels: ") + error.what());
+  }
+  purge(test::programDirectory(cache.path()));
+  section("wide share: a function of 33 of 34 units of 512 channels, gate and up whole, compiles and loads");
+}
+
 void program(MetalBackend &backend) {
   AneSum sum(backend);
   const test::TemporaryDirectory cache("splash-ane-program");
   programs(sum, cache.path());
   limits(sum, cache.path());
   cacheFiles(sum);
+  wideShare();
 }
 
 } // namespace
