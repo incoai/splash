@@ -419,8 +419,7 @@ PageTableState Cache::pageTable(uint64_t requestId) const {
   return {active.pages, active.windows, active.revision, active.firstChanged};
 }
 
-PageTableView Cache::cutPageTable(uint64_t requestId) {
-  Request &active = request(requestId);
+void Cache::leavePassedUnits(Request &active) {
   // The units of the blocks the window passed leave the lane's tables, the
   // entry absent before the pages go: the pages are free once no other
   // lane, and no state's tail, holds them.
@@ -431,6 +430,11 @@ PageTableView Cache::cutPageTable(uint64_t requestId) {
           pool_.releasePage(page, false);
       pagesChanged(active, active.windowFrom);
     }
+}
+
+PageTableView Cache::cutPageTable(uint64_t requestId) {
+  Request &active = request(requestId);
+  leavePassedUnits(active);
   if (active.dirtyFrom) {
     ++active.revision;
     active.firstChanged = *active.dirtyFrom;
@@ -659,6 +663,9 @@ TokenAdmission Cache::ensureTokens(uint64_t requestId, uint64_t tokenCount,
   const auto previousSize = static_cast<uint32_t>(active.pages.size());
   if (needed <= previousSize)
     return {};
+  // Before the cut its command reads: a prefill's next chunk holds no unit
+  // of the last beside its own.
+  leavePassedUnits(active);
   // Each new block's pages, base page first, all or none.
   std::vector<uint32_t> acquired;
   const uint32_t count = needed - previousSize, kept = held[static_cast<size_t>(kv::PageForm::Full)];

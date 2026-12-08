@@ -3548,10 +3548,13 @@ The tails of the points the cache keeps are cache, not counted there. The cache
   refused). A unit whose last pin leaves inside a publication is given up
   as it ends (`KvCache::DeferredReleases`): a publication to the SSD makes
   room for its write before it pins its tail.
-- Lets a lane's command read its window: at each cut the lane lets go of
-  the units of the blocks its window has passed, `windowPages` blocks before
-  its published blocks end, one step a block, each table entry absent before
-  its pages go (`Cache::cutPageTable`, `kv::kAbsentPage`). A lane that resumes
+- Lets a lane's command read its window: as it grows and at each cut the
+  lane lets go of the units of the blocks its window has passed,
+  `windowPages` blocks before its published blocks end, one step a block,
+  each table entry absent before its pages go (`Cache::leavePassedUnits`,
+  `kv::kAbsentPage`). Its growth lets them go before it takes its new
+  blocks, so a prefill's next chunk holds no unit of the last beside its own
+  and the lane stays within the floor the plan prices. A lane that resumes
   at a state holds the units of that state's tail and none before it.
 - Gives a block the page of a writer that computes it again, once no
   transfer moves the block's (`KvCache::insert`, `kv.window.upgrades`),
