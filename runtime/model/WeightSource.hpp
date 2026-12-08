@@ -13,6 +13,20 @@ namespace splash::model {
 // Bytes [offset, offset + size) of the file open at descriptor.
 void readWeightBytes(int descriptor, uint64_t offset, std::span<uint8_t> bytes);
 
+// How a source reads a span of its file: at its own offset and length
+// (Plain), or as the 4 KiB-aligned blocks it lies in (Blocks), read into an
+// aligned buffer of the reading thread and copied out. A source reads
+// uncached (F_NOCACHE), and an unaligned uncached read goes through the file
+// cache all the same: a resident page is copied, and a missing one is read
+// from the drive as a whole 16 KiB page and not kept; a read of the aligned
+// blocks is a true direct read of one or two. So the small reads a step waits
+// for, a streamed table's rows (model/SparseRowStore.hpp), read as blocks; a
+// span whose blocks exceed kBlockReadBytes reads as Plain.
+enum class SourceRead : uint8_t { Plain, Blocks };
+// The widest span a Blocks read takes as blocks, a streamed table's widest
+// row (kSparseRowMaximumBytes); its buffer holds two blocks more.
+inline constexpr uint64_t kBlockReadBytes = 64 << 10;
+
 // A source file of a model's weights, open until the model is unloaded: its
 // images are written from it again whenever their memory is restored
 // (WeightImages). Its parser reads the metadata through descriptor() and
@@ -37,9 +51,9 @@ public:
   void setDataOffset(uint64_t offset);
   [[nodiscard]] uint64_t dataOffset() const noexcept;
   // Bytes [offset, offset + size) of the tensor data.
-  void readData(uint64_t offset, std::span<uint8_t> bytes) const;
+  void readData(uint64_t offset, std::span<uint8_t> bytes, SourceRead read = SourceRead::Plain) const;
   // Bytes [offset, offset + size) of the file, from its start.
-  void readFile(uint64_t offset, std::span<uint8_t> bytes) const;
+  void readFile(uint64_t offset, std::span<uint8_t> bytes, SourceRead read = SourceRead::Plain) const;
   void checkUnchanged() const;
 
 private:
@@ -55,7 +69,7 @@ struct SourceTensor final {
   std::vector<uint64_t> shape;
   uint64_t offset = 0;
   uint64_t bytes = 0;
-  void read(uint64_t at, std::span<uint8_t> destination) const;
+  void read(uint64_t at, std::span<uint8_t> destination, SourceRead read = SourceRead::Plain) const;
 };
 
 } // namespace splash::model

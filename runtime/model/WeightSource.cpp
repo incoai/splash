@@ -4,8 +4,13 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -16,6 +21,31 @@ namespace {
 // A source is a model's own file, so its failures name it.
 [[noreturn]] void fail(const char *operation, const std::filesystem::path &path) {
   throw std::system_error(errno, std::generic_category(), std::string(operation) + " " + path.string());
+}
+
+// The block a Blocks read takes (SourceRead), and the most bytes a span's
+// blocks cover.
+constexpr uint64_t kBlockBytes = 4096;
+constexpr uint64_t kBlockBufferBytes = kBlockReadBytes + 2 * kBlockBytes;
+
+// Bytes [offset, offset + size) of the file open at `fd`, of `fileBytes`
+// bytes, as the aligned blocks they lie in, into the reading thread's buffer
+// (its first such read allocates it), copied out; false when the span's
+// blocks do not fit it, or the span ends past the file.
+bool readBlocks(int fd, uint64_t fileBytes, uint64_t offset, std::span<uint8_t> bytes) {
+  const uint64_t first = offset / kBlockBytes * kBlockBytes;
+  const uint64_t end = std::min((offset + bytes.size() + kBlockBytes - 1) / kBlockBytes * kBlockBytes, fileBytes);
+  if (end < offset + bytes.size() || end - first > kBlockBufferBytes) return false;
+  thread_local const std::unique_ptr<uint8_t, decltype(&std::free)> buffer(
+      [] {
+        void *memory = nullptr;
+        if (posix_memalign(&memory, 16384, kBlockBufferBytes)) throw std::bad_alloc();
+        return static_cast<uint8_t *>(memory);
+      }(),
+      &std::free);
+  readWeightBytes(fd, first, {buffer.get(), end - first});
+  std::memcpy(bytes.data(), buffer.get() + (offset - first), bytes.size());
+  return true;
 }
 
 } // namespace
@@ -73,13 +103,16 @@ void WeightSource::setDataOffset(uint64_t offset) {
   impl_->dataOffset = offset;
 }
 uint64_t WeightSource::dataOffset() const noexcept { return impl_->dataOffset; }
-void WeightSource::readData(uint64_t offset, std::span<uint8_t> bytes) const {
+void WeightSource::readData(uint64_t offset, std::span<uint8_t> bytes, SourceRead read) const {
   if (offset > std::numeric_limits<uint64_t>::max() - impl_->dataOffset)
     throw std::overflow_error("weight read offset overflow");
-  readFile(impl_->dataOffset + offset, bytes);
+  readFile(impl_->dataOffset + offset, bytes, read);
 }
-void WeightSource::readFile(uint64_t offset, std::span<uint8_t> bytes) const {
+void WeightSource::readFile(uint64_t offset, std::span<uint8_t> bytes, SourceRead read) const {
   try {
+    if (read == SourceRead::Blocks && offset <= std::numeric_limits<uint64_t>::max() - bytes.size() &&
+        readBlocks(impl_->file, this->bytes(), offset, bytes))
+      return;
     readWeightBytes(impl_->file, offset, bytes);
   } catch (const std::exception &error) {
     throw std::runtime_error(std::string(error.what()) + ": " + impl_->path.string());
@@ -94,9 +127,9 @@ void WeightSource::checkUnchanged() const {
     throw std::runtime_error("weight source was written while the model is loaded: " + impl_->path.string());
 }
 
-void SourceTensor::read(uint64_t at, std::span<uint8_t> destination) const {
+void SourceTensor::read(uint64_t at, std::span<uint8_t> destination, SourceRead read) const {
   if (at > bytes || destination.size() > bytes - at) throw std::out_of_range("source tensor read is out of bounds");
-  file->readData(offset + at, destination);
+  file->readData(offset + at, destination, read);
 }
 
 } // namespace splash::model

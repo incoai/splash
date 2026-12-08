@@ -11,7 +11,7 @@ namespace {
 // rows in order (the copies of its image), as one file of rows back to back
 // that SparseRowStore reads: each read builds whole rows (readRepackRows)
 // from their codes, scales and biases, or from E4M3 values and the table's
-// scale.
+// scale, each piece read as the aligned blocks it lies in (SourceRead).
 class TableReader final : public RowReader {
 public:
   TableReader(gguf::Repack table, std::shared_ptr<const void> planned, const SafetensorsCheckpoint &checkpoint)
@@ -20,7 +20,7 @@ public:
   void read(uint64_t offset, std::span<uint8_t> bytes) override {
     if (offset % rowBytes_ || bytes.size() % rowBytes_)
       throw SparseRowError("a streamed table is read by whole rows");
-    readRepackRows(table_, offset / rowBytes_, bytes.size() / rowBytes_, bytes.data());
+    readRepackRows(table_, offset / rowBytes_, bytes.size() / rowBytes_, bytes.data(), SourceRead::Blocks);
   }
   void checkUnchanged() override { checkpoint_.checkUnchanged(); }
   [[nodiscard]] uint64_t size() const override { return table_.rows * rowBytes_; }
