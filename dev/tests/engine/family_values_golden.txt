@@ -118,3 +118,16 @@ namespace bf16 fp32 68b4bf5616adec3de9c42107866c2609
 state bf16 cell 1916928 lane 48431104 cached 4571136
 namespace int8 bf16 a5d94492d551c357d6aa62d113c9b0e3
 namespace bf16 bf16 68b4bf5616adec3de9c42107866c2609
+family Gemma-4-26B-A4B
+facts experts 1 recurrent-state 0 ple-table 0 sparse-kv 0 dense-ffn 0 context 262144..262144 activations auto
+kv layers 30 heads 8 dimension 256 index 0 window 1023 layers 0x1f7df7df
+kv int8 page 665600 index-page 0 alignment 64 extents 128..256
+kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:128 129:128 255:192 256:256 257:256 511:192 512:256 1000:192 4095:192 4096:256 10000:192 65535:192 65536:256 100000:128 262144:256 1000000:192
+kv bf16 page 1310720 index-page 0 alignment 1 extents 52..153
+kv bf16 extent-pages 1:0 31:0 32:0 63:63 64:64 127:127 128:128 129:129 255:85 256:128 257:128 511:73 512:128 1000:100 4095:105 4096:128 10000:100 65535:85 65536:128 100000:100 262144:128 1000000:100
+state fp32 cell 0 lane 11632640 cached 3244032
+namespace int8 fp32 945e1de264aa3ec6a61b3409b563ec42
+namespace bf16 fp32 cffb6b95685f82a2654a077c30d1b880
+state bf16 cell 0 lane 11632640 cached 3244032
+namespace int8 bf16 945e1de264aa3ec6a61b3409b563ec42
+namespace bf16 bf16 cffb6b95685f82a2654a077c30d1b880

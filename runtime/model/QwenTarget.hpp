@@ -327,6 +327,11 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer attentionOutput;
   metal::MetalBuffer ropeCos;
   metal::MetalBuffer ropeSin;
+  // A second geometry's RoPE table rows (Gemma 4's full layers: its
+  // fullAttentionRotatedPairs pairs a row, model::proportionalInverseFrequencies),
+  // made as ropeCos and ropeSin are; none for one geometry.
+  metal::MetalBuffer fullRopeCos;
+  metal::MetalBuffer fullRopeSin;
   // The RoPE inverse frequencies the tables were made of (rotaryPairs).
   metal::MetalBuffer ropeInverseFrequencies;
   // Each sequence's rows of the chunk (SplashLaneRows), as the host writes
@@ -900,9 +905,19 @@ template <class Layout>
 [[nodiscard]] ops::AttentionWorkspace qwenTargetAttentionWorkspace(const Layout &, const ops::ExecutionPlans &operators,
                                                                    const QwenTargetGeometry &geometry,
                                                                    ops::StepKind step) {
-  return step == ops::StepKind::Decode
-             ? operators.laneAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout)
-             : operators.sequenceAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout);
+  const auto workspace = [&](uint32_t queryHeads, kv::Layout layout) {
+    return step == ops::StepKind::Decode ? operators.laneAttentionWorkspace(queryHeads, layout)
+                                         : operators.sequenceAttentionWorkspace(queryHeads, layout);
+  };
+  ops::AttentionWorkspace result = workspace(geometry.attentionQueryHeads, geometry.kvLayout);
+  // A base view's layers (Gemma 4's full layers: queries and
+  // partials of 512) take the larger of both geometries' workspaces.
+  if (geometry.kvLayout.hasBaseView()) {
+    const ops::AttentionWorkspace view = workspace(geometry.fullAttentionQueryHeads, geometry.kvLayout.baseView());
+    result.partialsBytes = std::max(result.partialsBytes, view.partialsBytes);
+    result.statisticsBytes = std::max(result.statisticsBytes, view.statisticsBytes);
+  }
+  return result;
 }
 
 } // namespace splash::model

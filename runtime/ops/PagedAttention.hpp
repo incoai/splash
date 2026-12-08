@@ -108,6 +108,18 @@ struct AttentionVariant final {
   bool operator==(const AttentionVariant &) const = default;
 };
 
+// What a geometry's kernels compute beyond its heads, gate and
+// RoPE, as a target's layout states it (PagedAttention::compiles): its scores'
+// scale (0 for 1/sqrt(head dimension), model::QwenTargetDimensions::
+// attentionScale), a weightless RMS norm of its values (valueNorm), and
+// values that are the k projection's rows (sharedKv, K = V). Every family's
+// but Gemma 4's are the defaults.
+struct AttentionTraits final {
+  float scoreScale = 0.0F;
+  bool valueNorm = false;
+  bool sharedKv = false;
+};
+
 // The block lists a sparse plan's tiles attend through (metal/abi/
 // PagedAttention.h, PagedAttention::addBlockLists): lists of `stride` entries,
 // each list's count in `counts`; a sequence's tile t reads list `list` + t.
@@ -286,10 +298,19 @@ public:
   [[nodiscard]] static AttentionWorkspace workspace(uint32_t slots, uint32_t queryHeads, kv::Layout layout);
   // Whether the compiled geometry of `queryHeads` over a layout's KV heads
   // (kCompiledAttention) computes attention as a target's layout states it:
-  // gated or not, rotating `rotaryPairs` pairs. Throws for a geometry with
-  // no kernels.
+  // gated or not, rotating `rotaryPairs` pairs (the pairs of its RoPE table's
+  // rows), with `traits`. Throws for a geometry with no kernels.
   [[nodiscard]] static bool compiles(uint32_t queryHeads, kv::Layout layout, bool gated,
-                                     uint32_t rotaryPairs);
+                                     uint32_t rotaryPairs, AttentionTraits traits = {});
+  // The kernels a geometry's operations dispatch, for tests: the
+  // path commit of a layout's pages (addPathCommit: a view's, of the base
+  // page, kv::Layout::pageLayout, or the pages' own), the q/k projection of a
+  // variant with F32 or bf16 norms (addProjection), and the width of its
+  // packed projection rows (q, gates, k and, unless K = V, v).
+  [[nodiscard]] static std::string pathCommitKernel(kv::Layout layout);
+  [[nodiscard]] static std::string projectionKernel(uint32_t queryHeads, kv::Layout layout,
+                                                    AttentionVariant variant, bool float32Norms);
+  [[nodiscard]] static uint64_t packedRowWidth(uint32_t queryHeads, kv::Layout layout);
 
   // A sequence's chunk: `chunkTokens` rows after `logicalPosition`, staged
   // `chunkStride` rows per KV head, its page table `pageTableEntries` long.

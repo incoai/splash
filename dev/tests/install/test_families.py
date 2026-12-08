@@ -69,6 +69,22 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    # Text only, from its GGUF; no recurrent state, no ANE FFN. The model
+    # opens its reasoning channel itself, so a thinking budget caps it, but
+    # no generation prompt opens it for --strict-thinking.
+    "Gemma-4-26B-A4B": {
+        "--language-only",
+        "--state-format",
+        "--cached-states",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--max-image-pixels",
+        "--strict-thinking",
+        "--loop-adapter",
+    },
 }
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
@@ -76,6 +92,7 @@ UNUSABLE = {
 # Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN.
 CONTEXT = {
     "Flint": (262144, 262144),
+    "Gemma-4-26B-A4B": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
 }

@@ -26,7 +26,7 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
+from server.chat_format import FLINT, GEMMA4, INKLING2, QWEN, ChatFormat
 from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
@@ -54,6 +54,9 @@ FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
+# What Gemma 4's GGUF release and generation_config.json state
+# (general.sampling.temp, top_p, top_k): temperature 1.0, top_p 0.95, top_k 64.
+GEMMA4_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
 
 
 @dataclass(frozen=True)
@@ -64,8 +67,11 @@ class ModelFamily:
     name: str
     # The repository of the DFlash2 draft released for the family, as its
     # release publishes it (config.json and BF16 safetensors). Installations
-    # follow its default branch as they follow the target's.
-    draft_repo: str
+    # follow its default branch as they follow the target's. None while no
+    # draft is released for the family: its models install with a draft
+    # given (--draft-model, prepare_local_model's draft), and without one run
+    # in plain steps if it is draft_optional, else are refused.
+    draft_repo: str | None
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
     chat_format: ChatFormat
@@ -98,6 +104,12 @@ class ModelFamily:
     # draft moves an installation of one to draft_repo, as from any other
     # draft.
     former_drafts: tuple[str, ...] = ()
+    # Whether the family's models also run without a draft, in plain steps
+    # (one row a lane), when none is given: Gemma 4's, for which no DFlash2
+    # draft exists. An assembly of one records its draft source as None and
+    # holds no draft/ (the engine's ModelDescriptor::draftOptional). Another
+    # family's models are refused without a draft.
+    draft_optional: bool = False
 
 
 FAMILIES = (
@@ -144,6 +156,18 @@ FAMILIES = (
         image_format=INKLING_IMAGES,
         projectors=("BF16", "F32", "F16", "Q8_0"),
         text_fallback=True,
+    ),
+    # Gemma 4 26B-A4B (runtime/model/Gemma4.hpp), from its GGUF, text only.
+    # No DFlash2 draft is released for it: its models run in plain steps
+    # without one (draft_optional), or take one with --draft-model
+    # (prepare_local_model draft=).
+    ModelFamily(
+        "Gemma-4-26B-A4B",
+        None,
+        GEMMA4,
+        GEMMA4_SAMPLING,
+        vision=False,
+        draft_optional=True,
     ),
 )
 

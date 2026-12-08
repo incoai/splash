@@ -265,6 +265,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Embedding.cpp \
 	runtime/ops/ExecutionPlans.cpp \
 	runtime/ops/GDN.cpp \
+	runtime/ops/Gemma4Ffn.cpp \
 	runtime/ops/InklingVision.cpp \
 	runtime/ops/Linear.cpp \
 	runtime/ops/LinearGguf.cpp \
@@ -338,6 +339,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen4Steps.cpp \
 	runtime/model/Qwen4ExpTarget.cpp \
 	runtime/model/Flint.cpp \
+	runtime/model/Gemma4.cpp \
+	runtime/model/Gemma4Target.cpp \
 	runtime/model/Inkling2Loop.cpp \
 	runtime/model/Inkling2LoopGguf.cpp \
 	runtime/model/Inkling2LoopSafetensors.cpp \

@@ -29,12 +29,19 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   put(TargetTensor::Recurrent, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
   put(TargetTensor::GdnHidden, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
   put(TargetTensor::Intermediate, bytesFor<uint16_t>(rows * target.intermediateSize));
-  put(TargetTensor::FullPacked, bytesFor<uint16_t>(rows * target.packedFullWidth));
-  put(TargetTensor::FullQueries,
-      bytesFor<uint16_t>(uint64_t{target.attentionQueryHeads} * stagedRows * target.attentionHeadDimension));
+  // A second geometry's layers (Gemma 4's full ones) project,
+  // stage and output wider rows: the larger of the two (q | k 9,216 to q | k
+  // | v 8,192; queries and outputs of 8,192 to 4,096).
+  const QwenTargetDimensions::AttentionGeometry full = target.fullAttentionGeometry();
+  const uint64_t packedWidth = std::max<uint64_t>(target.packedFullWidth, full.projectedWidth());
+  const uint64_t queryWidth = std::max<uint64_t>(uint64_t{target.attentionQueryHeads} * target.attentionHeadDimension,
+                                                 full.queryWidth());
+  put(TargetTensor::FullPacked, bytesFor<uint16_t>(rows * packedWidth));
+  put(TargetTensor::FullQueries, bytesFor<uint16_t>(queryWidth * stagedRows));
   put(TargetTensor::AttentionPartials, shape.attention.partialsBytes);
   put(TargetTensor::AttentionStatistics, shape.attention.statisticsBytes);
-  put(TargetTensor::AttentionHidden, bytesFor<uint16_t>(rows * target.attentionWidth));
+  put(TargetTensor::AttentionHidden,
+      bytesFor<uint16_t>(rows * std::max<uint64_t>(target.attentionWidth, full.queryWidth())));
   // The rows a mixer adds its output to, which the FFN adds to.
   if (target.mixersAddToHidden()) {
     put(TargetTensor::GdnOutput, bytesFor<uint16_t>(gdnRows * target.hiddenSize));
@@ -42,6 +49,9 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   }
   put(TargetTensor::RopeCos, bytesFor<float>(rows * target.rotaryPairs));
   put(TargetTensor::RopeSin, bytesFor<float>(rows * target.rotaryPairs));
+  // The full layers' own table rows: their rotated pairs.
+  put(TargetTensor::FullRopeCos, bytesFor<float>(rows * full.rotatedPairs));
+  put(TargetTensor::FullRopeSin, bytesFor<float>(rows * full.rotatedPairs));
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     for (size_t field = 0; field < ops::kMoeScratchFields.size(); ++field)
       put(moeScratchTensor<TargetTensor>(field), shape.moe.*ops::kMoeScratchFields[field].bytes);
@@ -128,6 +138,7 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   put(PrefillTensor::LaneLayout, bytesFor<SplashLaneRows>(geometry.target.lanes));
   put(PrefillTensor::TargetInverseFrequencies,
       bytesFor<float>(geometry.target.rotaryPairs));
+  put(PrefillTensor::FullTargetInverseFrequencies, bytesFor<float>(geometry.target.fullAttentionRotatedPairs));
   put(PrefillTensor::DraftInverseFrequencies,
       bytesFor<float>(geometry.draftRotaryPairs()));
   put(PrefillTensor::ContextProjected,
@@ -151,9 +162,12 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   for (const auto &projection : geometry.target.prefillProjections)
     linear.include(operators.linear().scratchSize(projection, rows));
   const auto &draft = geometry.draft;
-  for (const ops::ProjectionShape projection :
-       {ops::ProjectionShape{draft.hiddenSize, draft.targetHiddenSize()}, {draft.contextKvSize(), draft.hiddenSize}})
-    linear.include(operators.draftLinear().scratchSize(projection, rows));
+  // A family loaded without a draft (ModelDescriptor::draftOptional) has an
+  // absent() draft layout: no draft projection, so no scratch for one.
+  if (!draft.absent())
+    for (const ops::ProjectionShape projection :
+         {ops::ProjectionShape{draft.hiddenSize, draft.targetHiddenSize()}, {draft.contextKvSize(), draft.hiddenSize}})
+      linear.include(operators.draftLinear().scratchSize(projection, rows));
   put(PrefillTensor::LinearPartials, linear.partials);
   put(PrefillTensor::LinearCounters, linear.counters);
   put(PrefillTensor::LinearTable, linear.input);
@@ -204,8 +218,10 @@ std::array<uint64_t, decodeTensorCount>
 decodeTensorBytes(const RuntimeGeometry &geometry,
                   const ops::ExecutionPlans &operators) {
   std::array<uint64_t, decodeTensorCount> result{};
-  const auto draftWorkspace =
-      operators.draftAttentionWorkspacePerLane(geometry.draft.attentionShape());
+  using DraftWorkspace = decltype(operators.draftAttentionWorkspacePerLane(geometry.draft.attentionShape()));
+  const DraftWorkspace draftWorkspace = geometry.draft.absent()
+      ? DraftWorkspace{}
+      : operators.draftAttentionWorkspacePerLane(geometry.draft.attentionShape());
   const auto samplingWorkspace = ops::Sampling::workspace(kDecodeRows);
   const auto selectorWorkspace = ops::DraftSelector::workspace(kDraftProposalTokens);
   auto put = [&](DecodeTensor tensor, uint64_t bytes) {
@@ -336,7 +352,8 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
                                       {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
                                       {d.hiddenSize, d.intermediateSize}, {d.selectorRank, d.hiddenSize},
                                       {d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
-    storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input)));
+    if (!d.absent())  // a family loaded without a draft binds no draft projection
+      storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input)));
   // The target's vocabulary head and the draft's view of its subset's rows,
   // as the target's weights give them (QwenTargetGeometry::finish).
   for (const ops::ProjectionShape &shape : t.decodeProjections)
@@ -375,6 +392,7 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
   // the draft among them, and the draft's context projections.
   for (const auto &p : geometry.target.decodeProjections)
     result.include(operators.decodeLinear().scratchSize(p, geometry.target.stepRows()));
+  if (d.absent()) return result;  // a family loaded without a draft: no draft projections
   for (const ops::ProjectionShape shape :
        {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
     result.include(operators.draftDecodeLinear().scratchSize(shape, geometry.target.stepRows()));

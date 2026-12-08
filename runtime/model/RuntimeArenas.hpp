@@ -142,7 +142,7 @@ struct RuntimeGeometry final {
       result.prefillChunks = 2;
       result.prefillChunkRows = kPrefillRows / 2;
     }
-    if (!result.target.valid() || !result.draft.stateLayout().valid() ||
+    if (!result.target.valid() || (!result.draft.absent() && !result.draft.stateLayout().valid()) ||
         (parts.kv && !result.target.kvLayout.spillable()) ||
         result.target.contextTokens() != descriptor.capabilities.maximumContextTokens ||
         result.target.hiddenSize != result.draft.hiddenSize ||
@@ -267,6 +267,9 @@ enum class TargetTensor : uint32_t {
   AttentionOutput,
   RopeCos,
   RopeSin,
+  // A second attention geometry's RoPE rows (QwenTargetPrefillBuffers::fullRopeCos); none for one.
+  FullRopeCos,
+  FullRopeSin,
   // One tensor per ops::kMoeScratchFields entry, in its order (moeScratchTensor).
   MoeScratch,
   MoeScratchLast = MoeScratch + ops::kMoeScratchFields.size() - 1,
@@ -308,6 +311,8 @@ struct TargetRows final {
   case TargetTensor::Hidden1:
   case TargetTensor::RopeCos:
   case TargetTensor::RopeSin:
+  case TargetTensor::FullRopeCos:
+  case TargetTensor::FullRopeSin:
   case TargetTensor::Normalized:
   case TargetTensor::GdnOutput:
   case TargetTensor::AttentionOutput:
@@ -365,6 +370,8 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Co
   case TargetTensor::AttentionOutput:
   case TargetTensor::RopeCos:
   case TargetTensor::RopeSin:
+  case TargetTensor::FullRopeCos:
+  case TargetTensor::FullRopeSin:
   case TargetTensor::MoeScratch:
   case TargetTensor::MoeScratchLast:
   case TargetTensor::Count:
@@ -497,6 +504,8 @@ enum class PrefillTensor : uint32_t {
   DraftPositions,
   TargetInverseFrequencies,
   DraftInverseFrequencies,
+  // The full layers' rotated pairs' (model::proportionalInverseFrequencies); none for one geometry.
+  FullTargetInverseFrequencies,
   ContextProjected,
   ContextHidden,
   ContextKv,
@@ -586,11 +595,20 @@ public:
         get(PrefillTensor::TargetInverseFrequencies).contents());
     auto *draft = static_cast<float *>(
         get(PrefillTensor::DraftInverseFrequencies).contents());
-    if ((geometry.target.rotaryPairs && !target) || !draft)
+    // A family loaded without a draft has no draft table either.
+    if ((geometry.target.rotaryPairs && !target) || (geometry.draftRotaryPairs() && !draft))
       throw std::logic_error("RoPE frequencies are not CPU-visible");
     if (geometry.target.rotaryPairs)
       rotaryInverseFrequencies(geometry.target.rotaryTheta, geometry.target.rotaryPairs,
                                geometry.target.ropeScaling, {target, geometry.target.rotaryPairs});
+    // The full layers' proportional RoPE (Gemma 4).
+    if (const uint32_t rotated = geometry.target.fullAttentionRotatedPairs) {
+      auto *full = static_cast<float *>(get(PrefillTensor::FullTargetInverseFrequencies).contents());
+      if (!full) throw std::logic_error("RoPE frequencies are not CPU-visible");
+      proportionalInverseFrequencies(geometry.target.fullAttentionRotaryTheta,
+                                     geometry.target.fullAttentionRotaryPairs, rotated, geometry.target.ropeScaling,
+                                     {full, rotated});
+    }
     for (uint32_t dim = 0; dim < geometry.draftRotaryPairs(); ++dim) {
       draft[dim] = std::pow(geometry.draft.rotaryTheta,
                             -static_cast<float>(dim) / geometry.draftRotaryPairs());
@@ -935,8 +953,11 @@ public:
     // present), over a step's rows, and the always-dense DFlash draft, over
     // its block's. Sparse target FFNs use their own route-major arena tensors,
     // but must not remove the draft's scratch.
-    const uint64_t draft = operators.gateUpWorkspace({geometry.draft.intermediateSize, geometry.draft.hiddenSize},
-                                                     geometry.target.lanes * kDraftRows);
+    // A family loaded without a draft (ModelDescriptor::draftOptional) has none.
+    const uint64_t draft = geometry.draft.absent()
+        ? 0
+        : operators.gateUpWorkspace({geometry.draft.intermediateSize, geometry.draft.hiddenSize},
+                                    geometry.target.lanes * kDraftRows);
     uint64_t target = 0;
     for (const auto &p : geometry.target.gateUpProjections)
       target = std::max(target, operators.gateUpWorkspace(p, geometry.target.stepRows()));

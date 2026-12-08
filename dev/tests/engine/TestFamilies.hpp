@@ -88,12 +88,15 @@ template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const 
 // attention tests' (q8_flash_attention_metal_test, paged_attention_plan_test).
 // Flint's heads of 128, with its sinks, windows and NoPE, run in
 // attention_variants_metal_test (its kGeometry) against an fp64 reference of
-// their own.
+// their own. Gemma 4's layers (a sliding window, and a view of 2 heads of 512
+// in its pages, kv::Layout::hasBaseView) run in gemma4_attention_metal_test.
 [[nodiscard]] inline std::vector<AttentionGeometry> familyAttentionGeometries() {
   std::vector<AttentionGeometry> geometries;
   model::forEachFamily([&](const auto &family) {
     const AttentionGeometry geometry = attentionGeometry(family);
-    if (!family.relativeAttention().empty() || geometry.headDimension != SPLASH_KV_HEAD_DIMENSION) return;
+    if (!family.relativeAttention().empty() || geometry.headDimension != SPLASH_KV_HEAD_DIMENSION ||
+        family.kvLayout().hasBaseView())
+      return;
     if (std::find(geometries.begin(), geometries.end(), geometry) == geometries.end())
       geometries.push_back(geometry);
   });

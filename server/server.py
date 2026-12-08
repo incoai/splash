@@ -1565,6 +1565,8 @@ def main():
             tokenizer,
             override=custom,
             opens_own_message=family.chat_format.opens_own_message,
+            think_close=family.chat_format.template_think_close,
+            generation_prompt_varies=family.chat_format.generation_prompt_varies,
         )
         print_status(f"Chat template · {chat_templates.describe()}")
         # Unset, a budget ends thinking as the template closes it, so that the

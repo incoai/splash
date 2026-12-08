@@ -130,7 +130,7 @@ def _prepare(target, draft, mmproj, language_only, models_root):
         source, inspected = _inspect(target, mmproj, language_only, Path(scratch))
         inspected = _prepared_tower(target, mmproj, source, inspected, Path(scratch))
         repo = _draft(inspected.family, draft)
-        files = upstream.draft_files(repo, inspected)
+        files = {} if repo is None else upstream.draft_files(repo, inspected)
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
     record = upstream.assembly_record(str(target), inspected, source, repo)
     return upstream.publish(models_root, link, record, files)
@@ -294,9 +294,17 @@ def _draft(family, draft):
     draft released for family at the commit the Hugging Face cache records
     for its default branch, or where the cache lacks it or holds it in part
     a draft the family named before that it holds (upstream.family_draft),
-    with no request to the Hub (hub.Repository.resolve)."""
+    with no request to the Hub (hub.Repository.resolve), or None for a family
+    whose models run without one (draft_optional)."""
     if draft:
         return hub.Repository.local_directory(draft)
+    if family.draft_optional:
+        return None
+    if family.draft_repo is None:
+        raise ModelError(
+            f"no DFlash2 draft is released for {family.name}; pass the directory "
+            f"of a {family.name} DFlash2 draft as draft"
+        )
     try:
         return upstream.family_draft(
             family,
