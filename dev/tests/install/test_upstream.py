@@ -92,7 +92,12 @@ class UpstreamTest(unittest.TestCase):
         return output.getvalue(), warnings.getvalue()
 
     def test_every_family_names_its_own_draft_repository(self):
-        repos = [family.draft_repo for family in families.FAMILIES]
+        # Of the families a draft is released for; the others name none.
+        repos = [
+            family.draft_repo
+            for family in families.FAMILIES
+            if family.draft_repo is not None
+        ]
         # The drafts a family named before are no family's now.
         repos += [repo for family in families.FAMILIES for repo in family.former_drafts]
         for repo in repos:
@@ -1241,7 +1246,7 @@ class UpstreamTest(unittest.TestCase):
     def test_a_model_splash_cannot_serve_is_refused_before_its_vision_tower(self):
         # With vision or without, a BF16 release as transformers saves it,
         # its tower named model.visual.*, and a model of another size with an
-        # MLX tower, as Qwen3.5-4B is, are refused for what they are, before
+        # MLX tower, as Qwen3.5-2B is, are refused for what they are, before
         # anything but config.json is fetched.
         def tower(root, prefix):
             (root / "model.safetensors").unlink()
@@ -1264,7 +1269,7 @@ class UpstreamTest(unittest.TestCase):
             tower(root, "model.visual.")
 
         def other_size(root):
-            mlx_target(root, DENSE, changes={"hidden_size": 2560})
+            mlx_target(root, DENSE, changes={"hidden_size": 2048})
             tower(root, "vision_tower.")
 
         fake = FakeHub(self, self.cache)
@@ -1278,10 +1283,10 @@ class UpstreamTest(unittest.TestCase):
                 r"supported GGUF",
             ),
             (
-                "mlx-community/Qwen3.5-4B-MLX-4bit",
+                "mlx-community/Qwen3.5-2B-MLX-4bit",
                 other_size,
                 UNSUPPORTED.format(
-                    "text config hidden_size: safetensors 2560, Qwen3.8-27B 5120"
+                    "text config hidden_size: safetensors 2048, Qwen3.8-27B 5120"
                 ),
             ),
         ):
@@ -2430,6 +2435,34 @@ class UpstreamTest(unittest.TestCase):
             assembly.verify(chosen.link)["sources"]["draft"]["revision"], DRAFT_COMMIT
         )
         self.assertEqual(list(moved.iterdir()), [])
+
+    def test_a_family_without_a_released_draft_installs_with_draft_model(self):
+        # Qwen3.5-9B's family names no draft: without
+        # --draft-model its models are refused before any weight downloads,
+        # and with one they install as any family's do.
+        fake = fake_hub(self, self.cache)
+        unreleased = dataclasses.replace(DENSE, draft_repo=None)
+        with mock.patch.object(families, "FAMILIES", (unreleased, MOE)):
+            with self.assertRaisesRegex(
+                models.ModelError,
+                f"^no DFlash2 draft is released for {DENSE.name}; pass "
+                f"--draft-model with the repository or local directory of a "
+                f"{DENSE.name} DFlash2 draft$",
+            ):
+                self.prepare(selection(self.root))
+            self.assertFalse(
+                [name for name in fake.downloads if name.endswith(".safetensors")]
+            )
+            local = draft_dir(self.root / "draft", DENSE)
+            chosen = selection(self.root, draft_model=str(local))
+            self.prepare(chosen)
+            # Installed, the selection (its --draft-model with it) starts
+            # again on the draft its installation records.
+            output, _ = self.prepare(chosen)
+            self.assertIn("is already installed", output)
+        self.assertEqual(
+            assembly.verify(chosen.link)["sources"]["draft"]["repo"], str(local)
+        )
 
     def test_an_incompatible_draft_is_an_error_not_a_crash(self):
         fake_hub(self, self.cache)

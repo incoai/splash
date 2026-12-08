@@ -102,9 +102,9 @@ std::string kernelPrefix(kv::Layout layout) { return std::string(kv::formatFacts
 // A layout's split or reduce pipeline.
 std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
   const bool sparse = selectsBlocks(layout);
-  // The kernels of four KV heads, the first compiled, have no suffix; a
-  // sparse geometry's, which reads token-major values, end in _vt.
-  const std::string suffix = layout.kvHeads == 4 ? "" : "_kv" + std::to_string(layout.kvHeads) + "_g" +
+  // The kernels of four KV heads in groups of six, the first compiled, have
+  // no suffix; a sparse geometry's, which reads token-major values, end in _vt.
+  const std::string suffix = layout.kvHeads == 4 && queryHeads == 24 ? "" : "_kv" + std::to_string(layout.kvHeads) + "_g" +
                                                             std::to_string(queryHeads / layout.kvHeads) +
                                                             (sparse ? "_vt" : "");
   const std::string format = kernelPrefix(layout) + "_";

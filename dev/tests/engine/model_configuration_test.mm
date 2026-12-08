@@ -201,16 +201,39 @@ void testFamilies(const std::filesystem::path &fixtures) {
                       .with(&SourceModel::draft, "61\n", "61,\n      63\n"))
                   .draft == model::draftLayout(5120, 248320, 3, 8192, 1e6F, ownLayers),
           "a draft's own sizes were not its descriptor's");
+  // Qwen3.5-9B's model type is the Qwen3.8-27B's: its sizes name its
+  // family. Its conversion states tie_word_embeddings beside its
+  // text_config, not in it.
+  {
+    const model::ModelDescriptor descriptor = inspect(mlxModel(fixtures, "qwen3.5-9b"));
+    require(descriptor.target == model::TargetLayout{model::kQwen3_5_9BLayout} &&
+                descriptor.draft == test::qwen3_5_9BDraft(),
+            "an MLX Qwen3.5-9B made another descriptor");
+  }
+  // With its vision tower: the 27-block one, projecting into the 9B's width,
+  // its Q, K and V fp32.
+  {
+    ops::VisionLayout tower;
+    tower.outputHiddenSize = 4096;
+    tower.fp32Attention = true;
+    const model::ModelDescriptor descriptor =
+        inspect(mlxModel(fixtures, "qwen3.5-9b").with(&SourceModel::record, R"("none")", R"("safetensors")"));
+    require(descriptor.visionSource == model::VisionSource::Safetensors && descriptor.vision == tower,
+            "an MLX Qwen3.5-9B with its vision tower made another descriptor");
+  }
+  refuses(mlxModel(fixtures, "qwen3.5-9b").with(&SourceModel::config, R"("tie_word_embeddings": false)",
+                                                R"("tie_word_embeddings": true)"),
+          "text config tie_word_embeddings must be false", "a Qwen3.5-9B of a tied head was accepted");
   // The model type names the family; the sizes every source's config states
   // tell its target from other models of the architecture, which Splash does
-  // not serve, such as Qwen3.5-4B.
+  // not serve, such as Qwen3.5-2B.
   constexpr std::string_view supported =
       "; supported: Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B (Ornith-1.5-122B), Qwen3.8-Flash-Next";
   struct Refused final {
     std::string_view from, to, difference;
   };
   for (const Refused &refused : std::initializer_list<Refused>{
-           {R"("hidden_size": 5120)", R"("hidden_size": 2560)", "text config hidden_size: safetensors 2560, Qwen3.8-27B 5120"},
+           {R"("hidden_size": 5120)", R"("hidden_size": 2048)", "text config hidden_size: safetensors 2048, Qwen3.8-27B 5120"},
            {R"("num_hidden_layers": 64)", R"("num_hidden_layers": 32)",
             "text config num_hidden_layers: safetensors 32, Qwen3.8-27B 64"},
            {R"("model_type": "qwen3_5_text")", R"("model_type": "gemma3_text")", "text model type gemma3_text"},
@@ -276,8 +299,8 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
   gguf.config = kDenseGgufConfig;
   require(inspect(gguf).targetSource == model::TargetSource::Gguf, "a GGUF's derived config was refused");
   // A difference names the source that states the value beside the family.
-  refuses(gguf.with(&SourceModel::config, R"("hidden_size":5120)", R"("hidden_size":4096)"),
-          "(text config hidden_size: GGUF 4096, Qwen3.8-27B 5120)", "a GGUF of another width was accepted");
+  refuses(gguf.with(&SourceModel::config, R"("hidden_size":5120)", R"("hidden_size":3584)"),
+          "(text config hidden_size: GGUF 3584, Qwen3.8-27B 5120)", "a GGUF of another width was accepted");
 
   struct Refused final {
     std::string SourceModel::*file;

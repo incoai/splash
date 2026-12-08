@@ -126,22 +126,25 @@ kernel void vision_prepare_positions(
 // QKV preparation: apply 2D rope to Q and K, scatter into per-head layouts.
 // Q, K: (heads, padded_tokens, 80); V: (heads, key_tile, 128, 72). Padded
 // tokens are written as zeros so full 128-key tiles are always readable and
-// hold finite values under the softmax mask.
+// hold finite values under the softmax mask. T is the projection's and the
+// planes' type: bf16, or fp32 for a tower whose layout keeps them fp32
+// (VisionLayout::fp32Attention, ops/Vision.cpp).
 
+template <typename T>
 kernel void vision_qkv_prepare(
-    device const bfloat *qkv [[buffer(0)]],
+    device const T *qkv [[buffer(0)]],
     device const float *rope_cos [[buffer(1)]],
     device const float *rope_sin [[buffer(2)]],
-    device bfloat *queries [[buffer(3)]],
-    device bfloat *keys [[buffer(4)]],
-    device bfloat *values [[buffer(5)]],
+    device T *queries [[buffer(3)]],
+    device T *keys [[buffer(4)]],
+    device T *values [[buffer(5)]],
     constant VisionQkvParams &params [[buffer(6)]],
     uint token [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]])
 {
     constexpr ushort half_dim = kVisionHeadDim / 2;
     const bool valid = token < params.tokens;
-    device const bfloat *row =
+    device const T *row =
         qkv + ulong(token) * 3 * kVisionHeads * kVisionHeadDim;
     device const float *cos_row = rope_cos + ulong(token) * kVisionHeadDim;
     device const float *sin_row = rope_sin + ulong(token) * kVisionHeadDim;
@@ -155,11 +158,11 @@ kernel void vision_qkv_prepare(
         ulong plane = (ulong(head) * params.padded_tokens + token) *
             kVisionQkDim + dim;
         if (!valid || dim >= kVisionHeadDim) {
-            queries[plane] = bfloat(0.0f);
-            keys[plane] = bfloat(0.0f);
+            queries[plane] = T(0.0f);
+            keys[plane] = T(0.0f);
             if (dim < kVisionHeadDim) {
                 values[(((ulong(head) * tiles + key_tile) * 128) + within) *
-                       kVisionHeadDim + dim] = bfloat(0.0f);
+                       kVisionHeadDim + dim] = T(0.0f);
             }
             continue;
         }
@@ -169,12 +172,23 @@ kernel void vision_qkv_prepare(
         float sign = dim < half_dim ? -1.0f : 1.0f;
         float cos_value = cos_row[dim];
         float sin_value = sin_row[dim];
-        queries[plane] = bfloat(float(row[base]) * cos_value +
+        queries[plane] = T(float(row[base]) * cos_value +
             sign * float(row[rotated]) * sin_value);
-        keys[plane] = bfloat(float(row[kVisionHidden + base]) * cos_value +
+        keys[plane] = T(float(row[kVisionHidden + base]) * cos_value +
             sign * float(row[kVisionHidden + rotated]) * sin_value);
         values[(((ulong(head) * tiles + key_tile) * 128) + within) *
                kVisionHeadDim + dim] =
-            bfloat(float(row[2 * kVisionHidden + base]));
+            T(float(row[2 * kVisionHidden + base]));
     }
 }
+
+template [[host_name("vision_qkv_prepare")]] kernel void
+vision_qkv_prepare<bfloat>(device const bfloat *, device const float *,
+                           device const float *, device bfloat *,
+                           device bfloat *, device bfloat *,
+                           constant VisionQkvParams &, uint, uint);
+template [[host_name("vision_qkv_prepare_f32")]] kernel void
+vision_qkv_prepare<float>(device const float *, device const float *,
+                          device const float *, device float *, device float *,
+                          device float *, constant VisionQkvParams &, uint,
+                          uint);

@@ -1592,6 +1592,11 @@ def _resolve_draft(family, selection, installed, target):
     a draft the family named before where the cache lacks its own
     (family_draft), and a --draft-revision commit may be one of such a
     draft's (_draft_names)."""
+    if selection.draft_model is None and family.draft_repo is None:
+        raise models.ModelError(
+            f"no DFlash2 draft is released for {family.name}; pass --draft-model "
+            f"with the repository or local directory of a {family.name} DFlash2 draft"
+        )
     recorded = installed and installed["sources"]["draft"]
     asked = target.listed
     if recorded and not asked:

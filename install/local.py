@@ -61,7 +61,7 @@ def prepare_local_model(
     branch, as `hf download REPO` and `splash serve` record it; where the
     cache lacks it, a draft the family named before that the cache holds
     (Qwen4-35B-A3B's RadixArk/Qwen4-35B-A3B-Dflash2), which a printed line
-    names.
+    names; a family with no released draft needs one.
     mmproj: a GGUF target's vision projector, a GGUF file, with which it
     serves images; a GGUF target serves text only without one, as one of a
     family without a vision tower (Flint) always does. An MLX target's
@@ -297,6 +297,11 @@ def _draft(family, draft):
     with no request to the Hub (hub.Repository.resolve)."""
     if draft:
         return hub.Repository.local_directory(draft)
+    if family.draft_repo is None:
+        raise ModelError(
+            f"no DFlash2 draft is released for {family.name}; pass the directory "
+            f"of a {family.name} DFlash2 draft as draft"
+        )
     try:
         return upstream.family_draft(
             family,
