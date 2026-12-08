@@ -1445,10 +1445,11 @@ renders an alias: `high` for `medium`, `xhigh` for `high` and `max`, `low` for
 `minimal`; one that rejects `none` renders by `enable_thinking` alone while
 thinking is off. Qwen4's templates take `xhigh`, `high`, `low` and `off` alone,
 so on Qwen4 `medium` renders as `high`, `max` as `xhigh`, `minimal` as `low`
-and `none` as `off`. A
-template that cannot give the thinking a request asks for, one that always or
-never thinks, renders as it can, and the request reasons as its prompt does. A
-template that refuses a request's messages returns 400 with its reason.
+and `none` as `off`. The startup log lists the aliases for each template with
+distinct reasoning efforts. A template that cannot give the thinking a request
+asks for, one that always or never thinks, renders as it can, and the request
+reasons as its prompt does. A template that refuses a request's messages
+returns 400 with its reason.
 
 Flint's template has no thinking switch: its generation prompt is
 `<|assistant|>` alone, whatever the effort or `enable_thinking`, and the model

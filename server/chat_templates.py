@@ -380,15 +380,23 @@ class ChatTemplates:
 
     def describe(self):
         """One line for the startup log."""
-        return " · ".join(
-            ("" if name is None else f"{name} ")
-            + _DESCRIPTIONS[template.later_system].format(template.original)
-            + ", "
-            + _DECLARATIONS[template.later_tools]
-            + ", "
-            + _generation_description(template.generation_prompts)
-            for name, template in self.templates.items()
-        )
+        descriptions = []
+        for name, template in self.templates.items():
+            prefix = "" if name is None else f"{name} "
+            parts = [
+                prefix + _DESCRIPTIONS[template.later_system].format(template.original),
+                _DECLARATIONS[template.later_tools],
+            ]
+            aliases = [
+                f"{effort} → {alias}"
+                for effort, alias in REASONING_EFFORT_ALIASES.items()
+                if template.effort_names.get(effort) == alias
+            ]
+            if aliases:
+                parts.append("reasoning effort aliases: " + ", ".join(aliases))
+            parts.append(_generation_description(template.generation_prompts))
+            descriptions.append(", ".join(parts))
+        return " · ".join(descriptions)
 
 
 # Startup log text for each outcome; {} names what the unmodified template

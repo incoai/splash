@@ -251,12 +251,18 @@ class ChatTemplateProbeTests(unittest.TestCase):
                     templates.status(),
                     {"later_system": PATCHED, "later_tools": TOP_LEVEL},
                 )
+                aliases = (
+                    "reasoning effort aliases: high → xhigh, max → xhigh, minimal → low, "
+                    if name.startswith("qwen38")
+                    else ""
+                )
                 # This tokenizer reads any text as one token.
                 self.assertEqual(
                     templates.describe(),
                     "patched to render later system messages in place "
                     f"(the original template {ORIGINAL[name]} them), "
                     "declares later tools with the top-level tools, "
+                    f"{aliases}"
                     "generation prompt 1 token",
                 )
 
@@ -554,6 +560,13 @@ class ChatTemplateProbeTests(unittest.TestCase):
         self.assertEqual(
             chat_templates.tokenizer_reasoning("/nowhere", FLINT),
             {"thinks": None, "efforts": [], "default": None},
+        )
+
+    def test_startup_description_reports_template_reasoning_aliases(self):
+        qwen4 = ChatTemplates(tokenizer(source("qwen4_gguf"))).describe()
+        self.assertIn(
+            "reasoning effort aliases: medium → high, max → xhigh, minimal → low, ",
+            qwen4,
         )
 
     def test_reasoning_names_the_efforts_a_template_tells_apart(self):
