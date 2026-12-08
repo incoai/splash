@@ -23,11 +23,36 @@ using metal::MetalBuffer;
 constexpr uint64_t kBf16Bytes = 2;
 constexpr uint64_t kFloatBytes = 4;
 
-// The one vision tower the kernels are specialized for; its projections'
-// sizes are DenseLinear's to check (requireWeights).
+// The vision towers the kernels are specialized for; their projections'
+// sizes are DenseLinear's to check (requireWeights). Qwen's
+// 27 blocks of 1152 (Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-9B) and
+// Qwen3.5-4B's 24 of 1024 (vision.metal's _h1024_d64 kernels).
 constexpr VisionLayout kTower{};
-// Queries and keys of the tower's heads as the dense attention reads them.
-constexpr uint32_t kQkDimension = splash_dense_attention_padded(kTower.headDimension);
+constexpr VisionLayout kSmallTower = kQwen3_5SmallVisionLayout;
+// Queries and keys of a tower's heads as the dense attention reads them
+// (72 padded to 80, 64 as it is).
+constexpr uint32_t qkDimension(const VisionLayout &layout) noexcept {
+  return splash_dense_attention_padded(layout.headDimension);
+}
+static_assert(qkDimension(kTower) == 80 && qkDimension(kSmallTower) == 64);
+
+// The tower a layout names, whatever text width it projects into and
+// whatever type its attention keeps (only the 27-block tower has the fp32
+// kernels: requireLayout).
+const VisionLayout *towerOf(const VisionLayout &layout) noexcept {
+  for (const VisionLayout *tower : {&kTower, &kSmallTower}) {
+    VisionLayout candidate = layout;
+    candidate.outputHiddenSize = tower->outputHiddenSize;
+    candidate.fp32Attention = tower->fp32Attention;
+    if (candidate == *tower) return tower;
+  }
+  return nullptr;
+}
+
+// A kernel's name for the layout's tower: the 27-block tower's unsuffixed.
+std::string towerKernel(const VisionLayout &layout, const char *name) {
+  return std::string(name) + (towerOf(layout) == &kSmallTower ? "_h1024_d64" : "");
+}
 
 // Scratch tensor byte sizes for one encoder sized to maximumPatches. The
 // projections read whole row tiles, attention reads whole key tiles, and the
@@ -50,22 +75,23 @@ std::array<uint64_t, 11> scratchLayout(const VisionLayout &layout,
       std::max(rows * 3 * hidden * qkvBytes,
                mergedRows * layout.mergedHiddenSize * kBf16Bytes), // Qkv
       rows * layout.paddedIntermediateSize * kBf16Bytes,         // Intermediate
-      headRows * kQkDimension * qkvBytes,                        // Queries
-      headRows * kQkDimension * qkvBytes,                        // Keys
+      headRows * qkDimension(layout) * qkvBytes,                 // Queries
+      headRows * qkDimension(layout) * qkvBytes,                 // Keys
       headRows * layout.headDimension * qkvBytes,                // Values
       rows * hidden * kBf16Bytes,                                // Context
   };
 }
 
 void requireLayout(const VisionLayout &layout) {
-  // The targets share the same vision tower; only the language-space
-  // projection width varies with the text model.
-  VisionLayout tower = layout;
-  tower.outputHiddenSize = kTower.outputHiddenSize;
-  tower.fp32Attention = kTower.fp32Attention;
-  if (tower != kTower || !layout.outputHiddenSize) {
+  // Two Qwen towers have kernels: the 27 blocks of 1152 and Qwen3.5-4B's 24
+  // of 1024 (towerOf). The language-space projection width is the text
+  // model's.
+  if (!towerOf(layout) || !layout.outputHiddenSize) {
     throw std::invalid_argument(
-        "vision kernels are specialized for the Qwen3.5 27-block tower");
+        "vision kernels are specialized for the Qwen3.5 27-block tower and Qwen3.5-4B's 24-block one");
+  }
+  if (layout.fp32Attention && towerOf(layout) != &kTower) {
+    throw std::invalid_argument("fp32 vision attention has kernels for the Qwen3.5 27-block tower only");
   }
 }
 
@@ -196,7 +222,8 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
   const auto plane = [&](Scratch tensor, uint32_t width) {
     return HeadTensor{scratch(tensor), padded * width, width};
   };
-  const DenseAttentionTensors attention{plane(Scratch::Queries, kQkDimension), plane(Scratch::Keys, kQkDimension),
+  const uint32_t qk = qkDimension(layout);
+  const DenseAttentionTensors attention{plane(Scratch::Queries, qk), plane(Scratch::Keys, qk),
                                         plane(Scratch::Values, layout.headDimension),
                                         {scratch(Scratch::Context), layout.headDimension, layout.hiddenSize}};
   const float scale = 1.0F / std::sqrt(static_cast<float>(layout.headDimension));
@@ -208,7 +235,7 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
   graph.add("vision_patchify", {pixels, scratch(Scratch::Patches)}, gridParams,
             {tokens, 1, 1});
   // The positions start the residual stream the patch embedding adds to.
-  graph.add("vision_prepare_positions",
+  graph.add(towerKernel(layout, "vision_prepare_positions"),
             {model_.positionTable, hidden, scratch(Scratch::RopeCos),
              scratch(Scratch::RopeSin)},
             gridParams, {tokens, 1, 1});
@@ -227,7 +254,7 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
                fp32 ? DenseEpilogue::Fp32 : DenseEpilogue::None);
     // Padded key tokens are zeroed by the prepare pass so every 128-key tile
     // is finite under the softmax mask.
-    graph.add(fp32 ? "vision_qkv_prepare_f32" : "vision_qkv_prepare",
+    graph.add(fp32 ? std::string("vision_qkv_prepare_f32") : towerKernel(layout, "vision_qkv_prepare"),
               {qkv, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin),
                scratch(Scratch::Queries), scratch(Scratch::Keys),
                scratch(Scratch::Values)},
@@ -242,7 +269,7 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
                scratch(Scratch::Intermediate), hidden, tokens, DenseEpilogue::Residual);
   }
 
-  // The merger reads the normalized rows as (merged, 4608): four consecutive
+  // The merger reads the normalized rows as (merged, 4 x hidden): four consecutive
   // block-major patches form one merged token.
   Normalization::addLayer(graph, hidden, model_.mergerNorm, normalized, hiddenSize, tokens, epsilon);
   dense_.add(graph, model_.mergerUpProjection, layout.mergedHiddenSize, layout.mergedHiddenSize, normalized,

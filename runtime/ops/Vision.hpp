@@ -46,6 +46,24 @@ struct VisionLayout final {
   bool operator==(const VisionLayout &) const = default;
 };
 
+// Qwen3.5-4B's tower: Qwen's, at 24 blocks of width 1024,
+// 16 heads of 64, an MLP of 4096 (unpadded) and a merged width of 4096. Its
+// position and Q/K/V kernels are vision.metal's _h1024_d64 instantiations;
+// the Qwen3.5-9B's tower is the 27-block default.
+inline constexpr VisionLayout kQwen3_5SmallVisionLayout{.tower = VisionTower::Qwen,
+                                                        .depth = 24,
+                                                        .hiddenSize = 1024,
+                                                        .patchDimension = 1536,
+                                                        .paddedPatchDimension = 1536,
+                                                        .intermediateSize = 4096,
+                                                        .paddedIntermediateSize = 4096,
+                                                        .mergedHiddenSize = 4096,
+                                                        .heads = 16,
+                                                        .headDimension = 64,
+                                                        .positionGridSide = 48,
+                                                        .patchSize = 16,
+                                                        .spatialMerge = 2};
+
 // Inkling 2's tower (clip.vision.projector_type inkling2v): 23 blocks of
 // width 1024, 16 heads of 64, an MLP of 4096, 20-pixel RGB patches (1200
 // values, stored padded to 1280), a learned 32x32 position grid, and a 2x2

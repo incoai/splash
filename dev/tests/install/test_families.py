@@ -47,6 +47,13 @@ UNUSABLE = {
         "--sparse-kv-memory",
         "--loop-adapter",
     },
+    "Qwen3.5-4B": {
+        "--expert-memory",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--loop-adapter",
+    },
     "Flint": {
         "--language-only",
         "--state-format",

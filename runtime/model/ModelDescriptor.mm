@@ -364,7 +364,7 @@ void validateTextConfig(NSDictionary *text, const QwenHybridLayout &target, Targ
                    {{"intermediate_size", target.intermediateSize}});
   requireBooleans(text, "text config",
                   {{"attention_bias", false},
-                   {"tie_word_embeddings", false}});
+                   {"tie_word_embeddings", target.tiedEmbeddings}});
   if (statesAttentionGate) requireBooleans(text, "text config", {{"attn_output_gate", true}});
   // The gate of the GDN's gated norm, where a config names it.
   if (text[@"output_gate_type"])
@@ -1327,9 +1327,18 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
     if (draft) dflashLayout = readDraftLayout(draft, layout);
   }, *target);
-  // The family's tower, projecting into its text model's width.
+  // The family's tower, projecting into its text model's width: its
+  // layout's own geometry where it states one (QwenHybridLayout::visionGeometry).
   const ops::VisionLayout vision = std::visit(
-      [](const auto &layout) { return ops::visionLayout(layout.visionTower, layout.hiddenSize); }, *target);
+      [](const auto &layout) {
+        ops::VisionLayout tower = ops::visionLayout(layout.visionTower, layout.hiddenSize);
+        if (layout.visionGeometry) {
+          tower = *layout.visionGeometry;
+          tower.outputHiddenSize = layout.hiddenSize;
+        }
+        return tower;
+      },
+      *target);
   ModelDescriptor result =
       makeModelDescriptor(std::move(name), *target, dflashLayout, vision, targetSource, visionSource);
   // An AutoRound export can have thousands of per-module overrides.

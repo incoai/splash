@@ -82,6 +82,37 @@ inline constexpr Qwen3_8Layout kQwen3_5_9BLayout{
                       .intermediateSize = 12288},
                      "Qwen3.5-9B"}};
 
+// Qwen3.5-4B and its fine-tunes: the 9B's heads at a 2560 hidden width, its
+// FFN 9216 wide and its head its token table (tiedEmbeddings).
+inline constexpr Qwen3_8Layout kQwen3_5_4BLayout{
+    QwenHybridLayout{{.nativeContextTokens = 262'144,
+                      .yarnContextTokens = 1'010'000,
+                      .layers = 32,
+                      .hiddenSize = 2560,
+                      .vocabularySize = 248320,
+                      .packedGdnWidth = 12544,
+                      .packedFullWidth = 10240,
+                      .convolutionDimension = 8192,
+                      .gdnKeyHeads = 16,
+                      .gdnValueHeads = 32,
+                      .gdnHeadDimension = 128,
+                      .attentionWidth = 4096,
+                      .attentionQueryHeads = 16,
+                      .attentionKvHeads = 4,
+                      .attentionHeadDimension = 256,
+                      .attentionNormMean = 1.497F,
+                      .rotaryPairs = SPLASH_TARGET_ROPE_PAIRS,
+                      .rotaryTheta = 10'000'000.0F,
+                      .fullAttentionPeriod = 4,
+                      .maskToken = 248077,
+                      .stopTokens = {248044, 248046},
+                      .draftVocabulary = kQwenDraftVocabulary,
+                      .tiedEmbeddings = true,
+                      .ffnKind = QwenFfnKind::Dense,
+                      .intermediateSize = 9216},
+                     "Qwen3.5-4B",
+                     ops::kQwen3_5SmallVisionLayout}};
+
 struct Qwen3_8LayerWeights final {
   ops::NormWeights inputNorm;
   QwenMixerWeights mixer;
