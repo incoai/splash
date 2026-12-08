@@ -681,6 +681,21 @@ struct AppStateTests {
         }
         state.installer.dismissFinished()
         #expect(state.installer.finished == nil)
+        // A check that fetches a draft alone counts it, as the model's own download has not begun.
+        let fetched = fake.root.appending(path: "fetched")
+        try """
+        import os, time
+        print('{"event": "download", "repo": "a/b-draft", "done": 1, "total": 2}', flush=True)
+        while not os.path.exists("\(fetched.path)"):
+            time.sleep(0.05)
+        """.write(to: installer, atomically: true, encoding: .utf8)
+        state.checkForUpdates("a/b")
+        try await waitFor(state.installer.draftProgress != nil, "the draft's download")
+        #expect(state.installer.draftProgress?.repo == "a/b-draft" && state.installer.progress == nil)
+        await Snapshot.save("server-draft-download", MainView().environment(state))
+        try "".write(to: fetched, atomically: true, encoding: .utf8)
+        try await waitFor(!state.installer.running, "the check")
+        #expect(state.installer.draftProgress == nil)
         // A download is no check.
         state.download("a/b")
         #expect(state.installer.work == .download)
@@ -1518,6 +1533,48 @@ struct ModelFamilyTests {
         await Snapshot.save("server-awaiting-vision", MainView().environment(state))
         state.options["--language-only"] = "true"
         #expect(state.awaitingVision.isEmpty)
+    }
+
+    /// An installation of a draft its family named before its own, as Splash before 1.8.0 installed
+    /// Qwen4-35B-A3B's, awaits the family's, which an update installs: the record's draft of the
+    /// installation a start serves, by Text only as set, is one of the family's `former_drafts`.
+    /// One of the family's own draft and one of a family that named none before do not.
+    @Test func anInstallationOfItsFamilysFormerDraftAwaitsItsDraft() async throws {
+        let fake = try FakeRuntime("splash-families", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let runtime = Runtime(root: fake.root)
+        let former = "RadixArk/Qwen4-35B-A3B-Dflash2", own = "incoai/Qwen4-35B-A3B-DFlash2"
+        try #"print('{"Qwen4-35B-A3B": {"unusable": [], "former_drafts": ["\#(former)"]}, "Flint": {"unusable": ["--language-only"], "former_drafts": []}}')"#
+            .write(to: runtime.root.appending(path: "install/families.py"), atomically: true, encoding: .utf8)
+        func record(_ model: String, family: String, draft: String, textOnly: Bool = false) throws {
+            let folder = textOnly
+                ? runtime.models.appending(path: ".selections/\(Runtime.textOnlySelection(model))")
+                : runtime.models.appending(path: model)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let sources = #""target": {"repo": "\#(model)", "revision": null}, "draft": {"repo": "\#(draft)", "revision": null}"#
+            try #"{"model": "\#(model)", "family": "\#(family)", "files": {}, "sources": {\#(sources)}}"#
+                .write(to: folder.appending(path: "model.json"), atomically: true, encoding: .utf8)
+        }
+        try record("a/Qwen4-GGUF:Q4", family: "Qwen4-35B-A3B", draft: former)
+        try record("b/Qwen4-GGUF:Q4", family: "Qwen4-35B-A3B", draft: own)
+        // Text only's installation beside b's, made offline from a cache that held RadixArk's draft.
+        try record("b/Qwen4-GGUF:Q4", family: "Qwen4-35B-A3B", draft: former, textOnly: true)
+        try record("c/Flint-GGUF:Q4", family: "Flint", draft: former)
+        // Installed with Text only alone.
+        try record("d/Qwen4-GGUF:Q4", family: "Qwen4-35B-A3B", draft: former, textOnly: true)
+        let listed = runtime.installedModels()
+        #expect(listed.map(\.draft) == [former, own, former, former])
+        #expect(listed.map(\.textOnlyDraft) == [nil, former, nil, nil])
+        let state = fake.state()
+        defer { state.quit() }
+        await state.launch()
+        #expect(state.installed.count == 4)
+        #expect(state.awaitingDraft.map(\.id) == ["a/Qwen4-GGUF:Q4"])
+        await Snapshot.save("server-awaiting-draft", MainView().environment(state))
+        // A start with Text only on serves b's and d's installations of RadixArk's draft; a has
+        // none with that option until its next start makes one.
+        state.options["--language-only"] = "true"
+        #expect(state.awaitingDraft.map(\.id) == ["b/Qwen4-GGUF:Q4", "d/Qwen4-GGUF:Q4"])
     }
 
     @Test func theRuntimeReportsWhatEachFamilyMakesOfTheOptions() async throws {

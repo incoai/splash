@@ -140,8 +140,14 @@ deletes it with `install/models.py remove`. The Server offers that check as
 Update for an installation that serves text only though its family serves
 images and its record gives no reason (`vision_unavailable`), as an
 Inkling-2-Mini installation from 1.7.2 does: only a start that reaches the Hub
-takes its tower in ([Vision](models.md#vision)). While a model runs, the Server
-shows its context limit, from `/v1/models`, and its `/status`, asked every 2 s,
+takes its tower in ([Vision](models.md#vision)). It offers it, too, where the
+installation a start serves, by Text only as set, has a draft its family named
+before its own (the family report's `former_drafts`), as a Qwen4-35B-A3B
+installation from 1.7.8 has RadixArk's: only a start that reaches the Hub
+takes the family's own ([Drafts](models.md#drafts)). The download's row counts
+the draft's bytes under its bar while the model's own files have not begun,
+all that such an update fetches. While a model runs, the Server shows its context
+limit, from `/v1/models`, and its `/status`, asked every 2 s,
 or every 10 s while neither the window nor the menu bar's panel is open: requests,
 answering and prompt speed, time to first token, the tokens generated, read and
 taken from the cache, and the Metal memory it holds, with a row for each

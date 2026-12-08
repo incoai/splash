@@ -93,6 +93,17 @@ class OptionReportTests(unittest.TestCase):
             },
             {name: CONTEXT.get(name, (262144, 1010000)) for name in UNUSABLE},
         )
+        # The drafts each family named before its own, which the app offers
+        # an installation of the update from.
+        self.assertEqual(
+            {name: family["former_drafts"] for name, family in report.items()},
+            {
+                name: ["RadixArk/Qwen4-35B-A3B-Dflash2"]
+                if name == "Qwen4-35B-A3B"
+                else []
+                for name in UNUSABLE
+            },
+        )
         # Each family's default --activations, which the app's menu names.
         self.assertEqual(
             {name: family["activations"] for name, family in report.items()},

@@ -672,6 +672,28 @@ holds them. A checkpoint is installed only when the engine accepts its
 configuration with the target's (its `model-check`), so a draft of another
 architecture never replaces one that loads.
 
+A family also names the drafts it named before (`former_drafts`):
+Qwen4-35B-A3B's was RadixArk's `RadixArk/Qwen4-35B-A3B-Dflash2` until 1.8.0.
+Where the family's draft can come only from the Hub cache and the cache lacks
+it, or holds only the part of it a download stopped before its weights left,
+the first former draft the cache holds whole stands in: a new installation
+without the Hub (`--offline`, a Hub that does not answer, `install/cached.py`),
+and [local files](#local-model-files) prepared. Its line names it, and how the
+family's own is had: a later start that reaches the Hub, for a new
+installation; `hf download` of the family's own, for local files; nothing, at
+a target commit (`--revision`), whose installation never asks for its draft
+again. `install/cached.py` prints nothing; the app's notice says it. Without a
+former draft, the family's own is refused as before, and `--draft-model` has
+none standing in. A 40-hex `--draft-revision` without `--draft-model` is a
+commit of the family's draft or of a former one, as 1.7.8's of Qwen4-35B-A3B
+named RadixArk's: a new installation looks for it in each in turn, and one that
+records it asks for no draft. An installation of a former draft moves to the
+family's own at a start that asks the Hub for its draft, fetching it, as from
+any other draft; one started without the Hub, or at a target commit
+(`--revision`), keeps the draft it has. The app, whose starts ask the Hub
+nothing, offers Update, its check for updates, where the installation a start
+serves by Text only as set has a former draft.
+
 A draft's `config.json` states its layers, intermediate size, rotary base and
 the target layers whose rows it reads (`dflash_config.target_layer_ids`,
 ascending, at most eight); its hidden size, vocabulary and mask token are its
@@ -1408,9 +1430,12 @@ name; it selects no files and makes no Hub request in this mode. Preparation
 never contacts the Hub, whether or not `--offline` is set. `--draft-model`
 must name a local compatible DFlash2 draft directory; without one, the
 family's released draft must already be in the Hub cache at the commit its
-default branch records, as `hf download REPO` or `splash serve` leaves it. A
-missing draft is refused with its download instruction; it is never downloaded
-implicitly.
+default branch records, as `hf download REPO` or `splash serve` leaves it, or,
+where the cache lacks it or holds only part of it, a draft the family named
+before ([Drafts](#drafts)): `RadixArk/Qwen4-35B-A3B-Dflash2` for
+Qwen4-35B-A3B, with a line naming it and the `hf download` of the family's
+own, which the next start takes. A missing draft is refused with its download
+instruction; it is never downloaded implicitly.
 
 `--mmproj` supplies a local BF16, F32 or F16 GGUF vision projector (or Q8_0,
 for Inkling 2). Without
@@ -1457,7 +1482,9 @@ or have no use.
 - `draft`: the directory of a DFlash2 draft ([Drafts](#drafts)). Without
   one, the family's released draft is taken from the Hugging Face cache, at
   the commit last recorded there for its default branch, as `hf download
-  incoai/Qwen3.8-27B-DFlash2` and `splash serve` record it.
+  incoai/Qwen3.8-27B-DFlash2` and `splash serve` record it, or where the
+  cache lacks it or holds only part of it a draft the family named before
+  that it holds whole.
 - `mmproj`: a GGUF target's vision projector ([Vision](#vision)); without
   one, a GGUF target serves text only, and a target of a family without a
   vision tower refuses one. An MLX target serves images with the tower in
