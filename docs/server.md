@@ -1460,7 +1460,11 @@ renders an alias: `high` for `medium`, `xhigh` for `high` and `max`, `low` for
 `minimal`; one that rejects `none` renders by `enable_thinking` alone while
 thinking is off. Qwen4's templates take `xhigh`, `high`, `low` and `off` alone,
 so on Qwen4 `medium` renders as `high`, `max` as `xhigh`, `minimal` as `low`
-and `none` as `off`. A
+and `none` as `off`. The server logs the first request of each effort served
+as its alias, as
+`Reasoning effort · medium is served as high: the chat template of <model> rejects medium`,
+and `/status` lists each such effort with its alias as
+`reasoning_effort_aliases` (`{"medium": "high"}`). A
 template that cannot give the thinking a request asks for, one that always or
 never thinks, renders as it can, and the request reasons as its prompt does. A
 template that refuses a request's messages returns 400 with its reason.
