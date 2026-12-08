@@ -7,6 +7,9 @@
 #include "ops/VideoToolboxKvCodec.hpp"
 
 #include <algorithm>
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -22,11 +25,22 @@ constexpr uint8_t kAnnexBStart[4] = {0x00, 0x00, 0x00, 0x01};
 
 uint32_t crc32Update(uint32_t crc, const uint8_t *data, size_t size) noexcept {
   uint32_t c = ~crc;
-  for (size_t i = 0; i < size; ++i) {
+  size_t i = 0;
+#if defined(__ARM_FEATURE_CRC32)
+  for (; i + 8 <= size; i += 8) {
+    uint64_t v = 0;
+    std::memcpy(&v, data + i, 8);
+    c = __crc32d(c, v);
+  }
+  for (; i < size; ++i)
+    c = __crc32b(c, data[i]);
+#else
+  for (; i < size; ++i) {
     c ^= data[i];
     for (int b = 0; b < 8; ++b)
       c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
   }
+#endif
   return ~c;
 }
 
@@ -727,153 +741,220 @@ std::vector<std::vector<std::byte>> VideoToolboxKvCodec::decodeIndexOnly(const C
 }
 
 KvBatchInput VideoToolboxKvCodec::decode(const CompressedKvChunk &chunk) {
-  const uint32_t layers = chunk.attentionLayers;
-  const uint32_t tokens = chunk.pageCount * kPageTokens;
-  const uint32_t width = chunk.width;
-  const uint32_t rowsPerLayer = 2 * tokens;
-  const uint32_t maxLayersPerSlice = std::max<uint32_t>(1, chunk.sliceHeight / rowsPerLayer);
-  const size_t elemBytes = chunk.format == Format::BFloat16 ? sizeof(uint16_t) : sizeof(int8_t);
-  const size_t layerTensorBytes = static_cast<size_t>(tokens) * width * elemBytes;
+  auto results = decodeBatch(std::span<const CompressedKvChunk>(&chunk, 1));
+  return std::move(results.front());
+}
 
-  KvBatchInput out;
-  out.pageCount = chunk.pageCount;
-  out.preserveSinks = chunk.sinkTokens > 0;
-  out.keys.resize(layers);
-  out.values.resize(layers);
-  out.kScales.resize(layers);
-  out.vScales.resize(layers);
-  out.index = decodeIndexOnly(chunk);
+std::vector<KvBatchInput> VideoToolboxKvCodec::decodeBatch(std::span<const CompressedKvChunk> chunks) {
+  std::vector<KvBatchInput> outputs(chunks.size());
+  if (chunks.empty())
+    return outputs;
 
-  const std::vector<std::byte> rawMeta = lzfseDecompress(chunk.metaPayload, chunk.metaUncompressedBytes);
-  std::vector<LayerRange> ranges(layers);
-  std::vector<std::vector<std::byte>> sinkK(layers);
-  std::vector<std::vector<std::byte>> sinkV(layers);
-  size_t metaOff = 0;
-  const size_t sinkBytes = static_cast<size_t>(chunk.sinkTokens) * width * elemBytes;
+  struct MetaState final {
+    std::vector<LayerRange> ranges;
+    std::vector<std::vector<std::byte>> sinkK;
+    std::vector<std::vector<std::byte>> sinkV;
+  };
+  std::vector<MetaState> metas(chunks.size());
 
-  for (uint32_t l = 0; l < layers; ++l) {
-    out.keys[l].resize(layerTensorBytes);
-    out.values[l].resize(layerTensorBytes);
-    if (chunk.format == Format::BFloat16) {
-      ranges[l] = readPod<LayerRange>(rawMeta, metaOff);
-    } else {
-      const uint32_t ksLen = readPod<uint32_t>(rawMeta, metaOff);
-      const uint32_t vsLen = readPod<uint32_t>(rawMeta, metaOff);
-      if (metaOff + ksLen + vsLen > rawMeta.size())
-        throw std::runtime_error("VideoToolboxKvCodec: truncated scale metadata");
-      out.kScales[l].assign(rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff),
-                            rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff + ksLen));
-      metaOff += ksLen;
-      out.vScales[l].assign(rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff),
-                            rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff + vsLen));
-      metaOff += vsLen;
-    }
-    if (sinkBytes > 0) {
-      if (metaOff + 2 * sinkBytes > rawMeta.size())
-        throw std::runtime_error("VideoToolboxKvCodec: truncated sink metadata");
-      sinkK[l].assign(rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff),
-                      rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff + sinkBytes));
-      metaOff += sinkBytes;
-      sinkV[l].assign(rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff),
-                      rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff + sinkBytes));
-      metaOff += sinkBytes;
-    }
-  }
-
-  size_t hevcOff = 0;
-  for (uint32_t s = 0; s < chunk.sliceByteLengths.size(); ++s) {
-    const uint32_t sLen = chunk.sliceByteLengths[s];
-    if (hevcOff + sLen > chunk.hevcPayload.size())
-      throw std::runtime_error("VideoToolboxKvCodec: truncated HEVC slice");
-    const ParsedAnnexB parsed =
-        parseAnnexB(std::span<const std::byte>(chunk.hevcPayload.data() + hevcOff, sLen));
-    hevcOff += sLen;
-
-    impl_->ensureDecoder(parsed.paramSets);
-
-    CMBlockBufferRef blockBuf = nullptr;
-    OSStatus st = CMBlockBufferCreateWithMemoryBlock(
-        kCFAllocatorDefault, nullptr, parsed.hvccFrame.size(), kCFAllocatorDefault, nullptr, 0,
-        parsed.hvccFrame.size(), 0, &blockBuf);
-    if (st != noErr || !blockBuf)
-      throw std::runtime_error("VideoToolboxKvCodec: CMBlockBufferCreate failed");
-    CMBlockBufferReplaceDataBytes(parsed.hvccFrame.data(), blockBuf, 0, parsed.hvccFrame.size());
-
-    CMSampleBufferRef sampleBuf = nullptr;
-    const size_t sampleSize = parsed.hvccFrame.size();
-    st = CMSampleBufferCreateReady(kCFAllocatorDefault, blockBuf, impl_->decFormat, 1, 0, nullptr, 1, &sampleSize,
-                                   &sampleBuf);
-    CFRelease(blockBuf);
-    if (st != noErr || !sampleBuf)
-      throw std::runtime_error("VideoToolboxKvCodec: CMSampleBufferCreateReady failed");
-
+  struct PendingSlice final {
+    size_t chunkIdx = 0;
+    uint32_t sliceIdx = 0;
     DecodeCapture capture;
-    st = VTDecompressionSessionDecodeFrame(impl_->decSession, sampleBuf, 0, &capture, nullptr);
-    CFRelease(sampleBuf);
-    if (st != noErr)
-      throw std::runtime_error("VideoToolboxKvCodec: VTDecompressionSessionDecodeFrame failed");
-    VTDecompressionSessionWaitForAsynchronousFrames(impl_->decSession);
-    if (capture.status != noErr || !capture.pixelBuffer)
-      throw std::runtime_error("VideoToolboxKvCodec: HEVC decode frame failed");
+  };
+  std::vector<std::unique_ptr<PendingSlice>> pending;
+  pending.reserve(chunks.size());
 
-    CVPixelBufferLockBaseAddress(capture.pixelBuffer, kCVPixelBufferLock_ReadOnly);
-    const auto *yBase = static_cast<const uint16_t *>(CVPixelBufferGetBaseAddressOfPlane(capture.pixelBuffer, 0));
-    const size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(capture.pixelBuffer, 0) / sizeof(uint16_t);
+  // 1. Unpack lossless metadata and submit all HEVC slices asynchronously into the Media Engine.
+  for (size_t ci = 0; ci < chunks.size(); ++ci) {
+    const CompressedKvChunk &chunk = chunks[ci];
+    const uint32_t layers = chunk.attentionLayers;
+    const uint32_t tokens = chunk.pageCount * kPageTokens;
+    const uint32_t width = chunk.width;
+    const size_t elemBytes = chunk.format == Format::BFloat16 ? sizeof(uint16_t) : sizeof(int8_t);
+    const size_t layerTensorBytes = static_cast<size_t>(tokens) * width * elemBytes;
 
-    const uint32_t firstLayer = s * maxLayersPerSlice;
-    const uint32_t endLayer = std::min(layers, firstLayer + maxLayersPerSlice);
-    uint32_t inRow = 0;
+    KvBatchInput &out = outputs[ci];
+    out.pageCount = chunk.pageCount;
+    out.preserveSinks = chunk.sinkTokens > 0;
+    out.keys.resize(layers);
+    out.values.resize(layers);
+    out.kScales.resize(layers);
+    out.vScales.resize(layers);
+    out.index = decodeIndexOnly(chunk);
 
-    for (uint32_t l = firstLayer; l < endLayer; ++l) {
+    MetaState &meta = metas[ci];
+    meta.ranges.resize(layers);
+    meta.sinkK.resize(layers);
+    meta.sinkV.resize(layers);
+
+    const std::vector<std::byte> rawMeta = lzfseDecompress(chunk.metaPayload, chunk.metaUncompressedBytes);
+    size_t metaOff = 0;
+    const size_t sinkBytes = static_cast<size_t>(chunk.sinkTokens) * width * elemBytes;
+
+    for (uint32_t l = 0; l < layers; ++l) {
+      out.keys[l].resize(layerTensorBytes);
+      out.values[l].resize(layerTensorBytes);
       if (chunk.format == Format::BFloat16) {
-        auto *kp = reinterpret_cast<uint16_t *>(out.keys[l].data());
-        auto *vp = reinterpret_cast<uint16_t *>(out.values[l].data());
-        const float kMin = ranges[l].kMin;
-        const float kScale = (ranges[l].kMax - kMin) / 1023.0f;
-        const float vMin = ranges[l].vMin;
-        const float vScale = (ranges[l].vMax - vMin) / 1023.0f;
-        for (uint32_t t = 0; t < tokens; ++t) {
-          const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
-          uint16_t *dst = kp + static_cast<size_t>(t) * width;
-          for (uint32_t x = 0; x < width; ++x)
-            dst[x] = floatToBf16(kMin + static_cast<float>(src[x] >> 6) * kScale);
-        }
-        for (uint32_t t = 0; t < tokens; ++t) {
-          const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
-          uint16_t *dst = vp + static_cast<size_t>(t) * width;
-          for (uint32_t x = 0; x < width; ++x)
-            dst[x] = floatToBf16(vMin + static_cast<float>(src[x] >> 6) * vScale);
-        }
+        meta.ranges[l] = readPod<LayerRange>(rawMeta, metaOff);
       } else {
-        auto *kp = reinterpret_cast<int8_t *>(out.keys[l].data());
-        auto *vp = reinterpret_cast<int8_t *>(out.values[l].data());
-        for (uint32_t t = 0; t < tokens; ++t) {
-          const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
-          int8_t *dst = kp + static_cast<size_t>(t) * width;
-          for (uint32_t x = 0; x < width; ++x) {
-            const int32_t q10 = static_cast<int32_t>(src[x] >> 6);
-            dst[x] = static_cast<int8_t>(std::clamp(((q10 + 2) >> 2) - 128, -128, 127));
-          }
-        }
-        for (uint32_t t = 0; t < tokens; ++t) {
-          const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
-          int8_t *dst = vp + static_cast<size_t>(t) * width;
-          for (uint32_t x = 0; x < width; ++x) {
-            const int32_t q10 = static_cast<int32_t>(src[x] >> 6);
-            dst[x] = static_cast<int8_t>(std::clamp(((q10 + 2) >> 2) - 128, -128, 127));
-          }
-        }
+        const uint32_t ksLen = readPod<uint32_t>(rawMeta, metaOff);
+        const uint32_t vsLen = readPod<uint32_t>(rawMeta, metaOff);
+        if (metaOff + ksLen + vsLen > rawMeta.size())
+          throw std::runtime_error("VideoToolboxKvCodec: truncated scale metadata");
+        out.kScales[l].assign(rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff),
+                              rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff + ksLen));
+        metaOff += ksLen;
+        out.vScales[l].assign(rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff),
+                              rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff + vsLen));
+        metaOff += vsLen;
       }
       if (sinkBytes > 0) {
-        std::memcpy(out.keys[l].data(), sinkK[l].data(), sinkBytes);
-        std::memcpy(out.values[l].data(), sinkV[l].data(), sinkBytes);
+        if (metaOff + 2 * sinkBytes > rawMeta.size())
+          throw std::runtime_error("VideoToolboxKvCodec: truncated sink metadata");
+        meta.sinkK[l].assign(rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff),
+                             rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff + sinkBytes));
+        metaOff += sinkBytes;
+        meta.sinkV[l].assign(rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff),
+                             rawMeta.begin() + static_cast<std::ptrdiff_t>(metaOff + sinkBytes));
+        metaOff += sinkBytes;
       }
     }
 
-    CVPixelBufferUnlockBaseAddress(capture.pixelBuffer, kCVPixelBufferLock_ReadOnly);
-    CVPixelBufferRelease(capture.pixelBuffer);
+    size_t hevcOff = 0;
+    for (uint32_t s = 0; s < chunk.sliceByteLengths.size(); ++s) {
+      const uint32_t sLen = chunk.sliceByteLengths[s];
+      if (hevcOff + sLen > chunk.hevcPayload.size())
+        throw std::runtime_error("VideoToolboxKvCodec: truncated HEVC slice");
+      const ParsedAnnexB parsed =
+          parseAnnexB(std::span<const std::byte>(chunk.hevcPayload.data() + hevcOff, sLen));
+      hevcOff += sLen;
+
+      // Flush pending frames before recreating decoder if format parameters changed.
+      if (impl_->decSession && impl_->decParamSets != parsed.paramSets)
+        VTDecompressionSessionWaitForAsynchronousFrames(impl_->decSession);
+      impl_->ensureDecoder(parsed.paramSets);
+
+      CMBlockBufferRef blockBuf = nullptr;
+      OSStatus st = CMBlockBufferCreateWithMemoryBlock(
+          kCFAllocatorDefault, nullptr, parsed.hvccFrame.size(), kCFAllocatorDefault, nullptr, 0,
+          parsed.hvccFrame.size(), 0, &blockBuf);
+      if (st != noErr || !blockBuf)
+        throw std::runtime_error("VideoToolboxKvCodec: CMBlockBufferCreate failed");
+      CMBlockBufferReplaceDataBytes(parsed.hvccFrame.data(), blockBuf, 0, parsed.hvccFrame.size());
+
+      CMSampleBufferRef sampleBuf = nullptr;
+      const size_t sampleSize = parsed.hvccFrame.size();
+      st = CMSampleBufferCreateReady(kCFAllocatorDefault, blockBuf, impl_->decFormat, 1, 0, nullptr, 1, &sampleSize,
+                                     &sampleBuf);
+      CFRelease(blockBuf);
+      if (st != noErr || !sampleBuf)
+        throw std::runtime_error("VideoToolboxKvCodec: CMSampleBufferCreateReady failed");
+
+      auto ps = std::make_unique<PendingSlice>();
+      ps->chunkIdx = ci;
+      ps->sliceIdx = s;
+      const VTDecodeFrameFlags flags = kVTDecodeFrame_EnableAsynchronousDecompression;
+      st = VTDecompressionSessionDecodeFrame(impl_->decSession, sampleBuf, flags, &ps->capture, nullptr);
+      CFRelease(sampleBuf);
+      if (st != noErr)
+        throw std::runtime_error("VideoToolboxKvCodec: VTDecompressionSessionDecodeFrame failed");
+      pending.push_back(std::move(ps));
+    }
   }
-  return out;
+
+  // 2. Drain the Media Engine ONCE for the entire batch.
+  if (impl_->decSession)
+    VTDecompressionSessionWaitForAsynchronousFrames(impl_->decSession);
+
+  // 3. Unpack all decoded CVPixelBuffers back to BF16 / INT8 planes.
+  auto releaseAll = [&]() noexcept {
+    for (auto &ps : pending) {
+      if (ps->capture.pixelBuffer) {
+        CVPixelBufferRelease(ps->capture.pixelBuffer);
+        ps->capture.pixelBuffer = nullptr;
+      }
+    }
+  };
+
+  try {
+    for (auto &ps : pending) {
+      if (ps->capture.status != noErr || !ps->capture.pixelBuffer)
+        throw std::runtime_error("VideoToolboxKvCodec: HEVC decode frame failed");
+
+      const CompressedKvChunk &chunk = chunks[ps->chunkIdx];
+      KvBatchInput &out = outputs[ps->chunkIdx];
+      const MetaState &meta = metas[ps->chunkIdx];
+      const uint32_t layers = chunk.attentionLayers;
+      const uint32_t tokens = chunk.pageCount * kPageTokens;
+      const uint32_t width = chunk.width;
+      const uint32_t rowsPerLayer = 2 * tokens;
+      const uint32_t maxLayersPerSlice = std::max<uint32_t>(1, chunk.sliceHeight / rowsPerLayer);
+      const size_t elemBytes = chunk.format == Format::BFloat16 ? sizeof(uint16_t) : sizeof(int8_t);
+      const size_t sinkBytes = static_cast<size_t>(chunk.sinkTokens) * width * elemBytes;
+
+      CVPixelBufferLockBaseAddress(ps->capture.pixelBuffer, kCVPixelBufferLock_ReadOnly);
+      const auto *yBase = static_cast<const uint16_t *>(CVPixelBufferGetBaseAddressOfPlane(ps->capture.pixelBuffer, 0));
+      const size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(ps->capture.pixelBuffer, 0) / sizeof(uint16_t);
+
+      const uint32_t firstLayer = ps->sliceIdx * maxLayersPerSlice;
+      const uint32_t endLayer = std::min(layers, firstLayer + maxLayersPerSlice);
+      uint32_t inRow = 0;
+
+      for (uint32_t l = firstLayer; l < endLayer; ++l) {
+        if (chunk.format == Format::BFloat16) {
+          auto *kp = reinterpret_cast<uint16_t *>(out.keys[l].data());
+          auto *vp = reinterpret_cast<uint16_t *>(out.values[l].data());
+          const float kMin = meta.ranges[l].kMin;
+          const float kScale = (meta.ranges[l].kMax - kMin) / 1023.0f;
+          const float vMin = meta.ranges[l].vMin;
+          const float vScale = (meta.ranges[l].vMax - vMin) / 1023.0f;
+          for (uint32_t t = 0; t < tokens; ++t) {
+            const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
+            uint16_t *dst = kp + static_cast<size_t>(t) * width;
+            for (uint32_t x = 0; x < width; ++x)
+              dst[x] = floatToBf16(kMin + static_cast<float>(src[x] >> 6) * kScale);
+          }
+          for (uint32_t t = 0; t < tokens; ++t) {
+            const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
+            uint16_t *dst = vp + static_cast<size_t>(t) * width;
+            for (uint32_t x = 0; x < width; ++x)
+              dst[x] = floatToBf16(vMin + static_cast<float>(src[x] >> 6) * vScale);
+          }
+        } else {
+          auto *kp = reinterpret_cast<int8_t *>(out.keys[l].data());
+          auto *vp = reinterpret_cast<int8_t *>(out.values[l].data());
+          for (uint32_t t = 0; t < tokens; ++t) {
+            const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
+            int8_t *dst = kp + static_cast<size_t>(t) * width;
+            for (uint32_t x = 0; x < width; ++x) {
+              const int32_t q10 = static_cast<int32_t>(src[x] >> 6);
+              dst[x] = static_cast<int8_t>(std::clamp(((q10 + 2) >> 2) - 128, -128, 127));
+            }
+          }
+          for (uint32_t t = 0; t < tokens; ++t) {
+            const uint16_t *src = yBase + static_cast<size_t>(inRow++) * yStride;
+            int8_t *dst = vp + static_cast<size_t>(t) * width;
+            for (uint32_t x = 0; x < width; ++x) {
+              const int32_t q10 = static_cast<int32_t>(src[x] >> 6);
+              dst[x] = static_cast<int8_t>(std::clamp(((q10 + 2) >> 2) - 128, -128, 127));
+            }
+          }
+        }
+        if (sinkBytes > 0) {
+          std::memcpy(out.keys[l].data(), meta.sinkK[l].data(), sinkBytes);
+          std::memcpy(out.values[l].data(), meta.sinkV[l].data(), sinkBytes);
+        }
+      }
+      CVPixelBufferUnlockBaseAddress(ps->capture.pixelBuffer, kCVPixelBufferLock_ReadOnly);
+      CVPixelBufferRelease(ps->capture.pixelBuffer);
+      ps->capture.pixelBuffer = nullptr;
+    }
+  } catch (...) {
+    releaseAll();
+    throw;
+  }
+  return outputs;
 }
 
 } // namespace splash::kv

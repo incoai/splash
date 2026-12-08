@@ -283,6 +283,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/PagedAttention.cpp \
 	runtime/ops/PageStorage.cpp \
 	runtime/ops/KvSlotFormat.cpp \
+	runtime/ops/Q4KvCodec.cpp \
 	runtime/ops/RoPE.cpp \
 	runtime/ops/RowCopy.cpp \
 	runtime/ops/Sampling.cpp \

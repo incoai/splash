@@ -1353,10 +1353,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     std::unique_ptr<BasicCompressedKvTier<kv::PageStorage>> compressedKvTier;
     if (!disk.kv.empty()) {
       kvTier = std::make_unique<KvPageTier>(*kvPages, kvFormat, disk.kv, readers);
-      if (config.kvColdHevc && !kvLayout.windowedLayers) {
+      if (config.kvColdCodec && !kvLayout.windowedLayers) {
+        const bool isQ4 = *config.kvColdCodec == model::CompressedKvStore::Codec::Q4;
         std::optional<model::CompressedKvStore::Persistence> coldPersistence;
         if (disk.persistent.directory) {
-          const std::string tagStr = cacheNamespace + ":hevc10";
+          const std::string tagStr = cacheNamespace + (isQ4 ? ":q4" : ":hevc10");
           std::vector<std::byte> tag(tagStr.size());
           std::memcpy(tag.data(), tagStr.data(), tagStr.size());
           coldPersistence = model::CompressedKvStore::Persistence{
@@ -1369,10 +1370,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         const uint64_t coldQuotaBytes = std::max<uint64_t>(4096, ((rawSlotBytes / 3) + 4095) & ~uint64_t{4095});
         auto coldStore = std::make_shared<model::CompressedKvStore>(
             kvLayout, kv::VideoToolboxKvConfig{.quality = config.kvColdQuality}, coldQuotaBytes, disk.budget,
-            std::move(coldPersistence));
+            std::move(coldPersistence), *config.kvColdCodec);
         compressedKvTier =
             std::make_unique<BasicCompressedKvTier<kv::PageStorage>>(*kvPages, *kvTier, std::move(coldStore));
-        logLine("KV cold codec: hevc10 (VideoToolbox 10-bit HEVC, quality=", config.kvColdQuality,
+        logLine("KV cold codec: ", isQ4 ? "q4 (block-32 4-bit" : "hevc10 (VideoToolbox 10-bit HEVC, quality=",
+                isQ4 ? "" : std::to_string(config.kvColdQuality),
                 ", persistent=", compressedKvTier->persistent() ? "on" : "off", ").");
       }
     }

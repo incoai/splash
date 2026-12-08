@@ -79,6 +79,9 @@ public:
 
   [[nodiscard]] CompressedKvChunk encode(const KvBatchInput &input);
   [[nodiscard]] KvBatchInput decode(const CompressedKvChunk &chunk);
+  // Pipelined batch decode: submits all chunks asynchronously into the Media Engine
+  // and drains once per batch rather than once per 32-token page.
+  [[nodiscard]] std::vector<KvBatchInput> decodeBatch(std::span<const CompressedKvChunk> chunks);
   [[nodiscard]] std::vector<std::vector<std::byte>> decodeIndexOnly(const CompressedKvChunk &chunk) const;
 
 private:

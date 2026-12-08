@@ -133,9 +133,8 @@ struct RuntimeResourcesConfig {
   // back (--persistent-cache), instead of temporary files that go with the
   // process.
   bool persistentCache = false;
-  // --kv-cold-codec hevc10: compress cold (Persist/Reclaim) KV blocks using
-  // Apple's hardware VideoToolbox 10-bit HEVC Media Engine instead of raw SSD slots.
-  bool kvColdHevc = false;
+  // --kv-cold-codec q4|hevc10: compress cold (Persist/Reclaim) KV blocks.
+  std::optional<model::CompressedKvStore::Codec> kvColdCodec;
   float kvColdQuality = 0.75f;
   // The volume a directory lives on (volumeOf), which the automatic quota
   // reads for each place the tier may keep its files before it opens them,

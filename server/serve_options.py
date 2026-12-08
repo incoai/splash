@@ -834,11 +834,11 @@ SERVE_OPTIONS = (
         "--kv-cold-codec",
         "cache",
         dict(
-            choices=("none", "hevc10"),
+            choices=("none", "q4", "hevc10"),
             default="none",
             help="codec for cold (Persist/Reclaim) SSD KV blocks: none keeps raw "
-            "direct-I/O pages; hevc10 compresses them on Apple's hardware Media "
-            "Engine via VideoToolbox 10-bit HEVC (default: none)",
+            "direct-I/O pages; q4 packs block-32 4-bit KV on CPU; hevc10 uses "
+            "Apple's hardware Media Engine via VideoToolbox 10-bit HEVC (default: none)",
         ),
         engine=EngineArgument("--kv-cold-codec"),
     ),

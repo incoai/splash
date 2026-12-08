@@ -270,7 +270,7 @@ OPTIONS = {
     ),
     "--kv-cold-codec": values(
         "--kv-cold-codec",
-        {"none": "none", "hevc10": "hevc10"},
+        {"none": "none", "q4": "q4", "hevc10": "hevc10"},
         ("h264", "auto", ""),
     ),
     "--kv-cold-quality": values(

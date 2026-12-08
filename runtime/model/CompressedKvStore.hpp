@@ -2,6 +2,7 @@
 
 #include "AwakeClock.hpp"
 #include "model/SlotFile.hpp"
+#include "ops/Q4KvCodec.hpp"
 #include "ops/VideoToolboxKvCodec.hpp"
 
 #include <atomic>
@@ -26,10 +27,12 @@ namespace splash::model {
 // persistence compatible with CacheDirectory adoption across restarts.
 class CompressedKvStore final {
 public:
+  enum class Codec : uint8_t { Hevc10, Q4 };
   static constexpr uint32_t kMaxPendingWrites = 64;
   static constexpr uint32_t kMaxPendingRestores = 4096;
   static constexpr uint32_t kEncodeWorkers = 2;
   static constexpr uint32_t kDecodeWorkers = 4;
+  static constexpr uint32_t kDecodeBatchSize = 16;
 
   struct Persistence final {
     std::filesystem::path blobPath;
@@ -83,7 +86,8 @@ public:
   };
 
   CompressedKvStore(kv::Layout layout, kv::VideoToolboxKvConfig codecConfig, uint64_t slotQuotaBytes,
-                    std::shared_ptr<DiskBudget> budget, std::optional<Persistence> persistence = std::nullopt);
+                    std::shared_ptr<DiskBudget> budget, std::optional<Persistence> persistence = std::nullopt,
+                    Codec codec = Codec::Hevc10);
   ~CompressedKvStore();
 
   CompressedKvStore(const CompressedKvStore &) = delete;
@@ -149,6 +153,7 @@ private:
 
   kv::Layout layout_;
   kv::VideoToolboxKvConfig codecConfig_;
+  Codec codecKind_ = Codec::Hevc10;
   uint64_t slotQuotaBytes_ = 0;
   std::shared_ptr<DiskBudget> budget_;
   std::optional<Persistence> persistence_;
