@@ -1128,6 +1128,9 @@ private:
   static void pagesChanged(Request &active, uint32_t first) noexcept;
   // The window unit of the request's logical page `index`.
   [[nodiscard]] static std::vector<uint32_t> windowAt(const Request &active, uint32_t index);
+  // windowAt into a caller-owned buffer, cleared first: a publish loop
+  // refills one buffer per block instead of allocating per block.
+  static void windowAtInto(const Request &active, uint32_t index, std::vector<uint32_t> &window);
   // The first logical page a command of the request reads its window from:
   // windowPages pages before its published blocks end, as its rows lie at
   // or past them.
@@ -2251,6 +2254,10 @@ private:
   // free memory a reclaim waits for (pendingPages); the other copies
   // persist() keeps hold only their blocks.
   std::vector<Write> writes_;
+  // Writes in flight by class (writes()), kept at the two push sites and
+  // the one erase in pollTransfers, so counting a class is O(1) rather
+  // than a scan of every write in flight.
+  std::array<uint32_t, 3> writeCounts_{};
   PersistCursor persisting_;
   // Write-through waits after a write found the volume full, until the
   // active limit holds another slot beside the copies of the KV requests
