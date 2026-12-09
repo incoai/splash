@@ -148,6 +148,9 @@ struct RuntimeContext final {
   // The lanes its arenas hold, the most requests it runs at once, as its
   // start chose them (QwenTargetGeometry::lanes).
   uint32_t lanes = ExecutionLimits::defaultLanes;
+  // Whether its context may reach sharded selection, as its start's plan
+  // holds it (QwenTargetGeometry::shardedSelection).
+  bool shardedSelection = true;
 };
 
 // What the step costs a start's decode warmups measure follow
@@ -228,12 +231,14 @@ struct StreamedParts final {
 };
 // The lane state and arenas of `model`'s geometry with `parts` streaming,
 // whatever streams of it as it loaded, of a runtime of `lanes` lanes
-// (QwenTargetGeometry::lanes).
+// (QwenTargetGeometry::lanes), with sharded selection's scratch where
+// `shardedSelection` (ModelMemoryPlan::plannedWithShardedSelection; the
+// engine's plan takes it in later, ModelMemoryPlan::holdShardedSelection).
 [[nodiscard]] ModelMemoryPlan
 plannedRuntimeMemory(const LoadedModel &model,
                      const ops::ExecutionPlans &operators,
                      kv::Format kvFormat, ops::GdnStateFormat stateFormat, StreamedParts parts,
-                     uint32_t lanes = ExecutionLimits::defaultLanes);
+                     uint32_t lanes = ExecutionLimits::defaultLanes, bool shardedSelection = true);
 // Those of a model of `descriptor` whose target's files give `target`
 // (plannedTargetGeometry) with `parts` streaming, before it loads: they plan
 // the stores of every part that may stream (engine::planStreamedMemory).
@@ -241,7 +246,8 @@ plannedRuntimeMemory(const LoadedModel &model,
                                                    const QwenTargetGeometry &target,
                                                    const ops::ExecutionPlans &operators, kv::Format kvFormat,
                                                    ops::GdnStateFormat stateFormat, StreamedParts parts,
-                                                   uint32_t lanes = ExecutionLimits::defaultLanes);
+                                                   uint32_t lanes = ExecutionLimits::defaultLanes,
+                                                   bool shardedSelection = true);
 [[nodiscard]] std::unique_ptr<RuntimeModel>
 createRuntime(RuntimeContext context);
 

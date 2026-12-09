@@ -159,11 +159,12 @@ struct BlockIndexer final {
   [[nodiscard]] static constexpr uint64_t selectScratchRowBytes() noexcept {
     return BLOCK_INDEXER_SELECT_SCRATCH_ROW_BYTES;
   }
-  // Whether a lane's anchor can reach sharded selection in a window of
-  // `contextTokens`, a verify block's rows past it: a window that cannot
-  // reserves no selection scratch.
+  // Whether a lane's anchor, at most `contextTokens` in, can reach sharded
+  // selection: the verify rows past it count in no history, so a context of
+  // 128K tokens cannot, and a runtime of such a context reserves no
+  // selection scratch.
   [[nodiscard]] static constexpr bool shardsSelection(uint64_t contextTokens) noexcept {
-    return (contextTokens + SPLASH_SPECULATIVE_SCRATCH_TOKENS) / BLOCK_INDEXER_BLOCK > kShardedSelectBlocks;
+    return contextTokens / BLOCK_INDEXER_BLOCK > kShardedSelectBlocks;
   }
   // A verify step's scores and bitmaps: each row's of the blocks complete
   // before its anchor from the index and of those its path completes from
