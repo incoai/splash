@@ -122,4 +122,24 @@ void addSwiGluTile(metal::CommandGraph &graph, const Projection &gate, const Pro
             LoraTileParams{rows, width, 0, 0, 0, tile}, tiles(width, rows), {32, 1, 1});
 }
 
+void addSharedSwigluScale(metal::CommandGraph &graph, metal::MetalBuffer gate, metal::MetalBuffer inter,
+                          metal::MetalBuffer scalars, uint32_t rows, uint32_t width, bool gated) {
+  if (!rows || !width) throw std::invalid_argument("invalid shared swiglu rows");
+  requireBytes(gate, uint64_t{rows} * width * sizeof(uint16_t), "shared swiglu gate");
+  requireBytes(inter, uint64_t{rows} * width * sizeof(uint16_t), "shared swiglu intermediate");
+  if (gated) requireBytes(scalars, uint64_t{rows} * sizeof(float), "shared swiglu scalar gate");
+  graph.add("shared_swiglu_scale", {std::move(gate), std::move(inter), std::move(scalars)},
+            SharedSwigluParams{rows, width, gated ? 1u : 0u}, {(width + 255) / 256 * 256, rows, 1}, {256, 1, 1});
+}
+
+void addSharedScalarGate(metal::CommandGraph &graph, metal::MetalBuffer x, metal::MetalBuffer w,
+                         metal::MetalBuffer scalars, uint32_t rows, uint32_t hidden) {
+  if (!rows || !hidden) throw std::invalid_argument("invalid shared scalar gate rows");
+  requireBytes(x, uint64_t{rows} * hidden * sizeof(uint16_t), "shared scalar gate input");
+  requireBytes(w, uint64_t{hidden} * sizeof(float), "shared scalar gate weight");
+  requireBytes(scalars, uint64_t{rows} * sizeof(float), "shared scalar gate output");
+  graph.add("shared_scalar_gate", {std::move(x), std::move(w), std::move(scalars)}, SharedScalarParams{rows, hidden},
+            {1, rows, 1}, {256, 1, 1});
+}
+
 } // namespace splash::ops::lora

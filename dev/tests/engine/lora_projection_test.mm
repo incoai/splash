@@ -561,7 +561,7 @@ void adapter(MetalBackend &backend) {
     const test::TemporaryDirectory directory("splash-lora-adapter");
     test::writeSyntheticShard(directory.path() / "adapter_model.safetensors", shard);
     const std::vector<model::LoraLayerTargets> targets = layers.targets();
-    model::attachLoraAdapter(backend, targets, directory.path(), layout, weights);
+    model::attachLoraAdapter(backend, targets, directory.path(), layout, weights, true);
     return model::loraAdapterBytes(directory.path(), layout);
   };
   Layers layers(backend);

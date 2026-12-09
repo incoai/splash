@@ -54,6 +54,15 @@ void addTile(metal::CommandGraph &graph, const Projection &p, const LoraRows &do
 // `h`.
 void addSwiGluTile(metal::CommandGraph &graph, const Projection &gate, const Projection &up, const LoraRows &down,
                    metal::MetalBuffer gateRows, metal::MetalBuffer upRows, metal::MetalBuffer h, uint32_t rows);
+// inter = bf16(inter * silu(gate)) (shared_swiglu_scale), each row also by
+// sigmoid(scalars[row]) where `gated` (a block's scalar-shared gate); gate
+// and inter hold `rows` bf16 rows of `width` values, inter in place.
+void addSharedSwigluScale(metal::CommandGraph &graph, metal::MetalBuffer gate, metal::MetalBuffer inter,
+                          metal::MetalBuffer scalars, uint32_t rows, uint32_t width, bool gated);
+// scalars[row] = x[row] . w (shared_scalar_gate): x bf16 rows of `hidden`
+// values, w the scalar gate's F32 row.
+void addSharedScalarGate(metal::CommandGraph &graph, metal::MetalBuffer x, metal::MetalBuffer w,
+                         metal::MetalBuffer scalars, uint32_t rows, uint32_t hidden);
 
 } // namespace lora
 } // namespace splash::ops

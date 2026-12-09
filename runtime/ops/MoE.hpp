@@ -264,8 +264,13 @@ struct BlockMoeWeights final {
   ExpertChunks chunks = {};
   // A biased selection's bias (MoeShape::selectionBias), F32 [experts].
   metal::MetalBuffer selectionBias = {};
+  // The shared expert as dense projections (gate, up, down; the scalar
+  // gate stays its F32 segment), present only where a runtime LoRA adapter
+  // updates the shared expert (model/LoraAdapter): the MoE passes then read
+  // zeroed shared segments and the target runs this FFN beside them.
+  Projection sharedGateProjection, sharedUpProjection, sharedDownProjection;
+  bool sharedLora = false;
 };
-
 // The one chunk of a block whose routed segments hold all its `slots`
 // experts, slot e expert e: its floor chunk, of floorSlots = chunkSlots =
 // slots, gate's, up's and down's plane0, plane1Slot() and meta, which

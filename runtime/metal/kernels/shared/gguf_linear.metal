@@ -978,3 +978,39 @@ GGUF_DECODE_INT8_FORMAT(FmtPQ20, pq20)
 #undef GGUF_SEGMENT_INDEX
 #undef GGUF_SEGMENTS
 #undef GGUF_SEGMENT
+
+// The shared expert's activation rows of a dense FFN a LoRA adapter runs
+// outside the MoE passes (model/LoraAdapter): inter = bf16(float(inter) *
+// silu(float(gate)) * (gated ? sigmoid(scalars[row]) : 1)), the scalar gate
+// product a block's routing weights the shared slices by (ops::MoeShape).
+kernel void shared_swiglu_scale(device const bfloat *gate [[buffer(0)]], device bfloat *inter [[buffer(1)]],
+                                device const float *scalars [[buffer(2)]],
+                                constant SharedSwigluParams &p [[buffer(3)]],
+                                uint2 position [[thread_position_in_grid]]) {
+  const uint column = position.x, row = position.y;
+  if (row >= p.rows || column >= p.width) return;
+  const ulong index = ulong(row) * p.width + column;
+  float value = float(inter[index]) * splash_silu(float(gate[index]));
+  if (p.gated) value *= splash_sigmoid(scalars[row]);
+  inter[index] = bfloat(value);
+}
+
+// The shared expert scalar gate's product per row: y[row] = sum over hidden
+// of x[row] * w, x bf16 rows, w the block's F32 scalar gate row. One
+// threadgroup of 256 per row, partials across its 8 simdgroups.
+kernel void shared_scalar_gate(device const bfloat *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                               device float *y [[buffer(2)]], constant SharedScalarParams &p [[buffer(3)]],
+                               uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                               uint row [[threadgroup_position_in_grid]]) {
+  threadgroup float partials[8];
+  float sum = 0.0f;
+  for (uint d = sg * 32 + lane; p.hidden > d; d += 256) sum += float(x[ulong(row) * p.hidden + d]) * w[d];
+  sum = simd_sum(sum);
+  if (lane == 0) partials[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float total = lane < 8 ? partials[lane] : 0.0f;
+    total = simd_sum(total);
+    if (lane == 0) y[row] = total;
+  }
+}
