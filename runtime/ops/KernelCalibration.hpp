@@ -470,6 +470,23 @@ inline constexpr ProjectionCalibration kApple9Projection{
     .prefillDecodeTileRows = kApple9PrefillDecodeTileRows,
     .prefillInt8 = false,
 };
+// Apple9 GPUs of more than kApple9SmallGpuCores cores run a plain prefill
+// dispatch of fewer than two threadgroups a core on the narrow tile
+// (prefillColumns), as the 40-core M5 Max does: on an 80-core M3 Ultra, Q8_0
+// at 256 to 2048 rows, Qwen3.8-Flash-Next's hyper-connection down projection
+// [320 x 10240] (5 to 80 threadgroups) took 38-64% less time (1.12-1.41 ms
+// to 0.51-0.69), its shared expert's [640 x 2560] 37-52% less at 256-1024
+// rows, [2560 x 640] and [2560 x 6144] 19-20% less at 256 rows (80
+// threadgroups), and every grid of 160 or more the same time on both tiles;
+// Flash-Next's prefill of 512 tokens took 10.1% less end to end, of 2048
+// 3.3% less, Qwen3.6-35B-A3B's of 512 0.5% less. The 40-core M3 Max and M4
+// Max take it, unmeasured; the 10-core M4 keeps the 64-column tile.
+inline constexpr uint32_t kApple9LargeNarrowPrefillWaves = 2;
+inline constexpr ProjectionCalibration kApple9LargeProjection = [] {
+  ProjectionCalibration row = kApple9Projection;
+  row.narrowPrefillWaves = kApple9LargeNarrowPrefillWaves;
+  return row;
+}();
 inline constexpr ProjectionCalibration kApple10Projection{
     .columnSplits = kColumnLaw,
     .registerSplits = TierLaw{kApple10RegisterTiers},
@@ -780,7 +797,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, device.memoryBytesPerSecond};
-  return {cores, kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft,
+  return {cores, cores > kApple9SmallGpuCores ? kApple9LargeProjection : kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft,
           device.memoryBytesPerSecond};
 }
 
