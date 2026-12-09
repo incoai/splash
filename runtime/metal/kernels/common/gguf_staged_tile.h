@@ -136,7 +136,7 @@ inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uch
     for (ushort it = 0; it < IPT; ++it) {
       const uint item = thread_index + it * Threads; if (item >= Items) break;
       const uint col = item % Cols, gi = item / Cols, g = step * GPS + gi;
-      dequant32<F>(packed[it], hdr[it], g % F::MetaGroups, tl, buf + col * KS + gi * 32);
+      dequant32<F, (Rows >= 32)>(packed[it], hdr[it], g % F::MetaGroups, tl, buf + col * KS + gi * 32);
     }
     if constexpr (Threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
     else threadgroup_barrier(mem_flags::mem_threadgroup);
