@@ -1242,6 +1242,15 @@ bool Cache::ordinaryTakes(const Walk &walk, uint64_t block, bool history, const 
                       (!walk.scope.statesOnly && kv_.residentLeaf(block));
   // A state in RAM below the block, which keeps its chain's pages.
   const auto keptBelow = [&] {
+    // The maintained count of RAM copies below (KvCache::residentBelow)
+    // settles most asks without the search: none below, none kept; more
+    // below than the releases took, one survives them (each release took
+    // at most one of the counted copies, its own). Between, the search.
+    const uint32_t resident = kv_.residentBelow(block);
+    if (resident == 0)
+      return false;
+    if (resident > released.size())
+      return true;
     if (!kv_.stateBelow(block))
       return false;
     for (std::vector<uint64_t> pending = kv_.children(block); !pending.empty();) {

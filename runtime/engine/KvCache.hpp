@@ -338,6 +338,10 @@ public:
   [[nodiscard]] bool stateBelow(uint64_t blockId) const;
   // The states below the block, counted as stateBelow counts them.
   [[nodiscard]] uint32_t statesBelow(uint64_t blockId) const;
+  // The states with a RAM copy strictly below the block (setStateMarks):
+  // zero when none is below, and more than a release set's size when one
+  // below survives every release in it (Cache::keptBelow's fast paths).
+  [[nodiscard]] uint32_t residentBelow(uint64_t blockId) const;
   // A state an unfinished request uses sits below the block.
   [[nodiscard]] bool stateInUseBelow(uint64_t blockId) const;
   // StateCache notes each ordinary publication or reuse of a state at this
@@ -646,6 +650,9 @@ private:
     uint32_t residentChildren = 0;
     uint32_t statesHere = 0;
     uint32_t statesBelow = 0;
+    // RAM copies strictly below this block (setStateMarks' inRam
+    // transitions), which a reclaim's keptBelow reads instead of searching.
+    uint32_t residentBelow = 0;
     uint32_t statesInUseBelow = 0;
     uint32_t activeUsers = 0;
     uint32_t depth = 0;

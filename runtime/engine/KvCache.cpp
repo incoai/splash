@@ -631,6 +631,8 @@ bool KvCache::stateBelow(uint64_t blockId) const { return block(blockId).statesB
 
 uint32_t KvCache::statesBelow(uint64_t blockId) const { return block(blockId).statesBelow; }
 
+uint32_t KvCache::residentBelow(uint64_t blockId) const { return block(blockId).residentBelow; }
+
 bool KvCache::stateInUseBelow(uint64_t blockId) const {
   return block(blockId).statesInUseBelow > 0;
 }
@@ -656,7 +658,13 @@ void KvCache::setStateMarks(uint64_t blockId, StateMarks state, bool inRam) noex
   if (entry.state == state && entry.stateInRam == inRam)
     return;
   entry.state = state;
-  entry.stateInRam = inRam;
+  // The RAM copies strictly below each block above follow the one place
+  // stateInRam changes: a block gains a RAM copy below it exactly when a
+  // descendant's mark turns true (and loses it when it turns false).
+  if (entry.stateInRam != inRam) {
+    entry.stateInRam = inRam;
+    countAbove(blockId, [&](Block &above) { inRam ? ++above.residentBelow : --above.residentBelow; });
+  }
   // Whether the state is in use, or in RAM, places the leaf too.
   placeLeaf(entry);
   rekeep(entry);
@@ -1678,6 +1686,20 @@ void KvCache::checkInvariants(const std::function<bool(uint64_t blockId)> &state
           "a block counts the RAM and disk copies' tails that hold it");
   }
   check(!stateOnDisk || pins.size() == pinnedBlocks_, "the count of blocks a state's tail holds");
+  // Each block counts the RAM copies strictly below it (countRamState),
+  // recounted from the blocks whose state is in RAM (stateInRam).
+  {
+    std::unordered_map<uint64_t, uint32_t> below;
+    for (const auto &[id, entry] : blocks_)
+      if (entry.stateInRam)
+        for (uint64_t above = entry.parent; above; above = blocks_.at(above).parent)
+          ++below[above];
+    for (const auto &[id, entry] : blocks_) {
+      const auto counted = below.find(id);
+      check(entry.residentBelow == (counted == below.end() ? 0 : counted->second),
+            "a block counts the RAM copies below it");
+    }
+  }
   check(static_cast<size_t>(std::ranges::count_if(blocks_, [](const auto &each) { return !each.second.window.empty(); })) ==
             windowUnits_ && !deferring_ && unpinned_.empty(),
         "the count of blocks that hold a unit, and no publication's scope outlives it");
