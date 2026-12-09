@@ -1319,7 +1319,9 @@ up in one pass `gguf_decode_<format>_m<rows>_gate_up`, and
 leading inputs of wider rows), the register ones `gguf_decode_sg_<format>_l<lanes>_<e>`, and the
 experts' gate and up in one pass `moe_expert_gguf_m<rows>_gate_up` and their down pass
 `moe_expert_gguf_m<rows>_down`; the fused projections run
-`gguf_column_fused` on the column tile, `gguf_decode_fused_m<rows>` and
+`gguf_column_fused` on the column tile (with float projections of the same
+rows beside it, F32 or BF16 tensors, `gguf_column_fused_float_<w>_<t>`:
+`Linear::addColumnFloats`), `gguf_decode_fused_m<rows>` and
 `gguf_decode_sg_fused_l<lanes>` in decode and in prefill chunks
 of up to 64 rows, and in longer prefill chunks one `gguf_prefill_<format>_a` per format over that
 format's segments (or, on the int8-activation tile, `gguf_prefill_int8_quantize` and one

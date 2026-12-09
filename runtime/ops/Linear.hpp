@@ -457,6 +457,17 @@ public:
   void addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffer input, const Projection &projection,
                              metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows,
                              LinearScratch scratch, uint32_t chunkRows = 0) const;
+  // `projection` of b.input under `plan` and float projections of the same
+  // rows (`floats`, written as `type`) in one dispatch
+  // (gguf_column_fused_float_<w>_<t>), every output bit for bit its own
+  // dispatch's: where the projection is unrotated quantized segments of
+  // whole rows (no view of leading inputs), at most three, whose plan runs
+  // the column tile into bf16 with no epilogue (its splits too), and the
+  // floats are one or two of one weight type, F32 or BF16 rows of the
+  // projection's input width on the simdgroup tile (addGgufFloat's
+  // dispatch). Otherwise it adds nothing and returns false.
+  bool addColumnFloats(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &projection,
+                       const LinearPlan &plan, std::span<const FloatProjection> floats, FloatOutput type) const;
   // output = residual + down(silu(gate x) * up x) of `rows` normalized rows:
   // one gate/up plan where the chunk's rows run the decode tiles, otherwise a
   // gate plan and an up plan that takes what gate's plan leaves of x in the
