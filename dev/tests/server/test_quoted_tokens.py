@@ -634,7 +634,7 @@ class QuotedTokenTests(unittest.TestCase):
                     # template the server chose at startup, through the
                     # server's rendering (an effort a template rejects renders
                     # as its alias, as Qwen4's renders "none" as off).
-                    expected = chat_templates.render_chat_template(
+                    expected, _ = chat_templates.render_chat_template(
                         family.tokenizer,
                         messages,
                         {
