@@ -983,6 +983,14 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   });
   NSDictionary *text = flat ? config : config[@"text_config"];
   if (![text isKindOfClass:[NSDictionary class]]) throw unsupportedModel("its config has no text_config");
+  // A text_config without tie_word_embeddings takes the config's own, where
+  // transformers keeps it for a model with a vision tower (as
+  // mlx-community's Qwen3.5-9B conversions state it).
+  if (!text[@"tie_word_embeddings"] && config[@"tie_word_embeddings"]) {
+    NSMutableDictionary *tied = [text mutableCopy];
+    tied[@"tie_word_embeddings"] = config[@"tie_word_embeddings"];
+    text = tied;
+  }
   // A text_config that names no model type is its checkpoint's text model,
   // whose type is the one its config names with _text after it, as every
   // family's checkpoints name theirs (inkling2_loop_text of inkling2_loop;

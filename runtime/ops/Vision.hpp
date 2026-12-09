@@ -39,6 +39,9 @@ struct VisionLayout final {
   uint32_t positionGridSide = 48;
   uint32_t patchSize = 16;
   uint32_t spatialMerge = 2;
+  // Q, K and V kept fp32 from the qkv projection through the attention
+  // (ops/Vision.cpp gives the reason); bf16 otherwise.
+  bool fp32Attention = false;
 
   bool operator==(const VisionLayout &) const = default;
 };
@@ -66,6 +69,8 @@ inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling
 [[nodiscard]] constexpr VisionLayout visionLayout(VisionTower tower, uint32_t outputHiddenSize) noexcept {
   VisionLayout layout = tower == VisionTower::Inkling ? kInklingVisionLayout : VisionLayout{};
   layout.outputHiddenSize = outputHiddenSize;
+  // Qwen3.5-9B, the one Qwen tower projecting into 4096.
+  layout.fp32Attention = tower == VisionTower::Qwen && outputHiddenSize == 4096;
   return layout;
 }
 

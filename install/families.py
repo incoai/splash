@@ -64,8 +64,11 @@ class ModelFamily:
     name: str
     # The repository of the DFlash2 draft released for the family, as its
     # release publishes it (config.json and BF16 safetensors). Installations
-    # follow its default branch as they follow the target's.
-    draft_repo: str
+    # follow its default branch as they follow the target's. None while no
+    # draft is released for the family: its models install with a draft
+    # given (--draft-model, prepare_local_model's draft) and are refused
+    # without one.
+    draft_repo: str | None
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
     chat_format: ChatFormat
@@ -145,6 +148,9 @@ FAMILIES = (
         projectors=("BF16", "F32", "F16", "Q8_0"),
         text_fallback=True,
     ),
+    # No DFlash2 draft is released for it: its models take one with
+    # --draft-model. Its vision tower is the 27B's.
+    ModelFamily("Qwen3.5-9B", None, QWEN, QWEN_SAMPLING),
 )
 
 

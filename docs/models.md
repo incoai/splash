@@ -27,10 +27,12 @@ tower's weights, which must not be quantized (`VisionLoader.cpp`), once its
 files have downloaded ([Vision](#vision)) and at every load.
 `families.FAMILIES` names the draft trained for each family (incoai's;
 `incoai/Qwen4-35B-A3B-DFlash2` is a fine-tune of RadixArk's
-`RadixArk/Qwen4-35B-A3B-Dflash2`); repository names and model-card `base_model`
+`RadixArk/Qwen4-35B-A3B-Dflash2`; none yet for Qwen3.5-9B, whose models take
+one with `--draft-model`); repository names and model-card `base_model`
 fields play no part. Families of one model type, Qwen3.6-35B-A3B and
 Qwen3.5-122B-A10B (`qwen3_5_moe_text`, GGUF `qwen35moe`), are told apart by
-their sizes, and a fine-tune of either, such as Ornith-1.5-35B-A3B or
+their sizes, as are Qwen3.8-27B and Qwen3.5-9B (`qwen3_5_text`, GGUF
+`qwen35`), and a fine-tune of any, such as Ornith-1.5-35B-A3B or
 Ornith-1.5-122B, is its family; so are Qwen3.8-Flash-Next and Qwen4-35B-A3B, of
 one architecture (GGUF `qwen4exp`; `qwen4_exp_text` and `qwen4_moe_text`
 checkpoints). A layout type
@@ -1056,7 +1058,8 @@ preprocessing Splash implements for the family's tower (`server/images.py`);
 it is checked before any weight download and not installed. The models of a
 family without a vision tower (Flint; `vision` in `install/families.py`) serve
 text only: their installation reads no projector, with or without
-`--language-only`.
+`--language-only`. The Qwen families' tower is Qwen3.5's 27 blocks of 1152,
+its merger projecting into the text model's width (Qwen3.5-9B's 4096).
 
 Inkling 2's tower loads from each of its sources: its release's checkpoint
 (`model.visual.*`), an MLX conversion's (transformers' `model.vision_tower.*`,
