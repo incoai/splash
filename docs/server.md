@@ -855,6 +855,8 @@ and 32K tokens of context:
 | Inkling-2-Mini | 6.2e-3 / 5.3e-3 | 4.8e-3 / 4.3e-3 | 1.15e-2 / 1.13e-2 | 1.28e-2 / 1.20e-2 | 1.59e-2 / 1.73e-2 |
 | Qwen3.8-Flash-Next | 1.74e-2 / 1.55e-2 | 1.71e-2 / 1.67e-2 | 3.19e-2 / 3.51e-2 | 3.38e-2 / 3.58e-2 | 4.65e-2 / 4.57e-2 |
 
+A 4-bit tensor's store searches each group's step and refits the row's scale,
+which cuts `rot4`'s KL on Qwen3.8-27B by 15% (the table predates it) and changes no reader or page byte.
 `rot8` stays within INT8's quality at its size. The 4-bit formats cost more
 as their bits fall; 5-bit keys halve `rot4`'s loss on Qwen3.8-27B for 11%
 more memory. Qwen3.8-Flash-Next's larger figures are the model's, not the

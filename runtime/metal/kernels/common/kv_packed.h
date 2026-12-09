@@ -16,11 +16,17 @@ using namespace metal;
 // llama.cpp's q4_0, and reads as the int8 level (code x f + 4) >> 3, within
 // +-127, at the row's scale. A 5-bit code is the nearest of -16 .. 15 steps
 // of f x scale / 16 and reads as (code x f + 8) >> 4. A group's own step keeps the tails one 4-bit
-// scale per row cuts. An attention's page loop expands a page's codes to
+// scale per row cuts. A 4-bit tensor's store searches the factor instead
+// (splash_kv_packed_search): f or a shrink of it to 0.79 f, whichever leaves
+// the group the least squared error, each code its value's nearest level, and
+// stores as the row's scale the least-squares fit of its values to their
+// levels, <x, t> / <t, t>, in place of m / 127. The levels and their reading
+// are the same; only the factors, codes and scale a row stores change. An attention's page loop expands a page's codes to
 // these levels in threadgroup memory (splash_kv_packed_expand_*) to run INT8's
 // matmuls on them. A kernel of its own attention stores codes with
-// splash_kv_packed_simd_factor and splash_kv_packed_code and reads them with these
-// expansions or splash_kv_packed_level.
+// splash_kv_packed_simd_factor and splash_kv_packed_code (5-bit) or
+// splash_kv_packed_search (4-bit) and reads them with these expansions or
+// splash_kv_packed_level.
 //
 // A code is two's complement. Its low four bits are two a byte, dimensions 2j
 // and 2j + 1 of one token in the low and high nibble; a 5-bit code's fifth
@@ -85,6 +91,61 @@ template <uint Bits = 4> inline uint splash_kv_packed_code(float value, int fact
 // The int8 level of a code (its low `Bits` bits) in a group of factor `factor`.
 template <uint Bits = 4> inline char splash_kv_packed_level(uint code, int factor) {
   return char(((int(code << (32 - Bits)) >> (32 - Bits)) * factor + (1 << (Bits - 2))) >> (Bits - 1));
+}
+
+// A searched 4-bit code: its nibble, its group's factor and its int8 level.
+struct SplashKvSearchedCode {
+  uint code;
+  int factor;
+  int level;
+};
+
+// The shrinks of a 4-bit group's factor its store tries (splash_kv_packed_search).
+constant float SplashKvSearchShrink[8] = {1.0f, 0.97f, 0.94f, 0.91f, 0.88f, 0.85f, 0.82f, 0.79f};
+
+// The nibble and level nearest z (a value over its row's scale) of a 4-bit
+// group of factor f: rint's code, or a neighbour whose level is nearer, as
+// the levels' rounding can make it.
+inline uint2 splash_kv_searched_nearest(float z, int f) {
+  const int first = f == 0 ? 0 : int(clamp(rint(z * 8.0f / float(f)), -8.0f, 7.0f));
+  int best = first, level = (first * f + 4) >> 3;
+  for (int side = -1; side <= 1; side += 2) {
+    const int c = clamp(first + side, -8, 7);
+    const int t = (c * f + 4) >> 3;
+    if (abs(z - float(t)) < abs(z - float(level))) {
+      best = c;
+      level = t;
+    }
+  }
+  return uint2(uint(best) & 0xfu, uint(level));
+}
+
+// The 4-bit code of `value` in a row of largest magnitude `maximum`, its
+// simdgroup's 32 values one group: of the group's factor f
+// (splash_kv_packed_simd_factor) shrunk by each of SplashKvSearchShrink and
+// rounded, the one whose nearest levels leave the group the least squared
+// error at the row's scale m / 127 (the first of a tie), and the value's
+// nearest level of it. The store then refits the row's scale to the levels
+// (splash_store_kv_slot), so a factor below f trades the extreme's clipping
+// for finer steps; a reader reads the codes as any 4-bit group's.
+inline SplashKvSearchedCode splash_kv_packed_search(float value, float maximum) {
+  const float scale = maximum == 0.0f ? 0.0f : maximum / 127.0f;
+  const int base = splash_kv_packed_simd_factor(value, maximum);
+  const float z = scale == 0.0f ? 0.0f : value / scale;
+  uint2 best = splash_kv_searched_nearest(z, base);
+  int factor = base;
+  float least = simd_sum((z - float(int(best.y))) * (z - float(int(best.y))));
+  for (uint j = 1; j < 8; ++j) {
+    const int f = int(rint(float(base) * SplashKvSearchShrink[j]));
+    const uint2 t = splash_kv_searched_nearest(z, f);
+    const float error = simd_sum((z - float(int(t.y))) * (z - float(int(t.y))));
+    if (error < least) {
+      least = error;
+      best = t;
+      factor = f;
+    }
+  }
+  return {best.x, factor, int(best.y)};
 }
 
 // The levels of a word's four codes from nibble `first` (0 or 4), the low
