@@ -112,6 +112,15 @@ static_assert(sizeof(MoeGroupParams) == 32,
 // its matmul is compiled for, of which a GPU's narrow steps take
 // ops::MoeCalibration::narrowRows.
 #define MOE_NARROW_ROWS 16u
+// A one-row step's biased selection and grouping in one dispatch
+// (moe_route_group_f32_e512_sigmoid_biased_s0): each phase's parameters.
+struct MoeRouteGroupParams {
+  MoeBiasedRouteParams route;
+  MoeGroupParams group;
+};
+
+static_assert(sizeof(MoeRouteGroupParams) == 52,
+              "MoE routing and grouping parameters are 52 bytes on both sides");
 
 // What the grouping writes besides the tiles: their count, which every pass
 // over them reads first, the tiles of experts resident before the step's

@@ -285,6 +285,47 @@ static_assert(sizeof(DraftTreeParams) ==
                   8 + 4 * SPLASH_STOP_TOKENS + (32 + 4 * SPLASH_DRAFT_PROPOSAL_TOKENS) * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft tree parameters are the same size on both sides");
 
+// One step of a chain a draft's head proposes token by token from logits over
+// the whole vocabulary (draft_chain_draw; Hy4's MTP block): row r, its lane
+// lane[r] of the decode step, proposes the token after its tree's row
+// `position` (the anchor's row is 0), at proposal position `position`. A row
+// in sampling_mask draws it: its candidates are its SPLASH_DRAFT_CANDIDATES
+// largest selectable logits, the larger first and the lower id first among
+// equal ones (ids past the vocabulary where it has fewer), and q their
+// probabilities at the lane's temperature among those its policy keeps of
+// them, in order: none less likely than min_p times the first, the first
+// top_k (0: all), then the shortest prefix that holds top_p of what is left;
+// a candidate the policy drops has q 0. The row draws one of them from q with
+// uniform[r] by the inverse of q's cumulative sums, and writes what a sampled
+// verify row tests (TargetSamplingParams): the candidates at the position,
+// q as the tree row's next probabilities, the draw as its only child, and
+// the drawn token to the step's tokens. The target's row then accepts that
+// token with probability min(1, p / q) and otherwise selects from the
+// residual of p, so what the lane keeps is a draw from the target whatever q
+// is: a q that follows the lane's policy only makes the two agree more often.
+// A row outside the mask is left alone, its token the step's greedy one and
+// its tree row without draws, which the target accepts by token match.
+// The shards of a chain row's vocabulary whose best candidates
+// draft_chain_top16_sharded finds, a thread of draft_chain_draw's simdgroup
+// each.
+#define SPLASH_CHAIN_DRAW_SHARDS 32u
+
+struct ChainDrawParams {
+  uint32_t vocabulary;
+  uint32_t rows;
+  uint32_t position;
+  uint32_t sampling_mask;
+  uint32_t lane[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t top_k[SPLASH_MAXIMUM_BATCH_WIDTH];
+  float temperature[SPLASH_MAXIMUM_BATCH_WIDTH];
+  float top_p[SPLASH_MAXIMUM_BATCH_WIDTH];
+  float min_p[SPLASH_MAXIMUM_BATCH_WIDTH];
+  float uniform[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+
+static_assert(sizeof(ChainDrawParams) == 16 + 24 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "Chain draw parameters are the same size on both sides");
+
 // The rows of a decode cycle (draft_verify_rows): the `rows` rows of its
 // step's plan (ops::StepRows), laid out over its lanes' trees
 // (DraftTreeParams), 1 to lane_cap a lane, every row a lane holds verified.

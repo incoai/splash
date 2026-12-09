@@ -1696,6 +1696,62 @@ chunk, which returns the table and layer of the history staged for it; and
 next. A command none of whose requests holds such a page encodes as without
 them.
 
+## Hy4-flash forward
+
+Hy4 maintains four FP32 residual streams. Each trunk layer learns a read mix
+and a write mix for attention and the feed-forward network. The attention
+projects queries and keys into an absorbed MLA representation with BF16
+latents. Thirty sliding layers read a 512-position ring and the current
+step. The other twelve layers read their keys from the page pool, in
+`--kv-format`: BF16 keys (Hy4's default), or with `--kv-format int8` a 656-byte row per
+token, the 512 latent values as INT8 codes with an FP32 scale per 128 of them
+and the 64 RoPE values in BF16 (`SPLASH_KV_LATENT_ROW_BYTES`), 57% of the
+BF16 key. The RoPE part is not normalized and keeps its bits. The attention
+reads a paged key as its codes times their scale, rounded to BF16, so every
+pass reads the same values; the rings stay BF16.
+
+The sparse layers pool four positions into an index key using gated softmax
+and learned position weights. A query scores completed groups using its
+sixteen index heads. It selects up to 511 earlier groups and includes the
+causal part of its own group, for at most 2,048 keys. Each completed key
+lives in the page's index plane. The pending value and gate projections for
+an unfinished group live with the sliding rings in the sequence state. A
+chunk boundary or prefix replay restores both the index plane and the
+pending state.
+
+On a Mac with neural accelerators (M5 and later), whose float tile takes the
+matmul units ([kernel selection](#kernel-selection)), a decode step of three
+or more rows runs its attention on the matmul units, as a prefill chunk
+does, each row a threadgroup of its own: a step's rows select their own
+keys, so two rows of a threadgroup would wait for each other. Steps of one
+or two rows keep each row's keys in parts. Every other Mac takes the
+simdgroup and decode passes, at every step and in prefill. On one M5 Ultra
+(64-core GPU, 96 GB) at a 2K-token history, one lane's four verify rows took
+13% less of an MTP cycle on the matmul units than with each row's keys in
+parts (41.4 to 35.8 ms), and two lanes' eight rows 25% less (56.5 to
+42.4 ms).
+
+The latent MoE selects 16 of 512 experts from biased sigmoid scores. It
+weights their outputs with normalized unbiased scores and adds the full-width
+shared expert. Engram rows stream through `SparseRowStore` and are gathered
+at the four Engram layers.
+
+The embedded MTP block takes the next token's embedding and the preceding
+trunk row after the output norm. It normalizes both inputs, concatenates
+the embedding first and applies `eh_proj`. Plain residual adds surround the
+block's latent attention, sparse indexer and MoE. Its shared-head norm
+feeds the trunk vocabulary head and the next GPU draft step.
+
+The device packs each lane's chain into the target verify rows and hashes
+the proposals' Engram n-grams. SSD reads for those rows start while the
+target embeds and runs its first layer. Verification commits each lane's
+accepted rows into the next parity state's rings and pending groups. Block
+42 keeps its own keys and index plane. The commit rebuilds these from the
+accepted target tokens and their preceding trunk hidden rows for use in
+the next draft cycle. The SSD prefix carries that region, its pending group
+and the final trunk hidden row. The draft's logical first position starts
+at token one, and its physical key slots follow the trunk's page boundaries.
+
 ## Neural Engine prefill
 
 Prefill commands of a dense target split each layer's FFN by intermediate

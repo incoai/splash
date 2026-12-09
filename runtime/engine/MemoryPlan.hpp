@@ -81,11 +81,12 @@ struct StreamedSetting final {
 // MoE target's routed experts (model::ExpertStore) or the table its GGUF
 // holds (model::SparseRowStore). allBytes is what it takes loaded whole, zero
 // for a model without it, and minimumBytes the smallest store that streams
-// it.
+// it; one that only streams (Hy4's Engram tables) is never off.
 struct StreamedPart final {
   uint64_t allBytes = 0;
   uint64_t minimumBytes = 0;
   StreamedSetting setting;
+  bool streamsOnly = false;
 };
 
 // Inputs that the memory planner needs from a loaded model. Model tensor and
@@ -187,6 +188,10 @@ struct ModelMemoryProfile final {
   // its routed experts stream (model::kPrefillGroupChunks chunks), zero for
   // a chunk's (kvWindowFloorBlocks).
   uint32_t commandPages = 0;
+  // Whether the model has a draft whose weights it loads
+  // (ModelDescriptor::draft.present()): every family's but a Hy4-flash
+  // installed without a drafter (--draft-model none), whose plan holds none.
+  bool draftWeights = true;
 
   [[nodiscard]] std::optional<std::string> validationError() const;
   [[nodiscard]] uint64_t fixedRuntimeBytes() const;

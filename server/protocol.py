@@ -279,6 +279,10 @@ class ImageSpan:
     content_height: int = 0
     content_width: int = 0
     patch: int = 16
+    # Whether the tower ends each merged row with a newline token (Hy4's,
+    # PreparedImage.newline), so that the run holds a token more per merged
+    # row; not sent, as patch is not.
+    newline: bool = False
 
     @property
     def pixel_bytes(self) -> int:
@@ -845,7 +849,10 @@ def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
             or grid_height * grid_width > MAX_IMAGE_PATCHES
         ):
             raise ValueError("image grid must be even-sided and within the patch limit")
-        if tokens != (grid_height // 2) * (grid_width // 2):
+        # The merged grid, and in Hy4's tower a newline token after each
+        # merged row (runtime/model/Model.hpp, the engine's own check).
+        merged = (grid_height // 2) * (grid_width // 2 + bool(span.newline))
+        if tokens != merged:
             raise ValueError("image span tokens must equal the merged grid size")
         if (
             content_height > grid_height * span.patch

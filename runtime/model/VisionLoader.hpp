@@ -13,7 +13,8 @@
 namespace splash::model {
 
 // Source adapter for the vision tower: the tower's tensors of a safetensors
-// checkpoint or a GGUF mmproj, Qwen's or Inkling's (model/InklingVision.hpp),
+// checkpoint or a GGUF mmproj, Qwen's, Inkling's (model/InklingVision.hpp) or
+// Hy4's (model/Hy4Vision.hpp, a GGUF mmproj only),
 // written into the tower's image (model/VisionPreparation.hpp). Construction
 // validates the source's metadata and plans the image; tensor values are
 // converted only when it is written.

@@ -2,9 +2,10 @@
 // at the 35B's shape (hidden 2048, 256 experts, top 8, intermediate 512), Qwen3.8-Flash-Next's (hidden 2560, 512
 // experts, top 10, intermediate 640), Flint's (hidden 2048, 256 experts, top 6 by a sigmoid router, intermediate
 // 512, an ungated shared expert of two 512-wide slices) or HxIxExK's (hidden H, intermediate I, E experts, top K,
-// routed as the 35B's), by default in the 35B UD-Q4_K_M's formats (Q4_K gate/up and Q5_K down experts, a Q8_0
+// routed as the 35B's) or Hy4-flash's latent routed block (latent 1536, 512
+// experts, top 16 by a biased sigmoid router, intermediate 1536, clamped at 10), by default in the 35B UD-Q4_K_M's formats (Q4_K gate/up and Q5_K down experts, a Q8_0
 // shared expert) with an F32 router:
-//   gguf-moe-benchmark <metallib> [35b|flash-next|flint|HxIxExK] [rounds] [gate/up format] [down format]
+//   gguf-moe-benchmark <metallib> [35b|flash-next|flint|hy4|HxIxExK] [rounds] [gate/up format] [down format]
 //                      [shared format]
 // - decode steps of one lane of 1, 2 and 4 rows and of one to four lanes of 8 rows on the device's plan, each row
 //   routed to top-k experts drawn at random from all of them (random) or, per lane of 8 rows, from a pool of three
@@ -116,13 +117,22 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
   const QuantizedSegment sharedGateSegment =
       shape.sharedGate ? floatSegment(backend, sharedGate, 1, H) : QuantizedSegment{};
   const std::vector<float> scales(3 * E, 1.0f);
+  // A block without a shared expert (Hy4's latent block) has no shared planes.
+  const auto shared = [&](uint32_t rows, uint32_t cols) {
+    return shape.sharedSlices ? planes(sharedFormat, shape.sharedSlices * rows, cols) : QuantizedSegment{};
+  };
   BlockMoeWeights gguf{routerSegment, sharedGateSegment,
-                       {planes(gateUpFormat, E * I, H), planes(sharedFormat, shape.sharedSlices * I, H)},
-                       {planes(gateUpFormat, E * I, H), planes(sharedFormat, shape.sharedSlices * I, H)},
-                       {planes(downFormat, E * H, I), planes(sharedFormat, shape.sharedSlices * H, I)},
+                       {planes(gateUpFormat, E * I, H), shared(I, H)},
+                       {planes(gateUpFormat, E * I, H), shared(I, H)},
+                       {planes(downFormat, E * H, I), shared(H, I)},
                        upload(backend, scales.data(), scales.size() * sizeof(float), "moe-expert-scales"),
                        splash::model::residentExpertSlots(backend, E), E};
   gguf.chunks = splash::ops::residentExpertChunks(gguf);
+  // A biased selection ranks the experts by a bias too, zero here.
+  if (shape.selectionBias) {
+    gguf.selectionBias = backend.allocateBuffer(uint64_t{E} * sizeof(float), BufferStorage::Shared, "selection-bias");
+    std::memset(gguf.selectionBias.contents(), 0, uint64_t{E} * sizeof(float));
+  }
   const std::array<const BlockMoeWeights *, 1> blocks{&gguf};
   const uint32_t routerFormat = splash::ops::moeRouterFormat(blocks);
   // Rows whose expert e scores 4 x[e]: the first E inputs rank the experts, the row's routes at 1 - 0.05 rank and the
@@ -554,15 +564,26 @@ int main(int argc, const char *argv[]) {
     // Or HxIxExK: hidden H, intermediate I, E experts, top K, routed as the 35B's (softmax, a gated shared slice).
     uint32_t custom[4] = {};
     const bool sized = std::sscanf(shapeName.c_str(), "%ux%ux%ux%u", &custom[0], &custom[1], &custom[2], &custom[3]) == 4;
-    if (count < 2 || count > 7 || (shapeName != "35b" && shapeName != "flash-next" && shapeName != "flint" && !sized) ||
+    if (count < 2 || count > 7 || (shapeName != "35b" && shapeName != "flash-next" && shapeName != "flint" && shapeName != "hy4" && !sized) ||
         gateUp == FMT_COUNT || down == FMT_COUNT || shared == FMT_COUNT) {
-      std::cerr << "usage: gguf-moe-benchmark <metallib> [tiles|int8|partitions] [35b|flash-next|flint|HxIxExK] [rounds] "
+      std::cerr << "usage: gguf-moe-benchmark <metallib> [tiles|int8|partitions] [35b|flash-next|flint|hy4|HxIxExK] [rounds] "
                    "[gate/up format] [down format] [shared format]\n";
       return 2;
     }
     const bool flashNext = shapeName == "flash-next", flint = shapeName == "flint";
     const uint32_t H = sized ? custom[0] : flashNext ? 2560 : 2048, I = sized ? custom[1] : flashNext ? 640 : 512;
     MoeShape shape{H, sized ? custom[2] : flashNext ? 512u : 256u, sized ? custom[3] : flashNext ? 10u : flint ? 6u : 8u, I};
+    if (shapeName == "hy4") {
+      // The latent routed block. The trunk's separate full-width shared MLP
+      // and the projections into and out of latent space are timed elsewhere.
+      shape = MoeShape{1536, 512, 16, 1536};
+      shape.router = splash::ops::MoeRouter::SigmoidNormalized;
+      shape.selectionBias = true;
+      shape.sharedSlices = 0;
+      shape.sharedGate = false;
+      shape.swigluLimit = 10;
+      shape.flooredRouting = true;
+    }
     if (flint) {
       shape.router = splash::ops::MoeRouter::SigmoidNormalized;
       shape.sharedSlices = 2;

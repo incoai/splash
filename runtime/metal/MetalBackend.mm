@@ -158,9 +158,6 @@ constexpr uint64_t kCacheLineBytes = 128;
 constexpr uint64_t kBytesArgumentLimit = 4096;
 // How long a ticket waits for its command before it asks the watchdog.
 constexpr auto kTicketWaitSlice = std::chrono::seconds(1);
-// The queue's outstanding command buffers; a command takes one, and one more
-// per buffer its event steps add (addedBuffers).
-constexpr NSUInteger kMaximumCommandBuffers = 512;
 // The most loads host_step_wait spins for through an awake step: 60-190 ms on
 // the M5 Max (0.23-0.71 us a load), longer than nearly every step's work.
 // The spin check bounds its spins by their release (hostStepCheckLoads).

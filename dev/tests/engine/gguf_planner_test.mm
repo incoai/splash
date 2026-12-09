@@ -15,7 +15,10 @@
 #include "metal/abi/Gguf.h"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/Hy4Gguf.hpp"
+#include "model/Hy4Vision.hpp"
 #include "model/Inkling2Loop.hpp"
+#include "model/ModelDescriptor.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/WeightStore.hpp"
@@ -2425,6 +2428,219 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
   }
 }
 
+NSDictionary *hy4Fixture(const std::filesystem::path &path) {
+  NSData *data = [NSData dataWithContentsOfFile:@(path.c_str())];
+  NSDictionary *fixture = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  if (![fixture isKindOfClass:NSDictionary.class]) throw std::runtime_error("cannot read " + path.string());
+  return fixture;
+}
+
+// Hy4-flash's hy_v4_flash mmproj, as AngelSlim publishes it
+// (mmproj-Hy4-flash-bf16.gguf, the fixture's header) and
+// dev/tools/hy4_mmproj_gguf.py writes it: every tensor planned into the
+// tower, from its header alone; a missing tensor, an extra one or another
+// projector refused.
+void checkHy4Vision(const std::filesystem::path &directory) {
+  const auto fixture = std::filesystem::path("dev/tests/fixtures/model-configs/hy4-flash");
+  const auto root = directory / "hy4-vision";
+  std::filesystem::create_directory(root);
+  NSDictionary *metadata = hy4Fixture(fixture / "mmproj-metadata.json");
+  NSDictionary *tensorTable = hy4Fixture(fixture / "mmproj-tensors.json");
+  std::vector<test_gguf::Key> keys;
+  for (NSString *name in metadata) {
+    const std::string key = name.UTF8String;
+    if (key.starts_with("general.sampling.")) continue;
+    id value = metadata[name];
+    if ([value isKindOfClass:NSString.class]) {
+      keys.push_back(test_gguf::stringKey(key, [value UTF8String]));
+    } else if ([value isKindOfClass:NSArray.class]) {
+      std::vector<float> entries;
+      for (NSNumber *entry in value) entries.push_back(entry.floatValue);
+      keys.push_back(test_gguf::float32ArrayKey(key, entries));
+    } else if (CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) {
+      keys.push_back(test_gguf::boolKey(key, [value boolValue]));
+    } else if (key.ends_with("epsilon")) {
+      keys.push_back(test_gguf::float32Key(key, [value floatValue]));
+    } else {
+      keys.push_back(test_gguf::uint32Key(key, [value unsignedIntValue]));
+    }
+  }
+  std::vector<Tensor> tensors;
+  for (NSString *name in tensorTable) {
+    NSArray *entry = tensorTable[name];
+    const std::string_view type = [entry[0] UTF8String];
+    const auto found = std::ranges::find_if(model::kGgmlTypes, [&](const auto &item) {
+      return item.second.name == type;
+    });
+    if (found == model::kGgmlTypes.end()) throw std::runtime_error("unknown Hy4 mmproj tensor type");
+    Tensor tensor{.name = name.UTF8String, .type = found->first};
+    for (NSNumber *extent in entry[1]) tensor.dims.push_back(extent.unsignedLongLongValue);
+    tensors.push_back(std::move(tensor));
+  }
+  check(tensors.size() == 441, "the Hy4 mmproj fixture lists its 441 tensors");
+  // The tower's image plan bound to the mmproj's header alone.
+  const auto plan = [&](const std::vector<test_gguf::Key> &k, const std::vector<Tensor> &t) {
+    splash::test::writeFile(root / "mmproj.gguf", test_gguf::file(k, t));
+    model::WeightSource source(root / "mmproj.gguf");
+    model::WeightSource *const sources[] = {&source};
+    model::vision::Plan bound = model::hy4VisionPlan(splash::ops::kHy4VisionLayout);
+    model::bindHy4Mmproj(model::GgufFile(sources, model::GgufContents::Headers), splash::ops::kHy4VisionLayout,
+                         bound);
+    return bound;
+  };
+  const model::vision::Plan bound = plan(keys, tensors);
+  check(std::ranges::all_of(bound.sections,
+                            [](const model::vision::Section &s) {
+                              return std::ranges::all_of(s.inputs,
+                                                         [](const model::vision::Input &in) { return in.tensor.file; });
+                            }),
+        "Hy4's published mmproj header binds every tensor of the tower's image");
+  auto missing = tensors;
+  std::erase_if(missing, [](const Tensor &t) { return t.name == "v.image_newline"; });
+  splash::test::rejects([&] { (void)plan(keys, missing); }, "v.image_newline", "Hy4 mmproj without its newline");
+  auto extra = tensors;
+  extra.push_back({.name = "v.post_ln.weight", .dims = {1152}, .type = extra.front().type});
+  splash::test::rejects([&] { (void)plan(keys, extra); }, "v.post_ln.weight", "Hy4 mmproj with an unused tensor");
+  auto other = keys;
+  for (auto &key : other)
+    if (key.name == "clip.projector_type") key = test_gguf::stringKey("clip.projector_type", "qwen3vl_merger");
+  splash::test::rejects([&] { (void)plan(other, tensors); }, "architecture", "Hy4 tower from another projector");
+}
+
+void checkHy4(const std::filesystem::path &directory) {
+  const auto fixture = std::filesystem::path("dev/tests/fixtures/model-configs/hy4-flash");
+  const auto root = directory / "hy4";
+  std::filesystem::create_directory(root);
+  std::filesystem::copy_file(fixture / "config.json", root / "config.json");
+  splash::test::writeFile(root / "model.json",
+                          R"({"version":1,"model":"Hy4","target_format":"gguf","vision_format":"none"})");
+  const auto descriptor = model::inspectModelRoot(root);
+  const auto &layout = std::get<model::Hy4Layout>(descriptor.target);
+
+  NSDictionary *metadata = hy4Fixture(fixture / "gguf-metadata.json");
+  NSDictionary *tensorTable = hy4Fixture(fixture / "gguf-tensors.json");
+  auto keys = test_gguf::splitKeys(0, 2, static_cast<int32_t>(tensorTable.count));
+  keys.push_back(test_gguf::stringKey("general.architecture", model::Hy4Layout::ggufArchitecture));
+  for (NSString *name in metadata) {
+    const std::string key = name.UTF8String;
+    if (!key.starts_with("hy_v4_flash.")) continue;
+    id value = metadata[name];
+    if ([value isKindOfClass:NSArray.class]) {
+      if (key.ends_with("swiglu_clamp_exp")) {
+        std::vector<float> entries;
+        for (NSNumber *entry in value) entries.push_back(entry.floatValue);
+        keys.push_back(test_gguf::float32ArrayKey(key, entries));
+      } else {
+        std::vector<uint64_t> entries;
+        for (NSNumber *entry in value) entries.push_back(entry.unsignedLongLongValue);
+        keys.push_back(test_gguf::uint64ArrayKey(key, entries));
+      }
+    } else {
+      NSNumber *number = value;
+      if (key.find(".freq_base") != std::string::npos || key.ends_with("epsilon") ||
+          key.ends_with("magnitude") || key.ends_with("weights_scale"))
+        keys.push_back(test_gguf::float32Key(key, number.floatValue));
+      else
+        keys.push_back(test_gguf::uint32Key(key, number.unsignedIntValue));
+    }
+  }
+  std::vector<Tensor> trunk, table;
+  for (NSString *name in tensorTable) {
+    NSArray *entry = tensorTable[name];
+    const std::string_view type = [entry[0] UTF8String];
+    const auto found = std::ranges::find_if(model::kGgmlTypes, [&](const auto &item) {
+      return item.second.name == type;
+    });
+    if (found == model::kGgmlTypes.end()) throw std::runtime_error("unknown Hy4 fixture tensor type");
+    Tensor tensor{.name = name.UTF8String, .type = found->first};
+    for (NSNumber *extent in entry[1]) tensor.dims.push_back(extent.unsignedLongLongValue);
+    (tensor.name == "per_layer_token_embd.weight" ? table : trunk).push_back(std::move(tensor));
+  }
+  const std::vector<std::filesystem::path> paths{root / "hy4-00001-of-00002.gguf", root / "hy4-00002-of-00002.gguf"};
+  const auto last = test_gguf::splitKeys(1, 2, static_cast<int32_t>(tensorTable.count));
+  const auto planHeaders = [&](model::gguf::PlanOptions options = {}) {
+    splash::test::writeFile(paths[0], test_gguf::file(keys, trunk));
+    splash::test::writeFile(paths[1], test_gguf::file(last, table));
+    const model::OpenGguf file(paths, model::GgufContents::Headers);
+    const std::vector<model::gguf::Image> images =
+        model::ggufTargetPlan(layout).images(file.file(), options);
+    const auto engram = model::hy4EngramTable(file.file(), layout.hy4);
+    check(engram.format == GGUF_ROW_F8_E4M3 && engram.table.rowBytes == 96 &&
+              engram.table.rows == 660'006'416, "Hy4 preserves F8 Engram row dimensions");
+    return images;
+  };
+  const auto images = planHeaders();
+  check(images.size() == 44 && images[41].name == "layer-41.bin" && images[42].name == "head.bin" &&
+            images[43].name == "embedding.bin",
+        "Hy4 plans all trunk weights, omitting the MTP block and the SSD table");
+  {
+    const model::OpenGguf file(paths, model::GgufContents::Headers);
+    const auto draft = model::planHy4MtpImages(file.file(), layout);
+    check(draft.size() == 3 && draft.front().layer == layout.layers && draft.front().name == "mtp.bin" &&
+              !draft.front().experts && draft.front().residentBytes >= 3'850'371'072 &&
+              draft.front().residentBytes < 7'247'757'312 && model::hy4MtpHeads(file.file(), layout) == 32,
+          "standalone Hy4 MTP plans the draft block and its BF16 experts as resident Q8_0");
+  }
+  // Table rows can share the trunk's part or occupy one of their own.
+  Tensor mixedTable = table.front();
+  mixedTable.type = kQuantFormats[GGUF_FMT_Q40].ggml_type;
+  trunk.push_back(mixedTable);
+  const Tensor other = trunk.front();
+  trunk.erase(trunk.begin());
+  splash::test::writeFile(paths[0], test_gguf::file(keys, trunk));
+  splash::test::writeFile(paths[1], test_gguf::file(last, {other}));
+  {
+    const model::OpenGguf file(paths, model::GgufContents::Headers);
+    const auto table = model::hy4EngramTable(file.file(), layout.hy4);
+    check(table.format == GGUF_FMT_Q40 && table.table.rowBytes == 54 &&
+              file.file().require("per_layer_token_embd.weight").file == 0,
+          "Hy4 streams Q4_0 Engram from a part with other weights");
+    check(model::ggufTargetPlan(layout).images(file.file(), {}).size() == 44,
+          "Hy4 plans a table sharing a split with trunk weights");
+  }
+  trunk.pop_back();
+  trunk.insert(trunk.begin(), other);
+
+  const auto streamed = planHeaders({.streamExperts = true});
+  check(!streamed.front().experts && streamed[1].experts &&
+            streamed[1].experts->projections[0].columns == 1536,
+        "Hy4 streams routed experts in latent width and holds a dense first layer");
+  model::StreamedBlocks blocks;
+  blocks.blocks = model::gguf::streamedExperts(std::span(streamed).subspan(1, 41));
+  check(model::ExpertStore::minimumBytes(blocks, layout.moeBlockShape()) > 0,
+        "Hy4 plans an expert store before its latent router is compiled");
+
+  // AngelSlim's SPARK-4Bit-Fast stores the hyper-connection mixes as
+  // llama.cpp's NVFP4: they decode to F32 as the model loads, as the F32 ones
+  // copy as stored.
+  {
+    std::vector<std::pair<Tensor *, uint32_t>> mixes;
+    for (Tensor &tensor : trunk)
+      if (tensor.name.ends_with("hc_attn_fn.weight") || tensor.name.ends_with("hc_ffn_fn.weight") ||
+          tensor.name == "output_hc_fn.weight")
+        mixes.emplace_back(&tensor, std::exchange(tensor.type, model::ggml::kNVFP4));
+    const auto decoded = planHeaders();
+    const auto copyNamed = [&](const std::string &name) -> const model::gguf::Copy * {
+      for (const model::gguf::Image &image : decoded)
+        if (const auto *copy = copyOf(image, name)) return copy;
+      return nullptr;
+    };
+    const model::gguf::Copy *mix = copyNamed("blk.3.hc_attn_fn.weight");
+    const model::gguf::Copy *head = copyNamed("output_hc_fn.weight");
+    check(mixes.size() == 2 * 42 + 1 && mix && head && mix->source.type == QUANT_NVFP4_TYPE &&
+              mix->source.rows == 8 && mix->source.ggufNvfp4RowBytes == 12288 / 64 * 36 &&
+              mix->conversion == model::gguf::Conversion::DequantizeToFloat32 && head->source.rows == 4 &&
+              head->conversion == model::gguf::Conversion::DequantizeToFloat32,
+          "Hy4 decodes NVFP4 hyper-connection mixes to F32 rows as they load");
+    for (auto &[tensor, type] : mixes) tensor->type = type;
+  }
+
+  const auto output = std::ranges::find(trunk, "output.weight", &Tensor::name);
+  if (output == trunk.end()) throw std::runtime_error("Hy4 fixture has no output projection");
+  output->type = model::ggml::kF8_E4M3;
+  splash::test::rejects([&] { (void)planHeaders(); }, "F8_E4M3", "Hy4 accepted F8 in the trunk");
+}
+
 } // namespace
 
 int main() {
@@ -2442,6 +2658,8 @@ int main() {
     guarded("planner on a split GGUF", [&] { checkSplit(directory.path()); });
     guarded("planner on a split GGUF's unread tensors", [&] { checkSplitUnread(directory.path()); });
     guarded("planner on Flint", [&] { checkFlint(directory.path()); });
+    guarded("planner on Hy4-flash", [&] { checkHy4(directory.path()); });
+    guarded("planner on Hy4-flash's mmproj", [&] { checkHy4Vision(directory.path()); });
     guarded("planner on NVFP4 activation scales", [&] { checkNvfp4InputScale(directory.path()); });
     guarded("planner on gathered values", [&] { checkGatheredValues(directory.path()); });
     guarded("planner on Inkling-2-Mini", [&] { checkInkling2(directory.path()); });

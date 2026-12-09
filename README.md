@@ -77,6 +77,9 @@ automatically:
 | Flint | [`unsloth/flint-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/flint-GGUF/tree/main) | [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit/tree/main) |
 | Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
 
+It also serves [Hy4-flash](docs/models.md#hy4-flash) from its GGUFs, which
+have no DFlash2 draft: one drafts with its MTP block where it holds one.
+
 MLX checkpoints support 2-, 3-, 4-, 5-, 6- and 8-bit affine quantization,
 MXFP4, MXFP8 and NVFP4, including mixed precision across layers.
 

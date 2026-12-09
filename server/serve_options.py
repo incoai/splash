@@ -729,11 +729,11 @@ SERVE_OPTIONS = (
         "memory",
         dict(
             choices=("int8", "bf16", "nvfp4"),
-            default="int8",
-            help="target KV cache storage (default: int8); bf16 uses about "
-            "twice the memory; nvfp4, for Qwen4-35B-A3B alone, stores the "
-            "4-bit KV the model was trained with, in about 0.58 times int8's "
-            "memory",
+            default=None,
+            help="target KV cache storage (default: the engine's for the "
+            "model's family, int8); bf16 uses about twice the memory; nvfp4, "
+            "for Qwen4-35B-A3B alone, stores the 4-bit KV the model was "
+            "trained with, in about 0.58 times int8's memory",
         ),
         engine=EngineArgument("--kv-format"),
     ),

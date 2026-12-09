@@ -604,6 +604,21 @@ class ServeOptionsTests(unittest.TestCase):
                     [args.binary, "serve-native", args.model_root, *arguments],
                 )
 
+    def test_an_unset_kv_format_is_left_to_the_engine(self):
+        # The engine chooses the family's default: serve passes --kv-format
+        # only where it is set, int8 included.
+        model = "community/custom-splash"
+        required = [str(api.ROOT / "install/models" / model), "--model", model]
+        args = api.parse_args(required)
+        self.assertIsNone(args.kv_format)
+        self.assertNotIn("--kv-format", api._native_command(args, args.model_root))
+        for value in ("int8", "bf16"):
+            with self.subTest(kv_format=value):
+                args = api.parse_args([*required, "--kv-format", value])
+                command = api._native_command(args, args.model_root)
+                index = command.index("--kv-format")
+                self.assertEqual(command[index + 1], value)
+
     def test_a_hub_loop_adapter_serves_from_its_files_in_the_hub_cache(self):
         names = [f"mlx/default_t2/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
         cached = Path("/cache/snapshots/abc")

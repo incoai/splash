@@ -174,7 +174,7 @@ public:
 
   // The most rows a decode step routes in one round of loads: a step of more
   // rows stages its experts in a second round.
-  [[nodiscard]] static uint32_t cycleRows() noexcept;
+  [[nodiscard]] static constexpr uint32_t cycleRows() noexcept { return 32; }
 
   // Block `block`'s routed segments (the format and size of its size's
   // slots), chunks and slot table, which `weights` reads them through, and,

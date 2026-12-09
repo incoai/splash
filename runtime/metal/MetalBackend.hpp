@@ -145,6 +145,9 @@ struct IndirectGrid {
 inline constexpr size_t kInlineBufferBindings = 28;
 // Production dispatches bind at most one parameter struct.
 inline constexpr size_t kInlineBytesBindings = 1;
+// The queue's outstanding command buffers; a command takes one, and one more
+// per buffer its event steps add.
+inline constexpr uint32_t kMaximumCommandBuffers = 512;
 // Buffers a dispatch reaches through their GPU addresses: the backend writes
 // each one's address at encode time, in order, as a constant ulong table at
 // `index` (setBytes, so at most 512 of them), and makes their memory resident

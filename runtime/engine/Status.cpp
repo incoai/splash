@@ -422,7 +422,7 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
     w.object("cache", [&] {
       w.field("loaded_model_layout_sha256", cacheIdentity.modelLayoutSha256)
           .field("build_id", cacheIdentity.buildId)
-          .field("dtype", kv::storageFormatName(kvFormat, cacheIdentity.kvLayout.valuesTokenMajor))
+          .field("dtype", cacheIdentity.kvLayout.storageName())
           .field("block_tokens", kv::kPageTokens)
           .field("cached_states", cacheIdentity.cachedStates)
           .field("activations", cacheIdentity.activations == ops::Int8Activations::On ? "auto" : "bf16")
@@ -435,7 +435,7 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
           .field("quantization", facts ? facts->quantization : "none")
           .field("scale_type", facts ? facts->scaleType : "none")
           .field("key_layout", "token_major")
-          .field("value_layout", cacheIdentity.kvLayout.valuesTokenMajor ? "token_major" : "dimension_major");
+          .field("value_layout", cacheIdentity.kvLayout.valueLayoutName());
     });
   });
 }

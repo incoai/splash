@@ -378,6 +378,11 @@ public:
       return tensor ? sectionFloatTensor(source, section.rows, section.columns)
                     : floatSegment(source.name, section.rows, 0, section.rows, section.columns);
     case Kind::RoutedExperts: return sectionExperts(sources, section.rows, section.columns);
+    // The kinds of GGUF-only families' images (Hy4-flash's).
+    case Kind::DraftExperts:
+    case Kind::FloatRows:
+    case Kind::Bfloat16Rows:
+    case Kind::Embedding: throw WeightStoreError("a checkpoint's plan takes no such section: " + section.name);
     }
   }
 

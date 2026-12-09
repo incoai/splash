@@ -14,6 +14,7 @@ from dev.tests.fixture_files import write_safetensors
 from dev.tests.installer_fixtures import (
     DENSE,
     DRAFT_COMMIT,
+    FLASH_NEXT,
     GGML,
     MOE,
     PROCESSOR,
@@ -458,6 +459,42 @@ class LocalModelTest(unittest.TestCase):
             ):
                 self.prepare(target, draft, mmproj=mmproj)
 
+    def test_a_family_that_needs_a_draft_is_refused_without_one(self):
+        # Only Hy4-flash starts without a draft (test_gguf_hy4): --draft-model
+        # none, and a family without a released draft, refuse any other.
+        target = self.gguf(self.root / "model-Q2_0.gguf", FLASH_NEXT)
+        unreleased = dataclasses.replace(FLASH_NEXT, draft_repo=None)
+        with mock.patch.object(families, "FAMILIES", (unreleased,)):
+            with self.assertRaisesRegex(
+                models.ModelError, "starts only with a DFlash2 draft"
+            ):
+                self.prepare(target)
+            # A draft named installs it.
+            record = assembly.verify(
+                self.prepare(target, draft_dir(self.root / "draft", FLASH_NEXT))
+            )
+        self.assertEqual(record["family"], FLASH_NEXT.name)
+        with self.assertRaisesRegex(
+            models.ModelError, "starts only with a DFlash2 draft"
+        ):
+            self.prepare(target, models.NO_DRAFT)
+        # A GGUF file is a draft of Hy4-flash's alone.
+        with self.assertRaisesRegex(models.ModelError, "is not a directory"):
+            self.prepare(target, self.gguf(self.root / "other" / "draft.gguf"))
+
+    def test_a_context_past_the_familys_is_refused(self):
+        target = self.gguf(self.root / "model-Q2_0.gguf", FLASH_NEXT)
+        with self.assertRaisesRegex(
+            models.ModelError,
+            f"--max-context 1048576: a {FLASH_NEXT.name} model serves at most 1010000",
+        ):
+            self.prepare(
+                target,
+                draft_dir(self.root / "draft", FLASH_NEXT),
+                max_context=1048576,
+            )
+        self.assertFalse((self.models / ".resolved").exists())
+
     def test_an_mlx_target_serves_images_with_its_own_tower(self):
         shards = {
             "vision_tower.blocks.0.attn.qkv.weight": "model-00001-of-00002.safetensors",
@@ -561,7 +598,7 @@ class LocalModelTest(unittest.TestCase):
         self.projector(directory / "mmproj-F32-00002-of-00002.gguf")
         with self.subTest(target="mmproj-F32-00001-of-00002.gguf"):
             self.assertEqual(
-                local._split_parts(directory / "mmproj-F32-00001-of-00002.gguf"),
+                upstream.split_parts(directory / "mmproj-F32-00001-of-00002.gguf"),
                 ["mmproj-F32-00001-of-00002.gguf"],
             )
         self.gguf(directory / "model-Q8_0.gguf")
@@ -600,7 +637,7 @@ class LocalModelTest(unittest.TestCase):
             self.skipTest("the file system tells these spellings apart")
         for spelling in spellings:
             with self.subTest(target=spelling):
-                self.assertEqual(local._split_parts(directory / spelling), parts)
+                self.assertEqual(upstream.split_parts(directory / spelling), parts)
         (directory / parts[2]).unlink()
         for spelling in spellings:
             with (
@@ -611,7 +648,7 @@ class LocalModelTest(unittest.TestCase):
                     f"{parts[0]}, {parts[1]}$",
                 ),
             ):
-                local._split_parts(directory / spelling)
+                upstream.split_parts(directory / spelling)
 
     def test_files_splash_cannot_serve_are_refused_by_name(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")

@@ -141,6 +141,8 @@
 #define GGUF_FMT_BF1664 46u
 #define GGUF_FMT_F1664 47u
 #define GGUF_FMT_COUNT 48u
+// Stored-row format only. Never indexes the projection format table.
+#define GGUF_ROW_F8_E4M3 0xfffffffeu
 
 // The tensor type an image descriptor names for an MLX affine format: no GGUF
 // type is of this form.
@@ -245,6 +247,14 @@ inline constexpr uint64_t quant_stored_row_bytes(uint32_t format, uint64_t colum
   if (format == GGUF_FMT_BF16 || format == GGUF_FMT_F16) return columns * 2;
   if (format >= GGUF_FMT_COUNT || columns % kQuantFormats[format].block_elements) return 0;
   return columns / kQuantFormats[format].block_elements * kQuantFormats[format].block_bytes;
+}
+
+inline constexpr uint32_t gguf_stored_format_of(uint32_t type) {
+  return type == 43 ? GGUF_ROW_F8_E4M3 : gguf_format_of(type);
+}
+
+inline constexpr uint64_t gguf_stored_row_bytes(uint32_t format, uint64_t columns) {
+  return format == GGUF_ROW_F8_E4M3 ? columns : quant_stored_row_bytes(format, columns);
 }
 
 // Whether a format is MLX affine, and its code bits.

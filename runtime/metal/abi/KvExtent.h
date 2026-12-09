@@ -35,6 +35,26 @@ typedef uint64_t SplashKvPage;
 // (kernels/common/kv_paging.h).
 #define SPLASH_KV_HEAD_DIMENSION 256u
 
+// A row of a page whose row a token is both its key and its value
+// (kv::Layout::sharedKeyValue, absorbed latent attention) in INT8, `bits` 8
+// (kv::Layout::latentRows): the key's first head_dimension - SPLASH_KV_LATENT_ROPE values, its latent,
+// as codes; the last SPLASH_KV_LATENT_ROPE (the unnormalized RoPE part) as
+// bf16; then an fp32 scale for each SPLASH_KV_LATENT_GROUP latent values,
+// their largest magnitude over 127. INT8 stores a code a byte, the value
+// times 127 over that magnitude, rounded to even (kernels/common/kv_latent.h).
+// 576-wide keys take 656 bytes in 8 bits, 16-byte aligned.
+#define SPLASH_KV_LATENT_ROPE 64u
+#define SPLASH_KV_LATENT_GROUP 128u
+#define SPLASH_KV_LATENT_ROW_BYTES(head_dimension, bits)                                        \
+  (((head_dimension) - SPLASH_KV_LATENT_ROPE) * (bits) / 8u + 2u * SPLASH_KV_LATENT_ROPE +        \
+   ((head_dimension) - SPLASH_KV_LATENT_ROPE) / SPLASH_KV_LATENT_GROUP * 4u)
+// Whether rows of a latent this wide are stored: whole scale groups, each
+// stored by whole lanes of a simdgroup's 32 (splash_kv_latent_store), so a
+// latent of 128 to 4096 values in a power of two. The host admits a layout
+// (kv::Layout::latentRows) and the store compiles by this one rule.
+#define SPLASH_KV_LATENT_FITS(latent)                                                           \
+  ((latent) != 0u && (latent) % SPLASH_KV_LATENT_GROUP == 0u && SPLASH_KV_LATENT_GROUP % ((latent) / 32u) == 0u)
+
 // The tensors of a layer, in the order they sit in its region of an extent.
 // BF16 has no scales: their bytes are zero.
 #define SPLASH_KV_KEYS 0u
@@ -102,6 +122,14 @@ inline SplashKvLayer splash_kv_layer(uint32_t extent_pages, uint32_t data_bytes,
                                      uint32_t scale_bytes, uint32_t layer) {
   return {extent_pages, uint32_t(splash_kv_offset(extent_pages, data_bytes, scale_bytes,
                                                   layer, SPLASH_KV_KEYS, 0))};
+}
+
+// A layout whose row a token is both its key and its value
+// (kv::Layout::sharedKeyValue) holds keys alone: per attention layer a region
+// of every page's keys, key_bytes a page; its readers find a page's keys at
+// the layer's offset plus the page's index times key_bytes.
+inline uint64_t splash_kv_shared_offset(uint32_t extent_pages, uint32_t key_bytes, uint32_t layer, uint32_t index) {
+  return (uint64_t(layer) * extent_pages + index) * key_bytes;
 }
 
 // The entry of the page at `index` of the extent whose GPU address is

@@ -2,6 +2,7 @@
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/Hy4Gguf.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsTarget.hpp"
@@ -12,6 +13,7 @@
 
 #include <array>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -24,8 +26,8 @@ void requireCompatibleModel(const LoadedModel &model) {
       !std::visit(
           [&](const auto &target) {
             return model.descriptor.target == TargetLayout{target.layout} &&
-                   target.layout.vocabularySize ==
-                       model.draft.layout.vocabularySize;
+                   (!model.draft.layout.present() ||
+                    target.layout.vocabularySize == model.draft.layout.vocabularySize);
           },
           model.target)) {
     throw std::invalid_argument(
@@ -65,6 +67,10 @@ TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout 
   return loadInkling2LoopWeights(backend, layout, files);
 }
 
+TargetWeights readTarget(metal::MetalBackend &backend, const Hy4Layout &layout, const QwenTargetFiles &files) {
+  return loadHy4Weights(backend, layout, files);
+}
+
 // A family's target, and a looped Qwen4's with its adapter.
 template <class Layout>
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,
@@ -76,6 +82,17 @@ TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, con
   std::optional<Qwen4LoopFiles> adapter;
   if (descriptor.loopAdapter) adapter.emplace(backend, images, *descriptor.loopAdapter, layout);
   return loadQwen4ExpWeights(backend, layout, files, adapter ? &*adapter : nullptr);
+}
+
+// The drafts a family's GGUF target loads beside it: Hy4's MTP block and
+// DFly2 draft (loadHy4Drafts), none of another family's.
+template <class Layout>
+void loadGgufDrafts(metal::MetalBackend &, WeightImages &, const std::filesystem::path &, const Layout &,
+                    const ModelLoadOptions &, TargetWeights &) {}
+void loadGgufDrafts(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &root,
+                    const Hy4Layout &layout, const ModelLoadOptions &options, TargetWeights &weights) {
+  loadHy4Drafts(backend, images, root, layout, options.expertMemoryBytes != 0, options.weights,
+                std::get<Hy4Weights>(weights));
 }
 
 } // namespace
@@ -120,7 +137,9 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
                                   experts, options.weights);
-          return readTarget(backend, images, descriptor, layout, std::ref(loader));
+          TargetWeights weights = readTarget(backend, images, descriptor, layout, std::ref(loader));
+          loadGgufDrafts(backend, images, root, layout, options, weights);
+          return weights;
         }
         }
         throw std::invalid_argument("unknown target source");
@@ -157,9 +176,14 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   // Every source's metadata is checked before the first image is written:
   // the vision tower's and the draft's here, the target's by its loader.
   const auto vision = planVisionLoader(root, result.descriptor);
-  DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
+  std::optional<DraftCheckpointLoader> draft;
+  if (result.descriptor.draft.dflash())
+    draft.emplace(backend, images, root / "draft", result.descriptor.draft);
   result.target = loadTarget(backend, images, root, result.descriptor, options);
-  result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  if (result.descriptor.draft.mtp())
+    result.draft = takeHy4Drafts(std::get<Hy4Weights>(result.target), result.descriptor.draft);
+  if (draft)
+    result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
   result.vision = loadVisionWeights(backend, images, vision.get());
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),
