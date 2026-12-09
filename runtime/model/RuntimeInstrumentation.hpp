@@ -69,8 +69,10 @@ public:
   // block's a lane and at least a row a lane, each of them verified but
   // those past an anchor estimated below `floor` (VerifyRowsParams), in
   // place of its cycles' choice (StepCosts::choose), which such steps do
-  // not teach; none gives the choice back. For measuring steps' costs by
-  // their rows, and for steps whose lanes take fewer rows than they hold.
+  // not teach; none gives the choice back. A model loaded without a draft
+  // keeps its plain steps' row a lane, and none gives it that step back.
+  // For measuring steps' costs by their rows, and for steps whose lanes
+  // take fewer rows than they hold.
   static void forceStepRows(Runtime &runtime, std::optional<uint32_t> rows, float floor = 0.0F);
   // With `laneRows` R, every later decode cycle is a plain step: no draft
   // dispatch runs, and each lane verifies a chain of R rows that all hold its

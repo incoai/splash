@@ -43,8 +43,20 @@ template <typename CacheElement> struct SplashKvPageTensors {
 // A page's slabs, by bytes of the format's: a head's slab of a tensor starts
 // at its page's bytes and the heads' before it, a slab holding the head's
 // rows of every token of the page, its scales likewise.
-template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvAddressing {
-  using Bytes = SplashKvPageBytes<KVHeads, HeadDim, CacheElement>;
+// PageKVHeads and PageHeadDim: the geometry the pages are laid out
+// in, by default the addressing's own. A view's (kv::Layout::baseView: Gemma
+// 4's 2 heads of 512 in pages of 8 of 256) places the layer's regions and its
+// pages by the pages' geometry and its heads by its own
+// (splash_kv_view_slab); a kernel indexes inside a head's slabs at its own
+// head dimension as before. A view takes a format of one element a dimension
+// (INT8, BF16) alone.
+template <uint KVHeads, uint HeadDim, typename CacheElement, uint PageKVHeads = KVHeads, uint PageHeadDim = HeadDim>
+struct SplashKvAddressing {
+  static_assert(KVHeads <= PageKVHeads && HeadDim % PageHeadDim == 0 && KVHeads * HeadDim <= PageKVHeads * PageHeadDim,
+                "a view's heads fit its pages' slot");
+  static constexpr constant bool View = PageKVHeads != KVHeads || PageHeadDim != HeadDim;
+  static_assert(!View || splash_kv_element_per_dimension<CacheElement>(), "a view's format has an element a dimension");
+  using Bytes = SplashKvPageBytes<PageKVHeads, PageHeadDim, CacheElement>;
   using Format = SplashKvFormat<CacheElement>;
   uint layer_offset;
   uint head;
@@ -71,7 +83,16 @@ template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvAddr
     const uint index = splash_kv_page_index(entry);
     device uchar *region = splash_kv_extent(entry, index) + layer_offset;
     SplashKvPageTensors<CacheElement> tensors{};
-    if constexpr (splash_kv_element_per_dimension<CacheElement>()) {
+    if constexpr (View) {
+      const ulong slab = splash_kv_view_slab(index, PageKVHeads, PageHeadDim, head, HeadDim);
+      tensors.keys = reinterpret_cast<device Stored *>(region) + slab;
+      tensors.values = reinterpret_cast<device Stored *>(region + values_offset) + slab;
+      if constexpr (Format::TokenScales) {
+        const ulong scale_index = splash_kv_view_scale_slab(index, PageKVHeads, head);
+        tensors.key_scales = reinterpret_cast<device Scale *>(region + key_scales_offset) + scale_index;
+        tensors.value_scales = reinterpret_cast<device Scale *>(region + value_scales_offset) + scale_index;
+      }
+    } else if constexpr (splash_kv_element_per_dimension<CacheElement>()) {
       static_assert(Bytes::TokenData == HeadDim * sizeof(Stored) &&
                         (!Format::TokenScales || Bytes::TokenScale == sizeof(Scale)),
                     "an element a dimension and a scale a (KV head, token)");

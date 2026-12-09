@@ -857,13 +857,131 @@ struct FlintGguf final {
                      std::vector<Image> &) {}
 };
 
+// Gemma 4's GGUFs (gemma4, model/Gemma4.hpp): every layer attends,
+// in one of two geometries (QwenTargetDimensions::attentionGeometry) that
+// the per-layer arrays attention.head_count_kv and
+// attention.sliding_window_pattern state with the _swa keys; a full layer has
+// no attn_v (K = V). Each layer's sections, in the order loadGemma4Weights
+// reads them: attn_norm, the attention (q, k, v, q norm, k norm, output),
+// post_attention_norm, the dense FFN's ffn_norm, gate, up, down and
+// post_ffw_norm_1, the MoE's pre_ffw_norm_2, router input scale
+// (ffn_gate_inp.scale), router (F32), routed experts and their scales,
+// post_ffw_norm_2, then post_ffw_norm and layer_output_scale. The routed
+// experts are the fused ffn_gate_up_exps [hidden, 2 x 704, 128] split into
+// gate and up as routedExperts splits every fused GGUF (expert e's gate rows
+// 2e x 704 on, its up rows the next 704: llama.cpp's gate_up view takes the
+// first n_ff outputs as the gate), and ffn_down_exps, whose .scale
+// (per_expert_scale) is the down projection's expert scales: llama.cpp
+// multiplies each expert's down product by it (build_lora_mm_id), which the
+// MoE's expert scales do. The head image holds output_norm, then rope_freqs
+// (the full layers' RoPE factors, which every full layer shares), then the
+// tied token table as the logits projection.
+struct Gemma4Gguf final {
+  static constexpr std::string_view architecture = "gemma4";
+
+  template <class Expect, class ExpectFloat, class ExpectArray>
+  static void metadata(const Expect &expect, const ExpectFloat &expectFloat, const ExpectArray &expectArray,
+                       const QwenTargetDimensions &g) {
+    const QwenTargetDimensions::AttentionGeometry full = g.fullAttentionGeometry();
+    expect("context_length", g.nativeContextTokens);
+    expect("attention.head_count", g.attentionQueryHeads);
+    expect("attention.key_length", full.headDimension);
+    expect("attention.value_length", full.headDimension);
+    expect("attention.key_length_swa", g.attentionHeadDimension);
+    expect("attention.value_length_swa", g.attentionHeadDimension);
+    expect("rope.dimension_count", 2ull * full.rotaryPairs);
+    expect("rope.dimension_count_swa", 2ull * g.rotaryPairs);
+    expectFloat("rope.freq_base", full.rotaryTheta);
+    expectFloat("rope.freq_base_swa", g.rotaryTheta);
+    expect("attention.sliding_window", g.slidingWindow);
+    expect("feed_forward_length", g.intermediateSize);
+    expectFloat("final_logit_softcapping", g.logitSoftcap);
+    // Per layer: its KV heads, and whether it slides (every layer attends).
+    expectArray("attention.head_count_kv", [&g](std::span<const double> values) {
+      bool matches = values.size() == g.layers;
+      for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+        matches = values[layer] == g.attentionGeometry(layer).kvHeads;
+      return matches;
+    });
+    expectArray("attention.sliding_window_pattern", [&g](std::span<const double> values) {
+      bool matches = values.size() == g.layers;
+      for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+        matches = values[layer] == double(layer < 64 && (g.slidingLayers >> layer & 1));
+      return matches;
+    });
+  }
+  // Keys llama.cpp reads as optional, which this target holds to its own: no
+  // layer reads another's KV (shared_kv_layers, the E2B/E4B models') and no
+  // per-layer embedding (embedding_length_per_layer_input).
+  static void optionalMetadata(const GgufFile &file, MetadataCheck &check) {
+    const GgufMetadata &metadata = file.metadata();
+    for (const char *key : {"attention.shared_kv_layers", "embedding_length_per_layer_input"})
+      if (const auto value = metadata.unsignedValue(std::string(architecture) + "." + key); value && *value)
+        check.mismatch(std::string(key) + " " + std::to_string(*value) + " (expected 0)");
+  }
+
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+    const std::string p = prefix(index);
+    const QwenTargetDimensions::AttentionGeometry a = g.attentionGeometry(index);
+    const uint64_t hidden = g.hiddenSize;
+    b.floatNorm(p + "attn_norm.weight", hidden);
+    b.quantized(p + "attn_q.weight", a.queryWidth(), hidden);
+    b.quantized(p + "attn_k.weight", a.kvWidth(), hidden);
+    if (!a.sharedKv) b.quantized(p + "attn_v.weight", a.kvWidth(), hidden);
+    b.floatNorm(p + "attn_q_norm.weight", a.headDimension);
+    b.floatNorm(p + "attn_k_norm.weight", a.headDimension);
+    b.quantized(p + "attn_output.weight", hidden, a.queryWidth());
+    b.floatNorm(p + "post_attention_norm.weight", hidden);
+    b.floatNorm(p + "ffn_norm.weight", hidden);
+    b.quantized(p + "ffn_gate.weight", g.intermediateSize, hidden);
+    b.quantized(p + "ffn_up.weight", g.intermediateSize, hidden);
+    b.quantized(p + "ffn_down.weight", hidden, g.intermediateSize);
+    b.floatNorm(p + "post_ffw_norm_1.weight", hidden);
+    b.floatNorm(p + "pre_ffw_norm_2.weight", hidden);
+    b.floatNorm(p + "ffn_gate_inp.scale", hidden);
+    b.router(p + "ffn_gate_inp.weight", g.experts, hidden);
+    b.routedExperts(p, g.experts, g.expertIntermediateSize, hidden);
+    b.floatNorm(p + "post_ffw_norm_2.weight", hidden);
+    b.floatNorm(p + "post_ffw_norm.weight", hidden);
+    b.floatValues(p + "layer_output_scale.weight", 1);
+  }
+  static void head(Builder &b, const QwenTargetDimensions &g) {
+    b.floatNorm("output_norm.weight", g.hiddenSize);
+    b.floatValues("rope_freqs.weight", g.fullAttentionRotaryPairs);
+  }
+  // The full layers' RoPE tables are the layout's (fullAttentionRotatedPairs of
+  // fullAttentionRotaryPairs rotate, RopeScaling's proportional tables), not the GGUF's rope_freqs, which the
+  // head image keeps as stored: its factors must be those, 1 for a rotated pair and 1e30
+  // (model::kGemma4UnrotatedFactor) for the others, or the model would compute another RoPE. A GGUF read as
+  // headers alone (no data offset) holds no values to check.
+  static void tables(const GgufFile &file, const QwenTargetDimensions &g, PlanOptions, Problems &problems,
+                     std::vector<Image> &) {
+    constexpr float kUnrotated = 1e30F;
+    const GgufTensor *factors = file.find("rope_freqs.weight");
+    if (!factors || factors->type != ggml::kF32 || factors->elements() != g.fullAttentionRotaryPairs ||
+        !file.source(factors->file).dataOffset())
+      return; // floatValues names a missing or misshapen one
+    std::vector<float> values(g.fullAttentionRotaryPairs);
+    file.source(factors->file)
+        .readData(factors->offset, {reinterpret_cast<uint8_t *>(values.data()), values.size() * sizeof(float)});
+    for (uint32_t pair = 0; pair < values.size(); ++pair)
+      if (values[pair] != (pair < g.fullAttentionRotatedPairs ? 1.0F : kUnrotated)) {
+        problems.add(factors->name, "pair " + std::to_string(pair) + " factor " + std::to_string(values[pair]) +
+                                        ", expected 1 for the first " + std::to_string(g.fullAttentionRotatedPairs) +
+                                        " pairs and 1e30 after");
+        return;
+      }
+  }
+};
+
 // Calls `use` with what the GGUFs of `architecture` hold: the Qwen4
-// architecture's (Qwen4ExpGguf), Flint's (FlintGguf) or the Qwen3.5 hybrid's
-// (HybridGguf). Another architecture is refused, so a layout without a family
-// here fails by name rather than planning as the hybrid.
+// architecture's (Qwen4ExpGguf), Flint's (FlintGguf), Gemma 4's (Gemma4Gguf) or
+// the Qwen3.5 hybrid's (HybridGguf). Another architecture is refused, so a
+// layout without a family here fails by name rather than planning as the hybrid.
 template <class Use> decltype(auto) withFamily(std::string_view architecture, Use &&use) {
   if (architecture == Qwen4ExpGguf::architecture) return use(Qwen4ExpGguf{});
   if (architecture == FlintGguf::architecture) return use(FlintGguf{});
+  if (architecture == Gemma4Gguf::architecture) return use(Gemma4Gguf{}); //
   if (std::ranges::find(HybridGguf::architectures, architecture) == HybridGguf::architectures.end())
     throw GgufError("no GGUF family plans architecture " + std::string(architecture));
   return use(HybridGguf{});
@@ -885,7 +1003,7 @@ std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions
   }
   Builder headImage(file, g, problems, "head.bin", layerImages, 2, options);
   head(headImage);
-  headImage.quantized("output.weight", g.vocabularySize, g.hiddenSize);
+  headImage.quantized(g.tiedEmbeddings ? "token_embd.weight" : "output.weight", g.vocabularySize, g.hiddenSize);
   images.push_back(headImage.finish());
   Builder embedding(file, g, problems, "embedding.bin", g.vocabularySize, g.hiddenSize, options);
   embedding.embeddingRows("token_embd.weight");
@@ -1218,16 +1336,20 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   const auto expectArray = [&](const char *key, const auto &matches) { check.expectArray(key, matches); };
   expect("block_count", geometry.layers + metadata.unsignedValue(arch + ".nextn_predict_layers").value_or(0));
   expect("embedding_length", geometry.hiddenSize);
-  expect("attention.head_count", geometry.attentionWidth / geometry.attentionHeadDimension);
-  expect("attention.head_count_kv", geometry.attentionKvHeads);
-  expect("attention.key_length", geometry.attentionHeadDimension);
-  expect("attention.value_length", geometry.attentionHeadDimension);
-  // A GGUF whose RoPE rotates whole heads (Flint's) need not state the
-  // rotated dimensions, but one that does states the target's.
-  if (2 * geometry.rotaryPairs != geometry.attentionHeadDimension ||
-      metadata.unsignedValue(arch + ".rope.dimension_count"))
-    expect("rope.dimension_count", 2ull * geometry.rotaryPairs);
-  expectFloat("rope.freq_base", geometry.rotaryTheta);
+  // A target of two attention geometries (Gemma 4's) states its
+  // attention keys per geometry and per layer, which its family checks.
+  if (!geometry.twoAttentionGeometries()) {
+    expect("attention.head_count", geometry.attentionWidth / geometry.attentionHeadDimension);
+    expect("attention.head_count_kv", geometry.attentionKvHeads);
+    expect("attention.key_length", geometry.attentionHeadDimension);
+    expect("attention.value_length", geometry.attentionHeadDimension);
+    // A GGUF whose RoPE rotates whole heads (Flint's) need not state the
+    // rotated dimensions, but one that does states the target's.
+    if (2 * geometry.rotaryPairs != geometry.attentionHeadDimension ||
+        metadata.unsignedValue(arch + ".rope.dimension_count"))
+      expect("rope.dimension_count", 2ull * geometry.rotaryPairs);
+    expectFloat("rope.freq_base", geometry.rotaryTheta);
+  }
   expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
   if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); scaling && *scaling != "none")
     check.mismatch("rope.scaling.type " + *scaling + " (expected none)");
@@ -1239,13 +1361,18 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
     expect("ssm.state_size", geometry.gdnHeadDimension);
     expect("ssm.inner_size", uint64_t{geometry.gdnValueHeads} * geometry.gdnHeadDimension);
   }
-  withFamily(architecture, [&](auto family) { family.metadata(expect, expectFloat, expectArray, geometry); });
+  withFamily(architecture, [&](auto family) {
+    family.metadata(expect, expectFloat, expectArray, geometry);
+    if constexpr (requires { family.optionalMetadata(file, check); }) family.optionalMetadata(file, check);
+  });
   if (geometry.ffnKind == QwenFfnKind::SparseMoe) {
     expect("expert_count", geometry.experts);
     expect("expert_used_count", geometry.expertsPerToken);
     expect("expert_feed_forward_length", geometry.expertIntermediateSize);
-    expect("expert_shared_feed_forward_length",
-           uint64_t{geometry.sharedExpertSlices} * geometry.expertIntermediateSize);
+    // A MoE whose dense FFN runs beside it has no shared expert to state.
+    if (!geometry.parallelDenseFfn)
+      expect("expert_shared_feed_forward_length",
+             uint64_t{geometry.sharedExpertSlices} * geometry.expertIntermediateSize);
   } else {
     expect("feed_forward_length", geometry.intermediateSize);
   }

@@ -103,7 +103,8 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
             streams, plan.layerImages, plan.firstMoeLayer);
       },
       descriptor.target);
-  result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);
+  // A family loaded without a draft (ModelDescriptor::draftOptional) sizes none.
+  if (!descriptor.draft.absent()) result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));
   // The tower's image as its source writes it: an Inkling mmproj's Q8_0

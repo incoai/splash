@@ -1101,12 +1101,44 @@ def _json_arguments(schema):
     )
 
 
+def _gemma_arguments(syntax):
+    """The arguments of a call of the "gemma" kind (ToolCallSyntax), after
+    its header's "{" through the object's "}": key:value pairs in Gemma 4's
+    notation as its template writes them, keys bare, a string between two
+    of the syntax's string_quote tokens, a JSON number, true, false or null,
+    an object or a list of such values. Any such object: the notation does
+    not yet carry a tool's schema."""
+    pairs = '(gemma_pair ("," gemma_pair)*)?'
+    return (
+        "\n".join(
+            [
+                "%llguidance {}",
+                f'start: {pairs} "}}"',
+                'gemma_pair: GEMMA_KEY ":" gemma_value',
+                "gemma_value: gemma_string | gemma_object | gemma_array "
+                '| GEMMA_NUMBER | "true" | "false" | "null"',
+                f'gemma_object: "{{" {pairs} "}}"',
+                'gemma_array: "[" (gemma_value ("," gemma_value)*)? "]"',
+                f"gemma_string: {syntax.string_quote} GEMMA_TEXT {syntax.string_quote}",
+                "GEMMA_KEY: " + _lark_regex(r"[^\s:{}\[\],<]+"),
+                "GEMMA_NUMBER: "
+                + _lark_regex(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?"),
+                f"GEMMA_TEXT: {_RAW_VALUE}",
+            ]
+        )
+        + "\n"
+    )
+
+
 def _free_arguments(syntax):
     """The arguments of a tool that is not strict: parameters in the chat
     template's tags, each with any name and raw text, or for a call of the
-    "json" kind any object."""
+    "json" kind any object, or of the "gemma" kind any object in its
+    notation."""
     if syntax.arguments == "json":
         return _json_arguments({"type": "object"})
+    if syntax.arguments == "gemma":
+        return _gemma_arguments(syntax)
     key_open, key_close = _key_tags(syntax)
     rules = [
         "%llguidance {}",
@@ -1484,7 +1516,11 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
     auto choice, a response schema admits its JSON answer instead of the
     calls."""
     syntax = chat_format.call_syntax
-    if syntax.arguments == "json":
+    if syntax.arguments == "gemma":
+        # Gemma 4's notation is no JSON a schema constrains: a strict tool's
+        # arguments are any object in it (_gemma_arguments).
+        strict_arguments = {}
+    elif syntax.arguments == "json":
         strict_arguments = {
             name: _json_arguments(
                 _strict_schema(_json_type_names(policy.schemas[name]))

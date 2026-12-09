@@ -32,6 +32,14 @@
 static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight rows");
 #define SPLASH_ATTENTION_TILE_PARTS(group) \
   ((group) <= 8u ? 1u : (group) <= 16u ? 2u : (group) <= 32u ? 4u : 8u)
+// The parts of a tile of a group's rows at `head_dim`
+// dimensions: a head wider than 256 counts as head_dim / 256 heads of 256, so
+// that a part's running output (fused rows x head dimension, fp32 over the
+// 256-thread tile) stays at most 64 x 256, today's largest. Every head
+// dimension up to 256 gets SPLASH_ATTENTION_TILE_PARTS(group) unchanged; a
+// group of eight at 512 (Gemma 4's full layers) gets two parts of 32 rows.
+#define SPLASH_ATTENTION_TILE_PARTS_D(group, head_dim) \
+  SPLASH_ATTENTION_TILE_PARTS((group) * ((head_dim) > 256u ? (head_dim) / 256u : 1u))
 
 // Sparse attention (kernels/shared/sparse_attention.metal,
 // ops::AttentionBlocks): a query row attends only to the blocks of

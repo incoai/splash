@@ -151,6 +151,19 @@ template <uint HeadDim> constexpr float splash_attention_scale() {
   return HeadDim == 256 ? 0.0625f : 0.08838834764831845f;
 }
 
+// The scale a paged-attention kernel applies to its scores:
+// with ScoreScaleBits 0 (every kernel before Gemma) the head dimension's
+// 1/sqrt(HeadDim), splash_attention_scale; otherwise the fp32 whose bits it
+// is, a scale the family states (Gemma 4: 1.0, SPLASH_ATTENTION_SCORE_SCALE_ONE),
+// so no head dimension needs a literal of its own.
+#define SPLASH_ATTENTION_SCORE_SCALE_ONE 0x3f800000u
+template <uint HeadDim, uint ScoreScaleBits> inline float splash_attention_score_scale() {
+  if constexpr (ScoreScaleBits == 0)
+    return splash_attention_scale<HeadDim>();
+  else
+    return as_type<float>(ScoreScaleBits);
+}
+
 // The pages [begin, end) that every row of a tile sees wholly, so that their
 // softmax tests no token: from the first page at or past the window start of
 // the tile's last row (every row's window starts at or before it), to the
@@ -368,8 +381,11 @@ inline float splash_attention_query_codes(device const bfloat *queries, device i
 // A tree's tile (SplashAttentionTree) masks each row to its path's rows of
 // the block; its K/V, the store's, sit at the slots of their rows before
 // any tile runs, so a row of a later tile reads its ancestors' from them.
+// PageKVHeads and PageHeadDim: the pages' geometry, a view's
+// (SplashKvAddressing), by default the tile's own.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
-          uint Window, typename CacheElement, bool Int8Queries>
+          uint Window, typename CacheElement, bool Int8Queries, uint ScoreScaleBits = 0,
+          uint PageKVHeads = KVHeads, uint PageHeadDim = HeadDim>
 inline void splash_paged_attention_tile(
     device bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint committed_tokens, uint active_rows, uint splits,
@@ -399,7 +415,7 @@ inline void splash_paged_attention_tile(
   using QueryElement = conditional_t<Int8Queries, int8_t, bfloat>;
   using Score = conditional_t<Int8Queries, int, float>;
   device QueryElement *queries;
-  float score_scale = splash_attention_scale<HeadDim>();
+  float score_scale = splash_attention_score_scale<HeadDim, ScoreScaleBits>();
   if constexpr (Int8Queries) {
     queries = reinterpret_cast<device int8_t *>(partials + slot * M * D);
     score_scale *= splash_attention_query_codes<M, HeadDim>(tile_queries, queries, thread_index);
@@ -431,7 +447,7 @@ inline void splash_paged_attention_tile(
                          dextents<int, 2>{D, N}, array<int, 2>{1, D});
   auto value_type = tensor(static_cast<device CacheElement *>(nullptr),
                            dextents<int, 2>{N, D}, array<int, 2>{1, N});
-  const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, kv_head);
+  const SplashKvAddressing<KVHeads, HeadDim, CacheElement, PageKVHeads, PageHeadDim> addressing(kv, kv_head);
   auto q0 = qt.template slice<D, M>(0, 0);
   auto k0 = key_type.template slice<D, N>(0, 0);
   auto v0 = value_type.template slice<N, D>(0, 0);

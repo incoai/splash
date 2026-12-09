@@ -531,7 +531,7 @@ std::string startMemoryRefusal(std::string_view why) {
 
 void requireLoadedModel(const model::LoadedModel &loaded) {
   if (!loaded.targetActualAllocatedBytes() ||
-      !loaded.draft.actualAllocatedBytes ||
+      (!loaded.draft.actualAllocatedBytes && !loaded.draft.layout.absent()) ||
       (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes) ||
       loaded.manifestFingerprintSha256.empty() ||
       loaded.targetManifestFingerprint().empty()) {
@@ -601,6 +601,8 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   // page's form (KvSlotLabel). A layout without one keeps the line it had.
   if (kv.windowedLayers)
     canonical << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
+  // A base view's arrangement in its slots (kv::Layout::baseKvHeads); a layout without one keeps its line.
+  if (kv.hasBaseView()) canonical << " base-view " << kv.baseKvHeads << ' ' << kv.baseHeadDimension << " v1";
   // How a slot holds a page; nothing for the spans' order, so the caches
   // written before slots had another order stay valid.
   canonical << KvPageTier::slotFormatToken(kv) << '\n'

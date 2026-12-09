@@ -16,6 +16,7 @@ namespace {
 std::string tableKernel(std::string name, uint32_t pairs) {
   if (pairs == SPLASH_TARGET_ROPE_PAIRS) return name;
   if (pairs == 64) return name + "_p64";
+  if (pairs == 128) return name + "_p128"; // Gemma 4's sliding layers
   throw std::invalid_argument("no RoPE table kernel for the target's rotary pairs");
 }
 

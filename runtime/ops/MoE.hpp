@@ -26,6 +26,14 @@ namespace splash::ops {
 // router selects by score as it would by sigmoid(score), which is monotonic.
 enum class MoeRouter : uint8_t { Softmax, SigmoidNormalized };
 
+// The gated activation of the experts' gate/up pass, of a bf16 up
+// value u and gate value g, in fp32: Silu, silu(g) * u (with a routing's
+// softcaps, MoeShape::gateSoftcap and upSoftcap, the softcapped SwiGLU);
+// GeluTanh, gelu_pytorch_tanh(g) * u, 0.5 g (1 + tanh(sqrt(2 / pi) (g +
+// 0.044715 g^3))) * u (kernels/common/activation.h splash_gelu_tanh), Gemma
+// 4's experts' (llama.cpp's LLM_FFN_GELU, ggml_geglu_split).
+enum class MoeActivation : uint8_t { Silu, GeluTanh };
+
 // The routings the MoE kernels compile (kernels/shared/moe.metal,
 // kernels/shared/moe_gguf.metal):
 // a router with a shared expert of sharedSlices slices behind the block's
@@ -35,7 +43,8 @@ enum class MoeRouter : uint8_t { Softmax, SigmoidNormalized };
 // grouping and the expert passes, which read the slices alone. A biased
 // selection (MoeShape::selectionBias) and a softcapped activation
 // (MoeShape::gateSoftcap, upSoftcap; 0 for SiLU) are a routing's too, the
-// activation's suffix the gate/up pass's.
+// activation's suffix the gate/up pass's, and so is the activation itself
+// (MoeShape::activation).
 struct CompiledMoeRouting final {
   MoeRouter router;
   uint32_t sharedSlices;
@@ -47,6 +56,7 @@ struct CompiledMoeRouting final {
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
   std::string_view activationSuffix = "";
+  MoeActivation activation = MoeActivation::Silu;
 };
 inline constexpr std::array kCompiledMoeRoutings{
     CompiledMoeRouting{MoeRouter::Softmax, 1, true, SPLASH_MOE_WIDE_EXPERT_SLOTS, "", ""},
@@ -57,6 +67,12 @@ inline constexpr std::array kCompiledMoeRoutings{
     // expert, and SwiGLU softcapped at 4 (gate) and 25 (up).
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_EXPERT_SLOTS, "_sigmoid_biased_s0", "_s0",
                        true, 4, 25, "_softcap4_25"},
+    // Gemma 4's: a softmax router over all its experts, the top k
+    // renormalized (softmax of their scores), no shared expert (a dense FFN
+    // runs beside the block instead: model/Gemma4.hpp), and GELU-tanh gated
+    // experts. Its selection (moe_route_select_f32_s0) reads the scores alone.
+    CompiledMoeRouting{MoeRouter::Softmax, 0, false, SPLASH_MOE_EXPERT_SLOTS, "_s0", "_s0", false, 0, 0,
+                       "_gelu_tanh", MoeActivation::GeluTanh},
 };
 
 // A biased selection is the sigmoid router's, of a block without a shared
@@ -68,6 +84,14 @@ static_assert(std::ranges::all_of(kCompiledMoeRoutings,
                                             !compiled.sharedSlices && !compiled.sharedGate);
                                   }),
               "a biased selection is a sigmoid router's without a shared expert");
+// Softcaps bound a SwiGLU, and every activation but SiLU's names its passes.
+static_assert(std::ranges::all_of(kCompiledMoeRoutings,
+                                  [](const CompiledMoeRouting &compiled) {
+                                    return (compiled.activation == MoeActivation::Silu ||
+                                            (!compiled.gateSoftcap && !compiled.upSoftcap &&
+                                             !compiled.activationSuffix.empty()));
+                                  }),
+              "a softcap is a SwiGLU's, and another activation has its own suffix");
 
 // The shared expert is sharedSlices experts every row visits after its
 // routed ones, ids experts to experts + sharedSlices - 1: each has the
@@ -97,6 +121,8 @@ struct MoeShape final {
   // (kernels/common/softcapped_swiglu.h); 0 for silu(gate) * up.
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
+  // The experts' gated activation (MoeActivation).
+  MoeActivation activation = MoeActivation::Silu;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     // Experts of an intermediate width that fills 64-column tiles, and a
@@ -111,7 +137,8 @@ struct MoeShape final {
     for (const CompiledMoeRouting &compiled : kCompiledMoeRoutings)
       if (compiled.router == router && compiled.sharedSlices == sharedSlices && compiled.sharedGate == sharedGate &&
           compiled.selectionBias == selectionBias && compiled.gateSoftcap == gateSoftcap &&
-          compiled.upSoftcap == upSoftcap && experts <= compiled.maximumExperts)
+          compiled.upSoftcap == upSoftcap && compiled.activation == activation &&
+          experts <= compiled.maximumExperts)
         return &compiled;
     return nullptr;
   }
@@ -463,6 +490,11 @@ private:
   MoeWorkspace workspace_;
 };
 
+// `input` is the rows the experts read, and the router's unless the block
+// routes its own (`routerInput`). The combine (MoE::addRouted) adds the
+// experts' weighted outputs to `residual` into `output`; a block whose
+// caller combines its routes itself (MoE::addRoutedExperts; Gemma 4's
+// ops::Gemma4Ffn::addOutput) leaves both empty.
 struct MoeBuffers final {
   metal::MetalBuffer input;
   metal::MetalBuffer residual;
@@ -476,6 +508,13 @@ struct MoeBuffers final {
   // prompt chunk has no lanes: every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
+  // The router's own bf16 input rows, of the input's rows and
+  // hidden size, where its router reads other rows than its experts (Gemma
+  // 4's: rms_norm(residual) * hidden^-1/2 * ffn_gate_inp.scale,
+  // ops::Gemma4Ffn::addInputs); empty: the router reads `input`.
+  metal::MetalBuffer routerInput = {};
+  // routerInput's element type: Gemma 4's is fp32, as llama.cpp's.
+  FloatInput routerInputType = FloatInput::BFloat16;
 };
 
 // What a MoE block's combine reads (kernels/shared/moe.metal moe_combine):
@@ -531,6 +570,13 @@ struct MoE final {
   static void addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                         const BlockMoeWeights &weights, const MoePlan &plan,
                         const MoeCombineConvolution *convolution = nullptr);
+  // addRouted without its combine: the experts' outputs stay in
+  // the scratch (expertOutput, each route's grouped row in routeRows and its
+  // weight in routingWeights, shape.routesPerToken() a row) for a caller that
+  // combines them itself (ops::Gemma4Ffn::addOutput), before the next step's
+  // routing writes the scratch again.
+  static void addRoutedExperts(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                               const BlockMoeWeights &weights, const MoePlan &plan);
   // A combine (`combine`, its rows the step's) running a verify step's
   // convolution of its rows (`convolution`, ShortConvolution::verifyParams'),
   // in one dispatch (moe_combine_convolution): the bits the combine into
@@ -553,7 +599,7 @@ struct MoE final {
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatTile routerTile);
+                        MoeShape shape, FloatTile routerTile, FloatInput inputType = FloatInput::BFloat16);
   // A streamed experts' load (MoeExpertStream::addLoad): the gate, up and
   // down projections of up to `jobs` experts, job j's projection z staged in
   // `staging` as native rows or as the planes its checkpoint stores, plane s

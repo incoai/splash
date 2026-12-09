@@ -656,7 +656,8 @@ std::pair<uint32_t, bool> routerFormatOf(const MoeShape &shape, const std::vecto
 // moeInt8Experts takes the routings the int8 passes compile alone: a block
 // whose six expert tensors, its shared slots' too, are af4g64 takes them
 // under every MoE family's routing but Inkling-2-Mini's (no shared expert, a
-// softcapped SwiGLU), and a block of Q8_0 under none.
+// softcapped SwiGLU) and Gemma 4's (no shared expert, GELU-tanh experts), and
+// a block of Q8_0 under none.
 void int8ExpertRoutings() {
   model::forEachFamily([&](const auto &family) {
     if (family.ffnKind != model::QwenFfnKind::SparseMoe) return;
@@ -669,7 +670,7 @@ void int8ExpertRoutings() {
       block.up = {segment(format, slots * n, h), segment(format, n, h)};
       block.down = {segment(format, slots * h, n), segment(format, h, n)};
       const BlockMoeWeights *blocks[] = {&block};
-      const bool takes = format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini";
+      const bool takes = format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini" && name != "Gemma-4-26B-A4B";
       test::require(moeInt8Experts(shape, blocks) == takes, name + "'s " + formatName(format) + " experts " +
                                                                (takes ? "miss" : "take") + " the int8 passes");
     }
@@ -901,6 +902,11 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
       for (const AttentionVariant &v : variants) {
         const std::string variant =
             fmt + (v.rotated ? " rope" : " nope") + " window " + std::to_string(v.windowTokens);
+        // A layer no window bounds attends in its layout's base
+        // view where there is one (kv::Layout::layerLayout), as the target's
+        // layers do: Gemma 4's full layers read the d512 view, not the
+        // windowed layers' pages.
+        const kv::Layout layerLayout = !v.windowTokens && layout.hasBaseView() ? layout.baseView() : layout;
         // The line of a plan, its pipelines looked up in the library if
         // there is one.
         const auto planned = [&](const std::string &line, const auto &plan) {
@@ -913,20 +919,20 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
         for (const uint32_t rows : kAttentionRows)
           for (const uint32_t history : kAttentionHistories)
             prefill.add(planned(variant + " rows " + std::to_string(rows) + " history " + std::to_string(history), [&] {
-              return chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
+              return chunkPlan(plans, rows, history, family.attentionQueryHeads, layerLayout, v);
             }));
         for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
           for (const uint32_t history : kAttentionHistories) {
             const std::vector<uint32_t> each = verifyHistories(lanes, history);
             (lanes <= SPLASH_DEFAULT_LANES ? verify : verifyWide).add(planned(variant + " lanes " + std::to_string(lanes) + " history " + std::to_string(history),
-                               [&] { return stepPlan(plans, each, family.attentionQueryHeads, layout, v); }));
+                               [&] { return stepPlan(plans, each, family.attentionQueryHeads, layerLayout, v); }));
           }
         // The q/k norms of each type the family's loaders store (test::familyNorms).
         const auto ofFamily = [&](const auto &other) { return std::string_view(other.family) == f; };
         if (library)
           for (const bool float32 : test::normsOfFamilies(ofFamily))
             library->queryKeyNorms(name + " " + f + " " + variant + (float32 ? " f32" : " bf16") + " norms",
-                                   family.attentionQueryHeads, layout, v, float32);
+                                   family.attentionQueryHeads, layerLayout, v, float32);
       }
       workspace.add(fmt + " prefill chunk: " + attempt([&] {
                       return describe(plans.sequenceAttentionWorkspace(family.attentionQueryHeads, layout));

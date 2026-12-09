@@ -718,6 +718,17 @@ QwenStateStorage::acquire(BufferCounts counts, std::string_view label, Buffers &
     if (!admission)
       return admission;
   }
+  // A family loaded without a draft (ModelDescriptor::draftOptional) has
+  // rings and a window of no bytes, which no admission sees: where nothing
+  // else was missing the admission above did not run and left them unmade.
+  if (rings && !pooledRings && !fresh.draft && !layout_.draft.ringBytes()) {
+    fresh.draft = std::shared_ptr<DFlashDraftRing>(new DFlashDraftRing(
+        backend_, allocations_, layout_.draft, std::string(label) + "-draft"));
+  }
+  if (!pooledWindow && !fresh.window && !layout_.draft.windowBytes()) {
+    fresh.window = std::shared_ptr<DFlashContextWindow>(new DFlashContextWindow(
+        backend_, allocations_, layout_.draft, std::string(label) + "-window"));
+  }
   for (uint32_t cell = 0; cell < pooledCells; ++cell) {
     buffers.gdn[cell] = std::move(pool_->cells.back());
     pool_->cells.pop_back();

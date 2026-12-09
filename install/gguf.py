@@ -229,6 +229,10 @@ NORMAL_TOKEN = 1
 CONTROL_TOKEN = 3
 USER_DEFINED_TOKEN = 4
 UNUSED_TOKEN = 5
+# Gemma 4's vocabulary also holds its 256 byte-fallback tokens
+# (<0x00> to <0xFF>), of type BYTE.
+BYTE_TOKEN = 6
+GEMMA4_TOKEN_TYPES = (NORMAL_TOKEN, CONTROL_TOKEN, USER_DEFINED_TOKEN, BYTE_TOKEN)
 
 
 def derived_files(target, vision=None):
@@ -255,6 +259,8 @@ def tokenizer_files(metadata):
     )
     from tokenizers import models as token_models
 
+    if metadata.values.get("tokenizer.ggml.model") == "gemma4":
+        return gemma4_tokenizer_files(metadata)
     if (
         metadata.require("tokenizer.ggml.model", str) != "gpt2"
         or (
@@ -374,6 +380,156 @@ def tokenizer_files(metadata):
     }
 
 
+def gemma4_tokenizer_files(metadata):
+    """Gemma 4's tokenizer (tokenizer.ggml.model gemma4), as its
+    release's tokenizer.json holds it: a BPE over its vocabulary and merges
+    with byte fallback (<0xXX> tokens) and <unk> fused, spaces replaced by
+    U+2581 and split after each, no special token added to a text (the chat
+    template writes <bos> itself; the GGUF's add_bos_token is llama.cpp's,
+    which the server does not follow), and its control and user-defined
+    tokens added as special tokens, as the release marks all 24. The
+    tokenizer.json this derives is equal, key by key, to the release's
+    (google/gemma-4-26B-A4B-it, its MLX conversions'). Its chat template is
+    the GGUF's, the canonical one (the release's tokenizer_config.json
+    chat_template, not the older chat_template.jinja beside it)."""
+    import json
+
+    from tokenizers import Tokenizer
+
+    tokens = metadata.require("tokenizer.ggml.tokens", list)
+    types = metadata.require("tokenizer.ggml.token_type", list)
+    merges = metadata.require("tokenizer.ggml.merges", list)
+    if (
+        not tokens
+        or not all(isinstance(t, str) and t for t in tokens)
+        or len(set(tokens)) != len(tokens)
+        or len(types) != len(tokens)
+        or any(type(t) is not int or t not in GEMMA4_TOKEN_TYPES for t in types)
+    ):
+        raise ModelError("invalid or unsupported GGUF tokenizer vocabulary")
+    pairs = []
+    for merge in merges:
+        if not isinstance(merge, str) or len(parts := merge.split(" ")) != 2:
+            raise ModelError("invalid GGUF BPE merge")
+        pairs.append(parts)
+    byte_tokens = [f"<0x{byte:02X}>" for byte in range(256)]
+    if not set(byte_tokens) <= set(tokens):
+        raise ModelError("GGUF byte-fallback tokenizer is missing byte tokens")
+    unknown = metadata.require("tokenizer.ggml.unknown_token_id", int)
+    if not 0 <= unknown < len(tokens) or types[unknown] != CONTROL_TOKEN:
+        raise ModelError("invalid GGUF special token: tokenizer.ggml.unknown_token_id")
+    added = [
+        index
+        for index, kind in enumerate(types)
+        if kind in (CONTROL_TOKEN, USER_DEFINED_TOKEN)
+    ]
+    description = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": [
+            {
+                "id": index,
+                "content": tokens[index],
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            }
+            for index in added
+        ],
+        "normalizer": {
+            "type": "Replace",
+            "pattern": {"String": " "},
+            "content": "\u2581",
+        },
+        "pre_tokenizer": {
+            "type": "Split",
+            "pattern": {"String": " "},
+            "behavior": "MergedWithPrevious",
+            "invert": False,
+        },
+        "post_processor": {
+            "type": "TemplateProcessing",
+            "single": [{"Sequence": {"id": "A", "type_id": 0}}],
+            "pair": [
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"Sequence": {"id": "B", "type_id": 1}},
+            ],
+            "special_tokens": {},
+        },
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                {
+                    "type": "Replace",
+                    "pattern": {"String": "\u2581"},
+                    "content": " ",
+                },
+                {"type": "ByteFallback"},
+                {"type": "Fuse"},
+            ],
+        },
+        "model": {
+            "type": "BPE",
+            "dropout": None,
+            "unk_token": tokens[unknown],
+            "continuing_subword_prefix": None,
+            "end_of_word_suffix": None,
+            "fuse_unk": True,
+            "byte_fallback": True,
+            "ignore_merges": False,
+            "vocab": {token: index for index, token in enumerate(tokens)},
+            "merges": pairs,
+        },
+    }
+    try:
+        backend = Tokenizer.from_str(json.dumps(description, ensure_ascii=False))
+    except Exception as error:
+        raise ModelError("invalid GGUF BPE vocabulary or merges") from error
+
+    def special_token(name):
+        index = metadata.require("tokenizer.ggml." + name + "_token_id", int)
+        if not 0 <= index < len(tokens) or types[index] != CONTROL_TOKEN:
+            raise ModelError(
+                f"invalid GGUF special token: tokenizer.ggml.{name}_token_id"
+            )
+        return tokens[index]
+
+    template = metadata.require("tokenizer.chat_template", str)
+    if not template.strip():
+        raise ModelError("GGUF chat template is empty")
+    config = {
+        "tokenizer_class": "TokenizersBackend",
+        "model_max_length": metadata.positive(
+            text_architecture(metadata) + ".context_length"
+        ),
+        "clean_up_tokenization_spaces": False,
+        "bos_token": special_token("bos"),
+        "eos_token": special_token("eos"),
+        "pad_token": special_token("padding"),
+        "unk_token": tokens[unknown],
+        "mask_token": special_token("mask"),
+        "added_tokens_decoder": {
+            str(index): {
+                "content": tokens[index],
+                "special": True,
+                "normalized": False,
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+            }
+            for index in added
+        },
+    }
+    return {
+        "tokenizer/tokenizer.json": backend.to_str().encode(),
+        "tokenizer/tokenizer_config.json": models.json_bytes(config),
+        "tokenizer/chat_template.jinja": template.encode(),
+    }
+
+
 def text_architecture(metadata):
     arch = metadata.require("general.architecture", str)
     if arch not in ARCHITECTURES:
@@ -399,7 +555,15 @@ def model_config(metadata, vision=None):
         # The routed experts, which a pruned release keeps fewer of than its
         # family; the engine plans, sizes and loads them by this count.
         fields["num_experts"] = "expert_count"
-    text = {name: layer_size(metadata, arch, key) for name, key in fields.items()}
+    fields.update(architecture.size_keys or {})
+    layers = (
+        None
+        if architecture.size_layers is None
+        else architecture.size_layers(metadata, arch)
+    )
+    text = {
+        name: layer_size(metadata, arch, key, layers) for name, key in fields.items()
+    }
     text.update(
         num_hidden_layers=loaded_layers(metadata, arch),
         model_type=architecture.model_type,
@@ -569,6 +733,77 @@ def flint_text_config(metadata, arch):
             layer for layer, rotates in enumerate(rotated) if not rotates
         ],
         "eos_token_id": stops,
+    }
+
+
+def gemma4_sliding_layers(metadata, arch):
+    """Gemma 4's sliding layers (attention.sliding_window_pattern),
+    whose sizes its config states at its top (num_key_value_heads, head_dim);
+    its full layers' are global_head_dim and num_global_key_value_heads."""
+    return [
+        layer
+        for layer, slides in enumerate(
+            layer_pattern(metadata, arch, "attention.sliding_window_pattern")
+        )
+        if slides
+    ]
+
+
+def gemma4_stop_tokens(metadata):
+    """The tokens that end a Gemma 4 turn, as its release's
+    config.json states them (eos_token_id [1, 106, 50]): the header's EOS,
+    then the IDs of GEMMA4's other stop tokens (<turn|>, <|tool_response>),
+    each once in the vocabulary; its GGUF states the EOS alone."""
+    from server.chat_format import GEMMA4
+
+    tokens = metadata.require("tokenizer.ggml.tokens", list)
+    eos = metadata.require("tokenizer.ggml.eos_token_id", int)
+    if not 0 <= eos < len(tokens) or tokens[eos] != GEMMA4.stop_tokens[0]:
+        raise ModelError("GGUF EOS is not Gemma 4's " + GEMMA4.stop_tokens[0])
+    stops = [eos]
+    for text in GEMMA4.stop_tokens[1:]:
+        found = [index for index, token in enumerate(tokens) if token == text]
+        if len(found) != 1:
+            raise ModelError(f"GGUF vocabulary does not hold {text} once")
+        stops += found
+    return stops
+
+
+def gemma4_text_config(metadata, arch):
+    """What Gemma 4's text_config states beyond the sizes every
+    architecture's does, by its release's keys, from its header: its full
+    layers' heads (global_head_dim, num_global_key_value_heads: the sizes of
+    the layers the sliding pattern leaves out) and their shared K = V (no
+    attn_v tensor), its window and layer types, its dense and routed FFN
+    widths, the experts a token takes (top_k_experts), its softcap and RMS
+    epsilon, and its stop tokens. Its RoPE is left out: the header states
+    the bases but not the full layers' rotated share (rope_freqs, a tensor,
+    holds it), which the engine's layout and planner hold. The engine's model check
+    holds each to the family's (ModelDescriptor.mm validateTextConfig), and
+    its GGUF planner the header to them."""
+    sliding = layer_pattern(metadata, arch, "attention.sliding_window_pattern")
+    full = [layer for layer, slides in enumerate(sliding) if not slides]
+    if not full:
+        raise ModelError("GGUF metadata names no full-attention layer")
+    return {
+        "global_head_dim": metadata.positive(arch + ".attention.key_length"),
+        "num_global_key_value_heads": layer_size(
+            metadata, arch, "attention.head_count_kv", full
+        ),
+        "attention_k_eq_v": True,
+        "sliding_window": metadata.positive(arch + ".attention.sliding_window"),
+        "layer_types": [
+            "sliding_attention" if slides else "full_attention" for slides in sliding
+        ],
+        "intermediate_size": metadata.positive(arch + ".feed_forward_length"),
+        "moe_intermediate_size": metadata.positive(
+            arch + ".expert_feed_forward_length"
+        ),
+        "top_k_experts": metadata.positive(arch + ".expert_used_count"),
+        "final_logit_softcapping": real(metadata, arch + ".final_logit_softcapping"),
+        "rms_norm_eps": real(metadata, arch + ".attention.layer_norm_rms_epsilon"),
+        "tie_word_embeddings": True,
+        "eos_token_id": gemma4_stop_tokens(metadata),
     }
 
 
@@ -853,6 +1088,13 @@ class Architecture:
     # Whether its configuration is flat, the text model's at its top, as
     # Flint's is; otherwise under text_config, as Qwen's and Inkling 2's are.
     flat: bool = False
+    # The header keys of model_config's sizes it states under
+    # other names (Gemma 4's head_dim: its sliding layers' key_length_swa),
+    # by configuration key; and the layers whose per-layer sizes the shared
+    # sizes are (layer_size), given the metadata and the architecture's name,
+    # None for every layer (Gemma 4's KV heads: its sliding layers' 8).
+    size_keys: dict | None = None
+    size_layers: Callable | None = None
 
 
 # The GGUF text architectures Splash serves, by general.architecture.
@@ -872,5 +1114,12 @@ ARCHITECTURES = {
     ),
     "inkling2": Architecture(
         "inkling2_loop_text", moe=True, text_config=inkling2_text_config
+    ),
+    "gemma4": Architecture(
+        "gemma4_text",
+        moe=True,
+        text_config=gemma4_text_config,
+        size_keys={"head_dim": "attention.key_length_swa"},
+        size_layers=gemma4_sliding_layers,
     ),
 }

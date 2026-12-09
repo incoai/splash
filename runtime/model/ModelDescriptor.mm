@@ -363,7 +363,7 @@ void validateTextConfig(NSDictionary *text, const QwenHybridLayout &target, Targ
                    {{"intermediate_size", target.intermediateSize}});
   requireBooleans(text, "text config",
                   {{"attention_bias", false},
-                   {"tie_word_embeddings", false}});
+                   {"tie_word_embeddings", target.tiedEmbeddings}});
   if (statesAttentionGate) requireBooleans(text, "text config", {{"attn_output_gate", true}});
   // The gate of the GDN's gated norm, where a config names it.
   if (text[@"output_gate_type"])
@@ -485,6 +485,38 @@ void validateTextConfig(NSDictionary *text, const FlintLayout &target, TargetSou
     requireEqual(requireString(text, @"hidden_act", "text config hidden_act"), "silu", name, "text config hidden_act");
   for (const char *key : {"attention_bias", "tie_word_embeddings"})
     if (text[@(key)]) requireBooleans(text, "text config", {{key, false}});
+}
+
+// Gemma 4 26B-A4B's text configuration, in its config.json's
+// text_config, as the installer derives it from the GGUF (install/gguf.py
+// gemma4_text_config) in its release's keys: the sizes every family's holds
+// (sizeDifference: the sliding layers' 8 KV heads of 256), then its full
+// layers' heads (global_head_dim, num_global_key_value_heads) and shared K =
+// V (attention_k_eq_v), its window and the layers that slide (layer_types),
+// its dense and routed FFN widths, the experts a token takes (top_k_experts),
+// its softcap, its tied head and its stop tokens. Its safetensors checkpoints have no plan:
+// it serves its GGUF alone.
+void validateTextConfig(NSDictionary *text, const Gemma4Layout &target, TargetSource source) {
+  const std::string_view name = sourceName(source);
+  if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
+  if (source != TargetSource::Gguf)
+    throw std::invalid_argument(std::string(target.family) + " serves its GGUF alone, not a " +
+                                std::string(name) + " checkpoint");
+  const QwenTargetDimensions::AttentionGeometry full = target.fullAttentionGeometry();
+  requireNumbers(text, name, "text config",
+                 {{"global_head_dim", full.headDimension},
+                  {"num_global_key_value_heads", full.kvHeads},
+                  {"sliding_window", target.slidingWindow},
+                  {"intermediate_size", target.intermediateSize},
+                  {"moe_intermediate_size", target.expertIntermediateSize},
+                  {"top_k_experts", target.expertsPerToken},
+                  {"final_logit_softcapping", target.logitSoftcap}});
+  // Its head reads the token table (the GGUF holds no output.weight).
+  requireBooleans(text, "text config", {{"attention_k_eq_v", full.sharedKv}, {"tie_word_embeddings", true}});
+  requireLayerTypes(requireArray(text, @"layer_types", "text config layer_types"), target, name,
+                    "text config layer_types");
+  requireWholes(requireArray(text, @"eos_token_id", "text config eos_token_id"), target.stopTokens.tokens(), name,
+                "text config eos_token_id");
 }
 
 // Inkling-2-Mini's text configuration, in its config.json's text_config (its
@@ -734,6 +766,20 @@ void requireQuantization(NSDictionary *config) {
 // as Inkling-2-Mini-DFlash2's release leaves three of them to its serving
 // adapter: a config without one takes its target's, and one that states
 // another is refused.
+// The draft of a family that runs without one (kDraftOptional) loaded from
+// a root without draft/: absent() (no layers, no weights), with its target's
+// width and vocabulary and one captured target layer, so a prompt's rows
+// keep the draft-ring metadata every state and cache snapshot checks (the
+// runtime writes that one capture and runs no draft work on it).
+DFlashDraftLayout absentDraftLayout(const QwenTargetDimensions &target) {
+  DFlashDraftLayout layout;
+  layout.hiddenSize = target.hiddenSize;
+  layout.vocabularySize = target.vocabularySize;
+  layout.targetLayers[0] = 0;
+  layout.targetLayerCount = 1;
+  return layout;
+}
+
 DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimensions &target) {
   NSArray *architectures =
       requireArray(draft, @"architectures", "draft architectures");
@@ -1023,6 +1069,8 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
       layout.experts = ggufRoutedExperts(text, layout);
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
     if (draft) dflashLayout = readDraftLayout(draft, layout);
+    else if constexpr (requires { std::remove_cvref_t<decltype(layout)>::kDraftOptional; })
+      if (std::remove_cvref_t<decltype(layout)>::kDraftOptional) dflashLayout = absentDraftLayout(layout);
   }, *target);
   // The family's tower, projecting into its text model's width.
   const ops::VisionLayout vision = std::visit(
@@ -1079,9 +1127,11 @@ bool ModelDescriptor::valid() const noexcept {
   if (name.empty() || targetSource == TargetSource{} || visionSource == VisionSource{} ||
       !capabilities.vocabularySize ||
       !capabilities.maximumContextTokens ||
-      !targetKvLayout.valid() || !stateLayout.valid() ||
+      !targetKvLayout.valid() || !stateLayout.target.valid() ||
       stateLayout.draft != draft.stateLayout() ||
-      vision.outputHiddenSize != draft.hiddenSize) {
+      // A draft, or none for a family that may run without one.
+      (draft.absent() ? !draftOptional()
+                      : !stateLayout.draft.valid() || vision.outputHiddenSize != draft.hiddenSize)) {
     return false;
   }
   return std::visit(
@@ -1219,11 +1269,13 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     const std::string targetFormat = requireString(record, @"target_format", "target format");
     const std::string visionFormat = requireString(record, @"vision_format", "vision format");
     NSDictionary *config = readObject(root / "config.json", "upstream model config");
-    // Every family decodes with its DFlash2 draft, in draft/.
-    if (!std::filesystem::exists(root / "draft"))
-      throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
-    NSDictionary *draft = readObject(root / "draft" / "config.json", "draft config");
+    // A family decodes with its DFlash2 draft, in draft/; one that may run
+    // without a draft (draftOptional) runs plain steps when its root has none.
+    const bool hasDraft = std::filesystem::exists(root / "draft");
+    NSDictionary *draft = hasDraft ? readObject(root / "draft" / "config.json", "draft config") : nil;
     ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
+    if (!hasDraft && !result.draftOptional())
+      throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
     result.sourceIdentity = std::move(sourceIdentity);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     return result;

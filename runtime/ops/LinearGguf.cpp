@@ -772,9 +772,9 @@ void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBu
 
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weights,
                   metal::MetalBuffer output, uint32_t rows, uint32_t outStride, uint32_t outOffset,
-                  FloatOutput type, FloatTile tile) {
+                  FloatOutput type, FloatTile tile, FloatInput inputType) {
   const FloatProjection projection{&weights, std::move(output), outStride, outOffset, tile};
-  addGgufFloat(graph, std::move(input), {&projection, 1}, rows, type);
+  addGgufFloat(graph, std::move(input), {&projection, 1}, rows, type, inputType);
 }
 
 // Simdgroup: 8 columns of 32 rows per threadgroup of 8 simdgroups. Neural
@@ -783,15 +783,18 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const Qu
 // projection is checked before any dispatch is added; a dispatch's slots past
 // its last projection bind that one's buffers again and take no columns.
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::span<const FloatProjection> projections,
-                  uint32_t rows, FloatOutput type) {
+                  uint32_t rows, FloatOutput type, FloatInput inputType) {
+  const bool floatInput = inputType == FloatInput::Float32;
   const uint32_t k = projections.empty() ? 0 : projections.front().weights->inputSize;
   if (!rows || !k || k % 8) throw std::invalid_argument("invalid float projection");
   for (const FloatProjection &p : projections) {
     const QuantizedSegment &w = *p.weights;
     const uint32_t n = w.outputSize;
     if (!w.isFloat() || w.inputSize != k || !n || n % 8 || p.outOffset + uint64_t{n} > p.outStride ||
-        (p.tile == FloatTile::NeuralAccelerator && (rows < 16 || k % 32)))
+        (p.tile == FloatTile::NeuralAccelerator && (rows < 16 || k % 32 || floatInput)))
       throw std::invalid_argument("invalid float projection");
+    if (floatInput && type != FloatOutput::Float32)
+      throw std::invalid_argument("a float projection of fp32 inputs writes fp32");
     // The rows of a quantized format write fp32, the MoE router's scores.
     if (w.quantizedRows() && type != FloatOutput::Float32)
       throw std::invalid_argument("a float projection of quantized rows writes fp32");
@@ -799,7 +802,7 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
     requireBytes(p.output, rowBytes(rows, p.outStride, uint64_t{p.outOffset} + n, elementBytes(type)),
                  "float projection output");
   }
-  requireBytes(input, uint64_t{rows} * k * 2, "float projection input");
+  requireBytes(input, uint64_t{rows} * k * elementBytes(inputType), "float projection input");
   for (size_t first = 0; first < projections.size();) {
     const FloatProjection &lead = projections[first];
     size_t count = 1;
@@ -822,7 +825,7 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
       tiles += (p.weights->outputSize + columns - 1) / columns;
     }
     graph.add(std::string(accelerator ? "gguf_float_na_" : "gguf_float_") + lead.weights->name() + "_" +
-                  (type == FloatOutput::Float32 ? "f32" : "bf16"),
+                  (type == FloatOutput::Float32 ? "f32" : "bf16") + (floatInput ? "_xf32" : ""),
               std::move(bindings), params, {tiles, (rows + tileRows - 1) / tileRows, 1},
               {accelerator ? 128u : 256u, 1, 1});
     first += count;
