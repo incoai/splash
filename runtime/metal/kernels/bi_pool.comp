@@ -1,0 +1,89 @@
+// The Linux block-indexer pool (shared/block_indexer.metal's
+// block_indexer_pool): one 128-thread workgroup per block of a prompt
+// sequence — the mean of the block's four tokens' raw keys (the sequence's
+// pending keys before its first row), RMS-normalized and rotated to the
+// block's first token's (t,h,w) RoPE position, scaled by rope_scale, into
+// the sequence's index plane as bf16 [block][dim].
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+#define DIM 128u
+#define BLOCK 4u
+#define PAIRS 32u
+#define RMS_EPS 1e-6
+
+// BlockIndexerBlock: {position, rope t/h/w}.
+layout(set = 0, binding = 0, std430) readonly buffer Blocks { uvec4 e[]; } blocks;
+layout(set = 0, binding = 1, std430) readonly buffer K { uint16_t e[]; } keys;
+layout(set = 0, binding = 2, std430) readonly buffer P { uint16_t e[]; } pending;
+layout(set = 0, binding = 3, std430) readonly buffer KN { float e[]; } key_norm;
+layout(set = 0, binding = 4, std430) readonly buffer IF { float e[]; } inv_freq;
+// SplashKvPage entries: extent address | page index in the low 14 bits; the
+// check binds one index plane (binding 7) as the extent base.
+layout(set = 0, binding = 5, std430) readonly buffer IndexTable { uint64_t e[]; } indexTable;
+layout(set = 0, binding = 7, std430) writeonly buffer Index { uint16_t e[]; } indexPlane;
+// BlockIndexerSequenceParams: first_position, rows, blocks, row_offset,
+// top_blocks, mask_words, score_stride, index_offset, rope_scale.
+layout(set = 0, binding = 6, std140) uniform Params { uvec4 p[3]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+shared float vsq[DIM];
+shared float rotated[DIM];
+shared float cosine[PAIRS];
+shared float sine[PAIRS];
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t bf16u(float v) {
+  uint u = floatBitsToUint(v);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  if (gl_WorkGroupID.x >= param(2u))
+    return;
+  // All blockindexer entries share local size 1024 (see bi_project): threads
+  // past DIM do no writes but reach every barrier.
+  bool worker = tid < DIM;
+  uvec4 block = blocks.e[gl_WorkGroupID.x];
+  uint first = param(0u);
+  float sum = 0.0;
+  if (worker)
+    for (uint t = 0u; t < BLOCK; ++t) {
+      uint position = block.x + t;
+      sum += position >= first ? bf16w(keys.e[(position - first) * DIM + tid])
+                             : bf16w(pending.e[t * DIM + tid]);
+    }
+  if (tid < PAIRS) {
+    float angle = float(block[1u + tid % 3u]) * inv_freq.e[tid];
+    cosine[tid] = cos(angle) * uintBitsToFloat(param(8u));
+    sine[tid] = sin(angle) * uintBitsToFloat(param(8u));
+  }
+  barrier();
+  float mean = sum / float(BLOCK);
+  if (worker) vsq[tid] = mean * mean;
+  barrier();
+  float total = 0.0;
+  for (uint i = 0u; i < DIM; ++i)
+    total += vsq[i];
+  float scale = inversesqrt(total / float(DIM) + RMS_EPS);
+  if (worker) rotated[tid] = mean * scale * key_norm.e[tid];
+  barrier();
+  float result = worker ? rotated[tid] : 0.0;
+  if (tid < PAIRS)
+    result = rotated[tid] * cosine[tid] - rotated[tid + PAIRS] * sine[tid];
+  else if (tid < 2u * PAIRS)
+    result = rotated[tid] * cosine[tid - PAIRS] +
+             rotated[tid - PAIRS] * sine[tid - PAIRS];
+  // The block's pooled key: its page's entry's index names the page, the
+  // index sits index_offset bytes into the plane it names.
+  if (worker) {
+    uint blk = block.x / BLOCK;
+    uint page = uint(indexTable.e[blk / 8u] & 0x3fffu);
+    indexPlane.e[param(7u) / 2u + (page * 8u + blk % 8u) * DIM + tid] =
+        bf16u(result);
+  }
+}

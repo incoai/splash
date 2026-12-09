@@ -1,0 +1,64 @@
+// prefill_gdn_gate_vh32_f32: gated RMSNorm of one recurrent row per task
+// (token, value head), f32 norm weights. 128 working threads; the extra
+// 128 reach the barriers. flags bit 0 = tiled value-head order, bit 1 =
+// sigmoid(z) gate (Qwen4) instead of silu(z).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Rec { uint16_t v[]; } recurrent;
+layout(set = 0, binding = 1, std430) readonly buffer Packed { uint16_t v[]; } packedBuf;
+layout(set = 0, binding = 2, std430) readonly buffer NW { float v[]; } norm_weight;
+layout(set = 0, binding = 3, std430) writeonly buffer Hidden { uint16_t v[]; } hidden;
+layout(set = 0, binding = 4, std140) uniform Params { uint flags; } params;
+
+#ifndef VH
+#define VH 32u
+#endif
+#ifndef CONV
+#define CONV 8192u
+#endif
+#ifndef PW
+#define PW 12544u
+#endif
+const uint ValueHeads = VH, KeyHeads = 16u, HeadDim = 128u;
+const uint ZOffset = CONV, PackedWidth = PW, HeadsPerKey = VH / 16u;
+
+shared float squares[128];
+shared float inverse;
+
+float bf16f(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+float silu(float x) { return x / (1.0 + exp(-x)); }
+
+void main() {
+  const uint task = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex;
+  const uint token = task / ValueHeads, head = task % ValueHeads;
+  const bool worker = tid < HeadDim;
+  float value = 0.0;
+  if (worker) {
+    value = bf16f(recurrent.v[task * HeadDim + tid]);
+    squares[tid] = value * value;
+  }
+  barrier();
+  if (tid == 0u) {
+    float total = 0.0;
+    for (uint i = 0; i < HeadDim; ++i) total += squares[i];
+    inverse = inversesqrt(total / float(HeadDim) + 1e-6);
+  }
+  barrier();
+  if (!worker) return;
+  const float normalized =
+      bf16f(bf16Of(value * inverse * norm_weight.v[tid]));
+  const float gate =
+      bf16f(packedBuf.v[uint(uint64_t(token) * PackedWidth) + ZOffset + head * HeadDim + tid]);
+  const float gated = (params.flags & 2u) != 0u ? sigmoid(gate) : silu(gate);
+  const uint out_head =
+      (params.flags & 1u) != 0u ? (head % HeadsPerKey) * KeyHeads + head / HeadsPerKey : head;
+  hidden.v[uint((uint64_t(token) * ValueHeads + out_head) * HeadDim) + tid] =
+      bf16Of(normalized * gated);
+}

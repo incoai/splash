@@ -1,0 +1,99 @@
+// draft_attention_qkv_q16kv2 (decode/draft.metal): one 256-thread workgroup
+// per (task, lane). Groups under 8 also transpose the value rows into
+// query_values' head-major layout; every group under 144 normalizes one
+// (row, head) of q or k and applies the draft RoPE pairs. Q16/KV2:
+// QWidth 2048, KWidth 256, PackedWidth 2560, QueryTasks 128, Tasks 144.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Packed { uint16_t e[]; } proposal_qkv;
+layout(set = 0, binding = 1, std430) buffer Queries { uint16_t e[]; } queries;
+layout(set = 0, binding = 2, std430) readonly buffer QNorm { uint16_t e[]; } q_norm;
+layout(set = 0, binding = 3, std430) readonly buffer KNorm { uint16_t e[]; } k_norm;
+layout(set = 0, binding = 4, std430) readonly buffer Cos { float e[]; } rope_cos;
+layout(set = 0, binding = 5, std430) readonly buffer Sin { float e[]; } rope_sin;
+layout(set = 0, binding = 6, std430) buffer QKeys { uint16_t e[]; } query_keys;
+layout(set = 0, binding = 7, std430) buffer QVals { uint16_t e[]; } query_values;
+
+#define ROWS 8u
+#define HEADDIM 128u
+#ifndef QHEADS
+#define QHEADS 16u
+#endif
+#ifndef KVHEADS
+#define KVHEADS 2u
+#endif
+#define QWIDTH (QHEADS * HEADDIM)
+#define KWIDTH (KVHEADS * HEADDIM)
+#define PACKEDW (QWIDTH + 2u * KWIDTH)
+#define ATTENTION QWIDTH
+#define QUERYTASKS (ROWS * QHEADS)
+#define TASKS (QUERYTASKS + ROWS * KVHEADS)
+#define RMS_EPS 1e-6
+
+shared float laneSum[256];
+shared uint16_t head[HEADDIM];
+
+float bf16(uint16_t u) { return uintBitsToFloat(uint(u) << 16u); }
+uint16_t bf16w(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+  const uint group = gl_WorkGroupID.x, batch = gl_WorkGroupID.y;
+  const uint tid = gl_LocalInvocationID.x;
+  const uint64_t pq_base = uint64_t(batch) * ROWS * PACKEDW;
+  const uint64_t q_base = uint64_t(batch) * ROWS * ATTENTION;
+  const uint64_t qk_base = uint64_t(batch) * KVHEADS * ROWS * HEADDIM;
+  const uint64_t qv_base = qk_base;
+  const uint rope_base = batch * (16u * 64u);
+
+  const uint element = group * 256u + tid;
+  if (element < ROWS * KVHEADS * HEADDIM) {
+    const uint row = element / KWIDTH, rem = element % KWIDTH;
+    query_values.e[uint(qv_base) + rem * ROWS + row] =
+        proposal_qkv.e[uint(pq_base) + row * PACKEDW + QWIDTH + KWIDTH + rem];
+  }
+
+  if (group < TASKS) {
+    const uint task = group;
+    const bool query = task < QUERYTASKS;
+    const uint local_task = query ? task : task - QUERYTASKS;
+    const uint heads = query ? QHEADS : KVHEADS;
+    const uint row = local_task / heads, attention_head = local_task % heads;
+    const uint src = uint(pq_base) + row * PACKEDW +
+                     (query ? 0u : QWIDTH) + attention_head * HEADDIM;
+
+    const float value = tid < HEADDIM ? bf16(proposal_qkv.e[src + tid]) : 0.0;
+    laneSum[tid] = value * value;
+    barrier();
+    float sum = 0.0;
+    for (uint i = 0u; i < 256u; ++i) sum += laneSum[i];
+    barrier();
+    const float inverse = inversesqrt(sum / float(HEADDIM) + RMS_EPS);
+    if (tid < HEADDIM) {
+      const float w = query ? bf16(q_norm.e[tid]) : bf16(k_norm.e[tid]);
+      head[tid] = bf16w(value * inverse * w);
+    }
+    barrier();
+    const uint dst =
+        (query ? uint(q_base) : uint(qk_base)) + (attention_head * ROWS + row) * HEADDIM;
+    if (tid < HEADDIM / 2u) {
+      const float first = bf16(head[tid]), second = bf16(head[tid + HEADDIM / 2u]);
+      const float cosine = rope_cos.e[rope_base + row * 64u + tid];
+      const float sine = rope_sin.e[rope_base + row * 64u + tid];
+      if (query) {
+        queries.e[dst + tid] = bf16w(first * cosine - second * sine);
+        queries.e[dst + tid + HEADDIM / 2u] = bf16w(second * cosine + first * sine);
+      } else {
+        query_keys.e[dst + tid] = bf16w(first * cosine - second * sine);
+        query_keys.e[dst + tid + HEADDIM / 2u] = bf16w(second * cosine + first * sine);
+      }
+    }
+    barrier();
+  }
+}

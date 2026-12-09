@@ -1,0 +1,74 @@
+// hyper_connection_low_table16 (shared/hyper_connection.metal): silu(low /
+// streams) of the mix's low-rank projection into the up projection's
+// Table16 — a workgroup per row, a simdgroup per 64-value span. The seed
+// sums' xor folds are recomputed per lane in the same balanced order.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Low { uint16_t e[]; } low;
+layout(set = 0, binding = 1, std430) writeonly buffer Table { uint16_t e[]; } table;
+layout(set = 0, binding = 2, std430) writeonly buffer Sums { float e[]; } sums;
+// HyperConnectionParams: rows, hidden, streams, rank, inject.
+layout(set = 0, binding = 3, std140) uniform Params { uvec4 p[2]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t bf16u(float v) {
+  uint u = floatBitsToUint(v);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+float silu(float x) { return x / (1.0 + exp2(-1.44269504089 * x)); }
+float bf16rt(float v) { return bf16w(bf16u(v)); }
+
+uvec2 klogical(uint k) {
+  uint q = k >> 5, h = (k >> 4) & 1u, a = (k >> 2) & 3u, b = (k >> 1) & 1u, e = k & 1u;
+  return uvec2(4u * q + 2u * h + b, 2u * a + e);
+}
+uint xt_offset(uint j, uint kp, uint m) {
+  return (((j >> 2u) * 8u + kp) * 4u + (m >> 1u)) * 8u + (j & 3u) * 2u + (m & 1u);
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint rank = param(3u);
+  if (row >= param(0u))
+    return;
+  uint tid = gl_LocalInvocationIndex, lane = tid % 32u, sg = tid / 32u;
+  float inv_streams = 1.0 / float(param(2u));
+  uint64_t xrow = uint64_t(row) * rank;
+  uint64_t tbase = uint64_t(row / 8u) * rank * 8u;
+  uint64_t sbase = uint64_t(row / 8u) * (uint64_t(rank) / 16u * 8u + uint64_t(rank) / 32u * 8u);
+  uint sums32 = rank / 16u * 8u;
+  for (uint g = sg; g < rank / 64u; g += 8u) {
+    uint k = g * 64u + 2u * lane;
+    float a = bf16rt(silu(bf16w(low.e[uint(xrow) + k]) * inv_streams));
+    float b = bf16rt(silu(bf16w(low.e[uint(xrow) + k + 1u]) * inv_streams));
+    uvec2 l = klogical(2u * lane);
+    table.e[uint(tbase) + g * 512u + xt_offset(l.x, l.y, row % 8u)] = bf16u(a);
+    table.e[uint(tbase) + g * 512u + xt_offset(l.x, l.y + 1u, row % 8u)] = bf16u(b);
+    // The octet's pair sums, recomputed in the xor fold's balanced order.
+    uint l0 = (lane / 8u) * 8u;
+    float pv[8];
+    for (uint i = 0u; i < 8u; ++i) {
+      uint kk = g * 64u + 2u * (l0 + i);
+      pv[i] = bf16rt(silu(bf16w(low.e[uint(xrow) + kk]) * inv_streams)) +
+              bf16rt(silu(bf16w(low.e[uint(xrow) + kk + 1u]) * inv_streams));
+    }
+    float oct = ((pv[0] + pv[1]) + (pv[2] + pv[3])) + ((pv[4] + pv[5]) + (pv[6] + pv[7]));
+    if ((lane & 7u) == 0u)
+      sums.e[uint(sbase) + (g * 4u + lane / 8u) * 8u + row % 8u] = -160.0 * oct;
+    if ((lane & 15u) == 0u) {
+      float pv2[8];
+      for (uint i = 0u; i < 8u; ++i) {
+        uint kk = g * 64u + 2u * (l0 + 8u + i);
+        pv2[i] = bf16rt(silu(bf16w(low.e[uint(xrow) + kk]) * inv_streams)) +
+                 bf16rt(silu(bf16w(low.e[uint(xrow) + kk + 1u]) * inv_streams));
+      }
+      float oct2 = ((pv2[0] + pv2[1]) + (pv2[2] + pv2[3])) + ((pv2[4] + pv2[5]) + (pv2[6] + pv2[7]));
+      sums.e[uint(sbase) + sums32 + (g * 2u + lane / 16u) * 8u + row % 8u] = oct + oct2;
+    }
+  }
+}

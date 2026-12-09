@@ -8,7 +8,11 @@
 #include "model/SparseRowStore.hpp"
 #include "model/VisionLoader.hpp"
 
+#if defined(__APPLE__)
 #include <sys/sysctl.h>
+#else
+#include <sys/utsname.h>
+#endif
 
 #include <array>
 #include <functional>
@@ -175,11 +179,22 @@ LoadedModel loadModel(metal::MetalBackend &backend,
 std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPages,
                          const QwenStateStorage &stateStorage, const ops::ExecutionPlans &operators,
                          const metal::MetalBackend &backend, std::string_view buildId) {
-  // The macOS version and build, as the kernel names them.
+  // The OS version and build, as the kernel names them.
   const auto kernel = [](const char *name) {
+#if defined(__APPLE__)
     std::array<char, 64> value{};
     size_t size = value.size();
     return sysctlbyname(name, value.data(), &size, nullptr, 0) ? std::string() : std::string(value.data());
+#else
+    // utsname carries release and version; a name that maps to neither is
+    // empty, as a missing sysctl reads.
+    utsname system{};
+    if (uname(&system)) return std::string();
+    const std::string_view wanted(name);
+    if (wanted == "kern.osproductversion") return std::string(system.release);
+    if (wanted == "kern.osversion") return std::string(system.version);
+    return std::string();
+#endif
   };
   const ExpertStoreStats experts = model.expertStore() ? model.expertStore()->stats() : ExpertStoreStats{};
   const SparseRowStore *table = model.streamedTable();

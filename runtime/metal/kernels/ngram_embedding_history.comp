@@ -1,0 +1,36 @@
+// ngram_embedding_history: the history after a prefill sequence's first
+// p.rows rows — its history before, then the convolution inputs.
+// Threadgroup (j, channel group): channel c = y * 256 + tid.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Inp { uint16_t v[]; } inputBuf;
+layout(set = 0, binding = 1, std430) readonly buffer HIn { uint16_t v[]; } history_in;
+layout(set = 0, binding = 2, std430) writeonly buffer HOut { uint16_t v[]; } history_out;
+layout(set = 0, binding = 3, std140) uniform Params {
+  uint rows;
+  uint hidden;
+  uint stream_count;
+  uint taps;
+  uint dilation;
+  uint write_history;
+  uint tree;
+  uint sequences;
+} p;
+
+void main() {
+  const uint width = p.stream_count * p.hidden;
+  const uint c = gl_WorkGroupID.y * 256u + gl_LocalInvocationIndex;
+  const uint j = gl_WorkGroupID.x;
+  const uint history = (p.taps - 1u) * p.dilation;
+  if (c >= width || j >= history) return;
+  const int source = int(p.rows) - int(history) + int(j);
+  if (source < 0) {
+    history_out.v[uint(uint64_t(j) * width) + c] =
+        history_in.v[uint(uint64_t(int64_t(history) + source) * width) + c];
+    return;
+  }
+  history_out.v[uint(uint64_t(j) * width) + c] =
+      inputBuf.v[uint(uint64_t(source) * width) + c];
+}

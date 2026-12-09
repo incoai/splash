@@ -4,13 +4,20 @@
 #include "engine/Engine.hpp"
 #include "engine/MemoryPlan.hpp"
 
+#if defined(__APPLE__)
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
 #include <mach/vm_statistics.h>
 #include <sys/sysctl.h>
+#else
+#include <unistd.h>
+
+#include <fstream>
+#endif
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -34,6 +41,7 @@ uint64_t spareHeadroom(const HostMemory &host, uint64_t spareReserveBytes, uint6
   return saturatingSubtract(saturatingSubtract(host.spare, spareReserveBytes), reservedBytes);
 }
 
+#if defined(__APPLE__)
 // The host's page counts and page size; false when macOS reports neither.
 bool sampleHostPages(vm_statistics64_data_t &pages, vm_size_t &pageSize) noexcept {
   mach_port_t host = mach_host_self();
@@ -46,6 +54,38 @@ bool sampleHostPages(vm_statistics64_data_t &pages, vm_size_t &pageSize) noexcep
   mach_port_deallocate(mach_task_self(), host);
   return pagesResult == KERN_SUCCESS && pageSize;
 }
+#else
+// A field of /proc/meminfo, in kilobytes; 0 when the field is absent.
+uint64_t meminfoKilobytes(std::string_view name) noexcept {
+  std::ifstream meminfo("/proc/meminfo");
+  for (std::string line; std::getline(meminfo, line);) {
+    if (!line.starts_with(name)) continue;
+    return std::strtoull(line.c_str() + name.size(), nullptr, 10);
+  }
+  return 0;
+}
+
+// The host's page counts and page size, from /proc/meminfo. Anonymous,
+// speculative, purgeable and compressor counts have no Linux counterpart;
+// MemAvailable beside free + reclaimable keeps estimateHostMemory's rule.
+bool sampleHostPages(HostMemoryPages &pages, uint64_t &pageSize) noexcept {
+  pageSize = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+  if (!pageSize) return false;
+  const uint64_t available = meminfoKilobytes("MemAvailable:");
+  const uint64_t free_ = meminfoKilobytes("MemFree:");
+  const uint64_t reclaimable =
+      meminfoKilobytes("Cached:") + meminfoKilobytes("Buffers:") + meminfoKilobytes("SReclaimable:");
+  if (!available && !free_) return false;
+  pages = {.free = free_ * 1024 / pageSize,
+           .speculative = 0,
+           .fileBacked = reclaimable * 1024 / pageSize,
+           .purgeable = 0,
+           .anonymous = 0,
+           .compressor = 0,
+           .compressed = 0};
+  return true;
+}
+#endif
 
 // The class whose rule the host applies to a claim: memory a lane in
 // service takes in any case (ClaimSpec::laneNeeds) it judges as the lane's
@@ -69,6 +109,7 @@ HostMemory estimateHostMemory(const HostMemoryPages &statistics, uint64_t pageSi
 }
 
 std::optional<HostMemory> queryHostMemory() noexcept {
+#if defined(__APPLE__)
   vm_size_t pageSize = 0;
   vm_statistics64_data_t statistics{};
   if (!sampleHostPages(statistics, pageSize)) return std::nullopt;
@@ -82,8 +123,16 @@ std::optional<HostMemory> queryHostMemory() noexcept {
        .compressor = statistics.compressor_page_count,
        .compressed = statistics.total_uncompressed_pages_in_compressor},
       pageSize, querySystemMemoryPressure().value_or(MemoryPressure::Critical) != MemoryPressure::Critical);
+#else
+  uint64_t pageSize = 0;
+  HostMemoryPages statistics{};
+  if (!sampleHostPages(statistics, pageSize)) return std::nullopt;
+  // No compressor credits compressed pages back on Linux.
+  return estimateHostMemory(statistics, pageSize, false);
+#endif
 }
 
+#if defined(__APPLE__)
 HostTelemetry hostTelemetryOf(const task_vm_info &task, const vm_statistics64 &pages, uint64_t fileCacheMinimumPages,
                               uint64_t pageSize) noexcept {
   return {.physFootprintBytes = task.phys_footprint,
@@ -92,8 +141,10 @@ HostTelemetry hostTelemetryOf(const task_vm_info &task, const vm_statistics64 &p
           .inactiveBytes = (uint64_t{pages.inactive_count} + pages.speculative_count) * pageSize,
           .fileCacheMinimumBytes = fileCacheMinimumPages * pageSize};
 }
+#endif
 
 std::optional<HostTelemetry> queryHostTelemetry() noexcept {
+#if defined(__APPLE__)
   task_vm_info_data_t task{};
   mach_msg_type_number_t taskCount = TASK_VM_INFO_COUNT;
   if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&task), &taskCount) != KERN_SUCCESS)
@@ -107,9 +158,36 @@ std::optional<HostTelemetry> queryHostTelemetry() noexcept {
       size != sizeof(fileCacheMinimum))
     return std::nullopt;
   return hostTelemetryOf(task, pages, fileCacheMinimum, pageSize);
+#else
+  const uint64_t pageSize = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+  if (!pageSize) return std::nullopt;
+  // The process's resident set is its footprint; no compressed accounting.
+  uint64_t footprint = 0;
+  {
+    std::ifstream status("/proc/self/status");
+    for (std::string line; std::getline(status, line);)
+      if (line.starts_with("VmRSS:")) {
+        footprint = std::strtoull(line.c_str() + 6, nullptr, 10) * 1024;
+        break;
+      }
+  }
+  // min_free_kbytes is the kernel's low watermark, the nearest thing to the
+  // file cache floor vm_page_filecache_min names.
+  uint64_t fileCacheMinimum = 0;
+  {
+    std::ifstream sysctl("/proc/sys/vm/min_free_kbytes");
+    sysctl >> fileCacheMinimum;
+  }
+  return HostTelemetry{.physFootprintBytes = footprint,
+                       .compressedBytes = 0,
+                       .fileBackedBytes = meminfoKilobytes("Cached:") * 1024,
+                       .inactiveBytes = meminfoKilobytes("Inactive:") * 1024,
+                       .fileCacheMinimumBytes = fileCacheMinimum * 1024};
+#endif
 }
 
 std::optional<MemoryPressure> querySystemMemoryPressure() noexcept {
+#if defined(__APPLE__)
   uint32_t level = 0;
   size_t size = sizeof(level);
   if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size,
@@ -121,6 +199,22 @@ std::optional<MemoryPressure> querySystemMemoryPressure() noexcept {
   case DISPATCH_MEMORYPRESSURE_CRITICAL: return MemoryPressure::Critical;
   default: return std::nullopt;
   }
+#else
+  // Pressure stall information: the share of time some task stalled on
+  // memory, averaged over 10 seconds. vm_pressure_level's warn/critical
+  // lines sit at roughly these stall shares.
+  std::ifstream psi("/proc/pressure/memory");
+  std::string key;
+  while (psi >> key) {
+    std::string_view each(key);
+    if (!each.starts_with("avg10=")) continue;
+    const double stalls = std::strtod(each.data() + 6, nullptr);
+    if (stalls >= 50.0) return MemoryPressure::Critical;
+    if (stalls >= 10.0) return MemoryPressure::Warning;
+    return MemoryPressure::Normal;
+  }
+  return std::nullopt;
+#endif
 }
 
 MemoryGovernor::Reservation::Reservation(MemoryGovernor *owner, uint64_t bytes)

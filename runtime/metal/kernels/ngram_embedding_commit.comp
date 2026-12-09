@@ -1,0 +1,89 @@
+// ngram_embedding_commit: the history after each lane's accepted path of
+// its verify block — the lane's history before, then the retained rows'
+// convolution inputs (a row mask, lowest first). Threadgroup (j, channel
+// group, lane).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Inp { uint16_t v[]; } inputBuf;
+layout(set = 0, binding = 1, std430) readonly buffer HI0 { uint16_t v[]; } hi0;
+layout(set = 0, binding = 2, std430) readonly buffer HI1 { uint16_t v[]; } hi1;
+layout(set = 0, binding = 3, std430) readonly buffer HI2 { uint16_t v[]; } hi2;
+layout(set = 0, binding = 4, std430) readonly buffer HI3 { uint16_t v[]; } hi3;
+layout(set = 0, binding = 5, std430) readonly buffer HI4 { uint16_t v[]; } hi4;
+layout(set = 0, binding = 6, std430) readonly buffer HI5 { uint16_t v[]; } hi5;
+layout(set = 0, binding = 7, std430) readonly buffer HI6 { uint16_t v[]; } hi6;
+layout(set = 0, binding = 8, std430) readonly buffer HI7 { uint16_t v[]; } hi7;
+layout(set = 0, binding = 9, std430) writeonly buffer HO0 { uint16_t v[]; } ho0;
+layout(set = 0, binding = 10, std430) writeonly buffer HO1 { uint16_t v[]; } ho1;
+layout(set = 0, binding = 11, std430) writeonly buffer HO2 { uint16_t v[]; } ho2;
+layout(set = 0, binding = 12, std430) writeonly buffer HO3 { uint16_t v[]; } ho3;
+layout(set = 0, binding = 13, std430) writeonly buffer HO4 { uint16_t v[]; } ho4;
+layout(set = 0, binding = 14, std430) writeonly buffer HO5 { uint16_t v[]; } ho5;
+layout(set = 0, binding = 15, std430) writeonly buffer HO6 { uint16_t v[]; } ho6;
+layout(set = 0, binding = 16, std430) writeonly buffer HO7 { uint16_t v[]; } ho7;
+layout(set = 0, binding = 17, std430) readonly buffer Paths { uint v[]; } paths;
+layout(set = 0, binding = 18, std430) readonly buffer Layout { uint v[]; } layoutBuf;
+layout(set = 0, binding = 19, std140) uniform Params {
+  uint rows;
+  uint hidden;
+  uint stream_count;
+  uint taps;
+  uint dilation;
+  uint write_history;
+  uint tree;
+  uint sequences;
+  uint fold_rows;
+} p;
+
+uint16_t hi_at(uint s, uint64_t i) {
+  if (s == 0u) return hi0.v[uint(i)];
+  if (s == 1u) return hi1.v[uint(i)];
+  if (s == 2u) return hi2.v[uint(i)];
+  if (s == 3u) return hi3.v[uint(i)];
+  if (s == 4u) return hi4.v[uint(i)];
+  if (s == 5u) return hi5.v[uint(i)];
+  if (s == 6u) return hi6.v[uint(i)];
+  return hi7.v[uint(i)];
+}
+void ho_set(uint s, uint64_t i, uint16_t v) {
+  if (s == 0u) ho0.v[uint(i)] = v;
+  else if (s == 1u) ho1.v[uint(i)] = v;
+  else if (s == 2u) ho2.v[uint(i)] = v;
+  else if (s == 3u) ho3.v[uint(i)] = v;
+  else if (s == 4u) ho4.v[uint(i)] = v;
+  else if (s == 5u) ho5.v[uint(i)] = v;
+  else if (s == 6u) ho6.v[uint(i)] = v;
+  else ho7.v[uint(i)] = v;
+}
+uint splash_path_row(uint path, uint depth) {
+  for (uint i = 0u; i < depth; ++i) path &= path - 1u;
+  return findLSB(path);
+}
+
+void main() {
+  const uint lane = gl_WorkGroupID.z;
+  if (lane >= min(p.sequences, 8u)) return;
+  const uint rows_first = layoutBuf.v[2u * lane], rows_rows = layoutBuf.v[2u * lane + 1u];
+  if (uint64_t(rows_first) + rows_rows > p.rows) return;
+  const uint path = paths.v[lane];
+  const uint retained = bitCount(path);
+  const uint taken = p.fold_rows != 0u ? p.fold_rows : retained;
+  if (taken > retained) return;
+  const uint width = p.stream_count * p.hidden;
+  const uint c = gl_WorkGroupID.y * 256u + gl_LocalInvocationIndex;
+  const uint j = gl_WorkGroupID.x;
+  const uint history = (p.taps - 1u) * p.dilation;
+  if (c >= width || j >= history) return;
+  const uint64_t seq0 = uint64_t(rows_first) * width;
+  const int source = int(taken) - int(history) + int(j);
+  if (source < 0) {
+    ho_set(lane, uint64_t(j) * width + c,
+           hi_at(lane, uint64_t(int64_t(history) + source) * width + c));
+    return;
+  }
+  const uint row = path != 0u ? splash_path_row(path, uint(source)) : uint(source);
+  ho_set(lane, uint64_t(j) * width + c,
+         inputBuf.v[uint(seq0 + uint64_t(row) * width + c)]);
+}

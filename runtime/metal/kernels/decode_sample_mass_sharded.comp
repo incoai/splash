@@ -1,0 +1,105 @@
+// One shard of each selected row of the sampled lanes (decode/sampling.
+// metal): the shard's share of the row's softmax denominator. Grid
+// (index * 16 + shard, lane), 256 threads. The Metal kernel merges the 32
+// lanes of each of the 8 simdgroups, then the groups in order; this folds
+// the same way over shared memory, in a fixed order.
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Logits { float v[]; } logitsBuf;
+layout(set = 0, binding = 1, std430) readonly buffer Mask { uint v[]; } maskBuf;
+// TargetShardMass { float maximum; float sum; uint admitted }.
+struct ShardMass { float maximum; float sum; uint admitted; };
+layout(set = 0, binding = 2, std430) writeonly buffer Masses { ShardMass v[]; } massesBuf;
+layout(set = 0, binding = 3, std430) readonly buffer LaneRows { uvec2 v[]; } laneRowsBuf;
+layout(set = 0, binding = 4, scalar) uniform Params {
+  uint vocabulary;
+  uint mask_words;
+  uint mask_row;
+  uvec4 top_k[2];
+  vec4 temperature[2];
+  vec4 top_p[2];
+  vec4 min_p[2];
+  uint sampling_mask;
+  uint constrained_mask;
+  uint exclude_stop_mask;
+  uvec4 stop_tokens;
+  uint trees;
+};
+
+uint at8(uvec4 a[2], uint i) { return a[i / 4u][i % 4u]; }
+float atf8(vec4 a[2], uint i) { return a[i / 4u][i % 4u]; }
+
+shared float shMax[256];
+shared float shSum[256];
+shared uint shAdm[256];
+shared ShardMass groupMasses[8];
+
+bool stop_token(uint token) {
+  bool stop = false;
+  for (uint p = 0u; p < 4u; ++p) stop = stop || token == stop_tokens[p];
+  return stop && token != 0xffffffffu;
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint batch = gl_WorkGroupID.y, index = gl_WorkGroupID.x / 16u;
+  const uint shard = gl_WorkGroupID.x % 16u;
+  const uvec2 lrows = laneRowsBuf.v[batch];
+  const bool sel = index < lrows.y && (sampling_mask & (1u << batch)) != 0u;
+  const uint s = lrows.x + index;
+  const float temperature = atf8(temperature, batch);
+  float maximum = -3.402823466e38f;
+  float sum = 0.0f;
+  uint admitted = 0u;
+  if (sel) {
+    const uint64_t logits0 = uint64_t(s) * vocabulary;
+    const uint64_t mask0 =
+        (uint64_t(batch) * 17u + mask_row + index) * mask_words;
+    const bool constrained = (constrained_mask & (1u << batch)) != 0u;
+    const bool exclude_stop = (exclude_stop_mask & (1u << batch)) != 0u;
+    for (uint token = shard * 256u + tid; token < vocabulary; token += 16u * 256u) {
+      if (constrained && (maskBuf.v[uint(mask0 + token / 32u)] & (1u << (token % 32u))) == 0u)
+        continue;
+      if (exclude_stop && stop_token(token)) continue;
+      const float value = logitsBuf.v[uint(logits0 + token)];
+      if (value > maximum) {
+        sum = sum * exp((maximum - value) / temperature) + 1.0f;
+        maximum = value;
+      } else {
+        sum += exp((value - maximum) / temperature);
+      }
+      ++admitted;
+    }
+  }
+  shMax[tid] = maximum;
+  shSum[tid] = sum;
+  shAdm[tid] = admitted;
+  barrier();
+  // Each simdgroup's merge over its 32 threads in index order.
+  if (tid < 8u) {
+    float gmax = -3.402823466e38f;
+    for (uint t = tid * 32u; t < tid * 32u + 32u; ++t) gmax = max(gmax, shMax[t]);
+    float gsum = 0.0f;
+    uint gadm = 0u;
+    for (uint t = tid * 32u; t < tid * 32u + 32u; ++t) {
+      if (shSum[t] > 0.0f) gsum += shSum[t] * exp((shMax[t] - gmax) / temperature);
+      gadm += shAdm[t];
+    }
+    groupMasses[tid] = ShardMass(gmax, gsum, gadm);
+  }
+  barrier();
+  if (tid == 0u) {
+    float maximum = -3.402823466e38f;
+    for (uint g = 0u; g < 8u; ++g) maximum = max(maximum, groupMasses[g].maximum);
+    float sum = 0.0f;
+    uint admitted = 0u;
+    for (uint g = 0u; g < 8u; ++g) {
+      const ShardMass share = groupMasses[g];
+      if (share.sum > 0.0f) sum += share.sum * exp((share.maximum - maximum) / temperature);
+      admitted += share.admitted;
+    }
+    massesBuf.v[s * 16u + shard] = ShardMass(maximum, sum, admitted);
+  }
+}

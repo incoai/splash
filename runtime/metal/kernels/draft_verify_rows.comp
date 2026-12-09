@@ -1,0 +1,117 @@
+// draft_verify_rows (decode/sampling.metal): the rows of a verify cycle,
+// each lane's best-estimate candidate rows up to the cap, laid out preorder.
+// SPLASH_VERIFY_ROWS_THREADS = 8*16 = 128 threads of the 256-thread group.
+#version 460
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define LANES 8u
+#define ROWS 16u
+#define CANDIDATES (LANES * (ROWS - 1u))
+#define TREE_ROOT 0xffffu
+#define NO_TOKEN 0xffffffffu
+
+layout(set = 0, binding = 0, std430) readonly buffer TreeTokens { uint e[]; } tree_tokens;
+// SplashTreeRow: {ancestors, parent | depth << 16}.
+layout(set = 0, binding = 1, std430) readonly buffer Trees { uvec2 e[]; } trees;
+layout(set = 0, binding = 2, std430) readonly buffer Scores { vec2 e[]; } scores;
+layout(set = 0, binding = 3, std430) readonly buffer Sizes { uint e[]; } sizes;
+layout(set = 0, binding = 4, std430) buffer Tokens { uint e[]; } tokens;
+layout(set = 0, binding = 5, std430) buffer Tree { uvec2 e[]; } tree;
+layout(set = 0, binding = 6, std430) buffer LaneRows { uvec2 e[]; } lane_rows;
+layout(set = 0, binding = 7, std430) buffer Sources { uint e[]; } sources;
+// VerifyRowsParams: lanes, rows, lane_cap, floor(f32).
+layout(set = 0, binding = 8, std140) uniform Params { uvec4 p[1]; } params;
+uint param(uint i) { return params.p[0][i]; }
+
+shared uint first_candidate[LANES + 1u];
+shared float estimate_of[CANDIDATES];
+shared float ranked[CANDIDATES];
+shared uint owner_of[CANDIDATES];
+shared uint rows[LANES], first_row[LANES + 1u];
+shared uint placed[LANES][ROWS];
+
+void main() {
+  uint index = gl_LocalInvocationIndex;
+  uint lanes = param(0u), limit = param(1u);
+  if (index == 0u) {
+    first_candidate[0] = 0u;
+    for (uint lane = 0u; lane < lanes; ++lane)
+      first_candidate[lane + 1u] = first_candidate[lane] + sizes.e[lane] - 1u;
+  }
+  barrier();
+  uint count = first_candidate[lanes];
+  uint own_lane = 0u;
+  if (index < count) {
+    while (index >= first_candidate[own_lane + 1u])
+      ++own_lane;
+    estimate_of[index] =
+        scores.e[own_lane * ROWS + 1u + index - first_candidate[own_lane]].y;
+  }
+  barrier();
+  if (index < count) {
+    float estimate = estimate_of[index];
+    uint rank = 0u;
+    for (uint other = 0u; other < count; ++other)
+      rank += uint(estimate_of[other] > estimate ||
+                   (estimate_of[other] == estimate && other < index));
+    ranked[rank] = estimate;
+    owner_of[rank] = own_lane;
+  }
+  barrier();
+  if (index == 0u) {
+    for (uint lane = 0u; lane < lanes; ++lane)
+      rows[lane] = 1u;
+    uint taken = lanes;
+    for (uint i = 0u; i < count && taken < limit; ++i) {
+      if (ranked[i] < uintBitsToFloat(param(3u)))
+        break;
+      if (rows[owner_of[i]] == param(2u))
+        continue;
+      ++rows[owner_of[i]];
+      ++taken;
+    }
+    first_row[0] = 0u;
+    for (uint lane = 0u; lane < lanes; ++lane)
+      first_row[lane + 1u] = first_row[lane] + rows[lane];
+  }
+  barrier();
+  // Preorder placement per lane row.
+  uint lane = index / ROWS, row = index % ROWS;
+  bool laid = lane < lanes && row < rows[lane];
+  uint path = laid ? trees.e[lane * ROWS + row].x : 0u;
+  if (laid) {
+    uint place = 0u;
+    for (uint other = 0u; other < rows[lane]; ++other) {
+      uint other_path = trees.e[lane * ROWS + other].x;
+      if (other == row || (other_path & (1u << row)) != 0u)
+        continue;
+      if ((path & (1u << other)) != 0u) {
+        ++place;
+        continue;
+      }
+      uint anc = uint(findMSB(path & other_path));
+      uint below = ~((2u << anc) - 1u);
+      place += uint(uint(findLSB(other_path & below)) < uint(findLSB(path & below)));
+    }
+    placed[lane][row] = place;
+  }
+  barrier();
+  if (laid) {
+    uint first = first_row[lane], at = placed[lane][row];
+    uint ancestors = 0u;
+    for (uint bits = path; bits != 0u; bits &= bits - 1u)
+      ancestors |= 1u << placed[lane][uint(findLSB(bits))];
+    uint up = row != 0u ? placed[lane][trees.e[lane * ROWS + row].y & 0xffffu]
+                        : uint(TREE_ROOT);
+    tokens.e[first + at] = tree_tokens.e[lane * ROWS + row];
+    tree.e[first + at] = uvec2(ancestors, up | (uint(bitCount(path) - 1u) << 16u));
+    sources.e[first + at] = row;
+    if (row == 0u)
+      lane_rows.e[lane] = uvec2(first, rows[lane]);
+  }
+  if (index >= first_row[lanes] && index < limit) {
+    tokens.e[index] = tree_tokens.e[0];
+    tree.e[index] = uvec2(0u, uint(TREE_ROOT));
+    sources.e[index] = NO_TOKEN;
+  }
+}

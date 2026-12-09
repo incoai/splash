@@ -1,0 +1,177 @@
+// The Linux sparse-attention reduce (shared/sparse_attention.metal's
+// attention_sparse_reduce_kv2_g8_vt): one 256-thread workgroup per (KV head,
+// fused row, tile), one thread per head dimension. Combines the tile's
+// written splits in their order — Metal's two-level simd max over splits is
+// a global maximum over the written splits' maxima, which every thread can
+// form serially — then writes the row gated by its query head's gate as the
+// out-projection's input, without the Table16 path (plain variant only).
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define HEADS 2u
+#define GROUP 8u
+#define QHEADS (HEADS * GROUP)
+#define HEADDIM 256u
+#define TILE_ROWS 8u
+#define BLOCK_TOKENS 4u
+#define M (TILE_ROWS * GROUP)
+#define PACKEDW (QHEADS * 2u * HEADDIM + 2u * HEADS * HEADDIM)
+#define OUTW (QHEADS * HEADDIM)
+#define PART_BLOCKS 8u
+#define MIN_SPLITS 32u
+#define SPLIT_BLOCKS 48u
+#define NEG_INF -1e38
+
+layout(set = 0, binding = 0, std430) readonly buffer Partials { float e[]; } partials;
+layout(set = 0, binding = 1, std430) readonly buffer Stats { float e[]; } statistics;
+layout(set = 0, binding = 2, std430) readonly buffer Packed { uint16_t e[]; } packedQkv;
+layout(set = 0, binding = 3, std430) writeonly buffer Hidden { uint16_t e[]; } hidden;
+#ifdef TABLE16
+layout(set = 0, binding = 4, std430) buffer Table { uint16_t e[]; } tableBuf;
+layout(set = 0, binding = 5, std430) buffer Sums { float e[]; } sumsBuf;
+#else
+layout(set = 0, binding = 4, std430) readonly buffer Table { uint16_t e[]; } tableBuf;
+layout(set = 0, binding = 5, std430) writeonly buffer Sums { float e[]; } sumsBuf;
+#endif
+layout(set = 0, binding = 6, std430) readonly buffer Layout { uvec2 e[]; } layoutBuf;
+layout(set = 0, binding = 7, std430) readonly buffer Counts { uint e[]; } countBuf;
+layout(set = 0, binding = 8, std140) uniform Params { uvec4 p[24]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t bf16u(float v) { return uint16_t(floatBitsToUint(v) >> 16); }
+
+uint seqField(uint s, uint f) { return param(8u + s * 11u + f); }
+
+#ifdef TABLE16
+shared uint16_t pairs[HEADDIM];
+uvec2 klogical(uint k) {
+  uint q = k >> 5, h = (k >> 4) & 1u, a = (k >> 2) & 3u, b = (k >> 1) & 1u, e = k & 1u;
+  return uvec2(4u * q + 2u * h + b, 2u * a + e);
+}
+uint xt_offset(uint j, uint kp, uint m) {
+  return (((j >> 2u) * 8u + kp) * 4u + (m >> 1u)) * 8u + (j & 3u) * 2u + (m & 1u);
+}
+#endif
+
+uint splitEntries(uint count, uint splits) {
+  uint units = (count + PART_BLOCKS - 1u) / PART_BLOCKS;
+  uint used = clamp(max((count + SPLIT_BLOCKS - 1u) / SPLIT_BLOCKS,
+                        min(MIN_SPLITS, units)),
+                    1u, splits);
+  uint share = (count + used - 1u) / used;
+  return (share + PART_BLOCKS - 1u) / PART_BLOCKS * PART_BLOCKS;
+}
+
+uint historyBlocks(uint first_position, uint active_rows) {
+  return (first_position + active_rows + BLOCK_TOKENS - 1u) / BLOCK_TOKENS;
+}
+
+void main() {
+  uint s = 0u;
+  for (uint i = 1u; i < 8u; ++i)
+    s = i < param(0) && gl_WorkGroupID.z >= seqField(i, 7u) ? i : s;
+
+  uvec2 lay = layoutBuf.e[param(1) + s];
+  uint seq_rows = lay.y - min(lay.y, seqField(s, 2u));
+  uint rows_first = lay.x + seqField(s, 2u), rows_rows = seq_rows;
+  if (seq_rows > seqField(s, 1u) || uint64_t(lay.x) + lay.y > uint64_t(param(2))) {
+    rows_first = 0u;
+    rows_rows = 0u;
+  }
+  uint kv_head = gl_WorkGroupID.x, fused_row = gl_WorkGroupID.y;
+  uint tile_index = gl_WorkGroupID.z - seqField(s, 7u);
+  uint start = tile_index * TILE_ROWS;
+  bool valid = seqField(s, 1u) > 0u && seqField(s, 1u) <= 2048u &&
+               seqField(s, 4u) >= seqField(s, 1u) && seqField(s, 4u) <= 2048u &&
+               seqField(s, 4u) % 32u == 0u &&
+               uint64_t(seqField(s, 0u)) + seqField(s, 1u) <= 1048576u + 15u &&
+               seqField(s, 5u) * 32u >= seqField(s, 0u) + seqField(s, 1u) &&
+               param(6) > 0u && seqField(s, 6u) > 0u && seqField(s, 6u) <= 128u;
+  bool tile_ok = valid && kv_head < HEADS && start < rows_rows;
+  if (!tile_ok || fused_row >= M || gl_LocalInvocationIndex >= HEADDIM)
+    return;
+  uint first_position = seqField(s, 0u) + start;
+  uint active_rows = min(TILE_ROWS, rows_rows - start);
+  uint splits = seqField(s, 6u);
+  uint64_t first_slot = uint64_t(seqField(s, 8u)) +
+                        (uint64_t(tile_index) * HEADS + kv_head) * splits;
+
+  uint stride = seqField(s, 9u);
+  uint count = stride != 0u
+                   ? min(countBuf.e[seqField(s, 10u) + tile_index], stride)
+                   : historyBlocks(first_position, active_rows);
+  uint per_split = splitEntries(count, splits);
+  uint written = per_split != 0u ? (count + per_split - 1u) / per_split : 0u;
+
+  // The splits' maxima, in order; the row maximum is their max.
+  float split_max = NEG_INF;
+  for (uint sp = 0u; sp < written; ++sp)
+    split_max = max(split_max,
+                    statistics.e[uint((first_slot + sp) * M + fused_row) * 2u]);
+  float num = 0.0, den = 0.0;
+  for (uint sp = 0u; sp < written; ++sp) {
+    float weight = exp(statistics.e[uint((first_slot + sp) * M + fused_row) * 2u] - split_max);
+    num += weight * partials.e[uint((first_slot + sp) * M + fused_row) * HEADDIM +
+                               gl_LocalInvocationIndex];
+    den += weight * statistics.e[uint((first_slot + sp) * M + fused_row) * 2u + 1u];
+  }
+  float value = den > 0.0 ? num / den : 0.0;
+  if (fused_row / GROUP >= active_rows)
+    value = 0.0;
+  uint16_t element = bf16u(value);
+
+  // The row's packed and output places; gated by its query head's gate.
+  uint row = (first_position - seqField(s, 0u)) + fused_row / GROUP;
+  uint64_t packed = uint64_t(rows_first) + row;
+  uint64_t out_row = param(5) != 0u ? uint64_t(param(1)) + s : packed;
+  bool writes = row < rows_rows && (param(5) == 0u || row + 1u == rows_rows);
+  if (writes) {
+    uint query_head = kv_head * GROUP + fused_row % GROUP;
+    float gate = bf16w(packedQkv.e[uint(packed * PACKEDW + query_head * 2u * HEADDIM +
+                                   HEADDIM + gl_LocalInvocationIndex)]);
+    element = bf16u(value * (1.0 / (1.0 + exp(-gate))));
+    hidden.e[uint(out_row) * OUTW + query_head * HEADDIM + gl_LocalInvocationIndex] =
+        element;
+  }
+#ifdef TABLE16
+  // The out-projection's Table16 input: pairs of this row's elements, the
+  // seed and 32-wide sums as gguf_sg::Table16::write computes them.
+  pairs[gl_LocalInvocationIndex] = element;
+  barrier();
+  if (writes && gl_LocalInvocationIndex < HEADDIM / 2u) {
+    uint query_head = kv_head * GROUP + fused_row % GROUP;
+    uint dim = gl_LocalInvocationIndex;
+    uint tile = uint(out_row >> 3u), r8 = uint(out_row & 7u);
+    uint64_t tbase = uint64_t(tile) * OUTW * 8u;
+    uint64_t sbase = uint64_t(tile) * (OUTW / 16u * 8u + OUTW / 32u * 8u);
+    uint span = (query_head * HEADDIM + 2u * dim) / 64u;
+    uvec2 l = klogical(2u * (dim % 32u));
+    uint16_t a = pairs[2u * dim], b = pairs[2u * dim + 1u];
+    tableBuf.e[uint(tbase) + span * 512u + xt_offset(l.x, l.y, r8)] = a;
+    tableBuf.e[uint(tbase) + span * 512u + xt_offset(l.x, l.y + 1u, r8)] = b;
+    uint l0 = (dim % 32u) / 8u * 8u;
+    float pv[8];
+    for (uint i = 0u; i < 8u; ++i) {
+      uint dd = (dim / 32u) * 64u + 2u * (l0 + i);
+      pv[i] = bf16w(pairs[dd]) + bf16w(pairs[dd + 1u]);
+    }
+    float oct = ((pv[0] + pv[1]) + (pv[2] + pv[3])) + ((pv[4] + pv[5]) + (pv[6] + pv[7]));
+    uint lane = dim % 32u;
+    if ((lane & 7u) == 0u)
+      sumsBuf.e[uint(sbase) + (span * 4u + lane / 8u) * 8u + r8] = -160.0 * oct;
+    if ((lane & 15u) == 0u) {
+      float pv2[8];
+      for (uint i = 0u; i < 8u; ++i) {
+        uint dd = (dim / 32u) * 64u + 2u * (l0 + 8u + i);
+        pv2[i] = bf16w(pairs[dd]) + bf16w(pairs[dd + 1u]);
+      }
+      float oct2 = ((pv2[0] + pv2[1]) + (pv2[2] + pv2[3])) + ((pv2[4] + pv2[5]) + (pv2[6] + pv2[7]));
+      sumsBuf.e[uint(sbase) + OUTW / 16u * 8u + (span * 2u + lane / 16u) * 8u + r8] = oct + oct2;
+    }
+  }
+#endif
+}

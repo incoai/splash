@@ -1,0 +1,200 @@
+// moe_expert_gguf_m{8,32}_down: the down projection of the grouped tiles.
+// Threadgroup (x, y) computes 64 columns of tile y: two simdgroups of 32
+// lanes each own 32 columns over all of K (Partitions = 1). Routed expert
+// planes come through the chunk address table (buffer device addresses,
+// zero descriptor churn); the shared expert's slice reads the bound shared
+// planes. Sums are fp32 in Metal's step order (group-ascending over
+// 32-input steps); each lane's serial step order matches gguf_column.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint16_t v[]; } inputBuf;
+layout(set = 0, binding = 1, std430) readonly buffer TilesBuf { uint v[]; } tilesBuf;
+layout(set = 0, binding = 2, std430) readonly buffer CountBuf { uint v[]; } countBuf;
+layout(set = 0, binding = 3, std430) readonly buffer SW0 { uint v[]; } sw0;
+layout(set = 0, binding = 4, std430) readonly buffer SW1 { uint v[]; } sw1;
+layout(set = 0, binding = 5, std430) readonly buffer SMeta { uint v[]; } smeta;
+layout(set = 0, binding = 6, std430) writeonly buffer OutBuf { uint16_t v[]; } outputBuf;
+layout(set = 0, binding = 7, std430) readonly buffer SlotsBuf { uint v[]; } slotsBuf;
+layout(set = 0, binding = 8, std430) readonly buffer ScalesBuf { float v[]; } scalesBuf;
+layout(set = 0, binding = 9, std140) uniform Params {
+  uint input_size;
+  uint output_size;
+  uint experts;
+  uint routed_format;
+  uint shared_format;
+  uint floor_slots;
+  uint chunk_slots;
+  uint tiles;
+} p;
+layout(set = 0, binding = 10, std140) uniform ChunksBuf { uvec4 v[216]; } chunks;
+
+// moe_formats<2>: function constants 0 and 1, bound as spec constants.
+layout(constant_id = 0) const uint kMoeFormat0 = 0u;
+layout(constant_id = 1) const uint kMoeFormat1 = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer PlaneRef {
+  uint v[134217728];
+};
+
+#define PLANE_RD(BUF, PRE)                                                             \
+  uint PRE##8(uint64_t a) { return (BUF.v[uint(a >> 2u)] >> (8u * (uint(a) & 3u))) & 0xffu; } \
+  uint PRE##16(uint64_t a) {                                                           \
+    const uint w = uint(a >> 2u), s = 8u * (uint(a) & 3u);                               \
+    if (s <= 16u) return (BUF.v[w] >> s) & 0xffffu;                                      \
+    return ((BUF.v[w] >> 16u) | (BUF.v[w + 1u] << 16u)) & 0xffffu;                       \
+  }                                                                                    \
+  uint PRE##32(uint64_t a) {                                                           \
+    const uint w = uint(a >> 2u);                                                        \
+    if ((uint(a) & 3u) == 0u) return BUF.v[w];                                           \
+    const uint s = 8u * (uint(a) & 3u);                                                  \
+    return (BUF.v[w] >> s) | (BUF.v[w + 1u] << (32u - s));                               \
+  }
+PLANE_RD(sw0, bw0rd)
+PLANE_RD(sw1, bw1rd)
+PLANE_RD(smeta, bmrd)
+
+uint bd8(uint64_t a) {
+  return (PlaneRef(a & ~3ul).v[0] >> (8u * (uint(a) & 3u))) & 0xffu;
+}
+uint bd16(uint64_t a) {
+  const uint64_t al = a & ~3ul;
+  const uint s = 8u * (uint(a) & 3u), lo = PlaneRef(al).v[0];
+  if (s <= 16u) return (lo >> s) & 0xffffu;
+  return ((lo >> 16u) | (PlaneRef(al).v[1] << 16u)) & 0xffffu;
+}
+uint bd32(uint64_t a) {
+  const uint64_t al = a & ~3ul;
+  const uint lo = PlaneRef(al).v[0], s = 8u * (uint(a) & 3u);
+  if (s == 0u) return lo;
+  return (lo >> s) | (PlaneRef(al).v[1] << (32u - s));
+}
+
+// The live segment's per-plane bases: byte offsets into the bound shared
+// planes when g_shared, device addresses when routed.
+uint64_t g_base0, g_base1, g_basem;
+bool g_shared;
+uint g_fmt;
+
+uint w0rd8(uint64_t a) { return g_shared ? bw0rd8(g_base0 + a) : bd8(g_base0 + a); }
+uint w0rd16(uint64_t a) { return g_shared ? bw0rd16(g_base0 + a) : bd16(g_base0 + a); }
+uint w0rd32(uint64_t a) { return g_shared ? bw0rd32(g_base0 + a) : bd32(g_base0 + a); }
+uint w1rd8(uint64_t a) { return g_shared ? bw1rd8(g_base1 + a) : bd8(g_base1 + a); }
+uint w1rd32(uint64_t a) { return g_shared ? bw1rd32(g_base1 + a) : bd32(g_base1 + a); }
+uint mrd8(uint64_t a) { return g_shared ? bmrd8(g_basem + a) : bd8(g_basem + a); }
+uint mrd16(uint64_t a) { return g_shared ? bmrd16(g_basem + a) : bd16(g_basem + a); }
+uint mrd32(uint64_t a) { return g_shared ? bmrd32(g_basem + a) : bd32(g_basem + a); }
+
+#include "gguf_planes.glsl"
+
+float bf16val(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+uint64_t chunk_addr(uint i) {
+  const uvec4 w = chunks.v[i >> 1u];
+  return (i & 1u) == 0u ? (uint64_t(w.x) | (uint64_t(w.y) << 32u))
+                        : (uint64_t(w.z) | (uint64_t(w.w) << 32u));
+}
+// moe_formats<2>: an unmatched id decodes as the first compiled format.
+uint moe_fmt(uint fmt) {
+  if (kMoeFormat1 != kMoeFormat0 && fmt == kMoeFormat1) return kMoeFormat1;
+  return kMoeFormat0;
+}
+// plane0/plane1 bytes per 32 inputs and meta unit span for the formats
+// weight() decodes (kQuantFormats).
+void strides(uint fmt, out uint p0, out uint p1, out uint mb, out uint mg) {
+  mb = 4u;
+  mg = 1u;
+  if (fmt >= 19u && fmt <= 36u) {
+    const uint bits = uint[6](2u, 3u, 4u, 5u, 6u, 8u)[(fmt - 19u) / 3u];
+    mg = uint[3](1u, 2u, 4u)[(fmt - 19u) % 3u];
+    p0 = bits <= 3u ? 8u : bits == 8u ? 32u : 16u;
+    p1 = bits == 3u || bits == 5u ? 4u : bits == 6u ? 8u : 0u;
+    return;
+  }
+  if (fmt == 6u) { p0 = 32u; p1 = 0u; mb = 2u; return; }
+  if (fmt == 15u) { p0 = 16u; p1 = 0u; mb = 2u; return; }
+  if (fmt == 41u || fmt == 42u) { p0 = 64u; p1 = 0u; mg = 8u; return; }
+  p0 = 64u; p1 = 0u; mg = 2u; // bf1664/f1664
+}
+
+float weight(uint fmt, uint column, uint k, uint K) {
+  if (fmt >= 19u && fmt <= 36u) {
+    const uint bits = uint[6](2u, 3u, 4u, 5u, 6u, 8u)[(fmt - 19u) / 3u];
+    const uint mg = uint[3](1u, 2u, 4u)[(fmt - 19u) % 3u];
+    return affine_weight(column, k, K, bits, mg);
+  }
+  if (fmt == 41u || fmt == 46u) return f16_weight(column, k, K, fmt == 46u ? 2u : 8u, true);
+  if (fmt == 42u || fmt == 47u) return f16_weight(column, k, K, fmt == 47u ? 2u : 8u, false);
+  if (fmt == 6u) return q80_weight(column, k, K);
+  if (fmt == 15u) return q40_weight(column, k, K);
+  return 0.0;
+}
+
+// moe_gguf_segment<Shared=1> for projection 2 (down): the shared expert's
+// slice from the bound planes; a routed expert's slot through the chunks.
+void resolve(uint expert, uint groups) {
+  if (expert - p.experts < 1u) {
+    const uint slice = expert - p.experts;
+    g_fmt = moe_fmt(p.shared_format);
+    uint p0, p1, mb, mg;
+    strides(g_fmt, p0, p1, mb, mg);
+    const uint64_t row = uint64_t(slice) * p.output_size;
+    g_shared = true;
+    g_base0 = row * groups * p0;
+    g_base1 = row * groups * p1;
+    g_basem = row * (groups / mg) * mb;
+    return;
+  }
+  g_fmt = moe_fmt(p.routed_format);
+  const uint slot = slotsBuf.v[expert];
+  uint chunk = 0u, local = slot;
+  if (slot >= p.floor_slots) {
+    const uint elastic = slot - p.floor_slots;
+    chunk = 1u + elastic / p.chunk_slots;
+    local = elastic - (chunk - 1u) * p.chunk_slots;
+  }
+  uint p0, p1, mb, mg;
+  strides(g_fmt, p0, p1, mb, mg);
+  const uint64_t row = uint64_t(local) * p.output_size;
+  g_shared = false;
+  g_base0 = chunk_addr(chunk * 9u + 6u) + row * groups * p0;
+  g_base1 = chunk_addr(chunk * 9u + 7u) + row * groups * p1;
+  g_basem = chunk_addr(chunk * 9u + 8u) + row * (groups / mg) * mb;
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationIndex, sg = tid / 32u, lane = tid % 32u;
+  const uint first = p.tiles == 2u ? countBuf.v[1] : 0u;
+  const uint end_tile = countBuf.v[p.tiles == 1u ? 1u : 0u];
+  const uint t = first + gl_WorkGroupID.y;
+  if (t >= end_tile) return;
+  const uint expert = tilesBuf.v[3u * t];
+  const uint rows = tilesBuf.v[3u * t + 1u];
+  const uint first_row = tilesBuf.v[3u * t + 2u];
+  const bool worker = tid < 64u;
+  const uint K = p.input_size, N = p.output_size, groups = K / 32u;
+  if (worker) {
+    resolve(expert, groups);
+    const uint column = gl_WorkGroupID.x * 64u + sg * 32u + lane;
+    const float scale = expert < p.experts ? scalesBuf.v[2u * p.experts + expert] : 1.0f;
+    const uint64_t x0 = uint64_t(first_row) * K;
+    const uint64_t out0 = uint64_t(first_row) * N + column;
+    for (uint r = 0u; r < rows && r < 32u; ++r) {
+      float sum = 0.0;
+      for (uint g = 0u; g < groups; ++g) {
+        float step = 0.0;
+        const uint kb = g * 32u;
+        for (uint e = 0u; e < 32u; ++e)
+          step += weight(g_fmt, column, kb + e, K) * bf16val(inputBuf.v[uint(x0 + r * K + kb) + e]);
+        sum += step;
+      }
+      outputBuf.v[uint(out0 + r * N)] = bf16Of(sum * scale);
+    }
+  }
+}

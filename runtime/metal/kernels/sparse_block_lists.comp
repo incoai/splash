@@ -1,0 +1,95 @@
+// The Linux sparse-attention block list builder (shared/sparse_attention.metal's
+// attention_block_lists): one 256-thread workgroup per (tile, sequence), each
+// thread taking a contiguous run of the tile's mask words. The per-thread
+// inclusive prefix Metal runs per simdgroup is staged in shared memory so that
+// every entry keeps block order regardless of the device's subgroup size.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define MAXBATCH 8u
+#define TILE_ROWS 8u
+#define BLOCK_TOKENS 4u
+#define ROW_BITS 8u
+
+layout(set = 0, binding = 0, std430) readonly buffer Mask { uint w[]; } maskBuf;
+layout(set = 0, binding = 1, std430) writeonly buffer Lists { uint e[]; } listBuf;
+layout(set = 0, binding = 2, std430) buffer Counts { uint c[]; } countBuf;
+// SplashLaneRows pairs {first, rows}.
+layout(set = 0, binding = 3, std430) readonly buffer Layout { uvec2 e[]; } layoutBuf;
+// SplashAttentionBlockListParams: tile_rows, mask_words, stride, sequences,
+// rows, then 8x {sequence, row_bound, first_position, list}, packed into
+// uvec4s (std140 strides a plain uint array 16 bytes).
+layout(set = 0, binding = 4, std140) uniform Params { uvec4 p[10]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+uint wordBits(uint blocks, uint w) {
+  uint remaining = blocks - w * 32u;
+  return remaining >= 32u ? 0xffffffffu : (1u << remaining) - 1u;
+}
+
+shared uint att[256];
+
+void main() {
+  uint tile_rows = param(0u), mask_words = param(1u), stride = param(2u);
+  uint sequences = param(3u), total_rows = param(4u);
+  if (gl_WorkGroupID.y >= min(sequences, MAXBATCH))
+    return;
+  uint s = param(5u + gl_WorkGroupID.y * 4u + 0u);
+  uint row_bound = param(5u + gl_WorkGroupID.y * 4u + 1u);
+  uint first_position = param(5u + gl_WorkGroupID.y * 4u + 2u);
+  uint list_index = param(5u + gl_WorkGroupID.y * 4u + 3u);
+  uvec2 entry = layoutBuf.e[s];
+  uint sequence_rows =
+      entry.y <= row_bound && uint64_t(entry.x) + entry.y <= uint64_t(total_rows)
+          ? entry.y : 0u;
+  uint tile = gl_WorkGroupID.x, first_row = tile * tile_rows;
+  if (first_row >= sequence_rows) {
+    if (gl_LocalInvocationIndex == 0u && first_row < row_bound)
+      countBuf.c[list_index + tile] = 0u;
+    return;
+  }
+  uint rows = min(tile_rows, sequence_rows - first_row);
+  uint blocks = (first_position + first_row + rows + BLOCK_TOKENS - 1u) / BLOCK_TOKENS;
+  uint words = min((blocks + 31u) / 32u, mask_words);
+  uint per = (words + 255u) / 256u;
+  uint w0 = min(gl_LocalInvocationIndex * per, words), w1 = min(w0 + per, words);
+  uint bits_base = (entry.x + first_row) * mask_words;
+
+  uint attended = 0u;
+  for (uint w = w0; w < w1; ++w) {
+    uint any = 0u;
+    for (uint r = 0u; r < ROW_BITS; ++r)
+      any |= r < rows ? maskBuf.w[bits_base + r * mask_words + w] : 0u;
+    attended += uint(bitCount(any & wordBits(blocks, w)));
+  }
+  att[gl_LocalInvocationIndex] = attended;
+  barrier();
+  uint before = 0u;
+  for (uint i = 0u; i < gl_LocalInvocationIndex; ++i)
+    before += att[i];
+
+  uint list_base = (list_index + tile) * stride;
+  for (uint w = w0; w < w1; ++w) {
+    uint row_bits[ROW_BITS];
+    uint any = 0u;
+    for (uint r = 0u; r < ROW_BITS; ++r) {
+      row_bits[r] = r < rows ? maskBuf.w[bits_base + r * mask_words + w] : 0u;
+      any |= row_bits[r];
+    }
+    any &= wordBits(blocks, w);
+    while (any != 0u) {
+      uint b = uint(findLSB(any));
+      any &= any - 1u;
+      uint e = ((w * 32u + b) << ROW_BITS);
+      for (uint r = 0u; r < ROW_BITS; ++r)
+        e |= ((row_bits[r] >> b) & 1u) << r;
+      if (before < stride)
+        listBuf.e[list_base + before] = e;
+      ++before;
+    }
+  }
+  if (gl_LocalInvocationIndex == 255u)
+    countBuf.c[list_index + tile] = min(before, stride);
+}

@@ -1,0 +1,68 @@
+// The shared-memory variant of dense_linear.comp's math: a 16x16 output
+// tile per workgroup, each K-chunk of the input rows and weight rows staged
+// once into shared memory instead of read per output element. Same ABI,
+// same packed-bf16 operands, fp32 accumulate. Rows or outputs off a tile's
+// edge read zero and write nothing; input_size must be a multiple of the
+// 16-wide chunk (evenness already holds for the packed pairs).
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint words[]; } inputBuf;
+layout(set = 0, binding = 1, std430) readonly buffer WBuf { uint words[]; } weightBuf;
+layout(set = 0, binding = 2, std430) readonly buffer BBuf { uint words[]; } biasBuf;
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { uint words[]; } outputBuf;
+layout(set = 0, binding = 4, std140) uniform Params {
+  uint rows;
+  uint output_size;
+  uint input_size;
+  uint padding;
+};
+
+// The workgroup's staged K-chunk: input rows then weight rows, unpacked.
+shared float inputTile[16][16];
+shared float weightTile[16][16];
+// The finished sums, staged so even lanes pack their pair's word.
+shared float sumTile[16][16];
+
+float bf16Of(uint word, uint element) {
+  const uint half_ = (word >> ((element & 1u) * 16u)) & 0xffffu;
+  return uintBitsToFloat(half_ << 16u);
+}
+
+uint bf16Pack(float lo, float hi) {
+  const uint a = (floatBitsToUint(lo) + 0x8000u) >> 16u;
+  const uint b = (floatBitsToUint(hi) + 0x8000u) >> 16u;
+  return a | (b << 16u);
+}
+
+void main() {
+  const uint r = gl_WorkGroupID.x * 16u + gl_LocalInvocationID.y;
+  const uint n = gl_WorkGroupID.y * 16u + gl_LocalInvocationID.x;
+  const uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+  float sum = 0.0;
+  for (uint base = 0u; base < input_size; base += 16u) {
+    // 256 threads stage the 256 input and 256 weight elements: element
+    // tid/16 of the chunk in row tid%16, zero past the row's end.
+    const uint iRow = gl_WorkGroupID.x * 16u + tid / 16u;
+    const uint iK = base + tid % 16u;
+    inputTile[tid / 16u][tid % 16u] =
+        iRow < rows ? bf16Of(inputBuf.words[(iRow * input_size + iK) >> 1], iK) : 0.0;
+    const uint wRow = gl_WorkGroupID.y * 16u + tid / 16u;
+    weightTile[tid / 16u][tid % 16u] =
+        wRow < output_size ? bf16Of(weightBuf.words[(wRow * input_size + iK) >> 1], iK) : 0.0;
+    barrier();
+    for (uint k = 0u; k < 16u; ++k)
+      sum = fma(inputTile[gl_LocalInvocationID.y][k], weightTile[gl_LocalInvocationID.x][k], sum);
+    barrier();
+  }
+  sumTile[gl_LocalInvocationID.y][gl_LocalInvocationID.x] =
+      (r < rows && n < output_size) ? sum + bf16Of(biasBuf.words[n >> 1], n) : 0.0;
+  barrier();
+  // bf16 pairs pack two outputs per word; even lanes write their pair.
+  // output_size is even (the activation format packs pairs per row).
+  if (r < rows && n < output_size && (n & 1u) == 0u) {
+    const bool hasPair = n + 1u < output_size && gl_LocalInvocationID.x + 1u < 16u;
+    outputBuf.words[(r * output_size + n) >> 1] =
+        bf16Pack(sumTile[gl_LocalInvocationID.y][gl_LocalInvocationID.x],
+                 hasPair ? sumTile[gl_LocalInvocationID.y][gl_LocalInvocationID.x + 1u] : 0.0);
+  }
+}

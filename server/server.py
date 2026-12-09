@@ -103,7 +103,9 @@ SSE_KEEPALIVE_SECONDS = 2.0
 # and drops it once its peer stops answering, 60 s after its last data.
 TCP_KEEPALIVE_OPTIONS = (
     (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
-    (socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 30),
+    # The idle time before the first probe: TCP_KEEPALIVE on macOS,
+    # TCP_KEEPIDLE on Linux.
+    (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPALIVE", None) or socket.TCP_KEEPIDLE, 30),
     (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10),
     (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3),
 )

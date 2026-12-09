@@ -7,19 +7,26 @@
 #include "engine/Json.hpp"
 #include "engine/NativeArguments.hpp"
 #include "model/ModelDescriptor.hpp"
+#include "VulkanChecks.hpp"
 
+#if defined(__APPLE__)
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
 #include <mach/mach_error.h>
+#endif
 #include <sysexits.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <numeric>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <limits.h>
@@ -47,9 +54,10 @@ class MemoryPressureMonitor final {
 public:
   explicit MemoryPressureMonitor(std::function<void()> notify)
       : pending_(std::make_shared<std::atomic<engine::MemoryPressure>>(
-            engine::MemoryPressure::Normal)),
-        queue_(dispatch_queue_create("com.splash.memory-pressure",
-                                     DISPATCH_QUEUE_SERIAL)) {
+            engine::MemoryPressure::Normal)) {
+#if defined(__APPLE__)
+    queue_ = dispatch_queue_create("com.splash.memory-pressure",
+                                   DISPATCH_QUEUE_SERIAL);
     source_ = dispatch_source_create(
         DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
         DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN |
@@ -82,11 +90,39 @@ public:
         500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(timer_, ^{ notify(); });
     dispatch_activate(timer_);
+#else
+    // No memory-pressure notifications exist on Linux; one thread samples
+    // the system level on the same half-second cadence and wakes control on
+    // a change.
+    worker_ = std::thread([pending = pending_, notify,
+                           stopping = stopping_] {
+      auto last = engine::querySystemMemoryPressure().value_or(
+          engine::MemoryPressure::Normal);
+      pending->store(last, std::memory_order_release);
+      while (!stopping->load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        if (stopping->load(std::memory_order_acquire)) return;
+        const auto level = engine::querySystemMemoryPressure();
+        if (!level || *level == last) {
+          notify();
+          continue;
+        }
+        last = *level;
+        pending->store(last, std::memory_order_release);
+        notify();
+      }
+    });
+#endif
   }
   ~MemoryPressureMonitor() {
+#if defined(__APPLE__)
     dispatch_source_cancel(timer_);
     dispatch_source_cancel(source_);
     dispatch_sync(queue_, ^{});
+#else
+    stopping_->store(true, std::memory_order_release);
+    worker_.join();
+#endif
   }
   MemoryPressureMonitor(const MemoryPressureMonitor &) = delete;
   MemoryPressureMonitor &operator=(const MemoryPressureMonitor &) = delete;
@@ -99,9 +135,14 @@ public:
 
 private:
   std::shared_ptr<std::atomic<engine::MemoryPressure>> pending_;
+#if defined(__APPLE__)
   dispatch_queue_t queue_;
   dispatch_source_t source_;
   dispatch_source_t timer_;
+#else
+  std::shared_ptr<std::atomic<bool>> stopping_{std::make_shared<std::atomic<bool>>(false)};
+  std::thread worker_;
+#endif
 };
 
 // Keeps the Mac from sleeping automatically while held, as `caffeinate -i`
@@ -115,7 +156,8 @@ public:
   IdleSleepAssertion(const IdleSleepAssertion &) = delete;
   IdleSleepAssertion &operator=(const IdleSleepAssertion &) = delete;
 
-  void hold(bool held) noexcept {
+  void hold([[maybe_unused]] bool held) noexcept {
+#if defined(__APPLE__)
     if (held == (assertion_ != kIOPMNullAssertionID))
       return;
     if (!held) {
@@ -134,10 +176,13 @@ public:
     reported_ = true;
     logLine("Splash cannot keep the Mac awake while requests run (",
             mach_error_string(result), "); it may sleep during one.");
+#endif
   }
 
 private:
+#if defined(__APPLE__)
   IOPMAssertionID assertion_ = kIOPMNullAssertionID;
+#endif
   bool reported_ = false;
 };
 
@@ -161,6 +206,26 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT");
   writeStderrLine("       " + command + " device-check");
   writeStderrLine("       " + command + " families");
+#if !defined(__APPLE__)
+  writeStderrLine("       " + command + " vulkan-check SPIRV_MODULE");
+  writeStderrLine("       " + command + " vulkan-matmul SPIRV_MODULE [ROWS K OUTPUTS] [tiled]");
+  writeStderrLine("       " + command + " vulkan-gguf SPIRV_MODULE [ROWS K OUTPUTS]");
+  writeStderrLine("       " + command +
+                  " vulkan-moe SPIRV_MODULE [ROWS TOP_K HIDDEN INTER EXPERTS]");
+  writeStderrLine("       " + command + " vulkan-rms SPIRV_MODULE [ROWS WIDTH]");
+  writeStderrLine("       " + command + " vulkan-silu SPIRV_MODULE [COUNT]");
+  writeStderrLine("       " + command + " vulkan-rope SPIRV_MODULE [TARGET DRAFT]");
+  writeStderrLine("       " + command + " vulkan-attention SPIRV_MODULE [ROWS HEADS DIM]");
+  writeStderrLine("       " + command + " vulkan-block LINKED_SPV");
+  writeStderrLine("       " + command + " vulkan-gdn LINKED_SPV [LANES]");
+  writeStderrLine("       " + command + " vulkan-sparse LINKED_SPV [COMMITTED ROWS SPLITS]");
+  writeStderrLine("       " + command + " vulkan-sparse-q8 PRODUCTION_SPV [COMMITTED ROWS SPLITS]");
+  writeStderrLine("       " + command + " vulkan-submits PRODUCTION_SPV [COUNT]");
+  writeStderrLine("       " + command + " vulkan-tree PRODUCTION_SPV");
+  writeStderrLine("       " + command + " vulkan-moe-m8 PRODUCTION_SPV [COUNT [ROWS]]");
+  writeStderrLine("       " + command +
+                  " vulkan-indexer LINKED_SPV [FIRST ROWS TOP_BLOCKS]");
+#endif
 }
 
 // Reports the exception in flight on stderr, as every command ends on one,
@@ -187,6 +252,7 @@ int reportFailure(std::string_view executable) {
 }
 
 std::filesystem::path executablePath() {
+#if defined(__APPLE__)
   uint32_t size = PATH_MAX;
   std::vector<char> buffer(size);
   if (_NSGetExecutablePath(buffer.data(), &size) != 0) {
@@ -195,6 +261,12 @@ std::filesystem::path executablePath() {
       throw std::runtime_error("could not resolve executable path");
     }
   }
+#else
+  std::vector<char> buffer(PATH_MAX);
+  const ssize_t size = readlink("/proc/self/exe", buffer.data(), buffer.size() - 1);
+  if (size < 0) throw std::runtime_error("could not resolve executable path");
+  buffer[size] = 0;
+#endif
   std::error_code error;
   std::filesystem::path path = std::filesystem::canonical(buffer.data(), error);
   if (error) {
@@ -489,7 +561,9 @@ int printFamilies(int argc) {
 } // namespace splash
 
 int main(int argc, char **argv) {
+#if defined(__APPLE__)
   @autoreleasepool {
+#endif
     try {
       const std::string_view command = argc > 1 ? argv[1] : "";
       if (command == "device-check")
@@ -500,6 +574,40 @@ int main(int argc, char **argv) {
         return splash::checkVision(argc, argv);
       if (command == "families")
         return splash::printFamilies(argc);
+#if !defined(__APPLE__)
+      if (command == "vulkan-check")
+        return splash::checkVulkan(argc, argv);
+      if (command == "vulkan-matmul")
+        return splash::checkVulkanMatmul(argc, argv);
+      if (command == "vulkan-gguf")
+        return splash::checkVulkanGguf(argc, argv);
+      if (command == "vulkan-moe")
+        return splash::checkVulkanMoe(argc, argv);
+      if (command == "vulkan-rms")
+        return splash::checkVulkanRms(argc, argv);
+      if (command == "vulkan-silu")
+        return splash::checkVulkanSilu(argc, argv);
+      if (command == "vulkan-rope")
+        return splash::checkVulkanRope(argc, argv);
+      if (command == "vulkan-attention")
+        return splash::checkVulkanAttention(argc, argv);
+      if (command == "vulkan-block")
+        return splash::checkVulkanBlock(argc, argv);
+      if (command == "vulkan-gdn")
+        return splash::checkVulkanGdn(argc, argv);
+      if (command == "vulkan-sparse")
+        return splash::checkVulkanSparse(argc, argv);
+      if (command == "vulkan-sparse-q8")
+        return splash::checkVulkanSparseQ8(argc, argv);
+      if (command == "vulkan-submits")
+        return splash::checkVulkanSubmits(argc, argv);
+      if (command == "vulkan-tree")
+        return splash::checkVulkanTree(argc, argv);
+      if (command == "vulkan-moe-m8")
+        return splash::checkVulkanMoeM8(argc, argv);
+      if (command == "vulkan-indexer")
+        return splash::checkVulkanIndexer(argc, argv);
+#endif
       if (command == "serve-native")
         return splash::serveNative(argc, argv);
       throw splash::engine::UsageError(command.empty() ? std::string("expected a command")
@@ -507,5 +615,7 @@ int main(int argc, char **argv) {
     } catch (const std::exception &) {
       return splash::reportFailure(argc > 0 ? argv[0] : "splash");
     }
+#if defined(__APPLE__)
   }
+#endif
 }

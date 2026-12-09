@@ -1,0 +1,142 @@
+// attention_q8_commit_kv2_vt (shared/kv_path_commit.metal): moves a lane's
+// accepted path's K/V to the slots of their depths, per (region, KV head)
+// workgroup. KVHeads=2, HeadDim=256, int8 pages, values token-major.
+// INT8 elements move 4 dims per 32-bit word: threads 0..63 copy the key
+// words, 64..127 the value words, thread 0 the two fp32 scales — whole words
+// only, so no read-modify-write races.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define PAGE_TOKENS 32u
+#ifndef HEADS
+#define HEADS 2u
+#endif
+#define HDIM 256u
+#define PAGE_INDEX_MASK 0x3fffu
+// SplashKvPageBytes: Data = Heads*32*256, Scale = Heads*32*4.
+#define DATA_BYTES (HEADS * 32u * 256u)
+#define SCALE_BYTES (HEADS * 32u * 4u)
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Extent {
+  uint v[134217728];
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer PT0 { uint64_t e[]; } pt0;
+layout(set = 0, binding = 1, std430) readonly buffer PT1 { uint64_t e[]; } pt1;
+layout(set = 0, binding = 2, std430) readonly buffer PT2 { uint64_t e[]; } pt2;
+layout(set = 0, binding = 3, std430) readonly buffer PT3 { uint64_t e[]; } pt3;
+layout(set = 0, binding = 4, std430) readonly buffer PT4 { uint64_t e[]; } pt4;
+layout(set = 0, binding = 5, std430) readonly buffer PT5 { uint64_t e[]; } pt5;
+layout(set = 0, binding = 6, std430) readonly buffer PT6 { uint64_t e[]; } pt6;
+layout(set = 0, binding = 7, std430) readonly buffer PT7 { uint64_t e[]; } pt7;
+layout(set = 0, binding = 8, std430) readonly buffer Paths { uint e[]; } paths;
+// SplashKvPathCommitParams: extent_pages, regions, committed_tokens[8].
+layout(set = 0, binding = 9, std140) uniform Params { uvec4 p[3]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+uint64_t page_table(uint i) {
+  switch (gl_WorkGroupID.y) {
+    case 0u: return pt0.e[i];
+    case 1u: return pt1.e[i];
+    case 2u: return pt2.e[i];
+    case 3u: return pt3.e[i];
+    case 4u: return pt4.e[i];
+    case 5u: return pt5.e[i];
+    case 6u: return pt6.e[i];
+    default: return pt7.e[i];
+  }
+}
+
+uint ep() { return param(0u); }
+// Layer region base of `layer`: layer * ep * 2 * (Data + Scale).
+uint64_t region_base(uint layer) {
+  return uint64_t(layer) * ep() * 2u * uint64_t(DATA_BYTES + SCALE_BYTES);
+}
+// Extent word address of page `index`'s tensor slab + elem words.
+uint64_t waddr(uint64_t entry, uint layer, uint tensor, uint64_t elem_words) {
+  uint index = uint(entry) & PAGE_INDEX_MASK;
+  uint64_t before = uint64_t((tensor + 1u) / 2u) * DATA_BYTES +
+                    uint64_t(tensor / 2u) * SCALE_BYTES;
+  uint64_t per_page = (tensor % 2u == 1u) ? SCALE_BYTES : DATA_BYTES;
+  return (entry - index) + region_base(layer) +
+         uint64_t(ep()) * before + uint64_t(index) * per_page + elem_words;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint region = gl_WorkGroupID.x, lane = gl_WorkGroupID.y;
+  uint layer = region / HEADS, head = region % HEADS;
+  uint path = paths.e[lane], committed = param(2u + lane);
+  uint64_t entries[2];
+
+  if (tid < 64u) {
+    // Word 4*tid..4*tid+3 of the head's 256 dims: (head*32+token)*256+dims.
+    for (uint depth = 0u, rows = path; rows != 0u; ++depth, rows &= rows - 1u) {
+      uint row = uint(findLSB(rows));
+      if (row == depth)
+        continue;
+      uint from = committed + row, to = committed + depth;
+      uint sp = from % PAGE_TOKENS, tp = to % PAGE_TOKENS;
+      entries[0] = page_table(from / PAGE_TOKENS);
+      entries[1] = page_table(to / PAGE_TOKENS);
+      // key_element word index within the page slab: (head*32+tok)*64 + tid.
+      uint64_t sw = uint64_t(head * PAGE_TOKENS + sp) * 64u + tid;
+      uint64_t tw = uint64_t(head * PAGE_TOKENS + tp) * 64u + tid;
+      Extent src = Extent(waddr(entries[0], layer, 0u, sw * 4u));
+      Extent dst = Extent(waddr(entries[1], layer, 0u, tw * 4u));
+      dst.v[0] = src.v[0];
+#ifdef VT
+      src = Extent(waddr(entries[0], layer, 2u, sw * 4u));
+      dst = Extent(waddr(entries[1], layer, 2u, tw * 4u));
+      dst.v[0] = src.v[0];
+#endif
+    }
+  }
+#ifndef VT
+  if (tid >= 64u && tid < 128u) {
+    // Values are dimension-major: (head*256+dim)*32 + token, an int8 a
+    // byte. A moved token is a byte of a word whose three neighbours a
+    // sibling lane's move may also write, so the store is atomic.
+    const uint dim0 = (tid - 64u) * 4u;
+    for (uint depth = 0u, rows = path; rows != 0u; ++depth, rows &= rows - 1u) {
+      uint row = uint(findLSB(rows));
+      if (row == depth)
+        continue;
+      uint from = committed + row, to = committed + depth;
+      uint sp = from % PAGE_TOKENS, tp = to % PAGE_TOKENS;
+      entries[0] = page_table(from / PAGE_TOKENS);
+      entries[1] = page_table(to / PAGE_TOKENS);
+      for (uint i = 0u; i < 4u; ++i) {
+        const uint64_t sb = uint64_t(head * 256u + dim0 + i) * PAGE_TOKENS + sp;
+        const uint64_t tb = uint64_t(head * 256u + dim0 + i) * PAGE_TOKENS + tp;
+        Extent src = Extent(waddr(entries[0], layer, 2u, sb & ~3ul));
+        Extent dst = Extent(waddr(entries[1], layer, 2u, tb & ~3ul));
+        const uint byte = (src.v[0] >> ((uint(sb) & 3u) * 8u)) & 0xffu;
+        const uint shift = (uint(tb) & 3u) * 8u;
+        atomicAnd(dst.v[0], ~(0xffu << shift));
+        atomicOr(dst.v[0], byte << shift);
+      }
+    }
+  }
+#endif
+  if (tid == 0u) {
+    // One fp32 scale per (head, token) of each tensor.
+    for (uint depth = 0u, rows = path; rows != 0u; ++depth, rows &= rows - 1u) {
+      uint row = uint(findLSB(rows));
+      if (row == depth)
+        continue;
+      uint from = committed + row, to = committed + depth;
+      uint sp = from % PAGE_TOKENS, tp = to % PAGE_TOKENS;
+      uint64_t si = uint64_t(head * PAGE_TOKENS + sp) * 4u;
+      uint64_t ti = uint64_t(head * PAGE_TOKENS + tp) * 4u;
+      entries[0] = page_table(from / PAGE_TOKENS);
+      entries[1] = page_table(to / PAGE_TOKENS);
+      Extent(waddr(entries[1], layer, 1u, ti)).v[0] =
+          Extent(waddr(entries[0], layer, 1u, si)).v[0];
+      Extent(waddr(entries[1], layer, 3u, ti)).v[0] =
+          Extent(waddr(entries[0], layer, 3u, si)).v[0];
+    }
+  }
+}

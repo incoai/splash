@@ -1,0 +1,48 @@
+// paged_kv_stage_layer (shared/kv_stage.metal): stages one layer of a
+// prefill's history — threadgroup g copies page first_page+g of the pool's
+// layer, each tensor's run of the page in turn, to the same tensor of the
+// staged page. Bytes only; every run is a whole number of 16-byte chunks.
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer PoolTable { uint64_t e[]; } pool_table;
+layout(set = 0, binding = 1, std430) readonly buffer StagedTable { uint64_t e[]; } staged_table;
+// SplashKvStageParams: pool{extent_pages,offset} 0-1, staged 2-3,
+// first_page 4, data_bytes 5, scale_bytes 6.
+layout(set = 0, binding = 2, std140) uniform Params { uvec4 p[2]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Src {
+  uvec4 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Dst {
+  uvec4 v[];
+};
+
+#define PAGE_INDEX_MASK ((1u << 14u) - 1u)
+
+void main() {
+  const uint page = param(4u) + gl_WorkGroupID.x;
+  const uint64_t pool = pool_table.e[page];
+  if (pool == 0ul)
+    return;
+  const uint64_t staged = staged_table.e[page];
+  const uint pool_index = uint(pool) & PAGE_INDEX_MASK;
+  const uint staged_index = uint(staged) & PAGE_INDEX_MASK;
+  const uint64_t pool_region = (pool - pool_index) + param(1u);
+  const uint64_t staged_region = (staged - staged_index) + param(3u);
+  const uint data_bytes = param(5u), scale_bytes = param(6u);
+  for (uint tensor = 0u; tensor <= 3u; ++tensor) {
+    const uint bytes = (tensor % 2u == 1u) ? scale_bytes : data_bytes;
+    const uint chunks = bytes / 16u;
+    const uint64_t before =
+        uint64_t((tensor + 1u) / 2u) * data_bytes + uint64_t(tensor / 2u) * scale_bytes;
+    Src source = Src(pool_region + uint64_t(param(0u)) * before + uint64_t(pool_index) * bytes);
+    Dst target =
+        Dst(staged_region + uint64_t(param(2u)) * before + uint64_t(staged_index) * bytes);
+    for (uint chunk = gl_LocalInvocationIndex; chunk < chunks; chunk += 256u)
+      target.v[chunk] = source.v[chunk];
+  }
+}

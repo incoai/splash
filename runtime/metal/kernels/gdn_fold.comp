@@ -1,0 +1,236 @@
+// The Linux GDN fold (decode/gdn.metal's verify_gdn_fold, without Metal's
+// simdgroups): one 256-thread workgroup per (value head, layer), eight
+// groups of 32 lanes. A lane's state after the first `rows` rows of its
+// step's accepted path: those rows of the step's tape folded into the
+// state before them, the convolution rows they leave carried in the
+// cached cell, and the recurrent state stored as the codes ops::StateCodec
+// makes of it (common/state_codec.h's arithmetic). The check harness
+// drives it after gdn_decode, so the step tape and cell it reads are the
+// decode batch's own outputs. As in gdn_decode.comp, bf16 tensors are
+// element-granular uint16_t arrays and reductions run over shared memory
+// with every thread reaching every barrier.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define KEYHEADS 16u
+#define VALUEHEADS 48u
+#define HEADDIM 128u
+#define CONVDIM 10240u
+#define ROWS 16u
+#define CARRIED 3u
+#define HEADSPERKEY 3u
+#define KEYW 2048u
+#define KVW 8192u
+#define GROUPS 4u
+#define SIMDS 8u
+#define PASSES 2u
+#define RIF 2u
+#define CODECBLK 32u
+
+#define TAPE_KV_OFF (ROWS * CONVDIM * 2u)
+#define TAPE_DECAY_OFF (TAPE_KV_OFF + ROWS * KVW * 2u)
+#define TAPE_BETA_OFF (TAPE_DECAY_OFF + ROWS * VALUEHEADS * 4u)
+#define TAPE_LAYER_BYTES (((TAPE_BETA_OFF + ROWS * VALUEHEADS * 2u) + 15u) / 16u * 16u)
+
+layout(set = 0, binding = 0, std430) readonly buffer State { uint16_t e[]; } state;
+layout(set = 0, binding = 1, std430) buffer Fold { uint16_t e[]; } fold;
+layout(set = 0, binding = 2, std430) buffer Tape { uint16_t e[]; } tape;
+layout(set = 0, binding = 3, std430) readonly buffer Retained { uint e[]; } retained;
+// GDNFoldParams, as in metal/abi/GDN.h.
+layout(set = 0, binding = 4, std430) readonly buffer Params {
+  uint64_t conv_layer_bytes;
+  uint64_t recurrent_layer_bytes;
+  uint64_t convolution_state_bytes;
+  uint64_t codes_layer_bytes;
+  uint64_t step_tape;
+  uint rows;
+  uint padding;
+} params;
+
+shared uint16_t shPendK[ROWS * HEADDIM];
+shared uint16_t shPendV[ROWS * HEADDIM];
+shared float shPendDecay[ROWS];
+shared uint16_t shPendBeta[ROWS];
+shared uint laneBits[256];
+
+float bf16(uint16_t u) { return uintBitsToFloat(uint(u) << 16u); }
+uint16_t bf16w(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+float packF32(uint16_t lo, uint16_t hi) {
+  return uintBitsToFloat(uint(lo) | (uint(hi) << 16u));
+}
+float simdSum(float v) {
+  const uint tid = gl_LocalInvocationID.x;
+  laneBits[tid] = floatBitsToUint(v);
+  barrier();
+  const uint base = tid & ~31u;
+  float s = 0.0;
+  for (uint i = 0u; i < 32u; ++i) s += uintBitsToFloat(laneBits[base + i]);
+  barrier();
+  return s;
+}
+// Row `depth` of a row mask, lowest first (common/verify_tree.h).
+uint pathRow(uint path, uint depth) {
+  for (uint i = 0u; i < depth; ++i) path &= path - 1u;
+  return uint(findLSB(path));
+}
+// The u16 element index of a tape field element (byte offsets, u16 words).
+uint tapeU16(uint64_t tapeBase, uint byteOff, uint elem) {
+  return uint((tapeBase + uint64_t(byteOff)) >> 1u) + elem;
+}
+// The codec's largest-magnitude order on fp32 bits (state_codec.h).
+uint magnitudeBits(float v) { return floatBitsToUint(v) & 0x7fffffffu; }
+// Round to nearest even, as Metal's precise::rint: GLSL's round leaves the
+// half-way direction to the implementation.
+float roundE(float v) {
+  const float r = floor(v);
+  const float f = v - r;
+  return r + ((f > 0.5 || (f == 0.5 && mod(r, 2.0) != 0.0)) ? 1.0 : 0.0);
+}
+
+void main() {
+  const uint vh = gl_WorkGroupID.x;
+  const uint layer = gl_WorkGroupID.y;
+  const uint tid = gl_LocalInvocationID.x;
+  const uint lane = tid & 31u;
+  const uint sgroup = tid >> 5u;
+  const uint rows = params.rows;
+  const uint path = retained.e[0];
+  if (bitCount(path) < int(rows)) return; // workgroup-uniform
+  const uint64_t stepTape = params.step_tape + uint64_t(layer) * uint64_t(TAPE_LAYER_BYTES);
+  const uint key_head = vh / HEADSPERKEY;
+  const bool shared_writer = vh % HEADSPERKEY == 0u;
+  const uint q_channel = key_head * HEADDIM + lane;
+  const uint v_channel = 2u * KEYW + vh * HEADDIM + lane;
+  const uint k_column = key_head * HEADDIM + lane;
+  const uint v_column = KEYW + vh * HEADDIM + lane;
+
+  // The retained rows' k, v and gates, staged as the scan's pending rows.
+  for (uint pass = 0u; pass < PASSES; ++pass) {
+    const uint token = sgroup + pass * SIMDS;
+    if (token < rows) {
+      const uint prow = pathRow(path, token);
+      for (uint g = 0u; g < GROUPS; ++g) {
+        shPendK[token * HEADDIM + 32u * g + lane] =
+            tape.e[tapeU16(stepTape, TAPE_KV_OFF, prow * KVW + k_column + 32u * g)];
+        shPendV[token * HEADDIM + 32u * g + lane] =
+            tape.e[tapeU16(stepTape, TAPE_KV_OFF, prow * KVW + v_column + 32u * g)];
+      }
+      if (lane == 0u) {
+        const uint f = tapeU16(stepTape, TAPE_DECAY_OFF, (prow * VALUEHEADS + vh) * 2u);
+        shPendDecay[token] = packF32(tape.e[f], tape.e[f + 1u]);
+        shPendBeta[token] = tape.e[tapeU16(stepTape, TAPE_BETA_OFF, prow * VALUEHEADS + vh)];
+      }
+    }
+  }
+  // The convolution rows the step's retained rows leave: the lane's conv
+  // history after `rows` consumed, written to the cached cell.
+  if (sgroup < CARRIED) {
+    const uint source = rows + sgroup;
+    const uint prow = path != 0u ? pathRow(path, source - CARRIED) : source - CARRIED;
+    const uint convIn = uint((uint64_t(layer) * params.conv_layer_bytes) >> 1u);
+    const uint base =
+        uint((uint64_t(layer) * params.conv_layer_bytes + uint64_t(sgroup) * CONVDIM * 2u) >> 1u);
+    for (uint g = 0u; g < GROUPS; ++g) {
+      for (uint i = 0u; i < 3u; ++i) {
+        const uint channel = i == 0u ? v_channel + 32u * g
+                           : i == 1u ? q_channel + 32u * g
+                                     : KEYW + q_channel + 32u * g;
+        if (i > 0u && !shared_writer) continue;
+        const float v = source < CARRIED
+            ? bf16(state.e[convIn + source * CONVDIM + channel])
+            : bf16(tape.e[tapeU16(stepTape, 0u, prow * CONVDIM + channel)]);
+        fold.e[base + channel] = bf16w(v);
+      }
+    }
+  }
+  barrier();
+
+  // The fold, as gdn_fold_rows: decay, S.k recall, the delta update.
+  {
+    const uint64_t sin_base = params.convolution_state_bytes +
+                              uint64_t(layer) * params.recurrent_layer_bytes;
+    const uint64_t codes_base = params.convolution_state_bytes +
+                                uint64_t(layer) * params.codes_layer_bytes;
+    const uint64_t scales_base = codes_base + uint64_t(VALUEHEADS) * HEADDIM * HEADDIM;
+    const uint Batches = HEADDIM / SIMDS;
+    float values[RIF][4];
+    for (uint batch = 0u; batch < Batches; batch += RIF) {
+      uint vd[RIF];
+      for (uint r = 0u; r < RIF; ++r) {
+        vd[r] = (batch + r) * SIMDS + sgroup;
+        const uint64_t o = sin_base + (uint64_t(vh) * HEADDIM + vd[r]) * HEADDIM * 4u +
+                           uint64_t(lane) * 16u;
+        const uint f = uint(o >> 1u);
+        for (uint i = 0u; i < 4u; ++i)
+          values[r][i] = packF32(state.e[f + 2u * i], state.e[f + 2u * i + 1u]);
+      }
+      for (uint token = 0u; token < rows; ++token) {
+        const float d = shPendDecay[token];
+        const float b = bf16(shPendBeta[token]);
+        float key[4];
+        for (uint i = 0u; i < 4u; ++i)
+          key[i] = bf16(shPendK[token * HEADDIM + lane * 4u + i]);
+        float memory[RIF];
+        for (uint r = 0u; r < RIF; ++r) {
+          memory[r] = 0.0;
+          for (uint i = 0u; i < 4u; ++i) {
+            values[r][i] *= d;
+            memory[r] += values[r][i] * key[i];
+          }
+          memory[r] = simdSum(memory[r]);
+        }
+        for (uint r = 0u; r < RIF; ++r) {
+          const float delta =
+              (bf16(shPendV[token * HEADDIM + vd[r]]) - memory[r]) * b;
+          for (uint i = 0u; i < 4u; ++i) values[r][i] += key[i] * delta;
+        }
+      }
+      // The codes of the four values a lane holds, a block's scale from
+      // its eight lanes' largest magnitude (state_code_quad). EXACT writes
+      // the values' fp32 bits verbatim (--cached-states exact).
+      for (uint r = 0u; r < RIF; ++r) {
+        const uint64_t base =
+            (uint64_t(vh) * HEADDIM + vd[r]) * HEADDIM + uint64_t(lane) * 4u;
+#ifdef EXACT
+        const uint codeU16 = uint((codes_base + base * 4u) >> 1u);
+        for (uint i = 0u; i < 4u; ++i) {
+          const uint bits = floatBitsToUint(values[r][i]);
+          fold.e[codeU16 + i * 2u] = uint16_t(bits);
+          fold.e[codeU16 + i * 2u + 1u] = uint16_t(bits >> 16u);
+        }
+#else
+        float stored[4];
+        uint amax = 0u;
+        for (uint i = 0u; i < 4u; ++i) {
+          stored[i] = values[r][i];
+          amax = max(amax, magnitudeBits(stored[i]));
+        }
+        laneBits[tid] = amax;
+        barrier();
+        const uint blk = tid & ~7u;
+        for (uint i = 0u; i < 8u; ++i) amax = max(amax, laneBits[blk + i]);
+        barrier();
+        const uint16_t scale =
+            amax < 0x7f800000u ? bf16w(uintBitsToFloat(amax) * (1.0 / 127.0)) : uint16_t(0x7fc0u);
+        const float wide = bf16(scale);
+        const uint codesU16 = uint((codes_base + base) >> 1u);
+        for (uint i = 0u; i < 4u; i += 2u) {
+          const int c0 = wide > 0.0
+              ? int(clamp(roundE(stored[i] / wide), -127.0, 127.0)) : 0;
+          const int c1 = wide > 0.0
+              ? int(clamp(roundE(stored[i + 1u] / wide), -127.0, 127.0)) : 0;
+          fold.e[codesU16 + i / 2u] = uint16_t(uint(c0 & 0xff) | (uint(c1 & 0xff) << 8u));
+        }
+        if (lane % 8u == 0u)
+          fold.e[uint(scales_base >> 1u) + uint(base >> 5u)] = scale;
+#endif
+      }
+    }
+  }
+}

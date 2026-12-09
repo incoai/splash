@@ -1,0 +1,93 @@
+// One shard of each selected row of the greedy lanes (decode/sampling.
+// metal): the shard's admitted token with the largest selectable logit, the
+// lowest id among ties. Grid (index * 16 + shard, lane), 256 threads; the
+// 256 threads' partials fold in thread order, as deterministic as the
+// simdgroup merge.
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Logits { float v[]; } logitsBuf;
+layout(set = 0, binding = 1, std430) readonly buffer Mask { uint v[]; } maskBuf;
+layout(set = 0, binding = 2, std430) writeonly buffer PartialV { float v[]; } partialValues;
+layout(set = 0, binding = 3, std430) writeonly buffer PartialI { uint v[]; } partialIndices;
+layout(set = 0, binding = 4, std430) readonly buffer LaneRows { uvec2 v[]; } laneRowsBuf;
+layout(set = 0, binding = 5, scalar) uniform Params {
+  uint vocabulary;
+  uint mask_words;
+  uint mask_row;
+  uvec4 top_k[2];
+  vec4 temperature[2];
+  vec4 top_p[2];
+  vec4 min_p[2];
+  uint sampling_mask;
+  uint constrained_mask;
+  uint exclude_stop_mask;
+  uvec4 stop_tokens;
+  uint trees;
+};
+
+uint at8(uvec4 a[2], uint i) { return a[i / 4u][i % 4u]; }
+
+shared float shBest[256];
+shared uint shIndex[256];
+
+bool selects(uint lane, uint index) {
+  return index < laneRowsBuf.v[lane].y && (sampling_mask & (1u << lane)) == 0u;
+}
+
+bool stop_token(uint token) {
+  bool stop = false;
+  for (uint p = 0u; p < 4u; ++p) stop = stop || token == stop_tokens[p];
+  return stop && token != 0xffffffffu;
+}
+
+bool unselectable_logit(float value) {
+  const uint bits = floatBitsToUint(value);
+  return (bits & 0x7fffffffu) > 0x7f800000u || bits == 0xff800000u;
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint batch = gl_WorkGroupID.y, index = gl_WorkGroupID.x / 16u;
+  const uint shard = gl_WorkGroupID.x % 16u;
+  const uvec2 lrows = laneRowsBuf.v[batch];
+  const bool sel = selects(batch, index);
+  const uint s = lrows.x + index;
+  float best = -1.0f / 0.0f;
+  uint best_index = 0xffffffffu;
+  if (sel) {
+    const uint64_t logits0 = uint64_t(s) * vocabulary;
+    const uint64_t mask0 =
+        (uint64_t(batch) * 17u + mask_row + index) * mask_words;
+    const bool constrained = (constrained_mask & (1u << batch)) != 0u;
+    const bool exclude_stop = (exclude_stop_mask & (1u << batch)) != 0u;
+    for (uint token = shard * 256u + tid; token < vocabulary; token += 16u * 256u) {
+      if (constrained && (maskBuf.v[uint(mask0 + token / 32u)] & (1u << (token % 32u))) == 0u)
+        continue;
+      if (exclude_stop && stop_token(token)) continue;
+      const float value = logitsBuf.v[uint(logits0 + token)];
+      if (unselectable_logit(value)) continue;
+      if (value > best || (value == best && token < best_index)) {
+        best = value;
+        best_index = token;
+      }
+    }
+  }
+  shBest[tid] = best;
+  shIndex[tid] = best_index;
+  barrier();
+  if (tid == 0u) {
+    for (uint t = 1u; t < 256u; ++t) {
+      const float v = shBest[t];
+      const uint i = shIndex[t];
+      if (v > best || (v == best && i < best_index)) {
+        best = v;
+        best_index = i;
+      }
+    }
+    const uint partial = s * 16u + shard;
+    partialValues.v[partial] = best;
+    partialIndices.v[partial] = best_index;
+  }
+}

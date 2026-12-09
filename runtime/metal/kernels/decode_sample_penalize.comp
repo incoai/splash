@@ -1,0 +1,60 @@
+// The selected rows of each penalized entry, one thread per vocabulary
+// token and entry, rewritten in place (decode/sampling.metal). Grids of
+// ceil(vocabulary / 256) groups by entries.
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) buffer Logits { float v[]; } logitsBuf;
+layout(set = 0, binding = 1, std430) readonly buffer Words { uint v[]; } wordsBuf;
+layout(set = 0, binding = 2, std430) readonly buffer Inputs { uint v[]; } inputsBuf;
+layout(set = 0, binding = 3, std430) readonly buffer Tree { uvec2 v[]; } treeBuf;
+layout(set = 0, binding = 4, std430) readonly buffer LaneRows { uvec2 v[]; } laneRowsBuf;
+layout(set = 0, binding = 5, scalar) uniform Params {
+  uint vocabulary;
+  uint entries;
+  // Arrays repacked as vec4/uvec4: std140 scalar arrays stride 16 bytes.
+  uvec4 lane[2];
+  uvec4 table_row[2];
+  vec4 repetition[2];
+  vec4 repetition_inverse[2];
+  vec4 presence[2];
+  vec4 frequency[2];
+};
+
+uint at8(uvec4 a[2], uint i) { return a[i / 4u][i % 4u]; }
+float atf8(vec4 a[2], uint i) { return a[i / 4u][i % 4u]; }
+
+// NaN has no order and -inf no probability; they stay as they are.
+bool unselectable_logit(float value) {
+  const uint bits = floatBitsToUint(value);
+  return (bits & 0x7fffffffu) > 0x7f800000u || bits == 0xff800000u;
+}
+
+void main() {
+  const uint token = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  const uint entry = gl_WorkGroupID.y;
+  if (token >= vocabulary || entry >= entries) return;
+  const uvec2 lane = laneRowsBuf.v[at8(lane, entry)];
+  const uint rows = lane.y, first = lane.x;
+  uint drafted = 0u;
+  for (uint row = 1u; row < rows; ++row)
+    drafted |= uint(inputsBuf.v[first + row] == token) << row;
+  const uint word = wordsBuf.v[uint(uint64_t(at8(table_row, entry)) * vocabulary + token)];
+  if (word == 0u && drafted == 0u) return;
+  const float rep = atf8(repetition, entry), rep_inv = atf8(repetition_inverse, entry);
+  const float pres = atf8(presence, entry), freq = atf8(frequency, entry);
+  for (uint row = 0u; row < rows; ++row) {
+    const uint path = treeBuf.v[first + row].x;
+    const uint count = (word & 0x7fffffffu) + bitCount(drafted & path & ~1u);
+    if (count == 0u && (word & 0x80000000u) == 0u) continue;
+    const uint idx = uint(uint64_t(first + row) * vocabulary + token);
+    float value = logitsBuf.v[idx];
+    if (!unselectable_logit(value)) {
+      value *= value > 0.0f ? rep_inv : rep;
+      if (count != 0u) value -= freq * float(count) + pres;
+      value = clamp(value, -3.402823466e38f, 3.402823466e38f);
+    }
+    logitsBuf.v[idx] = value;
+  }
+}

@@ -1,0 +1,24 @@
+// The residual add, one work item per packed word of bf16 pairs:
+// out[i] = a[i] + b[i].
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer A { uint words[]; } aBuf;
+layout(set = 0, binding = 1, std430) readonly buffer B { uint words[]; } bBuf;
+layout(set = 0, binding = 2, std430) buffer Out { uint words[]; } outBuf;
+layout(set = 0, binding = 3, std140) uniform Params { uint count; };
+
+float bf16Of(uint word, uint element) {
+  const uint half_ = (word >> ((element & 1u) * 16u)) & 0xffffu;
+  return uintBitsToFloat(half_ << 16u);
+}
+
+void main() {
+  const uint i = gl_GlobalInvocationID.x * 2u;
+  if (i >= count) return;
+  const float lo = bf16Of(aBuf.words[i >> 1], i) + bf16Of(bBuf.words[i >> 1], i);
+  float hi = 0.0;
+  if (i + 1u < count)
+    hi = bf16Of(aBuf.words[i >> 1], i + 1u) + bf16Of(bBuf.words[i >> 1], i + 1u);
+  outBuf.words[i >> 1] = ((floatBitsToUint(lo) + 0x8000u) >> 16u) |
+                         ((floatBitsToUint(hi) + 0x8000u) >> 16u << 16u);
+}

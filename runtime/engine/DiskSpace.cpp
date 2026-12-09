@@ -3,13 +3,22 @@
 #include "StderrLine.hpp"
 
 #include <fcntl.h>
+#if defined(__APPLE__)
 #include <sys/mount.h>
+#else
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -19,12 +28,52 @@ namespace {
 constexpr uint64_t kGiB = uint64_t{1} << 30;
 constexpr uint64_t kFloorBytes = 10 * kGiB;
 
+#if defined(__APPLE__)
 // The volume fstatfs describes.
 DiskVolume volumeFrom(const struct statfs &status) {
   const uint64_t block = status.f_bsize;
   return {status.f_mntonname, uint64_t{status.f_bavail} * block,
           uint64_t{status.f_blocks} * block, (status.f_flags & MNT_LOCAL) != 0};
 }
+#else
+// The filesystem types a volume of which is not this machine's own, as
+// /proc/self/mountinfo names them (Linux statfs carries no locality flag).
+constexpr std::string_view kRemoteFilesystems[] = {
+    "nfs",   "nfs4",   "cifs",   "smb3",   "smbfs",   "ncpfs",
+    "sshfs", "ceph",   "gfs",    "gfs2",   "glusterfs", "davfs",
+    "fuse.sshfs", "fuse.gvfsd-fuse",
+};
+
+// The mount name and locality of the volume whose st_dev is device, from
+// /proc/self/mountinfo; an unreadable table assumes a local volume.
+DiskVolume mountOf(const struct statfs &status, dev_t device) {
+  const uint64_t block = status.f_bsize;
+  std::ifstream table("/proc/self/mountinfo");
+  std::string line;
+  while (std::getline(table, line)) {
+    std::istringstream fields(line);
+    std::string id, parent, numbers, root, name;
+    fields >> id >> parent >> numbers >> root >> name;
+    unsigned int majorNumber = 0, minorNumber = 0;
+    char colon = 0;
+    if (!(std::istringstream(numbers) >> majorNumber >> colon >> minorNumber) ||
+        majorNumber != gnu_dev_major(device) || minorNumber != gnu_dev_minor(device))
+      continue;
+    const std::string::size_type dash = line.find(" - ");
+    const std::string type =
+        dash == std::string::npos ? "" : line.substr(dash + 3, line.find(' ', dash + 3) - dash - 3);
+    bool local = true;
+    for (const std::string_view remote : kRemoteFilesystems)
+      if (type == remote) {
+        local = false;
+        break;
+      }
+    return {std::move(name), uint64_t{status.f_bavail} * block,
+            uint64_t{status.f_blocks} * block, local};
+  }
+  return {"", uint64_t{status.f_bavail} * block, uint64_t{status.f_blocks} * block, true};
+}
+#endif
 
 } // namespace
 
@@ -34,9 +83,17 @@ std::optional<DiskVolume> volumeOf(const std::filesystem::path &path) {
     const int descriptor = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (descriptor >= 0) {
       struct statfs status {};
+#if defined(__APPLE__)
       const bool measured = ::fstatfs(descriptor, &status) == 0;
       ::close(descriptor);
       return measured ? std::optional(volumeFrom(status)) : std::nullopt;
+#else
+      struct stat origin {};
+      const bool measured =
+          ::fstatfs(descriptor, &status) == 0 && ::fstat(descriptor, &origin) == 0;
+      ::close(descriptor);
+      return measured ? std::optional(mountOf(status, origin.st_dev)) : std::nullopt;
+#endif
     }
     if (!directory.has_relative_path())
       return std::nullopt;

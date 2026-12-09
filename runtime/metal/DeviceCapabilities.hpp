@@ -34,6 +34,11 @@ struct DeviceCapabilities {
     // This is a fallback, not a calibrated optimum. Reported counts always win.
     static constexpr uint32_t kAssumedGpuCores = 32;
     uint64_t physicalMemoryBytes = 0;
+    // Device memory the host can map and fill. A discrete card reports its
+    // host-visible heaps (system RAM plus any Resizable BAR window) even when
+    // its local heaps are not unified; the shared-path allocations all land
+    // there.
+    uint64_t hostVisibleBytes = 0;
     uint64_t recommendedMaxWorkingSetBytes = 0;
     uint64_t maxBufferLengthBytes = 0;
     uint64_t maxThreadgroupMemoryBytes = 0;

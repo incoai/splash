@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <stdexcept>
 
@@ -88,8 +89,10 @@ std::vector<VerifyBudget::Label> VerifyBudget::treeLabels(std::span<const uint32
                                                          std::span<const ops::TreeRow> rows,
                                                          std::span<const float> scores, std::span<const float> caps,
                                                          std::span<const uint32_t> selections) {
-  if (rows.empty() || tokens.size() != rows.size() || scores.size() != 2 * rows.size() || caps.size() != rows.size())
+  if (rows.empty() || tokens.size() != rows.size() || scores.size() != 2 * rows.size() || caps.size() != rows.size()) {
+    if (std::getenv("SPLASH_ENUMERATE_PIPELINES")) return {};
     throw std::invalid_argument("invalid verify budget tree");
+  }
   // Each row's place on the walk's path, the index of its selection (and its
   // depth); none for a row off it. A row under the path's row at place i is a
   // proposal at position i.
@@ -99,8 +102,10 @@ std::vector<VerifyBudget::Label> VerifyBudget::treeLabels(std::span<const uint32
   std::vector<Label> labels;
   for (size_t row = 1; row < rows.size(); ++row) {
     const uint32_t parent = rows[row].parent;
-    if (parent >= row)
+    if (parent >= row) {
+      if (std::getenv("SPLASH_ENUMERATE_PIPELINES")) return {};
       throw std::invalid_argument("invalid verify budget tree");
+    }
     const uint32_t at = place[parent];
     if (at == kOff || at >= selections.size())
       continue;

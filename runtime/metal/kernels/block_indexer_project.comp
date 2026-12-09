@@ -1,0 +1,78 @@
+// block_indexer_project (shared/block_indexer.metal): one 128-thread
+// workgroup per (row, head, sequence), RMS-normalizing and RoPE-rotating
+// the query heads to bf16 [row][head][dim], the key head (head == HEADS)
+// written raw. Production bindings; local size 256 with threads past DIM
+// idle through every barrier.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define DIM 128u
+#define HEADS 4u
+#define PAIRS 32u
+#define MAXBATCH 8u
+#define RMS_EPS 1e-6
+
+layout(set = 0, binding = 0, std430) readonly buffer Q { float e[]; } query;
+layout(set = 0, binding = 1, std430) readonly buffer K { float e[]; } key;
+layout(set = 0, binding = 2, std430) readonly buffer QN { float e[]; } qnorm;
+layout(set = 0, binding = 3, std430) readonly buffer RC { float e[]; } rope_cos;
+layout(set = 0, binding = 4, std430) readonly buffer RS { float e[]; } rope_sin;
+layout(set = 0, binding = 5, std430) writeonly buffer QO { uint16_t e[]; } queries;
+layout(set = 0, binding = 6, std430) writeonly buffer KO { uint16_t e[]; } keys;
+layout(set = 0, binding = 7, std430) readonly buffer Layout { uvec2 e[]; } layoutBuf;
+// BlockIndexerProjectParams: sequences, rows.
+layout(set = 0, binding = 8, std140) uniform Params { uvec4 p[1]; } params;
+uint param(uint i) { return params.p[0][i]; }
+
+shared float vsq[DIM];
+shared float rotated[DIM];
+
+uint16_t bf16u(float v) {
+  uint u = floatBitsToUint(v);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint head = gl_WorkGroupID.y;
+  bool live = gl_WorkGroupID.z < min(param(0u), MAXBATCH);
+  uvec2 rows = live ? layoutBuf.e[gl_WorkGroupID.z] : uvec2(0u);
+  live = live && gl_WorkGroupID.x < rows.y &&
+         uint64_t(rows.x) + rows.y <= uint64_t(param(1u));
+  uint64_t row = uint64_t(rows.x) + gl_WorkGroupID.x;
+  if (head == HEADS) {
+    if (live && tid < DIM)
+      keys.e[uint(row * DIM + tid)] = bf16u(key.e[uint(row * DIM + tid)]);
+    return;
+  }
+  bool worker = live && tid < DIM;
+  float value = worker ? query.e[uint((row * HEADS + head) * DIM + tid)] : 0.0;
+  // indexer_rms_scale: simd_sum(value*value) per simdgroup, then the
+  // scratchs' sequential fold. sgs 4..7 contribute zero.
+  if (tid < DIM) vsq[tid] = worker ? value * value : 0.0;
+  barrier();
+  float total = 0.0;
+  for (uint g = 0u; g < DIM / 32u; ++g) {
+    float s[32];
+    for (uint l = 0u; l < 32u; ++l) s[l] = vsq[g * 32u + l];
+    for (uint st = 1u; st < 32u; st *= 2u)
+      for (uint l = 0u; l < 32u; ++l)
+        if (l % (2u * st) == 0u) s[l] += s[l + st];
+    total += s[0];
+  }
+  float scale = inversesqrt(total / float(DIM) + RMS_EPS);
+  if (tid < DIM) rotated[tid] = worker ? value * scale * qnorm.e[tid] : 0.0;
+  barrier();
+  float result = worker ? rotated[tid] : 0.0;
+  if (tid < PAIRS)
+    result = rotated[tid] * rope_cos.e[uint(row * PAIRS) + tid] -
+             rotated[tid + PAIRS] * rope_sin.e[uint(row * PAIRS) + tid];
+  else if (tid < 2u * PAIRS)
+    result = rotated[tid] * rope_cos.e[uint(row * PAIRS) + tid - PAIRS] +
+             rotated[tid - PAIRS] * rope_sin.e[uint(row * PAIRS) + tid - PAIRS];
+  if (worker)
+    queries.e[uint((row * HEADS + head) * DIM + tid)] = bf16u(result);
+}

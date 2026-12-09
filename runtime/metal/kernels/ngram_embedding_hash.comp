@@ -1,0 +1,73 @@
+// ngram_embedding_hash: the table rows of each lane's rows of a verify
+// step — heads of the 2- to ngram-gram hashes of the row's token and those
+// before it on its path, cut at EOS or the sequence's start. A thread per
+// row; a row of no lane takes lane 0's anchor's rows.
+// Params repacked for std140: u64 multipliers are scalars, the u32 arrays
+// are uvec4s (16-byte stride).
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Tokens { uint v[]; } tokens;
+layout(set = 0, binding = 1, std430) readonly buffer Tree { uint v[]; } tree;
+layout(set = 0, binding = 2, std430) readonly buffer LaneRows { uint v[]; } lane_rows;
+layout(set = 0, binding = 3, std430) readonly buffer Before { uint v[]; } before;
+layout(set = 0, binding = 4, std430) writeonly buffer Indices { uint v[]; } indices;
+layout(set = 0, binding = 5, scalar) uniform Params {
+  uint lanes;
+  uint rows;
+  uint ngram;
+  uint heads_per_ngram;
+  uint eos;
+  uint padding;
+  uint64_t mult0;
+  uint64_t mult1;
+  uint64_t mult2;
+  uvec4 vocabularies[4];
+  uvec4 offsets[4];
+} p;
+
+uint64_t multiplier(uint j) {
+  return j == 0u ? p.mult0 : j == 1u ? p.mult1 : p.mult2;
+}
+uint vocabulary(uint h) { return p.vocabularies[h / 4u][h % 4u]; }
+uint head_offset(uint h) { return p.offsets[h / 4u][h % 4u]; }
+
+void main() {
+  const uint index = gl_GlobalInvocationID.x;
+  uint lane = 0u;
+  for (uint l = 1u; l < min(p.lanes, 8u); ++l)
+    if (index >= lane_rows.v[2u * l]) lane = l;
+  uint at = index;
+  if (index - lane_rows.v[2u * lane] >= lane_rows.v[2u * lane + 1u]) {
+    lane = 0u;
+    at = lane_rows.v[0];
+  }
+  const uint first = lane_rows.v[2u * lane];
+  uint64_t context[3];
+  context[0] = uint64_t(tokens.v[at]);
+  bool cut = false;
+  uint row = at - first;
+  const uint depth = tree.v[2u * at + 1u] >> 16u;
+  for (uint back = 1u; back < p.ngram; ++back) {
+    uint previous;
+    if (back <= depth) {
+      row = tree.v[2u * (first + row) + 1u] & 0xffffu;
+      previous = tokens.v[first + row];
+    } else {
+      previous = before.v[lane * (p.ngram - 1u) + (back - depth - 1u)];
+    }
+    cut = cut || previous == 0xffffffffu || previous == p.eos;
+    context[back] = uint64_t(cut ? p.eos : previous);
+  }
+  const uint heads = (p.ngram - 1u) * p.heads_per_ngram;
+  for (uint gram = 2u; gram <= p.ngram; ++gram) {
+    uint64_t mixed = context[0] * multiplier(0u);
+    for (uint j = 1u; j < gram; ++j) mixed ^= context[j] * multiplier(j);
+    for (uint g = 0u; g < p.heads_per_ngram; ++g) {
+      const uint head = (gram - 2u) * p.heads_per_ngram + g;
+      indices.v[uint(uint64_t(index) * heads) + head] =
+          uint(mixed % uint64_t(vocabulary(head)) + uint64_t(head_offset(head)));
+    }
+  }
+}

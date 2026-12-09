@@ -1,0 +1,283 @@
+// The selection of each selected row of the sampled lanes, 8 groups per
+// row (decode/sampling.metal; the Metal groups are 1024 threads, these are
+// 256, each simdgroup covering four of the row's 256 draw ranges). The last
+// group to arrive tests the row's children in the order drawn (recursive
+// rejection sampling without replacement), then draws a range by weight
+// and walks it for the token.
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Logits { float v[]; } logitsBuf;
+layout(set = 0, binding = 1, std430) readonly buffer Mask { uint v[]; } maskBuf;
+struct VocabRow { float maximum; uint end_key; uint end_last; };
+layout(set = 0, binding = 2, std430) readonly buffer VocabRows { VocabRow v[]; } vocabRowsBuf;
+layout(set = 0, binding = 3, std430) readonly buffer Uniforms { float v[]; } uniformsBuf;
+layout(set = 0, binding = 4, std430) writeonly buffer Tokens { uint v[]; } tokensBuf;
+// TargetVocabularyRange { float weight; uint after }.
+struct VRange { float weight; uint after; };
+layout(set = 0, binding = 5, std430) coherent buffer Ranges { VRange v[]; } rangesBuf;
+layout(set = 0, binding = 6, std430) coherent buffer Arrivals { uint v[]; } arrivalsBuf;
+layout(set = 0, binding = 7, std430) readonly buffer LaneRows { uvec2 v[]; } laneRowsBuf;
+layout(set = 0, binding = 8, std430) readonly buffer Tree { uvec2 v[]; } treeBuf;
+layout(set = 0, binding = 9, std430) readonly buffer Sources { uint v[]; } sourcesBuf;
+layout(set = 0, binding = 10, std430) readonly buffer Candidates { uint v[]; } candidatesBuf;
+layout(set = 0, binding = 11, std430) readonly buffer Draws { uint v[]; } drawsBuf;
+layout(set = 0, binding = 12, std430) readonly buffer Next { float v[]; } nextBuf;
+layout(set = 0, binding = 13, scalar) uniform Params {
+  uint vocabulary;
+  uint mask_words;
+  uint mask_row;
+  uvec4 top_k[2];
+  vec4 temperature[2];
+  vec4 top_p[2];
+  vec4 min_p[2];
+  uint sampling_mask;
+  uint constrained_mask;
+  uint exclude_stop_mask;
+  uvec4 stop_tokens;
+  uint trees;
+};
+
+const uint kVT = 256u;          // threads per group
+const uint kVSG = 8u;           // simdgroups per group
+const uint kGroups = 8u;        // groups per row
+const uint kRanges = 256u;      // ranges per row, the host's buffer geometry
+const uint kCand = 16u;         // SPLASH_DRAFT_CANDIDATES
+const uint kNoKey = 0u;
+const uint kNoDraw = 0xffu;
+const uint kNoToken = 0xffffffffu;
+
+shared float shKept[256];
+shared uint shAfter[256];
+shared uint shArrival;
+shared float range_weights[kRanges];
+shared uint range_last[kRanges];
+shared bool selected;
+shared bool excluding;
+shared uint excluded[kCand];
+shared uint drawn_range;
+shared float drawn_target;
+shared uint drawn_token;
+
+// The row's context, uniform across the group.
+uint rowS;
+uint64_t logits0, mask0;
+uint rowVocab;
+float rowTemp, rowMax;
+uint endKey, endLast;
+bool rowConstrained, rowExclStop;
+
+uint at8(uvec4 a[2], uint i) { return a[i / 4u][i % 4u]; }
+float atf8(vec4 a[2], uint i) { return a[i / 4u][i % 4u]; }
+uint drawAt(uint64_t i) {
+  return (drawsBuf.v[uint(i >> 2u)] >> (8u * (uint(i) & 3u))) & 0xffu;
+}
+
+bool stop_token(uint token) {
+  bool stop = false;
+  for (uint p = 0u; p < 4u; ++p) stop = stop || token == stop_tokens[p];
+  return stop && token != kNoToken;
+}
+bool admits(uint token) {
+  if (rowConstrained && (maskBuf.v[uint(mask0 + token / 32u)] & (1u << (token % 32u))) == 0u)
+    return false;
+  return !rowExclStop || !stop_token(token);
+}
+float logit(uint token) { return logitsBuf.v[uint(logits0 + token)]; }
+uint logit_key(float value) {
+  uint bits = floatBitsToUint(value);
+  bits = (bits << 1u) != 0u ? bits : 0u;
+  return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+}
+float weight(float value) { return exp((value - rowMax) / rowTemp); }
+float kept_weight(uint token) {
+  if (token >= rowVocab || !admits(token)) return 0.0f;
+  const float value = logit(token);
+  const uint key = logit_key(value);
+  return (key > endKey || (key == endKey && token <= endLast)) ? weight(value) : 0.0f;
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint lane = tid % 32u, sg = tid / 32u;
+  const uint batch = gl_WorkGroupID.y, index = gl_WorkGroupID.x / kGroups;
+  const uint slice = gl_WorkGroupID.x % kGroups;
+  const uvec2 lrows = laneRowsBuf.v[batch];
+  if (index >= lrows.y || (sampling_mask & (1u << batch)) == 0u) return;
+  rowS = lrows.x + index;
+  const VocabRow record = vocabRowsBuf.v[rowS];
+  logits0 = uint64_t(rowS) * vocabulary;
+  mask0 = (uint64_t(batch) * 17u + mask_row + index) * mask_words;
+  rowVocab = vocabulary;
+  rowTemp = atf8(temperature, batch);
+  rowMax = record.maximum;
+  endKey = record.end_key;
+  endLast = record.end_last;
+  rowConstrained = (constrained_mask & (1u << batch)) != 0u;
+  rowExclStop = (exclude_stop_mask & (1u << batch)) != 0u;
+
+  // This group's four ranges each, folded per simdgroup in lane order.
+  const uint range_tokens = (rowVocab + kRanges * 32u - 1u) / (kRanges * 32u) * 32u;
+  for (uint r = 0u; r < 4u; ++r) {
+    const uint own = slice * 32u + r * kVSG + sg;
+    const uint begin = min(own * range_tokens, rowVocab);
+    const uint finish = min(begin + range_tokens, rowVocab);
+    float kept = 0.0f;
+    uint after = 0u;
+    for (uint first = begin; first < finish; first += 32u) {
+      const uint token = first + lane;
+      const float w = token < finish ? kept_weight(token) : 0.0f;
+      kept += w;
+      after = w > 0.0f ? token + 1u : after;
+    }
+    shKept[tid] = kept;
+    shAfter[tid] = after;
+    barrier();
+    if (lane == 0u) {
+      float k = 0.0f;
+      uint a = 0u;
+      for (uint t = sg * 32u; t < sg * 32u + 32u; ++t) {
+        k += shKept[t];
+        a = max(a, shAfter[t]);
+      }
+      rangesBuf.v[rowS * kRanges + own] = VRange(k, a);
+    }
+    barrier();
+  }
+
+  // Arrive; the last group to finish combines and draws.
+  memoryBarrierBuffer();
+  barrier();
+  if (tid == 0u) shArrival = atomicAdd(arrivalsBuf.v[rowS], 1u);
+  barrier();
+  if (shArrival != kGroups - 1u) return;
+  memoryBarrierBuffer();
+
+  if (tid < kRanges) {
+    const VRange measured = rangesBuf.v[rowS * kRanges + tid];
+    range_weights[tid] = measured.weight;
+    range_last[tid] = measured.after;
+  }
+  barrier();
+
+  const uint64_t lane_uniforms0 = uint64_t(batch) * 80u;  // SPLASH_SAMPLING_UNIFORMS = 16 * (1 + 4)
+  const float u0 = uniformsBuf.v[uint(lane_uniforms0 + index)];
+  // The row's draft children, if a verify row (params.trees) has them.
+  bool hasChildren = false;
+  if (trees != 0u) {
+    const uint source = sourcesBuf.v[rowS], depth = treeBuf.v[rowS].y >> 16u;
+    hasChildren = source != kNoToken && depth < 7u && drawAt((uint64_t(batch) * 16u + source) * 4u) != kNoDraw;
+  }
+
+  if (tid == 0u) {
+    float total = 0.0f;
+    for (uint r = 0u; r < kRanges; ++r) total += range_weights[r];
+    excluding = false;
+    selected = false;
+    float target = u0 * total;
+    if (hasChildren && total > 0.0f) {
+      const uint source = sourcesBuf.v[rowS], depth = treeBuf.v[rowS].y >> 16u;
+      const uint64_t cand0 = (uint64_t(batch) * 7u + depth) * kCand;
+      const uint64_t at = uint64_t(batch) * 16u + source;
+      float p[kCand], q[kCand];
+      for (uint i = 0u; i < kCand; ++i) {
+        const uint id = candidatesBuf.v[uint(cand0 + i)];
+        const float w = kept_weight(id);
+        if (id < rowVocab) {
+          const uint range = id / range_tokens;
+          range_weights[range] = max(range_weights[range] - w, 0.0f);
+        }
+        excluded[i] = id;
+        p[i] = w / total;
+        q[i] = nextBuf.v[uint(at * kCand + i)];
+      }
+      float outside_weight = 0.0f;
+      for (uint r = 0u; r < kRanges; ++r) outside_weight += range_weights[r];
+      float outside = outside_weight / total;
+      for (uint child = 0u; child < 4u && !selected; ++child) {
+        const uint drawn_child = drawAt(at * 4u + child);
+        if (drawn_child == kNoDraw) break;
+        const float u = uniformsBuf.v[uint(lane_uniforms0 + 16u + index * 4u + child)];
+        if (u * q[drawn_child] < p[drawn_child]) {
+          selected = true;
+          drawn_token = candidatesBuf.v[uint(cand0 + drawn_child)];
+          break;
+        }
+        float residual = outside;
+        for (uint i = 0u; i < kCand; ++i) residual += max(p[i] - q[i], 0.0f);
+        if (!(residual > 0.0f)) break;
+        for (uint i = 0u; i < kCand; ++i) p[i] = max(p[i] - q[i], 0.0f) / residual;
+        outside /= residual;
+        q[drawn_child] = 0.0f;
+        float rest = 0.0f;
+        for (uint i = 0u; i < kCand; ++i) rest += q[i];
+        for (uint i = 0u; rest > 0.0f && i < kCand; ++i) q[i] /= rest;
+      }
+      if (!selected) {
+        float inside = 0.0f;
+        for (uint i = 0u; i < kCand; ++i) inside += p[i];
+        const float point = u0 * (inside + outside);
+        float cumulative = 0.0f;
+        uint last = kCand;
+        for (uint i = 0u; i < kCand && !(point < cumulative); ++i) {
+          if (p[i] > 0.0f) {
+            last = i;
+            cumulative += p[i];
+          }
+        }
+        if (last < kCand && (point < cumulative || !(outside > 0.0f))) {
+          selected = true;
+          drawn_token = candidatesBuf.v[uint(cand0 + last)];
+        } else {
+          excluding = true;
+          target = (point - inside) / outside * outside_weight;
+        }
+      }
+    }
+    if (!selected) {
+      float cumulative = 0.0f;
+      uint range_drawn = 0u;
+      float range_target = 0.0f;
+      for (uint r = 0u; r < kRanges; ++r) {
+        const float w = range_weights[r];
+        if (!(w > 0.0f)) continue;
+        range_drawn = r;
+        range_target = target - cumulative;
+        cumulative += w;
+        if (cumulative > target) break;
+      }
+      drawn_range = range_drawn;
+      drawn_target = range_target;
+      drawn_token = range_last[range_drawn] - 1u;
+    }
+  }
+  barrier();
+
+  // The walk, serial: the range's tokens in order, first cumulative weight
+  // past the target — the simdgroup prefix-sum walk's same order.
+  if (tid == 0u && !selected) {
+    const uint walk_begin = min(drawn_range * range_tokens, rowVocab);
+    const uint walk_finish = min(walk_begin + range_tokens, rowVocab);
+    float cumulative = 0.0f;
+    uint last = 0u;
+    bool hit = false;
+    for (uint token = walk_begin; token < walk_finish && !hit; ++token) {
+      bool excl = false;
+      for (uint i = 0u; excluding && i < kCand; ++i) excl = excl || excluded[i] == token;
+      const float w = !excl ? kept_weight(token) : 0.0f;
+      if (w > 0.0f) last = token + 1u;
+      cumulative += w;
+      if (cumulative > drawn_target) {
+        drawn_token = token;
+        hit = true;
+      }
+    }
+    if (!hit && excluding && last != 0u) drawn_token = last - 1u;
+    tokensBuf.v[rowS] = drawn_token;
+  } else if (tid == 0u && selected) {
+    tokensBuf.v[rowS] = drawn_token;
+  }
+  barrier();
+  if (tid == 0u) arrivalsBuf.v[rowS] = 0u;
+}

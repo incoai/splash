@@ -1,0 +1,26 @@
+// silu(low / streams) of the mix's low-rank projection, in place
+// (kernels/shared/hyper_connection.metal).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) buffer Low { uint16_t v[]; } lowBuf;
+layout(set = 0, binding = 1, std140) uniform Params {
+  uint rows;
+  uint hidden;
+  uint streams;
+  uint rank;
+  uint inject;
+};
+
+float sigexp(float x) { return exp2(-1.44269504089f * x); }
+float silu_(float x) { return x / (1.0f + sigexp(x)); }
+uint16_t bf16u(float v) {
+  const uint b = floatBitsToUint(v);
+  return uint16_t((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+  const uint index = gl_GlobalInvocationID.x;
+  if (index >= rows * rank) return;
+  lowBuf.v[index] = bf16u(silu_(uintBitsToFloat(uint(lowBuf.v[index]) << 16u) / float(streams)));
+}

@@ -1,0 +1,33 @@
+// Sums the MoE expert pass's fp32 partials [rows][top_k][hidden] into the
+// bf16-pair output rows [rows][hidden], one work item per packed pair: the
+// routes' accumulation order is the partial index order.
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Partials { float v[]; } partialBuf;
+layout(set = 0, binding = 1, std430) writeonly buffer OutBuf { uint words[]; } outputBuf;
+layout(set = 0, binding = 2, std140) uniform Params {
+  uint rows;
+  uint top_k;
+  uint hidden;
+  uint padding;
+};
+
+uint bf16Pack(float lo, float hi) {
+  const uint a = (floatBitsToUint(lo) + 0x8000u) >> 16u;
+  const uint b = (floatBitsToUint(hi) + 0x8000u) >> 16u;
+  return a | (b << 16u);
+}
+
+void main() {
+  const uint pairsPerRow = hidden / 2u;
+  const uint index = gl_GlobalInvocationID.x;
+  if (index >= rows * pairsPerRow) return;
+  const uint r = index / pairsPerRow, n = (index % pairsPerRow) * 2u;
+  float lo = 0.0, hi = 0.0;
+  for (uint s = 0u; s < top_k; ++s) {
+    const uint base = (r * top_k + s) * hidden + n;
+    lo += partialBuf.v[base];
+    hi += partialBuf.v[base + 1u];
+  }
+  outputBuf.words[index] = bf16Pack(lo, hi);
+}

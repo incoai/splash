@@ -1,11 +1,14 @@
-#import "MetalBackend.hpp"
+#include "MetalBackend.hpp"
 #include "AwakeClock.hpp"
-#include "CommandWatchdog.hpp"
-#include "Residency.hpp"
-#include "StderrLine.hpp"
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
 #include "BackendInstrumentation.hpp"
 #endif
+
+#if defined(__APPLE__)
+
+#include "CommandWatchdog.hpp"
+#include "Residency.hpp"
+#include "StderrLine.hpp"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -2875,3 +2878,425 @@ std::optional<bool> BackendInstrumentation::hostStepSpinDecision(const MetalBack
 #endif
 
 }  // namespace splash::metal
+
+#else
+
+#include "VulkanBackend.hpp"
+
+#include "AwakeClock.hpp"
+#include "StderrLine.hpp"
+
+#include <cstring>
+#include <utility>
+#include <vector>
+
+namespace splash::metal {
+
+MetalBuffer::MetalBuffer() = default;
+MetalBuffer::~MetalBuffer() = default;
+MetalBuffer::MetalBuffer(const MetalBuffer &) = default;
+MetalBuffer &MetalBuffer::operator=(const MetalBuffer &) = default;
+MetalBuffer::MetalBuffer(MetalBuffer &&) noexcept = default;
+MetalBuffer &MetalBuffer::operator=(MetalBuffer &&) noexcept = default;
+MetalBuffer::MetalBuffer(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
+MetalBuffer::operator bool() const noexcept { return impl_ != nullptr; }
+uint64_t MetalBuffer::sizeBytes() const noexcept { return impl_ ? impl_->size : 0; }
+uint64_t MetalBuffer::allocatedBytes() const noexcept {
+  return impl_ && impl_->allocation ? impl_->allocation->bytes : 0;
+}
+BufferStorage MetalBuffer::storage() const noexcept {
+  return impl_ ? impl_->storage : BufferStorage::Shared;
+}
+void *MetalBuffer::contents() const noexcept {
+  if (!impl_ || !impl_->allocation || !impl_->allocation->mapped) return nullptr;
+  return static_cast<char *>(impl_->allocation->mapped) + impl_->offset;
+}
+uint64_t MetalBuffer::gpuAddress() const {
+  return impl_ && impl_->allocation ? impl_->allocation->deviceAddress + impl_->offset : 0;
+}
+bool MetalBuffer::sameView(const MetalBuffer &other) const noexcept { return impl_ == other.impl_; }
+
+SharedEvent::SharedEvent() = default;
+SharedEvent::~SharedEvent() = default;
+SharedEvent::SharedEvent(const SharedEvent &) = default;
+SharedEvent &SharedEvent::operator=(const SharedEvent &) = default;
+SharedEvent::SharedEvent(SharedEvent &&) noexcept = default;
+SharedEvent &SharedEvent::operator=(SharedEvent &&) noexcept = default;
+SharedEvent::SharedEvent(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
+SharedEvent::operator bool() const noexcept { return impl_ != nullptr; }
+void *SharedEvent::nativeHandle() const noexcept { return nullptr; }
+void SharedEvent::signal(uint64_t value) const noexcept {
+  auto &impl = *impl_;
+  uint64_t current = impl.value.load(std::memory_order_relaxed);
+  while (current < value &&
+         !impl.value.compare_exchange_weak(current, value, std::memory_order_release))
+    ;
+  std::vector<std::function<void()>> fire;
+  {
+    std::lock_guard lock(impl.mutex);
+    for (auto it = impl.pending.begin(); it != impl.pending.end();) {
+      if (it->first <= value) {
+        fire.push_back(std::move(it->second));
+        it = impl.pending.erase(it);
+      } else
+        ++it;
+    }
+  }
+  for (auto &callback : fire) impl.queue->post(std::move(callback));
+}
+void SharedEvent::notify(uint64_t value, std::function<void()> callback) const {
+  {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->value.load(std::memory_order_acquire) < value) {
+      impl_->pending.emplace_back(value, std::move(callback));
+      return;
+    }
+  }
+  impl_->queue->post(std::move(callback));
+}
+
+CommandTicket::CommandTicket() = default;
+CommandTicket::~CommandTicket() {
+  if (!state_ || !state_->backend) return;
+  VulkanImpl &impl = *state_->backend;
+  // An unconsumed ticket still waits for its command, as MetalBackend.hpp
+  // states; the watchdog bounds that wait on the runner path.
+  if (state_->fence) state_->abandoned |= !waitFence(impl, state_->fence);
+  else {
+    std::unique_lock lock(state_->mutex);
+    state_->done.wait(lock, [&] { return state_->finished; });
+  }
+  try {
+    impl.ticketCleanup(state_);
+  } catch (...) {
+  }
+}
+CommandTicket::CommandTicket(CommandTicket &&) noexcept = default;
+CommandTicket &CommandTicket::operator=(CommandTicket &&other) noexcept {
+  if (this != &other) {
+    this->~CommandTicket();
+    state_ = std::move(other.state_);
+  }
+  return *this;
+}
+CommandTicket::CommandTicket(std::shared_ptr<State> state) : state_(std::move(state)) {}
+bool CommandTicket::ready() const noexcept {
+  if (!state_ || !state_->backend) return true;
+  if (state_->finished) return true;
+  VulkanImpl &impl = *state_->backend;
+  return state_->fence &&
+         impl.vkGetFenceStatus(impl.device, state_->fence) == VK_SUCCESS;
+}
+CommandTiming CommandTicket::wait() {
+  if (!state_ || !state_->backend) return {};
+  VulkanImpl &impl = *state_->backend;
+  CommandTiming timing;
+  std::string error;
+  bool notify = false;
+  if (state_->fence) {
+    const bool signaled = waitFence(impl, state_->fence);
+    {
+      std::lock_guard lock(state_->mutex);
+      state_->finished = true;
+      if (signaled) {
+        state_->timing.wallSeconds = millisecondsSince(state_->created) / 1000.0;
+        state_->timing.gpuSeconds = state_->timing.wallSeconds;
+      } else {
+        impl.fail("a command timed out or the process is shutting down");
+        state_->error = "a command timed out";
+        state_->abandoned = true;
+      }
+      timing = state_->timing;
+      error = state_->error;
+      notify = error.empty() && state_->completion != nullptr;
+    }
+    impl.inFlight = false;
+  } else {
+    std::unique_lock lock(state_->mutex);
+    state_->done.wait(lock, [&] { return state_->finished; });
+    timing = state_->timing;
+    error = state_->error;
+  }
+  impl.ticketCleanup(state_);
+  if (notify) {
+    try {
+      state_->completion();
+    } catch (...) {
+      impl.fail("a command's completion callback threw");
+    }
+  }
+  if (!error.empty()) throw MetalBackendError(error);
+  return timing;
+}
+
+MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSeconds,
+                           double commandTimeoutSeconds)
+    : impl_(std::make_unique<Impl>(std::move(metallibPath), residencyKeepAliveSeconds,
+                                 commandTimeoutSeconds)) {}
+MetalBackend::~MetalBackend() = default;
+void MetalBackend::setOperationGuard(std::function<void()> guard) {
+  impl_->operationGuard = std::move(guard);
+}
+void MetalBackend::setWaitInterrupt(std::function<bool()> shuttingDown) {
+  impl_->waitInterrupt = std::move(shuttingDown);
+}
+void MetalBackend::checkOperation() const {
+  if (impl_->operationGuard) impl_->operationGuard();
+  if (impl_->stopped) throw MetalBackendError("the backend is stopped");
+  if (impl_->unhealthy) throw MetalBackendError("the backend is unhealthy: " + impl_->unhealthyWhy);
+}
+void MetalBackend::stop() noexcept { impl_->stopped = true; }
+const DeviceCapabilities &MetalBackend::capabilities() const noexcept {
+  return impl_->capabilities;
+}
+
+MetalBuffer MetalBackend::allocateBuffer(uint64_t bytes, BufferStorage storage,
+                                         std::string_view label, BufferReach reach) {
+  checkOperation();
+  const bool addressed = reach == BufferReach::Addressed;
+  if (addressed && !impl_->deviceAddresses)
+    throw MetalBackendError("an Addressed buffer needs buffer device addresses, which this "
+                            "Vulkan device does not support");
+  auto impl = std::make_shared<MetalBuffer::Impl>();
+  impl->allocation = impl_->allocate(bytes, storage, addressed, label);
+  impl->size = bytes;
+  impl->storage = storage;
+  impl->reach = reach;
+  impl->label = label;
+  impl_->map(*impl->allocation);
+  return MetalBuffer(std::move(impl));
+}
+MetalBuffer MetalBackend::reserveBuffer(uint64_t bytes, BufferStorage storage,
+                                        std::string_view label, BufferReach reach) {
+  checkOperation();
+  auto impl = std::make_shared<MetalBuffer::Impl>();
+  impl->allocation = std::make_shared<vk::Allocation>();
+  impl->size = bytes;
+  impl->storage = storage;
+  impl->reach = reach;
+  impl->label = label;
+  return MetalBuffer(std::move(impl));
+}
+MetalBuffer MetalBackend::wrapSharedMemory(void *, uint64_t, std::shared_ptr<void>,
+                                           std::string_view) {
+  throw MetalBackendError("wrapping shared memory is not supported by the Vulkan backend");
+}
+MetalBuffer MetalBackend::view(const MetalBuffer &base, uint64_t offsetBytes,
+                               uint64_t lengthBytes) const {
+  const MetalBuffer::Impl &from = *base.impl_;
+  if (offsetBytes + lengthBytes > from.size)
+    throw MetalBackendError("a buffer view runs past its allocation");
+  auto impl = std::make_shared<MetalBuffer::Impl>(from);
+  impl->offset = from.offset + offsetBytes;
+  impl->size = lengthBytes;
+  return MetalBuffer(std::move(impl));
+}
+SharedEvent MetalBackend::newSharedEvent() {
+  auto impl = std::make_shared<SharedEvent::Impl>();
+  impl->queue = impl_->eventQueue;
+  return SharedEvent(std::move(impl));
+}
+void MetalBackend::releaseMemory(const MetalBuffer &buffer) {
+  if (impl_->inFlight) throw MetalBackendError("memory is released only while no command is in flight");
+  MetalBuffer::Impl &view = *buffer.impl_;
+  if (view.storage == BufferStorage::Private || !view.allocation || !view.allocation->buffer) return;
+  impl_->free(*view.allocation);
+  view.allocation->buffer = VK_NULL_HANDLE;
+  view.allocation->memory = VK_NULL_HANDLE;
+  view.allocation->mapped = nullptr;
+  view.allocation->bytes = 0;
+  view.allocation->deviceAddress = 0;
+  view.allocation->offset = 0;
+}
+void MetalBackend::restoreMemory(const MetalBuffer &buffer) {
+  checkOperation();
+  MetalBuffer::Impl &view = *buffer.impl_;
+  if (view.allocation->buffer) return;
+  auto restored = impl_->allocate(view.size, view.storage, view.reach == BufferReach::Addressed, view.label);
+  *view.allocation = *restored;
+  impl_->map(*view.allocation);
+}
+void MetalBackend::setTableReach(const MetalBuffer &table, std::span<const MetalBuffer>) {
+  // Vulkan keeps every allocation reachable while it exists; the table's
+  // role is Metal's residency declaration, which has no counterpart. The
+  // dispatch's address table already names the buffers it reaches.
+  if (!table.impl_ || table.storage() != BufferStorage::Shared)
+    throw MetalBackendError("an address table is a view of a Shared buffer");
+}
+
+CommandTiming MetalBackend::submit(const ComputeDispatch &dispatch) {
+  const ComputeDispatch dispatches[] = {dispatch};
+  return submitCommandAsync(Command{std::span<const ComputeDispatch>(dispatches),
+                                    std::span<const EventStep>()})
+      .wait();
+}
+CommandTicket MetalBackend::submitCommandAsync(std::span<const ComputeDispatch> dispatches,
+                                               CommandCompletion completion) {
+  return submitCommandAsync(Command{dispatches, std::span<const EventStep>()},
+                            std::move(completion));
+}
+CommandTicket MetalBackend::submitCommandAsync(const Command &command, CommandCompletion completion) {
+  checkOperation();
+  if (impl_->inFlight) throw MetalBackendError("a command is already in flight");
+  auto state = std::make_shared<CommandTicket::State>();
+  state->backend = impl_.get();
+  state->completion = std::move(completion);
+  state->created = AwakeClock::now();
+  impl_->inFlight = true;
+  impl_->current = state;
+  if (command.events.empty()) {
+    try {
+      VkDescriptorPool pool = VK_NULL_HANDLE;
+      VkCommandBuffer buffer =
+          impl_->encode(command.dispatches, &pool, state->transients, state->touched);
+      state->pools.push_back(pool);
+      state->commandBuffers.push_back(buffer);
+      state->fence = impl_->submitBuffer(buffer);
+    } catch (...) {
+      try {
+        impl_->ticketCleanup(state);
+      } catch (...) {
+      }
+      impl_->inFlight = false;
+      throw;
+    }
+    return CommandTicket(std::move(state));
+  }
+  // Event steps go to the runner; the caller's spans die with it, so the
+  // command is copied.
+  auto dispatches =
+      std::make_shared<std::vector<ComputeDispatch>>(command.dispatches.begin(), command.dispatches.end());
+  auto events = std::make_shared<std::vector<EventStep>>(command.events.begin(), command.events.end());
+  impl_->startRunner();
+  {
+    std::lock_guard lock(impl_->runnerMutex);
+    impl_->runnerWork.push_back([impl = impl_.get(), state, dispatches, events] {
+      impl->runCommand(Command{std::span<const ComputeDispatch>(*dispatches),
+                               std::span<const EventStep>(*events)},
+                       state);
+    });
+  }
+  impl_->runnerReady.notify_one();
+  return CommandTicket(std::move(state));
+}
+CommandTicket MetalBackend::submitCommandPartsAsync(const Command &first,
+                                                    const std::function<Command()> &rest,
+                                                    CommandCompletion completion) {
+  checkOperation();
+  if (impl_->inFlight) throw MetalBackendError("a command is already in flight");
+  if (!first.events.empty())
+    throw MetalBackendError("a command's first part carries no event steps");
+  auto state = std::make_shared<CommandTicket::State>();
+  state->backend = impl_.get();
+  state->completion = std::move(completion);
+  state->created = AwakeClock::now();
+  impl_->inFlight = true;
+  impl_->current = state;
+  VkFence firstFence = VK_NULL_HANDLE;
+  try {
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer buffer =
+        impl_->encode(first.dispatches, &pool, state->transients, state->touched);
+    state->pools.push_back(pool);
+    state->commandBuffers.push_back(buffer);
+    firstFence = impl_->submitBuffer(buffer);
+    state->earlierFences.push_back(firstFence);
+  } catch (...) {
+    try {
+      impl_->ticketCleanup(state);
+    } catch (...) {
+    }
+    impl_->inFlight = false;
+    throw;
+  }
+  // `rest` builds the second part on this thread while the first runs.
+  const Command second = rest();
+  if (second.events.empty()) {
+    try {
+      VkDescriptorPool pool = VK_NULL_HANDLE;
+      VkCommandBuffer buffer =
+          impl_->encode(second.dispatches, &pool, state->transients, state->touched);
+      state->pools.push_back(pool);
+      state->commandBuffers.push_back(buffer);
+      state->fence = impl_->submitBuffer(buffer);
+    } catch (...) {
+      try {
+        impl_->ticketCleanup(state);
+      } catch (...) {
+      }
+      impl_->inFlight = false;
+      throw;
+    }
+    return CommandTicket(std::move(state));
+  }
+  auto dispatches =
+      std::make_shared<std::vector<ComputeDispatch>>(second.dispatches.begin(), second.dispatches.end());
+  auto events = std::make_shared<std::vector<EventStep>>(second.events.begin(), second.events.end());
+  impl_->startRunner();
+  {
+    std::lock_guard lock(impl_->runnerMutex);
+    impl_->runnerWork.push_back([impl = impl_.get(), state, dispatches, events, firstFence] {
+      waitFence(*impl, firstFence);
+      impl->runCommand(Command{std::span<const ComputeDispatch>(*dispatches),
+                               std::span<const EventStep>(*events)},
+                       state);
+    });
+  }
+  impl_->runnerReady.notify_one();
+  return CommandTicket(std::move(state));
+}
+
+void MetalBackend::preparePipelines(std::span<const ComputeDispatch> dispatches) {
+  checkOperation();
+  for (const ComputeDispatch &dispatch : dispatches) (void)impl_->pipeline(dispatch);
+}
+void MetalBackend::beginServing() noexcept { impl_->serving = true; }
+uint64_t MetalBackend::pipelinesCreatedWhileServing() const noexcept {
+  return impl_->pipelinesWhileServing;
+}
+MetalMemoryStats MetalBackend::memoryStats() const noexcept {
+  MetalMemoryStats stats;
+  stats.allocatedBytes = impl_->allocatedBytes;
+  stats.peakAllocatedBytes = impl_->peakAllocatedBytes;
+  stats.deviceCurrentAllocatedBytes = impl_->allocatedBytes;
+  stats.devicePeakAllocatedBytes = impl_->peakAllocatedBytes;
+  return stats;
+}
+MetalMemoryStats MetalBackend::refreshMemoryStats() const noexcept { return memoryStats(); }
+void MetalBackend::restartPeaks() noexcept {
+  impl_->peakAllocatedBytes = impl_->allocatedBytes;
+}
+bool MetalBackend::commandInFlight() const noexcept {
+  if (auto state = impl_->current.lock()) return !state->finished;
+  return false;
+}
+bool MetalBackend::healthy() const noexcept { return !impl_->unhealthy; }
+void MetalBackend::checkHealth() {
+  auto state = impl_->current.lock();
+  if (!state || state->finished || !state->fence) return;
+  if (impl_->vkGetFenceStatus(impl_->device, state->fence) != VK_SUCCESS) return;
+  {
+    std::lock_guard lock(state->mutex);
+    state->finished = true;
+    state->timing.wallSeconds = millisecondsSince(state->created) / 1000.0;
+    state->timing.gpuSeconds = state->timing.wallSeconds;
+  }
+  state->done.notify_all();
+  impl_->inFlight = false;
+  if (state->completion) {
+    try {
+      state->completion();
+    } catch (...) {
+      impl_->fail("a command's completion callback threw");
+    }
+  }
+}
+std::string MetalBackend::unhealthyReason() const { return impl_->unhealthyWhy; }
+
+// The module loads at the first pipeline, so a backend of no library reads
+// the device alone.
+DeviceCapabilities probeDeviceCapabilities() { return MetalBackend("").capabilities(); }
+
+} // namespace splash::metal
+
+#endif

@@ -1,0 +1,46 @@
+// norm_rms_staged: a row's bf16 values staged in shared memory, normalized
+// by the row's inverse RMS times the bf16 weights. The Metal kernel stages
+// with 1024 threads and reduces on the first 256; the module's uniform 256
+// threads stage in two passes and all take the reduction.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint16_t v[]; } inputBuf;
+layout(set = 0, binding = 1, std430) readonly buffer WBuf { uint16_t v[]; } weightBuf;
+layout(set = 0, binding = 2, std430) writeonly buffer OutBuf { uint16_t v[]; } outputBuf;
+layout(set = 0, binding = 3, std140) uniform Params { uint width; } params;
+
+shared float stage[2048];
+shared float reductions[256];
+
+float bf16f(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+
+float wval(uint c) {
+#ifdef W_F32
+  return uintBitsToFloat(uint(weightBuf.v[2u * c]) | (uint(weightBuf.v[2u * c + 1u]) << 16u));
+#else
+  return bf16f(weightBuf.v[c]);
+#endif
+}
+
+void main() {
+  const uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex;
+  const uint width = params.width;
+  for (uint c = tid; c < width; c += 256u) stage[c] = bf16f(inputBuf.v[row * width + c]);
+  barrier();
+  float sum = 0.0;
+  for (uint c = tid; c < width; c += 256u) sum += stage[c] * stage[c];
+  reductions[tid] = sum;
+  barrier();
+  for (uint stride = 128u; stride != 0u; stride >>= 1u) {
+    if (tid < stride) reductions[tid] += reductions[tid + stride];
+    barrier();
+  }
+  const float inverse = inversesqrt(reductions[0] / float(width) + 1e-6);
+  for (uint c = tid; c < width; c += 256u)
+    outputBuf.v[row * width + c] = bf16Of(stage[c] * inverse * wval(c));
+}

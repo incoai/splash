@@ -1,0 +1,122 @@
+// prefill_gdn_prepare_vh32: one task per (token, key head), 128 working
+// threads (the module launches 256; the rest reach the barriers only).
+// Causal 4-tap convolution + SiLU, q/k RMS norm to bf16, value-head gates,
+// and the token-0 convolution carry.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Packed { uint16_t v[]; } packedBuf;
+layout(set = 0, binding = 1, std430) readonly buffer ConvW { uint16_t v[]; } conv_weights;
+layout(set = 0, binding = 2, std430) readonly buffer ConvIn { uint16_t v[]; } conv_state_in;
+layout(set = 0, binding = 3, std430) writeonly buffer ConvOut { uint16_t v[]; } conv_state_out;
+layout(set = 0, binding = 4, std430) writeonly buffer Q { uint16_t v[]; } qBuf;
+layout(set = 0, binding = 5, std430) writeonly buffer K { uint16_t v[]; } kBuf;
+layout(set = 0, binding = 6, std430) writeonly buffer V { uint16_t v[]; } vBuf;
+layout(set = 0, binding = 7, std430) readonly buffer AScale { float v[]; } a_scale;
+layout(set = 0, binding = 8, std430) readonly buffer DtBias { uint16_t v[]; } dt_bias;
+layout(set = 0, binding = 9, std430) writeonly buffer Decay { float v[]; } decay;
+layout(set = 0, binding = 10, std430) writeonly buffer Beta { uint16_t v[]; } beta;
+layout(set = 0, binding = 11, std140) uniform Params { uint tokens; } params;
+
+#ifndef VH
+#define VH 32u
+#endif
+#ifndef CONV
+#define CONV 8192u
+#endif
+#ifndef PW
+#define PW 12544u
+#endif
+const uint KeyHeads = 16u, HeadDim = 128u;
+const uint KeyWidth = 2048u, ValueWidth = VH * 128u, ConvDim = CONV, PackedWidth = PW;
+const uint HeadsPerKey = VH / 16u, BOffset = ConvDim + ValueWidth, AOffset = BOffset + VH;
+
+shared float squares[2][128];
+shared float inverse[2];
+
+float bf16f(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+float silu(float x) { return x / (1.0 + exp(-x)); }
+
+// The channel's value at tap position `pos` of `token`: positions before
+// the first row read the carried convolution state.
+float tapValue(int pos, uint channel) {
+  return pos < 0 ? bf16f(conv_state_in.v[uint(pos + 3) * ConvDim + channel])
+                 : bf16f(packedBuf.v[uint(uint64_t(pos) * PackedWidth) + channel]);
+}
+
+// silu(bf16(sum over the 4 taps)) of one channel of one token.
+float convSilu(uint token, uint channel) {
+  float value = 0.0;
+  for (uint tap = 0; tap < 4u; ++tap)
+    value += tapValue(int(token) + int(tap) - 3, channel) *
+             bf16f(conv_weights.v[channel * 4u + tap]);
+  return bf16f(bf16Of(silu(bf16f(bf16Of(value)))));
+}
+
+void main() {
+  const uint task = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex;
+  const uint token = task / KeyHeads, key_head = task % KeyHeads;
+  const bool worker = tid < HeadDim;
+  const uint channel = tid % HeadDim;
+  const uint query_channel = key_head * HeadDim + channel;
+  const uint key_channel = KeyWidth + query_channel;
+  const uint value_channel = 2u * KeyWidth + key_head * HeadsPerKey * HeadDim + channel;
+  float query = 0.0, key = 0.0;
+  if (worker) {
+    query = convSilu(token, query_channel);
+    key = convSilu(token, key_channel);
+    squares[0][channel] = query * query;
+    squares[1][channel] = key * key;
+  }
+  barrier();
+  if (tid == 0u) {
+    float qs = 0.0, ks = 0.0;
+    for (uint i = 0; i < HeadDim; ++i) {
+      qs += squares[0][i];
+      ks += squares[1][i];
+    }
+    inverse[0] = inversesqrt(qs / float(HeadDim) + 1e-6);
+    inverse[1] = inversesqrt(ks / float(HeadDim) + 1e-6);
+  }
+  barrier();
+  if (!worker) return;
+  const uint key_row = token * KeyWidth;
+  qBuf.v[key_row + query_channel] = bf16Of(bf16f(bf16Of(query * inverse[0])) * 0.0078125);
+  kBuf.v[key_row + query_channel] = bf16Of(bf16f(bf16Of(key * inverse[1])) * 0.08838834765);
+  for (uint head = 0; head < HeadsPerKey; ++head)
+    vBuf.v[uint(uint64_t(token) * ValueWidth) + value_channel - 2u * KeyWidth + head * HeadDim] =
+        bf16Of(convSilu(token, value_channel + head * HeadDim));
+  if (tid < HeadsPerKey) {
+    const uint head = key_head * HeadsPerKey + tid;
+    const uint gate = token * VH + head;
+    const uint64_t prow = uint64_t(token) * PackedWidth;
+    const float b = bf16f(packedBuf.v[uint(prow) + BOffset + head]);
+    beta.v[gate] = bf16Of(sigmoid(b));
+    const float xf = bf16f(bf16Of(bf16f(packedBuf.v[uint(prow) + AOffset + head]) +
+                                    bf16f(dt_bias.v[head])));
+    const float sp = bf16f(bf16Of(max(xf, 0.0) +
+                                  log2(1.0 + exp2(-1.44269504089 * abs(xf))) * 0.69314718056));
+    decay.v[gate] = exp(a_scale.v[head] * sp);
+  }
+  if (token == 0u) {
+    // The carry the next command's conv reads: its three rows before row 0,
+    // which are packed rows tokens-3..tokens-1 (tokens >= 3 for a run).
+    for (uint row = 0; row < 3u; ++row) {
+      const int source = int(params.tokens) + int(row) - 3;
+      for (uint head = 0; head < HeadsPerKey + 2u; ++head) {
+        const uint c = head == 0u   ? query_channel
+                       : head == 1u ? key_channel
+                                    : value_channel + (head - 2u) * HeadDim;
+        conv_state_out.v[row * ConvDim + c] =
+            bf16Of(source < 0 ? bf16f(conv_state_in.v[uint(source + 3) * ConvDim + c])
+                              : bf16f(packedBuf.v[uint(uint64_t(source) * PackedWidth) + c]));
+      }
+    }
+  }
+}

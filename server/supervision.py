@@ -4,6 +4,7 @@ runtime/Supervision.hpp owns), the restart policy, and the quarantine of
 requests that keep failing the engine."""
 
 import math
+import os
 import signal
 import threading
 import time
@@ -13,8 +14,9 @@ from dataclasses import dataclass
 from . import protocol as wire
 
 # How long a start may take from its spawn to Ready, model load and warmup
-# included, before the server gives up on it.
-START_TIMEOUT_SECONDS = 600.0
+# included, before the server gives up on it. SPLASH_START_TIMEOUT_SECONDS
+# overrides it: the Linux Vulkan warmup runs on serial shaders for now.
+START_TIMEOUT_SECONDS = float(os.environ.get("SPLASH_START_TIMEOUT_SECONDS", "600"))
 # While requests are pending, how often the server asks the engine's loop for
 # its status: only an answer shows the loop runs.
 LIVENESS_INTERVAL_SECONDS = 10.0

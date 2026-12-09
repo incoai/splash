@@ -1,0 +1,125 @@
+// draft_context_kv_commit_kv2 (decode/draft.metal): the rows a lane retained
+// (set bits of retained_rows), in path order, to its draft KV rings — RMS
+// norm + RoPE on the keys, raw values. KVHeads=2, HeadDim=128, Window=2048.
+// One workgroup per (row, KV head) of a lane: 256 threads, 128 carry data.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define HDIM 128u
+#ifndef KVH
+#define KVH 2u
+#endif
+#define WINDOW 2048u
+#define ROW_WIDTH (2u * KVH * HDIM)
+#define ROPE_PAIRS 64u
+#define ROPE_LANE_STRIDE (16u * ROPE_PAIRS)
+#define RMS_EPS 1e-6
+
+layout(set = 0, binding = 0, std430) readonly buffer Ctx { uint16_t e[]; } context_kv;
+layout(set = 0, binding = 1, std430) readonly buffer KNorm { uint16_t e[]; } k_norm;
+layout(set = 0, binding = 2, std430) readonly buffer RCos { float e[]; } rope_cos;
+layout(set = 0, binding = 3, std430) readonly buffer RSin { float e[]; } rope_sin;
+layout(set = 0, binding = 4, std430) buffer K0 { uint16_t e[]; } keys0;
+layout(set = 0, binding = 5, std430) buffer K1 { uint16_t e[]; } keys1;
+layout(set = 0, binding = 6, std430) buffer K2 { uint16_t e[]; } keys2;
+layout(set = 0, binding = 7, std430) buffer K3 { uint16_t e[]; } keys3;
+layout(set = 0, binding = 8, std430) buffer K4 { uint16_t e[]; } keys4;
+layout(set = 0, binding = 9, std430) buffer K5 { uint16_t e[]; } keys5;
+layout(set = 0, binding = 10, std430) buffer K6 { uint16_t e[]; } keys6;
+layout(set = 0, binding = 11, std430) buffer K7 { uint16_t e[]; } keys7;
+layout(set = 0, binding = 12, std430) buffer V0 { uint16_t e[]; } values0;
+layout(set = 0, binding = 13, std430) buffer V1 { uint16_t e[]; } values1;
+layout(set = 0, binding = 14, std430) buffer V2 { uint16_t e[]; } values2;
+layout(set = 0, binding = 15, std430) buffer V3 { uint16_t e[]; } values3;
+layout(set = 0, binding = 16, std430) buffer V4 { uint16_t e[]; } values4;
+layout(set = 0, binding = 17, std430) buffer V5 { uint16_t e[]; } values5;
+layout(set = 0, binding = 18, std430) buffer V6 { uint16_t e[]; } values6;
+layout(set = 0, binding = 19, std430) buffer V7 { uint16_t e[]; } values7;
+layout(set = 0, binding = 20, std430) readonly buffer Retained { uint e[]; } retained_rows;
+layout(set = 0, binding = 21, std430) readonly buffer LaneRows { uvec2 e[]; } lane_rows;
+// DraftContextBatchParams: start_position[8].
+layout(set = 0, binding = 22, std140) uniform Params { uvec4 p[2]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+float bf16val(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+shared float normalized[HDIM];
+shared float reductions[8];
+
+void write_key(uint i, float v, uint b) {
+  switch (b) {
+    case 0u: keys0.e[i] = bf16Of(v); break;
+    case 1u: keys1.e[i] = bf16Of(v) ; break;
+    case 2u: keys2.e[i] = bf16Of(v); break;
+    case 3u: keys3.e[i] = bf16Of(v); break;
+    case 4u: keys4.e[i] = bf16Of(v); break;
+    case 5u: keys5.e[i] = bf16Of(v); break;
+    case 6u: keys6.e[i] = bf16Of(v); break;
+    default: keys7.e[i] = bf16Of(v); break;
+  }
+}
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint batch = gl_WorkGroupID.y, row = gl_WorkGroupID.x / KVH,
+       head = gl_WorkGroupID.x % KVH;
+  uint path = retained_rows.e[batch];
+  if (row >= min(uint(bitCount(path)), lane_rows.e[batch].y))
+    return;
+  for (uint earlier = 0u; earlier < row; ++earlier)
+    path &= path - 1u;
+  uint rope = batch * ROPE_LANE_STRIDE + row * ROPE_PAIRS;
+  uint source =
+      (lane_rows.e[batch].x + uint(findLSB(path))) * ROW_WIDTH +
+      head * HDIM;
+  uint position = param(batch) + row;
+  uint slot = position % WINDOW;
+
+  float element =
+      tid < HDIM ? bf16val(context_kv.e[source + tid]) : 0.0f;
+  // Square-sum fold of the 128 elements (normalized[] staged, thread 0
+  // folds in index order — deterministic).
+  if (tid < HDIM)
+    normalized[tid] = element * element;
+  barrier();
+  if (tid == 0u) {
+    float sum = 0.0f;
+    for (uint i = 0u; i < HDIM; ++i)
+      sum += normalized[i];
+    reductions[0] = sum;
+  }
+  barrier();
+  float inverse = inversesqrt(reductions[0] / float(HDIM) + RMS_EPS);
+  barrier();
+  if (tid < HDIM)
+    normalized[tid] = element * inverse *
+                      bf16val(k_norm.e[tid]);
+  if (tid < HDIM) {
+    uint16_t raw = context_kv.e[source - head * HDIM + KVH * HDIM + tid];
+    switch (batch) {
+      case 0u: values0.e[head * HDIM * WINDOW + tid * WINDOW + slot] = raw; break;
+      case 1u: values1.e[head * HDIM * WINDOW + tid * WINDOW + slot] = raw; break;
+      case 2u: values2.e[head * HDIM * WINDOW + tid * WINDOW + slot] = raw; break;
+      case 3u: values3.e[head * HDIM * WINDOW + tid * WINDOW + slot] = raw; break;
+      case 4u: values4.e[head * HDIM * WINDOW + tid * WINDOW + slot] = raw; break;
+      case 5u: values5.e[head * HDIM * WINDOW + tid * WINDOW + slot] = raw; break;
+      case 6u: values6.e[head * HDIM * WINDOW + tid * WINDOW + slot] = raw; break;
+      default: values7.e[head * HDIM * WINDOW + tid * WINDOW + slot] = raw; break;
+    }
+  }
+  barrier();
+  if (tid < HDIM / 2u) {
+    float first = normalized[tid];
+    float second = normalized[tid + HDIM / 2u];
+    float cosine = rope_cos.e[rope + tid];
+    float sine = rope_sin.e[rope + tid];
+    uint base = (head * WINDOW + slot) * HDIM;
+    write_key(base + tid, first * cosine - second * sine, batch);
+    write_key(base + tid + HDIM / 2u, second * cosine + first * sine, batch);
+  }
+}

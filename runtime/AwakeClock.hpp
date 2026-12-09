@@ -22,8 +22,17 @@ struct AwakeClock final {
   static constexpr bool is_steady = true;
 
   [[nodiscard]] static time_point now() noexcept {
+#if defined(__APPLE__)
     return time_point(
         duration(static_cast<rep>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))));
+#else
+    // CLOCK_BOOTTIME is Linux's awake clock: monotonic time that includes
+    // the suspend CLOCK_MONOTONIC skips.
+    timespec at;
+    clock_gettime(CLOCK_BOOTTIME, &at);
+    return time_point(duration(static_cast<rep>(at.tv_sec) * 1000000000 +
+                              static_cast<rep>(at.tv_nsec)));
+#endif
   }
 };
 

@@ -1,0 +1,203 @@
+// gguf_decode_*_m{48,64} (shared/gguf_linear.metal): staged GGUF decode —
+// serial port. Activations bf16 [rows][K]; out[r][n] = sum_k w(n,k) * x[r,k]
+// over the workgroup's K split, splits reduced through partials
+// ([split][Rows][stride]) in split order by the last arrival. -D: BITS, MG,
+// R (rows per group), OUT_F32.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifndef R
+#define R 48
+#endif
+
+layout(set = 0, binding = 0, std430) readonly buffer In { uint16_t e[]; } input_;
+#ifndef FUSED
+layout(set = 0, binding = 1, std430) readonly buffer W0 { uint e[]; } w0;
+layout(set = 0, binding = 2, std430) readonly buffer W1 { uint e[]; } w1;
+layout(set = 0, binding = 3, std430) readonly buffer Meta { uint e[]; } meta;
+#else
+layout(set = 0, binding = 1, std430) readonly buffer W0 { uint e[]; } w0;
+layout(set = 0, binding = 2, std430) readonly buffer W1 { uint e[]; } w1;
+layout(set = 0, binding = 3, std430) readonly buffer Meta { uint e[]; } meta;
+layout(set = 0, binding = 4, std430) readonly buffer W0B { uint e[]; } w0b;
+layout(set = 0, binding = 5, std430) readonly buffer W1B { uint e[]; } w1b;
+layout(set = 0, binding = 6, std430) readonly buffer MB { uint e[]; } mb;
+layout(set = 0, binding = 7, std430) readonly buffer W0C { uint e[]; } w0c;
+layout(set = 0, binding = 8, std430) readonly buffer W1C { uint e[]; } w1c;
+layout(set = 0, binding = 9, std430) readonly buffer MC { uint e[]; } mc;
+#endif
+#ifndef FUSED
+#define OB 4
+#define PB 5
+#define CB 6
+#else
+#define OB 10
+#define PB 11
+#define CB 12
+#endif
+#ifdef OUT_F32
+layout(set = 0, binding = OB, std430) buffer Out { float e[]; } out_;
+#else
+layout(set = 0, binding = OB, std430) buffer Out { uint16_t e[]; } out_;
+#endif
+layout(set = 0, binding = PB, std430) coherent buffer Partials { float e[]; } partials;
+layout(set = 0, binding = CB, std430) coherent buffer Counters { uint e[]; } counters;
+#ifndef FUSED
+layout(set = 0, binding = 7, std430) readonly buffer Aux { uint16_t e[]; } aux;
+layout(set = 0, binding = 8, std140) uniform Params { uvec4 p[2]; } params;
+#else
+layout(set = 0, binding = 13, std140) uniform Params { uvec4 p[4]; } params;
+#endif
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+#ifdef FUSED
+uint gseg;
+uint rd8(uint x, uint64_t a) { return (x >> ((a & 3u) * 8u)) & 0xffu; }
+uint rd16(uint x, uint64_t a) { return (x >> ((a & 2u) * 8u)) & 0xffffu; }
+uint w0rd8(uint64_t a) { return rd8(gseg==0u?w0.e[uint(a>>2u)]:(gseg==1u?w0b.e[uint(a>>2u)]:w0c.e[uint(a>>2u)]), a); }
+uint w0rd16(uint64_t a) { return rd16(gseg==0u?w0.e[uint(a>>2u)]:(gseg==1u?w0b.e[uint(a>>2u)]:w0c.e[uint(a>>2u)]), a); }
+uint w0rd32(uint64_t a) { return gseg==0u?w0.e[uint(a>>2u)]:(gseg==1u?w0b.e[uint(a>>2u)]:w0c.e[uint(a>>2u)]); }
+uint w1rd8(uint64_t a) { return rd8(gseg==0u?w1.e[uint(a>>2u)]:(gseg==1u?w1b.e[uint(a>>2u)]:w1c.e[uint(a>>2u)]), a); }
+uint w1rd32(uint64_t a) { return gseg==0u?w1.e[uint(a>>2u)]:(gseg==1u?w1b.e[uint(a>>2u)]:w1c.e[uint(a>>2u)]); }
+uint mrd16(uint64_t a) { return rd16(gseg==0u?meta.e[uint(a>>2u)]:(gseg==1u?mb.e[uint(a>>2u)]:mc.e[uint(a>>2u)]), a); }
+uint mrd32(uint64_t a) { return gseg==0u?meta.e[uint(a>>2u)]:(gseg==1u?mb.e[uint(a>>2u)]:mc.e[uint(a>>2u)]); }
+#else
+uint w0rd8(uint64_t a) { return (w0.e[uint(a >> 2u)] >> ((a & 3u) * 8u)) & 0xffu; }
+uint w0rd16(uint64_t a) { return (w0.e[uint(a >> 2u)] >> ((a & 2u) * 8u)) & 0xffffu; }
+uint w0rd32(uint64_t a) { return w0.e[uint(a >> 2u)]; }
+uint w1rd8(uint64_t a) { return (w1.e[uint(a >> 2u)] >> ((a & 3u) * 8u)) & 0xffu; }
+uint w1rd32(uint64_t a) { return w1.e[uint(a >> 2u)]; }
+uint mrd16(uint64_t a) { return (meta.e[uint(a >> 2u)] >> ((a & 2u) * 8u)) & 0xffffu; }
+uint mrd32(uint64_t a) { return meta.e[uint(a >> 2u)]; }
+#endif
+
+#include "gguf_planes.glsl"
+
+#ifdef FUSED
+float weight(uint fmt, uint column, uint k, uint K) {
+  if (fmt >= 19u && fmt <= 36u) {
+    const uint bits = uint[6](2u, 3u, 4u, 5u, 6u, 8u)[(fmt - 19u) / 3u];
+    const uint mg = uint[3](1u, 2u, 4u)[(fmt - 19u) % 3u];
+    return affine_weight(column, k, K, bits, mg);
+  }
+  if (fmt == 0u) return q4k_weight(column, k, K);
+  if (fmt == 4u) return q6k_weight(column, k, K);
+  return 0.0f;
+}
+#endif
+float bf16v(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+shared uint arrived;
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint K = param(0u), splits = param(1u), out_stride = param(2u);
+#ifndef FUSED
+  uint out_offset = param(3u);
+#else
+  uint out_offset = 0u;
+#endif
+#ifndef FUSED
+  uint tile = gl_WorkGroupID.x, split = gl_WorkGroupID.y,
+       z = gl_WorkGroupID.z;
+  uint n_off = out_offset;
+#else
+  // Fused: grid (segment tiles, splits) — no row groups.
+  uint z = 0u, split = gl_WorkGroupID.y;
+  uint t0 = param(3u) / 64u, t1 = t0 + param(4u) / 64u;
+  gseg = gl_WorkGroupID.x < t0 ? 0u : gl_WorkGroupID.x < t1 ? 1u : 2u;
+  uint seg = gseg;
+  uint tile = gl_WorkGroupID.x - (seg == 0u ? 0u : seg == 1u ? t0 : t1);
+  uint n_off = param(9u + seg);
+  uint gfmt = param(6u + seg);
+#endif
+  // The split's K range in 32-input steps (staged_first_step spreads or not:
+  // the union is the same partition either way).
+  uint steps = K / 32u;
+  uint s0 = split * steps / splits, s1 = (split + 1u) * steps / splits;
+  uint pbase = z * R * splits;
+  for (uint e = tid; e < R * 64u; e += 256u) {
+    uint row = e / 64u, col = tile * 64u + e % 64u;
+    float acc = 0.0f;
+    uint64_t xrow = uint64_t(z * R + row) * K;
+    for (uint g = s0; g < s1; ++g)
+      for (uint k = g * 32u; k < g * 32u + 32u; ++k)
+#ifdef FUSED
+        acc += weight(gfmt, col, k, K) * bf16v(input_.e[uint(xrow) + k]);
+#elif defined(KFMT)
+        acc += (KFMT == 0u ? q4k_weight(col, k, K) : q6k_weight(col, k, K)) *
+               bf16v(input_.e[uint(xrow) + k]);
+#else
+        acc += affine_weight(col, k, K, BITS, MG) * bf16v(input_.e[uint(xrow) + k]);
+#endif
+    uint n = n_off + col;
+    if (splits == 1u) {
+      const uint64_t at = uint64_t(z * R + row) * out_stride + n;
+#ifdef EP_R
+      acc += bf16v(aux.e[uint(at)]);
+#endif
+#ifdef EP_G
+      acc = bf16v(bf16Of(acc)) * (bf16v(aux.e[uint(at)]) /
+                                (1.0f + exp2(-1.44269504089f * bf16v(aux.e[uint(at)]))));
+#endif
+#ifdef EP_L
+      acc = bf16v(bf16Of(acc)) / 4.0f;
+      acc = acc / (1.0f + exp2(-1.44269504089f * acc));
+#endif
+      out_.e[uint(at)] =
+#ifdef OUT_F32
+          acc;
+#else
+          bf16Of(acc);
+#endif
+      continue;
+    }
+    partials.e[uint((uint64_t(pbase + split * R + row)) * out_stride) + n] = acc;
+  }
+  if (splits == 1u)
+    return;
+  memoryBarrierBuffer();
+  barrier();
+  if (tid == 0u)
+    arrived = atomicAdd(counters.e[z * (out_stride / 64u) +
+                                   (n_off + tile * 64u) / 64u], 1u);
+  barrier();
+  if (arrived != splits - 1u)
+    return;
+  memoryBarrierBuffer();
+  for (uint e = tid; e < R * 64u; e += 256u) {
+    uint row = e / 64u, col = tile * 64u + e % 64u;
+    uint n = out_offset + col;
+    float acc = 0.0f;
+    for (uint s = 0u; s < splits; ++s)
+      acc += partials.e[uint((uint64_t(pbase + s * R + row)) * out_stride) + n];
+    const uint64_t at = uint64_t(z * R + row) * out_stride + n;
+#ifdef EP_R
+    acc += bf16v(aux.e[uint(at)]);
+#endif
+#ifdef EP_G
+    acc = bf16v(bf16Of(acc)) * (bf16v(aux.e[uint(at)]) /
+                              (1.0f + exp2(-1.44269504089f * bf16v(aux.e[uint(at)]))));
+#endif
+#ifdef EP_L
+    acc = bf16v(bf16Of(acc)) / 4.0f;
+    acc = acc / (1.0f + exp2(-1.44269504089f * acc));
+#endif
+    out_.e[uint(at)] =
+#ifdef OUT_F32
+        acc;
+#else
+        bf16Of(acc);
+#endif
+  }
+  barrier();
+  if (tid == 0u)
+    atomicExchange(counters.e[z * (out_stride / 64u) +
+                              (n_off + tile * 64u) / 64u], 0u);
+}

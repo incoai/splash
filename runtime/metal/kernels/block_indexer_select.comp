@@ -1,0 +1,178 @@
+// block_indexer_select (shared/block_indexer.metal): a workgroup per row —
+// the row's bitmap of attended blocks. At most top_blocks complete blocks
+// attends causally; past that the top_blocks highest-scoring complete
+// blocks (ties to the earlier) by radix select of the score bits below the
+// sign, plus the tail block. Metal's 1024-thread ballot paths are the serial
+// shared-memory equivalents here (identical order); the word phase chunks
+// at 256 words so any bitmap length fits shared memory.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define BLOCK 4u
+#define SELECT_BITS 11u
+#define SELECT_THREADS 256u
+#define CANDIDATES 4096u
+#define TILE_SLACK 2u
+#define WORDCHUNK 256u
+#define BINS (1u << SELECT_BITS)
+
+layout(set = 0, binding = 0, std430) readonly buffer Scores { float e[]; } scores;
+layout(set = 0, binding = 1, std430) writeonly buffer Mask { uint e[]; } mask;
+// BlockIndexerSequenceParams: first_position, rows, blocks, row_offset,
+// top_blocks, mask_words, score_stride, index_offset, rope_scale.
+layout(set = 0, binding = 2, std140) uniform Params { uvec4 p[3]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+shared uint histogram[BINS];
+shared uint candidates[CANDIDATES];
+shared uint candidate_count;
+shared uint threshold[3];
+shared uint att[SELECT_THREADS];
+shared uint eqMask[WORDCHUNK];
+shared uint eqPrefix[WORDCHUNK];
+shared uint sharedBits[WORDCHUNK];
+shared uint runBase;
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint row = gl_WorkGroupID.x;
+  if (row >= param(1u))
+    return;
+  uint complete = (param(0u) + param(3u) + row + 1u) / BLOCK;
+  uint words = min(param(5u), (complete + TILE_SLACK) / 32u + 1u);
+  uint top_blocks = param(4u);
+  uint64_t srow = uint64_t(row) * param(6u);
+  uint64_t mrow = (uint64_t(param(3u)) + row) * param(5u);
+
+  if (complete <= top_blocks) {
+    // Blocks 0..complete, the tail included; later bits stay clear.
+    for (uint w = tid; w < words; w += SELECT_THREADS) {
+      uint first = w * 32u, end = complete + 1u;
+      mask.e[uint(mrow) + w] =
+          first >= end ? 0u : (end - first >= 32u ? 0xffffffffu : (1u << (end - first)) - 1u);
+    }
+    return;
+  }
+
+  uint prefix = 0u, prefix_mask = 0u, wanted = top_blocks;
+  bool gathered = false, all = false;
+  for (int high = 30; high >= 0 && !all; high -= int(SELECT_BITS)) {
+    uint width = min(SELECT_BITS, uint(high) + 1u), shift = uint(high) + 1u - width;
+    uint bins = 1u << width;
+    for (uint i = tid; i < BINS; i += SELECT_THREADS)
+      histogram[i] = 0u;
+    if (tid == 0u && high == 30)
+      candidate_count = 0u;
+    barrier();
+    if (gathered) {
+      uint count = candidate_count;
+      for (uint i = tid; i < count; i += SELECT_THREADS) {
+        uint v = candidates[i];
+        if ((v & prefix_mask) == prefix)
+          atomicAdd(histogram[(v >> shift) & (bins - 1u)], 1u);
+      }
+    } else {
+      for (uint b = tid; b < complete; b += SELECT_THREADS) {
+        uint v = floatBitsToUint(scores.e[uint(srow) + b]);
+        if ((v & prefix_mask) == prefix)
+          atomicAdd(histogram[(v >> shift) & (bins - 1u)], 1u);
+      }
+    }
+    barrier();
+    // The threshold bin: thread t sums run t of the bins below the top; its
+    // run's prefix finds the bin of the wanted-th highest.
+    uint run8[8];
+    uint local = 0u;
+    for (uint j = 0u; j < 8u; ++j) {
+      uint below = tid * 8u + j;
+      run8[j] = below < bins ? histogram[bins - 1u - below] : 0u;
+      local += run8[j];
+    }
+    att[tid] = local;
+    barrier();
+    uint above = 0u;
+    for (uint i = 0u; i < tid; ++i)
+      above += att[i];
+    if (above < wanted && above + local >= wanted)
+      for (uint j = 0u; j < 8u; ++j) {
+        if (above + run8[j] >= wanted) {
+          threshold[0] = bins - 1u - (tid * 8u + j);
+          threshold[1] = wanted - above;
+          threshold[2] = run8[j] == wanted - above ? 1u : 0u;
+          break;
+        }
+        above += run8[j];
+      }
+    barrier();
+    prefix |= threshold[0] << shift;
+    prefix_mask |= (bins - 1u) << shift;
+    wanted = threshold[1];
+    all = threshold[2] != 0u;
+    // The first pass's bin, if it holds fewer than kCandidates scores, for
+    // the passes after it.
+    if (high == 30 && !all && histogram[threshold[0]] <= CANDIDATES) {
+      for (uint b = tid; b < complete; b += SELECT_THREADS) {
+        uint v = floatBitsToUint(scores.e[uint(srow) + b]);
+        if ((v & prefix_mask) == prefix) {
+          uint slot = atomicAdd(candidate_count, 1u);
+          if (slot < CANDIDATES)
+            candidates[slot] = v;
+        }
+      }
+      gathered = true;
+      barrier();
+    }
+  }
+  // Each word's equal-to-threshold mask, then its serial prefix, so that of
+  // the scores equal to the threshold the earliest still wanted are taken.
+  if (tid == 0u)
+    runBase = 0u;
+  barrier();
+  for (uint c0 = 0u; c0 < words; c0 += WORDCHUNK) {
+    uint cw = min(WORDCHUNK, words - c0);
+    for (uint w = tid; w < cw; w += SELECT_THREADS) {
+      uint em = 0u;
+      for (uint l = 0u; l < 32u; ++l) {
+        uint b = (c0 + w) * 32u + l;
+        if (b < complete &&
+            (floatBitsToUint(scores.e[uint(srow) + b]) & prefix_mask) == prefix)
+          em |= 1u << l;
+      }
+      eqMask[w] = em;
+      sharedBits[w] = 0u;
+    }
+    barrier();
+    if (tid == 0u) {
+      uint run = runBase;
+      for (uint w = 0u; w < cw; ++w) {
+        eqPrefix[w] = run;
+        run += uint(bitCount(eqMask[w]));
+      }
+      runBase = run;
+    }
+    barrier();
+    for (uint w = tid; w < cw; w += SELECT_THREADS) {
+      uint em = eqMask[w];
+      for (uint l = 0u; l < 32u; ++l) {
+        uint b = (c0 + w) * 32u + l;
+        if (b >= complete)
+          break;
+        uint v = floatBitsToUint(scores.e[uint(srow) + b]) & prefix_mask;
+        bool equal = v == prefix;
+        if ((v > prefix) ||
+            (equal && (all || eqPrefix[w] + uint(bitCount(em & ((1u << l) - 1u))) < wanted)))
+          atomicOr(sharedBits[w], 1u << l);
+      }
+    }
+    barrier();
+    for (uint w = tid; w < cw; w += SELECT_THREADS) {
+      uint word = sharedBits[w];
+      if (c0 + w == complete / 32u)
+        word |= 1u << (complete % 32u);
+      mask.e[uint(mrow) + c0 + w] = word;
+    }
+    barrier();
+  }
+}

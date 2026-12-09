@@ -18,6 +18,15 @@
 namespace splash::engine {
 namespace {
 
+// A file's modification time: st_mtimespec on Darwin, st_mtim elsewhere.
+[[nodiscard]] constexpr const struct timespec &modified(const struct stat &status) noexcept {
+#if defined(__APPLE__)
+  return status.st_mtimespec;
+#else
+  return status.st_mtim;
+#endif
+}
+
 constexpr char kLock[] = "lock";
 constexpr char kServing[] = "serving";
 constexpr char kProbation[] = "probation";
@@ -121,12 +130,12 @@ std::optional<Taken> take(const std::filesystem::path &path) noexcept {
 // served (its files' times). Its files' blocks go to `bytes`.
 std::chrono::system_clock::time_point lastUse(const Taken &taken, uint64_t &bytes) noexcept {
   struct stat status {};
-  auto lastUsed = ::fstat(taken.lock.get(), &status) == 0 ? status.st_mtimespec.tv_sec : 0;
+  auto lastUsed = ::fstat(taken.lock.get(), &status) == 0 ? modified(status).tv_sec : 0;
   bytes = 0;
   for (const char *name : kCacheFiles) {
     struct stat file {};
     if (::fstatat(taken.directory.get(), name, &file, AT_SYMLINK_NOFOLLOW) == 0) {
-      lastUsed = std::max(lastUsed, file.st_mtimespec.tv_sec);
+      lastUsed = std::max(lastUsed, modified(file).tv_sec);
       bytes += static_cast<uint64_t>(file.st_blocks) * 512;
     }
   }

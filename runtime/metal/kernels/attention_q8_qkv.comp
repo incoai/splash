@@ -1,0 +1,200 @@
+// attention_q8_qkv_kv2_g8_vt_f32 (shared/attention_qkv.metal): a workgroup
+// of HeadDim threads per (head, row, sequence) — each query head's queries
+// (and output gate after them), then the K heads whose groups also take
+// the V head of their index. q/k norms F32, RoPE pairs on the first 2x
+// RotaryPairs dims, keys/values int8-quantized into the row's page slot
+// (BDA through SplashKvPage), values token-major. Queries stage bf16.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifndef QHEADS
+#define QHEADS 16u
+#endif
+#ifndef KHEADS
+#define KHEADS 2u
+#endif
+#define HEADDIM 256u
+#define PAIRS 32u
+#define PAGETOKENS 32u
+#define PAGE_INDEX_MASK 0x3fffu
+#define MAXBATCH 8u
+#define BUDGET 2048u
+#define MAXPHYS 1048591u
+// Page slab bytes for int8: the heads' tokens (values token-major when VT,
+// dimension-major otherwise — the slab's element count is the same).
+#define DATA_BYTES (KHEADS * PAGETOKENS * HEADDIM)
+#define SCALE_BYTES (KHEADS * PAGETOKENS * 4u)
+
+layout(set = 0, binding = 0, std430) readonly buffer QKV { uint16_t e[]; } qkv;
+layout(set = 0, binding = 1, std430) readonly buffer QN { float e[]; } q_norm;
+layout(set = 0, binding = 2, std430) readonly buffer KN { float e[]; } k_norm;
+layout(set = 0, binding = 3, std430) readonly buffer RC { float e[]; } rope_cos;
+layout(set = 0, binding = 4, std430) readonly buffer RS { float e[]; } rope_sin;
+layout(set = 0, binding = 5, std430) writeonly buffer QO { uint16_t e[]; } queries;
+layout(set = 0, binding = 6, std430) readonly buffer PT0 { uint64_t e[]; } pt0;
+layout(set = 0, binding = 7, std430) readonly buffer PT1 { uint64_t e[]; } pt1;
+layout(set = 0, binding = 8, std430) readonly buffer PT2 { uint64_t e[]; } pt2;
+layout(set = 0, binding = 9, std430) readonly buffer PT3 { uint64_t e[]; } pt3;
+layout(set = 0, binding = 10, std430) readonly buffer PT4 { uint64_t e[]; } pt4;
+layout(set = 0, binding = 11, std430) readonly buffer PT5 { uint64_t e[]; } pt5;
+layout(set = 0, binding = 12, std430) readonly buffer PT6 { uint64_t e[]; } pt6;
+layout(set = 0, binding = 13, std430) readonly buffer PT7 { uint64_t e[]; } pt7;
+layout(set = 0, binding = 14, std430) readonly buffer Layout { uvec2 e[]; } layoutBuf;
+// SplashAttentionParams: sequences, first_sequence, rows, tiles, trees,
+// last_rows, kv{extent_pages,offset}, then 8x SplashAttentionSequence.
+layout(set = 0, binding = 15, std140) uniform Params { uvec4 p[24]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+uint seqField(uint s, uint f) { return param(8u + s * 11u + f); }
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Extent {
+  uint v[134217728];
+};
+
+shared float vsq[HEADDIM];
+shared float normalized[HEADDIM];
+shared uint kcodes[HEADDIM / 4u];
+shared uint vcodes[HEADDIM / 4u];
+shared float maxima[16];
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t bf16u(float v) {
+  uint u = floatBitsToUint(v);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+float bf16rt(float v) { return uintBitsToFloat(uint(bf16u(v)) << 16); }
+uint code(float v, float m) {
+  return m == 0.0 ? 0u : uint(int(clamp(int(roundEven(v * 127.0 / m)), -127, 127))) & 0xffu;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint s = gl_WorkGroupID.z, sequence_row = gl_WorkGroupID.y;
+  uint head_group = gl_WorkGroupID.x;
+  bool query = head_group < QHEADS;
+  // Sequence fields: 0 committed, 1 row_bound, 2 layout_row, 3 stage_row,
+  // 4 chunk_stride, 5 page_entries, 6 splits, 7 first_tile, 8 first_slot,
+  // 9 block_stride, 10 block_list.
+  uint committed = seqField(s, 0u), row_bound = seqField(s, 1u);
+  uint layout_row = seqField(s, 2u), stage_row = seqField(s, 3u);
+  uint chunk_stride = seqField(s, 4u), page_entries = seqField(s, 5u);
+  uint extent_pages = param(6u);
+  uint kv_offset = param(7u);
+  bool rows_valid =
+      row_bound > 0u && row_bound <= BUDGET && chunk_stride >= row_bound &&
+      chunk_stride <= BUDGET && chunk_stride % PAGETOKENS == 0u &&
+      uint64_t(committed) + row_bound <= uint64_t(MAXPHYS) &&
+      page_entries >= (committed + row_bound + PAGETOKENS - 1u) / PAGETOKENS &&
+      extent_pages > 0u;
+  bool stores = !query && rows_valid && sequence_row < row_bound;
+  uvec2 lay = layoutBuf.e[param(1u) + s];
+  uint rows_n = lay.y - min(lay.y, layout_row);
+  uint rows_first = lay.x + layout_row;
+  bool entry_ok = rows_n <= row_bound && uint64_t(lay.x) + lay.y <= uint64_t(param(2u));
+  if (sequence_row >= (entry_ok ? rows_n : 0u) || (!query && !stores))
+    return;
+  uint head_index = query ? head_group : head_group - QHEADS;
+  uint64_t packed = uint64_t(rows_first) + sequence_row;
+  uint64_t source = packed * uint64_t(QHEADS * 2u * HEADDIM + 2u * KHEADS * HEADDIM) +
+                    (query ? head_index * 2u * HEADDIM
+                           : uint64_t(QHEADS) * 2u * HEADDIM + head_index * HEADDIM);
+  float element = bf16w(qkv.e[uint(source) + tid]);
+  // The V head element sits KWidth past the K head's.
+  float value = query ? 0.0 : bf16w(qkv.e[uint(source + KHEADS * HEADDIM) + tid]);
+  float w = query ? q_norm.e[tid] : k_norm.e[tid];
+  // rms_inverse_of_sums: per-simdgroup sum, then the sgs' sequential fold.
+  vsq[tid] = element * element;
+  barrier();
+  float total = 0.0;
+  for (uint g = 0u; g < HEADDIM / 32u; ++g) {
+    float a[32];
+    for (uint l = 0u; l < 32u; ++l) a[l] = vsq[g * 32u + l];
+    for (uint st = 1u; st < 32u; st *= 2u)
+      for (uint l = 0u; l < 32u; ++l)
+        if (l % (2u * st) == 0u) a[l] += a[l + st];
+    total += a[0];
+  }
+  float inverse = inversesqrt(total / float(HEADDIM) + 1e-6);
+  normalized[tid] = bf16rt(element * inverse * w);
+  barrier();
+  float result = normalized[tid];
+  if (tid < 2u * PAIRS) {
+    uint pair = tid % PAIRS;
+    float first = normalized[pair], second = normalized[pair + PAIRS];
+    float cosine = rope_cos.e[uint(packed * PAIRS) + pair];
+    float sine = rope_sin.e[uint(packed * PAIRS) + pair];
+    result = tid < PAIRS ? first * cosine - second * sine
+                         : second * cosine + first * sine;
+  }
+  if (query) {
+    uint kv_head = head_index / (QHEADS / KHEADS), local_head = head_index % (QHEADS / KHEADS);
+    queries.e[uint(((uint64_t(stage_row) + uint64_t(kv_head) * chunk_stride + sequence_row) *
+                    (QHEADS / KHEADS) + local_head) * HEADDIM) + tid] = bf16u(result);
+    return;
+  }
+  // K head: int8-quantize key + value into the page slot. Per-head token's
+  // scale = max magnitude / 127.
+  uint64_t entry = s == 0u ? pt0.e[(committed + sequence_row) / PAGETOKENS]
+                 : s == 1u ? pt1.e[(committed + sequence_row) / PAGETOKENS]
+                 : s == 2u ? pt2.e[(committed + sequence_row) / PAGETOKENS]
+                 : s == 3u ? pt3.e[(committed + sequence_row) / PAGETOKENS]
+                 : s == 4u ? pt4.e[(committed + sequence_row) / PAGETOKENS]
+                 : s == 5u ? pt5.e[(committed + sequence_row) / PAGETOKENS]
+                 : s == 6u ? pt6.e[(committed + sequence_row) / PAGETOKENS]
+                           : pt7.e[(committed + sequence_row) / PAGETOKENS];
+  // splash_store_maxima: the row's |key| and |value| maxima (order-free).
+  vsq[tid] = abs(result);
+  normalized[tid] = abs(value);
+  barrier();
+  float km = 0.0, vm = 0.0;
+  for (uint i = 0u; i < HEADDIM; ++i) {
+    km = max(km, vsq[i]);
+    vm = max(vm, normalized[i]);
+  }
+  // Pack four int8 codes per word: lane0 clears, all four lanes atomicOr
+  // their byte (no cross-thread RMW on the extent words).
+  if (tid % 4u == 0u) {
+    kcodes[tid / 4u] = 0u;
+    vcodes[tid / 4u] = 0u;
+  }
+  barrier();
+  atomicOr(kcodes[tid / 4u], code(result, km) << (8u * (tid % 4u)));
+  atomicOr(vcodes[tid / 4u], code(value, vm) << (8u * (tid % 4u)));
+  barrier();
+  uint page = uint(entry) & PAGE_INDEX_MASK;
+  uint64_t region = entry - page + kv_offset;
+  uint token = (committed + sequence_row) % PAGETOKENS;
+  uint64_t data0 = uint64_t(extent_pages) * DATA_BYTES;
+  uint64_t keys0 = region + uint64_t(page) * DATA_BYTES + head_index * (PAGETOKENS * HEADDIM) +
+                   token * HEADDIM;
+  uint64_t ksc0 = region + data0 + (uint64_t(page) * KHEADS + head_index) * PAGETOKENS * 4ul +
+                  token * 4ul;
+  uint64_t vsc0 = region + data0 + data0 + SCALE_BYTES * uint64_t(extent_pages) +
+                  (uint64_t(page) * KHEADS + head_index) * PAGETOKENS * 4ul + token * 4ul;
+  if (tid % 4u == 0u) {
+    Extent(keys0 + tid).v[0] = kcodes[tid / 4u];
+#ifdef VT
+    uint64_t vals0 = region + data0 + SCALE_BYTES * uint64_t(extent_pages) +
+                     uint64_t(page) * DATA_BYTES + head_index * (PAGETOKENS * HEADDIM) +
+                     token * HEADDIM;
+    Extent(vals0 + tid).v[0] = vcodes[tid / 4u];
+#endif
+  }
+#ifndef VT
+  // Dimension-major values: each thread's code is its own byte, PAGETOKENS
+  // bytes past the previous dimension's.
+  {
+    uint64_t vaddr = region + data0 + SCALE_BYTES * uint64_t(extent_pages) +
+                     uint64_t(page) * DATA_BYTES +
+                     uint64_t(head_index * HEADDIM + tid) * PAGETOKENS + token;
+    atomicOr(Extent(vaddr & ~3ul).v[0], code(value, vm) << (8u * uint(vaddr & 3ul)));
+  }
+#endif
+  if (tid == 0u) {
+    Extent(ksc0).v[0] = floatBitsToUint(km == 0.0 ? 0.0 : km / 127.0);
+    Extent(vsc0).v[0] = floatBitsToUint(vm == 0.0 ? 0.0 : vm / 127.0);
+  }
+}

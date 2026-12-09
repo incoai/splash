@@ -39,6 +39,9 @@ enum class BufferReach {
 
 class MetalBackend;
 class CommandTicket;
+// The Vulkan backend implementation on Linux, which touches the resources'
+// internals as Metal's does.
+class VulkanImpl;
 
 // A cheap, copyable reference to a backend-owned Metal allocation. Views keep
 // the base allocation alive and do not increase the tracked allocation count.
@@ -76,6 +79,7 @@ private:
   std::shared_ptr<Impl> impl_;
 
   friend class MetalBackend;
+  friend class VulkanImpl;
 };
 
 // A shared event another agent, such as the Neural Engine, waits on or
@@ -108,6 +112,7 @@ private:
   std::shared_ptr<Impl> impl_;
 
   friend class MetalBackend;
+  friend class VulkanImpl;
 };
 
 struct DispatchSize {
@@ -333,6 +338,7 @@ private:
   std::shared_ptr<State> state_;
 
   friend class MetalBackend;
+  friend class VulkanImpl;
 };
 
 using CommandCompletion = std::function<void()>;

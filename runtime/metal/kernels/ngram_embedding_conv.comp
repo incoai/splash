@@ -1,0 +1,110 @@
+// ngram_embedding_conv: the depthwise causal convolution over each
+// sequence's rows. Threadgroup (row, channel group, sequence), channel c =
+// y * 256 + tid: tap k reads the input (taps - 1 - k) * dilation rows back
+// along the row's path (a verify block's tree) or linearly (a prompt's);
+// before the sequence's start, its history. silu of the sum and the gated
+// values are added to the streams. Rows past a sequence's write its
+// history when write_history.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Inp { uint16_t v[]; } inputBuf;
+layout(set = 0, binding = 1, std430) readonly buffer HI0 { uint16_t v[]; } hi0;
+layout(set = 0, binding = 2, std430) readonly buffer HI1 { uint16_t v[]; } hi1;
+layout(set = 0, binding = 3, std430) readonly buffer HI2 { uint16_t v[]; } hi2;
+layout(set = 0, binding = 4, std430) readonly buffer HI3 { uint16_t v[]; } hi3;
+layout(set = 0, binding = 5, std430) readonly buffer HI4 { uint16_t v[]; } hi4;
+layout(set = 0, binding = 6, std430) readonly buffer HI5 { uint16_t v[]; } hi5;
+layout(set = 0, binding = 7, std430) readonly buffer HI6 { uint16_t v[]; } hi6;
+layout(set = 0, binding = 8, std430) readonly buffer HI7 { uint16_t v[]; } hi7;
+layout(set = 0, binding = 9, std430) writeonly buffer HO0 { uint16_t v[]; } ho0;
+layout(set = 0, binding = 10, std430) writeonly buffer HO1 { uint16_t v[]; } ho1;
+layout(set = 0, binding = 11, std430) writeonly buffer HO2 { uint16_t v[]; } ho2;
+layout(set = 0, binding = 12, std430) writeonly buffer HO3 { uint16_t v[]; } ho3;
+layout(set = 0, binding = 13, std430) writeonly buffer HO4 { uint16_t v[]; } ho4;
+layout(set = 0, binding = 14, std430) writeonly buffer HO5 { uint16_t v[]; } ho5;
+layout(set = 0, binding = 15, std430) writeonly buffer HO6 { uint16_t v[]; } ho6;
+layout(set = 0, binding = 16, std430) writeonly buffer HO7 { uint16_t v[]; } ho7;
+layout(set = 0, binding = 17, std430) readonly buffer Taps { float v[]; } taps;
+layout(set = 0, binding = 18, std430) readonly buffer Gated { float v[]; } gated;
+layout(set = 0, binding = 19, std430) buffer Streams { float v[]; } streams;
+layout(set = 0, binding = 20, std430) readonly buffer Layout { uint v[]; } layoutBuf;
+layout(set = 0, binding = 21, std430) readonly buffer Tree { uint v[]; } treeBuf;
+layout(set = 0, binding = 22, std140) uniform Params {
+  uint rows;
+  uint hidden;
+  uint stream_count;
+  uint taps;
+  uint dilation;
+  uint write_history;
+  uint tree;
+  uint sequences;
+} p;
+
+uint16_t hi_at(uint s, uint64_t i) {
+  if (s == 0u) return hi0.v[uint(i)];
+  if (s == 1u) return hi1.v[uint(i)];
+  if (s == 2u) return hi2.v[uint(i)];
+  if (s == 3u) return hi3.v[uint(i)];
+  if (s == 4u) return hi4.v[uint(i)];
+  if (s == 5u) return hi5.v[uint(i)];
+  if (s == 6u) return hi6.v[uint(i)];
+  return hi7.v[uint(i)];
+}
+void ho_set(uint s, uint64_t i, uint16_t v) {
+  if (s == 0u) ho0.v[uint(i)] = v;
+  else if (s == 1u) ho1.v[uint(i)] = v;
+  else if (s == 2u) ho2.v[uint(i)] = v;
+  else if (s == 3u) ho3.v[uint(i)] = v;
+  else if (s == 4u) ho4.v[uint(i)] = v;
+  else if (s == 5u) ho5.v[uint(i)] = v;
+  else if (s == 6u) ho6.v[uint(i)] = v;
+  else ho7.v[uint(i)] = v;
+}
+float bf16val(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+float silu(float x) { return x / (1.0f + exp2(-1.44269504089f * x)); }
+uint splash_path_row(uint path, uint depth) {
+  for (uint i = 0u; i < depth; ++i) path &= path - 1u;
+  return findLSB(path);
+}
+
+void main() {
+  const uint width = p.stream_count * p.hidden;
+  const uint c = gl_WorkGroupID.y * 256u + gl_LocalInvocationIndex;
+  const uint row = gl_WorkGroupID.x, s = gl_WorkGroupID.z;
+  if (c >= width || s >= min(p.sequences, 8u)) return;
+  const uint rows_first = layoutBuf.v[2u * s], rows_rows = layoutBuf.v[2u * s + 1u];
+  if (uint64_t(rows_first) + rows_rows > p.rows) return;
+  const uint64_t seq0 = uint64_t(rows_first) * width;
+  const int history = int((p.taps - 1u) * p.dilation);
+  if (row < rows_rows) {
+    const uint packed_ = rows_first + row;
+    const uint path = p.tree != 0u ? treeBuf.v[2u * packed_] : 0u;
+    const int depth = p.tree != 0u ? int(treeBuf.v[2u * packed_ + 1u] >> 16u) : int(row);
+    float sum = 0.0f;
+    for (uint k = 0u; k < p.taps; ++k) {
+      const int back = depth - int((p.taps - 1u - k) * p.dilation);
+      int t;
+      if (back >= 0 && p.tree != 0u) t = int(splash_path_row(path, uint(back)));
+      else t = back;
+      float v;
+      if (t >= 0) v = bf16val(inputBuf.v[uint(seq0 + uint64_t(t) * width + c)]);
+      else v = bf16val(hi_at(s, uint64_t(int64_t(history) + t) * width + c));
+      sum += taps.v[uint(uint64_t(c) * p.taps) + k] * v;
+    }
+    const uint64_t i = uint64_t(packed_) * width + c;
+    streams.v[uint(i)] += gated.v[uint(i)] + silu(sum);
+  } else if (p.write_history != 0u && row - rows_rows < uint(history)) {
+    const int j = int(row - rows_rows);
+    const int t = int(rows_rows) - history + j;
+    uint16_t v;
+    if (t >= 0) v = inputBuf.v[uint(seq0 + uint64_t(t) * width + c)];
+    else v = hi_at(s, uint64_t(int64_t(history) + t) * width + c);
+    ho_set(s, uint64_t(j) * width + c, v);
+  }
+}

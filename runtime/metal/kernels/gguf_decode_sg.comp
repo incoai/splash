@@ -1,0 +1,186 @@
+// gguf_decode_sg_* (decode/linear_gguf_sgmatrix.metal): register-tile GGUF
+// decode — serial port. One workgroup per (64-column tile, K split, row
+// group of L*8 rows); thread e computes output (row = z*L*8 + e/64, column =
+// tile*64 + e%64) as the dot of the table16 input row and the plane's codes
+// times their meta coefficients — out = sum_k (s*code+z) * x. Variants via
+// -D: BITS (weight bits), MG (meta groups), L (1..4), OUT_F32, GATE (_g),
+// RESID (_r), KFMT (0=q4k, 4=q6k non-fused formats), FUSED (three-segment
+// planes).
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifndef L
+#define L 1
+#endif
+#define ROWS (L * 8u)
+
+layout(set = 0, binding = 0, std430) readonly buffer Table { uint16_t e[]; } table_;
+layout(set = 0, binding = 1, std430) readonly buffer Sums { float e[]; } sums;
+#ifndef FUSED
+layout(set = 0, binding = 2, std430) readonly buffer W0 { uint e[]; } w0;
+layout(set = 0, binding = 3, std430) readonly buffer W1 { uint e[]; } w1;
+layout(set = 0, binding = 4, std430) readonly buffer Meta { uint e[]; } meta;
+#else
+layout(set = 0, binding = 2, std430) readonly buffer W0A { uint e[]; } w0;
+layout(set = 0, binding = 3, std430) readonly buffer W1A { uint e[]; } w1;
+layout(set = 0, binding = 4, std430) readonly buffer MA { uint e[]; } meta;
+layout(set = 0, binding = 5, std430) readonly buffer W0B { uint e[]; } w0b;
+layout(set = 0, binding = 6, std430) readonly buffer W1B { uint e[]; } w1b;
+layout(set = 0, binding = 7, std430) readonly buffer MB { uint e[]; } mb;
+layout(set = 0, binding = 8, std430) readonly buffer W0C { uint e[]; } w0c;
+layout(set = 0, binding = 9, std430) readonly buffer W1C { uint e[]; } w1c;
+layout(set = 0, binding = 10, std430) readonly buffer MC { uint e[]; } mc;
+#endif
+#ifndef FUSED
+#define OB 5
+#define PB 6
+#define CB 7
+#else
+#define OB 11
+#define PB 12
+#define CB 13
+#endif
+#ifdef OUT_F32
+layout(set = 0, binding = OB, std430) buffer Out { float e[]; } out_;
+#else
+layout(set = 0, binding = OB, std430) buffer Out { uint16_t e[]; } out_;
+#endif
+layout(set = 0, binding = PB, std430) coherent buffer Partials { float e[]; } partials;
+layout(set = 0, binding = CB, std430) coherent buffer Counters { uint e[]; } counters;
+#ifndef FUSED
+layout(set = 0, binding = 8, std430) readonly buffer Aux { uint16_t e[]; } aux;
+layout(set = 0, binding = 9, std140) uniform Params { uvec4 p[2]; } params;
+#else
+layout(set = 0, binding = 14, std140) uniform Params { uvec4 p[4]; } params;
+#endif
+
+#ifdef FUSED
+uint gseg;
+uint rd8(uint x, uint64_t a) { return (x >> ((a & 3u) * 8u)) & 0xffu; }
+uint rd16(uint x, uint64_t a) { return (x >> ((a & 2u) * 8u)) & 0xffffu; }
+uint w0rd8(uint64_t a) { return rd8(gseg==0u?w0.e[uint(a>>2u)]:(gseg==1u?w0b.e[uint(a>>2u)]:w0c.e[uint(a>>2u)]), a); }
+uint w0rd16(uint64_t a) { return rd16(gseg==0u?w0.e[uint(a>>2u)]:(gseg==1u?w0b.e[uint(a>>2u)]:w0c.e[uint(a>>2u)]), a); }
+uint w0rd32(uint64_t a) { return gseg==0u?w0.e[uint(a>>2u)]:(gseg==1u?w0b.e[uint(a>>2u)]:w0c.e[uint(a>>2u)]); }
+uint w1rd8(uint64_t a) { return rd8(gseg==0u?w1.e[uint(a>>2u)]:(gseg==1u?w1b.e[uint(a>>2u)]:w1c.e[uint(a>>2u)]), a); }
+uint w1rd32(uint64_t a) { return gseg==0u?w1.e[uint(a>>2u)]:(gseg==1u?w1b.e[uint(a>>2u)]:w1c.e[uint(a>>2u)]); }
+uint mrd16(uint64_t a) { return rd16(gseg==0u?meta.e[uint(a>>2u)]:(gseg==1u?mb.e[uint(a>>2u)]:mc.e[uint(a>>2u)]), a); }
+uint mrd32(uint64_t a) { return gseg==0u?meta.e[uint(a>>2u)]:(gseg==1u?mb.e[uint(a>>2u)]:mc.e[uint(a>>2u)]); }
+#else
+uint w0rd8(uint64_t a) { return (w0.e[uint(a >> 2u)] >> ((a & 3u) * 8u)) & 0xffu; }
+uint w0rd16(uint64_t a) { return (w0.e[uint(a >> 2u)] >> ((a & 2u) * 8u)) & 0xffffu; }
+uint w0rd32(uint64_t a) { return w0.e[uint(a >> 2u)]; }
+uint w1rd8(uint64_t a) { return (w1.e[uint(a >> 2u)] >> ((a & 3u) * 8u)) & 0xffu; }
+uint w1rd32(uint64_t a) { return w1.e[uint(a >> 2u)]; }
+uint mrd16(uint64_t a) { return (meta.e[uint(a >> 2u)] >> ((a & 2u) * 8u)) & 0xffffu; }
+uint mrd32(uint64_t a) { return meta.e[uint(a >> 2u)]; }
+#endif
+
+#extension GL_GOOGLE_include_directive : require
+#include "gguf_planes.glsl"
+
+float silu(float x) { return x / (1.0f + exp2(-1.44269504089f * x)); }
+float bf16v(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+// Input element (row R of the tile's rows, k of K): the table's span layout.
+#ifdef FUSED
+float weight(uint fmt, uint column, uint k, uint K) {
+  if (fmt >= 19u && fmt <= 36u) {
+    const uint bits = uint[6](2u, 3u, 4u, 5u, 6u, 8u)[(fmt - 19u) / 3u];
+    const uint mg = uint[3](1u, 2u, 4u)[(fmt - 19u) % 3u];
+    return affine_weight(column, k, K, bits, mg);
+  }
+  if (fmt == 0u) return q4k_weight(column, k, K);
+  if (fmt == 4u) return q6k_weight(column, k, K);
+  return 0.0f;
+}
+#endif
+float x_at(uint R, uint k, uint K) {
+  uint j, kp;
+  uint kk = k % 64u;
+  uint q = kk >> 5u, h = (kk >> 4u) & 1u, a = (kk >> 2u) & 3u,
+       b = (kk >> 1u) & 1u, e = kk & 1u;
+  j = 4u * q + 2u * h + b;
+  kp = 2u * a + e;
+  uint m = R % 8u;
+  uint off = (((j >> 2u) * 8u + kp) * 4u + (m >> 1u)) * 8u + (j & 3u) * 2u + (m & 1u);
+  return bf16v(table_.e[uint((R / 8u) * K * 8u + (k / 64u) * 512u) + off]);
+}
+
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+shared uint arrived;
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+#ifndef FUSED
+  uint K = param(0u), splits = param(1u), out_stride = param(2u),
+       out_offset = param(3u);
+  uint col0 = gl_WorkGroupID.x * 64u;
+  uint fmt = 0u;
+#else
+  // FusedParams: input_size, splits, out_stride, cols[3], fmt[3], offset[3].
+  uint K = param(0u), splits = param(1u), out_stride = param(2u);
+  uint t0 = param(3u) / 64u, t1 = t0 + param(4u) / 64u;
+  gseg = gl_WorkGroupID.x < t0 ? 0u : gl_WorkGroupID.x < t1 ? 1u : 2u;
+  uint seg = gseg;
+  uint seg_tile = gl_WorkGroupID.x - (seg == 0u ? 0u : seg == 1u ? t0 : t1);
+  uint col0 = seg_tile * 64u;
+  uint out_offset = param(9u + seg), fmt = param(6u + seg);
+#endif
+  uint split = gl_WorkGroupID.y, rbase = gl_WorkGroupID.z * ROWS;
+  if (tid >= ROWS * 64u)
+    return;
+  uint R = rbase + tid / 64u, n = out_offset + col0 + tid % 64u;
+
+  // This split's K range: units of 256 inputs (the coefficient units).
+  uint units = K / 256u;
+  uint u0 = split * units / splits, u1 = (split + 1u) * units / splits;
+  float acc = 0.0f;
+  for (uint u = u0; u < u1; ++u)
+    for (uint k = u * 256u; k < u * 256u + 256u; ++k)
+#ifdef FUSED
+      acc += weight(fmt, tid % 64u + seg_tile * 64u, k, K) * x_at(tid / 64u, k, K);
+#elif defined(KFMT)
+      acc += (KFMT == 0u ? q4k_weight(tid % 64u + col0, k, K)
+                         : q6k_weight(tid % 64u + col0, k, K)) *
+             x_at(tid / 64u, k, K);
+#else
+      acc += affine_weight(tid % 64u + col0, k, K, BITS, MG) * x_at(tid / 64u, k, K);
+#endif
+  uint64_t at = uint64_t(R) * out_stride + n;
+
+  if (splits > 1u) {
+    uint slot_row = (R / 8u) * splits * 8u + split * 8u + R % 8u;
+    partials.e[uint(uint64_t(slot_row) * out_stride + n)] = acc;
+    memoryBarrierBuffer();
+    barrier();
+    if (tid == 0u)
+      arrived = atomicAdd(counters.e[(out_offset + col0) / 64u], 1u);
+    barrier();
+    if (arrived != splits - 1u)
+      return;
+    memoryBarrierBuffer();
+    acc = 0.0f;
+    for (uint s = 0u; s < splits; ++s) {
+      uint srow = (R / 8u) * splits * 8u + s * 8u + R % 8u;
+      acc += partials.e[uint(uint64_t(srow) * out_stride + n)];
+    }
+    if (tid == 0u)
+      atomicExchange(counters.e[(out_offset + col0) / 64u], 0u);
+  }
+#ifdef GATE
+  acc = bf16v(bf16Of(acc)) * silu(bf16v(aux.e[uint(at)]));
+#endif
+#ifdef RESID
+  acc += bf16v(aux.e[uint(at)]);
+#endif
+#ifdef OUT_F32
+  out_.e[uint(at)] = acc;
+#else
+  out_.e[uint(at)] = bf16Of(acc);
+#endif
+}

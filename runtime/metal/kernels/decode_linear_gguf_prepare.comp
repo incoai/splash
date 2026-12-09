@@ -1,0 +1,61 @@
+// decode_linear_gguf_prepare (decode/linear_gguf_sgmatrix.metal): Table16
+// for `lanes` eight-row tiles of `width` inputs — one simdgroup per
+// (span, row): (tg.x * 4 + sg) indexes the pairs, tg.y the tile.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer In { uint16_t e[]; } inputBuf;
+layout(set = 0, binding = 1, std430) writeonly buffer Table { uint16_t e[]; } table;
+layout(set = 0, binding = 2, std430) writeonly buffer Sums { float e[]; } sums;
+layout(set = 0, binding = 3, std140) uniform Params { uint width; } params;
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t bf16u(float v) {
+  uint u = floatBitsToUint(v);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+uvec2 klogical(uint k) {
+  uint q = k >> 5, h = (k >> 4) & 1u, a = (k >> 2) & 3u, b = (k >> 1) & 1u, e = k & 1u;
+  return uvec2(4u * q + 2u * h + b, 2u * a + e);
+}
+uint xt_offset(uint j, uint kp, uint m) {
+  return (((j >> 2u) * 8u + kp) * 4u + (m >> 1u)) * 8u + (j & 3u) * 2u + (m & 1u);
+}
+float pair(uint64_t inbase, uint kk) {
+  return bf16w(inputBuf.e[uint(inbase) + kk]) + bf16w(inputBuf.e[uint(inbase) + kk + 1u]);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationIndex, lane = tid % 32u, sg = tid / 32u;
+  uint width = params.width;
+  uint span = (gl_WorkGroupID.x * 4u + sg) / 8u, row = (gl_WorkGroupID.x * 4u + sg) % 8u;
+  if (span * 64u >= width)
+    return;
+  uint64_t inbase = uint64_t(gl_WorkGroupID.y) * width * 8u + uint64_t(row) * width;
+  uint64_t tbase = uint64_t(gl_WorkGroupID.y) * width * 8u;
+  uint64_t sbase = uint64_t(gl_WorkGroupID.y) * (uint64_t(width) / 16u * 8u + uint64_t(width) / 32u * 8u);
+  uint sums32 = width / 16u * 8u;
+  uint k = span * 64u + 2u * lane;
+  table.e[uint(tbase) + span * 512u + xt_offset(klogical(2u * lane).x, klogical(2u * lane).y, row)] =
+      inputBuf.e[uint(inbase) + k];
+  table.e[uint(tbase) + span * 512u + xt_offset(klogical(2u * lane).x, klogical(2u * lane).y + 1u, row)] =
+      inputBuf.e[uint(inbase) + k + 1u];
+  uint l0 = (lane / 8u) * 8u;
+  float pv[8];
+  for (uint i = 0u; i < 8u; ++i)
+    pv[i] = pair(inbase, span * 64u + 2u * (l0 + i));
+  float oct = ((pv[0] + pv[1]) + (pv[2] + pv[3])) + ((pv[4] + pv[5]) + (pv[6] + pv[7]));
+  if ((lane & 7u) == 0u)
+    sums.e[uint(sbase) + (span * 4u + lane / 8u) * 8u + row] = -160.0 * oct;
+  if ((lane & 15u) == 0u) {
+    float pv2[8];
+    for (uint i = 0u; i < 8u; ++i)
+      pv2[i] = pair(inbase, span * 64u + 2u * (l0 + 8u + i));
+    float oct2 = ((pv2[0] + pv2[1]) + (pv2[2] + pv2[3])) + ((pv2[4] + pv2[5]) + (pv2[6] + pv2[7]));
+    sums.e[uint(sbase) + sums32 + (span * 2u + lane / 16u) * 8u + row] = oct + oct2;
+  }
+}

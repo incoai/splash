@@ -1,0 +1,77 @@
+// The Linux af4g64 (MLX affine 4-bit, 64-element groups) linear of the GGUF
+// weight image, one work item per packed output pair
+// (kernels/decode/linear_gguf_column.metal runs the same math per column on
+// MPP tiles): output[r][n] = sum_k input[r][k] * dequant(weight[n][k]), the
+// input bf16 packed two to a word, the sum fp32, the output bf16 packed.
+// Weights lie in Splash's tiled planes (metal/abi/QuantFormat.h), T =
+// QUANT_TILE_ROWS = 64 rows a tile, G = input_size / 32 groups:
+//   plane0 [N/T][G][T][16B]  4-bit codes in Q4_K pair-word order
+//   meta   [N/T][G/2][T][4B] bf16(scale) | bf16(bias)<<16 per 64 elements
+// dequant(code) = scale * code + bias. input_size is a multiple of 64,
+// output_size of T. Format word selects the dequant path; af4g64 (26) only.
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint words[]; } inputBuf;
+layout(set = 0, binding = 1, std430) readonly buffer P0Buf { uint words[]; } plane0Buf;
+layout(set = 0, binding = 2, std430) readonly buffer MetaBuf { uint words[]; } metaBuf;
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { uint words[]; } outputBuf;
+layout(set = 0, binding = 4, std140) uniform Params {
+  uint rows;
+  uint output_size;
+  uint input_size;
+  uint format;
+};
+
+#define QUANT_TILE_ROWS 64u
+#define GGUF_FMT_AF4G64 26u
+
+float bf16Of(uint word, uint element) {
+  const uint half_ = (word >> ((element & 1u) * 16u)) & 0xffffu;
+  return uintBitsToFloat(half_ << 16u);
+}
+
+float bf16Lo(uint word) { return uintBitsToFloat(word << 16u); }
+float bf16Hi(uint word) { return uintBitsToFloat(word & 0xffff0000u); }
+
+uint bf16Pack(float lo, float hi) {
+  const uint a = (floatBitsToUint(lo) + 0x8000u) >> 16u;
+  const uint b = (floatBitsToUint(hi) + 0x8000u) >> 16u;
+  return a | (b << 16u);
+}
+
+void main() {
+  const uint pairsPerRow = output_size / 2u;
+  const uint index = gl_GlobalInvocationID.x;
+  if (index >= rows * pairsPerRow) return;
+  const uint r = index / pairsPerRow, n = (index % pairsPerRow) * 2u;
+  const uint groups = input_size / 32u, units = groups / 2u;
+  const uint inBase = r * input_size;
+  float sums[2] = float[2](0.0, 0.0);
+  for (uint t = 0u; t < 2u; ++t) {
+    const uint column = n + t;
+    const uint tile = column / QUANT_TILE_ROWS, row = column % QUANT_TILE_ROWS;
+    const uint p0Base = tile * groups * QUANT_TILE_ROWS * 4u + row * 4u;
+    const uint metaBase = tile * units * QUANT_TILE_ROWS + row;
+    for (uint g = 0u; g < groups; ++g) {
+      const uint mu = metaBuf.words[metaBase + (g >> 1u) * QUANT_TILE_ROWS];
+      const float s = bf16Lo(mu), z = bf16Hi(mu);
+      const uvec4 words = uvec4(plane0Buf.words[p0Base + g * QUANT_TILE_ROWS * 4u + 0u],
+                                plane0Buf.words[p0Base + g * QUANT_TILE_ROWS * 4u + 1u],
+                                plane0Buf.words[p0Base + g * QUANT_TILE_ROWS * 4u + 2u],
+                                plane0Buf.words[p0Base + g * QUANT_TILE_ROWS * 4u + 3u]);
+      for (uint c = 0u; c < 4u; ++c) {
+        const uint w = words[c];
+        const uint g32 = g * 32u;
+        for (uint p = 0u; p < 4u; ++p) {
+          // Pair p of word c: e0 = 16*(p>>1) + 4c + 2*(p&1) at bits 4p,
+          // e1 = e0 + 1 at bits 16 + 4p (metal/abi/QuantFormat.h).
+          const uint e0 = 16u * (p >> 1u) + 4u * c + 2u * (p & 1u);
+          const uint xw = inputBuf.words[(inBase + g32 + e0) >> 1];
+          sums[t] = fma(float((w >> (4u * p)) & 0xfu) * s + z, bf16Of(xw, 0u), sums[t]);
+          sums[t] = fma(float((w >> (16u + 4u * p)) & 0xfu) * s + z, bf16Of(xw, 1u), sums[t]);
+        }
+      }
+    }
+  }
+  outputBuf.words[index] = bf16Pack(sums[0], sums[1]);
+}

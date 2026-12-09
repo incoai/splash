@@ -1,0 +1,425 @@
+// Where the distribution of each selected row of the sampled lanes ends,
+// one 256-thread group per row (decode/sampling.metal; the Metal group is
+// 1024 threads — the scratch folds here are 256 threads' and run in a
+// fixed order). The pivot search, gather and resolve mirror the Metal:
+// the row's last kept token in logit order (key descending, id ascending)
+// under its min-p / top-k / top-p cuts.
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Logits { float v[]; } logitsBuf;
+layout(set = 0, binding = 1, std430) readonly buffer Mask { uint v[]; } maskBuf;
+struct ShardMass { float maximum; float sum; uint admitted; };
+layout(set = 0, binding = 2, std430) readonly buffer Masses { ShardMass v[]; } massesBuf;
+// TargetVocabularyRow { float maximum; uint end_key; uint end_last }.
+struct VocabRow { float maximum; uint end_key; uint end_last; };
+layout(set = 0, binding = 3, std430) writeonly buffer VocabRows { VocabRow v[]; } vocabRowsBuf;
+layout(set = 0, binding = 4, std430) readonly buffer LaneRows { uvec2 v[]; } laneRowsBuf;
+layout(set = 0, binding = 5, scalar) uniform Params {
+  uint vocabulary;
+  uint mask_words;
+  uint mask_row;
+  uvec4 top_k[2];
+  vec4 temperature[2];
+  vec4 top_p[2];
+  vec4 min_p[2];
+  uint sampling_mask;
+  uint constrained_mask;
+  uint exclude_stop_mask;
+  uvec4 stop_tokens;
+  uint trees;
+};
+
+const uint kPivots = 15u;
+const uint kKeyPivots = 4u;
+const uint kVT = 256u;
+const uint kNoKey = 0u;
+const uint kLowestKey = 0x007fffffu;
+const float FLT_MAX_ = 3.402823466e38f;
+
+shared uint thrC[256];
+shared float thrM[256];
+shared uint total_counts[kPivots];
+shared float total_masses[kPivots];
+shared uint gathered;
+shared uint skeys[256];
+shared uint sids[256];
+shared uint sel_key, sel_last, sel_count, sel_ranked;
+shared float sel_mass;
+
+// The row's context, uniform across the group.
+uint rowS;
+uint64_t logits0, mask0;
+uint rowVocab;
+float rowTemp, rowMax;
+bool rowConstrained, rowExclStop;
+
+uint at8(uvec4 a[2], uint i) { return a[i / 4u][i % 4u]; }
+float atf8(vec4 a[2], uint i) { return a[i / 4u][i % 4u]; }
+
+bool stop_token(uint token) {
+  bool stop = false;
+  for (uint p = 0u; p < 4u; ++p) stop = stop || token == stop_tokens[p];
+  return stop && token != 0xffffffffu;
+}
+
+bool admits(uint token) {
+  if (rowConstrained && (maskBuf.v[uint(mask0 + token / 32u)] & (1u << (token % 32u))) == 0u)
+    return false;
+  return !rowExclStop || !stop_token(token);
+}
+
+float weight(float value) { return exp((value - rowMax) / rowTemp); }
+float logit(uint token) { return logitsBuf.v[uint(logits0 + token)]; }
+
+uint logit_key(float value) {
+  uint bits = floatBitsToUint(value);
+  bits = (bits << 1u) != 0u ? bits : 0u;
+  return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+}
+float key_logit(uint key) {
+  return uintBitsToFloat((key & 0x80000000u) != 0u ? key & 0x7fffffffu : ~key);
+}
+
+bool at_or_before(uint key, uint token, uint bkey, uint blast) {
+  return key > bkey || (key == bkey && token <= blast);
+}
+
+// The order a pass measures: logit order, or the tie order among tokens at
+// one logit (smaller id first; every other token has kNoKey).
+bool tieOrder;
+uint tiedKey;
+uint order_key(float value, uint token) {
+  if (!tieOrder) return logit_key(value);
+  return logit_key(value) == tiedKey ? rowVocab - token : kNoKey;
+}
+float order_logit(uint key) { return tieOrder ? key_logit(tiedKey) : key_logit(key); }
+
+// The count and mass of the admitted tokens at or before the floor whose
+// keys are at least each pivot's, per thread in token order then folded
+// over the group in index order.
+void measure_pivots(uint pivots[kPivots], uint npivots, bool masses,
+                    uint floorKey, uint floorLast) {
+  const uint tid = gl_LocalInvocationID.x;
+  uint counts[kPivots];
+  float ms[kPivots];
+  uint lowest = pivots[0];
+  for (uint p = 0u; p < npivots; ++p) {
+    counts[p] = 0u;
+    ms[p] = 0.0f;
+    lowest = min(lowest, pivots[p]);
+  }
+  for (uint token = tid; token < rowVocab; token += kVT) {
+    const float value = logit(token);
+    const uint key = order_key(value, token);
+    if (key < lowest || !admits(token) ||
+        !at_or_before(logit_key(value), token, floorKey, floorLast))
+      continue;
+    const float w = masses ? weight(value) : 0.0f;
+    for (uint p = 0u; p < npivots; ++p) {
+      const bool above = key >= pivots[p];
+      counts[p] += above ? 1u : 0u;
+      ms[p] += above ? w : 0.0f;
+    }
+  }
+  for (uint p = 0u; p < npivots; ++p) {
+    thrC[tid] = counts[p];
+    thrM[tid] = ms[p];
+    barrier();
+    if (tid == 0u) {
+      uint c = 0u;
+      float m = 0.0f;
+      for (uint t = 0u; t < kVT; ++t) {
+        c += thrC[t];
+        m += thrM[t];
+      }
+      total_counts[p] = c;
+      total_masses[p] = m;
+    }
+    barrier();
+  }
+}
+
+// Same measure at one key; the totals stay for the caller.
+void measure_at_or_above(uint floorKey, uint floorLast, uint key,
+                         out uint count, out float mass) {
+  uint pivots[kPivots];
+  for (uint p = 0u; p < kPivots; ++p) pivots[p] = key;
+  measure_pivots(pivots, 1u, true, floorKey, floorLast);
+  count = total_counts[0];
+  mass = total_masses[0];
+  barrier();
+}
+
+// Pivots inside [lo, hi). In logit order the last kKeyPivots split keys
+// evenly and the others follow the logits' scale; the tie order splits
+// evenly.
+void place_pivots(uint blo, uint bhi, float temperature, out uint pivots[kPivots]) {
+  const uint64_t width = uint64_t(bhi) - blo;
+  if (tieOrder) {
+    for (uint p = 0u; p < kPivots; ++p)
+      pivots[p] = blo + uint(width * (p + 1u) / (kPivots + 1u));
+    return;
+  }
+  const uint kScaled = kPivots - kKeyPivots;
+  const float top = key_logit(bhi - 1u);
+  const float bottom = key_logit(blo);
+  const bool open = blo == kLowestKey;
+  for (uint p = 0u; p < kScaled; ++p) {
+    const float value =
+        open ? top - temperature * 0.5f * exp2(float(kScaled - 1u - p))
+             : bottom + (top - bottom) * float(p + 1u) / float(kScaled + 1u);
+    pivots[p] = clamp(logit_key(value), blo, bhi - 1u);
+  }
+  for (uint p = 0u; p < kKeyPivots; ++p)
+    pivots[kScaled + p] = blo + uint(width * (p + 1u) / (kKeyPivots + 1u));
+}
+
+// A key range [lo, hi) with the count and mass of the tokens at or before
+// the floor whose keys are at least each end's.
+struct Bracket { uint lo, hi, lo_count, hi_count; float lo_mass, hi_mass; };
+uint btokens(Bracket b) { return b.lo_count - b.hi_count; }
+
+// The target a search keeps tokens until: a count (top-k, first ids) or a
+// mass (top-p).
+bool targetByMass;
+uint targetCount;
+float targetMass;
+bool exceeded(uint measured_count, float measured_mass) {
+  return targetByMass ? measured_mass > targetMass : measured_count > targetCount;
+}
+
+Bracket narrow(uint floorKey, uint floorLast, Bracket b) {
+  while (btokens(b) > kVT && b.hi - b.lo > 1u) {
+    uint pivots[kPivots];
+    place_pivots(b.lo, b.hi, rowTemp, pivots);
+    measure_pivots(pivots, kPivots, targetByMass, floorKey, floorLast);
+    for (uint p = 0u; p < kPivots; ++p) {
+      const uint count = total_counts[p];
+      const float mass = targetByMass ? total_masses[p] : 0.0f;
+      if (exceeded(count, mass)) {
+        if (pivots[p] >= b.lo) {
+          b.lo = pivots[p];
+          b.lo_count = count;
+          if (targetByMass) b.lo_mass = mass;
+        }
+      } else if (pivots[p] > b.lo && pivots[p] < b.hi) {
+        b.hi = pivots[p];
+        b.hi_count = count;
+        if (targetByMass) b.hi_mass = mass;
+      }
+    }
+    barrier();
+  }
+  return b;
+}
+
+// The last token the target keeps in a bracket of at most one token per
+// thread: gather the bracket's tokens, rank them, and add to the measure
+// at hi in order until it exceeds the target.
+void resolve(uint floorKey, uint floorLast, Bracket b) {
+  const uint tid = gl_LocalInvocationID.x;
+  const bool unmeasured = !tieOrder && !targetByMass;
+  const bool ranked = unmeasured && b.lo_count <= kVT;
+  const bool measures = unmeasured && !ranked;
+  if (tid == 0u) gathered = 0u;
+  barrier();
+  float above = 0.0f;
+  for (uint token = tid; token < rowVocab; token += kVT) {
+    const float value = logit(token);
+    const uint key = order_key(value, token);
+    if (key < b.lo || !admits(token) ||
+        !at_or_before(logit_key(value), token, floorKey, floorLast))
+      continue;
+    if (!ranked && key >= b.hi) {
+      if (measures) above += weight(value);
+      continue;
+    }
+    const uint slot = atomicAdd(gathered, 1u);
+    if (slot < kVT) {
+      skeys[slot] = key;
+      sids[slot] = token;
+    }
+  }
+  if (measures) thrM[tid] = above;
+  barrier();
+  if (measures && tid == 0u) {
+    float m = 0.0f;
+    for (uint t = 0u; t < kVT; ++t) m += thrM[t];
+    thrM[0] = m;
+  }
+  barrier();
+  const uint gatheredN = min(gathered, kVT);
+  uint key = 0u, id = 0u, rank = 0u;
+  if (tid < gatheredN) {
+    key = skeys[tid];
+    id = sids[tid];
+    for (uint other = 0u; other < gatheredN; ++other) {
+      const uint ok = skeys[other];
+      rank += (ok > key || (ok == key && sids[other] < id)) ? 1u : 0u;
+    }
+  }
+  barrier();
+  if (tid < gatheredN) {
+    skeys[rank] = key;
+    sids[rank] = id;
+  }
+  barrier();
+  if (tid == 0u) {
+    uint count = ranked ? 0u : b.hi_count;
+    float mass = ranked ? 0.0f : b.hi_mass;
+    if (measures) mass = thrM[0];
+    sel_key = b.lo;
+    sel_last = 0xffffffffu;
+    sel_count = b.lo_count;
+    sel_mass = targetByMass ? b.lo_mass : mass;
+    sel_ranked = ranked ? 1u : 0u;
+    for (uint index = 0u; index < gatheredN; ++index) {
+      count += 1u;
+      mass += weight(order_logit(skeys[index]));
+      sel_key = skeys[index];
+      sel_last = sids[index];
+      sel_count = count;
+      sel_mass = mass;
+      if (exceeded(count, mass)) break;
+    }
+  }
+  barrier();
+}
+
+// The last token the target keeps, from a bracket in logit order.
+void select_last(uint floorKey, uint floorLast, Bracket b) {
+  b = narrow(floorKey, floorLast, b);
+  if (btokens(b) <= kVT) {
+    resolve(floorKey, floorLast, b);
+    return;
+  }
+  // More tokens tie at one logit than the group gathers: keep the first
+  // ones by id, each of the same weight, after the mass above them.
+  const uint ties = btokens(b);
+  const float w = weight(key_logit(b.lo));
+  float above;
+  uint keep;
+  if (targetByMass) {
+    above = b.hi_mass;
+    keep = 1u + uint(clamp((targetMass - above) / w, 0.0f, float(ties - 1u)));
+  } else {
+    uint c;
+    measure_at_or_above(floorKey, floorLast, b.hi, c, above);
+    keep = targetCount + 1u - b.hi_count;
+  }
+  uint last = b.lo == floorKey ? floorLast : 0xffffffffu;
+  if (keep < ties) {
+    tieOrder = true;
+    tiedKey = b.lo;
+    targetByMass = false;
+    targetCount = keep - 1u;
+    Bracket tied = Bracket(1u, rowVocab + 1u, ties, 0u, 0.0f, 0.0f);
+    tied = narrow(floorKey, floorLast, tied);
+    resolve(floorKey, floorLast, tied);
+    last = sel_last;
+    tieOrder = false;
+  }
+  // Threads agree: write the result over the resolve's.
+  if (gl_LocalInvocationID.x == 0u) {
+    sel_key = b.lo;
+    sel_last = last;
+    sel_count = b.hi_count + keep;
+    sel_mass = above + float(keep) * w;
+    sel_ranked = 0u;
+  }
+  barrier();
+}
+
+// The last token of the row's distribution: the tokens that weigh at least
+// min_p of the heaviest, then the top_k of those, then within those the
+// top_p nucleus.
+void distribution_end(uint top_k, float min_p, float top_p, float mass, uint admitted,
+                      out uint endKey, out uint endLast) {
+  uint endK = kNoKey, endL = 0u;
+  Bracket b = Bracket(kLowestKey, logit_key(rowMax) + 1u, admitted, 0u, mass, 0.0f);
+  if (min_p > 0.0f) {
+    const uint lowest =
+        logit_key(min(rowMax + rowTemp * log(min_p), rowMax));
+    uint keptCount;
+    float keptMass;
+    measure_at_or_above(endK, endL, lowest, keptCount, keptMass);
+    if (keptCount < admitted) {
+      endK = lowest;
+      endL = 0xffffffffu;
+      b.lo = lowest;
+      b.lo_count = keptCount;
+      b.lo_mass = keptMass;
+    }
+  }
+  if (top_k < b.lo_count) {
+    targetByMass = false;
+    targetCount = top_k - 1u;
+    tieOrder = false;
+    select_last(kNoKey, 0u, b);
+    endK = sel_key;
+    endL = sel_last;
+    if (sel_ranked != 0u && top_p < 1.0f) {
+      barrier();
+      if (gl_LocalInvocationID.x == 0u) {
+        const float nucleus = top_p * sel_mass;
+        float walked = 0.0f;
+        for (uint index = 0u; index < sel_count; ++index) {
+          walked += weight(key_logit(skeys[index]));
+          if (walked > nucleus) {
+            sel_key = skeys[index];
+            sel_last = sids[index];
+            break;
+          }
+        }
+      }
+      barrier();
+      endKey = sel_key;
+      endLast = sel_last;
+      return;
+    }
+    b.lo = endK;
+    b.lo_count = sel_count;
+    b.lo_mass = sel_mass;
+  }
+  if (top_p < 1.0f) {
+    targetByMass = true;
+    targetMass = top_p * b.lo_mass;
+    tieOrder = false;
+    select_last(endK, endL, b);
+    endK = sel_key;
+    endL = sel_last;
+  }
+  endKey = endK;
+  endLast = endL;
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint batch = gl_WorkGroupID.y, index = gl_WorkGroupID.x;
+  const uvec2 lrows = laneRowsBuf.v[batch];
+  if (index >= lrows.y || (sampling_mask & (1u << batch)) == 0u) return;
+  rowS = lrows.x + index;
+  logits0 = uint64_t(rowS) * vocabulary;
+  mask0 = (uint64_t(batch) * 17u + mask_row + index) * mask_words;
+  rowVocab = vocabulary;
+  rowTemp = atf8(temperature, batch);
+  rowConstrained = (constrained_mask & (1u << batch)) != 0u;
+  rowExclStop = (exclude_stop_mask & (1u << batch)) != 0u;
+  // The shards' masses, merged in shard order.
+  float maximum = -FLT_MAX_;
+  for (uint s = 0u; s < 16u; ++s)
+    maximum = max(maximum, massesBuf.v[rowS * 16u + s].maximum);
+  float sum = 0.0f;
+  uint admitted = 0u;
+  for (uint s = 0u; s < 16u; ++s) {
+    const ShardMass share = massesBuf.v[rowS * 16u + s];
+    if (share.sum > 0.0f) sum += share.sum * exp((share.maximum - maximum) / rowTemp);
+    admitted += share.admitted;
+  }
+  rowMax = maximum;
+  uint endK, endL;
+  distribution_end(at8(top_k, batch), atf8(min_p, batch), atf8(top_p, batch), sum, admitted, endK, endL);
+  if (tid == 0u) vocabRowsBuf.v[rowS] = VocabRow(maximum, endK, endL);
+}

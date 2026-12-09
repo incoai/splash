@@ -1,0 +1,89 @@
+// prefill_draft_context_kv_kv2: one KV head of one draft context row — the
+// row's keys normalized (RMS over the head dim) and rotated by its RoPE row
+// into the sliding-window ring slot of the position, its values copied.
+// 128 working threads (HeadDim); the rest reach the barrier.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Src { uint16_t v[]; } context_kv;
+layout(set = 0, binding = 1, std430) readonly buffer KNorm { uint16_t v[]; } k_norm;
+layout(set = 0, binding = 2, std430) readonly buffer Cos { float v[]; } rope_cos;
+layout(set = 0, binding = 3, std430) readonly buffer Sin { float v[]; } rope_sin;
+layout(set = 0, binding = 4, std430) writeonly buffer Keys { uint16_t v[]; } keys;
+layout(set = 0, binding = 5, std430) writeonly buffer Vals { uint16_t v[]; } values;
+layout(set = 0, binding = 6, std140) uniform Params {
+  uint tokens;
+  uint start_position;
+} params;
+
+#ifndef KVHEADS
+#define KVHEADS 2u
+#endif
+const uint KVHeads = KVHEADS, HeadDim = 128u, Window = 2048u;
+const uint RowWidth = 2u * KVHeads * HeadDim; // 512
+const uint KWidth = KVHeads * HeadDim;        // 256
+
+shared float reductions[8];
+shared uint normalized[128];
+shared float red[8][32];
+
+float bf16val(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+float bf16bits(uint u) { return uintBitsToFloat(u << 16); }
+
+void main() {
+  const uint task = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex;
+  const uint lane = tid % 32u, sg = tid / 32u;
+  const uint row = task / KVHeads, head = task % KVHeads;
+  const bool live_row = row < params.tokens;
+  const uint64_t src0 = uint64_t(row) * RowWidth + head * HeadDim;
+  const uint slot = (params.start_position + row) % Window;
+  const uint64_t key0 = (uint64_t(head) * Window + slot) * HeadDim;
+  const uint64_t val0 = uint64_t(head) * HeadDim * Window + slot;
+  const bool worker = live_row && tid < HeadDim;
+  float element = 0.0f;
+  if (worker) element = bf16val(context_kv.v[uint(src0) + tid]);
+  // rms_inverse_of_sums: per-simdgroup xor-fold, ordered fold, rsqrt.
+  float partial = element * element;
+  if (tid < 256u) red[sg][lane] = partial;
+  barrier();
+  float a =
+      ((((red[sg][0] + red[sg][1]) + (red[sg][2] + red[sg][3])) +
+        ((red[sg][4] + red[sg][5]) + (red[sg][6] + red[sg][7]))) +
+       (((red[sg][8] + red[sg][9]) + (red[sg][10] + red[sg][11])) +
+        ((red[sg][12] + red[sg][13]) + (red[sg][14] + red[sg][15])))) +
+      ((((red[sg][16] + red[sg][17]) + (red[sg][18] + red[sg][19])) +
+        ((red[sg][20] + red[sg][21]) + (red[sg][22] + red[sg][23]))) +
+       (((red[sg][24] + red[sg][25]) + (red[sg][26] + red[sg][27])) +
+        ((red[sg][28] + red[sg][29]) + (red[sg][30] + red[sg][31]))));
+  if (live_row && lane == 0u) reductions[sg] = a;
+  barrier();
+  if (tid == 0u) {
+    float total = 0.0f;
+    for (uint g = 0u; g < 8u; ++g) total += reductions[g];
+    reductions[0] = inversesqrt(total / float(HeadDim) + 1e-6);
+  }
+  barrier();
+  const float inverse = reductions[0];
+  if (worker) {
+    normalized[tid] =
+        uint(bf16Of(element * inverse * bf16val(k_norm.v[tid])));
+    values.v[uint(val0) + tid * Window] =
+        context_kv.v[uint(src0) + KWidth + tid];
+  }
+  barrier();
+  if (worker && tid < HeadDim / 2u) {
+    const uint64_t r0 = uint64_t(row) * (HeadDim / 2u);
+    const float first = bf16bits(normalized[tid]);
+    const float second = bf16bits(normalized[tid + HeadDim / 2u]);
+    const float cosine = rope_cos.v[uint(r0) + tid];
+    const float sine = rope_sin.v[uint(r0) + tid];
+    keys.v[uint(key0) + tid] = bf16Of(first * cosine - second * sine);
+    keys.v[uint(key0) + tid + HeadDim / 2u] =
+        bf16Of(second * cosine + first * sine);
+  }
+}

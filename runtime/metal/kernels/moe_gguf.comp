@@ -1,0 +1,108 @@
+// The Linux af4g64 MoE expert pass, one workgroup per (row, route): the
+// expert's gate and up projections of the row, silu(gate) * up into
+// threadgroup memory, then its down projection times the route's scale into
+// fp32 partials for moe_reduce.comp (kernels/shared/moe_gguf.metal runs the
+// same math on MPP tiles, grouped by expert). af4g64 planes are Splash's
+// tiled image (metal/abi/QuantFormat.h), T = QUANT_TILE_ROWS = 64, stacked
+// per expert: gate/up plane0 holds [experts][inter/T][hidden/32][T][16B],
+// down's [experts][hidden/T][inter/32][T][16B]; meta likewise at two groups
+// a unit. Partials are fp32 [rows][top_k][hidden]; moe_reduce sums them.
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint words[]; } inputBuf;
+layout(set = 0, binding = 1, std430) readonly buffer Routes { uint ids[]; } routeBuf;
+layout(set = 0, binding = 2, std430) readonly buffer Scales { float w[]; } scaleBuf;
+layout(set = 0, binding = 3, std430) readonly buffer GP0 { uint words[]; } gateP0;
+layout(set = 0, binding = 4, std430) readonly buffer GM { uint words[]; } gateMeta;
+layout(set = 0, binding = 5, std430) readonly buffer UP0 { uint words[]; } upP0;
+layout(set = 0, binding = 6, std430) readonly buffer UM { uint words[]; } upMeta;
+layout(set = 0, binding = 7, std430) readonly buffer DP0 { uint words[]; } downP0;
+layout(set = 0, binding = 8, std430) readonly buffer DM { uint words[]; } downMeta;
+layout(set = 0, binding = 9, std430) writeonly buffer Partials { float v[]; } partialBuf;
+layout(set = 0, binding = 10, std140) uniform Params {
+  uint rows;
+  uint top_k;
+  uint hidden;
+  uint inter;
+};
+
+#define QUANT_TILE_ROWS 64u
+#define MAX_INTER 4096u
+
+shared float interStage[MAX_INTER];
+
+float bf16Of(uint word, uint element) {
+  const uint half_ = (word >> ((element & 1u) * 16u)) & 0xffffu;
+  return uintBitsToFloat(half_ << 16u);
+}
+
+float bf16Lo(uint word) { return uintBitsToFloat(word << 16u); }
+float bf16Hi(uint word) { return uintBitsToFloat(word & 0xffff0000u); }
+
+// silu(x) = x / (1 + e^-x), the exp2 form of common/activation.h.
+float silu(float x) { return x / (1.0 + exp2(-x * 1.4426950408889634)); }
+
+void main() {
+  const uint row_ = gl_WorkGroupID.x, slot = gl_WorkGroupID.y;
+  const uint expert = routeBuf.ids[row_ * top_k + slot];
+  const uint lane = gl_LocalInvocationID.x;
+  const uint groups = hidden / 32u, units = groups / 2u;
+  const uint igroups = inter / 32u, iunits = igroups / 2u;
+  const uint xBase = row_ * hidden;
+  // An expert's gate and up planes: each [inter/T][hidden/32][T][16B] of
+  // plane0 and [inter/T][hidden/64][T][4B] of meta, stacked by expert.
+  const uint gatePlaneWords = (inter / QUANT_TILE_ROWS) * groups * QUANT_TILE_ROWS * 4u;
+  const uint gateMetaWords = (inter / QUANT_TILE_ROWS) * units * QUANT_TILE_ROWS;
+  // Phase 1: inter[i] = silu(gate_i . x) * (up_i . x), lanes striding inter.
+  for (uint i = lane; i < inter; i += 256u) {
+    const uint tile = i / QUANT_TILE_ROWS, tr = i % QUANT_TILE_ROWS;
+    const uint gp0 = expert * gatePlaneWords + tile * groups * QUANT_TILE_ROWS * 4u + tr * 4u;
+    const uint gmt = expert * gateMetaWords + tile * units * QUANT_TILE_ROWS + tr;
+    float gate = 0.0, up = 0.0;
+    for (uint g = 0u; g < groups; ++g) {
+      const uint muG = gateMeta.words[gmt + (g >> 1u) * QUANT_TILE_ROWS];
+      const uint muU = upMeta.words[gmt + (g >> 1u) * QUANT_TILE_ROWS];
+      const float sG = bf16Lo(muG), zG = bf16Hi(muG);
+      const float sU = bf16Lo(muU), zU = bf16Hi(muU);
+      const uint wBase = gp0 + g * QUANT_TILE_ROWS * 4u;
+      for (uint c = 0u; c < 4u; ++c) {
+        const uint wG = gateP0.words[wBase + c];
+        const uint wU = upP0.words[wBase + c];
+        for (uint p = 0u; p < 4u; ++p) {
+          const uint e0 = 16u * (p >> 1u) + 4u * c + 2u * (p & 1u);
+          const uint xw = inputBuf.words[(xBase + g * 32u + e0) >> 1];
+          gate = fma(float((wG >> (4u * p)) & 0xfu) * sG + zG, bf16Of(xw, 0u), gate);
+          gate = fma(float((wG >> (16u + 4u * p)) & 0xfu) * sG + zG, bf16Of(xw, 1u), gate);
+          up = fma(float((wU >> (4u * p)) & 0xfu) * sU + zU, bf16Of(xw, 0u), up);
+          up = fma(float((wU >> (16u + 4u * p)) & 0xfu) * sU + zU, bf16Of(xw, 1u), up);
+        }
+      }
+    }
+    interStage[i] = silu(gate) * up;
+  }
+  barrier();
+  // Phase 2: partial[d] = scale * down_e[d] . inter, lanes striding hidden.
+  const uint downPlaneWords = (hidden / QUANT_TILE_ROWS) * igroups * QUANT_TILE_ROWS * 4u;
+  const uint downMetaWords = (hidden / QUANT_TILE_ROWS) * iunits * QUANT_TILE_ROWS;
+  const float scale = scaleBuf.w[row_ * top_k + slot];
+  for (uint d = lane; d < hidden; d += 256u) {
+    const uint tile = d / QUANT_TILE_ROWS, tr = d % QUANT_TILE_ROWS;
+    const uint dp0 = expert * downPlaneWords + tile * igroups * QUANT_TILE_ROWS * 4u + tr * 4u;
+    const uint dmt = expert * downMetaWords + tile * iunits * QUANT_TILE_ROWS + tr;
+    float sum = 0.0;
+    for (uint g = 0u; g < igroups; ++g) {
+      const uint mu = downMeta.words[dmt + (g >> 1u) * QUANT_TILE_ROWS];
+      const float s = bf16Lo(mu), z = bf16Hi(mu);
+      const uint wBase = dp0 + g * QUANT_TILE_ROWS * 4u;
+      for (uint c = 0u; c < 4u; ++c) {
+        const uint w = downP0.words[wBase + c];
+        for (uint p = 0u; p < 4u; ++p) {
+          const uint e0 = 16u * (p >> 1u) + 4u * c + 2u * (p & 1u);
+          sum = fma(float((w >> (4u * p)) & 0xfu) * s + z, interStage[g * 32u + e0], sum);
+          sum = fma(float((w >> (16u + 4u * p)) & 0xfu) * s + z, interStage[g * 32u + e0 + 1u], sum);
+        }
+      }
+    }
+    partialBuf.v[(row_ * top_k + slot) * hidden + d] = scale * sum;
+  }
+}

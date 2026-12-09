@@ -1,0 +1,69 @@
+// fp32 projections of the tensors kept as rows (kernels/shared/gguf_float.
+// metal, ops/Linear.hpp float segments): out[r][n] = sum_k x[r][k] W[n][k],
+// bf16 activations widened exactly. A threadgroup takes output columns
+// [8 tile, 8 tile+8) of a projection's rows [32 y, 32 y+32), the two
+// projections' tiles in order; 256 threads, one output element each.
+// -DGGUF_WEIGHT: 1 = BF16 rows (K*2 bytes), 2 = MLX affine AF8G64 rows
+// (K/64 blocks of {bf16 s, bf16 z, u8 codes[64]} = 68 bytes).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint16_t v[]; } inputBuf;
+layout(set = 0, binding = 1, std430) readonly buffer W0 { uint words[]; } w0Buf;
+layout(set = 0, binding = 2, std430) writeonly buffer Out0 { float v[]; } out0Buf;
+layout(set = 0, binding = 3, std430) readonly buffer W1 { uint words[]; } w1Buf;
+layout(set = 0, binding = 4, std430) writeonly buffer Out1 { float v[]; } out1Buf;
+layout(set = 0, binding = 5, std140) uniform Params {
+  uint rows;
+  uint input_size;
+  uint output_size0;
+  uint output_size1;
+  uint out_stride0;
+  uint out_stride1;
+  uint out_offset0;
+  uint out_offset1;
+};
+
+#ifndef GGUF_WEIGHT
+#define GGUF_WEIGHT 1
+#endif
+
+float bf16f(uint16_t v) { return uintBitsToFloat(uint(v) << 16u); }
+
+uint rd8(uint64_t a, bool w1sel) {
+  const uint w = uint(a >> 2u), s = 8u * (uint(a) & 3u);
+  return (w1sel ? (w1Buf.words[w] >> s) : (w0Buf.words[w] >> s)) & 0xffu;
+}
+float bf16At(uint64_t a, bool w1sel) {
+  return uintBitsToFloat((rd8(a, w1sel) | (rd8(a + 1u, w1sel) << 8u)) << 16u);
+}
+// A weight value of column `column` at input k of the selected projection.
+float weightAt(bool w1sel, uint column, uint k, uint K) {
+#if GGUF_WEIGHT == 2
+  const uint64_t block = (uint64_t(column) * (K / 64u) + k / 64u) * 68u;
+  const float s = bf16At(block, w1sel), z = bf16At(block + 2u, w1sel);
+  return fma(float(rd8(block + 4u + k % 64u, w1sel)), s, z);
+#else
+  return bf16At(uint64_t(column) * K * 2u + uint64_t(k) * 2u, w1sel);
+#endif
+}
+
+void main() {
+  const uint tile = gl_WorkGroupID.x, y = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+  const uint tiles0 = (output_size0 + 7u) / 8u;
+  const bool w1sel = tile >= tiles0;
+  const uint output_size = w1sel ? output_size1 : output_size0;
+  const uint out_stride = w1sel ? out_stride1 : out_stride0;
+  const uint out_offset = w1sel ? out_offset1 : out_offset0;
+  const uint lt = w1sel ? tile - tiles0 : tile;
+  const uint column = lt * 8u + tid % 8u, row = y * 32u + tid / 8u;
+  const uint K = input_size;
+  if (row >= rows || column >= output_size) return;
+  const uint64_t x0 = uint64_t(row) * K;
+  float acc = 0.0f;
+  for (uint k = 0u; k < K; ++k)
+    acc += bf16f(inputBuf.v[uint(x0 + k)]) * weightAt(w1sel, column, k, K);
+  if (w1sel) out1Buf.v[uint(uint64_t(row) * out_stride + out_offset + column)] = acc;
+  else out0Buf.v[uint(uint64_t(row) * out_stride + out_offset + column)] = acc;
+}

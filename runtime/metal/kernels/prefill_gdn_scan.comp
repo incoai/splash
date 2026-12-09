@@ -1,0 +1,126 @@
+// prefill_gdn_scan_vh32: a threadgroup carries 16 rows of a value head's
+// 128x128 recurrent state through the chunk, token by token:
+// S = d*S; m = S*k; S += k*(v-m)*beta; o = S*q. 128 working threads (four
+// simdgroups of eight lanes a row); the module's extra 128 reach barriers.
+// State is fp32; the simdgroup folds of m and o run in xor-butterfly order
+// over the eight lanes of a row through shared memory.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Q { uint16_t v[]; } qBuf;
+layout(set = 0, binding = 1, std430) readonly buffer K { uint16_t v[]; } kBuf;
+layout(set = 0, binding = 2, std430) readonly buffer V { uint16_t v[]; } vBuf;
+layout(set = 0, binding = 3, std430) readonly buffer Decay { float v[]; } decay;
+layout(set = 0, binding = 4, std430) readonly buffer Beta { uint16_t v[]; } beta;
+layout(set = 0, binding = 5, std430) readonly buffer SIn { float v[]; } state_in;
+layout(set = 0, binding = 6, std430) writeonly buffer SOut { float v[]; } state_out;
+layout(set = 0, binding = 7, std430) writeonly buffer Out { uint16_t v[]; } outputBuf;
+layout(set = 0, binding = 8, std140) uniform Params { uint tokens; } params;
+
+#ifndef VH
+#define VH 32u
+#endif
+shared float keys[2048];
+shared float queries[2048];
+shared float values[256];
+shared float gates[32];
+shared float fold[128];
+
+float bf16f(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+  const uint group = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex;
+  const uint sg = tid / 32u, lane = tid % 32u;
+  const uint value_head = group / 8u;
+  const uint key_head = value_head / (VH / 16u);
+  const uint row_base = (group % 8u) * 16u;
+  const uint row = sg * 4u + lane / 8u;
+  const uint column = (lane % 8u) * 16u;
+  const bool worker = tid < 128u;
+  const uint64_t state_base =
+      (uint64_t(value_head) * 128u + row_base + row) * 128u + column;
+  vec4 state[4];
+  for (uint c = 0; c < 4u; ++c)
+    for (uint h = 0; h < 4u; ++h) state[c][h] = worker ? state_in.v[uint(state_base) + c * 4u + h] : 0.0;
+
+  const uint tokens = params.tokens;
+  for (uint start = 0u; start < tokens; start += 16u) {
+    // Stage this block's k/q/v/decay/beta (each thread 16 k + 16 q, the
+    // first simdgroup the values, the first 16 the gates).
+    if (worker) {
+      for (uint n = 0; n < 2u; ++n) {
+        const uint element = (n * 128u + tid) * 8u;
+        const uint token = start + element / 128u;
+        if (token < tokens) {
+          const uint64_t base = (uint64_t(token) * 16u + key_head) * 128u + element % 128u;
+          for (uint h = 0; h < 8u; ++h) {
+            keys[element + h] = bf16f(kBuf.v[uint(base) + h]);
+            queries[element + h] = bf16f(qBuf.v[uint(base) + h]);
+          }
+        }
+      }
+      if (tid < 32u) {
+        const uint element = tid * 8u;
+        const uint token = start + element / 16u;
+        if (token < tokens) {
+          const uint64_t base =
+              (uint64_t(token) * VH + value_head) * 128u + row_base + element % 16u;
+          for (uint h = 0; h < 8u; ++h) values[element + h] = bf16f(vBuf.v[uint(base) + h]);
+        }
+      }
+      if (tid < 16u && start + tid < tokens) {
+        const uint gate = (start + tid) * VH + value_head;
+        gates[tid] = decay.v[gate];
+        gates[16u + tid] = bf16f(beta.v[gate]);
+      }
+    }
+    barrier();
+    const uint count = min(16u, tokens - start);
+    for (uint t = 0; t < count; ++t) {
+      if (worker) {
+        const float d = gates[t];
+        float partial = 0.0;
+        for (uint c = 0; c < 4u; ++c) {
+          state[c] *= d;
+          for (uint h = 0; h < 4u; ++h)
+            partial = fma(state[c][h], keys[t * 128u + column + c * 4u + h], partial);
+        }
+        fold[tid] = partial;
+      }
+      barrier();
+      float memory = 0.0;
+      if (worker) {
+        const uint b = tid - (lane % 8u); // first lane of this thread's row
+        memory = ((fold[b] + fold[b + 1u]) + (fold[b + 2u] + fold[b + 3u])) +
+                 ((fold[b + 4u] + fold[b + 5u]) + (fold[b + 6u] + fold[b + 7u]));
+        const float delta = (values[t * 16u + row] - memory) * gates[16u + t];
+        float partial = 0.0;
+        for (uint c = 0; c < 4u; ++c) {
+          for (uint h = 0; h < 4u; ++h) {
+            state[c][h] = fma(keys[t * 128u + column + c * 4u + h], delta, state[c][h]);
+            partial = fma(state[c][h], queries[t * 128u + column + c * 4u + h], partial);
+          }
+        }
+        fold[tid] = partial;
+      }
+      barrier();
+      if (worker && lane % 8u == 0u) {
+        const uint b = tid;
+        const float result =
+            ((fold[b] + fold[b + 1u]) + (fold[b + 2u] + fold[b + 3u])) +
+            ((fold[b + 4u] + fold[b + 5u]) + (fold[b + 6u] + fold[b + 7u]));
+        outputBuf.v[uint((uint64_t(start + t) * VH + value_head) * 128u + row_base + row)] =
+            bf16Of(result);
+      }
+    }
+    barrier();
+  }
+  if (worker)
+    for (uint c = 0; c < 4u; ++c)
+      for (uint h = 0; h < 4u; ++h) state_out.v[uint(state_base) + c * 4u + h] = state[c][h];
+}

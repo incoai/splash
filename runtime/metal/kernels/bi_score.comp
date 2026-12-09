@@ -1,0 +1,86 @@
+// The Linux block-indexer score (shared/block_indexer.metal's
+// block_indexer_score): one 256-thread workgroup per tile of 8 rows by 32
+// blocks of a prompt sequence's batch. The tile's query heads and pooled
+// keys stage in shared memory; the Metal matmul2d products are serial dots —
+// products[(row * HEADS + head) * SCORE_BLOCKS + key], a row's score of a
+// block the relu-sum of its heads' dots over sqrt(dimension).
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+#define DIM 128u
+#define HEADS 4u
+#define BLOCK 4u
+#define PAGE_BLOCKS 8u
+#define SCORE_ROWS 8u
+#define SCORE_BLOCKS 32u
+#define SCORE_THREADS 256u
+
+layout(set = 0, binding = 0, std430) readonly buffer Q { uint16_t e[]; } queries;
+// SplashKvPage entries: extent | page index in the low 14 bits; binding 4 is
+// the index plane the entries' extent names.
+layout(set = 0, binding = 1, std430) readonly buffer IT { uint64_t e[]; } indexTable;
+layout(set = 0, binding = 2, std430) writeonly buffer Scores { float e[]; } scores;
+// BlockIndexerSequenceParams: first_position, rows, blocks, row_offset,
+// top_blocks, mask_words, score_stride, index_offset, rope_scale.
+layout(set = 0, binding = 3, std140) uniform Params { uvec4 p[3]; } params;
+layout(set = 0, binding = 4, std430) readonly buffer Index { uint16_t e[]; } indexPlane;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+shared uint16_t tile_q[SCORE_ROWS * HEADS * DIM];
+shared uint16_t tile_k[SCORE_BLOCKS * DIM];
+shared float products[SCORE_ROWS * HEADS * SCORE_BLOCKS];
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint row0 = gl_WorkGroupID.y * SCORE_ROWS, block0 = gl_WorkGroupID.x * SCORE_BLOCKS;
+  if (row0 >= param(1u))
+    return;
+  uint last = min(param(1u), row0 + SCORE_ROWS);
+  uint complete = (param(0u) + param(3u) + last) / BLOCK;
+  if (block0 >= complete || complete <= param(4u))
+    return;
+  // All blockindexer entries share local size 1024 (see bi_project): threads
+  // past SCORE_THREADS do no writes but reach every barrier.
+  bool worker = tid < SCORE_THREADS;
+  if (worker) {
+    for (uint i = tid; i < SCORE_ROWS * HEADS * DIM; i += SCORE_THREADS)
+      tile_q[i] = i / (HEADS * DIM) < last - row0
+                      ? queries.e[(param(3u) + row0) * HEADS * DIM + i]
+                      : uint16_t(0u);
+    for (uint i = tid; i < SCORE_BLOCKS * DIM; i += SCORE_THREADS) {
+      uint b = block0 + i / DIM;
+      uint16_t v = uint16_t(0u);
+      if (b < complete) {
+        uint page = uint(indexTable.e[b / PAGE_BLOCKS] & 0x3fffu);
+        v = indexPlane.e[param(7u) / 2u + (page * PAGE_BLOCKS + b % PAGE_BLOCKS) * DIM + i % DIM];
+      }
+      tile_k[i] = v;
+    }
+  }
+  barrier();
+  if (worker)
+    for (uint i = tid; i < SCORE_ROWS * HEADS * SCORE_BLOCKS; i += SCORE_THREADS) {
+      uint m = i / SCORE_BLOCKS, n = i % SCORE_BLOCKS;
+      float acc = 0.0;
+      for (uint d = 0u; d < DIM; ++d)
+        acc += bf16w(tile_q[m * DIM + d]) * bf16w(tile_k[n * DIM + d]);
+      products[i] = acc;
+    }
+  barrier();
+  if (worker)
+  for (uint i = tid; i < SCORE_ROWS * SCORE_BLOCKS; i += SCORE_THREADS) {
+    uint r = i / SCORE_BLOCKS, b = i % SCORE_BLOCKS;
+    if (row0 + r >= param(1u) || block0 + b >= complete)
+      continue;
+    float score = 0.0;
+    for (uint h = 0u; h < HEADS; ++h)
+      score += max(products[(r * HEADS + h) * SCORE_BLOCKS + b], 0.0);
+    scores.e[uint(uint64_t(row0 + r) * param(6u)) + block0 + b] =
+        score * inversesqrt(float(DIM));
+  }
+}

@@ -1,0 +1,113 @@
+// draft_select_top16_sharded (decode/sampling.metal): one 256-thread
+// workgroup per (batch, position, shard) of the draft's logit rows. Metal
+// streams vectors and skips most tokens under a rank-16 threshold; the set
+// and order of the shard's top-16 is partition-independent, so each thread
+// here scans its strided share scalar and keeps a sorted register top-16
+// (value desc, token asc). Sixteen rounds then pop the group-wide best.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Logits { float e[]; } logits;
+layout(set = 0, binding = 1, std430) buffer PartialIds { uint e[]; } partial_ids;
+layout(set = 0, binding = 2, std430) buffer PartialValues { float e[]; } partial_values;
+// SelectorBatchParams: anchor[8] words 0-7, lanes 8, vocabulary 9,
+// columns 10, stride 11, leading 12, trailing 13, shards 14.
+layout(set = 0, binding = 3, std140) uniform Params { uvec4 p[4]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+#define K 16u
+shared float lane_v[256];
+shared uint lane_i[256];
+shared float round_values[2][8];
+shared uint round_ids[2][8];
+
+bool top_beats(float v, uint t, float ov, uint ot) { return v > ov || (v == ov && t < ot); }
+
+void top16_insert(inout float values[K], inout uint ids[K], float v, uint t) {
+  for (int slot = 15; slot > 0; --slot) {
+    bool here = top_beats(v, t, values[slot], ids[slot]);
+    bool above = top_beats(v, t, values[slot - 1], ids[slot - 1]);
+    if (here) {
+      values[slot] = above ? values[slot - 1] : v;
+      ids[slot] = above ? ids[slot - 1] : t;
+    }
+  }
+  if (top_beats(v, t, values[0], ids[0])) {
+    values[0] = v;
+    ids[0] = t;
+  }
+}
+
+void top_pop(inout float values[K], inout uint ids[K]) {
+  for (uint slot = 0u; slot + 1u < K; ++slot) {
+    values[slot] = values[slot + 1u];
+    ids[slot] = ids[slot + 1u];
+  }
+  values[K - 1u] = -1.0 / 0.0;
+  ids[K - 1u] = 0xffffffffu;
+}
+
+void main() {
+  const uint group = gl_WorkGroupID.x;
+  const uint tid = gl_LocalInvocationID.x;
+  const uint lane = tid & 31u, sgroup = tid >> 5u;
+  const uint vocabulary = param(10u);
+  const uint shards = param(14u);
+  const uint batch = group / (7u * shards);
+  const uint local = group % (7u * shards);
+  const uint position = local / shards, shard = local % shards;
+  const uint64_t row_start = (uint64_t(batch) * 8u + position + 1u) * param(11u);
+  const uint shard_tokens = (vocabulary + shards - 1u) / shards;
+  const uint begin = min(shard * shard_tokens, vocabulary);
+  const uint end = min(begin + shard_tokens, vocabulary);
+
+  float values[K];
+  uint ids[K];
+  for (uint i = 0u; i < K; ++i) {
+    values[i] = -1.0 / 0.0;
+    ids[i] = 0xffffffffu;
+  }
+  for (uint t = begin + tid; t < end; t += 256u) {
+    const float v = logits.e[uint(row_start) + t];
+    if (top_beats(v, t, values[K - 1u], ids[K - 1u]))
+      top16_insert(values, ids, v, t);
+  }
+
+  for (uint rank = 0u; rank < K; ++rank) {
+    // simd_best_head: group-of-32 max value, then min token among holders.
+    lane_v[tid] = values[0];
+    lane_i[tid] = ids[0];
+    barrier();
+    const uint base = tid & ~31u;
+    float bv = lane_v[base];
+    for (uint i = 1u; i < 32u; ++i) bv = max(bv, lane_v[base + i]);
+    uint bt = 0xffffffffu;
+    for (uint i = 0u; i < 32u; ++i)
+      if (lane_v[base + i] == bv) bt = min(bt, lane_i[base + i]);
+    const uint slot = rank & 1u;
+    if (lane == 0u) {
+      round_values[slot][sgroup] = bv;
+      round_ids[slot][sgroup] = bt;
+    }
+    barrier();
+    float best = round_values[slot][0];
+    uint best_id = round_ids[slot][0];
+    for (uint o = 1u; o < 8u; ++o)
+      if (top_beats(round_values[slot][o], round_ids[slot][o], best, best_id)) {
+        best = round_values[slot][o];
+        best_id = round_ids[slot][o];
+      }
+    if (tid == rank) {
+      const uint leading = param(12u), trailing = param(13u);
+      partial_ids.e[group * K + rank] =
+          best_id < leading || best_id == 0xffffffffu ? best_id : best_id - leading + trailing;
+      partial_values.e[group * K + rank] = best;
+    }
+    if (values[0] == best && ids[0] == best_id)
+      top_pop(values, ids);
+    barrier();
+  }
+}

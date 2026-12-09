@@ -1,0 +1,160 @@
+// gguf_column_fused: the column tile over a fused projection's segments —
+// the grid's 32-column tiles cover the segments in binding order, each tile
+// decoding its segment's planes at its own format (GgufColumnFusedParams).
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint16_t v[]; } inputBuf;
+layout(set = 0, binding = 1, std430) readonly buffer W0a { uint v[]; } w0a;
+layout(set = 0, binding = 2, std430) readonly buffer W1a { uint v[]; } w1a;
+layout(set = 0, binding = 3, std430) readonly buffer Ma { uint v[]; } ma;
+layout(set = 0, binding = 4, std430) readonly buffer W0b { uint v[]; } w0b;
+layout(set = 0, binding = 5, std430) readonly buffer W1b { uint v[]; } w1b;
+layout(set = 0, binding = 6, std430) readonly buffer Mb { uint v[]; } mb;
+layout(set = 0, binding = 7, std430) readonly buffer W0c { uint v[]; } w0c;
+layout(set = 0, binding = 8, std430) readonly buffer W1c { uint v[]; } w1c;
+layout(set = 0, binding = 9, std430) readonly buffer Mc { uint v[]; } mc;
+layout(set = 0, binding = 10, std430) writeonly buffer OutBuf { uint16_t v[]; } outputBuf;
+layout(set = 0, binding = 11, std430) coherent buffer Partials { float v[]; } partials;
+layout(set = 0, binding = 12, std430) coherent buffer Counters { uint v[]; } counters;
+layout(set = 0, binding = 13, scalar) uniform Params {
+  uint rows;
+  uint input_size;
+  uint out_stride;
+  uint cols[3];
+  uint fmt[3];
+  uint offset[3];
+  uint splits;
+} p;
+
+int segSel;
+uint w0rd8(uint64_t a) {
+  const uint w = uint(a >> 2u), s = 8u * (uint(a) & 3u);
+  return ((segSel == 0 ? w0a.v[w] : segSel == 1 ? w0b.v[w] : w0c.v[w]) >> s) & 0xffu;
+}
+uint w1rd8(uint64_t a) {
+  const uint w = uint(a >> 2u), s = 8u * (uint(a) & 3u);
+  return ((segSel == 0 ? w1a.v[w] : segSel == 1 ? w1b.v[w] : w1c.v[w]) >> s) & 0xffu;
+}
+uint mrd8(uint64_t a) {
+  const uint w = uint(a >> 2u), s = 8u * (uint(a) & 3u);
+  return ((segSel == 0 ? ma.v[w] : segSel == 1 ? mb.v[w] : mc.v[w]) >> s) & 0xffu;
+}
+#define RD16(PRE)                                                                      \
+  uint PRE##16(uint64_t a) {                                                           \
+    const uint64_t al = a & ~1ul;                                                        \
+    return PRE##8(al) | (PRE##8(al + 1ul) << 8u);                                        \
+  }                                                                                    \
+  uint PRE##32(uint64_t a) {                                                           \
+    const uint64_t al = a & ~3ul;                                                        \
+    return PRE##8(al) | (PRE##8(al + 1ul) << 8u) | (PRE##8(al + 2ul) << 16u) |            \
+           (PRE##8(al + 3ul) << 24u);                                                    \
+  }
+RD16(w0rd)
+RD16(w1rd)
+RD16(mrd)
+#include "gguf_planes.glsl"
+
+float bf16val(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+
+float weight(uint fmt, uint column, uint k, uint K) {
+  if (fmt >= 19u && fmt <= 36u) {
+    const uint bits = uint[6](2u, 3u, 4u, 5u, 6u, 8u)[(fmt - 19u) / 3u];
+    const uint mg = uint[3](1u, 2u, 4u)[(fmt - 19u) % 3u];
+    return affine_weight(column, k, K, bits, mg);
+  }
+  if (fmt == 41u || fmt == 46u) return f16_weight(column, k, K, fmt == 46u ? 2u : 8u, true);
+  if (fmt == 42u || fmt == 47u) return f16_weight(column, k, K, fmt == 47u ? 2u : 8u, false);
+  if (fmt == 0u) return q4k_weight(column, k, K);
+  if (fmt == 4u) return q6k_weight(column, k, K);
+  if (fmt == 6u) return q80_weight(column, k, K);
+  if (fmt == 15u) return q40_weight(column, k, K);
+  return 0.0;
+}
+
+shared float parts[8][2][32];
+shared uint arrival;
+
+void main() {
+  const uint tid = gl_LocalInvocationIndex, sg = tid / 32u, lane = tid % 32u;
+  const uint tile = gl_WorkGroupID.x, split = gl_WorkGroupID.y;
+  // The segment this tile covers and the tile's index within it.
+  uint acc = p.cols[0] / 32u;
+  segSel = 0;
+  uint local = tile;
+  if (tile >= acc) {
+    local -= acc;
+    acc += p.cols[1] / 32u;
+    segSel = 1;
+    if (tile >= acc) {
+      local -= p.cols[1] / 32u;
+      segSel = 2;
+    }
+  }
+  const uint K = p.input_size, groups = K / 32u;
+  const uint begin = split * groups / p.splits, last_ = (split + 1u) * groups / p.splits;
+  const uint first = begin + sg * (last_ - begin) / 8u, last = begin + (sg + 1u) * (last_ - begin) / 8u;
+  const uint column = local * 32u + lane;
+  const uint out_offset = p.offset[segSel], format = p.fmt[segSel];
+  float sums[2];
+  sums[0] = 0.0;
+  sums[1] = 0.0;
+  for (uint r = 0; r < 2u && r < p.rows; ++r) {
+    for (uint g = first; g < last; ++g) {
+      float sum = 0.0;
+      const uint kb = g * 32u;
+      for (uint e = 0; e < 32u; ++e)
+        sum += weight(format, column, kb + e, K) * bf16val(inputBuf.v[r * K + kb + e]);
+      sums[r] += sum;
+    }
+  }
+  for (uint r = 0; r < 2u; ++r) parts[sg][r][lane] = sums[r];
+  barrier();
+  // Every invocation reaches every barrier: the fold's lanes are a predicate,
+  // not an early return — a barrier under divergent flow is undefined.
+  const bool head = tid < 32u;
+  const uint destination = out_offset + column;
+  if (head) {
+    for (uint r = 0; r < 2u && r < p.rows; ++r) {
+      float total = 0.0;
+      for (uint s = 0; s < 8u; ++s) total += parts[s][r][lane];
+      sums[r] = total;
+    }
+    if (p.splits > 1u) {
+      const uint64_t at = uint64_t(split) * p.rows * p.out_stride + destination;
+      for (uint r = 0; r < 2u && r < p.rows; ++r)
+        partials.v[uint(at + uint64_t(r) * p.out_stride)] = sums[r];
+    }
+  }
+  bool lastSplit = true;
+  if (p.splits > 1u) {
+    memoryBarrierBuffer();
+    barrier();
+    if (tid == 0u)
+      arrival = atomicAdd(counters.v[out_offset / 32u + local], 1u);
+    barrier();
+    lastSplit = arrival == p.splits - 1u;
+    memoryBarrierBuffer();
+    if (head && lastSplit) {
+      for (uint r = 0; r < 2u && r < p.rows; ++r) {
+        float total = 0.0;
+        for (uint s = 0u; s < p.splits; ++s)
+          total += s == split ? sums[r]
+                              : partials.v[uint(uint64_t(s) * p.rows * p.out_stride +
+                                                uint64_t(r) * p.out_stride + destination)];
+        sums[r] = total;
+      }
+    }
+    if (tid == 0u && lastSplit) atomicExchange(counters.v[out_offset / 32u + local], 0u);
+  }
+  if (!(head && lastSplit)) return;
+  for (uint r = 0; r < 2u && r < p.rows; ++r)
+    outputBuf.v[uint(uint64_t(r) * p.out_stride + destination)] = bf16Of(sums[r]);
+}

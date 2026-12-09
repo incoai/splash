@@ -1,0 +1,272 @@
+// draft_attention_bf16_split_q16kv2_causal (decode/draft.metal): one
+// 256-thread workgroup per (query group, lane, split). Serial port of the
+// MMA tile pipeline: scores = Q.K^T per live ring tile, online-softmax row
+// update, P.V accumulate; the last split adds the eight current rows
+// (causal). Q16/KV2: M=32 rows, N=128, D=128, Window=2048, Rows=8.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer Queries { uint16_t e[]; } queries;
+layout(set = 0, binding = 1, std430) readonly buffer Keys0 { uint16_t e[]; } keys0;
+layout(set = 0, binding = 2, std430) readonly buffer Keys1 { uint16_t e[]; } keys1;
+layout(set = 0, binding = 3, std430) readonly buffer Keys2 { uint16_t e[]; } keys2;
+layout(set = 0, binding = 4, std430) readonly buffer Keys3 { uint16_t e[]; } keys3;
+layout(set = 0, binding = 5, std430) readonly buffer Keys4 { uint16_t e[]; } keys4;
+layout(set = 0, binding = 6, std430) readonly buffer Keys5 { uint16_t e[]; } keys5;
+layout(set = 0, binding = 7, std430) readonly buffer Keys6 { uint16_t e[]; } keys6;
+layout(set = 0, binding = 8, std430) readonly buffer Keys7 { uint16_t e[]; } keys7;
+layout(set = 0, binding = 9, std430) readonly buffer Vals0 { uint16_t e[]; } vals0;
+layout(set = 0, binding = 10, std430) readonly buffer Vals1 { uint16_t e[]; } vals1;
+layout(set = 0, binding = 11, std430) readonly buffer Vals2 { uint16_t e[]; } vals2;
+layout(set = 0, binding = 12, std430) readonly buffer Vals3 { uint16_t e[]; } vals3;
+layout(set = 0, binding = 13, std430) readonly buffer Vals4 { uint16_t e[]; } vals4;
+layout(set = 0, binding = 14, std430) readonly buffer Vals5 { uint16_t e[]; } vals5;
+layout(set = 0, binding = 15, std430) readonly buffer Vals6 { uint16_t e[]; } vals6;
+layout(set = 0, binding = 16, std430) readonly buffer Vals7 { uint16_t e[]; } vals7;
+layout(set = 0, binding = 17, std430) readonly buffer QKeys { uint16_t e[]; } query_keys;
+layout(set = 0, binding = 18, std430) readonly buffer QVals { uint16_t e[]; } query_values;
+// DraftAttentionBatchParams: value_stride 0, lanes 1, splits 2,
+// cache_length[8] 3-10.
+layout(set = 0, binding = 19, std140) uniform Params { uvec4 p[3]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+#define M 32u
+#define N 128u
+#define D 128u
+#define ROWS 8u
+#define WINDOW 2048u
+#ifndef QHEADS
+#define QHEADS 16u
+#endif
+#ifndef KVHEADS
+#define KVHEADS 2u
+#endif
+#ifndef GROUPS
+#define GROUPS 4u
+#endif
+#define GROUPSPERKV (GROUPS / KVHEADS)
+#define PARTIALF (M * D + 2u * M)
+#define NEG_INF (-1.0 / 0.0)
+
+shared float score_storage[M * N];
+shared float running[M * D];
+shared float row_max[M];
+shared float row_sum[M];
+shared float previous_scale[M];
+shared float fold_v[256];
+shared uint16_t current_values[D * 16u];
+
+float bf16(uint16_t u) { return uintBitsToFloat(uint(u) << 16u); }
+// An fp32 value inside the queries buffer's u16 words: the split partial
+// blocks follow the lanes' query rows in the same allocation.
+void wrF32(uint w, float f) {
+  const uint b = floatBitsToUint(f);
+  queries.e[w] = uint16_t(b);
+  queries.e[w + 1u] = uint16_t(b >> 16u);
+}
+
+uint16_t keyRd(uint i) {
+  switch (gl_WorkGroupID.y) {
+    case 0u: return keys0.e[i];
+    case 1u: return keys1.e[i];
+    case 2u: return keys2.e[i];
+    case 3u: return keys3.e[i];
+    case 4u: return keys4.e[i];
+    case 5u: return keys5.e[i];
+    case 6u: return keys6.e[i];
+    default: return keys7.e[i];
+  }
+}
+uint16_t valRd(uint i) {
+  switch (gl_WorkGroupID.y) {
+    case 0u: return vals0.e[i];
+    case 1u: return vals1.e[i];
+    case 2u: return vals2.e[i];
+    case 3u: return vals3.e[i];
+    case 4u: return vals4.e[i];
+    case 5u: return vals5.e[i];
+    case 6u: return vals6.e[i];
+    default: return vals7.e[i];
+  }
+}
+
+// A 32-lane fold of this thread group's simdgroup; every thread returns the
+// same value. `fold_v` is scratch; callers keep barriers uniform.
+float laneMax(float v) {
+  const uint tid = gl_LocalInvocationID.x;
+  fold_v[tid] = v;
+  barrier();
+  const uint b = tid & ~31u;
+  float r = fold_v[b];
+  for (uint i = 1u; i < 32u; ++i) r = max(r, fold_v[b + i]);
+  barrier();
+  return r;
+}
+float laneSum(float v) {
+  const uint tid = gl_LocalInvocationID.x;
+  fold_v[tid] = v;
+  barrier();
+  const uint b = tid & ~31u;
+  float r = 0.0;
+  for (uint i = 0u; i < 32u; ++i) r += fold_v[b + i];
+  barrier();
+  return r;
+}
+
+void main() {
+  const uint group = gl_WorkGroupID.x, batch = gl_WorkGroupID.y;
+  const uint split = gl_WorkGroupID.z;
+  const uint tid = gl_LocalInvocationID.x;
+  const uint lane = tid & 31u, sgroup = tid >> 5u;
+  const uint kv_head = group / GROUPSPERKV;
+  const uint cache_length = param(3u + batch);
+  const uint splits = param(2u);
+  const uint value_stride = param(0u);
+  const uint pbase = uint(uint64_t(param(1u)) * ROWS * QHEADS * D) +
+                     ((batch * GROUPS + group) * splits + split) * PARTIALF * 2u;
+  const uint q_base = uint(uint64_t(batch) * ROWS * QHEADS * D) + group * M * D;
+  const uint qk_base = uint(uint64_t(batch) * KVHEADS * ROWS * D) + kv_head * ROWS * D;
+
+  const uint common_start = cache_length >= WINDOW - 1u ? cache_length - (WINDOW - 1u) : 0u;
+  const uint old_count = cache_length - common_start;
+  const uint physical_start = common_start % WINDOW;
+  const uint physical_end = physical_start + old_count;
+  const uint wrapped = physical_end > WINDOW ? (physical_end - WINDOW + N - 1u) / N : 0u;
+  const uint tail_end = (min(physical_end, WINDOW) + N - 1u) / N;
+  const uint resume = max(physical_start / N, wrapped);
+  const uint live_tiles = wrapped + tail_end - resume;
+
+  if (split >= live_tiles && split + 1u != splits) {
+    for (uint i = tid; i < M; i += 256u)
+      wrF32(pbase + (M * D + i) * 2u, NEG_INF);
+    return;
+  }
+
+  for (uint i = tid; i < M * D; i += 256u) running[i] = 0.0;
+  if (tid < M) {
+    row_max[tid] = NEG_INF;
+    row_sum[tid] = 0.0;
+  }
+  barrier();
+
+  for (uint tile = split; tile < live_tiles; tile += splits) {
+    const uint slot = (tile < wrapped ? tile : resume + tile - wrapped) * N;
+    // Scores Q.K^T into shared, serial dots (bf16 x bf16 -> f32).
+    for (uint i = tid; i < M * N; i += 256u) {
+      const uint m = i / N, n = i % N;
+      float acc = 0.0;
+      for (uint d = 0u; d < D; ++d)
+        acc += bf16(queries.e[q_base + m * D + d]) * bf16(keyRd((slot + n) * D + d));
+      score_storage[m * N + n] = acc;
+    }
+    barrier();
+    // Online softmax per row: one simdgroup per row, four columns a lane.
+    for (uint b = 0u; b < M; b += 8u) {
+      const uint m = b + sgroup;
+      const uint proposal_row = m % ROWS;
+      const uint query_position = cache_length + proposal_row;
+      const uint rs = query_position >= WINDOW - 1u ? query_position - (WINDOW - 1u) : 0u;
+      const uint hidden_prefix = rs - common_start;
+      float local_scores[4];
+      float tile_max = NEG_INF;
+      for (uint i = 0u; i < 4u; ++i) {
+        const uint column = lane + i * 32u;
+        const uint key = slot + column;
+        const uint logical_key =
+            key >= physical_start ? key - physical_start : key + WINDOW - physical_start;
+        const bool valid = logical_key < old_count && logical_key >= hidden_prefix;
+        const float score = score_storage[m * N + column] * 0.08838834765;
+        local_scores[i] = valid ? score : NEG_INF;
+        tile_max = max(tile_max, local_scores[i]);
+      }
+      tile_max = laneMax(tile_max);
+      const float next_max = max(row_max[m], tile_max);
+      const bool empty = next_max == NEG_INF;
+      const float scale = empty ? 1.0 : exp(row_max[m] - next_max);
+      float tile_sum = 0.0;
+      for (uint i = 0u; i < 4u; ++i) {
+        local_scores[i] = empty ? 0.0 : exp(local_scores[i] - next_max);
+        tile_sum += local_scores[i];
+      }
+      tile_sum = laneSum(tile_sum);
+      if (lane == 0u) {
+        previous_scale[m] = scale;
+        row_sum[m] = row_sum[m] * scale + tile_sum;
+        row_max[m] = next_max;
+      }
+      for (uint i = 0u; i < 4u; ++i)
+        score_storage[m * N + lane + i * 32u] = local_scores[i];
+    }
+    barrier();
+    // P.V accumulate: one (row, dim) pair per thread slice.
+    for (uint i = tid; i < M * D; i += 256u) {
+      const uint m = i / D, d = i % D;
+      float acc = 0.0;
+      for (uint n = 0u; n < N; ++n)
+        acc += score_storage[m * N + n] * bf16(valRd(d * value_stride + slot + n));
+      running[i] = running[i] * previous_scale[m] + acc;
+    }
+    barrier();
+  }
+
+  if (split + 1u == splits) {
+    // The eight current rows: scores vs query_keys, causal-masked, then the
+    // P.V over the head-major query_values (16-wide padded tile).
+    for (uint i = tid; i < M * ROWS; i += 256u) {
+      const uint m = i / ROWS, n = i % ROWS;
+      float acc = 0.0;
+      for (uint d = 0u; d < D; ++d)
+        acc += bf16(queries.e[q_base + m * D + d]) * bf16(query_keys.e[qk_base + n * D + d]);
+      score_storage[m * N + n] = acc;
+    }
+    barrier();
+    for (uint b = 0u; b < M; b += 8u) {
+      const uint m = b + sgroup;
+      const bool visible = lane < ROWS &&
+#ifdef CAUSAL
+                           lane <= m % ROWS;
+#else
+                           true;
+#endif
+      const float score =
+          visible ? score_storage[m * N + lane] * 0.08838834765 : NEG_INF;
+      const float tile_max = laneMax(score);
+      const float next_max = max(row_max[m], tile_max);
+      const float scale = exp(row_max[m] - next_max);
+      const float probability = exp(score - next_max);
+      const float tile_sum = laneSum(probability);
+      if (lane == 0u) {
+        previous_scale[m] = scale;
+        row_sum[m] = row_sum[m] * scale + tile_sum;
+        row_max[m] = next_max;
+      }
+      if (lane < 16u)
+        score_storage[m * N + lane] = lane < ROWS ? probability : 0.0;
+    }
+    for (uint index = tid; index < D * 16u; index += 256u) {
+      const uint dimension = index / 16u, token = index % 16u;
+      current_values[index] = token < ROWS
+                                  ? query_values.e[qk_base + dimension * ROWS + token]
+                                  : uint16_t(0u);
+    }
+    barrier();
+    for (uint i = tid; i < M * D; i += 256u) {
+      const uint m = i / D, d = i % D;
+      float acc = 0.0;
+      for (uint n = 0u; n < 16u; ++n)
+        acc += score_storage[m * N + n] * bf16(current_values[d * 16u + n]);
+      running[i] = running[i] * previous_scale[m] + acc;
+    }
+    barrier();
+  }
+
+  for (uint i = tid; i < M * D; i += 256u)
+    wrF32(pbase + i * 2u, running[i]);
+  if (tid < M) {
+    wrF32(pbase + (M * D + tid) * 2u, row_max[tid]);
+    wrF32(pbase + (M * D + M + tid) * 2u, row_sum[tid]);
+  }
+}

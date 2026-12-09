@@ -1,0 +1,43 @@
+// A greedy row's token from its shards' partials (decode/sampling.metal).
+// Grid (index, lane); a 32-thread Metal group folds the 16 shards — here
+// the fold is sequential over shard order, deterministic.
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer PartialV { float v[]; } partialValues;
+layout(set = 0, binding = 1, std430) readonly buffer PartialI { uint v[]; } partialIndices;
+layout(set = 0, binding = 2, std430) writeonly buffer Tokens { uint v[]; } tokensBuf;
+layout(set = 0, binding = 3, std430) readonly buffer LaneRows { uvec2 v[]; } laneRowsBuf;
+layout(set = 0, binding = 4, scalar) uniform Params {
+  uint vocabulary;
+  uint mask_words;
+  uint mask_row;
+  uvec4 top_k[2];
+  vec4 temperature[2];
+  vec4 top_p[2];
+  vec4 min_p[2];
+  uint sampling_mask;
+  uint constrained_mask;
+  uint exclude_stop_mask;
+  uvec4 stop_tokens;
+  uint trees;
+};
+
+void main() {
+  const uint batch = gl_WorkGroupID.y, index = gl_WorkGroupID.x;
+  const uvec2 lrows = laneRowsBuf.v[batch];
+  if (gl_LocalInvocationID.x != 0u) return;
+  if (index >= lrows.y || (sampling_mask & (1u << batch)) != 0u) return;
+  const uint s = lrows.x + index;
+  float best = -1.0f / 0.0f;
+  uint best_index = 0xffffffffu;
+  for (uint shard = 0u; shard < 16u; ++shard) {
+    const float v = partialValues.v[s * 16u + shard];
+    const uint i = partialIndices.v[s * 16u + shard];
+    if (v > best || (v == best && i < best_index)) {
+      best = v;
+      best_index = i;
+    }
+  }
+  tokensBuf.v[s] = best_index;
+}

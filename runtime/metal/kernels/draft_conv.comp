@@ -1,0 +1,54 @@
+// draft_conv (decode/draft.metal): the two-stage two-tap draft convolution —
+// each element its row's input times (base + per-row dynamic weight) plus the
+// previous row's tap; the finish stage adds the residual. bf16 in/out.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define ROWS 8u
+#define TAPS 2u
+#define CONV_GROUP 16u
+
+layout(set = 0, binding = 0, std430) readonly buffer In { uint16_t e[]; } input_;
+layout(set = 0, binding = 1, std430) readonly buffer Dyn { uint16_t e[]; } dynamic_;
+layout(set = 0, binding = 2, std430) readonly buffer Base { uint16_t e[]; } base;
+layout(set = 0, binding = 3, std430) readonly buffer Resid { uint16_t e[]; } residual;
+layout(set = 0, binding = 4, std430) buffer Out { uint16_t e[]; } output_;
+// DraftConvBatchParams: finish, hidden.
+layout(set = 0, binding = 5, std140) uniform Params { uvec2 p; } params;
+
+float bf16val(uint16_t u) { return uintBitsToFloat(uint(u) << 16); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+  uint hidden = params.p.y;
+  bool finish = params.p.x != 0u;
+  uint conv_groups = hidden / CONV_GROUP;
+  uint dynamic_width = 2u * TAPS * conv_groups;
+  uint element = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+  if (element >= ROWS * hidden)
+    return;
+  uint64_t base_ = uint64_t(gl_WorkGroupID.y) * ROWS * hidden;
+  uint64_t dyn_ = uint64_t(gl_WorkGroupID.y) * ROWS * dynamic_width;
+  uint row = element / hidden, channel = element % hidden;
+  uint conv_group = channel / CONV_GROUP;
+  uint kind = finish ? 1u : 0u;
+  float value = bf16val(input_.e[uint(base_) + element]) *
+                (bf16val(base.e[kind * TAPS * hidden + channel]) +
+                 bf16val(dynamic_.e[uint(dyn_) + row * dynamic_width +
+                                    kind * TAPS * conv_groups + conv_group]));
+  if (row > 0u) {
+    value += bf16val(input_.e[uint(base_) + (row - 1u) * hidden + channel]) *
+             (bf16val(base.e[(kind * TAPS + 1u) * hidden + channel]) +
+              bf16val(dynamic_.e[uint(dyn_) + row * dynamic_width +
+                                 (kind * TAPS + 1u) * conv_groups +
+                                 conv_group]));
+  }
+  if (finish)
+    value += bf16val(residual.e[uint(base_) + element]);
+  output_.e[uint(base_) + element] = bf16Of(value);
+}

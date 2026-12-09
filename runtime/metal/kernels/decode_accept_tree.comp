@@ -1,0 +1,62 @@
+// decode_accept_tree (decode/sampling.metal): the tokens of each lane's
+// retained verify path — its rows' longest accepted chain from the root,
+// cut at the lane's cap or a stop token. One workgroup per lane; thread 0
+// walks it (the Metal kernel computes identically on every thread).
+#version 460
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define VROWS 16u
+
+layout(set = 0, binding = 0, std430) readonly buffer InTokens { uint e[]; } input_tokens;
+// SplashTreeRow: {ancestors, parent | depth << 16}.
+layout(set = 0, binding = 1, std430) readonly buffer Tree { uvec2 e[]; } tree;
+layout(set = 0, binding = 2, std430) buffer Tokens { uint e[]; } tokens;
+layout(set = 0, binding = 3, std430) writeonly buffer Retained { uint e[]; } retained;
+layout(set = 0, binding = 4, std430) writeonly buffer Accepted { uint e[]; } accepted_count;
+layout(set = 0, binding = 5, std430) writeonly buffer RetainedRows { uint e[]; } retained_rows;
+layout(set = 0, binding = 6, std430) readonly buffer LaneRows { uvec2 e[]; } lane_rows;
+// AcceptBatchParams: remaining[8], stop_tokens[4], thinking_close[8],
+// thinking_also_ends[8].
+layout(set = 0, binding = 7, std140) uniform Params { uvec4 p[7]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+bool stop_token(uint token) {
+  bool stop = false;
+  for (uint place = 0u; place < 4u; ++place)
+    stop = stop || token == param(8u + place);
+  return stop && token != 0xffffffffu;
+}
+
+void main() {
+  if (gl_LocalInvocationIndex != 0u)
+    return;
+  uint batch = gl_WorkGroupID.x;
+  uint first = lane_rows.e[batch].x, rows = lane_rows.e[batch].y;
+  uint path[VROWS];
+  path[0] = 0u;
+  uint accepted = 0u;
+  for (uint row = 0u;;) {
+    uint token = tokens.e[first + row];
+    uint next = 0u;
+    for (uint child = row + 1u; child < rows && next == 0u; ++child)
+      next = (tree.e[first + child].y & 0xffffu) == row && input_tokens.e[first + child] == token
+                 ? child
+                 : 0u;
+    if (next == 0u)
+      break;
+    path[++accepted] = next;
+    row = next;
+  }
+  uint kept = min(accepted + 1u, param(batch));
+  for (uint i = 0u; i < kept; ++i) {
+    uint token = tokens.e[first + path[i]];
+    tokens.e[first + i] = token;
+    if (stop_token(token) ||
+        (token != 0xffffffffu &&
+         (token == param(12u + batch) || token == param(20u + batch))))
+      kept = i + 1u;
+  }
+  accepted_count.e[batch] = min(accepted, kept);
+  retained.e[batch] = kept;
+  retained_rows.e[batch] = tree.e[first + path[kept - 1u]].x;
+}

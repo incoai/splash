@@ -1,0 +1,56 @@
+// The Linux dense-linear kernel, one work item per output element
+// (kernels/shared/dense_linear.metal runs the same math on MPP tiles):
+// output[r][n] = sum_k input[r][k] * weight[n][k] + bias[n], input, weights
+// and bias bf16 packed two to a word, the sum fp32. A row's bits do not
+// depend on the tile, so this layout needs none of Metal's simdgroup
+// machinery to be right; input_size is even, as a packed pair holds two.
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint words[]; } inputBuf;
+layout(set = 0, binding = 1, std430) readonly buffer WBuf { uint words[]; } weightBuf;
+layout(set = 0, binding = 2, std430) readonly buffer BBuf { uint words[]; } biasBuf;
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { uint words[]; } outputBuf;
+// DenseLinearParams (metal/abi/DenseLinear.h), a bytes binding.
+layout(set = 0, binding = 4, std140) uniform Params {
+  uint rows;
+  uint output_size;
+  uint input_size;
+  uint padding;
+};
+
+// A packed word's bf16 half at element index.
+float bf16Of(uint word, uint element) {
+  const uint half_ = (word >> ((element & 1u) * 16u)) & 0xffffu;
+  return uintBitsToFloat(half_ << 16u);
+}
+
+uint bf16Pack(float lo, float hi) {
+  const uint a = (floatBitsToUint(lo) + 0x8000u) >> 16u;
+  const uint b = (floatBitsToUint(hi) + 0x8000u) >> 16u;
+  return a | (b << 16u);
+}
+
+void main() {
+  // One packed word per thread: outputs n and n+1 of one row. The engine's
+  // activation format is bf16 pairs, so the output packs like the inputs.
+  const uint index = gl_GlobalInvocationID.x;
+  const uint pairsPerRow = output_size / 2u;
+  if (index >= rows * pairsPerRow) return;
+  const uint r = index / pairsPerRow, n = (index % pairsPerRow) * 2u;
+  const uint inBase = r * input_size;
+  const uint wBaseLo = n * input_size, wBaseHi = wBaseLo + input_size;
+  float lo = 0.0, hi = 0.0;
+  for (uint k = 0; k + 2u <= input_size; k += 2u) {
+    const uint a = inputBuf.words[(inBase + k) >> 1];
+    const float x = bf16Of(a, 0u), y = bf16Of(a, 1u);
+    const uint b = weightBuf.words[(wBaseLo + k) >> 1];
+    lo = fma(x, bf16Of(b, 0u), lo);
+    lo = fma(y, bf16Of(b, 1u), lo);
+    const uint c = weightBuf.words[(wBaseHi + k) >> 1];
+    hi = fma(x, bf16Of(c, 0u), hi);
+    hi = fma(y, bf16Of(c, 1u), hi);
+  }
+  lo += bf16Of(biasBuf.words[n >> 1], n);
+  hi += bf16Of(biasBuf.words[(n + 1u) >> 1], n + 1u);
+  outputBuf.words[index] = bf16Pack(lo, hi);
+}

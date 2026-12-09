@@ -13,6 +13,15 @@
 namespace splash::model {
 namespace {
 
+// A file's modification time: st_mtimespec on Darwin, st_mtim elsewhere.
+[[nodiscard]] constexpr const struct timespec &modified(const struct stat &status) noexcept {
+#if defined(__APPLE__)
+  return status.st_mtimespec;
+#else
+  return status.st_mtim;
+#endif
+}
+
 // A source is a model's own file, so its failures name it.
 [[noreturn]] void fail(const char *operation, const std::filesystem::path &path) {
   throw std::system_error(errno, std::generic_category(), std::string(operation) + " " + path.string());
@@ -44,7 +53,13 @@ struct WeightSource::Impl {
     if (file < 0) fail("unable to open", path);
     // Loading reads each tensor once into memory: through the page cache it
     // would leave another copy of the model there.
-    if (fstat(file, &state) || fcntl(file, F_NOCACHE, 1)) {
+#if defined(__APPLE__)
+    const bool cacheHintFailed = fstat(file, &state) || fcntl(file, F_NOCACHE, 1);
+#else
+    const bool cacheHintFailed = fstat(file, &state) ||
+        posix_fadvise(file, 0, 0, POSIX_FADV_NOREUSE) != 0;
+#endif
+    if (cacheHintFailed) {
       const int error = errno;
       close(file);
       errno = error;
@@ -65,8 +80,8 @@ int WeightSource::descriptor() const noexcept { return impl_->file; }
 uint64_t WeightSource::bytes() const noexcept { return uint64_t(impl_->state.st_size); }
 std::array<int64_t, 5> WeightSource::identity() const noexcept {
   const struct stat &opened = impl_->state;
-  return {int64_t(opened.st_dev), int64_t(opened.st_ino), int64_t(opened.st_size), opened.st_mtimespec.tv_sec,
-          opened.st_mtimespec.tv_nsec};
+  return {int64_t(opened.st_dev), int64_t(opened.st_ino), int64_t(opened.st_size), modified(opened).tv_sec,
+          modified(opened).tv_nsec};
 }
 void WeightSource::setDataOffset(uint64_t offset) {
   if (offset > bytes()) throw std::runtime_error("weight source data starts past its end: " + impl_->path.string());
@@ -89,8 +104,8 @@ void WeightSource::checkUnchanged() const {
   struct stat current{};
   if (fstat(impl_->file, &current)) fail("unable to stat", impl_->path);
   const struct stat &opened = impl_->state;
-  if (current.st_size != opened.st_size || current.st_mtimespec.tv_sec != opened.st_mtimespec.tv_sec ||
-      current.st_mtimespec.tv_nsec != opened.st_mtimespec.tv_nsec)
+  if (current.st_size != opened.st_size || modified(current).tv_sec != modified(opened).tv_sec ||
+      modified(current).tv_nsec != modified(opened).tv_nsec)
     throw std::runtime_error("weight source was written while the model is loaded: " + impl_->path.string());
 }
 

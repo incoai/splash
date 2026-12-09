@@ -1,0 +1,37 @@
+// The target rows of a decode step's packed rows (kernels/shared/rope.metal,
+// ops::RoPE::addTreeTables): group (row, lane), pair-index threads each take
+// a pair of the lane's row at its anchor's position plus the row's depth.
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer LayoutBuf { uvec2 v[]; } layoutBuf;
+layout(set = 0, binding = 1, std430) readonly buffer TreeBuf { uvec2 v[]; } treeBuf;
+layout(set = 0, binding = 2, std430) readonly buffer TargetInvF { float v[]; } targetInvF;
+layout(set = 0, binding = 3, std430) writeonly buffer TargetCos { float v[]; } targetCos;
+layout(set = 0, binding = 4, std430) writeonly buffer TargetSin { float v[]; } targetSin;
+layout(set = 0, binding = 5, scalar) uniform Params {
+  uint lanes;
+  uint rows;
+  float target_scale;
+  uint anchors[8];
+};
+
+#define TARGET_PAIRS 32u
+
+void main() {
+  const uint row = gl_WorkGroupID.x, lane = gl_WorkGroupID.y;
+  const uint pair = gl_LocalInvocationID.x;
+  if (lane >= lanes || pair >= TARGET_PAIRS) return;
+  const uvec2 lr = layoutBuf.v[lane];
+  if (row >= lr.y || uint64_t(lr.x) + lr.y > rows) return;
+  const uint packed_ = lr.x + row;
+  // SplashTreeRow { u32 ancestors; u16 parent; u16 depth }: the depth is the
+  // high 16 bits of the second word.
+  const uint depth = treeBuf.v[packed_].y >> 16u;
+  const uint position = anchors[lane] + depth;
+  const float angle = float(position) * targetInvF.v[pair];
+  const uint64_t at = uint64_t(packed_) * TARGET_PAIRS + pair;
+  targetCos.v[uint(at)] = cos(angle) * target_scale;
+  targetSin.v[uint(at)] = sin(angle) * target_scale;
+}

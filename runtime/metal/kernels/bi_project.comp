@@ -1,0 +1,78 @@
+// The Linux block-indexer projection (shared/block_indexer.metal's
+// block_indexer_project): one 128-thread workgroup per (row, head, sequence),
+// RMS-normalizing and RoPE-rotating the query heads to bf16 [row][head][dim],
+// the key head (head == HEADS) written raw. The simdgroup RMS sum is a serial
+// shared-memory reduction — identical value on any subgroup width.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+#define DIM 128u
+#define HEADS 4u
+#define PAIRS 32u
+#define MAXBATCH 8u
+#define RMS_EPS 1e-6
+
+layout(set = 0, binding = 0, std430) readonly buffer Q { float e[]; } query;
+layout(set = 0, binding = 1, std430) readonly buffer K { float e[]; } key;
+layout(set = 0, binding = 2, std430) readonly buffer QN { float e[]; } qnorm;
+layout(set = 0, binding = 3, std430) readonly buffer RC { float e[]; } rope_cos;
+layout(set = 0, binding = 4, std430) readonly buffer RS { float e[]; } rope_sin;
+layout(set = 0, binding = 5, std430) writeonly buffer QO { uint16_t e[]; } queries;
+layout(set = 0, binding = 6, std430) writeonly buffer KO { uint16_t e[]; } keys;
+// SplashLaneRows pairs {first, rows}.
+layout(set = 0, binding = 7, std430) readonly buffer Layout { uvec2 e[]; } layoutBuf;
+// BlockIndexerProjectParams: sequences, rows.
+layout(set = 0, binding = 8, std140) uniform Params { uvec4 p[1]; } params;
+uint param(uint i) { return params.p[0][i]; }
+
+shared float vsq[DIM];
+shared float rotated[DIM];
+
+uint16_t bf16u(float v) {
+  uint u = floatBitsToUint(v);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint head = gl_WorkGroupID.y;
+  if (gl_WorkGroupID.z >= min(param(0u), MAXBATCH))
+    return;
+  uvec2 rows = layoutBuf.e[gl_WorkGroupID.z];
+  if (gl_WorkGroupID.x >= rows.y || uint64_t(rows.x) + rows.y > uint64_t(param(1u)))
+    return;
+  uint64_t row = uint64_t(rows.x) + gl_WorkGroupID.x;
+  if (head == HEADS) {
+    if (tid < DIM)
+      keys.e[uint(row * DIM + tid)] = bf16u(key.e[uint(row * DIM + tid)]);
+    return;
+  }
+  // All blockindexer entries share local size 1024 (lavapipe applies the
+  // module's last LocalSize to every entry): threads past DIM do no writes
+  // but reach every barrier — exiting early corrupts aarch64 llvmpipe.
+  bool worker = tid < DIM;
+  float value = worker ? query.e[uint((row * HEADS + head) * DIM + tid)] : 0.0;
+  // indexer_rms_scale: simd_sum(value*value) over the workgroup, as a serial
+  // shared-memory reduction (identical total on any subgroup width).
+  if (worker) vsq[tid] = value * value;
+  barrier();
+  float total = 0.0;
+  for (uint g = 0u; g < DIM; ++g) total += vsq[g];
+  float scale = inversesqrt(total / float(DIM) + RMS_EPS);
+  // indexer_rotate_store: stage, then rotate pairs (i, i+PAIRS) by the row's
+  // table; threads past 2*PAIRS store unrotated.
+  float normed = worker ? value * scale * qnorm.e[tid] : 0.0;
+  if (worker) rotated[tid] = normed;
+  barrier();
+  float result = normed;
+  uint base = uint(row) * PAIRS;
+  if (tid < PAIRS)
+    result = normed * rope_cos.e[base + tid] - rotated[tid + PAIRS] * rope_sin.e[base + tid];
+  else if (tid < 2u * PAIRS)
+    result = normed * rope_cos.e[base + tid - PAIRS] + rotated[tid - PAIRS] * rope_sin.e[base + tid - PAIRS];
+  if (worker)
+    queries.e[uint((row * HEADS + head) * DIM + tid)] = bf16u(result);
+}

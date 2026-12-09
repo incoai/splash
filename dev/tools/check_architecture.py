@@ -429,7 +429,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # held through its publication, which its lane's retired checkpoint and the
 # room made for it left without units of blocks another writer took over
 # (Cache::TailHold).
-ENGINE_LINE_BUDGET = 35_321
+# 35,504 adds 183 for the Linux halves that share engine's files with their
+# macOS halves (one file per class, the platform parts inside): the memory
+# governor's /proc and PSI telemetry beside its mach one, the disk tier's
+# mountinfo lookup beside fstatfs, and each cache file's portable
+# modification time.
+ENGINE_LINE_BUDGET = 35_504
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

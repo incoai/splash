@@ -14,7 +14,11 @@
 #include "ops/AneFfnMeasurement.hpp"
 #include "ops/KvSlotFormat.hpp"
 
+#if defined(__APPLE__)
 #import <Foundation/Foundation.h>
+#else
+#include <sys/utsname.h>
+#endif
 
 #include <array>
 #include <chrono>
@@ -80,12 +84,14 @@ constexpr auto kProbation = supervision::kProbation;
 
 // A cache root the engine made stays out of Time Machine backups, as
 // ~/Library/Caches and $TMPDIR do: its files change with every write.
-void excludeFromBackups(const std::filesystem::path &root) {
+void excludeFromBackups([[maybe_unused]] const std::filesystem::path &root) {
+#if defined(__APPLE__)
   NSURL *url = [NSURL fileURLWithPath:@(root.c_str()) isDirectory:YES];
   NSError *error = nil;
   if (![url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&error])
     logLine("Persistent cache root ", root.string(), " stays in Time Machine backups (",
             error.localizedDescription.UTF8String, ").");
+#endif
 }
 
 // A KV file of the tier, one for each component of a block's copy
@@ -1724,9 +1730,14 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
     });
     return prepared;
   };
+#if defined(__APPLE__)
+  const std::string osVersion = [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String;
+#else
+  utsname system_{};
+  const std::string osVersion = uname(&system_) ? std::string() : system_.release;
+#endif
   const std::string key = ops::AneFfn::calibrationKey(*layers, linear) + " device " +
-                          backend.capabilities().deviceName + " macos " +
-                          [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String + " build " +
+                          backend.capabilities().deviceName + " macos " + osVersion + " build " +
                           std::string(buildId) + " most ";
   model.recall = [key](uint32_t maxAneUnits) -> std::optional<ops::ane_ffn::Calibration> {
     const std::optional<std::string> line = ane::recall(key + std::to_string(maxAneUnits));

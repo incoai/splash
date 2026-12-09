@@ -1,0 +1,144 @@
+// block_indexer_score_tree (shared/block_indexer.metal): score tiles of a
+// verify path's rows by its completed blocks — the last x-group scores the
+// rows' own block keys; earlier groups score the lane's index extents (BDA).
+// Grid (block tiles, row tiles of 8, lanes); 256 threads.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define DIM 128u
+#define HEADS 4u
+#define BLOCK 4u
+#define PAGE_BLOCKS 8u
+#define PAGE_INDEX_MASK 0x3fffu
+#define SCORE_ROWS 8u
+#define SCORE_BLOCKS 32u
+
+layout(set = 0, binding = 0, std430) readonly buffer Q { uint16_t e[]; } queries;
+layout(set = 0, binding = 1, std430) readonly buffer BK { uint16_t e[]; } block_keys;
+layout(set = 0, binding = 2, std430) readonly buffer Tree { uvec2 e[]; } tree;
+layout(set = 0, binding = 3, std430) readonly buffer LaneRows { uvec2 e[]; } lane_rows;
+layout(set = 0, binding = 4, std430) readonly buffer IT0 { uint64_t e[]; } it0;
+layout(set = 0, binding = 5, std430) readonly buffer IT1 { uint64_t e[]; } it1;
+layout(set = 0, binding = 6, std430) readonly buffer IT2 { uint64_t e[]; } it2;
+layout(set = 0, binding = 7, std430) readonly buffer IT3 { uint64_t e[]; } it3;
+layout(set = 0, binding = 8, std430) readonly buffer IT4 { uint64_t e[]; } it4;
+layout(set = 0, binding = 9, std430) readonly buffer IT5 { uint64_t e[]; } it5;
+layout(set = 0, binding = 10, std430) readonly buffer IT6 { uint64_t e[]; } it6;
+layout(set = 0, binding = 11, std430) readonly buffer IT7 { uint64_t e[]; } it7;
+layout(set = 0, binding = 12, std430) writeonly buffer Scores { float e[]; } scores;
+// BlockIndexerTreeParams.
+layout(set = 0, binding = 13, std140) uniform Params { uvec4 p[6]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Extent {
+  uint v[134217728];
+};
+
+shared uint16_t tile_q[SCORE_ROWS * HEADS * DIM];
+shared uint16_t tile_k[SCORE_BLOCKS * DIM];
+shared float products[SCORE_ROWS * HEADS * SCORE_BLOCKS];
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t extent_bf16u(uint64_t a) {
+  uint w = Extent(a & ~3ul).v[0];
+  return uint16_t((a & 2ul) != 0ul ? w >> 16u : w);
+}
+uint64_t index_table(uint i, uint batch) {
+  switch (batch) {
+    case 0u: return it0.e[i];
+    case 1u: return it1.e[i];
+    case 2u: return it2.e[i];
+    case 3u: return it3.e[i];
+    case 4u: return it4.e[i];
+    case 5u: return it5.e[i];
+    case 6u: return it6.e[i];
+    default: return it7.e[i];
+  }
+}
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint row0 = gl_WorkGroupID.y * SCORE_ROWS, batch = gl_WorkGroupID.z;
+  bool live = batch < min(param(0u), 8u);
+  uvec2 lane = live ? lane_rows.e[batch] : uvec2(0u);
+  live = live && row0 < lane.y;
+  uint rows = min(SCORE_ROWS, lane.y - row0);
+  uint anchor = param(1u + batch);
+  uint history = anchor / BLOCK, block0 = gl_WorkGroupID.x * SCORE_BLOCKS;
+  bool own = gl_WorkGroupID.x + 1u == gl_NumWorkGroups.x;
+  live = live && !((anchor + row0 + rows) / BLOCK <= param(18u) ||
+                   (!own && block0 >= history));
+  uint first = lane.x + row0;
+  if (live) {
+    for (uint i = tid; i < SCORE_ROWS * HEADS * DIM; i += 256u)
+      tile_q[i] = i / (HEADS * DIM) < rows
+                      ? queries.e[first * HEADS * DIM + i]
+                      : uint16_t(0u);
+    if (own) {
+      for (uint i = tid; i < SCORE_BLOCKS * DIM; i += 256u) {
+        uint row = i / DIM;
+        tile_k[i] =
+            (row < lane.y &&
+             (anchor + (tree.e[lane.x + row].y >> 16u)) % BLOCK == BLOCK - 1u)
+                ? block_keys.e[(lane.x + row) * DIM + i % DIM]
+                : uint16_t(0u);
+      }
+    } else {
+      for (uint i = tid; i < SCORE_BLOCKS * DIM; i += 256u) {
+        uint b = block0 + i / DIM;
+        uint16_t v = uint16_t(0u);
+        if (b < history) {
+          uint64_t entry = index_table(b / PAGE_BLOCKS, batch);
+          uint index = uint(entry) & PAGE_INDEX_MASK;
+          uint64_t base = entry - index + param(21u);
+          v = extent_bf16u(base +
+                           ((index * PAGE_BLOCKS + b % PAGE_BLOCKS) * DIM +
+                            i % DIM) * 2ul);
+        }
+        tile_k[i] = v;
+      }
+    }
+  }
+  barrier();
+  if (live)
+    for (uint i = tid; i < SCORE_ROWS * HEADS * SCORE_BLOCKS; i += 256u) {
+      uint m = i / SCORE_BLOCKS, n = i % SCORE_BLOCKS;
+      float acc = 0.0;
+      for (uint d = 0u; d < DIM; ++d)
+        acc += bf16w(tile_q[m * DIM + d]) * bf16w(tile_k[n * DIM + d]);
+      products[i] = acc;
+    }
+  barrier();
+  if (!live)
+    return;
+  if (own) {
+    if (tid < rows) {
+      uint depth = 0u;
+      for (uint rest = tree.e[first + tid].x; rest != 0u;
+           rest &= rest - 1u, ++depth)
+        if ((anchor + depth) % BLOCK == BLOCK - 1u) {
+          uint b = uint(findLSB(rest));
+          float score = 0.0;
+          for (uint h = 0u; h < HEADS; ++h)
+            score += max(products[(tid * HEADS + h) * SCORE_BLOCKS + b], 0.0);
+          scores.e[uint(uint64_t(first + tid) * param(20u)) +
+                   (anchor + depth) / BLOCK] =
+              score * inversesqrt(float(DIM));
+        }
+    }
+    return;
+  }
+  for (uint i = tid; i < SCORE_ROWS * SCORE_BLOCKS; i += 256u) {
+    uint r = i / SCORE_BLOCKS, b = i % SCORE_BLOCKS;
+    if (r >= rows || block0 + b >= history)
+      continue;
+    float score = 0.0;
+    for (uint h = 0u; h < HEADS; ++h)
+      score += max(products[(r * HEADS + h) * SCORE_BLOCKS + b], 0.0);
+    scores.e[uint(uint64_t(first + r) * param(20u)) + block0 + b] =
+        score * inversesqrt(float(DIM));
+  }
+}

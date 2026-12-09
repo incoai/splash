@@ -1,9 +1,11 @@
-#import "ane/Program.hpp"
+#include "ane/Program.hpp"
 
 #include "Checked.hpp"
 #ifdef SPLASH_ANE_INSTRUMENTATION
 #include "ane/ProgramInstrumentation.hpp"
 #endif
+
+#if defined(__APPLE__)
 
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
@@ -864,3 +866,174 @@ void forget(std::string_view key) noexcept {
 }
 
 } // namespace splash::ane
+
+#else
+
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <unistd.h>
+#include <vector>
+
+namespace splash::ane {
+
+namespace {
+
+uint32_t elementBytes(Surface::Element element) noexcept { return element == Surface::Element::Int8 ? 1 : 2; }
+
+// FNV-1a of `bytes`, continuing `hash`, in hexadecimal: the names of the
+// cache's files.
+constexpr uint64_t kFnvBasis = 14695981039346656037ULL;
+uint64_t fnv1a(std::span<const uint8_t> bytes, uint64_t hash = kFnvBasis) {
+  for (const uint8_t byte : bytes) hash = (hash ^ byte) * 1099511628211ULL;
+  return hash;
+}
+std::string hex(uint64_t value) {
+  char text[17];
+  std::snprintf(text, sizeof text, "%016llx", static_cast<unsigned long long>(value));
+  return text;
+}
+std::span<const uint8_t> bytesOf(std::string_view text) {
+  return {reinterpret_cast<const uint8_t *>(text.data()), text.size()};
+}
+
+// Writes `file` whole: another process may read it at the same time. A write
+// that fails leaves no partial file.
+void writeWhole(const std::filesystem::path &file, std::span<const uint8_t> bytes) {
+  const std::filesystem::path partial = file.string() + "." + std::to_string(getpid()) + ".partial";
+  struct Removal final {
+    const std::filesystem::path &path;
+    ~Removal() {
+      std::error_code ignored;
+      std::filesystem::remove(path, ignored);
+    }
+  } removal{partial};
+  std::ofstream out(partial, std::ios::binary);
+  out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  out.close();
+  if (!out) throw std::runtime_error("unable to write " + file.string());
+  std::filesystem::rename(partial, file);
+}
+
+std::filesystem::path rememberedFile(std::string_view key) {
+  return cacheDirectory() / ("remembered-" + hex(fnv1a(bytesOf(key))));
+}
+
+[[noreturn]] void noBackend() { throw Refused("the Neural Engine is available only on macOS"); }
+
+} // namespace
+
+std::filesystem::path cacheDirectory() {
+  if (const char *xdg = std::getenv("XDG_CACHE_HOME"))
+    if (*xdg) return std::filesystem::path(xdg) / "splash-ane";
+  if (const char *home = std::getenv("HOME"))
+    if (*home) return std::filesystem::path(home) / ".cache" / "splash-ane";
+  throw std::runtime_error("no per-user cache directory is named");
+}
+
+std::optional<std::string> unavailable() { return "the Neural Engine is available only on macOS"; }
+
+uint32_t Surface::rowBytes(uint32_t width, Element element) noexcept {
+  return (width * elementBytes(element) + 63) / 64 * 64;
+}
+
+uint64_t Surface::bytes(uint32_t rows, uint32_t width, Element element) noexcept {
+  return alignUp(uint64_t{rowBytes(width, element)} * rows);
+}
+
+const char *Surface::milType(Element element) noexcept { return element == Element::Int8 ? "int8" : "fp16"; }
+
+std::string Surface::strides(uint32_t rows) const {
+  const uint64_t stride = strideBytes / elementBytes(element), plane = uint64_t{rows} * stride;
+  return "[" + std::to_string(plane) + ", " + std::to_string(plane) + ", " + std::to_string(stride) + ", 1]";
+}
+
+std::string Surface::bufferType(uint32_t rows, uint32_t width) const {
+  return std::string("tensor_buffer<") + milType(element) + ", shape=[1, 1, " + std::to_string(rows) + ", " +
+         std::to_string(width) + "], strides=" + strides(rows) + ", interleave_factors=[1, 1, 1, 1]>";
+}
+
+Surface Surface::create(metal::MetalBackend &, uint32_t, uint32_t, Element) {
+  noBackend();
+}
+
+std::vector<uint8_t> constantBlob(std::span<const _Float16> values) {
+  constexpr uint64_t kData = 128;
+  std::vector<uint8_t> blob(kData + values.size_bytes());
+  const auto put = [&](uint64_t offset, auto value) { std::memcpy(blob.data() + offset, &value, sizeof value); };
+  put(0, uint32_t{1}); // blobs
+  put(4, uint32_t{2}); // storage version
+  put(kConstantOffset, uint32_t{0xdeadbeef}); // the record's sentinel
+  put(kConstantOffset + 4, uint32_t{1});      // fp16
+  put(kConstantOffset + 8, uint64_t{values.size_bytes()});
+  put(kConstantOffset + 16, kData);
+  std::memcpy(blob.data() + kData, values.data(), values.size_bytes());
+  return blob;
+}
+
+struct Program::Impl {};
+
+Program::Program(std::string_view, std::span<const uint8_t>, Limits limits,
+                 const std::filesystem::path &) : limits_(std::move(limits)) {
+  noBackend();
+}
+
+Program::~Program() = default;
+
+uint32_t Program::procedure(std::string_view) const { noBackend(); }
+
+const std::vector<std::string> &Program::inputs(uint32_t) const { noBackend(); }
+
+Program::Binding Program::bind(uint32_t, std::span<const Surface>, const Surface &) const {
+  noBackend();
+}
+
+void Program::enqueue(const Binding &, const metal::SharedEvent &, uint64_t, uint64_t,
+                      std::function<void(bool)>) {
+  noBackend();
+}
+
+void Program::unload(Limits) { noBackend(); }
+
+void Program::load(Limits) { noBackend(); }
+
+std::optional<std::string> recall(std::string_view key) noexcept {
+  try {
+    std::ifstream file(rememberedFile(key));
+    std::string line;
+    if (std::getline(file, line)) return line;
+  } catch (const std::exception &) {
+    // Nothing remembered can be read.
+  }
+  return std::nullopt;
+}
+
+bool remember(std::string_view key, std::string_view line) noexcept {
+  try {
+    std::filesystem::create_directories(cacheDirectory());
+    writeWhole(rememberedFile(key), bytesOf(line));
+    return true;
+  } catch (const std::exception &) {
+    return false;
+  }
+}
+
+void forget(std::string_view key) noexcept {
+  std::error_code error;
+  try {
+    std::filesystem::remove(rememberedFile(key), error);
+  } catch (const std::exception &) {
+    // The next start takes what is remembered.
+  }
+}
+
+} // namespace splash::ane
+
+#endif

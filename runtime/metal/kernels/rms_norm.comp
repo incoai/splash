@@ -1,0 +1,62 @@
+// The Linux RMS norm of one bf16 row per workgroup
+// (kernels/shared/normalization.metal's norm_rms): out[c] =
+// bf16(fp32(in[c]) * rsqrt(mean(squares) + 1e-6) * fp32(w[c])). Each of 256
+// threads sums its strided columns' squares, a shared-memory reduce gives
+// the row's inverse RMS, and each thread writes its columns, packed two
+// bf16 to a word as the dense-linear operands are.
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint words[]; } inputBuf;
+layout(set = 0, binding = 1, std430) readonly buffer WBuf { uint words[]; } weightBuf;
+layout(set = 0, binding = 2, std430) buffer OutBuf { uint words[]; } outputBuf;
+layout(set = 0, binding = 3, std140) uniform Params { uint width; } params;
+
+shared float reductions[256];
+shared float inverseRms;
+
+float bf16Of(uint word, uint element) {
+  const uint half_ = (word >> ((element & 1u) * 16u)) & 0xffffu;
+  return uintBitsToFloat(half_ << 16u);
+}
+
+uint bf16Pack(float lo, float hi) {
+  const uint a = (floatBitsToUint(lo) + 0x8000u) >> 16u;
+  const uint b = (floatBitsToUint(hi) + 0x8000u) >> 16u;
+  return a | (b << 16u);
+}
+
+float wval(uint c) {
+#ifdef W_F32
+  return uintBitsToFloat(weightBuf.words[c]);
+#else
+  return bf16Of(weightBuf.words[c >> 1], c);
+#endif
+}
+
+void main() {
+  const uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  float sum = 0.0;
+  for (uint c = tid; c < params.width; c += 256u) {
+    const float v = bf16Of(inputBuf.words[(row * params.width + c) >> 1], c);
+    sum += v * v;
+  }
+  // A shared-memory reduce, powers of two: the Metal kernel's two-level
+  // simdgroup order, with the same fp32 additions.
+  reductions[tid] = sum;
+  barrier();
+  for (uint stride = 128u; stride != 0u; stride >>= 1u) {
+    if (tid < stride) reductions[tid] += reductions[tid + stride];
+    barrier();
+  }
+  if (tid == 0u) inverseRms = inversesqrt(reductions[0] / float(params.width) + 1e-6);
+  barrier();
+  const float inverse = inverseRms;
+  const uint rowBase = row * params.width;
+  for (uint c = tid * 2u; c + 1u < params.width + (params.width & 1u); c += 512u) {
+    const float a = bf16Of(inputBuf.words[(rowBase + c) >> 1], c) * inverse * wval(c);
+    float b = 0.0;
+    if (c + 1u < params.width)
+      b = bf16Of(inputBuf.words[(rowBase + c + 1u) >> 1], c + 1u) * inverse * wval(c + 1u);
+    if (c < params.width) outputBuf.words[(rowBase + c) >> 1] = bf16Pack(a, b);
+  }
+}

@@ -1,0 +1,82 @@
+// state_quantize / state_dequantize (fp32 running state): one thread per 16
+// consecutive values of a layer's value row, a block of 32 per neighbour
+// pair. Codes = round-nearest-even of value/scale clamped to +-127; scale =
+// bf16 of the block's max magnitude over 127 (inf/NaN -> 0x7fc0).
+// -DSTATE_QUANT=1 or -DSTATE_DEQUANT=1.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#ifdef STATE_QUANT
+layout(set = 0, binding = 0, std430) readonly buffer StateBuf { float v[]; } stateBuf;
+layout(set = 0, binding = 1, std430) buffer CodesBuf { uint v[]; } codesBuf;
+#else
+layout(set = 0, binding = 0, std430) buffer CodesBuf { uint v[]; } codesBuf;
+layout(set = 0, binding = 1, std430) writeonly buffer StateBuf { float v[]; } stateBuf;
+#endif
+layout(set = 0, binding = 2, std140) uniform Params {
+  uint64_t state_layer_bytes;
+  uint64_t codes_layer_bytes;
+  uint64_t scales_offset;
+  uint threads_per_layer;
+  uint padding;
+} p;
+
+shared uint amaxes[256];
+
+float bf16f(uint u) { return uintBitsToFloat(u << 16); }
+uint bf16u(float f) {
+  const uint u = floatBitsToUint(f);
+  return (u + 0x8000u + ((u >> 16u) & 1u)) >> 16u;
+}
+
+void main() {
+  const uint index = gl_GlobalInvocationID.x;
+  const uint layer = gl_GlobalInvocationID.y;
+  if (index >= p.threads_per_layer) return;
+#ifdef STATE_QUANT
+  const uint64_t vbase = uint64_t(layer) * p.state_layer_bytes / 4ul + uint64_t(index) * 16ul;
+  uint amax = 0;
+  for (uint i = 0; i < 16u; ++i)
+    amax = max(amax, floatBitsToUint(stateBuf.v[uint(vbase) + i]) & 0x7fffffffu);
+  amaxes[gl_LocalInvocationIndex] = amax;
+  barrier();
+  amax = max(amaxes[gl_LocalInvocationIndex & ~1u], amaxes[gl_LocalInvocationIndex | 1u]);
+  const uint scale = amax < 0x7f800000u ? bf16u(uintBitsToFloat(amax) * (1.0 / 127.0)) : 0x7fc0u;
+  const float wide = bf16f(scale);
+  const uint64_t cbase = uint64_t(layer) * p.codes_layer_bytes;
+  for (uint i = 0; i < 16u; i += 4u) {
+    uint pack = 0;
+    for (uint h = 0; h < 4u; ++h) {
+      const float val = stateBuf.v[uint(vbase) + i + h];
+      const int code =
+          wide > 0.0 ? int(clamp(roundEven(val / wide), -127.0, 127.0)) : 0;
+      pack |= (uint(code) & 0xffu) << (8u * h);
+    }
+    codesBuf.v[uint((cbase + uint64_t(index) * 16ul) / 4ul) + i / 4u] = pack;
+  }
+  if ((index & 3u) == 0u) {
+    const uint next = (index + 2u < p.threads_per_layer)
+                          ? max(amaxes[(gl_LocalInvocationIndex + 2u) & 255u],
+                                amaxes[(gl_LocalInvocationIndex + 3u) & 255u])
+                          : 0u;
+    const uint scale1 = next < 0x7f800000u && next != 0u
+                            ? bf16u(uintBitsToFloat(next) * (1.0 / 127.0))
+                            : (next >= 0x7f800000u ? 0x7fc0u : 0u);
+    const uint64_t soff = cbase + p.scales_offset + uint64_t(index / 2u) * 2ul;
+    codesBuf.v[uint(soff / 4ul)] = scale | (scale1 << 16u);
+  }
+#else
+  const uint64_t cbase = uint64_t(layer) * p.codes_layer_bytes;
+  const uint64_t soff = cbase + p.scales_offset + uint64_t(index / 2u) * 2ul;
+  const float scale =
+      bf16f((codesBuf.v[uint(soff / 4ul)] >> (8u * (uint(soff) & 3u))) & 0xffffu);
+  const uint64_t vbase = uint64_t(layer) * p.state_layer_bytes / 4ul + uint64_t(index) * 16ul;
+  for (uint i = 0; i < 16u; i += 4u) {
+    const uint pack = codesBuf.v[uint((cbase + uint64_t(index) * 16ul) / 4ul) + i / 4u];
+    for (uint h = 0; h < 4u; ++h) {
+      const int code = (int(pack) << (24 - int(8u * h))) >> 24;
+      stateBuf.v[uint(vbase) + i + h] = float(code) * scale;
+    }
+  }
+#endif
+}

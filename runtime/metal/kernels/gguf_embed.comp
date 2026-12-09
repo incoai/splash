@@ -1,0 +1,114 @@
+// The gather of rows as stored (ops::StoredRows) of a quantized block:
+// element dim is the decode of its GGUF_FORMAT's stored bytes
+// (kernels/shared/embedding.metal, the GgufEmbed* decodes of
+// common/gguf_embedding_formats.h). GGUF_FORMAT 0 is an MLX affine block
+// {bf16 s, bf16 z, codes} of GGUF_GROUP GGUF_BITS-bit codes, value =
+// s * code + z; 1 is block_q4_K (144 bytes, eight 32-weight groups with
+// 6-bit scales and mins, value = (d sc) q - dmin mn) and 2 is block_q6_K
+// (210 bytes, 6-bit codes with zero point 32, int8 scales). Variant
+// entries: -DGGUF_FORMAT, -DGGUF_BITS, -DGGUF_GROUP and -DGGUF_F32=1 for
+// the fp32 (load-time widening) gather.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Tokens { uint v[]; } tokensBuf;
+layout(set = 0, binding = 1, std430) readonly buffer Table { uint words[]; } tableBuf;
+
+#ifndef GGUF_FORMAT
+#define GGUF_FORMAT 0
+#endif
+#ifndef GGUF_BITS
+#define GGUF_BITS 4u
+#endif
+#ifndef GGUF_GROUP
+#define GGUF_GROUP 32u
+#endif
+#ifndef GGUF_F32
+#define GGUF_F32 0
+#endif
+
+#if GGUF_F32
+layout(set = 0, binding = 2, std430) writeonly buffer Out { float v[]; } outBuf;
+#else
+layout(set = 0, binding = 2, std430) writeonly buffer Out { uint16_t v[]; } outBuf;
+#endif
+
+layout(set = 0, binding = 3, std140) uniform Params {
+  uint rows;
+  uint vocabulary;
+  uint hidden;
+};
+
+#if GGUF_FORMAT == 0
+#define GGUF_WEIGHTS GGUF_GROUP
+#define GGUF_BYTES (4u + GGUF_GROUP * GGUF_BITS / 8u)
+#elif GGUF_FORMAT == 1
+#define GGUF_WEIGHTS 256u
+#define GGUF_BYTES 144u
+#else
+#define GGUF_WEIGHTS 256u
+#define GGUF_BYTES 210u
+#endif
+
+uint rd8(uint64_t a) { return (tableBuf.words[uint(a >> 2u)] >> (8u * (uint(a) & 3u))) & 0xffu; }
+
+float bf16At(uint64_t a) { return uintBitsToFloat((rd8(a) | (rd8(a + 1u) << 8u)) << 16u); }
+
+float halfAt(uint64_t a) { return unpackHalf2x16(rd8(a) | (rd8(a + 1u) << 8u)).x; }
+
+uint16_t bf16u(float v) {
+  const uint b = floatBitsToUint(v);
+  const uint lsb = (b >> 16u) & 1u;
+  return uint16_t((b + 0x7fffu + lsb) >> 16u);
+}
+
+void main() {
+  const uint index = gl_GlobalInvocationID.x;
+  const uint elements = rows * hidden;
+  if (index >= elements) return;
+  const uint row = index / hidden, dim = index % hidden;
+  uint token = tokensBuf.v[row];
+  token = token < vocabulary ? token : 0u;
+  const uint64_t block =
+      (uint64_t(token) * (hidden / GGUF_WEIGHTS) + dim / GGUF_WEIGHTS) * GGUF_BYTES;
+#if GGUF_FORMAT == 0
+  // s at block+0, z at block+2, codes at block+4.
+  const float s = bf16At(block);
+  const float z = bf16At(block + 2u);
+  const uint at = (dim % GGUF_GROUP) * GGUF_BITS, shift = at % 8u;
+  const uint64_t codes = block + 4u + at / 8u;
+  const uint word = rd8(codes) | (shift + GGUF_BITS > 8u ? rd8(codes + 1u) << 8u : 0u);
+  const float code = float((word >> shift) & ((1u << GGUF_BITS) - 1u));
+  const float value = fma(code, s, z);
+#elif GGUF_FORMAT == 1
+  // block_q4_K: half d | half dmin | uchar scales[12] | uchar qs[128].
+  const uint j = (dim % 256u) / 32u, l = dim % 32u;
+  const float d = halfAt(block), dmin = halfAt(block + 2u);
+  const uint64_t sc = block + 4u;
+  uint s, m;
+  if (j < 4u) {
+    s = rd8(sc + j) & 63u;
+    m = rd8(sc + j + 4u) & 63u;
+  } else {
+    s = (rd8(sc + j + 4u) & 15u) | ((rd8(sc + j - 4u) >> 6u) << 4u);
+    m = (rd8(sc + j + 4u) >> 4u) | ((rd8(sc + j) >> 6u) << 4u);
+  }
+  const uint q = (rd8(block + 16u + (j / 2u) * 32u + l) >> ((j % 2u) * 4u)) & 15u;
+  const float value = fma(d * float(s), float(q), -(dmin * float(m)));
+#else
+  // block_q6_K: uchar ql[128] | uchar qh[64] | int8 scales[16] | half d.
+  const uint l = dim % 256u, n = l / 128u, r = l % 128u;
+  const uint quarter = r / 32u, pos = r % 32u;
+  const uint lo = (rd8(block + n * 64u + (quarter & 1u) * 32u + pos) >> ((quarter >> 1u) * 4u)) & 15u;
+  const uint hi = (rd8(block + 128u + n * 32u + pos) >> (2u * quarter)) & 3u;
+  const int sc = (int(rd8(block + 192u + n * 8u + 2u * quarter + pos / 16u)) << 24) >> 24;
+  const float d = halfAt(block + 208u);
+  const float value = d * float(sc) * float(int(lo | (hi << 4u)) - 32);
+#endif
+#if GGUF_F32
+  outBuf.v[index] = value;
+#else
+  outBuf.v[index] = bf16u(value);
+#endif
+}

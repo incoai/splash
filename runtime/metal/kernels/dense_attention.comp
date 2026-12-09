@@ -1,0 +1,118 @@
+// The Linux dense self-attention (dense_attention.metal's math without
+// Metal's cooperative tensors): a workgroup per (head, query row), 128
+// lanes. Queries, keys, values bf16 packed two to a word; q/k rows padded
+// to 16-dim multiples, values and output unpadded, all under the same
+// DenseAttentionParams strides. Scores = q.k * scale, softmax over the
+// sequence's keys (keys past `rows` masked), output = P.V in fp32 accum.
+// Online softmax per 128-key tile: QK runs key-parallel over lanes, PV
+// dim-parallel, shared staging for q, scores, probabilities and the
+// running fp32 accumulators.
+#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Q { uint words[]; } queries;
+layout(set = 0, binding = 1, std430) readonly buffer K { uint words[]; } keys;
+layout(set = 0, binding = 2, std430) readonly buffer V { uint words[]; } values;
+layout(set = 0, binding = 3, std430) buffer Out { uint words[]; } outputBuf;
+// DenseAttentionParams (metal/abi/DenseAttention.h), a bytes binding.
+layout(set = 0, binding = 4, std140) uniform Params {
+  uint rows;
+  float scale;
+  uint q_head_stride;
+  uint k_head_stride;
+  uint v_head_stride;
+  uint out_head_stride;
+  uint q_row_stride;
+  uint k_row_stride;
+  uint v_row_stride;
+  uint out_row_stride;
+  // The head's dimension count; the Metal ABI derives padding from it
+  // (splash_dense_attention_padded). Strides alone cannot carry it: a
+  // head-interleaved layout's value row stride spans every head.
+  uint dims;
+};
+
+// A head dimension limit the check keeps (lanes >= dims always).
+#define MAX_DIM 128u
+#define TILE_KEYS 128u
+
+shared float q_shared[MAX_DIM];
+shared float tile_scores[TILE_KEYS];
+shared float tile_probs[TILE_KEYS];
+shared float acc[MAX_DIM];
+shared float running_max;
+shared float running_sum;
+
+float bf16Of(uint word, uint element) {
+  const uint half_ = (word >> ((element & 1u) * 16u)) & 0xffffu;
+  return uintBitsToFloat(half_ << 16u);
+}
+
+void main() {
+  const uint head = gl_WorkGroupID.y;
+  const uint row = gl_WorkGroupID.x;
+  const uint lane = gl_LocalInvocationID.x;
+  const uint dims_padded = (dims + 15u) & ~15u;
+
+  const uint qBase = (head * q_head_stride + row * q_row_stride) / 2u;
+  const uint kBase = head * k_head_stride / 2u;
+  const uint vBase = head * v_head_stride / 2u;
+  const uint oBase = (head * out_head_stride + row * out_row_stride) / 2u;
+
+  for (uint d = lane; d < dims_padded; d += 128u)
+    q_shared[d] = (d < dims) ? bf16Of(queries.words[qBase + (d >> 1)], d) : 0.0;
+  for (uint d = lane; d < dims; d += 128u) acc[d] = 0.0;
+  if (lane == 0u) { running_max = -3.4e38; running_sum = 0.0; }
+  barrier();
+
+  const uint tiles = (rows + TILE_KEYS - 1u) / TILE_KEYS;
+  for (uint tile = 0u; tile < tiles; ++tile) {
+    const uint key_base = tile * TILE_KEYS + lane;
+    float score = 0.0;
+    if (key_base < rows) {
+      const uint kbase = (kBase + key_base * k_row_stride / 2u);
+      for (uint d = 0u; d < dims_padded; d += 2u) {
+        const uint kw = keys.words[kbase + (d >> 1)];
+        score = fma(q_shared[d], bf16Of(kw, d), score);
+        score = fma(q_shared[d + 1u], bf16Of(kw, d + 1u), score);
+      }
+      score *= scale;
+    } else {
+      score = -3.4e38;
+    }
+    tile_scores[lane] = score;
+    barrier();
+    // Lane 0 reduces the tile's max; every lane then normalizes its key.
+    if (lane == 0u) {
+      float tile_max = -3.4e38;
+      for (uint k = 0u; k < TILE_KEYS; ++k) tile_max = max(tile_max, tile_scores[k]);
+      const float next_max = max(running_max, tile_max);
+      const float rescale = exp(running_max - next_max);
+      running_max = next_max;
+      float tile_sum = 0.0;
+      for (uint k = 0u; k < TILE_KEYS; ++k) {
+        const float p = (tile * TILE_KEYS + k < rows) ? exp(tile_scores[k] - next_max) : 0.0;
+        tile_probs[k] = p;
+        tile_sum += p;
+      }
+      running_sum = running_sum * rescale + tile_sum;
+      // The running accumulators' rescale is handed to the PV pass.
+      tile_scores[0] = rescale;
+    }
+    barrier();
+    const float rescale = tile_scores[0];
+    for (uint d = lane; d < dims; d += 128u) {
+      float a = acc[d] * rescale;
+      for (uint k = 0u; k < TILE_KEYS && tile * TILE_KEYS + k < rows; ++k)
+        a = fma(tile_probs[k], bf16Of(values.words[vBase + (tile * TILE_KEYS + k) * v_row_stride / 2u + (d >> 1)], d), a);
+      acc[d] = a;
+    }
+    barrier();
+  }
+  for (uint d = lane * 2u; d < dims; d += 256u) {
+    const float lo = acc[d] / running_sum;
+    const float hi = (d + 1u < dims) ? acc[d + 1u] / running_sum : 0.0;
+    outputBuf.words[oBase + (d >> 1)] =
+        ((floatBitsToUint(lo) + 0x8000u) >> 16u) |
+        ((floatBitsToUint(hi) + 0x8000u) >> 16u << 16u);
+  }
+}

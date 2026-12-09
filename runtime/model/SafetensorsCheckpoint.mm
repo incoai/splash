@@ -1,8 +1,7 @@
 #include "model/SafetensorsCheckpoint.hpp"
 #include "Checked.hpp"
 #include "model/WeightStore.hpp"
-
-#import <Foundation/Foundation.h>
+#include "JsonValue.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,16 +12,18 @@
 namespace splash::model {
 namespace {
 
-uint64_t number(id value) {
-  if (![value isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID())
+using TensorIndex = std::map<std::string, SourceTensor, std::less<>>;
+
+uint64_t number(const json::Value &value) {
+  if (!value.isNumber())
     throw WeightStoreError("safetensors metadata requires an integer");
-  const double real = [value doubleValue];
+  const double real = value.number();
   // The checks run on the value as a double, which holds every integer
   // exactly only up to 2^53 - 1; larger values, far beyond any tensor shape
   // or file offset, are rejected rather than checked inexactly.
   if (!std::isfinite(real) || real < 0 || real > 9007199254740991.0 || std::floor(real) != real)
     throw WeightStoreError("invalid safetensors integer");
-  return [value unsignedLongLongValue];
+  return static_cast<uint64_t>(real);
 }
 
 uint32_t elementBytes(const std::string &type) {
@@ -33,26 +34,24 @@ uint32_t elementBytes(const std::string &type) {
   throw WeightStoreError("unsupported safetensors dtype: " + type);
 }
 
-using TensorIndex = std::map<std::string, SourceTensor, std::less<>>;
-
 // A shard's tensor record: its dtype, shape and bytes [begin, end) of the
 // file's dataBytes of tensor data.
-SourceTensor tensorRecord(NSDictionary *record, const WeightSource &file, uint64_t dataBytes) {
-  if (![record isKindOfClass:[NSDictionary class]] || ![record[@"dtype"] isKindOfClass:[NSString class]] ||
-      ![record[@"shape"] isKindOfClass:[NSArray class]] || ![record[@"data_offsets"] isKindOfClass:[NSArray class]] ||
-      [record[@"data_offsets"] count] != 2)
+SourceTensor tensorRecord(const json::Value &record, const WeightSource &file, uint64_t dataBytes) {
+  const json::Value *dtype = record["dtype"], *shape = record["shape"], *offsets = record["data_offsets"];
+  if (!record.isObject() || !dtype || !dtype->isString() || !shape || !shape->isArray() ||
+      !offsets || !offsets->isArray() || offsets->count() != 2)
     throw WeightStoreError("invalid safetensors record");
-  if ([record[@"shape"] count] > 8) throw WeightStoreError("source tensor metadata exceeds bounds");
+  if (shape->count() > 8) throw WeightStoreError("source tensor metadata exceeds bounds");
   SourceTensor tensor;
   tensor.file = &file;
-  tensor.dtype = [record[@"dtype"] UTF8String];
+  tensor.dtype = dtype->string();
   tensor.bytes = elementBytes(tensor.dtype);
-  for (id dimension in record[@"shape"]) {
+  for (const json::Value &dimension : shape->array()) {
     tensor.shape.push_back(number(dimension));
     tensor.bytes = checkedMultiply<WeightStoreError>(tensor.bytes, tensor.shape.back(), "source tensor size");
   }
-  const uint64_t begin = number(record[@"data_offsets"][0]);
-  const uint64_t end = number(record[@"data_offsets"][1]);
+  const uint64_t begin = number(offsets->at(0));
+  const uint64_t end = number(offsets->at(1));
   if (end < begin || end - begin != tensor.bytes || end > dataBytes)
     throw WeightStoreError("safetensors data range is invalid");
   tensor.offset = begin;
@@ -76,19 +75,23 @@ void indexShard(WeightSource &file, TensorIndex &tensors, uint64_t &metadataByte
       (metadataBytes += headerBytes) > kMaxMetadataBytes)
     throw WeightStoreError("safetensors header exceeds metadata or file bounds");
   file.setDataOffset(8 + headerBytes);
-  NSMutableData *header = [NSMutableData dataWithLength:headerBytes];
-  readWeightBytes(file.descriptor(), 8, {static_cast<uint8_t *>(header.mutableBytes), static_cast<size_t>(headerBytes)});
-  NSDictionary *index = [NSJSONSerialization JSONObjectWithData:header options:0 error:nil];
-  if (![index isKindOfClass:[NSDictionary class]]) throw WeightStoreError("invalid safetensors JSON object");
+  std::string header(headerBytes, '\0');
+  readWeightBytes(file.descriptor(), 8,
+                  {reinterpret_cast<uint8_t *>(header.data()), static_cast<size_t>(headerBytes)});
+  json::Value index;
+  try {
+    index = json::read(header);
+  } catch (const std::invalid_argument &) {
+    throw WeightStoreError("invalid safetensors JSON object");
+  }
+  if (!index.isObject()) throw WeightStoreError("invalid safetensors JSON object");
   std::vector<std::pair<uint64_t, uint64_t>> ranges;
-  for (id key in index) {
-    if (![key isKindOfClass:[NSString class]] || [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 1024)
-      throw WeightStoreError("invalid tensor name");
-    if ([key isEqualToString:@"__metadata__"]) continue;
+  for (const auto &[name, record] : index.object()) {
+    if (name.size() > 1024) throw WeightStoreError("invalid tensor name");
+    if (name == "__metadata__") continue;
     if (tensors.size() == kMaxTensors) throw WeightStoreError("source tensor metadata exceeds bounds");
-    SourceTensor tensor = tensorRecord(index[key], file, file.bytes() - file.dataOffset());
+    SourceTensor tensor = tensorRecord(record, file, file.bytes() - file.dataOffset());
     if (tensor.bytes) ranges.emplace_back(tensor.offset, tensor.offset + tensor.bytes);
-    const std::string name = [key UTF8String];
     if (!tensors.emplace(name, std::move(tensor)).second)
       throw WeightStoreError("duplicate source tensor: " + name);
   }
@@ -125,15 +128,11 @@ struct SafetensorsCheckpoint::Impl {
 
 SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &directory)
     : impl_(std::make_unique<Impl>()) {
-  @autoreleasepool {
-    uint64_t metadataBytes = 0;
-    for (const auto &path : shardPaths(directory)) {
-      @autoreleasepool {
-        auto file = std::make_unique<WeightSource>(path);
-        indexShard(*file, impl_->tensors, metadataBytes);
-        impl_->files.push_back(std::move(file));
-      }
-    }
+  uint64_t metadataBytes = 0;
+  for (const auto &path : shardPaths(directory)) {
+    auto file = std::make_unique<WeightSource>(path);
+    indexShard(*file, impl_->tensors, metadataBytes);
+    impl_->files.push_back(std::move(file));
   }
 }
 SafetensorsCheckpoint::~SafetensorsCheckpoint() = default;

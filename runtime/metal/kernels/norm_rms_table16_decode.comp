@@ -1,0 +1,173 @@
+// norm_rms_table16_decode (shared/normalization.metal): the decode-step RMS
+// norm with the rows' Table16 for the register-tile projections — a
+// workgroup per row. Rows to 2048 stream (a pass per 64-value span per
+// simdgroup); wider rows run 32-column register chunks. Weight bf16.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer In { uint16_t e[]; } inputBuf;
+layout(set = 0, binding = 1, std430) readonly buffer Wt { uint16_t e[]; } weight;
+layout(set = 0, binding = 2, std430) writeonly buffer Out { uint16_t e[]; } outputBuf;
+layout(set = 0, binding = 3, std430) writeonly buffer Table { uint16_t e[]; } table;
+layout(set = 0, binding = 4, std430) writeonly buffer Sums { float e[]; } sums;
+layout(set = 0, binding = 5, std140) uniform Params { uint width; } params;
+
+#define COLS 32u
+#define CHUNK 8192u
+#define STREAMING 2048u
+
+shared float reductions[8];
+shared float sq[256];
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t bf16u(float v) {
+  uint u = floatBitsToUint(v);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+float bf16rt(float v) { return bf16w(bf16u(v)); }
+
+float wval(uint c) {
+#ifdef W_F32
+  return uintBitsToFloat(uint(weight.e[2u * c]) | (uint(weight.e[2u * c + 1u]) << 16u));
+#else
+  return bf16w(weight.e[c]);
+#endif
+}
+
+uvec2 klogical(uint k) {
+  uint q = k >> 5, h = (k >> 4) & 1u, a = (k >> 2) & 3u, b = (k >> 1) & 1u, e = k & 1u;
+  return uvec2(4u * q + 2u * h + b, 2u * a + e);
+}
+uint xt_offset(uint j, uint kp, uint m) {
+  return (((j >> 2u) * 8u + kp) * 4u + (m >> 1u)) * 8u + (j & 3u) * 2u + (m & 1u);
+}
+
+// The row's inverse RMS: per-thread squares in column order, balanced
+// per-simdgroup folds, the groups' sequential fold.
+float rms_inverse(uint width, float sum, uint tid) {
+  sq[tid] = sum;
+  barrier();
+  float total = 0.0;
+  for (uint g = 0u; g < 8u; ++g) {
+    float a[32];
+    for (uint l = 0u; l < 32u; ++l) a[l] = sq[g * 32u + l];
+    for (uint st = 1u; st < 32u; st *= 2u)
+      for (uint l = 0u; l < 32u; ++l)
+        if (l % (2u * st) == 0u) a[l] += a[l + st];
+    total += a[0];
+  }
+  return inversesqrt(total / float(width) + 1e-6);
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationIndex, lane = tid % 32u, sg = tid / 32u;
+  uint width = params.width;
+  uint64_t rowbase = uint64_t(row) * width;
+  float inverse;
+  if (width <= STREAMING) {
+    float sum = 0.0;
+    for (uint c = tid; c < width; c += 256u) {
+      float v = bf16w(inputBuf.e[uint(rowbase) + c]);
+      sum += v * v;
+    }
+    inverse = rms_inverse(width, sum, tid);
+  } else {
+    float x[COLS];
+    float sum = 0.0;
+    for (uint i = 0u; i < COLS; ++i) {
+      uint c = tid + 256u * i;
+      x[i] = c < width ? bf16w(inputBuf.e[uint(rowbase) + c]) : 0.0;
+      sum += x[i] * x[i];
+    }
+    for (uint begin = CHUNK; begin < width; begin += CHUNK)
+      for (uint i = 0u; i < COLS; ++i) {
+        uint c = begin + tid + 256u * i;
+        float v = c < width ? bf16w(inputBuf.e[uint(rowbase) + c]) : 0.0;
+        sum += v * v;
+      }
+    inverse = rms_inverse(width, sum, tid);
+  }
+  uint64_t tbase = uint64_t(row / 8u) * width * 8u;
+  uint64_t sbase = uint64_t(row / 8u) * (uint64_t(width) / 16u * 8u + uint64_t(width) / 32u * 8u);
+  uint sums32 = width / 16u * 8u;
+  uint r8 = row % 8u;
+  if (width <= STREAMING) {
+    for (uint g = sg; g < width / 64u; g += 8u) {
+      uint k = g * 64u + lane * 2u;
+      float a = bf16rt(bf16w(inputBuf.e[uint(rowbase) + k]) * inverse * wval(k));
+      float b = bf16rt(bf16w(inputBuf.e[uint(rowbase) + k + 1u]) * inverse * wval(k + 1u));
+      outputBuf.e[uint(rowbase) + k] = bf16u(a);
+      outputBuf.e[uint(rowbase) + k + 1u] = bf16u(b);
+      uvec2 l = klogical(2u * lane);
+      table.e[uint(tbase) + g * 512u + xt_offset(l.x, l.y, r8)] = bf16u(a);
+      table.e[uint(tbase) + g * 512u + xt_offset(l.x, l.y + 1u, r8)] = bf16u(b);
+      uint l0 = (lane / 8u) * 8u;
+      float pv[8];
+      for (uint i = 0u; i < 8u; ++i) {
+        uint kk = g * 64u + 2u * (l0 + i);
+        pv[i] = bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk]) * inverse * wval(kk)) +
+                bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk + 1u]) * inverse * wval(kk + 1u));
+      }
+      float oct = ((pv[0] + pv[1]) + (pv[2] + pv[3])) + ((pv[4] + pv[5]) + (pv[6] + pv[7]));
+      if ((lane & 7u) == 0u)
+        sums.e[uint(sbase) + (g * 4u + lane / 8u) * 8u + r8] = -160.0 * oct;
+      if ((lane & 15u) == 0u) {
+        float pv2[8];
+        for (uint i = 0u; i < 8u; ++i) {
+          uint kk = g * 64u + 2u * (l0 + 8u + i);
+          pv2[i] = bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk]) * inverse * wval(kk)) +
+                   bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk + 1u]) * inverse * wval(kk + 1u));
+        }
+        float oct2 = ((pv2[0] + pv2[1]) + (pv2[2] + pv2[3])) + ((pv2[4] + pv2[5]) + (pv2[6] + pv2[7]));
+        sums.e[uint(sbase) + sums32 + (g * 2u + lane / 16u) * 8u + r8] = oct + oct2;
+      }
+    }
+    return;
+  }
+  // Wide rows: kNormChunk columns at a time, spans (sg + 8 j) of the chunk.
+  for (uint begin = 0u; begin < width; begin += CHUNK) {
+    for (uint j = 0u; j < CHUNK / 64u / 8u; ++j) {
+      uint span = begin / 64u + sg + 8u * j;
+      uint k = begin + (sg + 8u * j) * 64u + lane * 2u;
+      if (k >= width)
+        break;
+      float a = bf16rt(bf16w(inputBuf.e[uint(rowbase) + k]) * inverse * wval(k));
+      float b = bf16rt(bf16w(inputBuf.e[uint(rowbase) + k + 1u]) * inverse * wval(k + 1u));
+      outputBuf.e[uint(rowbase) + k] = bf16u(a);
+      outputBuf.e[uint(rowbase) + k + 1u] = bf16u(b);
+      uvec2 l = klogical(2u * lane);
+      table.e[uint(tbase) + span * 512u + xt_offset(l.x, l.y, r8)] = bf16u(a);
+      table.e[uint(tbase) + span * 512u + xt_offset(l.x, l.y + 1u, r8)] = bf16u(b);
+      uint l0 = (lane / 8u) * 8u;
+      float pv[8];
+      for (uint i = 0u; i < 8u; ++i) {
+        uint kk = begin + (sg + 8u * j) * 64u + 2u * (l0 + i);
+        pv[i] = kk + 1u < width
+                    ? bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk]) * inverse * wval(kk)) +
+                          bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk + 1u]) * inverse *
+                                   wval(kk + 1u))
+                    : 0.0;
+      }
+      float oct = ((pv[0] + pv[1]) + (pv[2] + pv[3])) + ((pv[4] + pv[5]) + (pv[6] + pv[7]));
+      if ((lane & 7u) == 0u)
+        sums.e[uint(sbase) + (span * 4u + lane / 8u) * 8u + r8] = -160.0 * oct;
+      if ((lane & 15u) == 0u) {
+        float pv2[8];
+        for (uint i = 0u; i < 8u; ++i) {
+          uint kk = begin + (sg + 8u * j) * 64u + 2u * (l0 + 8u + i);
+          pv2[i] = kk + 1u < width
+                       ? bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk]) * inverse * wval(kk)) +
+                             bf16rt(bf16w(inputBuf.e[uint(rowbase) + kk + 1u]) * inverse *
+                                      wval(kk + 1u))
+                       : 0.0;
+        }
+        float oct2 = ((pv2[0] + pv2[1]) + (pv2[2] + pv2[3])) + ((pv2[4] + pv2[5]) + (pv2[6] + pv2[7]));
+        sums.e[uint(sbase) + sums32 + (span * 2u + lane / 16u) * 8u + r8] = oct + oct2;
+      }
+    }
+  }
+}

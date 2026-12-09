@@ -1,0 +1,65 @@
+// draft_attention_bf16_reduce_q16kv2 (decode/draft.metal): combines a
+// (lane, query group)'s split partials into its attention rows, the
+// softmax-maximum merge in split order. The partial blocks follow the
+// lanes*Rows*Attention bf16 queries in the same buffer, as fp32.
+// Q16/KV2: M=32 rows (4 query heads x 8 rows), D=128, Groups=4.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer Queries { uint16_t e[]; } queries;
+// DraftAttentionBatchParams: value_stride 0, lanes 1, splits 2,
+// cache_length[8] 3-10.
+layout(set = 0, binding = 1, std140) uniform Params { uvec4 p[3]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+
+#define M 32u
+#define D 128u
+#define ROWS 8u
+#ifndef QHEADS
+#define QHEADS 16u
+#endif
+#ifndef GROUPS
+#define GROUPS 4u
+#endif
+#define STRIDE (M * D + 2u * M)
+
+uint16_t bf16w(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+// A partial block's float f at u16 index base + 2f, base + 2f + 1.
+float pfl(uint base, uint f) {
+  return uintBitsToFloat(uint(queries.e[base + 2u * f]) |
+                         (uint(queries.e[base + 2u * f + 1u]) << 16u));
+}
+
+void main() {
+  const uint group = gl_WorkGroupID.x, batch = gl_WorkGroupID.y;
+  const uint tid = gl_LocalInvocationID.x;
+  const uint row = tid / 8u, dim = (tid % 8u) * 16u;
+  const uint splits = param(2u);
+  const uint pbase = uint(uint64_t(param(1u)) * ROWS * QHEADS * D) +
+                     ((batch * GROUPS + group) * splits) * STRIDE * 2u;
+  float maximum = -1.0 / 0.0;
+  for (uint split = 0u; split < splits; ++split)
+    maximum = max(maximum, pfl(pbase + split * STRIDE * 2u, M * D + row));
+  float total = 0.0;
+  float accumulated[16];
+  for (uint i = 0u; i < 16u; ++i) accumulated[i] = 0.0;
+  for (uint split = 0u; split < splits; ++split) {
+    const uint base = pbase + split * STRIDE * 2u;
+    const float split_max = pfl(base, M * D + row);
+    if (split_max == -1.0 / 0.0) continue;
+    const float scale = exp(split_max - maximum);
+    total += scale * pfl(base, M * D + M + row);
+    for (uint i = 0u; i < 16u; ++i)
+      accumulated[i] += scale * pfl(base, row * D + dim + i);
+  }
+  const uint query_head = group * (M / ROWS) + row / ROWS;
+  const uint dst = ((row % ROWS) * QHEADS + query_head) * D + dim;
+  for (uint i = 0u; i < 16u; ++i)
+    queries.e[dst + i] = bf16w(accumulated[i] / total);
+}
