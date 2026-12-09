@@ -6,7 +6,7 @@
 using namespace metal;
 
 // The 4- and 5-bit codes of a rotated format's tensor (kv_paging.h
-// SplashKvFormat: kv::Format::Rotated4's keys and values, RotatedK8V4's and
+// SplashKvPlanes: kv::Format::Rotated4's keys and values, RotatedK8V4's and
 // RotatedK5V4's values, 4-bit; RotatedK5V4's keys, 5-bit). A rotated
 // head's row (kv_rotation.h) takes INT8's scale, its largest magnitude over
 // 127, and each group of SplashKvCodeGroup dimensions an int8 factor of it,
@@ -28,8 +28,8 @@ using namespace metal;
 // A KV head's slab of such a tensor in a page holds the low bits, a 5-bit
 // tensor's words [token][group] next, then the factors a byte each in the
 // tensor's order (splash_kv_packed_factor_index): [token][group] beside
-// token-major codes, [group][token] beside dimension-major ones.
-constant uint SplashKvCodeGroup = 32;
+// token-major codes, [group][token] beside dimension-major ones. A group is
+// SplashKvCodeGroup dimensions (kv_paging.h).
 
 // A head slab's bytes a token of a tensor of `Bits` codes: low bits, a 5-bit
 // tensor's fifth bits, and factors.

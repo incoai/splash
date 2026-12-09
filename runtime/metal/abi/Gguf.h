@@ -37,6 +37,13 @@
 #define GGUF_PREFILL_STEP 64u
 #define GGUF_PREFILL_ROWS (GGUF_PREFILL_SIMDGROUP_ROWS * GGUF_PREFILL_SIMDGROUPS)
 #define GGUF_PREFILL_THREADS (GGUF_PREFILL_SIMDGROUPS * 32u)
+// The narrow prefill tile (ops::prefillColumns): the prefill tile's rows and
+// simdgroups over GGUF_PREFILL_NARROW_COLUMNS-column tiles, walking K in
+// GGUF_PREFILL_NARROW_STEP-input steps through a stage of the same bytes.
+// Each row's sums run over K in the same order as on the prefill tile, so its
+// outputs are the same bits.
+#define GGUF_PREFILL_NARROW_COLUMNS 32u
+#define GGUF_PREFILL_NARROW_STEP 128u
 // Apple9 register tile: four simdgroups of GGUF_REGISTER_COLUMNS columns.
 #define GGUF_REGISTER_COLUMNS 16u
 #define GGUF_REGISTER_THREADS (GGUF_TILE_COLUMNS / GGUF_REGISTER_COLUMNS * 32u)

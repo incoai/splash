@@ -207,19 +207,23 @@ def validate_status(status: dict, kv_format: str | None = None) -> None:
     identity = status.get("identity", {})
     kv = kv_identity(identity)
     actual = kv.get("format")
-    quantizations = {
-        "int8": "symmetric_int8",
-        "bf16": "none",
-        "rot8": "rotated_symmetric_int8",
-        "rot-k8v4": "rotated_symmetric_int8_keys_4bit_group32_values",
-        "rot-k5v4": "rotated_symmetric_5bit_group32_keys_4bit_group32_values",
-        "rot4": "rotated_symmetric_4bit_group32",
+    # Each format's quantization and scale type, as /status names them.
+    formats = {
+        "int8": ("symmetric_int8", "float32"),
+        "bf16": ("none", "none"),
+        "nvfp4": ("e2m1_block16", "float8_e4m3"),
+        "rot8": ("rotated_symmetric_int8", "float32"),
+        "rot-k8v4": ("rotated_symmetric_int8_keys_4bit_group32_values", "float32"),
+        "rot-k5v4": (
+            "rotated_symmetric_5bit_group32_keys_4bit_group32_values",
+            "float32",
+        ),
+        "rot4": ("rotated_symmetric_4bit_group32", "float32"),
     }
-    require(actual in quantizations, "unknown KV format")
+    require(actual in formats, "unknown KV format")
     if kv_format is not None:
         require(actual == kv_format, "runtime KV format differs from requested format")
-    quantization = quantizations[actual]
-    scale_type = "none" if actual == "bf16" else "float32"
+    quantization, scale_type = formats[actual]
     require(kv.get("quantization") == quantization, "wrong KV quantization")
     require(kv.get("scale_type") == scale_type, "wrong KV scale type")
 
@@ -865,7 +869,8 @@ def run(port: int, model: str) -> None:
     if switch:
         run_thinking_budget_under_grammar(port, model, schema)
     else:
-        # A budget caps only thinking the generation prompt opened.
+        # The check needs reasoning at every budget, which a model that
+        # opens its reasoning itself may leave out.
         print(
             "thinking budget under a grammar: skipped, the model opens its "
             "reasoning itself",
@@ -1836,7 +1841,7 @@ def add_server_arguments(parser):
     parser.add_argument("--max-image-pixels", type=int)
     parser.add_argument(
         "--kv-format",
-        choices=("int8", "bf16", "rot8", "rot-k8v4", "rot-k5v4", "rot4"),
+        choices=("int8", "bf16", "nvfp4", "rot8", "rot-k8v4", "rot-k5v4", "rot4"),
         default="int8",
     )
     parser.add_argument(

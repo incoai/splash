@@ -16,3 +16,15 @@ template <GgufEpilogue Ep, class Out = bfloat> inline Out gguf_epilogue(float v,
   if constexpr (Ep == EpHyperLow) v = splash_silu(float(bfloat(v)) / float(HYPER_CONNECTION_MAXIMUM_STREAMS));
   return Out(v);
 }
+
+// A hyper-connection mix as an up projection's epilogue (ops::LinearEpilogue::HyperMix): the running sum over the
+// streams of normalized * sigmoid(the bf16 gate), and its mean, as hyper_connection_mix computes them under Metal's
+// default fast math, which the GGUF tiles otherwise turn off (reassociate(off)).
+inline float hyper_mix_accum(float sum, float normalized_value, float gate) {
+#pragma clang fp reassociate(on)
+  return sum + normalized_value * splash_sigmoid(gate);
+}
+inline bfloat hyper_mix_finish(float sum) {
+#pragma clang fp reassociate(on)
+  return bfloat(sum / float(HYPER_CONNECTION_MAXIMUM_STREAMS));
+}

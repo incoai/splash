@@ -122,7 +122,7 @@ inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uch
     for (ushort it = 0; it < IPT; ++it) {
       const uint item = thread_index + it * Threads; if (item >= Items) break;
       const uint col = item % Cols, gi = item / Cols, g = step * GPS + gi;
-      dequant32<F>(packed[it], hdr[it], g % F::MetaGroups, tl, buf + col * KS + gi * 32);
+      dequant32<F, (Rows >= 32)>(packed[it], hdr[it], g % F::MetaGroups, tl, buf + col * KS + gi * 32);
     }
     if constexpr (Threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
     else threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -135,6 +135,73 @@ inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uch
         const uint unit = uint(g / F::MetaGroups);
         if (unit != (step * GPS + gi) / F::MetaGroups)
           hdr[it] = F::loadMeta(tmeta + (ulong(unit) * QUANT_TILE_ROWS + col) * F::MetaBytes);
+      }
+    }
+    if (matmuls) {
+      auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
+      if (buffer) operation.run(a_slice, b1, acc); else operation.run(a_slice, b0, acc);
+    }
+  };
+  gguf_staged_tile_walk(step_begin, step_end, step_first, run_step);
+}
+
+// gguf_staged_steps for a hyper-connection mix's prefill tile (gguf_prefill_hyper_mix): the Cols columns are Cols /
+// GroupCols groups of GroupCols from output_origin, group_stride apart, each group inside one plane tile (group_stride
+// a multiple of QUANT_TILE_ROWS), the mix's columns of every stream. A loop of its own rather than a parameter of
+// gguf_staged_steps: with the groups in that loop, the 10-core M4's (Apple9) compile under shader validation of the
+// run-time-format fused decode tiles (gguf_decode_fused_m32 and _m48) summed wrongly, though their arithmetic was
+// unchanged.
+template <class F, ushort Rows, ushort Cols, ushort KS, ushort Threads, ushort GroupCols, class Acc>
+inline void gguf_staged_group_steps(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
+                                    uint input_size, uint output_origin, threadgroup half *stage, threadgroup half2 *tl,
+                                    uint thread_index, uint step_begin, uint step_end, uint step_first, bool matmuls,
+                                    thread Acc &acc, uint group_stride) {
+  constexpr ushort GPS = KS / 32, Items = Cols * GPS, IPT = (Items + Threads - 1) / Threads;
+  static_assert(GroupCols < Cols && Cols % GroupCols == 0, "the tile's columns are whole groups");
+  auto a = tensor(input, dextents<int, 2>{int(input_size), Rows}, array<int, 2>{1, int(input_size)});
+  constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<1>> operation;
+  const uint groups = input_size / 32, units = groups / F::MetaGroups;
+  const uint plane_tile = output_origin / QUANT_TILE_ROWS, plane_row = output_origin % QUANT_TILE_ROWS;
+  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
+  device uchar *tw1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
+  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+  // Tile column col's entries from the tile's first column's, in a plane's rows and in the meta's.
+  const auto plane_column = [&](uint col) { return col / GroupCols * group_stride * groups + col % GroupCols; };
+  const auto meta_column = [&](uint col) { return col / GroupCols * group_stride * units + col % GroupCols; };
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt1(stage + KS * Cols, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+  auto b0 = bt0.slice<KS, Cols>(0, 0), b1 = bt1.slice<KS, Cols>(0, 0);
+  typename F::Payload packed[IPT]; typename F::Meta hdr[IPT];
+#pragma unroll
+  for (ushort it = 0; it < IPT; ++it) {
+    const uint item = thread_index + it * Threads; const bool live = item < Items;
+    const uint col = live ? item % Cols : 0, gi = live ? item / Cols : 0;
+    const ulong g = ulong(step_first) * GPS + gi;
+    const ulong entry = g * QUANT_TILE_ROWS + plane_column(col);
+    if (live && step_begin < step_end) packed[it] = F::load(tw0 + entry * F::P0, tw1 + entry * F::P1);
+    hdr[it] = F::loadMeta(tmeta + (ulong(g / F::MetaGroups) * QUANT_TILE_ROWS + meta_column(col)) * F::MetaBytes);
+  }
+  const auto run_step = [&](uint step, uint next, bool more, uint buffer) __attribute__((always_inline)) {
+    threadgroup half *buf = stage + buffer * (KS * Cols);
+#pragma unroll
+    for (ushort it = 0; it < IPT; ++it) {
+      const uint item = thread_index + it * Threads; if (item >= Items) break;
+      const uint col = item % Cols, gi = item / Cols, g = step * GPS + gi;
+      dequant32<F, (Rows >= 32)>(packed[it], hdr[it], g % F::MetaGroups, tl, buf + col * KS + gi * 32);
+    }
+    if constexpr (Threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
+    else threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (more) {
+#pragma unroll
+      for (ushort it = 0; it < IPT; ++it) {
+        const uint item = thread_index + it * Threads; if (item >= Items) break;
+        const uint col = item % Cols, gi = item / Cols; const ulong g = ulong(next) * GPS + gi;
+        const ulong entry = g * QUANT_TILE_ROWS + plane_column(col);
+        packed[it] = F::load(tw0 + entry * F::P0, tw1 + entry * F::P1);
+        const uint unit = uint(g / F::MetaGroups);
+        if (unit != (step * GPS + gi) / F::MetaGroups)
+          hdr[it] = F::loadMeta(tmeta + (ulong(unit) * QUANT_TILE_ROWS + meta_column(col)) * F::MetaBytes);
       }
     }
     if (matmuls) {

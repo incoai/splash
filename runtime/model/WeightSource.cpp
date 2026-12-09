@@ -1,11 +1,20 @@
 #include "model/WeightSource.hpp"
+#include "AwakeClock.hpp"
 
+#include <mach/mach.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -16,6 +25,34 @@ namespace {
 // A source is a model's own file, so its failures name it.
 [[noreturn]] void fail(const char *operation, const std::filesystem::path &path) {
   throw std::system_error(errno, std::generic_category(), std::string(operation) + " " + path.string());
+}
+
+// The block a Blocks read takes (SourceRead).
+constexpr uint64_t kBlockBytes = 4096;
+
+// Bytes [offset, offset + size) of the file open at `fd`, of `fileBytes`
+// bytes, as the aligned blocks they lie in, into the reading thread's buffer
+// (grown to blockReadBufferBytes of the span when it is smaller), copied out;
+// false when the span is wider than kBlockReadBytes or ends past the file.
+bool readBlocks(int fd, uint64_t fileBytes, uint64_t offset, std::span<uint8_t> bytes) {
+  const uint64_t first = offset / kBlockBytes * kBlockBytes;
+  const uint64_t end = std::min((offset + bytes.size() + kBlockBytes - 1) / kBlockBytes * kBlockBytes, fileBytes);
+  if (bytes.size() > kBlockReadBytes || end < offset + bytes.size()) return false;
+  struct Buffer final {
+    std::unique_ptr<uint8_t, decltype(&std::free)> memory{nullptr, &std::free};
+    uint64_t bytes = 0;
+  };
+  thread_local Buffer buffer;
+  if (buffer.bytes < end - first) {
+    const uint64_t grown = blockReadBufferBytes(bytes.size());
+    void *memory = nullptr;
+    if (posix_memalign(&memory, 16384, grown)) throw std::bad_alloc();
+    buffer.memory.reset(static_cast<uint8_t *>(memory));
+    buffer.bytes = grown;
+  }
+  readWeightBytes(fd, first, {buffer.memory.get(), end - first});
+  std::memcpy(bytes.data(), buffer.memory.get() + (offset - first), bytes.size());
+  return true;
 }
 
 } // namespace
@@ -39,12 +76,11 @@ struct WeightSource::Impl {
   int file = -1;
   struct stat state{};
   uint64_t dataOffset = 0;
-  explicit Impl(const std::filesystem::path &path) : path(path) {
+  WeightReads reads;
+  Impl(const std::filesystem::path &path, WeightReads reads) : path(path), reads(reads) {
     file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (file < 0) fail("unable to open", path);
-    // Loading reads each tensor once into memory: through the page cache it
-    // would leave another copy of the model there.
-    if (fstat(file, &state) || fcntl(file, F_NOCACHE, 1)) {
+    if (fstat(file, &state) || (reads == WeightReads::Uncached && fcntl(file, F_NOCACHE, 1))) {
       const int error = errno;
       close(file);
       errno = error;
@@ -58,7 +94,8 @@ struct WeightSource::Impl {
   ~Impl() { close(file); }
 };
 
-WeightSource::WeightSource(const std::filesystem::path &path) : impl_(std::make_unique<Impl>(path)) {}
+WeightSource::WeightSource(const std::filesystem::path &path, WeightReads reads)
+    : impl_(std::make_unique<Impl>(path, reads)) {}
 WeightSource::~WeightSource() = default;
 const std::filesystem::path &WeightSource::path() const noexcept { return impl_->path; }
 int WeightSource::descriptor() const noexcept { return impl_->file; }
@@ -73,13 +110,17 @@ void WeightSource::setDataOffset(uint64_t offset) {
   impl_->dataOffset = offset;
 }
 uint64_t WeightSource::dataOffset() const noexcept { return impl_->dataOffset; }
-void WeightSource::readData(uint64_t offset, std::span<uint8_t> bytes) const {
+void WeightSource::readData(uint64_t offset, std::span<uint8_t> bytes, SourceRead read) const {
   if (offset > std::numeric_limits<uint64_t>::max() - impl_->dataOffset)
     throw std::overflow_error("weight read offset overflow");
-  readFile(impl_->dataOffset + offset, bytes);
+  readFile(impl_->dataOffset + offset, bytes, read);
 }
-void WeightSource::readFile(uint64_t offset, std::span<uint8_t> bytes) const {
+void WeightSource::readFile(uint64_t offset, std::span<uint8_t> bytes, SourceRead read) const {
   try {
+    if (read == SourceRead::Blocks && impl_->reads == WeightReads::Uncached &&
+        offset <= std::numeric_limits<uint64_t>::max() - bytes.size() &&
+        readBlocks(impl_->file, this->bytes(), offset, bytes))
+      return;
     readWeightBytes(impl_->file, offset, bytes);
   } catch (const std::exception &error) {
     throw std::runtime_error(std::string(error.what()) + ": " + impl_->path.string());
@@ -94,9 +135,81 @@ void WeightSource::checkUnchanged() const {
     throw std::runtime_error("weight source was written while the model is loaded: " + impl_->path.string());
 }
 
-void SourceTensor::read(uint64_t at, std::span<uint8_t> destination) const {
+std::shared_ptr<const WeightSource> reopenWeightSource(const WeightSource &source, WeightReads reads) {
+  std::shared_ptr<WeightSource> reopened;
+  try {
+    reopened = std::make_shared<WeightSource>(source.path(), reads);
+  } catch (const std::system_error &) {
+    return nullptr;
+  }
+  if (reopened->identity() != source.identity()) return nullptr;
+  reopened->setDataOffset(source.dataOffset());
+  return reopened;
+}
+
+std::optional<FileCacheSample> sampleFileCache() noexcept {
+  uint32_t level = 0, floor = 0;
+  size_t levelSize = sizeof(level), floorSize = sizeof(floor);
+  if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &levelSize, nullptr, 0) ||
+      levelSize != sizeof(level) || sysctlbyname("vm.vm_page_filecache_min", &floor, &floorSize, nullptr, 0) ||
+      floorSize != sizeof(floor))
+    return std::nullopt;
+  const mach_port_t host = mach_host_self();
+  vm_size_t pageSize = 0;
+  vm_statistics64_data_t pages{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  const bool sampled =
+      host_page_size(host, &pageSize) == KERN_SUCCESS &&
+      host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&pages), &count) == KERN_SUCCESS;
+  mach_port_deallocate(mach_task_self(), host);
+  if (!sampled || !pageSize) return std::nullopt;
+  return FileCacheSample{.normalPressure = level == 1, // DISPATCH_MEMORYPRESSURE_NORMAL
+                         .fileBackedBytes = uint64_t{pages.external_page_count} * pageSize,
+                         .floorBytes = uint64_t{floor} * pageSize};
+}
+
+bool fileCacheRoom(const FileCacheSample &sample, uint64_t bytes) noexcept {
+  return sample.normalPressure && sample.fileBackedBytes >= sample.floorBytes &&
+         sample.fileBackedBytes - sample.floorBytes >= bytes;
+}
+
+CachedSpans::CachedSpans(std::vector<Span> spans, Sampler sampler, std::chrono::nanoseconds interval)
+    : spans_(std::move(spans)), sampler_(std::move(sampler)), interval_(interval) {
+  for (const Span &span : spans_) bytes_ += span.bytes;
+}
+
+bool CachedSpans::cached() {
+  const int64_t now = AwakeClock::now().time_since_epoch().count();
+  if (now >= nextSample_.load(std::memory_order_relaxed)) {
+    std::unique_lock lock(sampling_, std::try_to_lock);
+    if (lock && now >= nextSample_.load(std::memory_order_relaxed)) {
+      const bool kept = cached_.load(std::memory_order_relaxed);
+      const std::optional<FileCacheSample> sample = sampler_();
+      const bool room = sample && fileCacheRoom(*sample, bytes_);
+      cached_.store(room, std::memory_order_relaxed);
+      if (kept && !room) drop();
+      nextSample_.store((AwakeClock::now() + interval_).time_since_epoch().count(), std::memory_order_relaxed);
+    }
+  }
+  return cached_.load(std::memory_order_relaxed);
+}
+
+void CachedSpans::drop() const noexcept {
+  const uint64_t page = static_cast<uint64_t>(getpagesize());
+  for (const Span &span : spans_) {
+    if (!span.file || !span.bytes) continue;
+    const uint64_t first = span.offset / page * page;
+    const uint64_t length = span.offset + span.bytes - first;
+    void *mapped = mmap(nullptr, length, PROT_READ, MAP_SHARED, span.file->descriptor(), static_cast<off_t>(first));
+    if (mapped == MAP_FAILED) continue;
+    msync(mapped, length, MS_INVALIDATE);
+    munmap(mapped, length);
+  }
+}
+
+void SourceTensor::read(uint64_t at, std::span<uint8_t> destination, SourceRead read) const {
   if (at > bytes || destination.size() > bytes - at) throw std::out_of_range("source tensor read is out of bounds");
-  file->readData(offset + at, destination);
+  file->readData(offset + at, destination, read);
 }
 
 } // namespace splash::model

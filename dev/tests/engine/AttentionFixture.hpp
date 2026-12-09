@@ -2,6 +2,7 @@
 
 #include "HostKvExtents.hpp"
 #include "LinearNumerics.hpp"
+#include "Nvfp4PageFormatReference.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/KvExtent.h"
@@ -255,7 +256,8 @@ public:
             return int((uint64_t{token} * 53 + head * 79 + d * 29 +
                         uint64_t{token} * d * 5 + lane * 19) % 255) - 127;
           };
-          if (plan_.shape.format == kv::Format::Int8) {
+          switch (plan_.shape.format) {
+          case kv::Format::Int8: {
             *scale(lane, SPLASH_KV_KEY_SCALES, head, token) = 0.006f;
             *scale(lane, SPLASH_KV_VALUE_SCALES, head, token) = 0.007f;
             auto *keys = keyRow<int8_t>(lane, head, token);
@@ -263,12 +265,38 @@ public:
               keys[d] = key(d);
               *valueOf<int8_t>(lane, head, token, d) = value(d);
             }
-          } else {
+            break;
+          }
+          case kv::Format::BFloat16: {
             auto *keys = keyRow<uint16_t>(lane, head, token);
             for (uint32_t d = 0; d < dimensions; ++d) {
               keys[d] = floatToBf16(key(d) * 0.006f);
               *valueOf<uint16_t>(lane, head, token, d) = floatToBf16(value(d) * 0.007f);
             }
+            break;
+          }
+          case kv::Format::Nvfp4: {
+            // BF16's values, as their pages' blocks store them.
+            std::vector<float> keys(dimensions), values(dimensions);
+            for (uint32_t d = 0; d < dimensions; ++d) {
+              keys[d] = bf16ToFloat(floatToBf16(key(d) * 0.006f));
+              values[d] = bf16ToFloat(floatToBf16(value(d) * 0.007f));
+            }
+            const auto row = [&](uint32_t tensor) {
+              return pages_.row<uint8_t>(plan_.geometry.layer, tensor, page(lane, token), head,
+                                         token % kv::kPageTokens);
+            };
+            nvfp4::storeRow(keys, row(SPLASH_KV_KEYS), row(SPLASH_KV_KEY_SCALES));
+            nvfp4::storeRow(values, row(SPLASH_KV_VALUES), row(SPLASH_KV_VALUE_SCALES));
+            break;
+          }
+          // The rotated formats' pages are the attention tests' own
+          // (RotatedKv.hpp).
+          case kv::Format::Rotated8:
+          case kv::Format::RotatedK8V4:
+          case kv::Format::RotatedK5V4:
+          case kv::Format::Rotated4:
+            throw std::invalid_argument("the attention fixture fills no rotated format's pages");
           }
         }
       }
@@ -380,7 +408,7 @@ private:
 };
 
 // Moves one block of SPLASH_ATTENTION_BLOCK_TOKENS tokens of layer `layer`,
-// every KV head's keys, values and a quantized format's scales, from place
+// every KV head's keys, values and their scales, where its format has them, from place
 // fromPlace of page fromPage of `from` to place toPlace of page toPage of
 // `to`: extents of `layout`, whose values are token-major, so that a head's
 // block is one run of each tensor. As a page whose blocks a spilled request
@@ -392,27 +420,23 @@ inline void moveBlock(kv::Layout layout, uint32_t layer, const HostKvExtents &fr
   if (!layout.valuesTokenMajor)
     throw std::invalid_argument("a block of values in dimension order is not one run");
   constexpr uint32_t tokens = SPLASH_ATTENTION_BLOCK_TOKENS;
-  const auto move = [&](uint32_t tensor, uint64_t source, uint64_t target, uint64_t bytes) {
-    std::byte *moved = from.slab<std::byte>(layer, tensor, fromPage) + source;
-    std::copy_n(moved, bytes, to.slab<std::byte>(layer, tensor, toPage) + target);
-    std::for_each_n(moved, bytes, [](std::byte &byte) { byte = ~byte; });
-  };
-  // Each tensor's slab is [head][token][bytes a token]: a format's codes,
-  // values token-major as keys (HostKvExtents::valueElement), and scales; a
-  // 4- or 5-bit tensor's head holds its parts one after another, each so
-  // (kv::tokenParts).
-  const std::array<std::array<uint64_t, 3>, 4> parts{
-      kv::tokenParts(kv::keyBits(layout.format), layout.headDimension),
-      std::array<uint64_t, 3>{layout.scaleBytesPerLayerPage() / layout.kvHeads / kv::kPageTokens, 0, 0},
-      kv::tokenParts(kv::valueBits(layout.format), layout.headDimension),
-      std::array<uint64_t, 3>{layout.scaleBytesPerLayerPage() / layout.kvHeads / kv::kPageTokens, 0, 0}};
+  // A block's tokens are a run of their rows in every tensor
+  // (HostKvExtents::row); a grouped plane's, a run of each of its parts
+  // (kv::Layout::tokenParts), which a head's slab holds one after another.
   for (uint32_t head = 0; head < layout.kvHeads; ++head)
     for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
+      const std::array<uint64_t, 3> parts = tensor % 2
+                                                ? std::array<uint64_t, 3>{layout.scaleBytesPerTokenHead(), 0, 0}
+                                                : layout.tokenParts(tensor == SPLASH_KV_VALUES);
       uint64_t headBytes = 0;
-      for (const uint64_t part : parts[tensor]) headBytes += part * kv::kPageTokens;
-      for (uint64_t offset = head * headBytes; const uint64_t part : parts[tensor]) {
-        if (part)
-          move(tensor, offset + fromPlace * tokens * part, offset + toPlace * tokens * part, tokens * part);
+      for (const uint64_t part : parts) headBytes += part * kv::kPageTokens;
+      for (uint64_t offset = head * headBytes; const uint64_t part : parts) {
+        const uint64_t bytes = uint64_t{tokens} * part;
+        if (bytes) {
+          std::byte *moved = from.slab<std::byte>(layer, tensor, fromPage) + offset + fromPlace * bytes;
+          std::copy_n(moved, bytes, to.slab<std::byte>(layer, tensor, toPage) + offset + toPlace * bytes);
+          std::for_each_n(moved, bytes, [](std::byte &byte) { byte = ~byte; });
+        }
         offset += part * kv::kPageTokens;
       }
     }

@@ -70,10 +70,10 @@ void testByteAccounting() {
   // 128 is, 96 (three simdgroups) and 320 are not; INT8 takes all three.
   static_assert(Layout{1, 1, 128, Format::Rotated8}.valid() && !Layout{1, 1, 96, Format::Rotated8}.valid() &&
                 !Layout{1, 1, 320, Format::Rotated4}.valid() && Layout{1, 1, 96, Format::Int8}.valid());
-  static_assert(rotatedK5V4.keyBytesPerLayerPage() == 21'504 && rotatedK5V4.valueBytesPerLayerPage() == 17'408 &&
+  static_assert(rotatedK5V4.dataBytesPerLayerPage() == 21'504 && rotatedK5V4.valueBytesPerLayerPage() == 17'408 &&
                 rotatedK5V4.bytesPerModelPage() == 638'976 && rotatedK5V4.extentAlignmentPages() == 128);
   static_assert(rotated8.bytesPerModelPage() == kOracleLayout.bytesPerModelPage());
-  static_assert(rotatedK8V4.keyBytesPerLayerPage() == 32'768 && rotatedK8V4.valueBytesPerLayerPage() == 17'408 &&
+  static_assert(rotatedK8V4.dataBytesPerLayerPage() == 32'768 && rotatedK8V4.valueBytesPerLayerPage() == 17'408 &&
                 rotatedK8V4.scaleBytesPerLayerPage() == 512);
   static_assert(rotatedK8V4.bytesPerModelPage() == 819'200 && rotated4.bytesPerModelPage() == 573'440);
   static_assert(rotated4.extentAlignmentPages() == 128 && rotatedK8V4.extentAlignmentPages() == 128);
@@ -84,9 +84,9 @@ void testByteAccounting() {
   static_assert(Layout{12, 2, 256, Format::Rotated4, 128, true, 0, 0, Reads::SelectedBlocks}.valid() &&
                 Layout{12, 2, 256, Format::RotatedK8V4, 128, true, 0, 0, Reads::SelectedBlocks}
                         .valueBytesPerLayerPage() == 8'704);
-  for (const Format format : kFormats) {
-    require(parseFormat(formatName(format)) == format, "a format's name does not select it");
-    require(formatNames().find(formatName(format)) != std::string::npos, "the format names leave one out");
+  for (const FormatFacts &facts : kFormatFacts) {
+    require(parseFormat(facts.name) == facts.format, "a format's name does not select it");
+    require(formatChoices().find(facts.name) != std::string::npos, "the format choices leave one out");
   }
   require(!parseFormat("q4") && !parseFormat("") && !parseFormat("INT8"), "a name of no format selects one");
   static_assert(kBytesPerModelPage == 1'064'960);
@@ -326,14 +326,14 @@ void testRotationAndCodebook() {
       }
       const double scale = maximum / 127;
       const uint32_t lowest = 1u << bits >> 1;
-      for (uint32_t first = 0; first < 256; first += splash::kv::kCodeGroup) {
+      for (uint32_t first = 0; first < 256; first += splash::test::kCodeGroup) {
         const double extreme = splash::test::q4Extreme(values, first);
         const int factor = splash::test::q4Factor(extreme, maximum);
         require(std::abs(factor) <= 127 && factor != 0, "a group factor is not within int8's codes");
         const double step = splash::test::q4Step(factor, scale, bits);
         require(std::abs(factor) < int(2 * lowest) || splash::test::q4Code(extreme, factor, scale, bits) == lowest,
                 "a group's extreme is not its lowest code");
-        for (uint32_t d = first; d < first + splash::kv::kCodeGroup; ++d) {
+        for (uint32_t d = first; d < first + splash::test::kCodeGroup; ++d) {
           const uint32_t code = splash::test::q4Code(values[d], factor, scale, bits);
           const double read = splash::test::q4Level(code, factor, bits) * scale;
           // The level's rounding to int8 adds at most half the row's scale.

@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <set>
@@ -517,6 +518,29 @@ void readsAnOpenFile(const std::filesystem::path &directory) {
   require(truncated.stats().poisoned, "a truncated file did not poison its store");
 }
 
+// The production reader reads a row as the aligned blocks it lies in: every
+// row of a file whose rows straddle block boundaries and whose last block is
+// short reads back exactly, from several threads at once.
+void readsRowsAcrossBlocks(const std::filesystem::path &directory) {
+  const auto path = directory / "blocks.bin";
+  const uint64_t rows = 3 * 4096 / 64 + 5; // past three 4 KiB blocks, ending inside a fourth
+  const std::vector<uint8_t> bytes = randomBytes(kOffset + rows * rowBytes, 9);
+  splash::test::writeFile(path, bytes);
+  const std::unique_ptr<RowReader> reader = openRowReader(std::make_shared<WeightSource>(path));
+  std::atomic<uint64_t> wrong{0};
+  std::vector<std::thread> threads;
+  for (uint32_t t = 0; t < 4; ++t)
+    threads.emplace_back([&, t] {
+      std::vector<uint8_t> row(rowBytes);
+      for (uint64_t id = t; id < rows; id += 4) {
+        reader->read(kOffset + id * rowBytes, row);
+        if (std::memcmp(row.data(), bytes.data() + kOffset + id * rowBytes, rowBytes)) wrong.fetch_add(1);
+      }
+    });
+  for (std::thread &thread : threads) thread.join();
+  require(!wrong.load(), "a row read across aligned blocks differs from the file's");
+}
+
 } // namespace
 
 int main() {
@@ -544,6 +568,7 @@ int main() {
       dropsAFailedPrefetch();
       concurrentUse();
       readsAnOpenFile(directory.path());
+      readsRowsAcrossBlocks(directory.path());
       keepsTheSourceIdentity(directory.path());
     }
   } catch (const std::exception &error) {

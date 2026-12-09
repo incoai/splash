@@ -57,6 +57,11 @@ struct SparseRowTable final {
 
 // The widest row a store takes.
 inline constexpr uint32_t kSparseRowMaximumBytes = 64 << 10;
+// The threads that read a store's rows, each holding a buffer it reads them
+// into as blocks (WeightSource::readFile): the engine's readers, and the two
+// that stage, which read beside them (SsdReaders::run): the engine thread
+// that stages a prefill's rows and the host step that stages a verify's.
+inline constexpr uint32_t kSparseRowReadingThreads = kSsdReaders + 2;
 
 // How a store reads its source. Production stores read a WeightSource
 // (openRowReader); tests inject failures and delays.
@@ -91,6 +96,11 @@ struct SparseRowStoreOptions final {
   // The ids of a stage whose scratch the working memory holds; a larger
   // stage grows its scratch past that.
   uint32_t stageRows = 0;
+  // --ple-file-cache on: an MLX checkpoint's table reads its rows' scales and
+  // biases through the file cache while the host has room for their pages
+  // (SafetensorsTarget's TableReader); off, every read is uncached. The store
+  // itself reads as its reader does.
+  bool fileCache = false;
 };
 
 // What a stage or prefetch was for, which its statistics are kept by.
@@ -143,10 +153,12 @@ public:
   // The committed bytes of a cache of `rows` rows.
   [[nodiscard]] static uint64_t cacheBytesFor(uint64_t rows, uint32_t rowBytes) noexcept;
   // The working memory reserved beside the cache: the payloads of
-  // prefetchRows prefetched rows of rowBytes each, and stage scratch for
-  // stageRows ids (SparseRowStoreOptions). This does not count prefetch
-  // dedupe scratch, the scratch of a larger stage, excess vector capacity,
-  // job/queue metadata, allocator overhead or reader thread stacks.
+  // prefetchRows prefetched rows of rowBytes each, stage scratch for
+  // stageRows ids (SparseRowStoreOptions), and the buffers its reading
+  // threads read a row's pieces into as blocks (blockReadBufferBytes). This
+  // does not count prefetch dedupe scratch, the scratch of a larger stage,
+  // excess vector capacity, job/queue metadata, allocator overhead or reader
+  // thread stacks.
   [[nodiscard]] static uint64_t workingBytes(uint32_t rowBytes, uint32_t prefetchRows, uint32_t stageRows) noexcept;
 
   // Allocates the cache now. Throws std::invalid_argument when the table is

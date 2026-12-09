@@ -17,8 +17,8 @@
 // softmax, page loop, combine and output row are this file's, each written
 // as the shared one is (the same order and names) with these terms added, so
 // that the two read side by side; every other helper is the shared one. A
-// rotated format (kv_paging.h SplashKvFormat) is read as the paged attention
-// reads it: queries rotated as the store rotates the keys, 4-bit codes
+// rotated format (kv_paging.h SplashKvPlanes) is read as the paged attention
+// reads it: queries rotated as the store rotates the keys, 4- and 5-bit codes
 // expanded to int8 levels in threadgroup memory, and each output row rotated
 // back from the values' rotation before it is rounded (kv_rotation.h).
 
@@ -39,22 +39,6 @@ template <uint QHeads, uint HeadDim> struct RelativeAttentionRow {
 
 // ---- Prepare --------------------------------------------------------------
 
-// The sum of each thread's `value` over a threadgroup of Simdgroups
-// simdgroups, in simdgroup order, returned to every thread; `reductions`
-// holds a partial per simdgroup, which the threadgroup does not reuse.
-template <ushort Simdgroups>
-inline float relative_attention_sum(float value, threadgroup float *reductions, uint lane, uint simd_group) {
-#pragma clang fp reassociate(off)
-  value = simd_sum(value);
-  if (lane == 0)
-    reductions[simd_group] = value;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float total = 0.0f;
-  for (uint i = 0; i < Simdgroups; ++i)
-    total += reductions[i];
-  return total;
-}
-
 // The factor that clips a head whose squares sum to `squares` to an L2 norm
 // of at most `clip`, in fp32 as the source's: min(1, clip / (|x| + epsilon)).
 inline float relative_attention_clip(float squares, float clip) {
@@ -68,97 +52,274 @@ inline float relative_attention_log_scale(uint position) {
                     precise::log(max(float(position + 1) / SPLASH_RELATIVE_ATTENTION_LOG_SCALE_FLOOR, 1.0f));
 }
 
-// A threadgroup of HeadDim threads per (head, row, sequence) of a dispatch's
-// sequences (SplashAttentionParams), as full_qkv_storage_phase
-// (attention_qkv_prepare.h): query heads, then K heads, whose threadgroups
-// also take the V head of their index; a row past its sequence's rows
-// returns. A row's projection row is `projection` (RelativeAttentionRow),
-// its convolved K and V rows `keys` and `values` (KHeads x HeadDim each), at
-// its packed row.
+// A K head's row and its V head's by one simdgroup (a simdgroup of the
+// prepare, or of a decode step's single pass): the key clipped and the value
+// normalized, each rounded to bf16, from the row's convolved K and V heads at
+// `element` of `keys` and `values`, stored in slot `token` of the page entry
+// `page` as splash_store_kv_slot stores them (INT8 codes at the row's largest
+// magnitude of each, and their scales; a rotated format's rotated heads as
+// its codes, splash_store_rotated). Lane l holds elements l + 32 i of a
+// head, whose squares it adds a block of 32 at a time (simd_sum), block after
+// block.
+template <uint KHeads, uint HeadDim, typename CacheElement>
+inline void relative_attention_store_head(device const bfloat *keys, device const bfloat *values, ulong element,
+                                          SplashKvPage page, SplashKvLayer kv, uint head, uint token, uint lane) {
+#pragma clang fp reassociate(off)
+  constexpr uint Blocks = HeadDim / 32;
+  float key[Blocks], value[Blocks];
+  float key_squares = 0.0f, value_squares = 0.0f;
+#pragma unroll
+  for (uint i = 0; i < Blocks; ++i) {
+    key[i] = float(keys[element + 32 * i + lane]);
+    value[i] = float(values[element + 32 * i + lane]);
+    key_squares += simd_sum(key[i] * key[i]);
+    value_squares += simd_sum(value[i] * value[i]);
+  }
+  const float clip = relative_attention_clip(key_squares, SPLASH_RELATIVE_ATTENTION_QK_CLIP);
+  const float inverse = rsqrt(value_squares / HeadDim + kRmsEpsilon);
+  bfloat clipped[Blocks], normalized[Blocks];
+#pragma unroll
+  for (uint i = 0; i < Blocks; ++i) {
+    clipped[i] = bfloat(key[i] * clip);
+    normalized[i] = bfloat(value[i] * inverse);
+  }
+  static_assert(splash_kv_element_per_dimension<CacheElement>() || SplashKvPlanes<CacheElement>::Rotated,
+                "relative attention stores one element a dimension");
+  const SplashKvPageTensors<CacheElement> slab = SplashKvAddressing<KHeads, HeadDim, CacheElement>(kv, head).page(page);
+  if constexpr (SplashKvPlanes<CacheElement>::Rotated) {
+    using Planes = SplashKvPlanes<CacheElement>;
+    // A plane of 4- or 5-bit codes holds two dimensions a byte.
+    constexpr uint KeyValues = Planes::KeyBits < 8 ? 2 : 1, ValueValues = Planes::ValueBits < 8 ? 2 : 1;
+    float rotated_key[Blocks], rotated_value[Blocks];
+#pragma unroll
+    for (uint i = 0; i < Blocks; ++i) {
+      rotated_key[i] = float(clipped[i]);
+      rotated_value[i] = float(normalized[i]);
+    }
+    splash_kv_simd_rotate<HeadDim, false>(rotated_key, lane);
+    splash_kv_simd_rotate<HeadDim, false>(rotated_value, lane);
+    float2 maximum = 0.0f;
+#pragma unroll
+    for (uint i = 0; i < Blocks; ++i)
+      maximum = max(maximum, float2(simd_max(abs(rotated_key[i])), simd_max(abs(rotated_value[i]))));
+    float key_scale = 0.0f, value_scale = 0.0f;
+#pragma unroll
+    for (uint i = 0; i < Blocks; ++i) {
+      const uint dimension = 32 * i + lane;
+      key_scale = splash_store_rotated<HeadDim, Planes::KeyBits>(
+          slab.keys, splash_kv_key_index<KHeads, HeadDim / KeyValues>(0, 0, token, dimension / KeyValues),
+          splash_kv_packed_factor_index<HeadDim, true>(token, dimension), rotated_key[i], maximum.x, dimension);
+      value_scale = splash_store_rotated<HeadDim, Planes::ValueBits>(
+          slab.values, splash_kv_value_index<KHeads, HeadDim / ValueValues>(0, 0, token, dimension / ValueValues),
+          splash_kv_packed_factor_index<HeadDim, false>(token, dimension), rotated_value[i], maximum.y, dimension);
+    }
+    if (lane == 0) {
+      const ulong scale_index = splash_q8_scale_index<KHeads>(0, 0, token);
+      slab.key_scales[scale_index] = key_scale;
+      slab.value_scales[scale_index] = value_scale;
+    }
+  } else if constexpr (!SplashKvFormat<CacheElement>::TokenScales) {
+#pragma unroll
+    for (uint i = 0; i < Blocks; ++i) {
+      slab.keys[splash_kv_key_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] = clipped[i];
+      slab.values[splash_kv_value_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] = normalized[i];
+    }
+  } else {
+    float2 maximum = 0.0f;
+#pragma unroll
+    for (uint i = 0; i < Blocks; ++i)
+      maximum = max(maximum, abs(float2(float(clipped[i]), float(normalized[i]))));
+    maximum = float2(simd_max(maximum.x), simd_max(maximum.y));
+#pragma unroll
+    for (uint i = 0; i < Blocks; ++i) {
+      slab.keys[splash_kv_key_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] =
+          splash_store_code(float(clipped[i]), maximum.x);
+      slab.values[splash_kv_value_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] =
+          splash_store_code(float(normalized[i]), maximum.y);
+    }
+    if (lane == 0) {
+      const ulong scale_index = splash_q8_scale_index<KHeads>(0, 0, token);
+      slab.key_scales[scale_index] = maximum.x == 0.0f ? 0.0f : maximum.x / 127.0f;
+      slab.value_scales[scale_index] = maximum.y == 0.0f ? 0.0f : maximum.y / 127.0f;
+    }
+  }
+}
+
+// A threadgroup of eight simdgroups per (head, 32 rows, sequence) of a
+// dispatch's sequences (SplashAttentionParams): query heads, then K heads,
+// whose threadgroups also take the V head of their index. Simdgroup g takes
+// rows 4g to 4g + 3 of the 32, a head's row at a time, and stops at its
+// sequence's last row. A row's projection row is `projection`
+// (RelativeAttentionRow), its convolved K and V rows `keys` and `values`
+// (KHeads x HeadDim each), at its packed row.
 // A query head's queries are scaled by query_scale ([query head][dimension]),
 // clipped and rounded to bf16, as the source's projection returns them, and,
 // PositionScaled, scaled again by the row's log scale and rounded; staged as
 // the paged attention's ([KV head][row][query head in group][dimension]).
-// Its relative states, the first simdgroup's lanes, are scaled by
-// relative_scale ([query head][state]), clipped and scaled alike, and staged
-// as F32 in the same order (States a fused row); its sink is staged as F32
-// (one a fused row). A row's position is its sequence's committed tokens plus
-// its row, or a tree row's (SplashAttentionParams::trees) its anchor's plus
-// its depth.
+// Its relative states, the first States lanes', are scaled by relative_scale
+// ([query head][state]), clipped and scaled alike, and staged as F32 in the
+// same order (States a fused row); its sink is staged as F32 (one a fused
+// row). A row's position is its sequence's committed tokens plus its row, or
+// a tree row's (SplashAttentionParams::trees) its anchor's plus its depth.
+// A rotated format's queries are rotated as the store rotates the keys, a
+// simdgroup a head (splash_kv_simd_rotate), after they are rounded.
 // A K head's key is clipped, its V head's value normalized (times the inverse
 // RMS of the head, unweighted), each rounded to bf16, and both stored in the
-// row's page slot (splash_store_kv_slot) through its sequence's page table,
-// before any tile reads them.
+// row's page slot through its sequence's page table
+// (relative_attention_store_head), before any tile reads them. An INT8
+// threadgroup whose 32 rows fill one page whole computes them alike but
+// stages the page's value codes in `val_tile`, to store each dimension's 32
+// as two 16-byte words.
 template <uint QHeads, uint KHeads, uint HeadDim, bool PositionScaled, typename CacheElement>
 inline void relative_attention_prepare_phase(
     device const bfloat *projection, device const bfloat *keys, device const bfloat *values,
     device const float *query_scale, device const float *relative_scale, device bfloat *queries,
     device float *relative_states, device float *sinks, device const SplashKvPage *page_table,
     device const SplashTreeRow *tree, device const SplashLaneRows *layout, constant SplashAttentionParams &params,
-    threadgroup float *reductions, threadgroup float *maxima, uint3 group, uint thread_index, uint lane,
-    uint simd_group) {
+    threadgroup int8_t *val_tile, uint3 group, uint thread_index, uint lane, uint simd_group) {
+#pragma clang fp reassociate(off)
   static_assert(QHeads % KHeads == 0);
   using Row = RelativeAttentionRow<QHeads, HeadDim>;
   constexpr uint Group = QHeads / KHeads, States = Row::States;
-  constexpr ushort Simdgroups = HeadDim / 32;
+  constexpr uint RowsPerGroup = SplashKvPageTokens;
+  constexpr uint Simdgroups = 8;
+  constexpr uint RowsPerSimdgroup = RowsPerGroup / Simdgroups;
+  constexpr uint Blocks = HeadDim / 32;
+  constexpr uint ValStride = SplashKvPageTokens + 4;
+  static_assert(RowsPerGroup % Simdgroups == 0 && HeadDim % 32 == 0,
+                "eight simdgroups tile one 32-token KV page across HeadDim");
   static_assert(States <= 32, "one simdgroup clips a head's relative states");
-  const uint sequence_row = group.y;
+  const uint base_row = group.y * RowsPerGroup;
   constant SplashAttentionSequence &sequence = params.sequence[group.z];
-  const bool query = group.x < QHeads;
-  const bool stores =
-      !query && splash_attention_rows_valid(params, sequence) && sequence_row < sequence.row_bound;
-  const SplashKvPage page = stores ? splash_store_page(page_table, sequence, sequence_row) : SPLASH_KV_PAGE_ABSENT;
   const SplashAttentionRows rows = splash_attention_rows(layout, params, group.z);
-  if (sequence_row >= rows.rows || (!query && !stores))
+  if (base_row >= rows.rows)
     return;
-  const ulong packed = ulong(rows.first) + sequence_row;
-  if (!query) {
+  if (group.x >= QHeads) {
+    if (!splash_attention_rows_valid(params, sequence) || base_row >= sequence.row_bound)
+      return;
+    const uint active_end = min(rows.rows, sequence.row_bound);
     const uint head = group.x - QHeads;
-    const ulong element = packed * (KHeads * HeadDim) + head * HeadDim + thread_index;
-    const float key = float(keys[element]), value = float(values[element]);
-    const float clip = relative_attention_clip(relative_attention_sum<Simdgroups>(key * key, reductions, lane,
-                                                                                 simd_group),
-                                               SPLASH_RELATIVE_ATTENTION_QK_CLIP);
-    const float inverse = rms_inverse_of_sums<Simdgroups>(value * value, HeadDim, reductions + Simdgroups,
-                                                          thread_index, lane, simd_group);
-    splash_store_kv_slot<KHeads, HeadDim, CacheElement, false>(page, sequence, params.kv, maxima, head,
-                                                               sequence_row, bfloat(key * clip),
-                                                               bfloat(value * inverse), thread_index, lane,
-                                                               simd_group);
+    const bool full_page = is_same<CacheElement, int8_t>::value &&
+                           (sequence.committed_tokens + base_row) % SplashKvPageTokens == 0 &&
+                           base_row + RowsPerGroup <= active_end;
+    if constexpr (is_same<CacheElement, int8_t>::value) {
+      if (full_page) {
+        const SplashKvPage page = splash_store_page(page_table, sequence, base_row);
+        const SplashKvPageTensors<int8_t> slab =
+            SplashKvAddressing<KHeads, HeadDim, int8_t>(params.kv, head).page(page);
+        for (uint r = 0; r < RowsPerSimdgroup; ++r) {
+          const uint token = simd_group * RowsPerSimdgroup + r;
+          const uint sequence_row = base_row + token;
+          const ulong element = (ulong(rows.first) + sequence_row) * (KHeads * HeadDim) + head * HeadDim;
+          float key[Blocks], value[Blocks];
+          float key_squares = 0.0f, value_squares = 0.0f;
+#pragma unroll
+          for (uint i = 0; i < Blocks; ++i) {
+            key[i] = float(keys[element + 32 * i + lane]);
+            value[i] = float(values[element + 32 * i + lane]);
+            key_squares += simd_sum(key[i] * key[i]);
+            value_squares += simd_sum(value[i] * value[i]);
+          }
+          const float clip = relative_attention_clip(key_squares, SPLASH_RELATIVE_ATTENTION_QK_CLIP);
+          const float inverse = rsqrt(value_squares / HeadDim + kRmsEpsilon);
+          bfloat clipped[Blocks], normalized[Blocks];
+          float2 maximum = 0.0f;
+#pragma unroll
+          for (uint i = 0; i < Blocks; ++i) {
+            clipped[i] = bfloat(key[i] * clip);
+            normalized[i] = bfloat(value[i] * inverse);
+            maximum = max(maximum, abs(float2(float(clipped[i]), float(normalized[i]))));
+          }
+          maximum = float2(simd_max(maximum.x), simd_max(maximum.y));
+#pragma unroll
+          for (uint i = 0; i < Blocks; ++i) {
+            const uint dim = 32 * i + lane;
+            slab.keys[splash_kv_key_index<KHeads, HeadDim>(0, 0, token, dim)] =
+                splash_store_code(float(clipped[i]), maximum.x);
+            val_tile[dim * ValStride + token] = splash_store_code(float(normalized[i]), maximum.y);
+          }
+          if (lane == 0) {
+            const ulong scale_index = splash_q8_scale_index<KHeads>(0, 0, token);
+            slab.key_scales[scale_index] = maximum.x == 0.0f ? 0.0f : maximum.x / 127.0f;
+            slab.value_scales[scale_index] = maximum.y == 0.0f ? 0.0f : maximum.y / 127.0f;
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint dim = thread_index >> 1;
+        const uint part = thread_index & 1u;
+        threadgroup const uint *src =
+            reinterpret_cast<threadgroup const uint *>(val_tile + dim * ValStride + part * 16);
+        *reinterpret_cast<device uint4 *>(slab.values +
+                                          splash_kv_value_index<KHeads, HeadDim, false>(0, 0, part * 16, dim)) =
+            uint4(src[0], src[1], src[2], src[3]);
+        return;
+      }
+    }
+    for (uint r = 0; r < RowsPerSimdgroup; ++r) {
+      const uint sequence_row = base_row + simd_group * RowsPerSimdgroup + r;
+      if (sequence_row >= active_end)
+        break;
+      relative_attention_store_head<KHeads, HeadDim, CacheElement>(
+          keys, values, (ulong(rows.first) + sequence_row) * (KHeads * HeadDim) + head * HeadDim,
+          splash_store_page(page_table, sequence, sequence_row), params.kv, head,
+          (sequence.committed_tokens + sequence_row) % SplashKvPageTokens, lane);
+    }
     return;
   }
   const uint head = group.x;
-  float log_scale = 1.0f;
-  if constexpr (PositionScaled)
-    log_scale = relative_attention_log_scale(sequence.committed_tokens +
-                                             (params.trees ? uint(tree[packed].depth) : sequence_row));
-  device const bfloat *row = projection + packed * Row::Stride;
-  const float element = float(row[head * HeadDim + thread_index]) * query_scale[head * HeadDim + thread_index];
-  const float clip = relative_attention_clip(
-      relative_attention_sum<Simdgroups>(element * element, reductions, lane, simd_group),
-      SPLASH_RELATIVE_ATTENTION_QK_CLIP);
-  bfloat result = bfloat(element * clip);
-  if constexpr (PositionScaled)
-    result = bfloat(float(result) * log_scale);
-  if constexpr (SplashKvFormat<CacheElement>::Rotated)
-    result = bfloat(splash_kv_rotate<HeadDim>(float(result), splash_store_rotation<HeadDim>(maxima), thread_index));
+  float qs[Blocks];
+#pragma unroll
+  for (uint i = 0; i < Blocks; ++i)
+    qs[i] = query_scale[head * HeadDim + 32 * i + lane];
+  const float rs = lane < States ? relative_scale[head * States + lane] : 0.0f;
   const uint kv_head = head / Group, local_head = head % Group;
-  const ulong fused =
-      (ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride + sequence_row) * Group + local_head;
-  queries[fused * HeadDim + thread_index] = result;
-  if (simd_group != 0)
-    return;
-  const float state =
-      lane < States ? float(row[Row::StateOffset + head * States + lane]) * relative_scale[head * States + lane]
-                    : 0.0f;
-  bfloat clipped =
-      bfloat(state * relative_attention_clip(simd_sum(state * state), SPLASH_RELATIVE_ATTENTION_STATE_CLIP));
-  if constexpr (PositionScaled)
-    clipped = bfloat(float(clipped) * log_scale);
-  if (lane < States)
-    relative_states[fused * States + lane] = float(clipped);
-  if (lane == 0)
-    sinks[fused] = float(row[Row::SinkOffset + head]);
+  const ulong fused_base = (ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride) * Group + local_head;
+  for (uint r = 0; r < RowsPerSimdgroup; ++r) {
+    const uint sequence_row = base_row + simd_group * RowsPerSimdgroup + r;
+    if (sequence_row >= rows.rows)
+      break;
+    const ulong packed = ulong(rows.first) + sequence_row;
+    float log_scale = 1.0f;
+    if constexpr (PositionScaled)
+      log_scale = relative_attention_log_scale(sequence.committed_tokens +
+                                               (params.trees ? uint(tree[packed].depth) : sequence_row));
+    device const bfloat *row = projection + packed * Row::Stride;
+    float element[Blocks];
+    float squares = 0.0f;
+#pragma unroll
+    for (uint i = 0; i < Blocks; ++i) {
+      element[i] = float(row[head * HeadDim + 32 * i + lane]) * qs[i];
+      squares += simd_sum(element[i] * element[i]);
+    }
+    const float clip = relative_attention_clip(squares, SPLASH_RELATIVE_ATTENTION_QK_CLIP);
+    const ulong fused = fused_base + ulong(sequence_row) * Group;
+    float rotated[Blocks];
+#pragma unroll
+    for (uint i = 0; i < Blocks; ++i) {
+      bfloat result = bfloat(element[i] * clip);
+      if constexpr (PositionScaled)
+        result = bfloat(float(result) * log_scale);
+      if constexpr (SplashKvPlanes<CacheElement>::Rotated)
+        rotated[i] = float(result);
+      else
+        queries[fused * HeadDim + 32 * i + lane] = result;
+    }
+    if constexpr (SplashKvPlanes<CacheElement>::Rotated) {
+      splash_kv_simd_rotate<HeadDim, false>(rotated, lane);
+#pragma unroll
+      for (uint i = 0; i < Blocks; ++i)
+        queries[fused * HeadDim + 32 * i + lane] = bfloat(rotated[i]);
+    }
+    const float state = lane < States ? float(row[Row::StateOffset + head * States + lane]) * rs : 0.0f;
+    bfloat clipped =
+        bfloat(state * relative_attention_clip(simd_sum(state * state), SPLASH_RELATIVE_ATTENTION_STATE_CLIP));
+    if constexpr (PositionScaled)
+      clipped = bfloat(float(clipped) * log_scale);
+    if (lane < States)
+      relative_states[fused * States + lane] = float(clipped);
+    if (lane == 0)
+      sinks[fused] = float(row[Row::SinkOffset + head]);
+  }
 }
 
 // ---- Page loop ------------------------------------------------------------
@@ -180,7 +341,7 @@ constexpr uint relative_attention_matmul_rows(uint fused) { return (fused + 7) /
 // row's path, the count of its path's rows before j (metal/abi/VerifyTree.h:
 // a path's rows ascend), so its distance is the row's depth less that count.
 // `block` is a tree's anchor slot, and past every slot for any other tile.
-struct RelativeAttentionLane {
+template <bool PinState> struct RelativeAttentionLane {
   device const float4 *table;
   float4 state[SPLASH_RELATIVE_ATTENTION_STATES / 4];
   uint position;
@@ -189,8 +350,19 @@ struct RelativeAttentionLane {
   uint depth;
 };
 
-inline void relative_attention_add_bias(thread float *score, uint first_key, RelativeAttentionLane lane) {
+template <> struct RelativeAttentionLane<false> {
+  device const float4 *table;
+  device const float4 *state;
+  uint position;
+  uint block;
+  uint ancestors;
+  uint depth;
+};
+
+template <bool PinState>
+inline void relative_attention_add_bias(thread float *score, uint first_key, RelativeAttentionLane<PinState> lane) {
   static_assert(SPLASH_RELATIVE_ATTENTION_STATES == 16, "four float4 states a row");
+  const float4 s0 = lane.state[0], s1 = lane.state[1], s2 = lane.state[2], s3 = lane.state[3];
 #pragma unroll
   for (uint j = 0; j < 8; ++j) {
     const uint key = first_key + j;
@@ -199,8 +371,23 @@ inline void relative_attention_add_bias(thread float *score, uint first_key, Rel
                           : lane.position - key;
     if (distance < SPLASH_RELATIVE_ATTENTION_EXTENT) {
       device const float4 *bias = lane.table + ulong(distance) * 4;
-      score[j] += dot(lane.state[0], bias[0]) + dot(lane.state[1], bias[1]) + dot(lane.state[2], bias[2]) +
-                  dot(lane.state[3], bias[3]);
+      score[j] += dot(s0, bias[0]) + dot(s1, bias[1]) + dot(s2, bias[2]) + dot(s3, bias[3]);
+    }
+  }
+}
+
+template <bool PinState>
+inline void relative_attention_add_bias_staged(thread float *score, uint first_key,
+                                               RelativeAttentionLane<PinState> lane,
+                                               threadgroup const float4 *bias_tile, uint bias_min, uint bias_span) {
+  static_assert(SPLASH_RELATIVE_ATTENTION_STATES == 16, "four float4 states a row");
+  const float4 s0 = lane.state[0], s1 = lane.state[1], s2 = lane.state[2], s3 = lane.state[3];
+#pragma unroll
+  for (uint j = 0; j < 8; ++j) {
+    const uint offset = lane.position - (first_key + j) - bias_min;
+    if (offset < bias_span) {
+      threadgroup const float4 *bias = bias_tile + offset * 4;
+      score[j] += dot(s0, bias[0]) + dot(s1, bias[1]) + dot(s2, bias[2]) + dot(s3, bias[3]);
     }
   }
 }
@@ -210,7 +397,7 @@ inline void relative_attention_add_bias(thread float *score, uint first_key, Rel
 // scaled scores (after an INT8 page's key scales and the query codes' scale);
 // a page below every row's extent takes none.
 template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Window, bool Quantized, bool Masked, bool Biased,
-          typename Score>
+          bool PinState, bool StageBias, typename Score>
 inline void relative_attention_page_softmax(
     threadgroup const Score *scores, float score_scale, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
@@ -219,7 +406,7 @@ inline void relative_attention_page_softmax(
     uint token_start,
     uint visible_tokens, uint committed_tokens, uint active_rows,
     bool tree, uint anchor, uint ancestors, uint depth,
-    RelativeAttentionLane relative, uint thread_index) {
+    RelativeAttentionLane<PinState> relative, uint bias_min, uint bias_span, uint thread_index) {
   constexpr uint N = SplashKvPageTokens;
   constexpr uint FusedRows = RowsPerTile * QueryHeadsPerKVHead;
   constexpr uint TokensPerLane = 8;
@@ -227,120 +414,145 @@ inline void relative_attention_page_softmax(
   static_assert(N == LanesPerRow * TokensPerLane, "four lanes of eight tokens span one page");
   static_assert(LanesPerRow * FusedRows <= 256,
                 "one softmax lane per thread of the 256-thread tile");
-  if (thread_index >= LanesPerRow * FusedRows)
-    return;
-  const uint fused_row = thread_index / LanesPerRow;
-  const uint column = thread_index % LanesPerRow * TokensPerLane;
-  bool seen[TokensPerLane];
-  if constexpr (Masked) {
-    const uint query_row = fused_row / QueryHeadsPerKVHead;
-    const uint causal_end =
-        committed_tokens + min(query_row, active_rows - 1) + 1;
-    const uint start = splash_attention_window_start<Window>(tree ? anchor + depth : causal_end - 1);
-    const uint limit = min(visible_tokens, causal_end) - start;
-    const uint token = token_start + column - start;
-    uint off_path = 0;
-    if (tree && token_start + N > anchor) {
+  const bool active_lane = thread_index < LanesPerRow * FusedRows;
+  if constexpr (!(StageBias && Biased)) {
+    if (!active_lane)
+      return;
+  }
+  uint fused_row = 0, column = 0;
+  float4 low(0.0f), high(0.0f);
+  if (!(StageBias && Biased) || active_lane) {
+    fused_row = thread_index / LanesPerRow;
+    column = thread_index % LanesPerRow * TokensPerLane;
+    bool seen[TokensPerLane];
+    if constexpr (Masked) {
+      const uint query_row = fused_row / QueryHeadsPerKVHead;
+      const uint causal_end =
+          committed_tokens + min(query_row, active_rows - 1) + 1;
+      const uint start = splash_attention_window_start<Window>(tree ? anchor + depth : causal_end - 1);
+      const uint limit = min(visible_tokens, causal_end) - start;
+      const uint token = token_start + column - start;
+      uint off_path = 0;
+      if (tree && token_start + N > anchor) {
 #pragma unroll
-      for (uint j = 0; j < TokensPerLane; ++j) {
-        const uint slot = token_start + column + j;
-        off_path |= uint(slot >= anchor && !((ancestors >> min(slot - anchor, 31u)) & 1u)) << j;
+        for (uint j = 0; j < TokensPerLane; ++j) {
+          const uint slot = token_start + column + j;
+          off_path |= uint(slot >= anchor && !((ancestors >> min(slot - anchor, 31u)) & 1u)) << j;
+        }
+      }
+#pragma unroll
+      for (uint j = 0; j < TokensPerLane; ++j)
+        seen[j] = token + j < limit && !((off_path >> j) & 1u);
+    } else {
+#pragma unroll
+      for (uint j = 0; j < TokensPerLane; ++j)
+        seen[j] = true;
+    }
+    threadgroup const vec<Score, 4> *scores4 =
+        reinterpret_cast<threadgroup const vec<Score, 4> *>(scores + fused_row * N + column);
+    const uint vector = column / 4;
+    float score[TokensPerLane];
+    {
+      float4 s_low = float4(scores4[0]), s_high = float4(scores4[1]);
+      if constexpr (Quantized) {
+        s_low *= key_scales[vector];
+        s_high *= key_scales[vector + 1];
+      }
+      s_low *= score_scale;
+      s_high *= score_scale;
+      score[0] = s_low.x, score[1] = s_low.y, score[2] = s_low.z, score[3] = s_low.w;
+      score[4] = s_high.x, score[5] = s_high.y, score[6] = s_high.z, score[7] = s_high.w;
+    }
+    if constexpr (Biased) {
+      if constexpr (StageBias) {
+        if (bias_span != 0)
+          relative_attention_add_bias_staged(score, token_start + column, relative,
+                                             reinterpret_cast<threadgroup const float4 *>(probabilities), bias_min,
+                                             bias_span);
+        else
+          relative_attention_add_bias(score, token_start + column, relative);
+      } else {
+        relative_attention_add_bias(score, token_start + column, relative);
       }
     }
+    float local_max = -INFINITY;
 #pragma unroll
-    for (uint j = 0; j < TokensPerLane; ++j)
-      seen[j] = token + j < limit && !((off_path >> j) & 1u);
-  } else {
-#pragma unroll
-    for (uint j = 0; j < TokensPerLane; ++j)
-      seen[j] = true;
-  }
-  threadgroup const vec<Score, 4> *scores4 =
-      reinterpret_cast<threadgroup const vec<Score, 4> *>(scores + fused_row * N + column);
-  const uint vector = column / 4;
-  float score[TokensPerLane];
-  {
-    float4 low = float4(scores4[0]), high = float4(scores4[1]);
-    if constexpr (Quantized) {
-      low *= key_scales[vector];
-      high *= key_scales[vector + 1];
+    for (uint j = 0; j < TokensPerLane; ++j) {
+      score[j] = seen[j] ? score[j] : -INFINITY;
+      local_max = max(local_max, score[j]);
     }
-    low *= score_scale;
-    high *= score_scale;
-    score[0] = low.x, score[1] = low.y, score[2] = low.z, score[3] = low.w;
-    score[4] = high.x, score[5] = high.y, score[6] = high.z, score[7] = high.w;
-  }
-  if constexpr (Biased)
-    relative_attention_add_bias(score, token_start + column, relative);
-  float local_max = -INFINITY;
+    local_max = max(local_max, simd_shuffle_xor(local_max, 1));
+    local_max = max(local_max, simd_shuffle_xor(local_max, 2));
+    const float previous_max = row_max[fused_row];
+    const float next_max = max(previous_max, local_max);
+    float probability[TokensPerLane];
+    float local_sum = 0.0f;
 #pragma unroll
-  for (uint j = 0; j < TokensPerLane; ++j) {
-    score[j] = seen[j] ? score[j] : -INFINITY;
-    local_max = max(local_max, score[j]);
+    for (uint j = 0; j < TokensPerLane; ++j) {
+      probability[j] = seen[j] ? fast::exp(score[j] - next_max) : 0.0f;
+      local_sum += probability[j];
+    }
+    local_sum += simd_shuffle_xor(local_sum, 1);
+    local_sum += simd_shuffle_xor(local_sum, 2);
+    if (column == 0) {
+      const float scale = next_max == -INFINITY || next_max == previous_max
+                              ? 1.0f
+                              : fast::exp(previous_max - next_max);
+      previous_scale[fused_row] = scale;
+      row_sum[fused_row] = row_sum[fused_row] * scale + local_sum;
+      row_max[fused_row] = next_max;
+      if (scale != 1.0f)
+        atomic_store_explicit(rescale, 1u, memory_order_relaxed);
+    }
+    float4 low_scales(1.0f), high_scales(1.0f);
+    if constexpr (Quantized) {
+      low_scales = value_scales[vector];
+      high_scales = value_scales[vector + 1];
+    }
+    low = float4(seen[0] ? probability[0] * low_scales.x : 0.0f,
+                 seen[1] ? probability[1] * low_scales.y : 0.0f,
+                 seen[2] ? probability[2] * low_scales.z : 0.0f,
+                 seen[3] ? probability[3] * low_scales.w : 0.0f);
+    high = float4(seen[4] ? probability[4] * high_scales.x : 0.0f,
+                  seen[5] ? probability[5] * high_scales.y : 0.0f,
+                  seen[6] ? probability[6] * high_scales.z : 0.0f,
+                  seen[7] ? probability[7] * high_scales.w : 0.0f);
   }
-  local_max = max(local_max, simd_shuffle_xor(local_max, 1));
-  local_max = max(local_max, simd_shuffle_xor(local_max, 2));
-  const float previous_max = row_max[fused_row];
-  const float next_max = max(previous_max, local_max);
-  float probability[TokensPerLane];
-  float local_sum = 0.0f;
-#pragma unroll
-  for (uint j = 0; j < TokensPerLane; ++j) {
-    probability[j] = seen[j] ? fast::exp(score[j] - next_max) : 0.0f;
-    local_sum += probability[j];
+  if constexpr (StageBias && Biased)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!(StageBias && Biased) || active_lane) {
+    threadgroup bfloat4 *probabilities4 = reinterpret_cast<threadgroup bfloat4 *>(
+        probabilities + fused_row * N + column);
+    probabilities4[0] = bfloat4(low);
+    probabilities4[1] = bfloat4(high);
   }
-  local_sum += simd_shuffle_xor(local_sum, 1);
-  local_sum += simd_shuffle_xor(local_sum, 2);
-  if (column == 0) {
-    const float scale = next_max == -INFINITY || next_max == previous_max
-                            ? 1.0f
-                            : fast::exp(previous_max - next_max);
-    previous_scale[fused_row] = scale;
-    row_sum[fused_row] = row_sum[fused_row] * scale + local_sum;
-    row_max[fused_row] = next_max;
-    if (scale != 1.0f)
-      atomic_store_explicit(rescale, 1u, memory_order_relaxed);
-  }
-  float4 low_scales(1.0f), high_scales(1.0f);
-  if constexpr (Quantized) {
-    low_scales = value_scales[vector];
-    high_scales = value_scales[vector + 1];
-  }
-  const float4 low(seen[0] ? probability[0] * low_scales.x : 0.0f,
-                   seen[1] ? probability[1] * low_scales.y : 0.0f,
-                   seen[2] ? probability[2] * low_scales.z : 0.0f,
-                   seen[3] ? probability[3] * low_scales.w : 0.0f);
-  const float4 high(seen[4] ? probability[4] * high_scales.x : 0.0f,
-                    seen[5] ? probability[5] * high_scales.y : 0.0f,
-                    seen[6] ? probability[6] * high_scales.z : 0.0f,
-                    seen[7] ? probability[7] * high_scales.w : 0.0f);
-  threadgroup bfloat4 *probabilities4 = reinterpret_cast<threadgroup bfloat4 *>(
-      probabilities + fused_row * N + column);
-  probabilities4[0] = bfloat4(low);
-  probabilities4[1] = bfloat4(high);
 }
 
 // The page-softmax call of one page: Masked unless every row of the tile
 // sees it wholly, Biased from the tile's first biased page on.
-template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Window, bool Quantized, bool Biased, typename Score>
+template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Window, bool Quantized, bool Biased, bool PinState,
+          bool StageBias, typename Score>
 inline void relative_attention_page(
     bool masked, threadgroup const Score *scores, float score_scale, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum, threadgroup float *previous_scale,
     threadgroup atomic_uint *rescale, device const float *key_scales, device const float *value_scales,
     uint token_start, uint visible_tokens, uint committed_tokens, uint active_rows, bool tree, uint anchor,
-    uint ancestors, uint depth, RelativeAttentionLane relative, uint thread_index) {
+    uint ancestors, uint depth, RelativeAttentionLane<PinState> relative, uint bias_min, uint bias_span,
+    uint thread_index) {
   if (masked)
-    relative_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true, Biased>(
+    relative_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true, Biased, PinState,
+                                    StageBias>(
         scores, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
         reinterpret_cast<device const float4 *>(key_scales), reinterpret_cast<device const float4 *>(value_scales),
         token_start, visible_tokens, committed_tokens, active_rows, tree, anchor, ancestors, depth, relative,
-        thread_index);
+        bias_min, bias_span, thread_index);
   else
-    relative_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false, Biased>(
+    relative_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false, Biased, PinState,
+                                    StageBias>(
         scores, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
         reinterpret_cast<device const float4 *>(key_scales), reinterpret_cast<device const float4 *>(value_scales),
         token_start, visible_tokens, committed_tokens, active_rows, tree, anchor, ancestors, depth, relative,
-        thread_index);
+        bias_min, bias_span, thread_index);
 }
 
 // The pages a tile's history split `split` of `splits` reads, as the split,
@@ -380,11 +592,13 @@ inline RelativeAttentionPages relative_attention_pages(uint first_position, uint
 // `store` stores the running output of the tile's fused rows (an
 // M x HeadDim cooperative tensor, its argument, every element of which
 // running_full says is valid) and their statistics, which row_max and row_sum
-// hold. A tensor of 4-bit codes is read from `key_tile` or `value_tile`
-// (N x HeadDim int8 levels each, SPLASH_KV_TILES) as
-// splash_paged_attention_tile reads it.
+// hold. A plane of 4- or 5-bit codes is read from `key_tile` or `value_tile`
+// (N x HeadDim int8 levels each, SPLASH_KV_TILES), expanded without a barrier
+// of its own: the first page's keys before the loop, and a page's values and
+// the next page's keys beside its softmax, after the barrier that ends the
+// page's QK and the PV before it, which read them last.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
-          uint Window, typename CacheElement, bool Int8Queries, bool BoundedRescale, class Store>
+          uint Window, typename CacheElement, bool Int8Queries, bool BoundedRescale, class Store, class... KvTiles>
 inline void relative_attention_page_loop(
     device bfloat *tile_queries, device int8_t *query_codes, device const float *states,
     device const float *table, device const SplashKvPage *page_table,
@@ -392,15 +606,17 @@ inline void relative_attention_page_loop(
     threadgroup float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
-    SplashAttentionTree tree, uint thread_index, Store store, threadgroup char *key_tile = nullptr,
-    threadgroup char *value_tile = nullptr) {
+    SplashAttentionTree tree, uint thread_index, Store store, KvTiles... tiles) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
   constexpr ushort MM = relative_attention_matmul_rows(M);
-  using Format = SplashKvFormat<CacheElement>;
-  constexpr bool Quantized = Format::Quantized;
-  constexpr bool PackedKeys = Format::KeyValues != 1, PackedValues = Format::ValueValues != 1;
-  using KeyPointer = conditional_t<PackedKeys, threadgroup int8_t *, device typename Format::Key *>;
-  using ValuePointer = conditional_t<PackedValues, threadgroup int8_t *, device typename Format::Value *>;
+  using Planes = SplashKvPlanes<CacheElement>;
+  static_assert(splash_kv_element_per_dimension<CacheElement>() || Planes::Rotated,
+                "the page loop reads one element a dimension");
+  constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
+  constexpr bool PackedKeys = splash_kv_grouped<CacheElement, false>();
+  constexpr bool PackedValues = splash_kv_grouped<CacheElement, true>();
+  using KeyPointer = conditional_t<PackedKeys, threadgroup int8_t *, device typename Planes::Key *>;
+  using ValuePointer = conditional_t<PackedValues, threadgroup int8_t *, device typename Planes::Value *>;
   constexpr ushort N = SplashKvPageTokens;
   constexpr ushort D = HeadDim;
   constexpr uint States = SPLASH_RELATIVE_ATTENTION_STATES;
@@ -434,16 +650,23 @@ inline void relative_attention_page_loop(
     depth = place.depth;
   }
   // The lane's fused row's states and position, a row past the tile's active
-  // rows its last's, as its depth.
-  RelativeAttentionLane lane{};
+  // rows its last's, as its depth. Wide tiles (RowsPerTile > 8, TG-memory
+  // capped at 2 TGs/core) pin the 16 state floats in registers; narrow decode
+  // tiles keep a pointer so freeing 14 live registers unlocks higher occupancy.
+  constexpr bool PinState = RowsPerTile > 8;
+  RelativeAttentionLane<PinState> lane{};
   if (thread_index < SplashAttentionLanesPerRow * M) {
     const uint fused_row = thread_index / SplashAttentionLanesPerRow;
     const uint row = min(fused_row / QueryHeadsPerKVHead, active_rows - 1);
     device const float4 *row_states = reinterpret_cast<device const float4 *>(
         states + (row * QueryHeadsPerKVHead + fused_row % QueryHeadsPerKVHead) * States);
+    if constexpr (PinState) {
 #pragma unroll
-    for (uint i = 0; i < States / 4; ++i)
-      lane.state[i] = row_states[i];
+      for (uint i = 0; i < States / 4; ++i)
+        lane.state[i] = row_states[i];
+    } else {
+      lane.state = row_states;
+    }
     lane.table = reinterpret_cast<device const float4 *>(table);
     lane.position = in_tree ? tree.anchor + depth : committed_tokens + row;
     lane.block = in_tree ? tree.anchor : 0xffffffffu;
@@ -454,11 +677,10 @@ inline void relative_attention_page_loop(
   // row: keys from its position less Extent - 1 on.
   const uint biased_page = splash_attention_first_page<SPLASH_RELATIVE_ATTENTION_EXTENT - 1>(
       splash_attention_window_position(in_tree, tree.anchor, committed_tokens));
-  const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, kv_head);
-  if constexpr (PackedKeys) {
-    if (run.begin < run.end)
-      splash_kv_packed_expand_keys<HeadDim, Format::KeyBits>(addressing.page(page_table[run.begin]).keys, key_tile, thread_index);
-  }
+  if constexpr (PackedKeys)
+    splash_kv_packed_expand_keys<HeadDim, Planes::KeyBits>(
+        SplashKvAddressing<KVHeads, HeadDim, CacheElement>(kv, kv_head).page(page_table[run.begin]).keys, splash_kv_tile<0>(tiles...),
+        thread_index);
   threadgroup_barrier(Int8Queries ? mem_flags::mem_threadgroup | mem_flags::mem_device
                                   : mem_flags::mem_threadgroup);
 
@@ -474,6 +696,7 @@ inline void relative_attention_page_loop(
   auto p0 = pt.slice<N, MM>(0, 0);
   auto key_type = tensor(static_cast<KeyPointer>(nullptr), dextents<int, 2>{D, N}, array<int, 2>{1, D});
   auto value_type = tensor(static_cast<ValuePointer>(nullptr), dextents<int, 2>{N, D}, array<int, 2>{1, N});
+  const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, kv_head);
   auto q0 = qt.template slice<D, MM>(0, 0);
   auto k0 = key_type.template slice<D, N>(0, 0);
   auto v0 = value_type.template slice<N, D>(0, 0);
@@ -498,43 +721,74 @@ inline void relative_attention_page_loop(
   const SplashAttentionWholePages whole =
       splash_attention_whole_pages<Window>(committed_tokens, active_rows, in_tree, tree.anchor);
   for (uint page = run.begin; page < run.end; ++page) {
+    threadgroup atomic_uint *page_rescale = rescale + (page & 1u);
     const SplashKvPageTensors<CacheElement> tensors =
         addressing.page(page_table[page]);
     uint token_start = page * N;
-    KeyPointer keys;
-    ValuePointer values;
-    if constexpr (PackedKeys)
-      keys = reinterpret_cast<threadgroup int8_t *>(key_tile);
-    else
-      keys = tensors.keys;
-    if constexpr (PackedValues)
-      values = reinterpret_cast<threadgroup int8_t *>(value_tile);
-    else
-      values = tensors.values;
-    auto kt = tensor(keys, dextents<int, 2>{D, N}, array<int, 2>{1, D});
-    auto vt = tensor(values, dextents<int, 2>{N, D}, array<int, 2>{1, N});
+    auto kt = tensor(splash_kv_read_plane<PackedKeys, 0>(tensors.keys, tiles...), dextents<int, 2>{D, N},
+                     array<int, 2>{1, D});
+    auto vt = tensor(splash_kv_read_plane<PackedValues, 1>(tensors.values, tiles...), dextents<int, 2>{N, D},
+                     array<int, 2>{1, N});
 
     auto page_scores = qk.template get_destination_cooperative_tensor<
         decltype(q0), decltype(k0), Score>();
     auto ks = kt.template slice<D, N>(0, 0);
     qk.run(q0, ks, page_scores);
     page_scores.store(st.template slice<N, MM>(0, 0));
+    constexpr bool AlwaysBiased = Window != 0 && Window < SPLASH_RELATIVE_ATTENTION_EXTENT;
+    constexpr bool StageBias =
+        (RowsPerTile >= 16) &&
+        ((RowsPerTile + N - 1) * States * sizeof(float) <= MM * N * sizeof(bfloat));
+    uint bias_min = 0, bias_span = 0;
+    if constexpr (StageBias) {
+      if (!in_tree && (AlwaysBiased || page >= biased_page)) {
+        // Ensure prior page's pv.run finished reading probabilities before
+        // staging this page's bias slice into it (qk.run + scores store already
+        // overlapped with prior pv.run).
+        if (page > run.begin)
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint max_pos = committed_tokens + active_rows - 1;
+        if (max_pos >= token_start) {
+          bias_min = committed_tokens > token_start + (N - 1) ? committed_tokens - (token_start + (N - 1)) : 0u;
+          const uint bias_max = min(max_pos - token_start, uint(SPLASH_RELATIVE_ATTENTION_EXTENT - 1));
+          if (bias_min <= bias_max) {
+            bias_span = bias_max - bias_min + 1;
+            threadgroup float4 *bias_tile = reinterpret_cast<threadgroup float4 *>(probabilities);
+            device const float4 *table4 = reinterpret_cast<device const float4 *>(table) + ulong(bias_min) * 4;
+            if (thread_index < bias_span * 4)
+              bias_tile[thread_index] = table4[thread_index];
+          }
+        }
+      }
+    }
     if (thread_index == 0)
-      atomic_store_explicit(rescale, 0u, memory_order_relaxed);
+      atomic_store_explicit(page_rescale, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool masked = !(page >= whole.begin && page < whole.end);
-    if (page >= biased_page)
-      relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true>(
-          masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
+    if constexpr (AlwaysBiased) {
+      relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true, PinState, StageBias>(
+          masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, page_rescale,
           tensors.key_scales, tensors.value_scales, token_start, visible_tokens, committed_tokens, active_rows,
-          in_tree, tree.anchor, ancestors, depth, lane, thread_index);
-    else
-      relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false>(
-          masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
+          in_tree, tree.anchor, ancestors, depth, lane, bias_min, bias_span, thread_index);
+    } else if (page >= biased_page) {
+      relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true, PinState, StageBias>(
+          masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, page_rescale,
           tensors.key_scales, tensors.value_scales, token_start, visible_tokens, committed_tokens, active_rows,
-          in_tree, tree.anchor, ancestors, depth, lane, thread_index);
+          in_tree, tree.anchor, ancestors, depth, lane, bias_min, bias_span, thread_index);
+    } else {
+      relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false, PinState, StageBias>(
+          masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, page_rescale,
+          tensors.key_scales, tensors.value_scales, token_start, visible_tokens, committed_tokens, active_rows,
+          in_tree, tree.anchor, ancestors, depth, lane, 0, 0, thread_index);
+    }
+    // The page's QK and the PV before it are done with the tiles.
     if constexpr (PackedValues)
-      splash_kv_packed_expand_values<HeadDim>(tensors.values, value_tile, thread_index);
+      splash_kv_packed_expand_values<HeadDim>(tensors.values, splash_kv_tile<1>(tiles...), thread_index);
+    if constexpr (PackedKeys) {
+      if (page + 1 < run.end)
+        splash_kv_packed_expand_keys<HeadDim, Planes::KeyBits>(addressing.page(page_table[page + 1]).keys, splash_kv_tile<0>(tiles...),
+                                                               thread_index);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // The running output's rescale, every element by its row's scale. The
     // compiler schedules this loop by its form, and which form runs faster
@@ -544,7 +798,7 @@ inline void relative_attention_page_loop(
     // whole matmul rows meets, or none (a pad row's scale is 1). Unrolled in
     // full the bounded loop took the split's tiles of 24 rows 8-14% less time
     // again (20-core M5 Pro; 2-12% on a 10-core M4).
-    if (atomic_load_explicit(rescale, memory_order_relaxed)) {
+    if (atomic_load_explicit(page_rescale, memory_order_relaxed)) {
 #pragma clang loop unroll(full)
       for (ushort index = 0; index < running.get_capacity(); ++index) {
         if (!running_full && !running.is_valid_element(index))
@@ -556,12 +810,8 @@ inline void relative_attention_page_loop(
     }
     auto vs = vt.template slice<N, D>(0, 0);
     pv.run(p0, vs, running);
-    if constexpr (PackedKeys) {
-      if (page + 1 < run.end)
-        splash_kv_packed_expand_keys<HeadDim, Format::KeyBits>(addressing.page(page_table[page + 1]).keys, key_tile, thread_index);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   store(running, running_full);
 }
 
@@ -607,10 +857,11 @@ __attribute__((always_inline)) inline bfloat relative_attention_gated(float valu
 
 // splash_attention_combine_splits with the row's own sink, `sink` (the
 // scores' scale is not applied to it): one more key with no value, in the
-// maximum and, after the splits in their order, the denominator; in fp32
-// for the caller to round.
-template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim>
-inline float relative_attention_combine_splits(
+// maximum and, after the splits in their order, the denominator; rounded to
+// Out (bf16; a rotated format's reduce takes fp32, which it rounds once it
+// has turned it back).
+template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim, typename Out = bfloat>
+inline Out relative_attention_combine_splits(
     device const float *partials, device const float *statistics, uint active_rows, uint written,
     ulong head_slot, uint fused_row, uint thread_index,
     threadgroup float *weights, threadgroup float *group_values, float sink) {
@@ -618,7 +869,7 @@ inline float relative_attention_combine_splits(
   constexpr uint D = HeadDim;
   static_assert(D >= SPLASH_ATTENTION_MAXIMUM_SPLITS, "a thread per split");
   if (fused_row / QueryHeadsPerKVHead >= active_rows)
-    return 0.0f;
+    return Out(0.0f);
   const uint lane = thread_index % 32, sg = thread_index / 32;
   const ulong stat = ((head_slot + thread_index) * M + fused_row) * 2;
   const float maximum = thread_index < written ? statistics[stat] : -INFINITY;
@@ -640,7 +891,7 @@ inline float relative_attention_combine_splits(
     denominator += weight * statistics[stat + 1];
   }
   denominator = relative_attention_denominator(denominator, sink, row_maximum);
-  return denominator > 0.0f ? numerator / denominator : 0.0f;
+  return Out(denominator > 0.0f ? numerator / denominator : 0.0f);
 }
 
 // The attention's output of one fused row, as splash_attention_output_row
@@ -680,18 +931,18 @@ inline void relative_attention_output_row(bfloat value, device const bfloat *pro
 // tile prepares what its split reads itself, then runs the split's page loop,
 // and the split that finishes last combines the tile's splits as the reduce
 // does. These compute every value as the prepare and the reduce do, in the same
-// order, a simdgroup a head where they spread a head over a threadgroup: lane l
-// holds elements l + 32 i of a head, whose squares it adds a block of 32 at a
-// time (simd_sum, the prepare's per-simdgroup partial), block after block.
+// order: a simdgroup a head, as the prepare's simdgroups (whose
+// relative_attention_store_head it shares), where the reduce spreads a head
+// over a threadgroup.
 
-// The prepare of a query head's row (relative_attention_prepare_phase's query
-// threadgroup) by one simdgroup: its queries, scaled, clipped and rounded,
-// and, PositionScaled, scaled by the log scale of the row's `position` and
-// rounded again, to `queries` (HeadDim bf16), and its relative states to
-// `states` (F32, the first States lanes'), from the row's projection row
-// `row` (RelativeAttentionRow); Rotated, the queries rotated as the
-// prepare's (splash_kv_simd_rotate).
-template <uint QHeads, uint HeadDim, bool PositionScaled, bool Rotated>
+// A query head's row by one simdgroup, as a simdgroup of the prepare
+// (relative_attention_prepare_phase) prepares it: its queries, scaled,
+// clipped and rounded, and, PositionScaled, scaled by the log scale of the
+// row's `position` and rounded again, to `queries` (HeadDim bf16), and its
+// relative states to `states` (F32, the first States lanes'), from the row's
+// projection row `row` (RelativeAttentionRow); Rotated, the queries rotated
+// as the prepare's (splash_kv_simd_rotate).
+template <uint QHeads, uint HeadDim, bool PositionScaled, bool Rotated = false>
 inline void relative_attention_stage_head(device const bfloat *row, device const float *query_scale,
                                           device const float *relative_scale, uint head, uint position,
                                           device bfloat *queries, device float *states, uint lane) {
@@ -710,18 +961,23 @@ inline void relative_attention_stage_head(device const bfloat *row, device const
   float log_scale = 1.0f;
   if constexpr (PositionScaled)
     log_scale = relative_attention_log_scale(position);
-  float result[Blocks];
+  float rotated[Blocks];
 #pragma unroll
   for (uint i = 0; i < Blocks; ++i) {
-    result[i] = float(bfloat(element[i] * clip));
+    bfloat result = bfloat(element[i] * clip);
     if constexpr (PositionScaled)
-      result[i] = float(bfloat(result[i] * log_scale));
+      result = bfloat(float(result) * log_scale);
+    if constexpr (Rotated)
+      rotated[i] = float(result);
+    else
+      queries[32 * i + lane] = result;
   }
-  if constexpr (Rotated)
-    splash_kv_simd_rotate<HeadDim, false>(result, lane);
+  if constexpr (Rotated) {
+    splash_kv_simd_rotate<HeadDim, false>(rotated, lane);
 #pragma unroll
-  for (uint i = 0; i < Blocks; ++i)
-    queries[32 * i + lane] = bfloat(result[i]);
+    for (uint i = 0; i < Blocks; ++i)
+      queries[32 * i + lane] = bfloat(rotated[i]);
+  }
   const float state =
       lane < States ? float(row[Row::StateOffset + head * States + lane]) * relative_scale[head * States + lane]
                     : 0.0f;
@@ -731,95 +987,6 @@ inline void relative_attention_stage_head(device const bfloat *row, device const
     clipped = bfloat(float(clipped) * log_scale);
   if (lane < States)
     states[lane] = float(clipped);
-}
-
-// The prepare of a K head's row and its V head's (relative_attention_prepare_
-// phase's K threadgroup) by one simdgroup: the key clipped and the value
-// normalized, each rounded to bf16, from the row's convolved K and V heads at
-// `element` of `keys` and `values`, stored in slot `token` of the page entry
-// `page` as splash_store_kv_slot stores them (INT8 codes at the row's largest
-// magnitude of each, and their scales; a rotated format's rotated heads as
-// its codes, splash_store_rotated).
-template <uint KHeads, uint HeadDim, typename CacheElement>
-inline void relative_attention_store_head(device const bfloat *keys, device const bfloat *values, ulong element,
-                                          SplashKvPage page, SplashKvLayer kv, uint head, uint token, uint lane) {
-#pragma clang fp reassociate(off)
-  constexpr uint Blocks = HeadDim / 32;
-  float key[Blocks], value[Blocks];
-  float key_squares = 0.0f, value_squares = 0.0f;
-#pragma unroll
-  for (uint i = 0; i < Blocks; ++i) {
-    key[i] = float(keys[element + 32 * i + lane]);
-    value[i] = float(values[element + 32 * i + lane]);
-    key_squares += simd_sum(key[i] * key[i]);
-    value_squares += simd_sum(value[i] * value[i]);
-  }
-  const float clip = relative_attention_clip(key_squares, SPLASH_RELATIVE_ATTENTION_QK_CLIP);
-  const float inverse = rsqrt(value_squares / HeadDim + kRmsEpsilon);
-  bfloat clipped[Blocks], normalized[Blocks];
-#pragma unroll
-  for (uint i = 0; i < Blocks; ++i) {
-    clipped[i] = bfloat(key[i] * clip);
-    normalized[i] = bfloat(value[i] * inverse);
-  }
-  const SplashKvPageTensors<CacheElement> slab = SplashKvAddressing<KHeads, HeadDim, CacheElement>(kv, head).page(page);
-  if constexpr (SplashKvFormat<CacheElement>::Rotated) {
-    using Format = SplashKvFormat<CacheElement>;
-    float rotated_key[Blocks], rotated_value[Blocks];
-#pragma unroll
-    for (uint i = 0; i < Blocks; ++i) {
-      rotated_key[i] = float(clipped[i]);
-      rotated_value[i] = float(normalized[i]);
-    }
-    splash_kv_simd_rotate<HeadDim, false>(rotated_key, lane);
-    splash_kv_simd_rotate<HeadDim, false>(rotated_value, lane);
-    float2 maximum = 0.0f;
-#pragma unroll
-    for (uint i = 0; i < Blocks; ++i)
-      maximum = max(maximum, float2(simd_max(abs(rotated_key[i])), simd_max(abs(rotated_value[i]))));
-    float key_scale = 0.0f, value_scale = 0.0f;
-#pragma unroll
-    for (uint i = 0; i < Blocks; ++i) {
-      const uint dimension = 32 * i + lane;
-      key_scale = splash_store_rotated<HeadDim, Format::KeyBits>(
-          slab.keys,
-          splash_kv_key_index<KHeads, HeadDim / Format::KeyValues>(0, 0, token, dimension / Format::KeyValues),
-          splash_kv_packed_factor_index<HeadDim, true>(token, dimension), rotated_key[i], maximum.x, dimension);
-      value_scale = splash_store_rotated<HeadDim, Format::ValueBits>(
-          slab.values,
-          splash_kv_value_index<KHeads, HeadDim / Format::ValueValues>(0, 0, token, dimension / Format::ValueValues),
-          splash_kv_packed_factor_index<HeadDim, false>(token, dimension), rotated_value[i], maximum.y, dimension);
-    }
-    if (lane == 0) {
-      const ulong scale_index = splash_q8_scale_index<KHeads>(0, 0, token);
-      slab.key_scales[scale_index] = key_scale;
-      slab.value_scales[scale_index] = value_scale;
-    }
-  } else if constexpr (is_same<CacheElement, bfloat>::value) {
-#pragma unroll
-    for (uint i = 0; i < Blocks; ++i) {
-      slab.keys[splash_kv_key_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] = clipped[i];
-      slab.values[splash_kv_value_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] = normalized[i];
-    }
-  } else {
-    float2 maximum = 0.0f;
-#pragma unroll
-    for (uint i = 0; i < Blocks; ++i)
-      maximum = max(maximum, abs(float2(float(clipped[i]), float(normalized[i]))));
-    maximum = float2(simd_max(maximum.x), simd_max(maximum.y));
-#pragma unroll
-    for (uint i = 0; i < Blocks; ++i) {
-      slab.keys[splash_kv_key_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] =
-          splash_store_code(float(clipped[i]), maximum.x);
-      slab.values[splash_kv_value_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] =
-          splash_store_code(float(normalized[i]), maximum.y);
-    }
-    if (lane == 0) {
-      const ulong scale_index = splash_q8_scale_index<KHeads>(0, 0, token);
-      slab.key_scales[scale_index] = maximum.x == 0.0f ? 0.0f : maximum.x / 127.0f;
-      slab.value_scales[scale_index] = maximum.y == 0.0f ? 0.0f : maximum.y / 127.0f;
-    }
-  }
 }
 
 // relative_attention_combine_splits of a tile's fused rows by the split that

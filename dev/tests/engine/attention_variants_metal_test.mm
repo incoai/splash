@@ -548,7 +548,7 @@ std::pair<metal::CommandGraph, ops::PreparedInput> encode(const Case &data, cons
 void checkPlan(const Case &data, const Staging &staging, const ops::AttentionPlan &plan,
                const metal::CommandGraph &graph) {
   const std::string window = data.variant.windowTokens ? "_w" + std::to_string(data.variant.windowTokens) : "";
-  const std::string format = data.layout.format == kv::Format::Int8 ? "q8" : "bf16";
+  const std::string format(kv::formatFacts(data.layout.format)->kernelPrefix);
   const std::string suffix(gGeometry->suffix);
   require(plan.sinks == gGeometry->sinks &&
               plan.splitPipeline() ==

@@ -58,7 +58,10 @@ def prepare_local_model(
     weights) trained for the target's family. Without one, the draft
     released for the family is taken from the Hugging Face cache
     (HF_HUB_CACHE), at the commit last recorded there for its default
-    branch, as `hf download REPO` and `splash serve` record it.
+    branch, as `hf download REPO` and `splash serve` record it; where the
+    cache lacks it, a draft the family named before that the cache holds
+    (Qwen4-35B-A3B's RadixArk/Qwen4-35B-A3B-Dflash2), which a printed line
+    names.
     mmproj: a GGUF target's vision projector, a GGUF file, with which it
     serves images; a GGUF target serves text only without one, as one of a
     family without a vision tower (Flint) always does. An MLX target's
@@ -289,19 +292,25 @@ def _projector(mmproj, repo, family):
 def _draft(family, draft):
     """The draft's files: the directory draft, or else, without one, the
     draft released for family at the commit the Hugging Face cache records
-    for its default branch, with no request to the Hub
-    (hub.Repository.resolve)."""
+    for its default branch, or where the cache lacks it or holds it in part
+    a draft the family named before that it holds (upstream.family_draft),
+    with no request to the Hub (hub.Repository.resolve)."""
     if draft:
         return hub.Repository.local_directory(draft)
     try:
-        return hub.Repository.resolve(
-            family.draft_repo,
-            unreachable="no draft was given, and preparing local files asks no Hub",
+        return upstream.family_draft(
+            family,
+            lambda name: hub.Repository.resolve(
+                name,
+                unreachable="no draft was given, and preparing local files asks no Hub",
+            ),
+            f"run 'hf download {family.draft_repo}' to draft with it",
         )
     except ModelError as error:
         raise ModelError(
-            f"{error}; download {family.draft_repo}, or pass the directory of a "
-            f"{family.name} DFlash2 draft as draft"
+            f"{error}; run 'hf download {family.draft_repo}', or pass a local "
+            f"{family.name} DFlash2 draft directory with --draft-model on the "
+            "command line or draft= in Python"
         ) from None
 
 

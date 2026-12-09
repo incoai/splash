@@ -36,6 +36,11 @@ constexpr bool registerBoundsHold(const RegisterBoundary &boundary) noexcept {
   }
   return true;
 }
+static_assert(kApple9Projection.prefillDecodeTileRows >= kMaximumDecodeTileRows &&
+                  kApple9Projection.prefillDecodeTileRows <= kMaximumStagedRows &&
+                  kApple10Projection.prefillDecodeTileRows >= kMaximumDecodeTileRows &&
+                  kApple10Projection.prefillDecodeTileRows <= kMaximumStagedRows,
+              "a prefill chunk's decode tiles hold one row group's rows at least and two at most");
 static_assert(registerBoundsHold(kApple9Projection.decodeRegister) &&
                   registerBoundsHold(kApple10Projection.decodeRegister) &&
                   registerBoundsHold(kApple11Projection.decodeRegister),
@@ -193,17 +198,6 @@ bool sixteenRowLane(const ProjectionCalibration &p, uint64_t tiles, uint32_t bit
   return waves16 <= p.sixteenRowWaves && waves16 == waves(tiles, cores, law->tile.resident);
 }
 
-// The most rows `step`'s plans run on the decode tiles: a decode step's up to
-// the staged tile's two row groups (stagedRowGroups), a prefill chunk's up to
-// one tile. A default start of four lanes meets 65-128 rows only in prefill
-// chunks, where the groups would change outputs against 1.7.0 wherever the
-// split law splits them (the order of accumulation) and add pipelines to every
-// start: they serve decode steps of five to eight lanes alone, and a chunk of
-// more than 64 rows keeps the prefill tiles.
-uint32_t decodeTileRows(StepKind step) noexcept {
-  return step == StepKind::Decode ? kMaximumStagedRows : kMaximumDecodeTileRows;
-}
-
 // A decode-tile plan's configuration on the register or staged tile: the
 // register tile where it takes every quantized segment and the class's
 // RegisterBoundary holds for its table tiles, a one-pass-eligible gate/up
@@ -255,7 +249,7 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   const auto [n, k] = w.matrix;
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores;
-  if (w.rows > decodeTileRows(step)) return {.tile = LinearTile::GgufPrefill};
+  if (w.rows > decodeTileRows(p, step)) return {.tile = LinearTile::GgufPrefill};
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp;
   // A plan of at most GGUF_COLUMN_ROWS rows runs the column tile, which reads
   // them alone, a gate/up pair of one format in one pass: the staged and
@@ -306,6 +300,12 @@ bool decodeInt8(const ProjectionCalibration &p, StepKind step, LinearWorkload w,
 }
 
 } // namespace
+
+// A decode step's up to the staged tile's two row groups (stagedRowGroups), a
+// prefill chunk's up to its device row's prefillDecodeTileRows.
+uint32_t decodeTileRows(const ProjectionCalibration &p, StepKind step) noexcept {
+  return step == StepKind::Decode ? kMaximumStagedRows : p.prefillDecodeTileRows;
+}
 
 bool decodeInt8TakesSplits(uint32_t k, uint32_t splits) noexcept {
   return k % GGUF_ROTATION_BLOCK == 0 && splits && (k / 32) % (splits * kQuantFormats[GGUF_FMT_PQ20].meta_groups) == 0;
@@ -369,7 +369,8 @@ LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activati
                               LinearWorkload w, const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
   LinearConfig config = bf16Projection(calibration, step, w, unit, pairTensors);
   if (int8Activations == Int8Activations::Off) return config;
-  if (w.rows > kMaximumDecodeTileRows && int8PrefillPaths(calibration, int8Activations, step) && unit.prefillInt8Takes)
+  if (w.rows > decodeTileRows(calibration.projection, step) && int8PrefillPaths(calibration, int8Activations, step) &&
+      unit.prefillInt8Takes)
     return {.tile = LinearTile::GgufPrefillInt8};
   config.decodeInt8 = unit.decodeInt8Takes && decodeInt8(calibration.projection, step, w, config);
   return config;
@@ -414,6 +415,14 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
       if (config.decodeInt8) configurations.push_back(config);
     }
   return configurations;
+}
+
+uint32_t prefillColumns(const KernelCalibration &calibration, uint32_t rows, uint32_t columns, uint32_t k) noexcept {
+  const uint64_t groups = uint64_t{(rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS} * (columns / GGUF_TILE_COLUMNS);
+  return k % GGUF_PREFILL_NARROW_STEP == 0 &&
+                 groups < uint64_t{calibration.projection.narrowPrefillWaves} * calibration.cores
+             ? GGUF_PREFILL_NARROW_COLUMNS
+             : GGUF_TILE_COLUMNS;
 }
 
 FloatTile selectFloatTile(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize,

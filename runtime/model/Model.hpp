@@ -68,9 +68,14 @@ enum RequestFlag : uint32_t {
   // unconstrained generation with a thinking budget can carry it (the native
   // protocol's bit 1 is kReturnProgressFlag).
   RequestStrictThinking = 1U << 2,
+  // The model opens its thinking again after text: its thinking budget counts
+  // every block it opens (ThinkingBudget::start). Only a request whose
+  // thinking budget has a start can carry it.
+  RequestThinkingReturns = 1U << 3,
 };
 
-inline constexpr uint32_t kRequestFlagBits = RequestIgnoreEndOfSequence | RequestStrictThinking;
+inline constexpr uint32_t kRequestFlagBits =
+    RequestIgnoreEndOfSequence | RequestStrictThinking | RequestThinkingReturns;
 
 // A request's token selection, its fields in the native request frame's
 // order. The defaults are greedy selection with nothing changing the logits.
@@ -130,11 +135,27 @@ struct SamplingParameters final {
 // admits the end; the target then selects the `end` tokens in order, the
 // last of which closes the block. Thinking also ends where the request
 // selects that close or `alsoEnds` first, such as a tool call's opening that
-// follows thinking directly; no other end token is either.
+// follows thinking directly; no other end token is either. Where `start` is
+// not empty, the model opens its thinking itself with those tokens: a block
+// is open from the output's start where the prompt ends with the last of
+// them, and otherwise opens where the output begins with them all, and the
+// budget ends with it. A model that opens its thinking again after text
+// (RequestThinkingReturns) opens a block wherever the request selects their
+// last, the block's kind, which may follow a name the model gives its
+// message, and `tokens` counts the thinking of every block together. Once
+// none is left and no block is open, the request never selects that token,
+// so the model opens no other block.
 struct ThinkingBudget final {
+  ThinkingBudget() = default;
+  ThinkingBudget(uint32_t tokens, std::vector<uint32_t> end, uint32_t alsoEnds,
+                 std::vector<uint32_t> start = {})
+      : tokens(tokens), end(std::move(end)), alsoEnds(alsoEnds),
+        start(std::move(start)) {}
+
   uint32_t tokens = 0;
   std::vector<uint32_t> end;
   uint32_t alsoEnds = 0;
+  std::vector<uint32_t> start;
 
   // Why the target cannot end thinking with this budget: no end tokens, or
   // one before the last that would end thinking itself. Null when it can.
@@ -803,6 +824,30 @@ struct ModelMemoryPlan final {
   // (DecodeTensor::PageTable holds one a page of a block).
   uint64_t pageTableBytes = 0;
   uint64_t windowTableBytes = 0;
+  // Whether the decode arena holds sharded selection's scratch
+  // (QwenTargetGeometry::shardedSelection), and the bytes that scratch adds
+  // to arenas planned without it, none where they were planned with it or
+  // the target has none.
+  bool shardedSelection = true;
+  uint64_t shardedSelectionBytes = 0;
+
+  // Fits arenas planned without sharded selection's scratch to the context
+  // a plan of them holds, `heldTokens`, or the one asked for where that is
+  // less (`askedTokens`, zero: none asked for), and says whether they
+  // changed, for the plan to be made again: selection shards once a lane's
+  // anchor has more than 32,768 complete blocks, past 128K tokens
+  // (ops::BlockIndexer::shardsSelection). They take the scratch where that
+  // context reaches it, and give it back where the plan with it no longer
+  // does, with `windowTokens`, the most context the plan holds, capped at
+  // 128K: a start never holds the scratch without a context that needs it,
+  // nor a context that needs it without the scratch.
+  bool holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens, uint32_t &windowTokens);
+  // Whether the arenas of a start asked for `requestedTokens` (--max-context,
+  // zero: the automatic context) are planned with that scratch from the
+  // first: where that context reaches it, as the streamed stores are sized
+  // beside the arenas and the KV of that context alone, which the scratch
+  // would come out of were it taken in later.
+  [[nodiscard]] static bool plannedWithShardedSelection(uint32_t requestedTokens);
 };
 
 // Fixed reserves the memory plan carries beside the planned arenas: Metal

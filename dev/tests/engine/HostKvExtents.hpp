@@ -217,6 +217,56 @@ public:
       throw std::logic_error("host KV page holds only its index");
     return reinterpret_cast<T *>(placed.contents + offset(layer, tensor, page % extentPages_));
   }
+  // A KV head's token's row of a page's keys, token-major values or scales in
+  // one layer, as T: the format's bytes a (KV head, token) (kv::Layout::
+  // dataBytesPerTokenHead, valueBytesPerTokenHead, scaleBytesPerTokenHead),
+  // where the kernels' SplashKvAddressing places them. A grouped plane's
+  // token holds its parts apart (kv::Layout::tokenParts), and no one row.
+  template <typename T>
+  [[nodiscard]] T *row(uint32_t layer, uint32_t tensor, uint32_t page, uint32_t head, uint32_t token) const {
+    if (tensor == SPLASH_KV_VALUES && !layout_.valuesTokenMajor)
+      throw std::logic_error("dimension-major values hold no token's row");
+    if (!(tensor % 2) && layout_.tokenParts(tensor == SPLASH_KV_VALUES)[2])
+      throw std::logic_error("a grouped plane's token holds no one row");
+    const uint64_t width = tensor % 2 ? layout_.scaleBytesPerTokenHead() : layout_.dataBytesPerTokenHead();
+    return reinterpret_cast<T *>(slab<std::byte>(layer, tensor, page) +
+                                 (uint64_t{head} * kv::kPageTokens + token) * width);
+  }
+  // Every byte a KV head's token holds of a tensor of a page in one layer, in
+  // order: its row (row()), or of dimension-major values each dimension's
+  // element; none of a format's scales it has none of. A grouped plane's
+  // token holds bytes of each of its parts (kv::Layout::tokenParts), which a
+  // head's slab holds one after another, [token][byte] or, of
+  // dimension-major values, [byte][token].
+  [[nodiscard]] std::vector<std::byte *> tokenBytes(uint32_t layer, uint32_t tensor, uint32_t page, uint32_t head,
+                                                    uint32_t token) const {
+    std::vector<std::byte *> bytes;
+    if (const std::array<uint64_t, 3> parts = layout_.tokenParts(tensor == SPLASH_KV_VALUES);
+        !(tensor % 2) && parts[2]) {
+      const bool tokenMajor = tensor == SPLASH_KV_KEYS || layout_.valuesTokenMajor;
+      std::byte *first = slab<std::byte>(layer, tensor, page);
+      uint64_t offset = head * (parts[0] + parts[1] + parts[2]) * kv::kPageTokens;
+      for (const uint64_t part : parts) {
+        for (uint64_t byte = 0; byte < part; ++byte)
+          bytes.push_back(first + offset + (tokenMajor ? token * part + byte : byte * kv::kPageTokens + token));
+        offset += part * kv::kPageTokens;
+      }
+      return bytes;
+    }
+    if (tensor == SPLASH_KV_VALUES && !layout_.valuesTokenMajor) {
+      const uint32_t element = layout_.dataBytesPerTokenHead() / layout_.headDimension;
+      std::byte *values = slab<std::byte>(layer, tensor, page);
+      for (uint32_t dimension = 0; dimension < layout_.headDimension; ++dimension)
+        for (uint32_t byte = 0; byte < element; ++byte)
+          bytes.push_back(values + splash_kv_value_element(head, token, dimension, layout_.headDimension) * element +
+                          byte);
+      return bytes;
+    }
+    const uint64_t width = tensor % 2 ? layout_.scaleBytesPerTokenHead() : layout_.dataBytesPerTokenHead();
+    std::byte *first = width ? row<std::byte>(layer, tensor, page, head, token) : nullptr;
+    for (uint64_t byte = 0; byte < width; ++byte) bytes.push_back(first + byte);
+    return bytes;
+  }
   // `count` distinct pages of a pool for a request's table: the first and
   // last page of every extent, then the others, each group shuffled.
   [[nodiscard]] static std::vector<uint32_t>
@@ -269,7 +319,7 @@ private:
   kv::Layout layout_;
   // The layout's bytes a layer's page, which every slab a reference reads
   // element by element places.
-  uint32_t keyBytes_ = static_cast<uint32_t>(layout_.keyBytesPerLayerPage());
+  uint32_t keyBytes_ = static_cast<uint32_t>(layout_.dataBytesPerLayerPage());
   uint32_t valueBytes_ = static_cast<uint32_t>(layout_.valueBytesPerLayerPage());
   uint32_t scaleBytes_ = static_cast<uint32_t>(layout_.scaleBytesPerLayerPage());
   uint32_t extentPages_ = 0;
