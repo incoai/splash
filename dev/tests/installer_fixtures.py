@@ -4,6 +4,7 @@ Face Hub that the upstream and GGUF tests install from. The installer checks
 a model's configuration with the engine, build/splash, which make
 test-python builds."""
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -76,6 +77,58 @@ def mlx_target(root, family, *, changes=None):
     for name in ("tokenizer.json", "tokenizer_config.json", "model.safetensors"):
         (root / name).write_text("{}")
     return root
+
+
+# A tokenizer release (families.TokenizerRelease) the tests give a family:
+# its repository at a commit, whose tiktoken.model holds TIKTOKEN, and whose
+# tokenizers add the tokens ADDED_TOKENS.
+TIKTOKEN = b"tiktoken"
+RELEASE = families.TokenizerRelease(
+    "someone/release", "c" * 40, hashlib.sha256(TIKTOKEN).hexdigest()
+)
+ADDED_TOKENS = {"9": {"content": "<|im_end|>", "special": True}}
+
+
+def tiktoken_target(root, family, *, tiktoken=TIKTOKEN, added=ADDED_TOKENS):
+    """An MLX repository of family's target that holds only a tiktoken
+    tokenizer, as a checkpoint of Qwen4's release that leaves out
+    tokenizer-compat/ does: tiktoken.model, holding tiktoken, and a
+    tokenizer_config.json for its remote code that adds the tokens added."""
+    mlx_target(root, family)
+    (root / "tokenizer.json").unlink()
+    config = {"added_tokens_decoder": added, "auto_map": {"AutoTokenizer": ["x", None]}}
+    (root / "tokenizer_config.json").write_text(json.dumps(config))
+    (root / "tiktoken.model").write_bytes(tiktoken)
+    return root
+
+
+def tokenizer_release(root):
+    """RELEASE's repository: its tiktoken tokenizer at its root, and a
+    transformers tokenizer, whole, in tokenizer-compat/."""
+    compat = root / "tokenizer-compat"
+    compat.mkdir(parents=True)
+    (root / "tiktoken.model").write_bytes(TIKTOKEN)
+    (compat / "tokenizer.json").write_text('{"model": {}}')
+    config = {"added_tokens_decoder": ADDED_TOKENS}
+    (compat / "tokenizer_config.json").write_text(json.dumps(config))
+    (compat / "chat_template.jinja").write_text("{{ messages }}")
+    return root
+
+
+def borrowing(test, family=DENSE, release=RELEASE):
+    """Give family the tokenizer release release for the test's duration."""
+    patch = mock.patch.object(
+        families,
+        "FAMILIES",
+        tuple(
+            dataclasses.replace(f, tokenizer_release=release)
+            if f.name == family.name
+            else f
+            for f in families.FAMILIES
+        ),
+    )
+    patch.start()
+    test.addCleanup(patch.stop)
 
 
 def draft_dir(root, family, **changes):

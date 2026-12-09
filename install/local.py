@@ -131,8 +131,16 @@ def _prepare(target, draft, mmproj, language_only, models_root):
         inspected = _prepared_tower(target, mmproj, source, inspected, Path(scratch))
         repo = _draft(inspected.family, draft)
         files = upstream.draft_files(repo, inspected)
+        tokenizer = None
+        if inspected.tokenizer is not None:
+            tokenizer, borrowed = upstream.borrowed_tokenizer(
+                source, inspected.tokenizer, lambda: _release(inspected.tokenizer)
+            )
+            files |= borrowed
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
-    record = upstream.assembly_record(str(target), inspected, source, repo)
+    record = upstream.assembly_record(
+        str(target), inspected, source, repo, tokenizer=tokenizer
+    )
     return upstream.publish(models_root, link, record, files)
 
 
@@ -287,6 +295,28 @@ def _projector(mmproj, repo, family):
             "weights"
         )
     return mmproj.name, header
+
+
+def _release(release):
+    """The repository of release (families.TokenizerRelease), whose tokenizer
+    serves a target that holds only its tiktoken tokenizer, at its commit,
+    from the Hugging Face cache, with no request to the Hub: its snapshot must
+    hold the tokenizer files (upstream.release_tokenizer)."""
+    compat = upstream.TOKENIZER_COMPAT
+    try:
+        source = hub.Repository.resolve(
+            release.repo,
+            release.revision,
+            unreachable="preparing local files asks no Hub",
+        )
+        upstream.release_tokenizer(source)
+    except ModelError as error:
+        raise ModelError(
+            f"it holds only a tiktoken tokenizer, which Splash does not load, and "
+            f"its tokenizer is {release.repo}'s {compat}: {error}; run 'hf download "
+            f'{release.repo} --revision {release.revision} --include "{compat}*"\''
+        ) from None
+    return source
 
 
 def _draft(family, draft):

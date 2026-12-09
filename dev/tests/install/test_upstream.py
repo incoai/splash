@@ -35,8 +35,10 @@ from dev.tests.installer_fixtures import (
     PROCESSOR,
     QWEN4,
     RADIXARK_DRAFT,
+    RELEASE,
     FakeHub,
     blob_bytes,
+    borrowing,
     cached_snapshot,
     draft_dir,
     fake_hub,
@@ -54,6 +56,8 @@ from dev.tests.installer_fixtures import (
     prepared_towers,
     selection,
     tensor_table,
+    tiktoken_target,
+    tokenizer_release,
     write_target,
 )
 from install import assembly, families, hub, models, paths, upstream
@@ -1734,6 +1738,110 @@ class UpstreamTest(unittest.TestCase):
         )
         self.assertNotIn(f"{MODEL}/tiktoken.model", fake.downloads)
         self.assertNotIn(f"{MODEL}/tokenizer_config.json", fake.downloads)
+
+    def test_an_mlx_target_with_only_a_tiktoken_tokenizer_takes_its_releases(self):
+        # A checkpoint of Qwen4's release may keep only its tiktoken tokenizer,
+        # leaving out tokenizer-compat/ (dsif2012/Qwen4-35B-A3B-Uncensored-
+        # oQ4e-mtp): its family's release serves its tokenizer, every file of
+        # the release's tokenizer-compat/, once its tiktoken.model is the
+        # release's and its tokenizer_config.json adds the release's tokens.
+        # The record names the release as a third source, whose snapshot the
+        # installation pins.
+        borrowing(self)
+        fake = FakeHub(self, self.cache)
+        fake.publish(MODEL, "a" * 40, lambda p: tiktoken_target(p, DENSE))
+        fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
+        fake.publish(RELEASE.repo, RELEASE.revision, tokenizer_release)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        release = fake.snapshot(RELEASE.repo, RELEASE.revision)
+        tokenizer = {
+            "config.json": fake.snapshot(MODEL, "a" * 40) / "config.json",
+            "tokenizer.json": release / "tokenizer-compat/tokenizer.json",
+            "tokenizer_config.json": release / "tokenizer-compat/tokenizer_config.json",
+            "chat_template.jinja": release / "tokenizer-compat/chat_template.jinja",
+        }
+        self.assertEqual(
+            {p.name: p.readlink() for p in (chosen.link / "tokenizer").iterdir()},
+            tokenizer,
+        )
+        record = assembly.verify(chosen.link)
+        self.assertEqual(record["sources"]["tokenizer"], RELEASE.identity())
+        self.assertIn((release, RELEASE.repo), assembly.pins(record))
+        self.assertIn((RELEASE.repo, RELEASE.revision), fake.requests)
+        self.assertNotIn(f"{RELEASE.repo}/tiktoken.model", fake.downloads)
+        # A start asks the Hub for the target and its draft alone: the
+        # release's commit never moves.
+        fake.requests.clear(), fake.downloads.clear()
+        output, _ = self.prepare(chosen)
+        self.assertEqual(fake.requests, [(MODEL, None), (DENSE.draft_repo, None)])
+        self.assertIn("is already installed", output)
+        # Assembled again for a moved draft, it links the release's files from
+        # their snapshot, without the Hub or the check made again.
+        fake.publish(DENSE.draft_repo, "e" * 40, lambda p: draft_dir(p, DENSE))
+        fake.requests.clear(), fake.downloads.clear()
+        self.prepare(chosen)
+        self.assertEqual(fake.requests, [(MODEL, None), (DENSE.draft_repo, None)])
+        self.assertTrue(all(d.startswith(DENSE.draft_repo) for d in fake.downloads))
+        self.assertEqual(
+            {p.name: p.readlink() for p in (chosen.link / "tokenizer").iterdir()},
+            tokenizer,
+        )
+
+    def test_a_tiktoken_tokenizer_other_than_its_releases_is_refused(self):
+        # Another vocabulary, or other added tokens, are not the release's
+        # tokenizer: refused, the release asked for only once the vocabulary
+        # matches.
+        borrowing(self)
+        fake = FakeHub(self, self.cache)
+        fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
+        fake.publish(RELEASE.repo, RELEASE.revision, tokenizer_release)
+        for name, build, refusal in (
+            (
+                "someone/vocabulary",
+                lambda p: tiktoken_target(p, DENSE, tiktoken=b"other"),
+                "someone/vocabulary's tiktoken.model is not someone/release's",
+            ),
+            (
+                "someone/tokens",
+                lambda p: tiktoken_target(p, DENSE, added={}),
+                "someone/tokens's tokenizer_config.json adds other tokens than "
+                "someone/release's",
+            ),
+        ):
+            fake.publish(name, "a" * 40, build)
+            with self.assertRaisesRegex(
+                models.ModelError,
+                f"{refusal}.*; Splash does not load a tiktoken tokenizer",
+            ):
+                self.prepare(selection(self.root, name))
+        self.assertEqual(fake.requests.count((RELEASE.repo, RELEASE.revision)), 1)
+
+    def test_a_tiktoken_tokenizer_of_a_family_without_a_release_is_refused(self):
+        fake = FakeHub(self, self.cache)
+        fake.publish(MODEL, "a" * 40, lambda p: tiktoken_target(p, DENSE))
+        fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
+        with self.assertRaisesRegex(
+            models.ModelError,
+            f"target repository {MODEL} holds only a tiktoken tokenizer "
+            r"\(tiktoken.model\), which Splash does not load, and no "
+            "tokenizer.json at its root or in tokenizer-compat/",
+        ):
+            self.prepare(selection(self.root))
+
+    def test_qwen4s_tokenizer_release_is_its_own(self):
+        # The release Qwen4-35B-A3B's checkpoints take a tokenizer from is
+        # Qwen's, at a commit, whose tiktoken.model has this SHA-256.
+        self.assertEqual(
+            QWEN4.tokenizer_release,
+            families.TokenizerRelease(
+                "Qwen/Qwen4-35B-A3B",
+                "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+                "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+            ),
+        )
+        others = [f for f in families.FAMILIES if f is not QWEN4]
+        self.assertTrue(all(f.tokenizer_release is None for f in others))
 
     def test_a_cached_file_is_read_from_the_cache(self):
         fake = FakeHub(self, self.cache)

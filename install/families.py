@@ -57,6 +57,35 @@ INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 
 
 @dataclass(frozen=True)
+class TokenizerRelease:
+    """A release whose transformers tokenizer, whole in its tokenizer-compat/,
+    serves the checkpoints made of it that keep only its tiktoken tokenizer
+    (tiktoken.model and its remote code, which Splash does not run): one
+    whose tiktoken.model is the release's, byte for byte, and whose
+    tokenizer_config.json adds the tokens it adds (upstream.borrowed_tokenizer)."""
+
+    # The release's repository, and the commit whose tokenizer-compat/ files
+    # an installation links.
+    repo: str
+    revision: str
+    # The SHA-256 of the release's tiktoken.model at that commit.
+    tiktoken_sha256: str
+
+    def identity(self):
+        """The source an assembly's record names it by."""
+        return {"repo": self.repo, "revision": self.revision}
+
+
+# Qwen4-35B-A3B's release, whose tokenizer-compat/ its MLX conversions may
+# leave out (dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp, say).
+QWEN4_TOKENIZER = TokenizerRelease(
+    "Qwen/Qwen4-35B-A3B",
+    "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+)
+
+
+@dataclass(frozen=True)
 class ModelFamily:
     # The family's name, as the engine names it (each target layout's family,
     # runtime/model/Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp, Flint.hpp and
@@ -98,6 +127,10 @@ class ModelFamily:
     # draft moves an installation of one to draft_repo, as from any other
     # draft.
     former_drafts: tuple[str, ...] = ()
+    # The release whose tokenizer serves an MLX target that keeps only its
+    # tiktoken tokenizer (TokenizerRelease); None where a target must hold a
+    # tokenizer.json.
+    tokenizer_release: TokenizerRelease | None = None
 
 
 FAMILIES = (
@@ -130,6 +163,7 @@ FAMILIES = (
         QWEN_SAMPLING,
         loops=True,
         former_drafts=("RadixArk/Qwen4-35B-A3B-Dflash2",),
+        tokenizer_release=QWEN4_TOKENIZER,
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),

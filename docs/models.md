@@ -1161,7 +1161,18 @@ An MLX target's configuration, tokenizer files and chat template come from its
 resolved snapshot: its tokenizer files all from its root, or, where only
 `tokenizer-compat/` holds a `tokenizer.json`, all from there, as Qwen4's
 release and the checkpoints made of it keep a transformers tokenizer beside
-the tiktoken one at their root, whose remote code Splash does not run. For
+the tiktoken one at their root, whose remote code Splash does not run. A
+checkpoint of a family's release that holds only the release's tiktoken
+tokenizer, `tiktoken.model` without `tokenizer-compat/` (as some Qwen4
+fine-tunes ship), takes every tokenizer file of the release's
+`tokenizer-compat/`, at the commit its family names
+(`families.TokenizerRelease`: `Qwen/Qwen4-35B-A3B` for Qwen4-35B-A3B), once
+its `tiktoken.model` has the SHA-256 the family records of the release's and
+its `tokenizer_config.json` adds the same tokens; `model.json` names that
+release as a third source, `tokenizer`, whose snapshot the installation pins.
+Any other such checkpoint, and one of a family without a release, is refused.
+A local model directory takes the release's files from the Hugging Face cache
+only, and a refusal names the `hf download` that fetches them. For
 GGUF, `install/gguf.py` reads the selected file's
 metadata without mapping or decoding weight tensors. Vocabulary IDs, BPE merge
 ranks, control/user-defined token types, BOS/EOS/padding IDs and template text
