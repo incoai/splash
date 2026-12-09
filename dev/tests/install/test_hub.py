@@ -612,6 +612,18 @@ class FailureKindTest(unittest.TestCase):
 
 
 class SystemProxyTest(unittest.TestCase):
+    def test_http_client_initializes_with_a_socks_fallback(self):
+        import httpx
+
+        proxies = {
+            "http_proxy": "http://127.0.0.1:8080",
+            "https_proxy": "http://127.0.0.1:8080",
+            "all_proxy": "socks5://127.0.0.1:1080",
+        }
+        # HTTPX builds the fallback transport before making any request.
+        with mock.patch.dict(os.environ, proxies, clear=True), httpx.Client():
+            pass
+
     def test_the_hub_s_clients_take_the_system_proxy_where_the_environment_names_none(
         self,
     ):
