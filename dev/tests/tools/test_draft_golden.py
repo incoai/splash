@@ -164,6 +164,19 @@ class MainTests(unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertIn("draft golden: passed", output)
 
+    def test_a_close_candidate_at_the_cutoff_must_still_be_distinct(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lattice = self.golden(Path(directory))
+        lattice["candidates"][-1] += 1
+        status, output = self.run_main(lattice)
+        self.assertEqual(status, 0, output)
+
+        lattice["candidates"][-1] = lattice["candidates"][-2]
+        lattice["unary"][-1] = lattice["unary"][-2]
+        status, output = self.run_main(lattice)
+        self.assertEqual(status, 1, output)
+        self.assertIn("position 6: repeated candidate", output)
+
     def test_a_candidate_past_the_targets_vocabulary_fails(self):
         lattice = self.golden(Path(tempfile.mkdtemp()))
         lattice["candidates"][-1] = self.VOCABULARY
