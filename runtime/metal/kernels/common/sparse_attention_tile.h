@@ -263,11 +263,11 @@ inline void splash_sparse_softmax_lane(
 // place in its page in `places`, threadgroup memory for a step's blocks;
 // another tile takes no locations or places. An entry past the tile's
 // history counts as none, so no list makes the tile read past its page table.
-// Five barriers a step order the step's entries, pages and places before the
-// gather; the staged keys and scales before QK; the scores before the
-// softmax, and QK's reads of the keys before the values replace them; the
-// probabilities and values before PV; and PV's reads before the next step's
-// entries and stage.
+// One initial barrier publishes the first step's metadata. Each step then
+// publishes keys and scales before QK, scores before the values replace the
+// keys, and values, probabilities and row statistics before PV. With another
+// step to run, its metadata loads alongside PV; a fourth barrier publishes
+// that metadata and protects PV's stage until the next gather.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
           typename CacheElement, bool Located = false>
 inline void splash_sparse_attention_tile(
@@ -325,10 +325,10 @@ inline void splash_sparse_attention_tile(
       running[index] = 0.0f;
   }
 
-  for (uint step = begin; step < end; step += Blocks) {
+  auto load_step_meta = [&](uint step_base) {
     if (thread_index < Blocks) {
       constexpr uint PageBlocks = SplashKvPageTokens / SplashSparseBlockTokens;
-      const uint index = step + thread_index;
+      const uint index = step_base + thread_index;
       uint entry = SplashSparseNoEntry;
       if (index < end)
         entry = list ? list[index] : index << SPLASH_ATTENTION_BLOCK_ROW_BITS | AllRows;
@@ -349,9 +349,13 @@ inline void splash_sparse_attention_tile(
             entry == SplashSparseNoEntry ? SplashKvPage(0) : page_table[block / PageBlocks];
       }
     }
-    if (thread_index == 0)
-      atomic_store_explicit(&scratch.rescale, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  };
+  load_step_meta(begin);
+  if (thread_index == 0)
+    atomic_store_explicit(&scratch.rescale, 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint step = begin; step < end; step += Blocks) {
     splash_sparse_gather<KVHeads, HeadDim, CacheElement, N, Located>(scratch.stage, scratch.entries, scratch.pages,
                                                                       places, addressing, false, thread_index);
     if constexpr (Quantized) {
@@ -371,6 +375,8 @@ inline void splash_sparse_attention_tile(
         scratch.value_scales[thread_index] = value_scale;
       }
     }
+    if (thread_index == 0)
+      atomic_store_explicit(&scratch.rescale, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     auto step_scores = qk.template get_destination_cooperative_tensor<
@@ -389,6 +395,9 @@ inline void splash_sparse_attention_tile(
           scratch.previous_scale, &scratch.rescale, scratch.key_scales,
           scratch.value_scales, scratch.entries, first_position, active_rows, tree, attended, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool has_next = step + Blocks < end;
+    if (has_next)
+      load_step_meta(step + Blocks);
     if (atomic_load_explicit(&scratch.rescale, memory_order_relaxed)) {
 #pragma unroll
       for (ushort index = 0; index < running.get_capacity(); ++index) {
@@ -399,7 +408,8 @@ inline void splash_sparse_attention_tile(
       }
     }
     pv.run(p0, stage0, running);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (has_next)
+      threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   auto target = tensor(partials + slot * M * D, dextents<int, 2>{D, M},
                        array<int, 2>{1, D});
