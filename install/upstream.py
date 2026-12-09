@@ -43,6 +43,11 @@ TOKENIZER_FILES = (
 # tokenizer whole beside the tiktoken one at their root (tiktoken.model and
 # its remote code, which Splash does not run).
 TOKENIZER_COMPAT = "tokenizer-compat/"
+# The tiktoken tokenizer of Qwen4's release, which a checkpoint made of it
+# may keep alone, without TOKENIZER_COMPAT: its family's release then serves
+# the transformers tokenizer (ModelFamily.tokenizer_release,
+# borrowed_tokenizer).
+TIKTOKEN_MODEL = "tiktoken.model"
 # The name prefixes of a safetensors checkpoint's vision tower tensors: MLX's,
 # transformers' (as NVIDIA's Model Optimizer keeps them, and Inkling 2's
 # release its own), and transformers' Inkling 2 (as its MLX conversions keep
@@ -88,6 +93,11 @@ class Target:
     # Why a text target serves no images: the refusal of its tower, for a
     # family that serves text instead (ModelFamily.text_fallback).
     vision_note: str | None = None
+    # The release whose tokenizer an MLX target that keeps only its tiktoken
+    # tokenizer is served with (ModelFamily.tokenizer_release), whose files
+    # an installation links once it checks them (borrowed_tokenizer); None
+    # where the target's own tokenizer files are among files.
+    tokenizer: families.TokenizerRelease | None = None
 
 
 def root_ggufs(files):
@@ -737,16 +747,22 @@ def mlx_target(repo, language_only):
     """The MLX target in repo, which serves images unless language_only or
     its family has no vision tower (family.vision), as _gguf_target's. Its
     tokenizer files are all its root's or, where only TOKENIZER_COMPAT holds
-    a tokenizer.json, all that directory's: one tokenizer's files."""
+    a tokenizer.json, all that directory's: one tokenizer's files. One that
+    holds neither but a tiktoken tokenizer (TIKTOKEN_MODEL) is served its
+    family's release's (Target.tokenizer), and refused for a family without
+    one."""
     compat = TOKENIZER_COMPAT + "tokenizer.json" in repo.files
     tokenizer = (
         TOKENIZER_COMPAT if compat and "tokenizer.json" not in repo.files else ""
     )
-    required = {
-        "config.json",
-        tokenizer + "tokenizer.json",
-        tokenizer + "tokenizer_config.json",
-    }
+    tiktoken = (
+        not compat
+        and "tokenizer.json" not in repo.files
+        and TIKTOKEN_MODEL in repo.files
+    )
+    required = {"config.json", tokenizer + "tokenizer_config.json"}
+    if not tiktoken:
+        required.add(tokenizer + "tokenizer.json")
     missing = sorted(required - repo.files)
     processor = any(n in repo.files for n in PROCESSOR_FILES)
 
@@ -764,6 +780,12 @@ def mlx_target(repo, language_only):
         refuse(models.ModelError, missing)
     config = repo.file("config.json")
     family = check_model("mlx-affine", "none", config)
+    if tiktoken and family.tokenizer_release is None:
+        raise models.ModelError(
+            f"target repository {repo.name} holds only a tiktoken tokenizer "
+            f"({TIKTOKEN_MODEL}), which Splash does not load, and no tokenizer.json "
+            f"at its root or in {TOKENIZER_COMPAT}"
+        )
     # Serving text only drops the processor requirement and no other; so does
     # a family without a vision tower, which serves text only.
     vision = not language_only and family.vision
@@ -771,11 +793,12 @@ def mlx_target(repo, language_only):
         # A checkpoint that lacks only the processor can serve text.
         refuse(models.VisionError, [" or ".join(PROCESSOR_FILES)])
     files = {path: "config.json" for path in ("config.json", "tokenizer/config.json")}
-    files |= {
-        "tokenizer/" + n: tokenizer + n
-        for n in TOKENIZER_FILES
-        if tokenizer + n in repo.files
-    }
+    if not tiktoken:
+        files |= {
+            "tokenizer/" + n: tokenizer + n
+            for n in TOKENIZER_FILES
+            if tokenizer + n in repo.files
+        }
     # The target's shards: those holding a tensor other than the tower's. A
     # tower in a shard of its own is not the target's (an OptiQ checkpoint
     # keeps it in a subdirectory).
@@ -797,7 +820,68 @@ def mlx_target(repo, language_only):
         except models.EngineRefusal as error:
             raise models.VisionError(str(error)) from None
         files |= {"vision/" + n: n for n in shards}
-    return Target("mlx-affine", vision_format, config, None, family, files)
+    return Target(
+        "mlx-affine",
+        vision_format,
+        config,
+        None,
+        family,
+        files,
+        tokenizer=family.tokenizer_release if tiktoken else None,
+    )
+
+
+def borrowed_tokenizer(repo, release, resolve):
+    """(release's repository, its tokenizer files by assembly path) for the
+    MLX target in repo that holds only a tiktoken tokenizer
+    (Target.tokenizer): repo's TIKTOKEN_MODEL must be release's, byte for
+    byte (TokenizerRelease.tiktoken_sha256), and its tokenizer_config.json
+    must add the tokens release's does, before release's repository is
+    resolved, resolve(), and its tokenizer files downloaded
+    (release_tokenizer). A ModelError refuses any other."""
+    own = repo.download({TIKTOKEN_MODEL, "tokenizer_config.json"})
+    unserved = (
+        f"; Splash does not load a tiktoken tokenizer, and {repo.name} holds no "
+        f"tokenizer.json at its root or in {TOKENIZER_COMPAT}"
+    )
+    if models.sha256(own[TIKTOKEN_MODEL]) != release.tiktoken_sha256:
+        raise models.ModelError(
+            f"{repo.name}'s {TIKTOKEN_MODEL} is not {release.repo}'s, whose "
+            f"{TOKENIZER_COMPAT} tokenizer serves only its own" + unserved
+        )
+    source = resolve()
+    files = release_tokenizer(source)
+    added = "added_tokens_decoder"
+    if models.read_json(own["tokenizer_config.json"]).get(added) != models.read_json(
+        files["tokenizer/tokenizer_config.json"]
+    ).get(added):
+        raise models.ModelError(
+            f"{repo.name}'s tokenizer_config.json adds other tokens than "
+            f"{release.repo}'s {TOKENIZER_COMPAT} tokenizer" + unserved
+        )
+    return source, files
+
+
+def release_tokenizer(source):
+    """The tokenizer files of a TokenizerRelease's repository, source, at its
+    commit, downloaded, by assembly path: each of TOKENIZER_FILES its
+    TOKENIZER_COMPAT holds, which must hold a tokenizer.json and its
+    tokenizer_config.json."""
+    names = {
+        TOKENIZER_COMPAT + n
+        for n in TOKENIZER_FILES
+        if TOKENIZER_COMPAT + n in source.files
+    }
+    needed = {
+        TOKENIZER_COMPAT + "tokenizer.json",
+        TOKENIZER_COMPAT + "tokenizer_config.json",
+    }
+    if missing := sorted(needed - names):
+        raise models.ModelError(f"{_at(source)} is missing: {', '.join(missing)}")
+    return {
+        "tokenizer/" + name.removeprefix(TOKENIZER_COMPAT): path
+        for name, path in source.download(names).items()
+    }
 
 
 def _image_processor(repo, family):
@@ -1294,6 +1378,12 @@ def _install(
         names = set(target.files.values())
         following = sum(size for size, _ in repo.missing(names))
         draft, files = _draft(target, installed, draft, following)
+        tokenizer = None
+        if target.tokenizer is not None:
+            tokenizer, borrowed = _tokenizer(
+                target.tokenizer, repo, installed, selection
+            )
+            files |= borrowed
         vision = "disabled" if target.vision_format == "none" else "enabled"
         if target.vision_note:
             vision += f" ({target.vision_note})"
@@ -1324,11 +1414,40 @@ def _install(
     publish(
         selection.models_root,
         selection.link,
-        assembly_record(selection.model, target, repo, draft, installed),
+        assembly_record(selection.model, target, repo, draft, installed, tokenizer),
         files,
         keep_tower=keep_tower,
     )
     return draft
+
+
+def _tokenizer(release, repo, installed, selection):
+    """(release's repository, its tokenizer files by assembly path) for the
+    target in repo, which holds only release's tiktoken tokenizer
+    (borrowed_tokenizer): those installed, the assembly of repo's commit,
+    links, read from their snapshot without the Hub, as the commit was checked
+    when installed; or else release's commit, resolved (one Hub request, or
+    its cached snapshot where the Hub did not answer for repo), once repo's
+    tokenizer is checked against it."""
+    if (
+        installed
+        and installed["sources"].get("tokenizer") == release.identity()
+        and installed["sources"]["target"] == repo.identity()
+    ):
+        source = assembly.source(installed, "tokenizer")
+        return source, release_tokenizer(source)
+    with hub.as_model_errors(f"cannot fetch {release.repo}'s tokenizer"):
+        return borrowed_tokenizer(
+            repo,
+            release,
+            lambda: hub.Repository.resolve(
+                release.repo,
+                release.revision,
+                installation=selection.link,
+                unreachable=repo.unreachable_reason,
+                unreachable_kind=repo.unreachable_kind,
+            ),
+        )
 
 
 def _keeping_table(repo, installed):
@@ -1347,9 +1466,11 @@ def _keeping_table(repo, installed):
     return repo
 
 
-def assembly_record(model, target, repo, draft, installed=None):
-    """The record of model's assembly of target, inspected in repo, and the
-    draft repository draft, but for the files it links (publish). A text
+def assembly_record(model, target, repo, draft, installed=None, tokenizer=None):
+    """The record of model's assembly of target, inspected in repo, the
+    draft repository draft and the repository tokenizer, which serves its
+    tokenizer where repo holds only a tiktoken one (borrowed_tokenizer), but
+    for the files it links (publish). A text
     target records why it serves no images where the Hub's listing of its
     commit said so: now (listed: not the Hub cache's), or as installed, the
     assembly of the same commit it replaces, records it."""
@@ -1361,6 +1482,8 @@ def assembly_record(model, target, repo, draft, installed=None):
         "vision_format": target.vision_format,
         "sources": {"target": repo.identity(), "draft": draft.identity()},
     }
+    if tokenizer is not None:
+        record["sources"]["tokenizer"] = tokenizer.identity()
     if target.vision_note and repo.listed:
         record["vision_unavailable"] = target.vision_note
     elif (
@@ -1570,6 +1693,10 @@ def _changes(installed, family, draft):
             if draft.name == recorded["repo"]
             else f"its draft is now {_at(draft)}"
         )
+    borrowed = installed["sources"].get("tokenizer")
+    release = family.tokenizer_release
+    if borrowed and release and borrowed != release.identity():
+        changes.append(f"its tokenizer is now {release.repo}@{release.revision[:12]}'s")
     if installed["target_format"] == "gguf" and installed[
         "metadata"
     ] != assembly.metadata_key(installed["files"]):
