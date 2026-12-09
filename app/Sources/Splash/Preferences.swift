@@ -162,8 +162,8 @@ struct ServeSettings: Equatable {
 /// and how its value is chosen. `all` holds every option `splash serve` takes but those the app
 /// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
 /// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--chat-template-file`)
-/// and `--reasoning-effort`, which it leaves to the command line. `--loop-adapter` takes the
-/// adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs.
+/// and `--reasoning-effort` and `--ple-file-cache`, left to the command line. `--loop-adapter`
+/// takes the adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs.
 struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"
@@ -325,16 +325,24 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     var unusable: Set<String> = []
     var contextTokens: Int?
     var maxContextTokens: Int?
+    /// The repositories of the drafts the family named before its own, as `former_drafts`: an
+    /// installation of one awaits the family's (`AppState.awaitingDraft`); nil for a family not known.
+    var formerDrafts: [String]?
     /// Its models' default `--activations`; nil for a family not known, whose is the engine's, Auto.
     var activations: String?
     /// The sampling a request of its models gets where it names none, by setting (`temperature`,
     /// `top_p`, `top_k`): its publisher's; nil for a family not known.
     var sampling: [String: Double]?
+    /// The `--kv-format` values its models take: int8 and bf16, and a format the family was trained
+    /// with; nil for a family not known, whose models take int8 and bf16.
+    var kvFormats: [String]?
 
     static let unknown = ModelFamily()
 
     enum CodingKeys: String, CodingKey {
+        case formerDrafts = "former_drafts"
         case unusable, contextTokens = "context_tokens", maxContextTokens = "max_context_tokens", activations, sampling
+        case kvFormats = "kv_formats"
     }
 
     /// The model picked's reasoning, where its record says it (`thinking`); nil for a family alone.
@@ -403,8 +411,12 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     }
 
     /// Why its models don't take `value` for the option `flag`: a context length past the most
-    /// they serve; nil for any other.
+    /// they serve, or a KV format their family was not trained with; nil for any other.
     func refusal(_ flag: String, _ value: String) -> String? {
+        if flag == "--kv-format" {
+            guard !(kvFormats ?? ["int8", "bf16"]).contains(value) else { return nil }
+            return "The model picked was not trained with this KV cache; it starts on 8-bit."
+        }
         guard flag == "--max-context", let tokens = Int(value), let most = maxContextTokens, tokens > most else { return nil }
         return "The model picked serves at most \(ContextLength.title(most)); it starts on Auto."
     }
@@ -475,8 +487,9 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Original", choices: [("auto", "Auto")], custom: nil)),
         LaunchOption(
             flag: "--kv-format", title: "KV cache",
-            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory.",
-            section: .memory, kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit")], custom: nil)),
+            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. 4-bit is for Qwen4-35B-A3B, which was trained with it, and takes a little over half.",
+            section: .memory,
+            kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit"), ("nvfp4", "4-bit")], custom: nil)),
         LaunchOption(
             flag: "--state-format", title: "Recurrent state",
             help: "How a hybrid model such as Qwen3.6 keeps the state of the requests it is running. 16-bit takes half the memory. Cached conversations keep the form Cached state sets.",

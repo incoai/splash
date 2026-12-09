@@ -428,8 +428,35 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # record with none (engine::finishAneFfn). 35,321 adds 49 for a state's tail
 # held through its publication, which its lane's retired checkpoint and the
 # room made for it left without units of blocks another writer took over
-# (Cache::TailHold).
-ENGINE_LINE_BUDGET = 35_321
+# (Cache::TailHold). 35,347 adds 26 for a thinking budget's start, the tokens
+# a model that opens its reasoning itself opens it with, and the flag that
+# says it opens it again after text, which the native protocol carries from
+# version 18 and the engine checks (RequestFrame::thinkingBudget,
+# RequestThinkingReturns, Engine::submit). 35,377 adds 30 for a split whose
+# functions some Neural Engines refuse, past the 16,384 channels an M3 Max's
+# compiles (#1062): its start takes the units within them before the refusal
+# counts, where an M6's keeps the 33 units it compiles (engine::finishAneFfn,
+# withinLimit). 35,378 adds 1 for /status's KV identity, which reads a format's
+# words from its facts (kv::formatFacts). 35,382 adds 4 for a KV format the
+# model's family does not take, which stops a start before anything is planned
+# of it (RuntimeResources::create, model::kvFormatRefusal). 35,591 adds 209 for
+# KV cache bookkeeping that places, counts and scans once where it did twice
+# (#1045): a block's disk slot read once a reindex (KvCache::SlotView), relinks
+# of only the orders a touch or a restore moves, the counts a release frees
+# without its lists (KvCache::freedCounts), a price of the present alone and
+# counted writes (Cache::price, Cache::writes). 35,602 adds 11 for a lane's
+# growth that lets go of the window units it passed before it takes its new
+# blocks', so that a prefill's next chunk holds no more than the plan's floor
+# (Cache::leavePassedUnits). 35,600 takes 2 back: the six lines of #1045's
+# accessors nothing called (KvCache::hasChildren, the one-argument
+# KvCache::copyBytes) less four for a plan that holds sharded selection's
+# scratch only where a lane's history may reach that selection, and sizes
+# the stores beside it where --max-context does
+# (model::ModelMemoryPlan::holdShardedSelection). 35,611 adds 11 for
+# --ple-file-cache, off unless given, which lets a streamed MLX table read its
+# scales and biases through the file cache while the host has room for them
+# (RuntimeResourcesConfig::pleFileCache).
+ENGINE_LINE_BUDGET = 35_611
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

@@ -127,6 +127,12 @@ struct ProjectionCalibration final {
   // (UnitFormats::decodeInt8Takes) runs them where it stores at least this
   // many rows (a 16-row plan counts 16).
   uint32_t decodeInt8FromRows;
+  // A prefill chunk's plans of up to this many rows run the decode tiles at a
+  // decode step's configuration of their rows (past one row group's 64 the
+  // staged tile's two row groups, stagedRowGroups, or the matrix tile's),
+  // and plans of more the prefill tiles (KernelSelection.cpp decodeTileRows):
+  // GGUF_ROW_GROUP_ROWS or GGUF_STAGED_ROWS.
+  uint32_t prefillDecodeTileRows;
   // Longer prefill chunks of a unit the int8 prefill tile takes
   // (UnitFormats::prefillInt8Takes) run that tile, where the family's int8
   // matmul is faster than its bf16 one.
@@ -136,6 +142,10 @@ struct ProjectionCalibration final {
   // decode-tile plan of more rows than the column tile holds, and the
   // register and staged tiles none but the int8 decode tiles' (decodeInt8).
   std::optional<MatrixLaw> matrixSplits = std::nullopt;
+  // A plain prefill dispatch whose grid of 64-column tiles holds fewer
+  // threadgroups than this many per core runs the narrow prefill tile
+  // (prefillColumns); 0 never.
+  uint32_t narrowPrefillWaves = 0;
 };
 
 struct FloatTileCalibration final {
@@ -405,14 +415,14 @@ inline constexpr uint32_t kApple10SixteenRowBelowBits16 = 72;
 // most waves measured end to end (the 27B's gate/up passes, 17 per core).
 inline constexpr uint32_t kApple10SixteenRowWaves = 2;
 
-// Prefill: 128-row tiles, past the decode tiles' 64 rows (KernelSelection.cpp:
-// the staged tile of a chunk's rows with the decode split law ran a 17408 x
-// 5120 Q4_K chunk of up to 32 rows 1.8-2.9x faster than the prefill tile on a
-// 16-core M5 Pro, within fp32 reassociation of its outputs, gguf-projection
-// checks it). The prefill tile takes as long for 33 rows as for 64, the staged
-// 64-row tile 6-43% less on Apple10 and 12-22% less on a 10-core M4; larger
-// Apple9 GPUs, unmeasured, take it too, which computes half the prefill
-// tile's rows.
+// Prefill: 128-row tiles, past the decode tiles' rows (prefillDecodeTileRows;
+// KernelSelection.cpp: the staged tile of a chunk's rows with the decode split
+// law ran a 17408 x 5120 Q4_K chunk of up to 32 rows 1.8-2.9x faster than the
+// prefill tile on a 16-core M5 Pro, within fp32 reassociation of its outputs,
+// gguf-projection checks it). The prefill tile takes as long for 33 rows as for
+// 64, the staged 64-row tile 6-43% less on Apple10 and 12-22% less on a 10-core
+// M4; larger Apple9 GPUs, unmeasured, take it too, which computes half the
+// prefill tile's rows.
 
 // Rotated PQ2_0 units decode in int8 activations on Apple10 and Apple11,
 // whose neural accelerators multiply int8 operands, from 16 rows: the 8-row
@@ -423,6 +433,26 @@ inline constexpr uint32_t kApple10DecodeInt8FromRows = 16;
 // Apple9 GPUs of up to this many cores (the base M3 and M4) take the 10-core
 // M4's rows, larger ones the 40-core M3 Max's; the boundary is unmeasured.
 inline constexpr uint32_t kApple9SmallGpuCores = 10;
+
+// Apple9 runs a prefill chunk of 65-128 rows as a decode step of its rows
+// does, on the staged tile's two row groups (stagedRowGroups), where the
+// prefill tile's grid of one 128-row tile leaves cores idle: at 65-96 rows
+// they took 7-72% less time than the prefill tile on all 20 projection
+// shapes measured on a 10-core M4 (the 27B's, the 35B's, Flash-Next's and
+// Qwen4's, in Q8_0, Q4_K-Q6_K, IQ1_S and IQ2_XXS), and at 97-128 rows 7-62%
+// less on those of at most 32 column tiles and 4% more to 5% less on the
+// wider; on an 80-core M3 Ultra the staged tile ran 1.4-4.1x faster on every
+// projection of Flash-Next and Qwen3.6-35B-A3B at 128 rows. A larger GPU
+// leaves more of its cores idle under the prefill tile's grid, so the GPUs
+// between take it.
+inline constexpr uint32_t kApple9PrefillDecodeTileRows = GGUF_STAGED_ROWS;
+// Apple10 and Apple11 keep chunks of more than 64 rows on the prefill tiles:
+// their decode step's plan of 65-128 rows, the matrix tile's two row groups,
+// ran 1.3-4.5x faster than the prefill tiles on projections of 640 columns or
+// fewer but took up to 1.6x as long on wider ones (Q8_0 on the int8 prefill
+// tile from 2048 columns 1.1-1.6x, K-quants on the bf16 one from 1.3x faster
+// to 1.4x as long; 12-core M6), so no one row count holds there.
+inline constexpr uint32_t kApple10PrefillDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 
 inline constexpr ProjectionCalibration kApple9Projection{
     .columnSplits = kColumnLaw,
@@ -437,6 +467,7 @@ inline constexpr ProjectionCalibration kApple9Projection{
     // 0.9x their bf16 rate (40-core M3 Max, measured): it keeps bf16
     // activations in decode and prefill, end to end unmeasured.
     .decodeInt8FromRows = kNever,
+    .prefillDecodeTileRows = kApple9PrefillDecodeTileRows,
     .prefillInt8 = false,
 };
 inline constexpr ProjectionCalibration kApple10Projection{
@@ -449,6 +480,7 @@ inline constexpr ProjectionCalibration kApple10Projection{
     .sixteenRowBelowBits16 = kApple10SixteenRowBelowBits16,
     .sixteenRowWaves = kApple10SixteenRowWaves,
     .decodeInt8FromRows = kApple10DecodeInt8FromRows,
+    .prefillDecodeTileRows = kApple10PrefillDecodeTileRows,
     // Apple10 and Apple11 multiply int8 faster than bf16, so every chunk past
     // the decode tiles runs the int8 prefill tile where it takes the formats:
     // at least 1.13x less time than the bf16 tile over the 27B's projection
@@ -478,11 +510,24 @@ inline constexpr ProjectionCalibration kApple10Projection{
 // Inkling's 3072 x 2304 Q8_0 projections at 56 and 64 rows. The 40-core M5 Max,
 // unmeasured, takes the 32-core one's.
 inline constexpr uint32_t kApple10LargeGpuCores = 32;
+// On the 40-core M5 Max a plain prefill dispatch of fewer than two
+// threadgroups a core runs the narrow tile (prefillColumns), whose 32-column
+// tiles in 128-input steps double the grid at the same stage bytes: on 22
+// Q8_0 shapes of 64 to 2048 columns and K 2048 to 8192, at 256 to 2048 rows,
+// whose 64-column grids held 2 to 64 threadgroups, it took 22-42% less time
+// (Qwen4-35B-A3B's hyper-connection down projection, 256 x 8192, 37% less at
+// 512 rows; its GDN beta/alpha segment, 64 x 2048, 41% less), and nowhere
+// more. At 128 threadgroups it took 21% less to 1% more, at 256 up to 17% more
+// (1024 x 8192 at 2048 rows), so wider grids keep the 64-column tile. The
+// 32-core M5 Max takes the 40-core one's, unmeasured; smaller Apple10 GPUs and
+// Apple11 keep the 64-column tile, unmeasured.
+inline constexpr uint32_t kApple10LargeNarrowPrefillWaves = 2;
 inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
   ProjectionCalibration row = kApple10Projection;
   WaveLaw law = kApple10StagedLaw;
   law.wideSaturating = 4;
   row.stagedSplits = law;
+  row.narrowPrefillWaves = kApple10LargeNarrowPrefillWaves;
   return row;
 }();
 

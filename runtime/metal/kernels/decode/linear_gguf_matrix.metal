@@ -100,6 +100,57 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
   split_release(counter, tid);
 }
 
+// Fused hyper-connection up projection + stream average (LinearEpilogue::HyperMix):
+// all GGUF_COLUMN_SPLITS simdgroups (256 threads) run one 16-row fragment per
+// threadgroup (grid.z = ceil(rows / 16)) over the 32 output columns of `mixed`,
+// walking K in exact gguf_matrix_a order for each stream s = 0..3 and folding
+// normalized * sigmoid(bf16(gate)) directly into registers with zero gate DRAM
+// traffic.
+inline void project_hyper_mix(device const bfloat *input, Planes planes, device const bfloat *normalized,
+                              device bfloat *output, const GgufColumnParams p, uint tile, uint rows_group, uint sg,
+                              uint lane, threadgroup Shared &shared) {
+  const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32;
+  const uint hidden = p.out_stride / HYPER_CONNECTION_MAXIMUM_STREAMS;
+  const uint row0 = rows_group * kMatrixFragmentRows, live = min(p.rows - row0, uint(kMatrixFragmentRows));
+  const uint out_col0 = tile * GGUF_COLUMN_COLUMNS;
+  float mix_sum[kOutputs];
+#pragma unroll
+  for (uint o = 0; o < kOutputs; ++o) mix_sum[o] = 0.0f;
+  fused_formats()(p.format, [&](auto f) {
+    typedef decltype(f) F;
+    quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
+    for (uint stream = 0; stream < HYPER_CONNECTION_MAXIMUM_STREAMS; ++stream) {
+      const uint stream_col0 = stream * hidden + out_col0;
+      matrix_sums<F, 1>(
+          input + ulong(row0) * K, K, planes.w0, planes.w1, planes.meta, stream_col0, sg, groups, GGUF_COLUMN_SPLITS,
+          shared.table, ushort(lane), [&](ushort, auto elements) __attribute__((always_inline)) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            elements([&](uint row, uint col, float v) __attribute__((always_inline)) {
+              if (row < live) shared.parts[sg][row][col] = v;
+            });
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+            for (uint o = 0; o < kOutputs; ++o) {
+              const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
+                         col = index % GGUF_COLUMN_COLUMNS;
+              if (row >= live) continue;
+              float total = 0.0f;
+              for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][col];
+              const ulong norm_at = ulong(row0 + row) * p.out_stride + stream_col0 + col;
+              mix_sum[o] = hyper_mix_accum(mix_sum[o], float(normalized[norm_at]), float(bfloat(total)));
+            }
+          });
+    }
+  });
+#pragma unroll
+  for (uint o = 0; o < kOutputs; ++o) {
+    const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
+               col = index % GGUF_COLUMN_COLUMNS;
+    if (row >= live) continue;
+    output[ulong(row0 + row) * hidden + out_col0 + col] = hyper_mix_finish(mix_sum[o]);
+  }
+}
+
 } // namespace gguf_matrix
 
 // Grid (the tensor's columns / GGUF_COLUMN_COLUMNS, K partitions, row groups), GGUF_COLUMN_THREADS threads; a row
@@ -143,6 +194,14 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
     gguf_matrix::project<EpNone, F, bfloat>(input, {w0, w1, meta}, input, output, partials, counters, segment, \
                                             local, group.y, group.z, sg, lane, shared);                        \
   }
+kernel void gguf_matrix_u_m16(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4)]],
+                              device const bfloat *normalized [[buffer(5)]], GGUF_MATRIX_SPLIT_ARGS(6),
+                              constant GgufColumnParams &p [[buffer(8)]], GGUF_MATRIX_THREAD_ARGS) {
+  (void)partials;
+  (void)counters;
+  threadgroup gguf_matrix::Shared shared;
+  gguf_matrix::project_hyper_mix(input, {w0, w1, meta}, normalized, output, p, group.x, group.z, sg, lane, shared);
+}
 #define GGUF_MATRIX_ROWS(F, R)                                                                                 \
   GGUF_MATRIX_PLAIN(gguf_matrix_a_m##R, EpNone, bfloat, F)                                                     \
   GGUF_MATRIX_PLAIN(gguf_matrix_a_f32_m##R, EpNone, float, F)                                                  \

@@ -3,6 +3,8 @@
 // serves, on each device class and core count, over their formats and loads,
 // with int8 activations on. Each (device, section, group) holds the
 // FNV-1a-64 of its plan lines; the golden file holds one line per group. A
+// plain prefill plan's line also names the formats whose dispatch runs the
+// narrow tile (prefillColumns), where any does. A
 // change of selection shows as the groups it changes, and --dump <dir> writes
 // every plan line to diff them. With int8 activations off every plan must be
 // its golden plan in bf16 activations (int8ActivationsOff). It also checks
@@ -209,6 +211,8 @@ public:
       PagedAttention::addProjection(graph, b, norms, norms, variant.rotated ? b : metal::MetalBuffer{},
                                     variant.rotated ? b : metal::MetalBuffer{}, b, SplashKvLayer{}, tables, sequences,
                                     {b, kv::kPageTokens}, queryHeads, layout, variant);
+      const std::array<uint32_t, 1> committed{0};
+      PagedAttention::addPathCommit(graph, layout, layout.pageSlots(), 1, tables, committed, SPLASH_TARGET_VERIFY_ROWS, b);
     });
   }
 
@@ -373,6 +377,23 @@ std::string describe(const LinearPlan &plan) {
   return line.str();
 }
 
+// The formats of a plain prefill plan (Linear::addGgufPrefill: a dispatch per
+// format over its quantized segments' columns) whose dispatch runs the narrow
+// tile (prefillColumns), each as " narrow <format>"; none, nothing.
+std::string narrowPrefill(const KernelCalibration &calibration, const LinearPlan &plan, const Projection &p) {
+  const LinearWorkload w = plan.workload();
+  if (plan.configuration().tile != LinearTile::GgufPrefill || w.epilogue != LinearEpilogue::None || p.planeInputs())
+    return {};
+  std::map<uint32_t, uint32_t> columns;
+  for (const QuantizedSegment &s : p.blocks().segments)
+    if (!s.isFloat()) columns[s.formatId] += s.outputSize;
+  std::string line;
+  for (const auto &[format, n] : columns)
+    if (prefillColumns(calibration, w.rows, n, w.matrix.inputSize) != GGUF_TILE_COLUMNS)
+      line += " narrow " + formatName(format);
+  return line;
+}
+
 std::string describe(const LinearScratchSize &s) {
   std::ostringstream line;
   line << s.input << "/" << s.sums << "/" << s.partials << "/" << s.counters << "/" << s.rotated;
@@ -412,7 +433,7 @@ void projections(Golden &golden, const std::string &name, const ExecutionPlans &
         return line + ": " + attempt([&] {
                  const LinearPlan plan = planner.plan(w, *p, pair);
                  if (library) library->projection(name + " " + c.name + " " + line, planner, plan, *p, pair);
-                 return describe(plan);
+                 return describe(plan) + narrowPrefill(plans.calibration(), plan, *p);
                });
       };
       for (uint32_t lanes = 1; lanes <= SPLASH_DEFAULT_LANES; ++lanes)
@@ -848,15 +869,35 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
     const std::string f(family.family);
     const std::vector<AttentionVariant> variants = attentionVariants(family);
     const kv::Layout base = family.kvLayout();
-    Group &prefill = golden.group(name, "attention-prefill", f);
-    Group &verify = golden.group(name, "attention-verify", f);
+    Group &sharedPrefill = golden.group(name, "attention-prefill", f);
+    Group &sharedVerify = golden.group(name, "attention-verify", f);
     // A verify of five to eight lanes.
-    Group &verifyWide = golden.group(name, "attention-verify-wide", f);
-    Group &workspace = golden.group(name, "attention-workspace", f);
-    for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+    Group &sharedVerifyWide = golden.group(name, "attention-verify-wide", f);
+    Group &sharedWorkspace = golden.group(name, "attention-workspace", f);
+    // A format beyond INT8 and BF16 (the family's own, kvFormats) has groups
+    // of its own, named family-format; a format the family does not take
+    // plans nothing.
+    for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+      const kv::Format format = facts.format;
       kv::Layout layout = base;
       layout.format = format;
-      const std::string fmt = format == kv::Format::Int8 ? "int8" : "bf16";
+      const std::string fmt(facts.name);
+      if (!(family.kvFormats & kv::formatBit(format))) {
+        bool refused = false;
+        try {
+          (void)chunkPlan(plans, 64, 0, family.attentionQueryHeads, layout, variants.front());
+        } catch (const std::invalid_argument &) {
+          refused = true;
+        }
+        if (!refused) throw std::runtime_error(f + " planned an attention over " + fmt + " pages it does not take");
+        continue;
+      }
+      const bool own = !(kv::kElementFormats & kv::formatBit(format));
+      const std::string group = f + "-" + fmt;
+      Group &prefill = own ? golden.group(name, "attention-prefill", group) : sharedPrefill;
+      Group &verify = own ? golden.group(name, "attention-verify", group) : sharedVerify;
+      Group &verifyWide = own ? golden.group(name, "attention-verify-wide", group) : sharedVerifyWide;
+      Group &workspace = own ? golden.group(name, "attention-workspace", group) : sharedWorkspace;
       for (const AttentionVariant &v : variants) {
         const std::string variant =
             fmt + (v.rotated ? " rope" : " nope") + " window " + std::to_string(v.windowTokens);
@@ -1080,9 +1121,10 @@ Int8Paths int8ActivationsOff(const std::string &name, const ExecutionPlans &on, 
       expect(without == bf16Queries(withInt8), f + "'s attention plan " + without +
                                                     " is not its plan with them on with bf16 queries");
     };
-    for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+    for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+      if (!(family.kvFormats & kv::formatBit(facts.format))) continue;
       kv::Layout layout = family.kvLayout();
-      layout.format = format;
+      layout.format = facts.format;
       for (const AttentionVariant &v : attentionVariants(family)) {
         for (const uint32_t rows : kAttentionRows)
           for (const uint32_t history : kAttentionHistories)
@@ -1239,11 +1281,12 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
               [&](uint32_t rows, uint32_t) { return config(rows).ggufRouterTile; }, 0, chunks);
       }
     }
-    for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+    for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+      if (!(family.kvFormats & kv::formatBit(facts.format))) continue;
       kv::Layout layout = family.kvLayout();
-      layout.format = format;
+      layout.format = facts.format;
       for (const AttentionVariant &v : attentionVariants(family))
-        check("attention " + f + (format == kv::Format::Int8 ? " int8" : " bf16") + " window " +
+        check("attention " + f + " " + std::string(facts.name) + " window " +
                   std::to_string(v.windowTokens) + (v.rotated ? " rope" : " nope"),
               kAttentionHistories, [&](uint32_t rows, uint32_t history) {
                 const AttentionPlan plan = chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);

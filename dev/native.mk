@@ -214,6 +214,10 @@ TEST_STATE_CODEC_AIR := $(ENGINE_TEST_BUILD)/state-codec-test.air
 # production-and-test library.
 TEST_MESSAGE_GATE_AIR := $(ENGINE_TEST_BUILD)/message-gate-test.air
 TEST_RMS_NORM_EPILOGUE_AIR := $(ENGINE_TEST_BUILD)/rms-norm-epilogue-test.air
+# The NVFP4 KV codec's steps one input a thread (kv_nvfp4_test.metal), which
+# paged-attention-plan checks against its fp64 reference: in the
+# production-and-test library.
+TEST_KV_NVFP4_AIR := $(ENGINE_TEST_BUILD)/kv-nvfp4-test.air
 TEST_MIX_CONV_PRECISION_AIR := $(ENGINE_TEST_BUILD)/mix-conv-precision-test.air
 TEST_Q8_LIB := $(ENGINE_TEST_BUILD)/q8-paged-kv.metallib
 # Both Q8 tests share the attention kernels, the sparse ones included, and the
@@ -351,7 +355,7 @@ TEST_CONFIG_TARGETS := $(filter-out $(LIB) $(HOST_STEP_LIB),$(sort $(TEST_CPU_TA
 	$(TEST_MESSAGE_GATE_BENCHMARK) \
 	$(TEST_Q8_AIR) $(TEST_Q8_KERNEL_AIRS) $(TEST_RESIDENCY_AIR) $(TEST_HOST_STEP_AIR) $(TEST_METAL_BACKEND_AIR) \
 	$(TEST_GGUF_DEQUANT_AIR) $(TEST_GGUF_MOE_AIR) $(TEST_ATTENTION_STORE_AIR) $(TEST_STATE_CODEC_AIR) \
-	$(TEST_MESSAGE_GATE_AIR) $(TEST_RMS_NORM_EPILOGUE_AIR) $(TEST_MIX_CONV_PRECISION_AIR)
+	$(TEST_MESSAGE_GATE_AIR) $(TEST_RMS_NORM_EPILOGUE_AIR) $(TEST_MIX_CONV_PRECISION_AIR) $(TEST_KV_NVFP4_AIR)
 # Benchmarks and tools that build with the production flags.
 PRODUCTION_FLAG_TOOLS := $(TEST_BACKEND_BENCHMARK) $(WEIGHT_DIGESTS)
 SANITIZER_CONFIG_TARGETS := $(TEST_SLOT_FILE_ASAN) $(TEST_SLOT_FILE_TSAN) \
@@ -666,15 +670,17 @@ $(ENGINE_TEST_BUILD)/kernels/%.air: runtime/metal/kernels/%.metal \
 # (gguf-dequant's AIR does not depend on -O3 with metal 32023, but that of
 # some kernels, moe_gguf's among them, does). The state codec's test kernel
 # stores codes as the decode kernels do, under the fast math that may drop a
-# NaN. The message gate's reference kernels compile as the engine compiled
-# them while it ran them.
+# NaN, and the NVFP4 codec's steps as the KV store and reads run them. The
+# message gate's reference kernels compile as the engine compiled them while
+# it ran them.
 $(TEST_GGUF_DEQUANT_AIR): dev/tests/engine/gguf_dequant_test.metal
 $(TEST_GGUF_MOE_AIR): dev/tests/engine/gguf_moe_test.metal
 $(TEST_STATE_CODEC_AIR): dev/tests/engine/state_codec_test.metal
 $(TEST_MESSAGE_GATE_AIR): dev/tests/engine/message_gate_test.metal dev/tests/engine/message_gate_reference.h
 $(TEST_MIX_CONV_PRECISION_AIR): dev/tests/engine/mix_conv_precision_test.metal
+$(TEST_KV_NVFP4_AIR): dev/tests/engine/kv_nvfp4_test.metal
 $(TEST_GGUF_DEQUANT_AIR) $(TEST_GGUF_MOE_AIR) $(TEST_STATE_CODEC_AIR) $(TEST_MESSAGE_GATE_AIR) \
-		$(TEST_MIX_CONV_PRECISION_AIR): $(KERNEL_HEADERS) \
+		$(TEST_MIX_CONV_PRECISION_AIR) $(TEST_KV_NVFP4_AIR): $(KERNEL_HEADERS) \
 		| $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c $(filter %.metal,$^) -o $@
 
@@ -687,11 +693,12 @@ $(TEST_HOST_STEP_LIB): $(TEST_HOST_STEP_AIR)
 # The production kernels and test kernels in one library, for the kernel
 # tests that run test kernels between production dispatches:
 # metal_backend_test.metal's copies, gguf_moe_test.metal's gate and up
-# passes apart, state_codec_test.metal's decode fold codes and
-# message_gate_test.metal's reference path. It relinks whenever the
-# production library does.
+# passes apart, state_codec_test.metal's decode fold codes,
+# message_gate_test.metal's reference path and kv_nvfp4_test.metal's codec
+# steps. It relinks whenever the production library does.
 $(TEST_PRODUCTION_LIB): $(PRODUCTION_AIRS) $(TEST_METAL_BACKEND_AIR) $(TEST_GGUF_MOE_AIR) $(TEST_ATTENTION_STORE_AIR) \
 		$(TEST_STATE_CODEC_AIR) $(TEST_MESSAGE_GATE_AIR) $(TEST_RMS_NORM_EPILOGUE_AIR) $(TEST_MIX_CONV_PRECISION_AIR) \
+		$(TEST_KV_NVFP4_AIR) \
 		$(LIB)
 
 $(TEST_GGUF_DEQUANT_LIB) $(TEST_Q8_LIB) $(TEST_Q8_ATTENTION_LIB) $(TEST_METAL_BACKEND_LIB) \
@@ -862,8 +869,8 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 # (docs/validate.md). Without --ple-memory the oracle loads
 # Qwen3.8-Flash-Next's PLE table whole (the weights then need 37555 MiB, M6
 # 11-03) where splash serve streams it; 237M is the row cache splash serve
-# gives it on the M6. Qwen4-35B-A3B's runs take --ple-memory 198M, the row
-# cache splash serve gives its 10986 MiB table (docs/validate.md).
+# gives it on the M6. Qwen4-35B-A3B's runs take --ple-memory 198M, about the
+# row cache splash serve gives its 10986 MiB table (199 MiB, docs/validate.md).
 ORACLE_ARGS ?=
 VISION_FIXTURE_FAMILY := import json, pathlib, sys; \
 	model = json.loads((pathlib.Path(sys.argv[1]) / "model.json").read_text()); \

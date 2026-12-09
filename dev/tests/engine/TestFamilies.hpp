@@ -100,6 +100,20 @@ template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const 
   return geometries;
 }
 
+// The KV formats the families of an attention geometry take
+// (QwenTargetDimensions::kvFormats), in kv::kFormatFacts' order: INT8 and
+// BF16 for every geometry, NVFP4 for Qwen4-35B-A3B's.
+[[nodiscard]] inline std::vector<kv::Format> familyKvFormats(const AttentionGeometry &geometry) {
+  kv::Formats formats = 0;
+  model::forEachFamily([&](const auto &family) {
+    if (family.relativeAttention().empty() && attentionGeometry(family) == geometry) formats |= family.kvFormats;
+  });
+  std::vector<kv::Format> result;
+  for (const kv::FormatFacts &facts : kv::kFormatFacts)
+    if (formats & kv::formatBit(facts.format)) result.push_back(facts.format);
+  return result;
+}
+
 // The norms the families that `runs` takes store, as ops::NormWeights::float32
 // values: bf16 first where one of them loads an MLX checkpoint whose images
 // keep its bf16 norms (a family whose kernels do not read F32 norms alone,

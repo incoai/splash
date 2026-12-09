@@ -2031,6 +2031,78 @@ void testThePlanCountsEveryBuffer(const char *metallibPath) {
               " bytes of buffers the memory plan does not count");
 }
 
+// A start's decode arena holds sharded selection's scratch, 131,104 B a row,
+// only where a lane's history may pass 128K tokens, where block selection
+// shards: Flash-Next's runtime at --max-context 128K allocates 8.4 MB less
+// than at 160K, as its plan holds, and an automatic context holds the
+// scratch past 128K and none where the budget leaves less. --max-context
+// 160K plans the arenas with it from the first, as the stores the plan sizes
+// for it leave the KV of that context alone, where an automatic context's
+// plan takes it in, and an automatic context that reaches 128K without the
+// scratch but not with it serves 128K without it.
+void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-sharded-selection");
+  RuntimeResourcesConfig config = flashNextConfig(metallibPath, root.path());
+  struct Started final {
+    uint64_t planned = 0, allocated = 0, taken = 0;
+    uint32_t context = 0;
+    bool sharded = false;
+  };
+  // A start asked for `maxContext` (zero: automatic), with its runtime
+  // where `runtime`.
+  const auto start = [&](uint32_t maxContext, bool runtime = true) {
+    std::unique_ptr<RuntimeResources> resources;
+    static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, maxContext); }));
+    const EngineMemoryPlan &plan = resources->memoryPlan();
+    const model::ModelMemoryPlan &arenas = plan.model().footprint.runtime;
+    Started started{plan.breakdown().sharedDecodeBytes, 0, arenas.shardedSelectionBytes, plan.maximumContextTokens(),
+                    arenas.shardedSelection};
+    if (!runtime)
+      return started;
+    std::unique_ptr<model::RuntimeModel> model;
+    require(static_cast<bool>(resources->memoryGovernor().allocationAdmission()(
+                plan.breakdown().sharedPrefillBytes + plan.breakdown().sharedDecodeBytes,
+                [&] { model = model::createRuntime(resources->modelContext()); })),
+            "the runtime's arenas were refused");
+    started.allocated = model->actualRuntimeMemory().sharedDecodeActualAllocatedBytes;
+    return started;
+  };
+  const Started below = start(131'072), past = start(163'840), automatic = start(0);
+  require(!below.sharded && past.sharded && past.planned - below.planned == 8'404'992 &&
+              past.allocated - below.allocated == 8'404'992,
+          "Flash-Next's decode arena did not hold sharded selection's scratch past --max-context 128K alone (" +
+              std::to_string(past.planned - below.planned) + " bytes planned, " +
+              std::to_string(past.allocated - below.allocated) + " allocated)");
+  require(automatic.context > 131'072 && automatic.sharded,
+          "an automatic context past 128K tokens did not hold sharded selection's scratch");
+  require(!past.taken && automatic.taken == 8'404'992,
+          "--max-context 160K did not plan the arenas with sharded selection's scratch from the first, or an "
+          "automatic context's plan did not take it in");
+  // The least budget a start needs, and a budget whose KV holds about 50K
+  // tokens beside the floors (4,416 B a token), its parts streaming.
+  const uint64_t least = startStreamed(config).minimumRequired;
+  config.maximumMemoryBytes = least + 256 * kMiB;
+  const Started tight = start(0, false);
+  require(tight.context <= 131'072 && !tight.sharded,
+          "an automatic context of " + std::to_string(tight.context) + " tokens held sharded selection's scratch");
+  // Halving, to a MiB, from it to 2 GiB above the least budget for the least
+  // budget whose automatic context holds the scratch: a MiB less, the plan
+  // without it reaches 128K and the one with it does not, and the start
+  // serves 128K without it.
+  uint64_t without = config.maximumMemoryBytes, with = least + 2 * kGiB;
+  config.maximumMemoryBytes = with;
+  require(start(0, false).sharded, "an automatic context 2 GiB above the least budget did not hold the scratch");
+  while (without + kMiB < with) {
+    config.maximumMemoryBytes = without + (with - without) / 2;
+    (start(0, false).sharded ? with : without) = config.maximumMemoryBytes;
+  }
+  config.maximumMemoryBytes = with - kMiB;
+  const Started capped = start(0, false);
+  require(!capped.sharded && capped.context == 131'072,
+          "an automatic context that reaches 128K tokens without sharded selection's scratch but not with it "
+          "served " + std::to_string(capped.context) + " tokens" + (capped.sharded ? " with it" : ""));
+}
+
 // The decode arena holds a step of four lanes of a verify block's 16 rows,
 // packed: a lane's rows of a row tensor, the step's own or its target's, are
 // those from its first row on, by the tensor's row (fp32 logits of the
@@ -2541,6 +2613,7 @@ int main(int argc, char **argv) {
       testEngineFollowsTheGovernor(argv[1]);
       testThePlanCountsEveryBuffer(argv[1]);
       testDecodeArenaHoldsAStepsPackedRows(argv[1]);
+      testShardedSelectionOnlyWhereTheContextReachesIt(argv[1]);
       testDenseRuntimeBoundary(argv[1]);
       testRuntimesOfOtherLanesWarm(argv[1]);
       testAPreparedWidthCreatesNothingWhileServing(argv[1]);

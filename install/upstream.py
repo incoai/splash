@@ -16,6 +16,7 @@ new commit cannot be installed. local.py does the same from local files.
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import json
 import os
@@ -117,27 +118,71 @@ SPLIT_NAME = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 # The folder of the n-gram table a repository stores once for all of its root
 # split GGUFs, each root GGUF's last part, as ISTA-DASLab publishes Qwen4-35B-A3B
-# (MODEL-VARIANT-00001-of-00002.gguf at the root, the table at Q8_0 and BF16
+# (MODEL-VARIANT-00001-of-00002.gguf at the root, the table at BF16 and Q8_0
 # in ngram/). llama.cpp's users link the table under the part's name.
 SHARED_TABLES = "ngram/"
+# The types of shared table a split GGUF takes where the folder holds several,
+# in order: BF16, which ISTA-DASLab quantized their builds against and
+# recommend (their Qwen4-35B-A3B-GSQ-RCO-GGUF discussion 14), then Q8_0.
+# :VARIANT-ngram-TYPE takes another (table_choice), such as Q8_0 in half the
+# disk.
+TABLE_TYPES = ("BF16", "Q8_0")
 
 
-def shared_table(files):
-    """The GGUF of a repository's SHARED_TABLES folder that a root split GGUF
-    without its last part takes as that part: its Q8_0 table, which streams
-    as fast as a wider one in half the download, else its only one; None
-    without the folder, or with several tables and no Q8_0."""
-    tables = sorted(
+def shared_tables(files):
+    """The GGUFs of a repository's SHARED_TABLES folder, in name order."""
+    return sorted(
         name
         for name in files
         if name.startswith(SHARED_TABLES)
         and name.endswith(".gguf")
         and "/" not in name[len(SHARED_TABLES) :]
     )
-    q8_0 = [name for name in tables if Path(name).stem.lower().endswith("-q8_0")]
-    if len(q8_0) == 1:
-        return q8_0[0]
-    return tables[0] if len(tables) == 1 else None
+
+
+def table_type(table):
+    """A shared table's type, the last word of its name: Q8_0 of
+    ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf."""
+    return Path(table).stem.rsplit("-", 1)[-1]
+
+
+def table_ending(table):
+    """The ending of a :VARIANT that takes the shared table table instead of
+    the one shared_table chooses: -ngram-TYPE (table_type)."""
+    return f"-{SHARED_TABLES[:-1]}-{table_type(table)}"
+
+
+def shared_table(files):
+    """The shared table (shared_tables) that a root split GGUF without its
+    last part takes as that part: its only one, or else its only BF16 one,
+    else its only Q8_0 one (TABLE_TYPES); None without the folder or with
+    none of these."""
+    tables = shared_tables(files)
+    if len(tables) == 1:
+        return tables[0]
+    for kind in TABLE_TYPES:
+        typed = [table for table in tables if table_type(table).upper() == kind]
+        if len(typed) == 1:
+            return typed[0]
+    return None
+
+
+def table_choice(files, variant):
+    """The files :VARIANT selects among, and the variant it names among them:
+    where it ends in a shared table's ending (table_ending) after a variant
+    of its own, files without the other shared tables, so that a split GGUF
+    takes that one (shared_table), and the variant without the ending; else
+    files and variant as they are."""
+    for table in shared_tables(files):
+        ending = table_ending(table).lower()
+        if variant and len(variant) > len(ending) and variant.lower().endswith(ending):
+            return with_table(files, table), variant[: -len(ending)]
+    return files, variant
+
+
+def with_table(files, table):
+    """files without the shared tables but table."""
+    return files - (set(shared_tables(files)) - {table})
 
 
 def lacks_last_part(names):
@@ -185,12 +230,24 @@ class GgufTarget:
     # last part; None for any other target.
     table: str | None = None
 
-    def __str__(self):
-        """How a list of targets names it: X, or X (split, N parts)."""
-        if not self.split:
-            return self.name
-        count = len(self.files)
-        return f"{self.name} (split, {count} part{'' if count == 1 else 's'})"
+    def described(self, sizes=None):
+        """How a list of targets names it: X, or X (split, N parts), with the
+        bytes of its files where sizes, file name -> bytes, has them all: X
+        (S GB), or X (split, N parts, S GB)."""
+        notes = []
+        if self.split:
+            count = len(self.files)
+            notes.append(f"split, {count} part{'' if count == 1 else 's'}")
+        if sizes and all(name in sizes for name in self.files):
+            notes.append(gigabytes(sum(sizes[name] for name in self.files)))
+        return f"{self.name} ({', '.join(notes)})" if notes else self.name
+
+    __str__ = described
+
+
+def gigabytes(size):
+    """size, in bytes, as the installer reports a download's: 21.76 GB."""
+    return f"{size / 1e9:.2f} GB"
 
 
 def root_targets(files):
@@ -222,9 +279,10 @@ def folder_targets(files):
     (VARIANT/MODEL.VARIANT.gguf, as DevQuasar publishes theirs). A folder's
     target is its GGUF files but vision projectors, MTP heads and importance
     matrices (companion_named), in name order: one whole file, or else a
-    split GGUF's parts, which folder_gguf holds to split_order. :VARIANT
-    names a folder whatever its case, so folders whose names differ in case
-    alone are one target, named as the first is."""
+    split GGUF's parts, which folder_gguf holds to split_order. The shared
+    tables' folder (SHARED_TABLES) holds no target. :VARIANT names a folder
+    whatever its case, so folders whose names differ in case alone are one
+    target, named as the first is."""
     targets = {}
     for name in sorted(files):
         folder, _, file = name.partition("/")
@@ -234,6 +292,7 @@ def folder_targets(files):
             and file.endswith(".gguf")
             and not projector_named(file)
             and not companion_named(file)
+            and not name.startswith(SHARED_TABLES)
         ):
             targets.setdefault(folder.lower(), (folder, []))[1].append(name)
     return [
@@ -254,7 +313,7 @@ def target_files(target):
     return split_order(target.files, f"the split GGUF {target.name}")
 
 
-def select_gguf(files, variant):
+def select_gguf(files, variant, sizes=None):
     """The target GGUF among a repository's targets, as the list of its files
     in split order (target_files; folder_gguf), and whether it was taken by
     its -VARIANT or .VARIANT ending from several targets, which the caller
@@ -265,9 +324,13 @@ def select_gguf(files, variant):
     .VARIANT (X.Q4_K_M, as mradermacher names theirs). A repository of
     one root name and no folder names no variant apart from its model, so
     its one match needs no report. Without :VARIANT, the root targets' only
-    name. A name selects its target by named_target. Anything else is an
-    error listing every target :VARIANT can select, root targets then
-    folders."""
+    name. A name selects its target by named_target, and VARIANT-ngram-TYPE
+    takes VARIANT's with the shared table of TYPE (table_choice). Anything
+    else is an error listing every target :VARIANT can select, root targets
+    then folders, and the shared tables of several, with the sizes the
+    repository lists, file name -> bytes."""
+    asked = variant
+    files, variant = table_choice(files, variant)
     targets = root_targets(files)
     names = sorted({target.name for target in targets})
     if variant is None:
@@ -296,9 +359,35 @@ def select_gguf(files, variant):
         if target := named_target(targets, ending):
             several = len(names) + len(selectable_folders(files)) > 1
             return target_files(target), several
-        choice = "no single GGUF matches :" + variant
-    listed = ", ".join(map(str, targets + selectable_folders(files))) or "none"
-    raise models.ModelError(f"{choice} (GGUF targets: {listed})")
+        choice = "no single GGUF matches :" + asked
+    listed = [t.described(sizes) for t in targets + selectable_folders(files)]
+    raise models.ModelError(
+        f"{choice} (GGUF targets: {', '.join(listed) or 'none'}"
+        f"{tables_listed(files, sizes)})"
+    )
+
+
+def tables_listed(files, sizes):
+    """How a list of targets names a repository's shared tables where it
+    holds several: the one a split GGUF takes (shared_table), and the
+    :VARIANT ending of each other (table_ending), each with its size where
+    sizes, file name -> bytes, has it; nothing for fewer."""
+    tables = shared_tables(files)
+    if len(tables) < 2:
+        return ""
+    default = shared_table(files)
+    named = [f"{sized(default, sizes)} by default"] if default else []
+    named += [
+        f"{sized(table, sizes)} by :VARIANT{table_ending(table)}"
+        for table in tables
+        if table != default
+    ]
+    return "; a split GGUF's last part: " + ", ".join(named)
+
+
+def sized(name, sizes):
+    """name, with its size where sizes, file name -> bytes, has it: X (S GB)."""
+    return f"{name} ({gigabytes(sizes[name])})" if name in (sizes or {}) else name
 
 
 def named_target(targets, names):
@@ -563,17 +652,31 @@ def prepared_tower(target, paths, scratch, text):
 
 
 def _gguf_target(repo, variant, language_only, scratch):
-    names, by_ending = select_gguf(repo.files, variant)
+    sizes = {name: size for name, (size, _) in repo.sizes.items()}
+    names, by_ending = select_gguf(repo.files, variant, sizes)
     name = names[0] if len(names) == 1 else f"{len(names)} split files {names[0]} ..."
     if by_ending:
-        # -VARIANT or .VARIANT, by the character before it in the name.
+        # -VARIANT or .VARIANT, by the character before it in the name, past
+        # a shared table's ending (table_choice).
+        variant = table_choice(repo.files, variant)[1]
         ending = model_of(names[0])[-len(variant) - 1] + variant
         print(
             f"No GGUF is named for :{variant} alone; using {name}, the only one "
             f"whose name ends in {ending}.",
             flush=True,
         )
-    print(f"Selected {name} from {repo.name}.", flush=True)
+    last = ""
+    if names[-1].startswith(SHARED_TABLES):
+        # And how :VARIANT takes each other table, which a small disk may want
+        # (table_choice); an installation keeping its table has no other
+        # (_keeping_table).
+        base = table_choice(repo.files, variant)[1]
+        last = f", its last part {sized(names[-1], sizes)}" + "".join(
+            f"; :{base}{table_ending(other)} takes {sized(other, sizes)}"
+            for other in shared_tables(repo.files)
+            if base and other != names[-1]
+        )
+    print(f"Selected {name} from {repo.name}{last}.", flush=True)
     return gguf_target(
         repo, names, scratch, projector=None if language_only else select_vision
     )
@@ -1173,6 +1276,8 @@ def _install(
     given, takes the selection's place, and keep_tower publishes nothing
     over an assembly another start gave its tower since (_reassemble,
     publish)."""
+    # One that no longer verifies keeps its table too: its record names it.
+    repo = _keeping_table(repo, installed or assembly.recorded(selection.link))
     # Every Hub request (header reads, downloads) happens here.
     with (
         hub.as_model_errors(f"cannot install {selection.model}"),
@@ -1224,6 +1329,22 @@ def _install(
         keep_tower=keep_tower,
     )
     return draft
+
+
+def _keeping_table(repo, installed):
+    """repo, but without its other shared tables where installed, the record
+    of the assembly an installation replaces, verified or not, links one of
+    them as its target's last part: a new commit or an assembly made again
+    takes the table it has, whatever shared_table chooses now (1.7.8 chose
+    Q8_0), and downloads no other."""
+    for path, entry in (installed["files"] if installed else {}).items():
+        snapshot = path.startswith("target/") and hub.snapshot_of(entry["path"])
+        table = snapshot and Path(entry["path"]).relative_to(snapshot).as_posix()
+        if table and table in shared_tables(repo.files):
+            kept = copy.copy(repo)
+            kept.files = with_table(repo.files, table)
+            return kept
+    return repo
 
 
 def assembly_record(model, target, repo, draft, installed=None):
@@ -1467,33 +1588,129 @@ def _resolve_draft(family, selection, installed, target):
     and none for a commit an installation of it records (Repository.resolve).
     Otherwise, or when it cannot be resolved, the installed draft stands in;
     without one, a commit the Hub cache holds, else it fails with the
-    target's reason and class."""
-    name = selection.draft_model or family.draft_repo
+    target's reason and class. A new installation of the family's own takes
+    a draft the family named before where the cache lacks its own
+    (family_draft), and a --draft-revision commit may be one of such a
+    draft's (_draft_names)."""
     recorded = installed and installed["sources"]["draft"]
     asked = target.listed
     if recorded and not asked:
         return hub.Repository(recorded["repo"], recorded["revision"], frozenset())
-    commit = recorded["revision"] if recorded and recorded["repo"] == name else None
-    try:
+
+    def resolve(name):
         return hub.Repository.resolve(
             name,
             selection.draft_revision,
             installation=selection.link,
-            installed=commit,
+            installed=recorded["revision"]
+            if recorded and recorded["repo"] == name
+            else None,
             unreachable=None
             if asked
             else target.unreachable_reason or "the Hub did not list the target",
             unreachable_kind=target.unreachable_kind,
         )
-    except models.ModelError as error:
-        if not recorded:
-            raise
-        return hub.Repository(
-            recorded["repo"],
-            recorded["revision"],
-            frozenset(),
-            unreachable_reason=str(error),
+
+    if not (recorded or selection.draft_model or selection.draft_revision):
+        # A start at a target commit (--revision) never asks for its draft
+        # again, so no later start installs the family's own.
+        pinned = models.is_hex_digest(selection.revision, 40)
+        return family_draft(
+            family,
+            resolve,
+            None if pinned else "a later start that reaches the Hub installs it",
+            selection.link,
         )
+    names = (
+        [selection.draft_model]
+        if selection.draft_model
+        else _draft_names(family, selection.draft_revision, recorded)
+    )
+    refusal = None
+    for name in names:
+        try:
+            return resolve(name)
+        except models.ModelError as error:
+            refusal = refusal or error
+    if not recorded:
+        raise refusal
+    return hub.Repository(
+        recorded["repo"],
+        recorded["revision"],
+        frozenset(),
+        unreachable_reason=str(refusal),
+    )
+
+
+def _draft_names(family, revision, recorded):
+    """The repositories the family's draft at revision is looked for in, in
+    turn: its own, and at a commit (40 hex digits) the drafts it named
+    before, whose commits 1.7.8's --draft-revision of Qwen4-35B-A3B named
+    (RadixArk's); the one an installation records first, for its commit
+    needs no request."""
+    if not models.is_hex_digest(revision, 40):
+        return [family.draft_repo]
+    return sorted(
+        [family.draft_repo, *family.former_drafts],
+        key=lambda name: not (recorded and recorded["repo"] == name),
+    )
+
+
+def family_draft(family, resolve, remedy=None, installation=None):
+    """family's own draft, resolve(family.draft_repo), or in its place, where
+    it comes from the Hub cache alone and the cache lacks it or holds it in
+    part (_whole: a download stopped before its weights), the first of the
+    drafts the family named before it (ModelFamily.former_drafts) that the
+    cache holds whole: at the commit installation recorded or pinned, or
+    else at the one the cache records for its default branch
+    (hub.Repository.resolve), read without the Hub. A printed line names it
+    and remedy, how the family's own is had, where one is. Where the cache
+    holds none, resolve's refusal, or the part of the family's own, which
+    draft_files refuses."""
+    try:
+        own = resolve(family.draft_repo)
+    except models.ModelError:
+        if former := _former_draft(family, remedy, installation):
+            return former
+        raise
+    if own.paths is None or _whole(own):
+        return own
+    return _former_draft(family, remedy, installation) or own
+
+
+def _former_draft(family, remedy, installation):
+    """family_draft's stand-in: the first former draft the Hub cache holds
+    whole, with its line; None where it holds none."""
+    for name in family.former_drafts:
+        try:
+            draft = hub.Repository.resolve(
+                name,
+                installation=installation,
+                unreachable="a former draft is read from the Hub cache alone",
+            )
+        except models.ModelError:
+            continue
+        if not _whole(draft):
+            continue
+        print(
+            f"Drafting with {_at(draft)}, {family.name}'s former draft: the Hub "
+            f"cache lacks its draft, {family.draft_repo}"
+            + (f"; {remedy}." if remedy else "."),
+            flush=True,
+        )
+        return draft
+    return None
+
+
+def _whole(draft):
+    """Whether draft, read from the Hub cache, holds its checkpoint: its
+    config.json and every weight file, which a download stopped part way
+    lacks (snapshot_download names the commit first, then links each file
+    as it ends)."""
+    try:
+        return "config.json" in draft.files and bool(_weight_files(draft))
+    except models.ModelError:
+        return False
 
 
 def _draft(target, installed, draft, following=0):

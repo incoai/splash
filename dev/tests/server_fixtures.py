@@ -473,6 +473,8 @@ class FakeRuntime:
         self.stop_count = 0
         self.closed = False
         self.ready = True
+        # The state lock the runtime fences a failed engine under (serving_held).
+        self.state_lock = threading.RLock()
         self.capabilities = READY
         self.pending_limit = 32
         self.restart_count = 0
@@ -491,6 +493,13 @@ class FakeRuntime:
     def start(self):
         # The fake starts no engine: wait_ready reads it as the test sets it.
         pass
+
+    @contextlib.contextmanager
+    def serving_held(self):
+        """As the runtime's: whether the engine serves, with the state lock
+        that fences a failed one held while the caller acts on the answer."""
+        with self.state_lock:
+            yield self.ready
 
     def wait_ready(self, timeout=None):
         # The fake starts no engine: it is as ready as the test sets it.
@@ -995,6 +1004,7 @@ def main_args(**overrides):
             "port": 0,
             "binary": "splash",
             "ple_memory": None,
+            "ple_file_cache": "off",
             "expert_memory": None,
             "sparse_kv_memory": None,
             "weights": "original",
