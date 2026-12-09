@@ -146,7 +146,11 @@ OPTIONS = {
         {"original": "original", "auto": "auto"},
         ("", "q8", "published", "16bit", "bf16"),
     ),
-    "--kv-format": values("--kv-format", {"int8": "int8", "bf16": "bf16"}, ("fp16",)),
+    "--kv-format": values(
+        "--kv-format",
+        {"int8": "int8", "bf16": "bf16", "nvfp4": "nvfp4"},
+        ("fp16", "fp4"),
+    ),
     "--state-format": values(
         "--state-format", {"fp32": "fp32", "bf16": "bf16"}, ("fp16", "int8")
     ),

@@ -1191,9 +1191,23 @@ std::vector<FamilyFacts> familyFacts() {
                      .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
                      .contextTokens = layout.nativeContextTokens,
                      .maximumContextTokens = layout.maximumContextTokens(),
-                     .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16"});
+                     .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16",
+                     .kvFormats = layout.kvFormats});
   });
   return facts;
+}
+
+std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format) {
+  if (model.kvFormats() & kv::formatBit(format)) return std::nullopt;
+  // The families trained with it, beside the formats every family takes.
+  std::string trained;
+  forEachFamily([&](const auto &family) {
+    if (family.kvFormats & ~kv::kElementFormats & kv::formatBit(format))
+      trained += (trained.empty() ? "" : " and ") + std::string(family.family);
+  });
+  return "--kv-format " + std::string(kv::formatName(format)) +
+         (trained.empty() ? " is no KV format Splash serves" : " is the KV format " + trained + " was trained with") +
+         "; " + std::string(model.family()) + " takes " + kv::formatChoices(model.kvFormats());
 }
 
 ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {

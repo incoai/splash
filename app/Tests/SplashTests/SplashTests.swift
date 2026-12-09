@@ -245,6 +245,25 @@ struct ServeSettingsTests {
         #expect(ContextLength.parse("5M") == nil && ContextLength.parse("1048577") == nil)
     }
 
+    /// The 4-bit KV cache goes only to a model of a family trained with it, as its report's
+    /// `kv_formats` names: any other model, or one whose family is not known yet, starts on 8-bit,
+    /// and its menu leaves the choice out.
+    @Test func fourBitKvGoesOnlyToAFamilyTrainedWithIt() {
+        var qwen4 = Self.moe, flashNext = Self.moe
+        qwen4.kvFormats = ["int8", "bf16", "nvfp4"]
+        flashNext.kvFormats = ["int8", "bf16"]
+        let fourBit = ServeSettings(values: ["--kv-format": "nvfp4"])
+        let plain = ["serve", "--model", "a/b", "--port", "8000", "--offline"]
+        #expect(fourBit.usable(by: qwen4).serveArguments(model: "a/b") == plain + ["--kv-format", "nvfp4"])
+        #expect(fourBit.usable(by: flashNext).serveArguments(model: "a/b") == plain)
+        #expect(fourBit.usable(by: .unknown).serveArguments(model: "a/b") == plain)
+        #expect(flashNext.refusal("--kv-format", "nvfp4") == "The model picked was not trained with this KV cache; it starts on 8-bit.")
+        #expect(qwen4.refusal("--kv-format", "nvfp4") == nil && flashNext.refusal("--kv-format", "bf16") == nil)
+        let option = LaunchOption.all.first { $0.flag == "--kv-format" }
+        #expect(option?.choices(for: qwen4).map(\.value) == ["bf16", "nvfp4"])
+        #expect(option?.choices(for: flashNext).map(\.value) == ["bf16"])
+    }
+
     /// The app takes the context lengths `splash serve` takes: its ceiling is the server's
     /// MAX_CONTEXT_TOKENS.
     @Test func theAppTakesTheContextLengthsSplashServeTakes() throws {

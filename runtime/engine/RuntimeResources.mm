@@ -717,6 +717,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         "host memory and volume probes, build id and a merge-aligned image "
         "patch limit no larger than the protocol's are required");
   }
+  // A KV format the model's family does not take stops the start before
+  // anything is planned of it.
+  if (const std::optional<std::string> refusal = model::kvFormatRefusal(config.model, config.kvFormat))
+    throw RuntimeResourcesError(RuntimeResourceStage::Configuration, *refusal);
   std::unique_ptr<metal::MetalBackend> backend;
   try {
     backend = std::make_unique<metal::MetalBackend>(config.metallibPath.string(),

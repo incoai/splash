@@ -387,7 +387,8 @@ inline void relative_attention_page_loop(
     SplashAttentionTree tree, uint thread_index, Store store) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
   constexpr ushort MM = relative_attention_matmul_rows(M);
-  constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
+  static_assert(splash_kv_element_per_dimension<CacheElement>(), "the page loop reads one element a dimension");
+  constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   constexpr ushort N = SplashKvPageTokens;
   constexpr ushort D = HeadDim;
   constexpr uint States = SPLASH_RELATIVE_ATTENTION_STATES;
@@ -723,8 +724,9 @@ inline void relative_attention_store_head(device const bfloat *keys, device cons
     clipped[i] = bfloat(key[i] * clip);
     normalized[i] = bfloat(value[i] * inverse);
   }
+  static_assert(splash_kv_element_per_dimension<CacheElement>(), "relative attention stores one element a dimension");
   const SplashKvPageTensors<CacheElement> slab = SplashKvAddressing<KHeads, HeadDim, CacheElement>(kv, head).page(page);
-  if constexpr (is_same<CacheElement, bfloat>::value) {
+  if constexpr (!SplashKvFormat<CacheElement>::TokenScales) {
 #pragma unroll
     for (uint i = 0; i < Blocks; ++i) {
       slab.keys[splash_kv_key_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] = clipped[i];

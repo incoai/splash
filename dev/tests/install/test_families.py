@@ -101,6 +101,17 @@ class OptionReportTests(unittest.TestCase):
                 for name in UNUSABLE
             },
         )
+        # The --kv-format values each family's models take, which the app's
+        # menu offers: NVFP4 only for the family trained with it.
+        self.assertEqual(
+            {name: family["kv_formats"] for name, family in report.items()},
+            {
+                name: ["int8", "bf16", "nvfp4"]
+                if name == "Qwen4-35B-A3B"
+                else ["int8", "bf16"]
+                for name in UNUSABLE
+            },
+        )
         # The sampling a request gets unless it names its own, which the
         # app's sampling fields show.
         self.assertEqual(
