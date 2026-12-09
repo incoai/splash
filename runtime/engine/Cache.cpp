@@ -2764,6 +2764,28 @@ Cache::ReclaimResult Cache::evictOne(const Walk &walk, std::optional<std::array<
 std::optional<Cache::Victim> Cache::takeOldest(const Walk &walk,
                                                std::optional<std::array<bool, kv::kPageForms>> reach, bool &waited) {
   using Phase = WalkCursor::Phase;
+  // One memo for the whole take, where nextStepUnit would otherwise build
+  // (and bucket-allocate) one per unit examined: the buckets survive across
+  // units. A takeUnit attempt that does not take may still have mutated the
+  // cache (an eviction, a slot given up, a write started), so every field
+  // is cleared below before the next unit -- clear() keeps the buckets, and
+  // no answer can outlive the mutation it predates. An outer memo (a peek's)
+  // is never cleared: it owns=false then, and nothing here may change.
+  MemoScope scope{*this};
+  const auto clearMemo = [&] {
+    if (!scope.owns)
+      return;
+    SupersededMemo &memo = scope.memo;
+    memo.seen.clear();
+    memo.answers.clear();
+    memo.walked.clear();
+    memo.passed.clear();
+    memo.demoted.clear();
+    memo.chainLanded.clear();
+    memo.tailLanded.clear();
+    memo.copied.clear();
+    memo.gone = nullptr;
+  };
   WalkCursor cursor;
   // Within one take, a walk after one whose first unit was a leaf it took in
   // a phase past the tails starts where that walk was, its leaves over: taking
@@ -2837,6 +2859,8 @@ std::optional<Cache::Victim> Cache::takeOldest(const Walk &walk,
     const bool buffers = !leaf && states_.stateResident(unit->candidate.id);
     const UnitTaken taken =
         takeUnit(walk, *unit, cursor.demotionsHeld ? ReclaimTiming::Immediate : walk.timing);
+    if (!taken.taken)
+      clearMemo();
     if (taken.taken) {
       if (stepBudget_)
         *stepBudget_ -= most;
