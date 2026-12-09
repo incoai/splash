@@ -656,12 +656,19 @@ def complete(exchange, job, *, omitted, search=False, body=None, deadline=None,
              flags=None, engines=()):
     app = exchange.app
     sequencer = BlockSequencer()
+    # The built-in call is the server's: where the request declares no tools
+    # of its own, its deltas never reach the message.
+    suppress = search and not (body or {}).get("tools")
+
+    def on_tool(delta):
+        if not suppress:
+            sequencer.tool(delta)
 
     def collect_round(round_job, *, first):
         return exchange.collect(
             round_job,
             on_text=sequencer.text,
-            on_tool_delta=sequencer.tool,
+            on_tool_delta=on_tool,
         )
 
     if search:
@@ -763,6 +770,13 @@ def stream(exchange, job, *, omitted, search=False, body=None, deadline=None,
         send("content_block_stop", {"index": index})
 
     sequencer = BlockSequencer(open_block, block_delta, close_block)
+    # The built-in call is the server's: where the request declares no tools
+    # of its own, its deltas never reach the stream.
+    suppress = search and not (body or {}).get("tools")
+
+    def on_tool(delta):
+        if not suppress:
+            sequencer.tool(delta)
 
     def collect_round(round_job, *, first):
         return exchange.collect(
@@ -770,7 +784,7 @@ def stream(exchange, job, *, omitted, search=False, body=None, deadline=None,
             on_start=start if first else None,
             streaming=True,
             on_text=sequencer.text,
-            on_tool_delta=sequencer.tool,
+            on_tool_delta=on_tool,
             on_idle=keepalive,
             on_progress=lambda progress: send("ping", {"prompt_progress": progress}),
         )
