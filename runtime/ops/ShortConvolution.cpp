@@ -164,12 +164,16 @@ void ShortConvolution::addConvolution(metal::CommandGraph &graph, const ShortCon
     const uint32_t stateRows = kStateRows * (count ? 1 + uint32_t(count) : writeState ? 1 : 0);
     static_assert(1 + 2 * SPLASH_MAXIMUM_BATCH_WIDTH + 7 + SHORT_CONVOLUTION_CAPTURES <= metal::kInlineBufferBindings,
                   "short convolution bindings outgrow the inline binding capacity");
-    graph.add(sum ? "short_convolution_sum" : "short_convolution",
+    const bool blocked = !inTree && !p.captures_only && rows.bound >= 16;
+    const uint32_t rowGrid = blocked ? (rows.bound + 7) / 8 : rows.bound;
+    const char *kernelName = blocked ? (sum ? "short_convolution_sum_r8" : "short_convolution_r8")
+                                     : (sum ? "short_convolution_sum" : "short_convolution");
+    graph.add(kernelName,
               {buffers.input, in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], out[0], out[1], out[2], out[3],
                out[4], out[5], out[6], out[7], taps, shape.dynamic() ? buffers.dynamicTaps : taps,
                residual ? buffers.residual : result, result, layout, inTree ? tree : taps, inTree ? tape : result,
                captured[0], captured[1], captured[2], captured[3]},
-              p, {rows.bound + stateRows, groups(shape.channels), rows.sequences}, {kThreads, 1, 1});
+              p, {rowGrid + stateRows, groups(shape.channels), rows.sequences}, {kThreads, 1, 1});
     first += count;
   } while (first < captures.size());
 }
