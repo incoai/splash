@@ -1626,10 +1626,10 @@ int main(int argc, char **argv) {
       }
     }
 
-    // The full-vocabulary logits after prefixes of greedy transcripts of the
-    // real requests (TranscriptPrompts.hpp), 256 answer tokens each, 16
+    // The logits of the model's tokens after prefixes of greedy transcripts of
+    // the real requests (TranscriptPrompts.hpp), 256 answer tokens each, 16
     // prefixes into each answer, or after the prefixes an earlier dump
-    // scored: score-only requests whose score tokens are the vocabulary, each
+    // scored: score-only requests whose score tokens are those tokens, each
     // cold (or after the earlier ones' KV, --logits-cache keep), logitsWidth
     // at once so that they prefill beside each other.
     if (selected.logits) {
@@ -1659,8 +1659,8 @@ int main(int argc, char **argv) {
       std::filesystem::create_directories(*logitsDirectory);
       writeLogitDump(*logitsDirectory, dump);
       // The model's tokens, not every row of its head: a head padded past its
-      // tokens (Inkling 2's) has rows that are no token and whose logits are
-      // set to -inf.
+      // tokens (Inkling 2's) sets the rows past them to -inf (logit_finish),
+      // and the engine fails a score request whose logit is not finite.
       const uint32_t scoreColumns = std::visit(
           [](const auto &layout) { return layout.tokens(); }, config.model.target);
       std::vector<uint32_t> vocabulary(scoreColumns);
