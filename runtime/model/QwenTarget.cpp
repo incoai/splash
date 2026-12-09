@@ -50,6 +50,11 @@ void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moe
   ops::ProjectionShape subset = logits.shape();
   subset.outputSize = draftVocabulary.columns(vocabularySize);
   decodeProjections.push_back(subset);
+  if (narrowDraftVocabulary != ops::DraftVocabulary{}) {
+    ops::ProjectionShape narrow = logits.shape();
+    narrow.outputSize = narrowDraftVocabulary.columns(vocabularySize);
+    decodeProjections.push_back(narrow);
+  }
   for (auto *shapes : {&prefillProjections, &decodeProjections, &gateUpProjections}) {
     std::sort(shapes->begin(), shapes->end());
     shapes->erase(std::unique(shapes->begin(), shapes->end()), shapes->end());

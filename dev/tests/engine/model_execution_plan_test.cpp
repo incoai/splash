@@ -831,11 +831,11 @@ void checkGdnWidths() {
           "an inconsistent dense layout was accepted");
 }
 
-// A family's drafts' subset of its vocabulary (draftVocabulary) lies in it,
-// whole tiles of its head's rows, or the layout is refused before loading,
-// rather than its logits width wrapping: the Qwen subset over a vocabulary
-// of 1,024 tokens, a part of half a tile and parts that cross. The whole
-// vocabulary fits any.
+// A family's drafts' subsets of its vocabulary (draftVocabulary and
+// narrowDraftVocabulary) lie in it, whole tiles of its head's rows, or the
+// layout is refused before loading, rather than its logits width wrapping:
+// the Qwen subsets over a vocabulary of 1,024 tokens, parts of half a tile
+// and parts that cross. The whole vocabulary fits any.
 void checkDraftVocabulary() {
   const model::Qwen3_8Layout shipped;
   auto small = shipped;
@@ -843,6 +843,9 @@ void checkDraftVocabulary() {
   rejects([&] { model::requireQwenLayout(small); }, "Qwen target layout is inconsistent",
           "a subset past the vocabulary was accepted");
   small.draftVocabulary = {};
+  rejects([&] { model::requireQwenLayout(small); }, "Qwen target layout is inconsistent",
+          "a narrower subset past the vocabulary was accepted");
+  small.narrowDraftVocabulary = {};
   model::requireQwenLayout(small);
   auto halfTile = shipped;
   halfTile.draftVocabulary.leading += QUANT_TILE_ROWS / 2;
@@ -852,6 +855,10 @@ void checkDraftVocabulary() {
   crossed.draftVocabulary = {512, 448};
   rejects([&] { model::requireQwenLayout(crossed); }, "Qwen target layout is inconsistent",
           "a subset whose parts cross was accepted");
+  auto narrowHalfTile = shipped;
+  narrowHalfTile.narrowDraftVocabulary.leading += QUANT_TILE_ROWS / 2;
+  rejects([&] { model::requireQwenLayout(narrowHalfTile); }, "Qwen target layout is inconsistent",
+          "a narrower subset of part of a tile was accepted");
 }
 
 // A target arena overlays mutually exclusive transient layer phases (GDN,

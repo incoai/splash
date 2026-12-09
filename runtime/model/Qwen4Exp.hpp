@@ -100,6 +100,7 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
                           .maskToken = 248077,
                           .stopTokens = {248044, 248046},
                           .draftVocabulary = kQwenDraftVocabulary,
+                          .narrowDraftVocabulary = kQwenNarrowDraftVocabulary,
                           .ffnKind = QwenFfnKind::SparseMoe,
                           .experts = 512,
                           .expertsPerToken = 10,
@@ -193,6 +194,7 @@ inline constexpr Qwen4ExpLayout kQwen4_35BLayout{
                       .maskToken = 248077,
                       .stopTokens = {248044, 248046},
                       .draftVocabulary = kQwenDraftVocabulary,
+                      .narrowDraftVocabulary = kQwenNarrowDraftVocabulary,
                       // RadixArk's draft reads the next layer's mix of each id.
                       .draftReadsNextMix = true,
                       .ffnKind = QwenFfnKind::SparseMoe,

@@ -286,7 +286,8 @@ class DFlashDraft final {
 public:
   DFlashDraft(const DFlashDraftWeights &weights, metal::MetalBackend &backend,
                const ops::ExecutionPlans &operators, const ops::Projection &head,
-               ops::DraftVocabulary subset, ops::LogitFinishValues finish, ops::StopTokens stopTokens);
+               ops::DraftVocabulary subset, ops::LogitFinishValues finish, ops::StopTokens stopTokens,
+               ops::DraftVocabulary narrowSubset = {});
 
   // A lane's tokens that choose the vocabulary of its steps: the last of the
   // tokens it read and its anchor (vocabulary).
@@ -362,9 +363,11 @@ private:
   ops::DraftSelector selector_;
   const ops::Projection &head_;
   ops::DraftVocabulary subset_;
+  ops::DraftVocabulary narrowSubset_;
   ops::LogitFinishValues finish_;
-  // The head's rows of the subset's tokens.
+  // The head's rows of the subset's tokens, and of the narrower subset's.
   ops::Projection subsetHead_;
+  ops::Projection narrowSubsetHead_;
   // Each layer's key and value rows of its QKV projection, views of its
   // planes, which the context writers project with.
   std::vector<ops::Projection> contextKvProjections_;
