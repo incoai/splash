@@ -69,6 +69,7 @@ OTHER_CALL = "<tool_call>\n<function=finish>\n</function>\n</tool_call>"
 # identifiers and definitions that nothing refers to.
 NO_ARGUMENT_PARAMETERS = (
     {},
+    True,
     {"description": "no args"},
     {"$defs": {"unused": {"allOf": [{"type": "string"}]}}},
 )
@@ -803,9 +804,10 @@ class StructuredToolGrammarTest(unittest.TestCase):
                 )
                 self.assertTrue(matcher.is_accepting())
 
-    def test_a_strict_json_tool_whose_parameters_say_nothing_takes_no_arguments(self):
+    def test_a_strict_json_tool_takes_an_object_its_parameters_close(self):
         # The same for a call whose arguments are one JSON value (Inkling 2's):
-        # an object with no property, not any value.
+        # an object its parameters close, not any value, though they name no
+        # type.
         tokenizer = inkling2_tokenizer()
         chat_format = inkling2_format(tokenizer)
         eos_id = tokenizer.convert_tokens_to_ids("<|content_model_end_sampling|>")
@@ -816,7 +818,9 @@ class StructuredToolGrammarTest(unittest.TestCase):
             ),
             ready,
         )
-        for parameters in NO_ARGUMENT_PARAMETERS:
+        cases = [(parameters, {}) for parameters in NO_ARGUMENT_PARAMETERS]
+        cases.append(({"properties": {"q": {"type": "string"}}}, {"q": "x"}))
+        for parameters, arguments in cases:
             with self.subTest(parameters=parameters):
                 tools = strict_tools(
                     {"function": {"name": "ping", "parameters": parameters}}
@@ -824,15 +828,37 @@ class StructuredToolGrammarTest(unittest.TestCase):
                 grammar = tool_schema.tool_grammar(
                     policy("required", tools=tools), False, chat_format=chat_format
                 )
-                for arguments, accepted in (({}, True), ({"extra": 1}, False)):
+                call = inkling2_call("ping", arguments)
+                body = '"args":' + json.dumps(arguments, separators=(",", ":"))
+                for text, accepted in (
+                    (call, True),
+                    (inkling2_call("ping", {**arguments, "extra": 1}), False),
+                    (call.replace(body, '"args":"x"'), False),
+                    (call.replace(body, '"args":1'), False),
+                ):
                     matcher = factory.create(grammar).matcher
-                    tokens = tokenizer.encode(
-                        inkling2_call("ping", arguments), add_special_tokens=False
-                    )
+                    tokens = tokenizer.encode(text, add_special_tokens=False)
                     self.assertEqual(
                         matcher.consume_tokens(tokens) and matcher.is_accepting(),
                         accepted,
                     )
+
+    def test_strict_closing_reads_only_the_definitions_a_reference_reaches(self):
+        # An allOf in a definition nothing refers to extends no schema that
+        # applies, so the rest closes; one a reference reaches still leaves
+        # the schema as declared.
+        for keyword in ("$defs", "definitions"):
+            with self.subTest(keyword=keyword):
+                unused = {"u": {"allOf": [{"type": "string"}]}}
+                schema = {"type": "object", "properties": {"q": {}}, keyword: unused}
+                strict = tool_schema._strict_schema(schema)
+                self.assertIs(strict.get("additionalProperties"), False)
+                reached = {
+                    "type": "object",
+                    "properties": {"q": {"$ref": f"#/{keyword}/u"}},
+                    keyword: unused,
+                }
+                self.assertIs(tool_schema._strict_schema(reached), reached)
 
     def test_control_tokens_are_masked_inside_json_strings(self):
         grammar = tool_schema.json_grammar(SCHEMA, False, chat_format=QWEN)
