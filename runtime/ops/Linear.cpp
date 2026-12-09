@@ -307,7 +307,8 @@ std::array<metal::MetalBuffer, 2> Linear::splitScratch(const LinearBuffers &buff
 bool Linear::takesLora(const LinearPlan &plan) const noexcept {
   const LinearConfig c = plan.configuration();
   return (c.tile == LinearTile::GgufStaged || c.tile == LinearTile::GgufMatrix) && !c.decodeInt8 && !plan.rotated_ &&
-         plan.destination() == FloatOutput::BFloat16 && plan.workload().epilogue != LinearEpilogue::HyperLow;
+         plan.destination() == FloatOutput::BFloat16 && plan.workload().epilogue != LinearEpilogue::HyperLow &&
+         plan.workload().epilogue != LinearEpilogue::HyperMix;
 }
 
 PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const Projection &p,
