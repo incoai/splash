@@ -156,8 +156,8 @@ SPLASH_KV_LATENT_FORMATS(HY4_CACHE_QUANTIZED)
 // rotated format's rotation (kv_latent.h splash_kv_latent_rotate), or rotated
 // back with Inverse: the absorbed queries and DFly2's step latents before a
 // latent attention over its pages, and its output after. A simdgroup a line,
-// 16 values a lane. Instantiated for each way of the formats (kv_paging.h
-// SPLASH_KV_ROTATIONS) but the one that stores values as they are.
+// 16 values a lane. The rotated formats share the one rotation
+// (kv_rotation.h), so these kernels serve each of them.
 template <typename T, bool Inverse>
 kernel void hy4_latent_rotate(device T *lines [[buffer(0)]], constant uint2 &p [[buffer(1)]],
                               uint line [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
@@ -169,19 +169,12 @@ kernel void hy4_latent_rotate(device T *lines [[buffer(0)]], constant uint2 &p [
   splash_kv_latent_rotate<HY4_LATENT_WIDTH, Inverse>(x, lane);
   for (uint i = 0; i < Values; ++i) at[i] = T(x[i]);
 }
-#define HY4_LATENT_ROTATIONS_false(name)
-#define HY4_LATENT_ROTATIONS_true(name)                                                                           \
-  template [[host_name("hy4_latent_" #name "rotate_bf16")]] kernel void hy4_latent_rotate<bfloat, false>(          \
-      device bfloat *, constant uint2 &, uint, uint);                                                             \
-  template [[host_name("hy4_latent_" #name "unrotate_bf16")]] kernel void hy4_latent_rotate<bfloat, true>(         \
-      device bfloat *, constant uint2 &, uint, uint);                                                             \
-  template [[host_name("hy4_latent_" #name "unrotate_f32")]] kernel void hy4_latent_rotate<float, true>(           \
-      device float *, constant uint2 &, uint, uint);
-#define HY4_LATENT_ROTATIONS(name, Rotated, ...) HY4_LATENT_ROTATIONS_##Rotated(name)
-SPLASH_KV_ROTATIONS(HY4_LATENT_ROTATIONS)
-#undef HY4_LATENT_ROTATIONS
-#undef HY4_LATENT_ROTATIONS_true
-#undef HY4_LATENT_ROTATIONS_false
+template [[host_name("hy4_latent_rotated_rotate_bf16")]] kernel void hy4_latent_rotate<bfloat, false>(
+    device bfloat *, constant uint2 &, uint, uint);
+template [[host_name("hy4_latent_rotated_unrotate_bf16")]] kernel void hy4_latent_rotate<bfloat, true>(
+    device bfloat *, constant uint2 &, uint, uint);
+template [[host_name("hy4_latent_rotated_unrotate_f32")]] kernel void hy4_latent_rotate<float, true>(
+    device float *, constant uint2 &, uint, uint);
 
 kernel void hy4_cache_ring_update(device const bfloat *latents [[buffer(0)]],
                                   device const uint *retained [[buffer(1)]], device const SplashLaneRows *lanes [[buffer(2)]],

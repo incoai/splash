@@ -15,7 +15,7 @@ from tokenizers.decoders import DecodeStream
 from . import json_codec, supervision
 from . import protocol as wire
 from . import runtime as engine_runtime
-from .chat_format import ChatFormat
+from .chat_format import THINK_END, ChatFormat
 from .constraints import TokenConstraint
 from .diagnostics import print_status
 from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
@@ -43,20 +43,26 @@ def thinking_end_tokens(tokenizer, text, chat_format):
     of the text, --thinking-end-text or else the close the chat template
     writes after a reasoning (ChatTemplate.thinking_end), which must encode
     as text then chat_format's close of thinking as its own token, at most
-    wire.MAX_THINKING_END_TOKENS tokens. The text holds none of the
+    wire.MAX_THINKING_END_TOKENS tokens. The text ends with </think>, which
+    stands for the close of a model that closes its thinking otherwise
+    (Inkling 2's <|end_message|>), so that one text ends every family's
+    thinking, as the app passes it to every model; it holds none of the
     tokenizer's added tokens, the template's special tokens. None without a
     text, where the close alone ends thinking (NativeBackend)."""
     if text is None:
         return None
-    tokens = tuple(tokenizer.encode(text, add_special_tokens=False))
+    written = text
+    if text.endswith(THINK_END):
+        written = text.removesuffix(THINK_END) + chat_format.think_close
+    tokens = tuple(tokenizer.encode(written, add_special_tokens=False))
     if (
         not tokens
         or tokens[-1] != chat_format.think_end_id
         or not tokenizer.added_tokens_decoder.keys().isdisjoint(tokens[:-1])
     ):
         raise ThinkingEndError(
-            f"the thinking end {text!r} must end with {chat_format.think_close} "
-            "and hold no other special token"
+            f"the thinking end {text!r} must end with {THINK_END} and hold no "
+            "other special token"
         )
     if len(tokens) > wire.MAX_THINKING_END_TOKENS:
         raise ThinkingEndError(
@@ -949,14 +955,22 @@ class NativeBackend:
         # The parked requests were fitted to the context of the engine
         # before, and a relaunch whose plan holds less serves less, refusing
         # a request past it: each is fitted to this engine's.
-        context = self.runtime.capabilities.max_context_tokens
-        with self.lock:
-            # A failure after Ready may already owe the next relaunch, which
-            # then resubmits the parked requests.
+        with self.lock, self.runtime.serving_held() as serving:
+            # Only an engine that serves claims them: alive and unfenced, read
+            # with the runtime's state lock held until every fit is decided, so
+            # a failure cannot fence it in between (the runtime calls its
+            # listener outside that lock, so taking it under self.lock is safe).
+            # One that exited after Ready, its failure not yet reported, leaves
+            # them parked, neither fitted to its context nor sent to it, for
+            # the relaunch its failure owes. A failure after Ready may already
+            # owe the next relaunch, which then resubmits them.
             reruns = []
             unfit = []
+            claim = self.restart_due == due and serving
             if self.restart_due == due:
                 self.restart_due = None
+            if claim:
+                context = self.runtime.capabilities.max_context_tokens
                 for state in self.parked.values():
                     state.retried = True
                     error = _fit_to_context(state.job, context)
@@ -1169,6 +1183,12 @@ class NativeBackend:
             if job.constraint is not None
             else wire.ConstraintMode.NONE
         )
+        budget = self._thinking_budget(job)
+        flags = job.flags
+        # The budget counts every block a model whose reasoning returns after
+        # text opens.
+        if budget is not None and job.chat_format.reasoning_returns:
+            flags |= wire.RequestFlag.THINKING_RETURNS
         frame = wire.RequestFrame(
             request_id=0,
             priority=job.priority,
@@ -1183,9 +1203,9 @@ class NativeBackend:
             image_pixels=job.image_pixels,
             score_tokens=job.score_tokens,
             generation_prompt_tokens=job.generation_prompt_tokens,
-            flags=job.flags,
+            flags=flags,
             cache_salt=job.cache_salt,
-            thinking_budget=self._thinking_budget(job),
+            thinking_budget=budget,
             head_tokens=job.head_tokens,
         )
         return engine_runtime.GenerationRequest(
@@ -1214,20 +1234,26 @@ class NativeBackend:
             # limit past the budget plus the room counts as the budget plus the
             # room.
             budget = budget * max_new // min(requested, budget + max_new)
-        # A budget the output limit reaches first closes nothing; strict
+        # A model that opens the reasoning itself spends the opening's tokens
+        # before the budget counts, unless the generation prompt opened it. A
+        # budget the output limit reaches first closes nothing; strict
         # thinking still needs the end its thinking stops at, under a budget
         # of the whole output.
-        if budget is None or budget >= max_new:
+        chat_format = job.chat_format
+        opening = 0
+        if budget is not None and not job.thinking:
+            opening = len(chat_format.think_start_ids)
+        if budget is None or budget + opening >= max_new:
             if not job.flags & wire.RequestFlag.STRICT_THINKING:
                 return None
             budget = max_new
-        chat_format = job.chat_format
         return wire.ThinkingBudget(
             budget,
             self.thinking_end or (chat_format.think_end_id,),
             chat_format.call_open_id
             if job.may_call_tools and chat_format.calls_end_reasoning
             else chat_format.think_end_id,
+            chat_format.think_start_ids,
         )
 
     def release_weights(self, timeout=5.0):
@@ -1608,6 +1634,12 @@ class NativeBackend:
             # output yet waits for the restarted engine instead.
             with self.lock:
                 parked = self.stop_reason is None and self._park_locked(state)
+                if parked and job.engine_request_id is None:
+                    # Failed before its start while its submit has not
+                    # returned: the request is named by this run, as its
+                    # Retry line names it, should its re-run never run
+                    # (_end_parked).
+                    job.engine_request_id = call.request_id
                 if self.stop_reason is not None:
                     error = APIError(500, self.stop_reason, "engine_failed")
                 elif not parked:

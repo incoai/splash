@@ -436,7 +436,7 @@ void besideACommand(metal::MetalBackend &backend, engine::MemoryGovernor &govern
   auto file = std::make_shared<SlotFile>(slotBytes, std::make_shared<DiskBudget>(2 * slotBytes));
   KvPageTier tier(pages, kv::SlotFormat(layout), {file}, readers);
   constexpr uint32_t restored = 16, demoted = 25, neighbours = 8;
-  const uint64_t data = layout.keyBytesPerLayerPage();
+  const uint64_t data = layout.dataBytesPerLayerPage();
   const uint32_t words = static_cast<uint32_t>(data / sizeof(uint32_t));
 
   // The GPU addresses of a page's key and value slabs in every layer. Page
@@ -785,6 +785,12 @@ void run(const std::string &metallib) {
     teardown(backend, governor, readers, format);
     windowReadBesideARelease(backend, governor, readers, format);
   }
+  // Qwen4-35B-A3B's NVFP4 pages (kv::Format::Nvfp4): records of its blocks'
+  // codes and scales beside the index.
+  const kv::Layout qwen4{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks};
+  roundTrip(backend, governor, readers, qwen4);
+  blockRecords(backend, governor, readers, qwen4);
+  persistentRoundTrip(backend, governor, readers, qwen4);
   std::cout << "kv page tier tests passed\n";
 }
 

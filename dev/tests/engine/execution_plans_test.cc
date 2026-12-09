@@ -608,7 +608,9 @@ void precisionLineNamesWhatThePlansSelect() {
                                  .windowTokens = model.kvLayout().windowed(a) ? model.kvLayout().windowTokens : 0};
         if (std::find(paged.begin(), paged.end(), v) == paged.end()) paged.push_back(v);
       }
-      for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+      for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+        if (!(model.kvFormats & kv::formatBit(facts.format))) continue;
+        const kv::Format format = facts.format;
         kv::Layout layout = model.kvLayout();
         layout.format = format;
         const ExecutionPlans plans(gpu, Int8Activations::On), off(gpu, Int8Activations::Off);
@@ -631,7 +633,7 @@ void precisionLineNamesWhatThePlansSelect() {
                            .find("q8q") != std::string::npos;
         }
         } catch (const std::exception &error) {
-          std::cerr << where << (format == kv::Format::Int8 ? "int8" : "bf16") << " pages: " << error.what() << '\n';
+          std::cerr << where << facts.name << " pages: " << error.what() << '\n';
           continue;
         }
         require(!queries || (family >= 10 && format == kv::Format::Int8 && model.kvLayout().reads != kv::Reads::SelectedBlocks),

@@ -41,6 +41,7 @@
 #include "metal/abi/BlockIndexer.h"
 #include "metal/abi/KvExtent.h"
 #include "metal/abi/HyperConnection.h"
+#include "metal/abi/MoE.h"
 #include "metal/abi/NgramEmbedding.h"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
@@ -604,6 +605,141 @@ void loopAdapterTest(MetalBackend &backend, uint32_t hidden) {
   check(okExit, "loop entry: keeps the pass before's exit bit for bit" + at);
   check(okMixer, "loop mixer: kappa streams plus the RMS-matched delta" + at);
   check(okIdentity, "loop adapter: identity gates give the anchor and the streams bit for bit" + at);
+}
+
+// A mix's up projection that fuses the stream average as its epilogue
+// (ops::LinearEpilogue::HyperMix: gguf_column_u, gguf_matrix_u_m16,
+// gguf_prefill_u) against its plain up projection and hyper_connection_mix
+// apart: the same bf16 rows, bit for bit (`exact`), for both Qwen4 families' up
+// projections in Q8_0, affine 4-bit and BF16 (Flash-Next GSQ's) at 1 to 128
+// rows on the column and matrix tiles, and on the prefill tile at a chunk of
+// one tile, one past it, and chunks ending inside a tile's simdgroups.
+void hyperMixUpTest(MetalBackend &backend, bool exact) {
+  std::mt19937 rng(23);
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
+  const ops::Linear prefill(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Prefill);
+  const bool matrixRuns = linear.calibration().projection.matrixSplits.has_value();
+  constexpr uint32_t kMostRows = ops::kMaximumStagedRows;
+  constexpr std::array<uint32_t, 5> kPrefillRows{65, 128, 129, 200, 333};
+  constexpr uint32_t kMostPrefillRows = (333 + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
+  // Each plan to check at its rows: a decode step's policy and tiles, then a prefill chunk's.
+  std::vector<std::pair<uint32_t, ops::LinearConfig>> cases;
+  const auto planned = [&](const ops::Linear &policy, const ops::Projection &up, uint32_t rows) {
+    std::vector<ops::LinearConfig> configs;
+    const ops::LinearPlan plan = policy.plan(up, rows);
+    if (ops::Linear::takesHyperMix(plan, up)) configs.push_back(plan.configuration());
+    return configs;
+  };
+  const auto zeroed = [&](uint64_t bytes) {
+    MetalBuffer buffer = scratch(backend, std::max<uint64_t>(bytes, 16));
+    std::memset(buffer.contents(), 0, buffer.sizeBytes());
+    return buffer;
+  };
+  bool ok = true;
+  uint32_t runs = 0, prefillRuns = 0;
+  for (const model::Qwen4ExpLayout &layout : {model::Qwen4ExpLayout{}, model::kQwen4_35BLayout})
+    for (const uint32_t format : {uint32_t{GGUF_FMT_Q80}, uint32_t{GGUF_FMT_AF4G64}, uint32_t{GGUF_FMT_BF1664}}) {
+      const uint32_t rank = layout.hyperRank, width = layout.streamWidth(), hidden = layout.hiddenSize;
+      const auto f = gguf_reference::Fmt(format);
+      const gguf_reference::Packed planes =
+          gguf_reference::repack(f, gguf_reference::makeNative(f, width, rank, rng), width, rank, nullptr);
+      ops::BlockWeights blocks;
+      blocks.segments.push_back(ops::QuantizedSegment::planes(
+          format, width, rank, upload(backend, planes.w0),
+          kQuantFormats[format].plane1_bytes ? upload(backend, planes.w1) : MetalBuffer{},
+          upload(backend, planes.meta)));
+      const ops::Projection up(width, rank, std::move(blocks));
+      const ops::HyperShape shape{hidden, kStreams, rank};
+      const MetalBuffer low = upload(backend, bf16s(randoms(rng, uint64_t{kMostPrefillRows} * rank, 1.0f)));
+      const MetalBuffer normalized =
+          upload(backend, bf16s(randoms(rng, uint64_t{kMostPrefillRows} * width, 1.0f)));
+      cases.clear();
+      for (uint32_t rows = 1; rows <= kMostRows; rows += rows < 16 ? 1 : rows < 64 ? 8 : 16) {
+        for (const ops::LinearConfig &config : planned(linear, up, rows)) cases.emplace_back(rows, config);
+        if (rows <= GGUF_COLUMN_ROWS) cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufColumn});
+        if (matrixRuns) cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufMatrix});
+      }
+      for (const uint32_t rows : kPrefillRows) {
+        for (const ops::LinearConfig &config : planned(prefill, up, rows)) cases.emplace_back(rows, config);
+        cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufPrefill});
+      }
+      for (const auto &[rows, config] : cases) {
+        const ops::LinearMatrix matrix{width, rank};
+        const ops::LinearPlan plain =
+            ops::Linear::plan({matrix, rows, ops::LinearEpilogue::None}, config, ops::FloatOutput::BFloat16);
+        const ops::LinearPlan fused =
+            ops::Linear::plan({matrix, rows, ops::LinearEpilogue::HyperMix}, config, ops::FloatOutput::BFloat16);
+        const ops::LinearScratchSize size = plain.scratchSize();
+        const ops::LinearScratch split{{}, {}, zeroed(size.partials), zeroed(size.counters)};
+        const MetalBuffer gate = zeroed(uint64_t{plain.storageRows()} * width * 2);
+        const MetalBuffer apart = zeroed(uint64_t{rows} * hidden * 2);
+        const MetalBuffer mixed = zeroed(uint64_t{rows} * hidden * 2);
+        CommandGraph graph;
+        linear.add(graph, {.input = low, .output = gate, .scratch = split}, up, plain);
+        ops::HyperConnection::addMix(graph, normalized, gate, apart, shape, rows);
+        linear.add(graph, {.input = low, .output = mixed, .residual = normalized, .scratch = split}, up, fused);
+        run(backend, graph);
+        ++runs;
+        if (config.tile == ops::LinearTile::GgufPrefill) ++prefillRuns;
+        if (sameValues(exact, apart, mixed, uint64_t{rows} * hidden * 2)) continue;
+        ok = false;
+        const auto *a = static_cast<const uint16_t *>(apart.contents());
+        const auto *m = static_cast<const uint16_t *>(mixed.contents());
+        uint64_t firstDiff = 0;
+        while (firstDiff < uint64_t{rows} * hidden && a[firstDiff] == m[firstDiff]) ++firstDiff;
+        std::cout << "  " << kQuantFormats[format].name << " [" << width << " x " << rank << "] on the "
+                  << (config.tile == ops::LinearTile::GgufMatrix    ? "matrix"
+                      : config.tile == ops::LinearTile::GgufPrefill ? "prefill"
+                                                                    : "column")
+                  << " tile differs at " << rows << " rows (first [" << firstDiff / hidden << ","
+                  << firstDiff % hidden << "] apart=" << f32(a[firstDiff]) << " mixed=" << f32(m[firstDiff])
+                  << ")\n";
+      }
+    }
+  check(ok && prefillRuns, "hyper mix fused into the up projection: rows " +
+                               std::string(exact ? "bit for bit" : "close to (instrumented)") + " the mix apart, " +
+                               std::to_string(runs) + " plans, " + std::to_string(prefillRuns) +
+                               " on the prefill tile");
+}
+
+// Vectorized MoE combine (moe_combine_vec) against scalar moe_combine across
+// decode and prefill row counts, including skipped (~0u) routes: bit for bit.
+void moeCombineVecTest(MetalBackend &backend, bool exact) {
+  std::mt19937 rng(37);
+  bool ok = true;
+  uint32_t cases = 0;
+  for (const uint32_t hidden : {2048u, 2560u})
+    for (const uint32_t rows : {1u, 8u, 16u, 32u, 64u, 512u}) {
+      constexpr uint32_t routesPerRow = 9;
+      const uint64_t totalRoutes = uint64_t{rows} * routesPerRow;
+      std::vector<uint32_t> rr(totalRoutes);
+      for (uint64_t i = 0; i < totalRoutes; ++i)
+        rr[i] = (i % 13 == 0) ? ~0u : static_cast<uint32_t>((i * 7 + 3) % totalRoutes);
+      const MetalBuffer expertOut = upload(backend, bf16s(randoms(rng, totalRoutes * hidden, 0.5f)));
+      const MetalBuffer routeRows = upload(backend, rr);
+      const MetalBuffer routingWeights = upload(backend, randoms(rng, totalRoutes, 0.25f));
+      const MetalBuffer residual = upload(backend, bf16s(randoms(rng, uint64_t{rows} * hidden, 0.5f)));
+      const uint64_t outBytes = uint64_t{rows} * hidden * 2;
+      const MetalBuffer scalarOut = scratch(backend, outBytes);
+      const MetalBuffer vecOut = scratch(backend, outBytes);
+      std::memset(scalarOut.contents(), 0, outBytes);
+      std::memset(vecOut.contents(), 0, outBytes);
+      const MoeCombineParams params{rows, hidden, routesPerRow};
+      CommandGraph graph;
+      graph.add("moe_combine", {expertOut, routeRows, routingWeights, residual, scalarOut}, params,
+                {rows, hidden / 256, 1});
+      graph.add("moe_combine_vec", {expertOut, routeRows, routingWeights, residual, vecOut}, params,
+                {rows, hidden / 256, 1}, {32, 1, 1});
+      run(backend, graph);
+      ++cases;
+      if (!sameValues(exact, scalarOut, vecOut, outBytes)) {
+        ok = false;
+        std::cout << "  moe_combine_vec differs at hidden=" << hidden << " rows=" << rows << '\n';
+      }
+    }
+  check(ok && cases, "vectorized MoE combine: " +
+                         std::string(exact ? "bit for bit" : "close to (instrumented)") + " scalar moe_combine, " +
+                         std::to_string(cases) + " cases");
 }
 
 void pleTest(MetalBackend &backend) {
@@ -2205,6 +2341,125 @@ void qsaSelectRefusesNarrowScratch(MetalBackend &backend) {
         "QSA select refuses scores or bitmaps narrower than its rows' history");
 }
 
+// Sharded tree selection (past ops::BlockIndexer::kShardedSelectBlocks
+// blocks of history) against the one-threadgroup-a-row selection over the
+// same scores, bitmap word for bitmap word and row mask for row mask, and
+// each row's blocks below its lane's anchor against a CPU top-`top` of its
+// complete blocks, ties to the lowest block. Lanes are chains of `rows`
+// rows from `anchors`; `fill` writes a row's scores of its complete blocks.
+struct QsaRankLane final {
+  uint32_t anchor = 0, rows = 0;
+};
+template <class Fill>
+void qsaShardedRank(MetalBackend &backend, const std::string &name, std::span<const QsaRankLane> lanes, uint32_t top,
+                    Fill fill) {
+  std::vector<ops::LaneRows> laneRows;
+  std::vector<ops::TreeRow> tree;
+  std::vector<uint32_t> anchors;
+  uint32_t rows = 0, most = 0, last = 0;
+  for (const QsaRankLane &lane : lanes) {
+    laneRows.push_back({rows, lane.rows});
+    for (const ops::TreeRow &row : qsaChain(lane.rows)) tree.push_back(row);
+    anchors.push_back(lane.anchor);
+    rows += lane.rows;
+    most = std::max(most, lane.rows);
+    last = std::max(last, lane.anchor + lane.rows);
+  }
+  const uint32_t laneCap = most <= 8 ? 8u : 16u;
+  const uint32_t words = ((last + laneCap) / 4 + BLOCK_INDEXER_TILE_SLACK + 31) / 32 + 1, stride = words * 32;
+  std::vector<uint32_t> scores(uint64_t{rows} * stride, kQsaPoison);
+  std::vector<uint32_t> complete(rows), history(rows);
+  for (uint32_t l = 0; l < lanes.size(); ++l)
+    for (uint32_t r = 0; r < lanes[l].rows; ++r) {
+      const uint32_t row = laneRows[l].first + r;
+      complete[row] = (lanes[l].anchor + r + 1) / 4;
+      history[row] = lanes[l].anchor / 4;
+      std::vector<float> values(complete[row]);
+      fill(row, values);
+      std::memcpy(scores.data() + uint64_t{row} * stride, values.data(), values.size() * sizeof(float));
+    }
+  const MetalBuffer scoreBuffer = upload(backend, scores), laneBuffer = upload(backend, laneRows),
+                    treeBuffer = upload(backend, tree), table = scratch(backend, 16);
+  const std::vector<MetalBuffer> tables(lanes.size(), table);
+  const ops::IndexerTreeRows treeRows{laneBuffer, treeBuffer, rows, laneCap, anchors, {tables, 0}, top, words, stride};
+  struct Ranked {
+    std::vector<uint32_t> mask, rowMasks;
+    size_t dispatches = 0;
+  };
+  const auto rank = [&](bool sharded) {
+    const MetalBuffer mask = upload(backend, std::vector<uint32_t>(uint64_t{rows} * words, kQsaPoison)),
+                      rowMasks = upload(backend, std::vector<uint32_t>(rows, kQsaPoison));
+    CommandGraph graph;
+    ops::BlockIndexer::addTreeRank(graph, scoreBuffer, mask, rowMasks, treeRows,
+                                   sharded ? scratch(backend, uint64_t{rows} * ops::BlockIndexer::selectScratchRowBytes())
+                                           : MetalBuffer{});
+    const size_t dispatches = graph.dispatches().size();
+    run(backend, graph);
+    return Ranked{download<uint32_t>(mask, uint64_t{rows} * words), download<uint32_t>(rowMasks, rows), dispatches};
+  };
+  const Ranked single = rank(false), sharded = rank(true);
+  check(single.dispatches == 1 && sharded.dispatches == 4, "QSA sharded rank " + name + ": runs sharded");
+  check(sharded.mask == single.mask, "QSA sharded rank " + name + ": every bitmap word is the single pass's");
+  check(sharded.rowMasks == single.rowMasks, "QSA sharded rank " + name + ": every row mask is the single pass's");
+  bool reference = true;
+  for (uint32_t row = 0; row < rows; ++row) {
+    std::vector<uint32_t> order(complete[row]);
+    std::iota(order.begin(), order.end(), 0u);
+    const float *s = reinterpret_cast<const float *>(scores.data() + uint64_t{row} * stride);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return s[a] > s[b]; });
+    std::vector<bool> in(complete[row], complete[row] <= top);
+    for (uint32_t i = 0; i < std::min(top, complete[row]); ++i) in[order[i]] = true;
+    const std::vector<uint32_t> bits(sharded.mask.begin() + uint64_t{row} * words,
+                                     sharded.mask.begin() + uint64_t{row + 1} * words);
+    for (uint32_t b = 0; b < std::min(history[row], complete[row]); ++b) reference &= qsaBit(bits, b) == in[b];
+  }
+  check(reference, "QSA sharded rank " + name + ": the history's bits are the CPU's top blocks, ties to the lowest");
+}
+
+void qsaShardedRankTest(MetalBackend &backend) {
+  constexpr uint32_t top = 512;
+  std::mt19937 rng(73);
+  std::uniform_real_distribution<float> low(0.0f, 0.5f);
+  // One lane of 8 rows past 40,000 blocks, its last bitmap word partial.
+  const std::array<QsaRankLane, 1> one{{{4 * 40'003 + 1, 8}}};
+  qsaShardedRank(backend, "distinct", one, top, [&](uint32_t, std::vector<float> &v) {
+    for (float &x : v) x = std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+  });
+  // Every score zero: one bin of every block, past the gather's candidates.
+  qsaShardedRank(backend, "all zero", one, top, [&](uint32_t, std::vector<float> &v) {
+    std::fill(v.begin(), v.end(), 0.0f);
+  });
+  // Zeros below a few hundred positive scores, and a threshold inside a run
+  // of 1,000 equal scores spread over every shard.
+  qsaShardedRank(backend, "zeros and ties across shards", one, top, [&](uint32_t, std::vector<float> &v) {
+    std::fill(v.begin(), v.end(), 0.0f);
+    for (uint32_t i = 0; i < 300; ++i) v[(i * 131u + 7) % v.size()] = 2.0f + float(i) / 1024;
+    for (uint32_t i = 0; i < 1000; ++i) v[(uint64_t{i} * v.size()) / 1000 + 3] = 1.0f;
+  });
+  // A boundary bin of 8,192 candidates (the gather's most) and of 8,193 (the
+  // single pass's fallback), with equal scores inside it.
+  for (const uint32_t candidates : {8192u, 8193u})
+    qsaShardedRank(backend, "boundary bin of " + std::to_string(candidates), one, top,
+                   [&](uint32_t, std::vector<float> &v) {
+                     for (float &x : v) x = low(rng);
+                     for (uint32_t i = 0; i < 100; ++i) v[(i * 389u + 11) % v.size()] = 4.0f + float(i) / 64;
+                     for (uint32_t i = 0; i < candidates; ++i)
+                       v[(uint64_t{i} * (v.size() - 200)) / candidates + 100] = 1.0f + float(i % 700) * 0x1p-20f;
+                   });
+  // Lanes of 1 to 16 rows on either side of the threshold, one causal.
+  const std::array<QsaRankLane, 4> mixed{{{1000, 1}, {4 * 50'000 + 3, 16}, {4 * 35'000 + 1, 4}, {131'075, 7}}};
+  qsaShardedRank(backend, "mixed lanes", mixed, top, [&](uint32_t row, std::vector<float> &v) {
+    for (float &x : v) x = low(rng);
+    if (row % 3 == 0)
+      for (uint32_t i = 0; i < v.size(); i += 5) v[i] = 0.25f;
+  });
+  // One 16-row lane past 150,000 blocks.
+  const std::array<QsaRankLane, 1> wide{{{4 * 150'000 + 2, 16}}};
+  qsaShardedRank(backend, "16 rows", wide, top, [&](uint32_t, std::vector<float> &v) {
+    for (float &x : v) x = low(rng);
+  });
+}
+
 // The capture of a layer's output for the DFlash2 draft: each row's streams'
 // mean, bf16 rounded once from its fp32 sum, in its capture slot of wider
 // rows from a later row, the rest of those rows as they were.
@@ -2579,6 +2834,8 @@ int main(int argc, const char *argv[]) {
           hyperCombineNormTest(backend, true, hidden);
         }
         hyperLowTest(backend, true);
+        hyperMixUpTest(backend, true);
+        moeCombineVecTest(backend, true);
       } else {
         hyperTest(backend, kHidden, kRank);
         hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
@@ -2589,6 +2846,8 @@ int main(int argc, const char *argv[]) {
           loopAdapterTest(backend, hidden);
         }
         hyperLowTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
+        hyperMixUpTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
+        moeCombineVecTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
         pleTest(backend);
         // A chain of four, a branch off row 1 and one off the anchor,
         // committing the paths of row 6 (rows 0, 1, 5 and 6) and row 4 (a
@@ -2644,6 +2903,7 @@ int main(int argc, const char *argv[]) {
         qsaScratchCoversWindow(backend);
         qsaRollbackTest(backend);
         qsaSelectRefusesNarrowScratch(backend);
+        qsaShardedRankTest(backend);
         streamMeanTest(backend);
         pleHashTest(backend);
         pleHashPackedLanes(backend);

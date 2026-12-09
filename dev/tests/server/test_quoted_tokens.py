@@ -688,7 +688,7 @@ class QuotedTokenTests(unittest.TestCase):
                     # as its alias, as Qwen4's renders "none" as off;
                     # Hy4-flash's given its own spellings,
                     # written_template_options).
-                    expected = chat_templates.render_chat_template(
+                    expected, _ = chat_templates.render_chat_template(
                         family.tokenizer,
                         messages,
                         {

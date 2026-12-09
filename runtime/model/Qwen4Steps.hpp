@@ -63,6 +63,7 @@ struct Qwen4Scratch final {
   metal::MetalBuffer qsaListCounts;
   metal::MetalBuffer qsaBlockKeys;
   metal::MetalBuffer qsaRowMasks;
+  metal::MetalBuffer qsaSelectScratch;
   // A looped layout's adapter steps' (Qwen4ExpTarget::addLoop): the streams
   // entering the loop's first pass and the pass before's exit, each a row's
   // through the loop, and the entry's projection input and a step's delta.
@@ -134,8 +135,15 @@ public:
   [[nodiscard]] Qwen4Scratch verifyScratch(uint32_t rows) const;
   // Writes batch lane `lane`'s inputs of its verify rows from `position` on:
   // the tokens before them and the records of the QSA blocks a path of a
-  // verify block's most rows from it may complete.
-  void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request);
+  // verify block's most rows from it may complete; when the table streams,
+  // the PLE rows of the rows of `path` (the lane's verify path from its
+  // first row that the CPU knows), which startVerifyReads reads.
+  void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
+                         std::span<const uint32_t> path);
+  // Starts reading the PLE rows the cycle's lanes prepared into the table's
+  // cache, on the readers the draft's GPU work leaves the SSD to before the
+  // step's stage (addVerifyInput).
+  void startVerifyReads();
   // The blocks prepareVerifyLane wrote for each lane of a step, whose rows
   // start at positions[lane].
   [[nodiscard]] Qwen4LaneBlocks verifyBlocks(std::span<const uint32_t> positions) const;
@@ -195,6 +203,8 @@ private:
   std::array<uint64_t, ExecutionLimits::maximumBatchWidth> preparedPositions_{};
   // Row ids of a read-ahead, kept between commands for their allocation.
   std::vector<uint32_t> ahead_;
+  // The PLE rows of the cycle's lanes' known verify paths (prepareVerifyLane).
+  std::vector<uint32_t> pathRows_;
 };
 
 } // namespace splash::model

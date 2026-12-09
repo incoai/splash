@@ -68,19 +68,23 @@ inline void full_qkv_storage_phase(
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // The thread's dimension of the head: a rotated pair's first or second
   // half, or the rest as normalized.
-  float exact = float(normalized[thread_index]);
+  // A rotated format's query head rotates the dimension unrounded (exact).
+  bfloat result = normalized[thread_index];
+  float exact = float(result);
   if constexpr (RotaryPairs != 0) {
     if (thread_index < 2 * RotaryPairs) {
       const uint pair = thread_index % RotaryPairs;
       const float first = float(normalized[pair]), second = float(normalized[pair + RotaryPairs]);
       const float cosine = rope_cos[packed * RotaryPairs + pair];
       const float sine = rope_sin[packed * RotaryPairs + pair];
-      exact = thread_index < RotaryPairs ? first * cosine - second * sine : second * cosine + first * sine;
+      result = thread_index < RotaryPairs ? bfloat(first * cosine - second * sine)
+                                          : bfloat(second * cosine + first * sine);
+      if constexpr (SplashKvPlanes<CacheElement>::Rotated)
+        exact = thread_index < RotaryPairs ? first * cosine - second * sine : second * cosine + first * sine;
     }
   }
-  bfloat result = bfloat(exact);
   if (query) {
-    if constexpr (SplashKvFormat<CacheElement>::Rotated)
+    if constexpr (SplashKvPlanes<CacheElement>::Rotated)
       result = bfloat(splash_kv_rotate<HeadDim>(exact, splash_store_rotation<HeadDim>(maxima), thread_index));
     const uint kv_head = head_index / (QHeads / KHeads), local_head = head_index % (QHeads / KHeads);
     queries[((ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride + sequence_row) *

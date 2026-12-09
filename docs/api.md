@@ -269,13 +269,19 @@ Chat, text completions, Responses and Messages sample with `temperature`
 (in [0, 2]), `top_p` (in (0, 1]), `top_k` (a positive integer, 0 or
 -1), `min_p` (0, in [0, 1]), `presence_penalty` and `frequency_penalty` (0, in
 [-2, 2]) and `repetition_penalty` (1, positive). The defaults of `temperature`,
-`top_p` and `top_k` are the ones the served model's family publishes: 1.0, 0.95
-and 20 for the Qwen families and Flint (Qwen's, and the same numbers in Flint's
-GGUF release), 1.0, 1.0 and 0 for Inkling-2-Mini, which samples over every
-token; the publishers set no
-penalties, so Qwen's recommended `presence_penalty` of 1.5 for non-thinking use
-must be sent explicitly. Each field that is out of range returns 400 naming it,
-on every route. A
+`top_p` and `top_k` are the ones the served model's family publishes in its
+`generation_config.json`, with thinking or without, as vLLM gives a Chat, text
+completions or Responses request that leaves them out and SGLang a Chat,
+Responses or Messages one: 1.0, 0.95 and 20 for the Qwen families and Flint
+(Qwen's, and the same numbers in Flint's GGUF release), but 0.6, 0.95 and 20
+for Qwen3.5-122B-A10B (its and Ornith-1.5-122B's), and for Inkling-2-Mini
+`temperature` 1.0, the only value its file sets, with `top_p` 1.0 and `top_k`
+0, so that it samples over every token. The publishers set no penalties: a
+model card's other sets, such as Qwen's for thinking off (`temperature` 0.7,
+`top_p` 0.8, `presence_penalty` 1.5) and the `presence_penalty` 1.5 that
+Qwen3.6-35B-A3B's and Qwen3.5-122B-A10B's cards give for general tasks, are
+for a client to send or for `--sampling-default`. Each field that is out of
+range returns 400 naming it, on every route. A
 nonzero temperature below 0.01 samples at 0.01, and the penalties rewrite the
 raw logits before temperature, for greedy requests too: repetition divides a
 positive logit and multiplies a negative one for every token of the prompt or of
@@ -978,6 +984,7 @@ fields; additional fields may be added:
 | `vision`, `input_modalities` | Whether image and PDF input is accepted; `false` and `["text"]` for a model serving without vision |
 | `reasoning_switch` | Whether a request's reasoning effort or `enable_thinking` turns the model's reasoning on and off ([default reasoning effort](server.md#default-reasoning-effort)): `true` for the Qwen families; `false` for Flint, whose model decides each turn, for Inkling 2, whose model is told the effort but opens its reasoning itself and still reasons at `none`, and under `--reasoning-effort`, where the server sets every request's effort |
 | `reasoning_effort` | The effort `--reasoning-effort` gives every request, whatever it asks; `null` without the option |
+| `reasoning_effort_aliases` | Each reasoning effort, a request's own or the server's, that the chat template rejected since the server started, with the alias requests with it were served as, which the log names once ([default reasoning effort](server.md#default-reasoning-effort)): `{"medium": "high"}` once a Qwen4 request asks for `medium`; empty until then |
 | `chat_template.later_system` | `native`, `patched` or `unsupported`: how system messages after the first render (per name for named templates) |
 | `chat_template.later_tools` | `in_place` or `top_level`: where the tools a system message after the first carries are declared, where it occurs or with the top-level tools ([tool calls](#tool-calls); per name for named templates) |
 | `transport.recovering`, `transport.stopped`, `transport.error` | The engine is restarting, or Splash stopped restarting it after a failure a restart would meet again, or after 6 failures in a row, and the server is exiting ([engine restarts](server.md#engine-restarts-and-sleep)); `error` names its failure, the last failed restart, or why restarts stopped |

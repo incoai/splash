@@ -8,7 +8,6 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/KvExtent.h"
 #include "metal/abi/RelativeAttention.h"
-#include "ops/AttentionPlanning.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/PagedAttention.hpp"
@@ -243,7 +242,7 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
   for (uint32_t distance = 0; distance < kExtent; ++distance)
     for (uint32_t state = 0; state < kStates; ++state)
       contents<float>(data.weights.bias)[distance * kStates + state] = biasOf(distance, state);
-  const bool quantized = kv::quantized(format);
+  const bool quantized = test::quantized(format);
   const uint32_t nan = ids.back();
   for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
     const auto bytes = data.pool.layerSpans(nan, kLayer)[tensor];
@@ -299,7 +298,7 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                 uint8_t &fifth = slab[test::fifthByte(data.layout, tensor, head, place, dimension)];
                 fifth = uint8_t((fifth & ~(1u << dimension % 8)) | (uint32_t(code) >> 4 & 1u) << dimension % 8);
               }
-              if (dimension % kv::kCodeGroup == 0)
+              if (dimension % test::kCodeGroup == 0)
                 slab[test::factorByte(data.layout, tensor, head, place, dimension)] = uint8_t(
                     int8_t(std::lround(127 * unit(seedOf(8 + tensor, lane, token, head * kHeadDimension + dimension)))));
             }
@@ -430,7 +429,7 @@ void run(metal::MetalBackend &backend, const Case &data, const Step &step, const
   const metal::MetalBuffer statistics = poisoned(backend, plan.workspace().statisticsBytes);
   const metal::CommandGraph graph = encode(data, step, plan, partials, statistics);
   const auto &dispatches = graph.dispatches();
-  const std::string format = ops::kernelFormat(data.layout);
+  const std::string format(kv::formatFacts(data.layout.format)->kernelPrefix);
   require(dispatches[0].pipelineName ==
               "relative_attention_" + format + "_prepare" + (data.variant.positionScaled ? "_scaled" : ""),
           "the prepare names another variant's kernel");
@@ -1002,7 +1001,7 @@ std::vector<std::byte> blockKv(const Case &data, const Step &step, bool poison) 
         for (const uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_VALUES})
           for (const uint64_t byte : test::rowBytes(data.layout, tensor, head, place))
             visit(spans[tensor].data() + byte, 1);
-        if (kv::quantized(data.layout.format))
+        if (test::quantized(data.layout.format))
           for (const uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
             visit(spans[tensor].data() + splash_kv_scale_element(head, place) * sizeof(float), sizeof(float));
       }
@@ -1071,7 +1070,8 @@ void runMultiPass(metal::MetalBackend &backend, const Case &data, const Step &st
                         .first_tile = 0, .first_slot = 0, .block_stride = 0, .block_list = 0};
   const std::string window = data.variant.windowTokens ? "_w1023" : "";
   const std::string format =
-      decode.decodePipeline().starts_with("relative_attention_q8q") ? "q8q" : ops::kernelFormat(data.layout);
+      decode.decodePipeline().starts_with("relative_attention_q8q") ? "q8q"
+                                                                     : std::string(kv::formatFacts(data.layout.format)->kernelPrefix);
   metal::CommandGraph graph;
   RelativeAttention::addProjection(graph, step.inputs, data.weights, step.staging, data.layer,
                                    std::span(data.tables).first(1), sequences, rows, data.layout, data.variant);
@@ -1201,9 +1201,10 @@ void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, b
 void checkPlans() {
   const std::array sequence{ops::PagedAttention::chunkParams(5000, 300, 320, (5300 + 31) / 32)};
   const std::array lane{ops::PagedAttention::chunkParams(5000, kLaneRows, kPageTokens, (5008 + 31) / 32)};
-  for (const kv::Format format : kv::kFormats) {
+  for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16, kv::Format::Rotated8, kv::Format::RotatedK8V4,
+                                  kv::Format::RotatedK5V4, kv::Format::Rotated4}) {
     const kv::Layout layout = layoutOf(format);
-    const std::string name = ops::kernelFormat(layout);
+    const std::string name(kv::formatFacts(format)->kernelPrefix);
     const std::string reduce = kv::rotated(format) ? "rotated_reduce" : "reduce";
     const ops::AttentionWorkspace chunk = RelativeAttention::workspace(ops::kAttentionSequenceSplits, layout);
     for (const auto variant : {kSliding, kFull}) {
@@ -1447,7 +1448,7 @@ void checkRotatedSample(metal::MetalBackend &backend, kv::Format format) {
   constexpr std::array<uint32_t, 4> kTrees{3, 1015, 2000, 8190};
   constexpr std::array<uint32_t, 8> kWide{0, 1020, 1031, 9000, 3, 1015, 2000, 8190};
   constexpr std::array<uint32_t, 8> kEight{8, 8, 8, 8, 8, 8, 8, 8};
-  const bool codes8 = kv::keyBits(format) == 8 && kv::valueBits(format) == 8;
+  const bool codes8 = test::keyBits(format) == 8 && test::valueBits(format) == 8;
   checkPrefill(backend, format, false, kSliding, 4103, 1100, {509});
   if (!codes8) {
     checkPrefill(backend, format, false, kSliding, 1023, 33);

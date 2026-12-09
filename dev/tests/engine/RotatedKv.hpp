@@ -1,7 +1,7 @@
 #pragma once
 
 // An independent host reference of the rotated KV formats (kv::Format
-// Rotated8, Rotated4, RotatedK8V4; kernels/common/kv_rotation.h and kv_packed.h):
+// Rotated8, RotatedK8V4, RotatedK5V4, Rotated4; kernels/common/kv_rotation.h and kv_packed.h):
 // the rotation of a head, its inverse, the 4-bit codebook, a stored
 // element's value, in fp64, and the check of a staged or stored row, for the
 // attention tests to check the kernels against.
@@ -21,6 +21,21 @@
 #include <vector>
 
 namespace splash::test {
+
+// The dimensions of a 4- or 5-bit plane's group, one int8 factor each
+// (kv::FormatFacts::codeGroup).
+inline constexpr uint32_t kCodeGroup = 32;
+static_assert(kv::formatFacts(kv::Format::Rotated4)->codeGroup == kCodeGroup);
+
+// A format's bits of keys and of values (kv::FormatFacts dataBits, and
+// valueBits where the values' differ), and whether it has a scale per
+// (KV head, token).
+inline uint32_t keyBits(kv::Format format) { return kv::formatFacts(format)->dataBits; }
+inline uint32_t valueBits(kv::Format format) {
+  const kv::FormatFacts *facts = kv::formatFacts(format);
+  return facts->valueBits ? facts->valueBits : facts->dataBits;
+}
+inline bool quantized(kv::Format format) { return kv::formatFacts(format)->tokenScaleBytes != 0; }
 
 // Dimension d's sign: bit d % 32 of the kernels' eight words.
 inline double rotationSign(uint32_t dimension) {
@@ -78,7 +93,7 @@ inline uint32_t q4Code(double value, int factor, double scale, uint32_t bits = 4
 // largest magnitude, the positive one of a tie.
 inline double q4Extreme(std::span<const double> row, uint32_t first) {
   double extreme = 0;
-  for (uint32_t d = first; d < first + kv::kCodeGroup; ++d)
+  for (uint32_t d = first; d < first + kCodeGroup; ++d)
     if (std::fabs(row[d]) > std::fabs(extreme) || (std::fabs(row[d]) == std::fabs(extreme) && row[d] > extreme))
       extreme = row[d];
   return extreme;
@@ -86,14 +101,16 @@ inline double q4Extreme(std::span<const double> row, uint32_t first) {
 
 // The bits a format stores a tensor's values in (SPLASH_KV_KEYS or VALUES).
 inline uint32_t tensorBits(kv::Format format, uint32_t tensor) {
-  return tensor == SPLASH_KV_KEYS ? kv::keyBits(format) : kv::valueBits(format);
+  return tensor == SPLASH_KV_KEYS ? keyBits(format) : valueBits(format);
 }
 
 // A head's bytes of one page and tensor: a 4- or 5-bit tensor's low bits, a
 // 5-bit one's words of fifth bits, then its group factors
 // (kernels/common/kv_packed.h).
 inline uint64_t headBytes(kv::Layout layout, uint32_t tensor) {
-  return kv::tensorBytes(uint64_t{kv::kPageTokens} * layout.headDimension, tensorBits(layout.format, tensor));
+  uint64_t bytes = 0;
+  for (const uint64_t part : layout.tokenParts(tensor == SPLASH_KV_VALUES)) bytes += part * kv::kPageTokens;
+  return bytes;
 }
 
 // The byte of a page's slab of one tensor, `slab` at its token 0 of head 0,
@@ -112,17 +129,17 @@ inline uint64_t elementByte(kv::Layout layout, uint32_t tensor, uint32_t head, u
 // dimension d's group of `token` of a head, and of a 5-bit one's that holds
 // d's fifth bit (bit d % 8; the group's word, token-major).
 inline uint64_t factorByte(kv::Layout layout, uint32_t tensor, uint32_t head, uint32_t token, uint32_t d) {
-  const uint32_t groups = layout.headDimension / kv::kCodeGroup, group = d / kv::kCodeGroup;
-  const std::array<uint64_t, 3> parts = kv::tokenParts(tensorBits(layout.format, tensor), layout.headDimension);
+  const uint32_t groups = layout.headDimension / kCodeGroup, group = d / kCodeGroup;
+  const std::array<uint64_t, 3> parts = layout.tokenParts(tensor == SPLASH_KV_VALUES);
   const uint64_t place = tensor == SPLASH_KV_KEYS || layout.valuesTokenMajor
                              ? uint64_t{token} * groups + group
                              : uint64_t{group} * kv::kPageTokens + token;
   return head * headBytes(layout, tensor) + kv::kPageTokens * (parts[0] + parts[1]) + place;
 }
 inline uint64_t fifthByte(kv::Layout layout, uint32_t tensor, uint32_t head, uint32_t token, uint32_t d) {
-  const uint32_t groups = layout.headDimension / kv::kCodeGroup;
+  const uint32_t groups = layout.headDimension / kCodeGroup;
   return head * headBytes(layout, tensor) + uint64_t{kv::kPageTokens} * layout.headDimension / 2 +
-         (uint64_t{token} * groups + d / kv::kCodeGroup) * 4 + d % kv::kCodeGroup / 8;
+         (uint64_t{token} * groups + d / kCodeGroup) * 4 + d % kCodeGroup / 8;
 }
 
 // The bytes of a slab that hold `token`'s row of a head of a tensor: its
@@ -137,7 +154,7 @@ inline std::vector<uint64_t> rowBytes(kv::Layout layout, uint32_t tensor, uint32
     for (uint32_t d = 0; d < layout.headDimension; d += 8)
       bytes.push_back(fifthByte(layout, tensor, head, token, d));
   if (bits == 4 || bits == 5)
-    for (uint32_t d = 0; d < layout.headDimension; d += kv::kCodeGroup)
+    for (uint32_t d = 0; d < layout.headDimension; d += kCodeGroup)
       bytes.push_back(factorByte(layout, tensor, head, token, d));
   return bytes;
 }
@@ -215,12 +232,12 @@ void checkRotatedRow(kv::Layout layout, bool query, uint32_t head, uint32_t toke
         continue;
       }
       const int factor = int(int8_t(slab(tensor)[factorByte(layout, tensor, head, token % 32, d)]));
-      if (d % kv::kCodeGroup == 0) {
+      if (d % kCodeGroup == 0) {
         // The extreme's quotient, or within the error that of a value as
         // large.
         const double extreme = q4Extreme(expected, d), slack = 127.0 * 2 * error / std::max(maximum, 1e-30) + 1e-4;
         bool near = false;
-        for (uint32_t g = d; g < d + kv::kCodeGroup; ++g)
+        for (uint32_t g = d; g < d + kCodeGroup; ++g)
           near = near || (std::fabs(expected[g]) >= std::fabs(extreme) - 2 * error &&
                           std::fabs(factor + 127.0 * expected[g] / std::max(maximum, 1e-30)) <= 0.5 + slack);
         require(near, "a rotated format's 4-bit group factor is not its extreme's over the row's largest magnitude");

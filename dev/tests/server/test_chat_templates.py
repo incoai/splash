@@ -624,8 +624,8 @@ class ChatTemplateProbeTests(unittest.TestCase):
     def test_every_effort_renders_on_qwen4_s_templates(self):
         """Qwen4's templates take low, high, xhigh and off alone, and refuse
         thinking off with any other effort: each effort a request may name
-        renders as the alias the template takes, none as off, while
-        Qwen3.8's still render its own medium."""
+        renders as the alias the template takes, which the render returns,
+        none as off, while Qwen3.8's still render its own medium."""
         told = {
             "none": "off",
             "minimal": "low",
@@ -652,7 +652,7 @@ class ChatTemplateProbeTests(unittest.TestCase):
         for name in ("qwen4", "qwen4_gguf"):
             for effort, level in told.items():
                 with self.subTest(name=name, effort=effort):
-                    text = rendered(name, effort)
+                    text, alias = rendered(name, effort)
                     self.assertIn(f"Reasoning effort is set to {level}.", text)
                     self.assertTrue(
                         text.endswith(
@@ -660,7 +660,10 @@ class ChatTemplateProbeTests(unittest.TestCase):
                             + ("</think>" if level == "off" else "")
                         )
                     )
-        self.assertNotEqual(rendered("qwen38", "medium"), rendered("qwen38", "high"))
+                    self.assertEqual(alias, None if level in (effort, "off") else level)
+        medium, medium_alias = rendered("qwen38", "medium")
+        self.assertIsNone(medium_alias)
+        self.assertNotEqual(medium, rendered("qwen38", "high")[0])
 
     def test_qwen4_renders_later_system_messages_and_tool_results_in_place(self):
         """Qwen4's templates render a later system message where it occurs,

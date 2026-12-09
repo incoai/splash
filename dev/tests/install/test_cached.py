@@ -11,13 +11,28 @@ from unittest import mock
 
 from dev.tests.installer_fixtures import (
     DENSE,
+    DRAFT_COMMIT,
+    GGML,
+    ISTA,
+    ISTA_TABLES,
     MODEL,
     PROCESSOR,
+    QWEN4,
+    RADIXARK_DRAFT,
+    FakeHub,
     cached_snapshot,
+    draft_dir,
     fake_hub,
+    fixture,
+    ista_qwen4,
+    linked_table,
     mlx_target,
     prepared_towers,
     selection,
+    tensor_table,
+    vision_fixture,
+    write_gguf,
+    write_target,
 )
 from install import assembly, cached, hub, models, upstream
 
@@ -37,6 +52,41 @@ def vision_target(root):
     for name in set(shards.values()):
         (root / name).write_text(name)
     (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
+
+
+def qwen4_gguf(root):
+    """A Qwen4-35B-A3B GGUF repository of one variant, :Q2_0, and its vision
+    projector, at root."""
+    root.mkdir(parents=True)
+    write_target(
+        root / "model-Q2_0.gguf",
+        fixture(native=True, family=QWEN4),
+        tensor_table(QWEN4),
+    )
+    write_gguf(
+        root / "mmproj-F32.gguf",
+        vision_fixture(),
+        [("v.patch_embd.weight", GGML["F32"])],
+    )
+
+
+def cached_main(cache, repo_id, commit, build):
+    """repo_id at commit in the Hub cache as `hf download` of its default
+    branch leaves it: its snapshot, and its commit recorded as refs/main."""
+    cached_snapshot(cache, repo_id, commit, build)
+    (cache / hub.folder_name(repo_id) / "refs").mkdir(exist_ok=True)
+    (cache / hub.folder_name(repo_id) / "refs/main").write_text(commit)
+
+
+def ista_with_projector(root):
+    """ISTA-DASLab's Qwen4-35B-A3B GSQ-RCO repository (ista_qwen4) with its
+    vision projector, as the app installs it."""
+    ista_qwen4(root)
+    write_gguf(
+        root / "mmproj-Qwen4-35B-A3B-BF16.gguf",
+        vision_fixture(),
+        [("v.patch_embd.weight", GGML["F32"])],
+    )
 
 
 def readme(root):
@@ -196,6 +246,73 @@ class CachedTest(unittest.TestCase):
         self.assertEqual(
             assembly.verify(link)["sources"]["target"]["revision"], "f" * 40
         )
+
+    def test_a_model_with_its_familys_former_draft_alone_installs_with_it(self):
+        """A Qwen4-35B-A3B GGUF the cache holds beside RadixArk's draft, the
+        family's before 1.8.0, and not incoai's, its draft now, or only the
+        part of it a download stopped before its weights left, installs with
+        RadixArk's, as 1.7.8 installed it, for the app to offer its update
+        (AppState.awaitingDraft); with both whole in the cache, the family's
+        own."""
+        FakeHub(self, self.cache)  # Its Hub cache and records of pins; no Hub.
+        repo, former, own = (
+            "someone/Qwen4-35B-A3B-GGUF",
+            RADIXARK_DRAFT,
+            QWEN4.draft_repo,
+        )
+        cached_main(self.cache, repo, "a" * 40, qwen4_gguf)
+        cached_main(self.cache, former, "b" * 40, lambda p: draft_dir(p, QWEN4))
+        cached_main(
+            self.cache,
+            own,
+            DRAFT_COMMIT,
+            lambda p: (draft_dir(p, QWEN4) / "model.safetensors").unlink(),
+        )
+        app = (self.root / "app").resolve()
+        link = models.Selection.of(app, repo + ":Q2_0").link
+        self.install_cached()
+        self.assertEqual(models.selection_links(app), [link])
+        self.assertEqual(
+            assembly.verify(link)["sources"]["draft"],
+            {"repo": former, "revision": "b" * 40},
+        )
+        cached_main(
+            self.cache,
+            own,
+            DRAFT_COMMIT,
+            lambda p: (p / "model.safetensors").write_bytes(b"draft"),
+        )
+        other = (self.root / "other").resolve()
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            cached.install_cached(other)
+        self.assertEqual(
+            assembly.verify(models.Selection.of(other, repo + ":Q2_0").link)["sources"][
+                "draft"
+            ],
+            {"repo": own, "revision": DRAFT_COMMIT},
+        )
+
+    def test_a_model_installed_with_the_n_gram_table_its_id_names_is_present(self):
+        """A split GGUF installed by :VARIANT-ngram-TYPE, with the shared
+        table its ID names, is on this Mac for the scan, which installs it by
+        no other ID, :VARIANT, whichever table the cache holds; once removed,
+        nothing of it is left to install."""
+        fake = fake_hub(self, self.cache)
+        fake.publish(ISTA, "a" * 40, ista_with_projector)
+        app = (self.root / "app").resolve()
+        for kind in ("Q8_0", "BF16"):
+            with self.subTest(table=kind):
+                chosen = models.Selection.of(app, f"{ISTA}:IQ3_XXS-ngram-{kind}")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    upstream.prepare(chosen)
+                self.assertEqual(linked_table(chosen.link), ISTA_TABLES[kind])
+                fake.requests.clear(), fake.downloads.clear()
+                self.install_cached()
+                self.assertEqual(models.selection_links(app), [chosen.link])
+                self.assertEqual((fake.requests, fake.downloads), ([], []))
+                upstream.remove(chosen)
+                self.install_cached()
+                self.assertEqual(models.selection_links(app), [])
 
     def test_candidates_follow_the_installer_s_names(self):
         """One ID for each GGUF target the cached files hold whole, which

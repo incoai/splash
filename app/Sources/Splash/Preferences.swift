@@ -162,8 +162,8 @@ struct ServeSettings: Equatable {
 /// and how its value is chosen. `all` holds every option `splash serve` takes but those the app
 /// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
 /// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--chat-template-file`)
-/// and `--reasoning-effort`, which it leaves to the command line. `--loop-adapter` takes the
-/// adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs.
+/// and `--reasoning-effort` and `--ple-file-cache`, left to the command line. `--loop-adapter`
+/// takes the adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs.
 struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"
@@ -325,6 +325,9 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     var unusable: Set<String> = []
     var contextTokens: Int?
     var maxContextTokens: Int?
+    /// The repositories of the drafts the family named before its own, as `former_drafts`: an
+    /// installation of one awaits the family's (`AppState.awaitingDraft`); nil for a family not known.
+    var formerDrafts: [String]?
     /// Its models' default `--activations`; nil for a family not known, whose is the engine's, Auto.
     var activations: String?
     /// The sampling a request of its models gets where it names none, by setting (`temperature`,
@@ -333,12 +336,21 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// Its models' default `--kv-format`, as the engine gives its family; nil for a family not
     /// known, whose is the engine's, 8-bit.
     var kvFormat: String?
+    /// The `--kv-format` values its models take: int8, bf16 and the rotated formats it holds, and a
+    /// format the family was trained with; nil for a family not known, whose models take those
+    /// every Qwen family takes (`everyFamilyKvFormats`).
+    var kvFormats: [String]?
+    /// The `--kv-format` values every Qwen family takes (Hy4-flash takes the rotated formats of
+    /// one width only, rot8 and rot4).
+    static let everyFamilyKvFormats = ["int8", "bf16", "rot8", "rot-k8v4", "rot-k5v4", "rot4"]
 
     static let unknown = ModelFamily()
 
     enum CodingKeys: String, CodingKey {
+        case formerDrafts = "former_drafts"
         case unusable, contextTokens = "context_tokens", maxContextTokens = "max_context_tokens", activations, sampling
         case kvFormat = "kv_format"
+        case kvFormats = "kv_formats"
     }
 
     /// The model picked's reasoning, where its record says it (`thinking`); nil for a family alone.
@@ -408,8 +420,17 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     }
 
     /// Why its models don't take `value` for the option `flag`: a context length past the most
-    /// they serve; nil for any other.
+    /// they serve, or a KV format their family was not trained with or does not take; nil for any
+    /// other.
     func refusal(_ flag: String, _ value: String) -> String? {
+        if flag == "--kv-format" {
+            guard !(kvFormats ?? Self.everyFamilyKvFormats).contains(value) else { return nil }
+            let start = standard(flag) == "bf16" ? "16-bit" : "8-bit"
+            if Self.everyFamilyKvFormats.contains(value) {
+                return "The model picked does not take this KV cache; it starts on \(start)."
+            }
+            return "The model picked was not trained with this KV cache; it starts on \(start)."
+        }
         guard flag == "--max-context", let tokens = Int(value), let most = maxContextTokens, tokens > most else { return nil }
         return "The model picked serves at most \(ContextLength.title(most)); it starts on Auto."
     }
@@ -480,10 +501,10 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Original", choices: [("auto", "Auto")], custom: nil)),
         LaunchOption(
             flag: "--kv-format", title: "KV cache",
-            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. The rotated forms turn each head before they store it: rotated 8/4-bit takes three quarters of 8-bit's memory, rotated 5/4-bit three fifths and rotated 4-bit about half, at more loss than 8-bit. Hy4-flash takes rotated 8-bit or 4-bit.",
+            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. 4-bit is for Qwen4-35B-A3B, which was trained with it, and takes a little over half. The rotated forms turn each head before they store it: rotated 8/4-bit takes three quarters of 8-bit's memory, rotated 5/4-bit three fifths and rotated 4-bit about half, at more loss than 8-bit. Hy4-flash takes rotated 8-bit or 4-bit.",
             section: .memory,
             kind: .choice(standard: "8-bit",
-                          choices: [("int8", "8-bit"), ("bf16", "16-bit"), ("rot8", "Rotated 8-bit"),
+                          choices: [("int8", "8-bit"), ("bf16", "16-bit"), ("nvfp4", "4-bit"), ("rot8", "Rotated 8-bit"),
                                     ("rot-k8v4", "Rotated 8/4-bit"), ("rot-k5v4", "Rotated 5/4-bit"),
                                     ("rot4", "Rotated 4-bit")],
                           custom: nil)),

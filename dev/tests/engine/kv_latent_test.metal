@@ -36,7 +36,7 @@ inline void splash_test_latent_read(device const uchar *rows, device float *late
     const float scale = splash_kv_latent_scale<CacheElement, SplashTestLatent>(row, d);
     for (uint j = 0; j < 4; ++j) x[i + j] = float(levels[j]) * scale;
   }
-  if constexpr (Row::Format::Rotated) splash_kv_latent_rotate<SplashTestLatent, true>(x, lane);
+  if constexpr (Row::Planes::Rotated) splash_kv_latent_rotate<SplashTestLatent, true>(x, lane);
   for (uint i = 0; i < Values; ++i) latent[ulong(token) * SplashTestLatent + Values * lane + i] = x[i];
   for (uint i = lane; i < SPLASH_KV_LATENT_ROPE; i += 32)
     rope[ulong(token) * SPLASH_KV_LATENT_ROPE + i] = splash_kv_latent_rope<CacheElement, SplashTestLatent>(row)[i];

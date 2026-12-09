@@ -139,6 +139,7 @@ void testServerCommandLines(const char *path) {
          read.cacheRoot = "/srv/cache";
        }},
       {"bf16", [](NativeArguments &read) { read.kvFormat = kv::Format::BFloat16; }},
+      {"nvfp4", [](NativeArguments &read) { read.kvFormat = kv::Format::Nvfp4; }},
       {"rot8", [](NativeArguments &read) { read.kvFormat = kv::Format::Rotated8; }},
       {"rot_k8v4", [](NativeArguments &read) { read.kvFormat = kv::Format::RotatedK8V4; }},
       {"rot_k5v4", [](NativeArguments &read) { read.kvFormat = kv::Format::RotatedK5V4; }},
@@ -209,6 +210,8 @@ void testServerCommandLines(const char *path) {
        }},
       {"ple_memory", [](NativeArguments &read) { read.pleMemory = {StreamedSetting::Mode::Size, 2 * kGiB}; }},
       {"ple_memory_off", [](NativeArguments &read) { read.pleMemory = {StreamedSetting::Mode::Off, 0}; }},
+      {"ple_file_cache", [](NativeArguments &read) { read.pleFileCache = true; }},
+      {"ple_file_cache_default", [](NativeArguments &read) { read.pleFileCache = false; }},
       {"expert_memory",
        [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Size, 16 * kGiB}; }},
       {"expert_memory_off", [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Off, 0}; }},
@@ -235,7 +238,7 @@ void testServerCommandLines(const char *path) {
            read.idleReleaseSeconds == meant.idleReleaseSeconds &&
            read.preventIdleSleep == meant.preventIdleSleep &&
            read.neuralEngine == meant.neuralEngine && read.recalibrateAne == meant.recalibrateAne &&
-           read.pleMemory == meant.pleMemory &&
+           read.pleMemory == meant.pleMemory && read.pleFileCache == meant.pleFileCache &&
            read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
            read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
@@ -306,9 +309,9 @@ void testRefusals() {
             "the engine read a command line it must refuse");
   };
   refuses({"auto", "auto", "--kv-format", "fp16"},
-          "--kv-format requires int8|bf16|rot8|rot4|rot-k8v4|rot-k5v4");
+          "--kv-format requires int8, bf16, nvfp4, rot8, rot-k8v4, rot-k5v4 or rot4");
   // An option's missing value fails its check.
-  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8|bf16|rot8|rot4|rot-k8v4|rot-k5v4");
+  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4, rot8, rot-k8v4, rot-k5v4 or rot4");
   // Every family's attention reads the rotated KV formats: the dense page
   // loop, the block-selecting reader and relative attention.
   require(parse(model, {"auto", "auto", "--kv-format", "rot4"}).kvFormat == kv::Format::Rotated4,
@@ -325,27 +328,24 @@ void testRefusals() {
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--cached-states", "fp32"}, "--cached-states requires int8 or exact");
-  // A start refuses a KV format its family's layout cannot hold by name,
-  // before the engine loads; every family here holds every format.
+  // Every family takes every rotated format (model::kvFormatRefusal).
   for (const ModelDirectory *family : {&model, &selecting, &relative})
-    for (const kv::Format format : kv::kFormats)
-      require(!parse(*family, {"auto", "auto"}).model.kvFormatRefusal(format),
-              "a family refused a KV format its layout holds");
-  // A layout of 96-wide heads holds no rotated format: the refusal names the
-  // rule and the formats the family takes.
-  model::ModelDescriptor narrow = parse(model, {"auto", "auto"}).model;
-  narrow.targetKvLayout.headDimension = 96;
-  const std::optional<std::string> refusal = narrow.kvFormatRefusal(kv::Format::Rotated8);
-  require(refusal == "--kv-format rot8: Qwen3.8-27B's KV heads are 96 wide, and a rotated format needs a power of two "
-                     "of at least 32; Qwen3.8-27B takes int8|bf16",
-          "a rotated format's refusal did not name its rule");
+    for (const kv::FormatFacts &facts : kv::kFormatFacts)
+      if (facts.rotated)
+        require(!model::kvFormatRefusal(parse(*family, {"auto", "auto"}).model, facts.format),
+                "a family refused a rotated KV format");
   // Hy4-flash's latent rows are its keys and its values at once: one width
   // for both, rot8 and rot4 of the rotated formats.
   const model::ModelDescriptor latent = parse(ModelDirectory(true), {"auto", "auto"}).model;
-  require(latent.kvFormatRefusal(kv::Format::RotatedK5V4) ==
-              "--kv-format rot-k5v4: Hy4-flash keeps one row a token as both its key and its value, which this "
-              "format cannot store; Hy4-flash takes int8|bf16|rot8|rot4",
+  for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16, kv::Format::Rotated8, kv::Format::Rotated4})
+    require(!model::kvFormatRefusal(latent, format), "Hy4-flash refused a KV format its latent rows hold");
+  require(model::kvFormatRefusal(latent, kv::Format::RotatedK5V4) ==
+              "--kv-format rot-k5v4 stores keys and values at two widths, and Hy4-flash keeps one row a token as "
+              "both its key and its value; Hy4-flash takes int8, bf16, rot8 or rot4",
           "Hy4-flash's refusal of a format of two widths did not name its rule");
+  require(model::kvFormatRefusal(latent, kv::Format::RotatedK8V4).has_value() &&
+              model::kvFormatRefusal(latent, kv::Format::Nvfp4).has_value(),
+          "Hy4-flash took a KV format its latent rows cannot hold");
   for (const char *share : {"-1", "nan", "inf", "half"})
     refuses({"auto", "auto", "--decode-share", share},
             "--decode-share requires a nonnegative number");
@@ -372,6 +372,8 @@ void testRefusals() {
   // The server passes bytes, auto or off.
   for (const char *size : {"0", "2G", "OFF", ""})
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");
+  for (const char *value : {"auto", "ON", "1", ""})
+    refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on or off");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");

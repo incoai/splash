@@ -352,7 +352,7 @@ void Hy4Latent::addRotation(metal::CommandGraph &graph, metal::MetalBuffer lines
     throw std::invalid_argument("invalid Hy4 latent rotation");
   requireBytes(lines, uint64_t{count} * stride * (bfloat16 ? sizeof(uint16_t) : sizeof(float)),
                "Hy4 rotated latents");
-  // The rotated formats' one rotation (hy4_cache.metal, SPLASH_KV_ROTATIONS).
+  // The rotated formats' one rotation (hy4_cache.metal hy4_latent_rotate).
   graph.add(std::string("hy4_latent_rotated_") + (inverse ? "unrotate" : "rotate") + (bfloat16 ? "_bf16" : "_f32"),
             {std::move(lines)}, std::array{count, stride}, {count, 1, 1}, {32, 1, 1});
 }

@@ -9,8 +9,9 @@
 using namespace metal;
 
 // The page formats that store latent rows, as X(name, CacheElement, ...):
-// the quantized ones of one width for keys and values (kv_paging.h
-// SPLASH_KV_FORMATS), since a latent row is its key and its value at once.
+// INT8 and the rotated formats of one width for keys and values (kv_paging.h
+// SPLASH_KV_ROTATED_FORMATS, SplashKvPlanes), since a latent row is its key
+// and its value at once.
 // The kernels that store and read the rows expand over these.
 #define SPLASH_KV_LATENT_FORMATS(X, ...)                                                                    \
   X(q8, int8_t, __VA_ARGS__)                                                                                \
@@ -29,9 +30,10 @@ using namespace metal;
 // Latent dimensions), and its readers rotate their queries alike and their
 // outputs back (splash_kv_latent_rotate).
 template <typename CacheElement, uint Latent> struct SplashKvLatentRow {
-  using Format = SplashKvFormat<CacheElement>;
-  static constexpr constant uint Bits = Format::KeyBits;
-  static_assert(Format::Quantized && Format::KeyBits == Format::ValueBits && (Bits == 8 || Bits == 4),
+  using Planes = SplashKvPlanes<CacheElement>;
+  static constexpr constant uint Bits = Planes::KeyBits;
+  static_assert(SplashKvFormat<CacheElement>::TokenScales && Planes::KeyBits == Planes::ValueBits &&
+                    (Bits == 8 || Bits == 4),
                 "a latent row takes 8- or 4-bit codes, one width for its key and its value");
   static_assert(Latent % SPLASH_KV_LATENT_GROUP == 0 && SplashKvCodeGroup == 32, "whole scale and factor groups");
   // Byte offsets of the factors, the RoPE part and the scales.
@@ -66,7 +68,7 @@ template <typename CacheElement, uint Latent> inline device bfloat *splash_kv_la
   return reinterpret_cast<device bfloat *>(row + SplashKvLatentRow<CacheElement, Latent>::Rope);
 }
 
-// A rotated format's rotation (kv_paging.h SPLASH_KV_ROTATIONS) of a
+// A rotated format's rotation (SplashKvPlanes::Rotated) of a
 // simdgroup's Latent values, lane l holding dimensions Values l to Values l +
 // Values - 1 in x (Values = Latent / 32), or its rotation back with Inverse:
 // a reader's queries before it reads the rows and its output after. INT8
@@ -92,7 +94,7 @@ inline void splash_kv_latent_store(device uchar *row, thread float *x, uint lane
   using Row = SplashKvLatentRow<CacheElement, Latent>;
   constexpr uint Values = Latent / 32, ScaleLanes = SPLASH_KV_LATENT_GROUP / Values;
   static_assert(SPLASH_KV_LATENT_FITS(Latent, Row::Bits), "whole groups of a lane's values (kv::Layout::latentRows)");
-  if constexpr (Row::Format::Rotated) splash_kv_latent_rotate<Latent, false>(x, lane);
+  if constexpr (Row::Planes::Rotated) splash_kv_latent_rotate<Latent, false>(x, lane);
   float maximum = 0.0f;
   for (uint i = 0; i < Values; ++i) maximum = max(maximum, abs(x[i]));
   for (ushort stride = 1; stride < ScaleLanes; stride *= 2) maximum = max(maximum, simd_shuffle_xor(maximum, stride));

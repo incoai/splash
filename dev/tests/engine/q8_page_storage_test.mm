@@ -61,7 +61,7 @@ constexpr kv::Layout windowedBf16Layout{49, 4, 128, kv::Format::BFloat16, 0, fal
 void requireSpansTileExtent(const kv::PageStorage &storage, uint32_t firstPage) {
     const kv::Layout layout = storage.layout();
     const kv::PageForm form = storage.form(firstPage);
-    const bool scaled = kv::quantized(layout.format);
+    const bool scaled = layout.scaleBytesPerLayerPage() != 0;
     const uint32_t tensors = scaled ? 4 : 2;
     const uint32_t kvSpans = layout.regions(form) * tensors;
     std::byte *const extent = storage.spans(firstPage).front().data();
@@ -76,7 +76,7 @@ void requireSpansTileExtent(const kv::PageStorage &storage, uint32_t firstPage) 
             const uint32_t tensor = scaled ? span % 4 : span % 2 * 2;
             const uint64_t bytes = span >= kvSpans
                                        ? layout.indexBytesPerLayerPage()
-                                       : splash_kv_page_bytes(static_cast<uint32_t>(layout.keyBytesPerLayerPage()),
+                                       : splash_kv_page_bytes(static_cast<uint32_t>(layout.dataBytesPerLayerPage()),
                                                               static_cast<uint32_t>(layout.valueBytesPerLayerPage()),
                                                               static_cast<uint32_t>(layout.scaleBytesPerLayerPage()),
                                                               tensor);
@@ -86,7 +86,7 @@ void requireSpansTileExtent(const kv::PageStorage &storage, uint32_t firstPage) 
             if (layout.region(layer) < layout.regions(form))
                 require(spans[layout.region(layer) * tensors].data() ==
                             extent + storage.layers()[layer].offset +
-                                uint64_t{index} * layout.keyBytesPerLayerPage(),
+                                uint64_t{index} * layout.dataBytesPerLayerPage(),
                         "a layer's spans do not start at the page's keys in its region");
             if (layout.indexDimension)
                 require(spans[kvSpans + layer].data() == plane + storage.indexOffset(layer) +
@@ -351,7 +351,7 @@ void windowedLayersTakeTheirBlocksPages(metal::MetalBackend &backend, MemoryGove
         require(layout.pageSlots() == 14 && layout.blockPages() == 4 &&
                     storage.extentBytes() == uint64_t{extent} * 14 * layout.bytesPerLayerPage(),
                 "a windowed layout's page does not hold its 14 base layers' slots");
-        const auto keys = static_cast<uint32_t>(layout.keyBytesPerLayerPage());
+        const auto keys = static_cast<uint32_t>(layout.dataBytesPerLayerPage());
         const auto values = static_cast<uint32_t>(layout.valueBytesPerLayerPage());
         const auto scale = static_cast<uint32_t>(layout.scaleBytesPerLayerPage());
         for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
@@ -359,7 +359,7 @@ void windowedLayersTakeTheirBlocksPages(metal::MetalBackend &backend, MemoryGove
                         splash_kv_layer(extent, keys, values, scale, layout.slot(layer)).offset,
                     "a windowed layout's layer is not where its slot places it");
         requireSpansTileExtent(storage, 0);
-        require(storage.spans(3).size() == 14 * (kv::quantized(layout.format) ? 4u : 2u),
+        require(storage.spans(3).size() == 14 * (layout.scaleBytesPerLayerPage() ? 4u : 2u),
                 "a page's spans are not its slots'");
         const std::array<uint32_t, 4> block{3, 9, 4, 20};
         const std::vector<std::span<std::byte>> spans = storage.blockSpans(block);
@@ -384,6 +384,44 @@ void windowedLayersTakeTheirBlocksPages(metal::MetalBackend &backend, MemoryGove
                              "HostKvExtents misplaces a windowed layout's page");
         }
     }
+}
+
+// Qwen4-35B-A3B's NVFP4 pages (kv::Format::Nvfp4): per layer page 8,192 B of
+// codes of each of keys and values and 1,024 B of their scales, 18,432 B
+// beside the index's 2,048, in extents aligned to 64 pages; a layer sits where
+// splash_kv_offset places it with those bytes, and a (KV head, token)'s row of
+// each plane where the kernels' addressing (SplashKvAddressing) and the host's
+// (HostKvExtents::row) put it: 128 B of codes and 16 B of scales a row.
+void nvfp4PagesHoldTheirPlanes(metal::MetalBackend &backend, MemoryGovernor &governor) {
+    constexpr kv::Layout layout{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks};
+    static_assert(layout.valid() && layout.dataBytesPerTokenHead() == 128 && layout.scaleBytesPerTokenHead() == 16 &&
+                  layout.dataBytesPerLayerPage() == 8192 && layout.scaleBytesPerLayerPage() == 1024 &&
+                  layout.bytesPerLayerPage() == 18432 && layout.bytesPerModelPage() == 10 * (18432 + 2048) &&
+                  layout.extentAlignmentPages() == 64 && layout.elementsPerScale() == 16);
+    static_assert(!kv::Layout{10, 2, 256, kv::Format::Nvfp4}.valid(), "NVFP4 values are token-major");
+    const uint32_t extent = layout.minimumExtentPages();
+    kv::PageStorage storage(backend, governor.allocationAdmission(), layout, extent, extent);
+    require(static_cast<bool>(storage.allocateExtent(0)), "an NVFP4 extent was not allocated");
+    requireSpansTileExtent(storage, 0);
+    for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
+        require(storage.layers()[layer].offset == splash_kv_layer(extent, 8192, 1024, layer).offset,
+                "an NVFP4 layer is not where its bytes place it");
+    // The host's extents of the same geometry place each row where the
+    // storage's planes put it, from their extents' starts.
+    const test::HostKvExtents host(backend, layout, extent, 1);
+    const std::byte *storageBase = storage.layerSpans(0, 0)[0].data();
+    for (const uint32_t page : {0u, 5u, extent - 1})
+        for (uint32_t layer = 0; layer < layout.attentionLayers; layer += 9) {
+            const auto spans = storage.layerSpans(page, layer);
+            require(spans[0].size() == 8192 && spans[1].size() == 1024 && spans[2].size() == 8192 &&
+                        spans[3].size() == 1024,
+                    "an NVFP4 page's planes are not 8,192 B of codes and 1,024 B of scales");
+            for (uint32_t tensor = 0; tensor < 4; ++tensor)
+                for (const auto [head, token] : {std::pair{0u, 0u}, std::pair{1u, 31u}, std::pair{1u, 7u}})
+                    require(host.row<std::byte>(layer, tensor, page, head, token) - host.bytes(0).data() ==
+                                spans[tensor].data() - storageBase + (head * 32 + token) * (tensor % 2 ? 16 : 128),
+                            "an NVFP4 row is not where the host and the kernels place it");
+        }
 }
 
 void run(const std::string &metallib) {
@@ -591,7 +629,7 @@ void run(const std::string &metallib) {
                              2 * extent, extent);
         const SplashKvLayer bf16Layer = bf16.layers()[layout.attentionLayers - 1];
         require(bf16Layer.offset == (layout.attentionLayers - 1) * extent *
-                                               (layout.keyBytesPerLayerPage() + layout.valueBytesPerLayerPage()),
+                                               (layout.dataBytesPerLayerPage() + layout.valueBytesPerLayerPage()),
                 "BF16 regions hold quantization scales or misplace a layer");
         require(bf16.allocateExtent(0) && !bf16.isAllocated(extent) &&
                     bf16.actualAllocatedBytes() == extent * layout.bytesPerModelPage(),
@@ -656,6 +694,7 @@ void run(const std::string &metallib) {
             "KV layer has no index region", "a layout without an index had an index region");
     indexPagesHoldOnlyTheirIndex(backend, governor);
     windowedLayersTakeTheirBlocksPages(backend, governor);
+    nvfp4PagesHoldTheirPlanes(backend, governor);
     commandsDeclareTheExtentsTheirTablesReach(metallib);
     std::cout << "KV page storage tests passed\n";
 }
