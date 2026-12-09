@@ -5,6 +5,7 @@
 #include "model/ModelFactory.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "ops/BlockIndexer.hpp"
 
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
@@ -564,6 +565,12 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // 20-core Apple10 (an M5 Pro) runs a MoE target's chunks whose routes average
 // 64 an expert on 64-row expert tiles (the 35B's 2048 rows), whose scratch
 // holds 32 grouped rows more past the routes than the 32-row tiles' (160 KiB).
+// Apple9's prefill arena holds the split partials of its chunks' staged plans
+// of up to 128 rows (kApple9PrefillDecodeTileRows), against 64 on Apple10 and
+// Apple11: 6.4 MB more on the 35B, 8.5 MB on Flash-Next, 4.7 MB on
+// Inkling-2-Mini and none on the 27B than at 64 rows. Flash-Next's decode
+// arena, whose context reaches sharded block selection (past 128K tokens),
+// holds its selection scratch: 131,104 B a row, 8.4 MB at four lanes' 64 rows.
 void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loaded, std::array<uint64_t, 2> decode,
                                std::array<uint64_t, 3> prefill) {
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
@@ -610,6 +617,83 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
       fewer = decode;
     }
   }
+}
+
+// Block selection shards once a lane's anchor has more than 32,768 complete
+// blocks, past 128K tokens: a context of 128K cannot reach it, one token past
+// 131,075 can. Arenas planned without its scratch hold it only where a plan
+// of them holds such a context, or the one asked for where less, does:
+// Flash-Next's decode arena then grows by 131,104 B a row, 8.4 MB at four
+// lanes' 64 rows and 16.8 MB at eight lanes' 128, to its geometry's with the
+// scratch, and its prefill arena is the same. Where the plan with it no
+// longer holds such a context they give it back, and the plan holds 128K at
+// most. Arenas planned with it for --max-context past 128K keep it, and a
+// target without QSA indexers never takes it.
+void checkShardedSelectionScratch() {
+  static_assert(!ops::BlockIndexer::shardsSelection(131'072) && !ops::BlockIndexer::shardsSelection(131'075) &&
+                ops::BlockIndexer::shardsSelection(131'076) && ops::BlockIndexer::shardsSelection(163'840));
+  require(!model::ModelMemoryPlan::plannedWithShardedSelection(0) &&
+              !model::ModelMemoryPlan::plannedWithShardedSelection(131'072) &&
+              model::ModelMemoryPlan::plannedWithShardedSelection(163'840),
+          "arenas were planned with sharded selection's scratch for a context asked for that cannot reach it, or "
+          "without it for one that can");
+  DeviceCapabilities device;
+  device.appleGpuFamily = 10;
+  device.gpuCoreCount = 20;
+  device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
+  const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
+  // The bytes the scratch adds to `loaded`'s arenas of `lanes` lanes.
+  const auto scratch = [&](const model::LoadedModel &loaded, uint32_t lanes) {
+    const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
+    const auto sharded =
+        model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts, lanes, true);
+    const auto whole =
+        model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts, lanes, false);
+    const auto planned = [&](bool shardedSelection) {
+      return model::plannedRuntimeMemory(loaded, plans, kv::Format::Int8, ops::GdnStateFormat::Float32, parts,
+                                         lanes, shardedSelection);
+    };
+    model::ModelMemoryPlan without = planned(false), with = planned(true);
+    const uint64_t bytes = model::plannedDecodeBytes(sharded, plans) - model::plannedDecodeBytes(whole, plans);
+    const uint64_t decode = model::plannedDecodeBytes(whole, plans);
+    require(model::plannedPrefillBytes(sharded, plans) == model::plannedPrefillBytes(whole, plans) &&
+                without.sharedDecodePlannedAllocatedBytes == decode && !without.shardedSelection &&
+                !whole.target.shardedSelection && without.shardedSelectionBytes == bytes &&
+                with.sharedDecodePlannedAllocatedBytes == decode + bytes && with.shardedSelection &&
+                !with.shardedSelectionBytes,
+            "arenas planned with or without sharded selection's scratch are not their geometry's");
+    // None at 128K, asked for or held, and the window as it was.
+    uint32_t window = 262'144;
+    require(!without.holdShardedSelection(0, 131'072, window) &&
+                !without.holdShardedSelection(131'072, 262'144, window) &&
+                !without.holdShardedSelection(262'144, 131'072, window) && !without.shardedSelection &&
+                window == 262'144,
+            "arenas took sharded selection's scratch where a lane's history cannot reach that selection");
+    // Past it, asked for and held, once.
+    require(without.holdShardedSelection(163'840, 262'144, window) == (bytes != 0) &&
+                without.shardedSelection == (bytes != 0) &&
+                without.sharedDecodePlannedAllocatedBytes == decode + bytes &&
+                !without.holdShardedSelection(0, 262'144, window) && window == 262'144,
+            "arenas did not take sharded selection's scratch, once, where a lane's history may reach that selection");
+    // Given back where the plan with it holds 131,057 tokens: the window is
+    // 128K, which the plan made again holds without it.
+    require(without.holdShardedSelection(0, 131'057, window) == (bytes != 0) && !without.shardedSelection &&
+                without.sharedDecodePlannedAllocatedBytes == decode && window == (bytes ? 131'072 : 262'144) &&
+                !without.holdShardedSelection(0, 131'072, window) && !without.shardedSelection,
+            "arenas kept sharded selection's scratch where the plan with it cannot reach that selection");
+    // Planned with it, they keep it whatever the plan holds.
+    window = 262'144;
+    require(!with.holdShardedSelection(163'840, 131'057, window) && with.shardedSelection &&
+                with.sharedDecodePlannedAllocatedBytes == decode + bytes && window == 262'144,
+            "arenas planned with sharded selection's scratch gave it back");
+    return bytes;
+  };
+  const model::LoadedModel flash = loadedModel<model::Qwen4ExpWeights>();
+  require(scratch(flash, 4) == 8'404'992 && scratch(flash, 8) == 16'793'600,
+          "Flash-Next's sharded selection scratch is not 131,104 B a decode row (" +
+              std::to_string(scratch(flash, 4)) + " and " + std::to_string(scratch(flash, 8)) + " bytes)");
+  require(scratch(loadedModel<model::Qwen3_6MoeWeights>(), 4) == 0,
+          "a target without QSA indexers reserved sharded selection's scratch");
 }
 
 // A model served with YaRN reaches the runtime's geometry with its scaling
@@ -827,11 +911,11 @@ void checkGdnWidths() {
           "an inconsistent dense layout was accepted");
 }
 
-// A family's drafts' subset of its vocabulary (draftVocabulary) lies in it,
-// whole tiles of its head's rows, or the layout is refused before loading,
-// rather than its logits width wrapping: the Qwen subset over a vocabulary
-// of 1,024 tokens, a part of half a tile and parts that cross. The whole
-// vocabulary fits any.
+// A family's drafts' subsets of its vocabulary (draftVocabulary and
+// narrowDraftVocabulary) lie in it, whole tiles of its head's rows, or the
+// layout is refused before loading, rather than its logits width wrapping:
+// the Qwen subsets over a vocabulary of 1,024 tokens, parts of half a tile
+// and parts that cross. The whole vocabulary fits any.
 void checkDraftVocabulary() {
   const model::Qwen3_8Layout shipped;
   auto small = shipped;
@@ -839,6 +923,9 @@ void checkDraftVocabulary() {
   rejects([&] { model::requireQwenLayout(small); }, "Qwen target layout is inconsistent",
           "a subset past the vocabulary was accepted");
   small.draftVocabulary = {};
+  rejects([&] { model::requireQwenLayout(small); }, "Qwen target layout is inconsistent",
+          "a narrower subset past the vocabulary was accepted");
+  small.narrowDraftVocabulary = {};
   model::requireQwenLayout(small);
   auto halfTile = shipped;
   halfTile.draftVocabulary.leading += QUANT_TILE_ROWS / 2;
@@ -848,6 +935,44 @@ void checkDraftVocabulary() {
   crossed.draftVocabulary = {512, 448};
   rejects([&] { model::requireQwenLayout(crossed); }, "Qwen target layout is inconsistent",
           "a subset whose parts cross was accepted");
+  auto narrowHalfTile = shipped;
+  narrowHalfTile.narrowDraftVocabulary.leading += QUANT_TILE_ROWS / 2;
+  rejects([&] { model::requireQwenLayout(narrowHalfTile); }, "Qwen target layout is inconsistent",
+          "a narrower subset of part of a tile was accepted");
+}
+
+// A Qwen draft's narrower subset (96,064 head rows) costs no decode memory:
+// its view is planned as the subset's (148,608 rows, Projection::plannedAs),
+// so a layout's decode arenas with it are those without it on every family,
+// core count and lane count. Planned on its own, it split K on Apple9 from 47
+// to 72 cores (3,002 column tiles against 64 a core; the subset's 4,644 split
+// from 73), and its partials took 7.5-10.2 MiB more at one lane and
+// 29.9-40.8 MiB at four on a 60-core M3 Ultra.
+template <class Weights>
+void checkNarrowDraftArenas(const char *name, const decltype(Weights::layout) &layout,
+                            const model::DFlashDraftLayout &draft) {
+  auto without = layout;
+  without.narrowDraftVocabulary = {};
+  const model::LoadedModel narrow = loadedModel<Weights>(layout, draft), wide = loadedModel<Weights>(without, draft);
+  for (uint32_t family : {9U, 10U, 11U})
+    for (uint32_t cores = 1; cores <= 80; ++cores) {
+      DeviceCapabilities device;
+      device.appleGpuFamily = family;
+      device.gpuCoreCount = cores;
+      device.memoryBytesPerSecond = kBytesPerSecondPerCore * cores;
+      const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
+      for (uint32_t lanes = 1; lanes <= model::ExecutionLimits::maximumBatchWidth; ++lanes) {
+        const auto planned = [&](const model::LoadedModel &loaded) {
+          return model::plannedDecodeBytes(
+              model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,
+                                           model::StreamedParts::loaded(loaded), lanes),
+              plans);
+        };
+        require(planned(narrow) == planned(wide),
+                std::string(name) + "'s narrower draft subset grew the decode arena of " + std::to_string(lanes) +
+                    " lanes on " + std::to_string(cores) + " Apple" + std::to_string(family) + " cores");
+      }
+    }
 }
 
 // A target arena overlays mutually exclusive transient layer phases (GDN,
@@ -940,6 +1065,12 @@ int main() {
     checkCaptureLayers();
     checkGdnWidths();
     checkDraftVocabulary();
+    checkNarrowDraftArenas<model::Qwen3_8Weights>("Qwen3.8-27B", {}, test::qwen3_8Draft());
+    checkNarrowDraftArenas<model::Qwen3_6MoeWeights>("Qwen3.6-35B-A3B", {}, test::qwen3_6MoeDraft());
+    checkNarrowDraftArenas<model::Qwen3_6MoeWeights>("Qwen3.5-122B", model::kQwen3_5_122BLayout,
+                                                     test::qwen3_5_122BDraft());
+    checkNarrowDraftArenas<model::Qwen4ExpWeights>("Qwen3.8-Flash-Next", {}, test::flashNextDraft());
+    checkNarrowDraftArenas<model::Qwen4ExpWeights>("Qwen4-35B-A3B", model::kQwen4_35BLayout, test::qwen4_35bDraft());
     checkGateUpLayers();
     checkDraftGateScratch(loadedModel<model::Qwen3_8Weights>());
     checkDraftGateScratch(loadedModel<model::Qwen3_6MoeWeights>());
@@ -960,11 +1091,12 @@ int main() {
     checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {443'400'192, 424'673'280},
                               {517'390'336, 498'663'424, 498'663'424});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {270'172'160, 263'553'024},
-                              {313'999'360, 307'544'064, 307'380'224});
+                              {320'421'888, 307'544'064, 307'380'224});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {396'541'952, 388'612'096}, {807'010'304, 799'080'448, 799'080'448});
+                              {404'946'944, 397'017'088}, {815'464'448, 799'080'448, 799'080'448});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {183'156'736, 179'830'784}, {593'559'552, 590'446'592, 590'233'600});
+                              {183'156'736, 179'830'784}, {598'278'144, 590'446'592, 590'233'600});
+    checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());
     checkTargetArenaTransientAliasing("Qwen3.5-122B",

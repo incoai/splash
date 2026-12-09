@@ -33,5 +33,10 @@ MODELS = DATA / "models" if PACKAGED or _NAMED else ROOT / "install/models"
 # moves: every server, an upgrade (dev/tools/install.sh) and a source build see
 # all of them, whatever data directory each runs with.
 RUNTIME = _SUPPORT / "runtime" if PACKAGED else ROOT / "build/runtime"
+# Whose each Hub cache pin is: the selection link its folder is named for
+# (hub.pin_owner), recorded under that name by every models root of the user, a
+# source checkout's too, so that one can tell another's that went
+# (hub.release). SPLASH_DATA_DIR never moves it.
+PIN_OWNERS = _SUPPORT / "pin-owners"
 PYTHON = ROOT / ("python/bin/python3" if PACKAGED else ".venv/bin/python")
 BINARY = ROOT / ("engine/splash" if PACKAGED else "build/splash")

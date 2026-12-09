@@ -293,6 +293,10 @@ final class AppState {
         let null = URL(filePath: "/dev/null")
         let install = { [weak self] in
             guard let self else { return }
+            // Once the app quits, the records' end starts no installations, which would hold the
+            // quit up until they end, and lets go of the records' program, which `busy` still
+            // counts.
+            guard !self.quitting else { self.cachedInstaller = nil; return }
             self.cachedInstaller = try? ChildProcess(command: self.runtime.cachedInstallCommand, environment: self.runtime.environment,
                                                      log: null) { [weak self] _ in
                 self?.cachedInstaller = nil
@@ -492,37 +496,56 @@ final class AppState {
         return overflow == nil
     }
 
-    /// Why the draft's attachments can't go to the model that runs (`attachmentProblem(_:vision:limits:)`).
+    /// Why the draft's attachments can't go to the model that runs, with those of the open chat
+    /// (`attachmentProblem(_:earlier:vision:limits:)`).
     var attachmentProblem: String? {
-        Self.attachmentProblem(draft.attachments, vision: server.acceptsImages, limits: server.limits)
+        Self.attachmentProblem(draft.attachments, earlier: chats.current?.messages.flatMap { $0.attachments ?? [] } ?? [],
+                               vision: server.acceptsImages, limits: server.limits)
     }
 
     /// Why `attachments` can't go to a model with `vision` and `limits`: one it can't take, a PDF
-    /// over its bytes or pages, or more than the request takes of them together; nil when they can
-    /// go, or the model doesn't say its limits.
-    nonisolated static func attachmentProblem(_ attachments: [Attachment], vision: Bool, limits: Server.Limits?) -> String? {
+    /// over its bytes or pages, or more than the request takes of them together, alone or with
+    /// `earlier`, the attachments of the chat's earlier messages, which each of its messages sends
+    /// again (`ChatClient.prompt`); nil when they can go, or the model doesn't say its limits.
+    nonisolated static func attachmentProblem(_ attachments: [Attachment], earlier: [Attachment] = [], vision: Bool,
+                                              limits: Server.Limits?) -> String? {
         guard !attachments.isEmpty else { return nil }
         let pdfs = attachments.filter { $0.kind == .pdf }
         guard vision else { return pdfs.isEmpty ? "This model can’t see images" : "This model can’t read PDFs" }
         guard let limits else { return nil }
+        // What a request takes of attachments together: their PDFs' bytes; images, each of a PDF's
+        // pages one; and their bytes, sent as base64, a third larger.
+        let pdfBytes = { (all: [Attachment]) in all.reduce(0) { $0 + ($1.kind == .pdf ? $1.bytes : 0) } }
+        let images = { (all: [Attachment]) in all.reduce(0) { $0 + ($1.kind == .pdf ? $1.pages ?? 1 : 1) } }
+        let encoded = { (all: [Attachment]) in (all.reduce(0) { $0 + $1.bytes } + 2) / 3 * 4 }
         if let pdf = pdfs.first(where: { $0.bytes > limits.pdf_bytes }) {
             return "\(pdf.name ?? "This PDF") is larger than the model’s \(Format.size(Int64(limits.pdf_bytes))) limit"
         }
         if let pdf = pdfs.first(where: { ($0.pages ?? 0) > limits.pdf_pages }) {
             return "\(pdf.name ?? "This PDF") has more than the model’s \(limits.pdf_pages) pages"
         }
-        if pdfs.reduce(0, { $0 + $1.bytes }) > limits.pdf_bytes {
+        if pdfBytes(attachments) > limits.pdf_bytes {
             return "These PDFs are larger together than the model’s \(Format.size(Int64(limits.pdf_bytes))) limit"
         }
         if attachments.contains(where: { $0.kind == .image && $0.bytes > limits.image_bytes }) {
             return "An image is larger than the model’s \(Format.size(Int64(limits.image_bytes))) limit"
         }
-        if attachments.reduce(0, { $0 + ($1.kind == .pdf ? $1.pages ?? 1 : 1) }) > limits.images {
+        if images(attachments) > limits.images {
             return "The images and PDF pages are more than the model’s \(limits.images)"
         }
-        // Sent as base64, a third larger.
-        if (attachments.reduce(0, { $0 + $1.bytes }) + 2) / 3 * 4 > limits.request_bytes {
+        if encoded(attachments) > limits.request_bytes {
             return "The attachments are larger than one message to the model takes"
+        }
+        // With the chat's earlier ones, which a new chat leaves behind.
+        let carried = earlier + attachments
+        if pdfBytes(carried) > limits.pdf_bytes {
+            return "This chat’s PDFs are larger together than the model’s \(Format.size(Int64(limits.pdf_bytes))) limit. Start a new chat to attach more."
+        }
+        if images(carried) > limits.images {
+            return "This chat’s images and PDF pages are more than the model’s \(limits.images). Start a new chat to attach more."
+        }
+        if encoded(carried) > limits.request_bytes {
+            return "This chat’s attachments are larger than one message to the model takes. Start a new chat to attach more."
         }
         return nil
     }
@@ -533,11 +556,14 @@ final class AppState {
         contextRequest.flatMap(chatContext.usage(for:)).flatMap { $0.fits ? nil : $0 }
     }
 
-    /// Opens a new chat. A draft the open chat's context cannot hold goes with it, as the
-    /// composer's note says to start a new chat for it (`overflow`); every other draft stays in its
+    /// Opens a new chat. A draft the composer's note says to start a new chat for goes with it: one
+    /// the open chat's context cannot hold (`overflow`), or whose attachments the model takes alone
+    /// but not with the chat's earlier ones (`attachmentProblem`); every other draft stays in its
     /// chat (`Draft.carry`).
     func newChat() {
-        let open = chats.selection, carried = overflow != nil
+        let open = chats.selection
+        let alone = Self.attachmentProblem(draft.attachments, vision: server.acceptsImages, limits: server.limits)
+        let carried = overflow != nil || (attachmentProblem != nil && alone == nil)
         chats.newChat()
         if carried { draft.carry(from: open) }
     }
@@ -779,6 +805,21 @@ final class AppState {
         installed.filter { model in
             model.towerless && !model.textOnly && !settings(for: model.id).textOnly
                 && model.family.flatMap { families[$0] }?.uses("--language-only") == true
+        }
+    }
+
+    /// The models whose installation a start serves, by Text only as set, has a draft their family
+    /// named before its own (`former_drafts` in `install/families.py`), as Splash before 1.8.0
+    /// installed Qwen4-35B-A3B's. A check for updates, which names that option as set, installs the
+    /// family's own there, as a start that reaches the Hub does (`_resolve_draft` in
+    /// `install/upstream.py`); the app's starts ask the Hub nothing (`--offline`).
+    var awaitingDraft: [InstalledModel] {
+        installed.filter { model in
+            let textOnly = settings(for: model.id).textOnly
+            guard let draft = textOnly == model.textOnly ? model.draft : textOnly ? model.textOnlyDraft : nil,
+                  let family = model.family.flatMap({ families[$0] })
+            else { return false }
+            return family.formerDrafts?.contains(draft) == true
         }
     }
 

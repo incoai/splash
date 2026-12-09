@@ -460,8 +460,8 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   config.nativeLoop.engine.maxImagePatches =
       config.resources.model.hasVision() ? config.resources.maximumImagePatches
                                          : 0;
-  // An image start whose vision memory and prompt cannot fit together is
-  // refused before it takes any (Engine::imagesFit).
+  // An image start whose vision memory and prompt cannot fit together spills,
+  // or else is refused before it takes any (Engine::imagesFit).
   if (config.nativeLoop.engine.maxImagePatches)
     config.nativeLoop.engine.residentTokensBeside = [plan = resources->memoryPlan()](uint64_t bytes) {
       return plan.residentTokensBeside(bytes);

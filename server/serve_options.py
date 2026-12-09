@@ -226,13 +226,41 @@ def parse_cache_dir(value):
     return Path(value).expanduser().absolute()
 
 
+# A loop adapter's files, as Looped-Qwen4-35B-A3B ships each of its adapters
+# in a folder of its own (mlx/default_t2, mlx/default_t3).
+LOOP_ADAPTER_FILES = ("loop_adapter_mlx.json", "loop_adapter_mlx.safetensors")
+
+
+@dataclass(frozen=True)
+class HubLoopAdapter:
+    """A loop adapter's folder in a Hub repository, OWNER/REPO:FOLDER, which
+    the launcher downloads into the Hub cache and starts the server with as
+    a local folder (launcher._loop_adapter_folder)."""
+
+    repo: str
+    folder: str
+
+    def __str__(self):
+        return f"{self.repo}:{self.folder}"
+
+
 def parse_loop_adapter(value):
     path = Path(value).expanduser().absolute()
-    if not value.strip() or not (path / "loop_adapter_mlx.json").is_file():
-        raise argparse.ArgumentTypeError(
-            "must name a folder holding loop_adapter_mlx.json"
-        )
-    return path
+    if value.strip() and (path / LOOP_ADAPTER_FILES[0]).is_file():
+        return path
+    repo, colon, folder = value.partition(":")
+    folder = folder.strip("/")
+    if (
+        colon
+        and re.fullmatch(r"[A-Za-z0-9][\w.-]*/[\w.-]+", repo)
+        and folder
+        and ".." not in folder.split("/")
+    ):
+        return HubLoopAdapter(repo, folder)
+    raise argparse.ArgumentTypeError(
+        "must name a folder holding loop_adapter_mlx.json, or one of a Hub "
+        "repository as OWNER/REPO:FOLDER"
+    )
 
 
 def parse_chat_template_file(value):
@@ -514,8 +542,10 @@ class ServeOption:
     # the facts install/families.py reports: a fact of its layout, as the
     # engine gives it (experts, recurrent_state, ple_table, sparse_kv,
     # dense_ffn), or of its release (vision; reasoning_switch, its chat
-    # format's effort reaching the model, and prompt_switches_reasoning, the
-    # effort turning its reasoning on and off). None: every model.
+    # format's effort reaching the model; prompt_switches_reasoning, the
+    # effort turning its reasoning on and off; and thinking_budget, whether
+    # the prompt or the model opens the reasoning a budget caps). None:
+    # every model.
     needs: str | None = None
 
     @property
@@ -630,6 +660,23 @@ SERVE_OPTIONS = (
         needs="ple_table",
     ),
     ServeOption(
+        "--ple-file-cache",
+        "memory",
+        dict(
+            choices=("on", "off"),
+            default="off",
+            help="read the scales and biases of an MLX checkpoint's streamed "
+            "PLE table through the macOS file cache while the Mac has room "
+            "for their pages (1.28 GB of Qwen4-35B-A3B's), so that a row the "
+            "row cache lacks is one SSD read instead of three; the pages are "
+            "outside --max-memory and are dropped under memory pressure or "
+            "near the file cache's floor (default: off, every row read "
+            "uncached; a GGUF's rows read uncached either way)",
+        ),
+        engine=EngineArgument("--ple-file-cache"),
+        needs="ple_table",
+    ),
+    ServeOption(
         "--expert-memory",
         "memory",
         dict(
@@ -681,9 +728,12 @@ SERVE_OPTIONS = (
         "--kv-format",
         "memory",
         dict(
-            choices=("int8", "bf16"),
+            choices=("int8", "bf16", "nvfp4"),
             default="int8",
-            help="target KV cache storage (default: int8); bf16 uses more memory",
+            help="target KV cache storage (default: int8); bf16 uses about "
+            "twice the memory; nvfp4, for Qwen4-35B-A3B alone, stores the "
+            "4-bit KV the model was trained with, in about 0.58 times int8's "
+            "memory",
         ),
         engine=EngineArgument("--kv-format"),
     ),
@@ -867,11 +917,25 @@ SERVE_OPTIONS = (
         dict(
             type=parse_thinking_token_budget,
             metavar="N",
-            help="thinking tokens of a thinking request that sets no "
+            help="thinking tokens of a request that sets no "
             "thinking_token_budget, after which its thinking closes (default: "
             "SPLASH_THINKING_TOKEN_BUDGET, else no cap)",
         ),
         environment="SPLASH_THINKING_TOKEN_BUDGET",
+        needs="thinking_budget",
+    ),
+    ServeOption(
+        "--strict-thinking",
+        "api",
+        dict(
+            action="store_true",
+            default=False,
+            help="while a request's thinking is open, never end its output on "
+            "a stop token: some reasoning models end a turn inside their "
+            "thinking, which leaves an answer of reasoning alone (default: "
+            "SPLASH_STRICT_THINKING, else off)",
+        ),
+        environment="SPLASH_STRICT_THINKING",
         needs="prompt_switches_reasoning",
     ),
     ServeOption(
@@ -881,12 +945,13 @@ SERVE_OPTIONS = (
             metavar="TEXT",
             help="text that ends thinking where a thinking budget runs out, such "
             "as a sentence that turns to the answer, then </think> as its last "
-            f"token; at most {MAX_THINKING_END_TOKENS} tokens (default: "
+            "token, which stands for the model's own close of thinking (Inkling "
+            f"2's <|end_message|>); at most {MAX_THINKING_END_TOKENS} tokens (default: "
             "SPLASH_THINKING_END_TEXT, else the close the chat template writes "
             "after a reasoning)",
         ),
         environment="SPLASH_THINKING_END_TEXT",
-        needs="prompt_switches_reasoning",
+        needs="thinking_budget",
     ),
     ServeOption(
         "--chat-template-file",
@@ -1029,7 +1094,7 @@ SERVE_OPTIONS = (
             "less time to the first token) and Q8_0 ones, rotated PQ2_0 decode "
             "and attention over the INT8 KV cache; bf16 keeps every activation "
             "bf16, for evaluations and bf16 parity (default: the model's: bf16 "
-            "for Inkling-2, whose prompts gain little from auto, and auto for "
+            "for Inkling-2 and Qwen4-35B-A3B, and auto for "
             "every other model)",
         ),
         engine=EngineArgument("--activations"),
@@ -1040,14 +1105,17 @@ SERVE_OPTIONS = (
         dict(
             type=parse_loop_adapter,
             default=None,
-            metavar="DIRECTORY",
+            metavar="FOLDER",
             help="a looped Qwen4 adapter's folder (loop_adapter_mlx.json and "
-            ".safetensors, as Looped-Qwen4-35B-A3B ships them), which runs "
+            ".safetensors, as Looped-Qwen4-35B-A3B ships them), local or of a "
+            "Hub repository as OWNER/REPO:FOLDER, such as "
+            "sliderforthewin/Looped-Qwen4-35B-A3B:mlx/default_t2, which runs "
             "the loop it names over a Qwen4-35B-A3B target: its middle layers "
             "two or three times a token, with the KV and state of each pass "
             "(default: none)",
         ),
         engine=EngineArgument("--loop-adapter"),
+        needs="loops",
     ),
     ServeOption(
         "--verify-rows",

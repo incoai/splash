@@ -40,6 +40,7 @@ REQUEST_FIELDS = (
     "thinking_end_count",
     "thinking_also_ends",
     "head_tokens",
+    "thinking_start_count",
 )
 assert len(REQUEST_FIELDS) == len(p._REQUEST.format) - 1
 OFFSET = dict(
@@ -73,7 +74,7 @@ def example_request():
         generation_prompt_tokens=2,
         head_tokens=2,
         cache_salt=0x00112233445566778899AABBCCDDEEFF,
-        thinking_budget=p.ThinkingBudget(4096, (198, 248069), 248058),
+        thinking_budget=p.ThinkingBudget(4096, (198, 248069), 248058, (200001, 200008)),
     )
 
 
@@ -566,6 +567,7 @@ class ProtocolPythonTests(unittest.TestCase):
                 len(request.thinking_budget.end),
                 request.thinking_budget.also_ends,
                 request.head_tokens,
+                len(request.thinking_budget.start),
             )
             + struct.pack(f"<{len(request.prompt_tokens)}I", *request.prompt_tokens)
             # The span's wire fields, in their order; its patch side is not one.
@@ -582,6 +584,7 @@ class ProtocolPythonTests(unittest.TestCase):
             )
             + request.image_pixels
             + struct.pack("<2I", *request.thinking_budget.end)
+            + struct.pack("<2I", *request.thinking_budget.start)
         )
         header = struct.pack(
             p._HEADER.format,
@@ -799,7 +802,8 @@ class ProtocolPythonTests(unittest.TestCase):
                 int(p.FrameType.REQUEST),
                 p.REQUEST_FIXED_BYTES
                 + 4 * len(request.prompt_tokens)
-                + 4 * len(request.thinking_budget.end),
+                + 4 * len(request.thinking_budget.end)
+                + 4 * len(request.thinking_budget.start),
             ),
         )
         self.assertEqual(
@@ -846,26 +850,36 @@ class ProtocolPythonTests(unittest.TestCase):
             struct.unpack_from("<IIIIIIQQ", wire, span_offset),
             (1, 1, 2, 2, 30, 28, 0x1111222233334444, 0x5555666677778888),
         )
-        # The thinking end tokens follow the pixels.
-        self.assertEqual(wire[span_offset + 40 : -8], image.image_pixels)
+        # The thinking end and start tokens follow the pixels.
+        self.assertEqual(wire[span_offset + 40 : -16], image.image_pixels)
         self.assertEqual(decode_client(wire), image)
 
     def test_thinking_budget_follows_the_cache_salt(self):
         offset = p.FRAME_HEADER_BYTES + OFFSET["thinking_tokens"]
         request = example_request()
         wire = p.serialize_message(request)
-        # Its tokens, end token count and also_ends follow the cache salt,
-        # and its end tokens end the frame.
-        self.assertEqual(struct.unpack_from("<3I", wire, offset), (4096, 2, 248058))
-        self.assertEqual(struct.unpack_from("<2I", wire, len(wire) - 8), (198, 248069))
+        # Its tokens, end token count, also_ends, head end and start token
+        # count follow the cache salt, and its end and start tokens end the
+        # frame.
+        self.assertEqual(
+            struct.unpack_from("<5I", wire, offset), (4096, 2, 248058, 2, 2)
+        )
+        self.assertEqual(
+            struct.unpack_from("<4I", wire, len(wire) - 16),
+            (198, 248069, 200001, 200008),
+        )
         self.assertEqual(decode_client(wire), request)
         # Without a budget the tokens word holds the sentinel, the others are
-        # zero and no end token follows; a budget of 0 ends thinking at once.
+        # zero and no end or start token follows; a budget of 0 ends thinking
+        # at once.
         for budget in (
             None,
             p.ThinkingBudget(0, (248069,), 248069),
             p.ThinkingBudget(
-                7, (198,) * (p.MAX_THINKING_END_TOKENS - 1) + (248069,), 248058
+                7,
+                (198,) * (p.MAX_THINKING_END_TOKENS - 1) + (248069,),
+                248058,
+                (200001, 200008),
             ),
         ):
             with self.subTest(budget=budget):
@@ -873,9 +887,10 @@ class ProtocolPythonTests(unittest.TestCase):
                 encoded = p.serialize_message(request)
                 if budget is None:
                     self.assertEqual(
-                        struct.unpack_from("<3I", encoded, offset), (0xFFFFFFFF, 0, 0)
+                        struct.unpack_from("<5I", encoded, offset),
+                        (0xFFFFFFFF, 0, 0, 2, 0),
                     )
-                    self.assertEqual(len(encoded) + 8, len(wire))
+                    self.assertEqual(len(encoded) + 16, len(wire))
                 self.assertEqual(decode_client(encoded), request)
         for budget in (
             p.ThinkingBudget(0xFFFFFFFF, (248069,), 248069),
@@ -886,6 +901,15 @@ class ProtocolPythonTests(unittest.TestCase):
             p.ThinkingBudget(4096, (248069,), 1.0),
             p.ThinkingBudget(4096, (), 248069),
             p.ThinkingBudget(4096, (198,) * p.MAX_THINKING_END_TOKENS + (248069,), 0),
+            # Its start tokens are token ids within their limit too.
+            p.ThinkingBudget(4096, (248069,), 248069, [200001]),
+            p.ThinkingBudget(4096, (248069,), 248069, (1 << 32,)),
+            p.ThinkingBudget(
+                4096,
+                (248069,),
+                248069,
+                (200001,) * p.MAX_THINKING_START_TOKENS + (200008,),
+            ),
             # Only the last end token may end thinking.
             p.ThinkingBudget(4096, (248069, 248069), 248069),
             p.ThinkingBudget(4096, (248058, 248069), 248058),
@@ -933,18 +957,40 @@ class ProtocolPythonTests(unittest.TestCase):
             struct.unpack_from("<I", wire, p.FRAME_HEADER_BYTES + OFFSET["flags"])[0], 1
         )
         self.assertEqual(decode_client(wire), request)
-        # An undefined bit, or ignoring end-of-sequence where a grammar or
-        # scoring decides the output, fails the request.
-        cases = [
-            (replace(request, flags=flags), p.IssueCode.INVALID_ENUM_VALUE)
-            for flags in (1 << 2, 1 << 31, 0xFFFFFFFF, True, -1, 1 << 32, 1.0)
-        ] + [
-            (
-                replace(base, flags=p.RequestFlag.IGNORE_END_OF_SEQUENCE),
-                p.IssueCode.INVALID_CONSTRAINT,
-            )
-            for base in (example_request(), example_score_request())
-        ]
+        # Unconstrained generation with a thinking budget thinks strictly.
+        strict = replace(request, flags=p.RequestFlag.STRICT_THINKING)
+        self.assertEqual(decode_client(p.serialize_message(strict)), strict)
+        # A thinking budget with a start opens thinking again after text.
+        returns = replace(request, flags=p.RequestFlag.THINKING_RETURNS)
+        self.assertEqual(decode_client(p.serialize_message(returns)), returns)
+        # An undefined bit, ignoring end-of-sequence where a grammar or
+        # scoring decides the output, thinking strictly there or without a
+        # thinking budget, or opening thinking again without a budget's
+        # start, fails the request.
+        cases = (
+            [
+                (replace(request, flags=flags), p.IssueCode.INVALID_ENUM_VALUE)
+                for flags in (1 << 4, 1 << 31, 0xFFFFFFFF, True, -1, 1 << 32, 1.0)
+            ]
+            + [
+                (replace(base, flags=flag), p.IssueCode.INVALID_CONSTRAINT)
+                for base in (example_request(), example_score_request())
+                for flag in (
+                    p.RequestFlag.IGNORE_END_OF_SEQUENCE,
+                    p.RequestFlag.STRICT_THINKING,
+                )
+            ]
+            + [
+                (
+                    replace(strict, thinking_budget=None),
+                    p.IssueCode.INVALID_CONSTRAINT,
+                )
+            ]
+            + [
+                (replace(returns, thinking_budget=budget), p.IssueCode.INVALID_COUNT)
+                for budget in (None, p.ThinkingBudget(4096, (248069,), 248069))
+            ]
+        )
         for invalid, code in cases:
             with self.subTest(flags=invalid.flags, code=code):
                 issue = self.assert_protocol_error(

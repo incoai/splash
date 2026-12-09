@@ -4,6 +4,7 @@ import io
 import shutil
 import struct
 import tempfile
+import tracemalloc
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -93,30 +94,42 @@ class GgufMetadataTests(unittest.TestCase):
         header = struct.calcsize("<4sIQQ")
         key_count = header - struct.calcsize("<Q")
         value_type = header + struct.calcsize("<Q") + len("key")
-        path.write_bytes(raw[:key_count] + struct.pack("<Q", 2) + raw[header:] * 2)
-        with self.assertRaisesRegex(models.ModelError, "duplicate"):
-            gguf.Metadata(path)
-        # Each is rejected for its own reason, not read on to the end.
-        for kind, data, reason in (
-            (99, b"", "unknown GGUF metadata type"),
-            (
-                GGUF_TYPE_ARRAY,
-                struct.pack("<IQ", GGUF_TYPE_ARRAY, 1),
-                "unsupported or oversized",
-            ),
-            (
-                GGUF_TYPE_ARRAY,
-                struct.pack("<IQ", GGUF_TYPE_STRING, gguf.Metadata.MAX_ITEMS + 1),
-                "unsupported or oversized",
-            ),
-            (GGUF_TYPE_STRING, struct.pack("<Q", 1) + b"\xff", "invalid UTF-8"),
-        ):
-            path.write_bytes(raw[:value_type] + struct.pack("<I", kind) + data)
+        # Values decoded or read past (values=False) alike.
+        for values in (True, False):
+            path.write_bytes(raw[:key_count] + struct.pack("<Q", 2) + raw[header:] * 2)
             with (
-                self.subTest(kind=kind, data=data),
-                self.assertRaisesRegex(models.ModelError, reason),
+                self.subTest(values=values),
+                self.assertRaisesRegex(models.ModelError, "duplicate"),
             ):
-                gguf.Metadata(path)
+                gguf.Metadata(path, values=values)
+            # Each is rejected for its own reason, not read on to the end.
+            for kind, data, reason in (
+                (99, b"", "unknown GGUF metadata type"),
+                (
+                    GGUF_TYPE_ARRAY,
+                    struct.pack("<IQ", GGUF_TYPE_ARRAY, 1),
+                    "unsupported or oversized",
+                ),
+                (
+                    GGUF_TYPE_ARRAY,
+                    struct.pack("<IQ", GGUF_TYPE_STRING, gguf.Metadata.MAX_ITEMS + 1),
+                    "unsupported or oversized",
+                ),
+            ):
+                path.write_bytes(raw[:value_type] + struct.pack("<I", kind) + data)
+                with (
+                    self.subTest(values=values, kind=kind, data=data),
+                    self.assertRaisesRegex(models.ModelError, reason),
+                ):
+                    gguf.Metadata(path, values=values)
+        # A string's UTF-8 is checked where it is decoded: read past, as the
+        # native reader reads a later split part's values, it is not.
+        path.write_bytes(
+            raw[:value_type] + struct.pack("<IQ", GGUF_TYPE_STRING, 1) + b"\xff"
+        )
+        with self.assertRaisesRegex(models.ModelError, "invalid UTF-8"):
+            gguf.Metadata(path)
+        self.assertEqual(gguf.Metadata(path, values=False).values, {"key": None})
 
     def test_reader_checks_counts_tensor_ranks_and_duplicate_tensors(self):
         path = self.root / "tensors.gguf"
@@ -154,6 +167,26 @@ class GgufMetadataTests(unittest.TestCase):
         write_gguf(path, {}, [("t", GGML["F32"]), ("t", GGML["F32"])])
         with self.assertRaisesRegex(models.ModelError, "duplicate GGUF tensor: t"):
             gguf.Metadata(path, tensors=True)
+
+    def test_a_real_is_its_float32_s_shortest_decimal_or_a_float64_as_it_is(self):
+        """gguf.real: a float32's shortest decimal that is the same float32,
+        the largest float32's too, whose shorter decimals round up past it;
+        a float64 no float32 holds, beyond float32's range too, as it is."""
+        largest = struct.unpack("<f", struct.pack("<I", 0x7F7FFFFF))[0]
+        key = "general.value"
+        for kind, value, real in (
+            (6, 1e-06, 1e-06),
+            (6, largest, 3.4028235e38),
+            (12, 0.1, 0.1),
+            (12, 1e39, 1e39),
+        ):
+            scalar = struct.pack("<" + gguf.Metadata.SCALAR_FORMATS[kind], value)
+            header = struct.pack("<4sIQQ", b"GGUF", 3, 0, 1)
+            header += struct.pack("<Q", len(key)) + key.encode()
+            header += struct.pack("<I", kind) + scalar
+            with self.subTest(kind=kind, value=value):
+                metadata = gguf.Metadata(io.BytesIO(header))
+                self.assertEqual(gguf.real(metadata, key), real)
 
     def test_bpe_ids_special_tokens_normalization_and_local_reload(self):
         metadata = self.metadata(fixture())
@@ -280,7 +313,51 @@ class GgufMetadataTests(unittest.TestCase):
             )
             for part, (values, kind) in enumerate(((fixture(), "BF16"), ({}, "NVFP4")))
         ]
-        gguf.require_quantized(parts)
+        gguf.require_quantized(map(gguf.tensor_values, parts))
+
+    def test_a_split_gguf_s_later_parts_are_read_for_their_tensors_alone(self):
+        # The engine reads a later part's metadata past but for split.no. The
+        # inspection reads it past too, and keeps nothing of a later part but
+        # how many values its tensors hold once its header is written whole
+        # for the engine: a split GGUF of nine parts takes no more memory to
+        # inspect than one of three, though each later part repeats the
+        # first's metadata and adds an array of 65,536 values.
+        table = tensor_table()
+
+        def inspect(count):
+            """The peak memory of inspecting a split GGUF of count parts, and
+            the size of its second part's header."""
+            directory = self.root / f"split-{count}"
+            directory.mkdir()
+            names = [f"model-{n:05d}-of-{count:05d}.gguf" for n in range(1, count + 1)]
+            split = {"split.count": count, "split.tensors.count": len(table)}
+            for number, name in enumerate(names):
+                values = fixture() | split | {"split.no": number}
+                if number:
+                    values["padding"] = list(range(1 << 16))
+                write_target(directory / name, values, table[number::count])
+            repo = hub.Repository.local_files(
+                "model", {name: directory / name for name in names}
+            )
+            scratch = directory / "scratch"
+            scratch.mkdir()
+            # The engine's model check runs in a process of its own.
+            with mock.patch.object(upstream, "check_model", return_value=MOE):
+                tracemalloc.start()
+                try:
+                    upstream.gguf_target(repo, names, scratch)
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+            for name in names:
+                self.assertEqual(
+                    (scratch / "target" / name).read_bytes(),
+                    (directory / name).read_bytes(),
+                )
+            return peak, (directory / names[1]).stat().st_size
+
+        (few, _), (many, part) = inspect(3), inspect(9)
+        self.assertLess(many - few, part)
 
     def test_every_derivation_names_an_unsupported_architecture(self):
         values = fixture()
@@ -1033,6 +1110,9 @@ class GgufMetadataTests(unittest.TestCase):
         self.assertEqual((record["vision_format"], warnings), ("none", ""))
         self.assertIn("vision_unavailable", record)
         self.assertIn("vision disabled (the GGUF repository has no", output)
+        # The GGUF it chose is named once, though its tower was refused.
+        selected = f"Selected model-Q4_K_M.gguf from {GGUF_REPO}."
+        self.assertEqual(output.count(selected), 1)
         pinned = selection(
             self.root, GGUF_REPO + ":Q4_K_M", language_only=False, revision="a" * 40
         )

@@ -748,7 +748,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                   {"rms_norm_eps", SPLASH_RMS_EPSILON}});
   // Its attention heads, a pair the kernels are built for (draftLayout
   // refuses another), and whether its block rows attend causally
-  // (is_causal): RadixArk's Qwen4-35B-A3B draft's do, the incoai drafts'
+  // (is_causal): Qwen4-35B-A3B's drafts' do, the other families' drafts'
   // see the whole block.
   const DraftAttentionHeads heads{
       .query = requireWhole(draft[@"num_attention_heads"], "draft config num_attention_heads"),
@@ -1191,9 +1191,23 @@ std::vector<FamilyFacts> familyFacts() {
                      .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
                      .contextTokens = layout.nativeContextTokens,
                      .maximumContextTokens = layout.maximumContextTokens(),
-                     .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16"});
+                     .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16",
+                     .kvFormats = layout.kvFormats});
   });
   return facts;
+}
+
+std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format) {
+  if (model.kvFormats() & kv::formatBit(format)) return std::nullopt;
+  // The families trained with it, beside the formats every family takes.
+  std::string trained;
+  forEachFamily([&](const auto &family) {
+    if (family.kvFormats & ~kv::kElementFormats & kv::formatBit(format))
+      trained += (trained.empty() ? "" : " and ") + std::string(family.family);
+  });
+  return "--kv-format " + std::string(kv::formatName(format)) +
+         (trained.empty() ? " is no KV format Splash serves" : " is the KV format " + trained + " was trained with") +
+         "; " + std::string(model.family()) + " takes " + kv::formatChoices(model.kvFormats());
 }
 
 ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {

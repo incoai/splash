@@ -29,6 +29,8 @@ using splash::ConstraintMode;
 using splash::ImageSpan;
 using splash::kNoMaskParent;
 using splash::RequestIgnoreEndOfSequence;
+using splash::RequestStrictThinking;
+using splash::RequestThinkingReturns;
 using splash::SamplingParameters;
 using splash::ThinkingBudget;
 using splash::engine::EngineFinishReason;
@@ -75,7 +77,8 @@ constexpr size_t flags = generationPrompt + 4;
 constexpr size_t cacheSalt = flags + 4;
 constexpr size_t thinkingBudget = cacheSalt + 16;
 constexpr size_t headTokens = thinkingBudget + 12;
-static_assert(headTokens + 4 == kRequestFixedBytes);
+constexpr size_t thinkingStart = headTokens + 4;
+static_assert(thinkingStart + 4 == kRequestFixedBytes);
 } // namespace request_offset
 
 uint32_t loadU32(const std::vector<uint8_t> &bytes, size_t offset) {
@@ -181,7 +184,8 @@ RequestFrame exampleRequest() {
   request.generationPromptTokens = 2;
   request.headTokens = 2;
   request.cacheSalt = {0x8899aabbccddeeffULL, 0x0011223344556677ULL};
-  request.thinkingBudget = ThinkingBudget{4096, {198, 248069}, 248058};
+  request.thinkingBudget =
+      ThinkingBudget{4096, {198, 248069}, 248058, {200001, 200008}};
   return request;
 }
 
@@ -962,39 +966,61 @@ void testRequestFlags() {
   RequestFrame progress = request;
   progress.flags |= kReturnProgressFlag;
   CHECK(test, roundTrip(progress) == progress);
-  for (const uint32_t flags : {1U << 2, 1U << 31, 0xffffffffU}) {
+  // Unconstrained generation with a thinking budget thinks strictly.
+  RequestFrame strict = request;
+  strict.flags = RequestStrictThinking;
+  CHECK(test, roundTrip(strict) == strict);
+  // A thinking budget with a start opens thinking again after text.
+  RequestFrame returns = request;
+  returns.flags = RequestThinkingReturns;
+  CHECK(test, roundTrip(returns) == returns);
+  for (const uint32_t flags : {1U << 4, 1U << 31, 0xffffffffU}) {
     RequestFrame undefined = request;
     undefined.flags = flags;
     expectRequestIssue(test, undefined, IssueCode::InvalidEnumValue);
   }
-  RequestFrame constrained = exampleRequest();
-  constrained.flags = RequestIgnoreEndOfSequence;
-  expectRequestIssue(test, constrained, IssueCode::InvalidConstraint);
-  RequestFrame score = exampleScoreRequest();
-  score.flags = RequestIgnoreEndOfSequence;
-  expectRequestIssue(test, score, IssueCode::InvalidConstraint);
+  for (const uint32_t flag : {uint32_t{RequestIgnoreEndOfSequence}, uint32_t{RequestStrictThinking}}) {
+    RequestFrame constrained = exampleRequest();
+    constrained.flags = flag;
+    expectRequestIssue(test, constrained, IssueCode::InvalidConstraint);
+    RequestFrame score = exampleScoreRequest();
+    score.flags = flag;
+    expectRequestIssue(test, score, IssueCode::InvalidConstraint);
+  }
+  strict.thinkingBudget.reset();
+  expectRequestIssue(test, strict, IssueCode::InvalidConstraint);
+  returns.thinkingBudget->start.clear();
+  expectRequestIssue(test, returns, IssueCode::InvalidCount);
+  returns.thinkingBudget.reset();
+  expectRequestIssue(test, returns, IssueCode::InvalidCount);
 }
 
-// A thinking budget's tokens, end token count and alsoEnds follow the cache
-// salt and its end tokens end the frame; without one, the tokens word is
-// kNoThinkingBudget, the others are zero and no end token follows. Its end
-// holds 1 to kMaximumThinkingEndTokens tokens, and only the last may end
-// thinking.
+// A thinking budget's tokens, end and start token counts and alsoEnds follow
+// the cache salt and its start tokens after its end tokens end the frame;
+// without one, the tokens word is kNoThinkingBudget, the others are zero and
+// no token follows. Its end holds 1 to kMaximumThinkingEndTokens tokens and
+// only the last may end thinking; its start holds at most
+// kMaximumThinkingStartTokens.
 void testThinkingBudget() {
   constexpr std::string_view test = "thinking budget";
   const size_t at = kFrameHeaderBytes + request_offset::thinkingBudget;
   const std::vector<uint8_t> wire = peer::serialize(exampleRequest());
   CHECK(test, loadU32(wire, at) == 4096 && loadU32(wire, at + 4) == 2 &&
                   loadU32(wire, at + 8) == 248058);
-  CHECK(test, loadU32(wire, wire.size() - 8) == 198 &&
-                  loadU32(wire, wire.size() - 4) == 248069);
+  CHECK(test, loadU32(wire, at + 16) == 2);
+  CHECK(test, loadU32(wire, wire.size() - 16) == 198 &&
+                  loadU32(wire, wire.size() - 12) == 248069 &&
+                  loadU32(wire, wire.size() - 8) == 200001 &&
+                  loadU32(wire, wire.size() - 4) == 200008);
 
   RequestFrame none = exampleRequest();
   none.thinkingBudget.reset();
   const std::vector<uint8_t> noneWire = peer::serialize(none);
   CHECK(test, loadU32(noneWire, at) == kNoThinkingBudget &&
-                  loadU32(noneWire, at + 4) == 0 && loadU32(noneWire, at + 8) == 0);
-  CHECK(test, noneWire.size() + 8 == wire.size());
+                  loadU32(noneWire, at + 4) == 0 &&
+                  loadU32(noneWire, at + 8) == 0 &&
+                  loadU32(noneWire, at + 16) == 0);
+  CHECK(test, noneWire.size() + 16 == wire.size());
   CHECK(test, roundTrip(none) == none);
   RequestFrame zero = exampleRequest();
   zero.thinkingBudget->tokens = 0;
@@ -1002,6 +1028,7 @@ void testThinkingBudget() {
   RequestFrame longest = exampleRequest();
   longest.thinkingBudget->end.assign(kMaximumThinkingEndTokens, 198);
   longest.thinkingBudget->end.back() = 248069;
+  longest.thinkingBudget->start.assign(kMaximumThinkingStartTokens, 42);
   CHECK(test, roundTrip(longest) == longest);
 
   const auto expectInvalidCount = [&](const std::vector<uint8_t> &bytes) {
@@ -1010,15 +1037,18 @@ void testThinkingBudget() {
                     decoded.issue->failureClass == FailureClass::RequestError &&
                     decoded.issue->code == IssueCode::InvalidCount);
   };
-  for (const size_t word : {at + 4, at + 8}) {
+  for (const size_t word : {at + 4, at + 8, at + 16}) {
     std::vector<uint8_t> stray = noneWire;
     storeU32(stray, word, 1);
     expectInvalidCount(stray);
   }
-  // The count is checked before the tokens are read.
+  // The counts are checked before the tokens are read.
   std::vector<uint8_t> overlong = wire;
   storeU32(overlong, at + 4, kMaximumThinkingEndTokens + 1);
   expectInvalidCount(overlong);
+  std::vector<uint8_t> overlongStart = wire;
+  storeU32(overlongStart, at + 16, kMaximumThinkingStartTokens + 1);
+  expectInvalidCount(overlongStart);
   std::vector<uint8_t> uncounted = wire;
   storeU32(uncounted, at + 4, 3);
   const auto decoded = decodeClient(uncounted, kLimits);
@@ -1034,6 +1064,9 @@ void testThinkingBudget() {
       invalid.thinkingBudget->end.back() = 248069;
     expectRequestIssue(test, invalid, IssueCode::InvalidCount);
   }
+  RequestFrame invalidStart = exampleRequest();
+  invalidStart.thinkingBudget->start.assign(kMaximumThinkingStartTokens + 1, 42);
+  expectRequestIssue(test, invalidStart, IssueCode::InvalidCount);
   RequestFrame score = exampleScoreRequest();
   score.thinkingBudget = ThinkingBudget{0, {248069}, 248069};
   expectRequestIssue(test, score, IssueCode::InvalidCount);

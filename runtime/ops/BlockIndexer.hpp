@@ -132,6 +132,9 @@ struct BlockIndexer final {
                          const NormWeights &queryNorm, metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
                          metal::MetalBuffer queries, metal::MetalBuffer keys, metal::MetalBuffer layout,
                          const LayoutRows &rows);
+  // Raw keys alone (fp32 to bf16), for dense steps that skip query projection.
+  static void addProjectKeys(metal::CommandGraph &graph, metal::MetalBuffer key, metal::MetalBuffer keys,
+                             metal::MetalBuffer layout, const LayoutRows &rows);
   // The pooled keys of the blocks a prompt sequence's rows complete, into its
   // index, rotated by the target's RoPE of `inverseFrequencies` scaled by
   // ropeScale, as the queries' tables are: YaRN's attention factor, 1
@@ -149,14 +152,35 @@ struct BlockIndexer final {
   static void addTreePool(metal::CommandGraph &graph, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
                           const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
                           const IndexerTreeRows &rows);
+  // Tree selection shards its radix passes across GPU cores once the largest
+  // lane's anchor has more than this many complete blocks (128K tokens), with
+  // selectScratchRowBytes() of scratch a row of the step.
+  static constexpr uint32_t kShardedSelectBlocks = 32768;
+  [[nodiscard]] static constexpr uint64_t selectScratchRowBytes() noexcept {
+    return BLOCK_INDEXER_SELECT_SCRATCH_ROW_BYTES;
+  }
+  // Whether a lane's anchor, at most `contextTokens` in, can reach sharded
+  // selection: the verify rows past it count in no history, so a context of
+  // 128K tokens cannot, and a runtime of such a context reserves no
+  // selection scratch.
+  [[nodiscard]] static constexpr bool shardsSelection(uint64_t contextTokens) noexcept {
+    return contextTokens / BLOCK_INDEXER_BLOCK > kShardedSelectBlocks;
+  }
   // A verify step's scores and bitmaps: each row's of the blocks complete
   // before its anchor from the index and of those its path completes from
   // the step's block keys (addTreePool's), and its bitmap of the blocks of
   // K/V slots it reads with its row mask (a word per row of the step) of
-  // its block's rows it attends (ops::AttentionBlocks::rowMasks).
+  // its block's rows it attends (ops::AttentionBlocks::rowMasks). With
+  // `selectScratch` (rows * selectScratchRowBytes()), long-context selection
+  // shards its radix passes across GPU cores.
   static void addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer blockKeys,
                             metal::MetalBuffer scores, metal::MetalBuffer mask, metal::MetalBuffer rowMasks,
-                            const IndexerTreeRows &rows);
+                            const IndexerTreeRows &rows, metal::MetalBuffer selectScratch = {});
+  // The selection passes of addTreeSelect alone, over scores a row already
+  // holds: each row's bitmap and row mask, sharded as addTreeSelect's are.
+  static void addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer mask,
+                          metal::MetalBuffer rowMasks, const IndexerTreeRows &rows,
+                          metal::MetalBuffer selectScratch = {});
   // A sequence's pending keys of one layer after its first `retained` rows
   // from `firstPosition`, of which `keys` holds the raw keys: those of the
   // block they leave open, from `keys` and `pendingIn`, its pending keys

@@ -65,13 +65,16 @@ class Metadata:
         12: "d",
     }
 
-    def __init__(self, source, *, tensors=False):
+    def __init__(self, source, *, tensors=False, values=True):
         """Read a local path, or a binary stream at the start of the file such
         as a Hub range reader, which its caller closes. tensors also reads
         each tensor's type, its extents (innermost first, as GGUF lists them)
-        and its offset in the file's data section. raw keeps the bytes read:
-        with tensors, the whole header, which the engine's model check plans
-        the target from (upstream.gguf_target)."""
+        and its offset in the file's data section. values=False reads past
+        each metadata value without decoding it, as the native reader reads
+        a later part of a split GGUF but for its split.no: values then maps
+        each key to None. raw keeps the bytes read: with tensors, the whole
+        header, which the engine's model check plans the target from
+        (upstream.gguf_target)."""
         self.values = {}
         self.tensors = {}
         self.extents = {}
@@ -92,7 +95,11 @@ class Metadata:
                 key = self.string()
                 if key in self.values:
                     raise ModelError("duplicate GGUF metadata key: " + key)
-                self.values[key] = self.value(self.scalar("I"))
+                if values:
+                    self.values[key] = self.value(self.scalar("I"))
+                else:
+                    self.values[key] = None
+                    self.skip(self.scalar("I"))
             for _ in range(tensor_count if tensors else 0):
                 name = self.string()
                 dimensions = self.scalar("I")
@@ -131,16 +138,33 @@ class Metadata:
         if value_type == self.STRING:
             return self.string()
         if value_type == self.ARRAY:
-            element, count = self.scalar("I"), self.scalar("Q")
-            if (
-                element not in (*self.SCALAR_FORMATS, self.STRING)
-                or count > self.MAX_ITEMS
-            ):
-                raise ModelError("unsupported or oversized GGUF metadata array")
+            element, count = self.array()
             return [self.value(element) for _ in range(count)]
         if value_type not in self.SCALAR_FORMATS:
             raise ModelError("unknown GGUF metadata type")
         return self.scalar(self.SCALAR_FORMATS[value_type])
+
+    def skip(self, value_type, count=1):
+        """Reads past count values of value_type as value reads them, without
+        decoding them: count scalars in one read, and an array, which holds
+        no arrays (array), as its elements."""
+        if value_type == self.ARRAY:
+            self.skip(*self.array())
+        elif value_type == self.STRING:
+            for _ in range(count):
+                self.read(self.scalar("Q"))
+        elif value_type in self.SCALAR_FORMATS:
+            self.read(count * struct.calcsize("<" + self.SCALAR_FORMATS[value_type]))
+        else:
+            raise ModelError("unknown GGUF metadata type")
+
+    def array(self):
+        """An array's element type and count: a scalar or a string, no more
+        than MAX_ITEMS of them."""
+        element, count = self.scalar("I"), self.scalar("Q")
+        if element not in (*self.SCALAR_FORMATS, self.STRING) or count > self.MAX_ITEMS:
+            raise ModelError("unsupported or oversized GGUF metadata array")
+        return element, count
 
     def require(self, key, kind):
         value = self.values.get(key)
@@ -457,7 +481,13 @@ def real(metadata, key):
     value = metadata.require(key, float)
     for digits in range(1, 10):
         shortest = float(f"{value:.{digits}g}")
-        if struct.unpack("<f", struct.pack("<f", shortest))[0] == value:
+        try:
+            single = struct.unpack("<f", struct.pack("<f", shortest))[0]
+        except OverflowError:
+            # Past the largest float32: a float64 beyond its range, or a
+            # shorter decimal of a float32 near it, rounded up (3.403e+38).
+            continue
+        if single == value:
             return shortest
     return value
 
@@ -775,21 +805,28 @@ TENSOR_TYPES = {
 }
 
 
-def require_quantized(headers):
-    """Splash serves quantized GGUFs: a target whose files' headers hold more
-    of its values in float tensors (BF16, F16 or F32) than in quantized ones
-    is a whole-BF16, F16 or F32 model, refused before any download, even
-    with its token table or a few small tensors quantized. A quantized
-    release that keeps some projections in BF16, as UD-Q8_K_XL's do,
-    quantizes most of its values."""
+def tensor_values(header):
+    """How many values a file's tensors hold in float types (BF16, F16 or
+    F32) and in quantized ones, by its header: the counts require_quantized
+    weighs."""
     floats = quantized = 0
-    for header in headers:
-        for name, kind in header.tensors.items():
-            values = math.prod(header.extents[name])
-            if TENSOR_TYPES.get(kind) in ("BF16", "F16", "F32"):
-                floats += values
-            else:
-                quantized += values
+    for name, kind in header.tensors.items():
+        values = math.prod(header.extents[name])
+        if TENSOR_TYPES.get(kind) in ("BF16", "F16", "F32"):
+            floats += values
+        else:
+            quantized += values
+    return floats, quantized
+
+
+def require_quantized(counts):
+    """Splash serves quantized GGUFs: a target whose files hold more of its
+    values in float tensors than in quantized ones, by counts, the
+    tensor_values of each file's header, is a whole-BF16, F16 or F32 model,
+    refused before any download, even with its token table or a few small
+    tensors quantized. A quantized release that keeps some projections in
+    BF16, as UD-Q8_K_XL's do, quantizes most of its values."""
+    floats, quantized = map(sum, zip(*counts))
     if floats > quantized:
         raise ModelError(
             "this GGUF stores its weights unquantized (BF16, F16 or F32): Splash "

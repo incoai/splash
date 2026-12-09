@@ -106,9 +106,11 @@ coding agents with `splash AGENT --port PORT`, typed into a new terminal of the
 window's drawer in the folder the agents work in, the last one chosen, whose
 environment holds the running server's API key. Its launch options are every option `splash serve` takes but the
 ones of one model (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`,
-`--chat-template-file`, `--loop-adapter`), the ones it
-sets itself and `--reasoning-effort`, which it leaves to the command line,
-from one table (`LaunchOption.all`) the tests hold to `splash serve --help`. It offers a model only those its family can use, and passes
+`--chat-template-file`), the ones it
+sets itself, `--reasoning-effort` and `--ple-file-cache`, which it leaves to the command line,
+from one table (`LaunchOption.all`) the tests hold to `splash serve --help`.
+Its Loop option gives `--loop-adapter` the two adapters of
+Looped-Qwen4-35B-A3B's repository, which a Qwen4-35B-A3B start fetches. It offers a model only those its family can use, and passes
 no other: at launch it runs `install/families.py`, which reports for each
 family it serves, from the engine's `families` command and the options' own
 needs (`ServeOption.needs`), the options none of its models can use and the
@@ -138,8 +140,14 @@ deletes it with `install/models.py remove`. The Server offers that check as
 Update for an installation that serves text only though its family serves
 images and its record gives no reason (`vision_unavailable`), as an
 Inkling-2-Mini installation from 1.7.2 does: only a start that reaches the Hub
-takes its tower in ([Vision](models.md#vision)). While a model runs, the Server
-shows its context limit, from `/v1/models`, and its `/status`, asked every 2 s,
+takes its tower in ([Vision](models.md#vision)). It offers it, too, where the
+installation a start serves, by Text only as set, has a draft its family named
+before its own (the family report's `former_drafts`), as a Qwen4-35B-A3B
+installation from 1.7.8 has RadixArk's: only a start that reaches the Hub
+takes the family's own ([Drafts](models.md#drafts)). The download's row counts
+the draft's bytes under its bar while the model's own files have not begun,
+all that such an update fetches. While a model runs, the Server shows its context
+limit, from `/v1/models`, and its `/status`, asked every 2 s,
 or every 10 s while neither the window nor the menu bar's panel is open: requests,
 answering and prompt speed, time to first token, the tokens generated, read and
 taken from the cache, and the Metal memory it holds, with a row for each
@@ -161,8 +169,10 @@ where the model takes them, and is held back where the limits `/v1/models`
 gives leave them out. Each chat keeps its own draft, the new chat too, kept in
 that folder's `Drafts.plist` a second after the typing pauses and as the app
 quits, so that the drafts come back as the app opens again; New Chat
-takes along a draft the open chat's context cannot hold, as the composer says to
-start a new chat for it, unless the new chat holds a draft of its own. A
+takes along a draft the open chat's context cannot hold, or whose attachments
+the limits leave out only with the chat's earlier ones, which each message
+sends again, as the composer says to start a new chat for it, unless the new
+chat holds a draft of its own. A
 message is its chat's once the server takes it, which
 it does by starting its response: until then the chat's file and its place in
 the list stay as they were, and a new chat is no conversation yet, listed,

@@ -809,7 +809,9 @@ public:
   // pages of the form waiting claims ranked above the request hold, stay
   // free (KvPool::acquirePages): a request refused the pages waits
   // (Pending) only while those on their way back cover what the free pages
-  // beyond them do not.
+  // beyond them do not. With a window, it first lets go of the units its
+  // window passed, as a cut does, and holds the plan's floor at most
+  // (kvWindowFloorBlocks): its window's, its open page's and its new blocks'.
   [[nodiscard]] TokenAdmission
   ensureTokens(uint64_t requestId, uint64_t tokenCount,
                uint64_t writtenTokens = std::numeric_limits<uint64_t>::max(),
@@ -823,8 +825,8 @@ public:
   // sources cut from there. A command reads only a cut list: another change
   // before the next cut stays in the same revision. With a window, the
   // lane first lets go of the units of the blocks its window has passed
-  // since the last cut, one step a block (windowStart), each table entry
-  // made absent before its pages go.
+  // since it last did (leavePassedUnits), each table entry made absent
+  // before its pages go.
   [[nodiscard]] PageTableView cutPageTable(uint64_t requestId);
 
   // Canonicalizes every newly complete Page32 block. A block whose parent,
@@ -850,6 +852,23 @@ public:
   // counting each refusal, and a publication where it is not is a logic
   // error. A layout without a window needs no lane.
   [[nodiscard]] bool stateTailPresent(uint64_t kvBlock, std::optional<uint64_t> lane = std::nullopt);
+  // Holds the tail of the state that `lane` publishes at the block, where it
+  // is present (stateTailPresent, which counts it where not), until the
+  // publication ends: retiring the lane's checkpoint, or making room for the
+  // state, can take the last pin off a block of the tail whose unit the lane
+  // cannot give again, as a block another writer took over.
+  class TailHold final {
+  public:
+    TailHold(Cache &cache, uint64_t kvBlock, std::optional<uint64_t> lane);
+    ~TailHold();
+    TailHold(const TailHold &) = delete;
+    TailHold &operator=(const TailHold &) = delete;
+    [[nodiscard]] explicit operator bool() const noexcept { return block_ != 0; }
+
+  private:
+    Cache &cache_;
+    uint64_t block_ = 0;
+  };
   void publishCompositeState(uint64_t kvBlock,
                              std::shared_ptr<const CompositeState> state,
                              bool checkpoint, std::optional<uint64_t> lane = std::nullopt);
@@ -1111,10 +1130,15 @@ private:
   static void pagesChanged(Request &active, uint32_t first) noexcept;
   // The window unit of the request's logical page `index`.
   [[nodiscard]] static std::vector<uint32_t> windowAt(const Request &active, uint32_t index);
+  // windowAt into a caller-owned buffer, cleared first: a publish loop
+  // refills one buffer per block instead of allocating per block.
+  static void windowAtInto(const Request &active, uint32_t index, std::vector<uint32_t> &window);
   // The first logical page a command of the request reads its window from:
   // windowPages pages before its published blocks end, as its rows lie at
   // or past them.
   [[nodiscard]] uint32_t windowStart(const Request &active) const noexcept;
+  // The units of the blocks the request's window passed leave it (windowStart).
+  void leavePassedUnits(Request &active);
   // The units the blocks of a state's tail that hold none take from the
   // lane that publishes it (stateTailPresent); none when the lane does not
   // hold one of them.
@@ -2234,6 +2258,10 @@ private:
   // free memory a reclaim waits for (pendingPages); the other copies
   // persist() keeps hold only their blocks.
   std::vector<Write> writes_;
+  // Writes in flight by class (writes()), kept at the two push sites and
+  // the one erase in pollTransfers, so counting a class is O(1) rather
+  // than a scan of every write in flight.
+  std::array<uint32_t, 3> writeCounts_{};
   PersistCursor persisting_;
   // Write-through waits after a write found the volume full, until the
   // active limit holds another slot beside the copies of the KV requests

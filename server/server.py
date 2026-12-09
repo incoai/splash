@@ -1286,6 +1286,18 @@ def parse_args(argv=None):
     return args
 
 
+def _loop_adapter_folder(adapter):
+    """The local folder --loop-adapter names: a Hub repository's
+    (serve_options.HubLoopAdapter) once its files are in the Hub cache,
+    fetched unless HF_HUB_OFFLINE is set; a local one as it is."""
+    if not isinstance(adapter, serve_options.HubLoopAdapter):
+        return adapter
+    from install import hub
+
+    names = [f"{adapter.folder}/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
+    return hub.Repository.resolve(adapter.repo).download(names)[names[0]].parent
+
+
 def _sampling_defaults(family, args):
     """What a request gets for each sampling field it leaves out: the
     family's published sampling, with --sampling-default's values over it,
@@ -1348,6 +1360,29 @@ def _stop_with(pid):
         os.kill(os.getpid(), signal.SIGTERM)
 
     threading.Thread(target=watch, name="stop-with-app", daemon=True).start()
+
+
+def _thinking_end(tokenizer, text, chat_format):
+    """The tokens of --thinking-end-text (thinking_end_tokens). The app
+    passes its one Thinking end text to every model it starts (SPLASH_APP_PID)
+    whose thinking a budget caps: a Qwen model's, whose prompt opens it
+    (ChatFormat.prompt_switches_reasoning), the one the app gave it alone
+    before, and Inkling 2's and Flint's, which open their own. One of those two
+    whose tokenizer cannot end thinking with the text starts without it, its
+    close alone ending thinking, and says why in one line, so that a text
+    written for a Qwen model never stops it from starting. A text a Qwen model
+    cannot use stops its start, as does one given to splash serve itself."""
+    try:
+        return thinking_end_tokens(tokenizer, text, chat_format)
+    except ThinkingEndError as error:
+        if chat_format.prompt_switches_reasoning or not os.environ.get(
+            "SPLASH_APP_PID"
+        ):
+            raise
+        print_status(
+            f"Warning · the Thinking end text is left out: {error}", error=True
+        )
+        return None
 
 
 def _drain(server, backend, seconds):
@@ -1463,6 +1498,7 @@ def main():
             )
         # Its vocabulary, which the grammars' table covers (ConstraintFactory).
         vocabulary = assembly.vocabulary(model_root)
+        args.loop_adapter = _loop_adapter_folder(args.loop_adapter)
         if args.reasoning_effort is not None and not (
             family.chat_format.reasoning_switch
         ):
@@ -1522,7 +1558,7 @@ def main():
                 f"{type(error).__name__}: {error}"
             ) from error
         validate_tokenizer(tokenizer, family.chat_format)
-        thinking_end = thinking_end_tokens(
+        thinking_end = _thinking_end(
             tokenizer, args.thinking_end_text, family.chat_format
         )
         chat_templates = ChatTemplates(
@@ -1594,6 +1630,7 @@ def main():
             reasoning_effort=args.reasoning_effort,
             default_reasoning_effort=args.default_reasoning_effort,
             default_thinking_token_budget=args.thinking_token_budget,
+            strict_thinking=args.strict_thinking,
         )
         server.app = app
         server.server_activate()

@@ -17,6 +17,8 @@ from dev.tests.installer_fixtures import (
     GGML,
     MOE,
     PROCESSOR,
+    QWEN4,
+    RADIXARK_DRAFT,
     FakeHub,
     cached_snapshot,
     draft_dir,
@@ -67,6 +69,7 @@ class LocalModelTest(unittest.TestCase):
             ("huggingface_hub.HfFileSystem", offline("HfFileSystem")),
             ("huggingface_hub.snapshot_download", offline("snapshot_download")),
             ("huggingface_hub.hf_hub_download", offline("hf_hub_download")),
+            ("install.hub.PIN_OWNERS", self.root / "pin-owners"),
         ):
             patch = mock.patch(name, replacement)
             patch.start()
@@ -202,8 +205,8 @@ class LocalModelTest(unittest.TestCase):
     def test_without_a_draft_the_familys_is_taken_from_the_hub_cache(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
         remedy = (
-            f"download {MOE.draft_repo}, or pass the directory of a {MOE.name} "
-            "DFlash2 draft as draft"
+            f"run 'hf download {MOE.draft_repo}', or pass a local {MOE.name} "
+            "DFlash2 draft directory with --draft-model on the command line or draft= in Python"
         )
         with self.assertRaisesRegex(
             models.ModelError,
@@ -243,6 +246,64 @@ class LocalModelTest(unittest.TestCase):
             models.ModelError, f"the Hub cache has no snapshot of {missing}; {remedy}"
         ):
             self.prepare(target)
+
+    def test_a_draft_the_family_named_before_stands_in_for_its_own(self):
+        """Qwen4-35B-A3B's draft is incoai's; where the Hub cache lacks it,
+        or holds only part of it, and holds RadixArk's, the family's draft
+        before 1.8.0, RadixArk's is taken, as 1.7.8 took it, in one line
+        naming it and how the family's own is had; once the cache holds both
+        whole, the family's own is."""
+        target = self.root / "model" / "model-Q2_0.gguf"
+        target.parent.mkdir(parents=True)
+        write_target(target, fixture(native=True, family=QWEN4), tensor_table(QWEN4))
+        own, former = QWEN4.draft_repo, RADIXARK_DRAFT
+        with self.assertRaisesRegex(models.ModelError, f"cannot resolve {own}: "):
+            self.prepare(target)
+        cached_snapshot(self.cache, former, "b" * 40, lambda p: draft_dir(p, QWEN4))
+        self.cache_main(former, "b" * 40)
+        for part in (False, True):
+            if part:
+                # `hf download` of incoai's stopped before its weights: it
+                # records the commit first, then links each file as it ends.
+                cached_snapshot(
+                    self.cache,
+                    own,
+                    DRAFT_COMMIT,
+                    lambda p: (draft_dir(p, QWEN4) / "model.safetensors").unlink(),
+                )
+                self.cache_main(own, DRAFT_COMMIT)
+            with (
+                contextlib.redirect_stdout(io.StringIO()) as output,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                prepared = local.prepare_local_model(target, models_dir=self.models)
+            self.assertEqual(
+                output.getvalue(),
+                f"Drafting with {former}@{'b' * 12}, Qwen4-35B-A3B's former draft: "
+                f"the Hub cache lacks its draft, {own}; run 'hf download {own}' to "
+                "draft with it.\n",
+            )
+            self.assertEqual(
+                assembly.verify(prepared)["sources"]["draft"],
+                {"repo": former, "revision": "b" * 40},
+            )
+        cached_snapshot(
+            self.cache,
+            own,
+            DRAFT_COMMIT,
+            lambda p: (p / "model.safetensors").write_bytes(b"draft"),
+        )
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            prepared = local.prepare_local_model(target, models_dir=self.models)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(
+            assembly.verify(prepared)["sources"]["draft"],
+            {"repo": own, "revision": DRAFT_COMMIT},
+        )
+        self.assertEqual(pins(self.cache), [DRAFT_COMMIT])
 
     def test_inkling_s_checkpoint_serves_its_tower_without_a_processor(self):
         # An MLX conversion of Inkling 2 keeps its tower under transformers'

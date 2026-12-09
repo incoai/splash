@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -141,26 +142,26 @@ public:
     const size_t dot = tensor.starts_with("blk.") ? tensor.find('.', 4) : std::string_view::npos;
     const bool layered = dot != std::string_view::npos;
     if (layered) tensor.remove_prefix(dot + 1);
-    const auto found = std::find_if(faults_.begin(), faults_.end(),
-                                    [&](const Fault &f) { return f.tensor == tensor && f.fault == fault; });
-    Fault &entry = found != faults_.end() ? *found : faults_.emplace_back(Fault{std::string(tensor), std::move(fault)});
-    entry.layers += layered;
+    const auto [entry, added] = layers_.try_emplace({std::string(tensor), std::move(fault)}, 0);
+    if (added) faults_.push_back(entry);
+    entry->second += layered;
   }
   [[nodiscard]] bool empty() const noexcept { return faults_.empty(); }
   [[nodiscard]] std::string text() const {
     std::string result;
-    for (const Fault &f : faults_) {
-      result += (result.empty() ? "" : ", ") + f.tensor + " (" + f.fault + ")";
-      if (f.layers) result += " in " + std::to_string(f.layers) + (f.layers == 1 ? " layer" : " layers");
+    for (const auto &entry : faults_) {
+      const auto &[tensor, fault] = entry->first;
+      result += (result.empty() ? "" : ", ") + tensor + " (" + fault + ")";
+      if (const uint32_t layers = entry->second)
+        result += " in " + std::to_string(layers) + (layers == 1 ? " layer" : " layers");
     }
     return result;
   }
 
 private:
-  struct Fault {
-    std::string tensor, fault;
-    uint32_t layers = 0; // 0 for a tensor of no layer
-  };
+  // The faults, each a tensor and what is wrong with it, and the layers each
+  // is in (0 for a tensor of no layer).
+  using Layers = std::map<std::pair<std::string, std::string>, uint32_t>;
   // Whether `name` is a tensor of a block blk.N. with first <= N < end.
   static bool inBlocks(std::string_view name, uint64_t first, uint64_t end) {
     if (!name.starts_with("blk.")) return false;
@@ -169,7 +170,12 @@ private:
     const auto [at, error] = std::from_chars(name.data() + 4, last, block);
     return error == std::errc{} && at != last && *at == '.' && block >= first && block < end;
   }
-  std::vector<Fault> faults_;
+  // An add finds its fault here by key: a split GGUF's parts may list any
+  // number of tensors no block reads, and comparing each with every fault
+  // found before it would cost the square of their number.
+  Layers layers_;
+  // The faults in the order first found.
+  std::vector<Layers::const_iterator> faults_;
   std::set<std::string, std::less<>> read_, added_;
 };
 
