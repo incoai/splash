@@ -16,7 +16,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -84,6 +86,10 @@ inline int q4Level(uint32_t code, int factor, uint32_t bits = 4) {
   const int signed_code = int(code & mask) - (code & sign ? int(mask + 1) : 0);
   return (signed_code * factor + int(sign / 2)) >> (bits - 1);
 }
+// The shrinks of a 4-bit group's factor its store tries
+// (kernels/common/kv_packed.h splash_kv_packed_search), applied in fp32 as
+// the kernels do.
+inline constexpr std::array<float, 8> kSearchShrink{1.0f, 0.97f, 0.94f, 0.91f, 0.88f, 0.85f, 0.82f, 0.79f};
 inline double q4Step(int factor, double scale, uint32_t bits = 4) { return factor * scale / double(1u << (bits - 1)); }
 inline uint32_t q4Code(double value, int factor, double scale, uint32_t bits = 4) {
   const double step = q4Step(factor, scale, bits), steps = double(1u << (bits - 1));
@@ -181,14 +187,87 @@ inline double storedValue(kv::Layout layout, uint32_t tensor, const std::byte *d
   return q4Level(code, int(int8_t(data[factorByte(layout, tensor, head, token, d)])), bits) * scale;
 }
 
+// A 4-bit tensor's stored row (splash_kv_packed_search): each group's stored
+// factor one of the search's candidates of its extreme's factor (or, within
+// the error, of a value as large of either sign, or of a neighbour of one),
+// of least squared error at the row's scale m / 127 of those candidates
+// (within the error), each code its value's nearest level at that factor, and
+// the stored scale the least-squares fit of the row's values to the stored
+// levels.
+inline void checkSearchedRow(kv::Layout layout, uint32_t tensor, uint32_t head, uint32_t token,
+                             const std::vector<double> &expected, double maximum, double error, const std::byte *data,
+                             double stored) {
+  const uint32_t kDim = layout.headDimension;
+  if (maximum == 0) {
+    require(stored == 0, "a 4-bit tensor's zero row has a scale");
+    return;
+  }
+  const double scale = maximum / 127, slack = error / std::max(scale, 1e-30);
+  const auto levelOf = [&](uint32_t d, int factor) {
+    const uint32_t code = (uint32_t(data[elementByte(layout, tensor, head, token, d)]) >> (d % 2 ? 4 : 0)) & 0xfu;
+    return q4Level(code, factor);
+  };
+  const auto nearest = [&](double z, int factor) {
+    double best = std::numeric_limits<double>::infinity();
+    for (uint32_t code = 0; code < 16; ++code) best = std::min(best, std::fabs(z - q4Level(code, factor)));
+    return best;
+  };
+  double xt = 0, tt = 0;
+  for (uint32_t first = 0; first < kDim; first += kCodeGroup) {
+    const int factor = int(int8_t(data[factorByte(layout, tensor, head, token, first)]));
+    // The search's base: the extreme's factor, or within the error that of a
+    // value as large (of either sign), or a neighbour of one.
+    const double extreme = q4Extreme(expected, first);
+    std::vector<int> bases;
+    for (uint32_t g = first; g < first + kCodeGroup; ++g)
+      if (std::fabs(expected[g]) >= std::fabs(extreme) - 2 * error)
+        for (int b = q4Factor(expected[g], maximum) - 1; b <= q4Factor(expected[g], maximum) + 1; ++b)
+          bases.push_back(b);
+    bool candidate = false;
+    double least = -1;
+    for (const int b : bases) {
+      bool mine = false;
+      double fewest = std::numeric_limits<double>::infinity();
+      for (const float shrink : kSearchShrink) {
+        const int f = int(std::nearbyint(float(b) * shrink));
+        mine = mine || f == factor;
+        double sum = 0;
+        for (uint32_t d = first; d < first + kCodeGroup; ++d) sum += std::pow(nearest(expected[d] / scale, f), 2);
+        fewest = std::min(fewest, sum);
+      }
+      if (mine) least = std::max(least, fewest);
+      candidate = candidate || mine;
+    }
+    require(candidate, "a 4-bit group factor is not a candidate of its extreme's: factor " + std::to_string(factor) +
+                           ", extreme's " + std::to_string(q4Factor(extreme, maximum)) + ", tensor " +
+                           std::to_string(tensor) + ", group " + std::to_string(first / kCodeGroup));
+    double own = 0;
+    for (uint32_t d = first; d < first + kCodeGroup; ++d) {
+      const double z = expected[d] / scale;
+      const int level = levelOf(d, factor);
+      require(std::fabs(z - level) <= nearest(z, factor) + 2 * slack + 1e-3,
+              "a 4-bit code is not its value's nearest level at its group's factor");
+      own += (z - level) * (z - level);
+      xt += expected[d] * level;
+      tt += double(level) * level;
+    }
+    require(own <= least * (1 + 1e-3) + 64 * slack * (1 + std::sqrt(least)) + 1e-3,
+            "a 4-bit group factor is not the search's of least squared error");
+  }
+  const double fit = tt > 0 ? xt / tt : 0;
+  require(std::fabs(stored - fit) <= 1e-4 * std::fabs(fit) + error / 8,
+          "a 4-bit tensor's scale is not the least-squares fit of its row to its levels");
+}
+
 // A rotated format's row of one head as the prepare stages or stores it,
 // against the fp64 reference of the head before its rotation (`reference`,
 // within `bound` a dimension): a query staged as R q, rounded once to bf16;
 // a key and a value (the row's bf16 `values`) stored as the codes of R k
 // and R v at their scales (rotate, RotatedKv.hpp): each tensor's scale its
 // largest magnitude over 127; an INT8 tensor's code its value's over it,
-// rounded; a 4- or 5-bit tensor's group factor its extreme's (q4Factor) and
-// each code its nearest step's at that factor. A rotated value moves by at most
+// rounded; a 5-bit tensor's group factor its extreme's (q4Factor) and each
+// code its nearest step's at that factor; a 4-bit tensor's as
+// checkSearchedRow checks. A rotated value moves by at most
 // the bounds' sum over sqrt(D), which every comparison allows, so a factor
 // may differ by one where its quotient sits at a half, or follow another
 // value within the error of the extreme's magnitude, and a code may take
@@ -222,6 +301,10 @@ void checkRotatedRow(kv::Layout layout, bool query, uint32_t head, uint32_t toke
     for (const double each : expected) maximum = std::max(maximum, std::fabs(each));
     const bool eight = tensorBits(layout.format, tensor) == 8;
     const double wanted = maximum / 127;
+    if (tensorBits(layout.format, tensor) == 4) {
+      checkSearchedRow(layout, tensor, head, token % 32, expected, maximum, error, slab(tensor), stored);
+      continue;
+    }
     require(std::fabs(stored - wanted) <= 1e-5 * wanted + error / 127,
             "a rotated format's scale is not its row's largest magnitude over 127");
     for (uint32_t d = 0; d < kDim; ++d) {
@@ -240,7 +323,7 @@ void checkRotatedRow(kv::Layout layout, bool query, uint32_t head, uint32_t toke
         for (uint32_t g = d; g < d + kCodeGroup; ++g)
           near = near || (std::fabs(expected[g]) >= std::fabs(extreme) - 2 * error &&
                           std::fabs(factor + 127.0 * expected[g] / std::max(maximum, 1e-30)) <= 0.5 + slack);
-        require(near, "a rotated format's 4-bit group factor is not its extreme's over the row's largest magnitude");
+        require(near, "a rotated format's 5-bit group factor is not its extreme's over the row's largest magnitude");
       }
       const uint32_t bits = tensorBits(layout.format, tensor);
       const double step = q4Step(factor, stored, bits);
@@ -248,7 +331,7 @@ void checkRotatedRow(kv::Layout layout, bool query, uint32_t head, uint32_t toke
       const double units = step == 0 ? 0 : expected[d] / step;
       require(std::fabs(read - nearest) <= 1e-9 ||
                   std::fabs(std::fabs(units - std::floor(units)) - 0.5) <= error / std::max(std::fabs(step), 1e-30) + 1e-3,
-              "a rotated format's 4-bit code is not its value's nearest step at its group's factor");
+              "a rotated format's 5-bit code is not its value's nearest step at its group's factor");
     }
   }
 }
