@@ -2321,7 +2321,13 @@ emptying of one (`extent_allocate_max_ms`, `extent_release_max_ms`,
 `extent_compact_max_ms`); the last includes re-pointing the cached blocks and
 requests on the moved pages. The counts and the longest allocation include the
 runway allocated at startup, before serving begins; how long a whole pass holds
-the loop shows in `loop.max_tick_ms`.
+the loop shows in `loop.max_tick_ms`. `allocated_bytes` is the high-water mark
+of the whole extents the lanes' pages came from, not the bytes of the tokens
+they hold: an extent stays allocated once its pages are free until a reclaim
+releases it, so what a request adds to it is the extents it took beyond the free
+pages already there. A token costs the model's KV width (16,896 bytes on
+Inkling-2-Mini with INT8 KV), which the held pages (`pages_allocated` less
+`pages_free`, at `memory_plan.model.kv_page_bytes` each) show as they grow.
 
 ## Admission and eviction
 
@@ -3548,10 +3554,13 @@ The tails of the points the cache keeps are cache, not counted there. The cache
   refused). A unit whose last pin leaves inside a publication is given up
   as it ends (`KvCache::DeferredReleases`): a publication to the SSD makes
   room for its write before it pins its tail.
-- Lets a lane's command read its window: at each cut the lane lets go of
-  the units of the blocks its window has passed, `windowPages` blocks before
-  its published blocks end, one step a block, each table entry absent before
-  its pages go (`Cache::cutPageTable`, `kv::kAbsentPage`). A lane that resumes
+- Lets a lane's command read its window: as it grows and at each cut the
+  lane lets go of the units of the blocks its window has passed,
+  `windowPages` blocks before its published blocks end, one step a block,
+  each table entry absent before its pages go (`Cache::leavePassedUnits`,
+  `kv::kAbsentPage`). Its growth lets them go before it takes its new
+  blocks, so a prefill's next chunk holds no unit of the last beside its own
+  and the lane stays within the floor the plan prices. A lane that resumes
   at a state holds the units of that state's tail and none before it.
 - Gives a block the page of a writer that computes it again, once no
   transfer moves the block's (`KvCache::insert`, `kv.window.upgrades`),

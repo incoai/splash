@@ -5939,6 +5939,30 @@ void testAUnitLeavesWhenNoLaneOrPointHoldsIt() {
   cache.checkInvariants();
 }
 
+// A lane lets go of the units its window passed before its growth takes the next command's blocks, as a prefill
+// grows for its next chunk before the cut that chunk reads: it holds at most the units of its window's blocks, its
+// open page's and its new blocks', the floor the memory plan counts (kvWindowFloorBlocks), never the last
+// command's beside the next's.
+void testALaneLetsGoOfThePassedUnitsBeforeItGrows() {
+  Windowed windowed;
+  engine::Cache &cache = windowed.cache;
+  constexpr uint32_t kCommand = 4, kFloorBlocks = Windowed::kWindowPages + kCommand + 1;
+  const std::vector<uint32_t> prompt = Windowed::prompt(5600, 3 * kCommand);
+  cache.beginRequest(1);
+  for (uint32_t pages = kCommand; pages <= 3 * kCommand; pages += kCommand) {
+    require(admitTokens(cache, 1, pages * KvCache::pageTokens + 1).granted(), "windowed KV was refused");
+    const uint32_t held = cache.snapshot().pool.pagesActive;
+    const uint32_t floor = pages + 1 + std::min(pages + 1, kFloorBlocks) * Windowed::kUnitPages;
+    require(held == floor, "a lane grown to " + std::to_string(pages + 1) + " pages held " + std::to_string(held) +
+                               " of them, past the floor's " + std::to_string(floor));
+    static_cast<void>(cache.cutPageTable(1));
+    cache.publishCommittedBlocks(1, prompt, pages * KvCache::pageTokens, {});
+  }
+  cache.checkInvariants();
+  cache.endRequest(1);
+  cache.checkInvariants();
+}
+
 // Two lanes that write the same blocks at once, as two requests of one prompt
 // do, share them, the later writer's base pages taking the blocks over. The
 // first lane then holds those blocks' units for its tail only through the
@@ -10154,6 +10178,7 @@ int main() {
     testWindowUnitsGoWithTheirBlocks();
     testStateTailsCountOnTheirBlocks();
     testAUnitLeavesWhenNoLaneOrPointHoldsIt();
+    testALaneLetsGoOfThePassedUnitsBeforeItGrows();
     testStatesNeedTheUnitsOfTheirTail();
     testATailHeldThroughItsPublicationKeepsTheUnitsOfBlocksAnotherWriterTookOver();
     testHistoryThatSharesAUnitLeavesTogether();

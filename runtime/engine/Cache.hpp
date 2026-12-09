@@ -809,7 +809,9 @@ public:
   // pages of the form waiting claims ranked above the request hold, stay
   // free (KvPool::acquirePages): a request refused the pages waits
   // (Pending) only while those on their way back cover what the free pages
-  // beyond them do not.
+  // beyond them do not. With a window, it first lets go of the units its
+  // window passed, as a cut does, and holds the plan's floor at most
+  // (kvWindowFloorBlocks): its window's, its open page's and its new blocks'.
   [[nodiscard]] TokenAdmission
   ensureTokens(uint64_t requestId, uint64_t tokenCount,
                uint64_t writtenTokens = std::numeric_limits<uint64_t>::max(),
@@ -823,8 +825,8 @@ public:
   // sources cut from there. A command reads only a cut list: another change
   // before the next cut stays in the same revision. With a window, the
   // lane first lets go of the units of the blocks its window has passed
-  // since the last cut, one step a block (windowStart), each table entry
-  // made absent before its pages go.
+  // since it last did (leavePassedUnits), each table entry made absent
+  // before its pages go.
   [[nodiscard]] PageTableView cutPageTable(uint64_t requestId);
 
   // Canonicalizes every newly complete Page32 block. A block whose parent,
@@ -1135,6 +1137,8 @@ private:
   // windowPages pages before its published blocks end, as its rows lie at
   // or past them.
   [[nodiscard]] uint32_t windowStart(const Request &active) const noexcept;
+  // The units of the blocks the request's window passed leave it (windowStart).
+  void leavePassedUnits(Request &active);
   // The units the blocks of a state's tail that hold none take from the
   // lane that publishes it (stateTailPresent); none when the lane does not
   // hold one of them.

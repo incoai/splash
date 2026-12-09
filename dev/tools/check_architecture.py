@@ -444,8 +444,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (#1045): a block's disk slot read once a reindex (KvCache::SlotView), relinks
 # of only the orders a touch or a restore moves, the counts a release frees
 # without its lists (KvCache::freedCounts), a price of the present alone and
-# counted writes (Cache::price, Cache::writes).
-ENGINE_LINE_BUDGET = 35_591
+# counted writes (Cache::price, Cache::writes). 35,602 adds 11 for a lane's
+# growth that lets go of the window units it passed before it takes its new
+# blocks', so that a prefill's next chunk holds no more than the plan's floor
+# (Cache::leavePassedUnits).
+ENGINE_LINE_BUDGET = 35_602
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
