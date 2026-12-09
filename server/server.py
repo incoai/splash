@@ -1362,6 +1362,29 @@ def _stop_with(pid):
     threading.Thread(target=watch, name="stop-with-app", daemon=True).start()
 
 
+def _thinking_end(tokenizer, text, chat_format):
+    """The tokens of --thinking-end-text (thinking_end_tokens). The app
+    passes its one Thinking end text to every model it starts (SPLASH_APP_PID)
+    whose thinking a budget caps: a Qwen model's, whose prompt opens it
+    (ChatFormat.prompt_switches_reasoning), the one the app gave it alone
+    before, and Inkling 2's and Flint's, which open their own. One of those two
+    whose tokenizer cannot end thinking with the text starts without it, its
+    close alone ending thinking, and says why in one line, so that a text
+    written for a Qwen model never stops it from starting. A text a Qwen model
+    cannot use stops its start, as does one given to splash serve itself."""
+    try:
+        return thinking_end_tokens(tokenizer, text, chat_format)
+    except ThinkingEndError as error:
+        if chat_format.prompt_switches_reasoning or not os.environ.get(
+            "SPLASH_APP_PID"
+        ):
+            raise
+        print_status(
+            f"Warning · the Thinking end text is left out: {error}", error=True
+        )
+        return None
+
+
 def _drain(server, backend, seconds):
     """The first stop signal's drain (--shutdown-timeout): the server goes on
     answering, each new request with the 503 server_shutdown that waiting
@@ -1535,7 +1558,7 @@ def main():
                 f"{type(error).__name__}: {error}"
             ) from error
         validate_tokenizer(tokenizer, family.chat_format)
-        thinking_end = thinking_end_tokens(
+        thinking_end = _thinking_end(
             tokenizer, args.thinking_end_text, family.chat_format
         )
         chat_templates = ChatTemplates(

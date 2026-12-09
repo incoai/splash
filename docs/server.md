@@ -1599,7 +1599,10 @@ request thinks on until the character is complete, a token or a few, and its
   `<|end_message|>` closes its thinking, the `</think>` stands for that close,
   so that one text ends every model's thinking, as the app passes it to each.
   The server checks the text with the model's tokenizer when it starts, and
-  stops with an error on one that breaks these rules. Unset, the end is the close the chat template writes after a
+  stops with an error on one that breaks these rules; an Inkling 2 or Flint
+  model the app starts leaves such a text out instead, with a warning line,
+  and ends its thinking at its close, as the app passes its one text to every
+  model. Unset, the end is the close the chat template writes after a
   reasoning, which the server probes at startup: a line break then `</think>`
   for Qwen's templates, `</think>` alone for Flint's. The next request then
   renders the close of a reply whose thinking the budget ended as the tokens
