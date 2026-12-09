@@ -35,22 +35,6 @@ template <uint QHeads, uint HeadDim> struct RelativeAttentionRow {
 
 // ---- Prepare --------------------------------------------------------------
 
-// The sum of each thread's `value` over a threadgroup of Simdgroups
-// simdgroups, in simdgroup order, returned to every thread; `reductions`
-// holds a partial per simdgroup, which the threadgroup does not reuse.
-template <ushort Simdgroups>
-inline float relative_attention_sum(float value, threadgroup float *reductions, uint lane, uint simd_group) {
-#pragma clang fp reassociate(off)
-  value = simd_sum(value);
-  if (lane == 0)
-    reductions[simd_group] = value;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float total = 0.0f;
-  for (uint i = 0; i < Simdgroups; ++i)
-    total += reductions[i];
-  return total;
-}
-
 // The factor that clips a head whose squares sum to `squares` to an L2 norm
 // of at most `clip`, in fp32 as the source's: min(1, clip / (|x| + epsilon)).
 inline float relative_attention_clip(float squares, float clip) {
@@ -64,27 +48,88 @@ inline float relative_attention_log_scale(uint position) {
                     precise::log(max(float(position + 1) / SPLASH_RELATIVE_ATTENTION_LOG_SCALE_FLOOR, 1.0f));
 }
 
-// A threadgroup of HeadDim threads per (head, row, sequence) of a dispatch's
-// sequences (SplashAttentionParams), as full_qkv_storage_phase
-// (attention_qkv_prepare.h): query heads, then K heads, whose threadgroups
-// also take the V head of their index; a row past its sequence's rows
-// returns. A row's projection row is `projection` (RelativeAttentionRow),
-// its convolved K and V rows `keys` and `values` (KHeads x HeadDim each), at
-// its packed row.
+// A K head's row and its V head's by one simdgroup (a simdgroup of the
+// prepare, or of a decode step's single pass): the key clipped and the value
+// normalized, each rounded to bf16, from the row's convolved K and V heads at
+// `element` of `keys` and `values`, stored in slot `token` of the page entry
+// `page` as splash_store_kv_slot stores them (INT8 codes at the row's largest
+// magnitude of each, and their scales). Lane l holds elements l + 32 i of a
+// head, whose squares it adds a block of 32 at a time (simd_sum), block after
+// block.
+template <uint KHeads, uint HeadDim, typename CacheElement>
+inline void relative_attention_store_head(device const bfloat *keys, device const bfloat *values, ulong element,
+                                          SplashKvPage page, SplashKvLayer kv, uint head, uint token, uint lane) {
+#pragma clang fp reassociate(off)
+  constexpr uint Blocks = HeadDim / 32;
+  float key[Blocks], value[Blocks];
+  float key_squares = 0.0f, value_squares = 0.0f;
+#pragma unroll
+  for (uint i = 0; i < Blocks; ++i) {
+    key[i] = float(keys[element + 32 * i + lane]);
+    value[i] = float(values[element + 32 * i + lane]);
+    key_squares += simd_sum(key[i] * key[i]);
+    value_squares += simd_sum(value[i] * value[i]);
+  }
+  const float clip = relative_attention_clip(key_squares, SPLASH_RELATIVE_ATTENTION_QK_CLIP);
+  const float inverse = rsqrt(value_squares / HeadDim + kRmsEpsilon);
+  bfloat clipped[Blocks], normalized[Blocks];
+#pragma unroll
+  for (uint i = 0; i < Blocks; ++i) {
+    clipped[i] = bfloat(key[i] * clip);
+    normalized[i] = bfloat(value[i] * inverse);
+  }
+  static_assert(splash_kv_element_per_dimension<CacheElement>(), "relative attention stores one element a dimension");
+  const SplashKvPageTensors<CacheElement> slab = SplashKvAddressing<KHeads, HeadDim, CacheElement>(kv, head).page(page);
+  if constexpr (!SplashKvFormat<CacheElement>::TokenScales) {
+#pragma unroll
+    for (uint i = 0; i < Blocks; ++i) {
+      slab.keys[splash_kv_key_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] = clipped[i];
+      slab.values[splash_kv_value_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] = normalized[i];
+    }
+  } else {
+    float2 maximum = 0.0f;
+#pragma unroll
+    for (uint i = 0; i < Blocks; ++i)
+      maximum = max(maximum, abs(float2(float(clipped[i]), float(normalized[i]))));
+    maximum = float2(simd_max(maximum.x), simd_max(maximum.y));
+#pragma unroll
+    for (uint i = 0; i < Blocks; ++i) {
+      slab.keys[splash_kv_key_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] =
+          splash_store_code(float(clipped[i]), maximum.x);
+      slab.values[splash_kv_value_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] =
+          splash_store_code(float(normalized[i]), maximum.y);
+    }
+    if (lane == 0) {
+      const ulong scale_index = splash_q8_scale_index<KHeads>(0, 0, token);
+      slab.key_scales[scale_index] = maximum.x == 0.0f ? 0.0f : maximum.x / 127.0f;
+      slab.value_scales[scale_index] = maximum.y == 0.0f ? 0.0f : maximum.y / 127.0f;
+    }
+  }
+}
+
+// A threadgroup of eight simdgroups per (head, 32 rows, sequence) of a
+// dispatch's sequences (SplashAttentionParams): query heads, then K heads,
+// whose threadgroups also take the V head of their index. Simdgroup g takes
+// rows 4g to 4g + 3 of the 32, a head's row at a time, and stops at its
+// sequence's last row. A row's projection row is `projection`
+// (RelativeAttentionRow), its convolved K and V rows `keys` and `values`
+// (KHeads x HeadDim each), at its packed row.
 // A query head's queries are scaled by query_scale ([query head][dimension]),
 // clipped and rounded to bf16, as the source's projection returns them, and,
 // PositionScaled, scaled again by the row's log scale and rounded; staged as
 // the paged attention's ([KV head][row][query head in group][dimension]).
-// Its relative states, the first simdgroup's lanes, are scaled by
-// relative_scale ([query head][state]), clipped and scaled alike, and staged
-// as F32 in the same order (States a fused row); its sink is staged as F32
-// (one a fused row). A row's position is its sequence's committed tokens plus
-// its row, or a tree row's (SplashAttentionParams::trees) its anchor's plus
-// its depth.
+// Its relative states, the first States lanes', are scaled by relative_scale
+// ([query head][state]), clipped and scaled alike, and staged as F32 in the
+// same order (States a fused row); its sink is staged as F32 (one a fused
+// row). A row's position is its sequence's committed tokens plus its row, or
+// a tree row's (SplashAttentionParams::trees) its anchor's plus its depth.
 // A K head's key is clipped, its V head's value normalized (times the inverse
 // RMS of the head, unweighted), each rounded to bf16, and both stored in the
-// row's page slot (splash_store_kv_slot) through its sequence's page table,
-// before any tile reads them.
+// row's page slot through its sequence's page table
+// (relative_attention_store_head), before any tile reads them. An INT8
+// threadgroup whose 32 rows fill one page whole computes them alike but
+// stages the page's value codes in `val_tile`, to store each dimension's 32
+// as two 16-byte words.
 template <uint QHeads, uint KHeads, uint HeadDim, bool PositionScaled, typename CacheElement>
 inline void relative_attention_prepare_phase(
     device const bfloat *projection, device const bfloat *keys, device const bfloat *values,
@@ -174,53 +219,10 @@ inline void relative_attention_prepare_phase(
       const uint sequence_row = base_row + simd_group * RowsPerSimdgroup + r;
       if (sequence_row >= active_end)
         break;
-      const SplashKvPage page = splash_store_page(page_table, sequence, sequence_row);
-      const uint token = (sequence.committed_tokens + sequence_row) % SplashKvPageTokens;
-      const ulong element = (ulong(rows.first) + sequence_row) * (KHeads * HeadDim) + head * HeadDim;
-      float key[Blocks], value[Blocks];
-      float key_squares = 0.0f, value_squares = 0.0f;
-#pragma unroll
-      for (uint i = 0; i < Blocks; ++i) {
-        key[i] = float(keys[element + 32 * i + lane]);
-        value[i] = float(values[element + 32 * i + lane]);
-        key_squares += simd_sum(key[i] * key[i]);
-        value_squares += simd_sum(value[i] * value[i]);
-      }
-      const float clip = relative_attention_clip(key_squares, SPLASH_RELATIVE_ATTENTION_QK_CLIP);
-      const float inverse = rsqrt(value_squares / HeadDim + kRmsEpsilon);
-      bfloat clipped[Blocks], normalized[Blocks];
-#pragma unroll
-      for (uint i = 0; i < Blocks; ++i) {
-        clipped[i] = bfloat(key[i] * clip);
-        normalized[i] = bfloat(value[i] * inverse);
-      }
-      const SplashKvPageTensors<CacheElement> slab =
-          SplashKvAddressing<KHeads, HeadDim, CacheElement>(params.kv, head).page(page);
-      if constexpr (is_same<CacheElement, bfloat>::value) {
-#pragma unroll
-        for (uint i = 0; i < Blocks; ++i) {
-          slab.keys[splash_kv_key_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] = clipped[i];
-          slab.values[splash_kv_value_index<KHeads, HeadDim, false>(0, 0, token, 32 * i + lane)] = normalized[i];
-        }
-      } else {
-        float2 maximum = 0.0f;
-#pragma unroll
-        for (uint i = 0; i < Blocks; ++i)
-          maximum = max(maximum, abs(float2(float(clipped[i]), float(normalized[i]))));
-        maximum = float2(simd_max(maximum.x), simd_max(maximum.y));
-#pragma unroll
-        for (uint i = 0; i < Blocks; ++i) {
-          slab.keys[splash_kv_key_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] =
-              splash_store_code(float(clipped[i]), maximum.x);
-          slab.values[splash_kv_value_index<KHeads, HeadDim, false>(0, 0, token, 32 * i + lane)] =
-              splash_store_code(float(normalized[i]), maximum.y);
-        }
-        if (lane == 0) {
-          const ulong scale_index = splash_q8_scale_index<KHeads>(0, 0, token);
-          slab.key_scales[scale_index] = maximum.x == 0.0f ? 0.0f : maximum.x / 127.0f;
-          slab.value_scales[scale_index] = maximum.y == 0.0f ? 0.0f : maximum.y / 127.0f;
-        }
-      }
+      relative_attention_store_head<KHeads, HeadDim, CacheElement>(
+          keys, values, (ulong(rows.first) + sequence_row) * (KHeads * HeadDim) + head * HeadDim,
+          splash_store_page(page_table, sequence, sequence_row), params.kv, head,
+          (sequence.committed_tokens + sequence_row) % SplashKvPageTokens, lane);
     }
     return;
   }
@@ -855,16 +857,16 @@ inline void relative_attention_output_row(bfloat value, device const bfloat *pro
 // tile prepares what its split reads itself, then runs the split's page loop,
 // and the split that finishes last combines the tile's splits as the reduce
 // does. These compute every value as the prepare and the reduce do, in the same
-// order, a simdgroup a head where they spread a head over a threadgroup: lane l
-// holds elements l + 32 i of a head, whose squares it adds a block of 32 at a
-// time (simd_sum, the prepare's per-simdgroup partial), block after block.
+// order: a simdgroup a head, as the prepare's simdgroups (whose
+// relative_attention_store_head it shares), where the reduce spreads a head
+// over a threadgroup.
 
-// The prepare of a query head's row (relative_attention_prepare_phase's query
-// threadgroup) by one simdgroup: its queries, scaled, clipped and rounded,
-// and, PositionScaled, scaled by the log scale of the row's `position` and
-// rounded again, to `queries` (HeadDim bf16), and its relative states to
-// `states` (F32, the first States lanes'), from the row's projection row
-// `row` (RelativeAttentionRow).
+// A query head's row by one simdgroup, as a simdgroup of the prepare
+// (relative_attention_prepare_phase) prepares it: its queries, scaled,
+// clipped and rounded, and, PositionScaled, scaled by the log scale of the
+// row's `position` and rounded again, to `queries` (HeadDim bf16), and its
+// relative states to `states` (F32, the first States lanes'), from the row's
+// projection row `row` (RelativeAttentionRow).
 template <uint QHeads, uint HeadDim, bool PositionScaled>
 inline void relative_attention_stage_head(device const bfloat *row, device const float *query_scale,
                                           device const float *relative_scale, uint head, uint position,
@@ -900,63 +902,6 @@ inline void relative_attention_stage_head(device const bfloat *row, device const
     clipped = bfloat(float(clipped) * log_scale);
   if (lane < States)
     states[lane] = float(clipped);
-}
-
-// The prepare of a K head's row and its V head's (relative_attention_prepare_
-// phase's K threadgroup) by one simdgroup: the key clipped and the value
-// normalized, each rounded to bf16, from the row's convolved K and V heads at
-// `element` of `keys` and `values`, stored in slot `token` of the page entry
-// `page` as splash_store_kv_slot stores them (INT8 codes at the row's largest
-// magnitude of each, and their scales).
-template <uint KHeads, uint HeadDim, typename CacheElement>
-inline void relative_attention_store_head(device const bfloat *keys, device const bfloat *values, ulong element,
-                                          SplashKvPage page, SplashKvLayer kv, uint head, uint token, uint lane) {
-#pragma clang fp reassociate(off)
-  constexpr uint Blocks = HeadDim / 32;
-  float key[Blocks], value[Blocks];
-  float key_squares = 0.0f, value_squares = 0.0f;
-#pragma unroll
-  for (uint i = 0; i < Blocks; ++i) {
-    key[i] = float(keys[element + 32 * i + lane]);
-    value[i] = float(values[element + 32 * i + lane]);
-    key_squares += simd_sum(key[i] * key[i]);
-    value_squares += simd_sum(value[i] * value[i]);
-  }
-  const float clip = relative_attention_clip(key_squares, SPLASH_RELATIVE_ATTENTION_QK_CLIP);
-  const float inverse = rsqrt(value_squares / HeadDim + kRmsEpsilon);
-  bfloat clipped[Blocks], normalized[Blocks];
-#pragma unroll
-  for (uint i = 0; i < Blocks; ++i) {
-    clipped[i] = bfloat(key[i] * clip);
-    normalized[i] = bfloat(value[i] * inverse);
-  }
-  static_assert(splash_kv_element_per_dimension<CacheElement>(), "relative attention stores one element a dimension");
-  const SplashKvPageTensors<CacheElement> slab = SplashKvAddressing<KHeads, HeadDim, CacheElement>(kv, head).page(page);
-  if constexpr (!SplashKvFormat<CacheElement>::TokenScales) {
-#pragma unroll
-    for (uint i = 0; i < Blocks; ++i) {
-      slab.keys[splash_kv_key_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] = clipped[i];
-      slab.values[splash_kv_value_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] = normalized[i];
-    }
-  } else {
-    float2 maximum = 0.0f;
-#pragma unroll
-    for (uint i = 0; i < Blocks; ++i)
-      maximum = max(maximum, abs(float2(float(clipped[i]), float(normalized[i]))));
-    maximum = float2(simd_max(maximum.x), simd_max(maximum.y));
-#pragma unroll
-    for (uint i = 0; i < Blocks; ++i) {
-      slab.keys[splash_kv_key_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] =
-          splash_store_code(float(clipped[i]), maximum.x);
-      slab.values[splash_kv_value_index<KHeads, HeadDim>(0, 0, token, 32 * i + lane)] =
-          splash_store_code(float(normalized[i]), maximum.y);
-    }
-    if (lane == 0) {
-      const ulong scale_index = splash_q8_scale_index<KHeads>(0, 0, token);
-      slab.key_scales[scale_index] = maximum.x == 0.0f ? 0.0f : maximum.x / 127.0f;
-      slab.value_scales[scale_index] = maximum.y == 0.0f ? 0.0f : maximum.y / 127.0f;
-    }
-  }
 }
 
 // relative_attention_combine_splits of a tile's fused rows by the split that
