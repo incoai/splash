@@ -2,7 +2,7 @@
 // parity checks against another engine fed the same token ids.
 //
 //   teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS [--window END:ROWS...]
-//                  [--kv-format int8|bf16] [--state-format fp32|bf16] [--activations auto|bf16]
+//                  [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] [--activations auto|bf16]
 //                  [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] [--captures yes]
 //                  [--draft yes] [--captured-rows FILE]
 //
@@ -268,7 +268,7 @@ int main(int argc, char **argv) {
     try {
       if (argc < 5) {
         std::cerr << "usage: teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS "
-                     "[--window END:ROWS...] [--kv-format int8|bf16] [--state-format fp32|bf16] "
+                     "[--window END:ROWS...] [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] "
                      "[--activations auto|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
                      "[--captures yes] "
                      "[--draft yes] [--captured-rows FILE]\n";
@@ -296,9 +296,9 @@ int main(int argc, char **argv) {
           (option == "--captures" ? captures : draft) = true;
         }
         else if (option == "--kv-format") {
-          if (value != "int8" && value != "bf16")
-            throw std::invalid_argument("--kv-format takes int8 or bf16");
-          format = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+          const std::optional<kv::Format> parsed = kv::parseFormat(value);
+          if (!parsed) throw std::invalid_argument("--kv-format takes " + kv::formatChoices());
+          format = *parsed;
         } else if (option == "--state-format") {
           if (value != "fp32" && value != "bf16")
             throw std::invalid_argument("--state-format takes fp32 or bf16");
@@ -324,6 +324,8 @@ int main(int argc, char **argv) {
       // Streamed weights read on a pool of SSD readers, as the engine's do.
       loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
       const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
+      if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format))
+        throw std::invalid_argument(*refusal);
       model::LoadedModel model = model::loadModel(backend, root, descriptor, loadOptions);
       ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
       const uint32_t vocabulary =
@@ -362,7 +364,7 @@ int main(int argc, char **argv) {
         for (uint32_t page = 0; page < lanePages; ++page)
           windowTables[table].push_back(page + (table + 1) * lanePages);
       std::printf("device %s, %s KV, %s state, %zu ids\n", backend.capabilities().deviceName.c_str(),
-                  format == kv::Format::Int8 ? "int8" : "bf16", std::string(ops::formatName(stateFormat)).c_str(),
+                  std::string(kv::formatName(format)).c_str(), std::string(ops::formatName(stateFormat)).c_str(),
                   tokens.size());
       // The rows its draft reads in place of its target's, as bf16.
       const uint32_t rowWidth = model.draft.layout.targetHiddenSize();

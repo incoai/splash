@@ -194,7 +194,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--model-dir` | None | Prepare a local GGUF file or GGUF/MLX model directory without the Hub. See [local model files](models.md#local-model-files). |
 | `--mmproj` | None | A local GGUF target's vision projector; requires `--model-dir`. |
 | `--revision` | Default branch | Select an upstream target branch, tag, or commit. See [revisions](#revisions). |
-| `--draft-model` | The family's released DFlash2 draft | A compatible repository or local directory in its place. See [drafts](models.md#drafts). |
+| `--draft-model` | The family's released DFlash2 draft | A compatible repository or local directory containing the draft's BF16 weights, even for a quantized target. Splash quantizes the draft projections at load time. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft repository's default branch | A draft branch, tag or commit; a 40-hex commit pins the draft ([Revisions](#revisions)). |
 | `--language-only` | Off | Skip vision loading; image and PDF input is rejected. See [vision](models.md#vision). |
 | `--offline` | Off | Start the installed model without asking the Hub, as `HF_HUB_OFFLINE=1` does. See [revisions](#revisions). |
@@ -207,10 +207,11 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--max-memory` | Auto | Set the ceiling on Metal allocations in place of the automatic one, e.g. `28G`, up to the GPU's recommended working set less a margin; not combined process RSS. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit; past the 256K native window a model with YaRN turns it on. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How a model's weights load: `original`, the default, every weight as the model's files store it; `auto` its BF16 and F16 projections, routed experts and output head in the form the engine picks, which is Q8_0, the reference GGUF quantization of their values, in about half the memory and of the bytes each decode step reads (Inkling-2-Mini's release: 0.98 GiB less weights, a one-lane decode cycle 45.1 ms against 52.6 on a 16-core M5 Pro). Against 1.7.3, the default newly keeps a checkpoint's 16-bit projections as stored, which 1.7.3 loaded as Q8_0, and loads a GGUF's as 1.7.3 did; `auto` loads a checkpoint's (MLX, Model Optimizer, compressed-tensors, Inkling 2's release) and Flash-Next's hyper-connection projections as 1.7.3 did, and a GGUF's other 16-bit projections and heads, which 1.7.3 kept as stored, as Q8_0 too (Unsloth's UD-Q8_K_XL attention projections and heads, a Flash-Next GGUF's BF16 PLE projections). Routed experts whose values MXFP8 holds exactly load as MXFP8, and every quantized weight, router, gate, norm and token table as stored, under either; a model without 16-bit projections, as most quants are, loads the same weights under both. The start's `Runtime precision` line names the mode (`--activations`, below), and the two modes of such a model keep apart [persistent caches](#persistent-cache). The desktop app shows the option only for an installed model that has such weights, as its installation recorded (`quantizable_weights` in its `model.json`: whether the engine plans any of its tensors, a GGUF's or a checkpoint's, in another form under `auto`); the app gives a model installed before 1.7.4 that record as it launches, and a start gives it to the model it starts. See [16-bit weights](models.md#16-bit-weights). |
-| `--kv-format` | `int8` | Target KV storage: `int8` or `bf16`. See [KV cache precision](#kv-cache-precision). |
+| `--kv-format` | `int8` | Target KV storage: `int8`, `bf16`, or for Qwen4-35B-A3B `nvfp4`. See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | Recurrent state storage: `fp32` or `bf16`. See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
+| `--ple-file-cache` | `off` | An MLX checkpoint's streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B): `on` reads its rows' scales and biases through the macOS file cache while the Mac has room for their pages, 1.28 GB of Qwen4-35B-A3B's, outside `--max-memory`, so that a row the row cache lacks is one SSD read instead of three; `off` reads every row uncached. A GGUF's rows read uncached either way. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor; auto takes the memory the history staging already sets aside. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights and the cache. See [weight loading](internals.md#weight-loading). |
@@ -225,7 +226,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--reasoning-effort` | `SPLASH_REASONING_EFFORT` or each request's own | Effort of every Chat, Responses and Messages request, whatever the request asks; `none` (or `off`) turns thinking off. See [default reasoning effort](#default-reasoning-effort). |
 | `--default-reasoning-effort` | `SPLASH_DEFAULT_REASONING_EFFORT` or the template's | Effort of Chat and Responses requests that set none. See [default reasoning effort](#default-reasoning-effort). The desktop app's Thinking menu offers the efforts the installed model's own chat template tells apart, with its default named, as its installation recorded them (`reasoning` in its `model.json`, what `/v1/models` reports). |
 | `--thinking-token-budget` | `SPLASH_THINKING_TOKEN_BUDGET` or none | Thinking tokens of a request that sets no budget. See [thinking token budget](#thinking-token-budget). |
-| `--thinking-end-text` | `SPLASH_THINKING_END_TEXT` or the template's close | Text that ends thinking where a budget runs out, `</think>` its last token; unset, the close the chat template writes after a reasoning. See [thinking token budget](#thinking-token-budget). |
+| `--thinking-end-text` | `SPLASH_THINKING_END_TEXT` or the template's close | Text that ends thinking where a budget runs out, `</think>` its last token, which stands for Inkling 2's `<|end_message|>`; unset, the close the chat template writes after a reasoning. See [thinking token budget](#thinking-token-budget). |
 | `--strict-thinking` | `SPLASH_STRICT_THINKING` or off | While a request's thinking is open, never end its output on a stop token. See [strict thinking](#strict-thinking). |
 | `--chat-template-file` | The model's own | A Jinja chat template to render every request with, in place of the model's. See [custom chat templates](models.md#custom-chat-templates). |
 | `--max-request-size` | `128M` | Largest HTTP request body. See [request limits](api.md#request-limits-and-timeouts). |
@@ -555,20 +556,38 @@ whole table loads it with the weights instead, as `--ple-memory off` does. A
 table whose rows the GGUF does not store as the gathers read them (NVFP4,
 which the loader rebuilds, or any table of a rotated GGUF) loads with the
 weights, and the engine refuses a SIZE for it.
-This reservation is not a strict bound on host allocations: prefetch scratch,
+The reservation holds the buffer each thread that reads rows (the 32 readers
+and the two that stage) reads a row's blocks into, 16 KiB for rows up to
+8 KiB. It is not a strict bound on host allocations: prefetch scratch,
 excess vector capacity, job metadata, allocator overhead and reader stacks are
 additional, and oversized stages grow their scratch. Other models ignore a
 size with a warning.
 
 - A step's rows are staged before its PLE layer gathers them: the CPU copies
   each distinct row the step reads once into a small Shared buffer of the
-  step's scratch, from the cache or, for the rows it lacks, with uncached
-  (`F_NOCACHE`) row reads (90 bytes for IQ4_NL, 170 for Q8_0) by the engine's
-  32 SSD readers, which streamed experts share (`SsdReaders`,
+  step's scratch, from the cache or, for the rows it lacks, with row reads
+  by the engine's 32 SSD readers, which streamed experts share (`SsdReaders`,
   `runtime/model/SsdReaders.hpp`), and the staging thread itself
-  (`SparseRowStore`, `runtime/model/SparseRowStore.hpp`). The gather then
-  reads them with the table's own kernel, so a row's values are computed
-  exactly as from the table.
+  (`SparseRowStore`, `runtime/model/SparseRowStore.hpp`). A GGUF's row is one
+  uncached (`F_NOCACHE`) read of the 4 KiB blocks it lies in (90 bytes for
+  IQ4_NL, 170 for Q8_0). An MLX checkpoint's row reads its codes so, and its
+  scales and biases, which lie in planes of their own, the same way, so that
+  a row is three reads of the SSD. With `--ple-file-cache on` the scales and
+  biases read through the file cache while the host has room for their
+  pages: the pages kept of those planes (a ninth of a 4-bit table in groups of
+  64, 1.28 GB of Qwen4-35B-A3B's, more with smaller groups or bits) make a row
+  one read of the SSD. Those pages are the system's file cache, outside the
+  process, `--max-memory` and the plan. macOS takes them back by age with the
+  other file pages, without writing them, while the file cache is above its
+  floor (`vm.vm_page_filecache_min`, which macOS moves with its memory); below
+  it, it compresses other memory, the engine's too, to keep them. So the
+  planes read through the cache only while macOS reports normal pressure and
+  its file-backed pages are at least the planes' bytes above the floor, so
+  that other file pages fill it, sampled every 100 ms while rows are read;
+  otherwise they read uncached and the pages kept of them are dropped
+  (`CachedSpans`, `runtime/model/WeightSource.hpp`). Off, the default, they
+  read uncached. The gather then reads the rows with the table's own kernel,
+  so a row's values are computed exactly as from the table.
 - A prefill knows its rows on the CPU and stages them before its command is
   submitted. A decode cycle's rows are those of the draft's proposals, which
   only the GPU has: the verify hashes them on the GPU, and a host step of the
@@ -792,8 +811,20 @@ splash serve --model mlx-community/Qwen3.8-27B-4bit --kv-format bf16
 BF16 avoids target KV quantization, uses approximately twice the target KV
 memory, and can be slower at long contexts. Model weights are unchanged. Restart
 to switch formats. Omit `--kv-format` or use `--kv-format int8` for the default.
-The [SSD cache](#ssd-cache) supports both formats, preserving their stored
+The [SSD cache](#ssd-cache) supports every format, preserving their stored
 bytes without further quantization.
+
+`--kv-format nvfp4` stores Qwen4-35B-A3B's KV in the 4-bit format the model was
+trained with (quantization-aware, as vLLM's `--kv-cache-dtype nvfp4` and
+SGLang's `fp4_e4m3_block16` store it): each block of 16 dimensions of a key or
+value head holds 16 E2M1 codes and one E4M3 scale computed from the block, with
+no global scale. Its full-attention layers take 576 bytes a token each against
+INT8's 1,040 (6,400 B a token over its 10 layers with the block index's keys,
+which stay BF16, against 11,040 B), so the same KV memory holds about 1.7 times
+the context. The DFlash2 draft's own KV stays BF16. Other models refuse it at
+start (`--kv-format nvfp4 is the KV format Qwen4-35B-A3B was trained with; …`),
+and a [persistent cache](#persistent-cache) of NVFP4 pages is kept apart from
+INT8's and BF16's.
 
 On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, INT8 KV
 also quantizes the attention queries to INT8 where each split of dense attention
@@ -1341,7 +1372,10 @@ Each start follows the model's default branch, or the branch or tag
 commit, and when the Hub answered, another asks for the commit of the draft
 repository's default branch, or of the branch or tag `--draft-revision` names
 ([Drafts](models.md#drafts)). A new commit downloads only
-the files that changed and replaces the installed model once it is installed,
+the files that changed, and of a GGUF or safetensors file the earlier commit's
+copy holds, only the tensors that changed: the rest is taken from that copy, and
+the file is kept only once its SHA-256 is the one the Hub lists, else it
+downloads whole. It replaces the installed model once it is installed,
 freeing the earlier commit's files, unless another tool's files share its
 snapshot. An older `--revision` downloads them again, as a new commit that then
 fails to load would need. There is no update flag; to stay on one commit,
@@ -1355,9 +1389,12 @@ asks the Hub for that commit's listing, to take its tower in, until it has the
 tower or the listing has none Splash serves ([Vision](models.md#vision)).
 A 40-hex `--draft-revision` pins the draft as a 40-hex `--revision` pins the
 target: its first installation takes that commit, and no start asks for the
-draft again. Each `--draft-revision` is an installation of its own, beside
-the model's without one; it cannot be combined with `--model-dir` or a local
-`--draft-model` directory, which name files, not a repository's commits.
+draft again. Without `--draft-model`, the commit may be one of a draft the
+family named before, as RadixArk's for Qwen4-35B-A3B until 1.8.0
+([Drafts](models.md#drafts)). Each `--draft-revision` is an installation of
+its own, beside the model's without one; it cannot be combined with
+`--model-dir` or a local `--draft-model` directory, which name files, not a
+repository's commits.
 
 When the Hub does not answer, or a new commit cannot be installed, the
 installed model starts, with a line naming the reason. Without the Hub, Splash
@@ -1446,7 +1483,11 @@ renders an alias: `high` for `medium`, `xhigh` for `high` and `max`, `low` for
 `minimal`; one that rejects `none` renders by `enable_thinking` alone while
 thinking is off. Qwen4's templates take `xhigh`, `high`, `low` and `off` alone,
 so on Qwen4 `medium` renders as `high`, `max` as `xhigh`, `minimal` as `low`
-and `none` as `off`. A
+and `none` as `off`. The server logs the first request of each effort served
+as its alias, as
+`Reasoning effort · medium is served as high: the chat template of <model> rejects medium`,
+and `/status` lists each such effort with its alias as
+`reasoning_effort_aliases` (`{"medium": "high"}`). A
 template that cannot give the thinking a request asks for, one that always or
 never thinks, renders as it can, and the request reasons as its prompt does. A
 template that refuses a request's messages returns 400 with its reason.
@@ -1474,7 +1515,8 @@ how long it reasons, and at `none` it still reasons, briefly. Its effort
 reaches the model, so `/v1/models` lists its efforts and `--reasoning-effort`
 and `--default-reasoning-effort` set them, but turns nothing on or off:
 `/status` reports `reasoning_switch` `false`, as for Flint, and a client must
-leave room for the reasoning in a request's output limit.
+leave room for the reasoning in a request's output limit, which a [thinking
+budget](#thinking-token-budget) caps at every effort.
 
 ```sh
 splash serve --model mlx-community/Qwen3.8-27B-4bit --default-reasoning-effort none
@@ -1585,9 +1627,15 @@ request thinks on until the character is complete, a token or a few, and its
   server's budget; unset, thinking has no cap.
 - `--thinking-end-text TEXT` (or `SPLASH_THINKING_END_TEXT`) is the server's
   thinking end: text without the template's special tokens, then `</think>` as
-  its own token, at most 64 tokens in all. The server checks the text with the
-  model's tokenizer when it starts, and stops with an error on one that breaks
-  these rules. Unset, the end is the close the chat template writes after a
+  its own token, at most 64 tokens in all. For Inkling 2, whose
+  `<|end_message|>` closes its thinking, and Muse Glimmer, whose `<|eom|>`
+  does, the `</think>` stands for that close, so that one text ends every
+  model's thinking, as the app passes it to each. The server checks the text
+  with the model's tokenizer when it starts, and stops with an error on one
+  that breaks these rules; an Inkling 2, Flint or Muse Glimmer model the app
+  starts leaves such a text out instead, with a warning line,
+  and ends its thinking at its close, as the app passes its one text to every
+  model. Unset, the end is the close the chat template writes after a
   reasoning, which the server probes at startup: a line break then `</think>`
   for Qwen's templates, `</think>` alone for Flint's. The next request then
   renders the close of a reply whose thinking the budget ended as the tokens
@@ -1614,25 +1662,33 @@ splash serve --model mlx-community/Qwen3.8-27B-4bit --thinking-token-budget 1200
   --thinking-end-text $'\n\nConsidering the limited time, I have to give the solution based on the thinking directly now.\n</think>'
 ```
 
-A budget applies only where generation starts in a thinking block, and one the
+A budget applies where generation starts in a thinking block, and where the
+model opens its thinking itself, as Flint (`<think>`), Inkling 2
+(`<|content_thinking|>`, after `<|message_model|>`) and Muse Glimmer (its
+message to itself, ` to=self<|message|>`, closed by `<|eom|>`) do. Flint and
+Muse Glimmer reason only where their output begins, and the budget caps that
+block. Inkling 2 may reason again
+after text, and the budget counts the thinking of every block it opens together,
+a block the model closes itself leaving the tokens it did not spend to the next.
+Once the budget has run out, the engine ends the open block and the model opens
+no other, none at all under a budget of 0, so that it answers or calls a tool
+next. Its opening's tokens count toward the output limit, and a budget the
 output limit reaches first changes nothing; the output limit can also cut the
 end short. Where the context leaves a request less room than its output limit,
 the budget keeps its share of that room, and the answer the rest, a limit past
 the budget plus the room counting as the budget plus the room: a budget of
 24,576 under a limit of 32,768 with 20,000 tokens of context left ends thinking
 at 15,000, and one of 8,192 under a limit of 2,147,483,647 with 122,072 left at
-7,676. A model that opens its thinking itself, as Flint, Inkling 2 and Muse
-Glimmer do, never starts in one, and a budget caps nothing for it: the
-family's option report (`install/families.py`), which the app reads, lists
-`--thinking-token-budget` and `--thinking-end-text` as acting on none of its
-models. Where the output may call a tool, a
-call's opening ends thinking too, so the end never lands inside a call. The
-engine takes any `<tool_call>` token for that opening, while the reply's
-reasoning ends only where `<tool_call>` is followed by `\n<function=`: a stray
-`<tool_call>` in the thinking ends the budget's count while the reasoning goes
-on, and the request's `reasoning_tokens` can then exceed the budget. Only the
-end is forced, and a close the model selects itself before the budget ends the
-count. Text completions have no reasoning split and refuse a budget with 400.
+7,676. The family's option report (`install/families.py`), which the app reads,
+offers `--thinking-token-budget` and `--thinking-end-text` to a family whose
+prompt or model opens the reasoning. Where the output may call a tool, a call's
+opening ends thinking too, so the end never lands inside a call. The engine
+takes any `<tool_call>` token for that opening, while the reply's reasoning ends
+only where `<tool_call>` is followed by `\n<function=`: a stray `<tool_call>` in
+the thinking ends the budget's count while the reasoning goes on, and the
+request's `reasoning_tokens` can then exceed the budget. Only the end is forced,
+and a close the model selects itself before the budget ends the count. Text
+completions have no reasoning split and refuse a budget with 400.
 
 ## Strict thinking
 

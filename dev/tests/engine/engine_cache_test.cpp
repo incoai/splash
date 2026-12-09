@@ -5939,6 +5939,30 @@ void testAUnitLeavesWhenNoLaneOrPointHoldsIt() {
   cache.checkInvariants();
 }
 
+// A lane lets go of the units its window passed before its growth takes the next command's blocks, as a prefill
+// grows for its next chunk before the cut that chunk reads: it holds at most the units of its window's blocks, its
+// open page's and its new blocks', the floor the memory plan counts (kvWindowFloorBlocks), never the last
+// command's beside the next's.
+void testALaneLetsGoOfThePassedUnitsBeforeItGrows() {
+  Windowed windowed;
+  engine::Cache &cache = windowed.cache;
+  constexpr uint32_t kCommand = 4, kFloorBlocks = Windowed::kWindowPages + kCommand + 1;
+  const std::vector<uint32_t> prompt = Windowed::prompt(5600, 3 * kCommand);
+  cache.beginRequest(1);
+  for (uint32_t pages = kCommand; pages <= 3 * kCommand; pages += kCommand) {
+    require(admitTokens(cache, 1, pages * KvCache::pageTokens + 1).granted(), "windowed KV was refused");
+    const uint32_t held = cache.snapshot().pool.pagesActive;
+    const uint32_t floor = pages + 1 + std::min(pages + 1, kFloorBlocks) * Windowed::kUnitPages;
+    require(held == floor, "a lane grown to " + std::to_string(pages + 1) + " pages held " + std::to_string(held) +
+                               " of them, past the floor's " + std::to_string(floor));
+    static_cast<void>(cache.cutPageTable(1));
+    cache.publishCommittedBlocks(1, prompt, pages * KvCache::pageTokens, {});
+  }
+  cache.checkInvariants();
+  cache.endRequest(1);
+  cache.checkInvariants();
+}
+
 // Two lanes that write the same blocks at once, as two requests of one prompt
 // do, share them, the later writer's base pages taking the blocks over. The
 // first lane then holds those blocks' units for its tail only through the
@@ -6784,6 +6808,162 @@ void testAnEditOfTheLastMessageResumesAtThePreviousReplysEnd() {
           "an edit of the last message resumed at " + std::to_string(turns.resumes(edit)) +
               " tokens, not at the reply's end before it");
   turns.cache.checkInvariants();
+}
+
+// A client whose prompt leaves the conversation before its end: a message after the last user message (retrieved
+// text, a reminder, the date) that the next turn's history drops. Each turn's replay point lies on that message's
+// page, which no later turn reaches, and the conversation resumes at the junction where a turn left the one before
+// it, until a later junction lies far enough past it to be published (Engine::kMinimumJunctionGain). A turn's replay
+// point, in use while the turn runs, is no request going on from that junction, as it is none once the turn has
+// finished: the junction stays a point through the turn, and a capture of the reply at the memory wall, an optional
+// claim that takes history first, leaves it for the next turn.
+void testARunningTurnsReplayPointLeavesItsJunctionAPoint() {
+  test::TestKvStorage storage{64, 100, 1};
+  KvPool pool{storage, 0};
+  engine::Cache cache(pool, nullptr, nullptr);
+  std::vector<uint32_t> conversation(8 * KvCache::pageTokens);
+  std::iota(conversation.begin(), conversation.end(), 1000u);
+  // Turn `turn`: the conversation's first turn + 3 pages, a page of its own trailing message, and a token past it.
+  const auto prompt = [&](uint32_t turn) {
+    std::vector<uint32_t> tokens(conversation.begin(), conversation.begin() + (turn + 3) * KvCache::pageTokens);
+    for (uint32_t token = 0; token <= KvCache::pageTokens; ++token)
+      tokens.push_back(50'000 + turn * 100 + token);
+    return tokens;
+  };
+  const auto publish = [&](uint64_t request, uint32_t pages) {
+    const uint64_t block = cache.blockAt(request, pages * KvCache::pageTokens);
+    cache.publishCompositeState(block, std::make_shared<TestState>(100), false, request);
+    return block;
+  };
+  // A turn resumes at what its lookup finds, runs its prompt, publishes the junction at `junction` pages if any and
+  // its replay point, which it uses until it ends, as the engine does (Engine::publishStateBoundary).
+  std::optional<StateUse> use;
+  const auto start = [&](uint32_t turn, uint32_t resumes, uint32_t junction) {
+    const std::vector<uint32_t> tokens = prompt(turn);
+    cache.beginRequest(turn);
+    CacheLookup lookup = cache.lookup(tokens, {});
+    require(lookup.resumeBoundary() == resumes && (!lookup.state || admitRestore(cache, turn, lookup).granted()),
+            "turn " + std::to_string(turn) + " resumed at " + std::to_string(lookup.resumeBoundary()) +
+                " tokens, not at " + std::to_string(resumes));
+    lookup = {};
+    require(admitTokens(cache, turn, (turn + 4) * KvCache::pageTokens + 1).granted(),
+            "fixture: a turn's pages were refused");
+    cache.publishCommittedBlocks(turn, tokens, (turn + 4) * KvCache::pageTokens, {});
+    const uint64_t left = junction ? publish(turn, junction) : 0;
+    use.emplace(cache.useState(cache.blockAt(turn, (turn + 4) * KvCache::pageTokens)));
+    static_cast<void>(publish(turn, turn + 4));
+    return left;
+  };
+  const auto end = [&](uint32_t turn) {
+    cache.endRequest(turn);
+    use.reset();
+  };
+  static_cast<void>(start(1, 0, 0));
+  end(1);
+  // The second turn leaves the first after its 4 pages, where it publishes the junction.
+  const uint64_t junction = start(2, 0, 4);
+  end(2);
+  // The third leaves the second a page past it, too near for a junction.
+  static_cast<void>(start(3, 4 * KvCache::pageTokens, 0));
+  const bool point = cache.newestPoint(junction);
+  require(test::freeFromCache(cache,
+                              {.cls = ClaimClass::Optional,
+                               .requestId = 3,
+                               .reach = ReclaimClass::Ordinary,
+                               .timing = NeedTiming::Immediate},
+                              {.stateBuffers = 1})
+              .gave(),
+          "fixture: the capture's claim took no state");
+  end(3);
+  const CacheLookup next = cache.lookup(prompt(4), {});
+  require(point && next.state && next.resumeBoundary() == 4 * KvCache::pageTokens && !next.lostState,
+          std::string(point ? "" : "the running turn's replay point made the junction it resumed at history; ") +
+              "after a capture of its reply at the memory wall, the next turn resumed at " +
+              std::to_string(next.resumeBoundary()) + " tokens" + (next.lostState ? ", its junction lost" : "") +
+              ", not at the junction");
+  cache.checkInvariants();
+}
+
+// Review of #1073's fix: the same trailing-message conversation, but a side branch (an earlier message edited, or a
+// sub-conversation) went on two requests deep from the junction the main line resumes at. Two conversations parted
+// below the junction; the main line's running turn resumes there and its next turn resumes there again. A capture of
+// its reply at the memory wall must leave the junction for the next turn, as it does for a conversation with no side
+// branch.
+void testAForkedJunctionStaysAPointWhileItsTurnRuns() {
+  test::TestKvStorage storage{64, 100, 1};
+  KvPool pool{storage, 0};
+  engine::Cache cache(pool, nullptr, nullptr);
+  std::vector<uint32_t> conversation(8 * KvCache::pageTokens);
+  std::iota(conversation.begin(), conversation.end(), 1000u);
+  const auto prompt = [&](uint32_t turn) {
+    std::vector<uint32_t> tokens(conversation.begin(), conversation.begin() + (turn + 3) * KvCache::pageTokens);
+    for (uint32_t token = 0; token <= KvCache::pageTokens; ++token)
+      tokens.push_back(50'000 + turn * 100 + token);
+    return tokens;
+  };
+  const auto publish = [&](uint64_t request, uint32_t pages) {
+    const uint64_t block = cache.blockAt(request, pages * KvCache::pageTokens);
+    cache.publishCompositeState(block, std::make_shared<TestState>(100), false, request);
+    return block;
+  };
+  // A request of `tokens` resumes at `resumes`, runs to `pages`, publishes the junction at `junction` pages if any
+  // and its replay point at `pages`, which it uses until it ends.
+  std::optional<StateUse> use;
+  const auto run = [&](uint64_t request, const std::vector<uint32_t> &tokens, uint32_t pages, uint32_t resumes,
+                       uint32_t junction) {
+    cache.beginRequest(request);
+    CacheLookup lookup = cache.lookup(tokens, {});
+    require(lookup.resumeBoundary() == resumes && (!lookup.state || admitRestore(cache, request, lookup).granted()),
+            "fixture: request " + std::to_string(request) + " resumed at " + std::to_string(lookup.resumeBoundary()) +
+                " tokens, not at " + std::to_string(resumes));
+    lookup = {};
+    require(admitTokens(cache, request, pages * KvCache::pageTokens + 1).granted(),
+            "fixture: a request's pages were refused");
+    cache.publishCommittedBlocks(request, tokens, pages * KvCache::pageTokens, {});
+    const uint64_t left = junction ? publish(request, junction) : 0;
+    use.emplace(cache.useState(cache.blockAt(request, pages * KvCache::pageTokens)));
+    static_cast<void>(publish(request, pages));
+    return left;
+  };
+  const auto end = [&](uint64_t request) {
+    cache.endRequest(request);
+    use.reset();
+  };
+  static_cast<void>(run(1, prompt(1), 5, 0, 0));
+  end(1);
+  const uint64_t junction = run(2, prompt(2), 6, 0, 4);
+  end(2);
+  // The side branch: the junction's 4 pages, then pages of its own, two requests deep.
+  std::vector<uint32_t> side(conversation.begin(), conversation.begin() + 4 * KvCache::pageTokens);
+  for (uint32_t token = 0; token < 4 * KvCache::pageTokens + 1; ++token)
+    side.push_back(70'000 + token);
+  const auto sidePrompt = [&](uint32_t pages) {
+    return std::vector<uint32_t>(side.begin(), side.begin() + pages * KvCache::pageTokens + 1);
+  };
+  static_cast<void>(run(20, sidePrompt(6), 6, 4 * KvCache::pageTokens, 0));
+  end(20);
+  static_cast<void>(run(21, sidePrompt(8), 8, 6 * KvCache::pageTokens, 0));
+  end(21);
+  // The main line's third turn leaves the second a page past the junction, too near for a junction of its own.
+  static_cast<void>(run(3, prompt(3), 7, 4 * KvCache::pageTokens, 0));
+  const bool point = cache.newestPoint(junction);
+  require(test::freeFromCache(cache,
+                              {.cls = ClaimClass::Optional,
+                               .requestId = 3,
+                               .reach = ReclaimClass::Ordinary,
+                               .timing = NeedTiming::Immediate},
+                              {.stateBuffers = 1})
+              .gave(),
+          "fixture: the capture's claim took no state");
+  end(3);
+  const CacheLookup next = cache.lookup(prompt(4), {});
+  require(point && next.state && next.resumeBoundary() == 4 * KvCache::pageTokens && !next.lostState,
+          std::string(point ? "" : "with a side branch below it, the running turn's replay point left the junction "
+                                   "it resumed at history; ") +
+              "after a capture of its reply at the memory wall, the next turn resumed at " +
+              std::to_string(next.resumeBoundary()) + " tokens" + (next.lostState ? ", its junction lost" : "") +
+              ", not at the junction");
+  cache.checkInvariants();
 }
 
 // The main line going on: the reply's end before a turn's prompt is history once the next turn renders that turn's
@@ -10154,6 +10334,7 @@ int main() {
     testWindowUnitsGoWithTheirBlocks();
     testStateTailsCountOnTheirBlocks();
     testAUnitLeavesWhenNoLaneOrPointHoldsIt();
+    testALaneLetsGoOfThePassedUnitsBeforeItGrows();
     testStatesNeedTheUnitsOfTheirTail();
     testATailHeldThroughItsPublicationKeepsTheUnitsOfBlocksAnotherWriterTookOver();
     testHistoryThatSharesAUnitLeavesTogether();
@@ -10208,6 +10389,8 @@ int main() {
     testASideRequestFromTheTipLeavesTheTipAPoint();
     testAShortSideAnswerFromTheTipLeavesTheTipAPoint();
     testAnEditOfTheLastMessageResumesAtThePreviousReplysEnd();
+    testAForkedJunctionStaysAPointWhileItsTurnRuns();
+    testARunningTurnsReplayPointLeavesItsJunctionAPoint();
     testAConversationGoingOnTwiceMakesItsPointsHistory();
     testAHeadThatMovesWithItsConversationIsHistoryBehindIt();
     testASiblingReplyIsNoOrphanWhileItsConversationMayGoOn();

@@ -469,6 +469,42 @@ kernel void moe_combine(
       bfloat(moe_combine_value(expert_output, route_rows, routing_weights, residual, params, row, dimension));
 }
 
+// Vectorized MoE combine for 256-aligned hidden widths: one 32-thread
+// simdgroup per 256-element tile (8 bf16 values = 16 bytes per thread),
+// broadcasting each route's row and weight across the simdgroup while keeping
+// the exact per-element fp32 route accumulation order of moe_combine.
+kernel void moe_combine_vec(
+    device const bfloat *expert_output [[buffer(0)]],
+    device const uint *route_rows [[buffer(1)]],
+    device const float *routing_weights [[buffer(2)]],
+    device const bfloat *residual [[buffer(3)]],
+    device bfloat *output [[buffer(4)]],
+    constant MoeCombineParams &params [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = group.x;
+  const uint dimension = group.y * 256 + lane * 8;
+  if (row >= params.rows || dimension >= params.hidden_size)
+    return;
+  const ulong base = ulong(row) * params.hidden_size + dimension;
+  const uint4 res = *reinterpret_cast<device const uint4 *>(residual + base);
+  float4 lo = float4(as_type<bfloat4>(res.xy));
+  float4 hi = float4(as_type<bfloat4>(res.zw));
+  const ulong route = ulong(row) * params.routes_per_row;
+  for (uint slot = 0; slot < params.routes_per_row; ++slot) {
+    const uint grouped = route_rows[route + slot];
+    if (grouped == ~0u)
+      continue;
+    const float weight = routing_weights[route + slot];
+    const uint4 exp = *reinterpret_cast<device const uint4 *>(
+        expert_output + ulong(grouped) * params.hidden_size + dimension);
+    lo += weight * float4(as_type<bfloat4>(exp.xy));
+    hi += weight * float4(as_type<bfloat4>(exp.zw));
+  }
+  *reinterpret_cast<device uint4 *>(output + base) =
+      uint4(as_type<uint2>(bfloat4(lo)), as_type<uint2>(bfloat4(hi)));
+}
+
 // A verify step's combine and the short convolution of its rows
 // (MoeCombineConvolutionParams, ops::MoeCombineConvolution), what moe_combine
 // and then short_convolution's ROUNDED_SUM of its rows write, in one

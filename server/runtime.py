@@ -9,6 +9,7 @@ callers should use ``RuntimeCall.result`` on their own thread.
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import math
 import os
@@ -662,6 +663,17 @@ class MultiplexedRuntime:
                 and self._ready_message is not None
                 and self._terminal_error is None
             )
+
+    @contextlib.contextmanager
+    def serving_held(self):
+        """Whether the engine serves (ready), with the state lock under which
+        a failure fences it (_begin_generation_failure sets _terminal_error)
+        held while the caller acts on the answer: an engine read as serving
+        is not fenced until the caller is done. The runtime calls no listener
+        or callback under this lock, so a caller may hold its own lock around
+        it."""
+        with self._state_lock:
+            yield self.ready
 
     @property
     def last_start_seconds(self) -> float | None:

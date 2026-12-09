@@ -598,7 +598,11 @@ class GlimmerPromptTests(unittest.TestCase):
                 body = fixtures.chat_body(**options)
                 job = frontend.prepare(body, deadline=fixtures.FOREVER)
                 self.assertFalse(job.thinking)
-                self.assertIsNone(job.thinking_token_budget)
+                # The model opens its reasoning itself (think_start_ids),
+                # which a budget caps from its opening.
+                self.assertEqual(
+                    job.thinking_token_budget, options.get("thinking_token_budget")
+                )
                 prompt = frontend.apply_template(body, deadline=fixtures.FOREVER)
                 self.assertIn(f"\n\nReasoning strength: {strength}.\n\n", prompt)
                 self.assertEqual(prompt.count("Reasoning strength"), 1)

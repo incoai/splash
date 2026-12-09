@@ -19,7 +19,7 @@ from unittest import mock
 import httpx
 from huggingface_hub.errors import IncompleteSnapshotError, RepositoryNotFoundError
 
-from dev.tests.install.test_cached import vision_target
+from dev.tests.install.test_cached import cached_main, qwen4_gguf, vision_target
 from dev.tests.installer_fixtures import (
     CONFIGS,
     DENSE,
@@ -27,9 +27,14 @@ from dev.tests.installer_fixtures import (
     FLINT,
     GGUF_CONFIGS,
     INKLING,
+    ISTA,
+    ISTA_FIRST,
+    ISTA_TABLES,
     MODEL,
     MOE,
     PROCESSOR,
+    QWEN4,
+    RADIXARK_DRAFT,
     FakeHub,
     blob_bytes,
     cached_snapshot,
@@ -38,6 +43,8 @@ from dev.tests.installer_fixtures import (
     family_config,
     fixture,
     http_error,
+    ista_qwen4,
+    linked_table,
     listing,
     missing_repository,
     missing_revision,
@@ -86,10 +93,64 @@ class UpstreamTest(unittest.TestCase):
 
     def test_every_family_names_its_own_draft_repository(self):
         repos = [family.draft_repo for family in families.FAMILIES]
+        # The drafts a family named before are no family's now.
+        repos += [repo for family in families.FAMILIES for repo in family.former_drafts]
         for repo in repos:
             with self.subTest(repo=repo):
                 self.assertEqual(models.validate_repo_id(repo), repo)
         self.assertEqual(len(set(repos)), len(repos))
+
+    def test_a_former_draft_stands_in_until_a_start_reaches_the_hub(self):
+        """Without the Hub, a Qwen4-35B-A3B model installs from a Hub cache
+        that holds RadixArk's draft, the family's before 1.8.0, and not
+        incoai's, its draft now, with RadixArk's, in a line that names it
+        and says how incoai's is had: a start pinned to a target commit
+        never asks for the draft again, and is told only which it takes; a
+        draft the selection names is refused, as before. Its next start that
+        reaches the Hub moves it to incoai's, fetching it, as the app's check
+        for updates does."""
+        fake = FakeHub(self, self.cache)
+        repo, own, former = (
+            "someone/Qwen4-35B-A3B-GGUF",
+            QWEN4.draft_repo,
+            RADIXARK_DRAFT,
+        )
+        fake.publish(repo, "a" * 40, qwen4_gguf)
+        fake.publish(own, DRAFT_COMMIT, lambda p: draft_dir(p, QWEN4))
+        cached_main(self.cache, repo, "a" * 40, qwen4_gguf)
+        cached_main(self.cache, former, "b" * 40, lambda p: draft_dir(p, QWEN4))
+        chosen = selection(self.root, repo + ":Q2_0")
+        pinned = selection(self.root, repo + ":Q2_0", revision="a" * 40)
+        lacks = (
+            f"Drafting with {former}@{'b' * 12}, Qwen4-35B-A3B's former draft: "
+            f"the Hub cache lacks its draft, {own}"
+        )
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            output, _ = self.prepare(chosen)
+            self.assertIn(
+                f"{lacks}; a later start that reaches the Hub installs it.\n", output
+            )
+            output, _ = self.prepare(pinned)
+            self.assertIn(f"{lacks}.\n", output)
+            with self.assertRaisesRegex(models.ModelError, f"cannot resolve {own}: "):
+                self.prepare(selection(self.root, repo + ":Q2_0", draft_model=own))
+        for installed in (chosen, pinned):
+            self.assertEqual(
+                assembly.verify(installed.link)["sources"]["draft"],
+                {"repo": former, "revision": "b" * 40},
+            )
+        self.assertEqual((fake.requests, fake.downloads), ([], []))
+        output, _ = self.prepare(chosen)
+        self.assertIn(
+            f"Updating {repo}:Q2_0: its draft is now {own}@{DRAFT_COMMIT[:12]}.", output
+        )
+        self.assertEqual(
+            assembly.verify(chosen.link)["sources"]["draft"],
+            {"repo": own, "revision": DRAFT_COMMIT},
+        )
+        self.assertEqual(
+            sorted(fake.downloads), [f"{own}/config.json", f"{own}/model.safetensors"]
+        )
 
     def test_the_engine_says_what_weights_auto_changes_of_an_assemblys_target(self):
         # What the app offers --weights by is the engine's answer, asked of
@@ -668,20 +729,20 @@ class UpstreamTest(unittest.TestCase):
         for build in builds:
             with self.subTest(build=build):
                 self.assertEqual(
-                    upstream.select_gguf(files, build), ([first[build], q8_0], False)
+                    upstream.select_gguf(files, build), ([first[build], bf16], False)
                 )
         # Only one table, whatever its type, serves every build; several
-        # without a Q8_0 one name none.
+        # without a BF16 or a Q8_0 one name none.
         self.assertEqual(
-            upstream.select_gguf(files - {q8_0}, "IQ3_XXS"),
-            ([first["IQ3_XXS"], bf16], False),
+            upstream.select_gguf(files - {bf16}, "IQ3_XXS"),
+            ([first["IQ3_XXS"], q8_0], False),
         )
-        f16 = "ngram/Qwen4-35B-A3B-ngram-F16.gguf"
+        f16, q4_0 = (f"ngram/Qwen4-35B-A3B-ngram-{t}.gguf" for t in ("F16", "Q4_0"))
         with self.assertRaisesRegex(
             models.ModelError,
             "the split GGUF Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS is incomplete",
         ):
-            upstream.select_gguf(files - {q8_0} | {f16}, "IQ3_XXS")
+            upstream.select_gguf(files - {q8_0, bf16} | {f16, q4_0}, "IQ3_XXS")
         # A prefix of several builds names none of them, and the listing
         # counts each build's table among its parts.
         with self.assertRaisesRegex(
@@ -706,10 +767,136 @@ class UpstreamTest(unittest.TestCase):
             )
         # The native loader finds the table under its build's last part's name.
         self.assertEqual(
-            upstream.part_names([first["IQ3_XXS"], q8_0]),
+            upstream.part_names([first["IQ3_XXS"], bf16]),
             [first["IQ3_XXS"], "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"],
         )
         self.assertEqual(upstream.part_names(sorted(whole)), sorted(whole))
+
+    def test_a_split_gguf_takes_the_bf16_table_unless_its_variant_names_another(self):
+        # ISTA-DASLab's Qwen4-35B-A3B GSQ-RCO repository at 5ad37d06, of the
+        # sizes the Hub lists: they quantized each build against the BF16
+        # table and keep the Q8_0 one for small disks.
+        builds = {"IQ2_S": 13386391840, "IQ3_XXS": 15537914144}
+        first = {b: f"Qwen4-35B-A3B-GSQ-RCO-{b}-00001-of-00002.gguf" for b in builds}
+        q8_0, bf16 = (f"ngram/Qwen4-35B-A3B-ngram-{t}.gguf" for t in ("Q8_0", "BF16"))
+        sizes = {first[b]: size for b, size in builds.items()}
+        sizes |= {q8_0: 21760487616, bf16: 40960917696}
+        files = set(sizes) | {"mmproj-Qwen4-35B-A3B-BF16.gguf", "README.md"}
+        build = first["IQ3_XXS"]
+        for variant, table in (
+            ("IQ3_XXS", bf16),
+            ("IQ3_XXS-ngram-BF16", bf16),
+            ("IQ3_XXS-ngram-Q8_0", q8_0),
+            ("iq3_xxs-NGRAM-q8_0", q8_0),
+        ):
+            with self.subTest(variant=variant):
+                self.assertEqual(
+                    upstream.select_gguf(files, variant), ([build, table], False)
+                )
+        # Without a BF16 table Q8_0 is taken, and a variant names any other.
+        f16 = "ngram/Qwen4-35B-A3B-ngram-F16.gguf"
+        for variant, table in (("IQ3_XXS", q8_0), ("IQ3_XXS-ngram-F16", f16)):
+            with self.subTest(variant=variant, tables="Q8_0 and F16"):
+                self.assertEqual(
+                    upstream.select_gguf(files - {bf16} | {f16}, variant),
+                    ([build, table], False),
+                )
+        # A repository of one table takes it, by its type or without one;
+        # another type names no target.
+        for variant in ("IQ3_XXS", "IQ3_XXS-ngram-Q8_0"):
+            with self.subTest(variant=variant, tables="Q8_0"):
+                self.assertEqual(
+                    upstream.select_gguf(files - {bf16}, variant),
+                    ([build, q8_0], False),
+                )
+        with self.assertRaisesRegex(
+            models.ModelError, r"^no single GGUF matches :IQ3_XXS-ngram-BF16 "
+        ):
+            upstream.select_gguf(files - {bf16}, "IQ3_XXS-ngram-BF16")
+        # The tables' folder holds no target, though it holds one GGUF.
+        with self.assertRaisesRegex(
+            models.ModelError,
+            r"^no single GGUF matches :ngram \(GGUF targets: [^;]*-IQ3_XXS "
+            r"\(split, 2 parts\)\)$",
+        ):
+            upstream.select_gguf(files - {bf16}, "ngram")
+        # The listing names each target's size with the table it takes, and
+        # the tables, with how a variant takes the other.
+        with self.assertRaisesRegex(
+            models.ModelError,
+            re.escape(
+                "select a GGUF with OWNER/REPO:VARIANT (GGUF targets: "
+                "Qwen4-35B-A3B-GSQ-RCO-IQ2_S (split, 2 parts, 54.35 GB), "
+                "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS (split, 2 parts, 56.50 GB); a "
+                f"split GGUF's last part: {bf16} (40.96 GB) by default, "
+                f"{q8_0} (21.76 GB) by :VARIANT-ngram-Q8_0)"
+            ),
+        ):
+            upstream.select_gguf(files, None, sizes)
+        with self.assertRaisesRegex(
+            models.ModelError,
+            re.escape(
+                "no single GGUF matches :IQ-ngram-Q8_0 (GGUF targets: "
+                "Qwen4-35B-A3B-GSQ-RCO-IQ2_S (split, 2 parts, 35.15 GB), "
+                "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS (split, 2 parts, 37.30 GB))"
+            ),
+        ):
+            upstream.select_gguf(files, "IQ-ngram-Q8_0", sizes)
+
+    def test_an_installation_keeps_its_n_gram_table_through_an_update(self):
+        fake = fake_hub(self, self.cache)
+        fake.publish(ISTA, "a" * 40, ista_qwen4)
+        chosen = selection(self.root, ISTA + ":IQ3_XXS")
+        # 1.7.8 took the Q8_0 table.
+        with mock.patch.object(upstream, "TABLE_TYPES", ("Q8_0",)):
+            self.prepare(chosen)
+        self.assertEqual(linked_table(chosen.link), ISTA_TABLES["Q8_0"])
+        # A start of the commit, and one of a new commit, keep it and fetch
+        # no other table.
+        output, _ = self.prepare(chosen)
+        self.assertIn("is already installed", output)
+        fake.publish(ISTA, "b" * 40, ista_qwen4)
+        fake.downloads.clear()
+        output, _ = self.prepare(chosen)
+        self.assertIn(f"{ISTA} moved from {'a' * 12} to {'b' * 12}.", output)
+        # The fixture's table is of a few bytes; no other table is named.
+        self.assertIn(f"its last part {ISTA_TABLES['Q8_0']} (0.00 GB).\n", output)
+        record = assembly.verify(chosen.link)
+        self.assertEqual(record["sources"]["target"]["revision"], "b" * 40)
+        self.assertEqual(linked_table(chosen.link), ISTA_TABLES["Q8_0"])
+        self.assertNotIn(f"{ISTA}/{ISTA_TABLES['BF16']}", fake.downloads)
+        # So does one that no longer verifies, its files' times changed, as
+        # a copy to another Mac or disk changes them: its record names it.
+        record = assembly.verify(chosen.link)
+        first = Path(record["files"]["target/" + ISTA_FIRST]["path"]).resolve()
+        os.chmod(first, first.stat().st_mode)
+        fake.downloads.clear()
+        output, _ = self.prepare(chosen)
+        self.assertIn(f"Reinstalling {ISTA}:IQ3_XXS: resolved model file", output)
+        self.assertEqual(linked_table(chosen.link), ISTA_TABLES["Q8_0"])
+        self.assertEqual(fake.downloads, [])
+        # A new installation takes the BF16 table, naming how :VARIANT takes
+        # the Q8_0 one, and :VARIANT-ngram-Q8_0 the Q8_0 one, which the cache
+        # holds.
+        fresh = selection(self.root / "fresh", ISTA + ":IQ3_XXS")
+        output, _ = self.prepare(fresh)
+        self.assertRegex(
+            output,
+            re.escape(
+                f"Selected 2 split files {ISTA_FIRST} ... from {ISTA}, its last "
+                f"part {ISTA_TABLES['BF16']} ("
+            )
+            + r"\d+\.\d\d GB\); "
+            + re.escape(f":IQ3_XXS-ngram-Q8_0 takes {ISTA_TABLES['Q8_0']} (")
+            + r"\d+\.\d\d GB\)\.\n",
+        )
+        self.assertEqual(linked_table(fresh.link), ISTA_TABLES["BF16"])
+        self.assertIn(f"{ISTA}/{ISTA_TABLES['BF16']}", fake.downloads)
+        fake.downloads.clear()
+        small = selection(self.root / "fresh", ISTA + ":IQ3_XXS-ngram-Q8_0")
+        self.prepare(small)
+        self.assertEqual(linked_table(small.link), ISTA_TABLES["Q8_0"])
+        self.assertEqual(fake.downloads, [])
 
     def test_bonsai_25_pq2_0_is_its_plain_file(self):
         files = {
@@ -1948,6 +2135,49 @@ class UpstreamTest(unittest.TestCase):
                 "draft": {"repo": DENSE.draft_repo, "revision": "e" * 40},
             },
         )
+
+    def test_a_draft_revision_may_name_a_commit_of_a_former_draft(self):
+        """1.7.8's --draft-revision of Qwen4-35B-A3B named a commit of
+        RadixArk's draft, the family's then: a commit incoai's lacks is
+        looked for in RadixArk's, without the Hub from the cache, and an
+        installation that records it is asked for no draft again, as one
+        pinned to a commit of the family's own."""
+        fake = FakeHub(self, self.cache)
+        repo, own, former = (
+            "someone/Qwen4-35B-A3B-GGUF",
+            QWEN4.draft_repo,
+            RADIXARK_DRAFT,
+        )
+        fake.publish(repo, "a" * 40, qwen4_gguf)
+        fake.publish(own, DRAFT_COMMIT, lambda p: draft_dir(p, QWEN4))
+        fake.publish(former, "b" * 40, lambda p: draft_dir(p, QWEN4))
+        cached_main(self.cache, repo, "a" * 40, qwen4_gguf)
+        cached_main(self.cache, former, "b" * 40, lambda p: draft_dir(p, QWEN4))
+        offline = selection(self.root, repo + ":Q2_0", draft_revision="b" * 40)
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.prepare(offline)
+        self.assertEqual((fake.requests, fake.downloads), ([], []))
+        online = selection(
+            self.root, repo + ":Q2_0", language_only=False, draft_revision="b" * 40
+        )
+        self.prepare(online)
+        self.assertEqual(
+            fake.requests, [(repo, None), (own, "b" * 40), (former, "b" * 40)]
+        )
+        for chosen in (offline, online):
+            self.assertEqual(
+                assembly.verify(chosen.link)["sources"]["draft"],
+                {"repo": former, "revision": "b" * 40},
+            )
+        fake.requests.clear()
+        output, _ = self.prepare(offline)
+        self.assertEqual(fake.requests, [(repo, None)])
+        self.assertNotIn("Could not reach the Hub", output)
+        # A commit that neither holds is refused as one the family's lacks.
+        with self.assertRaisesRegex(
+            models.ModelError, f"cannot resolve {own}: .*Revision Not Found"
+        ):
+            self.prepare(selection(self.root, repo + ":Q2_0", draft_revision="c" * 40))
 
     def test_a_draft_revision_names_a_branch_of_a_chosen_draft_repository(self):
         # A branch is followed as the target's is, in --draft-model's

@@ -14,9 +14,9 @@
 // print the same digests, whatever their storage.
 //
 // usage: attention-sweep METALLIB [--histories 0,2048,...] [--rows 2048,...]
-//                        [--shapes 27b,35b,122b,fn,flint-window,flint-full,inkling-window,inkling-full]
+//                        [--shapes 27b,35b,122b,fn,q4,flint-window,flint-full,inkling-window,inkling-full]
 //                        [--lanes 1,4] [--verify-rows 8,16] [--repeat N] [--phases both|verify|prefill]
-//                        [--compare-metallib PATH] [--kv-format int8|bf16]
+//                        [--compare-metallib PATH] [--kv-format int8|bf16|nvfp4]
 //                        [--extent-pages N] [--qsa shared|independent|overlapping|pages|indexer]
 //                        [--located]
 //
@@ -52,6 +52,9 @@
 // addSelect), the verify lanes as a verify step whose lanes are chains on the
 // device (addTreePool, addTreeSelect: each row's own blocks pooled into its
 // block key and scored from there).
+// q4 is Qwen4-35B-A3B's GQA-8 attention over the same sparse pages, which
+// --qsa and --located take as fn's; its kernels alone are compiled for
+// NVFP4 pages (--kv-format nvfp4), which every other shape refuses.
 // Every case with lists reports their mean entries (the union of a tile's
 // rows' blocks, which its attention reads). Without --qsa the fn tiles attend
 // every block. --located moves each fn verify case's listed blocks of its
@@ -118,7 +121,7 @@ constexpr uint32_t kPrefillRows = SPLASH_PREFILL_TOKEN_BUDGET;
 constexpr uint32_t kLayer = 1;
 // The memory plan's extents of the full models: 16, 10, 12, 12 and 49
 // attention layers.
-constexpr uint32_t kModelLayers27b = 16, kModelLayers35b = 10, kModelLayers122b = 12, kModelLayersFn = 12,
+constexpr uint32_t kModelLayers27b = 16, kModelLayers35b = 10, kModelLayers122b = 12, kModelLayersFn = 12, kModelLayersQ4 = 10,
                    kModelLayersFlint = 49, kModelLayersInkling = 48;
 // Qwen3.8-Flash-Next's QSA: the indexer's top_k of 2048 tokens in blocks of 4.
 constexpr uint32_t kQsaTopBlocks = 512, kQsaBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
@@ -127,6 +130,8 @@ constexpr uint32_t kQsaTopBlocks = 512, kQsaBlockTokens = SPLASH_ATTENTION_BLOCK
 // verify steps make at 126K-252K tokens of real text and code.
 constexpr uint32_t kQsaOverlapBlocks = 3 * kQsaTopBlocks;
 
+// The shapes that attend sparsely, through QSA lists where --qsa makes them.
+bool isSparse(const std::string &shape) { return shape == "fn" || shape == "q4"; }
 bool isFlint(const std::string &shape) { return shape == "flint-window" || shape == "flint-full"; }
 bool isInkling(const std::string &shape) { return shape == "inkling-window" || shape == "inkling-full"; }
 
@@ -144,6 +149,7 @@ AttentionShape shapeOf(const std::string &shape, kv::Format format) {
   if (shape == "flint-window") return AttentionShape{32, 4, 128, format, false, {.rotated = true, .windowTokens = 512}};
   if (shape == "flint-full") return AttentionShape{32, 4, 128, format, false, {.rotated = false, .windowTokens = 0}};
   if (shape == "fn") return AttentionShape{24, 2, 256, format, true};
+  if (shape == "q4") return AttentionShape{16, 2, 256, format, true};
   if (shape == "122b") return AttentionShape{32, 2, 256, format};
   return shape == "27b" ? AttentionShape{24, 4, 256, format}
                         : AttentionShape{16, 2, 256, format};
@@ -155,6 +161,7 @@ uint32_t modelLayers(const std::string &shape) {
          : shape == "122b" ? kModelLayers122b
          : isFlint(shape)  ? kModelLayersFlint
          : isInkling(shape) ? kModelLayersInkling
+         : shape == "q4"   ? kModelLayersQ4
                            : kModelLayersFn;
 }
 
@@ -163,6 +170,7 @@ std::string modelName(const std::string &shape) {
          : shape == "35b"  ? "qwen3.6-35b-a3b"
          : shape == "122b" ? "qwen3.5-122b-a10b"
          : isFlint(shape) || isInkling(shape) ? shape
+         : shape == "q4"   ? "qwen4-35b-a3b"
                            : "qwen3.8-flash-next";
 }
 
@@ -749,7 +757,7 @@ int main(int argc, const char *argv[]) {
       std::cerr << "usage: attention-sweep METALLIB [--histories LIST] [--rows LIST] "
                    "[--shapes 27b,35b,122b,fn,flint-window,flint-full,inkling-window,inkling-full] "
                    "[--lanes LIST] [--verify-rows LIST] [--repeat N] [--phases both|verify|prefill] "
-                   "[--compare-metallib PATH] [--kv-format int8|bf16] "
+                   "[--compare-metallib PATH] [--kv-format int8|bf16|nvfp4] "
                    "[--extent-pages N] [--qsa shared|independent|overlapping|pages|indexer] "
                    "[--located]\n";
       return 64;
@@ -787,9 +795,9 @@ int main(int argc, const char *argv[]) {
       else if (option == "--extent-pages")
         extentPages = parseCount(value, 1, SPLASH_KV_PAGE_INDEX_MASK, option);
       else if (option == "--kv-format") {
-        if (value != "int8" && value != "bf16")
-          throw std::invalid_argument("--kv-format takes int8 or bf16");
-        format = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+        const std::optional<kv::Format> parsed = kv::parseFormat(value);
+        if (!parsed) throw std::invalid_argument("--kv-format takes " + kv::formatChoices());
+        format = *parsed;
       }
       else if (option == "--compare-metallib") comparisonLibrary = value;
       else if (option == "--qsa") {
@@ -809,18 +817,18 @@ int main(int argc, const char *argv[]) {
           const size_t comma = value.find(',', start);
           const std::string shape =
               value.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-          if (shape != "27b" && shape != "35b" && shape != "122b" && shape != "fn" && !isFlint(shape) &&
+          if (shape != "27b" && shape != "35b" && shape != "122b" && !isSparse(shape) && !isFlint(shape) &&
               !isInkling(shape))
             throw std::invalid_argument(
-                "--shapes takes 27b, 35b, 122b, fn, flint-window, flint-full, inkling-window or inkling-full");
+                "--shapes takes 27b, 35b, 122b, fn, q4, flint-window, flint-full, inkling-window or inkling-full");
           shapes.push_back(shape);
           if (comma == std::string::npos) break;
           start = comma + 1;
         }
       } else throw std::invalid_argument("unknown option " + option);
     }
-    if (!qsa.empty() && std::ranges::find(shapes, std::string("fn")) == shapes.end())
-      throw std::invalid_argument("--qsa needs --shapes with fn");
+    if (!qsa.empty() && std::ranges::none_of(shapes, isSparse))
+      throw std::invalid_argument("--qsa needs --shapes with fn or q4");
     if (located && qsa.empty())
       throw std::invalid_argument("--located needs --qsa");
     for (const std::string &shape : shapes) {
@@ -852,8 +860,8 @@ int main(int argc, const char *argv[]) {
                       : kv::Layout{modelLayers(shape), geometry.kvHeads,
                                    geometry.headDimension, format}
                             .maximumExtentPages();
-      // Only the GQA-12 kernels attend sparsely.
-      const std::string shapeQsa = shape == "fn" ? qsa : std::string();
+      // Only the sparse shapes' kernels attend through lists.
+      const std::string shapeQsa = isSparse(shape) ? qsa : std::string();
       std::cerr << "\n" << name << "  (" << geometry.queryHeads << " query heads, "
                 << geometry.kvHeads << " KV heads, d=" << geometry.headDimension
                 << ", extents of " << shapeExtentPages << " pages"

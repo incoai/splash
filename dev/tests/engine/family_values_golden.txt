@@ -9,8 +9,9 @@
 #     layer dense; and the native window and the most context it serves;
 #   kv: the target's KV layout (kv::Layout) and its sliding window, if it
 #     has one;
-#   kv <format>: a page's bytes, Full and Index (kv::PageForm), the extent
-#     alignment and the smallest and largest extent, in pages;
+#   kv <format>: in each KV format the family takes (FamilyFacts::kvFormats),
+#     a page's bytes, Full and Index (kv::PageForm), the extent alignment and
+#     the smallest and largest extent, in pages;
 #   kv <format> extent-pages: the extent of a pool of so many pages
 #     (kv::Layout::extentPagesFor);
 #   state <format>: a GDN cell's, a lane's and a cached state's bytes
@@ -81,12 +82,16 @@ kv int8 page 353280 index-page 20480 alignment 256 extents 256..512
 kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:256 257:256 511:256 512:256 1000:256 4095:256 4096:256 10000:256 65535:256 65536:256 100000:256 262144:256 1000000:256
 kv bf16 page 675840 index-page 20480 alignment 32 extents 128..288
 kv bf16 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:128 129:128 255:224 256:256 257:256 511:160 512:256 1000:192 4095:192 4096:256 10000:192 65535:192 65536:256 100000:160 262144:256 1000000:160
+kv nvfp4 page 204800 index-page 20480 alignment 64 extents 384..960
+kv nvfp4 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:0 257:0 511:448 512:512 1000:960 4095:576 4096:512 10000:768 65535:704 65536:512 100000:704 262144:512 1000000:576
 state fp32 cell 64552960 lane 141950976 cached 20709376
 namespace int8 fp32 783101de422cc3a4a2185597eff3cbac
 namespace bf16 fp32 ff3941f0909d9e81c7936c9c69beefae
+namespace nvfp4 fp32 d220d7f421479cf453b9e6588b6cdf19
 state bf16 cell 33095680 lane 79036416 cached 20709376
 namespace int8 bf16 783101de422cc3a4a2185597eff3cbac
 namespace bf16 bf16 ff3941f0909d9e81c7936c9c69beefae
+namespace nvfp4 bf16 d220d7f421479cf453b9e6588b6cdf19
 family Flint
 facts experts 1 recurrent-state 0 ple-table 0 sparse-kv 0 dense-ffn 0 context 262144..262144 activations auto
 kv layers 49 heads 4 dimension 128 index 0 window 512 layers 0xdddddddddddc

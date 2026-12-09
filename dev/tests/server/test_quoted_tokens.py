@@ -664,7 +664,7 @@ class QuotedTokenTests(unittest.TestCase):
                     # as its alias, as Qwen4's renders "none" as off), each
                     # image part of the type the template writes its
                     # placeholder for.
-                    expected = chat_templates.render_chat_template(
+                    expected, _ = chat_templates.render_chat_template(
                         family.tokenizer,
                         family.app._template_messages(messages),
                         {
