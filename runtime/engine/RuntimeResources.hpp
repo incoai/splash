@@ -8,9 +8,9 @@
 #include "engine/DiskSpace.hpp"
 #include "engine/Engine.hpp"
 #include "engine/MemoryGovernor.hpp"
-#include "engine/KvPageTier.hpp"
 #include "ops/PageStorage.hpp"
 #include "model/KvBlockCache.hpp"
+#include "model/KvPageTier.hpp"
 #include "model/ExpertStoreStats.hpp"
 #include "model/KvHistoryStream.hpp"
 #include "model/ModelFactory.hpp"
@@ -392,7 +392,7 @@ private:
                    std::unique_ptr<MemoryGovernor::Scope> startScope,
                    std::unique_ptr<kv::PageStorage> kvPages,
                    std::unique_ptr<model::QwenStateStorage> stateStorage,
-                   std::unique_ptr<KvPageTier> kvTier,
+                   std::unique_ptr<model::KvPageTier> kvTier,
                    std::unique_ptr<DiskSpace> diskSpace,
                    std::unique_ptr<KvPool> kvPool,
                    std::unique_ptr<engine::Cache> cache,
@@ -421,7 +421,7 @@ private:
   std::unique_ptr<MemoryGovernor::Scope> startScope_;
   std::unique_ptr<kv::PageStorage> kvPages_;
   std::unique_ptr<model::QwenStateStorage> stateStorage_;
-  std::unique_ptr<KvPageTier> kvTier_;
+  std::unique_ptr<model::KvPageTier> kvTier_;
   // What the cache measures the disk tier's volume with (Cache::keepDiskLimit).
   std::unique_ptr<DiskSpace> diskSpace_;
   std::unique_ptr<KvPool> kvPool_;

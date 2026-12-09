@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/KvTier.hpp"
+#include "model/KvTier.hpp"
 #include "model/KvCopyRead.hpp"
 #include "model/Model.hpp"
 #include "model/SlotFile.hpp"
@@ -16,6 +16,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -23,13 +24,14 @@
 #include <utility>
 #include <vector>
 
-namespace splash::engine {
+namespace splash::model {
 
 // Moves KV blocks between their pages' extents and slot files, each part of
 // a block (kv::Component) in a file of its own, laid out in its slot as
-// kv::SlotFormat says, so the tier holds no memory of its own beyond what
-// reads land in. Each file's IO worker writes a part straight from its
-// extent (SlotFormat::transferSpans). The tier bounds the writes in flight,
+// kv::SlotFormat says. Writes use the pages directly; whole restores reuse
+// aligned read buffers from a bounded pool. Each file's IO worker writes a
+// part straight from its extent (SlotFormat::transferSpans). The tier bounds
+// the writes in flight,
 // counted by block: a block's write of its parts is one write, whatever
 // parts it writes, its parts' IO on their files' workers at once. Reclaim
 // may use all of them, copies ahead of need a quarter and write-through
@@ -170,7 +172,9 @@ private:
   struct RestoreBatch final {
     std::shared_ptr<std::vector<Restore>> restores;
     std::shared_ptr<model::SsdReaders::Batch> batch;
-    std::vector<bool> retired;
+    // A byte per restore, not vector<bool>'s bit-packed proxies: poll()
+    // reads these every tick for every live batch.
+    std::vector<uint8_t> retired;
     size_t left = 0;
   };
   [[nodiscard]] static std::shared_ptr<DiskSlot> diskSlot(const std::shared_ptr<KvDiskSlot> &slot);
@@ -190,10 +194,29 @@ private:
   std::array<uint32_t, 3> classWrites_{};
   // Every write whose IO a worker may still run.
   std::vector<Write> writes_;
-  // Restores asked for and not yet submitted, and those submitted.
-  std::vector<Restore> queued_;
+  // Restores asked for and not yet submitted, split at enqueue time by the
+  // batch they will join (index reads on every reader, whole reads on
+  // few): submitRestores() takes each queue whole instead of partitioning
+  // one queue twice and moving every restore several times per submit.
+  // Within each queue the order is the order restore() was called, as the
+  // stable partition preserved.
+  std::vector<Restore> queuedIndex_;
+  std::vector<Restore> queuedWhole_;
   std::vector<RestoreBatch> batches_;
   uint32_t restores_ = 0;
+  // Whole-restore read buffers, pooled across tasks: a task's buffer is a
+  // slot's worth of aligned memory whose first touch faults pages, paid
+  // per restore when each brought its own. The pool is capped (see
+  // returnReadBuffer) at twice the per-batch whole-reader cap. This bounds
+  // retained idle buffers; active tasks also hold one each, bounded by the
+  // shared SSD reader threads across overlapping batches. A failed task
+  // returns its buffer too. Fixed storage makes that return
+  // allocation-free, including when a restore failed for want of memory.
+  mutable std::mutex readBuffersMutex_;
+  mutable std::array<std::unique_ptr<model::KvReadBuffer>, 2 * kWholeRestoreReaders> readBuffers_;
+  mutable size_t readBufferCount_ = 0;
+  [[nodiscard]] std::unique_ptr<model::KvReadBuffer> checkoutReadBuffer() const;
+  void returnReadBuffer(std::unique_ptr<model::KvReadBuffer> buffer) const noexcept;
 };
 
 // The tier of the pool's extents.
@@ -380,13 +403,15 @@ std::unique_ptr<KvTransfer> BasicKvPageTier<Pages>::restore(const std::shared_pt
     return {};
   const std::shared_ptr<DiskSlot> disk = diskSlot(copy);
   requireParts(*disk, parts, KvDiskSlot::Presence::Landed);
-  Restore restore{{}, {pages.begin(), pages.end()}, pages_.form(pages.front()), std::move(completion),
-                  std::make_shared<Outcome>()};
+  const kv::PageForm form = pages_.form(pages.front());
+  Restore restore{{}, {pages.begin(), pages.end()}, form, std::move(completion), std::make_shared<Outcome>()};
   for (const kv::Component part : kv::kAllComponents)
     if (parts & kv::componentBit(part))
       restore.parts[static_cast<size_t>(part)] = disk->slots[static_cast<size_t>(part)];
   auto ticket = std::make_unique<Ticket>(restore.outcome);
-  queued_.push_back(std::move(restore));
+  // Queued by the batch it will join (see queuedIndex_): submitRestores()
+  // no longer partitions a mixed queue to separate them.
+  (form == kv::PageForm::Index ? queuedIndex_ : queuedWhole_).push_back(std::move(restore));
   ++restores_;
   return ticket;
 }
@@ -405,20 +430,18 @@ void BasicKvPageTier<Pages>::giveUp(const std::shared_ptr<KvDiskSlot> &copy, kv:
 template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
   // Index restores read a few KiB each, on every reader; a whole restore
   // reads a slot, so fewer of them run at once and their memory stays
-  // within kWholeRestoreReaders slots.
-  for (const bool index : {true, false}) {
-    const auto first = std::stable_partition(queued_.begin(), queued_.end(), [&](const Restore &restore) {
-      return (restore.form == kv::PageForm::Index) != index;
-    });
-    const auto count = static_cast<size_t>(queued_.end() - first);
-    if (!count)
-      continue;
+  // within kWholeRestoreReaders slots per batch. Each queue is submitted
+  // whole, in the order restore() queued it, index first as the partition did.
+  const auto submit = [this](std::vector<Restore> &queue, bool index) {
+    if (queue.empty())
+      return;
+    const size_t count = queue.size();
     // A batch that does not start leaves its restores queued for the next
     // call; one that starts is tracked without another allocation.
     batches_.reserve(batches_.size() + 1);
-    RestoreBatch batch{std::make_shared<std::vector<Restore>>(), nullptr, std::vector<bool>(count), count};
+    RestoreBatch batch{std::make_shared<std::vector<Restore>>(), nullptr, std::vector<uint8_t>(count), count};
     batch.restores->reserve(count);
-    std::move(first, queued_.end(), std::back_inserter(*batch.restores));
+    std::move(queue.begin(), queue.end(), std::back_inserter(*batch.restores));
     try {
       // A failed read throws, and the readers try it once more. The batch
       // wakes the engine once every restore in it has ended.
@@ -430,12 +453,36 @@ template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
               completion();
           });
     } catch (...) {
-      std::move(batch.restores->begin(), batch.restores->end(), first);
+      // Back to the queue it came from, in the same order (the queue's
+      // moved-from elements are overwritten in place).
+      std::move(batch.restores->begin(), batch.restores->end(), queue.begin());
       throw;
     }
-    queued_.erase(first, queued_.end());
+    queue.clear();
     batches_.push_back(std::move(batch));
+  };
+  submit(queuedIndex_, true);
+  submit(queuedWhole_, false);
+}
+
+template <class Pages>
+std::unique_ptr<model::KvReadBuffer> BasicKvPageTier<Pages>::checkoutReadBuffer() const {
+  {
+    const std::lock_guard lock(readBuffersMutex_);
+    if (readBufferCount_)
+      return std::move(readBuffers_[--readBufferCount_]);
   }
+  return std::make_unique<model::KvReadBuffer>();
+}
+
+template <class Pages> void BasicKvPageTier<Pages>::returnReadBuffer(
+    std::unique_ptr<model::KvReadBuffer> buffer) const noexcept {
+  // Capped at twice the whole-restore reader cap: past it, a returning
+  // buffer is freed instead of held. The cap applies to idle buffers,
+  // independent of how many batches have run or remain queued.
+  const std::lock_guard lock(readBuffersMutex_);
+  if (readBufferCount_ < readBuffers_.size())
+    readBuffers_[readBufferCount_++] = std::move(buffer);
 }
 
 template <class Pages> void BasicKvPageTier<Pages>::read(const Restore &restore) const {
@@ -446,10 +493,21 @@ template <class Pages> void BasicKvPageTier<Pages>::read(const Restore &restore)
   // pages find them under the lock their extents' changes take
   // (kv::PageStorage::blockSpans), and the read fails if it went.
   // An index, a few KiB that a restored spilled chain reads by the
-  // thousand, goes through the reader's own buffer; a whole part brings its
-  // own, so that no reader keeps a slot's worth of memory.
+  // thousand, goes through the reader's own buffer; a whole part reads
+  // into the tier's pooled buffer below.
   const bool index = restore.form == kv::PageForm::Index;
-  model::KvReadBuffer buffer;
+  // A whole restore reads into a pooled buffer (returned on every exit,
+  // failure included, by the guard), so no task pays the slot-sized
+  // allocation and first-touch faults again; the pool cap bounds the
+  // memory. An index restore keeps the readers' thread-local buffer.
+  struct BufferGuard final {
+    const BasicKvPageTier *tier;
+    std::unique_ptr<model::KvReadBuffer> buffer;
+    ~BufferGuard() {
+      if (buffer)
+        tier->returnReadBuffer(std::move(buffer));
+    }
+  } guard{this, index ? nullptr : checkoutReadBuffer()};
   for (const kv::Component part : kv::kAllComponents) {
     const std::shared_ptr<const PartSlot> &copy = restore.parts[static_cast<size_t>(part)];
     if (!copy)
@@ -458,9 +516,9 @@ template <class Pages> void BasicKvPageTier<Pages>::read(const Restore &restore)
     // A copy an earlier process wrote reads the whole segments its range
     // touches (model::SlotFile::readAt): a slot's worth holds them.
     if (!index && copy->file->persistent())
-      static_cast<void>(buffer.hold(model::SlotFile::slotBytesFor(payload)));
+      static_cast<void>(guard.buffer->hold(model::SlotFile::slotBytesFor(payload)));
     const std::optional<std::span<const std::byte>> bytes =
-        index ? model::readKvCopy(*copy, format_.indexRange()) : model::readKvCopy(*copy, {0, payload}, buffer);
+        index ? model::readKvCopy(*copy, format_.indexRange()) : model::readKvCopy(*copy, {0, payload}, *guard.buffer);
     if (!bytes)
       throw std::runtime_error("a KV tier slot could not be read");
     if (index)
@@ -520,4 +578,4 @@ template <class Pages> void BasicKvPageTier<Pages>::poll() {
   }
 }
 
-} // namespace splash::engine
+} // namespace splash::model

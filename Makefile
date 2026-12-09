@@ -303,7 +303,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/MemoryControl.cpp \
 	runtime/engine/KvPool.cpp \
 	runtime/engine/KvCache.cpp \
-	runtime/engine/KvPageTier.cpp \
+	runtime/model/KvPageTier.cpp \
 	runtime/engine/CacheDirectory.cpp \
 	runtime/engine/DiskSpace.cpp \
 	runtime/engine/StateCache.cpp \

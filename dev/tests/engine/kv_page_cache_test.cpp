@@ -145,6 +145,17 @@ void testExactChainedBlocksAndPhysicalOwnership() {
               foundLeft->physicalPage == acquired.pages[1] &&
               !cache.find(root.id, wrongTokens, {}),
           "page lookup trusted a hash collision");
+  // The hash carried by a match is the next probe's parent hash. Even
+  // when a supplied hash selects another parent's bucket, the full key
+  // must still reject it: hashes never establish identity by themselves.
+  const auto threadedRoot = cache.find(0, rootTokens, {}, 0);
+  const auto threadedLeft = cache.find(root.id, leftTokens, {}, root.indexHash);
+  require(threadedRoot && threadedRoot->indexHash == root.indexHash &&
+              threadedLeft && threadedLeft->id == left.id && threadedLeft->indexHash == left.indexHash &&
+              !cache.find(other.id, leftTokens, {}, root.indexHash) &&
+              !cache.find(root.id, wrongTokens, {}, root.indexHash) &&
+              !cache.find(root.id, leftTokens, {1, 2}, root.indexHash),
+          "threaded parent hashes changed exact block matching");
   const KvCache::Chain chain = cache.chain(left.id);
   require(chain.blocks == std::vector<uint64_t>{root.id, left.id} &&
               chain.pages == std::vector<uint32_t>{acquired.pages[0],
@@ -153,7 +164,7 @@ void testExactChainedBlocksAndPhysicalOwnership() {
           "page cache did not reconstruct the exact parent chain");
 
   auto duplicate = cache.insert(root.id, leftTokens, acquired.pages[1], {});
-  require(duplicate.id == left.id &&
+  require(duplicate.id == left.id && duplicate.indexHash == left.indexHash &&
               duplicate.physicalPage == acquired.pages[1] &&
               pool.snapshot().pagesPrefix == 4,
           "exact duplicate created a second KV block");
@@ -423,7 +434,7 @@ void testSubtreeThroughChurn() {
 }
 
 // A copy of a base part alone that takes 100 of the quota, landed.
-struct FakeSlot final : engine::KvDiskSlot {
+struct FakeSlot final : model::KvDiskSlot {
   uint64_t bytes() const noexcept override { return 100; }
   uint64_t bytes(kv::Component part) const noexcept override { return part == kv::Component::Base ? 100 : 0; }
   Presence presence(kv::Component part) const noexcept override {
@@ -1152,8 +1163,8 @@ void testCopiesLeaveWithTheirBlocks() {
   cache.setSlot(root.id, nullptr);
   cache.setSlot(root.id, std::make_shared<FakeSlot>());
   require(cache.rewrites() == 1, "a block written again after its copy went was not counted");
-  std::shared_ptr<engine::KvDiskSlot> reader = cache.slot(root.id);
-  const std::weak_ptr<engine::KvDiskSlot> slot = reader;
+  std::shared_ptr<model::KvDiskSlot> reader = cache.slot(root.id);
+  const std::weak_ptr<model::KvDiskSlot> slot = reader;
   cache.checkInvariants();
   cache.unholdPage(acquired.pages[0]);
   rejects([&] { cache.checkInvariants(); }, "has no reader",

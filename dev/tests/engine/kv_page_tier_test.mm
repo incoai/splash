@@ -1,4 +1,4 @@
-#include "engine/KvPageTier.hpp"
+#include "model/KvPageTier.hpp"
 #include "tests/engine/AllocationFailure.hpp"
 #include "tests/engine/ClaimScope.hpp"
 #include "tests/engine/TestBuffers.hpp"
@@ -29,9 +29,9 @@
 #include <vector>
 
 using namespace splash;
-using engine::KvPageTier;
-using engine::KvTransfer;
-using engine::WriteClass;
+using model::KvPageTier;
+using model::KvTransfer;
+using model::WriteClass;
 using model::DiskBudget;
 using model::SlotFile;
 
@@ -82,8 +82,8 @@ std::vector<std::byte> payload(const kv::SlotFormat &format, const kv::PageStora
   return bytes;
 }
 
-std::shared_ptr<SlotFile::Slot> fileSlot(const std::shared_ptr<engine::KvDiskSlot> &slot) {
-  return static_cast<KvPageTier::DiskSlot &>(*slot).slots[0]->slot;
+std::shared_ptr<SlotFile::Slot> fileSlot(const std::shared_ptr<model::KvDiskSlot> &slot) {
+  return static_cast<model::KvPageTier::DiskSlot &>(*slot).slots[0]->slot;
 }
 
 // The tier's slot file: its slots hold the format's payload, checksummed
@@ -94,7 +94,7 @@ std::shared_ptr<SlotFile> slotFile(const kv::SlotFormat &format, uint32_t slots)
                                     SlotFile::Options{.segments = format.segments()});
 }
 
-std::vector<std::byte> readSlot(SlotFile &file, const std::shared_ptr<engine::KvDiskSlot> &slot) {
+std::vector<std::byte> readSlot(SlotFile &file, const std::shared_ptr<model::KvDiskSlot> &slot) {
   std::vector<std::byte> bytes(file.slotBytes());
   require(file.read(fileSlot(slot), {bytes}, {})->wait(), "reading a disk slot failed");
   return bytes;
@@ -109,7 +109,7 @@ bool holdsPage(const std::vector<std::byte> &slot, const std::vector<std::byte> 
 
 // Drives the tier the way the engine does: restores asked for go out
 // together, and polls retire what the worker and the readers did.
-void runUntilReady(KvPageTier &tier, KvTransfer &transfer) {
+void runUntilReady(model::KvPageTier &tier, model::KvTransfer &transfer) {
   tier.submitRestores();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
   while (std::chrono::steady_clock::now() < deadline) {
@@ -139,7 +139,7 @@ void roundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
   const kv::SlotFormat format(layout);
   const uint64_t slotBytes = SlotFile::slotBytesFor(format.payloadBytes());
   auto file = slotFile(format, 2);
-  KvPageTier tier(pages, format, {file}, readers);
+  model::KvPageTier tier(pages, format, {file}, readers);
   require(tier.slotBytes(kBase) == slotBytes, "tier reports another slot size");
 
   const auto first = fill(pages, pageA, 0x1234567u);
@@ -154,8 +154,8 @@ void roundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
   auto slotA = tier.acquireSlot(kBase, cached, nullptr);
   auto slotB = tier.acquireSlot(kBase, cached, nullptr);
   require(slotA && slotB && !tier.acquireSlot(kBase, cached, nullptr), "disk quota was not enforced");
-  auto demoteA = tier.demote(std::array<uint32_t, 1>{pageA}, slotA, kBase, WriteClass::Reclaim, {});
-  auto demoteB = tier.demote(std::array<uint32_t, 1>{pageB}, slotB, kBase, WriteClass::Spill, {});
+  auto demoteA = tier.demote(std::array<uint32_t, 1>{pageA}, slotA, kBase, model::WriteClass::Reclaim, {});
+  auto demoteB = tier.demote(std::array<uint32_t, 1>{pageB}, slotB, kBase, model::WriteClass::Spill, {});
   require(demoteA && demoteB, "demotions within the tier's limit were refused");
   runUntilReady(tier, *demoteA);
   runUntilReady(tier, *demoteB);
@@ -180,7 +180,7 @@ void roundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
 
   // A finished transfer holds neither room in the tier nor its slot.
   slotA.reset();
-  require(tier.canDemote(WriteClass::Reclaim) && tier.acquireSlot(kBase, cached, nullptr) != nullptr,
+  require(tier.canDemote(model::WriteClass::Reclaim) && tier.acquireSlot(kBase, cached, nullptr) != nullptr,
           "a released disk slot was not reusable");
   std::cout << "round trip " << kv::formatName(layout.format) << " "
             << layout.attentionLayers << "x" << layout.kvHeads << "x"
@@ -200,11 +200,11 @@ void blockRecords(metal::MetalBackend &backend, engine::MemoryGovernor &governor
             "the test extents were not allocated");
   }
   const kv::SlotFormat format(layout);
-  KvPageTier tier(pages, format, {slotFile(format, 2)}, readers);
+  model::KvPageTier tier(pages, format, {slotFile(format, 2)}, readers);
   static_cast<void>(fill(pages, 3, 0x7e57u));
   const auto slotted = payload(format, pages, 3);
   auto slot = tier.acquireSlot(kBase, cached, nullptr);
-  auto written = tier.demote(std::array<uint32_t, 1>{3}, slot, kBase, WriteClass::Spill, {});
+  auto written = tier.demote(std::array<uint32_t, 1>{3}, slot, kBase, model::WriteClass::Spill, {});
   require(written != nullptr, "the page was not written");
   runUntilReady(tier, *written);
   require(written->finish(), "the page's write failed");
@@ -231,7 +231,7 @@ void blockRecords(metal::MetalBackend &backend, engine::MemoryGovernor &governor
   require(restore->finish() && indexOf(index) == indexOf(3), "an Index page did not take its slot's index");
   rejects(
       [&] {
-        static_cast<void>(tier.demote(std::array<uint32_t, 1>{index}, tier.acquireSlot(kBase, cached, nullptr), kBase, WriteClass::Spill, {}));
+        static_cast<void>(tier.demote(std::array<uint32_t, 1>{index}, tier.acquireSlot(kBase, cached, nullptr), kBase, model::WriteClass::Spill, {}));
       },
       "only a page that holds its K/V", "an Index page was written to the tier");
   std::cout << "block records " << kv::formatName(layout.format) << ": record_bytes=" << format.recordBytes()
@@ -251,37 +251,37 @@ void limits(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
   }
   const kv::SlotFormat slots(layout);
   auto file = slotFile(slots, 16);
-  rejects([&] { KvPageTier refused(pages, slots, {file}, readers, 0); }, "room for a write",
+  rejects([&] { model::KvPageTier refused(pages, slots, {file}, readers, 0); }, "room for a write",
           "a tier with no room for a write was built");
-  KvPageTier tier(pages, slots, {file}, readers, 8);
+  model::KvPageTier tier(pages, slots, {file}, readers, 8);
   const auto bytes = fill(pages, 9, 0x51a5e5u);
-  std::vector<std::unique_ptr<KvTransfer>> writes;
-  const auto write = [&](WriteClass kind) {
+  std::vector<std::unique_ptr<model::KvTransfer>> writes;
+  const auto write = [&](model::WriteClass kind) {
     auto started = tier.demote(std::array<uint32_t, 1>{9}, tier.acquireSlot(kBase, cached, nullptr), kBase, kind, {});
     if (started) writes.push_back(std::move(started));
     return writes.size();
   };
-  require(write(WriteClass::Persist) == 1 && write(WriteClass::Persist) == 2 &&
-              !tier.canDemote(WriteClass::Persist) && write(WriteClass::Persist) == 2,
+  require(write(model::WriteClass::Persist) == 1 && write(model::WriteClass::Persist) == 2 &&
+              !tier.canDemote(model::WriteClass::Persist) && write(model::WriteClass::Persist) == 2,
           "persistent copies took more than a quarter of the bound");
-  for (int index = 0; index < 4; ++index) static_cast<void>(write(WriteClass::Spill));
-  require(writes.size() == 6 && !tier.canDemote(WriteClass::Spill) && tier.canDemote(WriteClass::Reclaim),
+  for (int index = 0; index < 4; ++index) static_cast<void>(write(model::WriteClass::Spill));
+  require(writes.size() == 6 && !tier.canDemote(model::WriteClass::Spill) && tier.canDemote(model::WriteClass::Reclaim),
           "write-through took more than half of the bound, or left reclaim nothing");
-  require(write(WriteClass::Reclaim) == 7 && write(WriteClass::Reclaim) == 8 &&
-              !tier.canDemote(WriteClass::Reclaim) && write(WriteClass::Reclaim) == 8,
+  require(write(model::WriteClass::Reclaim) == 7 && write(model::WriteClass::Reclaim) == 8 &&
+              !tier.canDemote(model::WriteClass::Reclaim) && write(model::WriteClass::Reclaim) == 8,
           "the tier took more writes than its bound");
   runUntilReady(tier, *writes.front());
-  require(writes.front()->finish() && tier.canDemote(WriteClass::Persist),
+  require(writes.front()->finish() && tier.canDemote(model::WriteClass::Persist),
           "a retired write did not give its room back");
   for (auto &each : writes) runUntilReady(tier, *each);
   // An unwritten copy cannot be restored; a landed one can, twice at once.
   auto written = tier.acquireSlot(kBase, cached, nullptr);
-  auto seeding = tier.demote(std::array<uint32_t, 1>{9}, written, kBase, WriteClass::Reclaim, {});
+  auto seeding = tier.demote(std::array<uint32_t, 1>{9}, written, kBase, model::WriteClass::Reclaim, {});
   runUntilReady(tier, *seeding);
   require(seeding->finish(), "seeding failed");
   rejects([&] { static_cast<void>(tier.restore(tier.acquireSlot(kBase, cached, nullptr), kBase, std::array<uint32_t, 1>{1}, {})); },
           "not as the tier's call needs", "an unwritten copy was restored");
-  std::vector<std::unique_ptr<KvTransfer>> restores;
+  std::vector<std::unique_ptr<model::KvTransfer>> restores;
   restores.push_back(tier.restore(written, kBase, std::array<uint32_t, 1>{0}, {}));
   restores.push_back(tier.restore(written, kBase, std::array<uint32_t, 1>{2}, {}));
   for (auto &restore : restores) runUntilReady(tier, *restore);
@@ -307,22 +307,22 @@ void allocationFailure(metal::MetalBackend &backend, engine::MemoryGovernor &gov
     for (int failure = 0; failure < 64; ++failure) {
       auto budget = std::make_shared<DiskBudget>(bytes);
       auto file = std::make_shared<SlotFile>(bytes, budget);
-      KvPageTier tier(pages, kv::SlotFormat(layout), {file}, readers, 1);
+      model::KvPageTier tier(pages, kv::SlotFormat(layout), {file}, readers, 1);
       auto slot = tier.acquireSlot(kBase, cached, nullptr);
       const auto payload = fill(pages, 0, 123);
       if (restoring) {
-        auto seeding = tier.demote(std::array<uint32_t, 1>{0}, slot, kBase, WriteClass::Reclaim, {});
+        auto seeding = tier.demote(std::array<uint32_t, 1>{0}, slot, kBase, model::WriteClass::Reclaim, {});
         runUntilReady(tier, *seeding);
         require(seeding->finish(), "fault slot seed failed");
       }
-      std::unique_ptr<KvTransfer> transfer;
+      std::unique_ptr<model::KvTransfer> transfer;
       allocationFailureAfter = failure;
       try {
         if (restoring) {
           transfer = tier.restore(slot, kBase, std::array<uint32_t, 1>{0}, {});
           tier.submitRestores();
         } else {
-          transfer = tier.demote(std::array<uint32_t, 1>{0}, slot, kBase, WriteClass::Reclaim, {});
+          transfer = tier.demote(std::array<uint32_t, 1>{0}, slot, kBase, model::WriteClass::Reclaim, {});
         }
         allocationFailureAfter = -1;
       } catch (const std::bad_alloc &) {
@@ -335,13 +335,13 @@ void allocationFailure(metal::MetalBackend &backend, engine::MemoryGovernor &gov
         }
         transfer.reset();
         slot.reset();
-        require(tier.canDemote(WriteClass::Reclaim) && tier.canRestore() && budget->usedBytes() == 0,
+        require(tier.canDemote(model::WriteClass::Reclaim) && tier.canRestore() && budget->usedBytes() == 0,
                 "failed transfer submission took room or left untracked IO");
         continue;
       }
       require(transfer != nullptr, "transfer refused after allocation failures");
       runUntilReady(tier, *transfer);
-      require(transfer->finish() && tier.canDemote(WriteClass::Reclaim) && contents(pages, 0) == payload,
+      require(transfer->finish() && tier.canDemote(model::WriteClass::Reclaim) && contents(pages, 0) == payload,
               "transfer did not recover");
       completed = true;
       break;
@@ -366,14 +366,14 @@ void demotionsDrawOnTheWriteBudget(metal::MetalBackend &backend, engine::MemoryG
   auto budget = std::make_shared<DiskBudget>(4 * slotBytes, [] { return 0.0; });
   budget->setWriteBudget(slotBytes);
   auto file = std::make_shared<SlotFile>(slotBytes, budget);
-  KvPageTier tier(pages, kv::SlotFormat(layout), {file}, readers);
-  auto first = tier.demote(std::array<uint32_t, 1>{0}, tier.acquireSlot(kBase, cached, nullptr), kBase, WriteClass::Reclaim, {});
+  model::KvPageTier tier(pages, kv::SlotFormat(layout), {file}, readers);
+  auto first = tier.demote(std::array<uint32_t, 1>{0}, tier.acquireSlot(kBase, cached, nullptr), kBase, model::WriteClass::Reclaim, {});
   require(first != nullptr, "a demotion within the write budget was refused");
   runUntilReady(tier, *first);
   require(first->finish(), "the first demotion failed");
   const int64_t spent = budget->writeBudgetBytes();
   require(!budget->admits() && spent < 0, "a demotion was not counted against the write budget");
-  auto second = tier.demote(std::array<uint32_t, 1>{1}, tier.acquireSlot(kBase, cached, nullptr), kBase, WriteClass::Spill, {});
+  auto second = tier.demote(std::array<uint32_t, 1>{1}, tier.acquireSlot(kBase, cached, nullptr), kBase, model::WriteClass::Spill, {});
   require(second != nullptr, "the tier refused a Spill request's write");
   runUntilReady(tier, *second);
   require(second->finish() &&
@@ -395,9 +395,9 @@ void closedFileRefusesDemotion(metal::MetalBackend &backend, engine::MemoryGover
   }
   const uint64_t slotBytes = SlotFile::slotBytesFor(pages.bytesPerPage());
   auto file = std::make_shared<SlotFile>(slotBytes, std::make_shared<DiskBudget>(4 * slotBytes));
-  KvPageTier tier(pages, kv::SlotFormat(layout), {file}, readers);
+  model::KvPageTier tier(pages, kv::SlotFormat(layout), {file}, readers);
   auto first = tier.acquireSlot(kBase, cached, nullptr);
-  auto stored = tier.demote(std::array<uint32_t, 1>{0}, first, kBase, WriteClass::Reclaim, {});
+  auto stored = tier.demote(std::array<uint32_t, 1>{0}, first, kBase, model::WriteClass::Reclaim, {});
   require(stored != nullptr, "the first demotion was refused");
   runUntilReady(tier, *stored);
   require(stored->finish(), "the first demotion failed");
@@ -410,13 +410,13 @@ void closedFileRefusesDemotion(metal::MetalBackend &backend, engine::MemoryGover
   rlimit limited = original;
   limited.rlim_cur = slotBytes;
   require(setrlimit(RLIMIT_FSIZE, &limited) == 0, "file limit could not be set");
-  auto failing = tier.demote(std::array<uint32_t, 1>{1}, tier.acquireSlot(kBase, cached, nullptr), kBase, WriteClass::Reclaim, {});
+  auto failing = tier.demote(std::array<uint32_t, 1>{1}, tier.acquireSlot(kBase, cached, nullptr), kBase, model::WriteClass::Reclaim, {});
   require(failing != nullptr, "a demotion into a new slot was refused");
   runUntilReady(tier, *failing);
   require(setrlimit(RLIMIT_FSIZE, &original) == 0, "file limit restore failed");
   require(!failing->finish(), "a write past the file limit succeeded");
-  require(!tier.writable() && !tier.canDemote(WriteClass::Reclaim) &&
-              tier.demote(std::array<uint32_t, 1>{2}, tier.acquireSlot(kBase, cached, nullptr), kBase, WriteClass::Reclaim, {}) == nullptr,
+  require(!tier.writable() && !tier.canDemote(model::WriteClass::Reclaim) &&
+              tier.demote(std::array<uint32_t, 1>{2}, tier.acquireSlot(kBase, cached, nullptr), kBase, model::WriteClass::Reclaim, {}) == nullptr,
           "a closed file took a demotion");
   std::cout << "closed file tests passed\n";
 }
@@ -434,7 +434,7 @@ void besideACommand(metal::MetalBackend &backend, engine::MemoryGovernor &govern
   }
   const uint64_t slotBytes = SlotFile::slotBytesFor(pages.bytesPerPage());
   auto file = std::make_shared<SlotFile>(slotBytes, std::make_shared<DiskBudget>(2 * slotBytes));
-  KvPageTier tier(pages, kv::SlotFormat(layout), {file}, readers);
+  model::KvPageTier tier(pages, kv::SlotFormat(layout), {file}, readers);
   constexpr uint32_t restored = 16, demoted = 25, neighbours = 8;
   const uint64_t data = layout.dataBytesPerLayerPage();
   const uint32_t words = static_cast<uint32_t>(data / sizeof(uint32_t));
@@ -486,7 +486,7 @@ void besideACommand(metal::MetalBackend &backend, engine::MemoryGovernor &govern
   const auto expected = contents(pages, restored);
   const auto leaving = fill(pages, demoted, 0xc0ffee11u);
   auto slot = tier.acquireSlot(kBase, cached, nullptr);
-  auto demotion = tier.demote(std::array<uint32_t, 1>{restored}, slot, kBase, WriteClass::Reclaim, {});
+  auto demotion = tier.demote(std::array<uint32_t, 1>{restored}, slot, kBase, model::WriteClass::Reclaim, {});
   require(demotion != nullptr, "demotion was refused");
   runUntilReady(tier, *demotion);
   require(demotion->finish() && holdsPage(readSlot(*file, slot), expected),
@@ -510,7 +510,7 @@ void besideACommand(metal::MetalBackend &backend, engine::MemoryGovernor &govern
     auto other = tier.acquireSlot(kBase, cached, nullptr);
     auto ticket = backend.submitCommandAsync(command);
     auto restore = tier.restore(slot, kBase, std::array<uint32_t, 1>{restored}, {});
-    auto leave = tier.demote(std::array<uint32_t, 1>{demoted}, other, kBase, WriteClass::Reclaim, {});
+    auto leave = tier.demote(std::array<uint32_t, 1>{demoted}, other, kBase, model::WriteClass::Reclaim, {});
     require(restore && leave, "transfers beside a command were refused");
     runUntilReady(tier, *restore);
     overlapped = !ticket.ready();
@@ -554,12 +554,12 @@ void teardown(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
   auto budget = std::make_shared<DiskBudget>(16 * slotBytes);
   auto file = std::make_shared<SlotFile>(slotBytes, budget);
   {
-    KvPageTier tier(pages, kv::SlotFormat(layout), {file}, readers, 16);
-    std::vector<std::unique_ptr<KvTransfer>> transfers;
-    std::vector<std::shared_ptr<engine::KvDiskSlot>> landed, slots;
+    model::KvPageTier tier(pages, kv::SlotFormat(layout), {file}, readers, 16);
+    std::vector<std::unique_ptr<model::KvTransfer>> transfers;
+    std::vector<std::shared_ptr<model::KvDiskSlot>> landed, slots;
     for (uint32_t page = 8; page < 16; ++page) {
       landed.push_back(tier.acquireSlot(kBase, cached, nullptr));
-      auto seeding = tier.demote(std::array<uint32_t, 1>{page}, landed.back(), kBase, WriteClass::Reclaim, {});
+      auto seeding = tier.demote(std::array<uint32_t, 1>{page}, landed.back(), kBase, model::WriteClass::Reclaim, {});
       require(seeding != nullptr, "a seeding demotion was refused");
       runUntilReady(tier, *seeding);
       require(seeding->finish(), "a seeding demotion failed");
@@ -567,7 +567,7 @@ void teardown(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
     for (uint32_t page = 0; page < 8; ++page) {
       slots.push_back(tier.acquireSlot(kBase, cached, nullptr));
       require(slots.back() != nullptr, "the quota did not hold a demotion");
-      transfers.push_back(tier.demote(std::array<uint32_t, 1>{page}, slots.back(), kBase, WriteClass::Reclaim, {}));
+      transfers.push_back(tier.demote(std::array<uint32_t, 1>{page}, slots.back(), kBase, model::WriteClass::Reclaim, {}));
       require(transfers.back() != nullptr, "a demotion within the share was refused");
     }
     for (uint32_t page = 8; page < 16; ++page)
@@ -609,12 +609,12 @@ void windowReadBesideARelease(metal::MetalBackend &backend, engine::MemoryGovern
   for (const kv::Component part : kv::kAllComponents)
     files.push_back(std::make_shared<SlotFile>(SlotFile::slotBytesFor(slotFormat.payloadBytes(part)), budget,
                                                SlotFile::Options{.segments = slotFormat.segments(part)}));
-  KvPageTier tier(pages, slotFormat, files, readers);
+  model::KvPageTier tier(pages, slotFormat, files, readers);
   static_cast<void>(fill(pages, block[0], 0x2545f491u));
   const auto written = fill(pages, block[1], 0x9e3779b9u);
   const auto copy = tier.acquireSlot(kBase | window, cached, nullptr);
   require(copy != nullptr, "the quota did not hold the block's copy");
-  auto write = tier.demote(block, copy, kBase | window, WriteClass::Reclaim, {});
+  auto write = tier.demote(block, copy, kBase | window, model::WriteClass::Reclaim, {});
   require(write != nullptr, "the block's write was refused");
   runUntilReady(tier, *write);
   require(write->finish(), "the block's write failed");
@@ -668,14 +668,14 @@ void persistentRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &g
   {
     auto file = std::make_shared<SlotFile>(slotBytes, budget, persistence, options);
     file->finishAdoption();
-    KvPageTier tier(pages, format, {file}, readers);
+    model::KvPageTier tier(pages, format, {file}, readers);
     require(tier.persistent(), "a tier over a persistent file is not persistent");
     first = fill(pages, 0, 0x1357u);
     second = fill(pages, 1, 0x2468u);
-    std::vector<std::shared_ptr<engine::KvDiskSlot>> kept;
+    std::vector<std::shared_ptr<model::KvDiskSlot>> kept;
     for (uint32_t page = 0; page < 2; ++page) {
       kept.push_back(tier.acquireSlot(kBase, cached, nullptr));
-      auto demotion = tier.demote(std::array<uint32_t, 1>{page}, kept.back(), kBase, WriteClass::Spill, {});
+      auto demotion = tier.demote(std::array<uint32_t, 1>{page}, kept.back(), kBase, model::WriteClass::Spill, {});
       require(demotion != nullptr, "a demotion was refused");
       tier.label(kept.back(), kBase, std::vector<std::byte>(8, std::byte{static_cast<uint8_t>(page + 1)}));
       runUntilReady(tier, *demotion);
@@ -696,7 +696,7 @@ void persistentRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &g
   static_cast<void>(fill(pages, 0, 0xdeadu));
   static_cast<void>(fill(pages, 1, 0xbeefu));
   auto file = std::make_shared<SlotFile>(slotBytes, budget, persistence, options);
-  KvPageTier tier(pages, format, {file}, readers);
+  model::KvPageTier tier(pages, format, {file}, readers);
   const std::vector<model::SlotRecord> records = file->records();
   require(records.size() == 2 && records[0].label == std::vector<std::byte>(8, std::byte{1}),
           "the next process did not find both labelled slots");
@@ -735,9 +735,9 @@ void namespaceNamesTheSlotFormat() {
   const kv::Layout flashNext{12, 2, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks};
   const kv::Layout flashNextBf16{12, 2, 256, kv::Format::BFloat16, 128, true, 0, 0, kv::Reads::SelectedBlocks};
   const kv::Layout windowed{6, 4, 128, kv::Format::Int8, 0, false, 512, 0b011010};
-  require(KvPageTier::slotFormatToken(dense).empty() &&
-              KvPageTier::slotFormatToken(flashNext) == " slots block-records-v1" &&
-              KvPageTier::slotFormatToken(windowed) == " slots base-window-parts-v1",
+  require(model::KvPageTier::slotFormatToken(dense).empty() &&
+              model::KvPageTier::slotFormatToken(flashNext) == " slots block-records-v1" &&
+              model::KvPageTier::slotFormatToken(windowed) == " slots base-window-parts-v1",
           "the slot format's token changed");
   // What the stack's builds named these caches since cached GDN states took
   // int8 codes (0d770e276), which renamed every GDN model's caches once.

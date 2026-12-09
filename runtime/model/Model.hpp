@@ -586,7 +586,7 @@ struct ModelCapabilities final {
 };
 
 // A tier copy of one block's page, as reads of spilled K/V reach it on any
-// thread: engine::KvPageTier's slots, or a test's bytes.
+// thread: model::KvPageTier's slots, or a test's bytes.
 class KvCopy {
 public:
   virtual ~KvCopy() = default;

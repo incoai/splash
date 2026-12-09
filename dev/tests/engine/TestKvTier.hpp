@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/KvTier.hpp"
+#include "model/KvTier.hpp"
 #include "model/Model.hpp"
 
 #include <algorithm>
@@ -69,7 +69,7 @@ private:
 // when the test says so, and each copy is its own TestKvCopy that readers may outlive. Each part has its
 // bytes, presence and label as the real tier's do. Tests on it check the cache's count of its slots, not
 // the slot file's.
-class TestKvTier final : public engine::KvTier {
+class TestKvTier final : public model::KvTier {
 public:
   struct Transfer final {
     bool ready = false;
@@ -77,7 +77,7 @@ public:
     bool finished = false;
     bool submitted = true;
     // A write's class; none for a restore.
-    std::optional<engine::WriteClass> write;
+    std::optional<model::WriteClass> write;
     // When it lands, on a tier with a rate.
     std::optional<double> dueMilliseconds;
   };
@@ -96,18 +96,18 @@ public:
   uint64_t slotBytes() const { return slotBytes(components()); }
   bool writable() const noexcept override { return writableFile; }
   bool persistent() const noexcept override { return persistentTier; }
-  void label(const std::shared_ptr<engine::KvDiskSlot> &slot, kv::Components parts,
+  void label(const std::shared_ptr<model::KvDiskSlot> &slot, kv::Components parts,
              std::vector<std::byte> label) override {
     for (const kv::Component part : kv::kAllComponents)
       if (parts & kv::componentBit(part)) static_cast<Slot &>(*slot).labels[static_cast<size_t>(part)] = label;
   }
-  bool canDemote(engine::WriteClass write) const noexcept override {
+  bool canDemote(model::WriteClass write) const noexcept override {
     const auto kind = static_cast<size_t>(write);
     return writableFile && inFlight() < transferLimit && writesInFlight_[kind] < writeLimits[kind];
   }
   bool canRestore() const noexcept override { return inFlight() < transferLimit; }
-  std::shared_ptr<engine::KvDiskSlot> acquireSlot(kv::Components parts, model::DiskBudget::Draw draw,
-                                                  std::shared_ptr<engine::KvDiskSlot> into) override {
+  std::shared_ptr<model::KvDiskSlot> acquireSlot(kv::Components parts, model::DiskBudget::Draw draw,
+                                                  std::shared_ptr<model::KvDiskSlot> into) override {
     draws.push_back(draw);
     if (into ? into->parts() & parts : slots >= capacity && !budget) return {};
     if (budget && !budget->reserve(slotBytes(parts), draw)) return {};
@@ -116,33 +116,33 @@ public:
       if (parts & kv::componentBit(part)) copy->hold(part, slotBytes(kv::componentBit(part)));
     return copy;
   }
-  std::unique_ptr<engine::KvTransfer>
-  demote(std::span<const uint32_t> pages, const std::shared_ptr<engine::KvDiskSlot> &copy, kv::Components parts,
-         engine::WriteClass write, std::function<void()>) override {
+  std::unique_ptr<model::KvTransfer>
+  demote(std::span<const uint32_t> pages, const std::shared_ptr<model::KvDiskSlot> &copy, kv::Components parts,
+         model::WriteClass write, std::function<void()>) override {
     if (!canDemote(write)) return {};
-    requireParts(*copy, parts, engine::KvDiskSlot::Presence::Writing);
+    requireParts(*copy, parts, model::KvDiskSlot::Presence::Writing);
     ++demotions;
     writes.push_back({pages.front(), write, parts});
     blocks.emplace_back(pages.begin(), pages.end());
     return start(write, std::static_pointer_cast<Slot>(copy), parts);
   }
-  std::unique_ptr<engine::KvTransfer>
-  restore(const std::shared_ptr<engine::KvDiskSlot> &copy, kv::Components parts, std::span<const uint32_t> pages,
+  std::unique_ptr<model::KvTransfer>
+  restore(const std::shared_ptr<model::KvDiskSlot> &copy, kv::Components parts, std::span<const uint32_t> pages,
           std::function<void()>) override {
     ++restoreCalls;
     if (!canRestore()) return {};
-    // The real tier refuses a missing copy as one not its own (BasicKvPageTier::diskSlot).
+    // The real tier refuses a missing copy as one not its own (model::BasicKvPageTier::diskSlot).
     if (!copy) throw std::invalid_argument("a test tier restores no copy");
-    requireParts(*copy, parts, engine::KvDiskSlot::Presence::Landed);
+    requireParts(*copy, parts, model::KvDiskSlot::Presence::Landed);
     ++restores;
     restoredPages.push_back(pages.front());
     restoredParts.push_back(parts);
     blocks.emplace_back(pages.begin(), pages.end());
-    std::unique_ptr<engine::KvTransfer> transfer = start(std::nullopt);
+    std::unique_ptr<model::KvTransfer> transfer = start(std::nullopt);
     transfers.back()->submitted = false;
     return transfer;
   }
-  void giveUp(const std::shared_ptr<engine::KvDiskSlot> &copy, kv::Components parts) override {
+  void giveUp(const std::shared_ptr<model::KvDiskSlot> &copy, kv::Components parts) override {
     if (!parts || parts & ~copy->parts()) throw std::logic_error("a test tier's copy gave up a part it lacks");
     for (const kv::Component part : kv::kAllComponents)
       if (parts & kv::componentBit(part)) static_cast<Slot &>(*copy).release(part);
@@ -151,13 +151,13 @@ public:
     for (const auto &transfer : transfers)
       transfer->submitted = true;
   }
-  std::shared_ptr<const model::KvCopy> copy(const std::shared_ptr<engine::KvDiskSlot> &slot) const override {
+  std::shared_ptr<const model::KvCopy> copy(const std::shared_ptr<model::KvDiskSlot> &slot) const override {
     return std::static_pointer_cast<const Slot>(slot);
   }
   void poll() override {}
 
   // A slot's copy, to give it bytes or make its reads fail.
-  [[nodiscard]] static TestKvCopy &copyOf(const std::shared_ptr<engine::KvDiskSlot> &slot) {
+  [[nodiscard]] static TestKvCopy &copyOf(const std::shared_ptr<model::KvDiskSlot> &slot) {
     return static_cast<Slot &>(*slot);
   }
 
@@ -186,7 +186,7 @@ public:
         transfer->ready = true;
   }
   // Fails every write of the class still in flight.
-  void fail(engine::WriteClass write) {
+  void fail(model::WriteClass write) {
     for (auto &transfer : transfers) {
       if (transfer->finished || transfer->ready || transfer->write != write) continue;
       transfer->ready = true;
@@ -209,18 +209,18 @@ public:
     std::vector<std::vector<std::byte>> result;
     for (const Slot *slot : live_)
       if (!slot->labels[static_cast<size_t>(part)].empty() &&
-          slot->presence(part) == engine::KvDiskSlot::Presence::Landed)
+          slot->presence(part) == model::KvDiskSlot::Presence::Landed)
         result.push_back(slot->labels[static_cast<size_t>(part)]);
     return result;
   }
-  [[nodiscard]] std::shared_ptr<engine::KvDiskSlot> adopt(kv::Component part = kv::Component::Base,
-                                                          std::shared_ptr<engine::KvDiskSlot> into = {}) {
+  [[nodiscard]] std::shared_ptr<model::KvDiskSlot> adopt(kv::Component part = kv::Component::Base,
+                                                          std::shared_ptr<model::KvDiskSlot> into = {}) {
     const uint64_t bytes = slotBytes(kv::componentBit(part));
-    if ((into && into->presence(part) != engine::KvDiskSlot::Presence::None) || (budget && !budget->reserve(bytes)))
+    if ((into && into->presence(part) != model::KvDiskSlot::Presence::None) || (budget && !budget->reserve(bytes)))
       throw std::logic_error("a test tier takes back only what its budget holds, a part once");
     std::shared_ptr<Slot> copy = into ? std::static_pointer_cast<Slot>(into) : std::make_shared<Slot>(*this);
     copy->hold(part, bytes);
-    copy->presences[static_cast<size_t>(part)] = engine::KvDiskSlot::Presence::Landed;
+    copy->presences[static_cast<size_t>(part)] = model::KvDiskSlot::Presence::Landed;
     return copy;
   }
 
@@ -229,8 +229,8 @@ public:
   // Reserves the slots instead of capacity, as SlotFile does.
   std::shared_ptr<model::DiskBudget> budget;
   uint32_t transferLimit = 2;
-  // Writes in flight of each class at most (engine::WriteClass): by
-  // default a production tier's shares (KvPageTier), 16 persistent copies
+  // Writes in flight of each class at most (model::WriteClass): by
+  // default a production tier's shares (model::KvPageTier), 16 persistent copies
   // and 32 pages written through.
   std::array<uint32_t, 3> writeLimits{~0u, 16, 32};
   uint32_t demotions = 0;
@@ -238,7 +238,7 @@ public:
   // asked for.
   struct Write final {
     uint32_t page = 0;
-    engine::WriteClass write = engine::WriteClass::Reclaim;
+    model::WriteClass write = model::WriteClass::Reclaim;
     kv::Components parts = 0;
   };
   std::vector<Write> writes;
@@ -259,7 +259,7 @@ public:
   std::function<double()> clock;
 
 private:
-  struct Slot final : engine::KvDiskSlot, TestKvCopy {
+  struct Slot final : model::KvDiskSlot, TestKvCopy {
     explicit Slot(TestKvTier &owner) : tier(owner), budget(owner.budget) {
       ++tier.slots;
       tier.live_.insert(this);
@@ -288,14 +288,14 @@ private:
     std::array<uint64_t, kv::kComponents> taken{};
     std::array<Presence, kv::kComponents> presences{};
   };
-  static void requireParts(const engine::KvDiskSlot &copy, kv::Components parts, engine::KvDiskSlot::Presence presence) {
+  static void requireParts(const model::KvDiskSlot &copy, kv::Components parts, model::KvDiskSlot::Presence presence) {
     for (const kv::Component part : kv::kAllComponents)
       if (parts & kv::componentBit(part) && copy.presence(part) != presence)
         throw std::logic_error("a test tier's copy has not the parts a call needs");
   }
-  class Ticket final : public engine::KvTransfer {
+  class Ticket final : public model::KvTransfer {
   public:
-    Ticket(TestKvTier &owner, std::shared_ptr<Transfer> transfer, std::optional<engine::WriteClass> write,
+    Ticket(TestKvTier &owner, std::shared_ptr<Transfer> transfer, std::optional<model::WriteClass> write,
            std::shared_ptr<Slot> copy, kv::Components parts)
         : tier_(owner), transfer_(std::move(transfer)), write_(write), copy_(std::move(copy)), parts_(parts) {}
     bool ready() const noexcept override { return transfer_->ready; }
@@ -313,16 +313,16 @@ private:
     }
 
   private:
-    using Presence = engine::KvDiskSlot::Presence;
+    using Presence = model::KvDiskSlot::Presence;
     TestKvTier &tier_;
     std::shared_ptr<Transfer> transfer_;
-    std::optional<engine::WriteClass> write_;
+    std::optional<model::WriteClass> write_;
     std::shared_ptr<Slot> copy_;
     kv::Components parts_;
   };
 
   // A write of its class, of the copy's parts, or a restore.
-  std::unique_ptr<engine::KvTransfer> start(std::optional<engine::WriteClass> write,
+  std::unique_ptr<model::KvTransfer> start(std::optional<model::WriteClass> write,
                                             std::shared_ptr<Slot> copy = {}, kv::Components parts = 0) {
     auto transfer = std::make_shared<Transfer>();
     transfer->write = write;

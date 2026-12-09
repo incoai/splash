@@ -3844,6 +3844,11 @@ whose state the 6 s did not reach, go only as later writes need room, and
 after a stop the next start leaves them behind. A temporary tier's copies go
 with the process.
 
+The engine reaches KV disk storage through `model::KvTier`, defined in
+`runtime/model/KvTier.hpp`. The slot-file and page-storage implementation in
+`runtime/model/KvPageTier.hpp` belongs to the model layer and is assembled by
+`RuntimeResources`; cache policy depends only on the interface.
+
 Otherwise writes happen when RAM reclamation selects a victim without a copy.
 States copy through one staging buffer, freeing their RAM immediately. KV
 leaves needed by a state on them or below them are written straight from their
@@ -3858,7 +3863,14 @@ KV page is restored by the engine's SSD readers (`SsdReaders`), which read what
 the page's form holds, its index alone or the whole page, with one aligned read into memory of their own, and scatter it into the
 page; the restores asked for between two submissions (`KvTier::submitRestores`)
 go out together, index restores on every reader and whole ones on at most
-`KvPageTier::kWholeRestoreReaders`. A state is restored on its file's worker.
+`KvPageTier::kWholeRestoreReaders` per batch. The tier queues each restore
+by its destination form, preserving enqueue order within each class and
+submitting the index batch first. Whole restores reuse aligned buffers; at
+most twice the per-batch whole-reader cap stays idle in the tier, with one
+additional buffer per active whole-restore task. Returning a buffer does not
+allocate, including while a failed read unwinds for retry. These changes leave
+the slot format and restored bytes unchanged. A state is restored on its
+file's worker.
 Either way the transfer runs beside whatever command the model runs: a cached
 page is never written by a command, and no command uses a page before its read
 has landed. While a step waits for SSD
