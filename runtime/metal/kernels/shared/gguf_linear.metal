@@ -113,7 +113,7 @@ inline void gguf_prefill_tile(device bfloat *input, device uchar *w0, device uch
 
 // A hyper-connection mix's up projection with the mix as its epilogue (ops::LinearEpilogue::HyperMix) on a prefill
 // tile of rows: the tile's GGUF_TILE_COLUMNS columns are kMixColumns hidden columns from column0 of each stream, s *
-// hidden + column0 on (gguf_staged_steps' groups), summed as gguf_prefill_tile sums any column tile. Each sum, rounded
+// hidden + column0 on (gguf_staged_group_steps), summed as gguf_prefill_tile sums any column tile. Each sum, rounded
 // to the bf16 gate the plain tile would store, goes to the stage once every simdgroup has run its last matmul, and
 // the threadgroup folds each row's and hidden column's gates with the normalized streams [rows][width] in stream order
 // as hyper_connection_mix does (hyper_mix_accum), into `output` [rows][hidden]: no gate rows in memory.
@@ -131,9 +131,9 @@ inline void gguf_prefill_hyper_mix(device bfloat *input, device uchar *w0, devic
   device bfloat *rows_input = input + ulong(simd_group) * RowsPerSG * input_size;
   auto acc = staged_accumulator<RowsPerSG, TileN, KS>(rows_input, input_size, stage);
   gguf_zero(acc);
-  gguf_staged_steps<F, RowsPerSG, TileN, KS, Threads, kMixColumns>(rows_input, w0, w1, meta, input_size, column0,
-                                                                   stage, tl, thread_index, 0, input_size / KS, 0,
-                                                                   owns_rows, acc, hidden);
+  gguf_staged_group_steps<F, RowsPerSG, TileN, KS, Threads, kMixColumns>(rows_input, w0, w1, meta, input_size,
+                                                                         column0, stage, tl, thread_index, 0,
+                                                                         input_size / KS, 0, owns_rows, acc, hidden);
   threadgroup bfloat *gates = reinterpret_cast<threadgroup bfloat *>(stage);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (owns_rows)
