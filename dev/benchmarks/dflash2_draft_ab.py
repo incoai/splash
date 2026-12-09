@@ -21,6 +21,10 @@ import sys
 import time
 import urllib.request
 
+# macOS system proxy (SCdynamic) is picked up by urllib but not curl; localhost
+# requests must bypass it or the proxy answers 502.
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 MODEL_DEFAULT = "local/Qwen4-35B-A3B-Uncensored-GGUF"
 
 SHORT = {
@@ -39,7 +43,7 @@ def post(port: int, body: dict) -> dict:
         f"http://localhost:{port}/v1/chat/completions",
         data=json.dumps(body, ensure_ascii=False).encode(),
         headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=300) as r:
+    with OPENER.open(req, timeout=300) as r:
         return json.load(r)
 
 
@@ -71,6 +75,10 @@ def main() -> None:
             txt = f.read()
         probe(port, model, "mem",
               txt + "\n\n以上是我的工作区记忆文件。用中文列出其中提到的三个视频渲染踩坑（一行一条），不要解释。")
+        if "--huge-repeat" in args:
+            n = int(args[args.index("--huge-repeat") + 1])
+            probe(port, model, "huge",
+                  txt * n + "\n\n用中文列出这份文件里提到的所有视频渲染踩坑（一行一条），不要解释。")
 
 
 if __name__ == "__main__":

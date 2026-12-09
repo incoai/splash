@@ -45,3 +45,22 @@ but nothing favors the fine-tune either.
 Open question for maintainers: is the Inco fine-tune tuned for contexts beyond
 this probe's reach (>100k tokens), or for a different model family? A probe at
 that scale (or a second family) would settle it; happy to add it here.
+
+## Follow-up (same day): the int8 cell — draft and KV interact
+
+Re-ran the full probe set with `--kv-format int8` (both drafts). Decode tok/s,
+two-run mean:
+
+| Probe | nvfp4 + RadixArk | nvfp4 + Inco | int8 + RadixArk | int8 + Inco |
+| --- | ---: | ---: | ---: | ---: |
+| p1 English code (short) | **144.9** | 132.3 | 116.2 | 126.1 |
+| mem ~22k tokens | 81.3 | 75.7 | 68.7 | 73.4 |
+| huge ~188k tokens | 68.7 | — | 79.9 | **90.5** |
+| p0 / p2 / mid | — | ≈ tie | — | Inco +7~16% on all |
+
+Within int8 the Inco fine-tune wins every probe (+7~16%); within nvfp4 the two
+drafts tie or favor RadixArk. The two choices **pair**: RadixArk with nvfp4
+(best short code), Inco with int8 (best at 188k tokens). Crossing the pairing
+loses on both sides. With #1127's content-level evidence (nvfp4 re-derives
+settled decisions at 150–426K context, int8 stops it), int8 + Inco is the
+recommended default pairing for agent-sized contexts.
