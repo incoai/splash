@@ -270,14 +270,18 @@ Chat, text completions, Responses and Messages sample with `temperature`
 -1), `min_p` (0, in [0, 1]), `presence_penalty` and `frequency_penalty` (0, in
 [-2, 2]) and `repetition_penalty` (1, positive). The defaults of `temperature`,
 `top_p` and `top_k` are the ones the served model's family publishes in its
-`generation_config.json`, which vLLM and SGLang give a request that leaves them
-out too, with thinking or without: 1.0, 0.95 and 20 for the Qwen families and
-Flint (Qwen's, and the same numbers in Flint's GGUF release), but 0.6, 0.95 and
-20 for Qwen3.5-122B-A10B (its and Ornith-1.5-122B's), and 1.0, 1.0 and 0 for
-Inkling-2-Mini, which samples over every token; the publishers set no
-penalties, so Qwen's recommended `presence_penalty` of 1.5 for non-thinking use
-must be sent explicitly. Each field that is out of range returns 400 naming it,
-on every route. A
+`generation_config.json`, with thinking or without, as vLLM gives a Chat, text
+completions or Responses request that leaves them out and SGLang a Chat,
+Responses or Messages one: 1.0, 0.95 and 20 for the Qwen families and Flint
+(Qwen's, and the same numbers in Flint's GGUF release), but 0.6, 0.95 and 20
+for Qwen3.5-122B-A10B (its and Ornith-1.5-122B's), and for Inkling-2-Mini
+`temperature` 1.0, the only value its file sets, with `top_p` 1.0 and `top_k`
+0, so that it samples over every token. The publishers set no penalties: a
+model card's other sets, such as Qwen's for thinking off (`temperature` 0.7,
+`top_p` 0.8, `presence_penalty` 1.5) and the `presence_penalty` 1.5 that
+Qwen3.6-35B-A3B's and Qwen3.5-122B-A10B's cards give for general tasks, are
+for a client to send or for `--sampling-default`. Each field that is out of
+range returns 400 naming it, on every route. A
 nonzero temperature below 0.01 samples at 0.01, and the penalties rewrite the
 raw logits before temperature, for greedy requests too: repetition divides a
 positive logit and multiplies a negative one for every token of the prompt or of
