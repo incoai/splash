@@ -109,11 +109,15 @@ class FakeServer:
 
 class SmokeRealTests(unittest.TestCase):
     def test_status_checks_selected_kv_format(self):
-        for format in ("int8", "bf16"):
+        for format, quantization, scale_type in (
+            ("int8", "symmetric_int8", "float32"),
+            ("bf16", "none", "none"),
+            ("nvfp4", "e2m1_block16", "float8_e4m3"),
+        ):
             kv = {
                 "format": format,
-                "quantization": "symmetric_int8" if format == "int8" else "none",
-                "scale_type": "float32" if format == "int8" else "none",
+                "quantization": quantization,
+                "scale_type": scale_type,
             }
             status = {
                 "ready": True,
@@ -126,10 +130,19 @@ class SmokeRealTests(unittest.TestCase):
                 smoke_real.validate_status(
                     status, "bf16" if format == "int8" else "int8"
                 )
-            if format == "bf16":
-                kv["scale_type"] = "float32"
-                with self.assertRaises(smoke_real.SmokeFailure):
-                    smoke_real.validate_status(status, "bf16")
+            for field, wrong in (
+                (
+                    "quantization",
+                    "none" if quantization != "none" else "symmetric_int8",
+                ),
+                ("scale_type", "none" if scale_type != "none" else "float32"),
+            ):
+                with (
+                    self.subTest(format=format, field=field),
+                    mock.patch.dict(kv, {field: wrong}),
+                    self.assertRaises(smoke_real.SmokeFailure),
+                ):
+                    smoke_real.validate_status(status, format)
         status["identity"] = {"cache": {"block_tokens": 32}}
         with self.assertRaises(smoke_real.SmokeFailure):
             smoke_real.validate_status(status)
