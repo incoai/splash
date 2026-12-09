@@ -2,6 +2,7 @@
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/HyperConnection.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelSelection.hpp"
 
@@ -264,11 +265,10 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
       if (epilogue != LinearEpilogue::GateUp || count <= kMaximumDecodeTileRows)
         bound.include(ggufDecodeScratchSize({matrix, count, epilogue}, unitFormats(shape), shape.planOutputs));
   // A plan stores at most its rows' tiles: the decode tiles' up to their rows
-  // (a decode step's kMaximumStagedRows, a chunk's kMaximumDecodeTileRows),
-  // the staged tile's or the matrix tile's fragments, the prefill tiles'
-  // whole 128-row tiles.
+  // (decodeTileRows), the staged tile's or the matrix tile's fragments, the
+  // prefill tiles' whole 128-row tiles.
   static_assert(SPLASH_PREFILL_TOKEN_BUDGET % GGUF_PREFILL_ROWS == 0, "the prefill tiles cover the budget exactly");
-  const uint32_t storage = rows <= (step_ == StepKind::Decode ? kMaximumStagedRows : kMaximumDecodeTileRows)
+  const uint32_t storage = rows <= decodeTileRows(calibration_.projection, step_)
                                ? std::max({rows, stagedStorageRows(rows, true), matrixStorageRows(rows)})
                                : (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
@@ -298,8 +298,13 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b,
   if (gate) requireLeadingInputs(selected, *gate);
   const uint64_t rows = selected.storageRows();
   requireBytes(b.input, rows * k * 2, "projection input");
-  requireBytes(b.output, rows * n * elementBytes(selected.destination()), "projection output");
-  if (w.epilogue == LinearEpilogue::Residual) requireBytes(b.residual, rows * n * 2, "projection residual");
+  if (w.epilogue == LinearEpilogue::HyperMix) {
+    requireBytes(b.output, uint64_t{w.rows} * (n / HYPER_CONNECTION_MAXIMUM_STREAMS) * 2, "projection output");
+    requireBytes(b.residual, uint64_t{w.rows} * n * 2, "projection normalized");
+  } else {
+    requireBytes(b.output, rows * n * elementBytes(selected.destination()), "projection output");
+    if (w.epilogue == LinearEpilogue::Residual) requireBytes(b.residual, rows * n * 2, "projection residual");
+  }
   requireBytes(b.gateScratch, selected.gateScratchBytes(), "projection gate scratch");
   const LinearScratchSize scratch = selected.scratchSize();
   requireBytes(b.scratch.input, scratch.input, "projection scratch table");

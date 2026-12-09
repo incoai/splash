@@ -151,12 +151,13 @@ OPTIONS = {
         {
             "int8": "int8",
             "bf16": "bf16",
+            "nvfp4": "nvfp4",
             "rot8": "rot8",
             "rot-k8v4": "rot-k8v4",
             "rot-k5v4": "rot-k5v4",
             "rot4": "rot4",
         },
-        ("fp16", "q4"),
+        ("fp16", "fp4", "q4"),
     ),
     "--state-format": values(
         "--state-format", {"fp32": "fp32", "bf16": "bf16"}, ("fp16", "int8")
@@ -188,6 +189,9 @@ OPTIONS = {
             "0.75G": 768 * 1024**2,
         },
         ("0", "bad", "-2G", ".5G"),
+    ),
+    "--ple-file-cache": values(
+        "--ple-file-cache", {"off": "off", "on": "on"}, ("", "auto", "ON", "true")
     ),
     "--expert-memory": values(
         "--expert-memory",

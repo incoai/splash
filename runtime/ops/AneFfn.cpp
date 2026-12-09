@@ -65,6 +65,11 @@ static_assert(kRotateGroup % ANE_FFN_TILE == 0 && kRotateGroup % ANE_FFN_WEIGHT_
 constexpr uint32_t kChannelUnit = std::max(QUANT_TILE_ROWS, ANE_FFN_INTERMEDIATE_BLOCK);
 static_assert(kChannelUnit % ANE_FFN_WEIGHT_ROWS == 0,
               "the weight kernels' threadgroups take whole rows of gate's and up's ANE channels");
+// A function's dimensions but the ANE's channels: the hidden size and the
+// output's row of scales, a segment, and a step's rows.
+static_assert(kRotateGroup * ANE_FFN_ROTATE_BLOCKS + 1 <= AneFfn::kMostAneChannels &&
+                  kSegment <= AneFfn::kMostAneChannels && AneFfn::kMaximumRows <= AneFfn::kMostAneChannels,
+              "a function's other dimensions stay within the most channels every Mac compiles");
 // How long an ANE evaluation may run once the GPU has raised its `ready`
 // before the split stops (ane::Handoff). An evaluation takes 10-60 ms. Metal
 // fails a command buffer whose event wait is still unmet
@@ -130,6 +135,8 @@ uint32_t AneFfn::units(std::span<const SwiGluProjections> layers) {
   if (const char *reason = unsupported(layers)) throw std::invalid_argument(reason);
   return layers.front().gate->outputSize / kChannelUnit;
 }
+
+uint32_t AneFfn::limitedUnits(uint32_t units) noexcept { return std::min(units - 1, kMostAneChannels / kChannelUnit); }
 
 std::string AneFfn::calibrationKey(std::span<const SwiGluProjections> layers, const Linear &linear) {
   if (const char *reason = unsupported(layers)) throw std::invalid_argument(reason);

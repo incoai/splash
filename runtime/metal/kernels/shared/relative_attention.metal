@@ -21,7 +21,7 @@
 // they write the prepare, split and reduce's bits, where with reassociation
 // the compiler arranged the page loop of INT8 queries in the split and the
 // single pass otherwise. Each is compiled for INT8 and BF16 pages and the
-// rotated formats' (r8, r4, rk8v4, rk5v4: relative_attention_tile.h), whose rows the
+// rotated formats' (kv_paging.h SPLASH_KV_ROTATED_FORMATS), whose rows the
 // reduce (relative_attention_rotated_reduce...), the direct kernels and the
 // single pass rotate back from the values' rotation before they round them.
 
@@ -34,6 +34,14 @@ static_assert(SPLASH_ATTENTION_TILE_PARTS(3u) == 1, "a group of three runs whole
 // the command's tree rows (another buffer of the dispatch without), its
 // layout and the parameters. _scaled scales the queries and states by their
 // rows' log scales (the full layers').
+#define SPLASH_PREPARE_VAL_TILE_int8_t(HeadDim)                                                              \
+  alignas(4) threadgroup int8_t val_tile[(HeadDim) * (SplashKvPageTokens + 4)];
+#define SPLASH_PREPARE_VAL_TILE_bfloat(HeadDim) threadgroup int8_t *val_tile = nullptr;
+#define SPLASH_PREPARE_VAL_TILE_SplashKvR8(HeadDim) threadgroup int8_t *val_tile = nullptr;
+#define SPLASH_PREPARE_VAL_TILE_SplashKvRK8V4(HeadDim) threadgroup int8_t *val_tile = nullptr;
+#define SPLASH_PREPARE_VAL_TILE_SplashKvRK5V4(HeadDim) threadgroup int8_t *val_tile = nullptr;
+#define SPLASH_PREPARE_VAL_TILE_SplashKvR4(HeadDim) threadgroup int8_t *val_tile = nullptr;
+
 #define RELATIVE_ATTENTION_PREPARE(Name, QHeads, KHeads, HeadDim, PositionScaled, CacheElement)                 \
   kernel void Name(                                                                                          \
       device const bfloat *projection [[buffer(0)]],                                                         \
@@ -59,34 +67,42 @@ static_assert(SPLASH_ATTENTION_TILE_PARTS(3u) == 1, "a group of three runs whole
       uint thread_index [[thread_index_in_threadgroup]],                                                     \
       uint lane [[thread_index_in_simdgroup]],                                                               \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                                                  \
-    threadgroup float reductions[2 * (HeadDim / 32)];                                                        \
-    SPLASH_STORE_MAXIMA(CacheElement, HeadDim)                                                               \
+    SPLASH_PREPARE_VAL_TILE_##CacheElement(HeadDim)                                                          \
     relative_attention_prepare_phase<QHeads, KHeads, HeadDim, PositionScaled, CacheElement>(                 \
         projection, keys, values, query_scale, relative_scale, queries, relative_states, sinks,              \
         SPLASH_LANE_BINDING(group.z, page_table0, page_table1, page_table2, page_table3, page_table4,        \
                             page_table5, page_table6, page_table7),                                          \
-        tree, layout, params, reductions, maxima, group, thread_index, lane, simd_group);                    \
+        tree, layout, params, val_tile, group, thread_index, lane, simd_group);                              \
   }
-#define RELATIVE_ATTENTION_PREPARES(Format, CacheElement, ...)                                                \
+RELATIVE_ATTENTION_PREPARE(relative_attention_q8_prepare, 24, 8, 128, false, int8_t)
+RELATIVE_ATTENTION_PREPARE(relative_attention_bf16_prepare, 24, 8, 128, false, bfloat)
+RELATIVE_ATTENTION_PREPARE(relative_attention_q8_prepare_scaled, 24, 8, 128, true, int8_t)
+RELATIVE_ATTENTION_PREPARE(relative_attention_bf16_prepare_scaled, 24, 8, 128, true, bfloat)
+#define RELATIVE_ATTENTION_ROTATED_PREPARES(Format, CacheElement, ...)                                        \
   RELATIVE_ATTENTION_PREPARE(relative_attention_##Format##_prepare, 24, 8, 128, false, CacheElement)            \
   RELATIVE_ATTENTION_PREPARE(relative_attention_##Format##_prepare_scaled, 24, 8, 128, true, CacheElement)
-SPLASH_KV_FORMATS(RELATIVE_ATTENTION_PREPARES)
-#undef RELATIVE_ATTENTION_PREPARES
+SPLASH_KV_ROTATED_FORMATS(RELATIVE_ATTENTION_ROTATED_PREPARES)
+#undef RELATIVE_ATTENTION_ROTATED_PREPARES
 #undef RELATIVE_ATTENTION_PREPARE
+#undef SPLASH_PREPARE_VAL_TILE_SplashKvR4
+#undef SPLASH_PREPARE_VAL_TILE_SplashKvRK5V4
+#undef SPLASH_PREPARE_VAL_TILE_SplashKvRK8V4
+#undef SPLASH_PREPARE_VAL_TILE_SplashKvR8
+#undef SPLASH_PREPARE_VAL_TILE_bfloat
+#undef SPLASH_PREPARE_VAL_TILE_int8_t
 
 // Split: KV heads vary first, then the dispatch's tiles, then history splits,
 // as splash_attention_split_phase's; a tile reads its fused rows' relative
 // states from the states' staging at its queries' place.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, typename CacheElement,
-          bool Int8Queries>
+          bool Int8Queries, class... KvTiles>
 inline void relative_attention_split_phase(
     device bfloat *queries, device float *partials, device float *statistics,
     device const SplashKvPage *page_table, device const SplashTreeRow *tree, device const SplashLaneRows *layout,
     device const float *relative_states, device const float *relative_bias,
     constant SplashAttentionParams &params, threadgroup float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum, threadgroup float *previous_scale,
-    threadgroup atomic_uint *rescale, uint3 group, uint thread_index, uint s, threadgroup char *key_tile,
-    threadgroup char *value_tile) {
+    threadgroup atomic_uint *rescale, uint3 group, uint thread_index, uint s, KvTiles... tiles) {
   constexpr uint M = QueryHeadsPerKVHead * SPLASH_ATTENTION_TILE_ROWS;
   const uint split = group.z;
   const uint kv_head = group.x;
@@ -119,7 +135,7 @@ inline void relative_attention_split_phase(
           statistics[(slot * M + thread_index) * 2 + 1] = row_sum[thread_index];
         }
       },
-      key_tile, value_tile);
+      tiles...);
 }
 
 // The paged attention's split bindings, then the relative states' staging
@@ -151,29 +167,31 @@ inline void relative_attention_split_phase(
     threadgroup float row_max[M];                                                                             \
     threadgroup float row_sum[M];                                                                             \
     threadgroup float previous_scale[M];                                                                      \
-    threadgroup atomic_uint rescale;                                                                          \
-    SPLASH_KV_TILES(CacheElement, HeadDim)                                                                    \
+    threadgroup atomic_uint rescale[2];                                                                       \
+    SPLASH_KV_TILES_##CacheElement(HeadDim)                                                                   \
     const uint s = splash_attention_sequence_of_tile(params, group.y);                                        \
     relative_attention_split_phase<Heads, Group, HeadDim, Window, CacheElement, Int8Queries>(                 \
         queries, partials, statistics,                                                                        \
         SPLASH_LANE_BINDING(s, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5,  \
                             page_table6, page_table7),                                                        \
         tree, layout, relative_states, relative_bias, params, scores, probabilities, row_max, row_sum,        \
-        previous_scale, &rescale, group, thread_index, s, key_tile, value_tile);                              \
+        previous_scale, rescale, group, thread_index, s SPLASH_KV_TILE_ARGS_##CacheElement);                  \
   }
 // Over the whole history (the full layers) and over a window of the 1023
 // keys before each row (the sliding layers' 1024 keys, the row's own
 // included); INT8 pages with bf16 or INT8 queries, and BF16 and the rotated
 // formats' pages with bf16 queries.
-#define RELATIVE_ATTENTION_FORMAT_SPLIT(Format, CacheElement, Suffix, Window)                               \
+#define RELATIVE_ATTENTION_ROTATED_SPLIT(Format, CacheElement, Suffix, Window)                              \
   RELATIVE_ATTENTION_SPLIT(relative_attention_##Format##_split##Suffix, 8, 3, 128, Window, CacheElement, false)
 #define RELATIVE_ATTENTION_SPLITS(Suffix, Window)                                                             \
-  SPLASH_KV_FORMATS(RELATIVE_ATTENTION_FORMAT_SPLIT, Suffix, Window)                                          \
-  RELATIVE_ATTENTION_SPLIT(relative_attention_q8q_split##Suffix, 8, 3, 128, Window, int8_t, true)
+  RELATIVE_ATTENTION_SPLIT(relative_attention_q8_split##Suffix, 8, 3, 128, Window, int8_t, false)             \
+  RELATIVE_ATTENTION_SPLIT(relative_attention_q8q_split##Suffix, 8, 3, 128, Window, int8_t, true)             \
+  RELATIVE_ATTENTION_SPLIT(relative_attention_bf16_split##Suffix, 8, 3, 128, Window, bfloat, false)            \
+  SPLASH_KV_ROTATED_FORMATS(RELATIVE_ATTENTION_ROTATED_SPLIT, Suffix, Window)
 RELATIVE_ATTENTION_SPLITS(, 0)
 RELATIVE_ATTENTION_SPLITS(_w1023, 1023)
 #undef RELATIVE_ATTENTION_SPLITS
-#undef RELATIVE_ATTENTION_FORMAT_SPLIT
+#undef RELATIVE_ATTENTION_ROTATED_SPLIT
 #undef RELATIVE_ATTENTION_SPLIT
 
 // Reduce: a threadgroup of HeadDim threads per fused row of a tile, group.z
@@ -182,13 +200,15 @@ RELATIVE_ATTENTION_SPLITS(_w1023, 1023)
 // (relative_attention_output_row) at its output row. The splits that wrote
 // are those splash_attention_reduce_row recomputes: the partition of the same
 // Window from the same first page.
-template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Table, bool Rotated>
+// A rotated format's reduce (Rotated) turns the row back from its values'
+// rotation (splash_kv_unrotate) through `weights`, which its kernel sizes
+// for HeadDim floats too, before it rounds it.
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Table, bool Rotated = false>
 inline void relative_attention_reduce_phase(
     device const float *partials, device const float *statistics, device const bfloat *projection,
     device bfloat *hidden, device bfloat *table, device float *sums, device const SplashLaneRows *layout,
     device const float *sinks, constant SplashAttentionParams &params, uint3 group, uint thread_index,
-    threadgroup float *weights, threadgroup float *group_values, threadgroup bfloat *pairs,
-    threadgroup float *rotation) {
+    threadgroup float *weights, threadgroup float *group_values, threadgroup bfloat *pairs) {
   constexpr ushort M = SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead;
   constexpr ushort D = HeadDim;
   const uint fused_row = group.y;
@@ -205,16 +225,19 @@ inline void relative_attention_reduce_phase(
         splash_attention_window_position(params.trees != 0, sequence.committed_tokens, tile.first_position));
   const uint per_split = splash_attention_pages_per_split(pages, tile.splits);
   const uint written = (pages + per_split - 1) / per_split;
-  float combined = relative_attention_combine_splits<QueryHeadsPerKVHead, SPLASH_ATTENTION_TILE_ROWS, HeadDim>(
+  using Value = conditional_t<Rotated, float, bfloat>;
+  Value value = relative_attention_combine_splits<QueryHeadsPerKVHead, SPLASH_ATTENTION_TILE_ROWS, HeadDim, Value>(
       partials, statistics, tile.active_rows, written, tile.first_slot, fused_row, thread_index, weights,
       group_values, sinks[tile.offset / HeadDim + fused_row]);
-  if constexpr (Rotated)
-    combined = splash_kv_unrotate<HeadDim>(combined, rotation, thread_index);
-  const bfloat value = bfloat(combined);
+  if constexpr (Rotated) {
+    // Every thread has read the combine's weights.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    value = splash_kv_unrotate<HeadDim>(value, weights, thread_index);
+  }
   const SplashAttentionOutput place = splash_attention_output(
       params, s, rows, tile.first_position - sequence.committed_tokens + fused_row / QueryHeadsPerKVHead);
   relative_attention_output_row<KVHeads * QueryHeadsPerKVHead, HeadDim, Table>(
-      value, projection, hidden, table, sums, place.packed, place.output,
+      bfloat(value), projection, hidden, table, sums, place.packed, place.output,
       group.x * QueryHeadsPerKVHead + fused_row % QueryHeadsPerKVHead, thread_index, place.writes, pairs);
 }
 
@@ -238,21 +261,22 @@ inline void relative_attention_reduce_phase(
       constant SplashAttentionParams &params [[buffer(8)]],                                                   \
       uint3 group [[threadgroup_position_in_grid]],                                                           \
       uint thread_index [[thread_index_in_threadgroup]]) {                                                    \
-    threadgroup float weights[SplashAttentionMaximumSplits];                                                  \
+    threadgroup float weights[SPLASH_REDUCE_WEIGHTS(Rotated, HeadDim)];                                       \
     threadgroup float group_values[HeadDim / 32];                                                             \
     threadgroup bfloat pairs[HeadDim];                                                                        \
-    threadgroup float rotation[Rotated ? HeadDim : 1];                                                        \
     relative_attention_reduce_phase<Heads, Group, HeadDim, Window, Table, Rotated>(                           \
         partials, statistics, projection, hidden, table, sums, layout, sinks, params, group, thread_index,    \
-        weights, group_values, pairs, rotation);                                                              \
+        weights, group_values, pairs);                                                                        \
   }
-#define RELATIVE_ATTENTION_REDUCE(Name, Window, Rotated)                                                      \
+#define RELATIVE_ATTENTION_REDUCES(Name, Window, Rotated)                                                     \
   RELATIVE_ATTENTION_REDUCE_KERNEL(Name, 8, 3, 128, Window, false, Rotated)                                   \
   RELATIVE_ATTENTION_REDUCE_KERNEL(Name##_table16, 8, 3, 128, Window, true, Rotated)
-RELATIVE_ATTENTION_REDUCE(relative_attention_reduce, 0, false)
-RELATIVE_ATTENTION_REDUCE(relative_attention_reduce_w1023, 1023, false)
-RELATIVE_ATTENTION_REDUCE(relative_attention_rotated_reduce, 0, true)
-RELATIVE_ATTENTION_REDUCE(relative_attention_rotated_reduce_w1023, 1023, true)
+#define RELATIVE_ATTENTION_REDUCE(Name, Window) RELATIVE_ATTENTION_REDUCES(Name, Window, false)
+RELATIVE_ATTENTION_REDUCE(relative_attention_reduce, 0)
+RELATIVE_ATTENTION_REDUCE(relative_attention_reduce_w1023, 1023)
+RELATIVE_ATTENTION_REDUCES(relative_attention_rotated_reduce, 0, true)
+RELATIVE_ATTENTION_REDUCES(relative_attention_rotated_reduce_w1023, 1023, true)
+#undef RELATIVE_ATTENTION_REDUCES
 #undef RELATIVE_ATTENTION_REDUCE
 #undef RELATIVE_ATTENTION_REDUCE_KERNEL
 
@@ -285,7 +309,7 @@ RELATIVE_ATTENTION_REDUCE(relative_attention_rotated_reduce_w1023, 1023, true)
 // simdgroup a row, a lane four neighbouring dimensions
 // (splash_kv_simd_unrotate), rounded and gated.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint Rows, uint HeadDim, uint Window, typename CacheElement,
-          bool Int8Queries>
+          bool Int8Queries, class... KvTiles>
 inline void relative_attention_direct_phase(
     device bfloat *queries, device float *partials, device const SplashKvPage *page_table,
     device const SplashTreeRow *tree, device const SplashLaneRows *layout, device const float *relative_states,
@@ -293,7 +317,7 @@ inline void relative_attention_direct_phase(
     device float *, device const float *sinks, constant SplashAttentionParams &params, threadgroup float *scores,
     threadgroup bfloat *probabilities, threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale, uint3 group, uint thread_index, uint lane,
-    uint simd_group, uint s, threadgroup char *key_tile, threadgroup char *value_tile) {
+    uint simd_group, uint s, KvTiles... tiles) {
   constexpr uint M = QueryHeadsPerKVHead * Rows, QHeads = KVHeads * QueryHeadsPerKVHead;
   constexpr uint Width = QHeads * HeadDim;
   using Row = RelativeAttentionRow<QHeads, HeadDim>;
@@ -339,7 +363,7 @@ inline void relative_attention_direct_phase(
           row_sum[thread_index] = denominator;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if constexpr (SplashKvFormat<CacheElement>::Rotated) {
+        if constexpr (SplashKvPlanes<CacheElement>::Rotated) {
           constexpr uint RunRows = relative_attention_matmul_rows(M) * SplashKvPageTokens / HeadDim;
           for (uint first = 0; first < M; first += RunRows) {
 #pragma unroll
@@ -405,7 +429,7 @@ inline void relative_attention_direct_phase(
           }
         }
       },
-      key_tile, value_tile);
+      tiles...);
 }
 
 // The split's bindings without its statistics, then the plain reduce's: the
@@ -448,28 +472,30 @@ inline void relative_attention_direct_phase(
     threadgroup float row_max[M];                                                                             \
     threadgroup float row_sum[M];                                                                             \
     threadgroup float previous_scale[M];                                                                      \
-    threadgroup atomic_uint rescale;                                                                          \
-    SPLASH_KV_TILES(CacheElement, 128)                                                                        \
+    threadgroup atomic_uint rescale[2];                                                                       \
+    SPLASH_KV_TILES_##CacheElement(128)                                                                       \
     const uint s = splash_attention_sequence_of_tile(params, group.y);                                        \
     relative_attention_direct_phase<8, 3, Rows, 128, Window, CacheElement, Int8Queries>(                      \
         queries, partials,                                                                                    \
         SPLASH_LANE_BINDING(s, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5,  \
                             page_table6, page_table7),                                                        \
         tree, layout, relative_states, relative_bias, projection, hidden, table, sums, sinks, params, scores,  \
-        probabilities, row_max, row_sum, previous_scale, &rescale, group, thread_index, lane, simd_group, s,   \
-        key_tile, value_tile);                                                                                \
+        probabilities, row_max, row_sum, previous_scale, rescale, group, thread_index, lane, simd_group,       \
+        s SPLASH_KV_TILE_ARGS_##CacheElement);                                                                \
   }
-#define RELATIVE_ATTENTION_FORMAT_DIRECT(Format, CacheElement, Suffix, Rows, Window)                        \
+#define RELATIVE_ATTENTION_ROTATED_DIRECT(Format, CacheElement, Suffix, Rows, Window)                       \
   RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_##Format##_direct##Suffix, Rows, Window, CacheElement, false)
 #define RELATIVE_ATTENTION_DIRECTS(Suffix, Rows, Window)                                                      \
-  SPLASH_KV_FORMATS(RELATIVE_ATTENTION_FORMAT_DIRECT, Suffix, Rows, Window)                                   \
-  RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_q8q_direct##Suffix, Rows, Window, int8_t, true)
+  RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_q8_direct##Suffix, Rows, Window, int8_t, false)         \
+  RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_q8q_direct##Suffix, Rows, Window, int8_t, true)         \
+  RELATIVE_ATTENTION_DIRECT_KERNEL(relative_attention_bf16_direct##Suffix, Rows, Window, bfloat, false)        \
+  SPLASH_KV_ROTATED_FORMATS(RELATIVE_ATTENTION_ROTATED_DIRECT, Suffix, Rows, Window)
 RELATIVE_ATTENTION_DIRECTS(, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS, 0)
 RELATIVE_ATTENTION_DIRECTS(_w1023, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS, 1023)
 RELATIVE_ATTENTION_DIRECTS(_r16, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS_R16, 0)
 RELATIVE_ATTENTION_DIRECTS(_r16_w1023, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS_R16, 1023)
 #undef RELATIVE_ATTENTION_DIRECTS
-#undef RELATIVE_ATTENTION_FORMAT_DIRECT
+#undef RELATIVE_ATTENTION_ROTATED_DIRECT
 #undef RELATIVE_ATTENTION_DIRECT_KERNEL
 
 // Single pass (ops::RelativeAttention::addDecode): a decode step's prepare,
@@ -491,7 +517,7 @@ RELATIVE_ATTENTION_DIRECTS(_r16_w1023, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS_R16
 // head's splits' staging: the INT8 query codes, the relative states and the
 // bf16 queries, in that order.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim, uint Window, bool PositionScaled,
-          typename CacheElement, bool Int8Queries, bool Table, bool BoundedRescale>
+          typename CacheElement, bool Int8Queries, bool Table, bool BoundedRescale, class... KvTiles>
 inline void relative_attention_decode_phase(
     device const bfloat *projection, device const bfloat *keys, device const bfloat *values,
     device const float *query_scale, device const float *relative_scale, device const float *relative_bias,
@@ -500,8 +526,8 @@ inline void relative_attention_decode_phase(
     device const SplashLaneRows *layout, constant SplashAttentionParams &params, threadgroup float *scores,
     threadgroup bfloat *probabilities, threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale, threadgroup uint *arrival, uint3 group,
-    uint thread_index, uint lane, uint simd_group, threadgroup char *key_tile, threadgroup char *value_tile) {
-  constexpr bool Rotated = SplashKvFormat<CacheElement>::Rotated;
+    uint thread_index, uint lane, uint simd_group, KvTiles... tiles) {
+  constexpr bool Rotated = SplashKvPlanes<CacheElement>::Rotated;
   using Row = RelativeAttentionRow<KVHeads * QueryHeadsPerKVHead, HeadDim>;
   constexpr uint M = RowsPerTile * QueryHeadsPerKVHead, D = HeadDim, States = Row::States;
   constexpr uint Simdgroups = 8;
@@ -568,7 +594,7 @@ inline void relative_attention_decode_phase(
           row_statistics[1] = row_sum[thread_index];
         }
       },
-      key_tile, value_tile);
+      tiles...);
   device atomic_uint *counter = counters + (params.first_sequence + s) * KVHeads + kv_head;
   if (!split_arrive_last(counter, run.written, thread_index, arrival))
     return;
@@ -588,6 +614,7 @@ inline void relative_attention_decode_phase(
     const uint query_head = kv_head * QueryHeadsPerKVHead + fused % QueryHeadsPerKVHead;
     float4 value = relative_attention_combine_row<QueryHeadsPerKVHead, RowsPerTile, D>(
         partials, run.written, head_slot, fused, 4 * lane, scores, row_sum[fused]);
+    // A rotated format's row turned back, a lane its four dimensions.
     if constexpr (Rotated) {
       float element[4] = {value.x, value.y, value.z, value.w};
       splash_kv_simd_unrotate<D, true>(element, lane);
@@ -652,17 +679,17 @@ inline void relative_attention_decode_phase(
     threadgroup float row_max[M];                                                                             \
     threadgroup float row_sum[M];                                                                             \
     threadgroup float previous_scale[M];                                                                      \
-    threadgroup atomic_uint rescale;                                                                          \
+    threadgroup atomic_uint rescale[2];                                                                       \
     threadgroup uint arrival;                                                                                 \
-    SPLASH_KV_TILES(CacheElement, 128)                                                                        \
+    SPLASH_KV_TILES_##CacheElement(128)                                                                       \
     relative_attention_decode_phase<8, 3, RowsPerTile, 128, Window, PositionScaled, CacheElement, Int8Queries,  \
                                     Table, BoundedRescale>(                                                   \
         projection, keys, values, query_scale, relative_scale, relative_bias, partials, statistics, counters,  \
         hidden, table, sums,                                                                                  \
         SPLASH_LANE_BINDING(group.y, page_table0, page_table1, page_table2, page_table3, page_table4,          \
                             page_table5, page_table6, page_table7),                                           \
-        tree, layout, params, scores, probabilities, row_max, row_sum, previous_scale, &rescale, &arrival,     \
-        group, thread_index, lane, simd_group, key_tile, value_tile);                                         \
+        tree, layout, params, scores, probabilities, row_max, row_sum, previous_scale, rescale, &arrival,      \
+        group, thread_index, lane, simd_group SPLASH_KV_TILE_ARGS_##CacheElement);                            \
   }
 #define RELATIVE_ATTENTION_DECODE_OUTPUTS(Name, RowsPerTile, Window, PositionScaled, CacheElement, Int8Queries,   \
                                           BoundedRescale)                                                     \
@@ -670,15 +697,19 @@ inline void relative_attention_decode_phase(
                                    BoundedRescale)                                                            \
   RELATIVE_ATTENTION_DECODE_KERNEL(Name##_table16, RowsPerTile, Window, PositionScaled, CacheElement, Int8Queries, \
                                    true, BoundedRescale)
-#define RELATIVE_ATTENTION_DECODE_FORMAT(Format, CacheElement, Suffix, RowsPerTile, Window, PositionScaled,   \
-                                         BoundedRescale)                                                      \
+#define RELATIVE_ATTENTION_DECODE_FORMATS(Suffix, RowsPerTile, Window, PositionScaled, BoundedRescale)         \
+  RELATIVE_ATTENTION_DECODE_OUTPUTS(relative_attention_q8_decode##Suffix, RowsPerTile, Window, PositionScaled,  \
+                                    int8_t, false, BoundedRescale)                                            \
+  RELATIVE_ATTENTION_DECODE_OUTPUTS(relative_attention_q8q_decode##Suffix, RowsPerTile, Window, PositionScaled, \
+                                    int8_t, true, BoundedRescale)                                             \
+  RELATIVE_ATTENTION_DECODE_OUTPUTS(relative_attention_bf16_decode##Suffix, RowsPerTile, Window, PositionScaled, \
+                                    bfloat, false, BoundedRescale)                                            \
+  SPLASH_KV_ROTATED_FORMATS(RELATIVE_ATTENTION_ROTATED_DECODE, Suffix, RowsPerTile, Window, PositionScaled,     \
+                            BoundedRescale)
+#define RELATIVE_ATTENTION_ROTATED_DECODE(Format, CacheElement, Suffix, RowsPerTile, Window, PositionScaled,  \
+                                          BoundedRescale)                                                     \
   RELATIVE_ATTENTION_DECODE_OUTPUTS(relative_attention_##Format##_decode##Suffix, RowsPerTile, Window,          \
                                     PositionScaled, CacheElement, false, BoundedRescale)
-#define RELATIVE_ATTENTION_DECODE_FORMATS(Suffix, RowsPerTile, Window, PositionScaled, BoundedRescale)         \
-  SPLASH_KV_FORMATS(RELATIVE_ATTENTION_DECODE_FORMAT, Suffix, RowsPerTile, Window, PositionScaled,             \
-                    BoundedRescale)                                                                           \
-  RELATIVE_ATTENTION_DECODE_OUTPUTS(relative_attention_q8q_decode##Suffix, RowsPerTile, Window, PositionScaled, \
-                                    int8_t, true, BoundedRescale)
 #define RELATIVE_ATTENTION_DECODE_VARIANTS(Suffix, RowsPerTile, BoundedRescale)                                \
   RELATIVE_ATTENTION_DECODE_FORMATS(Suffix##_scaled, RowsPerTile, 0, true, BoundedRescale)                     \
   RELATIVE_ATTENTION_DECODE_FORMATS(Suffix##_w1023, RowsPerTile, 1023, false, BoundedRescale)
@@ -689,15 +720,17 @@ RELATIVE_ATTENTION_DECODE_VARIANTS(_r16, 16, true)
 RELATIVE_ATTENTION_DECODE_VARIANTS(_r16_unbounded, 16, false)
 #undef RELATIVE_ATTENTION_DECODE_VARIANTS
 #undef RELATIVE_ATTENTION_DECODE_FORMATS
-#undef RELATIVE_ATTENTION_DECODE_FORMAT
+#undef RELATIVE_ATTENTION_ROTATED_DECODE
 #undef RELATIVE_ATTENTION_DECODE_OUTPUTS
 #undef RELATIVE_ATTENTION_DECODE_KERNEL
 
 // The path commit (kernels/common/kv_path_commit.h) of the pages relative
 // attention stores: 8 KV heads of 128 dimensions, values dimension-major
 // (ops::RelativeAttention::addPathCommit).
-#define RELATIVE_ATTENTION_COMMIT(Format, CacheElement, ...)                                                  \
+PAGED_ATTENTION_PATH_COMMIT(relative_attention_q8_commit, 8, 128, int8_t, false)
+PAGED_ATTENTION_PATH_COMMIT(relative_attention_bf16_commit, 8, 128, bfloat, false)
+#define RELATIVE_ATTENTION_ROTATED_COMMIT(Format, CacheElement, ...)                                          \
   PAGED_ATTENTION_PATH_COMMIT(relative_attention_##Format##_commit, 8, 128, CacheElement, false)
-SPLASH_KV_FORMATS(RELATIVE_ATTENTION_COMMIT)
-#undef RELATIVE_ATTENTION_COMMIT
+SPLASH_KV_ROTATED_FORMATS(RELATIVE_ATTENTION_ROTATED_COMMIT)
+#undef RELATIVE_ATTENTION_ROTATED_COMMIT
 #undef PAGED_ATTENTION_PATH_COMMIT

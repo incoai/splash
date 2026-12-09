@@ -2,8 +2,9 @@
 
 #include "metal/abi/PagedAttention.h"
 #include "metal/kernels/common/kv_extent.h"
-#include "metal/kernels/common/kv_paging.h"
+#include "metal/kernels/common/kv_nvfp4.h"
 #include "metal/kernels/common/kv_packed.h"
+#include "metal/kernels/common/kv_paging.h"
 #include "metal/kernels/common/kv_rotation.h"
 #include <metal_stdlib>
 
@@ -20,27 +21,30 @@ using namespace metal;
 // position overwrites them. INT8 pages take a scale per row and head, the
 // largest magnitude of the head's values over 127, and codes of the values
 // over it rounded to nearest within +-127 (all zero for a zero row); BF16
-// pages take the values' bits; the rotated formats' pages take the rotated
-// key and value (kv_rotation.h), each as INT8's codes or as 4-bit codes of
-// INT8's scale and a factor per group of 32 dimensions (kv_packed.h), two
-// neighbouring dimensions a byte.
-// Slots are addressed inside the head's slab of the page: the page index
-// functions at page zero and head zero.
+// pages take the values' bits; NVFP4 pages each block of 16 dimensions'
+// codes and scale (kv_nvfp4.h), a block the 16 lanes of half a simdgroup,
+// whose early return is the threadgroup's, so every lane takes part; a
+// rotated format's pages the rotated key and value (kv_rotation.h), each as
+// INT8's codes or as 4- or 5-bit codes of INT8's scale and a factor per group
+// of 32 dimensions (kv_packed.h), two neighbouring dimensions' low bits a
+// byte. Slots are addressed inside the head's slab of the page: the page
+// index functions at page zero and head zero, or a token's row of the
+// format's bytes.
 
 // The scratch of a row's scale reductions, by CacheElement: a maximum per
 // simdgroup of the HeadDim threads for the keys and then the values, for
-// INT8; those and then the rotation's HeadDim values, for a rotated format;
-// BF16 has none. A rotated format's query heads rotate through the same
-// scratch (attention_qkv_prepare.h).
-template <typename CacheElement, uint HeadDim> struct SplashStoreScratch {
-  static constexpr constant uint Floats = SplashKvFormat<CacheElement>::Quantized
-                                              ? 2 * (HeadDim / 32) + (SplashKvFormat<CacheElement>::Rotated ? HeadDim : 0)
-                                              : 0;
-};
-#define SPLASH_STORE_MAXIMA(CacheElement, HeadDim)                                                          \
-  threadgroup float store_scratch[SplashStoreScratch<CacheElement, HeadDim>::Floats ?                       \
-                                  SplashStoreScratch<CacheElement, HeadDim>::Floats : 1];                   \
-  threadgroup float *maxima = SplashStoreScratch<CacheElement, HeadDim>::Floats ? store_scratch : nullptr;
+// INT8; BF16 has none, and NVFP4's reduce within a simdgroup.
+#define SPLASH_STORE_MAXIMA_int8_t(HeadDim) threadgroup float maxima[2 * ((HeadDim) / 32)];
+#define SPLASH_STORE_MAXIMA_bfloat(HeadDim) threadgroup float *maxima = nullptr;
+#define SPLASH_STORE_MAXIMA_SplashKvNvfp4(HeadDim) threadgroup float *maxima = nullptr;
+// A rotated format's: INT8's, and then the rotation's HeadDim values
+// (splash_store_rotation), through which its query heads rotate too
+// (attention_qkv_prepare.h).
+#define SPLASH_STORE_MAXIMA_ROTATED(HeadDim) threadgroup float maxima[2 * ((HeadDim) / 32) + (HeadDim)];
+#define SPLASH_STORE_MAXIMA_SplashKvR8(HeadDim) SPLASH_STORE_MAXIMA_ROTATED(HeadDim)
+#define SPLASH_STORE_MAXIMA_SplashKvRK8V4(HeadDim) SPLASH_STORE_MAXIMA_ROTATED(HeadDim)
+#define SPLASH_STORE_MAXIMA_SplashKvRK5V4(HeadDim) SPLASH_STORE_MAXIMA_ROTATED(HeadDim)
+#define SPLASH_STORE_MAXIMA_SplashKvR4(HeadDim) SPLASH_STORE_MAXIMA_ROTATED(HeadDim)
 
 // Where a rotated format's scratch holds the rotation's values.
 template <uint HeadDim> inline threadgroup float *splash_store_rotation(threadgroup float *maxima) {
@@ -121,20 +125,38 @@ __attribute__((always_inline)) inline void splash_store_kv_slot(
   const SplashKvPageTensors<CacheElement> slab =
       SplashKvAddressing<KVHeads, HeadDim, CacheElement>(kv, head).page(page);
   const uint page_token = (sequence.committed_tokens + row) % SplashKvPageTokens;
-  if constexpr (SplashKvFormat<CacheElement>::Rotated) {
-    using Format = SplashKvFormat<CacheElement>;
+  if constexpr (is_same<CacheElement, SplashKvNvfp4>::value) {
+    static_assert(ValuesTokenMajor, "NVFP4 pages hold token-major values");
+    using Bytes = SplashKvPageBytes<KVHeads, HeadDim, CacheElement>;
+    const SplashNvfp4Lane key_code = splash_nvfp4_quantize_lane(key);
+    const SplashNvfp4Lane value_code = splash_nvfp4_quantize_lane(value);
+    const uint key_pair = simd_shuffle_xor(key_code.code, 1), value_pair = simd_shuffle_xor(value_code.code, 1);
+    const ulong data = ulong(page_token) * Bytes::TokenData + dimension / 2;
+    if (dimension % 2 == 0) {
+      slab.keys[data] = uchar(key_code.code | key_pair << 4);
+      slab.values[data] = uchar(value_code.code | value_pair << 4);
+    }
+    if (dimension % SplashKvFormat<CacheElement>::ScaleBlock == 0) {
+      const ulong scale = ulong(page_token) * Bytes::TokenScale + dimension / SplashKvFormat<CacheElement>::ScaleBlock;
+      slab.key_scales[scale] = uchar(key_code.scale);
+      slab.value_scales[scale] = uchar(value_code.scale);
+    }
+    return;
+  } else if constexpr (SplashKvPlanes<CacheElement>::Rotated) {
+    using Planes = SplashKvPlanes<CacheElement>;
+    // A plane of 4- or 5-bit codes holds two dimensions a byte.
+    constexpr uint KeyValues = Planes::KeyBits < 8 ? 2 : 1, ValueValues = Planes::ValueBits < 8 ? 2 : 1;
     threadgroup float *rotation = splash_store_rotation<HeadDim>(maxima);
     const float rotated_key = splash_kv_rotate<HeadDim>(float(key), rotation, dimension);
     const float rotated_value = splash_kv_rotate<HeadDim>(float(value), rotation, dimension);
     const float2 maximum = splash_store_maxima<HeadDim>(rotated_key, rotated_value, maxima, simd_lane, simd_group);
-    const float key_scale = splash_store_rotated<HeadDim, Format::KeyBits>(
-        slab.keys,
-        splash_kv_key_index<KVHeads, HeadDim / Format::KeyValues>(0, 0, page_token, dimension / Format::KeyValues),
+    const float key_scale = splash_store_rotated<HeadDim, Planes::KeyBits>(
+        slab.keys, splash_kv_key_index<KVHeads, HeadDim / KeyValues>(0, 0, page_token, dimension / KeyValues),
         splash_kv_packed_factor_index<HeadDim, true>(page_token, dimension), rotated_key, maximum.x, dimension);
-    const float value_scale = splash_store_rotated<HeadDim, Format::ValueBits>(
+    const float value_scale = splash_store_rotated<HeadDim, Planes::ValueBits>(
         slab.values,
-        splash_kv_value_index<KVHeads, HeadDim / Format::ValueValues, ValuesTokenMajor>(
-            0, 0, page_token, dimension / Format::ValueValues),
+        splash_kv_value_index<KVHeads, HeadDim / ValueValues, ValuesTokenMajor>(0, 0, page_token,
+                                                                                dimension / ValueValues),
         splash_kv_packed_factor_index<HeadDim, ValuesTokenMajor>(page_token, dimension), rotated_value, maximum.y,
         dimension);
     if (dimension == 0) {
@@ -143,9 +165,10 @@ __attribute__((always_inline)) inline void splash_store_kv_slot(
       slab.value_scales[scale_index] = value_scale;
     }
   } else {
+    static_assert(splash_kv_element_per_dimension<CacheElement>(), "a format of one element a dimension");
     const ulong key_index = splash_kv_key_index<KVHeads, HeadDim>(0, 0, page_token, dimension);
     const ulong value_index = splash_kv_value_index<KVHeads, HeadDim, ValuesTokenMajor>(0, 0, page_token, dimension);
-    if constexpr (is_same<CacheElement, bfloat>::value) {
+    if constexpr (!SplashKvFormat<CacheElement>::TokenScales) {
       slab.keys[key_index] = key;
       slab.values[value_index] = value;
     } else {

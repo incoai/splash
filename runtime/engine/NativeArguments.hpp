@@ -81,6 +81,8 @@ struct NativeArguments final {
   // (RuntimeResourcesConfig::pleMemory, expertMemory).
   StreamedSetting pleMemory;
   StreamedSetting expertMemory;
+  // --ple-file-cache on|off (RuntimeResourcesConfig::pleFileCache).
+  bool pleFileCache = false;
   // --sparse-kv-memory BYTES|auto: the target of a block-sparse target's hot
   // block cache; none, auto, its floor (RuntimeResourcesConfig::sparseKvMemory).
   std::optional<uint64_t> sparseKvMemory;

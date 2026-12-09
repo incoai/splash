@@ -748,7 +748,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                   {"rms_norm_eps", SPLASH_RMS_EPSILON}});
   // Its attention heads, a pair the kernels are built for (draftLayout
   // refuses another), and whether its block rows attend causally
-  // (is_causal): RadixArk's Qwen4-35B-A3B draft's do, the incoai drafts'
+  // (is_causal): Qwen4-35B-A3B's drafts' do, the other families' drafts'
   // see the whole block.
   const DraftAttentionHeads heads{
       .query = requireWhole(draft[@"num_attention_heads"], "draft config num_attention_heads"),
@@ -1072,25 +1072,6 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
   return result;
 }
 
-std::optional<std::string> ModelDescriptor::kvFormatRefusal(kv::Format format) const {
-  const auto holds = [this](kv::Format each) {
-    kv::Layout layout = targetKvLayout;
-    layout.format = each;
-    return layout.valid();
-  };
-  if (holds(format)) return std::nullopt;
-  std::string formats;
-  for (const kv::Format each : kv::kFormats)
-    if (holds(each)) formats += (formats.empty() ? "" : "|") + std::string(kv::formatName(each));
-  const std::string model(family());
-  // A rotated format turns each head by a Hadamard rotation of its width
-  // (SPLASH_KV_ROTATION_FITS).
-  const std::string why = kv::rotated(format) ? "'s KV heads are " + std::to_string(targetKvLayout.headDimension) +
-                                                    " wide, and a rotated format needs a power of two of at least 32"
-                                              : "'s KV layout cannot hold this format";
-  return "--kv-format " + std::string(kv::formatName(format)) + ": " + model + why + "; " + model + " takes " + formats;
-}
-
 bool ModelDescriptor::valid() const noexcept {
   // A loop adapter's folder exactly with a looped target (withLoopAdapter).
   const auto *qwen4 = std::get_if<Qwen4ExpLayout>(&target);
@@ -1210,9 +1191,29 @@ std::vector<FamilyFacts> familyFacts() {
                      .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
                      .contextTokens = layout.nativeContextTokens,
                      .maximumContextTokens = layout.maximumContextTokens(),
-                     .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16"});
+                     .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16",
+                     .kvFormats = layout.kvFormats});
   });
   return facts;
+}
+
+std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format) {
+  if (model.kvFormats() & kv::formatBit(format)) return std::nullopt;
+  // A rotated format turns each head by a Hadamard rotation of its width
+  // (SPLASH_KV_ROTATION_FITS), which a family takes where its heads fit it.
+  if (kv::rotated(format))
+    return "--kv-format " + std::string(kv::formatName(format)) +
+           " takes KV heads a power of two of at least 32 dimensions wide; " + std::string(model.family()) +
+           " takes " + kv::formatChoices(model.kvFormats());
+  // The families trained with it, beside the formats every family takes.
+  std::string trained;
+  forEachFamily([&](const auto &family) {
+    if (family.kvFormats & ~kv::kElementFormats & kv::formatBit(format))
+      trained += (trained.empty() ? "" : " and ") + std::string(family.family);
+  });
+  return "--kv-format " + std::string(kv::formatName(format)) +
+         (trained.empty() ? " is no KV format Splash serves" : " is the KV format " + trained + " was trained with") +
+         "; " + std::string(model.family()) + " takes " + kv::formatChoices(model.kvFormats());
 }
 
 ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {

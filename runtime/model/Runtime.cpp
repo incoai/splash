@@ -21,6 +21,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/BlockIndexer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/PagedKv.hpp"
@@ -375,10 +376,17 @@ struct Runtime::Impl {
     // While the request thinks under a budget (ModelRequest::thinkingBudget),
     // that budget with the thinking tokens it may still select and, once
     // they ran out, the tokens of its end it selected; none once thinking
-    // ended.
+    // ended. A budget whose model opens its thinking itself
+    // (ThinkingBudget::start) is open from a block's opening to its close,
+    // and while it waits for the block its output begins with, holds the
+    // opening's tokens the output selected; one whose model opens its
+    // thinking again after text (RequestThinkingReturns) stays for the whole
+    // output.
     struct Thinking final {
       ThinkingBudget budget;
       uint32_t endSelected = 0;
+      bool open = true;
+      uint32_t startSelected = 0;
     };
     std::optional<Thinking> thinking;
     // A constrained request's final prompt row, held from its prompt's end
@@ -772,7 +780,8 @@ struct Runtime::Impl {
       : backend(value.backend),
         model(value.model),
         geometry(RuntimeGeometry::from(value.model, value.kvPages.layout().format, value.stateStorage.layout().target,
-                                       StreamedParts::loaded(value.model, value.blockCache != nullptr), value.lanes)),
+                                       StreamedParts::loaded(value.model, value.blockCache != nullptr), value.lanes,
+                                       value.shardedSelection)),
         operators(value.operators),
         kvPages(value.kvPages),
         states(value.stateStorage),
@@ -784,7 +793,8 @@ struct Runtime::Impl {
                         },
                         value.model.target)),
         draftModel(value.model.draft, value.backend, operators, targetModel->vocabularyProjection(),
-                   geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens),
+                   geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens,
+                   geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
@@ -879,9 +889,9 @@ struct Runtime::Impl {
   // Warmup selects greedily, so the first sampled, penalized or constrained
   // request would compile the policy's kernels inside its TTFT and stall the
   // engine meanwhile; compile them now. A sampled, penalized and constrained
-  // lane whose thinking budget ran out and a greedy one reach every kernel
-  // the first-token and verify selections and the drafts they verify
-  // dispatch.
+  // lane whose thinking budget ran out and that excludes a token, and a
+  // greedy one, reach every kernel the first-token and verify selections and
+  // the drafts they verify dispatch.
   void preparePolicyPipelines() const {
     const std::array<uint32_t, 1> end{};
     const ops::SamplingPolicy sampled{
@@ -891,7 +901,8 @@ struct Runtime::Impl {
         .constrained = true,
         .penalties = {1.1F, 0.5F, 0.5F},
         .minP = 0.05F,
-        .thinkingCutoff = ops::ThinkingCutoff{.end = end}};
+        .thinkingCutoff = ops::ThinkingCutoff{.end = end},
+        .excludedToken = 0};
     const std::array<ops::SamplingPolicy, 2> policies{sampled, {}};
     const std::array<uint32_t, 2> stateLanes{0, 1};
     // Both policies in one command of two lanes, or one after the other on a
@@ -1553,32 +1564,43 @@ struct Runtime::Impl {
   // thinking tokens left, its row n starts the budget's end, and once none
   // are left, its row 0 goes on with the end's tokens not yet selected; an
   // end that waits (thinkingEndWaits) starts at the first of those rows
-  // whose mask admits it.
+  // whose mask admits it. Outside a block of a model that opens its
+  // thinking itself, nothing is cut, and once no thinking token is left, no
+  // row selects the opening's last token.
   static ops::SamplingPolicy samplingPolicy(const Request &entry) noexcept {
     std::optional<ops::ThinkingCutoff> cutoff;
+    uint32_t excludedToken = SPLASH_NO_TOKEN;
     if (entry.thinking) {
       const ThinkingBudget &budget = entry.thinking->budget;
-      cutoff = ops::ThinkingCutoff{
-          budget.tokens,
-          std::span(budget.end).subspan(entry.thinking->endSelected),
-          budget.alsoEnds, thinkingEndWaits(entry)};
+      if (entry.thinking->open)
+        cutoff = ops::ThinkingCutoff{
+            budget.tokens,
+            std::span(budget.end).subspan(entry.thinking->endSelected),
+            budget.alsoEnds, thinkingEndWaits(entry)};
+      else if (!budget.tokens)
+        excludedToken = budget.start.back();
     }
     return {entry.sampling.topK, entry.sampling.temperature,
             entry.sampling.topP, entry.constraint == ConstraintMode::TokenMask,
             (entry.flags & RequestIgnoreEndOfSequence) != 0 || thinksStrictly(entry),
-            samplingPenalties(entry), entry.sampling.minP, cutoff};
+            samplingPenalties(entry), entry.sampling.minP, cutoff, excludedToken};
   }
 
   // A strictly thinking request selects no stop token while its thinking is
   // open (RequestStrictThinking), and its acceptance retains no row past a
-  // token that ends it (thinkingEnds).
+  // token that ends it (thinkingEnds). So does a request whose model opens
+  // its thinking itself, which retains none past the opening's last token
+  // either, so that each of its cycles starts in or out of a block, as its
+  // cutoff and its excluded token (samplingPolicy) read it.
   static bool thinksStrictly(const Request &entry) noexcept {
-    return (entry.flags & RequestStrictThinking) != 0 && entry.thinking.has_value();
+    return (entry.flags & RequestStrictThinking) != 0 && entry.thinking && entry.thinking->open;
   }
   static ops::ThinkingEnds thinkingEnds(const Request &entry) noexcept {
-    if (!thinksStrictly(entry))
+    if (!entry.thinking || (entry.thinking->budget.start.empty() && !thinksStrictly(entry)))
       return {};
     const ThinkingBudget &budget = entry.thinking->budget;
+    if (!entry.thinking->open)
+      return {budget.start.back(), SPLASH_NO_TOKEN};
     return {budget.end.back(), budget.alsoEnds};
   }
 
@@ -1651,7 +1673,14 @@ struct Runtime::Impl {
   // thinking budget until one ends thinking, and once the budget ran out,
   // it is the end's next token, or while the end waits (thinkingEndWaits),
   // a thinking token past the budget; the cutoff (samplingPolicy) never lets
-  // thinking run past it otherwise.
+  // thinking run past it otherwise. A budget whose model opens its thinking
+  // itself counts the tokens inside its block alone: it opens where the
+  // output begins with the opening and ends with the block, and an output
+  // that begins otherwise does not think under it. Where the model opens its
+  // thinking again after text, a block opens wherever the output selects
+  // the opening's last token and closes where thinking ends, either the
+  // last token of its selections (thinkingEnds), and leaves the thinking
+  // tokens it did not spend to the next.
   void commitSelected(Request &entry, std::span<const uint32_t> tokens) {
     if (tokens.empty())
       throw std::logic_error("no selected token to commit");
@@ -1660,15 +1689,29 @@ struct Runtime::Impl {
     for (const uint32_t token : tokens) {
       if (!entry.thinking)
         break;
-      ThinkingBudget &budget = entry.thinking->budget;
-      if (token == budget.end.back() || token == budget.alsoEnds)
+      Request::Thinking &thinking = *entry.thinking;
+      ThinkingBudget &budget = thinking.budget;
+      const bool returns = (entry.flags & RequestThinkingReturns) != 0;
+      if (!thinking.open && returns) {
+        thinking.open = token == budget.start.back();
+      } else if (!thinking.open && token == budget.start[thinking.startSelected]) {
+        thinking.open = ++thinking.startSelected == budget.start.size();
+      } else if (!thinking.open) {
         entry.thinking.reset();
-      else if (budget.tokens)
+      } else if (token == budget.end.back() || token == budget.alsoEnds) {
+        if (returns) {
+          thinking.open = false;
+          thinking.endSelected = 0;
+        } else {
+          entry.thinking.reset();
+        }
+      } else if (budget.tokens) {
         --budget.tokens;
-      else if (token == budget.end[entry.thinking->endSelected])
-        ++entry.thinking->endSelected;
-      else if (!thinkingEndWaits(entry))
+      } else if (token == budget.end[thinking.endSelected]) {
+        ++thinking.endSelected;
+      } else if (!thinkingEndWaits(entry)) {
         throw std::logic_error("thinking went past its budget");
+      }
     }
     // The previous anchor and every selection before the new one are now
     // read (Request::tokens); its lookup index, which holds the previous
@@ -2184,7 +2227,7 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < entries.size(); ++lane) {
       QwenTargetRequest request = targetRequest(*entries[lane]);
       request.tokens = tokens;
-      targetModel->prepareVerifyLane(lane, history, request);
+      targetModel->prepareVerifyLane(lane, history, request, {});
       items[lane] = {.requestId = entries[lane]->id, .logicalPosition = history, .pageTable = pages};
     }
     for (const ops::StepRows &step : preparedSteps(static_cast<uint32_t>(entries.size()))) {
@@ -2230,7 +2273,7 @@ struct Runtime::Impl {
     std::array<LaneProposals, kLaneCount> proposals{};
     for (uint32_t lane = 0; lane < width; ++lane) {
       Request &entry = *entries[lane];
-      prepareDecodeLane(entry, items[lane], lane);
+      prepareDecodeLane(entry, items[lane], lane, {});
       depths[lane] = kDecodeRows - 1;
       proposals[lane] = proposeChain(entry, lane, samplingPolicy(entry), depths[lane]);
       positions[lane] = items[lane].logicalPosition;
@@ -2549,11 +2592,13 @@ struct Runtime::Impl {
   // Writes a lane's inputs that the CPU makes: the anchor at row 0 of the
   // lane's draft input rows (whose other rows the draft's block fills with
   // mask tokens), the draft's RoPE positions of its rows, and the target's
-  // own inputs of its verify rows (QwenTarget::prepareVerifyLane). The
-  // verify's tokens, the anchor's among them, and its RoPE rows follow the
-  // layout the cycle's selector writes (encodeBatchVerifyInput).
+  // own inputs of its verify rows (QwenTarget::prepareVerifyLane), given
+  // `path`, the tokens of its verify path the CPU knows (its anchor first; a
+  // warmup's none). The verify's tokens, the anchor's among them, and its
+  // RoPE rows follow the layout the cycle's selector writes
+  // (encodeBatchVerifyInput).
   void prepareDecodeLane(Request &entry, const ModelBatchItem &item,
-                         uint32_t lane) {
+                         uint32_t lane, std::span<const uint32_t> path) {
     if (!entry.resident || !entry.promptComplete || !entry.pendingToken) {
       throw std::logic_error("decode request is not ready");
     }
@@ -2574,7 +2619,7 @@ struct Runtime::Impl {
     draftInput[0] = *entry.pendingToken;
     std::fill(draftInput + 1, draftInput + kDraftRows,
               geometry.target.maskToken);
-    targetModel->prepareVerifyLane(lane, item.logicalPosition, targetRequest(entry));
+    targetModel->prepareVerifyLane(lane, item.logicalPosition, targetRequest(entry), path);
 
     // The draft's RoPE rows are its verify block's positions, kDecodeRows a
     // lane, the draft's rows the first: the draft is a text model over
@@ -3480,6 +3525,7 @@ struct Runtime::Impl {
           items_(items.begin(), items.end()), reads_(std::move(reads)), step_(step),
           count_(std::move(count)), planned_(planned), wake_(std::move(completion)) {
       submit(draft);
+      impl_.targetModel->startVerifyReads();
     }
 
     void advance() override {
@@ -3778,8 +3824,13 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.sampling = request.sampling;
   entry.constraint = request.constraint;
   entry.flags = request.flags;
-  if (request.thinkingBudget)
-    entry.thinking = Impl::Request::Thinking{*request.thinkingBudget};
+  // A prompt that ends with the opening opened the block its output starts
+  // in.
+  if (request.thinkingBudget) {
+    const std::vector<uint32_t> &start = request.thinkingBudget->start;
+    entry.thinking = Impl::Request::Thinking{
+        *request.thinkingBudget, 0, start.empty() || request.prompt.back() == start.back()};
+  }
   entry.scoreTokens.assign(request.scoreTokens.begin(),
                            request.scoreTokens.end());
   std::vector<Impl::ImageState> images;
@@ -4269,7 +4320,13 @@ Runtime::decodeAsync(const BatchPlan &plan,
       laneResult.ownSelections = std::min(cutoff->row, ExecutionLimits::targetVerifyRows);
     }
 
-    impl_->prepareDecodeLane(entry, item, lane);
+    // Its verify path's tokens the CPU knows: its anchor, then its host
+    // chain as far as the step's rows may reach along it.
+    std::array<uint32_t, kDecodeRows> path{*entry.pendingToken};
+    const uint32_t chain = std::min({proposals[lane].chain, depths[lane], step.laneCap - 1});
+    std::copy_n(contents<uint32_t>(impl_->decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"), chain,
+                path.begin() + 1);
+    impl_->prepareDecodeLane(entry, item, lane, std::span(path).first(1 + chain));
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (!impl_->plainRows)
 #endif
@@ -4325,6 +4382,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // rows of the decode arena and nothing a lane keeps.
   CommandGraph target = impl_->newGraph(Impl::GraphSite::DecodeTarget);
   const auto targetPart = [&] {
+    impl_->targetModel->startVerifyReads();
     impl_->encodeBatchVerifyInput(target, step, Impl::anchorPositions(entries, items));
     impl_->encodeBatchEmbedding(target, DecodeTensor::InputTokens,
                                 impl_->decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step.rows);
@@ -5101,9 +5159,11 @@ void withPrefillArena(
 namespace {
 
 // The lane state of a model of `descriptor` in `stateFormat` and the arenas
-// of `geometry`.
+// of `geometry`, beside which `sharded` is that geometry with sharded
+// selection's scratch.
 ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFormat stateFormat,
-                             const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+                             const RuntimeGeometry &geometry, const RuntimeGeometry &sharded,
+                             const ops::ExecutionPlans &operators) {
   CompositeStateLayout states = descriptor.stateLayout;
   states.target.format = stateFormat;
   const uint64_t tables = decodePageTableBytes(geometry, operators, 1);
@@ -5112,7 +5172,9 @@ ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFor
           plannedDecodeBytes(geometry, operators),
           geometry.target.lanes,
           tables,
-          decodePageTableBytes(geometry, operators, geometry.target.kvLayout.blockPages()) - tables};
+          decodePageTableBytes(geometry, operators, geometry.target.kvLayout.blockPages()) - tables,
+          geometry.target.shardedSelection,
+          plannedDecodeBytes(sharded, operators) - plannedDecodeBytes(geometry, operators)};
 }
 
 } // namespace
@@ -5120,18 +5182,42 @@ ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFor
 ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
                                      const ops::ExecutionPlans &operators,
                                      kv::Format kvFormat,
-                                     ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes) {
+                                     ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
+                                     bool shardedSelection) {
   requireCompatibleModel(model);
-  return memoryPlanOf(model.descriptor, stateFormat, RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes),
-                      operators);
+  const auto geometry = [&](bool sharded) {
+    return RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes, sharded);
+  };
+  return memoryPlanOf(model.descriptor, stateFormat, geometry(shardedSelection), geometry(true), operators);
 }
 
 ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor, const QwenTargetGeometry &target,
                                      const ops::ExecutionPlans &operators, kv::Format kvFormat,
-                                     ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes) {
-  return memoryPlanOf(
-      descriptor, stateFormat,
-      RuntimeGeometry::from(descriptor, descriptor.draft, target, kvFormat, stateFormat, parts, lanes), operators);
+                                     ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
+                                     bool shardedSelection) {
+  const auto geometry = [&](bool sharded) {
+    return RuntimeGeometry::from(descriptor, descriptor.draft, target, kvFormat, stateFormat, parts, lanes, sharded);
+  };
+  return memoryPlanOf(descriptor, stateFormat, geometry(shardedSelection), geometry(true), operators);
+}
+
+bool ModelMemoryPlan::holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens, uint32_t &windowTokens) {
+  const bool reaches =
+      ops::BlockIndexer::shardsSelection(askedTokens ? std::min(askedTokens, heldTokens) : heldTokens);
+  if (!shardedSelectionBytes || reaches == shardedSelection)
+    return false;
+  shardedSelection = reaches;
+  if (reaches) {
+    sharedDecodePlannedAllocatedBytes += shardedSelectionBytes;
+  } else {
+    sharedDecodePlannedAllocatedBytes -= shardedSelectionBytes;
+    windowTokens = std::min<uint32_t>(windowTokens, ops::BlockIndexer::kShardedSelectBlocks * BLOCK_INDEXER_BLOCK);
+  }
+  return true;
+}
+
+bool ModelMemoryPlan::plannedWithShardedSelection(uint32_t requestedTokens) {
+  return ops::BlockIndexer::shardsSelection(requestedTokens);
 }
 
 std::unique_ptr<RuntimeModel> createRuntime(RuntimeContext context) {

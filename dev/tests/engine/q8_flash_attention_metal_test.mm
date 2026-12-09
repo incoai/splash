@@ -318,7 +318,7 @@ Case oneExtentCopy(id<MTLDevice> device, const Case &data) {
   for (uint32_t page = 0; page < data.pageTable.size(); ++page)
     for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor)
       std::memcpy(result.slab<std::byte>(tensor, page), data.slab<std::byte>(tensor, page),
-                  splash_kv_page_bytes(static_cast<uint32_t>(layout.keyBytesPerLayerPage()),
+                  splash_kv_page_bytes(static_cast<uint32_t>(layout.dataBytesPerLayerPage()),
                                        static_cast<uint32_t>(layout.valueBytesPerLayerPage()),
                                        static_cast<uint32_t>(layout.scaleBytesPerLayerPage()), tensor));
   std::memcpy(result.queries.contents, data.queries.contents, data.queries.length);

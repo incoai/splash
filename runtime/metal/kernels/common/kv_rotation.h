@@ -115,3 +115,14 @@ inline void splash_kv_simd_unrotate(thread float *x, uint lane) {
   for (uint i = 0; i < HeadDim / 32; ++i)
     x[i] = x[i] * rsqrt(float(HeadDim)) * splash_kv_rotation_sign(splash_kv_simd_dimension<HeadDim, Packed>(i, lane));
 }
+
+// An attention's output value of a row, `value`, rounded to bf16: Rotated, a
+// rotated format's, turned back first (splash_kv_unrotate) through `scratch`
+// (HeadDim floats).
+template <bool Rotated, uint HeadDim, typename Value>
+inline bfloat splash_kv_output_value(Value value, threadgroup float *scratch, uint dimension) {
+  if constexpr (Rotated)
+    return bfloat(splash_kv_unrotate<HeadDim>(value, scratch, dimension));
+  else
+    return value;
+}

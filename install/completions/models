@@ -61,6 +61,6 @@ fi
         parts[1] ~ component && names[1] ~ component &&
         length(names[1]) <= 96 && names[1] !~ /\.git$/ &&
         (!(2 in names) || (names[2] ~ variant && length(names[2]) <= 64)) &&
-        !index($0, "..") && !index($0, "--") &&
+        !index($0, "..") && !index(parts[1], "--") && !index(names[1], "--") &&
         index($0, prefix) == 1 { print }
 ' | LC_ALL=C sort -u

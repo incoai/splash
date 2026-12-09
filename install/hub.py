@@ -850,22 +850,25 @@ class Repository:
         ]
 
     def download(self, names, *, reserve=0):
-        """Each of names -> its local path, downloading what the cache lacks.
-        reserve is the bytes of the downloads that follow this one into the
-        Hub cache, which its room check counts too, so that a disk without
-        room for all of them refuses the first (_require_room). Before a
-        download, the partial files killed ones left in the repository's
-        blobs folder are removed. Ctrl+C stops the wait for it at once
-        (_interruptible)."""
+        """Each of names -> its local path, downloading what the cache lacks:
+        of a weight file another commit's cached snapshot holds, only the
+        tensors that changed (_update). reserve is the bytes of the downloads
+        that follow this one into the Hub cache, which its room check counts
+        too, so that a disk without room for all of them refuses the first
+        (_require_room). Before a download, the partial files killed ones
+        left in the repository's blobs folder are removed. Ctrl+C stops the
+        wait for it at once (_interruptible)."""
         for name in names:
             self._require(name)
         if self.paths is not None:
             return {name: self.paths[name] for name in names}
         blobs = folder(self.name) / "blobs"
         fetch = self.missing(names)
-        total = sum(size for size, _ in fetch)
         if fetch:
             _remove_partial_files(blobs)
+            fetch = self._update(names, reserve)
+        total = sum(size for size, _ in fetch)
+        if fetch:
             _require_room(blobs, total + reserve)
             print(
                 f"Fetching {len(fetch)} file(s), {total / 1e9:.2f} GB, "
@@ -877,6 +880,22 @@ class Repository:
         if self.default_branch:
             _record_default_branch(self.name, self.revision)
         return {name: path / name for name in names}
+
+    def _update(self, names, reserve):
+        """Take each of names whose blob the Hub cache lacks from the copy
+        another commit's cached snapshot holds, fetching only what changed
+        (delta.update), and return (bytes, blob ID) of each still missing: a
+        repository's new commit fetches its changed files whole only where
+        that cannot be done. Each counts the rest still missing, and reserve,
+        as the downloads that follow it."""
+        from . import delta
+
+        for name in sorted(names):
+            others = [other for other in names if other != name]
+            delta.update(
+                self, name, sum(size for size, _ in self.missing(others)) + reserve
+            )
+        return self.missing(names)
 
     def identity(self):
         return {"repo": self.name, "revision": self.revision}
@@ -1134,6 +1153,48 @@ def _fetch(repo_id, revision, names, counted, blobs):
     if counted is not None:
         counted.received = 0
     return download(4)
+
+
+def read_range(repo_id, revision, name, start, length):
+    """length bytes of name at revision of repo_id from start, read from the
+    Hub by one range request, as huggingface_hub reads a file's range
+    (HfFileSystem), retried where the connection drops; a ModelError where
+    the Hub serves other bytes than those asked for."""
+    import httpx
+    from huggingface_hub import constants, hf_hub_url
+    from huggingface_hub.utils import (
+        build_hf_headers,
+        hf_raise_for_status,
+        http_stream_backoff,
+    )
+
+    headers = {
+        **build_hf_headers(),
+        "Range": f"bytes={start}-{start + length - 1}",
+        # Compression would answer a range with the whole file.
+        "Accept-Encoding": "identity",
+    }
+    url = hf_hub_url(repo_id, name, revision=revision)
+    for attempt in range(3):
+        try:
+            with http_stream_backoff(
+                "GET", url, headers=headers, timeout=constants.HF_HUB_DOWNLOAD_TIMEOUT
+            ) as response:
+                hf_raise_for_status(response)
+                if response.status_code != 206:
+                    raise models.ModelError(f"the Hub did not serve a range of {name}")
+                data = bytearray()
+                for chunk in response.iter_bytes():
+                    data += chunk
+                    if len(data) > length:
+                        break
+        except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.TimeoutException):
+            if attempt == 2:
+                raise
+            continue
+        if len(data) != length:
+            raise models.ModelError(f"the Hub served a range of {name} of another size")
+        return bytes(data)
 
 
 def _interruptible(call, *args, **kwargs):

@@ -2,7 +2,7 @@
 // parity checks against another engine fed the same token ids.
 //
 //   teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS [--window END:ROWS...]
-//                  [--kv-format FORMAT (kv::formatNames)] [--state-format fp32|bf16] [--activations auto|bf16]
+//                  [--kv-format int8|bf16|nvfp4|rot8|rot-k8v4|rot-k5v4|rot4] [--state-format fp32|bf16] [--activations auto|bf16]
 //                  [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] [--captures yes]
 //                  [--draft yes] [--captured-rows FILE]
 //
@@ -268,7 +268,7 @@ int main(int argc, char **argv) {
     try {
       if (argc < 5) {
         std::cerr << "usage: teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS "
-                     "[--window END:ROWS...] [--kv-format " << kv::formatNames() << "] [--state-format fp32|bf16] "
+                     "[--window END:ROWS...] [--kv-format int8|bf16|nvfp4|rot8|rot-k8v4|rot-k5v4|rot4] [--state-format fp32|bf16] "
                      "[--activations auto|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
                      "[--captures yes] "
                      "[--draft yes] [--captured-rows FILE]\n";
@@ -297,8 +297,7 @@ int main(int argc, char **argv) {
         }
         else if (option == "--kv-format") {
           const std::optional<kv::Format> parsed = kv::parseFormat(value);
-          if (!parsed)
-            throw std::invalid_argument("--kv-format takes " + kv::formatNames());
+          if (!parsed) throw std::invalid_argument("--kv-format takes " + kv::formatChoices());
           format = *parsed;
         } else if (option == "--state-format") {
           if (value != "fp32" && value != "bf16")
@@ -325,6 +324,8 @@ int main(int argc, char **argv) {
       // Streamed weights read on a pool of SSD readers, as the engine's do.
       loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
       const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
+      if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format))
+        throw std::invalid_argument(*refusal);
       model::LoadedModel model = model::loadModel(backend, root, descriptor, loadOptions);
       ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
       const uint32_t vocabulary =

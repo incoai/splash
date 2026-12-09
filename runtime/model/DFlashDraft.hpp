@@ -88,8 +88,8 @@ struct DFlashDraftLayout final {
   uint32_t selectorRank = 0;
   uint32_t kvHeads = 0;
   // Whether a block row attends only the block rows up to its own
-  // (is_causal), as RadixArk's Qwen4-35B-A3B draft was trained, or all of
-  // them, as the incoai drafts were.
+  // (is_causal), as Qwen4-35B-A3B's drafts were trained, or all of them, as
+  // the other families' drafts were.
   bool causalAttention = false;
   // The target layer ids whose rows the draft reads, ascending, as its
   // target's family names them (QwenTargetDimensions::draftReadsLayerInputs,
@@ -286,7 +286,8 @@ class DFlashDraft final {
 public:
   DFlashDraft(const DFlashDraftWeights &weights, metal::MetalBackend &backend,
                const ops::ExecutionPlans &operators, const ops::Projection &head,
-               ops::DraftVocabulary subset, ops::LogitFinishValues finish, ops::StopTokens stopTokens);
+               ops::DraftVocabulary subset, ops::LogitFinishValues finish, ops::StopTokens stopTokens,
+               ops::DraftVocabulary narrowSubset = {});
 
   // A lane's tokens that choose the vocabulary of its steps: the last of the
   // tokens it read and its anchor (vocabulary).
@@ -362,9 +363,13 @@ private:
   ops::DraftSelector selector_;
   const ops::Projection &head_;
   ops::DraftVocabulary subset_;
+  ops::DraftVocabulary narrowSubset_;
   ops::LogitFinishValues finish_;
-  // The head's rows of the subset's tokens.
+  // The head's rows of the subset's tokens, and of the narrower subset's,
+  // planned as the subset's (ops::Projection::plannedAs), whose arenas then
+  // hold it on every device.
   ops::Projection subsetHead_;
+  ops::Projection narrowSubsetHead_;
   // Each layer's key and value rows of its QKV projection, views of its
   // planes, which the context writers project with.
   std::vector<ops::Projection> contextKvProjections_;

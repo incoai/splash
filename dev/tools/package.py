@@ -26,6 +26,7 @@ INSTALL_FILES = (
     "paths.py",
     "models.py",
     "hub.py",
+    "delta.py",
     "families.py",
     "assembly.py",
     "upstream.py",

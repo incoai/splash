@@ -26,7 +26,7 @@ inline constexpr uint64_t kElementsPerLayerPage =
 inline constexpr uint64_t kScalesPerTensorLayerPage =
     kOracleLayout.scalesPerTensorLayerPage();
 inline constexpr uint64_t kKeyDataBytesPerLayerPage =
-    kOracleLayout.keyBytesPerLayerPage();
+    kOracleLayout.dataBytesPerLayerPage();
 inline constexpr uint64_t kKeyScaleBytesPerLayerPage =
     kOracleLayout.scaleBytesPerLayerPage();
 inline constexpr uint64_t kValueDataBytesPerLayerPage =
