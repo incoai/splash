@@ -564,6 +564,10 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // 20-core Apple10 (an M5 Pro) runs a MoE target's chunks whose routes average
 // 64 an expert on 64-row expert tiles (the 35B's 2048 rows), whose scratch
 // holds 32 grouped rows more past the routes than the 32-row tiles' (160 KiB).
+// Apple9's prefill arena holds the split partials of its chunks' staged plans
+// of up to 128 rows (kApple9PrefillDecodeTileRows), against 64 on Apple10 and
+// Apple11: 6.4 MB more on the 35B, 8.5 MB on Flash-Next, 4.7 MB on
+// Inkling-2-Mini and none on the 27B than at 64 rows.
 void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loaded, std::array<uint64_t, 2> decode,
                                std::array<uint64_t, 3> prefill) {
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
@@ -960,11 +964,11 @@ int main() {
     checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {443'400'192, 424'673'280},
                               {517'390'336, 498'663'424, 498'663'424});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {270'172'160, 263'553'024},
-                              {313'999'360, 307'544'064, 307'380'224});
+                              {320'421'888, 307'544'064, 307'380'224});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {396'541'952, 388'612'096}, {807'010'304, 799'080'448, 799'080'448});
+                              {396'541'952, 388'612'096}, {815'464'448, 799'080'448, 799'080'448});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {183'156'736, 179'830'784}, {593'559'552, 590'446'592, 590'233'600});
+                              {183'156'736, 179'830'784}, {598'278'144, 590'446'592, 590'233'600});
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());
     checkTargetArenaTransientAliasing("Qwen3.5-122B",

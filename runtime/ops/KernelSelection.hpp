@@ -55,6 +55,10 @@ struct SplitChoice final {
 [[nodiscard]] SplitChoice splitsFor(const SplitLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16,
                                     uint32_t cores, Passes passes = Passes::Two) noexcept;
 
+// The most rows `step`'s plans run on the decode tiles on the device row `p`
+// (ProjectionCalibration::prefillDecodeTileRows); a plan of more runs the
+// prefill tiles.
+[[nodiscard]] uint32_t decodeTileRows(const ProjectionCalibration &p, StepKind step) noexcept;
 // Whether the int8 decode tiles take `splits` K partitions of K = k: whole
 // rotation blocks, and whole 128-input PQ2_0 blocks per partition.
 [[nodiscard]] bool decodeInt8TakesSplits(uint32_t k, uint32_t splits) noexcept;

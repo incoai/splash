@@ -93,9 +93,10 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // threadgroup of one simdgroup. The staged tiles, GgufStaged and GgufPrefill,
 // dequantize the weights into threadgroup memory for matmul2d.
 // GgufStaged: the two-simdgroup staged tile of 8, 16, 32, 48 or 64 rows, each
-// simdgroup staging its own columns, with optional K splits; a decode step's
-// plan of 65 to 128 rows in two row groups of it (stagedRowGroups). GgufPrefill: the
-// 128-row shared-stage prefill tile.
+// simdgroup staging its own columns, with optional K splits; a plan of 65 to
+// 128 rows, a decode step's or, on Apple9, a prefill chunk's, in two row
+// groups of it (stagedRowGroups). GgufPrefill: the 128-row shared-stage
+// prefill tile.
 // GgufRegister: the exact register tile on bf16 8x8 matrix operations
 // (Apple9), over an activation table, all the plan's rows in one threadgroup,
 // up to kMaximumRegisterRows, optional K splits.
@@ -116,11 +117,12 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // (matrixRowGroups), split across threadgroups as the column tile is.
 enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPrefillInt8, GgufColumn, GgufMatrix };
 // One staged tile's most rows, and the register and column tiles' (the
-// decode tiles): a prefill chunk's plan of more runs the prefill tiles, the int8
-// one where its paths take it, and a decode step's two row groups of the
-// staged tile up to kMaximumStagedRows, a step of eight lanes
-// (selectProjection); a gate/up pair of more runs as a gate plan and an up
-// plan (LinearEpilogue).
+// decode tiles): a plan of more runs a decode step's two row groups of the
+// staged tile up to kMaximumStagedRows, a step of eight lanes, and a prefill
+// chunk's the same up to its device row's prefillDecodeTileRows (Apple9's
+// kMaximumStagedRows), past them the prefill tiles, the int8 one where its
+// paths take it (selectProjection); a gate/up pair of more runs as a gate plan
+// and an up plan (LinearEpilogue).
 inline constexpr uint32_t kMaximumDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 inline constexpr uint32_t kMaximumStagedRows = GGUF_STAGED_ROWS;
 // The register tile computes its rows in groups of an activation table's tile

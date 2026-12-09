@@ -756,14 +756,28 @@ The rules:
 
 1. *Projection, past the decode tiles.* A plan's rows and its command, a
    prefill chunk's or a decode step's (`ops::StepKind`), pick its tile. A
-   plan of more rows than the decode tiles hold for its command (64 for a
-   prefill chunk; 128 for a decode step, two row groups of the staged tile,
-   rule 2) runs the 128-row prefill tile, unsplit. A default start of four
-   lanes meets 65-128 rows only in prefill chunks, where the row groups would
-   change outputs against 1.7.0 wherever the split law splits them and add
-   pipelines to every start: they serve decode steps of five to eight lanes
-   alone. With int8 activations on, a prefill chunk's plan of more than 64
-   rows on a row with `prefillInt8` (Apple10 and Apple11) runs the
+   plan of more rows than the decode tiles hold for its command (128 for a
+   decode step, two row groups of the staged tile, rule 2; for a prefill
+   chunk the device row's `prefillDecodeTileRows`, 128 on Apple9 and 64 on
+   Apple10 and Apple11) runs the 128-row prefill tile, unsplit. Apple9 runs a
+   chunk of 65-128 rows as a decode step of its rows does: the prefill tile's
+   grid of one 128-row tile leaves cores idle, and the staged tile's two row
+   groups took 7-72% less time at 65-96 rows on every projection shape
+   measured on a 10-core M4, and at 97-128 rows 7-62% less on those of at
+   most 32 column tiles and 4% more to 5% less on the wider (on an 80-core M3
+   Ultra 1.4-4.1x faster at 128 rows on every projection of Flash-Next and
+   Qwen3.6-35B-A3B). End to end on the M4 a prefill of 65-96 tokens took
+   4.6-5.7% less time on Qwen3.6-35B-A3B UD-IQ1_M and 9.3-9.4% less on
+   Qwen3.8-27B UD-IQ1_S, and one of 97-128 tokens 0.5-0.7% less. Its outputs
+   change against the prefill tile's as a decode step's do (the order of
+   accumulation), its prefill arena holds those plans' split partials (up to
+   8.5 MB more), and a start warms two more chunk classes (65 and 97 rows:
+   0.45 s more of the 35B's 16 s of warmups on the M4). Apple10 and Apple11
+   keep 64: their decode step's plan of those rows, the matrix tile's row
+   groups, ran faster than the int8 prefill tile on Q8_0 projections of 640
+   columns or fewer and slower on those of 2048 or more (12-core M6). With
+   int8 activations on, a prefill chunk's plan of more than 64 rows on a row
+   with `prefillInt8` (Apple10 and Apple11) runs the
    [int8-activation tile](#int8-activation-prefill) where it takes every
    quantized segment. A decode step's plans take no int8 prefill path, the tile nor rule
    4's int8 passes, whatever its rows (`ops::StepKind`,
@@ -779,17 +793,18 @@ The rules:
    27B's fused inputs 6-11% less time at 65-128 rows but 1-3% more at
    512-2048, 12-core M6.)
 2. *Projection, decode tiles.* A plan of up to 64 rows, a decode step's or a
-   prompt chunk's, and a decode step's of up to 128 runs them, its rows in
-   table tiles of 8 (the last padded, `tableTiles`). The decode tiles hold a
-   step of eight lanes of 16: up to 64 rows on the staged tile's heights, past
-   them on two row groups of the tile of half the rows in one dispatch
-   (`ops::stagedRowGroups`: two of 48 rows at 65-96, two of 64 at 97-128),
-   each group with its own split partials, so a row is the bits of its row on
-   any staged height at the plan's split and, unsplit, of the prefill tile. On
-   a 12-core M6 the 27B's [16640 x 5120] af4g64 projection takes 0.80 and
-   1.12 ms there against 1.07 and 1.32 on the prefill tile, and a projection
-   of several segments runs them in one dispatch up to 64 rows and in one each
-   past them; a decode step's vocabulary head keeps passes of at most 64 rows.
+   prompt chunk's, and a decode step's (on Apple9 also a prompt chunk's) of
+   up to 128 runs them, its rows in table tiles of 8 (the last padded,
+   `tableTiles`). The decode tiles hold a step of eight lanes of 16: up to 64
+   rows on the staged tile's heights, past them on two row groups of the tile
+   of half the rows in one dispatch (`ops::stagedRowGroups`: two of 48 rows
+   at 65-96, two of 64 at 97-128), each group with its own split partials, so
+   a row is the bits of its row on any staged height at the plan's split and,
+   unsplit, of the prefill tile. On a 12-core M6 the 27B's [16640 x 5120]
+   af4g64 projection takes 0.80 and 1.12 ms there against 1.07 and 1.32 on
+   the prefill tile, and a projection of several segments runs them in one
+   dispatch up to 64 rows and in one each past them; a decode step's
+   vocabulary head keeps passes of at most 64 rows.
    The register tile holds up to its four table tiles
    (`kMaximumRegisterRows`, 32 rows), a one-pass gate/up pair up to
    `kMaximumPairRows` (32) and the int8 tiles 16 or 32 rows
@@ -923,8 +938,9 @@ every projection
 - a prefill of the most rows, 2048, and one of each class of chunk whose
   projections or attention run kernels of their own, of its fewest rows
   (`ExecutionPlans::prefillRowClasses`): each decode tile and height a chunk
-  takes, from 1 (the column tile), 3, 9, 17, 25, 33 and 49 rows, and the
-  prefill tile, from 65 rows; a MoE target's expert passes
+  takes, from 1 (the column tile), 3, 9, 17, 25, 33 and 49 rows (on Apple9
+  also 65 and 97, the staged tile's row groups), and the prefill tile, from
+  65 rows (on Apple9 129); a MoE target's expert passes
   (`ops::selectMoe`), each a class: the 32-row staged passes from the rows
   whose routes outnumber its experts (33 on Qwen3.6-35B-A3B and
   Qwen3.5-122B-A10B, 43 on Flint, 52 on Qwen3.8-Flash-Next), the M5 Pro's
@@ -1088,12 +1104,13 @@ per core unsplit, in four or eight partitions) the 16-row tile takes 4-36% more 
 8-row tile at the same split on a 32-core M5 Max (IQ3_XXS, IQ2_XS and Q2_K, and IQ4_XS where it
 stages), against 2-8% less at 4 to 20 threadgroups per core on the M6 and 7% less to 2% more on
 the 27B's 5120-column projections in four on the M5 Max. A prompt chunk runs the plans of its
-rows like any other command: those of up to 64 rows these decode tiles (the staged tile of its
-rows ran a 17408 x 5120 Q4_K chunk 1.8-2.9x faster than the prefill tile, 16-core M5 Pro, and at
-33 to 64 rows, where the prefill tile costs about as much for 33 rows as for 64, 12-22% less
-time on the 10-core M4); past them the 128-row prefill tile (`LinearTile::GgufPrefill`; on
-Apple10 and Apple11 the [int8-activation tile](#int8-activation-prefill) where it takes the
-weights). A fused projection's staged plan runs its segments in one dispatch: a dispatch costs
+rows like any other command: those of up to 64 rows (on Apple9 128, rule 1) these decode tiles
+(the staged tile of its rows ran a 17408 x 5120 Q4_K chunk 1.8-2.9x faster than the prefill
+tile, 16-core M5 Pro, and at 33 to 64 rows, where the prefill tile costs about as much for 33
+rows as for 64, 12-22% less time on the 10-core M4); past them the 128-row prefill tile
+(`LinearTile::GgufPrefill`; on Apple10 and Apple11 the
+[int8-activation tile](#int8-activation-prefill) where it takes the weights). A fused
+projection's staged plan runs its segments in one dispatch: a dispatch costs
 about 0.045 ms however narrow, and at 8 to 32 rows one dispatch takes 16-56% less time than one
 per segment on the 32-core M5 Max and 3-11% less on the 10-core M4 for the 27B attention and 35B
 GDN inputs. A projection of tensors side by side (`Projection::sideBySide`: two or three
