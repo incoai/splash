@@ -19,6 +19,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -1046,6 +1047,20 @@ ROUTES = {
         dialects.scoring.post_systemone,
         dialects.scoring.ERRORS,
         request_id_header=dialects.scoring.REQUEST_ID_HEADER,
+    ),
+    ("POST", "/v1/clairic"): Route(
+        partial(
+            dialects.clairic.post_clairic,
+            run_systemone=dialects.scoring.run_systemone,
+        ),
+        dialects.scoring.ERRORS,
+    ),
+    ("POST", "/v1/extract"): Route(
+        partial(
+            dialects.clairic.post_clairic,
+            run_systemone=dialects.scoring.run_systemone,
+        ),
+        dialects.scoring.ERRORS,
     ),
     ("POST", "/v1/memory/release"): Route(
         FrontendHandler._post_memory_release, fieldless=True

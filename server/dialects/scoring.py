@@ -417,6 +417,9 @@ def _question_spec(qid, question):
     return spec, []
 
 
+_DEBIAS_MODES = ("none", "reverse", "independent")
+
+
 def validate_systemone(body):
     """Validate every field and question before any inference.
 
@@ -424,6 +427,13 @@ def validate_systemone(body):
     RequestValidationError when details is nonempty.
     """
     details = []
+    debias = body.get("debias")
+    if debias is not None and (
+        not isinstance(debias, str) or debias not in _DEBIAS_MODES
+    ):
+        details.append(
+            field_error(["debias"], "debias must be none, reverse, or independent")
+        )
     state = body.get("state", _MISSING)
     if state is _MISSING:
         details.append(field_error(["state"], "field required", "missing"))
@@ -473,18 +483,24 @@ def systemone_messages(state, spec, slots):
     ]
 
 
-def systemone_answer(spec, probabilities):
+def systemone_answer(spec, probabilities, *, order_delta=None):
     if spec.kind == "noul":
-        return {"type": "noul", "noul": probabilities[0]}
+        out = {"type": "noul", "noul": probabilities[0]}
+        if order_delta is not None:
+            out["order_delta"] = order_delta
+        return out
     if spec.kind == "choice":
         best = max(range(len(probabilities)), key=probabilities.__getitem__)
-        return {
+        out = {
             "type": "choice",
             "choice": spec.labels[best],
             "probabilities": dict(zip(spec.labels, probabilities)),
             "confidence": concentration(probabilities),
         }
-    return {
+        if order_delta is not None:
+            out["order_delta"] = order_delta
+        return out
+    out = {
         "type": "score",
         "score": sum(
             index * probability for index, probability in enumerate(probabilities)
@@ -495,11 +511,55 @@ def systemone_answer(spec, probabilities):
         },
         "confidence": concentration(probabilities),
     }
+    if order_delta is not None:
+        out["order_delta"] = order_delta
+    return out
 
 
 def deterministic_answer(spec):
     """A singleton option domain has one certain answer; no inference."""
     return systemone_answer(spec, [1.0])
+
+
+def order_invariant_softmax(labeled_scores):
+    """Softmax normalized after sorting weights by option label so floating-point
+    summation stays strictly permutation-invariant."""
+    if len(labeled_scores) < 2 or any(
+        not math.isfinite(score) for _, score in labeled_scores
+    ):
+        raise ValueError("Need at least two finite scores")
+    maximum = max(score for _, score in labeled_scores)
+    sorted_weights = [
+        math.exp(score - maximum)
+        for _, score in sorted(labeled_scores, key=lambda item: item[0])
+    ]
+    total = math.fsum(sorted_weights)
+    return [math.exp(score - maximum) / total for _, score in labeled_scores]
+
+
+def independent_option_messages(state, spec, label, description, slots):
+    """Render one candidate option in isolation as a binary noul check over
+    slots[:2] so the prompt carries no sibling options or option index."""
+    payload = {"evidence": state}
+    if spec.instructions is not None:
+        payload["criterion"] = spec.instructions
+    payload["candidate_option"] = {"label": label, "description": description}
+    payload["options"] = [
+        {
+            "slot": slots[0],
+            "label": "true",
+            "description": "Match: this candidate option best satisfies the criterion.",
+        },
+        {
+            "slot": slots[1],
+            "label": "false",
+            "description": "No match: this candidate option does not best satisfy the criterion.",
+        },
+    ]
+    return [
+        {"role": "system", "content": SYSTEMONE_SYSTEM},
+        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+    ]
 
 
 # TypeSafe's SDK reads a fresh request id in this header on the routes it
@@ -547,7 +607,8 @@ def post_judgments(exchange, body, deadline):
     )
 
 
-def post_systemone(exchange, body, deadline):
+def run_systemone(exchange, body, deadline):
+    """Execute one /v1/systemone request in-process and return the JSON dict."""
     answers = {}
     input_tokens = 0
     entries = prepare_systemone(
@@ -556,24 +617,51 @@ def post_systemone(exchange, body, deadline):
         deadline=deadline,
         disconnected=exchange.client_disconnected,
     )
-    for qid, spec, job in entries:
-        if job is None:
+    for qid, spec, plan in entries:
+        if plan is None:
             answers[qid] = deterministic_answer(spec)
             continue
-        # One admitted job per HTTP request preserves the existing
-        # queue bound and lets later questions reuse the state prefix.
-        exchange.submit(job)
-        result = await_done(exchange, job)
+        if isinstance(plan, tuple):
+            mode = plan[0]
+            if mode == "reverse":
+                fwd_job, rev_job = plan[1], plan[2]
+                exchange.submit(fwd_job)
+                res_fwd = await_done(exchange, fwd_job)
+                input_tokens += res_fwd.prompt_tokens
+                exchange.submit(rev_job)
+                res_rev = await_done(exchange, rev_job)
+                input_tokens += res_rev.prompt_tokens
+                p_fwd = softmax(list(res_fwd.option_logits))
+                p_rev = list(reversed(softmax(list(res_rev.option_logits))))
+                probs = [0.5 * (a + b) for a, b in zip(p_fwd, p_rev)]
+                order_delta = max(abs(a - b) for a, b in zip(p_fwd, p_rev))
+                answers[qid] = systemone_answer(spec, probs, order_delta=order_delta)
+                continue
+            # mode == "independent": per-option binary scoring off shared prefix
+            score_by_label = {}
+            for label, sub_job in plan[1]:
+                exchange.submit(sub_job)
+                res_sub = await_done(exchange, sub_job)
+                input_tokens += res_sub.prompt_tokens
+                logits = list(res_sub.option_logits)
+                score_by_label[label] = logits[0] - logits[1]
+            labeled_scores = [(label, score_by_label[label]) for label in spec.labels]
+            probs = order_invariant_softmax(labeled_scores)
+            answers[qid] = systemone_answer(spec, probs, order_delta=0.0)
+            continue
+        exchange.submit(plan)
+        result = await_done(exchange, plan)
         input_tokens += result.prompt_tokens
         answers[qid] = systemone_answer(spec, softmax(list(result.option_logits)))
-    exchange.send_json(
-        200,
-        {
-            "model": exchange.app.response_model,
-            "answers": answers,
-            "usage": {"input_tokens": input_tokens, "output_tokens": 0},
-        },
-    )
+    return {
+        "model": exchange.app.response_model,
+        "answers": answers,
+        "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+    }
+
+
+def post_systemone(exchange, body, deadline):
+    exchange.send_json(200, run_systemone(exchange, body, deadline))
 
 
 def await_done(exchange, job):
@@ -663,16 +751,13 @@ def prepare_judgment(app, body, *, deadline, disconnected):
 
 
 def prepare_systemone(app, body, *, deadline, disconnected):
-    """Each question's id, spec and score job; no job for a question its
-    spec answers without the model."""
+    """Each question's id, spec and execution plan (Job, None, or debias tuple)."""
     details = []
     model = body.get("model")
-    if not isinstance(model, str) or not model:
-        details.append(field_error(["model"], "field required", "missing"))
-    elif not app.accepts_model(model):
-        details.append(
-            field_error(["model"], f"model {model} is not served by this endpoint")
-        )
+    if model is not None and not isinstance(model, str):
+        details.append(field_error(["model"], "model must be a string"))
+    elif isinstance(model, str) and model and not app.accepts_model(model):
+        raise APIError(404, f"model {model} not found", "model_not_found")
     state, specs, question_details = validate_systemone(body)
     details.extend(question_details)
     try:
@@ -685,27 +770,15 @@ def prepare_systemone(app, body, *, deadline, disconnected):
         details.append(field_error(["cache_salt"], error.message))
     if details:
         raise RequestValidationError(details)
+    debias = body.get("debias") or "none"
     jobs = []
     total_tokens = 0
     checkpoint = _preparation_checkpoint(deadline, disconnected)
     with app.preparation(deadline):
-        for qid, spec in specs:
-            if spec.deterministic:
-                jobs.append((qid, spec, None))
-                continue
-            slots = slot_labels(app.tokenizer)
-            if len(spec.labels) > len(slots):
-                raise RequestValidationError(
-                    [
-                        field_error(
-                            ["questions", qid, "criteria"],
-                            f"the served tokenizer supports "
-                            f"{len(slots)} answer slots; "
-                            f"{len(spec.labels)} were requested",
-                        )
-                    ]
-                )
-            labels = slots[: len(spec.labels)]
+        slots = slot_labels(app.tokenizer)
+
+        def _make_score_job(qid, messages, labels):
+            nonlocal total_tokens
 
             def admit(prompt_tokens, qid=qid, prepared=total_tokens):
                 checkpoint()
@@ -724,7 +797,7 @@ def prepare_systemone(app, body, *, deadline, disconnected):
 
             tokens, slot_ids, _ = _encode_score_prompt(
                 app,
-                systemone_messages(state, spec, labels),
+                messages,
                 labels,
                 admit,
                 checkpoint,
@@ -732,11 +805,63 @@ def prepare_systemone(app, body, *, deadline, disconnected):
             )
             checkpoint()
             total_tokens += len(tokens)
-            jobs.append(
-                (
-                    qid,
-                    spec,
-                    app.score_job(tokens, slot_ids, deadline, priority, cache_salt),
+            return app.score_job(tokens, slot_ids, deadline, priority, cache_salt)
+
+        for qid, spec in specs:
+            if spec.deterministic:
+                jobs.append((qid, spec, None))
+                continue
+            if len(spec.labels) > len(slots):
+                raise RequestValidationError(
+                    [
+                        field_error(
+                            ["questions", qid, "criteria"],
+                            f"the served tokenizer supports "
+                            f"{len(slots)} answer slots; "
+                            f"{len(spec.labels)} were requested",
+                        )
+                    ]
                 )
+            if (
+                debias == "independent"
+                and spec.kind == "choice"
+                and len(spec.labels) >= 2
+            ):
+                # Execute independent binary checks in canonical label order so
+                # prompt submission, prefix cache hits, and reductions are strictly
+                # permutation-invariant (bitwise |dp| == 0.0 across option reorderings).
+                sub_jobs = []
+                binary_labels = slots[:2]
+                for label, desc in sorted(
+                    zip(spec.labels, spec.descriptions),
+                    key=lambda item: (
+                        item[0],
+                        json.dumps(item[1], sort_keys=True, ensure_ascii=False),
+                    ),
+                ):
+                    msgs = independent_option_messages(
+                        state, spec, label, desc, binary_labels
+                    )
+                    sub_jobs.append((label, _make_score_job(qid, msgs, binary_labels)))
+                jobs.append((qid, spec, ("independent", tuple(sub_jobs))))
+                continue
+            labels = slots[: len(spec.labels)]
+            fwd_job = _make_score_job(
+                qid, systemone_messages(state, spec, labels), labels
             )
+            if debias in ("reverse", "independent") and len(spec.labels) >= 2:
+                rev_spec = SystemOneQuestion(
+                    spec.kind,
+                    spec.instructions,
+                    tuple(reversed(spec.labels)),
+                    tuple(reversed(spec.descriptions)),
+                    spec.legend,
+                    False,
+                )
+                rev_job = _make_score_job(
+                    qid, systemone_messages(state, rev_spec, labels), labels
+                )
+                jobs.append((qid, spec, ("reverse", fwd_job, rev_job)))
+            else:
+                jobs.append((qid, spec, fwd_job))
     return jobs

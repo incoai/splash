@@ -83,6 +83,7 @@ SERVER_FILES = (
 DIALECT_FILES = (
     "__init__.py",
     "anthropic.py",
+    "clairic.py",
     "openai.py",
     "responses.py",
     "scoring.py",
