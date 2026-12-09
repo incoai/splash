@@ -103,15 +103,29 @@ inline void relative_attention_store_head(device const bfloat *keys, device cons
     for (uint i = 0; i < Blocks; ++i)
       maximum = max(maximum, float2(simd_max(abs(rotated_key[i])), simd_max(abs(rotated_value[i]))));
     float key_scale = 0.0f, value_scale = 0.0f;
+    float4 fits = 0.0f;
 #pragma unroll
     for (uint i = 0; i < Blocks; ++i) {
       const uint dimension = 32 * i + lane;
+      float2 key_fit, value_fit;
       key_scale = splash_store_rotated<HeadDim, Planes::KeyBits>(
           slab.keys, splash_kv_key_index<KHeads, HeadDim / KeyValues>(0, 0, token, dimension / KeyValues),
-          splash_kv_packed_factor_index<HeadDim, true>(token, dimension), rotated_key[i], maximum.x, dimension);
+          splash_kv_packed_factor_index<HeadDim, true>(token, dimension), rotated_key[i], maximum.x, dimension,
+          key_fit);
       value_scale = splash_store_rotated<HeadDim, Planes::ValueBits>(
           slab.values, splash_kv_value_index<KHeads, HeadDim / ValueValues>(0, 0, token, dimension / ValueValues),
-          splash_kv_packed_factor_index<HeadDim, false>(token, dimension), rotated_value[i], maximum.y, dimension);
+          splash_kv_packed_factor_index<HeadDim, false>(token, dimension), rotated_value[i], maximum.y, dimension,
+          value_fit);
+      fits += float4(key_fit, value_fit);
+    }
+    // A 4-bit tensor's refit scale (splash_store_refits, attention_store.h):
+    // the row's sums of value x level over level squared.
+    if constexpr (splash_store_refits<Planes::KeyBits>() || splash_store_refits<Planes::ValueBits>()) {
+      fits = float4(simd_sum(fits.x), simd_sum(fits.y), simd_sum(fits.z), simd_sum(fits.w));
+      if constexpr (splash_store_refits<Planes::KeyBits>())
+        key_scale = fits.y > 0.0f ? fits.x / fits.y : 0.0f;
+      if constexpr (splash_store_refits<Planes::ValueBits>())
+        value_scale = fits.w > 0.0f ? fits.z / fits.w : 0.0f;
     }
     if (lane == 0) {
       const ulong scale_index = splash_q8_scale_index<KHeads>(0, 0, token);

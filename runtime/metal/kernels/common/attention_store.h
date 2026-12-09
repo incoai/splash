@@ -27,7 +27,7 @@ using namespace metal;
 // rotated format's pages the rotated key and value (kv_rotation.h), each as
 // INT8's codes or as 4- or 5-bit codes of INT8's scale and a factor per group
 // of 32 dimensions (kv_packed.h), two neighbouring dimensions' low bits a
-// byte. Slots are addressed inside the head's slab of the page: the page
+// byte, a 4-bit tensor's scale refit to its codes' levels. Slots are addressed inside the head's slab of the page: the page
 // index functions at page zero and head zero, or a token's row of the
 // format's bytes.
 
@@ -41,10 +41,13 @@ using namespace metal;
 // (splash_store_rotation), through which its query heads rotate too
 // (attention_qkv_prepare.h).
 #define SPLASH_STORE_MAXIMA_ROTATED(HeadDim) threadgroup float maxima[2 * ((HeadDim) / 32) + (HeadDim)];
+// A format with a 4-bit tensor's also the sums of its scale refits
+// (splash_store_refits), four a simdgroup.
+#define SPLASH_STORE_MAXIMA_REFITTED(HeadDim) threadgroup float maxima[6 * ((HeadDim) / 32) + (HeadDim)];
 #define SPLASH_STORE_MAXIMA_SplashKvR8(HeadDim) SPLASH_STORE_MAXIMA_ROTATED(HeadDim)
-#define SPLASH_STORE_MAXIMA_SplashKvRK8V4(HeadDim) SPLASH_STORE_MAXIMA_ROTATED(HeadDim)
-#define SPLASH_STORE_MAXIMA_SplashKvRK5V4(HeadDim) SPLASH_STORE_MAXIMA_ROTATED(HeadDim)
-#define SPLASH_STORE_MAXIMA_SplashKvR4(HeadDim) SPLASH_STORE_MAXIMA_ROTATED(HeadDim)
+#define SPLASH_STORE_MAXIMA_SplashKvRK8V4(HeadDim) SPLASH_STORE_MAXIMA_REFITTED(HeadDim)
+#define SPLASH_STORE_MAXIMA_SplashKvRK5V4(HeadDim) SPLASH_STORE_MAXIMA_REFITTED(HeadDim)
+#define SPLASH_STORE_MAXIMA_SplashKvR4(HeadDim) SPLASH_STORE_MAXIMA_REFITTED(HeadDim)
 
 // Where a rotated format's scratch holds the rotation's values.
 template <uint HeadDim> inline threadgroup float *splash_store_rotation(threadgroup float *maxima) {
@@ -84,19 +87,37 @@ inline char splash_store_code(float value, float maximum) {
 // group's first thread the factor at `factor_index` of the slab's factors
 // and a 5-bit group's word of fifth bits at the same place of its words (a
 // simdgroup is one group, its lane a dimension's place in it). Returns the
-// row's scale, INT8's.
+// row's scale, INT8's. A 4-bit tensor searches its groups' factors
+// (splash_kv_packed_search) and refits its row's scale (splash_store_refits):
+// `fit` takes the thread's value x level and level squared, whose sums over
+// the row the caller stores as the scale in place of the returned one; other
+// tensors' are zero.
+template <uint Bits> constexpr bool splash_store_refits() { return Bits == 4; }
+
 template <uint HeadDim, uint Bits>
-inline float splash_store_rotated(device int8_t *codes, ulong index, uint, float value, float maximum, uint) {
+inline float splash_store_rotated(device int8_t *codes, ulong index, uint, float value, float maximum, uint,
+                                  thread float2 &fit) {
+  fit = 0.0f;
   codes[index] = splash_store_code(value, maximum);
   return maximum == 0.0f ? 0.0f : maximum / 127.0f;
 }
 
 template <uint HeadDim, uint Bits>
 inline float splash_store_rotated(device uchar *codes, ulong index, uint factor_index, float value, float maximum,
-                                  uint dimension) {
+                                  uint dimension, thread float2 &fit) {
   const float scale = maximum == 0.0f ? 0.0f : maximum / 127.0f;
-  const int factor = splash_kv_packed_simd_factor(value, maximum);
-  const uint code = splash_kv_packed_code<Bits>(value, factor, scale);
+  fit = 0.0f;
+  int factor;
+  uint code;
+  if constexpr (splash_store_refits<Bits>()) {
+    const SplashKvSearchedCode searched = splash_kv_packed_search(value, maximum);
+    factor = searched.factor;
+    code = searched.code;
+    fit = float2(value * float(searched.level), float(searched.level * searched.level));
+  } else {
+    factor = splash_kv_packed_simd_factor(value, maximum);
+    code = splash_kv_packed_code<Bits>(value, factor, scale);
+  }
   const uint neighbour = simd_shuffle_xor(code, 1);
   if (!(dimension & 1))
     codes[index] = uchar((code & 0xfu) | (neighbour & 0xfu) << 4);
@@ -150,15 +171,35 @@ __attribute__((always_inline)) inline void splash_store_kv_slot(
     const float rotated_key = splash_kv_rotate<HeadDim>(float(key), rotation, dimension);
     const float rotated_value = splash_kv_rotate<HeadDim>(float(value), rotation, dimension);
     const float2 maximum = splash_store_maxima<HeadDim>(rotated_key, rotated_value, maxima, simd_lane, simd_group);
-    const float key_scale = splash_store_rotated<HeadDim, Planes::KeyBits>(
+    float2 key_fit, value_fit;
+    float key_scale = splash_store_rotated<HeadDim, Planes::KeyBits>(
         slab.keys, splash_kv_key_index<KVHeads, HeadDim / KeyValues>(0, 0, page_token, dimension / KeyValues),
-        splash_kv_packed_factor_index<HeadDim, true>(page_token, dimension), rotated_key, maximum.x, dimension);
-    const float value_scale = splash_store_rotated<HeadDim, Planes::ValueBits>(
+        splash_kv_packed_factor_index<HeadDim, true>(page_token, dimension), rotated_key, maximum.x, dimension,
+        key_fit);
+    float value_scale = splash_store_rotated<HeadDim, Planes::ValueBits>(
         slab.values,
         splash_kv_value_index<KVHeads, HeadDim / ValueValues, ValuesTokenMajor>(0, 0, page_token,
                                                                                 dimension / ValueValues),
         splash_kv_packed_factor_index<HeadDim, ValuesTokenMajor>(page_token, dimension), rotated_value, maximum.y,
-        dimension);
+        dimension, value_fit);
+    if constexpr (splash_store_refits<Planes::KeyBits>() || splash_store_refits<Planes::ValueBits>()) {
+      // The refits' sums over the row: a simdgroup's, then the simdgroups'
+      // (SPLASH_STORE_MAXIMA_REFITTED's floats past the rotation's).
+      constexpr uint Groups = HeadDim / 32;
+      threadgroup float *sums = maxima + 2 * Groups + HeadDim;
+      const float4 own = float4(simd_sum(key_fit.x), simd_sum(key_fit.y), simd_sum(value_fit.x), simd_sum(value_fit.y));
+      if (simd_lane == 0)
+        for (uint i = 0; i < 4; ++i)
+          sums[4 * simd_group + i] = own[i];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      float4 total = 0.0f;
+      for (uint group = 0; group < Groups; ++group)
+        total += float4(sums[4 * group], sums[4 * group + 1], sums[4 * group + 2], sums[4 * group + 3]);
+      if constexpr (splash_store_refits<Planes::KeyBits>())
+        key_scale = total.y > 0.0f ? total.x / total.y : 0.0f;
+      if constexpr (splash_store_refits<Planes::ValueBits>())
+        value_scale = total.w > 0.0f ? total.z / total.w : 0.0f;
+    }
     if (dimension == 0) {
       const ulong scale_index = splash_q8_scale_index<KVHeads>(0, 0, page_token);
       slab.key_scales[scale_index] = key_scale;
