@@ -69,7 +69,15 @@ private:
     if (logicalPage >= pageTable_.size()) return false;
     const uint32_t page = pageTable_[logicalPage];
     if (page == kv::kAbsentPage) return false;
-    const auto spans = pageSpans_(page, layer);
+    std::array<std::span<std::byte>, 4> spans;
+    try {
+      spans = pageSpans_(page, layer);
+    } catch (const std::logic_error &) {
+      // A page in Index form has no Full extent to read: the block stays
+      // unstored and the next advance retries it, the same as an absent
+      // page. The engine's layerSpans throws exactly so.
+      return false;
+    }
     const bool key = tensor == SealKvCodec::Tensor::Key;
     const std::span<std::byte> data = key ? spans[SPLASH_KV_KEYS] : spans[SPLASH_KV_VALUES];
     const std::span<std::byte> scales = key ? spans[SPLASH_KV_KEY_SCALES] : spans[SPLASH_KV_VALUE_SCALES];

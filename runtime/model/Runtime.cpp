@@ -27,6 +27,7 @@
 #include "ops/RoPE.hpp"
 #include "ops/RowCopy.hpp"
 #include "ops/Sampling.hpp"
+#include "ops/SealKvStore.hpp"
 #include "ops/Vision.hpp"
 
 #include <algorithm>
@@ -43,6 +44,7 @@
 #include <iterator>
 #include <limits>
 #include <list>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -558,6 +560,19 @@ struct Runtime::Impl {
   };
   std::vector<std::weak_ptr<const HeldState>> stateHolds;
   std::array<PageTableBinding, kLaneCount> pageTableBindings{};
+  // One state lane's SealKV seal walk: the context's page-table copy — the
+  // store reads it as a command does, sized for every table a command can
+  // carry — the sidecar storage, and the store that seals the walk's
+  // blocks. Built on the lane's first committed cycle; a lane that never
+  // decodes never pays for the storage.
+  struct SealLane final {
+    uint64_t requestId = 0;
+    std::vector<uint32_t> table;
+    std::vector<std::byte> storage;
+    std::unique_ptr<ops::SealKvStore> store;
+    uint64_t revision = 0;
+  };
+  std::array<SealLane, kLaneCount> sealLanes;
   ModelTelemetry counters;
   // Each place that builds a step's command graph; graphs from one site
   // share a shape.
@@ -3243,6 +3258,40 @@ struct Runtime::Impl {
     return true;
   }
 
+  // Advances one state lane's seal walk: syncs the lane's page-table copy
+  // to its command's table, builds the lane's store on its first cycle, and
+  // seals every context block the committed rows complete. `stateLane` is
+  // the serving request's state lane, which its context keeps. The pool's
+  // pages hold the rows exactly as the kernels wrote them, so the walk reads
+  // them from there; a block whose page is absent or in Index form stays
+  // unstored and a later cycle retries it.
+  void sealSealedBlocks(uint32_t stateLane, const ModelBatchItem &item, uint32_t retained) {
+    SealLane &seal = sealLanes[stateLane];
+    if (item.requestId != seal.requestId) {
+      // The lane serves a new context: its walk restarts from block zero,
+      // and the store reads the new context's table.
+      seal.requestId = item.requestId;
+      seal.revision = 0;
+      seal.store.reset();
+    }
+    if (!seal.store) {
+      const kv::Layout pool = kvPages.layout();
+      const ops::SealKvStorageLayout sidecar{pool.attentionLayers, pool.kvHeads, pool.headDimension,
+                                             4, 4, geometry.target.contextTokens()};
+      seal.table.assign(kMaximumPageTableEntries, kv::kAbsentPage);
+      seal.storage.assign(sidecar.totalBytes(), std::byte{0});
+      seal.store = std::make_unique<ops::SealKvStore>(
+          pool, [this](uint32_t page, uint32_t layer) { return kvPages.layerSpans(page, layer); },
+          seal.table, sidecar, seal.storage);
+    }
+    if (item.pageTableRevision != seal.revision) {
+      seal.revision = item.pageTableRevision;
+      std::copy(item.pageTable.begin(), item.pageTable.end(), seal.table.begin());
+      std::fill(seal.table.begin() + item.pageTable.size(), seal.table.end(), kv::kAbsentPage);
+    }
+    counters.sealedBlocks += seal.store->advance(uint64_t{item.logicalPosition} + retained);
+  }
+
   // A cycle's results once its command completed, which ends the command's
   // reads of spilled K/V; `step` the rows it laid out. Where it can
   // give a sample (no constrained lane, its step chosen by the
@@ -3289,6 +3338,13 @@ struct Runtime::Impl {
       laneResult.failure = invalidSelection({retainedTokens(laneResult), laneResult.retained}, laneResult.rows.first,
                                             laneResult.retainedRows);
     }
+    // The commit wrote every lane's retained rows to the pool; the blocks
+    // those rows complete seal from the pool's pages on this host walk. Each
+    // lane seals on its state lane's slot, which a request keeps for its
+    // context: the scheduler's batch order shifts lanes when one completes,
+    // and a walk followed the batch slot would re-seal the whole context.
+    for (uint32_t lane = 0; lane < items.size(); ++lane)
+      sealSealedBlocks(lanes[lane].request->stateLane, items[lane], lanes[lane].retained);
     // A cycle whose every lane commits teaches the verify budget its lanes'
     // labels and its cost, and the lookup rates what it verified of its
     // lanes' lookup chains, but a constrained lane's: its masks reject the

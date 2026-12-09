@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <stdexcept>
 #include <vector>
 
 using splash::kv::kAbsentPage;
@@ -60,6 +61,9 @@ float cell(uint32_t token, uint32_t layer, uint32_t head, bool key, uint32_t dim
 struct FakePool final {
   Layout layout;
   std::vector<std::vector<std::byte>> extent; // indexed by physical page
+  // The page whose spans() throws, as an Index-form page whose Full extent
+  // is gone does in the engine; a sentinel past the end never throws.
+  uint32_t throwingPage = kPages;
 
   explicit FakePool(Layout layout_) : layout(layout_), extent(kPages) {
     for (uint32_t page = 0; page < kPages; ++page) {
@@ -131,6 +135,7 @@ struct FakePool final {
 
   SealKvStore::PageSpans spans() {
     return [this](uint32_t page, uint32_t layer) {
+      if (page == throwingPage) throw std::logic_error("page is in Index form");
       const uint32_t data = static_cast<uint32_t>(layout.dataBytesPerLayerPage());
       const uint32_t scale = static_cast<uint32_t>(layout.scaleBytesPerLayerPage());
       std::array<std::span<std::byte>, 4> out;
@@ -243,6 +248,31 @@ void testTableEndWaits() {
           "SealKV store stored bytes the codec does not produce for the truncated table");
 }
 
+// A page the pool cannot answer — an Index-form page whose Full extent is
+// gone — reads like an absent one: the block stays unstored, and the walk
+// resumes once the page answers again.
+void testIndexPageWaits() {
+  auto pool = FakePool{poolLayout(Format::Int8, false)};
+  const auto table = shuffledTable();
+  std::vector<std::byte> storage(kSidecar.totalBytes());
+  SealKvStore store{pool.layout, pool.spans(), table, kSidecar, storage};
+  // Logical page 5 (context tokens 160..175) holds the third block; while
+  // it throws, only the first two blocks seal.
+  pool.throwingPage = table[5];
+  require(store.advance(386) == sealedExpectation() - 1,
+          "SealKV store sealed past a page that could not answer");
+  require(storage == expectedStorage(pool, table, sealedExpectation() - 1),
+          "SealKV store stored bytes the codec does not produce for the waiting block");
+  // The page answers again: the walk seals the waiting block, and the
+  // sidecar holds every block the frame allows.
+  pool.throwingPage = kPages;
+  require(store.advance(386) == 1, "SealKV store did not seal the waiting block once the page answered");
+  require(store.sealer().sidecar().sealedBlocks() == sealedExpectation(),
+          "SealKV store's sidecar does not hold every block after the late page");
+  require(storage == expectedStorage(pool, table, sealedExpectation()),
+          "SealKV store stored bytes the codec does not produce after the late page");
+}
+
 void testValidation() {
   auto pool = FakePool{poolLayout(Format::Int8, false)};
   const auto table = shuffledTable();
@@ -273,6 +303,7 @@ int main() {
   testBfloat16TokenMajorValuesSeal();
   testAbsentPageWaits();
   testTableEndWaits();
+  testIndexPageWaits();
   testValidation();
   std::cout << "seal_kv_store_test: PASS\n";
   return 0;

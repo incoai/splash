@@ -857,6 +857,9 @@ struct ModelTelemetry final {
   // Prefill chunks the GPU ran again alone once the Neural Engine split's
   // work for them failed (Runtime::prefillAsync).
   uint64_t aneFfnReruns = 0;
+  // Blocks the state lanes' SealKV seal walks have stored (ops::SealKvStore):
+  // completed context blocks this runtime sealed from the pool's pages.
+  uint64_t sealedBlocks = 0;
   // Whether decode cycles' rows follow the step costs and the verify
   // budget's acceptance (--verify-rows auto): the rows of the steps they
   // choose, rather than every row of a draft's block a lane.

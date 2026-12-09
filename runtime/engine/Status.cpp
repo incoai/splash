@@ -832,6 +832,8 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     writeAneFfn(w, sample.aneFfn, executorTelemetry.aneFfnReruns);
     w.key("kv");
     writeKv(w, core.resources);
+    w.key("seal_kv");
+    w.object([&] { w.field("sealed_blocks", executorTelemetry.sealedBlocks); });
     w.key("state");
     writeState(w, core.resources, executorTelemetry);
     w.key("disk");

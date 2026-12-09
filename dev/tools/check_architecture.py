@@ -432,8 +432,9 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # file cache's room for the table, its log line and its progress in /status
 # (SparseRowStoreOptions::warmBytes). 35,335 adds 3 for what /status reports
 # of the table afterwards: its bytes in memory and the times and bytes the
-# store read dropped pages again.
-ENGINE_LINE_BUDGET = 35_335
+# store read dropped pages again. 35,337 adds 2 for what /status reports of
+# the state lanes' SealKV seal walks: their sealed block count.
+ENGINE_LINE_BUDGET = 35_337
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
