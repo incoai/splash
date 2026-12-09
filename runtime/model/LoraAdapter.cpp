@@ -18,10 +18,14 @@ namespace splash::model {
 namespace {
 
 // The modules, in the order the attention's packed input holds q, k and v.
-enum class Module : uint32_t { Query, Key, Value, AttentionOutput, Gate, Up, Down };
-constexpr std::array<std::string_view, 7> kModuleNames{"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
-                                                       "self_attn.o_proj", "mlp.gate_proj",    "mlp.up_proj",
-                                                       "mlp.down_proj"};
+enum class Module : uint32_t { Query, Key, Value, AttentionOutput, Gate, Up, Down, GdnQkv, GdnZ, GdnOut,
+                               SharedGate, SharedUp, SharedDown, LmHead };
+constexpr std::string_view kModuleNames[] = {"self_attn.q_proj",       "self_attn.k_proj",        "self_attn.v_proj",
+                                             "self_attn.o_proj",       "mlp.gate_proj",           "mlp.up_proj",
+                                             "mlp.down_proj",          "linear_attn.in_proj_qkv", "linear_attn.in_proj_z",
+                                             "linear_attn.out_proj",   "mlp.shared_expert.gate_proj",
+                                             "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj"};
+constexpr uint32_t kModuleCount = sizeof(kModuleNames) / sizeof(kModuleNames[0]);
 constexpr std::string_view kA = ".lora_A.weight", kB = ".lora_B.weight";
 // Each buffer view starts on a cache line.
 constexpr uint64_t kAlignment = 64;
@@ -37,45 +41,63 @@ using Modules = std::map<std::pair<uint32_t, uint32_t>, ModuleTensors>;
 uint32_t paddedRank(uint32_t rank) { return (rank + GGUF_STAGED_STEP - 1) / GGUF_STAGED_STEP * GGUF_STAGED_STEP; }
 uint64_t aligned(uint64_t bytes) { return (bytes + kAlignment - 1) / kAlignment * kAlignment; }
 
+std::string_view moduleName(Module module) {
+  const uint32_t index = static_cast<uint32_t>(module);
+  return kModuleCount > index ? kModuleNames[index] : "lm_head";
+}
+
+// A shared expert's segment as a dense projection of its own, which the
+// adapter updates like any other (the external shared FFN).
+ops::Projection sharedProjection(const ops::QuantizedSegment &segment) {
+  return ops::Projection(segment.outputSize, segment.inputSize, ops::BlockWeights{{segment}});
+}
+
 // The checkpoint's modules: every tensor is the A or the B of a module of a
-// layer, of the layout's rank, and each module has both.
+// layer, or of the lm_head (incoai/splash#996), of the layout's rank, and
+// each module has both.
 Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterLayout &layout) {
   Modules modules;
   for (const std::string &text : checkpoint.names("")) {
     const std::string_view name = text;
     const bool isA = name.ends_with(kA);
-    if (!isA && !name.ends_with(kB)) throw WeightStoreError("LoRA adapter tensor is not a module's A or B: " + std::string(name));
+    if (!isA && !name.ends_with(kB))
+      throw WeightStoreError("LoRA adapter tensor is not a module's A or B: " + std::string(name));
     const std::string_view stem = name.substr(0, name.size() - kA.size());
-    const size_t layers = stem.rfind("layers.");
+    const bool lmHead = stem.ends_with("lm_head");
+    const size_t layers = lmHead ? std::string_view::npos : stem.rfind("layers.");
     const bool layerBoundary = layers != std::string_view::npos && (layers == 0 || stem[layers - 1] == '.');
     const size_t dot = layerBoundary ? stem.find('.', layers + 7) : std::string_view::npos;
     uint32_t layer = 0;
-    const auto module = dot == std::string_view::npos
-                            ? kModuleNames.end()
-                            : std::find(kModuleNames.begin(), kModuleNames.end(), stem.substr(dot + 1));
-    const auto parsed =
-        dot == std::string_view::npos
-            ? std::from_chars_result{nullptr, std::errc::invalid_argument}
-            : std::from_chars(stem.data() + layers + 7, stem.data() + dot, layer);
-    if (module == kModuleNames.end() || parsed.ec != std::errc{} || parsed.ptr != stem.data() + dot)
+    Module module = Module::LmHead;
+    bool named = lmHead;
+    if (!lmHead && dot != std::string_view::npos) {
+      const auto found = std::find(std::begin(kModuleNames), std::end(kModuleNames), stem.substr(dot + 1));
+      const auto parsed = std::from_chars(stem.data() + layers + 7, stem.data() + dot, layer);
+      if (found != std::end(kModuleNames) && parsed.ec == std::errc{} && parsed.ptr == stem.data() + dot) {
+        module = static_cast<Module>(found - kModuleNames);
+        named = true;
+      }
+    }
+    if (!named)
       throw WeightStoreError("LoRA adapter tensor names no module Splash applies (" +
-                             std::string(kModuleNames.front()) + " ... " + std::string(kModuleNames.back()) +
-                             " of a layer): " + std::string(name));
+                             std::string(kModuleNames[0]) + " ... " + std::string(kModuleNames[kModuleCount - 1]) +
+                             " of a layer, linear_attn.* included, or lm_head): " + std::string(name));
     const SourceTensor &tensor = checkpoint.require(name);
     if (tensor.shape.size() != 2 || tensor.shape[isA ? 0 : 1] != layout.rank ||
         (tensor.dtype != "F32" && tensor.dtype != "F16" && tensor.dtype != "BF16"))
       throw WeightStoreError("LoRA adapter tensor is not a float matrix of the adapter's rank: " + std::string(name));
-    ModuleTensors &tensors = modules[{layer, static_cast<uint32_t>(module - kModuleNames.begin())}];
+    ModuleTensors &tensors = modules[{layer, static_cast<uint32_t>(module)}];
     const SourceTensor *&slot = isA ? tensors.a : tensors.b;
     if (slot)
       throw WeightStoreError("LoRA adapter holds duplicate " + std::string(isA ? "A" : "B") + " tensor for layer " +
-                             std::to_string(layer) + " " + std::string(*module));
+                             std::to_string(layer) + " " + std::string(moduleName(module)));
     slot = &tensor;
   }
   for (const auto &[key, tensors] : modules)
     if (!tensors.a || !tensors.b)
       throw WeightStoreError("LoRA adapter module has no " + std::string(tensors.a ? "B" : "A") + ": layer " +
-                             std::to_string(key.first) + " " + std::string(kModuleNames[key.second]));
+                             std::to_string(key.first) + " " +
+                             std::string(moduleName(static_cast<Module>(key.second))));
   if (modules.empty()) throw WeightStoreError("LoRA adapter holds no modules");
   return modules;
 }
@@ -91,6 +113,11 @@ std::pair<ops::Projection *, size_t> target(const LoraLayerTargets &layer, Modul
   case Module::Gate: return {layer.gate, 0};
   case Module::Up: return {layer.up, 0};
   case Module::Down: return {layer.down, 0};
+  case Module::GdnQkv: return {layer.gdnInput, 0};
+  case Module::GdnZ: return {layer.gdnInput, 1};
+  case Module::GdnOut: return {layer.gdnOutput, 0};
+  // The shared expert and lm_head resolve in attachLoraAdapter, not here.
+  case Module::SharedGate: case Module::SharedUp: case Module::SharedDown: case Module::LmHead: return {nullptr, 0};
   }
   return {nullptr, 0};
 }
@@ -141,7 +168,7 @@ uint64_t loraAdapterBytes(const std::filesystem::path &directory, const LoraAdap
 
 void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTargets> layers,
                        const std::filesystem::path &directory, const LoraAdapterLayout &layout,
-                       QwenTargetWeightsBase &weights) {
+                       QwenTargetWeightsBase &weights, bool sharedExternal) {
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   const SafetensorsCheckpoint checkpoint(directory);
   const Modules modules = indexModules(checkpoint, layout);
@@ -153,11 +180,52 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
     ModuleTensors tensors;
   };
   std::map<ops::Projection *, std::vector<Update>> updates;
+  bool anyShared = false;
   for (const auto &[key, tensors] : modules) {
-    const auto [layer, module] = key;
-    const std::string label = "layer " + std::to_string(layer) + " " + std::string(kModuleNames[module]);
-    const auto [projection, segment] =
-        layer < layers.size() ? target(layers[layer], static_cast<Module>(module)) : std::pair<ops::Projection *, size_t>{};
+    const auto [layer, moduleId] = key;
+    const Module module = (Module)moduleId;
+    const std::string label = "layer " + std::to_string(layer) + " " + std::string(moduleName(module));
+    ops::Projection *projection = nullptr;
+    size_t segment = 0;
+    if (module == Module::LmHead) {
+      projection = &weights.logitsProjection;
+    } else if (module == Module::SharedGate || module == Module::SharedUp || module == Module::SharedDown) {
+      if (layer >= layers.size() || !layers[layer].moe || !sharedExternal)
+        throw WeightStoreError("LoRA adapter module updates a shared expert no external FFN runs: " + label);
+      ops::BlockMoeWeights &moe = *layers[layer].moe;
+      if (!moe.sharedLora) {
+        moe.sharedGateProjection = sharedProjection(moe.gate.shared);
+        moe.sharedUpProjection = sharedProjection(moe.up.shared);
+        moe.sharedDownProjection = sharedProjection(moe.down.shared);
+        moe.sharedLora = true;
+        anyShared = true;
+        // The MoE passes read these segments no more: the target adds the
+        // shared FFN itself from the projections, whose segments still hold
+        // the checkpoint's buffers.
+        const auto zeroed = [&](ops::QuantizedSegment &seg) {
+          const auto zero = [&](metal::MetalBuffer &buf) {
+            if (!buf.sizeBytes()) return;
+            metal::MetalBuffer fresh = backend.allocateBuffer(buf.sizeBytes(), metal::BufferStorage::Shared,
+                                                              "lora zeroed shared expert");
+            std::memset(fresh.contents(), 0, fresh.sizeBytes());
+            buf = fresh;
+          };
+          zero(seg.plane0);
+          zero(seg.plane1);
+          zero(seg.meta);
+        };
+        zeroed(moe.gate.shared);
+        zeroed(moe.up.shared);
+        zeroed(moe.down.shared);
+      }
+      projection = module == Module::SharedGate ? &moe.sharedGateProjection
+                   : module == Module::SharedUp ? &moe.sharedUpProjection
+                                                  : &moe.sharedDownProjection;
+    } else if (layers.size() > layer) {
+      const auto found = target(layers[layer], module);
+      projection = found.first;
+      segment = found.second;
+    }
     if (!projection || segment >= projection->blocks().segments.size())
       throw WeightStoreError("LoRA adapter module updates a projection the target does not have: " + label);
     const ops::QuantizedSegment &s = projection->blocks().segments[segment];
@@ -165,7 +233,8 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
         s.outputSize % GGUF_STAGED_COLUMNS || projection->inputSize % 32)
       throw WeightStoreError("LoRA adapter module does not match its projection of " + std::to_string(s.outputSize) +
                              " x " + std::to_string(projection->inputSize) + ": " + label);
-    updates[projection].push_back({segment, layer * static_cast<uint32_t>(kModuleNames.size()) + module, tensors});
+    const uint32_t seedLayer = module == Module::LmHead ? uint32_t(layers.size()) : layer;
+    updates[projection].push_back({segment, seedLayer * kModuleCount + moduleId, tensors});
   }
   // One buffer of every A and B, which the CPU reads too (ops::AneFfn).
   metal::MetalBuffer buffer = backend.allocateBuffer(loraAdapterBytes(directory, layout), metal::BufferStorage::Shared,
@@ -224,6 +293,9 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
   weights.manifestFingerprintSha256 =
       weightDigest(weights.manifestFingerprintSha256 + " lora " +
                    weightDigest(std::span(static_cast<const uint8_t *>(base), buffer.sizeBytes())));
+  if (anyShared)
+    weights.manifestFingerprintSha256 =
+        weightDigest(weights.manifestFingerprintSha256 + " lora shared zeroed");
   weights.actualAllocatedBytes += metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
 }
 

@@ -28,6 +28,11 @@ struct LoraLayerTargets final {
   // The attention's packed q, k and v, and its output.
   ops::Projection *attentionInput = nullptr, *attentionOutput = nullptr;
   ops::Projection *gate = nullptr, *up = nullptr, *down = nullptr;
+  // A GDN mixer's packed input (its qkv segment 0, z segment 1) and output.
+  ops::Projection *gdnInput = nullptr, *gdnOutput = nullptr;
+  // A MoE block's shared expert, whose segments the adapter wraps as dense
+  // projections (see BlockMoeWeights::sharedLora); null without one.
+  ops::BlockMoeWeights *moe = nullptr;
 };
 
 // The bytes attachLoraAdapter allocates for the adapter in `directory`.
@@ -38,7 +43,7 @@ struct LoraLayerTargets final {
 // updates' values.
 void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTargets> layers,
                        const std::filesystem::path &directory, const LoraAdapterLayout &layout,
-                       QwenTargetWeightsBase &weights);
+                       QwenTargetWeightsBase &weights, bool sharedExternal);
 
 // The projections of a family's layer: its attention mixer's and its dense
 // FFN's, by the members the families name them with.
@@ -51,12 +56,21 @@ template <class Layer> [[nodiscard]] LoraLayerTargets loraLayerTargets(Layer &la
       targets.attentionInput = &attention->inputProjection;
       targets.attentionOutput = &attention->outputProjection;
     }
+  const auto gdn = [&](auto &mixer) {
+    if constexpr (requires { mixer.convolutionWeights; }) {
+      targets.gdnInput = &mixer.inputProjection;
+      targets.gdnOutput = &mixer.outputProjection;
+    }
+  };
+  if constexpr (requires { std::visit(gdn, layer.mixer); }) std::visit(gdn, layer.mixer);
   const auto dense = [&](auto &ffn) {
     if constexpr (requires { ffn.gate.outputSize; ffn.up.outputSize; ffn.down.outputSize; }) {
       targets.gate = &ffn.gate;
       targets.up = &ffn.up;
       targets.down = &ffn.down;
     }
+    if constexpr (requires { ffn.sharedScalarGate; })
+      if (ffn.gate.shared.outputSize) targets.moe = &ffn;
   };
   if constexpr (requires { layer.gateProjection; }) {
     targets.gate = &layer.gateProjection;
@@ -65,6 +79,8 @@ template <class Layer> [[nodiscard]] LoraLayerTargets loraLayerTargets(Layer &la
   } else if constexpr (requires { std::visit(dense, layer.ffn); }) {
     std::visit(dense, layer.ffn);
   }
+  if constexpr (requires { layer.ffn.sharedScalarGate; })
+    if (layer.ffn.gate.shared.outputSize) targets.moe = &layer.ffn;
   return targets;
 }
 
@@ -73,7 +89,11 @@ void attachLoraAdapter(metal::MetalBackend &backend, Weights &weights, const std
                        const LoraAdapterLayout &layout) {
   std::vector<LoraLayerTargets> layers;
   for (auto &layer : weights.layers) layers.push_back(loraLayerTargets(layer));
-  attachLoraAdapter(backend, layers, directory, layout, weights);
+  // A looped target runs its shared expert inside the loop steps, which do
+  // not take a runtime adapter's external shared FFN.
+  bool sharedExternal = true;
+  if constexpr (requires { weights.loop; }) sharedExternal = !weights.loop.has_value();
+  attachLoraAdapter(backend, layers, directory, layout, weights, sharedExternal);
 }
 
 } // namespace splash::model

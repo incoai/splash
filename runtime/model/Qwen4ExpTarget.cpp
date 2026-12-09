@@ -8,6 +8,7 @@
 #include "ops/BlockIndexer.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/HyperConnection.hpp"
+#include "ops/Lora.hpp"
 #include "ops/NgramEmbedding.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/RowCopy.hpp"
@@ -346,6 +347,25 @@ const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &
 void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const {
   const Qwen4Scratch &h = step.scratch;
   ops::MoE::addRouted(step.graph, step.ffn, applications_[index]->ffn, *step.moe);
+  if (applications_[index]->ffn.sharedLora) {
+    // A runtime LoRA adapter updates the shared expert: the MoE passes read
+    // its zeroed segments (model/LoraAdapter), so this dense FFN adds the
+    // shared expert to the routed branch, scaled by the scalar gate where
+    // the block has one.
+    const ops::BlockMoeWeights &ffn = applications_[index]->ffn;
+    const ops::Linear &linear = this->linear(step);
+    const ops::LinearScratch scratch = step.buffers.linearScratch;
+    linear.addProjection(step.graph, step.buffers.normalized, ffn.sharedGateProjection, h.sharedGate, step.rows, scratch);
+    linear.addProjection(step.graph, step.buffers.normalized, ffn.sharedUpProjection, h.sharedInter, step.rows, scratch);
+    const bool gated = ffn.sharedScalarGate.outputSize != 0;
+    if (gated)
+      ops::lora::addSharedScalarGate(step.graph, step.buffers.normalized, ffn.sharedScalarGate.plane0, h.sharedScalar, step.rows,
+                                     ffn.sharedScalarGate.inputSize);
+    ops::lora::addSharedSwigluScale(step.graph, h.sharedGate, h.sharedInter, h.sharedScalar, step.rows,
+                                    ffn.sharedGateProjection.outputSize, gated);
+    linear.addResidualProjection(step.graph, h.sharedInter, ffn.sharedDownProjection, h.branch, h.branch, step.rows,
+                                 scratch);
+  }
   if (!defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
   // The draft reads a decode step's every row of the layers it captures: the
@@ -642,6 +662,14 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Qwen4ExpWeight
     if (layer.ple) {
       geometry.include(layer.ple->key);
       geometry.include(layer.ple->value);
+    }
+    // A runtime LoRA adapter's external shared FFN runs these projections
+    // beside the MoE passes (addPrefillExperts); register them like the
+    // hyper mixes so their plans calibrate.
+    if (layer.ffn.sharedLora) {
+      geometry.include(layer.ffn.sharedGateProjection);
+      geometry.include(layer.ffn.sharedUpProjection);
+      geometry.include(layer.ffn.sharedDownProjection);
     }
   }
   hyper(weights.finalHyper);

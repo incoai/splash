@@ -216,7 +216,7 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
   const uint32_t tiles = tableTiles(w.rows);
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp,
              onePass = gateUp && unit.oneFormat && cores >= p.onePassFromCores && w.rows <= kMaximumPairRows;
-  if (unit.registerTakes &&
+  if (unit.registerTakes && w.rows <= kMaximumRegisterRows &&
       registers(p.decodeRegister, unit.formatClass, tiles, (onePass ? 2 : 1) * uint64_t{n / GGUF_TILE_COLUMNS},
                 cores))
     return {.tile = LinearTile::GgufRegister,

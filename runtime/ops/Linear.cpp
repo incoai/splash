@@ -401,7 +401,14 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b, const Pro
   if (w.epilogue != LinearEpilogue::Residual)
     throw std::logic_error("a gate/up pair's LoRA updates on plans that do not add them are addSwiGlu's");
   // The plan's configuration without its residual, into the scratch's rows.
-  LinearPlan sums({w.matrix, w.rows, LinearEpilogue::None}, selected.configuration(), selected.destination());
+  // A passes plan's configuration is its first pass's, whose tile may not
+  // hold the whole workload's rows (a register tile past its rows): there
+  // the sums plan re-selects for the whole workload.
+  LinearConfig config = selected.configuration();
+  if (config.tile == LinearTile::GgufRegister && w.rows > kMaximumRegisterRows)
+    config = selectProjection(calibration_, int8Activations_, step_, {w.matrix, w.rows, LinearEpilogue::None},
+                              unitFormats(p.shape()));
+  LinearPlan sums({w.matrix, w.rows, LinearEpilogue::None}, config, selected.destination());
   sums.rotated_ = selected.rotated_;
   sums.requireConfiguration();
   LinearBuffers plain = b;

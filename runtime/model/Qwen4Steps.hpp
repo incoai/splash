@@ -49,6 +49,12 @@ struct Qwen4Scratch final {
   metal::MetalBuffer normCounters;
   metal::MetalBuffer branch;
   metal::MetalBuffer zeros;
+  // The external shared-expert FFN a runtime LoRA adapter adds beside the
+  // MoE passes (Qwen4ExpTarget::addPrefillExperts): the scalar gate's
+  // product per row, and the gate and intermediate rows.
+  metal::MetalBuffer sharedScalar;
+  metal::MetalBuffer sharedGate;
+  metal::MetalBuffer sharedInter;
   metal::MetalBuffer pleIndices;
   metal::MetalBuffer pleSlots;
   metal::MetalBuffer pleStaging;

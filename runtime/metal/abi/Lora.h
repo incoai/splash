@@ -61,3 +61,21 @@ struct LoraTileParams {
   struct GgufLora lora;
 };
 static_assert(sizeof(LoraTileParams) == 44, "LoRA chunk tile parameters are 44 bytes on both sides");
+
+// The shared-expert dense FFN's activation (shared_swiglu_scale,
+// kernels/shared/gguf_linear.metal): inter = inter * silu(gate), and with
+// `gated` each row also by sigmoid(scalars[row]), the block's scalar gate
+// product. gate and inter are bf16 rows of `width` values.
+struct SharedSwigluParams {
+  uint32_t rows;
+  uint32_t width;
+  uint32_t gated;
+};
+static_assert(sizeof(SharedSwigluParams) == 12, "shared swiglu parameters are 12 bytes on both sides");
+// shared_scalar_gate (kernels/shared/gguf_linear.metal): y[row] is the dot
+// of x's row with the scalar gate's F32 row of `hidden` values.
+struct SharedScalarParams {
+  uint32_t rows;
+  uint32_t hidden;
+};
+static_assert(sizeof(SharedScalarParams) == 8, "shared scalar parameters are 8 bytes on both sides");
