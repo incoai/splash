@@ -4505,6 +4505,8 @@ uint64_t Runtime::releaseIdleBuffer(bool keepLane) noexcept {
   return impl_->states.releaseOneIdle(keepLane);
 }
 
+uint64_t Runtime::releaseKeptStart() noexcept { return impl_->states.releaseKeptStart(); }
+
 std::optional<std::string>
 Runtime::provideMask(uint64_t requestId, std::span<const uint32_t> words, std::span<const uint32_t> forced) {
   Impl::Request &entry = impl_->request(requestId);

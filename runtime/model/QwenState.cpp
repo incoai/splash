@@ -315,7 +315,8 @@ QwenCompositeState::~QwenCompositeState() {
 QwenStateStorage::QwenStateStorage(metal::MetalBackend &backend,
                                    metal::AllocationAdmission admitAllocation,
                                    CompositeStateLayout layout,
-                                   std::shared_ptr<SlotFile> file)
+                                   std::shared_ptr<SlotFile> file, uint32_t servedLanes,
+                                   uint64_t memoryLimitBytes)
     : backend_(backend), admitAllocation_(std::move(admitAllocation)),
       layout_(layout),
       allocations_(std::make_shared<StateAllocationTracker>()),
@@ -324,6 +325,9 @@ QwenStateStorage::QwenStateStorage(metal::MetalBackend &backend,
     throw std::invalid_argument("Qwen state allocation admission is required");
   if (!layout_.valid())
     throw std::invalid_argument("Qwen composite state layout is invalid");
+  if (const uint64_t lane = layout_.laneBytes())
+    keptStarts_ = static_cast<uint32_t>(
+        std::clamp<uint64_t>(memoryLimitBytes / kStartShare / lane, 1, servedLanes));
   if (file) {
     file_ = std::move(file);
     staging_ = std::make_shared<StateStaging>();
@@ -473,6 +477,16 @@ uint64_t QwenStateStorage::releaseOneIdle(bool keepLane) noexcept {
   return before >= after ? before - after : 0;
 }
 
+uint64_t QwenStateStorage::releaseKeptStart() noexcept {
+  uint64_t bytes = 0;
+  while (!bytes && keptStarts_ > 1) {
+    --keptStarts_;
+    while (const uint64_t buffer = releaseOneIdle(true))
+      bytes += buffer;
+  }
+  return bytes;
+}
+
 uint32_t QwenStateStorage::idleCells() const noexcept {
   return static_cast<uint32_t>(pool_->cells.size());
 }
@@ -494,10 +508,13 @@ QwenStateStorage::BufferCounts QwenStateStorage::idle() const noexcept {
 }
 
 QwenStateStorage::BufferCounts QwenStateStorage::keptForStart(bool keepLane, bool afterStart) const noexcept {
-  const bool inService = afterStart || std::ranges::any_of(lanes_, [](const Lane &lane) {
-    return lane.metadata.assigned();
-  });
-  return keepLane && !inService ? kLaneBuffers : BufferCounts{};
+  if (!keepLane) return {};
+  const auto inService = static_cast<uint32_t>(afterStart) +
+                         static_cast<uint32_t>(std::ranges::count_if(lanes_, [](const Lane &lane) {
+                           return lane.metadata.assigned();
+                         }));
+  const uint32_t kept = keptStarts_ > inService ? keptStarts_ - inService : 0;
+  return {kept * kLaneBuffers.cells, 0, kept * kLaneBuffers.rings, kept * kLaneBuffers.windows};
 }
 
 QwenStateStorage::BufferCounts QwenStateStorage::beyond(BufferCounts count, BufferCounts taken) noexcept {
