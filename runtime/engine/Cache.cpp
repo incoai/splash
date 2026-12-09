@@ -5001,16 +5001,15 @@ bool Cache::supersededNow(uint64_t block, const std::unordered_set<uint64_t> &go
   if (unrendered(block))
     return leftBehind(block);
   // A request went on from the state at the block: an ordinary state lies
-  // below it, not gone, that is no reply's end no prompt rendered through;
-  // or a running request's chain reaches it, the request's own point. A
-  // finished request's last point, with nothing but its unrendered reply's
-  // end below it, supersedes nothing: it may be a side question, a retry or
-  // an edit, whatever the length of its reply. A head keeps its own rule.
+  // below it, not gone, that is no reply's end no prompt rendered through; or
+  // a running request's chain reaches it, but for the replay point it uses. A
+  // request's last point alone supersedes nothing: a side question, a retry,
+  // an edit or a prompt the next turn leaves. A head has its own rule.
   const auto wentOn = [&](uint64_t id) {
     if (kv_.head(id))
       return true;
     const uint32_t depth = kv_.chainLength(id);
-    if (std::ranges::any_of(requests_, [&](const auto &entry) {
+    if (!states_.inUse(id) && std::ranges::any_of(requests_, [&](const auto &entry) {
           const std::vector<uint64_t> &chain = entry.second.cachedBlocks;
           return chain.size() >= depth && chain[depth - 1] == id;
         }))
@@ -5051,10 +5050,10 @@ bool Cache::supersededNow(uint64_t block, const std::unordered_set<uint64_t> &go
   // through supersedes nothing, and while it may still go on keeps the
   // block: a turn repeated or edited resumes at its prompt's replay point.
   // A running request that has reached none of them, its chain ending
-  // before one or its pages on a path that holds none, still resumes from
-  // the block. A prompt's head (noteHead) is superseded only by a deeper
-  // head, a system message that grew: the next conversation on it resumes
-  // there, whoever went on from it.
+  // before one, its pages on a path that holds none or its replay point the
+  // one on its path, still resumes from the block. A prompt's head
+  // (noteHead) is superseded only by a deeper head, a system message that
+  // grew: the next conversation on it resumes there, whoever went on from it.
   //
   // The blocks below it down to the states that end the search, in one walk:
   // each in order after its parent, marked with whether a state stays below
@@ -5109,13 +5108,14 @@ bool Cache::supersededNow(uint64_t block, const std::unordered_set<uint64_t> &go
           return false;
         continue;
       }
-      // A prompt's replay point no later request went on from supersedes
-      // nothing yet: its request may be a side question, a retry or an
-      // edit, and the conversation's next request resumes above it. Its
-      // path stops there. A head serves every conversation on it, each of
-      // which counts from its first request.
-      if (!kv_.head(block) && !wentOn(node.id))
+      // A point no later request went on from supersedes nothing: its path
+      // stops there, and one a running request uses keeps the block. Below a
+      // head each conversation counts from its first request.
+      if (!kv_.head(block) && !wentOn(node.id)) {
+        if (states_.inUse(node.id))
+          return false;
         continue;
+      }
       if (++nearest > 1)
         return false;
       head = kv_.head(node.id);
