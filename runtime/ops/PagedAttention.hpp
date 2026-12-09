@@ -286,9 +286,10 @@ public:
   [[nodiscard]] static AttentionWorkspace workspace(uint32_t slots, uint32_t queryHeads, kv::Layout layout);
   // Whether the compiled geometry of `queryHeads` over a layout's KV heads
   // (kCompiledAttention) computes attention as a target's layout states it:
-  // gated or not, rotating `rotaryPairs` pairs. Throws for a geometry with
-  // no kernels.
-  [[nodiscard]] static bool compiles(uint32_t queryHeads, kv::Layout layout, bool gated,
+  // gated or not, its gates after each head's queries or after every head's
+  // (gatesAfterQueries), rotating `rotaryPairs` pairs. Throws for a geometry
+  // with no kernels.
+  [[nodiscard]] static bool compiles(uint32_t queryHeads, kv::Layout layout, bool gated, bool gatesAfterQueries,
                                      uint32_t rotaryPairs);
 
   // A sequence's chunk: `chunkTokens` rows after `logicalPosition`, staged
@@ -298,9 +299,9 @@ public:
 
   // The q/k norms and, for a rotated variant, the RoPE of the sequences'
   // packed projection rows (every query head's queries, and a gated
-  // geometry's gates, then the K and V heads): their queries staged in
-  // `queries` for the attention, each sequence's after the one before it, a
-  // KV head's rows its chunk_stride apart ([KV head][row][query head in
+  // geometry's gates, then the K and V heads: SplashPackedRow): their
+  // queries staged in `queries` for the attention, each sequence's after the
+  // one before it, a KV head's rows its chunk_stride apart ([KV head][row][query head in
   // group][dimension]), and their keys and values written into the pages of
   // `layer`,
   // each sequence's through its page table, in one dispatch before the

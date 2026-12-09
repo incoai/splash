@@ -3,6 +3,7 @@
 #include "DFlashDraft.hpp"
 #include "Flint.hpp"
 #include "Inkling2Loop.hpp"
+#include "MuseGlimmer.hpp"
 #include "Model.hpp"
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
@@ -21,14 +22,15 @@
 
 namespace splash::model {
 
-using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, Inkling2LoopLayout>;
+using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, Inkling2LoopLayout,
+                                  MuseGlimmerLayout>;
 
 // The families Splash serves, values of the layout types TargetLayout holds,
 // one type for each architecture's code. A family of an architecture is one
 // more value here. Refusals name them in this order, and a config's model type
 // finds its family among those of its type in it (describeSourceModel).
 inline constexpr std::tuple kFamilies{Qwen3_8Layout{},  Qwen3_6MoeLayout{}, kQwen3_5_122BLayout, Qwen4ExpLayout{},
-                                      kQwen4_35BLayout, FlintLayout{},      Inkling2LoopLayout{}};
+                                      kQwen4_35BLayout, FlintLayout{},      Inkling2LoopLayout{}, MuseGlimmerLayout{}};
 static_assert(std::apply([](const auto &...family) { return ((family.attentionNormMean > 0.0F) && ...); },
                          kFamilies),
               "every family states its attentionNormMean, by which its safetensors checkpoints' norm storage is told");
@@ -83,6 +85,10 @@ struct ModelDescriptor final {
   // (QwenTargetDimensions::activations).
   [[nodiscard]] ops::Int8Activations activations() const noexcept {
     return std::visit([](const auto &layout) { return layout.activations; }, target);
+  }
+  // The axes of the target's RoPE positions (QwenTargetDimensions::ropeAxes).
+  [[nodiscard]] uint32_t ropeAxes() const noexcept {
+    return std::visit([](const auto &layout) { return layout.ropeAxes; }, target);
   }
   // The KV formats its starts take (QwenTargetDimensions::kvFormats).
   [[nodiscard]] kv::Formats kvFormats() const noexcept {

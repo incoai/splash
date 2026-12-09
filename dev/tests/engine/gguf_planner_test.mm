@@ -16,6 +16,7 @@
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/Inkling2Loop.hpp"
+#include "model/MuseGlimmer.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/WeightStore.hpp"
@@ -1280,6 +1281,219 @@ void checkFlint(const std::filesystem::path &directory) {
   }
 }
 
+// A small muse-glimmer target, its GGUF as llama.cpp writes Muse Glimmer's:
+// four layers that attend, 0 to 2 over a sliding window with RoPE and 3 over
+// every key without (its period of 4), four query heads of 128 over two KV
+// heads, each query head gated by attn_gate, sandwich norms around the
+// attention and the dense FFN, and the family's epsilon and logit scale and
+// softcap.
+model::QwenTargetDimensions museGlimmerGeometry() {
+  constexpr model::MuseGlimmerLayout family;
+  model::QwenTargetDimensions g;
+  g.layers = 4;
+  g.hiddenSize = 256;
+  g.vocabularySize = 256;
+  g.attentionWidth = 512; // four query heads of 128
+  g.attentionQueryHeads = 4;
+  g.attentionKvHeads = 2;
+  g.attentionHeadDimension = 128;
+  g.attentionGate = true;
+  g.gatesAfterQueries = family.gatesAfterQueries;
+  g.rotaryPairs = 64;
+  g.rotaryTheta = family.rotaryTheta;
+  g.slidingWindow = family.slidingWindow;
+  g.slidingLayers = 0b0111;
+  g.unrotatedLayers = 0b1000;
+  g.fullAttentionPeriod = 1;
+  g.ffnKind = model::QwenFfnKind::Dense;
+  g.intermediateSize = 256;
+  g.embeddingNorm = true;
+  g.embeddingNormEpsilon = family.embeddingNormEpsilon;
+  g.postNormEpsilon = family.postNormEpsilon;
+  g.statedNormEpsilon = family.statedNormEpsilon;
+  g.logitSoftcap = family.logitSoftcap;
+  g.logitScale = family.logitScale;
+  return g;
+}
+
+// The image rows of a layer's repack whose first source is `name`, as the
+// writer reads them from the GGUF at `path` (model::readRepackRows), or none
+// when the plan has no such repack.
+std::optional<test_gguf::Bytes> repackRows(const std::filesystem::path &path, const model::QwenTargetDimensions &g,
+                                           uint32_t layer, const std::string &name) {
+  model::WeightSource source(path);
+  const model::GgufFile gguf(source);
+  const std::vector<model::gguf::Image> images = model::gguf::planImages(gguf, architecture(g), g, {});
+  const model::gguf::Repack *repack = repackOf(images.at(layer), name);
+  if (!repack) return std::nullopt;
+  test_gguf::Bytes rows(repack->rows * model::ggufRowBytes(kQuantFormats[repack->format], repack->columns));
+  model::readRepackRows(*repack, 0, repack->rows, rows.data());
+  return rows;
+}
+
+// Muse Glimmer's GGUF plans its layers as llama.cpp writes them. llama.cpp's
+// converter stores each head's q and k rows in its interleaved RoPE order
+// (HF row j * 64 + i of a head of 128 at GGUF row 2 i + j), which the plan
+// gathers back into the rotate-half order the kernels rotate: image row
+// h * 128 + r of the queries is GGUF row h * 128 + 2 (r % 64) + r / 64 of
+// attn_q, and the attn_gate rows as stored follow every head's queries
+// (gatesAfterQueries), in the queries' planes; the keys are gathered per KV
+// head alike, without a gate, and the values as stored. Its norms, sandwich
+// norms among them, are copied as stored. A gate of another type than its
+// queries, as unsloth's dynamic quants store some layers', is planned as
+// stored in planes of its own between the queries' and the keys', the
+// segment readQwenAttention reads after the queries. Its header states its
+// sliding layers as a flag a layer or as their period (unsloth's 4), and the
+// plan names a window, pattern, period, epsilon, logit scale or softcap of
+// another model; its tensors a missing gate.
+void checkMuseGlimmer(const std::filesystem::path &directory) {
+  const model::QwenTargetDimensions g = museGlimmerGeometry();
+  TensorTypes types;
+  for (const char *name : {"attn_q.weight", "attn_gate.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                           "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight", "output.weight", "token_embd.weight"})
+    types[name] = kQ8_0;
+  std::vector<Tensor> tensors = targetTensors(g, types);
+  randomize(tensors, 1200);
+  const auto path = directory / "muse-glimmer.gguf";
+  const auto planned = [&](const std::vector<test_gguf::Key> &keys, const std::vector<Tensor> &written) {
+    splash::test::writeFile(path, test_gguf::file(keys, written));
+    return plan(path, g);
+  };
+  const Plan glimmer = planned(metadata(g), tensors);
+  check(!glimmer.error && glimmer.images.size() == g.layers + 2,
+        "planner plans the Muse Glimmer target" + (glimmer.error ? ": " + *glimmer.error : ""));
+  if (glimmer.error) return;
+  // A Q8_0 row of the hidden width, as every projection here stores it.
+  const uint64_t head = g.attentionHeadDimension,
+                 rowBytes = tensorNamed(tensors, "blk.0.attn_q.weight").data.size() / g.attentionWidth;
+  // Row `row` of the named tensor's data as stored.
+  const auto storedRow = [&](const std::string &name, uint64_t row) {
+    const test_gguf::Bytes &data = tensorNamed(tensors, name).data;
+    return std::span(data).subspan(row * rowBytes, rowBytes);
+  };
+  for (uint32_t layer = 0; layer < g.layers; ++layer) {
+    const model::gguf::Image &image = glimmer.images[layer];
+    const std::string p = "blk." + std::to_string(layer) + ".";
+    for (const std::string name : {"attn_norm.weight", "attn_q_norm.weight", "attn_k_norm.weight",
+                                   "post_attention_norm.weight", "ffn_norm.weight", "post_ffw_norm.weight"})
+      check(asStored(copyOf(image, p + name), tensorNamed(tensors, p + name).data),
+            "planner copies the F32 tensor as stored: " + p + name);
+    check(!repackOf(image, p + "attn_gate.weight"), "planner plans " + p + "attn_gate.weight in the queries' planes");
+    const std::optional<test_gguf::Bytes> queries = repackRows(path, g, layer, p + "attn_q.weight");
+    const std::optional<test_gguf::Bytes> keys = repackRows(path, g, layer, p + "attn_k.weight");
+    const std::optional<test_gguf::Bytes> values = repackRows(path, g, layer, p + "attn_v.weight");
+    check(queries && queries->size() == 2 * g.attentionWidth * rowBytes,
+          "planner plans " + p + "attn_q.weight with a gate row for each query row in its planes");
+    check(keys && keys->size() == g.attentionKvHeads * head * rowBytes,
+          "planner plans " + p + "attn_k.weight without a gate");
+    if (!queries || !keys || queries->size() != 2 * g.attentionWidth * rowBytes ||
+        keys->size() != g.attentionKvHeads * head * rowBytes)
+      continue;
+    // The image row of `rows` at `row`.
+    const auto imageRow = [&](const test_gguf::Bytes &rows, uint64_t row) {
+      return std::span(rows).subspan(row * rowBytes, rowBytes);
+    };
+    const auto same = [](std::span<const uint8_t> a, std::span<const uint8_t> b) {
+      return std::ranges::equal(a, b);
+    };
+    bool rotateHalf = true, gated = true, keysRotateHalf = true;
+    for (uint64_t h = 0; h < g.attentionQueryHeads; ++h)
+      for (uint64_t r = 0; r < head; ++r)
+        rotateHalf = rotateHalf && same(imageRow(*queries, h * head + r),
+                                        storedRow(p + "attn_q.weight", h * head + 2 * (r % 64) + r / 64));
+    for (uint64_t r = 0; r < g.attentionWidth; ++r)
+      gated = gated && same(imageRow(*queries, g.attentionWidth + r), storedRow(p + "attn_gate.weight", r));
+    for (uint64_t h = 0; h < g.attentionKvHeads; ++h)
+      for (uint64_t r = 0; r < head; ++r)
+        keysRotateHalf = keysRotateHalf && same(imageRow(*keys, h * head + r),
+                                                storedRow(p + "attn_k.weight", h * head + 2 * (r % 64) + r / 64));
+    check(rotateHalf, "planner gathers " + p + "attn_q.weight's interleaved rows back into rotate-half order");
+    check(gated, "planner puts " + p + "attn_gate.weight's rows as stored after every head's queries");
+    check(keysRotateHalf, "planner gathers " + p + "attn_k.weight's interleaved rows back into rotate-half order");
+    check(values && *values == tensorNamed(tensors, p + "attn_v.weight").data,
+          "planner plans " + p + "attn_v.weight's rows as stored");
+  }
+
+  const auto withKey = [&](const test_gguf::Key &replacement) {
+    std::vector<test_gguf::Key> keys = metadata(g);
+    for (test_gguf::Key &key : keys)
+      if (key.name == replacement.name) key = replacement;
+    return keys;
+  };
+  // unsloth's GGUFs state the period of the sliding layers, which llama.cpp
+  // reads as layer il sliding when il % n < n - 1.
+  const Plan period = planned(withKey(test_gguf::uint32Key("muse-glimmer.attention.sliding_window_pattern", 4)),
+                              tensors);
+  check(!period.error && period.images.size() == glimmer.images.size(),
+        "planner plans a Muse Glimmer GGUF that states its sliding layers' period" +
+            (period.error ? ": " + *period.error : ""));
+  for (const test_gguf::Key &key :
+       {test_gguf::uint32Key("muse-glimmer.attention.sliding_window_pattern", 3),
+        test_gguf::uint32Key("muse-glimmer.attention.sliding_window_pattern", 0),
+        test_gguf::boolArrayKey("muse-glimmer.attention.sliding_window_pattern", {true, true, false, false}),
+        test_gguf::boolArrayKey("muse-glimmer.attention.sliding_window_pattern", {true, true, true})})
+    check(names(planned(withKey(key), tensors), {"does not match the target: attention.sliding_window_pattern"}),
+          "planner names a sliding pattern of other layers");
+  std::vector<test_gguf::Key> unpatterned = metadata(g);
+  std::erase_if(unpatterned, [](const test_gguf::Key &key) { return key.name.ends_with("_pattern"); });
+  check(names(planned(unpatterned, tensors), {"attention.sliding_window_pattern"}),
+        "planner names a missing sliding pattern");
+  check(names(planned(withKey(test_gguf::uint32Key("muse-glimmer.attention.sliding_window", 4096)), tensors),
+              {"attention.sliding_window 4096 (expected 2048)"}),
+        "planner names another window");
+  check(names(planned(withKey(test_gguf::float32Key("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-6F)),
+                      tensors),
+              {"attention.layer_norm_rms_epsilon 1e-06 (expected 1e-05)"}),
+        "planner names an epsilon other than the family's");
+  check(names(planned(withKey(test_gguf::float32Key("muse-glimmer.logit_scale", 1.0F)), tensors),
+              {"logit_scale 1 (expected 0.196116)"}),
+        "planner names another logit scale");
+  check(names(planned(withKey(test_gguf::float32Key("muse-glimmer.final_logit_softcapping", 30.0F)), tensors),
+              {"final_logit_softcapping 30 (expected 20)"}),
+        "planner names another softcap");
+  std::vector<test_gguf::Key> uncapped = metadata(g);
+  std::erase_if(uncapped, [](const test_gguf::Key &key) { return key.name.ends_with(".final_logit_softcapping"); });
+  check(names(planned(uncapped, tensors), {"final_logit_softcapping missing (expected 20)"}),
+        "planner names a missing softcap");
+  std::vector<Tensor> ungated = tensors;
+  std::erase_if(ungated, [](const Tensor &tensor) { return tensor.name == "blk.2.attn_gate.weight"; });
+  check(names(planned(metadata(g), ungated), {"attn_gate.weight (missing) in 1 layer"}),
+        "planner names a missing gate");
+
+  // Gates of other types than their queries (layers 1 and 3: Q4_K and Q6_K
+  // beside Q8_0), whose rows load as stored, a segment of their own.
+  std::vector<Tensor> otherGates = tensors;
+  for (const auto &[layer, type, bytes] : {std::tuple{1u, kQ4_K, 144ull}, std::tuple{3u, kQ6_K, 210ull}}) {
+    Tensor &gate = tensorNamed(otherGates, "blk." + std::to_string(layer) + ".attn_gate.weight");
+    gate.type = type;
+    gate.data.resize(gate.data.size() / rowBytes * bytes); // a row of 256 columns
+  }
+  const Plan mixed = planned(metadata(g), otherGates);
+  check(!mixed.error && mixed.images.size() == glimmer.images.size(),
+        "planner plans gates of other types than their queries" + (mixed.error ? ": " + *mixed.error : ""));
+  if (mixed.error) return;
+  for (uint32_t layer = 0; layer < g.layers; ++layer) {
+    const std::string p = "blk." + std::to_string(layer) + ".";
+    const model::gguf::Image &image = mixed.images[layer];
+    const model::gguf::Repack *queries = repackOf(image, p + "attn_q.weight"),
+                              *gate = repackOf(image, p + "attn_gate.weight"),
+                              *keys = repackOf(image, p + "attn_k.weight");
+    const Tensor &stored = tensorNamed(otherGates, p + "attn_gate.weight");
+    if (stored.type == kQ8_0) {
+      check(queries && queries->rows == 2 * g.attentionWidth && !gate,
+            "planner keeps " + p + "attn_gate.weight of its queries' type in their planes");
+      continue;
+    }
+    const std::optional<test_gguf::Bytes> gateRows = repackRows(path, g, layer, p + "attn_gate.weight");
+    check(queries && queries->rows == g.attentionWidth && queries->format == GGUF_FMT_Q80,
+          "planner plans " + p + "attn_q.weight's queries alone beside a gate of another type");
+    check(gate && keys && gate->rows == g.attentionWidth && gate->format == gguf_format_of(stored.type) &&
+              queries && queries->plane0 < gate->plane0 && gate->plane0 < keys->plane0,
+          "planner plans " + p + "attn_gate.weight in its own type between the queries and the keys");
+    check(gateRows && *gateRows == stored.data, "planner plans " + p + "attn_gate.weight's rows as stored");
+  }
+}
+
 // llama.cpp NVFP4 weights each beside an F32 .scale and the .input_scale of
 // NVIDIA's W4A4 activations, of one value or one per expert of an experts
 // tensor: the planner reads the .input_scale, which a weights-only decode
@@ -2442,6 +2656,7 @@ int main() {
     guarded("planner on a split GGUF", [&] { checkSplit(directory.path()); });
     guarded("planner on a split GGUF's unread tensors", [&] { checkSplitUnread(directory.path()); });
     guarded("planner on Flint", [&] { checkFlint(directory.path()); });
+    guarded("planner on Muse Glimmer", [&] { checkMuseGlimmer(directory.path()); });
     guarded("planner on NVFP4 activation scales", [&] { checkNvfp4InputScale(directory.path()); });
     guarded("planner on gathered values", [&] { checkGatheredValues(directory.path()); });
     guarded("planner on Inkling-2-Mini", [&] { checkInkling2(directory.path()); });

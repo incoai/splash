@@ -787,12 +787,19 @@ protected:
   // The FFNs of a layer whose residual is one row of hiddenSize values: each
   // reads the RMS norm `norm` of the mixer's `residual` rows and adds its
   // output to them into `output`. A dense SwiGLU, in a prefill on the
-  // Neural Engine with the step's split of it (layer `index`'s, AneFfn); a
-  // MoE block's routing, whose routed work a step adds beside and after the
-  // layer's load (addPrefillLayers, ops::MoE::addResident and addRouted with
-  // step.ffn).
+  // Neural Engine with the step's split of it (layer `index`'s, AneFfn), or
+  // with a `postNorm` the RMS norm of its output (postNormEpsilon) on the GPU
+  // (a SandwichLayer's); a MoE block's routing, whose routed work a step adds
+  // beside and after the layer's load (addPrefillLayers, ops::MoE::addResident
+  // and addRouted with step.ffn).
   void addPrefillDenseFfn(PrefillStep &step, uint32_t index, const ops::NormWeights &norm,
-                          ops::SwiGluProjections ffn, metal::MetalBuffer residual, metal::MetalBuffer output) const;
+                          ops::SwiGluProjections ffn, metal::MetalBuffer residual, metal::MetalBuffer output,
+                          const ops::NormWeights *postNorm = nullptr) const;
+  // The residual rows of a step's output rows: `residual` itself, or for a
+  // step that outputs its read rows alone (planOutputRows) those rows of it,
+  // gathered into the step's normalized rows, which the layer's input
+  // projection has read.
+  [[nodiscard]] metal::MetalBuffer addReadResidual(PrefillStep &step, metal::MetalBuffer residual) const;
   void addPrefillMoeRouting(PrefillStep &step, const ops::NormWeights &norm, const ops::BlockMoeWeights &ffn,
                             metal::MetalBuffer residual, metal::MetalBuffer output) const;
   // The head of a target whose last layer's rows read a final RMS norm,

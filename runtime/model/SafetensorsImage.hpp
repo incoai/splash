@@ -159,4 +159,14 @@ planTargetImages(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimens
                  gguf::PlanOptions options, const std::function<std::vector<gguf::Section>(uint32_t)> &layer,
                  const std::vector<gguf::Section> &head, const SectionSources &sources);
 
+// Muse Glimmer's images (model/MuseGlimmer.hpp safetensorsTargetPlan): the
+// sections its GGUF's hold (GgufImage.cpp MuseGlimmerGguf), from the tensors
+// mlx-vlm's muse_glimmer reads: every head's queries, then every gate row (a
+// gate of another format in planes of its own), its weightless q/k norms as
+// F32 vectors of its q scale and ones, and every norm F32, its centered ones
+// the 1 + w of their stored w. The checkpoint outlives them.
+[[nodiscard]] std::vector<gguf::Image> planMuseGlimmerImages(const SafetensorsCheckpoint &checkpoint,
+                                                             const QwenTargetDimensions &geometry,
+                                                             gguf::PlanOptions options = {});
+
 } // namespace splash::model::safetensors

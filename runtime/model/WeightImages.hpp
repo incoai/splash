@@ -38,7 +38,7 @@ using ImageWriter = std::function<void(std::span<uint8_t> bytes, const metal::Me
 // its writer, the size its record declares when not that one
 // (gguf::Image::residentBytes: a layer whose routed experts stream), and the
 // bytes its writer writes that its readers parse, where the plan has them
-// (gguf::Image::fills: its header and descriptors), which its file reads
+// (gguf::Image::fills: its header, descriptors and constants), which its file reads
 // while the image holds no memory (WeightFile), and the formats its tensors
 // load in, which its record names (WeightFileRecord::formats).
 struct ImagePlan final {

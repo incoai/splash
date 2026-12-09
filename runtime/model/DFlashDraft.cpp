@@ -201,7 +201,8 @@ void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelec
                                const DFlashDraftStep &step) const {
   selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
                 head(step.vocabulary).outputSize, step.lanes,
-                operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
+                operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())),
+                finish_.scale != 1.0F ? 0.0F : finish_.softcap);
 }
 
 void DFlashDraft::addContextPrefill(
@@ -379,7 +380,13 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   // tokens' columns of a padded head's rows (the constructor holds such a
   // head to its whole vocabulary: a view of the head holds whole tiles of its
   // rows, QUANT_TILE_ROWS, which need not end at its tokens), and the softcap
-  // waits for the selector's edges (addSelection).
+  // waits for the selector's edges (addSelection). A finish that scales the
+  // logits (Muse Glimmer's) runs whole on every row it computed before the
+  // selector instead, as such a draft was trained (readDraftLayout).
+  if (finish_.scale != 1.0F) {
+    const uint32_t columns = static_cast<uint32_t>(vocabularyProjection.shape().outputSize);
+    ops::LogitFinish::add(graph, buffers.logits, columns, rows, {finish_.softcap, columns, finish_.scale});
+  }
   linear.add(graph,
              {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
               .prepared = afterHead},
@@ -457,11 +464,17 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
   const uint64_t headNormBytes = checkedMultiply<WeightStoreError>(
       layout.attentionHeadDimension, kBFloat16Bytes,
       "draft head norm bytes");
+  // Its norms, bf16, at its epsilon (DFlashDraftLayout::normEpsilon).
+  const auto norm = [&](WeightFile &file, std::string_view label) {
+    ops::NormWeights weights = readNorm(file, layout.hiddenSize, false, label);
+    weights.epsilon = layout.normEpsilon;
+    return weights;
+  };
 
   for (uint32_t layerIndex = 0; layerIndex < layout.layers; ++layerIndex) {
     WeightFile file = files.layer(layerIndex);
     DFlashDraftLayerWeights layer;
-    layer.inputNorm = readNorm(file, layout.hiddenSize, false, "input-norm");
+    layer.inputNorm = norm(file, "input-norm");
     layer.attentionConvolution =
         file.section(convolutionBytes, "attention-convolution");
     layer.attentionDynamic = readBlockProjection(
@@ -474,8 +487,7 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
     layer.outputProjection = readBlockProjection(
         file, layout.hiddenSize, layout.attentionSize,
         "attention-output");
-    layer.postAttentionNorm =
-        readNorm(file, layout.hiddenSize, false, "post-attention-norm");
+    layer.postAttentionNorm = norm(file, "post-attention-norm");
     layer.mlpConvolution = file.section(convolutionBytes, "mlp-convolution");
     layer.mlpDynamic = readBlockProjection(
         file, layout.dynamicSize, layout.hiddenSize, "mlp-dynamic");
@@ -495,8 +507,8 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
     result.contextProjection = readBlockProjection(
         file, layout.hiddenSize, layout.targetHiddenSize(),
         "context-projection");
-    result.hiddenNorm = readNorm(file, layout.hiddenSize, false, "hidden-norm");
-    result.finalNorm = readNorm(file, layout.hiddenSize, false, "final-norm");
+    result.hiddenNorm = norm(file, "hidden-norm");
+    result.finalNorm = norm(file, "final-norm");
     result.selectorProjection = readBlockProjection(
         file, layout.selectorRank, layout.hiddenSize, "selector");
     const uint64_t codebookBytes = checkedMultiply<WeightStoreError>(

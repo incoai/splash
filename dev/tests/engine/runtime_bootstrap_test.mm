@@ -773,6 +773,14 @@ void testReadyEventForTheServedModel() {
       readyEventFor(dense, engine, protocolLimitsFor(dense.capabilities, engine.maxContext), 4);
   require(text == protocol::ReadyEvent{4, 262144, false, 248320, {248044, 248046}, 17},
           "Ready did not announce what a start serving a model without images serves");
+  // Muse Glimmer's stop tokens, its config's eos_token_id, and its context.
+  model::ModelDescriptor glimmer;
+  glimmer.target = model::MuseGlimmerLayout{};
+  glimmer.capabilities.vocabularySize = 202048;
+  engine.maxContext = 131072;
+  require(readyEventFor(glimmer, engine, protocolLimitsFor(glimmer.capabilities, engine.maxContext), 4) ==
+              protocol::ReadyEvent{4, 131072, false, 202048, {200001, 200008}, 17},
+          "Ready did not announce what a start serving Muse Glimmer serves");
 }
 
 // The failure a start reports in place of Ready names its class, which the

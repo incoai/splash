@@ -34,6 +34,9 @@ namespace splash::model::gguf {
 // and splash groups by key head (key head * valueHeadsPerKey + value head).
 // Or, `reversed`, the rows last first (Inkling 2's static convolution taps,
 // which its release stores in the order llama.cpp's converter flips).
+// Of single rows (headRows 1), keyHeads 2 and valueHeadsPerKey n, it is
+// llama.cpp's interleaved RoPE order of a head of 2 n rows back in
+// rotate-half order (Builder::rotaryHeads).
 struct RowOrder {
   uint64_t from = UINT64_MAX; // UINT64_MAX: rows as stored
   uint32_t headRows = 0;
@@ -118,7 +121,7 @@ struct TensorRows {
   [[nodiscard]] uint64_t imageRowBytes() const noexcept { return rowBytes / windows; }
 };
 
-// Header and descriptor bytes.
+// Header and descriptor bytes, and constant values (ImageBuilder::constant).
 struct Fill {
   uint64_t offset = 0;
   std::vector<uint8_t> bytes;
@@ -344,6 +347,9 @@ public:
   void gather(const std::vector<TensorRows> &sources, Conversion conversion = Conversion::None);
   // Rows copied to `destination`, inside a section already laid out.
   void copyAt(uint64_t destination, TensorRows source, Conversion conversion);
+  // Bytes written as given into a section of their own: values a source
+  // stores none of (a safetensors Muse Glimmer's q/k norm weights).
+  void constant(std::vector<uint8_t> bytes);
   // The descriptor of a tensor of `type`, quantized in `format` (a float or
   // native-rows tensor has neither per-group nor meta bytes).
   void descriptor(uint32_t type, uint64_t rows, uint64_t columns, const QuantFormat &format,
@@ -403,6 +409,11 @@ public:
   void expect(std::string_view key, uint64_t value);
   void expectFloat(std::string_view key, double value);
   void expectArray(std::string_view key, const std::function<bool(std::span<const double>)> &matches);
+  // An array `matches` takes, or an unsigned scalar in its place that
+  // `scalar` takes (Muse Glimmer's sliding pattern, a period in unsloth's
+  // GGUFs).
+  void expectArray(std::string_view key, const std::function<bool(std::span<const double>)> &matches,
+                   const std::function<bool(uint64_t)> &scalar);
   // Names `text` among the mismatches.
   void mismatch(const std::string &text);
   void finish() const;

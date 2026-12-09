@@ -2,8 +2,8 @@
 
 // What the GGUF reference, planner and preparation tests share: their
 // reporting, the golden hashes (dev/tests/fixtures/weight-goldens), random
-// native blocks and F32 values, and small qwen35, qwen35moe and qwen4exp GGUF
-// targets in the shapes GGUF converters write.
+// native blocks and F32 values, and small qwen35, qwen35moe, qwen4exp, flint
+// and muse-glimmer GGUF targets in the shapes GGUF converters write.
 
 #import <Foundation/Foundation.h>
 
@@ -231,9 +231,11 @@ inline uint32_t typeOf(const TensorTypes &types, const std::string &name) {
 }
 
 // The architecture of a GGUF of a fixture geometry, each layout's
-// ggufArchitecture: flint for one without GDN layers, qwen4exp for
-// hyper-connected streams, else qwen35moe or qwen35 by its FFN.
+// ggufArchitecture: muse-glimmer for one of sandwich norms (postNormEpsilon),
+// flint for another without GDN layers, qwen4exp for hyper-connected
+// streams, else qwen35moe or qwen35 by its FFN.
 inline std::string architecture(const model::QwenTargetDimensions &g) {
+  if (g.postNormEpsilon) return "muse-glimmer";
   if (g.layers && !g.gdnLayerCount()) return "flint";
   return g.hyperConnected() ? "qwen4exp" : g.ffnKind == model::QwenFfnKind::SparseMoe ? "qwen35moe" : "qwen35";
 }
@@ -245,10 +247,13 @@ inline constexpr uint64_t kPleTableRows = 96;
 // the order GGUF converters write them: with hyper-connected streams, mixes
 // in place of the norms around each mixer and the output norm; with a QSA
 // indexer, its tensors in each full-attention layer; with a PLE embedding,
-// its tensors in the layer it feeds and its table of `pleRows` rows; and in
-// a flint GGUF, each layer's sinks after its attention and its norm before
-// the FFN named ffn_norm. The queries hold their gate where the attention
-// has one (attentionGate), a MoE geometry's leading layers are dense
+// its tensors in the layer it feeds and its table of `pleRows` rows; in a
+// flint GGUF, each layer's sinks after its attention and its norm before the
+// FFN named ffn_norm; and in a muse-glimmer GGUF, the gate a tensor of its
+// own (attn_gate), the norm before the FFN named ffn_norm and the post norms
+// of the attention's and the FFN's outputs (post_attention_norm,
+// post_ffw_norm). Elsewhere the queries hold their gate where the attention
+// has one (attentionGate). A MoE geometry's leading layers are dense
 // (isMoeLayer), and its shared expert is sharedExpertSlices routed experts
 // wide, with a scalar gate where its blocks have one (sharedExpertGate).
 inline std::vector<Tensor> tensorTable(const model::QwenTargetDimensions &g, const TensorTypes &types,
@@ -260,7 +265,7 @@ inline std::vector<Tensor> tensorTable(const model::QwenTargetDimensions &g, con
   const uint64_t hidden = g.hiddenSize, valueRows = uint64_t{g.gdnValueHeads} * g.gdnHeadDimension;
   const uint64_t kvRows = uint64_t{g.attentionKvHeads} * g.attentionHeadDimension;
   const uint64_t streams = g.streamWidth();
-  const bool flint = architecture(g) == "flint";
+  const bool flint = architecture(g) == "flint", glimmer = architecture(g) == "muse-glimmer";
   // A hyper-connection mix in place of the norm `norm`.
   const auto mix = [&](const std::string &stem, bool inject, const std::string &norm) {
     if (!g.hyperConnected()) {
@@ -277,13 +282,15 @@ inline std::vector<Tensor> tensorTable(const model::QwenTargetDimensions &g, con
     mix(p + "hc_attn", true, p + "attn_norm.weight");
     if (g.isFullAttentionLayer(layer)) {
       // The queries and, with attentionGate, their gate.
-      add(p + "attn_q.weight", {hidden, (g.attentionGate ? 2ull : 1ull) * g.attentionWidth});
+      add(p + "attn_q.weight", {hidden, (g.attentionGate && !glimmer ? 2ull : 1ull) * g.attentionWidth});
+      if (glimmer) add(p + "attn_gate.weight", {hidden, g.attentionWidth});
       add(p + "attn_k.weight", {hidden, kvRows});
       add(p + "attn_v.weight", {hidden, kvRows});
       add(p + "attn_q_norm.weight", {g.attentionHeadDimension});
       add(p + "attn_k_norm.weight", {g.attentionHeadDimension});
       add(p + "attn_output.weight", {g.attentionWidth, hidden});
       if (flint) add(p + "attn_sinks.weight", {g.attentionQueryHeads});
+      if (glimmer) add(p + "post_attention_norm.weight", {hidden});
       if (g.hasIndexer()) {
         add(p + "indexer.q_proj.weight", {hidden, uint64_t{g.indexerHeads} * g.indexerHeadDimension});
         add(p + "indexer.k_proj.weight", {hidden, g.indexerHeadDimension});
@@ -301,7 +308,7 @@ inline std::vector<Tensor> tensorTable(const model::QwenTargetDimensions &g, con
       add(p + "ssm_norm.weight", {g.gdnHeadDimension});
       add(p + "ssm_out.weight", {valueRows, hidden});
     }
-    mix(p + "hc_ffn", true, p + (flint ? "ffn_norm.weight" : "post_attention_norm.weight"));
+    mix(p + "hc_ffn", true, p + (flint || glimmer ? "ffn_norm.weight" : "post_attention_norm.weight"));
     if (g.isMoeLayer(layer)) {
       const uint64_t experts = g.experts, width = g.expertIntermediateSize;
       const uint64_t shared = uint64_t{g.sharedExpertSlices} * width;
@@ -318,6 +325,7 @@ inline std::vector<Tensor> tensorTable(const model::QwenTargetDimensions &g, con
       add(p + "ffn_up.weight", {hidden, g.intermediateSize});
       add(p + "ffn_down.weight", {g.intermediateSize, hidden});
     }
+    if (glimmer) add(p + "post_ffw_norm.weight", {hidden});
     if (g.pleNgram && layer == g.pleLayer) {
       add(p + "ple_key.weight", {g.pleWidth(), streams});
       add(p + "ple_value.weight", {g.pleWidth(), hidden});
@@ -544,9 +552,12 @@ inline std::vector<Tensor> withFusedLayers(std::vector<Tensor> tensors, const mo
 // The architecture metadata a GGUF of the geometry declares: with
 // hyper-connected streams their keys, with a QSA indexer its keys and each
 // layer's compress ratio, with a PLE embedding its keys and layer, with GDN
-// layers their keys and the rotated dimensions, and in a flint GGUF its
+// layers their keys and the rotated dimensions, in a flint GGUF its
 // window, dense layers, shared slices and routing and its two layer
-// patterns.
+// patterns, and in a muse-glimmer GGUF its window, its sliding layers as a
+// flag a layer (unsloth's GGUFs state their period, 4, instead) and the
+// scale and softcap of its logits. The RMS epsilon is the one a family
+// states (statedNormEpsilon), else the kernels' 1e-6.
 inline std::vector<test_gguf::Key> metadata(const model::QwenTargetDimensions &g) {
   const std::string arch = architecture(g);
   const bool hybrid = g.gdnLayerCount() != 0;
@@ -582,7 +593,8 @@ inline std::vector<test_gguf::Key> metadata(const model::QwenTargetDimensions &g
   key("attention.value_length", g.attentionHeadDimension);
   if (hybrid) key("rope.dimension_count", 2 * g.rotaryPairs);
   keys.push_back(test_gguf::float32Key(arch + ".rope.freq_base", g.rotaryTheta));
-  keys.push_back(test_gguf::float32Key(arch + ".attention.layer_norm_rms_epsilon", 1e-6F));
+  keys.push_back(test_gguf::float32Key(arch + ".attention.layer_norm_rms_epsilon",
+                                       g.statedNormEpsilon ? g.statedNormEpsilon : 1e-6F));
   if (hybrid) {
     key("full_attention_interval", g.fullAttentionPeriod);
     key("ssm.conv_kernel", model::kGdnConvolutionTaps);
@@ -614,6 +626,14 @@ inline std::vector<test_gguf::Key> metadata(const model::QwenTargetDimensions &g
     }
     keys.push_back(test_gguf::boolArrayKey(arch + ".attention.sliding_window_pattern", sliding));
     keys.push_back(test_gguf::boolArrayKey(arch + ".attention.rope_pattern", rotated));
+  }
+  if (arch == "muse-glimmer") {
+    key("attention.sliding_window", g.slidingWindow);
+    std::vector<bool> sliding;
+    for (uint32_t layer = 0; layer < g.layers; ++layer) sliding.push_back(g.slidingLayers >> layer & 1);
+    keys.push_back(test_gguf::boolArrayKey(arch + ".attention.sliding_window_pattern", sliding));
+    keys.push_back(test_gguf::float32Key(arch + ".logit_scale", g.logitScale));
+    keys.push_back(test_gguf::float32Key(arch + ".final_logit_softcapping", g.logitSoftcap));
   }
   return keys;
 }

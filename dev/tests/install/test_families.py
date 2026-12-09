@@ -69,15 +69,31 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    # Inkling 2's, and dense: no experts to keep in memory. Its effort
+    # reaches its template as a reasoning strength.
+    "Muse Glimmer": {
+        "--state-format",
+        "--cached-states",
+        "--expert-memory",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--strict-thinking",
+        "--loop-adapter",
+    },
 }
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
 # window, 1048576 tokens, is served up to the 1010000 it was validated at;
 # Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN.
+# Flint and Muse Glimmer serve their native windows alone.
 CONTEXT = {
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
+    "Muse Glimmer": (131072, 131072),
 }
 
 

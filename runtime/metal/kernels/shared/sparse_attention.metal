@@ -276,7 +276,8 @@ SPARSE_LOCATED_SPLIT(attention_nvfp4_sparse_located_kv2_g8_vt, 2, 8, 256, Splash
     const SplashAttentionOutput place = splash_attention_output(               \
         params, s, rows,                                                       \
         tile.first_position - sequence.committed_tokens + fused_row / Group);  \
-    splash_attention_output_row<Heads * Group, Heads, HeadDim, true, Table>(   \
+    splash_attention_output_row<Heads * Group, Heads, HeadDim,                 \
+                                SplashGateEachHead, Table>(                    \
         value, packed_qkv, hidden, table, sums, place.packed, place.output,    \
         group.x * Group + fused_row % Group, thread_index, place.writes,       \
         pairs);                                                                \

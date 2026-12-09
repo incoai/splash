@@ -22,6 +22,8 @@ mlx-community/flint-mixed-3-4bit	Flint	36	18	Text only
 unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M	Inkling-2-Mini	36	18	Agentic all-rounder
 mlx-community/Inkling-2-Mini-4bit	Inkling-2-Mini	36	18	Agentic all-rounder
 unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS	Inkling-2-Mini	24	13	Agentic all-rounder
+unsloth/Muse-Glimmer-30B-GGUF:UD-Q4_K_XL	Muse-Glimmer-30B	36	21	Fast dense
+Jundot/Muse-Glimmer-30B-oQ4e	Muse-Glimmer-30B	36	26	Fast dense
 unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL	Ornith-1.5-122B	128	82	Largest model
 ornith-ai/Ornith-1.5-122B-MLX-4bit	Ornith-1.5-122B	128	71	Largest model
 prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0	Ternary-Bonsai-2.5-27B	24	12	Agentic, smallest download

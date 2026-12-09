@@ -351,6 +351,9 @@ struct Runtime::Impl {
   struct ImageState final {
     ImageSpan span;
     std::shared_ptr<ImageRows> rows;
+    // Its rows spread over the (t, h, w) axes of M-RoPE, where the target's
+    // RoPE takes three (ModelDescriptor::ropeAxes).
+    bool axes = true;
   };
 
   struct Request final {
@@ -933,7 +936,8 @@ struct Runtime::Impl {
 
   // Qwen3.5 M-RoPE: text rows advance one counter shared by all three axes;
   // an image's rows spread over (t, h, w) from the counter at the image start
-  // and the counter then advances by max(merged height, merged width).
+  // and the counter then advances by max(merged height, merged width). An
+  // image without axes (ImageState::axes) is rows like text.
   static std::array<uint32_t, 3> ropePosition(const Request &entry,
                                               uint64_t logical) {
     int64_t delta = 0;
@@ -941,6 +945,8 @@ struct Runtime::Impl {
       const ImageSpan &span = image.span;
       if (logical < span.offset)
         break;
+      if (!image.axes)
+        continue;
       const uint32_t mergedHeight = span.gridHeight / 2;
       const uint32_t mergedWidth = span.gridWidth / 2;
       const uint32_t start =
@@ -1179,13 +1185,14 @@ struct Runtime::Impl {
     std::erase_if(imageRows, [](const auto &entry) { return entry.second.expired(); });
     std::vector<ImageState> staged;
     staged.reserve(request.images.size());
+    const bool axes = model.descriptor.ropeAxes() == 3;
     std::vector<std::shared_ptr<ImageRows>> shared;
     uint64_t bytes = 0;
     // The patches of the largest staged image that still needs its encode.
     uint32_t encodePatches = 0;
     for (const ImageSpan &span : request.images) {
       if (span.end() <= request.restoredTokens) {
-        staged.push_back({span, nullptr});
+        staged.push_back({span, nullptr, axes});
         continue;
       }
       // New rows enter the registry now, so a repeated placement shares
@@ -1202,7 +1209,7 @@ struct Runtime::Impl {
       }
       if (!rows->encoded)
         encodePatches = std::max(encodePatches, span.gridHeight * span.gridWidth);
-      staged.push_back({span, std::move(rows)});
+      staged.push_back({span, std::move(rows), axes});
     }
     const uint64_t encoderBytes =
         encodePatches && !(vision && vision->maximumPatches() >= encodePatches)
@@ -5137,6 +5144,9 @@ std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
       [](const auto &weights) {
         std::vector<ops::SwiGluProjections> layers;
         for (const auto &layer : weights.layers) {
+          // The split adds its output to the residual, which a layer whose
+          // FFN output takes a post norm (Muse Glimmer's) adds after it.
+          if constexpr (requires { layer.postFfnNorm; }) return std::vector<ops::SwiGluProjections>{};
           const std::optional<ops::SwiGluProjections> dense = denseFfn(layer);
           if (!dense) return std::vector<ops::SwiGluProjections>{};
           layers.push_back(*dense);

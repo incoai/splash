@@ -12,6 +12,7 @@
 #include "model/GgufPreparation.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/ModelSizing.hpp"
+#include "model/MuseGlimmer.hpp"
 #include "model/SafetensorsImage.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/WeightImages.hpp"
@@ -63,6 +64,8 @@ using splash::model::Qwen3_6MoeLayout;
 using splash::model::Qwen3_6MoeWeights;
 using splash::model::Qwen3_8Layout;
 using splash::model::Qwen3_8Weights;
+using splash::model::MuseGlimmerLayout;
+using splash::model::MuseGlimmerWeights;
 using splash::model::TargetSource;
 using splash::model::VisionSource;
 using splash::ops::VisionLayout;
@@ -840,7 +843,10 @@ ModelDescriptor writeBlockModel(const std::filesystem::path &root, const Layout 
     const DFlashDraftLayout draft = syntheticDraft(target);
     splash::test::writeSyntheticShard(root / "target" / "model.safetensors", tensors);
     splash::test::writeSyntheticShard(root / "draft" / "model.safetensors", splash::test::draftTensors(draft));
-    ModelDescriptor descriptor = makeModelDescriptor("Qwen block loader", target, draft, syntheticVision(),
+    // The target's own tower kind, which a descriptor holds to its layout's.
+    VisionLayout vision = syntheticVision();
+    vision.tower = Layout::visionTower;
+    ModelDescriptor descriptor = makeModelDescriptor("Qwen block loader", target, draft, vision,
                                                      TargetSource::Safetensors, VisionSource::None);
     descriptor.sourceIdentity = "sources";
     return descriptor;
@@ -1898,6 +1904,137 @@ void testSyntheticQwen4MlxCommunity(MetalBackend &backend, const std::filesystem
     require(refused, "a PLE table scaled by 2 was not refused by its weight_scale");
 }
 
+// A small Muse Glimmer of two query heads of 128 over one KV head, its first
+// three layers sliding and its last one NoPE, as the synthetic models' its
+// tokens are the 256 of its table.
+MuseGlimmerLayout syntheticMuseGlimmer() {
+    MuseGlimmerLayout target;
+    target.layers = 4;
+    target.hiddenSize = 256;
+    target.vocabularySize = 256;
+    target.attentionWidth = 256;
+    target.attentionQueryHeads = 2;
+    target.attentionKvHeads = 1;
+    target.packedFullWidth = 2 * 256 + 2 * 128;
+    target.intermediateSize = 256;
+    target.slidingLayers = 0b0111;
+    target.unrotatedLayers = 0b1000;
+    target.maskToken = 255;
+    return target;
+}
+
+// Muse Glimmer's MLX checkpoint as mlx-vlm's muse_glimmer saves it: bf16
+// centered norms (w, of 1 + w), its final norm's plain w, no q/k norm
+// weights, and each head's output gate in a gate_proj of its own, every
+// projection 4-bit in groups of 64 but the gate's, in `gateBits`. The
+// centered norms' w is 0.5 and the final norm's 0.25.
+std::vector<SyntheticTensor> museGlimmerTensors(const MuseGlimmerLayout &target, uint32_t gateBits = 4) {
+    std::vector<SyntheticTensor> result;
+    const auto filled = [](uint64_t count, uint16_t bits) {
+        std::vector<uint8_t> bytes(2 * count);
+        for (uint64_t i = 0; i < count; ++i) std::memcpy(bytes.data() + 2 * i, &bits, 2);
+        return bytes;
+    };
+    const auto norm = [&](const std::string &name, uint16_t bits) {
+        result.push_back({name + ".weight", "BF16", {target.hiddenSize}, filled(target.hiddenSize, bits)});
+    };
+    const auto quantized = [&](const std::string &module, uint64_t rows, uint64_t columns, uint32_t bits = 4) {
+        result.push_back({module + ".weight", "U32", {rows, columns * bits / 32}});
+        result.push_back({module + ".scales", "BF16", {rows, columns / 64}});
+        result.push_back({module + ".biases", "BF16", {rows, columns / 64}});
+    };
+    constexpr uint16_t half = 0x3F00, quarter = 0x3E80;
+    const uint64_t hidden = target.hiddenSize, kv = uint64_t{target.attentionKvHeads} * target.attentionHeadDimension;
+    for (uint32_t layer = 0; layer < target.layers; ++layer) {
+        const std::string prefix = "language_model.model.layers." + std::to_string(layer) + ".";
+        const std::string attention = prefix + "self_attn.";
+        norm(prefix + "input_layernorm", half);
+        quantized(attention + "q_proj", target.attentionWidth, hidden);
+        quantized(attention + "k_proj", kv, hidden);
+        quantized(attention + "v_proj", kv, hidden);
+        quantized(attention + "gate_proj", target.attentionWidth, hidden, gateBits);
+        quantized(attention + "o_proj", hidden, target.attentionWidth);
+        norm(prefix + "post_attention_layernorm", half);
+        norm(prefix + "pre_feedforward_layernorm", half);
+        norm(prefix + "post_feedforward_layernorm", half);
+        quantized(prefix + "mlp.gate_proj", target.intermediateSize, hidden);
+        quantized(prefix + "mlp.up_proj", target.intermediateSize, hidden);
+        quantized(prefix + "mlp.down_proj", hidden, target.intermediateSize);
+    }
+    norm("language_model.model.norm", quarter);
+    quantized("language_model.lm_head", target.vocabularySize, hidden);
+    quantized("language_model.model.embed_tokens", target.vocabularySize, hidden);
+    return result;
+}
+
+// A Muse Glimmer MLX target loads as the images its GGUF's do: each layer's
+// q projection is every head's queries, then every head's gate rows
+// (gatesAfterQueries), then k and v; the q/k norms F32 vectors of its q scale
+// and ones; every norm F32, its centered ones the 1 + w of their w, its final
+// norm its w; and streamableWeights plans the bytes it loads. A gate in
+// another format than its queries loads as a segment of its own after them.
+void testSyntheticMuseGlimmerModel(MetalBackend &backend, const std::filesystem::path &root) {
+    const MuseGlimmerLayout target = syntheticMuseGlimmer();
+    const ModelDescriptor descriptor = writeBlockModel(root, target, museGlimmerTensors(target));
+    const uint64_t planned = streamableWeights(root, descriptor, {}).loadedBytes;
+    const auto model = loadModel(backend, root, descriptor);
+    const auto &weights = std::get<MuseGlimmerWeights>(model.target);
+    const auto first = [](const splash::ops::NormWeights &norm) {
+        return norm.float32 ? static_cast<const float *>(norm.buffer.contents())[0] : -1.0f;
+    };
+    for (const auto &layer : weights.layers) {
+        const auto &attention = std::get<QwenAttentionWeights>(layer.mixer);
+        require(first(layer.inputNorm) == 1.5f && first(layer.postMixerNorm) == 1.5f &&
+                    first(layer.postAttentionNorm) == 1.5f && first(layer.postFfnNorm) == 1.5f &&
+                    first(attention.queryNorm) == splash::model::kMuseGlimmerQueryScale &&
+                    first(attention.keyNorm) == 1.0f &&
+                    static_cast<const float *>(attention.queryNorm.buffer.contents())[127] ==
+                        splash::model::kMuseGlimmerQueryScale &&
+                    static_cast<const float *>(attention.keyNorm.buffer.contents())[127] == 1.0f,
+                "a Muse Glimmer layer's norms are not the F32 1 + w, its q/k norms its q scale and ones");
+        require(attention.inputProjection.outputSize == target.packedFullWidth &&
+                    segmentFormats(attention.inputProjection) ==
+                        std::vector<uint32_t>(3, quant_affine_format_of(4, 64)),
+                "a Muse Glimmer layer's q projection is not its queries and gates, k and v");
+    }
+    require(first(weights.finalNorm) == 0.25f, "Muse Glimmer's final norm is not the F32 w it stores");
+    require(declaredBytes(weights.files) + declaredBytes(model.draft.files) == planned,
+            "streamableWeights is not what a Muse Glimmer MLX target loads");
+    // Its queries' planes take every query row, then every gate row.
+    const std::string attention = "language_model.model.layers.0.self_attn.";
+    const auto querySources = [&] {
+        const splash::model::SafetensorsCheckpoint checkpoint(root / "target");
+        const std::vector<splash::model::gguf::Image> images =
+            splash::model::safetensors::planMuseGlimmerImages(checkpoint, target);
+        const splash::model::gguf::Repack &queries = images[0].repacks.front();
+        std::vector<std::tuple<std::string, uint64_t, uint64_t>> sources;
+        for (const splash::model::gguf::TensorRows &rows : queries.sources)
+            sources.emplace_back(rows.name, rows.first, rows.rows);
+        return std::pair{queries.rows, sources};
+    };
+    using Sources = std::vector<std::tuple<std::string, uint64_t, uint64_t>>;
+    require(querySources() == std::pair{uint64_t{2} * target.attentionWidth,
+                                        Sources{{attention + "q_proj", 0, target.attentionWidth},
+                                                {attention + "gate_proj", 0, target.attentionWidth}}},
+            "a Muse Glimmer layer's queries are not every head's, then every gate row");
+    // An 8-bit gate beside 4-bit queries: the queries' planes hold the
+    // queries alone, and the gate is a segment of its own after them.
+    splash::test::writeSyntheticShard(root / "target" / "model.safetensors", museGlimmerTensors(target, 8));
+    require(querySources() == std::pair{uint64_t{target.attentionWidth},
+                                        Sources{{attention + "q_proj", 0, target.attentionWidth}}},
+            "a Muse Glimmer layer's queries took a gate of another format into their planes");
+    const auto mixed = loadModel(backend, root, descriptor);
+    for (const auto &layer : std::get<MuseGlimmerWeights>(mixed.target).layers) {
+        const auto &projection = std::get<QwenAttentionWeights>(layer.mixer).inputProjection;
+        std::vector<uint32_t> offsets;
+        for (const auto &segment : projection.blocks().segments) offsets.push_back(segment.columnOffset);
+        const uint32_t four = quant_affine_format_of(4, 64), eight = quant_affine_format_of(8, 64);
+        require(segmentFormats(projection) == std::vector<uint32_t>{four, eight, four, four} &&
+                    offsets == std::vector<uint32_t>{0, 256, 512, 640},
+                "a Muse Glimmer gate of another format is not a segment of its own after the queries");
+    }
+}
+
 int main(int argc, const char *argv[]) {
     if (argc != 3) {
         std::cerr << "usage: model_loading_test <test.metallib> <splash.metallib>\n";
@@ -1921,6 +2058,7 @@ int main(int argc, const char *argv[]) {
         testSyntheticFlashNext(production, temporary.path() / "flash-next");
         testSyntheticQwen4MlxCommunity(production, temporary.path() / "qwen4-mlx-community");
         testSyntheticLoopAdapter(production, temporary.path() / "loop-adapter");
+        testSyntheticMuseGlimmerModel(production, temporary.path() / "glimmer-model");
         for (const auto checkpoint : {splash::test::FloatCheckpoint::ModelOptimizer,
                                       splash::test::FloatCheckpoint::CompressedTensors}) {
             const std::string at = checkpoint == splash::test::FloatCheckpoint::ModelOptimizer ? "model-optimizer"

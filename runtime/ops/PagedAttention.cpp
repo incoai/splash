@@ -38,6 +38,8 @@ uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
 // - gated: projection rows that hold each query head's output gate after its
 //   queries, by whose sigmoid the reduce multiplies the attention rows it
 //   writes (Qwen3.5's); without, it writes them as they are;
+//   gatesAfterQueries: every head's gate after every head's queries instead
+//   (Muse Glimmer's, kernels/common/attention_packed_row.h);
 // - sinks: a learned sink per query head, which every reduce adds;
 // - rotaryPairs: the pairs its RoPE rotates, and unrotated: a projection
 //   without RoPE (NoPE) as well, for an AttentionVariant that is not rotated;
@@ -47,15 +49,17 @@ uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
 // Its q/k norm kernels take the norm types its families store (normKernel):
 // F32 and bf16, or F32 alone for the geometries of families whose norms load
 // as F32 from GGUFs and MLX images alike (Qwen3.8-Flash-Next's, Flint's:
-// model/SafetensorsImage.hpp float32Norms). Its kernels are compiled for the
-// page formats `formats` holds: INT8 and BF16 for every geometry, and NVFP4
-// for Qwen4-35B-A3B's alone, the family trained with it.
+// model/SafetensorsImage.hpp float32Norms), at the epsilon they compile in,
+// normEpsilon (0: SPLASH_RMS_EPSILON; Muse Glimmer's 1e-5). Its kernels are
+// compiled for the page formats `formats` holds: INT8 and BF16 for every
+// geometry, and NVFP4 for Qwen4-35B-A3B's alone, the family trained with it.
 struct CompiledAttention final {
   uint32_t queryHeads;
   uint32_t kvHeads;
   uint32_t headDimension;
   kv::Reads reads;
   bool gated;
+  bool gatesAfterQueries;
   bool sinks;
   uint32_t rotaryPairs;
   bool unrotated;
@@ -63,15 +67,18 @@ struct CompiledAttention final {
   std::string_view suffix;
   std::string_view commitSuffix;
   kv::Formats formats = kv::kElementFormats;
+  float normEpsilon = 0.0F;
 };
 constexpr std::array kCompiledAttention{
-    CompiledAttention{24, 4, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "", ""},
-    CompiledAttention{16, 2, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "_kv2_g8", "_kv2_g8"},
-    CompiledAttention{32, 2, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "_kv2_g16", "_kv2_g8"},
-    CompiledAttention{24, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g12_vt", "_kv2_vt"},
-    CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt",
+    CompiledAttention{24, 4, 256, kv::Reads::EveryPage, true, false, false, 32, false, 0, "", ""},
+    CompiledAttention{16, 2, 256, kv::Reads::EveryPage, true, false, false, 32, false, 0, "_kv2_g8", "_kv2_g8"},
+    CompiledAttention{32, 2, 256, kv::Reads::EveryPage, true, false, false, 32, false, 0, "_kv2_g16", "_kv2_g8"},
+    CompiledAttention{24, 2, 256, kv::Reads::SelectedBlocks, true, false, false, 32, false, 0, "_kv2_g12_vt", "_kv2_vt"},
+    CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt",
                       kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
-    CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
+    CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
+    CompiledAttention{32, 2, 128, kv::Reads::EveryPage, true, true, false, 64, true, 2047, "_kv2_g16_d128",
+                      "_kv2_d128", kv::kElementFormats, 1e-5F},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head
@@ -124,12 +131,15 @@ std::string splitSuffix(const CompiledAttention &compiled, AttentionVariant vari
 std::string commitKernel(kv::Layout layout) { return kernelName(kernelFormat(layout) + "_commit", commitSuffix(layout)); }
 
 // One dispatch normalizes both the queries and the keys, so their norms must
-// share a stored type.
-std::string qkNormKernel(std::string_view name, const NormWeights &queryNorm,
-                         const NormWeights &keyNorm, uint32_t headDimension) {
-  std::string kernel = normKernel(name, queryNorm, headDimension);
-  if (normKernel(name, keyNorm, headDimension) != kernel)
+// share a stored type, and run at the epsilon the geometry's instances
+// compile in (attention_qkv.metal).
+std::string qkNormKernel(std::string_view name, const NormWeights &queryNorm, const NormWeights &keyNorm,
+                         uint32_t headDimension, float epsilon) {
+  std::string kernel = normKernel(name, queryNorm, headDimension, true);
+  if (normKernel(name, keyNorm, headDimension, true) != kernel)
     throw std::invalid_argument("query and key norms differ in type");
+  if (queryNorm.epsilon != epsilon || keyNorm.epsilon != epsilon)
+    throw std::invalid_argument(std::string(name) + " compiles its q/k norms' epsilon in, not theirs");
   return kernel;
 }
 
@@ -318,9 +328,11 @@ AttentionWorkspace PagedAttention::workspace(uint32_t slots, uint32_t queryHeads
   return attentionWorkspace(slots * slotRows(queryHeads), layout.headDimension);
 }
 
-bool PagedAttention::compiles(uint32_t queryHeads, kv::Layout layout, bool gated, uint32_t rotaryPairs) {
+bool PagedAttention::compiles(uint32_t queryHeads, kv::Layout layout, bool gated, bool gatesAfterQueries,
+                              uint32_t rotaryPairs) {
   const CompiledAttention &compiled = compiledAttention(queryHeads, layout);
-  return compiled.gated == gated && compiled.rotaryPairs == rotaryPairs;
+  return compiled.gated == gated && compiled.gatesAfterQueries == gatesAfterQueries &&
+         compiled.rotaryPairs == rotaryPairs;
 }
 
 kv::ChunkedPrefillParams PagedAttention::chunkParams(uint64_t logicalPosition, uint32_t chunkTokens,
@@ -356,7 +368,7 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
   bindings.push_back(rows.layout);
   graph.add(qkNormKernel(kernelName(kernelFormat(layout) + "_qkv",
                                     std::string(kernel.suffix) + (variant.rotated ? "" : "_nope")),
-                         queryNorm, keyNorm, layout.headDimension),
+                         queryNorm, keyNorm, layout.headDimension, kernel.normEpsilon),
             std::move(bindings), everyRow(sequences, command, rows, layer),
             rowGroups(queryHeads + layout.kvHeads, command, sequences.size()), {layout.headDimension, 1, 1});
 }

@@ -61,8 +61,9 @@ struct BlockTargetFormat final {
 [[nodiscard]] QwenMixerWeights readQwenMixer(WeightFile &file, const BlockTargetFormat &format,
                                              const QwenTargetDimensions &target,
                                              bool fullAttention);
-// An attention layer's: its fused q, k and v projection, the q and k norms
-// and its output projection.
+// An attention layer's: its fused q, k and v projection (q, gate, k and v
+// where its gates follow its queries in a format of their own), the q and k
+// norms and its output projection.
 [[nodiscard]] QwenAttentionWeights readQwenAttention(WeightFile &file, const BlockTargetFormat &format,
                                                      const QwenTargetDimensions &target);
 
@@ -141,7 +142,7 @@ readQwenTargetWeights(const Layout &layout, Files &&files, const BlockTargetForm
 // Throws unless every dimension of a family's layout is set and the
 // dimensions agree with each other: the GDN's where it has GDN layers (and
 // none without), the packed attention rows of every query head's queries and,
-// gated, gates (attentionGate), a MoE target's leading dense layers
+// gated, gates (attentionGate; gatesAfterQueries only gated), a MoE target's leading dense layers
 // (intermediateSize wide) before at least one MoE layer, the sliding and
 // unrotated layers among the attention layers, and its drafts' subset of the
 // vocabulary (draftVocabulary) in it, whole QUANT_TILE_ROWS tiles of its
@@ -188,6 +189,7 @@ template <class Layout> void requireQwenLayout(const Layout &layout) {
                      layout.gdnHeadDimension)) ||
       layout.attentionWidth != layout.attentionQueryHeads * layout.attentionHeadDimension ||
       layout.packedFullWidth != (layout.attentionGate ? 2 : 1) * layout.attentionWidth + kvWidth ||
+      (layout.gatesAfterQueries && !layout.attentionGate) ||
       !attentionMask(layout.unrotatedLayers) || !layout.kvLayout().valid() || !layout.gdnStateLayout().valid() ||
       draftRowsOutside)
     throw WeightStoreError("Qwen target layout is inconsistent");
