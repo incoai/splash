@@ -955,14 +955,22 @@ class NativeBackend:
         # The parked requests were fitted to the context of the engine
         # before, and a relaunch whose plan holds less serves less, refusing
         # a request past it: each is fitted to this engine's.
-        context = self.runtime.capabilities.max_context_tokens
-        with self.lock:
-            # A failure after Ready may already owe the next relaunch, which
-            # then resubmits the parked requests.
+        with self.lock, self.runtime.serving_held() as serving:
+            # Only an engine that serves claims them: alive and unfenced, read
+            # with the runtime's state lock held until every fit is decided, so
+            # a failure cannot fence it in between (the runtime calls its
+            # listener outside that lock, so taking it under self.lock is safe).
+            # One that exited after Ready, its failure not yet reported, leaves
+            # them parked, neither fitted to its context nor sent to it, for
+            # the relaunch its failure owes. A failure after Ready may already
+            # owe the next relaunch, which then resubmits them.
             reruns = []
             unfit = []
+            claim = self.restart_due == due and serving
             if self.restart_due == due:
                 self.restart_due = None
+            if claim:
+                context = self.runtime.capabilities.max_context_tokens
                 for state in self.parked.values():
                     state.retried = True
                     error = _fit_to_context(state.job, context)
@@ -1626,6 +1634,12 @@ class NativeBackend:
             # output yet waits for the restarted engine instead.
             with self.lock:
                 parked = self.stop_reason is None and self._park_locked(state)
+                if parked and job.engine_request_id is None:
+                    # Failed before its start while its submit has not
+                    # returned: the request is named by this run, as its
+                    # Retry line names it, should its re-run never run
+                    # (_end_parked).
+                    job.engine_request_id = call.request_id
                 if self.stop_reason is not None:
                     error = APIError(500, self.stop_reason, "engine_failed")
                 elif not parked:
