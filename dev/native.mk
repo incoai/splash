@@ -161,6 +161,7 @@ TEST_Q8_CPU_TEST := $(ENGINE_TEST_BUILD)/q8-paged-kv
 TEST_SEAL_KV_CODEC := $(ENGINE_TEST_BUILD)/seal-kv-codec
 TEST_SEAL_KV_SIDECAR := $(ENGINE_TEST_BUILD)/seal-kv-sidecar
 TEST_SEAL_KV_SEALER := $(ENGINE_TEST_BUILD)/seal-kv-sealer
+TEST_SEAL_KV_STORE := $(ENGINE_TEST_BUILD)/seal-kv-store
 TEST_Q8_METAL_TEST := $(ENGINE_TEST_BUILD)/q8-paged-kv-metal
 TEST_Q8_STORAGE_TEST := $(ENGINE_TEST_BUILD)/q8-page-storage
 TEST_Q8_ATTENTION_TEST := $(ENGINE_TEST_BUILD)/q8-flash-attention
@@ -297,7 +298,8 @@ TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READER
 	$(TEST_Q8_CPU_TEST) \
 	$(TEST_SEAL_KV_CODEC) \
 	$(TEST_SEAL_KV_SIDECAR) \
-	$(TEST_SEAL_KV_SEALER)
+	$(TEST_SEAL_KV_SEALER) \
+	$(TEST_SEAL_KV_STORE)
 
 TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_GGUF_PROJECTION) \
@@ -437,6 +439,11 @@ $(TEST_SEAL_KV_SEALER): runtime/ops/SealKvCodec.cpp runtime/ops/SealKvCodec.hpp 
 		runtime/ops/SealKvSealer.hpp runtime/ops/SealKvSidecar.hpp \
 		runtime/ops/SealKvStorageLayout.hpp runtime/ops/SealKvPolicy.hpp \
 		dev/tests/engine/seal_kv_sealer_test.cpp
+$(TEST_SEAL_KV_STORE): runtime/ops/SealKvCodec.cpp runtime/ops/SealKvCodec.hpp \
+		runtime/ops/SealKvStore.hpp runtime/ops/SealKvSealer.hpp runtime/ops/SealKvSidecar.hpp \
+		runtime/ops/SealKvStorageLayout.hpp runtime/ops/SealKvPolicy.hpp \
+		runtime/ops/PagedKv.hpp runtime/metal/abi/KvExtent.h runtime/model/Bfloat16.hpp \
+		dev/tests/engine/seal_kv_store_test.cpp
 $(TEST_LEGACY_WEIGHT_CACHE): dev/tests/engine/legacy_weight_cache_test.cpp
 
 $(TEST_WEIGHT_SOURCE) $(TEST_GGUF_FILE) $(TEST_MEMORY_TEST) $(TEST_KV_PAGE_CACHE_TEST) \
@@ -445,7 +452,7 @@ $(TEST_WEIGHT_SOURCE) $(TEST_GGUF_FILE) $(TEST_MEMORY_TEST) $(TEST_KV_PAGE_CACHE
 		$(TEST_ELASTIC_KV_TEST) $(TEST_NATIVE_LOOP_TEST) $(TEST_ENGINE_SIM) $(TEST_METRICS_TEST) \
 		$(TEST_MEMORY_AUDIT_TEST) $(TEST_MEMORY_GOVERNOR_TEST) $(TEST_MEMORY_LEDGER) $(TEST_STATUS_TEST) \
 		$(TEST_JSON_WRITER) \
-		$(TEST_Q8_CPU_TEST) $(TEST_SEAL_KV_CODEC) $(TEST_SEAL_KV_SIDECAR) $(TEST_SEAL_KV_SEALER) $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
+		$(TEST_Q8_CPU_TEST) $(TEST_SEAL_KV_CODEC) $(TEST_SEAL_KV_SIDECAR) $(TEST_SEAL_KV_SEALER) $(TEST_SEAL_KV_STORE) $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
 		$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
 		$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) \
 		$(TEST_LEGACY_WEIGHT_CACHE) $(TEST_PERSISTENT_CACHE) $(TEST_ENGINE_CACHE_TEST) $(TEST_CACHE_PROPERTY) \
@@ -801,6 +808,7 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	$(ENGINE_CPU_STEP) $(TEST_SEAL_KV_CODEC)
 	$(ENGINE_CPU_STEP) $(TEST_SEAL_KV_SIDECAR)
 	$(ENGINE_CPU_STEP) $(TEST_SEAL_KV_SEALER)
+	$(ENGINE_CPU_STEP) $(TEST_SEAL_KV_STORE)
 	$(ENGINE_CPU_STEP) $(TEST_ENGINE_SIM)
 	@if [ -s $(ENGINE_CPU_FAILED) ]; then echo "test-engine-cpu failed:"; sed "s/^/  /" $(ENGINE_CPU_FAILED); exit 1; fi
 
