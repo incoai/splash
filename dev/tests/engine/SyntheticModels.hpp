@@ -38,7 +38,7 @@ struct PlannedModel final {
   ops::VisionLayout vision;
 };
 
-// Its draft's attention heads are `draftHeads`, the incoai drafts' by default.
+// Its draft's attention heads are `draftHeads`, 32 over 8 by default.
 inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
   PlannedModel result;
   model::Qwen3_8Layout &target = result.target;

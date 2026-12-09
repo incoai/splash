@@ -1467,33 +1467,129 @@ def _resolve_draft(family, selection, installed, target):
     and none for a commit an installation of it records (Repository.resolve).
     Otherwise, or when it cannot be resolved, the installed draft stands in;
     without one, a commit the Hub cache holds, else it fails with the
-    target's reason and class."""
-    name = selection.draft_model or family.draft_repo
+    target's reason and class. A new installation of the family's own takes
+    a draft the family named before where the cache lacks its own
+    (family_draft), and a --draft-revision commit may be one of such a
+    draft's (_draft_names)."""
     recorded = installed and installed["sources"]["draft"]
     asked = target.listed
     if recorded and not asked:
         return hub.Repository(recorded["repo"], recorded["revision"], frozenset())
-    commit = recorded["revision"] if recorded and recorded["repo"] == name else None
-    try:
+
+    def resolve(name):
         return hub.Repository.resolve(
             name,
             selection.draft_revision,
             installation=selection.link,
-            installed=commit,
+            installed=recorded["revision"]
+            if recorded and recorded["repo"] == name
+            else None,
             unreachable=None
             if asked
             else target.unreachable_reason or "the Hub did not list the target",
             unreachable_kind=target.unreachable_kind,
         )
-    except models.ModelError as error:
-        if not recorded:
-            raise
-        return hub.Repository(
-            recorded["repo"],
-            recorded["revision"],
-            frozenset(),
-            unreachable_reason=str(error),
+
+    if not (recorded or selection.draft_model or selection.draft_revision):
+        # A start at a target commit (--revision) never asks for its draft
+        # again, so no later start installs the family's own.
+        pinned = models.is_hex_digest(selection.revision, 40)
+        return family_draft(
+            family,
+            resolve,
+            None if pinned else "a later start that reaches the Hub installs it",
+            selection.link,
         )
+    names = (
+        [selection.draft_model]
+        if selection.draft_model
+        else _draft_names(family, selection.draft_revision, recorded)
+    )
+    refusal = None
+    for name in names:
+        try:
+            return resolve(name)
+        except models.ModelError as error:
+            refusal = refusal or error
+    if not recorded:
+        raise refusal
+    return hub.Repository(
+        recorded["repo"],
+        recorded["revision"],
+        frozenset(),
+        unreachable_reason=str(refusal),
+    )
+
+
+def _draft_names(family, revision, recorded):
+    """The repositories the family's draft at revision is looked for in, in
+    turn: its own, and at a commit (40 hex digits) the drafts it named
+    before, whose commits 1.7.8's --draft-revision of Qwen4-35B-A3B named
+    (RadixArk's); the one an installation records first, for its commit
+    needs no request."""
+    if not models.is_hex_digest(revision, 40):
+        return [family.draft_repo]
+    return sorted(
+        [family.draft_repo, *family.former_drafts],
+        key=lambda name: not (recorded and recorded["repo"] == name),
+    )
+
+
+def family_draft(family, resolve, remedy=None, installation=None):
+    """family's own draft, resolve(family.draft_repo), or in its place, where
+    it comes from the Hub cache alone and the cache lacks it or holds it in
+    part (_whole: a download stopped before its weights), the first of the
+    drafts the family named before it (ModelFamily.former_drafts) that the
+    cache holds whole: at the commit installation recorded or pinned, or
+    else at the one the cache records for its default branch
+    (hub.Repository.resolve), read without the Hub. A printed line names it
+    and remedy, how the family's own is had, where one is. Where the cache
+    holds none, resolve's refusal, or the part of the family's own, which
+    draft_files refuses."""
+    try:
+        own = resolve(family.draft_repo)
+    except models.ModelError:
+        if former := _former_draft(family, remedy, installation):
+            return former
+        raise
+    if own.paths is None or _whole(own):
+        return own
+    return _former_draft(family, remedy, installation) or own
+
+
+def _former_draft(family, remedy, installation):
+    """family_draft's stand-in: the first former draft the Hub cache holds
+    whole, with its line; None where it holds none."""
+    for name in family.former_drafts:
+        try:
+            draft = hub.Repository.resolve(
+                name,
+                installation=installation,
+                unreachable="a former draft is read from the Hub cache alone",
+            )
+        except models.ModelError:
+            continue
+        if not _whole(draft):
+            continue
+        print(
+            f"Drafting with {_at(draft)}, {family.name}'s former draft: the Hub "
+            f"cache lacks its draft, {family.draft_repo}"
+            + (f"; {remedy}." if remedy else "."),
+            flush=True,
+        )
+        return draft
+    return None
+
+
+def _whole(draft):
+    """Whether draft, read from the Hub cache, holds its checkpoint: its
+    config.json and every weight file, which a download stopped part way
+    lacks (snapshot_download names the commit first, then links each file
+    as it ends)."""
+    try:
+        return "config.json" in draft.files and bool(_weight_files(draft))
+    except models.ModelError:
+        return False
 
 
 def _draft(target, installed, draft, following=0):

@@ -45,6 +45,8 @@ MODEL = "mlx-community/Qwen3.8-27B-4bit"
 CONFIGS = Path(__file__).resolve().parent / "fixtures" / "model-configs"
 # The commit the main branch of every family's draft repository names.
 DRAFT_COMMIT = "d" * 40
+# Qwen4-35B-A3B's draft before 1.8.0, which 1.7.8 installed.
+RADIXARK_DRAFT = "RadixArk/Qwen4-35B-A3B-Dflash2"
 # The image preprocessing Splash implements (server/images.py).
 PROCESSOR = {
     "patch_size": 16,

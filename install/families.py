@@ -86,6 +86,14 @@ class ModelFamily:
     text_fallback: bool = False
     # Whether its models run a looped adapter's passes (--loop-adapter).
     loops: bool = False
+    # The drafts the family named before draft_repo, newest first. Where its
+    # draft can come only from the Hub cache and the cache lacks it or holds
+    # it in part, the first of them the cache holds whole stands in
+    # (upstream.family_draft), and a --draft-revision commit may be one of
+    # theirs (upstream._draft_names); a start that asks the Hub for the
+    # draft moves an installation of one to draft_repo, as from any other
+    # draft.
+    former_drafts: tuple[str, ...] = ()
 
 
 FAMILIES = (
@@ -105,13 +113,16 @@ FAMILIES = (
         QWEN_SAMPLING,
     ),
     # Flash-Next's architecture at Qwen3.6-35B-A3B's sizes. Its DFlash2
-    # draft is RadixArk's, whose attention is causal over 16 query heads.
+    # draft, incoai's fine-tune of RadixArk's, keeps RadixArk's layout:
+    # attention causal over 16 query heads. RadixArk's was its draft until
+    # 1.8.0.
     ModelFamily(
         "Qwen4-35B-A3B",
-        "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "incoai/Qwen4-35B-A3B-DFlash2",
         QWEN,
         QWEN_SAMPLING,
         loops=True,
+        former_drafts=("RadixArk/Qwen4-35B-A3B-Dflash2",),
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
@@ -149,6 +160,7 @@ def option_report(engine_facts):
     the model, and whether it turns the reasoning on and off). Each family's
     report holds the flags of the options that need a fact it lacks
     (ServeOption.needs, LAUNCHER_NEEDS), which act on none of its models,
+    the drafts the family named before its own (ModelFamily.former_drafts),
     the context its models serve: their native window, and the most past
     it, with YaRN; its models' default --activations; the --kv-format
     values they take; and the sampling a request of them gets where it names
@@ -173,6 +185,7 @@ def option_report(engine_facts):
         }
         report[family.name] = {
             "unusable": [flag for flag, fact in needs.items() if not facts[fact]],
+            "former_drafts": list(family.former_drafts),
             "context_tokens": engine["context_tokens"],
             "max_context_tokens": engine["max_context_tokens"],
             "activations": engine["activations"],

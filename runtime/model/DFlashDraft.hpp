@@ -88,8 +88,8 @@ struct DFlashDraftLayout final {
   uint32_t selectorRank = 0;
   uint32_t kvHeads = 0;
   // Whether a block row attends only the block rows up to its own
-  // (is_causal), as RadixArk's Qwen4-35B-A3B draft was trained, or all of
-  // them, as the incoai drafts were.
+  // (is_causal), as Qwen4-35B-A3B's drafts were trained, or all of them, as
+  // the other families' drafts were.
   bool causalAttention = false;
   // The target layer ids whose rows the draft reads, ascending, as its
   // target's family names them (QwenTargetDimensions::draftReadsLayerInputs,

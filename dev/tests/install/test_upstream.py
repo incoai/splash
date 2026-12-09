@@ -19,7 +19,7 @@ from unittest import mock
 import httpx
 from huggingface_hub.errors import IncompleteSnapshotError, RepositoryNotFoundError
 
-from dev.tests.install.test_cached import vision_target
+from dev.tests.install.test_cached import cached_main, qwen4_gguf, vision_target
 from dev.tests.installer_fixtures import (
     CONFIGS,
     DENSE,
@@ -30,6 +30,8 @@ from dev.tests.installer_fixtures import (
     MODEL,
     MOE,
     PROCESSOR,
+    QWEN4,
+    RADIXARK_DRAFT,
     FakeHub,
     blob_bytes,
     cached_snapshot,
@@ -86,10 +88,64 @@ class UpstreamTest(unittest.TestCase):
 
     def test_every_family_names_its_own_draft_repository(self):
         repos = [family.draft_repo for family in families.FAMILIES]
+        # The drafts a family named before are no family's now.
+        repos += [repo for family in families.FAMILIES for repo in family.former_drafts]
         for repo in repos:
             with self.subTest(repo=repo):
                 self.assertEqual(models.validate_repo_id(repo), repo)
         self.assertEqual(len(set(repos)), len(repos))
+
+    def test_a_former_draft_stands_in_until_a_start_reaches_the_hub(self):
+        """Without the Hub, a Qwen4-35B-A3B model installs from a Hub cache
+        that holds RadixArk's draft, the family's before 1.8.0, and not
+        incoai's, its draft now, with RadixArk's, in a line that names it
+        and says how incoai's is had: a start pinned to a target commit
+        never asks for the draft again, and is told only which it takes; a
+        draft the selection names is refused, as before. Its next start that
+        reaches the Hub moves it to incoai's, fetching it, as the app's check
+        for updates does."""
+        fake = FakeHub(self, self.cache)
+        repo, own, former = (
+            "someone/Qwen4-35B-A3B-GGUF",
+            QWEN4.draft_repo,
+            RADIXARK_DRAFT,
+        )
+        fake.publish(repo, "a" * 40, qwen4_gguf)
+        fake.publish(own, DRAFT_COMMIT, lambda p: draft_dir(p, QWEN4))
+        cached_main(self.cache, repo, "a" * 40, qwen4_gguf)
+        cached_main(self.cache, former, "b" * 40, lambda p: draft_dir(p, QWEN4))
+        chosen = selection(self.root, repo + ":Q2_0")
+        pinned = selection(self.root, repo + ":Q2_0", revision="a" * 40)
+        lacks = (
+            f"Drafting with {former}@{'b' * 12}, Qwen4-35B-A3B's former draft: "
+            f"the Hub cache lacks its draft, {own}"
+        )
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            output, _ = self.prepare(chosen)
+            self.assertIn(
+                f"{lacks}; a later start that reaches the Hub installs it.\n", output
+            )
+            output, _ = self.prepare(pinned)
+            self.assertIn(f"{lacks}.\n", output)
+            with self.assertRaisesRegex(models.ModelError, f"cannot resolve {own}: "):
+                self.prepare(selection(self.root, repo + ":Q2_0", draft_model=own))
+        for installed in (chosen, pinned):
+            self.assertEqual(
+                assembly.verify(installed.link)["sources"]["draft"],
+                {"repo": former, "revision": "b" * 40},
+            )
+        self.assertEqual((fake.requests, fake.downloads), ([], []))
+        output, _ = self.prepare(chosen)
+        self.assertIn(
+            f"Updating {repo}:Q2_0: its draft is now {own}@{DRAFT_COMMIT[:12]}.", output
+        )
+        self.assertEqual(
+            assembly.verify(chosen.link)["sources"]["draft"],
+            {"repo": own, "revision": DRAFT_COMMIT},
+        )
+        self.assertEqual(
+            sorted(fake.downloads), [f"{own}/config.json", f"{own}/model.safetensors"]
+        )
 
     def test_the_engine_says_what_weights_auto_changes_of_an_assemblys_target(self):
         # What the app offers --weights by is the engine's answer, asked of
@@ -1948,6 +2004,49 @@ class UpstreamTest(unittest.TestCase):
                 "draft": {"repo": DENSE.draft_repo, "revision": "e" * 40},
             },
         )
+
+    def test_a_draft_revision_may_name_a_commit_of_a_former_draft(self):
+        """1.7.8's --draft-revision of Qwen4-35B-A3B named a commit of
+        RadixArk's draft, the family's then: a commit incoai's lacks is
+        looked for in RadixArk's, without the Hub from the cache, and an
+        installation that records it is asked for no draft again, as one
+        pinned to a commit of the family's own."""
+        fake = FakeHub(self, self.cache)
+        repo, own, former = (
+            "someone/Qwen4-35B-A3B-GGUF",
+            QWEN4.draft_repo,
+            RADIXARK_DRAFT,
+        )
+        fake.publish(repo, "a" * 40, qwen4_gguf)
+        fake.publish(own, DRAFT_COMMIT, lambda p: draft_dir(p, QWEN4))
+        fake.publish(former, "b" * 40, lambda p: draft_dir(p, QWEN4))
+        cached_main(self.cache, repo, "a" * 40, qwen4_gguf)
+        cached_main(self.cache, former, "b" * 40, lambda p: draft_dir(p, QWEN4))
+        offline = selection(self.root, repo + ":Q2_0", draft_revision="b" * 40)
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.prepare(offline)
+        self.assertEqual((fake.requests, fake.downloads), ([], []))
+        online = selection(
+            self.root, repo + ":Q2_0", language_only=False, draft_revision="b" * 40
+        )
+        self.prepare(online)
+        self.assertEqual(
+            fake.requests, [(repo, None), (own, "b" * 40), (former, "b" * 40)]
+        )
+        for chosen in (offline, online):
+            self.assertEqual(
+                assembly.verify(chosen.link)["sources"]["draft"],
+                {"repo": former, "revision": "b" * 40},
+            )
+        fake.requests.clear()
+        output, _ = self.prepare(offline)
+        self.assertEqual(fake.requests, [(repo, None)])
+        self.assertNotIn("Could not reach the Hub", output)
+        # A commit that neither holds is refused as one the family's lacks.
+        with self.assertRaisesRegex(
+            models.ModelError, f"cannot resolve {own}: .*Revision Not Found"
+        ):
+            self.prepare(selection(self.root, repo + ":Q2_0", draft_revision="c" * 40))
 
     def test_a_draft_revision_names_a_branch_of_a_chosen_draft_repository(self):
         # A branch is followed as the target's is, in --draft-model's

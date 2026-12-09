@@ -164,7 +164,7 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
 // Qwen4-35B-A3B: Qwen3.6-35B-A3B's sizes in the Qwen4 architecture, whose
 // native window is the runtime's (SPLASH_MAXIMUM_CONTEXT_TOKENS), which YaRN
 // does not stretch, and whose attention takes the NVFP4 KV it was trained
-// with. Its DFlash2 draft (RadixArk's) reads at each id the mix
+// with. Its DFlash2 draft reads at each id the mix
 // the next layer's mixer reads, as SGLang's capture of it records
 // (draftReadsNextMix); Flash-Next's reads each layer's stream mean.
 inline constexpr Qwen4ExpLayout kQwen4_35BLayout{
@@ -196,7 +196,7 @@ inline constexpr Qwen4ExpLayout kQwen4_35BLayout{
                       .stopTokens = {248044, 248046},
                       .draftVocabulary = kQwenDraftVocabulary,
                       .narrowDraftVocabulary = kQwenNarrowDraftVocabulary,
-                      // RadixArk's draft reads the next layer's mix of each id.
+                      // Its draft reads the next layer's mix of each id.
                       .draftReadsNextMix = true,
                       .ffnKind = QwenFfnKind::SparseMoe,
                       .experts = 256,

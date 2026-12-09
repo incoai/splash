@@ -1369,9 +1369,12 @@ asks the Hub for that commit's listing, to take its tower in, until it has the
 tower or the listing has none Splash serves ([Vision](models.md#vision)).
 A 40-hex `--draft-revision` pins the draft as a 40-hex `--revision` pins the
 target: its first installation takes that commit, and no start asks for the
-draft again. Each `--draft-revision` is an installation of its own, beside
-the model's without one; it cannot be combined with `--model-dir` or a local
-`--draft-model` directory, which name files, not a repository's commits.
+draft again. Without `--draft-model`, the commit may be one of a draft the
+family named before, as RadixArk's for Qwen4-35B-A3B until 1.8.0
+([Drafts](models.md#drafts)). Each `--draft-revision` is an installation of
+its own, beside the model's without one; it cannot be combined with
+`--model-dir` or a local `--draft-model` directory, which name files, not a
+repository's commits.
 
 When the Hub does not answer, or a new commit cannot be installed, the
 installed model starts, with a line naming the reason. Without the Hub, Splash
