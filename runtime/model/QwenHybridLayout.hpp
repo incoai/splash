@@ -282,6 +282,20 @@ struct QwenTargetDimensions {
   }
   // The tokens a QSA row attends to sparsely past (the indexer's top_k).
   [[nodiscard]] constexpr uint32_t indexerTokens() const noexcept { return indexerTopBlocks * indexerBlockTokens; }
+  // The history tokens an attention pass reads at `logicalPosition`: a QSA
+  // target reads at most its indexer's top_k blocks, and a target whose
+  // attention layers all slide reads at most its sliding window.
+  [[nodiscard]] constexpr uint64_t attentionHistoryTokens(uint64_t logicalPosition) const noexcept {
+    if (hasIndexer())
+      return logicalPosition < indexerTokens() ? logicalPosition : indexerTokens();
+    const uint32_t attention = attentionLayerCount();
+    if (slidingWindow && attention) {
+      const uint64_t allAttention = attention >= 64 ? ~uint64_t{0} : (uint64_t{1} << attention) - 1;
+      if ((slidingLayers & allAttention) == allAttention)
+        return logicalPosition < slidingWindow ? logicalPosition : slidingWindow;
+    }
+    return logicalPosition;
+  }
   // The QSA indexer's pending keys in a state cell, after the PLE history:
   // per attention layer the raw keys (bf16) of the tokens of the block a
   // sequence has not completed, all but its last, which no page holds

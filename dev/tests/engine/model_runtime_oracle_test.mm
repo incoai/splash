@@ -6454,7 +6454,8 @@ void requireBudgetedCyclesAreWellFormed(model::Runtime &executor, const model::Q
 // not the cycle is no sample. A forced cycle of the lanes and a constrained
 // lane's cycle, which that k prices too, leave it as it was: the lanes' next
 // cycle weighs it still.
-void requireServedCyclesTeachHistoryCost(model::Runtime &executor, std::span<const uint32_t> seed) {
+void requireServedCyclesTeachHistoryCost(model::Runtime &executor, const model::ModelDescriptor &descriptor,
+                                         std::span<const uint32_t> seed) {
   constexpr uint32_t kRows = model::ExecutionLimits::targetVerifyRows;
   struct Lane final {
     EngineRequest request;
@@ -6525,9 +6526,13 @@ void requireServedCyclesTeachHistoryCost(model::Runtime &executor, std::span<con
           "a runtime's first served cycle weighed no measured cost, weighed a cost of history no cycle taught, or "
           "was no stall");
   double passes = 0.0;
-  for (uint32_t index = 0; index < 2; ++index)
+  for (uint32_t index = 0; index < 2; ++index) {
+    const uint64_t attended = std::visit(
+        [history = histories[index]](const auto &layout) { return layout.attentionHistoryTokens(history); },
+        descriptor.target);
     passes += (model::RuntimeInstrumentation::lastVerifyRows(executor, index) + model::StepCosts::kNarrowCap - 1) /
-              model::StepCosts::kNarrowCap * (double(histories[index]) / 1000.0);
+              model::StepCosts::kNarrowCap * (double(attended) / 1000.0);
+  }
   const double k = first[0].verified == first[0].rows ? first[0].cost / passes : 0.0;
   model::RuntimeInstrumentation::forceStepRows(executor, 2);
   cycle({});
@@ -10029,7 +10034,7 @@ int main(int argc, char **argv) {
           std::chrono::duration<double>(std::chrono::steady_clock::now() - recalledStarted).count();
       std::cout << "step_costs_level_ratio=" << followsTheRule(first, "a start that recalled its step costs") << '\n';
       // That start's runtime has served no cycle: its cost of history is none.
-      requireServedCyclesTeachHistoryCost(*runtime, samplingSeedTokens);
+      requireServedCyclesTeachHistoryCost(*runtime, model.descriptor, samplingSeedTokens);
       // Tables remembered at twice their cost, as a start on a busy Mac would
       // measure them: the next start finds them stale, as no Mac halves its
       // speed between two starts of one run, and measures them all again.

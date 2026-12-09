@@ -2989,8 +2989,12 @@ struct Runtime::Impl {
     std::array<std::span<const float>, kLaneCount> chances{};
     for (uint32_t lane = 0; lane < lanes; ++lane)
       chances[lane] = curves[lane];
-    if (!costLine)
-      return stepCosts->choose(std::span(chances).first(lanes), contexts);
+    if (!costLine) {
+      std::array<uint64_t, kLaneCount> attended{};
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        attended[lane] = geometry.target.attentionHistoryTokens(contexts[lane]);
+      return stepCosts->choose(std::span(chances).first(lanes), std::span(attended).first(lanes));
+    }
     StepCosts::Choice choice = costLine->choose(std::span(chances).first(lanes), holds, constrained);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (blockPlans)
@@ -3493,7 +3497,7 @@ struct Runtime::Impl {
       std::array<uint64_t, kLaneCount> contexts{};
       for (uint32_t lane = 0; lane < items.size(); ++lane) {
         laneRows[lane] = lanes[lane].rows.rows;
-        contexts[lane] = items[lane].logicalPosition;
+        contexts[lane] = geometry.target.attentionHistoryTokens(items[lane].logicalPosition);
       }
       stepCosts->observeContext(step, std::span(laneRows).first(items.size()),
                                 std::span(contexts).first(items.size()), sampled());

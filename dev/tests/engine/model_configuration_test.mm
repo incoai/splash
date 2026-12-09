@@ -1365,6 +1365,31 @@ void testLoopAdapter(const std::filesystem::path &fixtures) {
           "a loop adapter over Qwen3.8-27B was accepted");
 }
 
+void testAttentionHistoryTokens() {
+  // Dense full-attention targets read every token in history.
+  require(model::Qwen3_8Layout{}.attentionHistoryTokens(512) == 512 &&
+              model::Qwen3_8Layout{}.attentionHistoryTokens(32768) == 32768 &&
+              model::Qwen3_6MoeLayout{}.attentionHistoryTokens(65536) == 65536,
+          "a dense attention target's history was capped");
+  // QSA targets read at most their indexer's top_k tokens per pass.
+  for (const model::Qwen4ExpLayout &layout : {model::kQwen4_35BLayout, model::Qwen4ExpLayout{}}) {
+    const uint64_t bound = layout.indexerTokens();
+    require(bound > 0 && layout.attentionHistoryTokens(0) == 0 && layout.attentionHistoryTokens(bound - 1) == bound - 1 &&
+                layout.attentionHistoryTokens(bound) == bound && layout.attentionHistoryTokens(131072) == bound,
+            "a QSA target's attention history was not bounded by its indexer");
+  }
+  // A mixed sliding/global target still reads full history on its global layers.
+  constexpr model::FlintLayout flint{};
+  require(flint.slidingWindow > 0 && flint.attentionHistoryTokens(32768) == 32768,
+          "a target with global attention layers capped its attention history");
+  // A target whose attention layers all slide reads at most its window.
+  model::QwenTargetDimensions allSliding = flint;
+  allSliding.slidingLayers = (uint64_t{1} << allSliding.attentionLayerCount()) - 1;
+  require(allSliding.attentionHistoryTokens(allSliding.slidingWindow - 1) == allSliding.slidingWindow - 1 &&
+              allSliding.attentionHistoryTokens(32768) == allSliding.slidingWindow,
+          "an all-sliding target's attention history was not bounded by its window");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
@@ -1381,8 +1406,9 @@ int main(int argc, char **argv) {
     testNextLayerMix(argv[1]);
     testLoopAdapter(argv[1]);
     testDraftHeads(argv[1]);
+    testAttentionHistoryTokens();
     std::cout << "model configuration: every family, sources, one rule per value, quantization, vision, pruned "
-                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, loop adapters, draft heads PASS\n";
+                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, loop adapters, draft heads, attention history PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;
