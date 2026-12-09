@@ -1325,9 +1325,11 @@ class NativeBackendContractTests(unittest.TestCase):
 
 class RelaunchingRuntime(DrivenRuntime):
     """A DrivenRuntime the test fails, whose relaunch waits for the test to
-    put its outcome: None for Ready, or the error the relaunch raises. In
-    raise_before_call mode its submit first marks the engine not ready, as an
-    engine that failed again between Ready and the submit would be."""
+    put its outcome: None for Ready, "dead" for an engine that exited just
+    after its Ready, a callable to call at Ready, or the error the relaunch
+    raises. In raise_before_call mode its submit first marks the engine not
+    ready, as an engine that failed again between Ready and the submit would
+    be."""
 
     def __init__(self):
         super().__init__()
@@ -1346,6 +1348,15 @@ class RelaunchingRuntime(DrivenRuntime):
 
     def wait_ready(self, timeout=None):
         outcome = self.outcomes.get(timeout=3)
+        if outcome == "dead":
+            # Ready, then exited before its failure reached the listener.
+            self.ready = False
+            return False
+        if callable(outcome):
+            # Ready, and the test told as wait_ready returns.
+            self.ready = True
+            outcome()
+            return True
         if outcome is not None:
             raise outcome
         self.ready = True
@@ -1677,6 +1688,152 @@ class NativeBackendRetryTests(unittest.TestCase):
                 ("retry", failed.request_id),
                 ("error", failed.request_id),
             ],
+        )
+
+    def test_a_replacement_dead_at_ready_keeps_its_requests_parked(self):
+        """The replacement engine exits just after Ready, before its failure
+        reaches the backend: wait_ready says it no longer serves. Its
+        requests stay parked, neither fitted to its context nor sent to it,
+        and the relaunch the failure owes re-runs them."""
+        job = make_job()
+        self.transport.submit(job)
+        failed = self.native.calls[0]
+        self.fail_call(failed)
+        self.wait_for_retry(failed)
+        # The dead replacement planned less context than the request needs.
+        self.native.capabilities = dataclasses.replace(READY, max_context_tokens=4)
+        self.native.outcomes.put("dead")
+        self.wait_until(lambda: self.transport.recovery is None)
+        self.assertEqual(len(self.native.calls), 1)
+        self.assertIn(job.request_id, self.transport.parked)
+        self.assertTrue(
+            job.events.empty()
+            or all(kind not in ("error", "done") for kind, _ in list(job.events.queue))
+        )
+        # Its failure arrives and owes the next relaunch, which serves.
+        self.native.capabilities = READY
+        self.native.fail()
+        self.relaunch()
+        rerun = self.native.calls[1]
+        rerun.emit(wire.StartEvent(rerun.request_id, 0, 0))
+        rerun.emit(wire.TokensEvent(rerun.request_id, 0, (7,)))
+        rerun.complete(result=success_result(rerun, tokens=(7,)))
+        self.assertEqual(self.events_to_terminal(job)[-1][0], "done")
+
+    def claim_lock_watch(self):
+        """Wrap the backend's lock so the recovery worker's first acquisition
+        after its replacement's Ready is told (the returned event) as it
+        starts to wait: the test then acts while that acquisition is blocked.
+        The returned callable is the Ready outcome that arms it."""
+        lock, armed, acquiring = (
+            self.transport.lock,
+            threading.Event(),
+            threading.Event(),
+        )
+        test_thread = threading.current_thread()
+
+        class Watched:
+            def acquire(self, *args, **kwargs):
+                if armed.is_set() and threading.current_thread() is not test_thread:
+                    acquiring.set()
+                return lock.acquire(*args, **kwargs)
+
+            def release(self):
+                lock.release()
+
+            __enter__ = acquire
+
+            def __exit__(self, *_):
+                lock.release()
+
+        self.transport.lock = Watched()
+        return lock, armed.set, acquiring
+
+    def test_a_replacement_dying_while_the_relaunch_waits_keeps_its_requests(self):
+        """The replacement is Ready, then dies while the relaunch waits for
+        the backend lock, its failure not yet reported: readiness read before
+        the lock is stale. Its requests stay parked, neither fitted to its
+        context nor sent to it."""
+        job = make_job()
+        self.transport.submit(job)
+        failed = self.native.calls[0]
+        self.fail_call(failed)
+        self.wait_for_retry(failed)
+        self.native.capabilities = dataclasses.replace(READY, max_context_tokens=4)
+        lock, arm, acquiring = self.claim_lock_watch()
+        with lock:
+            self.native.outcomes.put(arm)
+            self.assertTrue(acquiring.wait(2))
+            # The engine exits while the relaunch waits for the lock.
+            self.native.ready = False
+        self.wait_until(lambda: self.transport.recovery is None)
+        self.assertEqual(len(self.native.calls), 1)
+        self.assertIn(job.request_id, self.transport.parked)
+
+    def test_a_replacement_fenced_between_its_check_and_its_claim_is_not_trusted(self):
+        """The runtime fences the replacement (its state lock, as a failure
+        does) just after the relaunch reads it ready, before it fits the
+        parked requests: the check and the fit hold that lock together, so the
+        fence waits, and every fit decision is made on an engine not fenced."""
+        job = make_job()
+        self.transport.submit(job)
+        failed = self.native.calls[0]
+        self.fail_call(failed)
+        self.wait_for_retry(failed)
+        native, fenced, blocked = self.native, threading.Event(), threading.Event()
+        decided_fenced = []
+
+        def fence():
+            if not native.state_lock.acquire(blocking=False):
+                blocked.set()
+                native.state_lock.acquire()
+            try:
+                native.ready = False
+                fenced.set()
+            finally:
+                native.state_lock.release()
+
+        fit = backend_api._fit_to_context
+
+        def fit_fenced_meanwhile(job, context):
+            if not decided_fenced:
+                threading.Thread(target=fence, daemon=True).start()
+                self.assertTrue(
+                    any(
+                        event.wait(0.001)
+                        for _ in range(2000)
+                        for event in (fenced, blocked)
+                    )
+                )
+            decided_fenced.append(fenced.is_set())
+            return fit(job, context)
+
+        with mock.patch.object(
+            backend_api, "_fit_to_context", side_effect=fit_fenced_meanwhile
+        ):
+            self.relaunch()
+        self.assertTrue(fenced.wait(2))
+        self.assertEqual(decided_fenced, [False])
+
+    def test_an_unfit_rerun_whose_failed_submit_has_not_returned_names_it(self):
+        """The run fails before its start while its submit has not returned,
+        and the relaunch serves too little context for its re-run: the
+        request's error line names the failed run, as its Retry line did."""
+        job = make_job()
+        submitter, release = self.submit_held(job)
+        failed = self.native.calls[0]
+        self.native.fail()
+        failed.complete(error=runtime.EngineUnhealthy("native protocol reached EOF"))
+        self.wait_for_retry(failed)
+        self.native.capabilities = dataclasses.replace(READY, max_context_tokens=4)
+        self.relaunch()
+        release.set()
+        submitter.join(2)
+        self.assertFalse(submitter.is_alive())
+        self.assert_error(job, 400, "context_length_exceeded")
+        self.assertEqual(
+            [(record["outcome"], record.get("request_id")) for record in self.records],
+            [("retry", failed.request_id), ("error", failed.request_id)],
         )
 
     def test_a_late_raise_of_the_failed_runs_submit_leaves_the_rerun(self):

@@ -316,6 +316,15 @@ public:
     std::vector<uint64_t> landing;
   };
   [[nodiscard]] Freed freedBy(uint64_t stateBlock, Gone &gone, PinRelease release) const;
+  // The counts freedBy() would collect, in the same walk and with the same
+  // `gone` updates, for callers that read only sizes (Cache::releaseMode,
+  // Cache::unitMost): no vectors are built.
+  struct FreedCounts final {
+    uint32_t now = 0;
+    uint32_t written = 0;
+    uint32_t landing = 0;
+  };
+  [[nodiscard]] FreedCounts freedCounts(uint64_t stateBlock, Gone &gone, PinRelease release) const;
   // Units given up at a last pin's leaving whose pages no lane held, so that
   // they went free (freedBy's take).
   [[nodiscard]] uint64_t unitsFreed() const noexcept { return unitsFreed_; }
@@ -720,8 +729,32 @@ private:
     uint16_t counted = noCount;
     uint16_t candidate = noCount;
   };
+  // A block's copy as one snapshot: whether it has a slot, the parts that
+  // slot holds, and its window part's presence. Placement and reasons read
+  // these facts several times over; taking them once per entry keeps a
+  // reindex at two virtual presence() calls instead of whether a dozen
+  // (KvDiskSlot::parts() itself loops one virtual call per component).
+  // Nothing between the snapshot and its uses can change the slot: the
+  // engine thread runs these paths without a callback that replaces one.
+  struct SlotView final {
+    bool has = false;
+    kv::Components parts = 0;
+    KvDiskSlot::Presence window = KvDiskSlot::Presence::None;
+  };
+  [[nodiscard]] SlotView slotView(const Block &entry) const noexcept;
+  [[nodiscard]] static bool windowCopied(const SlotView &view) noexcept {
+    return view.has && (view.parts & kv::componentBit(kv::Component::Window));
+  }
+  [[nodiscard]] bool copyHoldsPages(const Block &entry, const SlotView &view) const noexcept {
+    return view.has && (view.parts & heldParts(entry)) == heldParts(entry);
+  }
   [[nodiscard]] Reasons reasons(const Block &entry, const std::array<uint32_t, kKeeps> &children,
-                                uint32_t neededChildren) const noexcept;
+                                uint32_t neededChildren, const SlotView &view) const noexcept;
+  // freedBy's tail walk, reporting each block it frees to `visit` as 0
+  // (now), 1 (written) or 2 (landing), and updating `gone` exactly as
+  // freedBy does. One walk serves both the collecting and counting forms,
+  // so their `gone` accounting cannot drift apart.
+  template <typename Visit> void freedWalk(uint64_t stateBlock, Gone &gone, PinRelease release, Visit &&visit) const;
 
   // The orders a block waits in, as its fields stand: of the resident
   // leaves, that of its kind (leafOrder).
@@ -744,6 +777,7 @@ private:
                      : 1 + (size_t{kind.inUse} << 2 | size_t{kind.stateInRam} << 1 | size_t{kind.copied});
   }
   [[nodiscard]] LeafKind leafKind(const Block &entry) const noexcept;
+  [[nodiscard]] LeafKind leafKind(const Block &entry, const SlotView &view) const noexcept;
   [[nodiscard]] kv::Components heldParts(const Block &entry) const noexcept {
     return static_cast<kv::Components>(kv::componentBit(kv::Component::Base) |
                                        (entry.window.empty() ? 0 : kv::componentBit(kv::Component::Window)));
@@ -760,19 +794,36 @@ private:
     return entry.page != noPage && (entry.windowPins || (entry.copyPins && !windowCopied(entry)));
   }
   [[nodiscard]] bool unwrittenUnit(const Block &entry) const noexcept;
+  [[nodiscard]] bool unwrittenUnit(const Block &entry, const SlotView &view) const noexcept;
   // An unwrittenUnit, or a unit a write moves that frees as it lands, the
   // block needing it no longer: what a reclaim's reach counts whatever keeps
   // the block's base page (unwrittenCounts_).
   [[nodiscard]] bool unitLeaving(const Block &entry) const noexcept;
+  [[nodiscard]] bool unitLeaving(const Block &entry, const SlotView &view) const noexcept;
   // The block takes its unit from `units` where it comes to need one, or
   // gives it up where it no longer does and no transfer moves it.
   void reunit(Block &entry, const TailUnits &units = {}) noexcept;
   [[nodiscard]] Orders orders(const Block &entry) const noexcept;
+  [[nodiscard]] Orders orders(const Block &entry, const SlotView &view) const noexcept;
   // Places the block in its orders.
   void reindex(Block &entry) noexcept;
+  // A recency-only change (touch): the block's orders and their keys, but
+  // no rekeep -- reasons() never reads lastUsed, so no keep count can move.
+  void reindexOrdersOnly(Block &entry) noexcept;
+  // A copy-recency-only change (refreshCopies): relinks only the two orders
+  // keyed by copyUsed, at their new key. Placement in every order is
+  // unchanged (no placement predicate reads copyUsed) and rekeep cannot
+  // move, so the leaf, unwritten and window orders are not touched.
+  void reindexCopiesOnly(Block &entry) noexcept;
   // Moves a resident leaf to the order of its kind, as what restores through
   // it changes; reindex() places it too.
   void placeLeaf(Block &entry) noexcept;
+  void placeLeaf(Block &entry, const Orders &placed) noexcept;
+  // The copy orders' relink and the unit orders' relink, split so a
+  // recency-only touch relinks neither (reindexOrdersOnly) and a
+  // copy-recency touch relinks only the copy orders (reindexCopiesOnly).
+  void linkCopyOrders(Block &entry, const Orders &placed) noexcept;
+  void linkUnitOrders(Block &entry, const Orders &placed) noexcept;
   // The oldest resident leaf after `after` (0 for the first) of the leaf
   // orders whose bits `orders` sets.
   [[nodiscard]] std::optional<CacheEvictionCandidate> oldestLeaf(uint32_t orders, uint64_t after) const;
@@ -785,16 +836,21 @@ private:
   // whose holders, if any, hold it; or leaves its pages with noPage.
   void placeOnPage(Block &entry, uint32_t page, std::span<const uint32_t> window = {});
   // The block takes a unit, or gives its own up (its last pin left, or the
-  // transfer that moved it ended).
-  void takeUnit(Block &entry, std::span<const uint32_t> window);
-  void giveUnitUp(Block &entry) noexcept;
+  // transfer that moved it ended). `reindexAfter` is false only where the
+  // caller reindexes the block itself immediately after (reunit's callers
+  // all do), so the block is not placed twice for one change.
+  void takeUnit(Block &entry, std::span<const uint32_t> window, bool reindexAfter = true);
+  void giveUnitUp(Block &entry, bool reindexAfter = true) noexcept;
   // A block takes the pages of a writer that computed it again (insert).
   void upgrade(Block &entry, uint32_t page, std::span<const uint32_t> window);
   // The cache's one reference to each of a block's pages, taken and given
   // back: its base page, and its unit when it holds one.
   void own(uint32_t page, std::span<const uint32_t> window);
   void disown(uint32_t page, std::span<const uint32_t> window);
-  void setHeld(Block &entry, bool held) noexcept;
+  // Marks the block held, keeping heldCopyBytes_ current at once. The
+  // reindex is skipped only where the caller reindexes immediately after
+  // (placeOnPage's callers all do), never where the mark stands alone.
+  void setHeld(Block &entry, bool held, bool reindexAfter = true) noexcept;
   void inherit(Block &parent, uint64_t lastUsed) noexcept;
   // Applies count to every block above this one.
   template <typename Count>

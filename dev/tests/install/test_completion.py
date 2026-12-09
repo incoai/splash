@@ -16,7 +16,7 @@ COMPLETIONS = REPO / "install/completions"
 SUGGESTED = ("suggested/Model-GGUF:UD-Q4_K_M", "suggested/Model-4bit")
 LOCAL = ("community/custom-splash", "community/linked-splash")
 GGUF = ("unsloth/Model-GGUF:Q8_0", "unsloth/Model-GGUF:UD-Q4_K_M")
-UPSTREAM = (*GGUF, "mlx-community/Model-4bit")
+UPSTREAM = (*GGUF, "community/Model-GGUF:Q4--v2", "mlx-community/Model-4bit")
 
 
 def bash_paths():
@@ -138,7 +138,9 @@ class CompletionTests(unittest.TestCase):
         (models / ".selections/0123").symlink_to(selection, target_is_directory=True)
         for invalid in (
             "bad owner/model",
+            "bad--owner/model",
             "community/bad--name",
+            "community/model:bad..variant",
             "community/bad..name",
             "community/model:bad variant",
             "community/model:a:b",

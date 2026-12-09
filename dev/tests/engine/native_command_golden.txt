@@ -19,6 +19,7 @@ persistent_auto | --persistent-cache | auto auto --persistent-cache on
 persistent | --max-cache-disk 5G --persistent-cache | auto auto 5368709120 --persistent-cache on
 persistent_dir | --max-cache-disk 5G --persistent-cache --cache-dir /srv/cache | auto auto 5368709120 --persistent-cache on --cache-dir /srv/cache
 bf16 | --kv-format bf16 | auto auto --kv-format bf16
+nvfp4 | --kv-format nvfp4 | auto auto --kv-format nvfp4
 disk_bf16 | --max-cache-disk 5G --kv-format bf16 | auto auto 5368709120 --kv-format bf16
 state_bf16 | --state-format bf16 | auto auto --state-format bf16
 idle_release | --idle-release 30m | auto auto --idle-release 1800.0
@@ -48,6 +49,8 @@ yarn | --max-context 1M | 1000000 auto
 yarn_double | --max-context 512K | 524288 auto
 ple_memory | --ple-memory 2G | auto auto --ple-memory 2147483648
 ple_memory_off | --ple-memory off | auto auto --ple-memory off
+ple_file_cache | --ple-file-cache on | auto auto --ple-file-cache on
+ple_file_cache_default | --ple-file-cache off | auto auto
 expert_memory | --expert-memory 16G | auto auto --expert-memory 17179869184
 expert_memory_off | --expert-memory off | auto auto --expert-memory off
 expert_memory_auto | --expert-memory auto --ple-memory auto | auto auto

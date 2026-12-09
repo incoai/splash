@@ -49,6 +49,7 @@ static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight 
 // tile's list, and a list spreads over at least SPLASH_SPARSE_MINIMUM_SPLITS
 // splits while it gives each a partition unit, so that a lane's split count
 // follows its own list, not its history.
+#define SPLASH_SPARSE_PARTITION_BLOCKS 8u
 #define SPLASH_SPARSE_SPLIT_BLOCKS 48u
 #define SPLASH_SPARSE_MINIMUM_SPLITS 32u
 

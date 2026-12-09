@@ -99,7 +99,8 @@ public:
   void addDflyKeep(metal::CommandGraph &graph, const QwenTargetCommitBuffers &commit, uint32_t lanes,
                    std::span<const uint32_t> stateLanes) const;
 
-  void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request) override;
+  void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
+                         std::span<const uint32_t> path) override;
   void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const override;
   void stageEngram(uint32_t batch, std::span<const uint32_t> ids, SparseRowUse use);
   void addEngram(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, metal::MetalBuffer streams,

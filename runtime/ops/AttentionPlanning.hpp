@@ -24,11 +24,9 @@ namespace splash::ops {
 
 // A KV format, or a layout's, as the kernels' names hold it.
 inline std::string kernelFormat(kv::Format format) {
-  switch (format) {
-  case kv::Format::Int8: return "q8";
-  case kv::Format::BFloat16: return "bf16";
-  }
-  throw std::invalid_argument("invalid KV format");
+  const kv::FormatFacts *facts = kv::formatFacts(format);
+  if (!facts) throw std::invalid_argument("invalid KV format");
+  return std::string(facts->kernelPrefix);
 }
 inline std::string kernelFormat(kv::Layout layout) { return kernelFormat(layout.format); }
 

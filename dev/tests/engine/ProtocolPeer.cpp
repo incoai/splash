@@ -102,11 +102,12 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.u64(request.cacheSalt.lo);
   out.u64(request.cacheSalt.hi);
   const ThinkingBudget thinking =
-      request.thinkingBudget.value_or(ThinkingBudget{.tokens = kNoThinkingBudget});
+      request.thinkingBudget.value_or(ThinkingBudget{kNoThinkingBudget, {}, 0});
   out.u32(thinking.tokens);
   out.u32(static_cast<uint32_t>(thinking.end.size()));
   out.u32(thinking.alsoEnds);
   out.u32(request.headTokens);
+  out.u32(static_cast<uint32_t>(thinking.start.size()));
   out.words(request.promptTokens);
   for (const ImageSpan &span : request.imageSpans) {
     out.u32(span.offset);
@@ -121,6 +122,7 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.raw(request.imagePixels);
   out.words(request.scoreTokens);
   out.words(thinking.end);
+  out.words(thinking.start);
   return FrameType::Request;
 }
 

@@ -477,8 +477,8 @@ int main(int argc, const char *argv[]) {
     }
     try {
       MetalBackend backend(argv[1]);
-      for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16})
-        for (const uint32_t buffers : {1u, 2u}) streams(backend, format, buffers);
+      for (const kv::FormatFacts &facts : kv::kFormatFacts)
+        for (const uint32_t buffers : {1u, 2u}) streams(backend, facts.format, buffers);
       for (const uint32_t buffers : {1u, 2u}) passesStageWhatOneCommandStages(backend, buffers);
       reservesItsShortfall(backend);
       lifecycle(backend);

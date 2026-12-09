@@ -47,7 +47,9 @@ uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
 // Its q/k norm kernels take the norm types its families store (normKernel):
 // F32 and bf16, or F32 alone for the geometries of families whose norms load
 // as F32 from GGUFs and MLX images alike (Qwen3.8-Flash-Next's, Flint's:
-// model/SafetensorsImage.hpp float32Norms).
+// model/SafetensorsImage.hpp float32Norms). Its kernels are compiled for the
+// page formats `formats` holds: INT8 and BF16 for every geometry, and NVFP4
+// for Qwen4-35B-A3B's alone, the family trained with it.
 struct CompiledAttention final {
   uint32_t queryHeads;
   uint32_t kvHeads;
@@ -60,21 +62,24 @@ struct CompiledAttention final {
   uint32_t windowTokens;
   std::string_view suffix;
   std::string_view commitSuffix;
+  kv::Formats formats = kv::kElementFormats;
 };
 constexpr std::array kCompiledAttention{
     CompiledAttention{24, 4, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "", ""},
     CompiledAttention{16, 2, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "_kv2_g8", "_kv2_g8"},
     CompiledAttention{32, 2, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "_kv2_g16", "_kv2_g8"},
     CompiledAttention{24, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g12_vt", "_kv2_vt"},
-    CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt"},
+    CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt",
+                      kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head
-// dimension and value order.
+// dimension and value order, in a format it is compiled for.
 bool storesLayout(const CompiledAttention &compiled, kv::Layout layout) {
   return compiled.kvHeads == layout.kvHeads && compiled.headDimension == layout.headDimension &&
-         kv::valuesTokenMajorFor(compiled.reads) == layout.valuesTokenMajor;
+         kv::valuesTokenMajorFor(compiled.reads) == layout.valuesTokenMajor &&
+         (compiled.formats & kv::formatBit(layout.format));
 }
 
 // The KV path commit kernels' suffix of a layout's KV heads, head dimension
@@ -96,7 +101,8 @@ const CompiledAttention &compiledAttention(uint32_t queryHeads, kv::Layout layou
     if (compiled.queryHeads != queryHeads || compiled.reads != layout.reads || !storesLayout(compiled, layout))
       continue;
     if ((!variant.rotated && !compiled.unrotated) ||
-        (variant.windowTokens && variant.windowTokens != compiled.windowTokens))
+        (variant.windowTokens && variant.windowTokens != compiled.windowTokens) ||
+        (variant.selectedBlocks && !selectsBlocks(layout)))
       throw std::invalid_argument("no attention kernel for the layer's variant");
     return compiled;
   }
@@ -262,12 +268,22 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     // its history: a sequence of more than one tile keeps the shared splits
     // (by its history it ran up to 47% slower: Qwen3.8-Flash-Next's 64-row
     // chunk after 64K tokens), and a decode lane's one tile splits by its
-    // history, which caps how far a long list spreads.
-    const uint64_t pages = sparse && tiles > 1
-                               ? 0
-                               : readPages(uint64_t{chunk.committed_tokens} + chunk.chunk_tokens,
-                                           variant.windowTokens);
-    const uint32_t splits = attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
+    // selected-block budget when known (otherwise its history, which caps how
+    // far a long list spreads).
+    const uint64_t visible = uint64_t{chunk.committed_tokens} + chunk.chunk_tokens;
+    const uint64_t pages = sparse && tiles > 1 ? 0 : readPages(visible, variant.windowTokens);
+    uint32_t splits = attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
+    if (sparse && tiles == 1 && variant.selectedBlocks) {
+      const uint64_t historyBlocks =
+          (visible + SPLASH_ATTENTION_BLOCK_TOKENS - 1) / SPLASH_ATTENTION_BLOCK_TOKENS;
+      const uint64_t blocks =
+          std::min<uint64_t>(historyBlocks, uint64_t{chunk.chunk_tokens} * (uint64_t{variant.selectedBlocks} + 1));
+      const uint64_t units = (blocks + SPLASH_SPARSE_PARTITION_BLOCKS - 1) / SPLASH_SPARSE_PARTITION_BLOCKS;
+      const uint64_t want = std::max<uint64_t>(
+          (blocks + SPLASH_SPARSE_SPLIT_BLOCKS - 1) / SPLASH_SPARSE_SPLIT_BLOCKS,
+          std::min<uint64_t>(SPLASH_SPARSE_MINIMUM_SPLITS, units));
+      splits = std::min(splits, static_cast<uint32_t>(std::clamp<uint64_t>(want, 1, kv::kAttentionMaximumSplits)));
+    }
     splitReads = std::max(splitReads, (pages + splits - 1) / splits);
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
   }

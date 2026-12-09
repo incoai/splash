@@ -85,7 +85,7 @@ class Hy4FormatTests(unittest.TestCase):
                 templates.select(None).reasoning["efforts"], ["high", "max"]
             )
             for effort in ("minimal", "low"):
-                prompt = render_chat_template(
+                prompt, _ = render_chat_template(
                     public,
                     MESSAGES,
                     {
@@ -100,7 +100,7 @@ class Hy4FormatTests(unittest.TestCase):
                     chat_format=fmt,
                 )
                 self.assertIn("reasoning_effort:high", prompt)
-            prompt = render_chat_template(
+            prompt, _ = render_chat_template(
                 public,
                 MESSAGES,
                 template_options(
@@ -136,7 +136,7 @@ class Hy4FormatTests(unittest.TestCase):
                     tools=None,
                     add_generation_prompt=True,
                 )
-                prompt = render_chat_template(
+                prompt, _ = render_chat_template(
                     self.tokenizer,
                     MESSAGES,
                     options | {"tokenize": False},
@@ -162,7 +162,7 @@ class Hy4FormatTests(unittest.TestCase):
                 ],
             },
         ]
-        rendered = render_chat_template(
+        rendered, _ = render_chat_template(
             self.tokenizer,
             messages,
             {"tokenize": False, "tools": TOOLS},
