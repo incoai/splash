@@ -1835,7 +1835,8 @@ made its split layers 117 ms longer and its fit's gate 117 ms shorter, 1.2%
 short of no gain on a Mac where the split prefills 77-93% faster. The gate
 takes the GPU alone read beside the 0.8 share, last. On five FFN layers spread over the
 model's depth, with the ANE taking the 512-channel units nearest 0.4 and 0.8 of
-them in programs of one 2048-row function, which the ANE service keeps once
+them (16 and 32 of a model of more than 40, within the limit below) in
+programs of one 2048-row function, which the ANE service keeps once
 compiled, it times the split layer and its GPU part alone, and the GPU's layer
 alone, each over commands of the first four full-chunk layers, the fifth
 staged; at 0.8 also the split layer of a step of 1,024 rows, the program
@@ -1919,6 +1920,13 @@ units and 0.65 in two steps, whose next quiet start read the record's mixer
 steps). The warmup's mixer repeats within 0.7% from one start to the next on
 every Mac measured, a cold first start beside the ANE compiler's work
 included. A start busier than its calibration's never drops it.
+A Neural Engine's compiler may refuse a dimension of a function past 16,384,
+and the ANE's channels are the one the share sets: an M3 Max's on macOS 27.2.1
+refuses Qwen3.8-27B's two steps at 33 units, 16,896 channels, which an M6's on
+macOS 27.0 compiles and serves (#1062). Where the Neural Engine refuses a split
+that gives it more than 16,384 channels a function, calibration, and a given
+share, prepare the same shares cut to the units within them (32 of 34) before
+the refusal counts, and keep those; a Mac that compiles more keeps its choice.
 Beside it the start keeps how many starts in a row the Neural Engine refused
 a split (`ane::Refused`: its service did not compile, load or run the program,
 in calibration's timings too, or the check below failed): a start whose split
