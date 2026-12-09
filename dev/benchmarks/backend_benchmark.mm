@@ -128,8 +128,10 @@ public:
   // A completed score-only request's logits, which no longer stay here.
   [[nodiscard]] std::vector<float> takeOptionLogits(uint64_t requestId) {
     auto found = observations_.find(requestId);
-    if (found == observations_.end() || !found->second.completed ||
-        !found->second.failure.empty())
+    if (found != observations_.end() && !found->second.failure.empty())
+      throw std::runtime_error("score request " + std::to_string(requestId) +
+                               " failed: " + found->second.failure);
+    if (found == observations_.end() || !found->second.completed)
       throw std::runtime_error("score request " + std::to_string(requestId) +
                                " did not complete");
     return std::move(found->second.optionLogits);
@@ -1624,10 +1626,10 @@ int main(int argc, char **argv) {
       }
     }
 
-    // The full-vocabulary logits after prefixes of greedy transcripts of the
-    // real requests (TranscriptPrompts.hpp), 256 answer tokens each, 16
+    // The logits of the model's tokens after prefixes of greedy transcripts of
+    // the real requests (TranscriptPrompts.hpp), 256 answer tokens each, 16
     // prefixes into each answer, or after the prefixes an earlier dump
-    // scored: score-only requests whose score tokens are the vocabulary, each
+    // scored: score-only requests whose score tokens are those tokens, each
     // cold (or after the earlier ones' KV, --logits-cache keep), logitsWidth
     // at once so that they prefill beside each other.
     if (selected.logits) {
@@ -1656,7 +1658,12 @@ int main(int argc, char **argv) {
       }
       std::filesystem::create_directories(*logitsDirectory);
       writeLogitDump(*logitsDirectory, dump);
-      std::vector<uint32_t> vocabulary(capabilities.vocabularySize);
+      // The model's tokens, not every row of its head: a head padded past its
+      // tokens (Inkling 2's) sets the rows past them to -inf (logit_finish),
+      // and the engine fails a score request whose logit is not finite.
+      const uint32_t scoreColumns = std::visit(
+          [](const auto &layout) { return layout.tokens(); }, config.model.target);
+      std::vector<uint32_t> vocabulary(scoreColumns);
       std::iota(vocabulary.begin(), vocabulary.end(), 0u);
       std::ofstream logits(*logitsDirectory / "logits.f32", std::ios::binary | std::ios::trunc);
       for (size_t first = 0; first < dump.records.size(); first += logitsWidth) {
