@@ -252,7 +252,7 @@ metal::DispatchSize AttentionPlan::reduceGroups(const Dispatch &dispatch) const 
 AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                    kv::Layout layout, const AttentionCalibration &calibration,
                                    Int8Activations int8Activations, AttentionWorkspace capacity,
-                                   AttentionVariant variant) {
+                                   AttentionVariant variant, bool splitFree) {
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
   static_cast<void>(commandRows(sequences, layout));
   const AttentionWorkspace slot = attentionWorkspace(slotRows(queryHeads), layout.headDimension);
@@ -272,7 +272,8 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     // far a long list spreads).
     const uint64_t visible = uint64_t{chunk.committed_tokens} + chunk.chunk_tokens;
     const uint64_t pages = sparse && tiles > 1 ? 0 : readPages(visible, variant.windowTokens);
-    uint32_t splits = attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
+    uint32_t splits =
+        splitFree ? 1 : attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
     if (sparse && tiles == 1 && variant.selectedBlocks) {
       const uint64_t historyBlocks =
           (visible + SPLASH_ATTENTION_BLOCK_TOKENS - 1) / SPLASH_ATTENTION_BLOCK_TOKENS;

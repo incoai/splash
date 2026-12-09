@@ -212,6 +212,20 @@ def engine_events():
         "done_bounded": p.DoneEvent(
             91, p.FinishReason.LENGTH, 4096, 63, 1000, 2000, 3500, (), bounded=True
         ),
+        "done_scored_readout": p.DoneEvent(
+            91,
+            p.FinishReason.STOP,
+            4096,
+            0,
+            1000,
+            0,
+            3500,
+            (1.5, -2.25),
+            16,
+            log_normalizer=12.75,
+            top_token_ids=(7, 3, 11),
+            top_logits=(9.5, 9.25, -1.0),
+        ),
         "error_request": p.ErrorEvent(
             p.FailureClass.REQUEST_ERROR,
             91,
@@ -647,14 +661,10 @@ class ProtocolPythonTests(unittest.TestCase):
                     lambda request=request: p.serialize_message(request),
                 )
                 self.assertEqual(issue.request_id, request.request_id)
-        # Ordinary generation still requires a positive output budget.
-        self.assert_protocol_error(
-            p.FailureClass.REQUEST_ERROR,
-            p.IssueCode.LIMIT_EXCEEDED,
-            lambda: p.serialize_message(
-                replace(example_request(), logical_max_output_tokens=0)
-            ),
-        )
+        # A request that asks for no output tokens only reads its prompt: a
+        # score request without its score tokens is valid and round-trips.
+        read = replace(example_score_request(), score_tokens=())
+        self.assertEqual(decode_client(p.serialize_message(read)), read)
 
     def test_done_option_logits_wire_layout_and_roundtrip(self):
         done = p.DoneEvent(

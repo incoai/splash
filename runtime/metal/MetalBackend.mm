@@ -352,8 +352,8 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> 
                         withRange:NSMakeRange(0, constants.size())];
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
         if (stagedExpertTiles && [source newFunctionWithName:key].functionConstantsDictionary[@"kMoeStagedOnly"]) {
-            const bool staged = true;
-            [values setConstantValue:&staged type:MTLDataTypeBool withName:@"kMoeStagedOnly"];
+            const uint32_t staged = 1;
+            [values setConstantValue:&staged type:MTLDataTypeUInt withName:@"kMoeStagedOnly"];
         }
 #endif
         function = [source newFunctionWithName:key constantValues:values error:&error];

@@ -280,9 +280,12 @@ const std::vector<std::pair<std::string, EngineEvent>> &engineEvents() {
       {"done", DoneEvent{91, EngineFinishReason::Stop, 4096, 512, 1000, 2000,
                          3500, {}, 64, {350, 280, 50}}},
       {"done_scored", DoneEvent{91, EngineFinishReason::Stop, 4096, 0, 1000, 0,
-                                3500, {1.5f, -2.25f, 0.5f}, 32}},
+                                3500, {{1.5f, -2.25f, 0.5f}}, 32}},
       {"done_bounded", DoneEvent{91, EngineFinishReason::Length, 4096, 63, 1000,
                                  2000, 3500, {}, 0, {}, true}},
+      {"done_scored_readout",
+       DoneEvent{91, EngineFinishReason::Stop, 4096, 0, 1000, 0, 3500,
+                 {{1.5f, -2.25f}, 12.75, {7, 3, 11}, {9.5f, 9.25f, -1.0f}}, 16, {}, false}},
       {"error_request",
        ErrorEvent{FailureClass::RequestError, 91, true, "deadline_exceeded",
                   "request deadline expired"}},
@@ -435,7 +438,8 @@ void testScoreRequestAndDoneLogits() {
   withImage.imageSpans = {
       {0, 1, 2, 2, 0x1111222233334444ULL, 0x5555666677778888ULL}};
   withImage.imagePixels.resize(withImage.imageSpans[0].pixelBytes(splash::ops::kImagePatchPixels));
-  expectRequestIssue(test, withImage, IssueCode::InvalidCount);
+  // Score requests may carry images: prefill encodes them as for generation.
+  CHECK(test, roundTrip(withImage) == withImage);
 
   RequestFrame constrained = request;
   constrained.constraint = ConstraintMode::TokenMask;
@@ -458,12 +462,14 @@ void testScoreRequestAndDoneLogits() {
   expectRequestIssue(test, topP, IssueCode::InvalidSampling);
 
   DoneEvent scored{91, EngineFinishReason::Stop, 4096, 0, 1000, 0, 3500,
-                   {1.5f, -2.0f, 0.25f}, 96};
+                   {{1.5f, -2.0f, 0.25f}}, 96};
   CHECK(test, roundTripEvent(scored) == scored);
   auto encodedDone = serializeEvent(scored, kLimits);
   CHECK(test, encodedDone);
   if (encodedDone) {
-    CHECK(test, encodedDone.value->size() == kFrameHeaderBytes + 62 + 12);
+    // The deduplicated count, the speculative counts, 3 option logits, the f64
+    // normalizer and an empty top count.
+    CHECK(test, encodedDone.value->size() == kFrameHeaderBytes + 62 + 12 + 12);
     CHECK(test, loadU32(*encodedDone.value, kFrameHeaderBytes + 42) == 96);
     CHECK(test, loadU32(*encodedDone.value, kFrameHeaderBytes + 58) == 3);
   }
@@ -490,16 +496,25 @@ void testScoreRequestAndDoneLogits() {
   CHECK(test, roundTripEvent(cancelled) == cancelled);
 
   DoneEvent oneLogit = scored;
-  oneLogit.optionLogits = {1.0f};
+  oneLogit.score.optionLogits = {1.0f};
   expectEventIssue(test, oneLogit, IssueCode::InvalidCount);
 
   DoneEvent nanLogit = scored;
-  nanLogit.optionLogits = {1.0f, std::numeric_limits<float>::quiet_NaN()};
+  nanLogit.score.optionLogits = {1.0f, std::numeric_limits<float>::quiet_NaN()};
   expectEventIssue(test, nanLogit, IssueCode::InvalidCount);
 
   DoneEvent infLogit = scored;
-  infLogit.optionLogits = {1.0f, std::numeric_limits<float>::infinity()};
+  infLogit.score.optionLogits = {1.0f, std::numeric_limits<float>::infinity()};
   expectEventIssue(test, infLogit, IssueCode::InvalidCount);
+
+  // A readout's top ids come with a logit each, and only a scored Done event
+  // carries one.
+  DoneEvent unevenTop = scored;
+  unevenTop.score.topIds = {7};
+  expectEventIssue(test, unevenTop, IssueCode::InvalidCount);
+  DoneEvent strayReadout = generation;
+  strayReadout.score.logNormalizer = 1.0;
+  expectEventIssue(test, strayReadout, IssueCode::InvalidCount);
 
   DoneEvent withCompletion = scored;
   withCompletion.completionTokens = 1;
@@ -516,6 +531,20 @@ void testScoreRequestAndDoneLogits() {
   DoneEvent lengthScored = scored;
   lengthScored.reason = EngineFinishReason::Length;
   expectEventIssue(test, lengthScored, IssueCode::InvalidCount);
+}
+
+// A request that asks for no output tokens only reads its prompt: valid
+// with or without score tokens, which add its readout at the prompt's end.
+// One score token stays invalid: a score needs at least two options.
+void testZeroOutputRequestReadsItsPrompt() {
+  constexpr std::string_view test = "zero-output read request";
+  RequestFrame read = exampleScoreRequest();
+  read.scoreTokens.clear();
+  CHECK(test, roundTrip(read) == read);
+
+  RequestFrame oneOption = exampleScoreRequest();
+  oneOption.scoreTokens = {101};
+  expectRequestIssue(test, oneOption, IssueCode::InvalidCount);
 }
 
 // Client frames arrive one after another on one stream; the engine's events
@@ -1329,6 +1358,7 @@ int main(int argc, char **argv) {
     testGoldenVectors(argv[1]);
     testRequestRoundTrip();
     testScoreRequestAndDoneLogits();
+    testZeroOutputRequestReadsItsPrompt();
     testClientAndEventStreams();
     testOneByteIncrementalParsing();
     testLargeIncrementalFrameHasNoGeometricCapacitySlack();
