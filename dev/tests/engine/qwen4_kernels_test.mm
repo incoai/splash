@@ -607,24 +607,37 @@ void loopAdapterTest(MetalBackend &backend, uint32_t hidden) {
 }
 
 // A mix's up projection that fuses the stream average as its epilogue
-// (ops::LinearEpilogue::HyperMix: gguf_column_u, gguf_matrix_u_m16) against its
-// plain up projection and hyper_connection_mix apart: the same bf16 rows, bit
-// for bit (`exact`), for both Qwen4 families' up projections in Q8_0 and affine
-// 4-bit at 1 to 128 rows on both tiles.
+// (ops::LinearEpilogue::HyperMix: gguf_column_u, gguf_matrix_u_m16,
+// gguf_prefill_u) against its plain up projection and hyper_connection_mix
+// apart: the same bf16 rows, bit for bit (`exact`), for both Qwen4 families' up
+// projections in Q8_0, affine 4-bit and BF16 (Flash-Next GSQ's) at 1 to 128
+// rows on the column and matrix tiles, and on the prefill tile at a chunk of
+// one tile, one past it, and chunks ending inside a tile's simdgroups.
 void hyperMixUpTest(MetalBackend &backend, bool exact) {
   std::mt19937 rng(23);
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
+  const ops::Linear prefill(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Prefill);
   const bool matrixRuns = linear.calibration().projection.matrixSplits.has_value();
   constexpr uint32_t kMostRows = ops::kMaximumStagedRows;
+  constexpr std::array<uint32_t, 5> kPrefillRows{65, 128, 129, 200, 333};
+  constexpr uint32_t kMostPrefillRows = (333 + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
+  // Each plan to check at its rows: a decode step's policy and tiles, then a prefill chunk's.
+  std::vector<std::pair<uint32_t, ops::LinearConfig>> cases;
+  const auto planned = [&](const ops::Linear &policy, const ops::Projection &up, uint32_t rows) {
+    std::vector<ops::LinearConfig> configs;
+    const ops::LinearPlan plan = policy.plan(up, rows);
+    if (ops::Linear::takesHyperMix(plan, up)) configs.push_back(plan.configuration());
+    return configs;
+  };
   const auto zeroed = [&](uint64_t bytes) {
     MetalBuffer buffer = scratch(backend, std::max<uint64_t>(bytes, 16));
     std::memset(buffer.contents(), 0, buffer.sizeBytes());
     return buffer;
   };
   bool ok = true;
-  uint32_t runs = 0;
+  uint32_t runs = 0, prefillRuns = 0;
   for (const model::Qwen4ExpLayout &layout : {model::Qwen4ExpLayout{}, model::kQwen4_35BLayout})
-    for (const uint32_t format : {uint32_t{GGUF_FMT_Q80}, uint32_t{GGUF_FMT_AF4G64}}) {
+    for (const uint32_t format : {uint32_t{GGUF_FMT_Q80}, uint32_t{GGUF_FMT_AF4G64}, uint32_t{GGUF_FMT_BF1664}}) {
       const uint32_t rank = layout.hyperRank, width = layout.streamWidth(), hidden = layout.hiddenSize;
       const auto f = gguf_reference::Fmt(format);
       const gguf_reference::Packed planes =
@@ -636,48 +649,56 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
           upload(backend, planes.meta)));
       const ops::Projection up(width, rank, std::move(blocks));
       const ops::HyperShape shape{hidden, kStreams, rank};
-      const MetalBuffer low = upload(backend, bf16s(randoms(rng, uint64_t{kMostRows} * rank, 1.0f)));
-      const MetalBuffer normalized = upload(backend, bf16s(randoms(rng, uint64_t{kMostRows} * width, 1.0f)));
+      const MetalBuffer low = upload(backend, bf16s(randoms(rng, uint64_t{kMostPrefillRows} * rank, 1.0f)));
+      const MetalBuffer normalized =
+          upload(backend, bf16s(randoms(rng, uint64_t{kMostPrefillRows} * width, 1.0f)));
+      cases.clear();
       for (uint32_t rows = 1; rows <= kMostRows; rows += rows < 16 ? 1 : rows < 64 ? 8 : 16) {
-        std::vector<ops::LinearConfig> configs;
-        const ops::LinearPlan policy = linear.plan(up, rows);
-        if (ops::Linear::takesHyperMix(policy, up)) configs.push_back(policy.configuration());
-        if (rows <= GGUF_COLUMN_ROWS) configs.push_back({.tile = ops::LinearTile::GgufColumn, .splits = 1});
-        if (matrixRuns) configs.push_back({.tile = ops::LinearTile::GgufMatrix, .splits = 1});
-        for (const ops::LinearConfig &config : configs) {
-          const ops::LinearMatrix matrix{width, rank};
-          const ops::LinearPlan plain =
-              ops::Linear::plan({matrix, rows, ops::LinearEpilogue::None}, config, ops::FloatOutput::BFloat16);
-          const ops::LinearPlan fused =
-              ops::Linear::plan({matrix, rows, ops::LinearEpilogue::HyperMix}, config, ops::FloatOutput::BFloat16);
-          const ops::LinearScratchSize size = plain.scratchSize();
-          const ops::LinearScratch split{{}, {}, zeroed(size.partials), zeroed(size.counters)};
-          const MetalBuffer gate = zeroed(uint64_t{plain.storageRows()} * width * 2);
-          const MetalBuffer apart = zeroed(uint64_t{rows} * hidden * 2);
-          const MetalBuffer mixed = zeroed(uint64_t{rows} * hidden * 2);
-          CommandGraph graph;
-          linear.add(graph, {.input = low, .output = gate, .scratch = split}, up, plain);
-          ops::HyperConnection::addMix(graph, normalized, gate, apart, shape, rows);
-          linear.add(graph, {.input = low, .output = mixed, .residual = normalized, .scratch = split}, up, fused);
-          run(backend, graph);
-          ++runs;
-          if (sameValues(exact, apart, mixed, uint64_t{rows} * hidden * 2)) continue;
-          ok = false;
-          const auto *a = static_cast<const uint16_t *>(apart.contents());
-          const auto *m = static_cast<const uint16_t *>(mixed.contents());
-          uint64_t firstDiff = 0;
-          while (firstDiff < uint64_t{rows} * hidden && a[firstDiff] == m[firstDiff]) ++firstDiff;
-          std::cout << "  " << kQuantFormats[format].name << " [" << width << " x " << rank << "] on the "
-                    << (config.tile == ops::LinearTile::GgufMatrix ? "matrix" : "column")
-                    << " tile differs at " << rows << " rows (first [" << firstDiff / hidden << ","
-                    << firstDiff % hidden << "] apart=" << f32(a[firstDiff]) << " mixed=" << f32(m[firstDiff])
-                    << ")\n";
-        }
+        for (const ops::LinearConfig &config : planned(linear, up, rows)) cases.emplace_back(rows, config);
+        if (rows <= GGUF_COLUMN_ROWS) cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufColumn});
+        if (matrixRuns) cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufMatrix});
+      }
+      for (const uint32_t rows : kPrefillRows) {
+        for (const ops::LinearConfig &config : planned(prefill, up, rows)) cases.emplace_back(rows, config);
+        cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufPrefill});
+      }
+      for (const auto &[rows, config] : cases) {
+        const ops::LinearMatrix matrix{width, rank};
+        const ops::LinearPlan plain =
+            ops::Linear::plan({matrix, rows, ops::LinearEpilogue::None}, config, ops::FloatOutput::BFloat16);
+        const ops::LinearPlan fused =
+            ops::Linear::plan({matrix, rows, ops::LinearEpilogue::HyperMix}, config, ops::FloatOutput::BFloat16);
+        const ops::LinearScratchSize size = plain.scratchSize();
+        const ops::LinearScratch split{{}, {}, zeroed(size.partials), zeroed(size.counters)};
+        const MetalBuffer gate = zeroed(uint64_t{plain.storageRows()} * width * 2);
+        const MetalBuffer apart = zeroed(uint64_t{rows} * hidden * 2);
+        const MetalBuffer mixed = zeroed(uint64_t{rows} * hidden * 2);
+        CommandGraph graph;
+        linear.add(graph, {.input = low, .output = gate, .scratch = split}, up, plain);
+        ops::HyperConnection::addMix(graph, normalized, gate, apart, shape, rows);
+        linear.add(graph, {.input = low, .output = mixed, .residual = normalized, .scratch = split}, up, fused);
+        run(backend, graph);
+        ++runs;
+        if (config.tile == ops::LinearTile::GgufPrefill) ++prefillRuns;
+        if (sameValues(exact, apart, mixed, uint64_t{rows} * hidden * 2)) continue;
+        ok = false;
+        const auto *a = static_cast<const uint16_t *>(apart.contents());
+        const auto *m = static_cast<const uint16_t *>(mixed.contents());
+        uint64_t firstDiff = 0;
+        while (firstDiff < uint64_t{rows} * hidden && a[firstDiff] == m[firstDiff]) ++firstDiff;
+        std::cout << "  " << kQuantFormats[format].name << " [" << width << " x " << rank << "] on the "
+                  << (config.tile == ops::LinearTile::GgufMatrix    ? "matrix"
+                      : config.tile == ops::LinearTile::GgufPrefill ? "prefill"
+                                                                    : "column")
+                  << " tile differs at " << rows << " rows (first [" << firstDiff / hidden << ","
+                  << firstDiff % hidden << "] apart=" << f32(a[firstDiff]) << " mixed=" << f32(m[firstDiff])
+                  << ")\n";
       }
     }
-  check(ok && runs, "hyper mix fused into the up projection: rows " +
-                        std::string(exact ? "bit for bit" : "close to (instrumented)") + " the mix apart, " +
-                        std::to_string(runs) + " plans");
+  check(ok && prefillRuns, "hyper mix fused into the up projection: rows " +
+                               std::string(exact ? "bit for bit" : "close to (instrumented)") + " the mix apart, " +
+                               std::to_string(runs) + " plans, " + std::to_string(prefillRuns) +
+                               " on the prefill tile");
 }
 
 void pleTest(MetalBackend &backend) {
