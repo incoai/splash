@@ -838,9 +838,11 @@ the floor, and the others belong to no lane and route no expert
 (`VerifyRowsParams`). Before the line's first sample the floor is its seed's,
 and every 32nd cycle of a lane count verifies a draft's block a lane within
 the round, which keeps the line's rows spread. `--verify-rows all` has every
-cycle's step verify every row of a draft's block a lane, so that greedy and
-seeded outputs repeat. The startup log says which rows the cycles
-verify and why, and `/status` reports it as `verify_rows`. The selector grows
+cycle verify every row of each lane's draft block that the output limit
+allows. To compare greedy or seeded runs, serve one request at a time with
+the same cached prefixes. For cold runs, give each request a fresh
+`cache_salt` ([Sampling](api.md#sampling)). The startup log says which rows
+the cycles verify and why, and `/status` reports it as `verify_rows`. The selector grows
 each lane's verify rows into a tree over its candidates (`draft_select_tree`):
 from the anchor, best first by the estimate that the target accepts a row's
 path, the product of its steps' estimates, each row taking its most likely
