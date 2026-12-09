@@ -1272,14 +1272,16 @@ void bufferExtents(MetalBackend &backend) {
                         });
 }
 
-// The int8 passes (MoeConfig::int8Passes) of a block whose six projections are one format: af4g64 and af5g64, which
-// the passes take (quant_moe_int8_format, and so moeInt8Experts for the block), run them, each pass inside the int8
-// rule's interval, a row's result the same in every chunk (its codes and sums depend on its own inputs alone); af3g64,
-// which the int8 tile does not take, and Q8_0, which it takes for dense projections alone, keep the staged passes,
-// and so does a plan without int8Passes (--activations bf16). As the plans select them, the passes run only
-// where the device's family runs the int8 prefill tile (ProjectionCalibration::prefillInt8: not Apple9, where the
-// tile's int8 fragments do not compute these products); elsewhere every plan keeps the staged passes. The wide
-// fixtures of gguf-moe-e512 and gguf-moe-sigmoid (experts of 640 and 512 on a hidden size of 256) run them too.
+// The int8 passes (MoeConfig::int8Passes) of a block whose routed and shared projections are each in a single format:
+// af4g64, af5g64, af8g64, af8g128 and Q8_0, which the passes take (quant_moe_int8_format, and so moeInt8Experts for
+// the block, even when routed and shared use different formats such as af8g64 + af8g128 or af4g64 + Q8_0), run them,
+// each pass inside the int8 rule's interval, a row's result the same in every chunk (its codes and sums depend on its
+// own inputs alone); af3g64 and af8g32, which the int8 tile does not take (alone or in the shared expert beside a
+// supported routed format), keep the staged passes, and so does a plan without int8Passes (--activations bf16). As
+// the plans select them, the passes run only where the device's family runs the int8 prefill tile
+// (ProjectionCalibration::prefillInt8: not Apple9, where the tile's int8 fragments do not compute these products);
+// elsewhere every plan keeps the staged passes. The wide fixtures of gguf-moe-e512 and gguf-moe-sigmoid (experts of
+// 640 and 512 on a hidden size of 256) run them too.
 int int8Experts(MetalBackend &backend) {
   int failures = 0;
   // The int8 passes are compiled for the SiLU routings' shared slices alone (moeInt8Experts).
@@ -1299,13 +1301,25 @@ int int8Experts(MetalBackend &backend) {
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
-  for (const Fmt f : {fmtNamed("af4g64"), fmtNamed("af5g64"), fmtNamed("q80"), fmtNamed("af3g64")}) {
-    const Model m = makeModel(backend, kShape, f, false, true);
+  struct Case {
+    Fmt routed, shared;
+    std::string name;
+  };
+  std::vector<Case> cases;
+  for (const Fmt f : {fmtNamed("af4g64"), fmtNamed("af5g64"), fmtNamed("af8g64"), fmtNamed("af8g128"),
+                      fmtNamed("q80"), fmtNamed("af3g64"), fmtNamed("af8g32")})
+    cases.push_back({f, f, fmtName(f)});
+  cases.push_back({fmtNamed("af8g64"), fmtNamed("af8g128"), "af8g64+af8g128"});
+  cases.push_back({fmtNamed("af4g64"), fmtNamed("q80"), "af4g64+q80"});
+  cases.push_back({fmtNamed("af8g64"), fmtNamed("af3g64"), "af8g64+af3g64"});
+  for (const Case &c : cases) {
+    const std::array<Fmt, 6> formats{c.routed, c.routed, c.routed, c.shared, c.shared, c.shared};
+    const Model m = makeModel(backend, kShape, formats);
     std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
-    const bool takes = quant_moe_int8_format(f);
+    const bool takes = quant_moe_int8_format(c.routed) && quant_moe_int8_format(c.shared);
     const splash::ops::BlockMoeWeights *block = &m.weights;
     if (splash::ops::moeInt8Experts(kShape, {&block, 1}) != takes) {
-      printf("  %s: moeInt8Experts %s the block FAIL\n", fmtName(f), takes ? "refuses" : "takes");
+      printf("  %s: moeInt8Experts %s the block FAIL\n", c.name.c_str(), takes ? "refuses" : "takes");
       ++failures;
     }
     for (const bool on : {true, false}) {
@@ -1317,8 +1331,7 @@ int int8Experts(MetalBackend &backend) {
         MoeConfig config{MoeExpertTile::M32};
         config.int8Passes = on && runs && takes;
         const MoePlan plan = MoE::plan(kShape, rows, config);
-        const std::string label = std::string(fmtName(f)) + (on ? " int8" : " staged") + " prefill rows=" +
-                                  std::to_string(rows);
+        const std::string label = c.name + (on ? " int8" : " staged") + " prefill rows=" + std::to_string(rows);
         allocate(backend, b, plan);
         CommandGraph graph;
         splash::test::addMoeStep(graph, b.moe, m.weights, plan);
@@ -1346,9 +1359,9 @@ int int8Experts(MetalBackend &backend) {
             }
         }
       }
-      printf("%-8s %s prefill 263/33/16/1: gate/up worst %.1e, down %.1e of sum|x w|, %u rows bitwise the widest "
+      printf("%-15s %s prefill 263/33/16/1: gate/up worst %.1e, down %.1e of sum|x w|, %u rows bitwise the widest "
              "chunk's %s\n",
-             fmtName(f), on && takes && runs ? "int8  " : "staged", stats.gateUpWorst, stats.downWorst, compared,
+             c.name.c_str(), on && takes && runs ? "int8  " : "staged", stats.gateUpWorst, stats.downWorst, compared,
              failures > before ? "FAIL" : "ok");
     }
   }

@@ -609,16 +609,27 @@ std::vector<MoeFormatSet> moeFormatSets() {
   sets.push_back({"router-mixed", {{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, f32},
                                    {GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_BF16},
                                    {GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_BF16}}});
-  // Experts of MLX 4 and 5 bits take the int8 prefill passes where the
-  // device's plans run int8 activations and the family's routing has them
-  // (moeInt8Experts); MLX 3-bit ones (Flint's), Q8_0 ones (which the dense
-  // projections' int8 tile takes) and 4-bit experts beside other shared
-  // experts keep the staged passes.
-  for (const uint32_t format : {GGUF_FMT_AF3G64, GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_Q80})
+  // Experts in the formats quant_moe_int8_format takes (MLX affine 4-, 5- and
+  // 8-bit in groups of 64, 8-bit in groups of 128, and Q8_0), routed and shared
+  // independently, take the int8 prefill passes where the device's plans run
+  // int8 activations and the family's routing has them (moeInt8Experts); MLX
+  // 3-bit ones (Flint's) and blocks whose shared expert is in another format
+  // (af3g64, af8g32) keep the staged passes.
+  for (const uint32_t format :
+       {GGUF_FMT_AF3G64, GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_AF8G64, GGUF_FMT_AF8G128, GGUF_FMT_Q80})
     sets.push_back(
         {formatName(format), std::vector<BlockFormats>(4, {format, format, format, format, GGUF_FMT_AF8G64})});
   sets.push_back({"af4g64-shared-q8_0", std::vector<BlockFormats>(4, {GGUF_FMT_AF4G64, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64,
                                                                       GGUF_FMT_Q80, GGUF_FMT_AF8G64})});
+  sets.push_back({"af8g64-shared-af8g128",
+                  std::vector<BlockFormats>(4, {GGUF_FMT_AF8G64, GGUF_FMT_AF8G64, GGUF_FMT_AF8G64, GGUF_FMT_AF8G128,
+                                                GGUF_FMT_AF8G64})});
+  sets.push_back({"af4g64-shared-af3g64",
+                  std::vector<BlockFormats>(4, {GGUF_FMT_AF4G64, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64, GGUF_FMT_AF3G64,
+                                                GGUF_FMT_AF8G64})});
+  sets.push_back({"af8g64-shared-af8g32",
+                  std::vector<BlockFormats>(4, {GGUF_FMT_AF8G64, GGUF_FMT_AF8G64, GGUF_FMT_AF8G64, GGUF_FMT_AF8G32,
+                                                GGUF_FMT_AF8G64})});
   return sets;
 }
 
@@ -654,24 +665,32 @@ std::pair<uint32_t, bool> routerFormatOf(const MoeShape &shape, const std::vecto
 }
 
 // moeInt8Experts takes the routings the int8 passes compile alone: a block
-// whose six expert tensors, its shared slots' too, are af4g64 takes them
+// whose routed and shared expert tensors are in quant_moe_int8_format (even in
+// different formats, such as af8g64 routed with af8g128 shared) takes them
 // under every MoE family's routing but Inkling-2-Mini's (no shared expert, a
-// softcapped SwiGLU), and a block of Q8_0 under none.
+// softcapped SwiGLU), and a block with an unsupported format under none.
 void int8ExpertRoutings() {
   model::forEachFamily([&](const auto &family) {
     if (family.ffnKind != model::QwenFfnKind::SparseMoe) return;
     const MoeShape shape = family.moeBlockShape();
     const std::string name(family.family);
     const uint32_t h = shape.hiddenSize, n = shape.expertIntermediateSize, slots = shape.experts;
-    for (const uint32_t format : {GGUF_FMT_AF4G64, GGUF_FMT_Q80}) {
+    for (const auto [routed, shared] : {std::pair{GGUF_FMT_AF4G64, GGUF_FMT_AF4G64},
+                                        std::pair{GGUF_FMT_AF8G64, GGUF_FMT_AF8G64},
+                                        std::pair{GGUF_FMT_AF8G128, GGUF_FMT_AF8G128},
+                                        std::pair{GGUF_FMT_Q80, GGUF_FMT_Q80},
+                                        std::pair{GGUF_FMT_AF8G64, GGUF_FMT_AF8G128},
+                                        std::pair{GGUF_FMT_AF3G64, GGUF_FMT_AF3G64},
+                                        std::pair{GGUF_FMT_AF8G64, GGUF_FMT_AF3G64}}) {
       BlockMoeWeights block;
-      block.gate = {segment(format, slots * n, h), segment(format, n, h)};
-      block.up = {segment(format, slots * n, h), segment(format, n, h)};
-      block.down = {segment(format, slots * h, n), segment(format, h, n)};
+      block.gate = {segment(routed, slots * n, h), segment(shared, n, h)};
+      block.up = {segment(routed, slots * n, h), segment(shared, n, h)};
+      block.down = {segment(routed, slots * h, n), segment(shared, h, n)};
       const BlockMoeWeights *blocks[] = {&block};
-      const bool takes = format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini";
-      test::require(moeInt8Experts(shape, blocks) == takes, name + "'s " + formatName(format) + " experts " +
-                                                               (takes ? "miss" : "take") + " the int8 passes");
+      const bool takes = quant_moe_int8_format(routed) && quant_moe_int8_format(shared) && name != "Inkling-2-Mini";
+      test::require(moeInt8Experts(shape, blocks) == takes, name + "'s " + formatName(routed) + "/" +
+                                                                formatName(shared) + " experts " +
+                                                                (takes ? "miss" : "take") + " the int8 passes");
     }
   });
 }
@@ -1632,8 +1651,8 @@ int main(int argc, char **argv) {
     std::cout << "PASS kernel selection: " << computed.groups().size() << " groups of " << std::size(kDevices)
               << " devices match the golden; with int8 activations off every plan is its plan in bf16 activations\n";
     int8ExpertRoutings();
-    std::cout << "PASS kernel selection: the int8 expert passes take af4g64 experts under the routings they compile "
-                 "alone, Q8_0 ones under none\n";
+    std::cout << "PASS kernel selection: the int8 expert passes take quant_moe_int8_format experts (routed and shared "
+                 "independently) under the routings they compile alone, unsupported formats under none\n";
     narrowMoeSteps();
     std::cout << "PASS kernel selection: a MoE decode step of 9 to 16 rows reads them in place on 16-row tiles on "
                  "Apple10 and Apple11 and gathers them onto 8-row tiles on Apple9, on "

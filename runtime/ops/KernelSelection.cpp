@@ -453,8 +453,9 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
   const CompiledMoeRouting *routing = shape.compiledRouting();
   if (!routing || (routing->sharedSlices != 1 && routing->sharedSlices != 2) || !routing->activationSuffix.empty())
     return false;
-  const auto takes = [](const BlockExpertProjection &p) {
-    return p.routed.formatId == p.shared.formatId && quant_moe_int8_format(p.routed.formatId);
+  const auto takes = [&](const BlockExpertProjection &p) {
+    return quant_moe_int8_format(p.routed.formatId) &&
+           (!shape.sharedSlices || quant_moe_int8_format(p.shared.formatId));
   };
   return !blocks.empty() && std::ranges::all_of(blocks, [&](const BlockMoeWeights *block) {
     return takes(block->gate) && takes(block->up) && takes(block->down);
@@ -491,8 +492,9 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // A chunk's experts run the int8 passes where its dense projections run the
 // int8 prefill tile (int8PrefillPaths: a prefill chunk's, int8 activations
 // on, Apple10 and Apple11; more rows than the decode tiles' 64) and the
-// blocks' experts take the passes (MoeShape::int8Experts: af4g64 or af5g64,
-// not Q8_0, which the dense tile alone takes), once its routes average
+// blocks' experts take the passes (MoeShape::int8Experts: the formats in
+// quant_moe_int8_format, routed and shared independently), once its routes
+// average
 // kInt8PassRoutesPerExpert (6) or more an expert: the quantity that drives
 // the passes' cost, not the chunk's rows. Below it the int8 passes are not
 // shorter in every run, as the int8 tile runs both 16-row fragments of an
@@ -504,9 +506,11 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // 0.7% longer on the M5 Max (the 35B's 4, 1.005 and 1.007; Flash-Next's 3.1,
 // 1.004 twice), 0.3-5.7% shorter on the M5 Pro; from 6 on shorter in every
 // run, by 0.7-3.0% on the M5 Max and 1.5-8.2% on the M5 Pro at 6 to 12, 4-6%
-// at 16 and 15-21% at the 35B's 2,048 rows (64). So the 35B and the 122B (8
-// of 256) take them from 192 rows, Flint (6 of 256) from 256 and Flash-Next
-// (10 of 512) from 308.
+// at 16 and 15-21% at the 35B's 2,048 rows (64). On 8-bit experts (40-core M5
+// Max, gguf-moe-benchmark int8), full 2,048-row chunks take 7.3-9.7% less time
+// on af8g64, af8g128 and mixed af8g64/af8g128 (3.5-4.2% on Q8_0). So the 35B
+// and the 122B (8 of 256) take them from 192 rows, Flint (6 of 256) from 256
+// and Flash-Next (10 of 512) from 308.
 MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
                     const MoeShape &shape, uint32_t routerFormat, uint32_t rows) noexcept {
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
