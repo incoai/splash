@@ -10,7 +10,7 @@ fsspec==2026.7.0
 h11==0.16.0
 hf-xet==1.6.0
 httpcore==1.0.9
-httpx==0.28.1
+httpx[socks]==0.28.1
 huggingface_hub==1.28.0
 idna==3.19
 Jinja2==3.1.6
@@ -34,6 +34,7 @@ rich==15.0.0
 rpds-py==2026.6.3
 safetensors==0.8.0
 shellingham==1.5.4
+socksio==1.0.0
 tokenizers==0.22.2
 tqdm==4.70.0
 transformers==5.15.1
