@@ -851,17 +851,17 @@ and 32K tokens of context:
 
 | Model | `int8` | `rot8` | `rot-k8v4` | `rot-k5v4` | `rot4` |
 | --- | --- | --- | --- | --- | --- |
-| Qwen3.8-27B | 4.9e-4 / 4.6e-4 | 4.3e-4 / 4.0e-4 | 2.0e-3 / 2.1e-3 | 2.7e-3 / 3.3e-3 | 5.1e-3 / 6.4e-3 |
-| Inkling-2-Mini | 6.2e-3 / 5.3e-3 | 4.8e-3 / 4.3e-3 | 1.15e-2 / 1.13e-2 | 1.28e-2 / 1.20e-2 | 1.59e-2 / 1.73e-2 |
-| Qwen3.8-Flash-Next | 1.74e-2 / 1.55e-2 | 1.71e-2 / 1.67e-2 | 3.19e-2 / 3.51e-2 | 3.38e-2 / 3.58e-2 | 4.65e-2 / 4.57e-2 |
+| Qwen3.8-27B | 0.00047 / 0.00053 | 0.00039 / 0.00042 | 0.00205 / 0.00227 | 0.00316 / 0.00336 | 0.00537 / 0.00570 |
+| Inkling-2-Mini | 0.0069 / 0.0071 | 0.0061 / 0.0053 | 0.0127 / 0.0123 | 0.0154 / 0.0135 | 0.0180 / 0.0162 |
+| Qwen3.8-Flash-Next | 0.0122 / 0.0142 | 0.0118 / 0.0144 | 0.0250 / 0.0281 | 0.0266 / 0.0295 | 0.0343 / 0.0336 |
+| Qwen4-35B-A3B | 0.0146 / 0.0144 | 0.0145 / 0.0139 | 0.0239 / 0.0216 | 0.0248 / 0.0237 | 0.0310 / 0.0258 |
 
-A 4-bit tensor's store searches each group's step and refits the row's scale,
-which cuts `rot4`'s KL on Qwen3.8-27B by 15% (the table predates it) and changes no reader or page byte.
 `rot8` stays within INT8's quality at its size. The 4-bit formats cost more
-as their bits fall; 5-bit keys halve `rot4`'s loss on Qwen3.8-27B for 11%
-more memory. Qwen3.8-Flash-Next's larger figures are the model's, not the
-formats': rounding only its recurrent state to BF16, with BF16 KV, moves it
-as far as INT8 KV does (1.8e-2). On an M5 Ultra (64-core GPU) the 4-bit
+as their bits fall; 5-bit keys cut `rot4`'s loss on Qwen3.8-27B by 40% for
+11% more memory. A 4-bit store picks each group's step by search and refits
+the row's scale, which no reader sees. Qwen3.8-Flash-Next's and Qwen4-35B-A3B's
+larger figures are the models', not the formats': INT8 KV moves them nearly
+as far as `rot4` does. On an M5 Ultra (64-core GPU) the 4-bit
 formats take 2.5% to 8% more prefill time at 64K tokens on Qwen3.8-27B,
 about BF16's 8% at most, and 1% to 3% more a decode cycle; M3 and M4 GPUs
 were not measured. [dev/benchmarks/kv-formats.md](../dev/benchmarks/kv-formats.md) has

@@ -191,29 +191,35 @@ scales, groups of 16 or 64, a sink page or the first and last layers kept
 exact, and centred keys did no better at their bits; 5-bit keys took the most
 from an extra bit.
 
-Teacher-forced next-token KL against BF16 KV (`teacher-logits`), mean over
-2 windows of 2,048 rows after 8K and 32K tokens of the project's own docs
-(Qwen3.8-27B UD-Q4_K_XL) and 3 windows of 2,048 rows after 32K, 64K and 96K
-(Qwen4-35B-A3B UD-Q4_K_XL), M5 Ultra (64 GPU cores, 96 GB), Splash 1.8.0
-with the rotated formats (995bc646); bits a value include the scales, KV a token is
-Qwen3.8-27B's:
+Teacher-forced next-token KL against BF16 KV (`teacher-logits`), mean of
+2 windows of 2,048 rows after 8K and 32K tokens of the project's own docs,
+M5 Ultra (64 GPU cores, 96 GB), Splash 1.8.0 with this branch (da65ac4d);
+"earlier encoder" is the commit before it (995bc646). Bits a value include
+the scales and KV a token is Qwen3.8-27B's (Inkling-2's 128-dimension heads
+take 0.125 bit more in the 4- and 5-bit formats). Models: Qwen3.8-27B
+UD-Q4_K_XL, Qwen4-35B-A3B UD-Q4_K_XL, Qwen3.8-Flash-Next UD-IQ4_XS
+(`--expert-memory 57589M --ple-memory 2G`, which change no logit) and
+Inkling-2-Mini UD-Q4_K_M (KL over the ids its reference does not mask):
 
-| Format | Bits a value | KV a token | Qwen3.8-27B 8K / 32K | Qwen4-35B-A3B 32K / 64K / 96K |
-| --- | --- | --- | --- | --- |
-| `bf16` | 16 | 64 KB | 0 / 0 | 0 / 0 / 0 |
-| `int8` | 8.125 | 32.5 KB | | |
-| `rot8` | 8.125 | 32.5 KB | | |
-| `rot-k8v4` | 6.25 | 25 KB | | |
-| `rot-k5v4` | 4.875 | 19.5 KB | | |
-| `rot4` | 4.375 | 17.5 KB | 0.00537 / 0.00570 | 0.02579 / 0.02587 / 0.03098 |
-| `rot4`, earlier encoder | 4.375 | 17.5 KB | 0.00626 / 0.00674 | 0.02746 / 0.02841 / 0.03042 |
+| Format | Bits a value | KV a token | Qwen3.8-27B | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Inkling-2-Mini |
+| --- | --- | --- | --- | --- | --- | --- |
+| `bf16` | 16 | 64 KB | 0 | 0 | 0 | 0 |
+| `int8` | 8.125 | 32.5 KB | 0.00050 | 0.0145 | 0.0132 | 0.0070 |
+| `rot8` | 8.125 | 32.5 KB | 0.00040 | 0.0142 | 0.0131 | 0.0057 |
+| `rot-k8v4` | 6.25 | 25 KB | 0.00216 | 0.0228 | 0.0266 | 0.0125 |
+| `rot-k5v4` | 4.875 | 19.5 KB | 0.00326 | 0.0243 | 0.0280 | 0.0144 |
+| `rot4` | 4.375 | 17.5 KB | 0.00553 | 0.0284 | 0.0339 | 0.0171 |
+| `rot4`, earlier encoder | 4.375 | 17.5 KB | 0.00650 | 0.0289 | 0.0380 | 0.0181 |
+| `nvfp4` (Qwen4 only) | 4.5 | | | 0.0318 | | |
 
-The searched encoder lowers `rot4`'s mean KL by 14.9% on Qwen3.8-27B (0.00650
-to 0.00554, paired over the 4,098 rows, z -4.0) and by 4.2% on Qwen4-35B-A3B
-(0.02876 to 0.02755, z -1.4, not significant); true-token NLL moves by less
-than 0.01 on both. Both `rot4` rows were measured with the experiment branch's
-build of the same encoder (f72b320e, which this commit ports) against its
-build of the earlier one.
+Paired over the 4,098 rows, the searched encoder lowers `rot4`'s KL by 14.9%
+on Qwen3.8-27B (z -4.0), 10.7% on Qwen3.8-Flash-Next (z -3.0), 5.3% on
+Inkling-2-Mini (z -1.3) and 1.8% on Qwen4-35B-A3B (z -0.5). The 4-bit values
+of `rot-k8v4` and `rot-k5v4` move by less than 4% either way, none
+significant, as their keys dominate the loss. True-token NLL moves by less
+than 0.01 everywhere. Flash-Next's and Qwen4's larger figures at every format
+come from their block selection, which a KV change shifts: INT8 moves them
+nearly as far as `rot4`.
 
 Speed (`decode-profile`, Qwen3.8-27B, GPU time of the prefill of the prompt and
 the median one-lane decode cycle with its DFlash draft, one run each;
