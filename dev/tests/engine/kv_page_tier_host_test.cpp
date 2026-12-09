@@ -9,6 +9,7 @@
 #include "model/SsdReaders.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -57,11 +58,13 @@ std::vector<std::shared_ptr<SlotFile>> slotFiles(const kv::SlotFormat &format, u
   return files;
 }
 
-// Drives the tier as the engine does until every transfer is ready.
+// Drives the tier as the engine does until every transfer is ready: the
+// engine submits restores on every poll (whole restores past the tier's
+// concurrent cap stay queued until the next call), so this loop does too.
 void runUntilReady(Tier &tier, std::span<const std::unique_ptr<KvTransfer>> transfers) {
-  tier.submitRestores();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
   for (;;) {
+    tier.submitRestores();
     tier.poll();
     bool ready = true;
     for (const std::unique_ptr<KvTransfer> &transfer : transfers)
@@ -72,6 +75,98 @@ void runUntilReady(Tier &tier, std::span<const std::unique_ptr<KvTransfer>> tran
       throw std::runtime_error("KV transfers did not complete");
     std::this_thread::yield();
   }
+}
+
+// Holds the first restore in its scatter while the other reader finishes
+// later restores. A separate background task proves that reader returned
+// to scheduling, so readiness checks need no assumptions about IO timing.
+struct BlockedKvPages final {
+  test::HostKvPages data;
+  mutable std::atomic<bool> blocked{false}, released{false};
+
+  BlockedKvPages(kv::Layout layout, uint32_t pages) : data(layout, pages) {}
+  [[nodiscard]] kv::Layout layout() const { return data.layout(); }
+  [[nodiscard]] kv::PageForm form(uint32_t page) const { return data.form(page); }
+  void wait(uint32_t page) const {
+    if (page == 1) {
+      blocked.store(true);
+      released.wait(false);
+    }
+  }
+  [[nodiscard]] auto blockSpans(std::span<const uint32_t> pages) const {
+    wait(pages.front());
+    return data.blockSpans(pages);
+  }
+  [[nodiscard]] auto indexSpans(uint32_t page) const {
+    wait(page);
+    return data.indexSpans(page);
+  }
+  [[nodiscard]] auto layerSpans(uint32_t page, uint32_t layer) const { return data.layerSpans(page, layer); }
+};
+
+// Completed restores retire past a slow first read in both small whole
+// batches and index batches over the old watermark threshold. Retiring a
+// whole restore also makes room under the global cap for the queued one.
+void restoresRetireOutOfOrder(kv::Format format, bool index) {
+  const kv::Layout layout = index ? kv::Layout{1, 1, 256, format, 128, true, 0, 0, kv::Reads::SelectedBlocks}
+                                  : kv::Layout{1, 1, 256, format};
+  const uint32_t count = index ? 67 : Tier::kWholeRestoreReaders + 1;
+  BlockedKvPages pages(layout, count + 1);
+  pages.data.fill(0, 0x5eed);
+  if (index)
+    for (uint32_t page = 1; page <= count; ++page) pages.data.setForm(page, kv::PageForm::Index);
+  const kv::SlotFormat slotFormat(layout);
+  std::shared_ptr<DiskBudget> budget;
+  const auto readers = std::make_shared<model::SsdReaders>(2);
+  engine::BasicKvPageTier<BlockedKvPages> tier(pages, slotFormat, slotFiles(slotFormat, 1, budget), readers);
+  // Unblock before tier teardown even when a check throws.
+  struct Release final {
+    BlockedKvPages &pages;
+    ~Release() {
+      pages.released.store(true);
+      pages.released.notify_all();
+    }
+  } release{pages};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  const auto until = [&](auto ready) {
+    while (!ready()) {
+      require(std::chrono::steady_clock::now() < deadline, "out-of-order restore test timed out");
+      std::this_thread::yield();
+    }
+  };
+  const auto slot = tier.acquireSlot(layout.components(), cached, nullptr);
+  auto write = tier.demote(std::array<uint32_t, 1>{0}, slot, layout.components(), WriteClass::Reclaim, {});
+  require(write != nullptr, "out-of-order restore fixture could not write its slot");
+  until([&] { tier.poll(); return write->ready(); });
+  require(write->finish(), "out-of-order restore fixture write failed");
+  std::vector<std::unique_ptr<KvTransfer>> restores;
+  for (uint32_t page = 1; page <= count; ++page)
+    restores.push_back(tier.restore(slot, layout.components(), std::array<uint32_t, 1>{page}, {}));
+  tier.submitRestores();
+  const auto readersCaughtUp = [&] {
+    const auto marker = readers->start(1, [](size_t) {}, 1);
+    until([&] { return marker->ended(0); });
+    readers->stop(*marker);
+  };
+  readersCaughtUp();
+  tier.poll();
+  require(pages.blocked.load() && !restores.front()->ready(), "the first restore was not held back");
+  const uint32_t submitted = index ? count : Tier::kWholeRestoreReaders;
+  for (uint32_t task = 1; task < submitted; ++task)
+    require(restores[task]->ready() && restores[task]->finish(), "a slow read held a completed restore back");
+  if (!index) {
+    require(!restores.back()->ready(), "whole restores exceeded the global cap");
+    tier.submitRestores();
+    readersCaughtUp();
+    tier.poll();
+    require(restores.back()->ready() && restores.back()->finish() && !restores.front()->ready(),
+            "completed restores did not make room under the whole-restore cap");
+  }
+  pages.released.store(true);
+  pages.released.notify_all();
+  until([&] { tier.poll(); return restores.front()->ready(); });
+  require(restores.front()->finish(), "the held restore failed after release");
+  std::cout << "out-of-order restores " << kv::formatName(format) << (index ? " index\n" : " whole\n");
 }
 
 // Block b's pages, base page first: from b x kv::Layout::blockPages on.
@@ -140,7 +235,10 @@ void roundTrips(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout la
                 (index ? indexOf(pages, into) == indexOf(pages, page) : contentOf(pages, into) == contentOf(pages, page)),
             "a block did not come back from its slot byte for byte");
   }
-  require(wakes.load() == (layout.spillable() ? 2u : 1u), "a batch of restores did not wake the engine once");
+  // At least once per batch submitted: whole restores now submit in
+  // cap-sized chunks across polls (the concurrent whole-restore cap is
+  // global), so the wake count is the chunk count, not one per queue.
+  require(wakes.load() >= (layout.spillable() ? 2u : 1u), "a batch of restores did not wake the engine");
   std::cout << "round trips " << kv::formatName(layout.format) << " slot format v" << format.version() << '\n';
 }
 
@@ -447,6 +545,8 @@ int main() {
       teardown(readers, layout);
     }
     for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+      restoresRetireOutOfOrder(format, false);
+      restoresRetireOutOfOrder(format, true);
       // Qwen3.6-35B's layout, which keeps its spans' order, a windowed one,
       // and Qwen3.8-Flash-Next's, whose slots hold block records.
       for (const kv::Layout layout : {kv::Layout{10, 2, 256, format},

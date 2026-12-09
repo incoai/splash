@@ -119,12 +119,32 @@ public:
   // for `first` past the pages.
   void writeEntries(std::span<const uint32_t> pages, uint32_t first,
                     const metal::MetalBuffer &table) const;
+  // The complete reach of a previous write of one table. Its length makes
+  // the set reusable only when that whole table is the unchanged prefix:
+  // first == entries. Replacing entries must recompute reach, since an
+  // extent reached only by the old tail may have been released already.
+  struct TableReach final {
+    size_t entries = 0;
+    std::vector<uint32_t> extents;
+  };
+  // The same, returning the complete sorted/unique reach for the next
+  // write. A cached append walks only the tail; every other write collects
+  // reach from all pages, still leaving entries before `first` untouched.
+  // The caller supplies the previous write's result for this table, whose
+  // entries before `first` are unchanged (ModelBatchItem's contract), or
+  // an empty cache when there is none.
+  [[nodiscard]] TableReach writeEntries(std::span<const uint32_t> pages, uint32_t first,
+                                        const metal::MetalBuffer &table,
+                                        const TableReach &reachedBefore) const;
   // The same for an index table (ops::BlockIndex::tables), whose entries
   // reach the pages' block index, every page's whatever its form: the GPU
   // address of its extent's index plane, with the page's index in the low
   // bits (SPLASH_KV_PAGE_INDEX_MASK). std::logic_error also without an index.
   void writeIndexEntries(std::span<const uint32_t> pages, uint32_t first,
                          const metal::MetalBuffer &table) const;
+  [[nodiscard]] TableReach writeIndexEntries(std::span<const uint32_t> pages, uint32_t first,
+                                             const metal::MetalBuffer &table,
+                                             const TableReach &reachedBefore) const;
   // The page's memory as the host reaches it, and the only code that names
   // it: the bytes of each tensor in each slot the page's form holds, slot
   // by slot as keys, key scales, values and value scales, where
@@ -172,8 +192,9 @@ private:
   [[nodiscard]] std::vector<std::span<std::byte>> spans(uint32_t page, uint32_t regions) const;
   [[nodiscard]] std::array<std::span<std::byte>, 4> slotSpans(uint32_t page, uint32_t slot) const;
   template <class Entry>
-  void writeTable(std::span<const uint32_t> pages, uint32_t first, const metal::MetalBuffer &table,
-                  Entry entry) const;
+  [[nodiscard]] TableReach writeTable(std::span<const uint32_t> pages, uint32_t first,
+                                      const metal::MetalBuffer &table, Entry entry,
+                                      const TableReach &reachedBefore) const;
 
   metal::MetalBackend &backend_;
   metal::AllocationAdmission admitAllocation_;

@@ -372,7 +372,9 @@ CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
   if (probe && probe->owner_ == this && probe->kvGeneration_ == kv_.generation()) {
     blocks = probe->blocks_;
   } else {
-    extendMatch(fallback, prompt, identity);
+    // Counted like a probe's hashing: this fallback matched the whole
+    // prompt from the root, and its blocks were previously invisible here.
+    lookup_.probeHashedBlocks += extendMatch(fallback, prompt, identity);
     blocks = fallback;
   }
   if (!blocks.empty()) {
@@ -834,8 +836,12 @@ uint64_t Cache::growthPages(uint64_t bytes) const {
 }
 
 bool Cache::freesOnLanding(uint64_t block, const std::unordered_set<uint64_t> &freeing) const {
+  // Each child examined counts as a search visit, like the other walks':
+  // freeingDemotions() runs this per in-flight write per reach evaluation,
+  // and its cost was the one part of a reach reachVisits did not show.
   return kv_.leafOnceChildrenLeave(block) && !states_.stateResident(block) && !pool_.pageActive(kv_.page(block)) &&
          (kv_.residentLeaf(block) || std::ranges::all_of(kv_.children(block), [&](uint64_t child) {
+            ++searchVisits_;
             return kv_.page(child) == KvCache::noPage || freeing.contains(child);
           }));
 }

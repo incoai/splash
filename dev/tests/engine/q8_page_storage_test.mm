@@ -194,6 +194,11 @@ void commandsDeclareTheExtentsTheirTablesReach(const std::string &metallib) {
     require(declaresOnly({@"kv-extent-0", @"kv-extent-128"}) &&
                 *static_cast<const uint32_t *>(mismatches.contents()) == 0,
             "a partially rewritten table did not reach the extents of all its pages");
+    storage.writeEntries(pages, pages.size(), table);
+    uses.uses.clear();
+    (void)backend.submit(check);
+    require(declaresOnly({@"kv-extent-0", @"kv-extent-128"}),
+            "a table with an empty changed tail lost its prefix's reach");
 
     // Page 0 moves into extent 1, which only the cache held.
     const KvPageMoves moves = pool.compactExtent({});

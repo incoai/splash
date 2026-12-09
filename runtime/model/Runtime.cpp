@@ -509,6 +509,14 @@ struct Runtime::Impl {
   struct PageTableBinding final {
     uint64_t requestId = 0;
     uint64_t revision = 0;
+    // The extents each of the lane's tables reached at `revision`, as
+    // writeEntries/writeIndexEntries returned them: the base table's, one
+    // per window table, and the index table's. Each cache includes its
+    // previous length: an append can reuse the whole set, but a change to
+    // existing entries must recompute it to drop the old tail's extents.
+    kv::PageStorage::TableReach reachedBase;
+    std::vector<kv::PageStorage::TableReach> reachedWindows;
+    kv::PageStorage::TableReach reachedIndex;
   };
 
   // A lane's GPU tables: its page tables, one per page of a block
@@ -1355,13 +1363,32 @@ struct Runtime::Impl {
         first = std::min(item.pageTableFirstChanged, size);
     }
     if (first < size) {
-      kvPages.writeEntries(item.pageTable, first, tables.pages.front());
+      // first > 0 only on the incremental path above (same request, next
+      // revision), where entries below firstChanged are unchanged. Each
+      // cache's previous length lets PageStorage reuse reach for an append
+      // and recompute it when the changed tail replaces existing entries.
+      // A full write passes an empty cache and replaces every set.
+      const bool incremental = first != 0 && binding.reachedWindows.size() == item.windowTables.size();
+      const kv::PageStorage::TableReach noReach;
+      kv::PageStorage::TableReach reachedBase = kvPages.writeEntries(
+          item.pageTable, first, tables.pages.front(),
+          incremental ? binding.reachedBase : noReach);
+      if (binding.reachedWindows.size() != item.windowTables.size())
+        binding.reachedWindows.assign(item.windowTables.size(), {});
       for (uint32_t table = 0; table < item.windowTables.size(); ++table)
-        kvPages.writeEntries(item.windowTables[table], first, tables.pages[1 + table]);
+        binding.reachedWindows[table] = kvPages.writeEntries(
+            item.windowTables[table], first, tables.pages[1 + table],
+            incremental ? binding.reachedWindows[table] : noReach);
+      kv::PageStorage::TableReach reachedIndex;
       if (tables.index)
-        kvPages.writeIndexEntries(item.pageTable, first, tables.index);
+        reachedIndex = kvPages.writeIndexEntries(
+            item.pageTable, first, tables.index,
+            incremental ? binding.reachedIndex : noReach);
+      binding.reachedBase = std::move(reachedBase);
+      binding.reachedIndex = std::move(reachedIndex);
     }
-    binding = {entry.id, item.pageTableRevision};
+    binding.requestId = entry.id;
+    binding.revision = item.pageTableRevision;
     return tables;
   }
 

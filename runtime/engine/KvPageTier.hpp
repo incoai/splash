@@ -170,8 +170,15 @@ private:
   struct RestoreBatch final {
     std::shared_ptr<std::vector<Restore>> restores;
     std::shared_ptr<model::SsdReaders::Batch> batch;
-    std::vector<bool> retired;
+    // A byte per restore, not vector<bool>'s bit-packed proxies: poll()
+    // reads these every tick for every live batch.
+    std::vector<uint8_t> retired;
     size_t left = 0;
+    // Whole restores (a slot each, few readers) as opposed to index ones.
+    bool whole = false;
+    // Every restore before this watermark has retired. The scan still
+    // visits every later restore, so out-of-order endings retire promptly.
+    size_t scanFrom = 0;
   };
   [[nodiscard]] static std::shared_ptr<DiskSlot> diskSlot(const std::shared_ptr<KvDiskSlot> &slot);
   // std::logic_error unless the parts are some of the layout's components
@@ -194,6 +201,11 @@ private:
   std::vector<Restore> queued_;
   std::vector<RestoreBatch> batches_;
   uint32_t restores_ = 0;
+  // Whole restores submitted and not yet retired, across all live batches:
+  // the kWholeRestoreReaders cap is over this total, not per batch, so
+  // overlapping batches cannot oversubscribe the readers (and each whole
+  // task's slot-sized read memory) past the cap's intent.
+  uint32_t wholeRunning_ = 0;
 };
 
 // The tier of the pool's extents.
@@ -405,20 +417,29 @@ void BasicKvPageTier<Pages>::giveUp(const std::shared_ptr<KvDiskSlot> &copy, kv:
 template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
   // Index restores read a few KiB each, on every reader; a whole restore
   // reads a slot, so fewer of them run at once and their memory stays
-  // within kWholeRestoreReaders slots.
+  // within kWholeRestoreReaders slots -- counted across live batches
+  // (wholeRunning_), not per batch, so overlapping submissions cannot
+  // each claim the cap. Whole restores past the cap stay queued for the
+  // next call (poll() runs submitRestores every tick).
   for (const bool index : {true, false}) {
     const auto first = std::stable_partition(queued_.begin(), queued_.end(), [&](const Restore &restore) {
       return (restore.form == kv::PageForm::Index) != index;
     });
-    const auto count = static_cast<size_t>(queued_.end() - first);
+    size_t count = static_cast<size_t>(queued_.end() - first);
+    if (!index) {
+      const size_t room = wholeRunning_ < kWholeRestoreReaders ? kWholeRestoreReaders - wholeRunning_ : 0;
+      count = std::min(count, room);
+    }
     if (!count)
       continue;
+    const auto last = first + static_cast<std::ptrdiff_t>(count);
     // A batch that does not start leaves its restores queued for the next
     // call; one that starts is tracked without another allocation.
     batches_.reserve(batches_.size() + 1);
-    RestoreBatch batch{std::make_shared<std::vector<Restore>>(), nullptr, std::vector<bool>(count), count};
+    RestoreBatch batch{std::make_shared<std::vector<Restore>>(), nullptr, std::vector<uint8_t>(count), count,
+                       !index, 0};
     batch.restores->reserve(count);
-    std::move(first, queued_.end(), std::back_inserter(*batch.restores));
+    std::move(first, last, std::back_inserter(*batch.restores));
     try {
       // A failed read throws, and the readers try it once more. The batch
       // wakes the engine once every restore in it has ended.
@@ -433,7 +454,9 @@ template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
       std::move(batch.restores->begin(), batch.restores->end(), first);
       throw;
     }
-    queued_.erase(first, queued_.end());
+    queued_.erase(first, last);
+    if (!index)
+      wholeRunning_ += static_cast<uint32_t>(count);
     batches_.push_back(std::move(batch));
   }
 }
@@ -495,11 +518,18 @@ template <class Pages> void BasicKvPageTier<Pages>::poll() {
     writes_.erase(writes_.begin() + static_cast<std::ptrdiff_t>(index));
   }
   // A restore that ended lets its copy go: the cache may give the copy up
-  // once the restore has landed.
+  // once the restore has landed. Skip the retired prefix, but scan past
+  // unfinished restores: a later completion can release a whole-restore
+  // slot immediately, so a slow read never holds the other readers idle.
   for (auto batch = batches_.begin(); batch != batches_.end();) {
-    for (size_t index = 0; index < batch->retired.size(); ++index) {
-      if (batch->retired[index] || !batch->batch->ended(index))
+    size_t blocked = batch->retired.size();
+    for (size_t index = batch->scanFrom; index < batch->retired.size(); ++index) {
+      if (batch->retired[index])
         continue;
+      if (!batch->batch->ended(index)) {
+        blocked = std::min(blocked, index);
+        continue;
+      }
       Restore &restore = (*batch->restores)[index];
       restore.outcome->success = !batch->batch->failed(index);
       restore.outcome->ready = true;
@@ -507,7 +537,10 @@ template <class Pages> void BasicKvPageTier<Pages>::poll() {
       batch->retired[index] = true;
       --batch->left;
       --restores_;
+      if (batch->whole)
+        --wholeRunning_;
     }
+    batch->scanFrom = blocked;
     if (batch->left) {
       ++batch;
       continue;
