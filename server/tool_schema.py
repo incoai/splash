@@ -115,7 +115,7 @@ class ToolPolicy:
         them. The grammars are built together, so one budget bounds them."""
         budget = [MAX_FRAMED_SCHEMA_BYTES]
         return {
-            name: tool_argument_schema(_strict_schema(_json_type_names(schema)), budget)
+            name: tool_argument_schema(_strict_tool_schema(schema), budget)
             for name, schema in self.schemas.items()
             if name in self.strict
         }
@@ -514,6 +514,42 @@ def _extended(node):
     return bool(unions and keys - unions - {"type"})
 
 
+def _applied(root):
+    """The schemas of `root` that apply to its instances: those subschemas()
+    visits outside its definitions ($defs, definitions), and the definitions
+    a local reference among them reaches by its pointer. A definition nothing
+    refers to applies to nothing; a reference by anchor is read as reaching
+    them all, and definitions below the root as applied."""
+    definitions = {
+        _pointer((key, name)): definition
+        for key in ("$defs", "definitions")
+        if isinstance(root, dict) and isinstance(root.get(key), dict)
+        for name, definition in root[key].items()
+    }
+    if definitions:
+        root = {
+            key: value
+            for key, value in root.items()
+            if key not in ("$defs", "definitions")
+        }
+    pending = [root]
+    while pending:
+        for node in subschemas(pending.pop()):
+            if not isinstance(node, dict):
+                continue
+            yield node
+            ref = node.get("$ref")
+            if not isinstance(ref, str) or not definitions:
+                continue
+            ref = "#" + unquote(ref[1:])
+            reached = [
+                pointer
+                for pointer in definitions
+                if not ref.startswith("#/") or (ref + "/").startswith(pointer + "/")
+            ]
+            pending.extend(definitions.pop(pointer) for pointer in reached)
+
+
 def _strict_schema(schema):
     """The schema a strict tool's arguments are generated to, as XGrammar's
     strict mode generates them: an object that does not
@@ -523,8 +559,9 @@ def _strict_schema(schema):
 
     A schema that other schemas of the same instance extend, as an allOf
     does, may declare only some of its properties, and closing it would
-    refuse the others; a schema composed that way is left as declared."""
-    if any(_extended(node) for node in subschemas(schema) if isinstance(node, dict)):
+    refuse the others; a schema composed that way where it applies
+    (_applied) is left as declared."""
+    if any(_extended(node) for node in _applied(schema)):
         return schema
     output = copy.deepcopy(schema)
     for node in subschemas(output):
@@ -547,6 +584,33 @@ def _strict_schema(schema):
             elif not keys & {"items", "unevaluatedItems"}:
                 node["items"] = False
     return output
+
+
+def _strict_tool_schema(schema):
+    """The schema a strict tool's arguments are generated to: `_strict_schema`
+    of its parameters, except that parameters which say nothing but
+    annotations and identifiers (none, `{}`, `true`, a description, or only
+    `$defs`) are an object that takes no properties. Closed that way, such a
+    tool's arguments are `{}`; left to `_strict_schema`, which closes only a
+    node that says it is an object, they stayed any value."""
+    schema = _json_type_names(schema)
+    if schema is True:
+        schema = {}
+    if isinstance(schema, dict) and not (
+        set(schema) - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS
+    ):
+        return {**schema, "type": "object", "additionalProperties": False}
+    return _strict_schema(schema)
+
+
+def _object_root(schema):
+    """`schema` with its root an object where it names no type, as framing
+    reads a tool's parameters (_argument_shape): a call's arguments are an
+    object, and a JSON value of an untyped root is any value. A root `$ref`
+    keeps its target's type."""
+    if isinstance(schema, dict) and not schema.keys() & {"type", "$ref"}:
+        return {**schema, "type": "object"}
+    return schema
 
 
 def _lookup_tool_reference(ref, root):
@@ -1487,7 +1551,7 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
     if syntax.arguments == "json":
         strict_arguments = {
             name: _json_arguments(
-                _strict_schema(_json_type_names(policy.schemas[name]))
+                _object_root(_strict_tool_schema(policy.schemas[name]))
             )
             for name in policy.strict
         }
