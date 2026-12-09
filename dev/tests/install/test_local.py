@@ -19,7 +19,9 @@ from dev.tests.installer_fixtures import (
     PROCESSOR,
     QWEN4,
     RADIXARK_DRAFT,
+    RELEASE,
     FakeHub,
+    borrowing,
     cached_snapshot,
     draft_dir,
     family_config,
@@ -29,6 +31,8 @@ from dev.tests.installer_fixtures import (
     prepared_towers,
     selection,
     tensor_table,
+    tiktoken_target,
+    tokenizer_release,
     vision_fixture,
     write_gguf,
     write_target,
@@ -246,6 +250,35 @@ class LocalModelTest(unittest.TestCase):
             models.ModelError, f"the Hub cache has no snapshot of {missing}; {remedy}"
         ):
             self.prepare(target)
+
+    def test_a_tiktoken_target_takes_its_releases_tokenizer_from_the_hub_cache(self):
+        # A directory that holds only its release's tiktoken tokenizer is
+        # served the release's tokenizer from the Hub cache, at the family's
+        # commit of it, which a refusal names how to download.
+        borrowing(self)
+        target = tiktoken_target(self.root / "model", DENSE)
+        draft = draft_dir(self.root / "draft", DENSE)
+        with self.assertRaisesRegex(
+            models.ModelError,
+            "it holds only a tiktoken tokenizer, which Splash does not load, and "
+            f"its tokenizer is {RELEASE.repo}'s tokenizer-compat/: cannot resolve "
+            f"{RELEASE.repo}: .*; run 'hf download {RELEASE.repo} --revision "
+            f'{RELEASE.revision} --include "tokenizer-compat/\\*"\'',
+        ):
+            self.prepare(target, draft, language_only=True)
+        cached_snapshot(self.cache, RELEASE.repo, RELEASE.revision, tokenizer_release)
+        prepared = self.prepare(target, draft, language_only=True)
+        record = assembly.verify(prepared)
+        self.assertEqual(record["sources"]["tokenizer"], RELEASE.identity())
+        snapshot = self.cache / hub.folder_name(RELEASE.repo) / "snapshots"
+        self.assertEqual(
+            (prepared / "tokenizer/tokenizer.json").readlink(),
+            snapshot / RELEASE.revision / "tokenizer-compat/tokenizer.json",
+        )
+        self.assertEqual(
+            (prepared / "tokenizer/config.json").readlink(), target / "config.json"
+        )
+        self.assertEqual(pins(self.cache), [RELEASE.revision])
 
     def test_a_draft_the_family_named_before_stands_in_for_its_own(self):
         """Qwen4-35B-A3B's draft is incoai's; where the Hub cache lacks it,

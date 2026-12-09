@@ -20,7 +20,10 @@ The paths an assembly links, and what reads each:
                          tokenizer class
   tokenizer/<file>       the MLX tokenizer files, or tokenizer.json,
                          tokenizer_config.json and chat_template.jinja derived
-                         from the GGUF (server.py main)
+                         from the GGUF (server.py main), or, for an MLX
+                         target that holds only a tiktoken tokenizer, its
+                         family's release's tokenizer-compat/ files, a third
+                         source the record names ("tokenizer")
   draft/config.json, draft/<name>.safetensors
                          the DFlash2 checkpoint (ModelDescriptor.mm,
                          DraftCheckpoint.cpp), with the mask token's
@@ -201,7 +204,7 @@ def _well_formed(record):
         and record["vision_format"] in VISION_FORMATS
         and (not gguf_target or models.is_hex_digest(record["metadata"], 64))
         and isinstance(sources, dict)
-        and set(sources) == {"target", "draft"}
+        and set(sources) - {"tokenizer"} == {"target", "draft"}
         and all(
             isinstance(source, dict)
             and set(source) == {"repo", "revision"}
@@ -260,7 +263,9 @@ def pins(record):
 
 
 def source(record, role):
-    """An assembly's source, "target" or "draft", read without the Hub from
+    """An assembly's source, "target", "draft" or "tokenizer" (the release
+    whose tokenizer serves a target that holds only a tiktoken one,
+    upstream.borrowed_tokenizer), read without the Hub from
     what the assembly links: its local directory, or the snapshot its files
     lie in (_snapshots), however the Hub cache is configured now."""
     named = record["sources"][role]
