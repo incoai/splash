@@ -290,10 +290,11 @@ bool longChunk(const MoeShape &shape, uint32_t rows) {
 // round, any other load half of them a round. A long chunk's load whose next
 // block streams (`nextStreams`) reads it ahead in one step more.
 uint32_t loadSteps(const MoeShape &shape, uint32_t rows, bool nextStreams) {
-  // The store's (ExpertStore.cpp's kCycleRows), fewer than four 16-row lanes'.
+  // The store's (ExpertStore.cpp's kCycleRows and kMaxStagingPlaces).
   constexpr uint32_t cycleRows = 32;
-  const uint64_t places =
-      std::max<uint64_t>(2, std::min<uint64_t>(shape.experts, uint64_t{cycleRows} * shape.expertsPerToken));
+  constexpr uint64_t maxPlaces = 64;
+  const uint64_t places = std::max<uint64_t>(
+      2, std::min<uint64_t>({shape.experts, uint64_t{cycleRows} * shape.expertsPerToken, maxPlaces}));
   const uint64_t routable = std::min<uint64_t>(shape.experts, uint64_t{rows} * shape.expertsPerToken);
   const uint64_t perRound = rows <= cycleRows ? places : places / 2;
   return static_cast<uint32_t>((routable + perRound - 1) / perRound) + (longChunk(shape, rows) && nextStreams);
@@ -1908,6 +1909,182 @@ int streamedSourceChanges(const std::string &metallibPath, const MoeShape &shape
   return 0;
 }
 
+// Late read-ahead reads still in flight when the next block's load runs must
+// never leave a round short of staging places, at 1, 2 and 4 lanes (including
+// when all 64 places are needed in round 0 and when both routed and unrouted
+// read-ahead experts overlap). Uses BF16->Q8_0 built rows so each 512 KiB
+// read-ahead piece takes milliseconds on CPU while block 0 finishes on GPU in
+// ~0.1 ms, deterministically holding unrouted places across block 1's stage().
+int streamedLateReadAhead(MetalBackend &backend, const std::filesystem::path &directory) {
+  const MoeShape shape{1024, 128, 8, 512};
+  const uint32_t hidden = shape.hiddenSize, intermediate = shape.expertIntermediateSize;
+  const uint32_t n[3] = {intermediate, intermediate, hidden}, k[3] = {hidden, hidden, intermediate};
+  // Two distinct expert BF16 patterns in one compact (~6 MiB) file, reused
+  // across the 128 experts via separate TensorRows entries.
+  std::vector<uint8_t> bf16File;
+  std::array<std::array<uint64_t, 2>, 3> offsets{};
+  for (size_t p = 0; p < 3; ++p)
+    for (size_t variant = 0; variant < 2; ++variant) {
+      offsets[p][variant] = bf16File.size();
+      const std::vector<float> vals = activations(uint64_t{n[p]} * k[p]);
+      std::vector<__bf16> bits(vals.begin(), vals.end());
+      const auto *raw = reinterpret_cast<const uint8_t *>(bits.data());
+      bf16File.insert(bf16File.end(), raw, raw + bits.size() * sizeof(__bf16));
+    }
+  const std::filesystem::path path = directory / "late-read-ahead.bin";
+  splash::test::writeFile(path, bf16File);
+  const auto source = std::make_shared<splash::model::WeightSource>(path);
+  splash::model::gguf::StreamedExperts experts;
+  for (size_t p = 0; p < 3; ++p) {
+    splash::model::gguf::Repack &repack = experts.projections[p];
+    repack.format = Q80;
+    repack.rows = shape.experts * n[p];
+    repack.columns = k[p];
+    for (uint32_t e = 0; e < shape.experts; ++e) {
+      splash::model::gguf::TensorRows tr;
+      tr.name = "late-" + std::to_string(p) + "-" + std::to_string(e);
+      tr.type = kQuantFormats[Q80].ggml_type;
+      tr.offset = offsets[p][e & 1u];
+      tr.rows = n[p];
+      tr.rowBytes = rowBytes(Q80, k[p]);
+      tr.file = source.get();
+      tr.float16Type = splash::model::ggml::kBF16;
+      tr.float16RowBytes = uint64_t{k[p]} * sizeof(uint16_t);
+      repack.sources.push_back(std::move(tr));
+    }
+  }
+  // Build the matching resident model directly from the same BF16->Q8_0 repack
+  // and install a deterministic group router: column g (0..15) selects experts
+  // [8*g .. 8*g+7], while column 16..19 selects partial shifts for mixed overlap.
+  Model m = makeModel(backend, shape, {Q80, Q80, Q80, Q80, Q80, Q80});
+  for (size_t p = 0; p < 3; ++p) {
+    std::array<std::vector<uint8_t>, 2> variantNative;
+    const uint64_t expertBytes = uint64_t{n[p]} * rowBytes(Q80, k[p]);
+    for (size_t variant = 0; variant < 2; ++variant) {
+      variantNative[variant].resize(expertBytes);
+      splash::model::readRepackRows(experts.projections[p], variant * n[p], n[p], variantNative[variant].data());
+    }
+    m.routed[p].native.resize(shape.experts * expertBytes);
+    for (uint32_t e = 0; e < shape.experts; ++e)
+      std::memcpy(m.routed[p].native.data() + e * expertBytes, variantNative[e & 1u].data(), expertBytes);
+    m.routed[p].segment = planeSegment(backend, Q80,
+                                       repack(Q80, m.routed[p].native, m.routed[p].rows, m.routed[p].columns,
+                                              &m.routed[p].values),
+                                       m.routed[p].rows, m.routed[p].columns);
+  }
+  // Rebuild resident chunks on m.weights after updating m.routed segments.
+  m.weights.gate.routed = m.routed[0].segment;
+  m.weights.up.routed = m.routed[1].segment;
+  m.weights.down.routed = m.routed[2].segment;
+  m.weights.chunks = splash::ops::residentExpertChunks(m.weights);
+  std::vector<float> router(uint64_t{shape.experts} * hidden, 0.0f);
+  for (uint32_t g = 0; g < 16; ++g)
+    for (uint32_t r = 0; r < 8; ++r) router[uint64_t{g * 8 + r} * hidden + g] = 10.0f;
+  // Column 16 selects experts 4..11 (half overlapping group 0's 0..7).
+  for (uint32_t e = 4; e < 12; ++e) router[uint64_t{e} * hidden + 16] = 10.0f;
+  m.router.values = router;
+  m.router.segment = floatSegment(backend, router, shape.experts, hidden);
+  m.weights.router = m.router.segment;
+
+  StreamedBlocks blocks;
+  blocks.blocks = {experts, experts};
+  blocks.sources = source;
+  blocks.checks = {[file = source.get()] { file->checkUnchanged(); }};
+
+  const uint64_t slots = shape.experts + 8;
+  ExpertStoreOptions options = storeOptions(arenaBytes(m, slots) + kSpareBytes, blocks, shape);
+  ExpertStore store(backend, blocks, shape, options);
+  growToCap(store);
+  const uint64_t onePlaceBytes =
+      (splash::alignUp(uint64_t{n[0]} * rowBytes(Q80, k[0])) + splash::kHostPageBytes) +
+      (splash::alignUp(uint64_t{n[1]} * rowBytes(Q80, k[1])) + splash::kHostPageBytes) +
+      (splash::alignUp(uint64_t{n[2]} * rowBytes(Q80, k[2])) + splash::kHostPageBytes);
+  require(store.stats().stagingBytes == 64 * onePlaceBytes,
+          "compact staging did not cap at 64 places for a 128-expert block");
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+
+  const auto makeGroupedInput = [&](uint32_t rows, const std::vector<uint32_t> &cols) {
+    std::vector<float> in(uint64_t{kMaximumRows} * hidden, 0.0f);
+    for (uint32_t r = 0; r < rows; ++r) {
+      in[uint64_t{r} * hidden + cols[r % cols.size()]] = 1.0f;
+      // Non-zero tail so expert projections produce non-trivial outputs.
+      for (uint32_t c = 32; c < hidden; ++c) in[uint64_t{r} * hidden + c] = bf16(((r + c) % 7 - 3) * 0.125);
+    }
+    return in;
+  };
+
+  struct Case final {
+    uint32_t lanes;
+    std::vector<uint32_t> block1Cols;
+    const char *label;
+  };
+  const std::vector<Case> cases = {
+      {1, {8, 9, 10, 11, 12, 13, 14, 15}, "1 lane (8 rows, 64 unpredicted misses)"},
+      {2, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, "2 lanes (16 rows, 120 unpredicted misses)"},
+      {4, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, "4 lanes (32 rows, 120 unpredicted misses)"},
+      {4, {16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, "4 lanes (32 rows, mixed overlap + unrouted)"},
+  };
+
+  int failures = 0;
+  Buffers b0, b1;
+  freshRows(backend, b0, shape);
+  freshRows(backend, b1, shape);
+  for (const Case &c : cases) {
+    // Reset store residency so block 1 has 0 resident experts, then warm ONLY
+    // block 0's group 0 (experts 0..7) so block 0 has 0 misses and leaves all
+    // 64 staging places open for startAhead() of block 1's predicted 0..7.
+    store.release();
+    require(store.restore(splash::test::admitAll), "late read-ahead restore failed");
+    growToCap(store);
+    const StepPlan step = decodeStep(shape, c.lanes);
+    const uint32_t rows = step.plan.rows();
+    b0.input = makeGroupedInput(rows, {0});
+    b0.moe.input = bfloatBuffer(backend, b0.input, "late-b0-in");
+    b1.input = makeGroupedInput(rows, c.block1Cols);
+    b1.moe.input = bfloatBuffer(backend, b1.input, "late-b1-in");
+    const std::vector<uint16_t> want0 = runWeights(backend, m.weights, b0, step);
+    const std::vector<uint16_t> want1 = runWeights(backend, m.weights, b1, step);
+    // Warm block 0's 8 experts (group 0) via a separate command before the
+    // back-to-back two-block command.
+    require(runWeights(backend, streamed[0], b0, step) == want0,
+            std::string("late read-ahead warmup mismatch: ") + c.label);
+    // Release+restore isn't needed for block 1 since block 0 only loaded
+    // block 0's 8 experts; wait out any warmup read-ahead by resetting block 1
+    // residency cleanly (none of block 1 is resident yet, only warmup ahead
+    // might have landed in staging — overwrite staging cleanly by loading
+    // block 0 once more inside the combined graph).
+    allocate(backend, b0, step.plan);
+    allocate(backend, b1, step.plan);
+    std::memset(b0.moe.output.contents(), 0, b0.moe.output.sizeBytes());
+    std::memset(b1.moe.output.contents(), 0, b1.moe.output.sizeBytes());
+    verifyLanes(backend, b0, step);
+    verifyLanes(backend, b1, step);
+    CommandGraph graph;
+    splash::test::addMoeStep(graph, b0.moe, streamed[0], step.plan);
+    splash::test::addMoeStep(graph, b1.moe, streamed[1], step.plan);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    const auto *out0 = static_cast<const uint16_t *>(b0.moe.output.contents());
+    const auto *out1 = static_cast<const uint16_t *>(b1.moe.output.contents());
+    const std::vector<uint16_t> got0(out0, out0 + uint64_t{rows} * hidden);
+    const std::vector<uint16_t> got1(out1, out1 + uint64_t{rows} * hidden);
+    if (got0 != want0 || got1 != want1 || !slotsHoldTheirExperts(m, streamed[1], b1, step.plan) ||
+        !store.stats().failure.empty()) {
+      printf("  late read-ahead %s: output/slots mismatch or failure \"%s\" FAIL\n", c.label,
+             store.stats().failure.c_str());
+      ++failures;
+    }
+    // Follow-up decode step must still succeed (no latched store failure).
+    if (runWeights(backend, streamed[1], b1, step) != want1 || !store.stats().failure.empty()) {
+      printf("  late read-ahead %s follow-up: mismatch or failure \"%s\" FAIL\n", c.label,
+             store.stats().failure.c_str());
+      ++failures;
+    }
+  }
+  printf("streamed late read-ahead (1, 2 and 4 lanes, 64-place staging): %s\n", failures ? "FAIL" : "ok");
+  return failures;
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -1920,6 +2097,7 @@ int main(int argc, const char *argv[]) {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
       int failures = 0;
+      failures += streamedLateReadAhead(backend, directory.path());
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,
                shape.expertIntermediateSize);
