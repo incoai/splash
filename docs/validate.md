@@ -307,7 +307,11 @@ each, in
 `make benchmark-backend MODEL=...` adds the 2K to 128K contexts the memory
 plan holds; `backend-benchmark --context-lengths` sets those contexts, and
 `--short-idle SECONDS` leaves the engine idle before each short prompt, so that
-its first tokens are those of a next turn after that pause. The second
+its first tokens are those of a next turn after that pause.
+`BACKEND_BENCHMARK_ARGS` passes such options to `make benchmark-backend`.
+`--max-memory SIZE` bounds the engine as serve's `--max-memory` does (bytes,
+or with a K, M or G suffix of 1024, 1024^2 or 1024^3), for a benchmark of a
+model on a Mac it must share. The second
 compares this build with a retained checkout's in ABBA
 order, as the release check does ([Release check](#release-check)), and writes
 `backend-regression.json` there. Neither is a comparison with another engine
@@ -343,7 +347,16 @@ builds' runs take the same steps and route the same experts, and its
 `--step-rows T` has every step take T rows, for a step's cost by its rows; each width also reports its tokens per
 cycle and wall ms per token, and prints its fused cycles in the order they
 ran and their mean: a greedy prompt runs the same cycles every time, so two
-builds compare cycle by cycle.
+builds compare cycle by cycle. `--step-cap 8|16` has the steps that
+`--step-rows` or `--lane-rows` force take that lane cap, as the start's
+measured step classes do, in place of the cap their rows need; `--plain`
+forces its own steps and takes neither. `--max-memory SIZE` (decode-profile
+and teacher-logits) holds the tool's memory governor, which admits its KV
+pages and states, to SIZE as serve's limit holds the engine's, and refuses
+any Metal allocation past SIZE in all, the weights' included, so that a run
+fails as a Mac with less memory would instead of pressing on the host; that
+cap is a test build's (`BackendInstrumentation::capAllocations`), which
+serving never links.
 
 To compare the model's numerics with another engine on the same weights,
 `make teacher-logits MODEL=... TEACHER_LOGITS_ARGS='TOKENS OUTPUT --window END:ROWS ...'`
@@ -353,7 +366,10 @@ window, the fp32 logits of the prefill's final position and of ROWS decode
 positions after it, each computed by a verify row forced to the true next
 token, in `OUTPUT-END.f32`, and prints how well they predict the true ids. It
 also takes `--kv-format`, `--state-format`, `--activations`, `--weights`,
-`--expert-memory` and `--ple-memory`, and, with `--captures yes`, writes the
+`--expert-memory`, `--ple-memory` and `--max-memory`, and `--cycle-rows N`
+has each decode cycle verify N of a draft's block's query rows, down to 1,
+the single-row decode kernels, each window's ROWS then a multiple of N.
+With `--captures yes` it writes the
 rows of the target layers the model's draft reads (its `target_layer_ids`: each
 layer's output rows, or, for Inkling 2, the rows passed into each application
 and at id 48 the final norm's, [Drafts](models.md#drafts)) at the positions a

@@ -383,6 +383,16 @@ bool commandOutOfMemory(NSError *error) noexcept {
 struct AllocationAccounting {
     std::atomic<uint64_t> allocatedBytes{0};
     std::atomic<uint64_t> peakAllocatedBytes{0};
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+    // BackendInstrumentation::capAllocations: the most bytes the buffers
+    // hold, zero for no cap.
+    uint64_t cap = 0;
+    void checkCap(uint64_t bytes) const {
+        const uint64_t held = allocatedBytes.load(std::memory_order_relaxed);
+        if (cap && (held > cap || bytes > cap - held))
+            throw MetalAllocationError("Metal allocation exceeds the backend's allocation cap");
+    }
+#endif
 };
 
 struct MetalAllocation;
@@ -433,6 +443,10 @@ struct MetalAllocation {
 
     // Takes the buffer, which joins the residency set and the accounting.
     void attach(id<MTLBuffer> allocated) {
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+        // What it charges, which Metal may round past the length checked.
+        accounting->checkCap(allocated.allocatedSize);
+#endif
         buffer = allocated;
         bytes = allocated.allocatedSize;
         if (auto kept = residency.lock()) kept->add(buffer);
@@ -2554,6 +2568,9 @@ MetalBuffer MetalBackend::wrapSharedMemory(void *address, uint64_t bytes,
     allocation->owner = owner;
     if (!label.empty()) allocation->label = checkedNSString(label, "buffer label");
     allocation->residency = impl_->residency;
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+    impl_->accounting->checkCap(bytes);
+#endif
     // Metal may keep the buffer past our last view, so its deallocator holds
     // the owner too.
     id<MTLBuffer> buffer = [impl_->device
@@ -2590,6 +2607,9 @@ void MetalBackend::restoreMemory(const MetalBuffer &buffer) {
     MetalAllocation &allocation = impl_->baseAllocation(buffer);
     if (allocation.buffer)
         throw MetalBackendError("Metal buffer memory is not released");
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+    impl_->accounting->checkCap(allocation.length);
+#endif
     allocation.attach(impl_->newBuffer(allocation.length, allocation.storage,
                                        allocation.label));
     impl_->sampleDeviceMemory();
@@ -2812,6 +2832,10 @@ void BackendInstrumentation::snapshotAfter(MetalBackend &backend, std::string pi
 std::vector<std::vector<uint8_t>> BackendInstrumentation::takeSnapshot(MetalBackend &backend) {
     backend.impl_->snapshotPipeline.clear();
     return std::exchange(backend.impl_->snapshot, {});
+}
+
+void BackendInstrumentation::capAllocations(MetalBackend &backend, uint64_t bytes) {
+    backend.impl_->accounting->cap = bytes;
 }
 
 void BackendInstrumentation::stageExpertTiles(MetalBackend &backend) {

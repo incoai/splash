@@ -2,9 +2,9 @@
 # decode-profile sends its chat and counting requests in the model's own
 # tokens: built in for the Qwen families and Flint, by --chat-tokens for
 # another family's model, whose vocabulary lacks Qwen's tokens. Without
-# --chat-tokens such a model, a malformed --chat-tokens file or a prompt
-# token outside the vocabulary is refused before a device or metallib is
-# opened.
+# --chat-tokens such a model, a malformed --chat-tokens file, a prompt
+# token outside the vocabulary or an invalid option is refused before a
+# device or metallib is opened.
 set -eu
 binary=$1
 configs=$2/inkling-2-mini
@@ -49,6 +49,30 @@ printf '1 2\n3\n4\n5 201024\n' >"$work/chat"
 refuses "--chat-tokens token 201024 lies outside the model's vocabulary of 201024 tokens" --chat-tokens "$work/chat"
 echo '5 201024' >"$work/prompt"
 refuses "--prompt token 201024 lies outside the model's vocabulary of 201024 tokens" --prompt "$work/prompt"
+
+# Malformed --max-memory, --step-cap and the options that exclude each other
+# are refused as well, before the model's record or a device is read.
+rejects() {
+    expected=$1
+    shift
+    status=0
+    "$binary" "$work/missing.metallib" "$model" "$@" >"$work/out" 2>"$work/err" || status=$?
+    if [ "$status" -ne 1 ] || ! grep -Fq -- "$expected" "$work/err" || [ -s "$work/out" ]; then
+        echo "decode-profile did not refuse $*: $expected" >&2
+        cat "$work/err" >&2
+        exit 1
+    fi
+}
+for value in 0 -1 1x 1.5G ''; do
+    rejects '--max-memory takes a size such as 24G' --max-memory "$value"
+done
+for value in 4 12 32; do
+    rejects '--step-cap takes' --step-cap "$value"
+done
+rejects '--step-cap needs --step-rows or --lane-rows' --step-cap 8
+rejects '--plain forces its own steps' --plain 1 --step-rows 4
+rejects '--plain forces its own steps' --plain 1 --lane-rows 2 --step-cap 8
+rejects '--images takes no other option than --cycles and --max-memory' --images 2x2 --step-rows 4
 
 # Tokens inside the vocabulary pass: the profile goes on to open the metallib.
 printf '1 2\n3\n4\n5 201023\n' >"$work/chat"
