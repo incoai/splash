@@ -2762,16 +2762,44 @@ void Cache::setWantedChains(std::vector<std::span<const uint64_t>> chains) {
   // previous order then; its readers are order-insensitive (keptStates
   // collects then sorts, certainReuse searches, checkInvariants counts).
   {
-    std::vector<uint64_t> lasts;
-    lasts.reserve(chains.size());
-    for (const std::span<const uint64_t> chain : chains)
-      if (!chain.empty())
-        lasts.push_back(chain.back());
-    std::ranges::sort(lasts);
-    std::vector<uint64_t> current(wanted_.states().begin(), wanted_.states().end());
-    std::ranges::sort(current);
-    if (lasts == current)
-      return;
+    const auto current = wanted_.states();
+    size_t count = 0;
+    bool sameOrder = true;
+    for (const auto chain : chains)
+      if (!chain.empty()) {
+        sameOrder = sameOrder && count < current.size() && chain.back() == current[count];
+        ++count;
+      }
+    if (count == current.size()) {
+      if (sameOrder)
+        return;
+      bool same;
+      // Small waiting queues also change often. Their bounded multiset
+      // comparison needs no allocation or sorting on the rebuild path;
+      // matching order above is the usual unchanged-queue case.
+      constexpr size_t kSmallTips = 16;
+      if (count <= kSmallTips) {
+        same = std::ranges::all_of(chains, [&](const auto chain) {
+          return chain.empty() ||
+                 std::ranges::count(current, chain.back()) ==
+                     std::ranges::count_if(chains, [&](const auto other) {
+                       return !other.empty() && other.back() == chain.back();
+                     });
+        });
+      } else {
+        std::vector<uint64_t> lasts;
+        lasts.reserve(count);
+        for (const auto chain : chains)
+          if (!chain.empty())
+            lasts.push_back(chain.back());
+        std::vector<uint64_t> previous(current.begin(), current.end());
+        std::ranges::sort(lasts);
+        std::ranges::sort(previous);
+        same = lasts == previous;
+      }
+      if (same)
+        return;
+    }
   }
   RestoredChains wanted;
   for (const std::span<const uint64_t> chain : chains)

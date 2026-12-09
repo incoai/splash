@@ -8763,6 +8763,28 @@ void testResumePointAndWantedChainsAreCertainReuse() {
     }
     return units;
   };
+  // Tip equality ignores queue order and empty chains, but preserves
+  // duplicates. Exercise both bounded and sorted comparisons at their boundary:
+  // replacing the last copy of another tip must release that state's keep.
+  const CacheProbe otherProbe = cache.probe(other, {});
+  for (const size_t count : {16u, 17u}) {
+    std::vector<std::span<const uint64_t>> chains(count, probe.restoredChain());
+    chains.back() = otherProbe.restoredChain();
+    cache.setWantedChains(chains);
+    require(offered({.cls = ClaimClass::Growth}, {.stateBuffers = 1}).first == 0,
+            "a wanted tip did not protect its state");
+    std::ranges::reverse(chains);
+    chains.push_back({});
+    cache.setWantedChains(chains);
+    require(offered({.cls = ClaimClass::Growth}, {.stateBuffers = 1}).first == 0,
+            "reordering wanted tips or adding an empty chain changed their keeps");
+    chains.front() = probe.restoredChain();
+    cache.setWantedChains(chains);
+    require(offered({.cls = ClaimClass::Growth}, {.stateBuffers = 1}).first == 1,
+            "replacing a wanted tip's last occurrence did not release its state");
+    cache.checkInvariants();
+  }
+  cache.setWantedChains({probe.restoredChain()});
   // Prompt 1's state (wanted), prompt 2's and prompt 3's (the resume point).
   for (const ClaimSpec spec : {ClaimSpec{.cls = ClaimClass::InService}, ClaimSpec{.cls = ClaimClass::Start},
                                ClaimSpec{.cls = ClaimClass::Host, .takesReuse = true}})
