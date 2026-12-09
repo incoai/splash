@@ -2225,7 +2225,7 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < entries.size(); ++lane) {
       QwenTargetRequest request = targetRequest(*entries[lane]);
       request.tokens = tokens;
-      targetModel->prepareVerifyLane(lane, history, request);
+      targetModel->prepareVerifyLane(lane, history, request, {});
       items[lane] = {.requestId = entries[lane]->id, .logicalPosition = history, .pageTable = pages};
     }
     for (const ops::StepRows &step : preparedSteps(static_cast<uint32_t>(entries.size()))) {
@@ -2271,7 +2271,7 @@ struct Runtime::Impl {
     std::array<LaneProposals, kLaneCount> proposals{};
     for (uint32_t lane = 0; lane < width; ++lane) {
       Request &entry = *entries[lane];
-      prepareDecodeLane(entry, items[lane], lane);
+      prepareDecodeLane(entry, items[lane], lane, {});
       depths[lane] = kDecodeRows - 1;
       proposals[lane] = proposeChain(entry, lane, samplingPolicy(entry), depths[lane]);
       positions[lane] = items[lane].logicalPosition;
@@ -2590,11 +2590,13 @@ struct Runtime::Impl {
   // Writes a lane's inputs that the CPU makes: the anchor at row 0 of the
   // lane's draft input rows (whose other rows the draft's block fills with
   // mask tokens), the draft's RoPE positions of its rows, and the target's
-  // own inputs of its verify rows (QwenTarget::prepareVerifyLane). The
-  // verify's tokens, the anchor's among them, and its RoPE rows follow the
-  // layout the cycle's selector writes (encodeBatchVerifyInput).
+  // own inputs of its verify rows (QwenTarget::prepareVerifyLane), given
+  // `path`, the tokens of its verify path the CPU knows (its anchor first; a
+  // warmup's none). The verify's tokens, the anchor's among them, and its
+  // RoPE rows follow the layout the cycle's selector writes
+  // (encodeBatchVerifyInput).
   void prepareDecodeLane(Request &entry, const ModelBatchItem &item,
-                         uint32_t lane) {
+                         uint32_t lane, std::span<const uint32_t> path) {
     if (!entry.resident || !entry.promptComplete || !entry.pendingToken) {
       throw std::logic_error("decode request is not ready");
     }
@@ -2615,7 +2617,7 @@ struct Runtime::Impl {
     draftInput[0] = *entry.pendingToken;
     std::fill(draftInput + 1, draftInput + kDraftRows,
               geometry.target.maskToken);
-    targetModel->prepareVerifyLane(lane, item.logicalPosition, targetRequest(entry));
+    targetModel->prepareVerifyLane(lane, item.logicalPosition, targetRequest(entry), path);
 
     // The draft's RoPE rows are its verify block's positions, kDecodeRows a
     // lane, the draft's rows the first: the draft is a text model over
@@ -3521,6 +3523,7 @@ struct Runtime::Impl {
           items_(items.begin(), items.end()), reads_(std::move(reads)), step_(step),
           count_(std::move(count)), planned_(planned), wake_(std::move(completion)) {
       submit(draft);
+      impl_.targetModel->startVerifyReads();
     }
 
     void advance() override {
@@ -4315,7 +4318,13 @@ Runtime::decodeAsync(const BatchPlan &plan,
       laneResult.ownSelections = std::min(cutoff->row, ExecutionLimits::targetVerifyRows);
     }
 
-    impl_->prepareDecodeLane(entry, item, lane);
+    // Its verify path's tokens the CPU knows: its anchor, then its host
+    // chain as far as the step's rows may reach along it.
+    std::array<uint32_t, kDecodeRows> path{*entry.pendingToken};
+    const uint32_t chain = std::min({proposals[lane].chain, depths[lane], step.laneCap - 1});
+    std::copy_n(contents<uint32_t>(impl_->decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"), chain,
+                path.begin() + 1);
+    impl_->prepareDecodeLane(entry, item, lane, std::span(path).first(1 + chain));
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (!impl_->plainRows)
 #endif
@@ -4371,6 +4380,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // rows of the decode arena and nothing a lane keeps.
   CommandGraph target = impl_->newGraph(Impl::GraphSite::DecodeTarget);
   const auto targetPart = [&] {
+    impl_->targetModel->startVerifyReads();
     impl_->encodeBatchVerifyInput(target, step, Impl::anchorPositions(entries, items));
     impl_->encodeBatchEmbedding(target, DecodeTensor::InputTokens,
                                 impl_->decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step.rows);

@@ -461,9 +461,12 @@ void Qwen4ExpTarget::addInsideCapture(metal::CommandGraph &graph, metal::MetalBu
   addCaptureHistory(graph, steps_.prefillScratch(0), 0, std::move(auxiliaryIn), {.row = 1, .auxiliary = captured});
 }
 
-void Qwen4ExpTarget::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request) {
-  steps_.prepareVerifyLane(lane, position, request);
+void Qwen4ExpTarget::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
+                                       std::span<const uint32_t> path) {
+  steps_.prepareVerifyLane(lane, position, request, path);
 }
+
+void Qwen4ExpTarget::startVerifyReads() { steps_.startVerifyReads(); }
 
 void Qwen4ExpTarget::addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const {
   steps_.addVerifyInput(graph, input);
