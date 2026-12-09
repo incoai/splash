@@ -453,6 +453,7 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
 // over 128-row tiles: a plain projection in one
 // dispatch per format, over the column tiles of its segments of that format
 // (a fused projection's segments otherwise run as small grids of their own),
+// 32-column tiles where 64-column ones leave cores idle (prefillColumns),
 // a projection with an epilogue in one dispatch per segment. Rows past the
 // chunk's stay inside the budget-sized prefill buffers, and the simdgroups of
 // a tile that only hold them skip their matmuls.
@@ -486,8 +487,10 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
         bindings.insert(bindings.end(), {s.plane0, s.plane1Slot(), s.meta});
       }
       bindings.push_back(b.output);
-      graph.add(prefillKernel(group.front()->name(), epilogue), std::move(bindings), params,
-                {rowTiles, columns / GGUF_TILE_COLUMNS, 1}, {GGUF_PREFILL_THREADS, 1, 1});
+      // A grid that leaves cores idle runs the narrow tile (prefillColumns).
+      const uint32_t tile = prefillColumns(calibration_, w.rows, columns, k);
+      graph.add(prefillKernel(group.front()->name(), epilogue) + (tile == GGUF_TILE_COLUMNS ? "" : "_n32"),
+                std::move(bindings), params, {rowTiles, columns / tile, 1}, {GGUF_PREFILL_THREADS, 1, 1});
     }
     return;
   }

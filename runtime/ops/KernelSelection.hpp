@@ -76,6 +76,15 @@ struct SplitChoice final {
                                                              Int8Activations int8Activations, StepKind step,
                                                              LinearWorkload workload, const UnitFormats &unit);
 
+// The column tile of a plain prefill dispatch (Linear::addGgufPrefill: one
+// format's segments of a projection without an epilogue) of `rows` rows over
+// `columns` columns and `k` inputs: the narrow tile's
+// GGUF_PREFILL_NARROW_COLUMNS where the device takes it
+// (ProjectionCalibration::narrowPrefillWaves), its grid of 64-column tiles
+// holds fewer threadgroups than that many per core and K whole narrow steps;
+// else GGUF_TILE_COLUMNS.
+[[nodiscard]] uint32_t prefillColumns(const KernelCalibration &calibration, uint32_t rows, uint32_t columns,
+                                      uint32_t k) noexcept;
 // The tile of a float projection of `rows` rows into `outputSize` columns of
 // rows in `formatId` (QuantizedSegment::rows).
 [[nodiscard]] FloatTile selectFloatTile(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize,

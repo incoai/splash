@@ -136,6 +136,10 @@ struct ProjectionCalibration final {
   // decode-tile plan of more rows than the column tile holds, and the
   // register and staged tiles none but the int8 decode tiles' (decodeInt8).
   std::optional<MatrixLaw> matrixSplits = std::nullopt;
+  // A plain prefill dispatch whose grid of 64-column tiles holds fewer
+  // threadgroups than this many per core runs the narrow prefill tile
+  // (prefillColumns); 0 never.
+  uint32_t narrowPrefillWaves = 0;
 };
 
 struct FloatTileCalibration final {
@@ -478,11 +482,24 @@ inline constexpr ProjectionCalibration kApple10Projection{
 // Inkling's 3072 x 2304 Q8_0 projections at 56 and 64 rows. The 40-core M5 Max,
 // unmeasured, takes the 32-core one's.
 inline constexpr uint32_t kApple10LargeGpuCores = 32;
+// On the 40-core M5 Max a plain prefill dispatch of fewer than two
+// threadgroups a core runs the narrow tile (prefillColumns), whose 32-column
+// tiles in 128-input steps double the grid at the same stage bytes: on 22
+// Q8_0 shapes of 64 to 2048 columns and K 2048 to 8192, at 256 to 2048 rows,
+// whose 64-column grids held 2 to 64 threadgroups, it took 22-42% less time
+// (Qwen4-35B-A3B's hyper-connection down projection, 256 x 8192, 37% less at
+// 512 rows; its GDN beta/alpha segment, 64 x 2048, 41% less), and nowhere
+// more. At 128 threadgroups it took 21% less to 1% more, at 256 up to 17% more
+// (1024 x 8192 at 2048 rows), so wider grids keep the 64-column tile. The
+// 32-core M5 Max takes the 40-core one's, unmeasured; smaller Apple10 GPUs and
+// Apple11 keep the 64-column tile, unmeasured.
+inline constexpr uint32_t kApple10LargeNarrowPrefillWaves = 2;
 inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
   ProjectionCalibration row = kApple10Projection;
   WaveLaw law = kApple10StagedLaw;
   law.wideSaturating = 4;
   row.stagedSplits = law;
+  row.narrowPrefillWaves = kApple10LargeNarrowPrefillWaves;
   return row;
 }();
 
