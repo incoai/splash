@@ -87,7 +87,7 @@ void loadImages(MetalBackend &backend, model::WeightImages &images, const std::f
                                    [&](const model::GgufFile &file, model::gguf::PlanOptions options) {
                                      return model::gguf::planImages(file, architecture(geometry), geometry, options);
                                    }};
-  model::GgufTargetLoader loader(backend, images, {path}, plan, {}, {}, weights);
+  model::GgufTargetLoader loader(backend, images, {{path}, std::nullopt}, plan, {}, {}, weights);
   for (uint32_t layer = 0; layer < geometry.layers; ++layer) static_cast<void>(loader.layer(layer));
   static_cast<void>(loader.head());
   static_cast<void>(loader.embedding());

@@ -120,7 +120,14 @@ public:
   // whose split.* keys must describe these files (a part read alone is
   // refused), and every file's tensors, each tagged with its file. Of
   // headers alone, where its tensor data starts is not set.
-  explicit GgufFile(std::span<WeightSource *const> sources, GgufContents contents = GgufContents::Files);
+  //
+  // With a table file, a GGUF of its own (`splash serve --ple`): each tensor
+  // it holds, which the files must hold in the same shape, is read from it
+  // instead, in its type there, as the n-gram table of another quantization
+  // is. Its metadata is not the GGUF's, so a table stamped as a part of any
+  // split loads.
+  explicit GgufFile(std::span<WeightSource *const> sources, GgufContents contents = GgufContents::Files,
+                    WeightSource *table = nullptr);
 
   [[nodiscard]] const WeightSource &source() const noexcept { return *sources_.front(); }
   [[nodiscard]] const WeightSource &source(uint32_t file) const { return *sources_.at(file); }
@@ -134,6 +141,8 @@ public:
   [[nodiscard]] const GgufTensor &require(std::string_view name) const;
 
 private:
+  // No file yet: what a table file's header is parsed into.
+  GgufFile() = default;
   void parse(WeightSource &source, uint32_t file, GgufContents contents);
   std::vector<WeightSource *> sources_;
   GgufMetadata metadata_;
@@ -147,6 +156,13 @@ private:
   std::map<std::string, size_t, std::less<>> index_;
 };
 
+// The files of a GGUF target: its one file, or every part of a split one in
+// split order, and its table file, if it has one (GgufFile's).
+struct TargetGgufFiles final {
+  std::vector<std::filesystem::path> parts;
+  std::optional<std::filesystem::path> table;
+};
+
 // A GGUF's files, open, and the header parsed from them (GgufFile): one file
 // or every part of a split one, in split order, or their headers alone. The
 // header and the plans made from it read the files in place, so it neither
@@ -154,6 +170,7 @@ private:
 class OpenGguf final {
 public:
   explicit OpenGguf(const std::vector<std::filesystem::path> &paths, GgufContents contents = GgufContents::Files);
+  explicit OpenGguf(const TargetGgufFiles &files, GgufContents contents = GgufContents::Files);
   OpenGguf(const OpenGguf &) = delete;
   OpenGguf &operator=(const OpenGguf &) = delete;
 
