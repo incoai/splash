@@ -228,6 +228,9 @@ struct AttentionCalibration final {
   // (KernelCalibration::memoryBytesPerSecond); 0 for a device that reports no
   // core count.
   uint64_t memoryBytesPerSecond = 0;
+  // Whether the Qwen4 INT8 sparse split takes a compact tile for up to two
+  // rows of a single decode lane.
+  bool sparseTwoRowInt8 = false;
 };
 
 // A decode step's pass on 8-row expert tiles splits K in two partitions
@@ -768,6 +771,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                               : cores <= kApple9SmallGpuCores ? kApple9SmallAttention : kApple9Attention;
   attention.cores = cores;
   attention.memoryBytesPerSecond = device.memoryBytesPerSecond;
+  attention.sparseTwoRowInt8 = gpu == GpuClass::Apple9 && cores == 40;
   const bool pro = gpu == GpuClass::Apple10 && cores >= kApple10ProGpuCores && cores < kApple10LargeGpuCores;
   MoeCalibration moe = !pro                              ? kThirtyTwoRowMoe
                        : cores < kApple10ProMoeFromCores ? kApple10SixteenCoreMoe
