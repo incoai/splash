@@ -63,6 +63,7 @@ struct Qwen4Scratch final {
   metal::MetalBuffer qsaListCounts;
   metal::MetalBuffer qsaBlockKeys;
   metal::MetalBuffer qsaRowMasks;
+  metal::MetalBuffer qsaSelectScratch;
   // A looped layout's adapter steps' (Qwen4ExpTarget::addLoop): the streams
   // entering the loop's first pass and the pass before's exit, each a row's
   // through the loop, and the entry's projection input and a step's delta.

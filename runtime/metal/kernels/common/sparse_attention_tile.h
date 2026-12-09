@@ -23,7 +23,7 @@ constant uint SplashSparseNoEntry = 0xffffffffu;
 // Splits take runs of whole units of this many blocks, a multiple of every
 // format's step, so that the split and reduce kernels of either format share
 // one partition.
-constant uint SplashSparsePartitionBlocks = 8;
+constant uint SplashSparsePartitionBlocks = SPLASH_SPARSE_PARTITION_BLOCKS;
 // A split takes at least this many entries of a long list: it writes
 // partials of every fused row of the tile, which the reduce reads back, and
 // fewer blocks per split would move more partials than KV. A short list

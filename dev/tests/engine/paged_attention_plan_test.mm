@@ -175,6 +175,21 @@ void checkSplitRule(uint32_t queryHeads, kv::Layout layout) {
           std::array{40U, 131'072U, 32U}, std::array{16U, 1000U, 16U}})
       require(planOf(sequenceOf(history, rows), queryHeads, layout).sequences()[0].splits == splits,
               "a sequence's split count changed: " + std::to_string(rows) + " rows after " + std::to_string(history));
+  if (sparse) {
+    const auto selectedPlan = [&](uint32_t history, uint32_t rows, uint32_t selected) {
+      const kv::ChunkedPrefillParams seq = sequenceOf(history, rows);
+      return ops::PagedAttention::plan(std::span(&seq, 1), queryHeads, layout, kApple10Row, kBf16,
+                                       ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, queryHeads, layout),
+                                       {.selectedBlocks = selected});
+    };
+    for (const auto [rows, history, selected, splits] :
+         {std::array{8U, 120U, 512U, 4U}, std::array{8U, 1920U, 512U, 32U}, std::array{1U, 131'072U, 512U, 32U},
+          std::array{4U, 131'072U, 512U, 43U}, std::array{8U, 32'768U, 512U, 65U},
+          std::array{8U, 131'072U, 512U, 86U}, std::array{8U, 524'288U, 512U, 86U},
+          std::array{8U, 1'000'000U, 512U, 86U}, std::array{1U, 131'072U, 2048U, 43U}})
+      require(selectedPlan(history, rows, selected).sequences()[0].splits == splits,
+              "sparse selectedBlocks split count disagrees");
+  }
 }
 
 // A command's sequences share dispatches while their tiles' splits fit the
