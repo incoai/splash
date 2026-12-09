@@ -114,7 +114,8 @@ metal::DispatchSize RelativeAttentionPlan::directGroups(const Dispatch &dispatch
 }
 
 bool RelativeAttention::stores(kv::Layout layout) noexcept {
-  return layout.valid() && layout.kvHeads == kKvHeads && layout.headDimension == kHeadDimension &&
+  return layout.valid() && (kv::formatBit(layout.format) & kv::kElementFormats) && layout.kvHeads == kKvHeads &&
+         layout.headDimension == kHeadDimension &&
          layout.reads == kv::Reads::EveryPage && !layout.valuesTokenMajor && !layout.indexDimension;
 }
 
@@ -272,8 +273,10 @@ void RelativeAttention::addProjection(metal::CommandGraph &graph, const Relative
     params.tiles += kv::attentionTiles(sequences[s].chunk_tokens);
   }
   graph.add("relative_attention_" + kernelFormat(layout) + "_prepare" + (variant.positionScaled ? "_scaled" : ""),
-            std::move(bindings), params, {kQueryHeads + kKvHeads, command.mostRows, sequences.size()},
-            {kHeadDimension, 1, 1});
+            std::move(bindings), params,
+            {kQueryHeads + kKvHeads, (command.mostRows + SPLASH_TARGET_KV_BLOCK_TOKENS - 1) / SPLASH_TARGET_KV_BLOCK_TOKENS,
+             sequences.size()},
+            {256, 1, 1});
 }
 
 PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const RelativeAttentionPlan &plan,

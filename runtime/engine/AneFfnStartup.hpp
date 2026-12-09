@@ -150,9 +150,10 @@ struct AneFfnStart final {
 // one whose plan still holds the context `requested` asks for, or with none
 // the automatic context (AneFfnOutcome::context). Every step is arithmetic
 // but a given split's, which is set up here and takes the given least chunk,
-// no breaker, and nothing remembered. Where the Neural Engine refused this
-// Mac's split of the model, within the units the plan holds, twice in a row,
-// the GPU runs alone; otherwise the split is
+// no breaker, and nothing remembered, its units within the limit as
+// finishAneFfn's where the Neural Engine refuses more. Where the Neural
+// Engine refused this Mac's split of the model, within the units the plan
+// holds, twice in a row, the GPU runs alone; otherwise the split is
 // Pending: the plan holds the most units, and finishAneFfn sets it up. Logs
 // the outcome, a split a relaunch's context refuses in a plain line: the
 // server, not the user, asked for that context. A failure leaves the GPU
@@ -172,7 +173,10 @@ startAneFfn(const AneFfnModel &model, const AneFfnSetting &setting, RequestedCon
 // the calibration's mixer reads more than a tenth longer than the one this
 // start's prefill gives: one taken on a busier Mac. Else it is calibrated
 // (AneFfnStartup.cpp), the mixer the rest of that prefill's layer, and a
-// split it finds remembered, no split not. The split judges itself against the
+// split it finds remembered, no split not: where the Neural Engine refuses a
+// split that gives it more channels than a function takes on every Mac
+// (ops::AneFfn::kMostAneChannels), the calibration takes the units within
+// them before the refusal counts. The split judges itself against the
 // GPU alone as calibrated (ops::ane_ffn::Breaker), and a split that stops for
 // losing keeps the calibration; the Neural Engine's refusals count in a row
 // (ops::ane_ffn::Calibration). Fails as startAneFfn does.

@@ -114,7 +114,7 @@ tokens when memory permits. To override a setting, pass it to `splash serve`.
 | `--idle-release off` | Keep the model loaded while idle (default timeout: 10m). |
 | `--max-context 100K` | Set the context limit. |
 | `--language-only` | Skip vision and serve text only. |
-| `--kv-format bf16` | Use BF16 KV cache. Default: INT8. |
+| `--kv-format bf16` | Use BF16 KV cache (Qwen4: also `nvfp4`). Default: INT8. |
 | `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
 | `--cached-states exact` | Cache recurrent states unquantized. Default: INT8. |
 | `--activations bf16` | Use BF16 activations. |

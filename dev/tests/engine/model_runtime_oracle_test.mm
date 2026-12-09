@@ -3237,6 +3237,145 @@ void requireConstrainedThinkingEndWaitsForItsMask(model::Runtime &executor) {
   std::cout << "constrained_thinking_budget=PASS\n";
 }
 
+// A thinking budget whose model opens its thinking itself
+// (ThinkingBudget::start) caps the block its output begins with, or that its
+// prompt opened, and ends with it; where the model opens its thinking again
+// after text (RequestThinkingReturns), it counts every block the output
+// opens, wherever it opens one, from the token after the opening's last, and
+// a block the model closes keeps the tokens it left for the next; once none
+// is left, the block open takes the end, and the request never selects that
+// token again. The model here opens no such block, so the checks name tokens
+// of its greedy output g, or the prompt's last, as the opening's last: until
+// a block opens, a request decodes as one without a budget, cycle for cycle.
+// - The prompt's last token: g's first 3 tokens, then the end.
+// - g[0], without RequestThinkingReturns: the same, a token later.
+// - g[k], the first token past g[0] that g has not selected before: without
+//   RequestThinkingReturns, g, whose start it is not; with it, the output is
+//   g's through it, then the budget's tokens and its end.
+// - The token g selects a third time first, which also ends thinking: the
+//   block its first occurrence opens closes at its second with one token of
+//   the budget left, and the end follows that token in a later block.
+// - With no token left from the start, a greedy, sampled or constrained
+//   request never selects the token its output without a budget selects
+//   first, its first token after the prompt, nor a greedy one g[k].
+void requireSelfOpeningThinkingBudgetCapsEveryBlock(model::Runtime &executor) {
+  const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
+  const uint32_t promptTokens = static_cast<uint32_t>(prompt.size());
+  const std::array<std::vector<uint32_t>, 1> pageTables{pageRange(108, 4)};
+  const std::array<uint64_t, 1> ids{331};
+  const uint32_t close = targetTokens->thinkEnd;
+  constexpr uint32_t kTokens = 64;
+  const auto decode = [&](std::optional<ThinkingBudget> budget, float temperature, bool constrained,
+                           bool returns = true) {
+    EngineRequest request = makeRequest(ids[0], prompt, kTokens);
+    request.sampling.temperature = temperature;
+    request.sampling.seed = 0x5eed;
+    if (budget && returns)
+      request.flags = RequestThinkingReturns;
+    request.thinkingBudget = std::move(budget);
+    if (constrained)
+      request.constraint = ConstraintMode::TokenMask;
+    beginCold(executor, request, 0);
+    const ModelStepResult prefilled = prefillChunk(executor, ids[0], 0, prompt, pageTables[0]);
+    std::vector<uint32_t> tokens;
+    if (constrained) {
+      require(prefilled.nextDecodeStage == DecodeStage::ApplyInitialMask,
+              "a constrained self-opening thinking budget fixture skipped its first mask");
+      const auto everyToken = [](size_t, uint32_t) { return std::vector<uint32_t>(targetTokens->maskWords(), ~0U); };
+      tokens = decodeConstrainedTogether(executor, ids, promptTokens, pageTables, kTokens, everyToken)[0].tokens;
+    } else {
+      requireOpen(prefilled, "self-opening thinking budget");
+      tokens = decodeTogether(executor, ids, promptTokens, pageTables, kTokens)[0].tokens;
+    }
+    executor.end(ids[0]);
+    return tokens;
+  };
+  // The block, counted from 1, whose budget ran out, 0 where none did, as
+  // the output follows the budget: a block opens at `opening` and closes at
+  // the close or `alsoEnds`, and once no thinking token is left, the end
+  // follows, after which no block opens.
+  const auto blockOfEnd = [&](const std::vector<uint32_t> &tokens, uint32_t opening, uint32_t alsoEnds,
+                              uint32_t budget, const std::vector<uint32_t> &end) {
+    uint32_t blocks = 0, ended = 0, left = budget;
+    bool open = false;
+    for (size_t at = 0; at < tokens.size(); ++at) {
+      const uint32_t token = tokens[at];
+      if (!open) {
+        require(!ended || token != opening, "a request whose thinking budget ran out opened another block");
+        open = token == opening;
+        if (open)
+          ++blocks;
+      } else if (!left) {
+        const size_t length = std::min(end.size(), tokens.size() - at);
+        require(std::equal(end.begin(), end.begin() + length, tokens.begin() + at),
+                "a block whose thinking budget ran out did not take its end");
+        at += length - 1;
+        open = false;
+        ended = blocks;
+      } else if (token == close || token == alsoEnds) {
+        open = false;
+      } else {
+        --left;
+      }
+    }
+    return ended;
+  };
+
+  const std::vector<uint32_t> g = decode(std::nullopt, 0.0F, false);
+  size_t k = 1;
+  while (k < g.size() && (g[k] == close || std::find(g.begin(), g.begin() + k, g[k]) != g.begin() + k))
+    ++k;
+  require(k + 8 < g.size(), "the thinking prompt's greedy output repeats itself from its start");
+  for (const std::vector<uint32_t> &end : targetTokens->thinkingEnds) {
+    // The output is g's first `first` tokens, then the end.
+    const auto capped = [&](const std::vector<uint32_t> &tokens, size_t first) {
+      return tokens.size() >= first + end.size() && std::equal(g.begin(), g.begin() + first, tokens.begin()) &&
+             std::equal(end.begin(), end.end(), tokens.begin() + first);
+    };
+    require(capped(decode(ThinkingBudget{3, end, close, {prompt.back()}}, 0.0F, false, false), 3),
+            "a self-opening thinking budget did not cap the block its prompt opened");
+    require(capped(decode(ThinkingBudget{3, end, close, {g[0]}}, 0.0F, false, false), 4),
+            "a self-opening thinking budget did not cap the block its output began with");
+    require(decode(ThinkingBudget{3, end, close, {g[k]}}, 0.0F, false, false) == g,
+            "a thinking budget whose output began otherwise capped a block it opened later");
+    const std::vector<uint32_t> tokens = decode(ThinkingBudget{3, end, close, {g[k]}}, 0.0F, false);
+    require(tokens.size() > k && std::equal(g.begin(), g.begin() + k + 1, tokens.begin()) &&
+                blockOfEnd(tokens, g[k], close, 3, end) == 1,
+            "a self-opening thinking budget did not cap the block its output opened at token " + std::to_string(k));
+  }
+
+  std::vector<size_t> occurrences;
+  for (size_t third = 0; third < g.size() && occurrences.size() < 3; ++third) {
+    occurrences.clear();
+    for (size_t index = 0; index <= third && g[third] != close; ++index)
+      if (g[index] == g[third])
+        occurrences.push_back(index);
+  }
+  require(occurrences.size() == 3, "the thinking prompt's greedy output selects no token three times");
+  const uint32_t repeated = g[occurrences[0]];
+  const auto shared = static_cast<uint32_t>(occurrences[1] - occurrences[0]);
+  const std::vector<uint32_t> reopened = decode(ThinkingBudget{shared, {close}, repeated, {repeated}}, 0.0F, false);
+  require(blockOfEnd(reopened, repeated, repeated, shared, {close}) >= 2,
+          "a self-opening thinking budget did not keep the token its first block left for a later one");
+
+  for (const bool constrained : {false, true}) {
+    for (const float temperature : {0.0F, 0.7F}) {
+      const std::vector<uint32_t> reference =
+          constrained || temperature > 0.0F ? decode(std::nullopt, temperature, constrained) : g;
+      require(!reference.empty() && reference[0] != close, "a self-opening thinking budget fixture closed at once");
+      const std::vector<uint32_t> tokens =
+          decode(ThinkingBudget{0, {close}, close, {reference[0]}}, temperature, constrained);
+      require(!tokens.empty() && std::ranges::find(tokens, reference[0]) == tokens.end(),
+              "a request with no thinking token left selected the token that opens a block");
+    }
+  }
+  const std::vector<uint32_t> spent = decode(ThinkingBudget{0, {close}, close, {g[k]}}, 0.0F, false);
+  require(spent.size() > k && std::equal(g.begin(), g.begin() + k, spent.begin()) &&
+              std::ranges::find(spent, g[k]) == spent.end(),
+          "a request with no thinking token left selected the token that opens a block, or another before it");
+  std::cout << "self_opening_thinking_budget=PASS first_new_token=" << k << " shared_by=" << repeated << "\n";
+}
+
 // Under --verify-rows all a cycle's rows do not follow its output left, as
 // 1.6.2's did not: a lane of 2 to 9 tokens left (a block's rows and one)
 // verifies the draft's block a lane of 64 left does, and emits the start of
@@ -4570,14 +4709,16 @@ void requireGrammarChainsAreVerified(model::Runtime &executor, const model::Mode
 }
 
 // Every attention layer's K/V in the slot of `position` of a lane's pages, as
-// stored: of each KV head its keys, values, and with INT8 pages the key and
-// value scales of its row, layer by layer.
+// stored: of each KV head its keys, values, and their scales where its format
+// has them, layer by layer.
 std::vector<uint8_t> slotBytes(const kv::PageStorage &pages, std::span<const uint32_t> pageTable, uint64_t position) {
   const kv::Layout layout = pages.layout();
   require(position / kv::kPageTokens < pageTable.size(), "a K/V slot past its lane's pages");
   const auto token = static_cast<uint32_t>(position % kv::kPageTokens);
   const uint32_t dimension = layout.headDimension;
-  const uint64_t element = layout.format == kv::Format::Int8 ? 1 : sizeof(uint16_t);
+  const uint64_t row = layout.dataBytesPerTokenHead(), scaleRow = layout.scaleBytesPerTokenHead();
+  // Dimension-major values, of a format of one element a dimension.
+  const uint64_t element = row / dimension;
   std::vector<uint8_t> bytes;
   for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer) {
     const std::array<std::span<std::byte>, 4> spans =
@@ -4587,16 +4728,16 @@ std::vector<uint8_t> slotBytes(const kv::PageStorage &pages, std::span<const uin
       bytes.insert(bytes.end(), data, data + count);
     };
     for (uint32_t head = 0; head < layout.kvHeads; ++head) {
-      append(SPLASH_KV_KEYS, splash_kv_key_element(head, token, 0, dimension) * element, dimension * element);
-      for (uint32_t at = 0; at < dimension; ++at)
-        append(SPLASH_KV_VALUES,
-               (layout.valuesTokenMajor ? splash_kv_key_element(head, token, at, dimension)
-                                        : splash_kv_value_element(head, token, at, dimension)) *
-                   element,
-               element);
-      if (layout.format == kv::Format::Int8)
+      const uint64_t place = uint64_t{head} * kv::kPageTokens + token;
+      append(SPLASH_KV_KEYS, place * row, row);
+      if (layout.valuesTokenMajor)
+        append(SPLASH_KV_VALUES, place * row, row);
+      else
+        for (uint32_t at = 0; at < dimension; ++at)
+          append(SPLASH_KV_VALUES, splash_kv_value_element(head, token, at, dimension) * element, element);
+      if (scaleRow)
         for (const uint32_t scales : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
-          append(scales, splash_kv_scale_element(head, token) * sizeof(float), sizeof(float));
+          append(scales, place * scaleRow, scaleRow);
     }
   }
   return bytes;
@@ -7337,7 +7478,7 @@ int main(int argc, char **argv) {
     // expert tiles stay every other check's.
     model::ModelLoadOptions loadOptions;
     if (argc < 3)
-      fail("usage: model-runtime-oracle METALLIB MODEL_ROOT [--kv-format int8|bf16] [--state-format fp32|bf16] "
+      fail("usage: model-runtime-oracle METALLIB MODEL_ROOT [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] "
            "[--cached-states int8|exact] "
            "[--ane-ffn-share SHARE] [--ane-ffn-fault EVALUATION] [--weights original|auto] [--ple-memory SIZE] "
            "[--expert-memory SIZE] [--max-context TOKENS] [--lanes N] [--spill-tokens N] [--spill-window PAGES] "
@@ -7364,8 +7505,9 @@ int main(int argc, char **argv) {
       }
       else if (option == "--kv-format" && i + 1 < argc) {
         const std::string_view value(argv[++i]);
-        if (value != "int8" && value != "bf16") fail("invalid KV format");
-        format = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+        const std::optional<kv::Format> parsed = kv::parseFormat(value);
+        if (!parsed) fail("invalid KV format");
+        format = *parsed;
       } else if (option == "--state-format" && i + 1 < argc) {
         const std::string_view value(argv[++i]);
         if (value != "fp32" && value != "bf16") fail("invalid state format");
@@ -7414,6 +7556,7 @@ int main(int argc, char **argv) {
         EngineMemoryPolicy::hostAvailableReserveBytes(device.physicalMemoryBytes);
     const std::filesystem::path modelRoot(argv[2]);
     const auto descriptor = model::servedFor(model::inspectModelRoot(modelRoot), maxContext);
+    if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format)) fail(*refusal);
     targetTokens = &oracleTokens(descriptor);
     imagePatchPixels = descriptor.capabilities.imagePatchPixels;
     targetPaddingRows =
@@ -7861,6 +8004,7 @@ int main(int argc, char **argv) {
     requireThinkingBudgetClosesThinking(executor);
     requireThinkingBudgetKeepsLookupChains(executor);
     requireConstrainedThinkingEndWaitsForItsMask(executor);
+    requireSelfOpeningThinkingBudgetCapsEveryBlock(executor);
     requireCyclesVerifyTheirOutputLeft(executor);
     requireConstrainedFirstTokensKeepTheirLanes(executor);
     requireThinkingEndVerifiesItsTokens(executor, model);
@@ -9032,7 +9176,13 @@ int main(int argc, char **argv) {
         std::cout << "shared_head other_prompts_kv_alike=0 score_difference=" << difference
                   << " conv_cos=" << convolution.cosine << " recurrent_cos=" << recurrent.cosine
                   << " best_held=" << bestHeld << " lead=" << lead << " alone_rounding=" << rounding << '\n';
-        require(convolution.cosine > 0.99 && recurrent.cosine > 0.99,
+        // A KV format of fewer than 8 bits a value (NVFP4) moves a value a
+        // whole code, up to half its block's scale, where the expert tiles'
+        // rounding takes it across a midpoint, and the states after carry
+        // more of that rounding: Qwen4-35B-A3B's NVFP4 convolution states
+        // kept 0.987 here where INT8's keep 0.992.
+        const double bound = kv::formatFacts(format)->dataBits < 8 ? 0.98 : 0.99;
+        require(convolution.cosine > bound && recurrent.cosine > bound,
                 "a sparse MoE score lane's GDN state left the expert tiles' rounding beside the other lanes' prompts");
         require(bestHeld || lead <= 2.0F * rounding,
                 "a sparse MoE score lane's best option changed beside the other lanes' prompts though its lead "

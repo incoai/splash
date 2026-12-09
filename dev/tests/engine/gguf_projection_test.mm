@@ -144,6 +144,7 @@ const char *epilogueName(LinearEpilogue e) {
     case LinearEpilogue::GateUp: return "gate/up";
     case LinearEpilogue::UpWithGate: return "up-with-gate";
     case LinearEpilogue::HyperLow: return "hyper-low";
+    case LinearEpilogue::HyperMix: return "hyper-mix";
   }
   return "?";
 }
@@ -457,6 +458,7 @@ void checkValues(const Outcome &out, const Want &want, const Want &gate, const s
           break;
         case LinearEpilogue::UpWithGate: check("the output", i, out.output[i], withGate(p, bf16ToFloat(aux[i]))); break;
         case LinearEpilogue::HyperLow: check("the output", i, out.output[i], withLow(p)); break;
+        case LinearEpilogue::HyperMix: break;
         case LinearEpilogue::GateUp:
           check("the gate", i, out.gate[i], gate(i));
           check("the output", i, out.output[i], withGate(p, bf16ToFloat(out.gate[i])));
@@ -954,8 +956,10 @@ void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
 // splits and lie within fp64 with them; chunks of 33-64 rows run the 48- and 64-row tiles, alike, and also at eight
 // partitions, which the split law takes for some shapes, where K takes them, and chunks of 65-128 rows the tiles' two
 // row groups of 48 or 64 rows (65 and 97 rows with a padded second group), alike. Every chunk's last 1 and 4 rows, on its
-// tile and splits at their own height, equal its rows bitwise. Each of `formats` ([1024, K]) at each epilogue, and a
-// fused projection at its segments' column offsets.
+// tile and splits at their own height, equal its rows bitwise. A plain chunk, where K takes the narrow prefill tile's
+// steps, runs that tile as a 40-core Apple10 picks it for so few threadgroups and the 64-column tile as Apple9 does,
+// bitwise alike. Each of `formats` ([1024, K]) at each epilogue, and a fused projection at its segments' column
+// offsets.
 void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std::vector<Fmt> &formats) {
   constexpr uint32_t kChunks[] = {168, 136}, kSimdgroupRows = 32;
   // The split chunks' partitions: the most up to four that take whole 32-input groups.
@@ -1007,6 +1011,25 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
                        [](uint16_t v) { return v == kUnwritten; }))
         fail(name + ": simdgroups past the chunk write their rows");
       if (tileOutput.empty()) tileOutput = whole.output;
+      // A plain chunk on the narrow prefill tile, as a 40-core Apple10 runs a grid of so few threadgroups
+      // (prefillColumns), and on the 64-column tile, as Apple9 runs every one: bitwise each other's, on any GPU.
+      if (epilogue == LinearEpilogue::None && K % GGUF_PREFILL_NARROW_STEP == 0) {
+        const auto on = [&](uint32_t family) {
+          DeviceCapabilities device;
+          device.appleGpuFamily = family;
+          device.gpuCoreCount = 40;
+          return run(backend, Linear(device, Int8Activations::Off, StepKind::Prefill), tiles, p, nullptr,
+                     storageRows(x, K, chunk, storage), aux, kPoisonNaN, covered,
+                     name + " on family " + std::to_string(family));
+        };
+        const Outcome narrowTile = on(10), wideTile = on(9);
+        const auto narrowed = [](const Outcome &out) {
+          return std::ranges::any_of(out.pipelines, [](const std::string &s) { return s.ends_with("_n32"); });
+        };
+        if (!narrowed(narrowTile) || narrowed(wideTile))
+          fail(name + ": a 40-core Apple10 does not run the narrow tile, or Apple9 does");
+        if (narrowTile.output != wideTile.output) fail(name + ": the narrow tile's rows differ from the 64-column tile's");
+      }
     }
     for (const uint32_t rows : {8u, 16u, 24u, 32u, 33u, 40u, 48u, 57u, 64u, 65u, 96u, 97u, 128u})
       for (const uint32_t splits : {1u, splitChunk, 8u}) {
@@ -1063,7 +1086,8 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
           ", plain/residual/up-with-gate and fused segments, 128-row tiles over 168- and 136-row chunks and chunks of "
           "8-128 rows (S 1 and " + std::to_string(splitChunk) + (K / 32 % 8 ? "" : ", and 8 past 32 rows") +
           ") within fp64, equal to the 128-row tiles; a fused chunk in one dispatch up to 64 rows, bitwise its segments' own; a "
-          "chunk's last rows alone bitwise the chunk's");
+          "chunk's last rows alone bitwise the chunk's" +
+          (K % GGUF_PREFILL_NARROW_STEP ? "" : "; a plain chunk on the narrow tile bitwise the 64-column tile's"));
 }
 
 // ---------------------------------------------------------------- int8 decode

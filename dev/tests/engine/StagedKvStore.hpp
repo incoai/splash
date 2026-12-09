@@ -60,7 +60,7 @@ inline void addStagedStore(metal::CommandGraph &graph, SplashKvLayer layer, cons
   std::vector<metal::MetalBuffer> bindings{rows.layout, keys, values};
   const auto tables = ops::laneBindings(pageTables);
   bindings.insert(bindings.end(), tables.begin(), tables.end());
-  graph.add("test_staged_kv_store_" + std::string(layout.format == kv::Format::BFloat16 ? "bf16" : "q8") + suffix,
+  graph.add("test_staged_kv_store_" + std::string(kv::formatFacts(layout.format)->kernelPrefix) + suffix,
             std::move(bindings), params, {layout.kvHeads, mostRows, sequences.size()}, {layout.headDimension, 1, 1});
 }
 

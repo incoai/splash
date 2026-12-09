@@ -83,8 +83,12 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
 // Rows [first, first + count) of a repack (its sources' rows in order), whole
 // and back to back into `to`, count * ggufRowBytes(format, columns) bytes:
 // the native rows the GPU repacks into those rows' planes. A streamed
-// expert's rows are read with it (model/ExpertStore.hpp), from any thread.
-void readRepackRows(const gguf::Repack &repack, uint64_t first, uint64_t count, uint8_t *to);
+// expert's rows are read with it (model/ExpertStore.hpp), from any thread,
+// and a streamed table's a row at a time, each piece of a row as the aligned
+// blocks it lies in (SourceRead::Blocks: an MLX table's codes, scales and
+// biases).
+void readRepackRows(const gguf::Repack &repack, uint64_t first, uint64_t count, uint8_t *to,
+                    SourceRead read = SourceRead::Plain);
 
 // Where rows [first, first + count) of a repack are in a file, when one of
 // its sources stores them as they are and in order, so that they are read

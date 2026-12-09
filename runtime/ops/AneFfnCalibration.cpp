@@ -57,10 +57,14 @@ Timing share(uint32_t aneUnits, uint32_t units, uint32_t rows, bool half, const 
 
 } // namespace
 
-Timings time(uint32_t units, uint32_t rows, const Readers &read) {
+// Up to 40 units of 512 channels, the units nearest the shares themselves,
+// Qwen3.8-27B's 14 and 27 of 34: the low share's are never more than half
+// the high one's, rounded up, and the high one's are within the limit.
+Timings time(uint32_t units, uint32_t rows, const Readers &read, uint32_t limited) {
+  const uint32_t high = std::min(nearestUnits(kTimedShares[1], units), limited);
   Timings timings;
-  timings.low = share(nearestUnits(kTimedShares[0], units), units, rows, false, read);
-  timings.high = share(nearestUnits(kTimedShares[1], units), units, rows, true, read);
+  timings.low = share(std::min(nearestUnits(kTimedShares[0], units), (high + 1) / 2), units, rows, false, read);
+  timings.high = share(high, units, rows, true, read);
   timings.gpuAlone = timings.high.alone;
   timings.highHalf = read.split(rows / 2, read.alone(rows / 2));
   return timings;

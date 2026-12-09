@@ -44,14 +44,20 @@ namespace splash::tools {
 // 7g) splash serve also takes. Unlike splash serve, which loads a part whole
 // where SIZE holds all of it, any SIZE streams. The expert store is SIZE
 // from the load on, all of it its floor, as splash serve's is. --weights
-// original|auto loads the target's 16-bit projections as splash serve's does.
+// original|auto loads the target's 16-bit projections as splash serve's does,
+// and --ple-file-cache on|off reads a streamed MLX table as its does.
 // Throws std::invalid_argument for a value that is not a size, or of
-// --weights, neither.
+// --weights or --ple-file-cache, neither of its two.
 [[nodiscard]] inline bool takeLoadOption(std::string_view option, std::string_view value,
                                          model::ModelLoadOptions &options) {
   if (option == "--weights") {
     if (value != "auto" && value != "original") throw std::invalid_argument("--weights takes original or auto");
     options.weights = value == "auto" ? model::gguf::Float16Weights::Q8_0 : model::gguf::Float16Weights::Published;
+    return true;
+  }
+  if (option == "--ple-file-cache") {
+    if (value != "on" && value != "off") throw std::invalid_argument("--ple-file-cache takes on or off");
+    options.tableFileCache = value == "on";
     return true;
   }
   const bool experts = option == "--expert-memory";

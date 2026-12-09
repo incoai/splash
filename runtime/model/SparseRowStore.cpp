@@ -48,19 +48,17 @@ namespace {
 // Latencies count the time the Mac is awake, as the runtime's every duration.
 using Clock = AwakeClock;
 constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
+// A row reads as the aligned blocks it lies in, whatever its width.
+static_assert(kSparseRowMaximumBytes <= kBlockReadBytes);
 
 // Reads the source a table's metadata was parsed from, as it was opened
 // (WeightSource): a new file at its path changes nothing, and a write to it
-// is a change.
-//
-// The source reads uncached (its descriptor has F_NOCACHE). A row read at its
-// own offset and length is not block-aligned, and macOS serves such a read
-// through the file cache all the same: where the row's page is not resident
-// it reads the whole 16 KiB page from the drive, and keeps none of it. So a
-// row is read as the aligned blocks it lies in, into an aligned buffer of the
-// reading thread, which is a true direct read of one or two blocks, and is
-// copied out. On a TB5 NVMe (M5 Max) a cold row's read takes about 0.3 ms
-// so, against 0.6-0.8 ms unaligned; a resident page is copied as before.
+// is a change. A row reads as the aligned blocks it lies in
+// (SourceRead::Blocks): on a TB5 NVMe (M5 Max) a cold row's read takes about
+// 0.3 ms so, against 0.6-0.8 ms at its own offset; a resident page is copied
+// as before. The source reads uncached (its descriptor has F_NOCACHE), so a
+// warm pass (SparseRowStoreOptions::warmBytes) reads the table into the file
+// cache ahead of the rows where the host has room for it.
 class SourceRowReader final : public RowReader {
 public:
   explicit SourceRowReader(std::shared_ptr<const WeightSource> source) : source_(std::move(source)) {}
@@ -69,13 +67,7 @@ public:
     if (warmFile_ >= 0) close(warmFile_);
   }
   void read(uint64_t offset, std::span<uint8_t> bytes) override {
-    const uint64_t first = offset / kBlockBytes * kBlockBytes;
-    const uint64_t end = std::min((offset + bytes.size() + kBlockBytes - 1) / kBlockBytes * kBlockBytes,
-                                  source_->bytes());
-    if (end < offset + bytes.size() || end - first > kBufferBytes) return source_->readFile(offset, bytes);
-    thread_local const std::unique_ptr<uint8_t, decltype(&std::free)> buffer(alignedBuffer(), &std::free);
-    source_->readFile(first, {buffer.get(), end - first});
-    std::memcpy(bytes.data(), buffer.get() + (offset - first), bytes.size());
+    source_->readFile(offset, bytes, SourceRead::Blocks);
   }
   void checkUnchanged() override { source_->checkUnchanged(); }
   [[nodiscard]] uint64_t size() const override { return source_->bytes(); }
@@ -133,15 +125,6 @@ public:
 
 private:
   static constexpr uint64_t kWarmBufferBytes = uint64_t{8} << 20;
-  // The block a direct read takes, and the most bytes a row's blocks span.
-  static constexpr uint64_t kBlockBytes = 4096;
-  static constexpr uint64_t kBufferBytes = kSparseRowMaximumBytes + 2 * kBlockBytes;
-
-  static uint8_t *alignedBuffer() {
-    void *memory = nullptr;
-    if (posix_memalign(&memory, 16384, kBufferBytes)) throw std::bad_alloc();
-    return static_cast<uint8_t *>(memory);
-  }
 
   // The warming descriptor and a read-only mapping of the file, both made on
   // the first use: false where the file at the source's path is no longer the
@@ -249,11 +232,12 @@ uint64_t SparseRowStore::cacheBytesFor(uint64_t rows, uint32_t rowBytes) noexcep
 uint64_t SparseRowStore::workingBytes(uint32_t rowBytes, uint32_t prefetchRows, uint32_t stageRows) noexcept {
   // A prefetched row's bytes, id and destination; a stage's dedupe map (three
   // words in each of twice as many buckets), distinct and missing ids, and
-  // its read job's id and destination per row.
+  // its read job's id and destination per row; a reading thread's buffer for
+  // a row's widest piece, the row.
   const uint64_t prefetch = uint64_t{prefetchRows} * (uint64_t{rowBytes} + sizeof(uint32_t) + sizeof(uint8_t *));
   const uint64_t stage = uint64_t{stageRows} * (6 * sizeof(uint32_t) + 2 * sizeof(uint32_t) +
                                                 sizeof(uint32_t) + sizeof(uint8_t *));
-  return prefetch + stage;
+  return prefetch + stage + uint64_t{kSparseRowReadingThreads} * blockReadBufferBytes(rowBytes);
 }
 
 uint64_t SparseRowStore::cacheRowsFor(uint64_t cacheBytes, uint32_t rowBytes) noexcept {

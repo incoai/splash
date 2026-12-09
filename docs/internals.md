@@ -197,8 +197,10 @@ runtime pins. The agents the agent commands start do not inherit it.
   images, and has not recorded why (`upstream._lacks_tower`: Inkling-2-Mini's
   from 1.7.2), is assembled again from the Hub's listing of its commit, to
   take its tower in ([Vision](models.md#vision)).
-- A new commit: only changed files are downloaded, and the new assembly
-  replaces the installed one atomically once published.
+- A new commit: only changed files are downloaded, and of a GGUF or
+  safetensors file another cached commit holds, only the tensors that changed
+  (`install/delta.py`), the file checked against the SHA-256 the Hub lists;
+  the new assembly replaces the installed one atomically once published.
 - No answer, or a new commit that cannot be installed: the installed assembly
   starts, with one line naming the Hub's reason or, on stderr, the
   installation attempt that failed.
@@ -754,14 +756,28 @@ The rules:
 
 1. *Projection, past the decode tiles.* A plan's rows and its command, a
    prefill chunk's or a decode step's (`ops::StepKind`), pick its tile. A
-   plan of more rows than the decode tiles hold for its command (64 for a
-   prefill chunk; 128 for a decode step, two row groups of the staged tile,
-   rule 2) runs the 128-row prefill tile, unsplit. A default start of four
-   lanes meets 65-128 rows only in prefill chunks, where the row groups would
-   change outputs against 1.7.0 wherever the split law splits them and add
-   pipelines to every start: they serve decode steps of five to eight lanes
-   alone. With int8 activations on, a prefill chunk's plan of more than 64
-   rows on a row with `prefillInt8` (Apple10 and Apple11) runs the
+   plan of more rows than the decode tiles hold for its command (128 for a
+   decode step, two row groups of the staged tile, rule 2; for a prefill
+   chunk the device row's `prefillDecodeTileRows`, 128 on Apple9 and 64 on
+   Apple10 and Apple11) runs the 128-row prefill tile, unsplit. Apple9 runs a
+   chunk of 65-128 rows as a decode step of its rows does: the prefill tile's
+   grid of one 128-row tile leaves cores idle, and the staged tile's two row
+   groups took 7-72% less time at 65-96 rows on every projection shape
+   measured on a 10-core M4, and at 97-128 rows 7-62% less on those of at
+   most 32 column tiles and 4% more to 5% less on the wider (on an 80-core M3
+   Ultra 1.4-4.1x faster at 128 rows on every projection of Flash-Next and
+   Qwen3.6-35B-A3B). End to end on the M4 a prefill of 65-96 tokens took
+   4.6-5.7% less time on Qwen3.6-35B-A3B UD-IQ1_M and 9.3-9.4% less on
+   Qwen3.8-27B UD-IQ1_S, and one of 97-128 tokens 0.5-0.7% less. Its outputs
+   change against the prefill tile's as a decode step's do (the order of
+   accumulation), its prefill arena holds those plans' split partials (up to
+   8.5 MB more), and a start warms two more chunk classes (65 and 97 rows:
+   0.45 s more of the 35B's 16 s of warmups on the M4). Apple10 and Apple11
+   keep 64: their decode step's plan of those rows, the matrix tile's row
+   groups, ran faster than the int8 prefill tile on Q8_0 projections of 640
+   columns or fewer and slower on those of 2048 or more (12-core M6). With
+   int8 activations on, a prefill chunk's plan of more than 64 rows on a row
+   with `prefillInt8` (Apple10 and Apple11) runs the
    [int8-activation tile](#int8-activation-prefill) where it takes every
    quantized segment. A decode step's plans take no int8 prefill path, the tile nor rule
    4's int8 passes, whatever its rows (`ops::StepKind`,
@@ -777,17 +793,18 @@ The rules:
    27B's fused inputs 6-11% less time at 65-128 rows but 1-3% more at
    512-2048, 12-core M6.)
 2. *Projection, decode tiles.* A plan of up to 64 rows, a decode step's or a
-   prompt chunk's, and a decode step's of up to 128 runs them, its rows in
-   table tiles of 8 (the last padded, `tableTiles`). The decode tiles hold a
-   step of eight lanes of 16: up to 64 rows on the staged tile's heights, past
-   them on two row groups of the tile of half the rows in one dispatch
-   (`ops::stagedRowGroups`: two of 48 rows at 65-96, two of 64 at 97-128),
-   each group with its own split partials, so a row is the bits of its row on
-   any staged height at the plan's split and, unsplit, of the prefill tile. On
-   a 12-core M6 the 27B's [16640 x 5120] af4g64 projection takes 0.80 and
-   1.12 ms there against 1.07 and 1.32 on the prefill tile, and a projection
-   of several segments runs them in one dispatch up to 64 rows and in one each
-   past them; a decode step's vocabulary head keeps passes of at most 64 rows.
+   prompt chunk's, and a decode step's (on Apple9 also a prompt chunk's) of
+   up to 128 runs them, its rows in table tiles of 8 (the last padded,
+   `tableTiles`). The decode tiles hold a step of eight lanes of 16: up to 64
+   rows on the staged tile's heights, past them on two row groups of the tile
+   of half the rows in one dispatch (`ops::stagedRowGroups`: two of 48 rows
+   at 65-96, two of 64 at 97-128), each group with its own split partials, so
+   a row is the bits of its row on any staged height at the plan's split and,
+   unsplit, of the prefill tile. On a 12-core M6 the 27B's [16640 x 5120]
+   af4g64 projection takes 0.80 and 1.12 ms there against 1.07 and 1.32 on
+   the prefill tile, and a projection of several segments runs them in one
+   dispatch up to 64 rows and in one each past them; a decode step's
+   vocabulary head keeps passes of at most 64 rows.
    The register tile holds up to its four table tiles
    (`kMaximumRegisterRows`, 32 rows), a one-pass gate/up pair up to
    `kMaximumPairRows` (32) and the int8 tiles 16 or 32 rows
@@ -921,8 +938,9 @@ every projection
 - a prefill of the most rows, 2048, and one of each class of chunk whose
   projections or attention run kernels of their own, of its fewest rows
   (`ExecutionPlans::prefillRowClasses`): each decode tile and height a chunk
-  takes, from 1 (the column tile), 3, 9, 17, 25, 33 and 49 rows, and the
-  prefill tile, from 65 rows; a MoE target's expert passes
+  takes, from 1 (the column tile), 3, 9, 17, 25, 33 and 49 rows (on Apple9
+  also 65 and 97, the staged tile's row groups), and the prefill tile, from
+  65 rows (on Apple9 129); a MoE target's expert passes
   (`ops::selectMoe`), each a class: the 32-row staged passes from the rows
   whose routes outnumber its experts (33 on Qwen3.6-35B-A3B and
   Qwen3.5-122B-A10B, 43 on Flint, 52 on Qwen3.8-Flash-Next), the M5 Pro's
@@ -1086,12 +1104,13 @@ per core unsplit, in four or eight partitions) the 16-row tile takes 4-36% more 
 8-row tile at the same split on a 32-core M5 Max (IQ3_XXS, IQ2_XS and Q2_K, and IQ4_XS where it
 stages), against 2-8% less at 4 to 20 threadgroups per core on the M6 and 7% less to 2% more on
 the 27B's 5120-column projections in four on the M5 Max. A prompt chunk runs the plans of its
-rows like any other command: those of up to 64 rows these decode tiles (the staged tile of its
-rows ran a 17408 x 5120 Q4_K chunk 1.8-2.9x faster than the prefill tile, 16-core M5 Pro, and at
-33 to 64 rows, where the prefill tile costs about as much for 33 rows as for 64, 12-22% less
-time on the 10-core M4); past them the 128-row prefill tile (`LinearTile::GgufPrefill`; on
-Apple10 and Apple11 the [int8-activation tile](#int8-activation-prefill) where it takes the
-weights). A fused projection's staged plan runs its segments in one dispatch: a dispatch costs
+rows like any other command: those of up to 64 rows (on Apple9 128, rule 1) these decode tiles
+(the staged tile of its rows ran a 17408 x 5120 Q4_K chunk 1.8-2.9x faster than the prefill
+tile, 16-core M5 Pro, and at 33 to 64 rows, where the prefill tile costs about as much for 33
+rows as for 64, 12-22% less time on the 10-core M4); past them the 128-row prefill tile
+(`LinearTile::GgufPrefill`; on Apple10 and Apple11 the
+[int8-activation tile](#int8-activation-prefill) where it takes the weights). A fused
+projection's staged plan runs its segments in one dispatch: a dispatch costs
 about 0.045 ms however narrow, and at 8 to 32 rows one dispatch takes 16-56% less time than one
 per segment on the 32-core M5 Max and 3-11% less on the 10-core M4 for the 27B attention and 35B
 GDN inputs. A projection of tensors side by side (`Projection::sideBySide`: two or three
@@ -1816,7 +1835,8 @@ made its split layers 117 ms longer and its fit's gate 117 ms shorter, 1.2%
 short of no gain on a Mac where the split prefills 77-93% faster. The gate
 takes the GPU alone read beside the 0.8 share, last. On five FFN layers spread over the
 model's depth, with the ANE taking the 512-channel units nearest 0.4 and 0.8 of
-them in programs of one 2048-row function, which the ANE service keeps once
+them (16 and 32 of a model of more than 40, within the limit below) in
+programs of one 2048-row function, which the ANE service keeps once
 compiled, it times the split layer and its GPU part alone, and the GPU's layer
 alone, each over commands of the first four full-chunk layers, the fifth
 staged; at 0.8 also the split layer of a step of 1,024 rows, the program
@@ -1900,6 +1920,13 @@ units and 0.65 in two steps, whose next quiet start read the record's mixer
 steps). The warmup's mixer repeats within 0.7% from one start to the next on
 every Mac measured, a cold first start beside the ANE compiler's work
 included. A start busier than its calibration's never drops it.
+A Neural Engine's compiler may refuse a dimension of a function past 16,384,
+and the ANE's channels are the one the share sets: an M3 Max's on macOS 27.2.1
+refuses Qwen3.8-27B's two steps at 33 units, 16,896 channels, which an M6's on
+macOS 27.0 compiles and serves (#1062). Where the Neural Engine refuses a split
+that gives it more than 16,384 channels a function, calibration, and a given
+share, prepare the same shares cut to the units within them (32 of 34) before
+the refusal counts, and keep those; a Mac that compiles more keeps its choice.
 Beside it the start keeps how many starts in a row the Neural Engine refused
 a split (`ane::Refused`: its service did not compile, load or run the program,
 in calibration's timings too, or the check below failed): a start whose split
@@ -2294,7 +2321,13 @@ emptying of one (`extent_allocate_max_ms`, `extent_release_max_ms`,
 `extent_compact_max_ms`); the last includes re-pointing the cached blocks and
 requests on the moved pages. The counts and the longest allocation include the
 runway allocated at startup, before serving begins; how long a whole pass holds
-the loop shows in `loop.max_tick_ms`.
+the loop shows in `loop.max_tick_ms`. `allocated_bytes` is the high-water mark
+of the whole extents the lanes' pages came from, not the bytes of the tokens
+they hold: an extent stays allocated once its pages are free until a reclaim
+releases it, so what a request adds to it is the extents it took beyond the free
+pages already there. A token costs the model's KV width (16,896 bytes on
+Inkling-2-Mini with INT8 KV), which the held pages (`pages_allocated` less
+`pages_free`, at `memory_plan.model.kv_page_bytes` each) show as they grow.
 
 ## Admission and eviction
 
@@ -3521,10 +3554,13 @@ The tails of the points the cache keeps are cache, not counted there. The cache
   refused). A unit whose last pin leaves inside a publication is given up
   as it ends (`KvCache::DeferredReleases`): a publication to the SSD makes
   room for its write before it pins its tail.
-- Lets a lane's command read its window: at each cut the lane lets go of
-  the units of the blocks its window has passed, `windowPages` blocks before
-  its published blocks end, one step a block, each table entry absent before
-  its pages go (`Cache::cutPageTable`, `kv::kAbsentPage`). A lane that resumes
+- Lets a lane's command read its window: as it grows and at each cut the
+  lane lets go of the units of the blocks its window has passed,
+  `windowPages` blocks before its published blocks end, one step a block,
+  each table entry absent before its pages go (`Cache::leavePassedUnits`,
+  `kv::kAbsentPage`). Its growth lets them go before it takes its new
+  blocks, so a prefill's next chunk holds no unit of the last beside its own
+  and the lane stays within the floor the plan prices. A lane that resumes
   at a state holds the units of that state's tail and none before it.
 - Gives a block the page of a writer that computes it again, once no
   transfer moves the block's (`KvCache::insert`, `kv.window.upgrades`),
@@ -3553,9 +3589,12 @@ The tails of the points the cache keeps are cache, not counted there. The cache
   history once, down each path below it, the nearest ordinary state a later
   request went on from is the only one, past which a later turn resumes. Such
   a state counts only if a request went on from it: an ordinary state lies
-  below it, a running request's chain reaches it, or it is a head; a
-  finished request's last point alone supersedes nothing, as that request
-  may be a side question, a retry or an edit. Two such states are
+  below it, a running request's chain reaches it and it is not the replay
+  point that request uses, or it is a head; a request's last point alone,
+  running or finished, supersedes nothing, as that request may be a side
+  question, a retry or an edit, or its next turn may leave its prompt before
+  the end (a message after the last user message that the next turn's
+  history drops) and resume above it. Two such states are
   conversations that part below it, and a running request that has reached
   none still resumes from it: either keeps it. A reply's end no prompt has
   rendered through supersedes nothing and keeps its prompt's replay point,
@@ -4042,23 +4081,38 @@ counters include:
 The engine receives `ignore_eos` as bit 0 of the request frame's flags word and
 `return_progress` as bit 1; the word rejects undefined bits.
 
-A request that generates in a thinking block may carry a thinking budget: its
-tokens, the end tokens the engine selects where it runs out, the last of which
-closes thinking, and a second token that also ends it, a call's opening where
-the output may call a tool. The engine counts the thinking tokens it selects,
-and then the end tokens. In the selection where the budget runs out, one small
-dispatch gives the rows of that depth and deeper the end's tokens, unless a
-draft token on the row's path up to that depth ended thinking, so acceptance
-keeps the draft only where it drafted the end. Once no thinking token is left,
-the end starts at a selection's row 0, before which no draft token can end
-thinking, and the end tokens left are the lane's proposals, a chain of its
-tree the selector takes before any draft row (none beside it could be
-accepted), so a decode cycle accepts as many of them as it verifies; the
-request's speculation counts leave those proposals out. A constrained request's end waits for its grammar: along each row's path it
-starts at the first of the path's rows from the cut whose mask admits its first
-token, the path's rows before it keeping their own selections, which the engine
-counts as thinking past the budget, and it replaces no proposals before it has
-started, as only the verify reads the masks. A selection where no budget runs out dispatches nothing more.
+A request whose thinking a budget caps may carry a thinking budget: its tokens,
+the end tokens the engine selects where it runs out, the last of which closes
+thinking, a second token that also ends it, a call's opening where the output
+may call a tool, and the opening tokens of a model that opens its reasoning
+itself, as Flint and Inkling 2 do. The engine counts the thinking tokens it
+selects, and then the end tokens. Where the opening tokens are not empty, a
+block is open from the output's start where the prompt ends with the last of
+them, as a custom template's generation prompt may open it, and otherwise opens
+where the output begins with them all; the budget ends with that block. Where
+the model opens its thinking again after text, as Inkling 2 does, bit 3 of the
+flags word says so and the budget holds for the whole output: a block opens
+wherever the request selects the opening's last token, its kind, and closes
+where thinking ends, keeping the thinking tokens left for the next block. A
+cycle's acceptance retains no row past an opening or a close, so each cycle
+starts in a block or out of one: in one, the cutoff counts from its first token,
+and out of one with no thinking token left, one small dispatch gives the
+opening's last token -inf as its logit in each of the lane's rows before the
+selection reads them, so the model opens no other block. In the selection where
+the budget runs out, one small dispatch gives the rows of that depth and deeper
+the end's tokens, unless a draft token on the row's path up to that depth ended
+thinking, so acceptance keeps the draft only where it drafted the end. Once no
+thinking token is left, the end starts at a selection's row 0, before which no
+draft token can end thinking, and the end tokens left are the lane's proposals,
+a chain of its tree the selector takes before any draft row (none beside it
+could be accepted), so a decode cycle accepts as many of them as it verifies;
+the request's speculation counts leave those proposals out. A constrained
+request's end waits for its grammar: along each row's path it starts at the
+first of the path's rows from the cut whose mask admits its first token, the
+path's rows before it keeping their own selections, which the engine counts as
+thinking past the budget, and it replaces no proposals before it has started, as
+only the verify reads the masks. A selection where no budget runs out, and no
+lane out of a block has spent its budget, dispatches nothing more.
 
 Requests carry the score-token IDs and Done events the selected f32 logits; the
 server and the engine must speak the same native wire version. Scoring requires

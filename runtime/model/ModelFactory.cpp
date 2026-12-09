@@ -111,6 +111,7 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         table.cacheBytes = options.streamedTableBytes;
         table.warmBytes = options.streamedTableWarmBytes;
         table.readers = options.readers;
+        table.fileCache = options.tableFileCache;
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
           SafetensorsTargetLoader loader(backend, images, directory, safetensorsTargetPlan(layout), table, experts,

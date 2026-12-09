@@ -879,7 +879,7 @@ class SmokeRealTests(unittest.TestCase):
         # Where a request's effort leaves the model reasoning, each request
         # whose answer is checked has room for its reasoning, the JSON asked
         # for is named, the inline instruction may show in the reasoning and
-        # no thinking budget is checked, which caps nothing for such a model;
+        # no thinking budget is checked, as such a model may not reason;
         # where the effort turns reasoning off, the requests and checks are
         # the ones a model without reasoning takes.
         stream = (

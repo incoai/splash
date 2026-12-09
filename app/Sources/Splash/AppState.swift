@@ -808,6 +808,21 @@ final class AppState {
         }
     }
 
+    /// The models whose installation a start serves, by Text only as set, has a draft their family
+    /// named before its own (`former_drafts` in `install/families.py`), as Splash before 1.8.0
+    /// installed Qwen4-35B-A3B's. A check for updates, which names that option as set, installs the
+    /// family's own there, as a start that reaches the Hub does (`_resolve_draft` in
+    /// `install/upstream.py`); the app's starts ask the Hub nothing (`--offline`).
+    var awaitingDraft: [InstalledModel] {
+        installed.filter { model in
+            let textOnly = settings(for: model.id).textOnly
+            guard let draft = textOnly == model.textOnly ? model.draft : textOnly ? model.textOnlyDraft : nil,
+                  let family = model.family.flatMap({ families[$0] })
+            else { return false }
+            return family.formerDrafts?.contains(draft) == true
+        }
+    }
+
     func isInstalled(_ model: String) -> Bool {
         installed.contains { $0.id == model }
     }
