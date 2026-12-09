@@ -1011,24 +1011,26 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
                        [](uint16_t v) { return v == kUnwritten; }))
         fail(name + ": simdgroups past the chunk write their rows");
       if (tileOutput.empty()) tileOutput = whole.output;
-      // A plain chunk on the narrow prefill tile, as a 40-core Apple10 runs a grid of so few threadgroups
-      // (prefillColumns), and on the 64-column tile, as Apple9 runs every one: bitwise each other's, on any GPU.
+      // A plain chunk on the narrow prefill tile, as a 40-core Apple10 or Apple9 runs a grid of so few
+      // threadgroups (prefillColumns), and on the 64-column tile, as the 10-core Apple9 runs every one: bitwise
+      // each other's, on any GPU.
       if (epilogue == LinearEpilogue::None && K % GGUF_PREFILL_NARROW_STEP == 0) {
-        const auto on = [&](uint32_t family) {
+        const auto on = [&](uint32_t family, uint32_t cores) {
           DeviceCapabilities device;
           device.appleGpuFamily = family;
-          device.gpuCoreCount = 40;
+          device.gpuCoreCount = cores;
           return run(backend, Linear(device, Int8Activations::Off, StepKind::Prefill), tiles, p, nullptr,
                      storageRows(x, K, chunk, storage), aux, kPoisonNaN, covered,
-                     name + " on family " + std::to_string(family));
+                     name + " on family " + std::to_string(family) + " at " + std::to_string(cores) + " cores");
         };
-        const Outcome narrowTile = on(10), wideTile = on(9);
+        const Outcome narrowTile = on(10, 40), narrowApple9 = on(9, 40), wideTile = on(9, 10);
         const auto narrowed = [](const Outcome &out) {
           return std::ranges::any_of(out.pipelines, [](const std::string &s) { return s.ends_with("_n32"); });
         };
-        if (!narrowed(narrowTile) || narrowed(wideTile))
-          fail(name + ": a 40-core Apple10 does not run the narrow tile, or Apple9 does");
-        if (narrowTile.output != wideTile.output) fail(name + ": the narrow tile's rows differ from the 64-column tile's");
+        if (!narrowed(narrowTile) || !narrowed(narrowApple9) || narrowed(wideTile))
+          fail(name + ": a 40-core Apple10 or Apple9 does not run the narrow tile, or a 10-core Apple9 does");
+        if (narrowTile.output != wideTile.output || narrowApple9.output != wideTile.output)
+          fail(name + ": the narrow tile's rows differ from the 64-column tile's");
       }
     }
     for (const uint32_t rows : {8u, 16u, 24u, 32u, 33u, 40u, 48u, 57u, 64u, 65u, 96u, 97u, 128u})
