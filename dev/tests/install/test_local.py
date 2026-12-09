@@ -203,8 +203,8 @@ class LocalModelTest(unittest.TestCase):
     def test_without_a_draft_the_familys_is_taken_from_the_hub_cache(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
         remedy = (
-            f"download {MOE.draft_repo}, or pass the directory of a {MOE.name} "
-            "DFlash2 draft as draft"
+            f"run 'hf download {MOE.draft_repo}', or pass a local {MOE.name} "
+            "DFlash2 draft directory with --draft-model on the command line or draft= in Python"
         )
         with self.assertRaisesRegex(
             models.ModelError,
