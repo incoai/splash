@@ -413,6 +413,23 @@ mixes the parts of several names is refused (`upstream.split_order`, and
 installer copies each part's header under the part's name, and the engine's
 check reads them so.
 
+A root split GGUF that lacks only its last part takes as that part the PLE
+n-gram table its repository keeps once for every build in `ngram/`, which
+holds no target of its own, linked under the last part's name, as llama.cpp's
+users link it (`upstream.shared_table`). `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`
+keeps it at BF16 (40.96 GB) and Q8_0 (21.76 GB); a build takes the only
+table, or of several the BF16 one, which ISTA-DASLab quantized their builds
+against and recommend, else the Q8_0 one. `:VARIANT-ngram-TYPE` takes the
+table of that type, such as `:IQ3_XXS-ngram-Q8_0` for a small disk: the
+listing of targets names each target's size and the tables', and the line
+naming the selection the other tables' IDs and sizes. The app's scan of the
+Hub cache (`install/cached.py`) takes an installation by either ID as the
+model's. An installation keeps the table it links when a start installs a
+new commit or assembles it again, also where it no longer verifies (its
+record names the table): one Splash 1.7.8 made, with the Q8_0 table,
+downloads no BF16 table until it is removed (`install/models.py --model
+MODEL remove`) and installed again.
+
 BF16 and F16 are formats of the image like the quantized ones, for the tensors
 a quantized file keeps unquantized: UD-Q8_K_XL keeps the 27B's attention
 projections and LM head and some of the 35B-A3B's projections and experts in

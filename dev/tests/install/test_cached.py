@@ -13,6 +13,8 @@ from dev.tests.installer_fixtures import (
     DENSE,
     DRAFT_COMMIT,
     GGML,
+    ISTA,
+    ISTA_TABLES,
     MODEL,
     PROCESSOR,
     QWEN4,
@@ -22,6 +24,8 @@ from dev.tests.installer_fixtures import (
     draft_dir,
     fake_hub,
     fixture,
+    ista_qwen4,
+    linked_table,
     mlx_target,
     prepared_towers,
     selection,
@@ -72,6 +76,17 @@ def cached_main(cache, repo_id, commit, build):
     cached_snapshot(cache, repo_id, commit, build)
     (cache / hub.folder_name(repo_id) / "refs").mkdir(exist_ok=True)
     (cache / hub.folder_name(repo_id) / "refs/main").write_text(commit)
+
+
+def ista_with_projector(root):
+    """ISTA-DASLab's Qwen4-35B-A3B GSQ-RCO repository (ista_qwen4) with its
+    vision projector, as the app installs it."""
+    ista_qwen4(root)
+    write_gguf(
+        root / "mmproj-Qwen4-35B-A3B-BF16.gguf",
+        vision_fixture(),
+        [("v.patch_embd.weight", GGML["F32"])],
+    )
 
 
 def readme(root):
@@ -276,6 +291,28 @@ class CachedTest(unittest.TestCase):
             ],
             {"repo": own, "revision": DRAFT_COMMIT},
         )
+
+    def test_a_model_installed_with_the_n_gram_table_its_id_names_is_present(self):
+        """A split GGUF installed by :VARIANT-ngram-TYPE, with the shared
+        table its ID names, is on this Mac for the scan, which installs it by
+        no other ID, :VARIANT, whichever table the cache holds; once removed,
+        nothing of it is left to install."""
+        fake = fake_hub(self, self.cache)
+        fake.publish(ISTA, "a" * 40, ista_with_projector)
+        app = (self.root / "app").resolve()
+        for kind in ("Q8_0", "BF16"):
+            with self.subTest(table=kind):
+                chosen = models.Selection.of(app, f"{ISTA}:IQ3_XXS-ngram-{kind}")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    upstream.prepare(chosen)
+                self.assertEqual(linked_table(chosen.link), ISTA_TABLES[kind])
+                fake.requests.clear(), fake.downloads.clear()
+                self.install_cached()
+                self.assertEqual(models.selection_links(app), [chosen.link])
+                self.assertEqual((fake.requests, fake.downloads), ([], []))
+                upstream.remove(chosen)
+                self.install_cached()
+                self.assertEqual(models.selection_links(app), [])
 
     def test_candidates_follow_the_installer_s_names(self):
         """One ID for each GGUF target the cached files hold whole, which
