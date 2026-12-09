@@ -18,11 +18,13 @@ UNUSABLE = {
     "Qwen3.8-27B": {
         "--expert-memory",
         "--ple-memory",
+        "--ple-file-cache",
         "--sparse-kv-memory",
         "--loop-adapter",
     },
     "Qwen3.6-35B-A3B": {
         "--ple-memory",
+        "--ple-file-cache",
         "--sparse-kv-memory",
         "--disable-ane",
         "--recalibrate-ane",
@@ -30,6 +32,7 @@ UNUSABLE = {
     },
     "Qwen3.5-122B-A10B": {
         "--ple-memory",
+        "--ple-file-cache",
         "--sparse-kv-memory",
         "--disable-ane",
         "--recalibrate-ane",
@@ -42,6 +45,7 @@ UNUSABLE = {
         "--state-format",
         "--cached-states",
         "--ple-memory",
+        "--ple-file-cache",
         "--sparse-kv-memory",
         "--disable-ane",
         "--recalibrate-ane",
@@ -58,6 +62,7 @@ UNUSABLE = {
         "--state-format",
         "--cached-states",
         "--ple-memory",
+        "--ple-file-cache",
         "--sparse-kv-memory",
         "--disable-ane",
         "--recalibrate-ane",

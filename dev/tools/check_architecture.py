@@ -452,8 +452,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # KvCache::copyBytes) less four for a plan that holds sharded selection's
 # scratch only where a lane's history may reach that selection, and sizes
 # the stores beside it where --max-context does
-# (model::ModelMemoryPlan::holdShardedSelection).
-ENGINE_LINE_BUDGET = 35_600
+# (model::ModelMemoryPlan::holdShardedSelection). 35,611 adds 11 for
+# --ple-file-cache, off unless given, which lets a streamed MLX table read its
+# scales and biases through the file cache while the host has room for them
+# (RuntimeResourcesConfig::pleFileCache).
+ENGINE_LINE_BUDGET = 35_611
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
