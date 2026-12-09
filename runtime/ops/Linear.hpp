@@ -152,9 +152,11 @@ struct MatrixRowGroups final {
   return groups.groups * groups.rows;
 }
 // A one-pass gate/up pair's simdgroup holds both tensors' sums of every row:
-// up to 32 rows (kernels/shared/gguf_linear.metal); a plan of more runs the
-// pair in two passes.
+// up to 32 rows on the staged tile (kernels/shared/gguf_linear.metal), and one
+// 16-row fragment on the matrix tile (kernels/decode/linear_gguf_matrix.metal;
+// two 16-row fragments of both tensors spill registers on Apple10).
 inline constexpr uint32_t kMaximumPairRows = 32;
+inline constexpr uint32_t kMaximumMatrixPairRows = 16;
 // The int8 decode tiles' simdgroups hold their int32 and fp32 sums of every
 // row up to 32 rows; a plan of more runs row groups of them (int8RowGroups,
 // kernels/shared/gguf_linear.metal).
@@ -232,10 +234,10 @@ struct LinearConfig final {
   // own step (kernels/common/gguf_staged_tile.h) instead of every tile at the
   // partition's first; no other tile spreads.
   bool spread = false;
-  // GgufStaged gate/up on a decode tile: gate and up in one dispatch whose
-  // simdgroups each stage both tensors' 32 columns
-  // (gguf_decode_<format>_m<rows>_gate_up, gate and up in one format), instead
-  // of a gate pass and an up pass; a GgufColumn gate/up always.
+  // GgufStaged (up to kMaximumPairRows rows) or GgufMatrix (up to
+  // kMaximumMatrixPairRows rows) gate/up on a decode tile: gate and up in one
+  // dispatch (gate and up in one format), instead of a gate pass and an up
+  // pass; a GgufColumn gate/up always.
   bool oneGateUpPass = false;
   // GgufStaged plan of at most 8 rows: the 16-row tile (LinearPlan::
   // storageRows), whose padding rows it computes and discards, instead of the

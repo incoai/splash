@@ -180,9 +180,12 @@ void LinearPlan::requireConfiguration() const {
        c.splits != 1 || workload_.matrix.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS)))
     throw std::invalid_argument(
         "only unsplit column, matrix and prefill block tiles of whole stream tiles run the hyper-connection mix");
-  if (c.oneGateUpPass && ((c.tile != LinearTile::GgufStaged && c.tile != LinearTile::GgufColumn) ||
-                          workload_.rows > kMaximumPairRows || workload_.epilogue != LinearEpilogue::GateUp))
-    throw std::invalid_argument("only a staged or column block gate/up of up to 32 rows runs gate and up in one pass");
+  if (c.oneGateUpPass &&
+      ((c.tile != LinearTile::GgufStaged && c.tile != LinearTile::GgufColumn && c.tile != LinearTile::GgufMatrix) ||
+       workload_.rows > (c.tile == LinearTile::GgufMatrix ? kMaximumMatrixPairRows : kMaximumPairRows) ||
+       workload_.epilogue != LinearEpilogue::GateUp))
+    throw std::invalid_argument(
+        "only a staged, column or matrix block gate/up within its pair row limit runs gate and up in one pass");
   if (c.sixteenRows && (c.tile != LinearTile::GgufStaged || workload_.rows > 8))
     throw std::invalid_argument("only a staged block plan of at most 8 rows runs the 16-row tile");
   if (c.decodeInt8 && (c.tile != LinearTile::GgufStaged || !decodeInt8TakesSplits(k, c.splits)))
@@ -202,11 +205,9 @@ void LinearPlan::requireConfiguration() const {
   if (c.tile == LinearTile::GgufMatrix) {
     // The matrix tile splits K among its simdgroups and, split, its
     // partitions, each simdgroup of a partition at least one group; a gate/up
-    // runs as a gate pass and an up pass.
-    if (workload_.rows > kMaximumStagedRows || !c.validSplits() || k / 32 < c.splits * GGUF_COLUMN_SPLITS ||
-        c.oneGateUpPass)
-      throw std::invalid_argument(
-          "the matrix block tile takes up to two row groups' rows, a group per simdgroup, a gate/up in two passes");
+    // of up to kMaximumMatrixPairRows rows may run in one pass.
+    if (workload_.rows > kMaximumStagedRows || !c.validSplits() || k / 32 < c.splits * GGUF_COLUMN_SPLITS)
+      throw std::invalid_argument("the matrix block tile takes up to two row groups' rows and a group per simdgroup");
     return;
   }
   if (c.tile == LinearTile::GgufRegister) {
@@ -240,12 +241,14 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
   // one-pass gate/up's of both tensors, and one counter per column tile.
   // Matrix tile: split, [split][row][column] fp32 partials of its rows and
   // one counter per 32 columns of each row group.
-  if (config_.tile == LinearTile::GgufMatrix)
+  if (config_.tile == LinearTile::GgufMatrix) {
+    const uint64_t columns = config_.oneGateUpPass ? 2 * uint64_t{n} : n;
     return config_.splits > 1
-               ? LinearScratchSize{0, 0, uint64_t{config_.splits} * workload_.rows * n * sizeof(float),
+               ? LinearScratchSize{0, 0, uint64_t{config_.splits} * workload_.rows * columns * sizeof(float),
                                    uint64_t{matrixRowGroups(workload_.rows).groups} * (n / GGUF_COLUMN_COLUMNS) *
                                        sizeof(uint32_t)}
                : LinearScratchSize{};
+  }
   if (config_.tile == LinearTile::GgufColumn) {
     const uint64_t columns = config_.oneGateUpPass ? 2 * uint64_t{n} : n;
     return config_.splits > 1 ? LinearScratchSize{0, 0, uint64_t{config_.splits} * workload_.rows * columns * sizeof(float),
@@ -693,6 +696,16 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
               {s.outputSize / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
   };
+  if (plan.configuration().oneGateUpPass) {
+    const auto [g, u] = onePassTensors(p, *gate);
+    graph.add("gguf_matrix_gate_up" + rows,
+              {b.input, g.plane0, g.plane1Slot(), g.meta, b.output, u.plane0, u.plane1Slot(), u.meta, partials,
+               counters},
+              GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, u.columnOffset, u.formatId, splits},
+              {u.outputSize / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
+    specializeFormats(graph, std::array{&u});
+    return;
+  }
   if (w.epilogue == LinearEpilogue::HyperMix) {
     if (segments.size() != 1) throw std::invalid_argument("hyper-connection mix takes a single quantized segment");
     const QuantizedSegment &s = segments.front();
