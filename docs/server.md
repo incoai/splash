@@ -225,7 +225,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--reasoning-effort` | `SPLASH_REASONING_EFFORT` or each request's own | Effort of every Chat, Responses and Messages request, whatever the request asks; `none` (or `off`) turns thinking off. See [default reasoning effort](#default-reasoning-effort). |
 | `--default-reasoning-effort` | `SPLASH_DEFAULT_REASONING_EFFORT` or the template's | Effort of Chat and Responses requests that set none. See [default reasoning effort](#default-reasoning-effort). The desktop app's Thinking menu offers the efforts the installed model's own chat template tells apart, with its default named, as its installation recorded them (`reasoning` in its `model.json`, what `/v1/models` reports). |
 | `--thinking-token-budget` | `SPLASH_THINKING_TOKEN_BUDGET` or none | Thinking tokens of a request that sets no budget. See [thinking token budget](#thinking-token-budget). |
-| `--thinking-end-text` | `SPLASH_THINKING_END_TEXT` or the template's close | Text that ends thinking where a budget runs out, `</think>` its last token; unset, the close the chat template writes after a reasoning. See [thinking token budget](#thinking-token-budget). |
+| `--thinking-end-text` | `SPLASH_THINKING_END_TEXT` or the template's close | Text that ends thinking where a budget runs out, `</think>` its last token, which stands for Inkling 2's `<|end_message|>`; unset, the close the chat template writes after a reasoning. See [thinking token budget](#thinking-token-budget). |
 | `--strict-thinking` | `SPLASH_STRICT_THINKING` or off | While a request's thinking is open, never end its output on a stop token. See [strict thinking](#strict-thinking). |
 | `--chat-template-file` | The model's own | A Jinja chat template to render every request with, in place of the model's. See [custom chat templates](models.md#custom-chat-templates). |
 | `--max-request-size` | `128M` | Largest HTTP request body. See [request limits](api.md#request-limits-and-timeouts). |
@@ -1464,7 +1464,8 @@ how long it reasons, and at `none` it still reasons, briefly. Its effort
 reaches the model, so `/v1/models` lists its efforts and `--reasoning-effort`
 and `--default-reasoning-effort` set them, but turns nothing on or off:
 `/status` reports `reasoning_switch` `false`, as for Flint, and a client must
-leave room for the reasoning in a request's output limit.
+leave room for the reasoning in a request's output limit, which a [thinking
+budget](#thinking-token-budget) caps at every effort.
 
 ```sh
 splash serve --model mlx-community/Qwen3.8-27B-4bit --default-reasoning-effort none
@@ -1570,9 +1571,11 @@ request thinks on until the character is complete, a token or a few, and its
   server's budget; unset, thinking has no cap.
 - `--thinking-end-text TEXT` (or `SPLASH_THINKING_END_TEXT`) is the server's
   thinking end: text without the template's special tokens, then `</think>` as
-  its own token, at most 64 tokens in all. The server checks the text with the
-  model's tokenizer when it starts, and stops with an error on one that breaks
-  these rules. Unset, the end is the close the chat template writes after a
+  its own token, at most 64 tokens in all. For Inkling 2, whose
+  `<|end_message|>` closes its thinking, the `</think>` stands for that close,
+  so that one text ends every model's thinking, as the app passes it to each.
+  The server checks the text with the model's tokenizer when it starts, and
+  stops with an error on one that breaks these rules. Unset, the end is the close the chat template writes after a
   reasoning, which the server probes at startup: a line break then `</think>`
   for Qwen's templates, `</think>` alone for Flint's. The next request then
   renders the close of a reply whose thinking the budget ended as the tokens
@@ -1599,25 +1602,31 @@ splash serve --model mlx-community/Qwen3.8-27B-4bit --thinking-token-budget 1200
   --thinking-end-text $'\n\nConsidering the limited time, I have to give the solution based on the thinking directly now.\n</think>'
 ```
 
-A budget applies only where generation starts in a thinking block, and one the
+A budget applies where generation starts in a thinking block, and where the
+model opens its thinking itself, as Flint (`<think>`) and Inkling 2
+(`<|content_thinking|>`, after `<|message_model|>`) do. Flint reasons only where
+its output begins, and the budget caps that block. Inkling 2 may reason again
+after text, and the budget counts the thinking of every block it opens together,
+a block the model closes itself leaving the tokens it did not spend to the next.
+Once the budget has run out, the engine ends the open block and the model opens
+no other, none at all under a budget of 0, so that it answers or calls a tool
+next. Its opening's tokens count toward the output limit, and a budget the
 output limit reaches first changes nothing; the output limit can also cut the
 end short. Where the context leaves a request less room than its output limit,
 the budget keeps its share of that room, and the answer the rest, a limit past
 the budget plus the room counting as the budget plus the room: a budget of
 24,576 under a limit of 32,768 with 20,000 tokens of context left ends thinking
 at 15,000, and one of 8,192 under a limit of 2,147,483,647 with 122,072 left at
-7,676. A model that opens its thinking itself, as Flint and Inkling 2 do,
-never starts in one, and a budget caps nothing for it: the family's option
-report (`install/families.py`), which the app reads, lists
-`--thinking-token-budget` and `--thinking-end-text` as acting on none of its
-models. Where the output may call a tool, a
-call's opening ends thinking too, so the end never lands inside a call. The
-engine takes any `<tool_call>` token for that opening, while the reply's
-reasoning ends only where `<tool_call>` is followed by `\n<function=`: a stray
-`<tool_call>` in the thinking ends the budget's count while the reasoning goes
-on, and the request's `reasoning_tokens` can then exceed the budget. Only the
-end is forced, and a close the model selects itself before the budget ends the
-count. Text completions have no reasoning split and refuse a budget with 400.
+7,676. The family's option report (`install/families.py`), which the app reads,
+offers `--thinking-token-budget` and `--thinking-end-text` to a family whose
+prompt or model opens the reasoning. Where the output may call a tool, a call's
+opening ends thinking too, so the end never lands inside a call. The engine
+takes any `<tool_call>` token for that opening, while the reply's reasoning ends
+only where `<tool_call>` is followed by `\n<function=`: a stray `<tool_call>` in
+the thinking ends the budget's count while the reasoning goes on, and the
+request's `reasoning_tokens` can then exceed the budget. Only the end is forced,
+and a close the model selects itself before the budget ends the count. Text
+completions have no reasoning split and refuse a budget with 400.
 
 ## Strict thinking
 

@@ -375,10 +375,17 @@ struct Runtime::Impl {
     // While the request thinks under a budget (ModelRequest::thinkingBudget),
     // that budget with the thinking tokens it may still select and, once
     // they ran out, the tokens of its end it selected; none once thinking
-    // ended.
+    // ended. A budget whose model opens its thinking itself
+    // (ThinkingBudget::start) is open from a block's opening to its close,
+    // and while it waits for the block its output begins with, holds the
+    // opening's tokens the output selected; one whose model opens its
+    // thinking again after text (RequestThinkingReturns) stays for the whole
+    // output.
     struct Thinking final {
       ThinkingBudget budget;
       uint32_t endSelected = 0;
+      bool open = true;
+      uint32_t startSelected = 0;
     };
     std::optional<Thinking> thinking;
     // A constrained request's final prompt row, held from its prompt's end
@@ -879,9 +886,9 @@ struct Runtime::Impl {
   // Warmup selects greedily, so the first sampled, penalized or constrained
   // request would compile the policy's kernels inside its TTFT and stall the
   // engine meanwhile; compile them now. A sampled, penalized and constrained
-  // lane whose thinking budget ran out and a greedy one reach every kernel
-  // the first-token and verify selections and the drafts they verify
-  // dispatch.
+  // lane whose thinking budget ran out and that excludes a token, and a
+  // greedy one, reach every kernel the first-token and verify selections and
+  // the drafts they verify dispatch.
   void preparePolicyPipelines() const {
     const std::array<uint32_t, 1> end{};
     const ops::SamplingPolicy sampled{
@@ -891,7 +898,8 @@ struct Runtime::Impl {
         .constrained = true,
         .penalties = {1.1F, 0.5F, 0.5F},
         .minP = 0.05F,
-        .thinkingCutoff = ops::ThinkingCutoff{.end = end}};
+        .thinkingCutoff = ops::ThinkingCutoff{.end = end},
+        .excludedToken = 0};
     const std::array<ops::SamplingPolicy, 2> policies{sampled, {}};
     const std::array<uint32_t, 2> stateLanes{0, 1};
     // Both policies in one command of two lanes, or one after the other on a
@@ -1553,32 +1561,43 @@ struct Runtime::Impl {
   // thinking tokens left, its row n starts the budget's end, and once none
   // are left, its row 0 goes on with the end's tokens not yet selected; an
   // end that waits (thinkingEndWaits) starts at the first of those rows
-  // whose mask admits it.
+  // whose mask admits it. Outside a block of a model that opens its
+  // thinking itself, nothing is cut, and once no thinking token is left, no
+  // row selects the opening's last token.
   static ops::SamplingPolicy samplingPolicy(const Request &entry) noexcept {
     std::optional<ops::ThinkingCutoff> cutoff;
+    uint32_t excludedToken = SPLASH_NO_TOKEN;
     if (entry.thinking) {
       const ThinkingBudget &budget = entry.thinking->budget;
-      cutoff = ops::ThinkingCutoff{
-          budget.tokens,
-          std::span(budget.end).subspan(entry.thinking->endSelected),
-          budget.alsoEnds, thinkingEndWaits(entry)};
+      if (entry.thinking->open)
+        cutoff = ops::ThinkingCutoff{
+            budget.tokens,
+            std::span(budget.end).subspan(entry.thinking->endSelected),
+            budget.alsoEnds, thinkingEndWaits(entry)};
+      else if (!budget.tokens)
+        excludedToken = budget.start.back();
     }
     return {entry.sampling.topK, entry.sampling.temperature,
             entry.sampling.topP, entry.constraint == ConstraintMode::TokenMask,
             (entry.flags & RequestIgnoreEndOfSequence) != 0 || thinksStrictly(entry),
-            samplingPenalties(entry), entry.sampling.minP, cutoff};
+            samplingPenalties(entry), entry.sampling.minP, cutoff, excludedToken};
   }
 
   // A strictly thinking request selects no stop token while its thinking is
   // open (RequestStrictThinking), and its acceptance retains no row past a
-  // token that ends it (thinkingEnds).
+  // token that ends it (thinkingEnds). So does a request whose model opens
+  // its thinking itself, which retains none past the opening's last token
+  // either, so that each of its cycles starts in or out of a block, as its
+  // cutoff and its excluded token (samplingPolicy) read it.
   static bool thinksStrictly(const Request &entry) noexcept {
-    return (entry.flags & RequestStrictThinking) != 0 && entry.thinking.has_value();
+    return (entry.flags & RequestStrictThinking) != 0 && entry.thinking && entry.thinking->open;
   }
   static ops::ThinkingEnds thinkingEnds(const Request &entry) noexcept {
-    if (!thinksStrictly(entry))
+    if (!entry.thinking || (entry.thinking->budget.start.empty() && !thinksStrictly(entry)))
       return {};
     const ThinkingBudget &budget = entry.thinking->budget;
+    if (!entry.thinking->open)
+      return {budget.start.back(), SPLASH_NO_TOKEN};
     return {budget.end.back(), budget.alsoEnds};
   }
 
@@ -1651,7 +1670,14 @@ struct Runtime::Impl {
   // thinking budget until one ends thinking, and once the budget ran out,
   // it is the end's next token, or while the end waits (thinkingEndWaits),
   // a thinking token past the budget; the cutoff (samplingPolicy) never lets
-  // thinking run past it otherwise.
+  // thinking run past it otherwise. A budget whose model opens its thinking
+  // itself counts the tokens inside its block alone: it opens where the
+  // output begins with the opening and ends with the block, and an output
+  // that begins otherwise does not think under it. Where the model opens its
+  // thinking again after text, a block opens wherever the output selects
+  // the opening's last token and closes where thinking ends, either the
+  // last token of its selections (thinkingEnds), and leaves the thinking
+  // tokens it did not spend to the next.
   void commitSelected(Request &entry, std::span<const uint32_t> tokens) {
     if (tokens.empty())
       throw std::logic_error("no selected token to commit");
@@ -1660,15 +1686,29 @@ struct Runtime::Impl {
     for (const uint32_t token : tokens) {
       if (!entry.thinking)
         break;
-      ThinkingBudget &budget = entry.thinking->budget;
-      if (token == budget.end.back() || token == budget.alsoEnds)
+      Request::Thinking &thinking = *entry.thinking;
+      ThinkingBudget &budget = thinking.budget;
+      const bool returns = (entry.flags & RequestThinkingReturns) != 0;
+      if (!thinking.open && returns) {
+        thinking.open = token == budget.start.back();
+      } else if (!thinking.open && token == budget.start[thinking.startSelected]) {
+        thinking.open = ++thinking.startSelected == budget.start.size();
+      } else if (!thinking.open) {
         entry.thinking.reset();
-      else if (budget.tokens)
+      } else if (token == budget.end.back() || token == budget.alsoEnds) {
+        if (returns) {
+          thinking.open = false;
+          thinking.endSelected = 0;
+        } else {
+          entry.thinking.reset();
+        }
+      } else if (budget.tokens) {
         --budget.tokens;
-      else if (token == budget.end[entry.thinking->endSelected])
-        ++entry.thinking->endSelected;
-      else if (!thinkingEndWaits(entry))
+      } else if (token == budget.end[thinking.endSelected]) {
+        ++thinking.endSelected;
+      } else if (!thinkingEndWaits(entry)) {
         throw std::logic_error("thinking went past its budget");
+      }
     }
     // The previous anchor and every selection before the new one are now
     // read (Request::tokens); its lookup index, which holds the previous
@@ -3778,8 +3818,13 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.sampling = request.sampling;
   entry.constraint = request.constraint;
   entry.flags = request.flags;
-  if (request.thinkingBudget)
-    entry.thinking = Impl::Request::Thinking{*request.thinkingBudget};
+  // A prompt that ends with the opening opened the block its output starts
+  // in.
+  if (request.thinkingBudget) {
+    const std::vector<uint32_t> &start = request.thinkingBudget->start;
+    entry.thinking = Impl::Request::Thinking{
+        *request.thinkingBudget, 0, start.empty() || request.prompt.back() == start.back()};
+  }
   entry.scoreTokens.assign(request.scoreTokens.begin(),
                            request.scoreTokens.end());
   std::vector<Impl::ImageState> images;

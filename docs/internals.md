@@ -4042,23 +4042,38 @@ counters include:
 The engine receives `ignore_eos` as bit 0 of the request frame's flags word and
 `return_progress` as bit 1; the word rejects undefined bits.
 
-A request that generates in a thinking block may carry a thinking budget: its
-tokens, the end tokens the engine selects where it runs out, the last of which
-closes thinking, and a second token that also ends it, a call's opening where
-the output may call a tool. The engine counts the thinking tokens it selects,
-and then the end tokens. In the selection where the budget runs out, one small
-dispatch gives the rows of that depth and deeper the end's tokens, unless a
-draft token on the row's path up to that depth ended thinking, so acceptance
-keeps the draft only where it drafted the end. Once no thinking token is left,
-the end starts at a selection's row 0, before which no draft token can end
-thinking, and the end tokens left are the lane's proposals, a chain of its
-tree the selector takes before any draft row (none beside it could be
-accepted), so a decode cycle accepts as many of them as it verifies; the
-request's speculation counts leave those proposals out. A constrained request's end waits for its grammar: along each row's path it
-starts at the first of the path's rows from the cut whose mask admits its first
-token, the path's rows before it keeping their own selections, which the engine
-counts as thinking past the budget, and it replaces no proposals before it has
-started, as only the verify reads the masks. A selection where no budget runs out dispatches nothing more.
+A request whose thinking a budget caps may carry a thinking budget: its tokens,
+the end tokens the engine selects where it runs out, the last of which closes
+thinking, a second token that also ends it, a call's opening where the output
+may call a tool, and the opening tokens of a model that opens its reasoning
+itself, as Flint and Inkling 2 do. The engine counts the thinking tokens it
+selects, and then the end tokens. Where the opening tokens are not empty, a
+block is open from the output's start where the prompt ends with the last of
+them, as a custom template's generation prompt may open it, and otherwise opens
+where the output begins with them all; the budget ends with that block. Where
+the model opens its thinking again after text, as Inkling 2 does, bit 3 of the
+flags word says so and the budget holds for the whole output: a block opens
+wherever the request selects the opening's last token, its kind, and closes
+where thinking ends, keeping the thinking tokens left for the next block. A
+cycle's acceptance retains no row past an opening or a close, so each cycle
+starts in a block or out of one: in one, the cutoff counts from its first token,
+and out of one with no thinking token left, one small dispatch gives the
+opening's last token -inf as its logit in each of the lane's rows before the
+selection reads them, so the model opens no other block. In the selection where
+the budget runs out, one small dispatch gives the rows of that depth and deeper
+the end's tokens, unless a draft token on the row's path up to that depth ended
+thinking, so acceptance keeps the draft only where it drafted the end. Once no
+thinking token is left, the end starts at a selection's row 0, before which no
+draft token can end thinking, and the end tokens left are the lane's proposals,
+a chain of its tree the selector takes before any draft row (none beside it
+could be accepted), so a decode cycle accepts as many of them as it verifies;
+the request's speculation counts leave those proposals out. A constrained
+request's end waits for its grammar: along each row's path it starts at the
+first of the path's rows from the cut whose mask admits its first token, the
+path's rows before it keeping their own selections, which the engine counts as
+thinking past the budget, and it replaces no proposals before it has started, as
+only the verify reads the masks. A selection where no budget runs out, and no
+lane out of a block has spent its budget, dispatches nothing more.
 
 Requests carry the score-token IDs and Done events the selected f32 logits; the
 server and the engine must speak the same native wire version. Scoring requires

@@ -165,6 +165,10 @@ def option_report(engine_facts):
             "reasoning_switch": family.chat_format.reasoning_switch,
             "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,
             "loops": family.loops,
+            # A budget caps the reasoning a generation prompt opens, and a
+            # model that opens its reasoning itself (think_start_ids).
+            "thinking_budget": family.chat_format.prompt_switches_reasoning
+            or bool(family.chat_format.think_start_ids),
         }
         report[family.name] = {
             "unusable": [flag for flag, fact in needs.items() if not facts[fact]],

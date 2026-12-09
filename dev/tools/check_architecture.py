@@ -428,8 +428,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # record with none (engine::finishAneFfn). 35,321 adds 49 for a state's tail
 # held through its publication, which its lane's retired checkpoint and the
 # room made for it left without units of blocks another writer took over
-# (Cache::TailHold).
-ENGINE_LINE_BUDGET = 35_321
+# (Cache::TailHold). 35,347 adds 26 for a thinking budget's start, the tokens
+# a model that opens its reasoning itself opens it with, and the flag that
+# says it opens it again after text, which the native protocol carries from
+# version 18 and the engine checks (RequestFrame::thinkingBudget,
+# RequestThinkingReturns, Engine::submit).
+ENGINE_LINE_BUDGET = 35_347
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

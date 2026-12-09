@@ -68,9 +68,14 @@ enum RequestFlag : uint32_t {
   // unconstrained generation with a thinking budget can carry it (the native
   // protocol's bit 1 is kReturnProgressFlag).
   RequestStrictThinking = 1U << 2,
+  // The model opens its thinking again after text: its thinking budget counts
+  // every block it opens (ThinkingBudget::start). Only a request whose
+  // thinking budget has a start can carry it.
+  RequestThinkingReturns = 1U << 3,
 };
 
-inline constexpr uint32_t kRequestFlagBits = RequestIgnoreEndOfSequence | RequestStrictThinking;
+inline constexpr uint32_t kRequestFlagBits =
+    RequestIgnoreEndOfSequence | RequestStrictThinking | RequestThinkingReturns;
 
 // A request's token selection, its fields in the native request frame's
 // order. The defaults are greedy selection with nothing changing the logits.
@@ -130,11 +135,27 @@ struct SamplingParameters final {
 // admits the end; the target then selects the `end` tokens in order, the
 // last of which closes the block. Thinking also ends where the request
 // selects that close or `alsoEnds` first, such as a tool call's opening that
-// follows thinking directly; no other end token is either.
+// follows thinking directly; no other end token is either. Where `start` is
+// not empty, the model opens its thinking itself with those tokens: a block
+// is open from the output's start where the prompt ends with the last of
+// them, and otherwise opens where the output begins with them all, and the
+// budget ends with it. A model that opens its thinking again after text
+// (RequestThinkingReturns) opens a block wherever the request selects their
+// last, the block's kind, which may follow a name the model gives its
+// message, and `tokens` counts the thinking of every block together. Once
+// none is left and no block is open, the request never selects that token,
+// so the model opens no other block.
 struct ThinkingBudget final {
+  ThinkingBudget() = default;
+  ThinkingBudget(uint32_t tokens, std::vector<uint32_t> end, uint32_t alsoEnds,
+                 std::vector<uint32_t> start = {})
+      : tokens(tokens), end(std::move(end)), alsoEnds(alsoEnds),
+        start(std::move(start)) {}
+
   uint32_t tokens = 0;
   std::vector<uint32_t> end;
   uint32_t alsoEnds = 0;
+  std::vector<uint32_t> start;
 
   // Why the target cannot end thinking with this budget: no end tokens, or
   // one before the last that would end thinking itself. Null when it can.

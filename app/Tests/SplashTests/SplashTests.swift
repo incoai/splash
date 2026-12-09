@@ -172,10 +172,27 @@ struct ServeSettingsTests {
     /// sparse KV, Neural Engine or thinking switch.
     static let flint = ModelFamily(unusable: ["--language-only", "--state-format", "--cached-states", "--ple-memory", "--sparse-kv-memory",
                                               "--disable-ane", "--recalibrate-ane", "--max-image-pixels", "--default-reasoning-effort",
-                                              "--thinking-token-budget", "--thinking-end-text", "--strict-thinking"],
+                                              "--strict-thinking"],
                                    contextTokens: 262_144, maxContextTokens: 262_144)
     static let moe = ModelFamily(unusable: ["--ple-memory", "--sparse-kv-memory", "--disable-ane", "--recalibrate-ane"],
                                  contextTokens: 262_144, maxContextTokens: 1_010_000)
+    /// Inkling 2's options, as the runtime reports its family: no recurrent state, PLE table,
+    /// sparse KV, Neural Engine or thinking switch.
+    static let inkling = ModelFamily(unusable: ["--state-format", "--cached-states", "--ple-memory", "--sparse-kv-memory",
+                                                "--disable-ane", "--recalibrate-ane", "--strict-thinking"],
+                                     contextTokens: 1_010_000, maxContextTokens: 1_010_000)
+
+    /// One thinking end text serves every model: its `</think>` stands for the close of a model
+    /// that closes its thinking otherwise, Inkling 2's, whose server takes it as that close.
+    @Test func aThinkingEndTextStartsEveryModelThatTakesABudget() {
+        let settings = ServeSettings(values: ["--thinking-token-budget": "4096",
+                                              "--thinking-end-text": "Now the answer. </think>"])
+        let passed = ["serve", "--model", "a/b", "--port", "8000", "--offline", "--thinking-token-budget", "4096",
+                      "--thinking-end-text", "Now the answer. </think>"]
+        for family in [Self.flint, Self.inkling, Self.moe] {
+            #expect(settings.usable(by: family).serveArguments(model: "a/b") == passed)
+        }
+    }
 
     @Test func aModelStartsWithoutTheOptionsItsFamilyCannotUse() {
         let settings = ServeSettings(values: ["--state-format": "bf16", "--default-reasoning-effort": "high",
