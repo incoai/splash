@@ -370,7 +370,7 @@ uint32_t VulkanImpl::memoryType(uint32_t bits, VkMemoryPropertyFlags want,
 }
 
 std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStorage storage,
-                                                           bool addressed) {
+                                                           bool addressed, std::string_view label) {
   const auto started = AwakeClock::now();
   auto allocation = std::make_shared<vk::Allocation>();
   VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -383,7 +383,8 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
   if (deviceAddresses)
     bufferInfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
   bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-  vkCheck(vkCreateBuffer(device, &bufferInfo, nullptr, &allocation->buffer), "vkCreateBuffer failed");
+  vkCheck(vkCreateBuffer(device, &bufferInfo, nullptr, &allocation->buffer),
+          "vkCreateBuffer failed (" + std::to_string(bytes) + " bytes, " + std::string(label) + ")");
 
   VkMemoryRequirements requirements;
   vkGetBufferMemoryRequirements(device, allocation->buffer, &requirements);

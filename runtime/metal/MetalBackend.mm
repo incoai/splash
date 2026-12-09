@@ -3058,7 +3058,7 @@ MetalBuffer MetalBackend::allocateBuffer(uint64_t bytes, BufferStorage storage,
     throw MetalBackendError("an Addressed buffer needs buffer device addresses, which this "
                             "Vulkan device does not support");
   auto impl = std::make_shared<MetalBuffer::Impl>();
-  impl->allocation = impl_->allocate(bytes, storage, addressed);
+  impl->allocation = impl_->allocate(bytes, storage, addressed, label);
   impl->size = bytes;
   impl->storage = storage;
   impl->reach = reach;
@@ -3112,7 +3112,7 @@ void MetalBackend::restoreMemory(const MetalBuffer &buffer) {
   checkOperation();
   MetalBuffer::Impl &view = *buffer.impl_;
   if (view.allocation->buffer) return;
-  auto restored = impl_->allocate(view.size, view.storage, view.reach == BufferReach::Addressed);
+  auto restored = impl_->allocate(view.size, view.storage, view.reach == BufferReach::Addressed, view.label);
   *view.allocation = *restored;
   impl_->map(*view.allocation);
 }

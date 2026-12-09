@@ -230,7 +230,7 @@ class VulkanImpl {
 
   void fail(std::string reason);
   std::shared_ptr<vk::Allocation> allocate(uint64_t bytes, BufferStorage storage,
-                                                           bool addressed = false);
+                                                           bool addressed = false, std::string_view label = "");
   void free(const vk::Allocation &allocation);
   void *map(const vk::Allocation &allocation);
   uint32_t memoryType(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags prefer) const;
