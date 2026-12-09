@@ -199,8 +199,12 @@ void judgesTheFileCacheRoom() {
           "pages that reach into the floor had room");
   require(!fileCacheRoom({false, 64 * kGiB, host.floorBytes}, planes), "pages had room under pressure");
   require(!fileCacheRoom({true, 2 * kGiB, host.floorBytes}, 0), "a file cache under its floor had room");
+  // A Mac reports its pressure and its file cache's floor; a virtual machine,
+  // such as a hosted CI runner, may report no floor, and then spans read
+  // uncached (fallsBackWhenTheHostHasNoRoom).
   const std::optional<FileCacheSample> live = sampleFileCache();
-  require(live && live->floorBytes > 0, "the host's file cache was not sampled");
+  if (live && live->floorBytes > 0)
+    require(live->fileBackedBytes > 0, "a host with a file cache floor reported no file pages");
 }
 
 // Spans read through the file cache while the host has room, uncached once it
