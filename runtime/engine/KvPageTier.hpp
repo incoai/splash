@@ -176,9 +176,8 @@ private:
     size_t left = 0;
     // Whole restores (a slot each, few readers) as opposed to index ones.
     bool whole = false;
-    // poll()'s scan resumes here while the batch is large: every restore
-    // before it has retired, so only the first not-ended one onward can
-    // retire next (see poll()).
+    // Every restore before this watermark has retired. The scan still
+    // visits every later restore, so out-of-order endings retire promptly.
     size_t scanFrom = 0;
   };
   [[nodiscard]] static std::shared_ptr<DiskSlot> diskSlot(const std::shared_ptr<KvDiskSlot> &slot);
@@ -519,21 +518,17 @@ template <class Pages> void BasicKvPageTier<Pages>::poll() {
     writes_.erase(writes_.begin() + static_cast<std::ptrdiff_t>(index));
   }
   // A restore that ended lets its copy go: the cache may give the copy up
-  // once the restore has landed. While a batch is large, poll scans from
-  // its watermark (the first restore not yet seen ended): everything
-  // before it has retired, and restores that ended out of order past the
-  // blocker are retired at a later poll -- retirement timing only, never
-  // the outcome. Once few remain the scan is whole again, so the tail
-  // retires exactly as before.
+  // once the restore has landed. Skip the retired prefix, but scan past
+  // unfinished restores: a later completion can release a whole-restore
+  // slot immediately, so a slow read never holds the other readers idle.
   for (auto batch = batches_.begin(); batch != batches_.end();) {
-    const size_t begin = batch->left <= 64 ? 0 : batch->scanFrom;
     size_t blocked = batch->retired.size();
-    for (size_t index = begin; index < batch->retired.size(); ++index) {
+    for (size_t index = batch->scanFrom; index < batch->retired.size(); ++index) {
       if (batch->retired[index])
         continue;
       if (!batch->batch->ended(index)) {
-        blocked = index;
-        break;
+        blocked = std::min(blocked, index);
+        continue;
       }
       Restore &restore = (*batch->restores)[index];
       restore.outcome->success = !batch->batch->failed(index);
@@ -545,8 +540,7 @@ template <class Pages> void BasicKvPageTier<Pages>::poll() {
       if (batch->whole)
         --wholeRunning_;
     }
-    if (batch->left > 64)
-      batch->scanFrom = blocked;
+    batch->scanFrom = blocked;
     if (batch->left) {
       ++batch;
       continue;
