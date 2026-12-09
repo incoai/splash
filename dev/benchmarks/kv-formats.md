@@ -235,16 +235,17 @@ the median one-lane decode cycle with its DFlash draft, one run each;
 | `rot-k5v4` | 5.02 / 22.82 / 53.00 | 28.44 / 31.03 / 33.29 |
 | `rot4` | 5.01 / 22.62 / 52.42 | 28.36 / 30.78 / 33.07 |
 
-These predate the searched encoder, which costs the store alone (median of 3
-alternating rounds of `decode-profile` on the same builds as the KL, prefill /
-one-lane decode cycle against the earlier encoder):
+These predate the searched encoder, which costs the store alone. `rot4`
+against the earlier encoder (`decode-profile`, 64 decode cycles, median of 3
+alternating rounds, prefill / one-lane decode cycle):
 
-| Model | 8K | 32K |
-| --- | --- | --- |
-| Qwen4-35B-A3B | +0.2% / +1.9% | 0.0% / +0.3% |
-| Qwen3.8-27B | +0.3% / +0.3% | +0.1% / +0.3% |
+| Model | 8K | 32K | 128K |
+| --- | --- | --- | --- |
+| Qwen4-35B-A3B | +0.1% / +1.6% | 0.0% / +1.1% | +0.2% / +0.1% |
+| Qwen3.8-27B | 0.0% / +0.7% | +0.2% / +0.3% | +0.1% / +0.2% |
 
-Qwen4's decode cost at 8K is the store of a cycle's verify rows.
+The decode cost is the store of a cycle's verify rows, and shrinks as the
+history grows.
 
 The 4-bit formats' cost is the page loop's expansion of the codes, which
 grows with the history a split reads. These are the M5 Ultra's figures, with
