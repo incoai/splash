@@ -138,11 +138,11 @@ void testLatentRows(id<MTLDevice> device, id<MTLLibrary> library,
         const Layout layout{.attentionLayers = 1, .kvHeads = 1, .headDimension = latentWidth + rope,
                             .format = c.format, .sharedKeyValue = true};
         if (!layout.valid() || !layout.latentRows() ||
-            layout.keyBytesPerLayerPage() != kPageTokens * SPLASH_KV_LATENT_ROW_BYTES(uint64_t{latentWidth + rope},
-                                                                                      keyBits(c.format)))
+            layout.dataBytesPerLayerPage() != kPageTokens * SPLASH_KV_LATENT_ROW_BYTES(uint64_t{latentWidth + rope},
+                                                                                      formatFacts(c.format)->dataBits))
             throw std::runtime_error(std::string(c.name) + " latent rows are not a layout's page");
         const uint64_t rowBytes = SPLASH_KV_LATENT_ROW_BYTES(uint64_t{latentWidth + rope},
-                                                             keyBits(c.format));
+                                                             formatFacts(c.format)->dataBits);
         id<MTLBuffer> rows = buffer(device, tokens * rowBytes);
         dispatchRows(queue, pipeline(device, library, (std::string("test_latent_store_") + c.name).c_str()),
                      {latentBuffer, ropeBuffer, rows}, tokens);

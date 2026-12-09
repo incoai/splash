@@ -133,13 +133,16 @@ class OptionReportTests(unittest.TestCase):
         )
         # The --kv-format values each family's models take, which the app's
         # menu offers: NVFP4 only for the family trained with it, and the
-        # rotated formats for every family.
+        # rotated formats for every family, of one width for keys and values
+        # alone for Hy4-flash's latent rows.
         rotated = ["rot8", "rot-k8v4", "rot-k5v4", "rot4"]
         self.assertEqual(
             {name: family["kv_formats"] for name, family in report.items()},
             {
                 name: ["int8", "bf16", "nvfp4", *rotated]
                 if name == "Qwen4-35B-A3B"
+                else ["int8", "bf16", "rot8", "rot4"]
+                if name == "Hy4-flash"
                 else ["int8", "bf16", *rotated]
                 for name in UNUSABLE
             },

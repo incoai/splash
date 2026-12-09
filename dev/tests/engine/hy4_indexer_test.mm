@@ -79,7 +79,7 @@ public:
 
   // Token `token`'s key of lane `lane`: a bf16 key, or a latent row.
   std::span<std::byte> row(uint32_t lane, uint32_t token) {
-    const auto bytes = layout.keyBytesPerLayerPage() / kv::kPageTokens;
+    const auto bytes = layout.dataBytesPerLayerPage() / kv::kPageTokens;
     return storage.layerSpans(pages.at(lane).at(token / kv::kPageTokens), 0)[SPLASH_KV_KEYS].subspan(
         token % kv::kPageTokens * bytes, bytes);
   }
@@ -632,7 +632,7 @@ void checkStoredAttention(Test test, kv::Format format) {
   }
   // Groups of magnitude up to 2.1 (keyValue): an 8-bit code within 0.01,
   // a 4-bit one within 0.15; the output averages them.
-  const double bound = kv::keyBits(format) == 8 ? 0.01 : 0.06;
+  const double bound = kv::formatFacts(format)->dataBits == 8 ? 0.01 : 0.06;
   if (worst[1] > bound || (kv::rotated(format) && worst[0] <= 4 * bound))
     std::fprintf(stderr, "%s stored attention: worst %.5f, unrotated queries %.5f\n",
                  std::string(kv::formatName(format)).c_str(), worst[1], worst[0]);
@@ -659,7 +659,8 @@ int main(int argc, char **argv) {
       checkPackedCommit(test, pages);
       checkLatentAttention(test);
       // Every format Hy4's latent rows hold (kv::Layout::latentRows).
-      for (const kv::Format format : kv::kFormats) {
+      for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+        const kv::Format format = facts.format;
         if (!Pages::latentLayout(format).latentRows()) continue;
         checkLatentWrites(test, format);
         checkStoredAttention(test, format);

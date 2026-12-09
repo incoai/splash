@@ -1014,7 +1014,8 @@ void Hy4Target::stageEngram(uint32_t batch, std::span<const uint32_t> ids, Spars
   stage.count = static_cast<uint32_t>(ids.size());
 }
 
-void Hy4Target::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request) {
+void Hy4Target::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
+                                  std::span<const uint32_t>) {
   if (lane >= kLanes || request.tokens.size() < position || !request.pendingToken)
     throw std::invalid_argument("Hy4-flash verify lane is missing its token history or anchor");
   const auto hash = weights_.engramHash();

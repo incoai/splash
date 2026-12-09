@@ -33,9 +33,11 @@ void testByteAccounting() {
                               .sharedKeyValue = true};
   static_assert(sharedBf16.valid() && sharedInt8.valid() && sharedInt8.latentRows() && !sharedBf16.latentRows());
   static_assert(SPLASH_KV_LATENT_ROW_BYTES(576u, 8) == 656 && SPLASH_KV_LATENT_ROW_BYTES(576u, 8) % 16 == 0);
-  static_assert(sharedInt8.keyBytesPerLayerPage() == 32 * 656 && sharedInt8.valueBytesPerLayerPage() == 0 &&
+  static_assert(sharedInt8.dataBytesPerLayerPage() == 32 * 656 && sharedInt8.valueBytesPerLayerPage() == 0 &&
+                sharedInt8.bytesPerLayerPage() == 32 * 656 &&
                 sharedInt8.scaleBytesPerLayerPage() == 0 && sharedInt8.elementsPerScale() == 128);
-  static_assert(sharedBf16.keyBytesPerLayerPage() == 32 * 576 * 2 && sharedBf16.valueBytesPerLayerPage() == 0);
+  static_assert(sharedBf16.dataBytesPerLayerPage() == 32 * 576 * 2 && sharedBf16.valueBytesPerLayerPage() == 0 &&
+                sharedBf16.bytesPerLayerPage() == 32 * 576 * 2);
   // The host admits the widths the store compiles (SPLASH_KV_LATENT_FITS):
   // a 384-wide latent fills three scale groups, but a lane's 12 values do
   // not divide a group; a 2048-wide one's 64 values a lane divide a scale
@@ -59,15 +61,18 @@ void testByteAccounting() {
   require(sharedInt8.storageName() == "q8s8_f32_scale_per_token_128_bf16_rope_k_token_major" &&
               sharedBf16.storageName() == "bf16_k_token_major" && sharedBf16.valueLayoutName() == "key_prefix",
           "shared key-value pages did not name their storage");
-  // INT8, BF16, rot8 and rot4 hold it, not the formats of two widths; rot4's
-  // rows take 416 bytes with a factor per 32 codes.
-  for (const Format format : kFormats)
-    require(Layout{.attentionLayers = 1, .kvHeads = 1, .headDimension = 576, .format = format, .sharedKeyValue = true}
-                    .valid() == (format != Format::RotatedK8V4 && format != Format::RotatedK5V4),
-            "a shared key and value row took a format of two widths, or refused one of one width");
+  // INT8, BF16, rot8 and rot4 hold it, not the formats of two widths nor
+  // NVFP4's blocks; rot4's rows take 416 bytes with a factor per 32 codes.
+  for (const FormatFacts &facts : kFormatFacts)
+    require(Layout{.attentionLayers = 1, .kvHeads = 1, .headDimension = 576, .format = facts.format,
+                   .sharedKeyValue = true}
+                    .valid() == (facts.format != Format::RotatedK8V4 && facts.format != Format::RotatedK5V4 &&
+                                 facts.format != Format::Nvfp4),
+            "a shared key and value row took a format of two widths or blocks, or refused one of one width");
   constexpr Layout sharedRot4{.attentionLayers = 1, .kvHeads = 1, .headDimension = 576, .format = Format::Rotated4,
                               .sharedKeyValue = true};
-  static_assert(SPLASH_KV_LATENT_ROW_BYTES(576u, 4) == 416 && sharedRot4.keyBytesPerLayerPage() == 32 * 416);
+  static_assert(SPLASH_KV_LATENT_ROW_BYTES(576u, 4) == 416 && sharedRot4.dataBytesPerLayerPage() == 32 * 416 &&
+                sharedRot4.bytesPerLayerPage() == 32 * 416 && sharedRot4.elementsPerScale() == 128);
   require(sharedRot4.storageName() == "rotated_q4_i8_factor_per_32_f32_scale_per_token_128_bf16_rope_k_token_major",
           "rot4's latent rows did not name their storage");
   static_assert(bf16.bytesPerModelPage() == 2'097'152);
@@ -155,7 +160,7 @@ void testLatentRows() {
   static_assert(bf16.valid() && int8.valid() && int8.latentRows() && !bf16.latentRows());
   static_assert(SPLASH_KV_LATENT_ROW_BYTES(576u, 8) == 656 && SPLASH_KV_LATENT_ROW_BYTES(576u, 8) % 16 == 0);
   static_assert(bf16.bytesPerModelPage() == 466'944 && bf16.extentAlignmentPages() == 32);
-  static_assert(int8.keyBytesPerLayerPage() == 32 * 656 && int8.valueBytesPerLayerPage() == 0 &&
+  static_assert(int8.dataBytesPerLayerPage() == 32 * 656 && int8.valueBytesPerLayerPage() == 0 &&
                 int8.scaleBytesPerLayerPage() == 0);
   static_assert(int8.bytesPerLayerPage() == 20'992 && int8.bytesPerModelPage() == 12 * 20'992 + 24'576);
   static_assert(int8.elementsPerScale() == 128 && bf16.elementsPerScale() == 0);
