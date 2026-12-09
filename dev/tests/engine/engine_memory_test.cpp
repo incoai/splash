@@ -2852,6 +2852,51 @@ void testRepeatedSuspensionKeepsTheFirstReplayEnd() {
           "a second suspension lowered the replay end of the first");
 }
 
+void testReplayChunkCrossingTheSuspensionPointCountsOnlyRowsBelowIt() {
+  test::TestKvStorage storage(1024, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache resources(pool, nullptr, nullptr);
+  Executor executor(2);
+  // No state is kept, so the resume replays from the first token.
+  executor.deniedReservations = std::numeric_limits<uint32_t>::max();
+  executor.decodeFinishes = false;
+  Events events;
+  engine::Engine engine(test::engineConfig(), resources, executor, events);
+  guardReleases(storage, engine);
+  storage.growthAllowed = [&](uint32_t) {
+    return !(executor.requests.contains(48) && executor.requests.at(48).resident &&
+             executor.requests.contains(49) && executor.requests.at(49).resident);
+  };
+  auto decoder = request(47, std::vector<uint32_t>(16, 47));
+  decoder.maxNewTokens = 100'000;
+  engine.submit(std::move(decoder));
+  engine.submit(request(48, std::vector<uint32_t>(8192, 48)));
+  double now = 1;
+  // While request 47 decodes, request 48 prefills in contended units, so the
+  // uncontended replay's chunks fall elsewhere than its first pass's.
+  for (; now < kSuspensionPointTickLimit &&
+         !(executor.requests.contains(48) && executor.requests.at(48).position > 0);
+       ++now)
+    static_cast<void>(engine.tick(now));
+  // One uncontended chunk past the short unit, request 48 stops between the
+  // replay's chunk boundaries.
+  const uint32_t suspendAt = executor.requests.at(48).position + 2048;
+  require(suspendAt % 2048 != 0, "contended fixture did not cut a short prefill unit");
+  engine.cancel(47, now);
+  executor.decodeFinishes = true;
+
+  suspendPrefillForForegroundPeer(engine, resources, executor, 49, 8192, suspendAt, now);
+  runUntilIdle(engine);
+
+  require(engine.idle() && events.completedCount == 3 && events.failedCount == 0 &&
+              executor.restored == 0 && engine.snapshot().resourceResumptions == 1,
+          "crossing replay fixture did not finish every request");
+  // The replay chunk that crosses the suspension point counts only the rows
+  // below it as replay; the rest is ordinary prefill.
+  require(engine.snapshot().resourceReplayTokens == suspendAt,
+          "a replay chunk crossing the suspension point counted rows above it");
+}
+
 void testPrefillGrowthPreservesAnActiveDecodePeer() {
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
@@ -6583,6 +6628,8 @@ std::span<const test::TestCase> memoryTests() {
       {"testMidPrefillSuspensionCountsOnlyProcessedTokensAsReplay",
        testMidPrefillSuspensionCountsOnlyProcessedTokensAsReplay},
       {"testRepeatedSuspensionKeepsTheFirstReplayEnd", testRepeatedSuspensionKeepsTheFirstReplayEnd},
+      {"testReplayChunkCrossingTheSuspensionPointCountsOnlyRowsBelowIt",
+       testReplayChunkCrossingTheSuspensionPointCountsOnlyRowsBelowIt},
       {"testPrefillGrowthPreservesAnActiveDecodePeer", testPrefillGrowthPreservesAnActiveDecodePeer},
       {"testARefusedDecodeLeavesThePromptOutsideItsCommand", testARefusedDecodeLeavesThePromptOutsideItsCommand},
       {"testKvPressureSuspendsInsteadOfKillingActiveWork", testKvPressureSuspendsInsteadOfKillingActiveWork},
