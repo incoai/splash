@@ -24,6 +24,8 @@ struct WeightsSnapshot {
   // The restores that gave up for want of memory: their requests failed
   // retryably and the weights were released again.
   uint64_t restoreFailures = 0;
+  // The images' bytes held and resident (0 once released), per /status read.
+  metal::PageResidency memory = {};
 };
 
 // What the engine gives back while idle and takes again before it runs the
@@ -33,8 +35,7 @@ struct WeightResidencyConfig final {
   model::WeightMemory *weights = nullptr;
   // Admits the memory they take back (MemoryGovernor::allocationAdmission).
   metal::AllocationAdmission admit;
-  // --idle-release: infinite with `off`, when only a release request frees
-  // them.
+  // --idle-release: infinite with `off`, when only a release request frees them.
   double idleReleaseMilliseconds = std::numeric_limits<double>::infinity();
 };
 
@@ -77,8 +78,7 @@ public:
   void abandon();
   // engineIdle: Engine::idle(). idleOnly: the idle release, after
   // idleReleaseMilliseconds without a request, else a release request.
-  // Releases only held weights, and logs which release it was; true when it
-  // released.
+  // Releases only held weights, logs which release it was; true if it did.
   [[nodiscard]] bool release(double nowMilliseconds, bool engineIdle, bool idleOnly);
   // The idle period begins: at Ready, when the engine's last request left,
   // and when the weights were restored.

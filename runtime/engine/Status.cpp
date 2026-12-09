@@ -36,7 +36,9 @@ void writeWeights(json::Writer &w, const WeightsSnapshot &weights) {
         .field("released", weights.released)
         .field("restoring", weights.restoring)
         .field("restores", weights.restores)
-        .field("restore_failures", weights.restoreFailures);
+        .field("restore_failures", weights.restoreFailures)
+        .field("bytes", weights.memory.bytes)
+        .field("resident_bytes", weights.memory.residentBytes);
   });
 }
 
@@ -242,15 +244,14 @@ void writeKvWindow(json::Writer &w, const KvWindowSnapshot &window) {
 
 // A spill-capable target's KV on the SSD cache (kv_spill): the engine's
 // requests by KV mode, conversions, bounds, ends (and of those, the converted
-// lanes' bounds and ends) and refusals, and the starts
-// waiting for the quota; the pages that hold only their index, the pool's
-// pages of that form in use (each a spilled block's, which requests may hold
-// as the cache does), of `indexPageBytes` each, and those spilled; the
-// write-through of Spill requests' pages; the moves between page forms, the
-// releases of lanes' pages and their pages, rewrites and restores; the quota
-// of active KV; the Index runway, the free pages of that form; and the
-// readers' memory and reads. A target that keeps its KV in memory has no
-// kv_spill section.
+// lanes' bounds and ends) and refusals, and the starts waiting for the quota;
+// the pages that hold only their index, the pool's pages of that form in use
+// (each a spilled block's, which requests may hold as the cache does), of
+// `indexPageBytes` each, and those spilled; the write-through of Spill
+// requests' pages; the moves between page forms, the releases of lanes' pages
+// and their pages, rewrites and restores; the quota of active KV; the Index
+// runway, the free pages of that form; and the readers' memory and reads. A
+// target that keeps its KV in memory has no kv_spill section.
 void writeKvSpill(json::Writer &w, const StatusSample::KvSpill &spill, uint64_t indexPageBytes,
                   const engine::EngineSnapshot &core, const ResourceWaitSnapshot &resourceWait) {
   const KvSpillSnapshot &cache = spill.cache;
@@ -768,10 +769,9 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
   const uint64_t peakBytes = std::max(
       {currentBytes, metalMemory.peakAllocatedBytes,
        metalMemory.devicePeakAllocatedBytes});
-  // Warning pressure sheds cache but permits serving; only the governor's
-  // critical verdict makes host pressure a readiness failure. A status exists
-  // only after warmup and the memory audit passed. The thermal state slows
-  // serving but never stops it, so it is reported and readiness ignores it.
+  // Warning pressure sheds cache and still serves; only the governor's critical
+  // verdict fails readiness. A status exists only after warmup and the memory
+  // audit passed. The thermal state only slows serving, so it is just reported.
   const bool hostSafe = memoryGovernor.pressure != MemoryPressure::Critical;
   const bool ready = sample.metalHealthy && hostSafe &&
                      currentBytes <= plan.breakdown().hardBudgetBytes;
@@ -841,9 +841,8 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("restore_skipped", executorTelemetry.draftStateRestoreSkipped)
           .field("resets", executorTelemetry.draftStateResets);
     });
-    // The rows decode cycles verify (--verify-rows): auto where the verify
-    // budget chooses them, all where they are every row of a draft's block a
-    // lane up to each lane's retention limit.
+    // The rows decode cycles verify (--verify-rows): auto where the budget
+    // picks them, all for each lane's whole draft block to its retention limit.
     w.field("verify_rows", executorTelemetry.verifyBudget ? "auto" : "all");
     w.key("model_timing");
     writeModelTiming(w, executorTelemetry);

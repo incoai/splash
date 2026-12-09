@@ -57,6 +57,13 @@ inline AllocationResult admittedWithin(uint64_t, const std::function<void()> &al
   return {};
 }
 
+// Some memory's bytes and the part of them in physical memory, as a sample
+// of their pages finds them (sampleResidency).
+struct PageResidency final {
+  uint64_t bytes = 0;
+  uint64_t residentBytes = 0;
+};
+
 // A failure of the Metal backend; an allocation's refusal is one
 // (MetalAllocationError), carrying its cause.
 class MetalBackendError : public std::runtime_error {

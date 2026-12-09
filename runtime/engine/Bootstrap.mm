@@ -81,9 +81,8 @@ std::string RuntimeBootstrapReport::describe() const {
   if (resourceStage)
     out << '/' << runtimeResourceStageName(*resourceStage);
   out << "]: " << message;
-  if (!memoryAudit.message.empty()) {
+  if (!memoryAudit.message.empty())
     out << '\n' << memoryAudit.describe();
-  }
   if (!budgetDescription.empty())
     out << '\n' << budgetDescription;
   return out.str();
@@ -230,6 +229,7 @@ std::string ServingRuntime::statusJson() {
                       .loopMaxTickMilliseconds = loopMaxTick_(),
                       .streamedTable = resources_->streamedTableStats(),
                       .streamedExperts = resources_->streamedExpertStats()};
+  sample.weights.memory = resources_->weightResidency();
   sample.cacheDamage = model::slotFileDamage();
   if (std::optional<KvSpillSnapshot> spill = resources_->kvSpillSnapshot())
     sample.kvSpill = StatusSample::KvSpill{.cache = std::move(*spill),
@@ -371,10 +371,9 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
            "actual memory reporting failed with an unknown exception");
     }
     report.memoryAudit = auditActualMemory(memoryPlan, actual);
-    if (!report.memoryAudit.valid) {
+    if (!report.memoryAudit.valid)
       fail(report, RuntimeBootstrapStage::MemoryAudit,
            report.memoryAudit.describe());
-    }
   };
   audit();
   // The split a start left to set up joins last, at the least memory the
@@ -416,10 +415,9 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   RuntimeBootstrapReport base = reportForPlan(resources->memoryPlan());
   const uint32_t planContext =
       resources->memoryPlan().maximumContextTokens();
-  if (!planContext) {
+  if (!planContext)
     fail(std::move(base), RuntimeBootstrapStage::ModelCreation,
          "memory plan cannot hold one model token");
-  }
   const uint32_t relaunchContext = config.resources.relaunchContext;
   if (relaunchContext) {
     // A relaunch, planned as the server's first engine was, for
@@ -455,8 +453,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   }
   config.nativeLoop.engine.vocabularySize =
       config.resources.model.capabilities.vocabularySize;
-  // Images are admitted up to the server's pixel cap; a model without vision
-  // admits none.
+  // Images are admitted up to the server's pixel cap; none without vision.
   config.nativeLoop.engine.maxImagePatches =
       config.resources.model.hasVision() ? config.resources.maximumImagePatches
                                          : 0;

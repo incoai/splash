@@ -14,6 +14,7 @@
 #include "model/ExpertStoreStats.hpp"
 #include "model/KvHistoryStream.hpp"
 #include "model/ModelFactory.hpp"
+#include "model/WeightImages.hpp"
 #include "model/QwenState.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/SsdReaders.hpp"
@@ -56,8 +57,7 @@ struct RuntimeCacheIdentity {
   std::string modelLayoutSha256;
   std::string buildId;
   kv::Layout kvLayout;
-  // The target's RoPE scaling, which every key the KV pages hold went
-  // through.
+  // The target's RoPE scaling, which every key the KV pages hold went through.
   model::RopeScaling ropeScaling;
   // The target model's manifest.
   std::string targetModelSha256;
@@ -365,6 +365,10 @@ public:
   [[nodiscard]] std::optional<model::ExpertStoreStats> streamedExpertStats() const;
   // Which requests keep their KV on the SSD cache (EngineConfig::spill).
   [[nodiscard]] EngineSpillConfig spillConfig() const noexcept;
+  // The weight images' residency (model::WeightImages::residency), for /status.
+  [[nodiscard]] metal::PageResidency weightResidency() const noexcept {
+    return model_.images ? model_.images->residency() : metal::PageResidency{};
+  }
   // What the SSD cache holds and did of spilled KV (Cache::spillSnapshot), for
   // /status, none for a target that keeps its KV in memory; engine thread.
   [[nodiscard]] std::optional<KvSpillSnapshot> kvSpillSnapshot() const;
