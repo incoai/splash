@@ -44,6 +44,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/param.h>
 #include <unistd.h>
 
 namespace {
@@ -633,6 +634,7 @@ template <class Layout = Qwen3_8Layout> Layout syntheticTarget() {
     target.vocabularySize = 256;
     // Not the Qwen tokenizer's 248,320 tokens: its draft proposes from all of them.
     target.draftVocabulary = {};
+    target.narrowDraftVocabulary = {};
     target.convolutionDimension = 512;
     target.gdnKeyHeads = 2;
     target.gdnValueHeads = 4;
@@ -1341,6 +1343,7 @@ Qwen4ExpLayout syntheticFlashNext() {
     target.hiddenSize = 256;
     target.vocabularySize = 256;
     target.draftVocabulary = {};
+    target.narrowDraftVocabulary = {};
     target.gdnKeyHeads = 2;
     target.gdnValueHeads = 2;
     target.gdnHeadDimension = 128;
@@ -1543,30 +1546,54 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
                 weights.pleTable.rows().formatId == quant_affine_format_of(4, 32),
             "an MLX Flash-Next's PLE hash or table is not its checkpoint's");
 
-    // Streamed, rows across the shards' boundaries.
-    splash::model::WeightImages streamedImages(backend, "sources");
-    splash::model::SafetensorsTargetLoader streaming(
-        backend, streamedImages, root / "target", splash::model::safetensorsTargetPlan(target),
-        {.cacheBytes = 1 << 20, .readers = std::make_shared<splash::model::SsdReaders>(splash::model::kSsdReaders)});
-    const Qwen4ExpWeights streamed =
-        splash::model::loadQwen4ExpWeights(backend, target, splash::model::QwenTargetFiles{std::ref(streaming)});
-    require(streamed.streamedTable && streamed.pleFormat == quant_affine_format_of(4, 32),
-            "an MLX Flash-Next's table did not stream");
-    const uint32_t rowBytes = streamed.streamedTable->table().rowBytes;
-    const std::vector<uint32_t> ids{0, 63, 64, 191, 130};
-    std::vector<uint8_t> rows(ids.size() * rowBytes);
-    std::vector<uint32_t> slots(ids.size());
-    streamed.streamedTable->stage(ids, rows, slots, splash::model::SparseRowUse::Decode);
-    for (size_t index = 0; index < ids.size(); ++index) {
-        const uint32_t shard = ids[index] / kPleShardRows, row = ids[index] % kPleShardRows;
-        const std::vector<uint8_t> expected = af4g32Row(
-            tensors, "language_model.model.layers.0.ple.ple_embedding.ngram_embedding.shards." + std::to_string(shard),
-            row, target.pleHeadDimension);
-        require(expected.size() == rowBytes &&
-                    std::equal(expected.begin(), expected.end(), rows.begin() + uint64_t{slots[index]} * rowBytes),
-                "an MLX Flash-Next's streamed PLE row " + std::to_string(ids[index]) +
-                    " is not its shard's group scales, biases and codes");
-    }
+    // Streamed, rows across the shards' boundaries, the same with
+    // --ple-file-cache off, the default, and on. Off, the reader never opens
+    // the shards again (nor samples the host, which only the files opened
+    // again read by): the descriptors open on the file while the table
+    // streams are the checkpoint's alone; on, one more for each file of the
+    // table's scales and biases.
+    const std::filesystem::path shard = std::filesystem::canonical(root / "target" / "model.safetensors");
+    const auto openDescriptors = [&] {
+        uint32_t count = 0;
+        char path[MAXPATHLEN];
+        for (int descriptor = 0; descriptor < getdtablesize(); ++descriptor)
+            if (fcntl(descriptor, F_GETPATH, path) == 0 && std::filesystem::path(path) == shard) ++count;
+        return count;
+    };
+    const auto streamRows = [&](bool fileCache) {
+        splash::model::WeightImages streamedImages(backend, "sources");
+        splash::model::SafetensorsTargetLoader streaming(
+            backend, streamedImages, root / "target", splash::model::safetensorsTargetPlan(target),
+            {.cacheBytes = 1 << 20,
+             .readers = std::make_shared<splash::model::SsdReaders>(splash::model::kSsdReaders),
+             .fileCache = fileCache});
+        const Qwen4ExpWeights streamed =
+            splash::model::loadQwen4ExpWeights(backend, target, splash::model::QwenTargetFiles{std::ref(streaming)});
+        require(streamed.streamedTable && streamed.pleFormat == quant_affine_format_of(4, 32),
+                "an MLX Flash-Next's table did not stream");
+        const uint32_t rowBytes = streamed.streamedTable->table().rowBytes;
+        const std::vector<uint32_t> ids{0, 63, 64, 191, 130};
+        std::vector<uint8_t> rows(ids.size() * rowBytes);
+        std::vector<uint32_t> slots(ids.size());
+        streamed.streamedTable->stage(ids, rows, slots, splash::model::SparseRowUse::Decode);
+        for (size_t index = 0; index < ids.size(); ++index) {
+            const uint32_t shard = ids[index] / kPleShardRows, row = ids[index] % kPleShardRows;
+            const std::vector<uint8_t> expected = af4g32Row(
+                tensors, "language_model.model.layers.0.ple.ple_embedding.ngram_embedding.shards." + std::to_string(shard),
+                row, target.pleHeadDimension);
+            require(expected.size() == rowBytes &&
+                        std::equal(expected.begin(), expected.end(), rows.begin() + uint64_t{slots[index]} * rowBytes),
+                    "an MLX Flash-Next's streamed PLE row " + std::to_string(ids[index]) +
+                        " is not its shard's group scales, biases and codes, with --ple-file-cache " +
+                        (fileCache ? "on" : "off"));
+        }
+        return openDescriptors();
+    };
+    const uint32_t before = openDescriptors();
+    const uint32_t uncached = streamRows(false), cached = streamRows(true);
+    require(uncached == before + 1, "with --ple-file-cache off a streamed MLX table opened its file again");
+    require(cached == before + 2, "with --ple-file-cache on a streamed MLX table did not open its file again");
+    require(openDescriptors() == before, "a streamed MLX table left its file open");
 }
 
 // The tensors of an MLX Qwen3.8-Flash-Next (flashNextTensors) whose

@@ -341,7 +341,9 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
   // as the target's weights give them (QwenTargetGeometry::finish).
   for (const ops::ProjectionShape &shape : t.decodeProjections)
     if (shape.inputSize == t.hiddenSize &&
-        (shape.outputSize == t.vocabularySize || shape.outputSize == t.draftVocabulary.columns(t.vocabularySize)))
+        (shape.outputSize == t.vocabularySize || shape.outputSize == t.draftVocabulary.columns(t.vocabularySize) ||
+         (t.narrowDraftVocabulary != ops::DraftVocabulary{} &&
+          shape.outputSize == t.narrowDraftVocabulary.columns(t.vocabularySize))))
       storage = std::max(storage, operators.decodeLinear().storageRows(rows, shape));
   return (storage + kDraftRows - 1) / kDraftRows;
 }

@@ -80,7 +80,8 @@ struct ProjectionShape final {
   // decode plan may run them (UnitFormats::decodeInt8Takes).
   bool decodeInt8Formats = false;
   // The output columns its plans are selected for, those of one of the
-  // tensors side by side it holds (Projection::sideBySide); 0 for its own.
+  // tensors side by side it holds (Projection::sideBySide) or of the view it
+  // is planned as (Projection::plannedAs); 0 for its own.
   uint32_t planOutputs = 0;
   auto operator<=>(const ProjectionShape &) const = default;
 };
@@ -218,8 +219,18 @@ public:
   // one row run so (Inkling2LoopTarget).
   [[nodiscard]] static std::optional<Projection> sideBySide(std::span<const Projection *const> projections);
   // The output columns its plans are selected for: one tensor's of a
-  // projection side by side, 0 for its own.
+  // projection side by side, a wider view's of one planned as it, 0 for its
+  // own.
   [[nodiscard]] uint32_t planOutputs() const noexcept { return planOutputs_; }
+  // The projection planned as one of `columns` output columns (planOutputs):
+  // a view of fewer of a tensor's rows planned as a wider view of them takes
+  // that view's configuration and storage rows on every device, and so never
+  // more scratch than it (DFlashDraft's narrower subset).
+  [[nodiscard]] Projection plannedAs(uint32_t columns) const {
+    Projection result = *this;
+    result.planOutputs_ = columns;
+    return result;
+  }
 
   // Rows [first, first + count) of a projection's weights.
   struct RowRange final {

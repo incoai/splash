@@ -46,10 +46,17 @@ void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moe
   prefillProjections = decodeProjections;
   include(logits);
   // The draft's head over its subset of the vocabulary: a view of the head's
-  // rows (DFlashDraft), the head's shape over fewer of them.
+  // rows (DFlashDraft), the head's shape over fewer of them; over its
+  // narrower subset, planned as the subset's view (Projection::plannedAs).
   ops::ProjectionShape subset = logits.shape();
   subset.outputSize = draftVocabulary.columns(vocabularySize);
   decodeProjections.push_back(subset);
+  if (narrowDraftVocabulary != ops::DraftVocabulary{}) {
+    ops::ProjectionShape narrow = subset;
+    narrow.outputSize = narrowDraftVocabulary.columns(vocabularySize);
+    narrow.planOutputs = subset.outputSize;
+    decodeProjections.push_back(narrow);
+  }
   for (auto *shapes : {&prefillProjections, &decodeProjections, &gateUpProjections}) {
     std::sort(shapes->begin(), shapes->end());
     shapes->erase(std::unique(shapes->begin(), shapes->end()), shapes->end());
@@ -93,7 +100,9 @@ const ops::Projection &QwenTarget::vocabularyProjection() const noexcept {
 
 void QwenTarget::addInsideCapture(metal::CommandGraph &, metal::MetalBuffer, metal::MetalBuffer) const {}
 
-void QwenTarget::prepareVerifyLane(uint32_t, uint64_t, const QwenTargetRequest &) {}
+void QwenTarget::prepareVerifyLane(uint32_t, uint64_t, const QwenTargetRequest &, std::span<const uint32_t>) {}
+
+void QwenTarget::startVerifyReads() {}
 
 std::vector<uint32_t> QwenTarget::verifyTableRows(const ops::LaneRows &) const { return {}; }
 
@@ -200,7 +209,8 @@ void QwenTarget::planAttention(PrefillStep &step) const {
   const ops::AttentionWorkspace workspace{step.buffers.attentionPartials.sizeBytes(),
                                           step.buffers.attentionStatistics.sizeBytes()};
   step.attention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
-                                              geometry_.kvLayout, workspace));
+                                              geometry_.kvLayout, workspace,
+                                              {.selectedBlocks = geometry_.indexerTopBlocks}));
   if (const uint32_t window = geometry_.kvLayout.windowTokens)
     step.windowedAttention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
                                                         geometry_.kvLayout, workspace, {.windowTokens = window}));

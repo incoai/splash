@@ -15,14 +15,14 @@ from tokenizers.decoders import DecodeStream
 from . import json_codec, supervision
 from . import protocol as wire
 from . import runtime as engine_runtime
-from .chat_format import ChatFormat
+from .chat_format import THINK_END, ChatFormat
 from .constraints import TokenConstraint
 from .diagnostics import print_status
 from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
 from .latency import RequestLatency
 from .metrics import metrics_dict
-from .output import StopSearch, mark_spelled_tags
-from .tool_schema import ToolPolicy
+from .output import SPELLED_TAG_MARK, StopSearch, mark_spelled_tags
+from .tool_schema import MAX_NAME_LENGTH, ToolPolicy
 
 # Engine outcomes whose message the engine words from its own limits and
 # counts, never from a request: the console prints it beside the code, and
@@ -43,20 +43,26 @@ def thinking_end_tokens(tokenizer, text, chat_format):
     of the text, --thinking-end-text or else the close the chat template
     writes after a reasoning (ChatTemplate.thinking_end), which must encode
     as text then chat_format's close of thinking as its own token, at most
-    wire.MAX_THINKING_END_TOKENS tokens. The text holds none of the
+    wire.MAX_THINKING_END_TOKENS tokens. The text ends with </think>, which
+    stands for the close of a model that closes its thinking otherwise
+    (Inkling 2's <|end_message|>), so that one text ends every family's
+    thinking, as the app passes it to every model; it holds none of the
     tokenizer's added tokens, the template's special tokens. None without a
     text, where the close alone ends thinking (NativeBackend)."""
     if text is None:
         return None
-    tokens = tuple(tokenizer.encode(text, add_special_tokens=False))
+    written = text
+    if text.endswith(THINK_END):
+        written = text.removesuffix(THINK_END) + chat_format.think_close
+    tokens = tuple(tokenizer.encode(written, add_special_tokens=False))
     if (
         not tokens
         or tokens[-1] != chat_format.think_end_id
         or not tokenizer.added_tokens_decoder.keys().isdisjoint(tokens[:-1])
     ):
         raise ThinkingEndError(
-            f"the thinking end {text!r} must end with {chat_format.think_close} "
-            "and hold no other special token"
+            f"the thinking end {text!r} must end with {THINK_END} and hold no "
+            "other special token"
         )
     if len(tokens) > wire.MAX_THINKING_END_TOKENS:
         raise ThinkingEndError(
@@ -299,8 +305,14 @@ class CallbackStreamer:
             return
         self.emitted.append(text)
         if tag or not self.spelled:
-            # A tag's token ends any spelling of one before it.
-            text, self.unmarked = self.unmarked + text, ""
+            # A tag's token ends any spelling of one before it. The end held
+            # for a tag it might have begun is sent marked: text after the
+            # tag, which a reader may join to it where it drops the tag (a
+            # frame of the answer's text), cannot complete it.
+            held, self.unmarked = self.unmarked, ""
+            if held:
+                held = held[0] + SPELLED_TAG_MARK + held[1:]
+            text = held + text
         else:
             text, self.unmarked = mark_spelled_tags(self.unmarked + text, self.spelled)
         if text:
@@ -312,11 +324,20 @@ class CallbackStreamer:
         if text:
             self.callback(text)
 
-    def _send_pending(self, length):
+    def _send_pending(self, length, stop=False):
         """Send the first `length` characters of the text held for the stop
-        sequences, each piece as a tag's or not as it came."""
+        sequences, each piece as a tag's or not as it came. At a stop
+        (`stop`), a tag the stop begins inside is not sent: the text ends
+        after the last whole tag before it, as no reader can take part of a
+        tag's token as a tag or as text."""
         while length > 0 and self.pending:
             text, tag = self.pending[0]
+            if len(text) > length and tag and stop:
+                text = text[: self._whole_tags(text, length)]
+                self.pending.clear()
+                self.pending_length = 0
+                self._send(text, tag)
+                return
             if len(text) > length:
                 self.pending[0] = (text[length:], tag)
                 text = text[:length]
@@ -325,6 +346,19 @@ class CallbackStreamer:
             self.pending_length -= len(text)
             self._send(text, tag)
             length -= len(text)
+
+    def _whole_tags(self, text, length):
+        """The length of the whole tags `text`, a run of tags, begins with
+        within its first `length` characters."""
+        at = 0
+        while at < length:
+            tag = next(
+                (tag for tag in self.visible.values() if text.startswith(tag, at)), None
+            )
+            if tag is None or at + len(tag) > length:
+                break
+            at += len(tag)
+        return at
 
     def _emit(self, text, tag=False):
         if not text or self.stop_sequence is not None:
@@ -342,7 +376,7 @@ class CallbackStreamer:
         found = self.stops.search(text)
         if found is not None:
             self.stop_sequence, back = found
-            self._send_pending(self.pending_length - back)
+            self._send_pending(self.pending_length - back, stop=True)
             self.pending.clear()
             self.pending_length = 0
             self._flush()
@@ -436,7 +470,9 @@ class CallbackStreamer:
         (chat_format.think_start_ids), to its close or, where a call may
         follow and a call's opening ends the reasoning, a call's opening;
         where the format's reasoning returns after text, those inside each
-        of its reasoning blocks; none for a request without a chat format."""
+        of its reasoning blocks, whose opening the model may split with the
+        name of its message (Inkling 2's: its message token, a name, then
+        the thinking kind); none for a request without a chat format."""
         if chat_format is None:
             return 0
         opening = chat_format.think_start_ids
@@ -447,12 +483,12 @@ class CallbackStreamer:
                     inside = self.token_ids[index] != chat_format.think_end_id
                     count += inside
                     index += 1
-                elif (
-                    opening
-                    and tuple(self.token_ids[index : index + len(opening)]) == opening
-                ):
-                    inside = True
-                    index += len(opening)
+                elif opening and self.token_ids[index] == opening[0]:
+                    index = self._name_end(index + 1)
+                    kind = opening[1:]
+                    if tuple(self.token_ids[index : index + len(kind)]) == kind:
+                        inside = True
+                        index += len(kind)
                 else:
                     index += 1
             return count
@@ -472,6 +508,17 @@ class CallbackStreamer:
             ):
                 return index - start
         return len(self.token_ids) - start
+
+    def _name_end(self, index):
+        """Where the name of a message that may begin at `index` ends, as
+        ReasoningSplitter reads one: at the first token whose text takes it
+        to a "<" or past MAX_NAME_LENGTH characters, decoded from as few
+        tokens as decide it."""
+        for end in range(index, len(self.token_ids)):
+            text = self.tokenizer.decode(self.token_ids[index : end + 1])
+            if "<" in text or len(text) > MAX_NAME_LENGTH:
+                return end
+        return len(self.token_ids)
 
     def _opens_call(self, index, call_open):
         """Whether the text from the call-open token at `index` on begins
@@ -697,8 +744,9 @@ class NativeBackend:
             f"within {self.policy.thresholds.short_lived:.0f} s of starting "
             f"({failure.message})"
         )
-        # The runtime writes an engine's crash trace before it reports that
-        # engine's failure, to the listener or from wait_ready.
+        # The runtime writes the crash trace of an engine that was Ready
+        # before it reports that engine's failure to the listener, and none
+        # for a start that fails: the trace is the last served engine's.
         trace = self.runtime.last_crash_trace
         return (
             f"Splash stopped restarting the engine: {cause}. "
@@ -907,14 +955,22 @@ class NativeBackend:
         # The parked requests were fitted to the context of the engine
         # before, and a relaunch whose plan holds less serves less, refusing
         # a request past it: each is fitted to this engine's.
-        context = self.runtime.capabilities.max_context_tokens
-        with self.lock:
-            # A failure after Ready may already owe the next relaunch, which
-            # then resubmits the parked requests.
+        with self.lock, self.runtime.serving_held() as serving:
+            # Only an engine that serves claims them: alive and unfenced, read
+            # with the runtime's state lock held until every fit is decided, so
+            # a failure cannot fence it in between (the runtime calls its
+            # listener outside that lock, so taking it under self.lock is safe).
+            # One that exited after Ready, its failure not yet reported, leaves
+            # them parked, neither fitted to its context nor sent to it, for
+            # the relaunch its failure owes. A failure after Ready may already
+            # owe the next relaunch, which then resubmits them.
             reruns = []
             unfit = []
+            claim = self.restart_due == due and serving
             if self.restart_due == due:
                 self.restart_due = None
+            if claim:
+                context = self.runtime.capabilities.max_context_tokens
                 for state in self.parked.values():
                     state.retried = True
                     error = _fit_to_context(state.job, context)
@@ -1127,6 +1183,12 @@ class NativeBackend:
             if job.constraint is not None
             else wire.ConstraintMode.NONE
         )
+        budget = self._thinking_budget(job)
+        flags = job.flags
+        # The budget counts every block a model whose reasoning returns after
+        # text opens.
+        if budget is not None and job.chat_format.reasoning_returns:
+            flags |= wire.RequestFlag.THINKING_RETURNS
         frame = wire.RequestFrame(
             request_id=0,
             priority=job.priority,
@@ -1141,9 +1203,9 @@ class NativeBackend:
             image_pixels=job.image_pixels,
             score_tokens=job.score_tokens,
             generation_prompt_tokens=job.generation_prompt_tokens,
-            flags=job.flags,
+            flags=flags,
             cache_salt=job.cache_salt,
-            thinking_budget=self._thinking_budget(job),
+            thinking_budget=budget,
             head_tokens=job.head_tokens,
         )
         return engine_runtime.GenerationRequest(
@@ -1172,16 +1234,26 @@ class NativeBackend:
             # limit past the budget plus the room counts as the budget plus the
             # room.
             budget = budget * max_new // min(requested, budget + max_new)
-        # A budget the output limit reaches first closes nothing.
-        if budget is None or budget >= max_new:
-            return None
+        # A model that opens the reasoning itself spends the opening's tokens
+        # before the budget counts, unless the generation prompt opened it. A
+        # budget the output limit reaches first closes nothing; strict
+        # thinking still needs the end its thinking stops at, under a budget
+        # of the whole output.
         chat_format = job.chat_format
+        opening = 0
+        if budget is not None and not job.thinking:
+            opening = len(chat_format.think_start_ids)
+        if budget is None or budget + opening >= max_new:
+            if not job.flags & wire.RequestFlag.STRICT_THINKING:
+                return None
+            budget = max_new
         return wire.ThinkingBudget(
             budget,
             self.thinking_end or (chat_format.think_end_id,),
             chat_format.call_open_id
             if job.may_call_tools and chat_format.calls_end_reasoning
             else chat_format.think_end_id,
+            chat_format.think_start_ids,
         )
 
     def release_weights(self, timeout=5.0):
@@ -1562,6 +1634,12 @@ class NativeBackend:
             # output yet waits for the restarted engine instead.
             with self.lock:
                 parked = self.stop_reason is None and self._park_locked(state)
+                if parked and job.engine_request_id is None:
+                    # Failed before its start while its submit has not
+                    # returned: the request is named by this run, as its
+                    # Retry line names it, should its re-run never run
+                    # (_end_parked).
+                    job.engine_request_id = call.request_id
                 if self.stop_reason is not None:
                     error = APIError(500, self.stop_reason, "engine_failed")
                 elif not parked:

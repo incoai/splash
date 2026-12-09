@@ -417,6 +417,7 @@ void writeMemoryGovernor(json::Writer &w, const MemoryGovernorSnapshot &governor
 
 void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIdentity) {
   const kv::Format kvFormat = cacheIdentity.kvLayout.format;
+  const kv::FormatFacts *facts = kv::formatFacts(kvFormat);
   w.object([&] {
     w.object("cache", [&] {
       w.field("loaded_model_layout_sha256", cacheIdentity.modelLayoutSha256)
@@ -431,8 +432,8 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
     w.object("kv", [&] {
       w.field("target_model_sha256", cacheIdentity.targetModelSha256)
           .field("format", kv::formatName(kvFormat))
-          .field("quantization", kvFormat == kv::Format::Int8 ? "symmetric_int8" : "none")
-          .field("scale_type", kvFormat == kv::Format::Int8 ? "float32" : "none")
+          .field("quantization", facts ? facts->quantization : "none")
+          .field("scale_type", facts ? facts->scaleType : "none")
           .field("key_layout", "token_major")
           .field("value_layout", cacheIdentity.kvLayout.valuesTokenMajor ? "token_major" : "dimension_major");
     });

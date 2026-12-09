@@ -154,7 +154,7 @@ struct Runtime: Sendable {
 
     /// The settings of the user's login shell an app doesn't get, as `shell` has them started as
     /// a terminal starts it, interactive: the variables `takesShellSetting` names, such as where
-    /// the Hugging Face cache is, the token and Splash's data folder. They come through a pipe, never a file,
+    /// the Hugging Face cache is, the token, Splash's data folder and a proxy. They come through a pipe, never a file,
     /// and the shell gives those alone (`shellSettingsCommand`), so that no other variable, a
     /// secret among them, leaves it. None where it gives none within `limit`, which then stops it:
     /// the launch waits for this, and 5 s outlasts an rc file that loads a version manager.
@@ -198,7 +198,10 @@ struct Runtime: Sendable {
     }
 
     private nonisolated static let shellSettingPrefixes = ["HF_", "HUGGINGFACE_"]
+    /// The proxy variables, in either case, reach the downloads too: the Hub's clients take a proxy
+    /// from the environment alone.
     private nonisolated static let shellSettingNames = ["HUGGING_FACE_HUB_TOKEN", "XDG_CACHE_HOME", "SPLASH_DATA_DIR"]
+        + ["http_proxy", "https_proxy", "all_proxy", "no_proxy"].flatMap { [$0, $0.uppercased()] }
 
     /// The command the login shell runs to give the variables the app takes, each `NAME=value`
     /// and a NUL: zsh, which every Mac has, picks them by name from the environment the shell
@@ -245,16 +248,21 @@ struct Runtime: Sendable {
     func installedModels() -> [InstalledModel] {
         struct Record: Decodable {
             struct File: Decodable { let path: String; let bytes: Int64 }
+            struct Sources: Decodable {
+                struct Source: Decodable { let repo: String? }
+                let draft: Source?
+            }
             let model: String
             let family: String?
             let files: [String: File]
+            let sources: Sources?
             let visionFormat: String?
             let visionUnavailable: String?
             let quantizableWeights: Bool?
             let reasoning: ModelReasoning?
 
             enum CodingKeys: String, CodingKey {
-                case model, family, files, visionFormat = "vision_format", visionUnavailable = "vision_unavailable"
+                case model, family, files, sources, visionFormat = "vision_format", visionUnavailable = "vision_unavailable"
                 case quantizableWeights = "quantizable_weights", reasoning
             }
         }
@@ -267,6 +275,7 @@ struct Runtime: Sendable {
             // An assembly can link one file under two names (a checkpoint's vision tower).
             let files = Dictionary(record.files.values.map { ($0.path, $0.bytes) }) { first, _ in first }
             return InstalledModel(id: record.model, bytes: files.values.reduce(0, +), family: record.family,
+                                  draft: record.sources?.draft?.repo,
                                   towerless: record.visionFormat == "none" && record.visionUnavailable == nil,
                                   quantizableWeights: record.quantizableWeights, reasoning: record.reasoning)
         }
@@ -277,13 +286,17 @@ struct Runtime: Sendable {
         let selections = (try? manager.contentsOfDirectory(at: models.appending(path: ".selections"),
                                                            includingPropertiesForKeys: nil)) ?? []
         let textOnly = selections.compactMap { link -> InstalledModel? in
-            guard var model = installed(link), !model.local, link.lastPathComponent == Self.textOnlySelection(model.id),
-                  !named.contains(where: { $0.id == model.id })
+            guard var model = installed(link), !model.local, link.lastPathComponent == Self.textOnlySelection(model.id)
             else { return nil }
             model.textOnly = true
             return model
         }
-        return (named + textOnly).sorted { $0.id < $1.id }
+        let listed = named.map { model in
+            var model = model
+            model.textOnlyDraft = textOnly.first { $0.id == model.id }?.draft
+            return model
+        }
+        return (listed + textOnly.filter { model in !named.contains { $0.id == model.id } }).sorted { $0.id < $1.id }
     }
 
     /// The name of the selection link `install/models.py` gives `model` with Text only alone
@@ -462,6 +475,13 @@ struct InstalledModel: Identifiable, Hashable, Sendable {
     var missing = false
     /// Its family, as its assembly record names it; nil for model files on this Mac not prepared yet.
     var family: String?
+    /// The repository of its draft, as its assembly record names it: of a draft its family named
+    /// before its own, an installation that a check for updates gives the family's
+    /// (`AppState.awaitingDraft`); nil for model files on this Mac.
+    var draft: String?
+    /// The draft of its installation with Text only alone where one is beside this one, as `draft`:
+    /// the installation a start with that option on serves (`textOnlySelection`).
+    var textOnlyDraft: String?
     /// Whether it is installed with Text only alone (`Runtime.installedModels`): what removes it names
     /// that option.
     var textOnly = false

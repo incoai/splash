@@ -175,6 +175,18 @@ struct ThinkingCutoffParams {
 static_assert(sizeof(ThinkingCutoffParams) == 16 + (16 + 4 * SPLASH_TARGET_VERIFY_ROWS) * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Thinking cutoff parameters are the same size on both sides");
 
+// One selection's excluded tokens (ops::SamplingPolicy::excludedToken): each
+// row of lane l (SplashLaneRows) selects anything but token[l], whose logit
+// it takes as -inf before the selection reads it; a token past the
+// vocabulary, such as SPLASH_NO_TOKEN, excludes none.
+struct ExcludedTokenParams {
+  uint32_t vocabulary;
+  uint32_t token[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+
+static_assert(sizeof(ExcludedTokenParams) == 4 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "Excluded token parameters are the same size on both sides");
+
 // The batched selector and acceptance kernels' grids cover exactly the
 // dispatch's lanes: per-lane arrays hold those lanes, and entries past them
 // are zero and unread. The draft's logits rows, `stride` floats apart (the
@@ -338,7 +350,15 @@ static_assert(sizeof(VerifyRowsParams) == 16, "Verify rows parameters are 16 byt
 struct AcceptBatchParams {
   uint32_t remaining[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t stop_tokens[SPLASH_STOP_TOKENS];
+  // The tokens that end a strictly thinking lane's thinking (Model.hpp
+  // RequestStrictThinking): its path retains none of its rows past either,
+  // whose selections excluded the stop tokens. A lane whose model opens its
+  // thinking itself (Model.hpp ThinkingBudget::start) has them while a
+  // block is open, and the opening's last token as its close while none is.
+  // SPLASH_NO_TOKEN for others, which ends no path, as it is no stop token.
+  uint32_t thinking_close[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t thinking_also_ends[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(AcceptBatchParams) == 16 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(AcceptBatchParams) == 16 + 12 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Batched acceptance parameters are the same size on both sides");

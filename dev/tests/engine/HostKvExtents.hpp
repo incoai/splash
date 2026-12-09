@@ -217,6 +217,38 @@ public:
       throw std::logic_error("host KV page holds only its index");
     return reinterpret_cast<T *>(placed.contents + offset(layer, tensor, page % extentPages_));
   }
+  // A KV head's token's row of a page's keys, token-major values or scales in
+  // one layer, as T: the format's bytes a (KV head, token) (kv::Layout::
+  // dataBytesPerTokenHead, scaleBytesPerTokenHead), where the kernels'
+  // SplashKvAddressing places them.
+  template <typename T>
+  [[nodiscard]] T *row(uint32_t layer, uint32_t tensor, uint32_t page, uint32_t head, uint32_t token) const {
+    if (tensor == SPLASH_KV_VALUES && !layout_.valuesTokenMajor)
+      throw std::logic_error("dimension-major values hold no token's row");
+    const uint64_t width = tensor % 2 ? layout_.scaleBytesPerTokenHead() : layout_.dataBytesPerTokenHead();
+    return reinterpret_cast<T *>(slab<std::byte>(layer, tensor, page) +
+                                 (uint64_t{head} * kv::kPageTokens + token) * width);
+  }
+  // Every byte a KV head's token holds of a tensor of a page in one layer, in
+  // order: its row (row()), or of dimension-major values each dimension's
+  // element; none of a format's scales it has none of.
+  [[nodiscard]] std::vector<std::byte *> tokenBytes(uint32_t layer, uint32_t tensor, uint32_t page, uint32_t head,
+                                                    uint32_t token) const {
+    std::vector<std::byte *> bytes;
+    if (tensor == SPLASH_KV_VALUES && !layout_.valuesTokenMajor) {
+      const uint32_t element = layout_.dataBytesPerTokenHead() / layout_.headDimension;
+      std::byte *values = slab<std::byte>(layer, tensor, page);
+      for (uint32_t dimension = 0; dimension < layout_.headDimension; ++dimension)
+        for (uint32_t byte = 0; byte < element; ++byte)
+          bytes.push_back(values + splash_kv_value_element(head, token, dimension, layout_.headDimension) * element +
+                          byte);
+      return bytes;
+    }
+    const uint64_t width = tensor % 2 ? layout_.scaleBytesPerTokenHead() : layout_.dataBytesPerTokenHead();
+    std::byte *first = width ? row<std::byte>(layer, tensor, page, head, token) : nullptr;
+    for (uint64_t byte = 0; byte < width; ++byte) bytes.push_back(first + byte);
+    return bytes;
+  }
   // `count` distinct pages of a pool for a request's table: the first and
   // last page of every extent, then the others, each group shuffled.
   [[nodiscard]] static std::vector<uint32_t>

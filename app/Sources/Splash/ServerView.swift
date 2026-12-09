@@ -56,10 +56,11 @@ private struct ServerSections: View {
             if state.server.phase == .ready {
                 ActivitySection(advanced: advanced)
             }
-            // A model its check for updates is giving its tower says so in the download's row.
+            // A model its check for updates is giving its tower or draft says so in the download's row.
             let awaitingVision = state.awaitingVision.filter { $0.id != state.installer.model }
+            let awaitingDraft = state.awaitingDraft.filter { $0.id != state.installer.model }
             if first || failed || warming || state.installer.failure != nil || state.installer.finished != nil
-                || state.installer.running || state.keyProblem != nil || !awaitingVision.isEmpty {
+                || state.installer.running || state.keyProblem != nil || !awaitingVision.isEmpty || !awaitingDraft.isEmpty {
                 GroupedSection {
                     if let problem = state.keyProblem {
                         NoticeRow(title: "Splash can’t use its API key",
@@ -99,6 +100,13 @@ private struct ServerSections: View {
                         let serving = state.serving(model.id)
                         NoticeRow(quietSymbol: "photo", title: "\(state.displayName(of: model.id)) is installed text only",
                                   message: "Splash serves its images now. \(serving ? "Stop it, then update" : "Update") it to add its vision tower.",
+                                  action: serving || !state.ready || state.installer.running
+                                      ? nil : ("Update", { state.checkForUpdates(model.id) }))
+                    }
+                    ForEach(awaitingDraft) { model in
+                        let serving = state.serving(model.id)
+                        NoticeRow(quietSymbol: "hare", title: "\(state.displayName(of: model.id)) uses an older draft",
+                                  message: "Splash has a new draft for it that accepts more tokens a step. \(serving ? "Stop it, then update" : "Update") it to download the draft.",
                                   action: serving || !state.ready || state.installer.running
                                       ? nil : ("Update", { state.checkForUpdates(model.id) }))
                     }
@@ -605,6 +613,9 @@ private struct DownloadRow: View {
     private var caption: String {
         let installer = state.installer
         guard let progress = installer.progress else {
+            if let draft = installer.draftProgress {
+                return "Downloading its draft: \(Format.size(draft.done)) of \(Format.size(draft.total))"
+            }
             switch installer.work {
             case .download: return "Preparing download…"
             case .check: return "Asking Hugging Face…"

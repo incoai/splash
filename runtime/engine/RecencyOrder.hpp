@@ -9,8 +9,8 @@
 
 namespace splash::engine {
 
-// Members in last-used order. A member allocates its tree node once, when it
-// is published, and keeps it while unlinked, so linking and unlinking under
+// Members in last-used order. A member allocates its tree node before its
+// first link and keeps it while unlinked, so linking and unlinking under
 // memory pressure never allocate. Unlinking an unlinked member does nothing.
 class RecencyOrder final {
 public:

@@ -54,7 +54,7 @@ power condition.
   state cells returned to zero after each request. The M5 INT8 output also
   matched the retained main run on the same input token-for-token.
 
-The benchmark tools accept `--kv-format int8|bf16`. `attention-sweep` accepts
+The benchmark tools accept `--kv-format int8|bf16|nvfp4`. `attention-sweep` accepts
 `--compare-metallib BASELINE` and checks exact output equality (the baseline
 must be built from a tree with `residency_kick`, which every backend loads);
 `paged-attention-plan METALLIB --long` runs the long independent references.
@@ -106,3 +106,38 @@ token at all eight positions. Mean KL against those references was
 were byte-identical and retained the original state-cosine failure. This is a
 focused reproducer check, not a general task-quality or long-generation bound.
 Diagnostic capture code and model tensors are not part of production sources.
+
+## Qwen4-35B-A3B's NVFP4 KV
+
+`--kv-format nvfp4` stores Qwen4-35B-A3B's target KV as the model was trained
+to read it (vLLM's `_store_qat_row`, SGLang's `fp4_quant_blocks` with
+`COMPRESSED_KV`): per 16 dimensions of a (KV head, token), 16 E2M1 codes, two a
+byte, and one E4M3 scale, the block's largest magnitude times the fp32 1/6,
+rounded to nearest even within 2^-9 and 448; 0x7F, E4M3's NaN, for a block
+holding a NaN or an infinity. No calibration and no global scale.
+
+- One table states every format's facts (`kv::kFormatFacts`: names, kernel
+  prefix, bits, scales, status names) and one kernel trait
+  (`SplashKvFormat`: stored and staged element, bits, scales) drives every
+  page's byte geometry; INT8's and BF16's kernels are their 1.7.8 code
+  function for function (the AIR of every one of 12,940 functions of the
+  metallib, metadata numbering aside, is unchanged).
+- Pages keep the four planes: codes in the key and value planes
+  `[head][token][128]`, scales in the scale planes `[head][token][16]`; values
+  token-major only. 18,432 B a layer page, extents aligned to 64 pages; SSD
+  records of 2,304 B at a 4,096 B pitch.
+- The q/k projection stores a row's blocks in one pass, each block the 16
+  lanes of half a simdgroup; path commit moves bytes. The sparse split
+  expands each block into its BF16 stage and runs the BF16 tile, steps of 16
+  tokens: its output is the BF16 split's over pages of the same values, bit
+  for bit (`paged-attention-plan`). The dense page loop and relative
+  attention are not compiled for it.
+- Only Qwen4-35B-A3B's geometry is compiled (`attention_nvfp4_qkv_kv2_g8_vt_f32`,
+  `_sparse_kv2_g8_vt`, `_sparse_located_kv2_g8_vt`, `_commit_kv2_vt`); a
+  family's `kvFormats` says which formats it takes, and a start or tool
+  with another stops before planning (`model::kvFormatRefusal`).
+- The store and read run with the engine's fast math: a non-finite block is
+  told by its BF16 exponent bits and its scale's rounding by the fp32
+  exponent bits. `paged-attention-plan` checks every block maximum's scale,
+  every BF16's code at every scale and every code's read against an fp64
+  reference, and stores of edge blocks byte for byte.

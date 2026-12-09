@@ -42,8 +42,12 @@ class SamplingDefaults:
     top_k: int
 
 
-# What Qwen publishes with its models: temperature 1.0, top_p 0.95, top_k 20.
+# What Qwen publishes with its models (generation_config.json): temperature
+# 1.0, top_p 0.95, top_k 20.
 QWEN_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
+# What Qwen3.5-122B-A10B's generation_config.json gives, and Ornith-1.5-122B's
+# the same: Qwen's with temperature 0.6.
+QWEN3_5_122B_SAMPLING = SamplingDefaults(temperature=0.6, top_p=0.95, top_k=20)
 # What Flint's GGUF release states (general.sampling.temp, top_p, top_k),
 # which are Qwen's numbers.
 FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
@@ -84,6 +88,16 @@ class ModelFamily:
     # conversions hold no tower, and which 1.7.2 served as text only. Another
     # family's such source asks for --language-only.
     text_fallback: bool = False
+    # Whether its models run a looped adapter's passes (--loop-adapter).
+    loops: bool = False
+    # The drafts the family named before draft_repo, newest first. Where its
+    # draft can come only from the Hub cache and the cache lacks it or holds
+    # it in part, the first of them the cache holds whole stands in
+    # (upstream.family_draft), and a --draft-revision commit may be one of
+    # theirs (upstream._draft_names); a start that asks the Hub for the
+    # draft moves an installation of one to draft_repo, as from any other
+    # draft.
+    former_drafts: tuple[str, ...] = ()
 
 
 FAMILIES = (
@@ -94,7 +108,10 @@ FAMILIES = (
     # Its fine-tune Ornith-1.5-122B is the family too, and the draft
     # released for it the family's.
     ModelFamily(
-        "Qwen3.5-122B-A10B", "incoai/Ornith-1.5-122B-DFlash2", QWEN, QWEN_SAMPLING
+        "Qwen3.5-122B-A10B",
+        "incoai/Ornith-1.5-122B-DFlash2",
+        QWEN,
+        QWEN3_5_122B_SAMPLING,
     ),
     ModelFamily(
         "Qwen3.8-Flash-Next",
@@ -103,12 +120,16 @@ FAMILIES = (
         QWEN_SAMPLING,
     ),
     # Flash-Next's architecture at Qwen3.6-35B-A3B's sizes. Its DFlash2
-    # draft is RadixArk's, whose attention is causal over 16 query heads.
+    # draft, incoai's fine-tune of RadixArk's, keeps RadixArk's layout:
+    # attention causal over 16 query heads. RadixArk's was its draft until
+    # 1.8.0.
     ModelFamily(
         "Qwen4-35B-A3B",
-        "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "incoai/Qwen4-35B-A3B-DFlash2",
         QWEN,
         QWEN_SAMPLING,
+        loops=True,
+        former_drafts=("RadixArk/Qwen4-35B-A3B-Dflash2",),
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
@@ -146,9 +167,11 @@ def option_report(engine_facts):
     the model, and whether it turns the reasoning on and off). Each family's
     report holds the flags of the options that need a fact it lacks
     (ServeOption.needs, LAUNCHER_NEEDS), which act on none of its models,
+    the drafts the family named before its own (ModelFamily.former_drafts),
     the context its models serve: their native window, and the most past
-    it, with YaRN; its models' default --activations; and the sampling a
-    request of them gets where it names none."""
+    it, with YaRN; its models' default --activations; the --kv-format
+    values they take; and the sampling a request of them gets where it names
+    none."""
     needs = {
         option.flag: option.needs
         for option in serve_options.SERVE_OPTIONS
@@ -161,12 +184,19 @@ def option_report(engine_facts):
             "vision": family.vision,
             "reasoning_switch": family.chat_format.reasoning_switch,
             "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,
+            "loops": family.loops,
+            # A budget caps the reasoning a generation prompt opens, and a
+            # model that opens its reasoning itself (think_start_ids).
+            "thinking_budget": family.chat_format.prompt_switches_reasoning
+            or bool(family.chat_format.think_start_ids),
         }
         report[family.name] = {
             "unusable": [flag for flag, fact in needs.items() if not facts[fact]],
+            "former_drafts": list(family.former_drafts),
             "context_tokens": engine["context_tokens"],
             "max_context_tokens": engine["max_context_tokens"],
             "activations": engine["activations"],
+            "kv_formats": engine["kv_formats"],
             "sampling": {
                 "temperature": family.sampling.temperature,
                 "top_p": family.sampling.top_p,

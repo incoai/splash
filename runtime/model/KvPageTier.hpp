@@ -14,9 +14,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <mutex>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -28,9 +28,10 @@ namespace splash::model {
 
 // Moves KV blocks between their pages' extents and slot files, each part of
 // a block (kv::Component) in a file of its own, laid out in its slot as
-// kv::SlotFormat says, so the tier holds no memory of its own beyond what
-// reads land in. Each file's IO worker writes a part straight from its
-// extent (SlotFormat::transferSpans). The tier bounds the writes in flight,
+// kv::SlotFormat says. Writes use the pages directly; whole restores reuse
+// aligned read buffers from a bounded pool. Each file's IO worker writes a
+// part straight from its extent (SlotFormat::transferSpans). The tier bounds
+// the writes in flight,
 // counted by block: a block's write of its parts is one write, whatever
 // parts it writes, its parts' IO on their files' workers at once. Reclaim
 // may use all of them, copies ahead of need a quarter and write-through
@@ -206,9 +207,10 @@ private:
   // Whole-restore read buffers, pooled across tasks: a task's buffer is a
   // slot's worth of aligned memory whose first touch faults pages, paid
   // per restore when each brought its own. The pool is capped (see
-  // returnReadBuffer) so the memory a whole restore holds stays bounded
-  // near the reader cap however batches overlap, and a buffer returned on
-  // a failed task's unwind goes back too. Fixed storage makes that return
+  // returnReadBuffer) at twice the per-batch whole-reader cap. This bounds
+  // retained idle buffers; active tasks also hold one each, bounded by the
+  // shared SSD reader threads across overlapping batches. A failed task
+  // returns its buffer too. Fixed storage makes that return
   // allocation-free, including when a restore failed for want of memory.
   mutable std::mutex readBuffersMutex_;
   mutable std::array<std::unique_ptr<model::KvReadBuffer>, 2 * kWholeRestoreReaders> readBuffers_;
@@ -428,8 +430,8 @@ void BasicKvPageTier<Pages>::giveUp(const std::shared_ptr<KvDiskSlot> &copy, kv:
 template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
   // Index restores read a few KiB each, on every reader; a whole restore
   // reads a slot, so fewer of them run at once and their memory stays
-  // within kWholeRestoreReaders slots. Each queue is submitted whole, in
-  // the order restore() queued it, index first as the partition did.
+  // within kWholeRestoreReaders slots per batch. Each queue is submitted
+  // whole, in the order restore() queued it, index first as the partition did.
   const auto submit = [this](std::vector<Restore> &queue, bool index) {
     if (queue.empty())
       return;
@@ -476,8 +478,8 @@ std::unique_ptr<model::KvReadBuffer> BasicKvPageTier<Pages>::checkoutReadBuffer(
 template <class Pages> void BasicKvPageTier<Pages>::returnReadBuffer(
     std::unique_ptr<model::KvReadBuffer> buffer) const noexcept {
   // Capped at twice the whole-restore reader cap: past it, a returning
-  // buffer is freed instead of held, so overlapping batches cannot grow
-  // the tier's read memory without bound.
+  // buffer is freed instead of held. The cap applies to idle buffers,
+  // independent of how many batches have run or remain queued.
   const std::lock_guard lock(readBuffersMutex_);
   if (readBufferCount_ < readBuffers_.size())
     readBuffers_[readBufferCount_++] = std::move(buffer);

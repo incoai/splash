@@ -809,6 +809,60 @@ void speculativeExactness(MetalBackend &backend, uint32_t samplingMask) {
   }
 }
 
+// A strictly thinking lane (ThinkingEnds) retains none of its accepted path
+// past a selection of its close or alsoEnds, where a lane that does not think
+// strictly goes on; its selections exclude the stop tokens, so the stop token
+// its first row prefers is not selected. Lanes 0 and 1 select close at row 2,
+// lanes 2 and 3 alsoEnds at row 1, and lanes 0 and 2 think strictly; every
+// lane's draft proposes its target's selections.
+void strictThinkingEnds(MetalBackend &backend) {
+  constexpr uint32_t vocabulary = 1003, lanes = 4, close = 900, alsoEnds = 901;
+  static_assert(kRows >= 4, "the lanes end their thinking inside their rows");
+  Sampling sampling(vocabulary);
+  const Batch batch = makeBatch(backend, vocabulary, lanes);
+  const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, lanes);
+  std::array<SamplingPolicy, lanes> policies{};
+  const std::array<ThinkingEnds, lanes> ends{
+      {{close, alsoEnds}, {}, {close, alsoEnds}, {}}};
+  const std::array<uint32_t, lanes> endRow{2, 2, 1, 1}, endToken{close, close, alsoEnds, alsoEnds};
+  std::array<std::array<uint32_t, kRows>, lanes> chosen{};
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    policies[lane].excludesStopTokens = ends[lane].close != SPLASH_NO_TOKEN;
+    batch.inputTokens()[lane * kRows] = 7 + lane;
+    for (uint32_t row = 0; row < kRows; ++row) {
+      float *logits = batch.row(lane * kRows + row);
+      std::fill_n(logits, vocabulary, 0.0F);
+      chosen[lane][row] = row == endRow[lane] ? endToken[lane] : 10 + row;
+      logits[chosen[lane][row]] = 10.0F;
+      // The strict lanes' first rows prefer a stop token.
+      if (row == 0 && policies[lane].excludesStopTokens)
+        logits[kStopTokens.ids[0]] = 20.0F;
+      if (row + 1 < kRows)
+        batch.inputTokens()[lane * kRows + row + 1] = chosen[lane][row];
+    }
+  }
+  batch.poison();
+  CommandGraph graph;
+  sampling.addVerify(graph, policies, batch.buffers, layOut(batch.buffers, blocks(lanes)), kStopTokens, {});
+  const std::array<uint32_t, lanes> maximumRetained{kRows, kRows, kRows, kRows};
+  sampling.addAcceptance(graph, acceptance, blockStep(lanes), maximumRetained, kStopTokens, ends);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  const auto *retained = static_cast<const uint32_t *>(acceptance.retainedCounts.contents());
+  const auto *accepted = static_cast<const uint32_t *>(acceptance.acceptedCounts.contents());
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    const bool strict = ends[lane].close != SPLASH_NO_TOKEN;
+    const uint32_t kept = strict ? endRow[lane] + 1 : kRows;
+    const std::string label = "lane " + std::to_string(lane);
+    // A cut path's every retained token is a proposal it accepted.
+    require(retained[lane] == kept && accepted[lane] == (strict ? kept : kRows - 1),
+            label + ": retained " + std::to_string(retained[lane]) + " rows and accepted " +
+                std::to_string(accepted[lane]) + ", not " + std::to_string(kept));
+    for (uint32_t row = 0; row < kept; ++row)
+      require(batch.outputTokens()[lane * kRows + row] == chosen[lane][row],
+              label + ": row " + std::to_string(row) + " selected another token");
+  }
+}
+
 // Extreme repetition penalties saturate instead of overflowing: every
 // candidate the penalty drives to the same float limit ties, greedy takes the
 // lowest id among them, and sampling draws evenly among the lowest ids top-k
@@ -1661,6 +1715,92 @@ void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
   static_cast<void>(backend.submitCommandAsync(padded.dispatches()).wait());
   for (uint32_t row = 0; row < batch.rows; ++row)
     require(tokens[row] == 0, "the padding of two stop tokens excluded another token");
+}
+
+// A lane's excluded token (SamplingPolicy::excludedToken), the opening of a
+// block its thinking budget has no token left for, is never selected,
+// greedy or sampled, as the first token after a prompt or in verify rows,
+// alone or batched beside lanes that keep it, which select as before. The
+// token leads every row far ahead, so a greedy lane that keeps it selects it
+// and an excluding one the row's next best. Only a selection with an
+// excluding lane dispatches the exclusion, which rewrites the logits, so
+// each selection's rows are filled again.
+void excludedTokens(MetalBackend &backend, uint32_t vocabulary) {
+  const auto stops = shardEdgeStopTokens(vocabulary);
+  Sampling sampling(vocabulary);
+  const Batch batch = makeBatch(backend, vocabulary, kLanes);
+  const uint32_t excluded = vocabulary - 7;
+  const auto best = [&](uint32_t row) { return 5 + row * 7919 % (vocabulary - 16); };
+  const auto fill = [&] {
+    for (uint32_t row = 0; row < batch.rows; ++row) {
+      float *values = batch.row(row);
+      for (uint32_t token = 0; token < vocabulary; ++token)
+        values[token] = -4.0F + float(token % 7) * 0.01F;
+      values[best(row)] = 8.0F;
+      values[excluded] = 12.0F;
+    }
+  };
+  const auto exclusions = [](const CommandGraph &graph) {
+    return std::ranges::count(graph.dispatches(), std::string("decode_sample_exclude"),
+                              &splash::metal::ComputeDispatch::pipelineName);
+  };
+  float *uniforms = batch.uniforms();
+  const uint32_t *tokens = batch.outputTokens();
+
+  for (const bool excludes : {false, true}) {
+    for (const float temperature : {0.0F, 0.8F}) {
+      for (const float uniform : {0.0F, 0.5F, 0.999F}) {
+        fill();
+        batch.poison();
+        uniforms[0] = uniform;
+        SamplingPolicy policy{32, temperature};
+        if (excludes)
+          policy.excludedToken = excluded;
+        CommandGraph initial;
+        sampling.addInitial(initial, {&policy, 1}, batch.buffers, initialRows(1, kRows - 1), stops, {});
+        require(exclusions(initial) == (excludes ? 1 : 0), "the first token's exclusion dispatch is wrong");
+        static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
+        const uint32_t token = tokens[kRows - 1];
+        if (excludes)
+          require(temperature > 0.0F ? token < vocabulary && token != excluded : token == best(kRows - 1),
+                  "an excluding lane selected its excluded token after prefill");
+        else if (temperature == 0.0F)
+          require(token == excluded, "a greedy lane that keeps the leading token skipped it after prefill");
+      }
+    }
+  }
+
+  std::fill(uniforms, uniforms + kLanes * kUniforms, 0.5F);
+  for (const uint32_t lanes : kLaneCounts) {
+    for (const uint32_t excludeMask : laneMasks(lanes)) {
+      for (const uint32_t samplingMask : {0U, 0x55U, 0xFFU}) {
+        std::vector<SamplingPolicy> policies;
+        for (uint32_t lane = 0; lane < lanes; ++lane) {
+          SamplingPolicy &policy = policies.emplace_back();
+          policy.topK = 32;
+          policy.temperature = (samplingMask >> lane & 1U) ? 0.8F : 0.0F;
+          if (excludeMask >> lane & 1U)
+            policy.excludedToken = excluded;
+        }
+        fill();
+        batch.poison();
+        CommandGraph verify;
+        sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())), stops, {});
+        require(exclusions(verify) == (excludeMask ? 1 : 0), "a verify's exclusion dispatch is wrong");
+        static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+        for (uint32_t row = 0; row < lanes * kRows; ++row) {
+          const SamplingPolicy &policy = policies[row / kRows];
+          const bool excluding = policy.excludedToken != SPLASH_NO_TOKEN;
+          if (!policy.samples())
+            require(tokens[row] == (excluding ? best(row) : excluded),
+                    "a greedy verify row mishandled the excluded token");
+          else
+            require(!excluding || (tokens[row] < vocabulary && tokens[row] != excluded),
+                    "an excluding verify row drew its excluded token");
+        }
+      }
+    }
+  }
 }
 
 // A lane's thinking cutoff (SamplingPolicy::thinkingCutoff) takes the end of
@@ -3634,6 +3774,8 @@ int main(int argc, char **argv) {
     unconstrainedRowsIgnoreMasks(backend);
     stage = "packed lanes of mixed row counts";
     packedLanes(backend);
+    stage = "the end of strict thinking";
+    strictThinkingEnds(backend);
     stage = "tree selections";
     treeSelections(backend);
     stage = "child tests";
@@ -3672,6 +3814,8 @@ int main(int argc, char **argv) {
               "the penalties changed no greedy selection");
       stage = "excluded stop tokens, vocabulary " + std::to_string(vocabulary);
       excludedStopTokens(backend, vocabulary);
+      stage = "excluded tokens, vocabulary " + std::to_string(vocabulary);
+      excludedTokens(backend, vocabulary);
       stage = "thinking cutoffs, vocabulary " + std::to_string(vocabulary);
       thinkingCutoffs(backend, vocabulary);
     }

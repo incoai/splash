@@ -11,7 +11,7 @@ from dev.tests import server_fixtures as fixtures
 from server import protocol as wire
 from server import server
 from server.backend import ThinkingEndError, thinking_end_tokens
-from server.chat_format import QWEN
+from server.chat_format import FLINT, INKLING2, QWEN
 
 THINK_END_TOKEN_ID, TOOL_CALL_OPEN_TOKEN_ID = QWEN.think_end_id, QWEN.call_open_id
 
@@ -94,6 +94,41 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
                 fixtures.chat_body(max_tokens=max_tokens),
             )
         self.assertEqual(self.frames(runtime), [None, None, budget(5)])
+
+    def test_strict_thinking_ends_a_thinking_request_s_thinking_at_its_close(self):
+        strict = wire.RequestFlag.STRICT_THINKING
+
+        def sent(runtime):
+            return [
+                (request.frame.flags & strict, request.frame.thinking_budget)
+                for request in runtime.requests
+            ]
+
+        harness, runtime = self.harness(strict_thinking=True)
+        # Without a budget, the thinking takes one of the whole output, which
+        # gives the engine its end; a budget of its own stands.
+        for fields in ({}, {"thinking_token_budget": 7}):
+            self.post(
+                harness,
+                "/v1/chat/completions",
+                fixtures.chat_body(max_tokens=32, **fields),
+            )
+        # Thinking off, and output that ignores its stop tokens, think as the
+        # model does.
+        for fields in ({"reasoning_effort": "none"}, {"ignore_eos": True}):
+            self.post(
+                harness,
+                "/v1/chat/completions",
+                fixtures.chat_body(max_tokens=32, **fields),
+            )
+        self.assertEqual(
+            sent(runtime),
+            [(strict, budget(32)), (strict, budget(7)), (0, None), (0, None)],
+        )
+        # Off by default.
+        harness, runtime = self.harness()
+        self.post(harness, "/v1/chat/completions", fixtures.chat_body(max_tokens=32))
+        self.assertEqual(sent(runtime), [(0, None)])
 
     def test_thinking_keeps_its_share_of_the_room_the_context_leaves(self):
         harness, runtime = self.harness()
@@ -407,16 +442,44 @@ class ThinkingEndTextTests(unittest.TestCase):
             "the thinking end 'too long' takes 65 tokens; the most is 64",
         )
 
-    def start(self, *flags):
+    def test_a_text_s_think_end_is_the_close_of_a_model_that_closes_otherwise(self):
+        # The app passes one text to every model: Inkling 2 closes its
+        # thinking with <|end_message|>, which the text's </think> stands
+        # for, as does that close written out.
+        close = INKLING2.think_end_id
+        encodings = {
+            "Time is up.\n<|end_message|>": [14, 15, close],
+            "Time is up.": [14, 15],
+        }
+        tokenizer = mock.Mock(
+            encode=mock.Mock(side_effect=lambda text, **_: encodings[text]),
+            added_tokens_decoder=dict.fromkeys((close,)),
+        )
+        for text in ("Time is up.\n</think>", "Time is up.\n<|end_message|>"):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    thinking_end_tokens(tokenizer, text, INKLING2), (14, 15, close)
+                )
+        with self.assertRaises(ThinkingEndError) as raised:
+            thinking_end_tokens(tokenizer, "Time is up.", INKLING2)
+        self.assertEqual(
+            str(raised.exception),
+            "the thinking end 'Time is up.' must end with </think> and hold no "
+            "other special token",
+        )
+
+    def start(self, *flags, app=False):
         """Runs main() with these flags up to a native worker that never
-        becomes ready: its stderr, and the native runtime's and backend's
-        types."""
+        becomes ready, started by the app (SPLASH_APP_PID) where `app`: its
+        stderr, and the native runtime's and backend's types."""
         with mock.patch.dict(os.environ):
             # The default ignores the caller's setting.
             os.environ.pop("SPLASH_THINKING_END_TEXT", None)
             args = server.parse_args(["model", "--model", "owner/model", *flags])
         http = mock.Mock()
         with (
+            mock.patch.dict(os.environ),
+            mock.patch.object(server, "_stop_with"),
             mock.patch.object(server, "parse_args", return_value=args),
             fixtures.unprepared_hold(),
             mock.patch.object(server.signal, "signal"),
@@ -445,6 +508,9 @@ class ThinkingEndTextTests(unittest.TestCase):
             mock.patch("sys.stdout", new_callable=io.StringIO),
             self.assertRaises(SystemExit) as raised,
         ):
+            os.environ.pop("SPLASH_APP_PID", None)
+            if app:
+                os.environ["SPLASH_APP_PID"] = str(os.getpid())
             server.main()
         self.assertEqual(raised.exception.code, 1)
         http.server_activate.assert_not_called()
@@ -452,17 +518,75 @@ class ThinkingEndTextTests(unittest.TestCase):
         return stderr.getvalue(), native, backend
 
     def test_startup_refuses_a_text_and_stops_the_engine_it_started(self):
-        stderr, native, _ = self.start("--thinking-end-text=Time is up.")
-        self.assertIn(
-            "the thinking end 'Time is up.' must end with </think> and hold no other "
-            "special token",
-            stderr,
-        )
-        # The engine starts before the tokenizer loads; the refusal stops it
-        # before it is waited for.
-        native.return_value.start.assert_called_once_with()
-        native.return_value.close.assert_called_once_with()
-        native.return_value.wait_ready.assert_not_called()
+        # A Qwen model refuses a text it cannot use whether splash serve or
+        # the app (SPLASH_APP_PID) gives it.
+        for app in (False, True):
+            with self.subTest(app=app):
+                stderr, native, _ = self.start(
+                    "--thinking-end-text=Time is up.", app=app
+                )
+                self.assertIn(
+                    "the thinking end 'Time is up.' must end with </think> and hold "
+                    "no other special token",
+                    stderr,
+                )
+                self.assertNotIn("left out", stderr)
+                # The engine starts before the tokenizer loads; the refusal
+                # stops it before it is waited for.
+                native.return_value.start.assert_called_once_with()
+                native.return_value.close.assert_called_once_with()
+                native.return_value.wait_ready.assert_not_called()
+
+    def test_inkling_2_or_flint_started_by_the_app_leaves_out_a_text_it_cannot_use(
+        self,
+    ):
+        # The app passes its one text to every model: Inkling 2 takes a Qwen
+        # text's </think> as its close, <|end_message|>; a text it or Flint
+        # cannot end thinking with leaves its close, and a line says why, but
+        # stops splash serve given it, as it stops a Qwen model the app starts.
+        encodings = {
+            "Time is up.\n<|end_message|>": [14, 15, INKLING2.think_end_id],
+            "Time is up.\n</think>": [14, 15, FLINT.think_end_id],
+            "Time is up.": [14, 15],
+            "Too long.\n<|end_message|>": [*range(64), INKLING2.think_end_id],
+            "Too long.\n</think>": [*range(64), FLINT.think_end_id],
+        }
+        refusals = {
+            "Time is up.": "must end with </think> and hold no other special token",
+            "Too long.\n</think>": "takes 65 tokens; the most is 64",
+        }
+        for name, chat_format in (("Inkling 2", INKLING2), ("Flint", FLINT)):
+            tokenizer = mock.Mock(
+                encode=mock.Mock(side_effect=lambda text, **_: encodings[text]),
+                added_tokens_decoder=dict.fromkeys((chat_format.think_end_id,)),
+            )
+            with (
+                self.subTest(model=name),
+                mock.patch.dict(os.environ, {"SPLASH_APP_PID": str(os.getpid())}),
+                mock.patch.object(server, "print_status") as status,
+            ):
+                self.assertEqual(
+                    server._thinking_end(
+                        tokenizer, "Time is up.\n</think>", chat_format
+                    ),
+                    (14, 15, chat_format.think_end_id),
+                )
+                status.assert_not_called()
+                for text, why in refusals.items():
+                    status.reset_mock()
+                    self.assertIsNone(
+                        server._thinking_end(tokenizer, text, chat_format)
+                    )
+                    status.assert_called_once_with(
+                        "Warning · the Thinking end text is left out: the thinking "
+                        f"end {text!r} {why}",
+                        error=True,
+                    )
+                with self.assertRaises(ThinkingEndError):
+                    server._thinking_end(tokenizer, "Time is up.", QWEN)
+                os.environ.pop("SPLASH_APP_PID")
+                with self.assertRaises(ThinkingEndError):
+                    server._thinking_end(tokenizer, "Time is up.", chat_format)
 
     def test_unset_a_budget_ends_thinking_as_the_template_closes_it(self):
         # A text outranks the template's close.
