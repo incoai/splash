@@ -4,7 +4,7 @@
 // passes and, where the walks spread and the one-pass tile holds the rows, in one: pair), at every K split, the
 // measurements behind the tile rule and split law of runtime/ops/KernelCalibration.hpp:
 //   gguf-projection-benchmark <metallib> <fmt[+fmt+fmt]> <N[+N+N]> <K> [none|residual|gateup] [rounds]
-//                             [prefill=R[,R...]|rows=R[,R...]]
+//                             [prefill=R[,R...]|rows=R[,R...]] [output=bf16|f32]
 // The projection has one segment per format and width (up to three, fused, no epilogue), each a multiple of 64 columns.
 // With rows=, it times the decode tiles at those row counts alone (each at most 64).
 // With prefill=, it times the 128-row prefill tile instead, one case per chunk of R rows (more than 32), for R up to
@@ -28,6 +28,7 @@
 // alpha/beta) instead, one tensor per width of any multiple of 8 columns, two in one dispatch as the
 // indexer's query and key run, on both float tiles at one to four lanes or each prefill chunk of R rows (the
 // accelerator tile from 16 rows), the tile the device takes for every width marked with *.
+// output=f32 measures a quantized plain decode projection's actual FP32 destination, including its stores.
 #include "../tests/engine/GgufFormatReference.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
@@ -125,13 +126,14 @@ void measure(std::vector<C> &cases, uint32_t rounds, uint32_t copies, Time time,
 }
 
 std::string heading(const MetalBackend &backend, const char *formats, const char *widths, uint32_t K,
-                    const std::string &epilogue, uint32_t copies, uint64_t bytes, uint32_t rounds) {
+                    const std::string &epilogue, uint32_t copies, uint64_t bytes, uint32_t rounds,
+                    const char *output = "bf16") {
   const DeviceCapabilities &device = backend.capabilities();
   char line[512];
-  std::snprintf(line, sizeof line, "%s (GPU family %u, %u cores, probed %.1f GB/s): %s %sx%u %s, %u weight copies of "
-                "%.1f MB, median ms of %u rounds:\n", device.deviceName.c_str(), device.appleGpuFamily,
-                device.gpuCoreCount, device.memoryBytesPerSecond / 1e9, formats, widths, K, epilogue.c_str(), copies,
-                bytes / 1e6, rounds);
+  std::snprintf(line, sizeof line, "%s (GPU family %u, %u cores, probed %.1f GB/s): %s %sx%u %s output=%s, %u weight "
+                "copies of %.1f MB, median ms of %u rounds:\n", device.deviceName.c_str(), device.appleGpuFamily,
+                device.gpuCoreCount, device.memoryBytesPerSecond / 1e9, formats, widths, K, epilogue.c_str(), output,
+                copies, bytes / 1e6, rounds);
   return line;
 }
 
@@ -215,7 +217,7 @@ void floatProjections(MetalBackend &backend, const char *formatList, const char 
     }
     return backend.submitCommandAsync(graph.dispatches()).wait().gpuSeconds * 1e3 / copies;
   };
-  measure(cases, rounds, copies, time, heading(backend, formatList, widthList, K, "none", copies, bytes, rounds));
+  measure(cases, rounds, copies, time, heading(backend, formatList, widthList, K, "none", copies, bytes, rounds, "f32"));
 }
 
 } // namespace
@@ -223,11 +225,9 @@ void floatProjections(MetalBackend &backend, const char *formatList, const char 
 int main(int argc, char **argv) {
   @autoreleasepool {
     const std::string prefillOption = "prefill=", rowsOption = "rows=";
-    const std::string option = argc == 8 ? argv[7] : "";
-    const bool prefill = option.rfind(prefillOption, 0) == 0, decodeRows = option.rfind(rowsOption, 0) == 0;
-    if (argc < 5 || argc > 8 || (argc == 8 && !prefill && !decodeRows)) {
+    if (argc < 5 || argc > 9) {
       std::cerr << "usage: gguf-projection-benchmark <metallib> <fmt[+fmt+fmt]> <N[+N+N]> <K> "
-                   "[none|residual|gateup] [rounds] [prefill=R[,R...]|rows=R[,R...]]\n";
+                   "[none|residual|gateup] [rounds] [prefill=R[,R...]|rows=R[,R...]] [output=bf16|f32]\n";
       return 2;
     }
     const std::vector<std::string> formats = split(argv[2], '+'), widths = split(argv[3], '+');
@@ -235,28 +235,46 @@ int main(int argc, char **argv) {
     const std::string epilogueName = argc > 5 ? argv[5] : "none";
     // The decode rows timed: the row counts the decode tiles' plans step by, or rows= (each up to 64).
     std::vector<uint32_t> prefillRows, rowCounts{1, 2, 8, 16, 24, 32, 40, 48, 56, 64};
-    if (prefill)
-      for (const std::string &rows : split(option.substr(prefillOption.size()), ','))
-        prefillRows.push_back(uint32_t(std::stoul(rows)));
-    if (decodeRows) {
-      rowCounts.clear();
-      for (const std::string &rows : split(option.substr(rowsOption.size()), ','))
-        rowCounts.push_back(uint32_t(std::stoul(rows)));
+    bool prefill = false, rowsGiven = false, outputGiven = false;
+    FloatOutput outputDestination = FloatOutput::BFloat16;
+    for (int i = 7; i < argc; ++i) {
+      const std::string option(argv[i]);
+      if (option.rfind(prefillOption, 0) == 0 && !prefill) {
+        prefill = true;
+        for (const std::string &rows : split(option.substr(prefillOption.size()), ','))
+          prefillRows.push_back(uint32_t(std::stoul(rows)));
+      } else if (option.rfind(rowsOption, 0) == 0 && !rowsGiven) {
+        rowsGiven = true;
+        rowCounts.clear();
+        for (const std::string &rows : split(option.substr(rowsOption.size()), ','))
+          rowCounts.push_back(uint32_t(std::stoul(rows)));
+      } else if ((option == "output=bf16" || option == "output=f32") && !outputGiven) {
+        outputGiven = true;
+        outputDestination = option == "output=f32" ? FloatOutput::Float32 : FloatOutput::BFloat16;
+      } else {
+        std::cerr << "unknown or repeated benchmark option: " << option << '\n';
+        return 2;
+      }
     }
     // logits: the vocabulary head's plain projection into fp32 rows (ops::Projection::destination).
     const bool logits = epilogueName == "logits";
-    const FloatOutput destination = logits ? FloatOutput::Float32 : FloatOutput::BFloat16;
+    const FloatOutput destination = logits ? FloatOutput::Float32 : outputDestination;
     const LinearEpilogue epilogue = epilogueName == "residual" ? LinearEpilogue::Residual
                                   : epilogueName != "gateup"   ? LinearEpilogue::None
                                   : prefill                    ? LinearEpilogue::UpWithGate
                                                                : LinearEpilogue::GateUp;
-    if (formats.size() != widths.size() || formats.size() > 3 ||
+    if (formats.empty() || formats.size() != widths.size() || formats.size() > 3 ||
         (formats.size() > 1 && epilogue != LinearEpilogue::None) ||
         (epilogue == LinearEpilogue::None && epilogueName != "none" && !logits) || !rounds ||
         (prefill && (prefillRows.empty() ||
                      std::any_of(prefillRows.begin(), prefillRows.end(), [](uint32_t r) { return r <= 32; })))) {
       std::cerr << "one format per width, at most three, fused projections take no epilogue; prefill takes chunks "
                    "of more than 32 rows\n";
+      return 2;
+    }
+    if ((outputGiven && formats.front().rfind("float-", 0) == 0) ||
+        (destination == FloatOutput::Float32 && (prefill || formats.size() != 1 || epilogue != LinearEpilogue::None))) {
+      std::cerr << "output=f32 takes one quantized plain decode projection\n";
       return 2;
     }
     try {
@@ -304,8 +322,8 @@ int main(int argc, char **argv) {
           weights.segments.back().columnOffset = image.offset;
         }
         ring.emplace_back(N, K, std::move(weights));
-        ring.back().rotation.signs = signs;
         ring.back().destination = destination;
+        ring.back().rotation.signs = signs;
       }
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill),
           decodeLinear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
@@ -367,7 +385,7 @@ int main(int argc, char **argv) {
              splits *= 2) {
           const LinearConfig column{.tile = LinearTile::GgufColumn, .splits = splits,
                                     .oneGateUpPass = pairGate != nullptr};
-          cases.push_back({line, "column S" + std::to_string(splits), Linear::plan(w, column, FloatOutput::BFloat16),
+          cases.push_back({line, "column S" + std::to_string(splits), Linear::plan(w, column, destination),
                            column == policy, {}});
         }
         if (rows <= GGUF_COLUMN_ROWS) continue;
@@ -378,7 +396,7 @@ int main(int argc, char **argv) {
                                   K / 32 >= splits * GGUF_COLUMN_SPLITS;
              splits *= 2) {
           const LinearConfig matrix{.tile = LinearTile::GgufMatrix, .splits = splits};
-          cases.push_back({line, "matrix S" + std::to_string(splits), Linear::plan(w, matrix, FloatOutput::BFloat16),
+          cases.push_back({line, "matrix S" + std::to_string(splits), Linear::plan(w, matrix, destination),
                            matrix == policy, {}});
         }
         // The staged tile walks K as the policy's staged plans do (where the device registers a plan, those it
@@ -407,7 +425,7 @@ int main(int argc, char **argv) {
                 if (sixteenRows && (registerTile || rows > GGUF_TABLE16_ROWS)) continue;
                 const LinearConfig config{.tile = tile, .splits = splits, .spread = !registerTile && wide.spread,
                                           .oneGateUpPass = onePass, .sixteenRows = sixteenRows};
-                const LinearPlan plan = Linear::plan(w, config, FloatOutput::BFloat16);
+                const LinearPlan plan = Linear::plan(w, config, destination);
                 cases.push_back({line,
                                  std::string(registerTile ? "register" : onePass ? "pair" : "staged") +
                                      (sixteenRows ? "16" : "") + " S" + std::to_string(splits),
@@ -419,7 +437,7 @@ int main(int argc, char **argv) {
                   cases.push_back({line,
                                    std::string(onePass ? "int8pair" : "int8") + (sixteenRows ? "16" : "") + " S" +
                                        std::to_string(splits),
-                                   Linear::plan(w, int8, FloatOutput::BFloat16), int8 == policy, {}});
+                                   Linear::plan(w, int8, destination), int8 == policy, {}});
                 }
               }
             }
@@ -511,7 +529,8 @@ int main(int argc, char **argv) {
         }
         return backend.submitCommandAsync(graph.dispatches()).wait().gpuSeconds * 1e3 / (copies / step);
       };
-      measure(cases, rounds, copies, time, heading(backend, argv[2], argv[3], K, epilogueName, copies, bytes, rounds));
+      measure(cases, rounds, copies, time, heading(backend, argv[2], argv[3], K, epilogueName, copies, bytes, rounds,
+                                                  destination == FloatOutput::Float32 ? "f32" : "bf16"));
     } catch (const std::exception &e) {
       std::cerr << "gguf-projection-benchmark: " << e.what() << '\n';
       return 1;
