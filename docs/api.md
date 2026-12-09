@@ -269,10 +269,12 @@ Chat, text completions, Responses and Messages sample with `temperature`
 (in [0, 2]), `top_p` (in (0, 1]), `top_k` (a positive integer, 0 or
 -1), `min_p` (0, in [0, 1]), `presence_penalty` and `frequency_penalty` (0, in
 [-2, 2]) and `repetition_penalty` (1, positive). The defaults of `temperature`,
-`top_p` and `top_k` are the ones the served model's family publishes: 1.0, 0.95
-and 20 for the Qwen families and Flint (Qwen's, and the same numbers in Flint's
-GGUF release), 1.0, 1.0 and 0 for Inkling-2-Mini, which samples over every
-token; the publishers set no
+`top_p` and `top_k` are the ones the served model's family publishes in its
+`generation_config.json`, which vLLM and SGLang give a request that leaves them
+out too, with thinking or without: 1.0, 0.95 and 20 for the Qwen families and
+Flint (Qwen's, and the same numbers in Flint's GGUF release), but 0.6, 0.95 and
+20 for Qwen3.5-122B-A10B (its and Ornith-1.5-122B's), and 1.0, 1.0 and 0 for
+Inkling-2-Mini, which samples over every token; the publishers set no
 penalties, so Qwen's recommended `presence_penalty` of 1.5 for non-thinking use
 must be sent explicitly. Each field that is out of range returns 400 naming it,
 on every route. A

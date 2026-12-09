@@ -138,6 +138,10 @@ class OptionReportTests(unittest.TestCase):
             report["Qwen3.6-35B-A3B"]["sampling"],
             {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
         )
+        self.assertEqual(
+            report["Qwen3.5-122B-A10B"]["sampling"],
+            {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+        )
         # --max-context takes at most the most context any family serves.
         self.assertEqual(
             serve_options.MAX_CONTEXT_TOKENS,

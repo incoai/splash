@@ -42,8 +42,12 @@ class SamplingDefaults:
     top_k: int
 
 
-# What Qwen publishes with its models: temperature 1.0, top_p 0.95, top_k 20.
+# What Qwen publishes with its models (generation_config.json): temperature
+# 1.0, top_p 0.95, top_k 20.
 QWEN_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
+# What Qwen3.5-122B-A10B's generation_config.json gives, and Ornith-1.5-122B's
+# the same: Qwen's with temperature 0.6.
+QWEN3_5_122B_SAMPLING = SamplingDefaults(temperature=0.6, top_p=0.95, top_k=20)
 # What Flint's GGUF release states (general.sampling.temp, top_p, top_k),
 # which are Qwen's numbers.
 FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
@@ -104,7 +108,10 @@ FAMILIES = (
     # Its fine-tune Ornith-1.5-122B is the family too, and the draft
     # released for it the family's.
     ModelFamily(
-        "Qwen3.5-122B-A10B", "incoai/Ornith-1.5-122B-DFlash2", QWEN, QWEN_SAMPLING
+        "Qwen3.5-122B-A10B",
+        "incoai/Ornith-1.5-122B-DFlash2",
+        QWEN,
+        QWEN3_5_122B_SAMPLING,
     ),
     ModelFamily(
         "Qwen3.8-Flash-Next",
