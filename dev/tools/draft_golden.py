@@ -85,6 +85,8 @@ def grade(lattice: dict, ref: dict, block: int, cap: float, vocabulary: int) -> 
     equal_sets = []
     for p in range(POSITIONS):
         ours, theirs = set(ids[p].tolist()), set(ref_ids[p].tolist())
+        if len(ours) != CANDIDATES:
+            failures.append(f"position {p}: repeated candidate in the top-{CANDIDATES}")
         sixteenth = ref_unary[p][-1]
         for token in ours ^ theirs:
             where = np.where(top24_ids[p] == token)[0]
