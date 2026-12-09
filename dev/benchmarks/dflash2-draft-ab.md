@@ -64,3 +64,21 @@ drafts tie or favor RadixArk. The two choices **pair**: RadixArk with nvfp4
 loses on both sides. With #1127's content-level evidence (nvfp4 re-derives
 settled decisions at 150–426K context, int8 stops it), int8 + Inco is the
 recommended default pairing for agent-sized contexts.
+
+## Effective under int8, not under nvfp4 — the pairing, stated plainly
+
+The Inco long-context fine-tune **pays off only against int8 KV**: under int8
+it wins all six probes (+1%…+16%, gain growing with context length), under
+nvfp4 (4-bit KV) it ties or loses to the RadixArk original (p1 code: 132.3 vs
+144.9 tok/s). Three candidate explanations, none tested here:
+
+1. nvfp4's lossy KV shifts the target's verification distribution, and the
+   fine-tune's acceptance was calibrated against a higher-precision target;
+2. #1127's nvfp4 content effect (re-derived settled decisions at 150–426K
+   context) changes which draft's proposals match the target's loop behavior;
+3. the fine-tune was trained/evaluated with an int8 (or bf16) KV target side,
+   so its acceptance gains presuppose that precision.
+
+Serving default adopted after this A/B: `--kv-format int8` + the Inco draft.
+If maintainers can confirm which of the three (or something else) drives the
+flip, the note should say so.
