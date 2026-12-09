@@ -347,10 +347,6 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
     return invalid(IssueCode::InvalidCount, "head must leave a prompt token");
   }
   if (scoring) {
-    if (!request.imageSpans.empty()) {
-      return invalid(IssueCode::InvalidCount,
-                     "score requests are text-only");
-    }
     if (request.scoreTokens.size() < ExecutionLimits::minimumScoreOptions ||
         request.scoreTokens.size() > ExecutionLimits::maximumScoreOptions) {
       return invalid(IssueCode::InvalidCount,
@@ -558,25 +554,25 @@ std::optional<ProtocolIssue> validateDone(const DoneEvent &event) {
     return invalidEvent(IssueCode::InvalidCount, event.requestId,
                         "done speculative counts are inconsistent");
   }
-  if (!event.optionLogits.empty()) {
-    if (event.optionLogits.size() < ExecutionLimits::minimumScoreOptions ||
-        event.optionLogits.size() > ExecutionLimits::maximumScoreOptions) {
-      return invalidEvent(IssueCode::InvalidCount, event.requestId,
-                          "done option logit count must be in [2, 255]");
+  if (!event.score.optionLogits.empty()) {
+    if (event.score.optionLogits.size() < ExecutionLimits::minimumScoreOptions ||
+        event.score.optionLogits.size() > ExecutionLimits::maximumScoreOptions) {
+      return invalidEvent(IssueCode::InvalidCount, event.requestId, "done option logit count must be in [2, 255]");
     }
     if (event.reason != EngineFinishReason::Stop ||
         event.completionTokens != 0 || event.decodeMicros != 0 ||
         speculation.draftedTokens != 0) {
       return invalidEvent(IssueCode::InvalidCount, event.requestId,
-                          "scored done events must stop and carry no "
-                          "completion or decode activity");
+                          "scored done events must stop and carry no completion or decode activity");
     }
-    for (float logit : event.optionLogits) {
-      if (!std::isfinite(logit)) {
-        return invalidEvent(IssueCode::InvalidCount, event.requestId,
-                            "done option logits must be finite");
-      }
+    const auto finite = [](float logit) { return std::isfinite(logit); };
+    if (!std::ranges::all_of(event.score.optionLogits, finite) || !std::ranges::all_of(event.score.topLogits, finite) ||
+        !std::isfinite(event.score.logNormalizer) || event.score.topIds.size() != event.score.topLogits.size() ||
+        event.score.topIds.size() > ExecutionLimits::scoreTopTokens) {
+      return invalidEvent(IssueCode::InvalidCount, event.requestId, "done score readout is not finite or bounded");
     }
+  } else if (event.score != ScoreReadout{}) {
+    return invalidEvent(IssueCode::InvalidCount, event.requestId, "only scored done events carry a readout");
   }
   return std::nullopt;
 }
@@ -741,9 +737,8 @@ EncodedEvent encodeMaskRequest(const MaskRequestEvent &event,
 EncodedEvent encodeDone(const DoneEvent &event) {
   if (auto issue = validateDone(event))
     return failure<std::vector<uint8_t>>(std::move(*issue));
-  Writer writer =
-      frameWriter(FrameType::Done,
-                  kDoneFixedBytes + event.optionLogits.size() * sizeof(float));
+  const uint64_t readoutBytes = event.score.optionLogits.empty() ? 0 : 12 + uint64_t{8} * event.score.topIds.size();
+  Writer writer = frameWriter(FrameType::Done, kDoneFixedBytes + event.score.optionLogits.size() * 4 + readoutBytes);
   writer.u64(event.requestId);
   writer.u8(static_cast<uint8_t>(event.reason));
   writer.u8(event.bounded);
@@ -756,9 +751,15 @@ EncodedEvent encodeDone(const DoneEvent &event) {
   writer.u32(event.speculation.draftedTokens);
   writer.u32(event.speculation.acceptedDraftTokens);
   writer.u32(event.speculation.cycles);
-  writer.u32(static_cast<uint32_t>(event.optionLogits.size()));
-  for (float logit : event.optionLogits)
+  writer.u32(static_cast<uint32_t>(event.score.optionLogits.size()));
+  for (float logit : event.score.optionLogits)
     writer.f32(logit);
+  if (!event.score.optionLogits.empty()) { // its readout: the f64 normalizer, the top count, ids and logits
+    writer.u64(std::bit_cast<uint64_t>(event.score.logNormalizer));
+    writer.u32(static_cast<uint32_t>(event.score.topIds.size()));
+    for (uint32_t token : event.score.topIds) writer.u32(token);
+    for (float logit : event.score.topLogits) writer.f32(logit);
+  }
   return success(writer.take());
 }
 

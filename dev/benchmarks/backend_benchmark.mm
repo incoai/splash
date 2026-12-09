@@ -104,12 +104,12 @@ public:
   }
 
   void completed(uint64_t requestId, EngineFinishReason, bool, uint32_t,
-                 uint32_t, uint32_t, std::span<const float> optionLogits,
+                 uint32_t, uint32_t, const ScoreReadout &score,
                  const SpeculativeCounts &counts) override {
     Observation &value = observations_[requestId];
     value.completed = true;
     value.speculation = counts;
-    value.optionLogits.assign(optionLogits.begin(), optionLogits.end());
+    value.optionLogits = score.optionLogits;
   }
 
   void failed(uint64_t requestId, LaneOutcome outcome, std::string message,

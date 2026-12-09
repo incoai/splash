@@ -21,11 +21,11 @@ constexpr uint32_t kMessages = 4;
 // A layer's mixer gates run as one call (ops::MessageGate): a decode step's
 // fused gates take each its normalized inputs, rank values, partial sums and
 // gated rows, a step's rows each; a prompt chunk's of a decode step's rows at
-// most take theirs from a chunk's single rows and kFusedRows normalized-mix
-// and rank rows (ops::MessageGate::readsNormalized), which never overlap the
-// tiled gates' concatenation rows; a longer chunk's tiled gates keep each
-// gate's gated rows in its own of the forget, gain and concatenation rows,
-// fp32 rows of hiddenSize each.
+// most, but a score's, take theirs from a chunk's single rows and kFusedRows
+// normalized-mix and rank rows (ops::MessageGate::readsNormalized), which never
+// overlap the tiled gates' concatenation rows; a longer chunk's tiled gates,
+// and a score's chunk's at any rows, keep each gate's gated rows in its own of
+// the forget, gain and concatenation rows, fp32 rows of hiddenSize each.
 static_assert(kMixerQueries <= ops::MessageGate::kMaximumGates, "a layer's mixer gates run as one call");
 static_assert(decodeStorageRows(ExecutionLimits::maximumBatchWidth) <= ops::MessageGate::kFusedRows,
               "every decode step runs the fused message gates");
@@ -109,9 +109,10 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
     append(gate, &Inkling2LoopScratch::gateLow, bytesFor<uint16_t>(kMixerQueries * shape.gateRank), 0, false);
   } else {
     append(gate, &Inkling2LoopScratch::gateGain, bytesFor<float>(hidden), 0, false);
-    // In prefill, gateConcat is read only past kFusedRows while
-    // normalizedMixed and gateLow are read only up to kFusedRows
-    // (ops::MessageGate::add / readsNormalized).
+    // In prefill, gateConcat is read only by the tiled gates (past
+    // kFusedRows, or a score's chunk at any rows) while normalizedMixed and
+    // gateLow are read only by the fused ones (ops::MessageGate::add /
+    // readsNormalized).
     const uint64_t concatBytes = add(&Inkling2LoopScratch::gateConcat, bytesFor<uint16_t>(2 * hidden), 0, false, gate);
     const uint64_t normMixedBytes = add(
         &Inkling2LoopScratch::normalizedMixed, 0,

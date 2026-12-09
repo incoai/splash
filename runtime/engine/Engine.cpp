@@ -2044,12 +2044,12 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
     if (scoring && !result.outputTokens.empty()) {
       throw std::logic_error("score request produced output tokens");
     }
-    if (!result.scoreLogits.empty()) {
+    if (!result.score.optionLogits.empty()) {
       if (!scoring ||
-          result.scoreLogits.size() != active.request.scoreTokens.size()) {
+          result.score.optionLogits.size() != active.request.scoreTokens.size()) {
         throw std::logic_error("model returned mismatched score logits");
       }
-      active.scoreLogits = result.scoreLogits;
+      active.score = result.score;
     }
     // Score requests carry maxNewTokens == 0; only the model's finished flag
     // on the final prompt chunk completes them. A request whose output the
@@ -2108,7 +2108,7 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
     } else if (schedulerResults[index].finished) {
       finish(active, result.finished ? EngineFinishReason::Stop
                                      : EngineFinishReason::Length,
-             active.scoreLogits);
+             active.score);
     }
   }
 }
@@ -2257,7 +2257,7 @@ uint32_t Engine::promptTokensHeld(uint64_t kvTokens) noexcept {
 }
 
 void Engine::finish(Request &active, EngineFinishReason reason,
-                    std::span<const float> optionLogits) {
+                    const ScoreReadout &score) {
   if (reason == EngineFinishReason::Cancelled)
     scheduler_.cancel(active.request.id);
   else
@@ -2270,7 +2270,7 @@ void Engine::finish(Request &active, EngineFinishReason reason,
   const bool bounded =
       reason == EngineFinishReason::Length && completionTokens < active.request.maxNewTokens;
   events_.completed(active.request.id, reason, bounded, active.promptTokens,
-                    completionTokens, active.deduplicatedKvTokens, optionLogits,
+                    completionTokens, active.deduplicatedKvTokens, score,
                     active.speculation);
   if (reason != EngineFinishReason::Cancelled)
     ++counters_.completed;
