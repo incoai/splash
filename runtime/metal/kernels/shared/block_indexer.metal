@@ -346,6 +346,9 @@ struct IndexerScoreTile {
     alignas(16) bfloat k[kScoreBlocks * kDimension];
     alignas(16) float products[kScoreRows * kHeads * kScoreBlocks];
   };
+  // The index load's page keys (indexer_load_index), as device addresses:
+  // the pages a tile's blocks span, resolved once instead of per chunk.
+  ulong page_keys[(kScoreBlocks + kPageBlocks - 1) / kPageBlocks + 1];
 };
 
 // The tile's query heads: `rows` rows from `queries` (the first's heads),
@@ -388,11 +391,27 @@ inline float indexer_tile_score(threadgroup const IndexerScoreTile &tile, uint r
 // Key `key` of the tile, blocks of the index from block0: zero past `blocks`.
 inline void indexer_load_index(threadgroup IndexerScoreTile &tile, device const SplashKvPage *index_table,
                                uint offset, uint block0, uint blocks, uint tid) {
+  // The tile's pages' first-block keys, resolved once into threadgroup
+  // memory instead of per 16-byte chunk (index-table load, extent walk and
+  // index multiply): a block's key is its page's first plus its place in
+  // the page, at the identical address. Pages past `blocks` resolve none
+  // and are never read.
+  constexpr uint Pages = (kScoreBlocks + kPageBlocks - 1) / kPageBlocks + 1;
+  if (tid < Pages) {
+    const uint first_block = (block0 / kPageBlocks + tid) * kPageBlocks;
+    tile.page_keys[tid] =
+        first_block < blocks ? reinterpret_cast<ulong>(indexer_block_key(index_table, offset, first_block)) : 0;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint chunk = tid; chunk < kScoreBlocks * kScoreChunks; chunk += kScoreThreads) {
     const uint block = block0 + chunk / kScoreChunks;
     uint4 data = 0;
-    if (block < blocks)
-      data = reinterpret_cast<device const uint4 *>(indexer_block_key(index_table, offset, block))[chunk % kScoreChunks];
+    if (block < blocks) {
+      const uint page = block / kPageBlocks - block0 / kPageBlocks;
+      const device bfloat *key =
+          reinterpret_cast<device bfloat *>(tile.page_keys[page]) + (block % kPageBlocks) * kDimension;
+      data = reinterpret_cast<device const uint4 *>(key)[chunk % kScoreChunks];
+    }
     reinterpret_cast<threadgroup uint4 *>(tile.k)[chunk] = data;
   }
 }
