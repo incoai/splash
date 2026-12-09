@@ -202,6 +202,30 @@ class LocalModelTest(unittest.TestCase):
         ):
             self.prepare(target, draft, mmproj=mmproj, language_only=True)
 
+    def test_a_family_without_a_released_draft_needs_a_draft(self):
+        # Qwen3.5-9B's and Qwen3.5-4B's families name no draft: their files
+        # prepare with a draft directory and are refused without one.
+        target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
+        patched = tuple(
+            dataclasses.replace(family, draft_repo=None)
+            if family.name == MOE.name
+            else family
+            for family in families.FAMILIES
+        )
+        with mock.patch.object(families, "FAMILIES", patched):
+            with self.assertRaisesRegex(
+                models.ModelError,
+                f"no DFlash2 draft is released for {MOE.name}; pass the "
+                f"directory of a {MOE.name} DFlash2 draft as draft$",
+            ):
+                self.prepare(target)
+            draft = draft_dir(self.root / "draft", MOE)
+            prepared = self.prepare(target, draft)
+        self.assertEqual(
+            assembly.verify(prepared)["sources"]["draft"],
+            {"repo": str(draft), "revision": None},
+        )
+
     def test_without_a_draft_the_familys_is_taken_from_the_hub_cache(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
         remedy = (

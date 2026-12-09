@@ -913,7 +913,8 @@ void walkImages(const QwenTargetDimensions &g, ModuleNames names, const std::vec
   auto head = make("head.bin", g.layers, 2u);
   if (g.hyperConnected()) hyper(head, g, modelPrefix(names) + "hyper_connection_mixer.", false);
   else head.norm(modelPrefix(names) + "norm", g.hiddenSize);
-  head.projection(headName(names), g.vocabularySize, g.hiddenSize);
+  head.projection(g.tiedEmbeddings ? modelPrefix(names) + "embed_tokens" : headName(names), g.vocabularySize,
+                  g.hiddenSize);
   done(head);
   auto embedding = make("embedding.bin", g.vocabularySize, g.hiddenSize);
   embedding.embedding(modelPrefix(names) + "embed_tokens");

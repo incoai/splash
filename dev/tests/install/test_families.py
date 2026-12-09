@@ -40,6 +40,20 @@ UNUSABLE = {
     },
     "Qwen3.8-Flash-Next": {"--disable-ane", "--recalibrate-ane", "--loop-adapter"},
     "Qwen4-35B-A3B": {"--disable-ane", "--recalibrate-ane"},
+    "Qwen3.5-9B": {
+        "--expert-memory",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--loop-adapter",
+    },
+    "Qwen3.5-4B": {
+        "--expert-memory",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--loop-adapter",
+    },
     "Flint": {
         "--language-only",
         "--state-format",

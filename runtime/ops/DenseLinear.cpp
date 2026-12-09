@@ -54,6 +54,8 @@ const char *epilogueSuffix(DenseEpilogue epilogue) noexcept {
     return "_residual";
   case DenseEpilogue::ScaledResidual:
     return "_scaled_residual";
+  case DenseEpilogue::Fp32:
+    return "_f32";
   }
   return "";
 }
@@ -105,7 +107,11 @@ void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, u
   // The weights and their sizes are requireWeights', which their owner checks once.
   requireBytes(input, uint64_t{paddedRows(rows)} * inputSize * 2, "dense input");
   const bool scaled = epilogue == DenseEpilogue::ScaledResidual;
-  const uint64_t outputBytes = scaled || epilogue == DenseEpilogue::Residual ? 4 : 2;
+  const uint64_t outputBytes =
+      scaled || epilogue == DenseEpilogue::Residual || epilogue == DenseEpilogue::Fp32 ? 4 : 2;
+  // The GGUF prefill tiles store no fp32 rows but a residual's.
+  if (epilogue == DenseEpilogue::Fp32 && weights.isQuantized())
+    throw std::invalid_argument("an fp32 dense output needs bf16 weights");
   requireBytes(output, uint64_t{rows} * outputSize * outputBytes, "dense output");
   if (!weights.isQuantized()) {
     const DenseTile &tile = tileOf(calibration_, rows, outputSize, inputSize);
