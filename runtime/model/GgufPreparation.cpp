@@ -948,13 +948,12 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
 WeightFile loadImage(metal::MetalBackend &backend, WeightImages &images, std::string_view prefix,
                      std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged) {
   ImagePlan image{std::string(prefix) + plan->name, plan->magic, plan->layer, plan->type, plan->bytes,
-                  [&backend, plan, checkUnchanged = std::move(checkUnchanged)](std::span<uint8_t>,
-                                                                               const metal::MetalBuffer &buffer) {
+                  [&backend, plan, checkUnchanged](std::span<uint8_t>, const metal::MetalBuffer &buffer) {
                     writeGgufImage(backend, buffer, *plan);
                     checkUnchanged();
                   },
                   plan->residentBytes, std::shared_ptr<const std::vector<gguf::Fill>>(plan, &plan->fills),
-                  gguf::imageFormats(*plan)};
+                  gguf::imageFormats(*plan), std::move(checkUnchanged)};
   return images.load(std::move(image));
 }
 

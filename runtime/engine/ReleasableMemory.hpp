@@ -15,12 +15,10 @@ namespace splash::engine {
 // memory's parts in the order they come back (the weights' images, then any
 // store of streamed weights, model::ExpertStore) and, when the prefill FFN
 // splits with the Neural Engine, the split's program in the ANE service
-// (ops::AneFfn::release). release() releases every part, then the program.
-// restore() takes back the first part released, a call at a time as the part
-// does (an image per call, which its thread writes until the next; a store
-// in one), then loads the program in one more call, so a release during a
-// restore gives back what came back. A split that stopped gives its program
-// back once more, then nothing.
+// (ops::AneFfn::release). Each part receives the reason for the release.
+// Restore takes one step on the first released part per call, then reloads
+// the program. A release during restore gives back what came back. A stopped
+// split gives its program back once more, then nothing.
 class ReleasableMemory final : public model::WeightMemory {
 public:
   // The split's part: `release` unloads its program between commands, true
@@ -44,8 +42,8 @@ public:
   [[nodiscard]] bool released() const noexcept override {
     return std::ranges::any_of(parts_, &model::WeightMemory::released);
   }
-  void release() override {
-    for (model::WeightMemory *part : parts_) part->release();
+  void release(model::WeightRelease how = model::WeightRelease::Discard) override {
+    for (model::WeightMemory *part : parts_) part->release(how);
     if (!splitReleased_)
       splitReleased_ = split_ && split_->release();
   }

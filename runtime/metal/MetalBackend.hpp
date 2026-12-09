@@ -462,6 +462,11 @@ public:
   // contents undefined until written.
   void releaseMemory(const MetalBuffer &buffer);
   void restoreMemory(const MetalBuffer &buffer);
+  // Only complete, immutable weight images enter this cache. A detached view
+  // stays unbindable until the ordinary admission path takes it back.
+  void offerIdleBuffer(const MetalBuffer &buffer);
+  [[nodiscard]] bool recoverIdleBuffer(const MetalBuffer &buffer);
+  void discardIdleBuffer(const MetalBuffer &buffer);
   // Names the Addressed buffers whose GPU addresses the bytes of `table`, a
   // view of a Shared buffer, hold: each encoder that uses the table makes
   // them resident (useResources, for reading and writing) as the command is

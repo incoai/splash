@@ -61,9 +61,11 @@ void WeightResidency::abandon() {
 }
 
 bool WeightResidency::release(double now, bool engineIdle, bool idleOnly) {
-  if (!held() || !engineIdle || (idleOnly && now - idleSince_ < config_.idleReleaseMilliseconds))
+  const bool wasHeld = held();
+  if (!engineIdle || restoring() || (idleOnly && (!wasHeld || now - idleSince_ < config_.idleReleaseMilliseconds)))
     return false;
-  config_.weights->release();
+  config_.weights->release(idleOnly ? model::WeightRelease::Idle : model::WeightRelease::Discard);
+  if (!wasHeld) return false;
   if (idleOnly)
     logLine("Weights released after ", config_.idleReleaseMilliseconds / 1000.0,
             " s without a request; the next request restores them");
