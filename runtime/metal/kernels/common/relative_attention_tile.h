@@ -352,7 +352,7 @@ inline void relative_attention_page_softmax(
     threadgroup const Score *scores, float score_scale, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
-    device const float4 *key_scales, device const float4 *value_scales,
+    threadgroup const float4 *key_scales, threadgroup const float4 *value_scales,
     uint token_start,
     uint visible_tokens, uint committed_tokens, uint active_rows,
     bool tree, uint anchor, uint ancestors, uint depth,
@@ -485,7 +485,7 @@ template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Window, bool Quantize
 inline void relative_attention_page(
     bool masked, threadgroup const Score *scores, float score_scale, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum, threadgroup float *previous_scale,
-    threadgroup atomic_uint *rescale, device const float *key_scales, device const float *value_scales,
+    threadgroup atomic_uint *rescale, threadgroup const float *key_scales, threadgroup const float *value_scales,
     uint token_start, uint visible_tokens, uint committed_tokens, uint active_rows, bool tree, uint anchor,
     uint ancestors, uint depth, RelativeAttentionLane<PinState> relative, uint bias_min, uint bias_span,
     uint thread_index) {
@@ -493,14 +493,16 @@ inline void relative_attention_page(
     relative_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true, Biased, PinState,
                                     StageBias>(
         scores, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
-        reinterpret_cast<device const float4 *>(key_scales), reinterpret_cast<device const float4 *>(value_scales),
+        reinterpret_cast<threadgroup const float4 *>(key_scales),
+        reinterpret_cast<threadgroup const float4 *>(value_scales),
         token_start, visible_tokens, committed_tokens, active_rows, tree, anchor, ancestors, depth, relative,
         bias_min, bias_span, thread_index);
   else
     relative_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false, Biased, PinState,
                                     StageBias>(
         scores, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
-        reinterpret_cast<device const float4 *>(key_scales), reinterpret_cast<device const float4 *>(value_scales),
+        reinterpret_cast<threadgroup const float4 *>(key_scales),
+        reinterpret_cast<threadgroup const float4 *>(value_scales),
         token_start, visible_tokens, committed_tokens, active_rows, tree, anchor, ancestors, depth, relative,
         bias_min, bias_span, thread_index);
 }
@@ -552,6 +554,7 @@ inline void relative_attention_page_loop(
     threadgroup float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
+    threadgroup float *page_key_scales, threadgroup float *page_value_scales,
     SplashAttentionTree tree, uint thread_index, Store store) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
   constexpr ushort MM = relative_attention_matmul_rows(M);
@@ -666,6 +669,17 @@ inline void relative_attention_page_loop(
     auto kt = tensor(tensors.keys, dextents<int, 2>{D, N}, array<int, 2>{1, D});
     auto vt = tensor(tensors.values, dextents<int, 2>{N, D}, array<int, 2>{1, N});
 
+    // Share one copy of the page's scales across all fused rows. The barrier
+    // after the QK store publishes them before softmax; the barrier after
+    // softmax ends their reads before the next page overwrites them. PV reads
+    // the already scaled probabilities, so it needs no scale-buffer barrier.
+    if constexpr (Quantized) {
+      if (thread_index < N) {
+        page_key_scales[thread_index] = tensors.key_scales[thread_index];
+        page_value_scales[thread_index] = tensors.value_scales[thread_index];
+      }
+    }
+
     auto page_scores = qk.template get_destination_cooperative_tensor<
         decltype(q0), decltype(k0), Score>();
     auto ks = kt.template slice<D, N>(0, 0);
@@ -704,17 +718,17 @@ inline void relative_attention_page_loop(
     if constexpr (AlwaysBiased) {
       relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true, PinState, StageBias>(
           masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, page_rescale,
-          tensors.key_scales, tensors.value_scales, token_start, visible_tokens, committed_tokens, active_rows,
+          page_key_scales, page_value_scales, token_start, visible_tokens, committed_tokens, active_rows,
           in_tree, tree.anchor, ancestors, depth, lane, bias_min, bias_span, thread_index);
     } else if (page >= biased_page) {
       relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true, PinState, StageBias>(
           masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, page_rescale,
-          tensors.key_scales, tensors.value_scales, token_start, visible_tokens, committed_tokens, active_rows,
+          page_key_scales, page_value_scales, token_start, visible_tokens, committed_tokens, active_rows,
           in_tree, tree.anchor, ancestors, depth, lane, bias_min, bias_span, thread_index);
     } else {
       relative_attention_page<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false, PinState, StageBias>(
           masked, page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, page_rescale,
-          tensors.key_scales, tensors.value_scales, token_start, visible_tokens, committed_tokens, active_rows,
+          page_key_scales, page_value_scales, token_start, visible_tokens, committed_tokens, active_rows,
           in_tree, tree.anchor, ancestors, depth, lane, 0, 0, thread_index);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
