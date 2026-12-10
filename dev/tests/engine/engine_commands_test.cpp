@@ -1042,8 +1042,8 @@ void testAnEndedLaneLeavesAStartResident() {
 
 // A lane joins a command with the rows that spare it a command of its own,
 // never to fill the leader's chunk, which delays the leader and advances no
-// one's completion: beside a prompt of 30 rows, one of 2060 takes 12, and its
-// other 2048 run as a chunk of their own.
+// one's completion: beside a prompt of 30 rows, one of 2060 takes 12, up to
+// an attention tile's end (16), and its other 2044 run as a chunk of their own.
 void testALaneJoinsWithTheRowsThatSpareItACommand() {
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
@@ -1067,7 +1067,7 @@ void testALaneJoinsWithTheRowsThatSpareItACommand() {
   engine.submit(request(2, std::vector<uint32_t>(30, 8)));
   runUntilIdle(engine);
   require(events.completedCount == 2 &&
-              commands == std::vector<std::vector<uint32_t>>{{12, 30}, {2048, 0}},
+              commands == std::vector<std::vector<uint32_t>>{{16, 30}, {2044, 0}},
           "a lane joined a command with more rows than spare it a command of its own");
 }
 

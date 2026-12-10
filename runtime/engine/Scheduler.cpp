@@ -14,6 +14,20 @@ constexpr uint32_t kMinimumPrefillRows = 64;
 // where more (the Neural Engine FFN split's least chunk): smaller cuts lose
 // prefill throughput (17% fewer rows a second on an M6 below 512 rows).
 constexpr uint32_t kFloorRows = 512;
+// A command cuts a prompt where an attention tile's rows end
+// (SPLASH_ATTENTION_TILE_ROWS), or at its end: a sparse tile walks its rows'
+// blocks together, so a row's sums, and a score's bits, follow where commands
+// cut it (Qwen4-35B-A3B's moved up to 1.21 logprob beside a 54-token request).
+constexpr uint32_t kTileRows = 8;
+// A lane's `rows` from `position`, up to a tile's end within `bound`, or down
+// to one where they stop short of `remaining` and reach one.
+uint32_t tileUp(uint32_t position, uint32_t rows, uint32_t bound) noexcept {
+  return std::min(bound, (position + rows + kTileRows - 1) / kTileRows * kTileRows - position);
+}
+uint32_t tileDown(uint32_t position, uint32_t rows, uint32_t remaining) noexcept {
+  const uint32_t end = (position + rows) / kTileRows * kTileRows;
+  return rows < remaining && end > position ? end - position : rows;
+}
 // How long a request waits unserved behind a higher priority before it is
 // scheduled one priority up (promoteStarved). Each promotion buys one command
 // of the work above, the time it takes: a Normal and a Background request
@@ -481,8 +495,10 @@ uint32_t Scheduler::groupRows(const Lane &lane) const {
 }
 
 uint32_t Scheduler::ownRows(const Lane &lane) const {
-  return std::min({uncontendedRows(lane.remaining(), groupRows(lane)), config_.limits.commandRows,
-                   lane.shape.rowCap});
+  return tileDown(lane.processed,
+                  std::min({uncontendedRows(lane.remaining(), groupRows(lane)), config_.limits.commandRows,
+                            lane.shape.rowCap}),
+                  lane.remaining());
 }
 
 bool Scheduler::contended(RequestPriority priority) const {
@@ -547,7 +563,8 @@ uint32_t Scheduler::cutRows(const Lane &leader) const {
   }
   // A rest below the floor runs with the unit, up to a chunk.
   const uint32_t remaining = leader.remaining();
-  return remaining > rows && remaining - rows < floor ? std::max(rows, std::min(remaining, kChunk)) : rows;
+  return tileUp(leader.processed,
+                remaining > rows && remaining - rows < floor ? std::max(rows, std::min(remaining, kChunk)) : rows, ~0u);
 }
 
 std::vector<Scheduler::Lane> Scheduler::readyLanes(const PlanInputs &in) const {
@@ -572,7 +589,7 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   std::vector<model::PrefillLane> lanes{{leader.processed, ownRows(leader), leader.shape.indexPages}};
   // A layer's attention pairs bound the rows, which passes never lower.
   while (lanes.front().rows > kMinimumPrefillRows && !withinPairs(lanes))
-    lanes.front().rows /= 2;
+    lanes.front().rows = tileDown(leader.processed, lanes.front().rows / 2, leader.remaining());
   // Joiners never take a unit past its rows: a cut's, a group's or a chunk.
   const uint32_t unitRows = cut ? cutRows(leader) : groupRows(leader);
   if (unitRows < lanes.front().rows) {
@@ -598,7 +615,9 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     // groupRows rows or its row cap this tick: those past its whole commands,
     // not past ownRows' even split of them (8492 rows alone run as 6144 and
     // 2348; 300 of them spare one).
-    const uint32_t rows = (view->remaining() - 1) % std::min(groupRows(*view), view->shape.rowCap) + 1;
+    const uint32_t rows = tileUp(view->processed,
+                                 (view->remaining() - 1) % std::min(groupRows(*view), view->shape.rowCap) + 1,
+                                 view->remaining());
     std::vector<model::PrefillLane> with = lanes;
     with.push_back({view->processed, rows, view->shape.indexPages});
     if (rowsOf(with) > unitRows || lanesPastChunk(with) > config_.limits.lanesPastChunk || !withinPairs(with))

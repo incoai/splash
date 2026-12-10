@@ -823,6 +823,8 @@ void testContendedCutsApproachGFromTheFloor() {
     commandLimits.minimumUnitRows = least;
     Sim sim(*profile, commandLimits);
     const uint32_t floor = std::max(512u, least);
+    // A contended cut ends on an attention tile's rows (Scheduler's kTileRows).
+    const uint32_t tileFloor = (floor + 7) / 8 * 8;
     const std::string of = std::string(profile->name) + " of least rows " + std::to_string(least) + ": ";
     sim.decoder(1);
     sim.lane(2, 0, 40'000);
@@ -835,12 +837,12 @@ void testContendedCutsApproachGFromTheFloor() {
       }
       const uint32_t rows = plan.items[0].tokenCount, left = 40'000 - sim.scheduler.promptProcessed(2);
       require(plan.passes == 1, of + "a contended unit ran in passes");
-      require(units || rows == floor, of + "the first contended unit ran " + std::to_string(rows) + " rows");
+      require(units || rows == tileFloor, of + "the first contended unit ran " + std::to_string(rows) + " rows");
       require(rows >= floor || rows == left, of + "a contended unit ran " + std::to_string(rows) + " rows");
       const double wall = sim.run(plan);
       ++units;
       require(units <= 2 || rows == left ||
-                  ((rows <= floor || wall <= 1.25 * kGap) && (rows >= kChunk || wall >= 0.5 * kGap)),
+                  ((rows <= tileFloor || wall <= 1.25 * kGap) && (rows >= kChunk || wall >= 0.5 * kGap)),
               of + "unit " + std::to_string(units) + " of " + std::to_string(rows) + " rows took " +
                   std::to_string(wall) + " ms");
     }
@@ -1353,6 +1355,27 @@ void testTurnsTtftAloneTogetherAndApart() {
 
 // --- Joins --------------------------------------------------------------------------------------------------
 
+// A command cuts a prompt where an attention tile's rows end, but at its
+// end: a long lane's 851 sparing rows join as 856, and every later command
+// of it starts on a tile, so a score's bits do not follow the requests
+// that shared its commands (a sparse tile walks its rows' blocks together).
+void testCutsEndOnAnAttentionTile() {
+  Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+  sim.lane(1, 8192, 300);
+  sim.lane(2, 0, 8192 + 851);
+  const BatchPlan plan = sim.plan();
+  require(plan.width() == 2 && plan.items[1].requestId == 2 && plan.items[1].tokenCount == 856,
+          "a lane's 851 sparing rows did not join as 856: " + std::to_string(plan.width()) + " lanes, " +
+              std::to_string(plan.items.back().tokenCount) + " rows last");
+  while (sim.scheduler.phase(2) == Phase::Prefill) {
+    const BatchPlan next = sim.plan();
+    for (const BatchItem &item : next.items)
+      require(item.requestId != 2 || item.promptOffset % 8 == 0,
+              "a command started the lane at " + std::to_string(item.promptOffset));
+    sim.run(next);
+  }
+}
+
 // A long lane's sparing rows are those past its whole commands of the
 // model's command rows, however evenly its own commands would split them:
 // 8192 + 300 rows alone run as 6144 and 2348, 16384 + 116 as 6144, 6144 and
@@ -1364,7 +1387,7 @@ void testALongLaneSparesACommandWithTheRowsPastItsWholeCommands() {
     sim.lane(1, 8192, 300);
     sim.lane(2, 0, remaining);
     const BatchPlan plan = sim.plan();
-    require(plan.width() == 2 && plan.items[0].requestId == 1 && plan.items[1].tokenCount == sparing,
+    require(plan.width() == 2 && plan.items[0].requestId == 1 && plan.items[1].tokenCount == (sparing + 7) / 8 * 8,
             "a lane of " + std::to_string(remaining) + " rows did not join a turn with its " +
                 std::to_string(sparing) + " sparing rows: " + std::to_string(plan.width()) + " lanes, " +
                 std::to_string(plan.items.back().tokenCount) + " rows last");
@@ -1708,7 +1731,7 @@ void testASameTierArrivalLeavesTheRowsACommandStarted() {
         sim.passes = kept;
         return result;
       }();
-      require(fresh.items == std::vector<BatchItem>{{2, 300, 8192}, {1, 1308, 0}},
+      require(fresh.items == std::vector<BatchItem>{{2, 300, 8192}, {1, 1312, 0}},
               after + "the turn did not lead a plan with the long lane's sparing rows");
       require(!sim.scheduler.abandonsPasses(sim.plan(), sim.in()), after + "the turn superseded the command");
       while (sim.passes)
@@ -1996,6 +2019,7 @@ constexpr test::TestCase kTests[] = {
     {"testTurnsTtftAloneTogetherAndApart", testTurnsTtftAloneTogetherAndApart},
     {"testALongLaneSparesACommandWithTheRowsPastItsWholeCommands",
      testALongLaneSparesACommandWithTheRowsPastItsWholeCommands},
+    {"testCutsEndOnAnAttentionTile", testCutsEndOnAnAttentionTile},
     {"testAStreamingLaneSharesACommand", testAStreamingLaneSharesACommand},
     {"testTwoSpillLanesNeverShareAMultiPassCommand", testTwoSpillLanesNeverShareAMultiPassCommand},
     {"testTheCountersAreThoseOfThePlanCommitted", testTheCountersAreThoseOfThePlanCommitted},
