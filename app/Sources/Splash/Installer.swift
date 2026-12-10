@@ -198,9 +198,10 @@ final class Installer {
         return .seconds(Double(progress.total - progress.done) * elapsed / Double(progress.done - began.done))
     }
 
-    /// Downloads `model`, or checks it for updates (`Work`).
-    func install(_ model: String, _ work: Work = .download, textOnly: Bool = false) {
-        run(model, work, textOnly: textOnly)
+    /// Downloads `model`, or checks it for updates (`Work`), with the Hub loop adapter a start of
+    /// it names (`Runtime.installCommand`).
+    func install(_ model: String, _ work: Work = .download, textOnly: Bool = false, loopAdapter: String? = nil) {
+        run(model, work, textOnly: textOnly, loopAdapter: loopAdapter)
     }
 
     /// Removes `model`, an installed one, with the files of it that no other installation uses
@@ -209,7 +210,7 @@ final class Installer {
         run(model, .removal, textOnly: textOnly)
     }
 
-    private func run(_ model: String, _ work: Work, textOnly: Bool) {
+    private func run(_ model: String, _ work: Work, textOnly: Bool, loopAdapter: String? = nil) {
         guard child == nil else { return }
         self.model = model
         self.work = work
@@ -227,7 +228,7 @@ final class Installer {
             child = try record.start(
                 work == .removal
                     ? runtime.removeCommand(model, textOnly: textOnly)
-                    : runtime.installCommand(model, textOnly: textOnly),
+                    : runtime.installCommand(model, textOnly: textOnly, loopAdapter: loopAdapter),
                 environment: runtime.environment,
                 log: log,
                 line: { [weak self] in self?.received($0) },

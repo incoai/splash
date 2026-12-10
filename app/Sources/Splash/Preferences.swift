@@ -46,6 +46,10 @@ struct ServeSettings: Equatable {
     /// `splash serve` refuses beside a vision projector.
     var textOnly: Bool { values["--language-only"] == "true" }
 
+    /// The loop adapter a start names, as Loop has it (`--loop-adapter`): one of a Hub repository's,
+    /// which the installer downloads (`Runtime.installCommand`).
+    var loopAdapter: String? { values["--loop-adapter"] }
+
     /// The vision projector a start passes: none under Text only.
     var passedProjector: String? { textOnly ? nil : projector }
 

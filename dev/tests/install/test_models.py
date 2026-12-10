@@ -165,6 +165,35 @@ class InstallerTest(unittest.TestCase):
                 ["--model", self.MODEL_ID, "verify", "--json-progress"]
             )
 
+    def test_prepare_downloads_the_loop_adapter_a_start_names(self):
+        # The app's starts ask the Hub nothing (--offline), so its download
+        # and its check for updates fetch the Loop setting's adapter, after
+        # the model; a local adapter folder is left as it is.
+        base = ["--models", str(self.root), "--model", self.MODEL_ID, "prepare"]
+        adapter = serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
+        calls = []
+        with (
+            mock.patch(
+                "install.upstream.prepare",
+                side_effect=lambda selection: calls.append("model"),
+            ),
+            mock.patch.object(
+                serve_options,
+                "loop_adapter_folder",
+                side_effect=lambda adapter: calls.append(adapter),
+            ),
+        ):
+            self.assertEqual(installer.main([*base, "--loop-adapter", str(adapter)]), 0)
+            self.assertEqual(installer.main(base), 0)
+        self.assertEqual(calls, ["model", adapter, "model", None])
+        with (
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            installer.parse_args(
+                ["--model", self.MODEL_ID, "remove", "--loop-adapter", str(adapter)]
+            )
+
     def test_prepare_reports_a_failure_by_its_kind(self):
         # The Hub has no such model, and nothing installed or cached stands
         # in: the error event carries the class the app words, and the

@@ -438,6 +438,8 @@ struct ServeSettingsTests {
             == "Splash couldn’t prepare its files: a/b is not installed")
         #expect(problem(failure("model", message: "no supported model has this architecture (Llama)"))
             == "Splash can’t serve this model: no supported model has this architecture (Llama)")
+        #expect(problem(failure("loop_adapter", message: "the loop adapter a/b:c is not downloaded"))
+            == "Its Loop adapter isn’t downloaded. Download it, then start again.")
         #expect(problem(failure("internal"))
             == "It stopped: the engine's words. The log has the details.")
         // A value the launcher refused, by the title of the launch option that sets it.
@@ -477,6 +479,17 @@ struct ServeSettingsTests {
         #expect(remedy(failure("host_memory", nil), settings) == nil)
         #expect([Server.Remedy.memoryLimit("12G"), .memoryLimit(nil), .autoContext].map(\.title)
             == ["Start with 12 GB", "Start Without a Limit", "Start with Auto Context"])
+    }
+
+    /// A start whose Loop adapter isn't downloaded, which an offline start can't fetch, offers its
+    /// download, of a model Splash installed or of model files on this Mac.
+    @Test func aLoopAdapterNotDownloadedOffersItsDownload() {
+        let failure = ServeRecord.Failure(kind: "loop_adapter", message: "", bound: nil, required_bytes: nil,
+                                          budget_bytes: nil, plan_context_tokens: nil)
+        for local in [false, true] {
+            #expect(Server.remedy(for: failure, settings: ServeSettings(), memory: 36, local: local) == .downloadLoopAdapter)
+        }
+        #expect(Server.Remedy.downloadLoopAdapter.title == "Download Loop Adapter")
     }
 
     /// Model files on this Mac that Splash couldn't prepare or serve offer the start without the
@@ -1334,11 +1347,13 @@ struct ChildRecordTests {
         #expect(defaults.object(forKey: Preference.installerPID) == nil)
     }
 
-    @Test func installerCommandsCarryTextOnly() {
+    @Test func installerCommandsCarryTextOnlyAndTheLoopAdapter() {
         let runtime = Runtime(root: URL(filePath: "/"))
         #expect(Array(runtime.installCommand("a/b").suffix(4)) == ["--model", "a/b", "prepare", "--json-progress"])
         #expect(Array(runtime.installCommand("a/b", textOnly: true).suffix(5))
                 == ["--model", "a/b", "--language-only", "prepare", "--json-progress"])
+        #expect(Array(runtime.installCommand("a/b", loopAdapter: "c/d:mlx/default_t2").suffix(6))
+                == ["--model", "a/b", "prepare", "--json-progress", "--loop-adapter", "c/d:mlx/default_t2"])
         #expect(Array(runtime.removeCommand("a/b", textOnly: true).suffix(4))
                 == ["--model", "a/b", "--language-only", "remove"])
     }

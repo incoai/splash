@@ -611,15 +611,44 @@ class ServeOptionsTests(unittest.TestCase):
             resolve.return_value.download.return_value = {
                 name: cached / name for name in names
             }
-            folder = api._loop_adapter_folder(
+            folder = serve_options.loop_adapter_folder(
                 serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
             )
         resolve.assert_called_once_with("owner/looped")
         resolve.return_value.download.assert_called_once_with(names)
         self.assertEqual(folder, cached / "mlx/default_t2")
         # A local folder serves as it is.
-        self.assertEqual(api._loop_adapter_folder(LOOP_ADAPTER), LOOP_ADAPTER)
-        self.assertIsNone(api._loop_adapter_folder(None))
+        self.assertEqual(serve_options.loop_adapter_folder(LOOP_ADAPTER), LOOP_ADAPTER)
+        self.assertIsNone(serve_options.loop_adapter_folder(None))
+
+    def test_an_offline_start_refuses_a_hub_loop_adapter_the_cache_lacks(self):
+        """Under HF_HUB_OFFLINE, as the app's starts run, a Hub adapter the
+        cache lacks is refused as one not downloaded, which the app's
+        installer fetches; online, the Hub's refusal is the model's as it
+        was."""
+        from install.models import ModelError
+
+        adapter = serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
+        refusal = ModelError("cannot resolve owner/looped: HF_HUB_OFFLINE is set")
+        for offline in (True, False):
+            with (
+                self.subTest(offline=offline),
+                mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", offline),
+                mock.patch("install.hub.Repository.resolve", side_effect=refusal),
+            ):
+                expected = (
+                    serve_options.LoopAdapterNotDownloaded if offline else ModelError
+                )
+                with self.assertRaises(expected) as raised:
+                    serve_options.loop_adapter_folder(adapter)
+                if offline:
+                    self.assertEqual(
+                        str(raised.exception),
+                        "the loop adapter owner/looped:mlx/default_t2 is not "
+                        f"downloaded: {refusal}",
+                    )
+                else:
+                    self.assertIs(raised.exception, refusal)
 
     def test_a_relaunch_asks_for_the_first_context_as_relaunch_context(self):
         """A relaunch after --max-context asks for the first engine's context

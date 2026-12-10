@@ -83,10 +83,12 @@ struct Runtime: Sendable {
     }
 
     /// The command line that downloads and installs `model`, the installer `splash serve` runs
-    /// before it serves, reporting download progress as JSON lines.
-    func installCommand(_ model: String, textOnly: Bool = false) -> [String] {
+    /// before it serves, reporting download progress as JSON lines, and the Hub loop adapter
+    /// `loopAdapter` that a start names (`--loop-adapter`): the app's starts ask the Hub nothing.
+    func installCommand(_ model: String, textOnly: Bool = false, loopAdapter: String? = nil) -> [String] {
         scriptCommand("install/models.py",
-                      ["--model", model] + sourceFlags(textOnly) + ["prepare", "--json-progress"])
+                      ["--model", model] + sourceFlags(textOnly) + ["prepare", "--json-progress"]
+                          + (loopAdapter.map { ["--loop-adapter", $0] } ?? []))
     }
 
     /// The command line of the installer removing `model`, an installed one. Named alone, the model
@@ -109,8 +111,10 @@ struct Runtime: Sendable {
         guard let arguments = processArguments(pid), let flag = arguments.firstIndex(of: "--model"),
               flag + 1 < arguments.endIndex
         else { return false }
+        let loop = arguments.firstIndex(of: "--loop-adapter").map { $0 + 1 }
+            .flatMap { arguments.indices.contains($0) ? arguments[$0] : nil }
         return arguments.dropFirst()
-            == installCommand(arguments[flag + 1], textOnly: arguments.contains("--language-only")).dropFirst()
+            == installCommand(arguments[flag + 1], textOnly: arguments.contains("--language-only"), loopAdapter: loop).dropFirst()
     }
 
     /// The command line of the installer of the models the Hugging Face cache holds whole that
@@ -448,8 +452,8 @@ struct ServeRecord: Decodable, Equatable {
 
     struct Failure: Decodable, Equatable {
         /// The class of the failure: a `StartFailureKind` name, lowercased, which the engine, the
-        /// launcher or the server writes, or the frontend's own "port", "upgrade", "install" or
-        /// "stopped" (`server/serve_record.py`).
+        /// launcher or the server writes, or the frontend's own "port", "upgrade", "install",
+        /// "loop_adapter" or "stopped" (`server/serve_record.py`).
         let kind: String
         let message: String
         /// What bounds a memory or context shortfall: "device_memory", "max_memory" or "disk".

@@ -64,6 +64,9 @@ PORT = "port"
 UPGRADE = "upgrade"
 # The model's download or verification failed.
 INSTALL = "install"
+# A Hub loop adapter an offline start finds not downloaded
+# (serve_options.LoopAdapterNotDownloaded), which the app's installer fetches.
+LOOP_ADAPTER = "loop_adapter"
 # The server stopped restarting its engine.
 STOPPED = "stopped"
 

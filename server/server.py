@@ -1286,18 +1286,6 @@ def parse_args(argv=None):
     return args
 
 
-def _loop_adapter_folder(adapter):
-    """The local folder --loop-adapter names: a Hub repository's
-    (serve_options.HubLoopAdapter) once its files are in the Hub cache,
-    fetched unless HF_HUB_OFFLINE is set; a local one as it is."""
-    if not isinstance(adapter, serve_options.HubLoopAdapter):
-        return adapter
-    from install import hub
-
-    names = [f"{adapter.folder}/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
-    return hub.Repository.resolve(adapter.repo).download(names)[names[0]].parent
-
-
 def _sampling_defaults(family, args):
     """What a request gets for each sampling field it leaves out: the
     family's published sampling, with --sampling-default's values over it,
@@ -1498,7 +1486,7 @@ def main():
             )
         # Its vocabulary, which the grammars' table covers (ConstraintFactory).
         vocabulary = assembly.vocabulary(model_root)
-        args.loop_adapter = _loop_adapter_folder(args.loop_adapter)
+        args.loop_adapter = serve_options.loop_adapter_folder(args.loop_adapter)
         if args.reasoning_effort is not None and not (
             family.chat_format.reasoning_switch
         ):
@@ -1664,6 +1652,9 @@ def main():
         _start_failed(error)
     except OptionError as error:
         failure = serve_record.failure(serve_record.CONFIGURATION, str(error))
+        _start_failed(error)
+    except serve_options.LoopAdapterNotDownloaded as error:
+        failure = serve_record.failure(serve_record.LOOP_ADAPTER, str(error))
         _start_failed(error)
     except (
         ModelError,
