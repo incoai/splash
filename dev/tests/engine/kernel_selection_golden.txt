@@ -5,7 +5,6 @@
 10,10 attention-prefill Flint-rot8 7a24d579eb05a422
 10,10 attention-prefill Inkling-2-Mini 4d6989750038aec7
 10,10 attention-prefill Muse Glimmer 75dc533d84982523
-10,10 attention-prefill Muse Glimmer-rot-k5v4 9654597f003f0ed9
 10,10 attention-prefill Muse Glimmer-rot-k8v4 b83653643006497d
 10,10 attention-prefill Muse Glimmer-rot4 b018c06614889835
 10,10 attention-prefill Muse Glimmer-rot8 10e3dff5ea1f5415
@@ -36,7 +35,6 @@
 10,10 attention-verify Flint-rot8 4127b504aeca339a
 10,10 attention-verify Inkling-2-Mini f9735be4078527cf
 10,10 attention-verify Muse Glimmer 0f7ea14112472313
-10,10 attention-verify Muse Glimmer-rot-k5v4 35209bc5a0c2d07d
 10,10 attention-verify Muse Glimmer-rot-k8v4 abc537a4c49979c5
 10,10 attention-verify Muse Glimmer-rot4 60e66ed99c57fa5f
 10,10 attention-verify Muse Glimmer-rot8 062c1d9c0a0387b7
@@ -67,7 +65,6 @@
 10,10 attention-verify-wide Flint-rot8 46d7f1229b3c5ad8
 10,10 attention-verify-wide Inkling-2-Mini b28392a99e626229
 10,10 attention-verify-wide Muse Glimmer a7f23007126fb37d
-10,10 attention-verify-wide Muse Glimmer-rot-k5v4 dfde0612682c2545
 10,10 attention-verify-wide Muse Glimmer-rot-k8v4 2fac504298456af1
 10,10 attention-verify-wide Muse Glimmer-rot4 2183adb6e1c00465
 10,10 attention-verify-wide Muse Glimmer-rot8 becd0a9e5b9cae8d
@@ -98,7 +95,6 @@
 10,10 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 10,10 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 10,10 attention-workspace Muse Glimmer 647741642204c52d
-10,10 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 10,10 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 10,10 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 10,10 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
@@ -498,7 +494,6 @@
 10,16 attention-prefill Flint-rot8 7a24d579eb05a422
 10,16 attention-prefill Inkling-2-Mini 4d6989750038aec7
 10,16 attention-prefill Muse Glimmer 75dc533d84982523
-10,16 attention-prefill Muse Glimmer-rot-k5v4 9654597f003f0ed9
 10,16 attention-prefill Muse Glimmer-rot-k8v4 b83653643006497d
 10,16 attention-prefill Muse Glimmer-rot4 b018c06614889835
 10,16 attention-prefill Muse Glimmer-rot8 10e3dff5ea1f5415
@@ -529,7 +524,6 @@
 10,16 attention-verify Flint-rot8 4127b504aeca339a
 10,16 attention-verify Inkling-2-Mini 8f4b621a120b6ea4
 10,16 attention-verify Muse Glimmer 0f7ea14112472313
-10,16 attention-verify Muse Glimmer-rot-k5v4 35209bc5a0c2d07d
 10,16 attention-verify Muse Glimmer-rot-k8v4 abc537a4c49979c5
 10,16 attention-verify Muse Glimmer-rot4 60e66ed99c57fa5f
 10,16 attention-verify Muse Glimmer-rot8 062c1d9c0a0387b7
@@ -560,7 +554,6 @@
 10,16 attention-verify-wide Flint-rot8 46d7f1229b3c5ad8
 10,16 attention-verify-wide Inkling-2-Mini 32a311e539384819
 10,16 attention-verify-wide Muse Glimmer a7f23007126fb37d
-10,16 attention-verify-wide Muse Glimmer-rot-k5v4 dfde0612682c2545
 10,16 attention-verify-wide Muse Glimmer-rot-k8v4 2fac504298456af1
 10,16 attention-verify-wide Muse Glimmer-rot4 2183adb6e1c00465
 10,16 attention-verify-wide Muse Glimmer-rot8 becd0a9e5b9cae8d
@@ -591,7 +584,6 @@
 10,16 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 10,16 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 10,16 attention-workspace Muse Glimmer 647741642204c52d
-10,16 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 10,16 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 10,16 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 10,16 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
@@ -991,7 +983,6 @@
 10,20 attention-prefill Flint-rot8 7a24d579eb05a422
 10,20 attention-prefill Inkling-2-Mini 4d6989750038aec7
 10,20 attention-prefill Muse Glimmer 75dc533d84982523
-10,20 attention-prefill Muse Glimmer-rot-k5v4 9654597f003f0ed9
 10,20 attention-prefill Muse Glimmer-rot-k8v4 b83653643006497d
 10,20 attention-prefill Muse Glimmer-rot4 b018c06614889835
 10,20 attention-prefill Muse Glimmer-rot8 10e3dff5ea1f5415
@@ -1022,7 +1013,6 @@
 10,20 attention-verify Flint-rot8 4127b504aeca339a
 10,20 attention-verify Inkling-2-Mini 8faa19f5de886702
 10,20 attention-verify Muse Glimmer 0f7ea14112472313
-10,20 attention-verify Muse Glimmer-rot-k5v4 35209bc5a0c2d07d
 10,20 attention-verify Muse Glimmer-rot-k8v4 abc537a4c49979c5
 10,20 attention-verify Muse Glimmer-rot4 60e66ed99c57fa5f
 10,20 attention-verify Muse Glimmer-rot8 062c1d9c0a0387b7
@@ -1053,7 +1043,6 @@
 10,20 attention-verify-wide Flint-rot8 46d7f1229b3c5ad8
 10,20 attention-verify-wide Inkling-2-Mini 1b489641513fed49
 10,20 attention-verify-wide Muse Glimmer a7f23007126fb37d
-10,20 attention-verify-wide Muse Glimmer-rot-k5v4 dfde0612682c2545
 10,20 attention-verify-wide Muse Glimmer-rot-k8v4 2fac504298456af1
 10,20 attention-verify-wide Muse Glimmer-rot4 2183adb6e1c00465
 10,20 attention-verify-wide Muse Glimmer-rot8 becd0a9e5b9cae8d
@@ -1084,7 +1073,6 @@
 10,20 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 10,20 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 10,20 attention-workspace Muse Glimmer 647741642204c52d
-10,20 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 10,20 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 10,20 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 10,20 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
@@ -1484,7 +1472,6 @@
 10,32 attention-prefill Flint-rot8 7a24d579eb05a422
 10,32 attention-prefill Inkling-2-Mini 4d6989750038aec7
 10,32 attention-prefill Muse Glimmer 75dc533d84982523
-10,32 attention-prefill Muse Glimmer-rot-k5v4 9654597f003f0ed9
 10,32 attention-prefill Muse Glimmer-rot-k8v4 b83653643006497d
 10,32 attention-prefill Muse Glimmer-rot4 b018c06614889835
 10,32 attention-prefill Muse Glimmer-rot8 10e3dff5ea1f5415
@@ -1515,7 +1502,6 @@
 10,32 attention-verify Flint-rot8 4127b504aeca339a
 10,32 attention-verify Inkling-2-Mini de1aea666eaec95a
 10,32 attention-verify Muse Glimmer 0f7ea14112472313
-10,32 attention-verify Muse Glimmer-rot-k5v4 35209bc5a0c2d07d
 10,32 attention-verify Muse Glimmer-rot-k8v4 abc537a4c49979c5
 10,32 attention-verify Muse Glimmer-rot4 60e66ed99c57fa5f
 10,32 attention-verify Muse Glimmer-rot8 062c1d9c0a0387b7
@@ -1546,7 +1532,6 @@
 10,32 attention-verify-wide Flint-rot8 46d7f1229b3c5ad8
 10,32 attention-verify-wide Inkling-2-Mini e131c71056d00183
 10,32 attention-verify-wide Muse Glimmer a7f23007126fb37d
-10,32 attention-verify-wide Muse Glimmer-rot-k5v4 dfde0612682c2545
 10,32 attention-verify-wide Muse Glimmer-rot-k8v4 2fac504298456af1
 10,32 attention-verify-wide Muse Glimmer-rot4 2183adb6e1c00465
 10,32 attention-verify-wide Muse Glimmer-rot8 becd0a9e5b9cae8d
@@ -1577,7 +1562,6 @@
 10,32 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 10,32 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 10,32 attention-workspace Muse Glimmer 647741642204c52d
-10,32 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 10,32 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 10,32 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 10,32 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
@@ -1977,7 +1961,6 @@
 10,40 attention-prefill Flint-rot8 7a24d579eb05a422
 10,40 attention-prefill Inkling-2-Mini 4d6989750038aec7
 10,40 attention-prefill Muse Glimmer 75dc533d84982523
-10,40 attention-prefill Muse Glimmer-rot-k5v4 9654597f003f0ed9
 10,40 attention-prefill Muse Glimmer-rot-k8v4 b83653643006497d
 10,40 attention-prefill Muse Glimmer-rot4 b018c06614889835
 10,40 attention-prefill Muse Glimmer-rot8 10e3dff5ea1f5415
@@ -2008,7 +1991,6 @@
 10,40 attention-verify Flint-rot8 4127b504aeca339a
 10,40 attention-verify Inkling-2-Mini 7f19c75c22d804a2
 10,40 attention-verify Muse Glimmer 0f7ea14112472313
-10,40 attention-verify Muse Glimmer-rot-k5v4 35209bc5a0c2d07d
 10,40 attention-verify Muse Glimmer-rot-k8v4 abc537a4c49979c5
 10,40 attention-verify Muse Glimmer-rot4 60e66ed99c57fa5f
 10,40 attention-verify Muse Glimmer-rot8 062c1d9c0a0387b7
@@ -2039,7 +2021,6 @@
 10,40 attention-verify-wide Flint-rot8 46d7f1229b3c5ad8
 10,40 attention-verify-wide Inkling-2-Mini d1339653d4581661
 10,40 attention-verify-wide Muse Glimmer a7f23007126fb37d
-10,40 attention-verify-wide Muse Glimmer-rot-k5v4 dfde0612682c2545
 10,40 attention-verify-wide Muse Glimmer-rot-k8v4 2fac504298456af1
 10,40 attention-verify-wide Muse Glimmer-rot4 2183adb6e1c00465
 10,40 attention-verify-wide Muse Glimmer-rot8 becd0a9e5b9cae8d
@@ -2070,7 +2051,6 @@
 10,40 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 10,40 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 10,40 attention-workspace Muse Glimmer 647741642204c52d
-10,40 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 10,40 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 10,40 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 10,40 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
@@ -2470,7 +2450,6 @@
 11,12 attention-prefill Flint-rot8 7a24d579eb05a422
 11,12 attention-prefill Inkling-2-Mini 4d6989750038aec7
 11,12 attention-prefill Muse Glimmer 75dc533d84982523
-11,12 attention-prefill Muse Glimmer-rot-k5v4 9654597f003f0ed9
 11,12 attention-prefill Muse Glimmer-rot-k8v4 b83653643006497d
 11,12 attention-prefill Muse Glimmer-rot4 b018c06614889835
 11,12 attention-prefill Muse Glimmer-rot8 10e3dff5ea1f5415
@@ -2501,7 +2480,6 @@
 11,12 attention-verify Flint-rot8 4127b504aeca339a
 11,12 attention-verify Inkling-2-Mini 114c88b484e7709b
 11,12 attention-verify Muse Glimmer 0f7ea14112472313
-11,12 attention-verify Muse Glimmer-rot-k5v4 35209bc5a0c2d07d
 11,12 attention-verify Muse Glimmer-rot-k8v4 abc537a4c49979c5
 11,12 attention-verify Muse Glimmer-rot4 60e66ed99c57fa5f
 11,12 attention-verify Muse Glimmer-rot8 062c1d9c0a0387b7
@@ -2532,7 +2510,6 @@
 11,12 attention-verify-wide Flint-rot8 46d7f1229b3c5ad8
 11,12 attention-verify-wide Inkling-2-Mini b28392a99e626229
 11,12 attention-verify-wide Muse Glimmer a7f23007126fb37d
-11,12 attention-verify-wide Muse Glimmer-rot-k5v4 dfde0612682c2545
 11,12 attention-verify-wide Muse Glimmer-rot-k8v4 2fac504298456af1
 11,12 attention-verify-wide Muse Glimmer-rot4 2183adb6e1c00465
 11,12 attention-verify-wide Muse Glimmer-rot8 becd0a9e5b9cae8d
@@ -2563,7 +2540,6 @@
 11,12 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 11,12 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 11,12 attention-workspace Muse Glimmer 647741642204c52d
-11,12 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 11,12 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 11,12 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 11,12 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
@@ -2963,7 +2939,6 @@
 11,20 attention-prefill Flint-rot8 7a24d579eb05a422
 11,20 attention-prefill Inkling-2-Mini 4d6989750038aec7
 11,20 attention-prefill Muse Glimmer 75dc533d84982523
-11,20 attention-prefill Muse Glimmer-rot-k5v4 9654597f003f0ed9
 11,20 attention-prefill Muse Glimmer-rot-k8v4 b83653643006497d
 11,20 attention-prefill Muse Glimmer-rot4 b018c06614889835
 11,20 attention-prefill Muse Glimmer-rot8 10e3dff5ea1f5415
@@ -2994,7 +2969,6 @@
 11,20 attention-verify Flint-rot8 4127b504aeca339a
 11,20 attention-verify Inkling-2-Mini 8faa19f5de886702
 11,20 attention-verify Muse Glimmer 0f7ea14112472313
-11,20 attention-verify Muse Glimmer-rot-k5v4 35209bc5a0c2d07d
 11,20 attention-verify Muse Glimmer-rot-k8v4 abc537a4c49979c5
 11,20 attention-verify Muse Glimmer-rot4 60e66ed99c57fa5f
 11,20 attention-verify Muse Glimmer-rot8 062c1d9c0a0387b7
@@ -3025,7 +2999,6 @@
 11,20 attention-verify-wide Flint-rot8 46d7f1229b3c5ad8
 11,20 attention-verify-wide Inkling-2-Mini 1b489641513fed49
 11,20 attention-verify-wide Muse Glimmer a7f23007126fb37d
-11,20 attention-verify-wide Muse Glimmer-rot-k5v4 dfde0612682c2545
 11,20 attention-verify-wide Muse Glimmer-rot-k8v4 2fac504298456af1
 11,20 attention-verify-wide Muse Glimmer-rot4 2183adb6e1c00465
 11,20 attention-verify-wide Muse Glimmer-rot8 becd0a9e5b9cae8d
@@ -3056,7 +3029,6 @@
 11,20 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 11,20 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 11,20 attention-workspace Muse Glimmer 647741642204c52d
-11,20 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 11,20 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 11,20 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 11,20 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
@@ -3456,7 +3428,6 @@
 9,0 attention-prefill Flint-rot8 05bf5a234ce97a02
 9,0 attention-prefill Inkling-2-Mini 592ac018e44fdad3
 9,0 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
-9,0 attention-prefill Muse Glimmer-rot-k5v4 75674ccdae290bc7
 9,0 attention-prefill Muse Glimmer-rot-k8v4 72d4e9d72fc271d3
 9,0 attention-prefill Muse Glimmer-rot4 f0c402199c5727fb
 9,0 attention-prefill Muse Glimmer-rot8 ee69710c7375d71b
@@ -3487,7 +3458,6 @@
 9,0 attention-verify Flint-rot8 0bb53098d28b6a14
 9,0 attention-verify Inkling-2-Mini ce47a44653a1b171
 9,0 attention-verify Muse Glimmer 7e3418872b42749d
-9,0 attention-verify Muse Glimmer-rot-k5v4 32c47dcad1d92103
 9,0 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
 9,0 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
 9,0 attention-verify Muse Glimmer-rot8 aab491f2d9372371
@@ -3518,7 +3488,6 @@
 9,0 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,0 attention-verify-wide Inkling-2-Mini f815075b209c6a5d
 9,0 attention-verify-wide Muse Glimmer 9375c5f899786875
-9,0 attention-verify-wide Muse Glimmer-rot-k5v4 d7b7959167a6514d
 9,0 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
 9,0 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
 9,0 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
@@ -3549,7 +3518,6 @@
 9,0 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,0 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,0 attention-workspace Muse Glimmer 647741642204c52d
-9,0 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 9,0 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 9,0 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 9,0 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
@@ -3949,7 +3917,6 @@
 9,1 attention-prefill Flint-rot8 d8e28178123badf0
 9,1 attention-prefill Inkling-2-Mini e0580f0f44f47b1b
 9,1 attention-prefill Muse Glimmer 594264879cc20525
-9,1 attention-prefill Muse Glimmer-rot-k5v4 aa326e131bc3dea9
 9,1 attention-prefill Muse Glimmer-rot-k8v4 f290d66f01002265
 9,1 attention-prefill Muse Glimmer-rot4 20da8e3da31511a7
 9,1 attention-prefill Muse Glimmer-rot8 c2cd257d9de56af7
@@ -3980,7 +3947,6 @@
 9,1 attention-verify Flint-rot8 0bb53098d28b6a14
 9,1 attention-verify Inkling-2-Mini 798a38198571a3c1
 9,1 attention-verify Muse Glimmer 7e3418872b42749d
-9,1 attention-verify Muse Glimmer-rot-k5v4 32c47dcad1d92103
 9,1 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
 9,1 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
 9,1 attention-verify Muse Glimmer-rot8 aab491f2d9372371
@@ -4011,7 +3977,6 @@
 9,1 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,1 attention-verify-wide Inkling-2-Mini eaa98d8ba3b94e2d
 9,1 attention-verify-wide Muse Glimmer 9375c5f899786875
-9,1 attention-verify-wide Muse Glimmer-rot-k5v4 d7b7959167a6514d
 9,1 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
 9,1 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
 9,1 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
@@ -4042,7 +4007,6 @@
 9,1 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,1 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,1 attention-workspace Muse Glimmer 647741642204c52d
-9,1 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 9,1 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 9,1 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 9,1 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
@@ -4442,7 +4406,6 @@
 9,10 attention-prefill Flint-rot8 d8e28178123badf0
 9,10 attention-prefill Inkling-2-Mini e0580f0f44f47b1b
 9,10 attention-prefill Muse Glimmer 594264879cc20525
-9,10 attention-prefill Muse Glimmer-rot-k5v4 aa326e131bc3dea9
 9,10 attention-prefill Muse Glimmer-rot-k8v4 f290d66f01002265
 9,10 attention-prefill Muse Glimmer-rot4 20da8e3da31511a7
 9,10 attention-prefill Muse Glimmer-rot8 c2cd257d9de56af7
@@ -4473,7 +4436,6 @@
 9,10 attention-verify Flint-rot8 0bb53098d28b6a14
 9,10 attention-verify Inkling-2-Mini 08ac0a01d346206d
 9,10 attention-verify Muse Glimmer 7e3418872b42749d
-9,10 attention-verify Muse Glimmer-rot-k5v4 32c47dcad1d92103
 9,10 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
 9,10 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
 9,10 attention-verify Muse Glimmer-rot8 aab491f2d9372371
@@ -4504,7 +4466,6 @@
 9,10 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,10 attention-verify-wide Inkling-2-Mini bccb247c0d7bbb95
 9,10 attention-verify-wide Muse Glimmer 9375c5f899786875
-9,10 attention-verify-wide Muse Glimmer-rot-k5v4 d7b7959167a6514d
 9,10 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
 9,10 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
 9,10 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
@@ -4535,7 +4496,6 @@
 9,10 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,10 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,10 attention-workspace Muse Glimmer 647741642204c52d
-9,10 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 9,10 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 9,10 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 9,10 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
@@ -4935,7 +4895,6 @@
 9,11 attention-prefill Flint-rot8 05bf5a234ce97a02
 9,11 attention-prefill Inkling-2-Mini 592ac018e44fdad3
 9,11 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
-9,11 attention-prefill Muse Glimmer-rot-k5v4 75674ccdae290bc7
 9,11 attention-prefill Muse Glimmer-rot-k8v4 72d4e9d72fc271d3
 9,11 attention-prefill Muse Glimmer-rot4 f0c402199c5727fb
 9,11 attention-prefill Muse Glimmer-rot8 ee69710c7375d71b
@@ -4966,7 +4925,6 @@
 9,11 attention-verify Flint-rot8 0bb53098d28b6a14
 9,11 attention-verify Inkling-2-Mini 381b50f187f138db
 9,11 attention-verify Muse Glimmer 7e3418872b42749d
-9,11 attention-verify Muse Glimmer-rot-k5v4 32c47dcad1d92103
 9,11 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
 9,11 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
 9,11 attention-verify Muse Glimmer-rot8 aab491f2d9372371
@@ -4997,7 +4955,6 @@
 9,11 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,11 attention-verify-wide Inkling-2-Mini e303b8699f34e03b
 9,11 attention-verify-wide Muse Glimmer 9375c5f899786875
-9,11 attention-verify-wide Muse Glimmer-rot-k5v4 d7b7959167a6514d
 9,11 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
 9,11 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
 9,11 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
@@ -5028,7 +4985,6 @@
 9,11 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,11 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,11 attention-workspace Muse Glimmer 647741642204c52d
-9,11 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 9,11 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 9,11 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 9,11 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
@@ -5428,7 +5384,6 @@
 9,14 attention-prefill Flint-rot8 05bf5a234ce97a02
 9,14 attention-prefill Inkling-2-Mini 592ac018e44fdad3
 9,14 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
-9,14 attention-prefill Muse Glimmer-rot-k5v4 75674ccdae290bc7
 9,14 attention-prefill Muse Glimmer-rot-k8v4 72d4e9d72fc271d3
 9,14 attention-prefill Muse Glimmer-rot4 f0c402199c5727fb
 9,14 attention-prefill Muse Glimmer-rot8 ee69710c7375d71b
@@ -5459,7 +5414,6 @@
 9,14 attention-verify Flint-rot8 0bb53098d28b6a14
 9,14 attention-verify Inkling-2-Mini 37b13ef3bb13ea21
 9,14 attention-verify Muse Glimmer 7e3418872b42749d
-9,14 attention-verify Muse Glimmer-rot-k5v4 32c47dcad1d92103
 9,14 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
 9,14 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
 9,14 attention-verify Muse Glimmer-rot8 aab491f2d9372371
@@ -5490,7 +5444,6 @@
 9,14 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,14 attention-verify-wide Inkling-2-Mini e8fc2c3c51e45815
 9,14 attention-verify-wide Muse Glimmer 9375c5f899786875
-9,14 attention-verify-wide Muse Glimmer-rot-k5v4 d7b7959167a6514d
 9,14 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
 9,14 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
 9,14 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
@@ -5521,7 +5474,6 @@
 9,14 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,14 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,14 attention-workspace Muse Glimmer 647741642204c52d
-9,14 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 9,14 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 9,14 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 9,14 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
@@ -5921,7 +5873,6 @@
 9,16 attention-prefill Flint-rot8 05bf5a234ce97a02
 9,16 attention-prefill Inkling-2-Mini 592ac018e44fdad3
 9,16 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
-9,16 attention-prefill Muse Glimmer-rot-k5v4 75674ccdae290bc7
 9,16 attention-prefill Muse Glimmer-rot-k8v4 72d4e9d72fc271d3
 9,16 attention-prefill Muse Glimmer-rot4 f0c402199c5727fb
 9,16 attention-prefill Muse Glimmer-rot8 ee69710c7375d71b
@@ -5952,7 +5903,6 @@
 9,16 attention-verify Flint-rot8 0bb53098d28b6a14
 9,16 attention-verify Inkling-2-Mini aad1a13f4197d1cb
 9,16 attention-verify Muse Glimmer 7e3418872b42749d
-9,16 attention-verify Muse Glimmer-rot-k5v4 32c47dcad1d92103
 9,16 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
 9,16 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
 9,16 attention-verify Muse Glimmer-rot8 aab491f2d9372371
@@ -5983,7 +5933,6 @@
 9,16 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,16 attention-verify-wide Inkling-2-Mini b20a497d8904fe91
 9,16 attention-verify-wide Muse Glimmer 9375c5f899786875
-9,16 attention-verify-wide Muse Glimmer-rot-k5v4 d7b7959167a6514d
 9,16 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
 9,16 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
 9,16 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
@@ -6014,7 +5963,6 @@
 9,16 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,16 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,16 attention-workspace Muse Glimmer 647741642204c52d
-9,16 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 9,16 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 9,16 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 9,16 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
@@ -6414,7 +6362,6 @@
 9,20 attention-prefill Flint-rot8 05bf5a234ce97a02
 9,20 attention-prefill Inkling-2-Mini 592ac018e44fdad3
 9,20 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
-9,20 attention-prefill Muse Glimmer-rot-k5v4 75674ccdae290bc7
 9,20 attention-prefill Muse Glimmer-rot-k8v4 72d4e9d72fc271d3
 9,20 attention-prefill Muse Glimmer-rot4 f0c402199c5727fb
 9,20 attention-prefill Muse Glimmer-rot8 ee69710c7375d71b
@@ -6445,7 +6392,6 @@
 9,20 attention-verify Flint-rot8 0bb53098d28b6a14
 9,20 attention-verify Inkling-2-Mini e7f0387b13a4597d
 9,20 attention-verify Muse Glimmer 7e3418872b42749d
-9,20 attention-verify Muse Glimmer-rot-k5v4 32c47dcad1d92103
 9,20 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
 9,20 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
 9,20 attention-verify Muse Glimmer-rot8 aab491f2d9372371
@@ -6476,7 +6422,6 @@
 9,20 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,20 attention-verify-wide Inkling-2-Mini 02d3ef11cfdd21bd
 9,20 attention-verify-wide Muse Glimmer 9375c5f899786875
-9,20 attention-verify-wide Muse Glimmer-rot-k5v4 d7b7959167a6514d
 9,20 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
 9,20 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
 9,20 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
@@ -6507,7 +6452,6 @@
 9,20 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,20 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,20 attention-workspace Muse Glimmer 647741642204c52d
-9,20 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 9,20 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 9,20 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 9,20 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
@@ -6907,7 +6851,6 @@
 9,40 attention-prefill Flint-rot8 05bf5a234ce97a02
 9,40 attention-prefill Inkling-2-Mini 592ac018e44fdad3
 9,40 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
-9,40 attention-prefill Muse Glimmer-rot-k5v4 75674ccdae290bc7
 9,40 attention-prefill Muse Glimmer-rot-k8v4 72d4e9d72fc271d3
 9,40 attention-prefill Muse Glimmer-rot4 f0c402199c5727fb
 9,40 attention-prefill Muse Glimmer-rot8 ee69710c7375d71b
@@ -6938,7 +6881,6 @@
 9,40 attention-verify Flint-rot8 0bb53098d28b6a14
 9,40 attention-verify Inkling-2-Mini 1dc9e6ae270f6415
 9,40 attention-verify Muse Glimmer 7e3418872b42749d
-9,40 attention-verify Muse Glimmer-rot-k5v4 32c47dcad1d92103
 9,40 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
 9,40 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
 9,40 attention-verify Muse Glimmer-rot8 aab491f2d9372371
@@ -6969,7 +6911,6 @@
 9,40 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,40 attention-verify-wide Inkling-2-Mini 0961c2aaae79d5a5
 9,40 attention-verify-wide Muse Glimmer 9375c5f899786875
-9,40 attention-verify-wide Muse Glimmer-rot-k5v4 d7b7959167a6514d
 9,40 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
 9,40 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
 9,40 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
@@ -7000,7 +6941,6 @@
 9,40 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,40 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,40 attention-workspace Muse Glimmer 647741642204c52d
-9,40 attention-workspace Muse Glimmer-rot-k5v4 7bfe5c92e822f50b
 9,40 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
 9,40 attention-workspace Muse Glimmer-rot4 312954abc7b37167
 9,40 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
