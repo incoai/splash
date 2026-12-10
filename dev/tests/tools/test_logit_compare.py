@@ -40,6 +40,28 @@ class LogitCompareTest(unittest.TestCase):
         self.assertAlmostEqual(summary["kl_max"], 0.0)
         self.assertAlmostEqual(summary["nll_change_mean"], 0.0)
 
+    def test_masked_vocabulary_rows_contribute_zero_reference_mass(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            reference = dump(root / "ref", [(0, 1)], [[0, 0, -np.inf, -np.inf]])
+            candidate = dump(root / "candidate", [(0, 1)], [[0, 0, 0, -np.inf]])
+            self.assertEqual(logit_compare.compare(reference, reference)["kl_mean"], 0)
+            summary = logit_compare.compare(reference, candidate)
+            self.assertAlmostEqual(summary["kl_mean"], np.log(1.5))
+            self.assertAlmostEqual(summary["nll_change_mean"], np.log(1.5))
+
+    def test_candidate_masking_a_possible_token_gives_infinite_kl(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            records = [(0, 1), (0, 3)]
+            reference = dump(root / "ref", records, [[0, 0, 0, 0]] * 2)
+            candidate = dump(
+                root / "candidate", records, [[0, 0, 0, 0], [-np.inf, 0, 0, 0]]
+            )
+            summary = logit_compare.compare(reference, candidate)
+            self.assertEqual(summary["kl_mean"], np.inf)
+            self.assertEqual(summary["kl_p99"], np.inf)
+
     def test_records_match_by_prefix_in_any_order(self):
         # The candidate holds the same prefixes reversed, the second with its
         # two most likely tokens swapped; a constant added to a row changes
