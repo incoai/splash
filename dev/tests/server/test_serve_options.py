@@ -154,7 +154,6 @@ OPTIONS = {
             "nvfp4": "nvfp4",
             "rot8": "rot8",
             "rot-k8v4": "rot-k8v4",
-            "rot-k5v4": "rot-k5v4",
             "rot4": "rot4",
         },
         ("fp16", "fp4", "q4"),

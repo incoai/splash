@@ -84,7 +84,7 @@ template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvAddr
   // A format of one element a dimension (INT8, BF16, rotated INT8) places
   // its slabs by the element index functions (kv_paging.h), whose elements
   // are its bytes a (KV head, token) over its element's; any other by those
-  // bytes, a plane's own (a rotated format's of 4- or 5-bit codes).
+  // bytes, a plane's own (a rotated format's of 4-bit codes).
   SplashKvPageTensors<CacheElement> page(SplashKvPage entry) const {
     using Stored = typename Format::Stored;
     using Scale = typename Format::Scale;

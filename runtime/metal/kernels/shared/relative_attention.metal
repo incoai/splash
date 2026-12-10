@@ -39,7 +39,6 @@ static_assert(SPLASH_ATTENTION_TILE_PARTS(3u) == 1, "a group of three runs whole
 #define SPLASH_PREPARE_VAL_TILE_bfloat(HeadDim) threadgroup int8_t *val_tile = nullptr;
 #define SPLASH_PREPARE_VAL_TILE_SplashKvR8(HeadDim) threadgroup int8_t *val_tile = nullptr;
 #define SPLASH_PREPARE_VAL_TILE_SplashKvRK8V4(HeadDim) threadgroup int8_t *val_tile = nullptr;
-#define SPLASH_PREPARE_VAL_TILE_SplashKvRK5V4(HeadDim) threadgroup int8_t *val_tile = nullptr;
 #define SPLASH_PREPARE_VAL_TILE_SplashKvR4(HeadDim) threadgroup int8_t *val_tile = nullptr;
 
 #define RELATIVE_ATTENTION_PREPARE(Name, QHeads, KHeads, HeadDim, PositionScaled, CacheElement)                 \
@@ -85,7 +84,6 @@ SPLASH_KV_ROTATED_FORMATS(RELATIVE_ATTENTION_ROTATED_PREPARES)
 #undef RELATIVE_ATTENTION_ROTATED_PREPARES
 #undef RELATIVE_ATTENTION_PREPARE
 #undef SPLASH_PREPARE_VAL_TILE_SplashKvR4
-#undef SPLASH_PREPARE_VAL_TILE_SplashKvRK5V4
 #undef SPLASH_PREPARE_VAL_TILE_SplashKvRK8V4
 #undef SPLASH_PREPARE_VAL_TILE_SplashKvR8
 #undef SPLASH_PREPARE_VAL_TILE_bfloat

@@ -294,7 +294,6 @@ public:
           // (RotatedKv.hpp).
           case kv::Format::Rotated8:
           case kv::Format::RotatedK8V4:
-          case kv::Format::RotatedK5V4:
           case kv::Format::Rotated4:
             throw std::invalid_argument("the attention fixture fills no rotated format's pages");
           }
@@ -425,8 +424,8 @@ inline void moveBlock(kv::Layout layout, uint32_t layer, const HostKvExtents &fr
   // (kv::Layout::tokenParts), which a head's slab holds one after another.
   for (uint32_t head = 0; head < layout.kvHeads; ++head)
     for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
-      const std::array<uint64_t, 3> parts = tensor % 2
-                                                ? std::array<uint64_t, 3>{layout.scaleBytesPerTokenHead(), 0, 0}
+      const std::array<uint64_t, 2> parts = tensor % 2
+                                                ? std::array<uint64_t, 2>{layout.scaleBytesPerTokenHead(), 0}
                                                 : layout.tokenParts(tensor == SPLASH_KV_VALUES);
       uint64_t headBytes = 0;
       for (const uint64_t part : parts) headBytes += part * kv::kPageTokens;

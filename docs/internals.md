@@ -1716,8 +1716,7 @@ rotated by the rotated formats' rotation at 512 dimensions, and `rot4` a
 416-byte row (36% of the BF16 key) of 4-bit codes with an int8 factor per 32
 of them. Their absorbed queries rotate alike before the attention and its
 output rotates back before `v_b`; DFly2's block rotates its own latents too. A
-start with a format of two widths, `rot-k8v4` or `rot-k5v4`, is refused by
-name.
+start with `rot-k8v4`, a format of two widths, is refused by name.
 
 The sparse layers pool four positions into an index key using gated softmax
 and learned position weights. A query scores completed groups using its

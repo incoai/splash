@@ -17,7 +17,7 @@
 // take the keys' place for PV. A format whose stage is not its pages'
 // element (NVFP4's, staged BF16) expands each block of a token's values into
 // the stage as it gathers it, and the tile is then its staged format's; a
-// rotated format stages INT8's codes as they are and its 4- and 5-bit codes
+// rotated format stages INT8's codes as they are and its 4-bit codes
 // expanded to their int8 levels (kv_packed.h), and runs INT8's arithmetic.
 // Splits share the list out in equal runs of whole partition units.
 
@@ -114,7 +114,7 @@ inline uint splash_sparse_place(threadgroup const uint *entries, threadgroup con
 
 // A rotated format's gather of one plane (keys or, Values, values, both
 // token-major) into its INT8 stage, 16 bytes of a page a thread at a time: a
-// row of 4- or 5-bit codes (two a byte) becomes 32 int8 levels for each 16
+// row of 4-bit codes (two a byte) becomes 32 int8 levels for each 16
 // bytes, one group of the row (kv_packed.h). Tokens of a slot past the
 // list's end are zero, so that their products are too.
 template <uint KVHeads, uint HeadDim, typename CacheElement, uint Tokens, bool Located, bool Values>

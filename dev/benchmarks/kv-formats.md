@@ -142,23 +142,23 @@ holding a NaN or an infinity. No calibration and no global scale.
   every BF16's code at every scale and every code's read against an fp64
   reference, and stores of edge blocks byte for byte.
 
-## Rotated formats: rot8, rot-k8v4, rot-k5v4 and rot4
+## Rotated formats: rot8, rot-k8v4 and rot4
 
 The rotated formats trade attention quality for KV space: on Qwen3.8-27B a
 token's KV takes 64 KB in `bf16`, 32.5 KB in `int8` and `rot8`, 25 KB in
-`rot-k8v4`, 19.5 KB in `rot-k5v4` and 17.5 KB in `rot4`, so one GB of KV
-memory holds 16,384, 32,263, 41,943, 53,773 and 59,918 tokens. Every family
+`rot-k8v4` and 17.5 KB in `rot4`, so one GB of KV memory holds 16,384,
+32,263, 41,943 and 59,918 tokens. Every family
 reads them: Qwen3.8-27B, Qwen3.6 35B and 122B, Flint, Qwen3.8-Flash-Next and
 Qwen4-35B-A3B (their selected blocks; Qwen4's beside its trained `nvfp4`) and
 Inkling-2 (its relative attention).
 
-`--kv-format rot8`, `rot-k8v4`, `rot-k5v4` and `rot4` turn every query and key head by
+`--kv-format rot8`, `rot-k8v4` and `rot4` turn every query and key head by
 R = H diag(s) / sqrt(D), H the Walsh-Hadamard matrix of the head and s a
 fixed sign per dimension (`kernels/common/kv_rotation.h`), after the q/k norm
 and RoPE, so every score is unchanged; values are stored turned by R and the
 reduce turns each output row back by R^T in fp32. Each tensor keeps INT8's
 scale slot per (KV head, token), the row's largest magnitude over 127 (a
-4-bit tensor's refit, below). INT8 codes are as `int8`'s. A 4- or 5-bit
+4-bit tensor's refit, below). INT8 codes are as `int8`'s. A 4-bit
 tensor adds an int8 factor of that scale per group of 32 dimensions,
 f = -127 e / a rounded (e the group's value of largest magnitude, a the
 row's), and stores each value as its nearest of -8 .. 7 steps of
@@ -166,10 +166,7 @@ f x scale / 8, as llama.cpp's q4_0 does in blocks of 32: 4.375 bits
 a value at 256 dimensions, 4.5 at 128, scales included
 (`kernels/common/kv_packed.h`). A code reads as the int8 level (code x f + 4) >> 3
 at the row's scale, so the page loops expand a page's codes to int8 levels in
-threadgroup memory and run INT8's matmuls and softmax on them. `rot-k5v4`'s
-keys take -16 .. 15 steps of f x scale / 16, read as (code x f + 8) >> 4: the
-low four bits are stored as a 4-bit code's, the fifth bits of a group as one
-32-bit word after them, 5.375 bits a key value at 256 dimensions.
+threadgroup memory and run INT8's matmuls and softmax on them.
 
 A 4-bit tensor's store searches each group's factor rather than taking f
 (`splash_kv_packed_search`): it tries f x {1, 0.97, 0.94, .., 0.79}, rounded,
@@ -182,21 +179,20 @@ steps, and the refit scale recovers part of what it clips. The levels, their
 reading and the page bytes are unchanged, so no reader changes (every page
 loop, commit, sparse and reduce kernel compiles to the same AIR; only the
 q/k stores and relative attention's prepare and decode, which store rows,
-differ) and SSD pages stored by the earlier encoder read as before. 5- and 8-bit
+differ) and SSD pages stored by the earlier encoder read as before. 8-bit
 tensors keep the plain encoder.
 
 The codes were chosen by quantizing candidates into BF16 pages and reading
 them back in fp32: Lloyd-Max levels at the row's RMS, q4_0 and q4_1 with fp16
 scales, groups of 16 or 64, a sink page or the first and last layers kept
-exact, and centred keys did no better at their bits; 5-bit keys took the most
-from an extra bit.
+exact, and centred keys did no better at their bits.
 
 Teacher-forced next-token KL against BF16 KV (`teacher-logits`), mean of
 2 windows of 2,048 rows after 8K and 32K tokens of the project's own docs,
 M5 Ultra (64 GPU cores, 96 GB), Splash 1.8.0 with this branch (da65ac4d);
 "earlier encoder" is the commit before it (995bc646). Bits a value include
 the scales and KV a token is Qwen3.8-27B's (Inkling-2's 128-dimension heads
-take 0.125 bit more in the 4- and 5-bit formats). Models: Qwen3.8-27B
+take 0.125 bit more in the 4-bit formats). Models: Qwen3.8-27B
 UD-Q4_K_XL, Qwen4-35B-A3B UD-Q4_K_XL, Qwen3.8-Flash-Next UD-IQ4_XS
 (`--expert-memory 57589M --ple-memory 2G`, which change no logit) and
 Inkling-2-Mini UD-Q4_K_M (KL over the ids its reference does not mask):
@@ -207,7 +203,6 @@ Inkling-2-Mini UD-Q4_K_M (KL over the ids its reference does not mask):
 | `int8` | 8.125 | 32.5 KB | 0.00050 | 0.0145 | 0.0132 | 0.0070 |
 | `rot8` | 8.125 | 32.5 KB | 0.00040 | 0.0142 | 0.0131 | 0.0057 |
 | `rot-k8v4` | 6.25 | 25 KB | 0.00216 | 0.0228 | 0.0266 | 0.0125 |
-| `rot-k5v4` | 4.875 | 19.5 KB | 0.00326 | 0.0243 | 0.0280 | 0.0144 |
 | `rot4` | 4.375 | 17.5 KB | 0.00553 | 0.0284 | 0.0339 | 0.0171 |
 | `rot4`, earlier encoder | 4.375 | 17.5 KB | 0.00650 | 0.0289 | 0.0380 | 0.0181 |
 | `nvfp4` (Qwen4 only) | 4.5 | | | 0.0318 | | |
@@ -215,16 +210,14 @@ Inkling-2-Mini UD-Q4_K_M (KL over the ids its reference does not mask):
 Paired over the 4,098 rows, the searched encoder lowers `rot4`'s KL by 14.9%
 on Qwen3.8-27B (z -4.0), 10.7% on Qwen3.8-Flash-Next (z -3.0), 5.3% on
 Inkling-2-Mini (z -1.3) and 1.8% on Qwen4-35B-A3B (z -0.5). The 4-bit values
-of `rot-k8v4` and `rot-k5v4` move by less than 4% either way, none
-significant, as their keys dominate the loss. True-token NLL moves by less
+of `rot-k8v4` move it by less than 4% either way, not significantly, as its
+keys dominate the loss. True-token NLL moves by less
 than 0.01 everywhere. Flash-Next's and Qwen4's larger figures at every format
 come from their block selection, which a KV change shifts: INT8 moves them
 nearly as far as `rot4`.
 
 Speed (`decode-profile`, Qwen3.8-27B, GPU time of the prefill of the prompt and
-the median one-lane decode cycle with its DFlash draft, one run each;
-`rot-k5v4` from a later run, whose `int8` took 4.96 / 21.72 / 48.96 s and
-28.20 / 30.51 / 32.62 ms):
+the median one-lane decode cycle with its DFlash draft, one run each):
 
 | Format | Prefill 8K / 32K / 64K (s) | Decode cycle 8K / 32K / 64K (ms) |
 | --- | --- | --- |
@@ -232,7 +225,6 @@ the median one-lane decode cycle with its DFlash draft, one run each;
 | `bf16` | 5.00 / 22.73 / 53.07 | 28.31 / 31.42 / 34.53 |
 | `rot8` | 4.96 / 21.77 / 48.85 | 28.36 / 30.61 / 32.56 |
 | `rot-k8v4` | 4.98 / 22.07 / 50.06 | 28.43 / 30.89 / 32.76 |
-| `rot-k5v4` | 5.02 / 22.82 / 53.00 | 28.44 / 31.03 / 33.29 |
 | `rot4` | 5.01 / 22.62 / 52.42 | 28.36 / 30.78 / 33.07 |
 
 These predate the searched encoder, which costs the store alone. `rot4`
@@ -255,4 +247,4 @@ threadgroup tiles on the ALUs their matrix work shares, were not measured.
 Context: at `--max-memory 74G` every format serves Qwen3.8-27B's whole 256K
 window. At `--max-memory 24G`, where KV binds, the automatic
 context is 126,961 tokens with `int8` and `rot8`, 65,873 with `bf16`, 167,921
-with `rot-k8v4`, 212,977 with `rot-k5v4` and 237,553 with `rot4`.
+with `rot-k8v4` and 237,553 with `rot4`.

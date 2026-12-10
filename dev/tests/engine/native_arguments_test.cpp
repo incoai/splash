@@ -142,7 +142,6 @@ void testServerCommandLines(const char *path) {
       {"nvfp4", [](NativeArguments &read) { read.kvFormat = kv::Format::Nvfp4; }},
       {"rot8", [](NativeArguments &read) { read.kvFormat = kv::Format::Rotated8; }},
       {"rot_k8v4", [](NativeArguments &read) { read.kvFormat = kv::Format::RotatedK8V4; }},
-      {"rot_k5v4", [](NativeArguments &read) { read.kvFormat = kv::Format::RotatedK5V4; }},
       {"rot4", [](NativeArguments &read) { read.kvFormat = kv::Format::Rotated4; }},
       {"disk_bf16",
        [](NativeArguments &read) {
@@ -309,9 +308,9 @@ void testRefusals() {
             "the engine read a command line it must refuse");
   };
   refuses({"auto", "auto", "--kv-format", "fp16"},
-          "--kv-format requires int8, bf16, nvfp4, rot8, rot-k8v4, rot-k5v4 or rot4");
+          "--kv-format requires int8, bf16, nvfp4, rot8, rot-k8v4 or rot4");
   // An option's missing value fails its check.
-  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4, rot8, rot-k8v4, rot-k5v4 or rot4");
+  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4, rot8, rot-k8v4 or rot4");
   // Every family's attention reads the rotated KV formats: the dense page
   // loop, the block-selecting reader and relative attention.
   require(parse(model, {"auto", "auto", "--kv-format", "rot4"}).kvFormat == kv::Format::Rotated4,
@@ -322,8 +321,6 @@ void testRefusals() {
   const ModelDirectory relative("inkling-2-mini", "ddalcu/Inkling-2-Mini-MLX-8bit");
   require(parse(relative, {"auto", "auto", "--kv-format", "rot-k8v4"}).kvFormat == kv::Format::RotatedK8V4,
           "Inkling-2-Mini's attention did not take a rotated KV format");
-  require(parse(relative, {"auto", "auto", "--kv-format", "rot-k5v4"}).kvFormat == kv::Format::RotatedK5V4,
-          "Inkling-2-Mini's attention did not take 5-bit keys");
   refuses({"auto", "auto", "--state-format", "fp16"},
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");
@@ -339,12 +336,11 @@ void testRefusals() {
   const model::ModelDescriptor latent = parse(ModelDirectory(true), {"auto", "auto"}).model;
   for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16, kv::Format::Rotated8, kv::Format::Rotated4})
     require(!model::kvFormatRefusal(latent, format), "Hy4-flash refused a KV format its latent rows hold");
-  require(model::kvFormatRefusal(latent, kv::Format::RotatedK5V4) ==
-              "--kv-format rot-k5v4 stores keys and values at two widths, and Hy4-flash keeps one row a token as "
+  require(model::kvFormatRefusal(latent, kv::Format::RotatedK8V4) ==
+              "--kv-format rot-k8v4 stores keys and values at two widths, and Hy4-flash keeps one row a token as "
               "both its key and its value; Hy4-flash takes int8, bf16, rot8 or rot4",
           "Hy4-flash's refusal of a format of two widths did not name its rule");
-  require(model::kvFormatRefusal(latent, kv::Format::RotatedK8V4).has_value() &&
-              model::kvFormatRefusal(latent, kv::Format::Nvfp4).has_value(),
+  require(model::kvFormatRefusal(latent, kv::Format::Nvfp4).has_value(),
           "Hy4-flash took a KV format its latent rows cannot hold");
   for (const char *share : {"-1", "nan", "inf", "half"})
     refuses({"auto", "auto", "--decode-share", share},

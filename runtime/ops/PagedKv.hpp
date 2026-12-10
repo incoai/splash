@@ -27,8 +27,7 @@ enum class Format : uint32_t {
   Nvfp4 = 3,
   Rotated8 = 4,
   RotatedK8V4 = 5,
-  RotatedK5V4 = 6,
-  Rotated4 = 7,
+  Rotated4 = 6,
 };
 
 // What a format is, its row of kFormatFacts: the name its options, status
@@ -55,9 +54,9 @@ enum class Format : uint32_t {
 // (kernels/common/kv_rotation.h): a rotation spreads a head's outlier
 // dimensions over all of them, so that one fp32 scale per (KV head, token),
 // INT8's, fits every value. Rotated8 stores keys and values as INT8 codes,
-// Rotated4 as 4-bit codes, RotatedK8V4 keys as INT8 codes and RotatedK5V4 as
-// 5-bit codes, both with 4-bit values: keys reach every score through the
-// softmax, so their errors cost more than the values'. A plane of fewer than
+// Rotated4 as 4-bit codes, RotatedK8V4 keys as INT8 codes and values as 4-bit
+// codes: keys reach every score through the softmax, so their errors cost
+// more than the values'. A plane of fewer than
 // 8 bits holds, beside its codes, an int8 factor of the row's scale per
 // codeGroup dimensions (kernels/common/kv_packed.h). Their rows' last fields:
 // the values' bits where they differ from the keys' (dataBits), whether the
@@ -93,11 +92,6 @@ inline constexpr std::array kFormatFacts{
                 "rotated_symmetric_int8_keys_4bit_group32_values", "float32",
                 "rotated_k_q8s8_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_token_major",
                 "rotated_k_q8s8_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_dimension_major", 4,
-                true, 32},
-    FormatFacts{Format::RotatedK5V4, "rot-k5v4", "rk5v4", 5, sizeof(float), 0, false,
-                "rotated_symmetric_5bit_group32_keys_4bit_group32_values", "float32",
-                "rotated_k_q5_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_token_major",
-                "rotated_k_q5_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_dimension_major", 4,
                 true, 32},
     FormatFacts{Format::Rotated4, "rot4", "r4", 4, sizeof(float), 0, false, "rotated_symmetric_4bit_group32", "float32",
                 "rotated_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_token_major",
@@ -171,8 +165,7 @@ inline constexpr Formats kAllFormats = [] {
   case Format::Rotated8: return "rotated_q8s8_f32_scale_per_token_128_bf16_rope_k_token_major";
   case Format::Rotated4: return "rotated_q4_i8_factor_per_32_f32_scale_per_token_128_bf16_rope_k_token_major";
   case Format::Nvfp4:
-  case Format::RotatedK8V4:
-  case Format::RotatedK5V4: break;
+  case Format::RotatedK8V4: break;
   }
   return "invalid";
 }
@@ -475,17 +468,15 @@ struct Layout final {
     return headDimension * bits / 8 + (facts && facts->codeGroup && bits < 8 ? headDimension / facts->codeGroup : 0);
   }
   // The parts of a KV head's slab of keys (or `values`) in a page, in order,
-  // each [token][...], as bytes a token: a grouped plane's codes' low four
-  // bits, a 5-bit plane's fifth bits and its group factors
-  // (kernels/common/kv_packed.h); any other plane's row alone, a shared
-  // key-value layout's latent row among them.
-  [[nodiscard]] constexpr std::array<uint64_t, 3> tokenParts(bool values) const noexcept {
-    if (sharedKeyValue) return {values ? 0u : dataBytesPerTokenHead(), 0, 0};
+  // each [token][...], as bytes a token: a grouped plane's 4-bit codes and
+  // its group factors (kernels/common/kv_packed.h); any other plane's row
+  // alone, a shared key-value layout's latent row among them.
+  [[nodiscard]] constexpr std::array<uint64_t, 2> tokenParts(bool values) const noexcept {
+    if (sharedKeyValue) return {values ? 0u : dataBytesPerTokenHead(), 0};
     const FormatFacts *facts = formatFacts(format);
     const uint32_t bits = !facts ? 0 : values && facts->valueBits ? facts->valueBits : facts->dataBits;
-    if (facts && facts->codeGroup && bits < 8)
-      return {headDimension / 2u, bits == 5 ? headDimension / 8u : 0u, headDimension / facts->codeGroup};
-    return {values ? valueBytesPerTokenHead() : dataBytesPerTokenHead(), 0, 0};
+    if (facts && facts->codeGroup && bits < 8) return {headDimension / 2u, headDimension / facts->codeGroup};
+    return {values ? valueBytesPerTokenHead() : dataBytesPerTokenHead(), 0};
   }
   [[nodiscard]] constexpr uint32_t scaleBytesPerTokenHead() const noexcept {
     const FormatFacts *facts = formatFacts(format);

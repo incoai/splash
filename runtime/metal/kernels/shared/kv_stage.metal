@@ -35,8 +35,8 @@ kernel void paged_kv_stage_layer(device const SplashKvPage *pool_table [[buffer(
 }
 
 // The same for a format that stores keys and values at widths of their own
-// (SplashKvPlanesStageParams; a rotated format's of 8-bit or 5-bit keys and
-// 4-bit values), so that the kernel above stays every other format's.
+// (SplashKvPlanesStageParams; a rotated format's of 8-bit keys and 4-bit
+// values), so that the kernel above stays every other format's.
 kernel void paged_kv_stage_layer_planes(device const SplashKvPage *pool_table [[buffer(0)]],
                                         device const SplashKvPage *staged_table [[buffer(1)]],
                                         constant SplashKvPlanesStageParams &p [[buffer(2)]],

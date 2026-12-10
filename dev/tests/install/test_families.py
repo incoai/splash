@@ -135,7 +135,7 @@ class OptionReportTests(unittest.TestCase):
         # menu offers: NVFP4 only for the family trained with it, and the
         # rotated formats for every family, of one width for keys and values
         # alone for Hy4-flash's latent rows.
-        rotated = ["rot8", "rot-k8v4", "rot-k5v4", "rot4"]
+        rotated = ["rot8", "rot-k8v4", "rot4"]
         self.assertEqual(
             {name: family["kv_formats"] for name, family in report.items()},
             {

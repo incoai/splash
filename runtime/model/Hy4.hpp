@@ -78,7 +78,7 @@ struct Hy4Layout final : QwenHybridLayout {
                           // Its latent rows are each token's key and value at once
                           // (kv::Layout::latentRows): INT8 and BF16, and the rotated
                           // formats of one width for both, rot8 and rot4; not
-                          // rot-k8v4 or rot-k5v4, nor NVFP4.
+                          // rot-k8v4, nor NVFP4.
                           .kvFormats = kv::kElementFormats | kv::formatBit(kv::Format::Rotated8) |
                                        kv::formatBit(kv::Format::Rotated4)},
                          "Hy4-flash"} {}

@@ -342,7 +342,7 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     var kvFormats: [String]?
     /// The `--kv-format` values every Qwen family takes (Hy4-flash takes the rotated formats of
     /// one width only, rot8 and rot4).
-    static let everyFamilyKvFormats = ["int8", "bf16", "rot8", "rot-k8v4", "rot-k5v4", "rot4"]
+    static let everyFamilyKvFormats = ["int8", "bf16", "rot8", "rot-k8v4", "rot4"]
 
     static let unknown = ModelFamily()
 
@@ -501,12 +501,11 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Original", choices: [("auto", "Auto")], custom: nil)),
         LaunchOption(
             flag: "--kv-format", title: "KV cache",
-            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. 4-bit is for Qwen4-35B-A3B, which was trained with it, and takes a little over half. The rotated forms turn each head before they store it: rotated 8/4-bit takes three quarters of 8-bit's memory, rotated 5/4-bit three fifths and rotated 4-bit about half, at more loss than 8-bit. Hy4-flash takes rotated 8-bit or 4-bit.",
+            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. 4-bit is for Qwen4-35B-A3B, which was trained with it, and takes a little over half. The rotated forms turn each head before they store it: rotated 8/4-bit takes three quarters of 8-bit's memory and rotated 4-bit about half, at more loss than 8-bit. Hy4-flash takes rotated 8-bit or 4-bit.",
             section: .memory,
             kind: .choice(standard: "8-bit",
                           choices: [("int8", "8-bit"), ("bf16", "16-bit"), ("nvfp4", "4-bit"), ("rot8", "Rotated 8-bit"),
-                                    ("rot-k8v4", "Rotated 8/4-bit"), ("rot-k5v4", "Rotated 5/4-bit"),
-                                    ("rot4", "Rotated 4-bit")],
+                                    ("rot-k8v4", "Rotated 8/4-bit"), ("rot4", "Rotated 4-bit")],
                           custom: nil)),
         LaunchOption(
             flag: "--state-format", title: "Recurrent state",
