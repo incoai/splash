@@ -1,0 +1,91 @@
+{
+  "source_revision": "6073bfaae53a10dcd41eeeb68c7c3966a5ccd9e9",
+  "runtime_base_revision": "9075511356aaa9e16cd5efcc52b75aff50b16e06",
+  "working_tree_changes": "Benchmark comments only; runtime and kernels unchanged.",
+  "device": "MacBook Air, Apple M4, GPU family 9, 10 GPU cores, 24 GB unified memory",
+  "os": "ProductName:\t\tmacOS\nProductVersion:\t\t27.0.1\nBuildVersion:\t\t26A434",
+  "xcode": "Xcode 26.6\nBuild version 17F113",
+  "power_before": "Now drawing from 'Battery Power'",
+  "shader_validation": "disabled for timings (MTL_* environment variables removed)",
+  "build_command": "make -j4 build/engine-tests/gguf-moe-benchmark METAL=\"xcrun -sdk macosx metal -fmodules-cache-path=$PWD/build/module-cache\"",
+  "int8_warning": "Forced INT8 passes are unsupported on Apple9; timings do not establish correctness or a valid performance comparison.",
+  "artifacts_sha256": {
+    "build/engine-tests/gguf-moe-benchmark": "7deefcd0c9142d79f7ee1f1efb3abde88f6fd6710cca23b57b1aadeab27f4a37",
+    "build/splash.metallib": "3ecf02973be815638a6288545e9663a33a15266321f4197eacc79687613a7347"
+  },
+  "runs": [
+    {
+      "mode": "tiles",
+      "shape": "35b",
+      "command": "./build/engine-tests/gguf-moe-benchmark build/splash.metallib tiles 35b 20",
+      "started_utc": "2026-12-10T17:54:52.575565+00:00",
+      "exit_status": 0,
+      "log": "tiles-35b.txt"
+    },
+    {
+      "mode": "tiles",
+      "shape": "flint",
+      "command": "./build/engine-tests/gguf-moe-benchmark build/splash.metallib tiles flint 20",
+      "started_utc": "2026-12-10T17:56:00.854646+00:00",
+      "exit_status": 0,
+      "log": "tiles-flint.txt"
+    },
+    {
+      "mode": "tiles",
+      "shape": "flash-next",
+      "command": "./build/engine-tests/gguf-moe-benchmark build/splash.metallib tiles flash-next 20 q4k iq4nl q80",
+      "started_utc": "2026-12-10T17:56:36.024067+00:00",
+      "exit_status": 0,
+      "log": "tiles-flash-next.txt"
+    },
+    {
+      "mode": "partitions",
+      "shape": "35b",
+      "command": "./build/engine-tests/gguf-moe-benchmark build/splash.metallib partitions 35b 20",
+      "started_utc": "2026-12-10T17:59:31.137961+00:00",
+      "exit_status": 0,
+      "log": "partitions-35b.txt"
+    },
+    {
+      "mode": "partitions",
+      "shape": "flint",
+      "command": "./build/engine-tests/gguf-moe-benchmark build/splash.metallib partitions flint 20",
+      "started_utc": "2026-12-10T18:00:01.723292+00:00",
+      "exit_status": 0,
+      "log": "partitions-flint.txt"
+    },
+    {
+      "mode": "partitions",
+      "shape": "flash-next",
+      "command": "./build/engine-tests/gguf-moe-benchmark build/splash.metallib partitions flash-next 20 q4k iq4nl q80",
+      "started_utc": "2026-12-10T18:00:28.722909+00:00",
+      "exit_status": 0,
+      "log": "partitions-flash-next.txt"
+    },
+    {
+      "mode": "int8",
+      "shape": "35b",
+      "command": "./build/engine-tests/gguf-moe-benchmark build/splash.metallib int8 35b 20",
+      "started_utc": "2026-12-10T18:01:29.081902+00:00",
+      "exit_status": 0,
+      "log": "int8-35b.txt"
+    },
+    {
+      "mode": "int8",
+      "shape": "flint",
+      "command": "./build/engine-tests/gguf-moe-benchmark build/splash.metallib int8 flint 20",
+      "started_utc": "2026-12-10T18:02:27.689474+00:00",
+      "exit_status": 0,
+      "log": "int8-flint.txt"
+    },
+    {
+      "mode": "int8",
+      "shape": "flash-next",
+      "command": "./build/engine-tests/gguf-moe-benchmark build/splash.metallib int8 flash-next 20",
+      "started_utc": "2026-12-10T18:03:27.603840+00:00",
+      "exit_status": 0,
+      "log": "int8-flash-next.txt"
+    }
+  ],
+  "power_after": "Now drawing from 'Battery Power'"
+}

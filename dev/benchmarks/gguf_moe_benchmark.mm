@@ -22,6 +22,8 @@
 // Each command runs layers of their own routes and buffers over one set of weights larger than the system cache, so a
 // layer streams its experts from DRAM: kDecodeLayers per decode step, kPrefillLayers per prefill chunk. Printed are
 // medians of GPU ms per layer over `rounds` (20) commands.
+// Comparisons use different routes from the RNG seeded with 9; timing ratios include routing variation.
+// Tiles' "plan" column is the prefill plan, even at decode-sized row counts.
 //   gguf-moe-benchmark <metallib> partitions [35b|flash-next|flint|HxIxExK] [rounds] [gate/up format] [down format]
 //                      [shared format]
 // - decode steps of 1, 2, 3, 4, 8 and 16 rows routed at random and pooled, on the 8-row expert tiles of one K
@@ -33,6 +35,8 @@
 // - prefill chunks of 64 to 2048 rows routed at random, on the staged expert passes and on the int8 passes
 //   (MoeConfig::int8Passes, MLX affine 4- and 5-bit formats, af4g64 throughout by default), with the routes per
 //   expert, the rows each routed expert takes on average and the passes the plan picks.
+//   This forces int8 passes even on Apple9, where gguf_moe_test.mm excludes them because the products are wrong;
+//   exit 0 reports timing completion, not numerical correctness or support. Compare int8 on supported devices.
 //   gguf-moe-benchmark <metallib> repack [rounds]
 // - the repack of streamed experts into their slots (moe_expert_load) at 1, 2, 4, 8 and 32 jobs, and of a tensor of
 //   32 experts' rows at model preparation (gguf_repack), in each of Q4_K, Q5_K, Q6_K, Q8_0, Q2_0, IQ2_XXS and af4g64
@@ -270,6 +274,7 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
   if (int8) {
     const auto passes = [&](uint32_t rows, bool on) {
       splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration();
+      // Override the policy to time both paths; on Apple9 this bypasses its correctness gate (int8Experts test).
       config.int8Passes = on;
       return MoE::plan(shape, rows, config);
     };
