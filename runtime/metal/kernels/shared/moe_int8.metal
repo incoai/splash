@@ -39,12 +39,10 @@ kernel void moe_gather_int8(device const char *codes [[buffer(0)]], device const
   }
 }
 
-// One format's int8 tile out of line so a mixed routed/shared pipeline keeps each format's fragment loop and live
-// registers separate, as moe_gguf.metal's staged and column helpers do.
 template <uint F, GgufEpilogue Ep>
-__attribute__((noinline)) void moe_expert_int8_tile(device const char *codes, device const float2 *scales,
-                                                    MoeGgufSegment s, device bfloat *output, PrefillInt8Shape shape,
-                                                    uint2 tile, ushort lane, ushort simd_group, float scale) {
+inline void moe_expert_int8_tile(device const char *codes, device const float2 *scales, MoeGgufSegment s,
+                                 device bfloat *output, PrefillInt8Shape shape, uint2 tile, ushort lane,
+                                 ushort simd_group, float scale) {
   prefill_int8_tile<F, Ep>(codes, scales, s.w0, s.w1, s.meta, output, output, shape, tile, lane, simd_group, scale);
 }
 

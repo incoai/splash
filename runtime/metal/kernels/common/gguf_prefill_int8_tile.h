@@ -80,16 +80,15 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
   // 64-column tile never straddles one), its record record0 of 32-group 0, a 32-group T records further on.
   const uint n_lane = uint(col_base + coord.y);
   const ulong record0 = ulong(n_lane / T) * plane_groups32 * T + n_lane % T;
-  // Meta (s, z as bf16 in one uint) of the lane's destination columns n_run + 16h + j: 4 consecutive records (an
-  // affine format's; Q8_0's d are halves).
   const uint n_run = uint(col_base + coord.x);
-  device const uint *ml = (device const uint *)(meta) + ulong(n_run / T) * plane_units * T + n_run % T;
   const int m_base = row_base + coord.y;
   // An affine format's fold of activation group g: its int32 sums times s and the scales of the lane's four rows,
-  // plus z times their scales times their codes' sums, with the s, z of the lane's two runs of four columns (meta
-  // unit g for 64-element weight groups, g >> 1 for 128-element groups). The tile multiplies 8-bit codes q as
-  // q - 128, so theirs take z + 128 s: s q + z = s (q - 128) + (z + 128 s).
+  // plus z times their scales times their codes' sums, with the s, z (two bf16 in one uint, 4 consecutive records)
+  // of the lane's two runs of four columns (meta unit g for 64-element weight groups, g >> 1 for 128-element
+  // groups). The tile multiplies 8-bit codes q as q - 128, so theirs take z + 128 s:
+  // s q + z = s (q - 128) + (z + 128 s).
   const auto affine_fold = [&](int g) __attribute__((always_inline)) {
+    device const uint *ml = (device const uint *)(meta) + ulong(n_run / T) * plane_units * T + n_run % T;
     const ulong u = ulong(g >> kMetaShift) * T;
     const uint4 mv0 = *((device const uint4 *)(ml + u));
     const uint4 mv1 = *((device const uint4 *)(ml + u + 16));
@@ -118,7 +117,6 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
     // fp32 with its half d; affine 8-bit codes are unsigned, run as q - 128 (their top bit flipped), and each 64-input
     // group's four steps sum before its affine fold (two consecutive 64-input groups share one meta unit in af8g128).
     device const uchar *wq = w0 + record0 * 32 + 8 * cx;
-    device const half *mq = (device const half *)(meta) + ulong(n_run / T) * plane_groups32 * T + n_run % T;
     constexpr uint flip = kAffine ? 0x80808080u : 0u;
     for (int g = 0; g < groups; ++g) {
       float sa[kInt8RowFrags][2];
@@ -163,7 +161,8 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
           }
         }
         if constexpr (!kAffine) {
-          // The 32-group's d of the lane's two runs of four columns.
+          // The 32-group's d (halves) of the lane's two runs of four columns.
+          device const half *mq = (device const half *)(meta) + ulong(n_run / T) * plane_groups32 * T + n_run % T;
           const half4 d0 = *((device const half4 *)(mq + g32)), d1 = *((device const half4 *)(mq + g32 + 16));
 #pragma unroll
           for (int e = 0; e < kInt8Elements; ++e) {
