@@ -870,8 +870,8 @@ the row's scale, which no reader sees. Qwen3.8-Flash-Next's and Qwen4-35B-A3B's
 larger figures are the models', not the formats': INT8 KV moves them nearly
 as far as `rot4` does. On an M5 Ultra (64-core GPU) the 4-bit
 formats take 2.5% to 7% more prefill time at 64K tokens on Qwen3.8-27B,
-below BF16's 8%, and 1% to 3% more a decode cycle; M3 and M4 GPUs
-were not measured. [dev/benchmarks/kv-formats.md](../dev/benchmarks/kv-formats.md) has
+below BF16's 8%, and 0.3% to 1.2% more a decode cycle; M3 and M4 GPUs
+were not measured here. [dev/benchmarks/kv-formats.md](../dev/benchmarks/kv-formats.md) has
 the measurements and the codes the formats were chosen from. The SSD cache
 keeps each format's blocks apart.
 
