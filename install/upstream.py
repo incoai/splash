@@ -1272,10 +1272,10 @@ def _install(
     selection link, and return the draft's repository it assembled: draft,
     or the installed one where draft cannot be fetched (_draft). draft is the
     draft's repository as this start resolved it, or None to resolve it
-    here, asking the Hub only when it answered for repo. language_only, when
-    given, takes the selection's place, and keep_tower publishes nothing
-    over an assembly another start gave its tower since (_reassemble,
-    publish)."""
+    here, asking the Hub only when it answered for repo; a selection without
+    a draft (--draft-model none) assembles none. language_only, when given,
+    takes the selection's place, and keep_tower publishes nothing over an
+    assembly another start gave its tower since (_reassemble, publish)."""
     # One that no longer verifies keeps its table too: its record names it.
     repo = _keeping_table(repo, installed or assembly.recorded(selection.link))
     # Every Hub request (header reads, downloads) happens here.
@@ -1293,13 +1293,15 @@ def _install(
         # holding the tower and text tensors, downloads once.
         names = set(target.files.values())
         following = sum(size for size, _ in repo.missing(names))
-        draft, files = _draft(target, installed, draft, following)
+        draft, files = (
+            _draft(target, installed, draft, following) if draft else (None, {})
+        )
         vision = "disabled" if target.vision_format == "none" else "enabled"
         if target.vision_note:
             vision += f" ({target.vision_note})"
         print(
             f"Installing {selection.model} as {target.family.name} ({target.format}); "
-            f"draft {draft.name}; vision {vision}.",
+            f"draft {draft.name if draft else models.NO_DRAFT}; vision {vision}.",
             flush=True,
         )
         downloaded = repo.download(names)
@@ -1349,17 +1351,17 @@ def _keeping_table(repo, installed):
 
 def assembly_record(model, target, repo, draft, installed=None):
     """The record of model's assembly of target, inspected in repo, and the
-    draft repository draft, but for the files it links (publish). A text
-    target records why it serves no images where the Hub's listing of its
-    commit said so: now (listed: not the Hub cache's), or as installed, the
-    assembly of the same commit it replaces, records it."""
+    draft repository draft, or None for none, but for the files it links
+    (publish). A text target records why it serves no images where the Hub's
+    listing of its commit said so: now (listed: not the Hub cache's), or as
+    installed, the assembly of the same commit it replaces, records it."""
     record = {
         "version": 1,
         "model": model,
         "family": target.family.name,
         "target_format": target.format,
         "vision_format": target.vision_format,
-        "sources": {"target": repo.identity(), "draft": draft.identity()},
+        "sources": {"target": repo.identity(), "draft": draft and draft.identity()},
     }
     if target.vision_note and repo.listed:
         record["vision_unavailable"] = target.vision_note
@@ -1564,7 +1566,9 @@ def _changes(installed, family, draft):
         return [f"no supported family is named {installed['family']}"]
     changes = []
     recorded = installed["sources"]["draft"]
-    if draft.identity() != recorded:
+    # A selection's draft source, a draft or none, is the selection's own:
+    # only a draft's commit or its family's repository changes.
+    if draft and draft.identity() != recorded:
         changes.append(
             f"{draft.name} moved from {recorded['revision'][:12]} to {draft.revision[:12]}"
             if draft.name == recorded["repo"]
@@ -1591,7 +1595,16 @@ def _resolve_draft(family, selection, installed, target):
     target's reason and class. A new installation of the family's own takes
     a draft the family named before where the cache lacks its own
     (family_draft), and a --draft-revision commit may be one of such a
-    draft's (_draft_names)."""
+    draft's (_draft_names). None for a selection without a draft (--draft-model
+    none), which asks the Hub nothing for one, of a family that serves
+    without one."""
+    if selection.draft_model == models.NO_DRAFT:
+        if not family.draftless:
+            raise models.ModelError(
+                f"{family.name} serves only with a DFlash2 draft; "
+                f"--draft-model {models.NO_DRAFT} cannot be used for it"
+            )
+        return None
     recorded = installed and installed["sources"]["draft"]
     asked = target.listed
     if recorded and not asked:
