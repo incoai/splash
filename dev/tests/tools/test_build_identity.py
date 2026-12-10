@@ -75,7 +75,7 @@ class BuildIdentityTests(unittest.TestCase):
         self.assertIn("runtime/metal/abi/ExecutionGeometry.h", inputs)
         self.assertIn("runtime/model/Runtime.cpp", inputs)
         self.assertIn("runtime/metal/kernels/decode/linear_gguf_sgmatrix.metal", inputs)
-        self.assertIn("runtime/metal/kernels/prefill/paged_attention.metal", inputs)
+        self.assertIn("runtime/metal/kernels/shared/paged_attention.metal", inputs)
         self.assertIn("runtime/metal/abi/KernelABI.h", inputs)
         self.assertIn("runtime/metal/kernels/common/paged_attention_tile.h", inputs)
         self.assertIn("dev/tools/build_identity.py", inputs)
@@ -367,24 +367,29 @@ class CompileConfigurationTests(unittest.TestCase):
             root = Path(directory)
             self.build_files(root)
             kernel_root = Path("runtime/metal/kernels")
-            # The Q8 tests' kernels: both phases' attention and store, and the
-            # sparse ones.
+            # The Q8 tests' kernels: the attention, the path commit and the
+            # sparse ones, beside the tests' own K/V store.
             q8_sources = [
-                kernel_root / phase / name
-                for phase in ("prefill", "decode")
-                for name in ("paged_attention.metal", "paged_attention_store.metal")
-            ] + [kernel_root / "shared/sparse_attention.metal"]
+                kernel_root / "shared" / name
+                for name in (
+                    "paged_attention.metal",
+                    "kv_path_commit.metal",
+                    "sparse_attention.metal",
+                )
+            ]
             # Every test library a MetalBackend loads links the kernel that
             # ends residency; q8-attention.metallib is loaded by raw MTLDevice
             # tests.
             residency_source = kernel_root / "shared/residency.metal"
             removed_source = kernel_root / "shared/removed.metal"
             removed_header = kernel_root / "common/removed.h"
+            store_source = Path("dev/tests/engine/attention_store_test.metal")
             for relative in (
                 *q8_sources,
                 residency_source,
                 removed_source,
                 removed_header,
+                store_source,
                 Path("runtime/engine/Status.cpp"),
                 Path("dev/tests/engine/metal_backend_test.metal"),
             ):
@@ -411,6 +416,7 @@ class CompileConfigurationTests(unittest.TestCase):
                 )
                 for source in (*q8_sources, residency_source, removed_source)
             }
+            # The tests' store includes the kernel headers too.
             test_airs = {
                 str(
                     build
@@ -418,7 +424,7 @@ class CompileConfigurationTests(unittest.TestCase):
                     / source.relative_to(kernel_root).with_suffix(".air")
                 )
                 for source in q8_sources
-            }
+            } | {str(build / "engine-tests/attention-store-test.air")}
             residency_air = str(build / "engine-tests/kernels/shared/residency.air")
 
             def rebuild(*selected):
@@ -510,6 +516,50 @@ class CompileConfigurationTests(unittest.TestCase):
             self.assertFalse(build_config.matches(output, "A"))
             self.assertEqual(build_config.run_configured(output, "A", command), 0)
             self.assertTrue(build_config.matches(output, "A"))
+
+    # Every configuration group the Makefile checks for stale outputs: its
+    # configuration and its outputs.
+    CONFIG_GROUPS = (
+        ("CONFIG_DIGEST", "PRODUCTION_CONFIG_TARGETS"),
+        ("METAL_CONFIG_DIGEST", "HOST_STEP_LIB"),
+        ("PRODUCTION_AIR_CONFIG", "PRODUCTION_AIRS"),
+        ("PRODUCTION_LIB_CONFIG", "LIB"),
+        ("NATIVE_CONFIG_DIGEST", "PRODUCTION_FLAG_TOOLS"),
+        ("TEST_CONFIG_DIGEST", "TEST_CONFIG_TARGETS"),
+        ("SANITIZER_CONFIG_DIGEST", "SANITIZER_CONFIG_TARGETS"),
+        ("TEST_KERNEL_CONFIG", "TEST_KERNEL_CONFIG_TARGETS"),
+    )
+
+    def test_every_groups_outputs_are_judged_against_their_own_configuration(self):
+        # One tool call judges every group's outputs: every output recorded
+        # with its own group's configuration is current, and every output
+        # recorded with the previous group's is stale.
+        def database(build):
+            result = self.make("-pn", f"BUILD={build}", "platform-check")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return dict(re.findall(r"^(\w+) :?= (.*)$", result.stdout, re.MULTILINE))
+
+        def stale_when_recorded_with(build, variables, shift):
+            for index, (_, outputs) in enumerate(self.CONFIG_GROUPS):
+                recorded = variables[self.CONFIG_GROUPS[index - shift][0]]
+                for path in variables[outputs].split():
+                    record = build_config.record_path(path)
+                    record.parent.mkdir(parents=True, exist_ok=True)
+                    record.write_text(recorded + "\n")
+            return set(database(build)["STALE_CONFIG_TARGETS"].split())
+
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory) / "build"
+            variables = database(build)
+            outputs = set()
+            for index, (config, group) in enumerate(self.CONFIG_GROUPS):
+                with self.subTest(group=group):
+                    self.assertTrue(variables[group].split())
+                    other = variables[self.CONFIG_GROUPS[index - 1][0]]
+                    self.assertNotEqual(other, variables[config])
+                    outputs.update(variables[group].split())
+            self.assertEqual(stale_when_recorded_with(build, variables, 0), set())
+            self.assertEqual(stale_when_recorded_with(build, variables, 1), outputs)
 
 
 if __name__ == "__main__":

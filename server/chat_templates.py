@@ -20,6 +20,18 @@ canary conversation whose later system message carries a marker:
   (such as a BOS token), or the patch failed a probe. A request with a later
   system message fails with a 400 instead of losing it.
 
+A later system message may also declare tools, which request preparation
+makes a message of its own, ``{"role": "system", "tools": [...]}``, ahead of
+the message's text. The probe finds, without assuming any chat format's
+markers, whether the template can declare them there: its own block for
+``tools`` is copied to the start of its message loop, for such a message,
+with ``tools`` set to the message's, and the copy is kept only if every
+canary renders as it does without the declaration, with what the template
+declares the same tools with at the top level between the turns before and
+after it (``in_place``). A request whose template keeps no copy
+(``top_level``) declares them with the top-level tools, which changes its
+prompt from those on.
+
 The probe also records the generation prompt under each reasoning effort, and
 under other template variables a request first sets: a request's prompt must
 end with it, it says whether generation starts in a think block, and the
@@ -27,21 +39,33 @@ engine keeps a turn's reusable state before it, since the next turn may
 render it differently. It is found without assuming any chat format's
 markers. The probe records too what a template writes from a reply's
 reasoning through ``</think>``, which ends thinking where a budget runs out
-unless --thinking-end-text sets the end.
+unless --thinking-end-text sets the end, and whether a template frames each
+text part of a message on its own, as Inkling 2's writes each as a message:
+request preparation keeps a message's text parts apart for it, and joins
+them for a template that renders them as their text joined or reads text
+alone.
 
 Requests and the probe share the reasoning efforts, template options and
 alias retry defined here, so the probe renders exactly as requests do.
 Tokenizer files and the tokenizer object are never modified.
+
+A custom template, the source of the file --chat-template-file names,
+replaces every template the tokenizer defines, named ones included, and is
+probed as they are. The probe must find its generation prompt, without which
+it would serve no request: Splash never falls back from it to the
+tokenizer's.
 """
 
 import json
 import re
 import sys
+import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
-from jinja2 import Environment, TemplateError, TemplateSyntaxError, nodes
+from jinja2 import Environment, TemplateError, TemplateSyntaxError, meta, nodes
 from jinja2.ext import Extension
 from jinja2.lexer import Token
 
@@ -83,6 +107,9 @@ RENDERS = "renders"
 REJECTS = "rejects"
 DROPS = "drops"
 MISPLACES = "misplaces"
+# Where the tools a later system message declares render.
+IN_PLACE = "in_place"
+TOP_LEVEL = "top_level"
 
 LATER_SYSTEM_UNSUPPORTED = (
     "this model's chat template does not accept system messages after the first message"
@@ -90,12 +117,43 @@ LATER_SYSTEM_UNSUPPORTED = (
 
 
 class ChatTemplateError(ValueError):
-    """The tokenizer has no chat template Splash can serve."""
+    """No chat template Splash can serve: the tokenizer has none, or a custom
+    one cannot be read or would serve no request."""
+
+
+def read_template_file(path):
+    """The custom chat template in the file at path: its UTF-8 text as
+    written. Whether it serves requests is checked by ChatTemplates, which
+    renders it as requests do."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError as error:
+        raise ChatTemplateError(
+            f"cannot read the chat template {path}: {error.strerror or error}"
+        ) from None
+    try:
+        source = data.decode()
+    except UnicodeDecodeError as error:
+        raise ChatTemplateError(
+            f"the chat template {path} is not UTF-8: {error}"
+        ) from None
+    if not source.strip():
+        raise ChatTemplateError(f"the chat template {path} is empty")
+    return source
 
 
 # What a template that rejects one of the REASONING_EFFORTS renders instead;
 # one that rejects none renders by enable_thinking alone (render_chat_template).
-REASONING_EFFORT_ALIASES = {"high": "xhigh", "max": "xhigh", "minimal": "low"}
+# Qwen3.8's takes low, medium and xhigh; Qwen4's low, high and xhigh.
+REASONING_EFFORT_ALIASES = {
+    "medium": "high",
+    "high": "xhigh",
+    "max": "xhigh",
+    "minimal": "low",
+}
+# The efforts each template source has rejected, by enable_thinking
+# (render_chat_template).
+_REJECTED_EFFORTS = set()
 
 
 def template_options(
@@ -131,24 +189,47 @@ def template_options(
 def render_chat_template(tokenizer, messages, options):
     """Render as requests and the startup probe do: a template that rejects
     the reasoning effort renders its alias instead, and one that rejects
-    "none" while thinking is off renders by enable_thinking alone."""
-    try:
-        return tokenizer.apply_chat_template(messages, **options)
-    except TemplateError as error:
-        effort = options.get("reasoning_effort")
-        retry = dict(options)
-        if effort in REASONING_EFFORT_ALIASES:
-            retry["reasoning_effort"] = REASONING_EFFORT_ALIASES[effort]
-        elif effort == "none" and options.get("enable_thinking") is False:
-            del retry["reasoning_effort"]
-        else:
-            raise
+    "none" while thinking is off renders by enable_thinking alone. Returns
+    the prompt and the alias it rendered in place of the effort; None where
+    it rendered the effort itself, or "none" as thinking off.
+
+    A template source that has rejected an effort renders its alias first
+    after that: Jinja keeps a template's error in reference cycles with the
+    frames of its traceback, which hold their callers', so each rejection
+    would keep the request that met it, with its prepared images and their
+    charge against the in-flight image budget, until the cycle collector
+    ran. The startup probe renders every effort as reasoning_effort passes
+    it, so only an effort set in chat_template_kwargs meets a rejection,
+    once."""
+    effort = options.get("reasoning_effort")
+    retry = dict(options)
+    # chat_template_kwargs may set the effort to any JSON value.
+    if isinstance(effort, str) and effort in REASONING_EFFORT_ALIASES:
+        retry["reasoning_effort"] = REASONING_EFFORT_ALIASES[effort]
+    elif effort == "none" and options.get("enable_thinking") is False:
+        del retry["reasoning_effort"]
+    else:
+        return tokenizer.apply_chat_template(messages, **options), None
+    alias = retry.get("reasoning_effort")
+    source = options.get("chat_template")
+    rejected = (source, effort, options.get("enable_thinking"))
+    if source is not None and rejected in _REJECTED_EFFORTS:
         try:
-            return tokenizer.apply_chat_template(messages, **retry)
+            return tokenizer.apply_chat_template(messages, **retry), alias
+        except TemplateError:
+            pass  # Rendered again below, to fail as its own effort does.
+    try:
+        return tokenizer.apply_chat_template(messages, **options), None
+    except TemplateError as error:
+        try:
+            rendered = tokenizer.apply_chat_template(messages, **retry)
         except TemplateError:
             # The alias is Splash's own fallback: the request reads what its
             # own effort met.
             raise error from None
+    if source is not None:
+        _REJECTED_EFFORTS.add(rejected)
+    return rendered, alias
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,8 +240,9 @@ class ChatTemplate:
     # RENDERS, REJECTS, DROPS or MISPLACES.
     original: str
     # The generation prompt's text and tokens by the options that shape it
-    # (_generation_key), for each reasoning effort; absent where it is empty
-    # or the probes disagree.
+    # (_generation_key), for each reasoning effort; absent where the probes
+    # disagree, or where it is empty and the model does not open its own
+    # message.
     generation_prompts: dict
     # The same for other options, probed on first use.
     probe: Callable
@@ -171,6 +253,22 @@ class ChatTemplate:
     # What the template writes from a reasoning's end through its close, such
     # as Qwen's line break and </think>; None where the probe found none.
     thinking_end: str | None
+    # Whether it reads reasoning_effort, which a request's chat_template_kwargs
+    # can set over Splash's own: one that reads only enable_thinking, as
+    # Qwen3.6's does, renders without it.
+    reads_effort: bool
+    # The source that also declares the tools a later system message
+    # carries where it occurs (_declaring); None where the template cannot,
+    # and those tools render with the top-level ones.
+    declaring_source: str | None
+    # Whether it frames each text part of a message on its own
+    # (_frames_text_parts).
+    frames_text_parts: bool
+
+    @property
+    def later_tools(self):
+        """IN_PLACE or TOP_LEVEL: where a later system message's tools render."""
+        return TOP_LEVEL if self.declaring_source is None else IN_PLACE
 
     def accepts(self, messages):
         """Whether requests with these normalized messages are served: a
@@ -187,24 +285,72 @@ class ChatTemplate:
         return found if found is not None else self.probe(key)
 
 
-class ChatTemplates:
-    """The tokenizer's templates, probed and chosen once at startup."""
+# What /v1/models reports of reasoning where a request's effort decides
+# nothing: no efforts, so that a client offers none.
+NO_REASONING = {"thinks": None, "efforts": [], "default": None}
 
-    def __init__(self, tokenizer):
-        defined = tokenizer.chat_template
-        named = dict(defined) if isinstance(defined, dict) else {None: defined}
-        if isinstance(defined, dict) and "default" not in named:
-            raise ChatTemplateError(
-                "the tokenizer's named chat templates have no default"
+
+def tokenizer_reasoning(directory, chat_format):
+    """What /v1/models reports of reasoning for a model no server has started
+    (Frontend.reasoning, under no server default): its tokenizer's default
+    template's (ChatTemplate.reasoning). The tokenizer is loaded from
+    directory as a start loads it, but for its vocabulary, which no template
+    reads and which takes the load's time (0.3 to 0.8 s of it, against
+    0.05): an empty tokenizer.json stands in for its own. The installer
+    records the report for the desktop app."""
+    if not chat_format.reasoning_switch:
+        return dict(NO_REASONING)
+    from tokenizers import Tokenizer, models
+    from transformers import AutoTokenizer
+
+    directory = Path(directory)
+    with tempfile.TemporaryDirectory(prefix="splash-template-") as scratch:
+        if (directory / "tokenizer.json").exists():
+            for file in directory.iterdir():
+                if file.name != "tokenizer.json":
+                    (Path(scratch) / file.name).symlink_to(file.resolve())
+            (Path(scratch) / "tokenizer.json").write_text(
+                Tokenizer(models.BPE()).to_str()
             )
-        if not all(isinstance(source, str) and source for source in named.values()):
-            raise ChatTemplateError("the tokenizer defines no chat template")
+            directory = Path(scratch)
+        tokenizer = AutoTokenizer.from_pretrained(
+            directory, local_files_only=True, trust_remote_code=False
+        )
+    templates = ChatTemplates(
+        tokenizer, opens_own_message=chat_format.opens_own_message
+    )
+    return dict(templates.select(None).reasoning)
+
+
+class ChatTemplates:
+    """The tokenizer's templates, or a custom one in their place, probed and
+    chosen once at startup."""
+
+    def __init__(self, tokenizer, *, override=None, opens_own_message=False):
+        """override, a custom template's source (read_template_file), is the
+        one template every request renders with, in place of all the
+        tokenizer defines. opens_own_message: the model opens its own
+        message (ChatFormat.opens_own_message), so its templates' generation
+        prompt is empty."""
+        if override is not None:
+            named = {None: override}
+        else:
+            defined = tokenizer.chat_template
+            named = dict(defined) if isinstance(defined, dict) else {None: defined}
+            if isinstance(defined, dict) and "default" not in named:
+                raise ChatTemplateError(
+                    "the tokenizer's named chat templates have no default"
+                )
+            if not all(isinstance(source, str) and source for source in named.values()):
+                raise ChatTemplateError("the tokenizer defines no chat template")
         render, encode = _renderer(tokenizer), _encoder(tokenizer)
         prepared = {}
         for source in named.values():
             if source not in prepared:
-                prepared[source] = _prepare(render, encode, source)
+                prepared[source] = _prepare(render, encode, source, opens_own_message)
         self.templates = {name: prepared[source] for name, source in named.items()}
+        if override is not None:
+            _require_generation_prompt(render, self.templates[None])
 
     def select(self, tools):
         """The template the tokenizer itself would choose for this request."""
@@ -214,13 +360,25 @@ class ChatTemplates:
             return self.templates["tool_use"]
         return self.templates["default"]
 
+    @property
+    def frames_text_parts(self):
+        """Whether a message's text parts reach the template apart: where
+        every template frames each on its own, as request preparation
+        decides before the request's tools choose among named ones."""
+        return all(template.frames_text_parts for template in self.templates.values())
+
     def status(self):
+        """What /status reports of the templates: where a later system
+        message renders, and where its tools do, by name for named ones."""
+        keys = ("later_system", "later_tools")
         if None in self.templates:
-            return {"later_system": self.templates[None].later_system}
+            return {key: getattr(self.templates[None], key) for key in keys}
         return {
-            "later_system": {
-                name: template.later_system for name, template in self.templates.items()
+            key: {
+                name: getattr(template, key)
+                for name, template in self.templates.items()
             }
+            for key in keys
         }
 
     def describe(self):
@@ -228,6 +386,8 @@ class ChatTemplates:
         return " · ".join(
             ("" if name is None else f"{name} ")
             + _DESCRIPTIONS[template.later_system].format(template.original)
+            + ", "
+            + _DECLARATIONS[template.later_tools]
             + ", "
             + _generation_description(template.generation_prompts)
             for name, template in self.templates.items()
@@ -247,6 +407,10 @@ _DESCRIPTIONS = {
         "(the original template {} them)"
     ),
 }
+_DECLARATIONS = {
+    IN_PLACE: "declares later tools in place",
+    TOP_LEVEL: "declares later tools with the top-level tools",
+}
 
 
 def _generation_description(prompts):
@@ -264,7 +428,7 @@ def _renderer(tokenizer):
     def render(source, messages, options):
         return render_chat_template(
             tokenizer, messages, {**options, "chat_template": source, "tokenize": False}
-        )
+        )[0]
 
     return render
 
@@ -276,7 +440,36 @@ def _encoder(tokenizer):
     return encode
 
 
-def _prepare(render, encode, source):
+def _require_generation_prompt(render, template):
+    """Raise unless the probe found a custom template's generation prompt
+    for a request that sets no template option. Every prompt must end with
+    the one the probe found (the frontend's 400 otherwise), so a template
+    without one, or one that cannot render one of the probe's conversations,
+    would start a server that refuses every chat request. The refusal names
+    the first of them the template cannot render, with the template's own
+    error."""
+    options = _effort_options(None)
+    if _generation_key(options) in template.generation_prompts:
+        return
+    prompts = [f"of {name}" for name in _FOLLOWED]
+    reason = (
+        f"it must end the prompt {', '.join(prompts[:-1])} and {prompts[-1]} "
+        "with the same generation prompt"
+    )
+    for name, messages in _FOLLOWED.items():
+        try:
+            render(template.source, messages, options)
+        except TemplateSyntaxError as error:
+            reason = f"line {error.lineno}: {error.message}"
+        except Exception as error:  # templates raise what they like
+            reason = f"it cannot render {name}: {error}"
+        else:
+            continue
+        break
+    raise ChatTemplateError(f"the custom chat template serves no request: {reason}")
+
+
+def _prepare(render, encode, source, opens_own_message):
     original = _original(render, source)
     later_system = UNSUPPORTED
     if original == RENDERS:
@@ -292,7 +485,9 @@ def _prepare(render, encode, source):
     def probe(key):
         def generation_prompt():
             options = {**json.loads(key), "add_generation_prompt": True}
-            found = _generation_prompt(render, encode, source, options) or ("", ())
+            found = _generation_prompt(
+                render, encode, source, options, opens_own_message
+            ) or ("", ())
             return found, _probed_bytes(key, found)
 
         return memoized(probed, lock, key, generation_prompt)
@@ -301,11 +496,35 @@ def _prepare(render, encode, source):
         source,
         later_system,
         original,
-        _generation_prompts(render, encode, source),
+        _generation_prompts(render, encode, source, opens_own_message),
         probe,
         *_reasoning(render, source),
         _thinking_end(render, source),
+        _reads_effort(source),
+        _declaring(render, source),
+        _frames_text_parts(render, source),
     )
+
+
+def _declaring(render, source):
+    """The source that also declares the tools a later system message
+    carries where it occurs (_declaration_copy), kept only if it declares
+    them in place (_declares_in_place); None otherwise."""
+    candidate = _declaration_copy(source)
+    if candidate is not None and _declares_in_place(render, source, candidate):
+        return candidate
+    return None
+
+
+def _reads_effort(source):
+    """Whether the template reads reasoning_effort; not one that Jinja cannot
+    compile, which renders no request."""
+    try:
+        return "reasoning_effort" in meta.find_undeclared_variables(
+            _ENVIRONMENT.parse(source)
+        )
+    except TemplateError:
+        return False
 
 
 def _thinking_end(render, source):
@@ -329,6 +548,45 @@ def _thinking_end(render, source):
     if end < 0:
         return None
     return rendered[start + len(reasoning) : end + len(THINK_END)]
+
+
+def _frames_text_parts(render, source):
+    """Whether the template frames each text part of a message on its own:
+    it renders a message's text as one part as it renders the text, and as
+    two parts otherwise than their text joined, as Inkling 2's writes each
+    part as a message of its own. Request preparation keeps a message's text
+    parts apart for such a template and joins them for any other
+    (normalize_messages), as Qwen's templates join them themselves and
+    Flint's reads text alone."""
+    options = template_options(
+        reasoning_effort=None,
+        preserve_thinking=None,
+        tools=_TOOLS,
+        add_generation_prompt=False,
+    )
+
+    def rendered(content):
+        messages = [_SYSTEM, _ASK, _CALL, _RESULT, _THOUGHT, _NEXT]
+        return _outcome(
+            render,
+            source,
+            [
+                {**message, "content": content(message["content"])}
+                if message["content"]
+                else message
+                for message in messages
+            ],
+            options,
+        )
+
+    text = rendered(lambda text: text)
+    parted = rendered(lambda text: [{"type": "text", "text": text}] * 2)
+    return (
+        isinstance(text, str)
+        and rendered(lambda text: [{"type": "text", "text": text}]) == text
+        and isinstance(parted, str)
+        and parted != rendered(lambda text: text * 2)
+    )
 
 
 # Probe conversations. Leading system messages are already merged, as request
@@ -374,6 +632,31 @@ _TOOLS = [
         },
     }
 ]
+# A later system message's declaration of a tool the top-level tools do not
+# hold, as request preparation makes it (normalize_messages).
+_DECLARED = [
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch",
+            "description": "Fetch a page.",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+    }
+]
+_DECLARATION = {"role": "system", "tools": _DECLARED}
+# The turns before and after a later declaration: a question after a reasoned
+# answer, with and without a system prompt, and a tool's result, which the
+# model goes on from.
+_DECLARATION_CANARIES = (
+    ([_SYSTEM, _ASK, _THOUGHT], [_NEXT]),
+    ([_ASK, _ANSWER], [_NEXT]),
+    ([_SYSTEM, _ASK, _CALL, _RESULT], []),
+)
 # Pairs of a canary and the same conversation without its later system message.
 _CANARIES = (
     ([_SYSTEM, _ASK, _ANSWER, _LATER, _NEXT], [_SYSTEM, _ASK, _ANSWER, _NEXT]),
@@ -403,9 +686,14 @@ _OPTIONS = (
 )
 
 
-# Conversations the generation prompt must be the same for: a question, a
-# follow-up after a reasoned answer, and a tool result.
-_FOLLOWED = ([_ASK], [_SYSTEM, _ASK, _THOUGHT, _NEXT], [_SYSTEM, _ASK, _CALL, _RESULT])
+# Conversations the generation prompt must be the same for, each by what a
+# refusal calls it: a question, a follow-up after a reasoned answer, and a
+# tool result.
+_FOLLOWED = {
+    "a question": [_ASK],
+    "a follow-up": [_SYSTEM, _ASK, _THOUGHT, _NEXT],
+    "a tool result": [_SYSTEM, _ASK, _CALL, _RESULT],
+}
 
 
 def _generation_key(options):
@@ -468,22 +756,25 @@ def _reasoning(render, source):
     }, names
 
 
-def _generation_prompts(render, encode, source):
+def _generation_prompts(render, encode, source, opens_own_message):
     """The generation prompt for each reasoning effort a request can pass."""
     prompts = {}
     for effort in (None, *REASONING_EFFORTS):
         options = _effort_options(effort)
-        if found := _generation_prompt(render, encode, source, options):
+        if found := _generation_prompt(
+            render, encode, source, options, opens_own_message
+        ):
             prompts[_generation_key(options)] = found
     return prompts
 
 
-def _generation_prompt(render, encode, source, options):
+def _generation_prompt(render, encode, source, options, opens_own_message):
     """What add_generation_prompt appends under these options, with its
     tokens: kept where every probe conversation renders as a prefix of its
-    prompt and gains the same non-empty text."""
+    prompt and gains the same text, non-empty unless the model opens its own
+    message."""
     texts = set()
-    for messages in _FOLLOWED:
+    for messages in _FOLLOWED.values():
         prompt = _outcome(render, source, messages, options)
         history = _outcome(
             render, source, messages, {**options, "add_generation_prompt": False}
@@ -495,7 +786,7 @@ def _generation_prompt(render, encode, source, options):
         ):
             return None
         texts.add(prompt[len(history) :])
-    if len(texts) == 1 and (text := texts.pop()):
+    if len(texts) == 1 and ((text := texts.pop()) or opens_own_message):
         return text, tuple(encode(text))
     return None
 
@@ -562,6 +853,54 @@ def _verified(render, original, patched):
             if not isinstance(rendered, str) or not _in_place(rendered):
                 return False
     return True
+
+
+def _declares_in_place(render, source, candidate):
+    """Under every option, wherever the template renders a declaration
+    canary's turns before it as a prefix of the conversation without it, the
+    candidate renders the canary as that conversation with what the template
+    declares the same tools with at the top level (_declaration) where those
+    turns end: not a byte before or after it changed. Where the template
+    renders the earlier turns otherwise once a later one follows, as
+    Qwen3.6's does unless preserve_thinking is true, no prefix stays to keep,
+    and the canary is not checked there (66 of its 147 with each option for
+    Qwen3.6, none for Inkling 2 or Flint)."""
+    for options in _OPTIONS:
+        declaration = _declaration(render, source, options)
+        for before, after in _DECLARATION_CANARIES:
+            plain = _outcome(render, source, before + after, options)
+            history = _outcome(
+                render, source, before, {**options, "add_generation_prompt": False}
+            )
+            if not (
+                isinstance(plain, str)
+                and isinstance(history, str)
+                and plain.startswith(history)
+            ):
+                continue
+            late = _outcome(render, candidate, [*before, _DECLARATION, *after], options)
+            if declaration is None or late != (
+                history + declaration + plain[len(history) :]
+            ):
+                return False
+    return True
+
+
+def _declaration(render, source, options):
+    """What the template declares _DECLARED with at the top level under these
+    options: the text the tools add ahead of a question. None where they add
+    none naming the tool, or add it elsewhere."""
+    options = {**options, "add_generation_prompt": False}
+    bare = _outcome(
+        render, source, [_ASK], {k: v for k, v in options.items() if k != "tools"}
+    )
+    headed = _outcome(render, source, [_ASK], {**options, "tools": _DECLARED})
+    if not (
+        isinstance(bare, str) and isinstance(headed, str) and headed.endswith(bare)
+    ):
+        return None
+    text = headed[: len(headed) - len(bare)]
+    return text if _DECLARED[0]["function"]["name"] in text else None
 
 
 def _system_block(render, source):
@@ -646,6 +985,55 @@ def _patch(render, source, original):
     return source[:start] + replacement + source[end:]
 
 
+def _declaration_copy(source):
+    """The template with its block that declares tools also at the start of
+    its message loop, for a system message that carries tools, as the
+    message's: the one if, outside the loop, whose condition reads tools,
+    copied whole, after which the message renders nothing else. None where
+    the template has not one such block and one loop over messages."""
+    source = source.replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        tree = _ENVIRONMENT.parse(source)
+    except TemplateSyntaxError:
+        return None
+    loops = list(_message_loops(tree))
+    nested = {id(node) for loop, _ in loops for node in loop.find_all(nodes.For)}
+    loops = [(loop, variable) for loop, variable in loops if id(loop) not in nested]
+    inside = {id(node) for loop, _ in loops for node in loop.find_all(nodes.If)}
+    guards = [
+        node
+        for node in tree.find_all(nodes.If)
+        if id(node) not in inside and _reads(node.test, "tools")
+    ]
+    # An elif is an If of its own, as is an if within the block.
+    within = {id(node) for branch in tree.find_all(nodes.If) for node in branch.elif_}
+    within |= {id(node) for guard in guards for node in guard.find_all(nodes.If)}
+    guards = [guard for guard in guards if id(guard) not in within]
+    if len(loops) != 1 or len(guards) != 1:
+        return None
+    ((loop, variable),), (guard,) = loops, guards
+    spans = _tag_spans(source)
+    depth = 0
+    for left, right in spans[guard.lineno :]:
+        statement = _STATEMENT.match(source, left, right)
+        keyword = statement and statement.group(1)
+        depth += (keyword == "if") - (keyword == "endif")
+        if not depth:
+            break
+    else:
+        return None
+    block = source[spans[guard.lineno][0] : right]
+    start, body = spans[loop.lineno]
+    # The loop's tag strips what follows it as before, now after the copy.
+    close = _STATEMENT_TAIL.search(source, start, body).group()
+    copy = (
+        f"{{% if {variable}.role == 'system' and {variable}.tools %}}"
+        f"{{% with tools = {variable}.tools %}}{block}{{% endwith %}}"
+        f"{{% continue %}}{{% endif {close}"
+    )
+    return source[:body] + copy + source[body:]
+
+
 # Structural matching. Jinja parses the template to find the construct, and
 # lexes it to locate the tag the construct was parsed from.
 
@@ -677,6 +1065,8 @@ _ENVIRONMENT = Environment(
     extensions=["jinja2.ext.loopcontrols", _Generation, _TagNumbers]
 )
 _STATEMENT_HEAD = re.compile(r"\{%[-+]?\s*")
+_STATEMENT = re.compile(r"\{%[-+]?\s*(\w+)")
+_STATEMENT_TAIL = re.compile(r"[-+]?%\}$")
 
 
 def _tag_spans(source):
@@ -713,6 +1103,15 @@ def _within(body, kind):
         if isinstance(node, kind):
             yield node
         yield from node.find_all(kind)
+
+
+def _reads(expression, name):
+    """Whether an expression reads the variable `name`."""
+    return any(
+        node.name == name
+        for node in (expression, *expression.find_all(nodes.Name))
+        if isinstance(node, nodes.Name)
+    )
 
 
 def _terms(node, operator):

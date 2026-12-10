@@ -34,7 +34,7 @@ from server import frontend as request_frontend
 from server import protocol as wire
 from server import runtime as engine_runtime
 from server import server as api
-from server.chat_format import FLINT, QWEN
+from server.chat_format import FLINT, INKLING2, QWEN
 from server.chat_templates import ChatTemplates
 from server.dialects import responses as responses_dialect
 from server.lru import LRUCache
@@ -47,10 +47,11 @@ FOREVER = math.inf
 # (QwenTargetDimensions::nativeContextTokens).
 NATIVE_CONTEXT = 262144
 # The vocabulary and stop tokens the engine of each chat format's targets
-# announces in Ready (runtime/model/Qwen3_8.hpp, Flint.hpp).
+# announces in Ready (runtime/model/Qwen3_8.hpp, Flint.hpp, Inkling2Loop.hpp).
 ENGINE_TOKENS = {
     QWEN: (248_320, (248_044, 248_046)),
     FLINT: (150_144, (150_001, 150_003, 150_005, 150_018)),
+    INKLING2: (201_024, (200_006,)),
 }
 
 
@@ -250,6 +251,9 @@ class TemplateTokenizer(FakeTokenizer):
 class CharTokenizer(FakeTokenizer):
     """One token per character, so single-letter answer slots are exact."""
 
+    def __call__(self, text, **kwargs):
+        return {"input_ids": self.encode(text)}
+
     def encode(self, text, **kwargs):
         return [ord(char) for char in text]
 
@@ -261,21 +265,11 @@ class ImagePadTokenizer(FakeTokenizer):
     """Renders one image placeholder per image part like the pinned
     Qwen template, with pad id 50."""
 
-    # Stands for the template: rendering emits the source per image part,
-    # so the frontend's image render marker appears where it replaced it.
+    # Stands for the template: rendering emits the source per image part.
     chat_template = QWEN.image_pad
 
     def __call__(self, text, **kwargs):
-        count = text.count(QWEN.image_pad)
-        width = len(QWEN.image_pad)
-        return {
-            "input_ids": [101, *([50] * count), 102],
-            "offset_mapping": [
-                (0, 1),
-                *((1 + i * width, 1 + (i + 1) * width) for i in range(count)),
-                (len(text) - 1, len(text)),
-            ],
-        }
+        return {"input_ids": [101, *([50] * text.count(QWEN.image_pad)), 102]}
 
     def apply_chat_template(self, messages, **kwargs):
         self.templates.append((messages, kwargs))
@@ -335,6 +329,7 @@ class Plan:
         after_terminal=False,
         matched_tokens=1,
         logits=None,
+        start=None,
     ):
         self.batches = list(batches)
         self.reason = reason
@@ -343,6 +338,22 @@ class Plan:
         self.delay = delay
         self.matched_tokens = matched_tokens
         self.logits = logits
+        # What the start found beside matched_tokens: prefix tokens, state
+        # source and lost state; by default the matched prefix, in RAM. Its
+        # reuse end follows from them, as the engine's does without a failed
+        # read: nothing matched, KV past the state, or the prefix's end.
+        prefix, source, lost = start or (
+            matched_tokens,
+            wire.StateSource.MEMORY if matched_tokens else wire.StateSource.NONE,
+            False,
+        )
+        if not prefix:
+            end = (wire.ReuseEnd.NOTHING_MATCHED, 0)
+        elif prefix > matched_tokens:
+            end = (wire.ReuseEnd.KV_WITHOUT_STATE, prefix - matched_tokens)
+        else:
+            end = (wire.ReuseEnd.PREFIX_END, prefix)
+        self.start = (prefix, source, lost, *end)
         self.started = threading.Event()
         self.release = threading.Event()
         if not block:
@@ -458,6 +469,8 @@ class FakeRuntime:
         self.stop_count = 0
         self.closed = False
         self.ready = True
+        # The state lock the runtime fences a failed engine under (serving_held).
+        self.state_lock = threading.RLock()
         self.capabilities = READY
         self.pending_limit = 32
         self.restart_count = 0
@@ -472,6 +485,17 @@ class FakeRuntime:
     @property
     def pending_count(self):
         return sum(not call.done for call in self.calls)
+
+    def start(self):
+        # The fake starts no engine: wait_ready reads it as the test sets it.
+        pass
+
+    @contextlib.contextmanager
+    def serving_held(self):
+        """As the runtime's: whether the engine serves, with the state lock
+        that fences a failed one held while the caller acts on the answer."""
+        with self.state_lock:
+            yield self.ready
 
     def wait_ready(self, timeout=None):
         # The fake starts no engine: it is as ready as the test sets it.
@@ -518,7 +542,7 @@ class FakeRuntime:
         plan.start_release.wait(2)
         if call.done:
             return
-        call.emit(wire.StartEvent(call.request_id, 0, plan.matched_tokens))
+        call.emit(wire.StartEvent(call.request_id, 0, plan.matched_tokens, *plan.start))
         plan.started.set()
         plan.release.wait(2)
         if plan.exception:
@@ -867,6 +891,38 @@ def send_success(process, call, *, lane=0, tokens=(10, 11, 12)):
     )
 
 
+@contextlib.contextmanager
+def starts_read_late(runtime, until):
+    """Within the block, `runtime`'s reader takes an engine's StartEvent only
+    once the event `until(generation)` gives for that engine is set and no
+    write holds the write lock, so that what a write meets as the engine dies
+    comes before the reader reads the engine's end; where `until` gives None,
+    it reads as it comes. Each wait has 2 s: one that runs out staged no race,
+    and the block then fails."""
+    dispatch = runtime._dispatch_message
+    missed = []
+
+    def read_late(generation, message):
+        held = until(generation) if isinstance(message, wire.StartEvent) else None
+        if held is not None:
+            if not held.wait(2):
+                missed.append(f"generation {generation}'s event")
+            elif runtime._write_lock.acquire(timeout=2):
+                runtime._write_lock.release()
+            else:
+                missed.append(f"the write lock after generation {generation}'s event")
+        dispatch(generation, message)
+
+    try:
+        with mock.patch.object(runtime, "_dispatch_message", side_effect=read_late):
+            yield
+    finally:
+        if missed:
+            raise AssertionError(
+                f"the reader was not held: waiting for {', '.join(missed)} timed out"
+            )
+
+
 class FakeConstraintFactory:
     def __init__(self):
         self.grammars = []
@@ -901,22 +957,31 @@ def main_args(**overrides):
             "model": "test-model",
             "served_model_name": [],
             "announce_served_name": False,
+            "reasoning_effort": None,
+            "sampling_default": [],
             "default_reasoning_effort": None,
             "thinking_token_budget": None,
             "thinking_end_text": None,
+            "strict_thinking": False,
+            "chat_template_file": None,
             "max_context": None,
             "max_memory": None,
             "idle_release": None,
             "max_cache_disk": None,
             "max_cache_disk_writes": 0,
+            "cache_history_spacing": serve_options.DEFAULT_CACHE_HISTORY_SPACING,
             "persistent_cache": False,
             "cache_dir": None,
             "decode_share": None,
+            "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "disable_ane": False,
-            "activations": "auto",
+            "recalibrate_ane": False,
+            "activations": None,
+            "loop_adapter": None,
             "verify_rows": "auto",
             "max_image_pixels": images.MAX_PIXELS,
             "request_timeout": None,
+            "shutdown_timeout": serve_options.DEFAULT_SHUTDOWN_TIMEOUT,
             "queue_size": 1,
             "host": "127.0.0.1",
             "allowed_host": [],
@@ -928,10 +993,13 @@ def main_args(**overrides):
             "port": 0,
             "binary": "splash",
             "ple_memory": None,
+            "ple_file_cache": "off",
             "expert_memory": None,
             "sparse_kv_memory": None,
+            "weights": "original",
             "kv_format": "int8",
             "state_format": "fp32",
+            "cached_states": "int8",
             "serve_record": None,
             **overrides,
         }
@@ -942,10 +1010,11 @@ def main_args(**overrides):
 def unprepared_hold(family="Qwen3.8-27B"):
     """main()'s hold of its model directory, for a test of a directory Splash
     did not prepare: the directory as it is, held by nothing, and a model of
-    `family` by its family's name."""
+    `family` by its family's name, of the Qwen families' vocabulary."""
     with (
         mock.patch.object(api.assembly, "hold", side_effect=lambda path: (path, None)),
         mock.patch.object(api.assembly, "family", return_value=families.named(family)),
+        mock.patch.object(api.assembly, "vocabulary", return_value=248320),
     ):
         yield
 
@@ -962,6 +1031,7 @@ def make_frontend(
     constraint_factory=None,
     thinking_codec=None,
     chat_format=QWEN,
+    chat_templates=None,
     **options,
 ):
     """A frontend over the tokenizer, with its chat templates probed as
@@ -969,8 +1039,8 @@ def make_frontend(
     for `max_context` tokens with or without `vision`: the Ready its
     backend's runtime holds, or a stand-in backend's where the test passes
     none. Unless a test passes its own, generation is unconstrained, thinking
-    is signed with a fresh key and the output is read in the Qwen families'
-    chat format."""
+    is signed with a fresh key, the templates are the tokenizer's and the
+    output is read in the Qwen families' chat format."""
     if constraint_factory is None:
         constraint_factory = PassThroughConstraintFactory()
     if thinking_codec is None:
@@ -986,13 +1056,15 @@ def make_frontend(
     # Unless a test passes its own, requests get the sampling the Qwen
     # families publish, as the server serving one does.
     options.setdefault("sampling_defaults", dataclasses.asdict(families.QWEN_SAMPLING))
+    if chat_templates is None:
+        chat_templates = ChatTemplates(tokenizer)
     return request_frontend.Frontend(
         tokenizer,
         backend,
         model,
         request_timeout,
         constraint_factory=constraint_factory,
-        chat_templates=ChatTemplates(tokenizer),
+        chat_templates=chat_templates,
         chat_format=chat_format,
         thinking_codec=thinking_codec,
         response_store=responses_dialect.ResponseStore(),

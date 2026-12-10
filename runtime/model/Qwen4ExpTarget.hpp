@@ -1,6 +1,6 @@
 #pragma once
 
-// Qwen3.8-Flash-Next's target (model/Qwen4Exp.hpp): its layers over the
+// The Qwen4 architecture's target (model/Qwen4Exp.hpp): its layers over the
 // blocks every Qwen target shares (model/QwenTarget.hpp). Every block reads
 // the mix of the fp32 residual streams and adds its output back to each
 // stream; the PLE layer adds its gated n-gram values before its mixer's mix;
@@ -35,41 +35,54 @@ public:
                                                            QwenPrefillLayers layers, ops::AneFfn *aneFfn) override;
   void addInsideCapture(metal::CommandGraph &graph, metal::MetalBuffer auxiliaryIn,
                         metal::MetalBuffer captured) const override;
-  void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request) override;
-  void addVerify(metal::CommandGraph &graph, QwenTargetVerifyBuffers buffers, const kv::PageStorage &kv,
-                 SpilledKvReads &spilled, std::span<const kv::ChunkedPrefillParams> chunks,
-                 uint32_t lanes) const override;
+  void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
+                         std::span<const uint32_t> path) override;
+  void startVerifyReads() override;
   // The hidden rows are the final mix, which the head reads as they are.
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
-                    metal::MetalBuffer logits, uint32_t lanes, ops::LinearScratch scratch) const override;
+                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
   // The GPU hashes the verify rows' PLE rows, and when the table streams a
-  // host step of the command stages them, between the hash and the verify
-  // that gathers them.
-  void addVerifyInput(metal::CommandGraph &graph, metal::MetalBuffer draftInput, metal::MetalBuffer proposals,
-                      metal::MetalBuffer verifyInput, uint32_t lanes) const override;
-  // Each lane's PLE history and QSA pending keys after its retained rows,
-  // from the convolution inputs and keys its verify wrote.
-  void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers, uint32_t lanes) const override;
+  // host step of the command stages them, after the hash and beside the
+  // verify's work up to the gather that reads them.
+  void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const override;
+  // Each lane's PLE history and QSA pending keys after its accepted path, and
+  // in every attention layer the blocks the path completes into the lane's
+  // QSA index, from the convolution inputs, raw keys and block keys its
+  // verify wrote of its block.
+  void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
+                      const ops::StepRows &step) const override;
+  // A decode capture's PLE history and QSA pending keys: the commit's
+  // dispatches over the lane's path's first rows alone, which write no
+  // index (the lane's commit writes its blocks), beside the GDN state's fold.
+  [[nodiscard]] bool foldsState() const noexcept override { return true; }
+  void addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers buffers, uint32_t rows,
+                    const ops::StepRows &step) const override;
 
-  // The PLE rows of batch lane `lane`'s verify rows of the last step, each
-  // row's heads' in order.
-  [[nodiscard]] std::vector<uint32_t> verifyTableRows(uint32_t lane) const override;
+  // The PLE rows of a lane's rows of the last step, each row's heads' in
+  // order.
+  [[nodiscard]] std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const override;
 
 private:
   // The shared prefill's layer loop runs the family's (QwenTarget::addPrefillLayers).
   friend class QwenTarget;
 
-  // A prefill chunk's step: the shared one, the chunk's scratch, the QSA
-  // blocks each sequence's rows complete and where each attention layer's
-  // QSA index sits in the extents the index tables reach.
+  // A step's family state: the shared one, its scratch, the QSA blocks each
+  // prompt sequence's rows complete or each decode lane's rows may complete,
+  // and where each attention layer's QSA index sits in the extents the index
+  // tables reach.
   struct PrefillStep : QwenTarget::PrefillStep {
     Qwen4Scratch scratch{};
     std::vector<Qwen4Blocks> blocks{};
+    Qwen4LaneBlocks laneBlocks{};
     std::span<const uint32_t> indexOffsets{};
+    bool singleStep = false;
+    uint32_t rangeFirst = 0;
+    uint32_t rangeEnd = 0;
   };
   // The family's prefill layers. The streams start as the embedding's rows;
   // every MoE adds its rows to zeros into the branch the next mix adds to the
-  // streams; the final mix goes into buffers.hidden[1].
+  // streams; the final mix goes into buffers.hidden[1], a decode step's into
+  // its final hidden (QwenTargetDecodeBuffers::finalHidden).
   void addPrefillBegin(PrefillStep &step) const;
   [[nodiscard]] bool attends(uint32_t index) const;
   void addPrefillLayer(PrefillStep &step, uint32_t index) const;
@@ -82,37 +95,58 @@ private:
   void addPrefillExperts(PrefillStep &step, uint32_t index) const;
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;
 
-  // A verify step: the shared one, its scratch, the QSA blocks its lanes
-  // complete and where each attention layer's QSA index sits.
-  struct VerifyStep : QwenTarget::VerifyStep {
-    Qwen4Scratch scratch{};
-    Qwen4LaneBlocks blocks{};
-    std::span<const uint32_t> indexOffsets{};
-  };
-
-  // A prefill step's mix of the streams through `hyper` into `output` and,
-  // when it injects, the injection weights into the step's scratch.
-  void addPrefillMix(PrefillStep &step, const Qwen4HyperWeights &hyper, metal::MetalBuffer output) const;
-  // A verify step's mix into `output`; its projections read the tables its
-  // norm and low step write, and with `next`, the decode projection that
-  // reads `output` first takes the table the mix writes (the returned input).
-  ops::PreparedInput addVerifyMix(VerifyStep &step, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
-                                  const ops::Projection *next = nullptr) const;
+  // A step's mix of the streams through `hyper` into `output` and, when it
+  // injects, the injection weights into the step's scratch; with `combines`,
+  // its norm first adds the block output before it (the step's branch, by the
+  // injection weights before it) into the streams. Its projections read the
+  // tables its norm and low step write as their plans take them, its down
+  // projection applying the low step itself where it can, and with `next`,
+  // the projection that reads `output` first takes the table the mix writes
+  // (the returned input).
+  ops::PreparedInput addMix(PrefillStep &step, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
+                            bool combines, const ops::Projection *next = nullptr) const;
+  // Whether layer application `index`'s FFN output joins the streams in the
+  // norm of the mix after it (addMix's `combines`), as a mixer's always does,
+  // rather than in a combine of its own: in a decode step or a single-chunk
+  // prefill within the same layer range (or ending at the last layer), unless
+  // something reads the streams before that mix (the next application's PLE
+  // gate or loop steps, the draft's capture of the layer's stream mean). A
+  // multi-chunk prefill group's chunks share the branch (Qwen4Steps), which
+  // the next chunk's experts overwrite before the layer after reads it.
+  [[nodiscard]] bool defersCombine(const PrefillStep &step, uint32_t index) const;
   // The QSA of the attention layer the step reaches next: the indexer's
-  // projections of the step's rows and the QSA keys and block index of each
-  // sequence or lane (writing its rows' and its completed blocks' entries);
+  // projections of the step's rows; a prompt sequence's blocks its rows
+  // complete into its index and its pending keys after them, or a verify
+  // lane's block key of each block a row's path completes, which the commit
+  // writes into the index once the lane accepts that path (addStateCommit);
   // a sequence or lane whose rows attend more blocks than they keep then
   // selects theirs, and returns the block lists its attention attends
   // through (none for rows that keep every block).
   [[nodiscard]] std::vector<ops::AttentionBlocks> addPrefillQsa(PrefillStep &step,
                                                                 const Qwen4IndexerWeights &indexer) const;
-  [[nodiscard]] ops::AttentionBlocks addVerifyQsa(VerifyStep &step, const Qwen4IndexerWeights &indexer) const;
+  [[nodiscard]] std::vector<ops::AttentionBlocks> addDecodeQsa(PrefillStep &step,
+                                                               const Qwen4IndexerWeights &indexer) const;
   // The PLE layer's `count` rows into scratch.pleRows: from the table by
   // scratch.pleIndices, or, when the table streams, from the rows staged by
   // scratch.pleSlots, with the table's own gather.
   void addPleGather(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t count) const;
+  // A looped layout's adapter steps before layer application `index`
+  // (model/Qwen4Loop.hpp), a function of the application alone: the loop's
+  // first application keeps the streams as the anchor; in a pass after the
+  // first, its first layer's runs the entry and a mixer layer's its mixer.
+  void addLoop(PrefillStep &step, uint32_t index) const;
+  // Whether addLoop adds steps before application `index`, which read and
+  // write the streams.
+  [[nodiscard]] bool loops(uint32_t index) const;
+  // The rows of `delta` (fp32 [streams][hidden]) of an adapter projection of
+  // bf16 `input`, through the step's mix rows.
+  void addLoopProjection(PrefillStep &step, metal::MetalBuffer input, const ops::Projection &down,
+                         const ops::Projection &up) const;
 
   const Qwen4ExpWeights &weights_;
+  // Each layer application's weight layer (Qwen4ExpLayout::loop), every layer
+  // its own without a loop.
+  std::vector<const Qwen4ExpLayerWeights *> applications_;
   // The step scratch and the inputs the target makes of a step's tokens.
   Qwen4Steps steps_;
 };

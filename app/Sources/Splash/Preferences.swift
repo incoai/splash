@@ -121,9 +121,11 @@ struct ServeSettings: Equatable {
     }
 
     /// The options a model of `family` starts with: those set but the ones it does not take
-    /// (`ModelFamily.takes`), whose values stay kept for a model that does.
+    /// (`ModelFamily.takes`), whose values stay kept for a model that does, and the ones set to
+    /// the family's own default (`ModelFamily.standard`), which a start need not pass.
     func usable(by family: ModelFamily) -> ServeSettings {
-        ServeSettings(values: values.filter { family.takes($0.key, $0.value) }, apiKey: apiKey, projector: projector, draft: draft)
+        ServeSettings(values: values.filter { family.takes($0.key, $0.value) && family.standard($0.key) != $0.value },
+                      apiKey: apiKey, projector: projector, draft: draft)
     }
 
     /// These options with the ones a model of `family` can use, those the card shows, back at their
@@ -158,8 +160,10 @@ struct ServeSettings: Equatable {
 
 /// A `splash serve` option the Server screen offers: its flag, its words, its part of the screen,
 /// and how its value is chosen. `all` holds every option `splash serve` takes but those the app
-/// sets itself (`--model`, `--model-dir`, `--offline`) and those of one model rather than every
-/// start (`--revision`, `--draft-model`, `--mmproj`).
+/// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
+/// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--chat-template-file`)
+/// and `--reasoning-effort` and `--ple-file-cache`, left to the command line. `--loop-adapter`
+/// takes the adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs.
 struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"
@@ -254,10 +258,30 @@ struct LaunchOption: Identifiable, Sendable {
         }
     }
 
-    /// The choices its menu offers for a model of `family`: those its models take.
+    /// The choices its menu offers for a model of `family`: those its models take, but the one
+    /// that is the family's default, which the menu's default item names (`standard(for:)`).
     func choices(for family: ModelFamily) -> [(value: String, title: String)] {
         guard case .choice(_, let choices, _) = kind else { return [] }
-        return choices.filter { family.takes(flag, $0.value) }
+        // Thinking for a model whose efforts all render alike: its one other state.
+        if flag == ModelFamily.effort, family.efforts() == [ModelFamily.thinkingOn], family.reasoning?.efforts.isEmpty == true {
+            return [(ModelFamily.thinkingOn, "Thinking")]
+        }
+        // Thinking's efforts in the model's order.
+        if flag == ModelFamily.effort, let efforts = family.efforts() {
+            return efforts.compactMap { effort in choices.first { $0.value == effort } }
+        }
+        return choices.filter { family.takes(flag, $0.value) && $0.value != family.standard(flag) }
+    }
+
+    /// What its menu calls the default for a model of `family`: the choice that is the family's
+    /// default, where the default is the family's, else its own name for it.
+    func standard(for family: ModelFamily) -> String {
+        guard case .choice(let standard, let choices, _) = kind else { return "" }
+        // Thinking for a model that thinks unasked and whose efforts all render alike.
+        if flag == ModelFamily.effort, let reasoning = family.reasoning, reasoning.efforts.isEmpty, reasoning.thinks != false {
+            return "Thinking"
+        }
+        return choices.first { $0.value == family.standard(flag) }?.title ?? standard
     }
 
     /// Whether `value` is one this option takes: a choice, or a value typed in as its field shows it.
@@ -283,15 +307,94 @@ struct LaunchOption: Identifiable, Sendable {
 /// screen leaves out and a start doesn't pass, and the context they serve: their own window, and
 /// the most past it, as far as YaRN stretches it; a longer context length set stays kept for a
 /// model that serves it, and a start passes Auto. Every option is used by a family not known.
+/// What a model's own chat template makes of the reasoning efforts, as its server reports it at
+/// `/v1/models` and its installation records it: whether a request that sends none thinks, the
+/// efforts the template renders differently (none where they all render alike), and the one it
+/// renders for a request that sends none.
+struct ModelReasoning: Decodable, Hashable, Sendable {
+    var thinks: Bool?
+    var efforts: [String] = []
+    var standard: String?
+
+    enum CodingKeys: String, CodingKey {
+        case thinks, efforts, standard = "default"
+    }
+}
+
 struct ModelFamily: Decodable, Equatable, Sendable {
     var unusable: Set<String> = []
     var contextTokens: Int?
     var maxContextTokens: Int?
+    /// The repositories of the drafts the family named before its own, as `former_drafts`: an
+    /// installation of one awaits the family's (`AppState.awaitingDraft`); nil for a family not known.
+    var formerDrafts: [String]?
+    /// Its models' default `--activations`; nil for a family not known, whose is the engine's, Auto.
+    var activations: String?
+    /// The sampling a request of its models gets where it names none, by setting (`temperature`,
+    /// `top_p`, `top_k`): its publisher's; nil for a family not known.
+    var sampling: [String: Double]?
+    /// The `--kv-format` values its models take: int8 and bf16, and a format the family was trained
+    /// with; nil for a family not known, whose models take int8 and bf16.
+    var kvFormats: [String]?
 
     static let unknown = ModelFamily()
 
     enum CodingKeys: String, CodingKey {
-        case unusable, contextTokens = "context_tokens", maxContextTokens = "max_context_tokens"
+        case formerDrafts = "former_drafts"
+        case unusable, contextTokens = "context_tokens", maxContextTokens = "max_context_tokens", activations, sampling
+        case kvFormats = "kv_formats"
+    }
+
+    /// The model picked's reasoning, where its record says it (`thinking`); nil for a family alone.
+    var reasoning: ModelReasoning?
+
+    /// The option that sets how much a model thinks for requests that don't say.
+    static let effort = "--default-reasoning-effort"
+    /// The effort Thinking passes to turn on the thinking of a model whose efforts all render alike.
+    static let thinkingOn = "medium"
+
+    /// This family for a model whose chat template makes `reasoning` of the efforts.
+    func thinking(_ reasoning: ModelReasoning?) -> ModelFamily {
+        var family = self
+        family.reasoning = reasoning
+        return family
+    }
+
+    /// The value its models start with where the option `flag` is not set, for an option whose
+    /// default is the family's or the model's: `--activations`, and Thinking where the model's
+    /// template renders a request that sends no effort like one of its efforts, or doesn't think.
+    /// nil for any other.
+    func standard(_ flag: String) -> String? {
+        if flag == "--activations" { return activations ?? "auto" }
+        guard flag == Self.effort, let reasoning else { return nil }
+        return reasoning.standard ?? (reasoning.thinks == false ? "none" : nil)
+    }
+
+    /// The efforts Thinking offers besides its default for the model picked, as its template
+    /// renders them, in the Chat's order: each effort it renders differently from the most to the
+    /// least, then No Thinking; or where they all render alike the one other state, thinking on or
+    /// off. nil where its record doesn't say.
+    func efforts() -> [String]? {
+        guard let reasoning else { return nil }
+        if reasoning.efforts.isEmpty { return [reasoning.thinks == false ? Self.thinkingOn : "none"] }
+        return (reasoning.efforts.reversed() + ["none"]).filter { $0 != standard(Self.effort) }
+    }
+
+    /// Where the default stands among the choices of the option `flag`'s menu: first, but for
+    /// Thinking of a model whose record says its efforts, where it stands in their order.
+    func standardIndex(_ flag: String) -> Int {
+        guard flag == Self.effort, let reasoning else { return 0 }
+        if reasoning.efforts.isEmpty { return reasoning.thinks == false ? 1 : 0 }
+        return (reasoning.efforts.reversed() + ["none"]).firstIndex { $0 == standard(flag) } ?? 0
+    }
+
+    /// This family for a model whose weights `--weights auto` loads otherwise or not (`quantizable`;
+    /// nil where its record doesn't say, as before a start of 1.7.4 has assembled it, and for no
+    /// model): only one with weights to load otherwise can use `--weights`.
+    func weights(quantizable: Bool?) -> ModelFamily {
+        var family = self
+        if quantizable != true { family.unusable.insert("--weights") }
+        return family
     }
 
     /// Whether its models can use the option `flag`.
@@ -299,14 +402,21 @@ struct ModelFamily: Decodable, Equatable, Sendable {
         !unusable.contains(flag)
     }
 
-    /// Whether its models take `value` for the option `flag`: one they can use, and no refusal.
+    /// Whether its models take `value` for the option `flag`: one they can use, and no refusal;
+    /// for Thinking, an effort the model picked has (`efforts`), or its default.
     func takes(_ flag: String, _ value: String) -> Bool {
-        uses(flag) && refusal(flag, value) == nil
+        guard uses(flag), refusal(flag, value) == nil else { return false }
+        guard flag == Self.effort, let efforts = efforts() else { return true }
+        return efforts.contains(value) || standard(flag) == value
     }
 
     /// Why its models don't take `value` for the option `flag`: a context length past the most
-    /// they serve; nil for any other.
+    /// they serve, or a KV format their family was not trained with; nil for any other.
     func refusal(_ flag: String, _ value: String) -> String? {
+        if flag == "--kv-format" {
+            guard !(kvFormats ?? ["int8", "bf16"]).contains(value) else { return nil }
+            return "The model picked was not trained with this KV cache; it starts on 8-bit."
+        }
         guard flag == "--max-context", let tokens = Int(value), let most = maxContextTokens, tokens > most else { return nil }
         return "The model picked serves at most \(ContextLength.title(most)); it starts on Auto."
     }
@@ -342,6 +452,11 @@ extension LaunchOption {
                                         parse: { Int($0.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? "\($0)G" : nil } },
                                         text: { String($0.dropLast()) }, title: { "\($0.dropLast()) GB" }))),
         LaunchOption(
+            flag: "--max-concurrent-requests", title: "Concurrency limit",
+            help: "How many requests the model answers at the same time. More give many chats or agents more words a second together, each a little slower, and take memory, which can stream more of the model from the disk or leave less context: where it leaves less, the app says how much while the model runs.",
+            section: .main,
+            kind: .choice(standard: "4", choices: [1, 2, 3, 5, 6, 7, 8].map { (String($0), String($0)) }, custom: nil)),
+        LaunchOption(
             flag: "--idle-release", title: "Free memory when idle",
             help: "An idle model frees its memory and loads again with the next message.",
             section: .main,
@@ -352,28 +467,48 @@ extension LaunchOption {
             flag: "--language-only", title: "Text only",
             help: "Leaves the model’s vision out: it loads less, and refuses images and PDFs.",
             section: .main, kind: .toggle(on: true)),
+        LaunchOption(
+            flag: "--loop-adapter", title: "Loop",
+            help: "Runs the model’s middle layers two or three times a token with Looped-Qwen4-35B-A3B’s adapter, a 24 MB download: each answer comes about a quarter slower with two passes and about two fifths slower with three.",
+            section: .main,
+            kind: .choice(standard: "Off",
+                          choices: [("\(LaunchOption.loopedQwen4):mlx/default_t2", "2 Passes"),
+                                    ("\(LaunchOption.loopedQwen4):mlx/default_t3", "3 Passes")],
+                          custom: nil)),
     ]
+
+    /// The repository of the loop adapters the app offers (`--loop-adapter`).
+    static let loopedQwen4 = "sliderforthewin/Looped-Qwen4-35B-A3B"
 
     private static let memory: [LaunchOption] = [
         LaunchOption(
+            flag: "--weights", title: "Weights",
+            help: "Original loads every weight as the model’s files store it. Auto loads a model’s BF16 and F16 projections and head in 8 bits: about half their memory and faster answers, at a small cost in precision.",
+            section: .memory, kind: .choice(standard: "Original", choices: [("auto", "Auto")], custom: nil)),
+        LaunchOption(
             flag: "--kv-format", title: "KV cache",
-            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory.",
-            section: .memory, kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit")], custom: nil)),
+            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. 4-bit is for Qwen4-35B-A3B, which was trained with it, and takes a little over half.",
+            section: .memory,
+            kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit"), ("nvfp4", "4-bit")], custom: nil)),
         LaunchOption(
             flag: "--state-format", title: "Recurrent state",
-            help: "How a hybrid model such as Qwen3.6 keeps its state. 16-bit takes half the memory, so twice as many fit.",
+            help: "How a hybrid model such as Qwen3.6 keeps the state of the requests it is running. 16-bit takes half the memory. Cached conversations keep the form Cached state sets.",
             section: .memory, kind: .choice(standard: "32-bit", choices: [("bf16", "16-bit")], custom: nil)),
+        LaunchOption(
+            flag: "--cached-states", title: "Cached state",
+            help: "How a hybrid model such as Qwen3.6 keeps the state of each conversation it has cached, in memory and on the SSD. 8-bit takes the least room. Exact keeps the state as Recurrent state runs it, so a conversation goes on exactly where it left off, in up to 3.25 times the room.",
+            section: .memory, kind: .choice(standard: "8-bit", choices: [("exact", "Exact")], custom: nil)),
         LaunchOption(
             flag: "--expert-memory", title: "Expert cache",
             help: "MoE expert weights kept in memory; the others are read from the SSD as needed. Auto gives them what the context leaves. All keeps every expert in memory.",
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "16G"))),
         LaunchOption(
             flag: "--ple-memory", title: "PLE table",
-            help: "Memory for Qwen3.8-Flash-Next’s per-layer n-gram embedding table; the rest is read from the SSD. All loads the whole table, tens of GB.",
+            help: "Memory for the per-layer n-gram embedding table of Qwen3.8-Flash-Next and Qwen4-35B-A3B; the rest is read from the SSD. All loads the whole table: 11.5 GB for Qwen4-35B-A3B's 4-bit GGUF, 28.8 GB for Flash-Next's.",
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "2G"))),
         LaunchOption(
             flag: "--sparse-kv-memory", title: "Sparse KV cache",
-            help: "Memory for the sparse-attention KV blocks Qwen3.8-Flash-Next reads back from the SSD; never below its floor.",
+            help: "Memory for the sparse-attention KV blocks Qwen3.8-Flash-Next and Qwen4-35B-A3B read back from the SSD; never below its floor.",
             section: .memory, kind: .choice(standard: "Auto", choices: [], custom: size(example: "1200M")),
             requires: [ssdCache]),
     ]
@@ -391,6 +526,18 @@ extension LaunchOption {
             section: .cache,
             kind: .choice(standard: "No Limit", choices: [("100G", "100 GB"), ("200G", "200 GB"), ("500G", "500 GB")],
                           custom: size(example: "300G")),
+            requires: [ssdCache]),
+        LaunchOption(
+            flag: "--cache-history-spacing", title: "Earlier turns",
+            help: "How far apart the SSD cache keeps points in a conversation’s earlier turns. A turn regenerated or edited there reads again from the nearest one, so closer points read less again and write more to the SSD.",
+            section: .cache,
+            kind: .choice(standard: "Every \(ContextLength.figure(HistorySpacing.standard)) tokens",
+                          choices: [HistorySpacing.floor, 16 * 1024].map {
+                              (ContextLength.text($0), "Every \(ContextLength.figure($0)) tokens")
+                          },
+                          custom: Value(prompt: "12K",
+                                        message: "A token count from \(ContextLength.figure(HistorySpacing.floor)) up, such as 12K.",
+                                        parse: { ContextLength.parse($0).flatMap { $0 >= HistorySpacing.floor ? ContextLength.text($0) : nil } })),
             requires: [ssdCache]),
         LaunchOption(
             flag: "--persistent-cache", title: "Keep after stopping",
@@ -461,6 +608,10 @@ extension LaunchOption {
             section: .api,
             kind: .text(Value(prompt: "Model’s Default", message: "", parse: { $0.isEmpty ? nil : $0 }), list: false)),
         LaunchOption(
+            flag: "--strict-thinking", title: "Finish thinking",
+            help: "The model can’t end a reply while it is still thinking. Some models stop mid-thought, which leaves a coding agent a reply of reasoning alone.",
+            section: .api, kind: .toggle(on: true)),
+        LaunchOption(
             flag: "--served-model-name", title: "Served model names",
             help: "More names requests may give the model, such as gpt-4o for an app that asks for it.",
             section: .api,
@@ -471,6 +622,13 @@ extension LaunchOption {
             help: "Replies and the model list give the first served model name rather than the model’s own.",
             section: .api, kind: .toggle(on: true),
             requires: [Requirement("Needs a served model name.") { $0["--served-model-name"] != nil }]),
+        LaunchOption(
+            flag: "--sampling-default", title: "Sampling defaults",
+            help: "The sampling of requests that set none; the Server page shows a field for each setting (`Sampling`).",
+            section: .api,
+            kind: .text(Value(prompt: "temperature=0.7",
+                              message: "Name=value pairs, split at commas, each name one of \(samplingNames.formatted(.list(type: .or))); top_k a whole number.",
+                              parse: { samplingDefaults($0) }), list: true)),
     ]
 
     private static let requests: [LaunchOption] = [
@@ -480,6 +638,15 @@ extension LaunchOption {
             section: .requests,
             kind: .choice(standard: "None", choices: [("5m", "5 Minutes"), ("30m", "30 Minutes"), ("1h", "1 Hour")],
                           custom: duration(message: "Seconds, or with s, m or h, such as 10m."))),
+        LaunchOption(
+            flag: "--shutdown-timeout", title: "Stop grace",
+            help: "How long a stop or a model switch lets answers being written finish; new and waiting requests are turned away meanwhile.",
+            section: .requests,
+            kind: .choice(standard: "5 Seconds", choices: [("0", "None"), ("10", "10 Seconds"), ("15", "15 Seconds")],
+                          custom: Value(prompt: "8", message: "Seconds, 0 to 15.", parse: { text in
+                              let value = text.trimmingCharacters(in: .whitespaces)
+                              return Double(value).map { (0...15).contains($0) } == true ? value : nil
+                          }))),
         LaunchOption(
             flag: "--queue-size", title: "Queue limit",
             help: "Requests taken at once, running or waiting; more are turned away.",
@@ -504,16 +671,21 @@ extension LaunchOption {
                                                                      parse: { Double($0).flatMap { $0 >= 0 ? String($0) : nil } }))),
         LaunchOption(
             flag: "--verify-rows", title: "Repeatable answers",
-            help: "A MoE model’s greedy and seeded answers repeat when a request runs alone with the same prompts cached, at some cost in speed. A prompt sent again reads from the cache, so its answer can differ.",
+            help: "Greedy and seeded answers repeat when a request runs alone with the same prompts cached, at some cost in speed. A prompt sent again reads from the cache, so its answer can differ.",
             section: .requests, kind: .choice(standard: "Off", choices: [("all", "On")], custom: nil)),
         LaunchOption(
             flag: "--disable-ane", title: "Neural Engine for long prompts",
             help: "Reads long prompts faster on models that can use it.",
             section: .requests, kind: .toggle(on: false)),
         LaunchOption(
+            flag: "--recalibrate-ane", title: "Recalibrate Neural Engine",
+            help: "Measures again at each start how much of a long prompt the Neural Engine reads, which makes the start longer. Turn it on if long prompts read slower than they should, start the model once, then turn it off.",
+            section: .requests, kind: .toggle(on: true),
+            requires: [Requirement("Needs Neural Engine for long prompts on.") { $0["--disable-ane"] != "true" }]),
+        LaunchOption(
             flag: "--activations", title: "Activations",
             help: "Auto does some of the GPU’s math in 8 bits where M5 and later Macs run it faster, at a small cost in precision. 16-bit does none.",
-            section: .requests, kind: .choice(standard: "Auto", choices: [("bf16", "16-bit")], custom: nil)),
+            section: .requests, kind: .choice(standard: "Auto", choices: [("auto", "Auto"), ("bf16", "16-bit")], custom: nil)),
         LaunchOption(
             flag: "--allow-idle-sleep", title: "Keep Mac awake while answering",
             help: "The Mac doesn’t sleep in the middle of an answer; the display still may.",
@@ -542,7 +714,104 @@ extension LaunchOption {
               })
     }
 
+    /// The sampling settings server/serve_options.py's `parse_sampling_default` takes.
+    private static let samplingNames = ["temperature", "top_p", "top_k", "presence_penalty", "frequency_penalty", "repetition_penalty", "min_p"]
+
+    /// `text` as name=value pairs split at commas and spaces, each a sampling setting and a number,
+    /// a whole one for top_k, as the server parses them, or nil for anything else. The server
+    /// refuses a value out of a setting's range as it starts.
+    private static let samplingDefaults: @Sendable (String) -> String? = { text in
+        let pairs = items(text)
+        let valid = pairs.allSatisfy { pair in
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2, samplingNames.contains(String(parts[0])) else { return false }
+            return parts[0] == "top_k" ? Int(parts[1]) != nil : Double(parts[1]) != nil
+        }
+        return !pairs.isEmpty && valid ? pairs.joined(separator: ", ") : nil
+    }
+
     private static let whole: @Sendable (String) -> String? = { Int($0.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? String($0) : nil } }
+}
+
+/// The sampling settings of `--sampling-default`, which the Server page shows a field each: what a
+/// request that names none gets. They are kept as the option keeps them, name=value pairs split
+/// at commas, so that what 1.7.3's one field kept reads into the fields.
+enum Sampling {
+    struct Setting: Identifiable, Sendable {
+        let name: String
+        let title: String
+        let help: String
+        /// The value that leaves the model's choice as it is, which a family that publishes none has.
+        let neutral: String
+        /// What the server takes for it, as its refusal says, and whether a number is that.
+        let message: String
+        let accepts: @Sendable (Double) -> Bool
+        var id: String { name }
+    }
+
+    /// Those shown first, whose defaults a model's family publishes.
+    static let main = [
+        Setting(name: "temperature", title: "Temperature", help: "How freely the model picks its words: 0 always takes the likeliest, higher values vary more.",
+                neutral: "1", message: "A number from 0 to 2.", accepts: { 0...2 ~= $0 }),
+        Setting(name: "top_p", title: "Top P", help: "Picks only among the likeliest words that together make up this share of the probability.",
+                neutral: "1", message: "A number above 0, up to 1.", accepts: { $0 > 0 && $0 <= 1 }),
+        Setting(name: "top_k", title: "Top K", help: "Picks only among this many of the likeliest words; 0 sets no limit.",
+                neutral: "0", message: "A whole number, 0 for no limit.", accepts: { $0 >= -1 && $0 == $0.rounded() }),
+    ]
+    /// The others, under More sampling.
+    static let more = [
+        Setting(name: "presence_penalty", title: "Presence penalty", help: "Makes words already used less likely, however often they were.",
+                neutral: "0", message: "A number from -2 to 2.", accepts: { -2...2 ~= $0 }),
+        Setting(name: "frequency_penalty", title: "Frequency penalty", help: "Makes words less likely the more often they were used.",
+                neutral: "0", message: "A number from -2 to 2.", accepts: { -2...2 ~= $0 }),
+        Setting(name: "repetition_penalty", title: "Repetition penalty", help: "Divides the likelihood of words already in the conversation; 1 changes nothing.",
+                neutral: "1", message: "A number above 0.", accepts: { $0 > 0 }),
+        Setting(name: "min_p", title: "Min P", help: "Drops words less likely than this share of the likeliest one.",
+                neutral: "0", message: "A number from 0 to 1.", accepts: { 0...1 ~= $0 }),
+    ]
+
+    /// The settings kept in `stored`, the option's value, by name.
+    static func values(_ stored: String?) -> [String: String] {
+        var values: [String: String] = [:]
+        for pair in LaunchOption.items(stored ?? "") {
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2 { values[String(parts[0])] = String(parts[1]) }
+        }
+        return values
+    }
+
+    /// `values` as the option keeps them, in the settings' order; nil for none.
+    static func stored(_ values: [String: String]) -> String? {
+        let pairs = (main + more).compactMap { setting in values[setting.name].map { "\(setting.name)=\($0)" } }
+        return pairs.isEmpty ? nil : pairs.joined(separator: ", ")
+    }
+
+    /// `text` as `setting` takes it: a number in its range, a whole one for top_k, as the server
+    /// reads it; nil for anything else.
+    static func parse(_ setting: Setting, _ text: String) -> String? {
+        let text = text.trimmingCharacters(in: .whitespaces)
+        guard let number = Double(text), number.isFinite, setting.accepts(number) else { return nil }
+        return setting.name == "top_k" ? String(Int(number)) : text
+    }
+
+    /// What `setting`'s empty field shows for a model of `family`: the value its requests get, its
+    /// family's published one or the neutral one; Off for no top_k limit; for a family not known,
+    /// that the model's default applies.
+    static func placeholder(_ setting: Setting, _ family: ModelFamily) -> String {
+        guard main.contains(where: { $0.name == setting.name }) else { return setting.neutral }
+        guard let value = family.sampling?[setting.name] else { return "Model’s Default" }
+        if setting.name == "top_k" { return value <= 0 ? "Off" : String(Int(value)) }
+        return value == value.rounded() ? String(Int(value)) : String(value)
+    }
+}
+
+/// How far apart, in tokens, the SSD cache writes a conversation's earlier turns
+/// (`--cache-history-spacing`): `splash serve`'s default and floor, serve_options.py's
+/// DEFAULT_CACHE_HISTORY_SPACING and MIN_CACHE_HISTORY_SPACING, which a test holds these to
+/// (ServeSettingsTests), and dev/tests/server/test_serve_options.py those to the engine's.
+enum HistorySpacing {
+    static let standard = 8192
+    static let floor = 4096
 }
 
 /// How long a model's context may grow, in tokens, as `--max-context` takes it; the server fits
@@ -586,10 +855,10 @@ enum ContextLength {
         "Past the model’s own window\(window.map { ", \(figure($0))," } ?? "") it stretches it with YaRN, which changes answers at every length."
     }
 
-    /// The most context `splash serve` takes, its MAX_YARN_CONTEXT_TOKENS, which a test holds this
+    /// The most context `splash serve` takes, its MAX_CONTEXT_TOKENS, which a test holds this
     /// to (ServeSettingsTests); dev/tests/install/test_families.py holds that to the most any
     /// family serves.
-    static let ceiling = 1_010_000
+    static let ceiling = 1_048_576
 
     /// A length typed as `--max-context` takes it: a token count, with K for 1024 tokens or M for
     /// a million, up to `ceiling`; nil for anything else.

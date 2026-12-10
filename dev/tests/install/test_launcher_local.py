@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import signal
 import tempfile
 import unittest
 from pathlib import Path
@@ -35,6 +36,10 @@ class LocalServeTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ))
         os.environ.pop("SPLASH_PORT", None)
         os.environ["HF_HUB_CACHE"] = str(self.root / "cache")
+        # The preparation the launcher runs records whose each pin is in its
+        # home's Application Support (paths.PIN_OWNERS): the test's, not the
+        # account's.
+        os.environ["HOME"] = str(self.root / "home")
         keep_stop_signals(self)
         self.enterContext(mock.patch.object(launcher, "RUNTIME_DIR", self.root / "run"))
         self.enterContext(
@@ -42,6 +47,26 @@ class LocalServeTests(unittest.TestCase):
         )
         self.enterContext(mock.patch.object(launcher, "_check_port"))
         self.enterContext(mock.patch.object(launcher, "_version", return_value="test"))
+
+    @staticmethod
+    def prepared_towers():
+        """The preparation helper as the launcher runs it, but for the
+        engine's vision-check, which refuses the fixtures' towers
+        (installer_fixtures.prepared_towers)."""
+        run = launcher._run_held
+        helper = (
+            "import runpy; from unittest import mock; from install import upstream; "
+            "mock.patch.object(upstream, 'check_vision').start(); "
+            "runpy.run_module('install.local', run_name='__main__', alter_sys=True)"
+        )
+
+        def run_held(command, **options):
+            module = command.index("-m")
+            return run(
+                [*command[:module], "-c", helper, *command[module + 2 :]], **options
+            )
+
+        return mock.patch.object(launcher, "_run_held", run_held)
 
     def gguf(self):
         return write_target(
@@ -104,7 +129,10 @@ class LocalServeTests(unittest.TestCase):
             [("v.patch_embd.weight", GGML["F32"])],
         )
         draft = draft_dir(self.root / "draft", MOE)
-        with mock.patch("os.getcwd", return_value=str(self.root)):
+        with (
+            mock.patch("os.getcwd", return_value=str(self.root)),
+            self.prepared_towers(),
+        ):
             result, execute = self.serve(
                 "snapshot/named-model.gguf",
                 "--draft-model",
@@ -157,6 +185,10 @@ class LocalServeTests(unittest.TestCase):
             (
                 ["--model-dir", "model", "--revision", "main"],
                 "--revision cannot be used with --model-dir",
+            ),
+            (
+                ["--model-dir", "model", "--draft-revision", "main"],
+                "--draft-revision cannot be used with --model-dir",
             ),
             (
                 ["--model-dir", "model", "--draft-model", "owner/draft"],
@@ -241,7 +273,8 @@ class LocalPreparationCommandTests(unittest.TestCase):
                 {"kind": "model", "message": "bad model"},
             ),
             (OSError("unreadable"), 1, {"kind": "internal", "message": "unreadable"}),
-            (KeyboardInterrupt(), 130, None),
+            (local.models.Stopped(signal.SIGINT), 130, None),
+            (local.models.Stopped(signal.SIGTERM), 143, None),
         ):
             with (
                 self.subTest(failure=type(failure).__name__),

@@ -25,6 +25,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -44,7 +45,7 @@ inline std::optional<engine::HostMemory> hostMemory(std::optional<uint64_t> byte
 // Every submitted request has ended and no command is in flight.
 inline bool idle(const engine::NativeRuntime &loop) {
   const engine::EngineSnapshot counts = loop.statusSnapshot();
-  return counts.submitted == counts.completed + counts.cancelled + counts.failed &&
+  return counts.submitted == counts.completed + counts.cancelled + counts.timedOut + counts.failed &&
          !loop.commandInFlight();
 }
 
@@ -118,8 +119,9 @@ struct LoopFixture {
         storage(shape.pages, shape.pageBytes, shape.extentPages, shape.indexPageBytes),
         pool(memory ? storage.through(*memory, governor->allocationAdmission()) : storage, shape.runwayPages),
         tier(kvTier(options)),
-        budget(tier ? std::make_shared<model::DiskBudget>(uint64_t{options->tier->capacity} * tier->slotBytes(),
-                                                          [this] { return monotonic; })
+        budget(tier ? std::make_shared<model::DiskBudget>(
+                          uint64_t{options->tier->capacity} * tier->slotBytes(),
+                          [this] { return monotonic; })
                     : nullptr),
         cache(pool, tier ? &*tier : nullptr, budget, options ? options->cacheSpill : std::nullopt),
         loop(
@@ -173,11 +175,11 @@ struct LoopFixture {
     if (!residency.admit)
       residency.admit = governor ? governor->allocationAdmission() : test::admitAll;
     residency.idleReleaseMilliseconds = 1000.0 * idleReleaseSeconds;
-    config.unixMicros = [] { return uint64_t{1'000'000}; };
+    config.unixMicros = [this] { return clocks ? clocks->first() : uint64_t{1'000'000}; };
     if (options && options->timing)
       config.monotonicMilliseconds = [this] { return monotonic; };
     else
-      config.monotonicMilliseconds = [this] { return monotonic += clockStep; };
+      config.monotonicMilliseconds = [this] { return clocks ? clocks->second() : monotonic += clockStep; };
     return config;
   }
 
@@ -189,9 +191,19 @@ struct LoopFixture {
   // once the awake clock reaches the earliest of the command in flight's
   // end, the loop's next wakeup, the tier's next landing and the host's next
   // event, or 1 ms on; until done() or `steps` ticks, then requires done().
+  // It fails at once where the engine failed, and where 1,000 ticks in a row
+  // left the awake clock where it stood: an instant due that no tick acts on
+  // freezes the clock for good, where the native loop would poll without
+  // blocking until real time reaches the next instant a tick acts on
+  // (FdTransport). engine-sim's longest stand is 3 ticks.
   void run(const std::function<bool()> &done, std::string_view what, uint32_t steps = 100'000) {
+    constexpr uint32_t kStandingTicks = 1'000;
+    uint32_t standing = 0;
     for (uint32_t step = 0; step < steps && !done(); ++step) {
+      const double stood = monotonic;
       const bool progressed = loop.tick();
+      if (!loop.engineHealthy())
+        throw std::runtime_error(std::string(what) + ": the engine failed: " + loop.engineFailure());
       if (control && !loop.commandInFlight())
         static_cast<void>(control->run(memory->pressure()));
       if (memory)
@@ -202,21 +214,25 @@ struct LoopFixture {
                      .governor = &*governor});
       if (!loop.commandInFlight())
         cache.checkInvariants();
-      if (progressed)
-        continue;
-      const std::optional<double> wakeup = loop.millisecondsUntilNextWakeup();
-      double next = std::numeric_limits<double>::infinity();
-      for (const std::optional<double> &instant :
-           {executor.commandEnd(), wakeup ? std::optional<double>(monotonic + *wakeup) : std::nullopt,
-            tier ? tier->nextLanding() : std::nullopt, memory ? memory->nextEvent() : std::nullopt})
-        if (instant)
-          next = std::min(next, *instant);
-      monotonic = next == std::numeric_limits<double>::infinity() ? monotonic + 1.0 : std::max(monotonic, next);
-      if (memory)
-        memory->advanceTo(monotonic);
-      if (tier)
-        tier->land(monotonic);
-      executor.land(monotonic);
+      if (!progressed) {
+        const std::optional<double> wakeup = loop.millisecondsUntilNextWakeup();
+        double next = std::numeric_limits<double>::infinity();
+        for (const std::optional<double> &instant :
+             {executor.commandEnd(), wakeup ? std::optional<double>(monotonic + *wakeup) : std::nullopt,
+              tier ? tier->nextLanding() : std::nullopt, memory ? memory->nextEvent() : std::nullopt})
+          if (instant)
+            next = std::min(next, *instant);
+        monotonic = next == std::numeric_limits<double>::infinity() ? monotonic + 1.0 : std::max(monotonic, next);
+        if (memory)
+          memory->advanceTo(monotonic);
+        if (tier)
+          tier->land(monotonic);
+        executor.land(monotonic);
+      }
+      standing = monotonic == stood ? standing + 1 : 0;
+      if (standing == kStandingTicks)
+        throw std::runtime_error(std::string(what) + ": the clock stood at " + std::to_string(monotonic) +
+                                 " ms for " + std::to_string(kStandingTicks) + " ticks");
     }
     require(done(), what);
   }
@@ -245,6 +261,8 @@ public:
   std::function<std::string()> status = test::readyStatusJson;
   double monotonic = 100.0;
   double clockStep = 0.0;
+  // A test's own unix and awake clocks, in place of the two above.
+  std::optional<std::pair<std::function<uint64_t()>, std::function<double()>>> clocks;
   Weights weights;
   engine::NativeRuntime loop;
   std::optional<engine::MemoryControl> control;

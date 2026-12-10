@@ -210,8 +210,9 @@ class RestartPolicy:
 # one that caused them, so with several lanes a refusal can fall on a request
 # that did nothing, whose retries (the same request but for what its
 # fingerprint leaves out) would fail until the server restarts. Let back, a
-# request that does fail the engine costs at most two failures an hour: one
-# while still a suspect, two once a later failure has replaced the suspects.
+# request that does fail the engine costs at most three failures an hour: one
+# while still a suspect, three once a later failure has replaced the suspects
+# (its run, its re-run, whose failure is not counted, and its client's next).
 QUARANTINE_SECONDS = 3600.0
 
 

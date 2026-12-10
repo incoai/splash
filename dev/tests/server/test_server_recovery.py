@@ -1,5 +1,7 @@
 import concurrent.futures
+import contextlib
 import dataclasses
+import errno
 import http.client
 import io
 import json
@@ -10,6 +12,8 @@ import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
+
+import transformers
 
 from dev.tests import native_peer
 from dev.tests.server_fixtures import (
@@ -24,6 +28,7 @@ from dev.tests.server_fixtures import (
     main_args,
     make_frontend,
     make_job,
+    starts_read_late,
     unprepared_hold,
 )
 from server import backend as backend_api
@@ -80,10 +85,8 @@ class ServerRecoveryTests(HarnessTestCase):
                 raise AssertionError("test condition did not become true")
             time.sleep(0.005)
 
-    def backend(self, runtime):
-        backend = backend_api.NativeBackend(
-            runtime, FakeTokenizer(), lambda _record: None
-        )
+    def backend(self, runtime, request_logger=lambda _record: None):
+        backend = backend_api.NativeBackend(runtime, FakeTokenizer(), request_logger)
         self.addCleanup(backend.close)
         return backend
 
@@ -221,6 +224,25 @@ class ServerRecoveryTests(HarnessTestCase):
             for start, retry_after in ((20.5, 26), (0.2, 6), (100.0, 59)):
                 runtime.last_start_seconds = start
                 self.assertEqual(backend.refusal().retry_after, retry_after)
+
+    def test_retry_after_is_the_start_whatever_the_clock_reads(self):
+        """A start of 20 s asks for 20 s at any reading of the clock, before
+        the spawn and at it: at 255.00000000000009, 255 + 20 - 255 rounds to
+        20.00000000000003, which a ceiling of a time less now made 21."""
+        runtime = RecoveringRuntime()
+        backend = self.backend(runtime)
+        clock = [255.00000000000009]
+        with (
+            mock.patch.object(
+                backend_api, "time", SimpleNamespace(monotonic=lambda: clock[0])
+            ),
+            mock.patch.object(backend_api, "print_status"),
+        ):
+            runtime.last_start_seconds = 20.0
+            runtime.fail(backend)
+            self.assertEqual(backend.refusal().retry_after, 20)
+            runtime.spawned_at = clock[0]
+            self.assertEqual(backend.refusal().retry_after, 20)
 
     def test_retry_after_past_the_expected_ready_covers_the_start_retry_window(self):
         """A relaunch past its usual start waits for memory the host or Metal
@@ -413,6 +435,91 @@ class ServerRecoveryTests(HarnessTestCase):
         )
         self.assertIn("native engine executable is missing", reason)
 
+    def test_the_follower_is_told_as_the_engine_fails_and_as_its_relaunch_serves(self):
+        """What follows the engine is told that it recovers as an engine that
+        served fails, and that it serves again once the engine relaunched in
+        its place does: once each, though a relaunch the host refuses memory
+        fails and is tried again in between."""
+        runtime = RecoveringRuntime()
+        host = wire.StartFailedEvent(
+            wire.StartFailureKind.HOST_MEMORY,
+            wire.ShortfallBound.DEVICE_MEMORY,
+            0,
+            0,
+            0,
+            b"the host has too little free memory to start",
+        )
+        backend = self.backend(runtime)
+        told = []
+        backend.follow(told.append)
+        self.assertEqual(told, [])
+        with (
+            mock.patch.object(supervision, "BACKOFF_BASE_SECONDS", 0.01),
+            mock.patch.object(backend_api, "print_status"),
+        ):
+            runtime.fail(backend)
+            self.assertEqual(told, [True])
+            runtime.outcomes.put(engine_runtime.EngineStartFailed(host))
+            self.wait_until(lambda: runtime.startup_calls == 2)
+            self.assertEqual(told, [True])
+            self.relaunched(runtime, backend)
+            self.assertEqual(told, [True, False])
+            runtime.fail(backend)
+            self.relaunched(runtime, backend)
+        self.assertEqual(told, [True, False, True, False])
+
+    def test_a_relaunch_that_fails_as_it_is_ready_is_not_told_as_serving(self):
+        """An engine that fails between its Ready and the relaunch's return
+        owes the next relaunch already: the follower, told of the failure on
+        the engine's thread and of the relaunch on the worker's, hears of no
+        serving engine until the next one serves."""
+        runtime = RecoveringRuntime()
+        backend = self.backend(runtime)
+        told = []
+        backend.follow(told.append)
+        relaunch = runtime.wait_ready
+
+        def ready_then_failed(timeout=None):
+            relaunch(timeout)
+            runtime.fail(backend)
+            return False
+
+        steps = iter((ready_then_failed, relaunch))
+        with (
+            mock.patch.object(supervision, "BACKOFF_BASE_SECONDS", 0.01),
+            mock.patch.object(backend_api, "print_status"),
+            mock.patch.object(
+                runtime,
+                "wait_ready",
+                side_effect=lambda timeout=None: next(steps)(timeout),
+            ),
+        ):
+            runtime.fail(backend)
+            runtime.outcomes.put(None)
+            self.wait_until(lambda: runtime.startup_calls == 2)
+            self.assertEqual(told, [True])
+            self.relaunched(runtime, backend)
+        self.assertEqual(told, [True, False])
+
+    def test_a_follower_hears_of_a_failure_before_it_followed_and_of_no_stop(self):
+        """A follower that begins while a relaunch is owed is told so at
+        once; once the backend stops relaunching it is told nothing more,
+        the server's end being the server's to say."""
+        runtime = RecoveringRuntime()
+        backend = self.backend(runtime)
+        backend.on_stopped = stopped = mock.Mock()
+        told = []
+        with mock.patch.object(backend_api, "print_status"):
+            runtime.fail(backend)
+            backend.follow(told.append)
+            self.assertEqual(told, [True])
+            runtime.outcomes.put(
+                engine_runtime.EngineLaunchFailed("native engine executable is missing")
+            )
+            self.wait_until(lambda: stopped.called)
+        backend.close()
+        self.assertEqual(told, [True])
+
     def test_relaunch_serving_less_context_is_adopted(self):
         """A relaunch whose plan holds less context serves that: the context
         /v1/models and /status report and requests are checked against
@@ -544,7 +651,8 @@ class ServerRecoveryTests(HarnessTestCase):
             factory.processes[0].kill()
             self.wait_until(lambda: backend.stop_reason is not None, 2)
         self.assertEqual(len(factory.processes), 2)
-        self.assertIn("Crash trace: /traces/g2.json.", backend.stop_reason)
+        # The relaunch's start was sent nothing, and wrote no trace.
+        self.assertIn("Crash trace: /traces/g1.json.", backend.stop_reason)
 
     def test_failure_right_after_a_relaunch_ready_is_counted_once(self):
         factory = FakeFactory()
@@ -585,16 +693,22 @@ class ServerRecoveryTests(HarnessTestCase):
         ):
             factory.processes[0].kill()
             self.wait_until(lambda: console.call_count >= 2, 2)
+        # The first engine was killed; the relaunched one ended its output.
         self.assertEqual(
             [call.args[0] for call in console.call_args_list],
-            ["Engine failed · native protocol reached EOF"] * 2,
+            [
+                "Engine failed · the engine was killed by SIGKILL, likely because "
+                "memory ran out",
+                "Engine failed · native protocol reached EOF",
+            ],
         )
         self.assertEqual(backend.policy.streak, 2)
         self.assertIsNone(backend.stop_reason)
 
-    def quarantine_server(self, outcome):
+    def quarantine_server(self, outcome, request_logger=lambda _record: None):
         """A backend over engines that answer each request with
-        `outcome(process, frame)`, relaunched without backoff to speak of."""
+        `outcome(process, frame)`, relaunched without backoff to speak of,
+        its request log given to `request_logger`."""
         factory = FakeFactory(
             handler=lambda process, message: (
                 answer_status(process, message),
@@ -604,7 +718,7 @@ class ServerRecoveryTests(HarnessTestCase):
         runtime = engine_runtime.MultiplexedRuntime(
             process_factory=factory, eager_start=True
         )
-        backend = self.backend(runtime)
+        backend = self.backend(runtime, request_logger)
         for patch in (
             mock.patch.object(supervision, "BACKOFF_BASE_SECONDS", 0.01),
             mock.patch.object(runtime._crash_trace, "dump"),
@@ -654,9 +768,11 @@ class ServerRecoveryTests(HarnessTestCase):
         return fail
 
     def test_a_request_started_at_two_engine_failures_in_a_row_is_refused(self):
-        """A request in flight at two engine failures in a row is refused
-        for an hour, without reaching the engine; another, started only
-        after the first relaunch, is served."""
+        """A request in flight at two engine failures in a row is refused for
+        an hour. Its re-run's failure between them does not count: its
+        client's next run fails the engine again, and its re-run is refused,
+        as every run of it after is, without reaching the engine; another
+        request is served."""
         poison = (1, 2, 3)
         crash = self.crash(b"engine_execution_failed")
         factory, runtime, backend = self.quarantine_server(
@@ -664,16 +780,22 @@ class ServerRecoveryTests(HarnessTestCase):
                 crash if frame.prompt_tokens == poison else self.serve
             )(process, frame)
         )
-        for _ in range(2):
-            kind, error = self.outcome_of(backend, runtime, poison)
-            self.assertEqual((kind, error.code), ("error", "runtime_unavailable"))
+        kind, error = self.outcome_of(backend, runtime, poison)
+        self.assertEqual((kind, error.code), ("error", "runtime_unavailable"))
+        # Its run and its re-run each failed an engine.
+        self.wait_until(lambda: len(factory.processes) == 3, 2)
         self.assertEqual(self.outcome_of(backend, runtime, (4, 5))[0], "done")
-        sent = len(factory.processes[-1].stdin.messages(wire.RequestFrame))
         kind, error = self.outcome_of(backend, runtime, poison)
         self.assertEqual(
             (kind, error.status, error.code), ("error", 400, "request_quarantined")
         )
         self.assertIn("two engine failures in a row", error.message)
+        self.assertEqual(len(factory.processes), 4)
+        sent = len(factory.processes[-1].stdin.messages(wire.RequestFrame))
+        kind, error = self.outcome_of(backend, runtime, poison)
+        self.assertEqual(
+            (kind, error.status, error.code), ("error", 400, "request_quarantined")
+        )
         self.assertEqual(
             len(factory.processes[-1].stdin.messages(wire.RequestFrame)), sent
         )
@@ -694,14 +816,51 @@ class ServerRecoveryTests(HarnessTestCase):
             self.outcome_of(backend, runtime, poison)[1].code
             for _ in range(supervision.CRASH_LOOP_FAILURES + 1)
         ]
+        # Its first run and its re-run fail the engine, then its second run,
+        # whose re-run is refused.
         self.assertEqual(
             outcomes,
-            ["runtime_unavailable"] * 2
-            + ["request_quarantined"] * (supervision.CRASH_LOOP_FAILURES - 1),
+            ["runtime_unavailable"]
+            + ["request_quarantined"] * supervision.CRASH_LOOP_FAILURES,
         )
         self.assertIsNone(backend.stop_reason)
-        self.assertEqual(len(factory.processes), 3)
+        self.assertEqual(len(factory.processes), 4)
         self.assertEqual(self.outcome_of(backend, runtime, (4, 5))[0], "done")
+
+    def test_a_refused_rerun_ends_the_line_of_its_failed_run(self):
+        """A re-run the quarantine refuses ends its request in the request
+        log under the engine's id of the failed run, as that run's Started
+        and Retry lines name it: the app ends the run's row there, where an
+        Error line naming no request left it to run again beside a row of
+        the error's own."""
+        poison = (1, 2, 3)
+        crash = self.crash(b"engine_execution_failed")
+        records = []
+        factory, runtime, backend = self.quarantine_server(
+            lambda process, frame: (
+                crash if frame.prompt_tokens == poison else self.serve
+            )(process, frame),
+            records.append,
+        )
+        # Its run and its re-run each fail an engine.
+        kind, error = self.outcome_of(backend, runtime, poison)
+        self.assertEqual((kind, error.code), ("error", "runtime_unavailable"))
+        self.wait_until(lambda: len(factory.processes) == 3, 2)
+        # Its client's next run fails the engine too, and its re-run is
+        # refused.
+        del records[:]
+        kind, error = self.outcome_of(backend, runtime, poison)
+        self.assertEqual((kind, error.code), ("error", "request_quarantined"))
+        (failed,) = factory.processes[2].stdin.messages(wire.RequestFrame)
+        self.assertEqual(
+            [(record["outcome"], record.get("request_id")) for record in records],
+            [
+                ("started", failed.request_id),
+                ("retry", failed.request_id),
+                ("error", failed.request_id),
+            ],
+        )
+        self.assertEqual(records[-1]["error_code"], "request_quarantined")
 
     def test_a_request_started_at_one_failure_is_served_after_the_relaunch(self):
         poison = (1, 2, 3)
@@ -713,7 +872,8 @@ class ServerRecoveryTests(HarnessTestCase):
                 else self.serve
             )(process, frame)
         )
-        self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "error")
+        # Its re-run, without output before the failure, is served.
+        self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "done")
         self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "done")
         self.assertEqual(len(factory.processes), 2)
 
@@ -731,9 +891,9 @@ class ServerRecoveryTests(HarnessTestCase):
                 start_then_die if len(factory.processes) <= 2 else self.serve
             )(process, frame)
         )
-        for _ in range(2):
-            kind, error = self.outcome_of(backend, runtime, poison)
-            self.assertEqual((kind, error.code), ("error", "runtime_unavailable"))
+        # The run and its re-run are killed.
+        kind, error = self.outcome_of(backend, runtime, poison)
+        self.assertEqual((kind, error.code), ("error", "runtime_unavailable"))
         self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "done")
 
     def test_a_request_started_at_two_fault_deaths_in_a_row_is_refused(self):
@@ -751,13 +911,58 @@ class ServerRecoveryTests(HarnessTestCase):
                 segfault if frame.prompt_tokens == poison else self.serve
             )(process, frame)
         )
-        for _ in range(2):
-            kind, error = self.outcome_of(backend, runtime, poison)
-            self.assertEqual((kind, error.code), ("error", "runtime_unavailable"))
+        # The run and its re-run die; then its client's next run, whose
+        # re-run is refused.
+        kind, error = self.outcome_of(backend, runtime, poison)
+        self.assertEqual((kind, error.code), ("error", "runtime_unavailable"))
         kind, error = self.outcome_of(backend, runtime, poison)
         self.assertEqual(
             (kind, error.status, error.code), ("error", 400, "request_quarantined")
         )
+        self.assertEqual(self.outcome_of(backend, runtime, (4, 5))[0], "done")
+
+    def test_a_fault_death_a_write_finds_first_keeps_its_suspects(self):
+        """A write that finds the dead engine's pipe broken before its output
+        is read, as a status refresh may, does not clear the requests that
+        engine started from the quarantine's suspects: a request whose run
+        and re-run died, the re-run's death not counted, is refused once its
+        client's next run dies too, its re-run refused."""
+        poison = (1, 2, 3)
+        # Each dying engine's generation and when a write has found it gone.
+        write_failed = {}
+
+        def refresh_status():
+            with contextlib.suppress(engine_runtime.EngineRuntimeError):
+                runtime.status(timeout=1.0)
+
+        def segfault_then_write(process, frame):
+            failed = write_failed[runtime._generation] = threading.Event()
+
+            def broken_pipe(_data):
+                failed.set()
+                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+            process.stdin.write = broken_pipe
+            process.send(wire.StartEvent(frame.request_id, 0, 0))
+            process.crash(signal.SIGSEGV)
+            threading.Thread(target=refresh_status, daemon=True).start()
+
+        factory, runtime, backend = self.quarantine_server(
+            lambda process, frame: (
+                segfault_then_write if frame.prompt_tokens == poison else self.serve
+            )(process, frame)
+        )
+        # The reader takes a dying engine's StartEvent only once the write has
+        # failed.
+        self.enterContext(starts_read_late(runtime, write_failed.get))
+        kind, error = self.outcome_of(backend, runtime, poison)
+        self.assertEqual((kind, error.code), ("error", "runtime_unavailable"))
+        kind, error = self.outcome_of(backend, runtime, poison)
+        self.assertEqual(
+            (kind, error.status, error.code), ("error", 400, "request_quarantined")
+        )
+        # Its two runs and its re-run each failed an engine.
+        self.assertEqual(len(factory.processes), 4)
         self.assertEqual(self.outcome_of(backend, runtime, (4, 5))[0], "done")
 
     def test_requests_started_at_two_kills_mid_frame_are_not_quarantined(self):
@@ -780,9 +985,9 @@ class ServerRecoveryTests(HarnessTestCase):
                 killed_mid_frame if len(factory.processes) <= 2 else self.serve
             )(process, frame)
         )
-        for _ in range(2):
-            kind, error = self.outcome_of(backend, runtime, poison)
-            self.assertEqual((kind, error.code), ("error", "runtime_unavailable"))
+        # The run and its re-run are killed.
+        kind, error = self.outcome_of(backend, runtime, poison)
+        self.assertEqual((kind, error.code), ("error", "runtime_unavailable"))
         self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "done")
         # Both failures were the frame cut short.
         failures = [
@@ -804,16 +1009,67 @@ class ServerRecoveryTests(HarnessTestCase):
                 frame.prompt_tokens == poison and crash(process, frame)
             )
         )
-        for _ in range(2):
-            self.wait_until(lambda: runtime.ready and backend.recovery is None, 2)
-            waiting = make_job(201)
-            waiting.prompt_tokens = list(queued)
-            backend.submit(waiting)
-            factory.processes[-1].stdin.wait_for(wire.RequestFrame)
-            self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "error")
-            self.assertEqual(waiting.events.get(timeout=2)[0], "error")
+        # Both are re-run once: the queued one is in flight, unstarted, at
+        # both of the poison's failures.
+        self.wait_until(lambda: runtime.ready and backend.recovery is None, 2)
+        waiting = make_job(201)
+        waiting.prompt_tokens = list(queued)
+        backend.submit(waiting)
+        factory.processes[-1].stdin.wait_for(wire.RequestFrame)
+        self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "error")
+        self.assertEqual(waiting.events.get(timeout=2)[0], "error")
+        # Each of the two failures relaunched the engine.
+        self.wait_until(lambda: len(factory.processes) == 3, 2)
+        self.wait_until(lambda: runtime.ready and backend.recovery is None, 2)
         fingerprint = backend._generation_request(waiting).fingerprint
         self.assertFalse(backend.quarantine.refuses(fingerprint))
+        self.assertEqual(
+            self.outcome_of(backend, runtime, poison)[1].code, "request_quarantined"
+        )
+
+    def test_a_request_rerun_beside_one_that_fails_the_engine_is_served_again(self):
+        """A request started beside one that fails the engine is re-run beside
+        it, and started again as the other's re-run fails the engine too. A
+        failure while the engine ran only re-runs counts toward no
+        quarantine: the first is served when its client sends it again, and
+        the other is refused once a run its client sends again fails the
+        engine."""
+        poison, innocent = (1, 2, 3), (7, 8, 9)
+        crash = self.crash(b"engine_execution_failed")
+        # The innocent request's long prefill: started, without a token yet.
+        prefilling = [True]
+
+        def outcome(process, frame):
+            if frame.prompt_tokens == poison:
+                crash(process, frame)
+            elif frame.prompt_tokens == innocent and prefilling[0]:
+                process.send(wire.StartEvent(frame.request_id, 0, 0))
+            else:
+                self.serve(process, frame)
+
+        factory, runtime, backend = self.quarantine_server(outcome)
+        self.wait_until(lambda: runtime.ready and backend.recovery is None, 2)
+        job = make_job(201)
+        job.prompt_tokens = list(innocent)
+        backend.submit(job)
+        factory.processes[-1].stdin.wait_for(wire.RequestFrame)
+        kind, error = self.outcome_of(backend, runtime, poison)
+        self.assertEqual((kind, error.code), ("error", "runtime_unavailable"))
+        kind, error = self.events_to_terminal(job)[-1]
+        self.assertEqual((kind, error.code), ("error", "runtime_unavailable"))
+        # Each failed engine ran both: the runs, then the re-runs.
+        for process in factory.processes[:2]:
+            frames = process.stdin.messages(wire.RequestFrame)
+            self.assertEqual(
+                [frame.prompt_tokens for frame in frames], [innocent, poison]
+            )
+        prefilling[0] = False
+        self.assertEqual(self.outcome_of(backend, runtime, innocent)[0], "done")
+        kind, error = self.outcome_of(backend, runtime, poison)
+        self.assertEqual(
+            (kind, error.status, error.code), ("error", 400, "request_quarantined")
+        )
+        self.assertEqual(self.outcome_of(backend, runtime, innocent)[0], "done")
 
     def test_metal_out_of_memory_failures_do_not_count(self):
         """A command short of GPU memory says nothing about the requests it
@@ -825,8 +1081,10 @@ class ServerRecoveryTests(HarnessTestCase):
                 crash if len(factory.processes) <= 2 else self.serve
             )(process, frame)
         )
-        for _ in range(2):
-            self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "error")
+        # The run and its re-run fail the engine.
+        self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "error")
+        # Each of the two failures relaunched the engine.
+        self.wait_until(lambda: len(factory.processes) == 3, 2)
         self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "done")
 
     def test_generation_recovery_rejects_before_body_or_ingress_and_advertises_retry(
@@ -1071,7 +1329,11 @@ class ServerRecoveryTests(HarnessTestCase):
             self.wait_until(lambda: console.call_count >= 2)
             transport = backend.status()["transport"]
         failed, restart = (call.args[0] for call in console.call_args_list[:2])
-        self.assertEqual(failed, "Engine failed · native protocol reached EOF")
+        self.assertEqual(
+            failed,
+            "Engine failed · the engine was killed by SIGKILL, likely because "
+            "memory ran out",
+        )
         self.assertEqual(
             restart,
             "Engine restart failed · could not launch native engine: "
@@ -1098,7 +1360,11 @@ class ServerRecoveryTests(HarnessTestCase):
             self.wait_until(lambda: console.call_count >= 3)
         lines = [call.args[0] for call in console.call_args_list]
         self.assertEqual(len(lines), 3)
-        self.assertEqual(lines[0], "Engine failed · native protocol reached EOF")
+        self.assertEqual(
+            lines[0],
+            "Engine failed · the engine was killed by SIGKILL, likely because "
+            "memory ran out",
+        )
         self.assertRegex(
             lines[1], "^Engine restart failed · native engine executable is missing"
         )
@@ -1107,9 +1373,16 @@ class ServerRecoveryTests(HarnessTestCase):
         self.assertTrue(transport["stopped"])
         self.assertFalse(transport["recovering"])
 
+    @staticmethod
+    def events_to_terminal(job):
+        events = []
+        while not events or events[-1][0] not in ("done", "error"):
+            events.append(job.events.get(timeout=1))
+        return events
+
     def test_engine_failure_under_a_request_asks_its_client_to_retry(self):
-        # The engine stops, or breaks the protocol; either way it fails, and
-        # its requests with it.
+        # The engine stops, or breaks the protocol, after the request's first
+        # token; either way it fails, and its requests with it.
         protocol_failure = wire.ErrorEvent(
             wire.FailureClass.PROTOCOL_FATAL,
             0,
@@ -1150,9 +1423,12 @@ class ServerRecoveryTests(HarnessTestCase):
                     ),
                 ):
                     backend.submit(job)
-                    factory.processes[0].stdin.wait_for(wire.RequestFrame)
-                    fail(factory.processes[0])
-                    kind, error = job.events.get(timeout=1)
+                    process = factory.processes[0]
+                    (frame,) = process.stdin.wait_for(wire.RequestFrame)
+                    process.send(wire.StartEvent(frame.request_id, 0, 0))
+                    process.send(wire.TokensEvent(frame.request_id, 0, (7,)))
+                    fail(process)
+                    kind, error = self.events_to_terminal(job)[-1]
                     self.wait_until(lambda: console.called)
                 self.assertEqual(kind, "error")
                 self.assertEqual(
@@ -1169,6 +1445,55 @@ class ServerRecoveryTests(HarnessTestCase):
                 self.assertEqual(
                     console.call_args_list[0].args[0], f"Engine failed · {reason}"
                 )
+
+    def test_engine_failure_before_the_first_token_reruns_the_request(self):
+        """The restarted engine runs again a request its failed engine had
+        started without a token: the client sees one start and the re-run's
+        output, and the request log the failed run's end, then the re-run."""
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        records = []
+        backend = backend_api.NativeBackend(runtime, FakeTokenizer(), records.append)
+        self.addCleanup(backend.close)
+        job = make_job()
+        with mock.patch.object(backend_api, "print_status"):
+            backend.submit(job)
+            failed = factory.processes[0]
+            (frame,) = failed.stdin.wait_for(wire.RequestFrame)
+            failed_id = frame.request_id
+            failed.send(wire.StartEvent(failed_id, 0, 0))
+            failed.close_stdout()
+            self.wait_until(lambda: len(factory.processes) == 2, 2)
+            relaunched = factory.processes[1]
+            (frame,) = relaunched.stdin.wait_for(wire.RequestFrame, timeout=2)
+            self.assertEqual(frame.prompt_tokens, (11, 12, 13, 14))
+            relaunched.send(wire.StartEvent(frame.request_id, 0, 0))
+            relaunched.send(wire.TokensEvent(frame.request_id, 0, (4,)))
+            relaunched.send(
+                wire.DoneEvent(
+                    frame.request_id, wire.FinishReason.STOP, 4, 1, 100, 200, 350, ()
+                )
+            )
+            events = self.events_to_terminal(job)
+        kinds = [kind for kind, _ in events]
+        self.assertEqual(kinds.count("start"), 1)
+        self.assertEqual(kinds[-1], "done")
+        self.assertNotIn("error", kinds)
+        self.assertEqual(
+            "".join(payload for kind, payload in events if kind == "text"),
+            FakeTokenizer().decode([4]),
+        )
+        self.assertEqual(
+            [(record["outcome"], record["request_id"]) for record in records],
+            [
+                ("started", failed_id),
+                ("retry", failed_id),
+                ("started", frame.request_id),
+                ("stop", frame.request_id),
+            ],
+        )
 
     def test_recovery_refusals_carry_the_last_engine_failure(self):
         runtime = RecoveringRuntime()
@@ -1233,7 +1558,9 @@ class ServerRecoveryTests(HarnessTestCase):
                     unprepared_hold(),
                     mock.patch.object(api, "load_thinking_key", return_value=None),
                     mock.patch.object(
-                        api.AutoTokenizer, "from_pretrained", return_value=object()
+                        transformers.AutoTokenizer,
+                        "from_pretrained",
+                        return_value=object(),
                     ),
                     mock.patch.object(api, "validate_tokenizer"),
                     mock.patch.object(api, "thinking_end_tokens", return_value=None),
@@ -1245,6 +1572,7 @@ class ServerRecoveryTests(HarnessTestCase):
                             process_factory=factory, **options
                         ),
                     ),
+                    mock.patch.object(api, "ConstraintFactory"),
                     mock.patch.object(api, "FrontendServer"),
                     mock.patch.object(api.signal, "signal"),
                     mock.patch("sys.stdout", new_callable=io.StringIO),

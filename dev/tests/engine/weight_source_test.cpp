@@ -6,13 +6,22 @@
 #include "model/WeightSource.hpp"
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <stdexcept>
+#include <thread>
+#include <utility>
 #include <vector>
 
 using namespace splash::model;
@@ -55,6 +64,213 @@ void aNewFileAtThePathChangesNothing(const std::filesystem::path &path) {
   require(byte[0] == kBytes[1], "a source read the file that replaced it");
 }
 
+// A read as the aligned blocks it lies in (SourceRead::Blocks) is the bytes a
+// plain read gives: within a block, across two, ending in the file's short
+// last block, past the widest span it takes as blocks, through a tensor, and
+// from threads at once, each with its own buffer.
+void readsBlocksAsPlain(const std::filesystem::path &path) {
+  std::vector<uint8_t> bytes(kBlockReadBytes + 3 * 4096 + 100);
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i * 131 + i / 251);
+  splash::test::writeFile(path, bytes);
+  const WeightSource source(path);
+  const std::vector<std::pair<uint64_t, uint64_t>> spans{
+      {5, 64}, {4096 - 30, 72}, {bytes.size() - 72, 72}, {bytes.size() - 1, 1}, {1, kBlockReadBytes + 2 * 4096}};
+  std::vector<std::thread> threads;
+  std::atomic<bool> wrong = false;
+  for (uint32_t thread = 0; thread < 3; ++thread)
+    threads.emplace_back([&] {
+      for (const auto &[offset, size] : spans) {
+        std::vector<uint8_t> plain(size), blocks(size);
+        source.readFile(offset, plain);
+        source.readFile(offset, blocks, SourceRead::Blocks);
+        if (plain != blocks || !std::equal(blocks.begin(), blocks.end(), bytes.begin() + offset)) wrong = true;
+      }
+    });
+  for (std::thread &thread : threads) thread.join();
+  require(!wrong, "a read as blocks differs from the file's bytes");
+  const SourceTensor tensor{&source, "U8", {4096}, 4000, 4096};
+  std::array<uint8_t, 8> read{};
+  tensor.read(90, read, SourceRead::Blocks);
+  require(std::equal(read.begin(), read.end(), bytes.begin() + 4090), "a tensor's read as blocks is not its bytes");
+}
+
+// Whether each 16 KiB page of the file at `path` is in the file cache, after
+// its pages were dropped when `drop`.
+std::vector<bool> cachedPages(const std::filesystem::path &path, bool drop) {
+  constexpr size_t kPage = 16384;
+  const int file = open(path.c_str(), O_RDONLY);
+  require(file >= 0, "open the cache fixture");
+  const size_t bytes = std::filesystem::file_size(path);
+  void *mapped = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, file, 0);
+  close(file);
+  require(mapped != MAP_FAILED, "map the cache fixture");
+  if (drop) require(!msync(mapped, bytes, MS_INVALIDATE), "drop the cache fixture's pages");
+  std::vector<char> resident((bytes + kPage - 1) / kPage);
+  const bool queried = !mincore(mapped, bytes, resident.data());
+  munmap(mapped, bytes);
+  require(queried, "query the cache fixture's pages");
+  std::vector<bool> result;
+  for (const char page : resident) result.push_back(page & MINCORE_INCORE);
+  return result;
+}
+
+// A source opened again to read through the file cache (WeightReads::Cached)
+// reads the same bytes, Plain for Blocks, from threads at once, at its data
+// offset, and keeps the pages it read in the cache, where an uncached
+// source's reads, at their own offset or as blocks, keep none. A file
+// written, replaced or removed since the source opened is not opened again,
+// and a short one is named.
+void readsThroughTheFileCache(const std::filesystem::path &path) {
+  std::vector<uint8_t> bytes(8 * 16384);
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i * 151 + i / 509);
+  splash::test::writeFile(path, bytes);
+  {
+    const int file = open(path.c_str(), O_RDONLY);
+    require(file >= 0 && !fsync(file), "sync the cache fixture");
+    close(file);
+  }
+  WeightSource uncached(path);
+  uncached.setDataOffset(100);
+  const std::shared_ptr<const WeightSource> cached = reopenWeightSource(uncached, WeightReads::Cached);
+  require(cached->dataOffset() == 100 && cached->identity() == uncached.identity(),
+          "a source opened again is another file or offset");
+
+  require(std::ranges::none_of(cachedPages(path, true), std::identity{}), "the fixture's pages were not dropped");
+  std::array<uint8_t, 4> piece{};
+  uncached.readFile(16384 + 4, piece);
+  uncached.readFile(2 * 16384 + 4, piece, SourceRead::Blocks);
+  cached->readFile(5 * 16384 + 4, piece);
+  cached->readFile(6 * 16384 + 4, piece, SourceRead::Blocks);
+  const std::vector<bool> pages = cachedPages(path, false);
+  require(!pages[1] && !pages[2], "an uncached read kept its page in the file cache");
+  require(pages[5] && pages[6], "a cached read did not keep its page in the file cache");
+
+  const std::vector<std::pair<uint64_t, uint64_t>> spans{{0, 4}, {4096 - 2, 4}, {16384 - 30, 72}, {bytes.size() - 104, 4}};
+  std::vector<std::thread> threads;
+  std::atomic<bool> wrong = false;
+  for (uint32_t thread = 0; thread < 4; ++thread)
+    threads.emplace_back([&] {
+      for (uint32_t round = 0; round < 64; ++round)
+        for (const auto &[offset, size] : spans) {
+          std::vector<uint8_t> plain(size), blocks(size), direct(size);
+          cached->readData(offset, plain);
+          cached->readData(offset, blocks, SourceRead::Blocks);
+          uncached.readData(offset, direct, SourceRead::Blocks);
+          if (plain != blocks || plain != direct || !std::equal(plain.begin(), plain.end(), bytes.begin() + 100 + offset))
+            wrong = true;
+        }
+    });
+  for (std::thread &thread : threads) thread.join();
+  require(!wrong, "a cached read differs from the file's bytes");
+
+  const auto replacement = path.parent_path() / "cached-replacement";
+  splash::test::writeFile(replacement, bytes);
+  std::filesystem::rename(replacement, path);
+  require(!reopenWeightSource(uncached, WeightReads::Cached), "a source was opened again on the file that replaced it");
+  uncached.checkUnchanged();
+  const WeightSource replaced(path);
+  const int file = open(path.c_str(), O_WRONLY);
+  const uint8_t value = 9;
+  require(file >= 0 && pwrite(file, &value, 1, 0) == 1, "write the cache fixture");
+  close(file);
+  require(!reopenWeightSource(replaced, WeightReads::Cached), "a source was opened again on a file written since");
+  {
+    const auto moved = path.parent_path() / "cached-moved";
+    const WeightSource removed(path);
+    std::filesystem::rename(path, moved);
+    require(!reopenWeightSource(removed, WeightReads::Cached), "a source was opened again on a file removed since");
+    std::filesystem::rename(moved, path);
+  }
+  const std::shared_ptr<const WeightSource> shortened = reopenWeightSource(WeightSource(path), WeightReads::Cached);
+  std::filesystem::resize_file(path, 2);
+  rejects([&] { shortened->readData(0, piece); }, "truncated weight file: " + path.string(),
+          "a cached read of a short file was reported without its path");
+  rejects([&] { shortened->readData(0, piece, SourceRead::Blocks); }, "truncated weight file: " + path.string(),
+          "a cached read as blocks of a short file was reported without its path");
+}
+
+// The host's room for cached pages: normal pressure, and the file-backed
+// pages at least the pages' bytes above the floor.
+void judgesTheFileCacheRoom() {
+  constexpr uint64_t kGiB = 1ull << 30, planes = kGiB;
+  const FileCacheSample host{.normalPressure = true, .fileBackedBytes = 4 * kGiB + planes, .floorBytes = 4 * kGiB};
+  require(fileCacheRoom(host, planes), "pages above the floor had no room");
+  require(!fileCacheRoom({true, host.fileBackedBytes - 1, host.floorBytes}, planes),
+          "pages that reach into the floor had room");
+  require(!fileCacheRoom({false, 64 * kGiB, host.floorBytes}, planes), "pages had room under pressure");
+  require(!fileCacheRoom({true, 2 * kGiB, host.floorBytes}, 0), "a file cache under its floor had room");
+  // A Mac reports its pressure and its file cache's floor; a virtual machine,
+  // such as a hosted CI runner, may report no floor, and then spans read
+  // uncached (fallsBackWhenTheHostHasNoRoom).
+  const std::optional<FileCacheSample> live = sampleFileCache();
+  if (live && live->floorBytes > 0)
+    require(live->fileBackedBytes > 0, "a host with a file cache floor reported no file pages");
+}
+
+// Spans read through the file cache while the host has room, uncached once it
+// has not, with the pages they kept dropped and no other page; the host is
+// sampled once an interval, by one reader at a time.
+void fallsBackWhenTheHostHasNoRoom(const std::filesystem::path &path) {
+  constexpr uint64_t kPage = 16384;
+  std::vector<uint8_t> bytes(8 * kPage);
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i * 37 + i / 1021);
+  splash::test::writeFile(path, bytes);
+  const WeightSource uncached(path);
+  const std::shared_ptr<const WeightSource> cached = reopenWeightSource(uncached, WeightReads::Cached);
+  require(cached != nullptr, "the fixture was not opened again");
+
+  FileCacheSample host{.normalPressure = true, .fileBackedBytes = 8 * kPage, .floorBytes = 0};
+  std::atomic<uint32_t> samples = 0, sampling = 0;
+  std::atomic<bool> overlapped = false;
+  CachedSpans spans({{cached.get(), 4 * kPage + 100, 2 * kPage}}, [&]() -> std::optional<FileCacheSample> {
+    if (sampling.fetch_add(1)) overlapped = true;
+    ++samples;
+    const FileCacheSample sample = host;
+    sampling.fetch_sub(1);
+    return sample;
+  }, std::chrono::nanoseconds(0));
+  require(spans.bytes() == 2 * kPage, "the spans' bytes were not counted");
+
+  host.fileBackedBytes = 2 * kPage - 1; // their bytes, less one, above the floor
+  require(!spans.cached(), "spans without room for them read cached");
+  host.fileBackedBytes = 2 * kPage;
+  require(spans.cached(), "spans with room read uncached");
+  require(std::ranges::none_of(cachedPages(path, true), std::identity{}), "the fixture's pages were not dropped");
+  std::array<uint8_t, 4> piece{};
+  for (const uint64_t page : {1, 4, 5, 6}) cached->readFile(page * kPage + 8, piece);
+  require(spans.cached(), "kept spans with room read uncached");
+  host.fileBackedBytes = 2 * kPage - 1;
+  require(!spans.cached(), "kept spans reaching into the floor read cached");
+  std::vector<bool> pages = cachedPages(path, false);
+  require(!pages[4] && !pages[5] && !pages[6], "the spans' pages stayed in the file cache");
+  require(pages[1], "a page outside the spans was dropped");
+
+  host.fileBackedBytes = 8 * kPage;
+  require(spans.cached(), "spans with room again read uncached");
+  cached->readFile(5 * kPage + 8, piece);
+  host.normalPressure = false;
+  require(!spans.cached(), "spans read cached under pressure");
+  require(!cachedPages(path, false)[5], "the spans' pages stayed in the file cache under pressure");
+  host.normalPressure = true;
+  CachedSpans unsampled({{cached.get(), 0, kPage}}, [] { return std::optional<FileCacheSample>{}; },
+                        std::chrono::nanoseconds(0));
+  require(!unsampled.cached(), "spans read cached on a host that could not be sampled");
+
+  const uint32_t before = samples;
+  CachedSpans paced({{cached.get(), 0, kPage}}, [&] { return std::optional<FileCacheSample>{host}; },
+                    std::chrono::hours(1));
+  std::vector<std::thread> threads;
+  std::atomic<uint32_t> readCached = 0;
+  for (uint32_t thread = 0; thread < 8; ++thread)
+    threads.emplace_back([&] {
+      for (uint32_t round = 0; round < 1000; ++round) readCached += spans.cached() + paced.cached();
+    });
+  for (std::thread &thread : threads) thread.join();
+  require(!overlapped, "the host was sampled by two readers at once");
+  require(samples > before, "spans of no interval were not sampled again");
+  require(readCached >= 8 * 1000, "spans with room read uncached under readers at once");
+}
+
 void aFailingSourceIsNamed(const std::filesystem::path &path) {
   const auto missing = path.parent_path() / "missing.gguf";
   rejects([&] { static_cast<void>(WeightSource(missing)); }, "unable to open " + missing.string(),
@@ -66,6 +282,8 @@ void aFailingSourceIsNamed(const std::filesystem::path &path) {
   std::array<uint8_t, 4> bytes{};
   rejects([&] { source.readData(0, bytes); }, "truncated weight file: " + path.string(),
           "a failed read was reported without its path");
+  rejects([&] { source.readData(0, bytes, SourceRead::Blocks); }, "truncated weight file: " + path.string(),
+          "a failed read as blocks was reported without its path");
 }
 
 } // namespace
@@ -79,8 +297,13 @@ int main() {
     aWriteToTheOpenFileIsRejected(path);
     splash::test::writeFile(path, kBytes);
     aNewFileAtThePathChangesNothing(path);
+    readsBlocksAsPlain(directory.path() / "blocks.bin");
+    readsThroughTheFileCache(directory.path() / "cached.bin");
+    judgesTheFileCacheRoom();
+    fallsBackWhenTheHostHasNoRoom(directory.path() / "spans.bin");
     aFailingSourceIsNamed(path);
-    std::cout << "weight source: reads, writes to the open file, replacement and naming PASS\n";
+    std::cout << "weight source: reads, reads as blocks, reads through the file cache while the host has room, "
+                 "writes to the open file, replacement and naming PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

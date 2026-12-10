@@ -229,6 +229,12 @@ def _claude(path, server, environment, arguments):
         CLAUDE_CODE_USE_VERTEX="0",
         CLAUDE_CODE_USE_FOUNDRY="0",
     )
+    # Splash gives no verdict on a tool call, so auto mode's review stays with
+    # the client: its own classifier requests, which the served model answers
+    # (a prompt of about 30K tokens, prefilled once). Asked, a server that
+    # returns none costs the first request; Claude Code 2.1.269 and 2.1.277,
+    # which read no such variable, ask on every request and deny the calls.
+    environment["CLAUDE_CODE_AUTO_MODE_SERVER"] = "0"
     # Auto mode adds classifier inference to tool approval. Start in the
     # normal approval mode, even if the user's global default is auto.
     return [
@@ -434,7 +440,9 @@ def _write_hermes_profile(home, server, environment, created=False):
     import yaml
 
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = home / "config.yaml"
+    # Write through a symlinked config.yaml, as dotfile managers link it and
+    # Hermes's own writes keep it.
+    path = (home / "config.yaml").resolve()
     invalid = f"Invalid Hermes profile: {path}"
     try:
         profile = yaml.safe_load(path.read_text()) if path.exists() else None
@@ -465,7 +473,9 @@ def _write_hermes_profile(home, server, environment, created=False):
         # Later versions ignore it and leave the limit to the server.
         max_tokens=server.response_tokens,
     )
-    _replace_file(path, yaml.safe_dump(profile, sort_keys=False))
+    # The rewrite keeps every value, and non-ASCII text unescaped, as Hermes
+    # writes it; not the file's comments or layout, which PyYAML drops.
+    _replace_file(path, yaml.safe_dump(profile, sort_keys=False, allow_unicode=True))
 
 
 def _pi(path, server, environment, arguments):
@@ -492,14 +502,18 @@ def _write_pi_provider(path, provider, server, environment):
     # file: each reads and replaces it under the lock, so none replaces it
     # with a copy that lacks another's provider.
     with _locked(path.parent):
-        invalid = f"Invalid Pi models.json: {path}"
         try:
             config = json.loads(path.read_text()) if path.exists() else {}
         except ValueError as error:
-            raise ClientError(invalid) from error
+            raise ClientError(
+                f"Pi's models.json is not plain JSON: {path}: {error}. splash pi "
+                "rewrites the file as JSON, which would drop any comments or "
+                "trailing commas Pi accepts in it; make it plain JSON and run "
+                "splash pi again."
+            ) from error
         providers = config.get("providers", {}) if isinstance(config, dict) else None
         if not isinstance(providers, dict):
-            raise ClientError(invalid)
+            raise ClientError(f"Invalid Pi models.json: {path}")
         # Pi reads the key from its environment for each request; the server's
         # key is never saved. Pi before 0.77 reads only a bare variable name,
         # Pi 0.79.4 and later only "$NAME"; every version runs a value that

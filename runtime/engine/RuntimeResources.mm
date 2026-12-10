@@ -21,6 +21,7 @@
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -47,27 +48,18 @@ uint64_t mebibytes(uint64_t bytes) noexcept { return bytes / kMiB; }
 // The startup admission rule. Deliberately independent of the model size:
 // it is checked here again at every Metal operation, each image's
 // allocation included, as loading and warmup build the residency up.
-void requireStartupHeadroom(
-    const MemoryGovernor::HostMemoryProvider &hostMemory, uint64_t reserveBytes,
-    MemoryPressure pressure) {
+void requireStartupHeadroom(const MemoryGovernor::HostMemoryProvider &hostMemory, uint64_t reserveBytes,
+                            MemoryPressure pressure) {
   const std::optional<HostMemory> host = hostMemory();
-  const std::optional<uint64_t> available =
-      host ? std::optional<uint64_t>(host->available) : std::nullopt;
-  if (!available || *available <= reserveBytes ||
-      pressure == MemoryPressure::Critical) {
-    std::ostringstream message;
-    message << "not enough free memory to start (";
-    if (!available)
-      message << "reclaimable host memory cannot be measured";
-    else
-      message << mebibytes(*available) << " MiB reclaimable, "
-              << mebibytes(reserveBytes) << " MiB protected for macOS, system "
-              << "pressure " << memoryPressureName(pressure);
-    message << "): close other applications for the best performance, or pass "
-               "--max-memory to limit Splash's memory";
-    throw metal::MetalAllocationError(message.str(),
-                                      metal::AllocationFailure::HostPressure);
-  }
+  if (host && host->available > reserveBytes && pressure != MemoryPressure::Critical)
+    return;
+  std::ostringstream why;
+  if (host)
+    why << mebibytes(host->available) << " MiB reclaimable, " << mebibytes(reserveBytes)
+        << " MiB protected for macOS, system pressure " << memoryPressureName(pressure);
+  else
+    why << "reclaimable host memory cannot be measured";
+  throw metal::MetalAllocationError(startMemoryRefusal(why.str()), metal::AllocationFailure::HostPressure);
 }
 
 // The format of a persistent cache's files and of what its copies hold. A
@@ -96,15 +88,21 @@ void excludeFromBackups(const std::filesystem::path &root) {
             error.localizedDescription.UTF8String, ").");
 }
 
+// A KV file of the tier, one for each component of a block's copy
+// (kv::SlotFormat), base first: its slots' size and options.
+struct KvFile final {
+  uint64_t slotBytes = 0;
+  model::SlotFile::Options options;
+};
+
 // A persistent tier's directory under root and its files, each with its
 // slots' size and options, empty when another process holds the directory or
 // it cannot be used: the tier then keeps temporary files, as without one. A
-// root it makes is excluded from backups. The KV file's records keep labels
+// root it makes is excluded from backups. The KV files' records keep labels
 // of kvLabelBytes.
 PersistentCacheFiles openPersistentCache(const std::filesystem::path &root,
                                          const std::string &cacheNamespace,
-                                         uint64_t kvSlotBytes, uint32_t kvLabelBytes,
-                                         const model::SlotFile::Options &kvOptions,
+                                         const std::vector<KvFile> &kvFiles, uint32_t kvLabelBytes,
                                          uint64_t stateSlotBytes, const model::SlotFile::Options &stateOptions,
                                          const std::shared_ptr<model::DiskBudget> &budget,
                                          const std::function<bool()> &cancelled) {
@@ -126,11 +124,13 @@ PersistentCacheFiles openPersistentCache(const std::filesystem::path &root,
     const std::vector<std::byte> tag(reinterpret_cast<const std::byte *>(cacheNamespace.data()),
                                      reinterpret_cast<const std::byte *>(cacheNamespace.data()) +
                                          cacheNamespace.size());
-    files.kv = std::make_shared<model::SlotFile>(
-        kvSlotBytes, budget,
-        model::SlotFile::Persistence{files.directory->kvSlots(), files.directory->kvRecords(),
-                                     tag, kvLabelBytes},
-        kvOptions);
+    for (size_t part = 0; part < kvFiles.size(); ++part)
+      files.kv.push_back(std::make_shared<model::SlotFile>(
+          kvFiles[part].slotBytes, budget,
+          model::SlotFile::Persistence{part ? files.directory->kvWindowSlots() : files.directory->kvSlots(),
+                                       part ? files.directory->kvWindowRecords() : files.directory->kvRecords(),
+                                       tag, kvLabelBytes},
+          kvFiles[part].options));
     files.states = std::make_shared<model::SlotFile>(
         stateSlotBytes, budget,
         model::SlotFile::Persistence{files.directory->stateSlots(),
@@ -144,7 +144,7 @@ PersistentCacheFiles openPersistentCache(const std::filesystem::path &root,
 }
 
 // The disk tier's startup line: where its files are, its limit and why, its
-// write budget and what passes it when one is set, what it holds and stages
+// write budget and what it caps when one is set, what it holds and stages
 // through, and how to turn it off.
 void reportDiskTier(const DiskSpace &space, const model::DiskBudget &budget, uint64_t writesPerDay,
                     std::string_view files, uint64_t kvSlotBytes, uint64_t stateBytes) {
@@ -169,22 +169,15 @@ void reportDiskTier(const DiskSpace &space, const model::DiskBudget &budget, uin
   line << ")";
   if (writesPerDay)
     line << "; a write budget of " << gibibytes(writesPerDay)
-         << " a day, which the states conversations resume from and KV pages pass, starting with "
-            "a quarter of a day's";
+         << " a day, starting with a quarter of a day's; while it is spent the cache writes nothing and "
+            "keeps to memory until it refills";
   line << "; ";
   if (kvSlotBytes)
     line << "KV pages of " << kvSlotBytes / 1024 << " KiB and ";
   line << "states of " << mebibytes(stateBytes) << " MiB, a state's write staging through "
-       << mebibytes(stateBytes) << " MiB of the memory plan; --max-cache-disk 0 turns it off.";
+       << mebibytes(stateBytes) << " MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 "
+       << "turns it off.";
   logLine(line.str());
-}
-
-// The split's part of what the engine gives back while idle, if it runs one.
-std::optional<ReleasableMemory::Split> idleSplit(ops::AneFfn *split) {
-  if (!split)
-    return std::nullopt;
-  return ReleasableMemory::Split{[split] { return split->release(); },
-                                 [split] { split->restore(); }};
 }
 
 // The SSD cache tier as a start opens its files (openDiskTier): its budget,
@@ -194,9 +187,11 @@ std::optional<ReleasableMemory::Split> idleSplit(ops::AneFfn *split) {
 struct DiskTier final {
   std::shared_ptr<model::DiskBudget> budget;
   std::shared_ptr<model::SlotFile> states;
-  std::shared_ptr<model::SlotFile> kv;
+  std::vector<std::shared_ptr<model::SlotFile>> kv;
   PersistentCacheFiles persistent;
   std::unique_ptr<DiskSpace> space;
+  // Why it is off though it had a quota (its "SSD cache off" line).
+  std::string offReason;
 };
 
 // Opens the tier's files where the disk takes them, with `quotaBytes` (none
@@ -211,8 +206,7 @@ struct DiskTier final {
 // tier's KV, and the room bounds each request's commitment instead
 // (Engine::admitSpill). Every start removes the root's stale caches.
 DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &cacheNamespace,
-                      uint64_t quotaBytes, uint64_t kvSlotBytes, uint32_t kvLabelBytes,
-                      const model::SlotFile::Options &kvOptions,
+                      uint64_t quotaBytes, const std::vector<KvFile> &kvFiles, uint32_t kvLabelBytes,
                       uint64_t stateBytes, const model::SlotFile::Options &stateOptions, bool relaunchSpills) {
   DiskTier tier;
   // The cache root's caches nobody holds, this start's own included, looked
@@ -244,28 +238,27 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
       }
     }
     if (config.persistentCache && !rootRefusal) {
-      tier.persistent = openPersistentCache(config.cacheRoot, cacheNamespace, kvSlotBytes, kvLabelBytes,
-                                            kvOptions, stateSlotBytes, stateOptions, tier.budget,
+      tier.persistent = openPersistentCache(config.cacheRoot, cacheNamespace, kvFiles, kvLabelBytes,
+                                            stateSlotBytes, stateOptions, tier.budget,
                                             config.cancelled);
       tier.states = tier.persistent.states;
     }
-    std::optional<std::string> off;
     if (!tier.states && temporaryRefusal) {
       if (rootRefusal)
-        off = "for its root, " + *rootRefusal + "; for temporary files, " + *temporaryRefusal;
+        tier.offReason = "for its root, " + *rootRefusal + "; for temporary files, " + *temporaryRefusal;
       else
-        off = config.persistentCache ? "for temporary files, " + *temporaryRefusal : *temporaryRefusal;
+        tier.offReason = config.persistentCache ? "for temporary files, " + *temporaryRefusal : *temporaryRefusal;
     } else if (!tier.states) {
       if (rootRefusal)
         logLine("Persistent cache off: ", *rootRefusal, "; the SSD cache keeps temporary files.");
       try {
         tier.states = std::make_shared<model::SlotFile>(stateSlotBytes, tier.budget, stateOptions);
       } catch (const std::exception &error) {
-        off = error.what();
+        tier.offReason = error.what();
       }
     }
-    if (off) {
-      logLine("SSD cache off: ", *off, "; the state staging the plan set aside stays unused.");
+    if (!tier.offReason.empty()) {
+      logLine("SSD cache off: ", tier.offReason, "; the state staging the plan set aside stays unused.");
       tier.budget.reset();
     }
   }
@@ -279,13 +272,14 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
     return tier;
   tier.kv = tier.persistent.kv;
   try {
-    if (!tier.kv)
-      tier.kv = std::make_shared<model::SlotFile>(kvSlotBytes, tier.budget, kvOptions);
+    for (size_t part = tier.kv.size(); part < kvFiles.size(); ++part)
+      tier.kv.push_back(std::make_shared<model::SlotFile>(kvFiles[part].slotBytes, tier.budget, kvFiles[part].options));
   } catch (const std::exception &error) {
     // The persistent files are open by now; without the tier nothing would
     // keep or replace their copies.
     if (tier.persistent.directory)
       throw;
+    tier.kv.clear();
     logLine("SSD cache KV storage disabled; state storage remains enabled (", error.what(), ").");
   }
   // The volume sizes the tier before it takes anything back, read through
@@ -295,8 +289,7 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
   // Its links are resolved now, so that a measure after the folder went still
   // reads the volume that holds the open files.
   std::vector<std::shared_ptr<model::SlotFile>> files{tier.states};
-  if (tier.kv)
-    files.push_back(tier.kv);
+  files.insert(files.end(), tier.kv.begin(), tier.kv.end());
   const std::filesystem::path directory =
       tier.persistent.directory ? config.cacheRoot : std::filesystem::temp_directory_path();
   std::error_code unresolved;
@@ -311,7 +304,11 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
                  tier.persistent.directory
                      ? "persistent files in " + tier.persistent.directory->path().string()
                      : "temporary files in " + directory.string(),
-                 tier.kv ? kvSlotBytes : 0, stateBytes);
+                 tier.kv.empty() ? 0 : std::accumulate(kvFiles.begin(), kvFiles.end(), uint64_t{0},
+                                                       [](uint64_t bytes, const KvFile &file) {
+                                                         return bytes + file.slotBytes;
+                                                       }),
+                 stateBytes);
   return tier;
 }
 
@@ -321,10 +318,14 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
 // cache.
 RuntimeResourcesError planRefusal(const StreamedMemoryResult &result, uint64_t configuredLimitBytes,
                                   uint64_t hardBudgetBytes, const model::StreamableWeights &streamable,
-                                  const model::ModelDescriptor &model) {
+                                  const model::ModelDescriptor &model, uint32_t lanes) {
   if (!result.requiredBytes)
     return RuntimeResourcesError(RuntimeResourceStage::Configuration, result.error);
-  std::string floors = "model weights with the runtime reserves, one lane's state, the KV runway";
+  std::string floors = "model weights and their arenas" +
+                       (lanes > model::ExecutionLimits::defaultLanes
+                            ? " of " + std::to_string(lanes) + " lanes (--max-concurrent-requests; fewer take less)"
+                            : std::string()) +
+                       " with the runtime reserves, one lane's state, the KV runway";
   if (streamable.expertBytes || streamable.tableBytes)
     floors += ", the streamed stores at their smallest or at the size --expert-memory or --ple-memory sets";
   if (model.capabilities.sparseKv)
@@ -362,17 +363,14 @@ std::string_view streamedOnlyIn(const StreamedMemoryPlan &plan, const StreamedMe
   return {};
 }
 
-// Whether a model loaded with `loaded` holds the stores `next` gives: each
-// part's, and the routed experts' store's floor. A store no size sets keeps
-// a share of its slots as its floor (model::ExpertStoreOptions::floorShare),
-// which matters only above its smallest size (`expertMinimumBytes`): at that
-// size every slot is its floor at any share.
-bool holdsStores(const model::ModelLoadOptions &loaded, const model::ModelLoadOptions &next,
-                 const model::StreamableWeights &streamable) {
-  const bool floorByShare = !loaded.expertFloorBytes && loaded.expertMemoryBytes > streamable.expertMinimumBytes;
-  return loaded.expertMemoryBytes == next.expertMemoryBytes && loaded.expertFloorBytes == next.expertFloorBytes &&
-         loaded.streamedTableBytes == next.streamedTableBytes &&
-         (!floorByShare || loaded.expertFloorShare == next.expertFloorShare);
+// Whether the routed experts' store of a model loaded with `loaded` keeps the
+// floor a share of `share` of its slots gives: a store no size sets keeps a
+// share of its slots as its floor (model::ExpertStoreOptions::floorShare),
+// which matters only above its smallest size (`expertMinimumBytes`), where
+// every slot is its floor at any share; a model without one keeps any.
+bool keepsFloor(const model::ModelLoadOptions &loaded, double share, const model::StreamableWeights &streamable) {
+  return loaded.expertFloorBytes || loaded.expertMemoryBytes <= streamable.expertMinimumBytes ||
+         loaded.expertFloorShare == share;
 }
 
 // What streams of the loaded model, and how an automatic part's store was
@@ -424,16 +422,50 @@ void reportStreamedStores(const model::LoadedModel &loaded, const model::Streama
   }
 }
 
-// The rows the target's decode cycles verify (--verify-rows), and why.
-void reportVerifyRows(const model::LoadedModel &loaded, model::VerifyRows rows) {
-  if (model::budgetsVerifyRows(loaded, rows))
-    logLine("Decode cycles verify the rows the verify budget chooses (--verify-rows auto, as ", loaded.name(),
-            " is a MoE target): greedy and seeded outputs can differ from run to run.");
-  else if (rows == model::VerifyRows::All)
+// The rows the target's decode cycles verify (--verify-rows), and why: those
+// its cycles' cost line's floor passes where its experts stream
+// (model::CostLine).
+void reportVerifyRows(model::VerifyRows rows, bool streamed) {
+  if (rows == model::VerifyRows::All)
     logLine("Decode cycles verify every row of the draft's block (--verify-rows all).");
   else
-    logLine("Decode cycles verify every row of the draft's block (--verify-rows auto, as ", loaded.name(),
-            " is dense).");
+    logLine("Decode cycles verify the rows ",
+            streamed ? "their cost line's floor passes" : "of the step their measured costs choose",
+            " (--verify-rows auto): greedy and seeded outputs can differ from run to run.");
+}
+
+// Where the budget runs fewer requests at once than the lanes: how many,
+// why, and what would hold one more, in the knob that moves the state and KV
+// budget: --max-memory where it was set and the Mac allows more, a smaller
+// --expert-memory where the routed experts stream (their store takes the
+// rest of the memory), or a smaller --max-context.
+void reportConcurrentRequests(const EngineMemoryBreakdown &budget, uint32_t served, const model::ExpertStore *store) {
+  const uint32_t requests = budget.concurrentRequests;
+  if (requests >= budget.maximumBatchWidth)
+    return;
+  std::vector<std::string> remedies;
+  if (store) {
+    const uint64_t cap = store->stats().capBytes;
+    if (cap > budget.moreRequestsBytes)
+      remedies.push_back("--expert-memory " + std::to_string((cap - budget.moreRequestsBytes) / kMiB) +
+                         "M or less (its store holds " + std::to_string(cap / kMiB) + " MiB)");
+  } else if (budget.configuredMemoryLimitBytes) {
+    const uint64_t asked = budget.hardBudgetBytes + budget.moreRequestsBytes;
+    if (EngineMemoryPolicy::hardBudgetBytes(budget.recommendedWorkingSetBytes, asked, budget.physicalMemoryBytes) ==
+        asked)
+      remedies.push_back("--max-memory " + std::to_string((asked + kMiB - 1) / kMiB) + "M or more");
+  }
+  if (budget.moreRequestsContextTokens)
+    remedies.push_back("--max-context " + std::to_string(budget.moreRequestsContextTokens) + " or less");
+  std::string more;
+  for (size_t index = 0; index < remedies.size(); ++index)
+    more += (index ? ", or " : "") + remedies[index];
+  logLine("Memory runs ", requests, requests == 1 ? " request at a time" : " requests at once", " of the ",
+          budget.maximumBatchWidth, " lanes (--max-concurrent-requests): beside one request of the ", served,
+          "-token context the plan's ", mebibytes(budget.dynamicBudgetBytes), " MiB for states and KV hold ",
+          requests, requests == 1 ? " lane's state" : " lanes' states", " of ", mebibytes(budget.laneStateBytes),
+          " MiB, and further requests wait for a lane's memory", more.empty() ? "" : "; " + std::to_string(requests + 1),
+          more.empty() ? "" : " at once take " + more, ".");
 }
 
 // Why a target's long requests keep their KV in memory, empty when they
@@ -470,6 +502,13 @@ void reportSpill(const model::ModelDescriptor &model, const EngineMemoryBreakdow
           " buffers; SSD room for active KV ", gibibytes(activeLimitBytes), ".");
 }
 
+// A start the model's files refused, as sizing or loading read them, names
+// the model, as the error names the part: a part that is not installed
+// fails the same way at every start, so it is never retried.
+std::string weightRefusal(const model::ModelDescriptor &model, const model::WeightStoreError &error) {
+  return model.name + " cannot load: " + error.what();
+}
+
 std::array<uint8_t, 32> parseSha256(std::string_view value) {
   if (value.size() != 64) {
     throw std::invalid_argument(
@@ -484,6 +523,11 @@ std::array<uint8_t, 32> parseSha256(std::string_view value) {
 }
 
 } // namespace
+
+std::string startMemoryRefusal(std::string_view why) {
+  return "not enough free memory to start (" + std::string(why) +
+         "): close other applications for the best performance, or pass --max-memory to limit Splash's memory";
+}
 
 void requireLoadedModel(const model::LoadedModel &loaded) {
   if (!loaded.targetActualAllocatedBytes() ||
@@ -514,12 +558,9 @@ std::string_view runtimeResourceStageName(RuntimeResourceStage stage) {
   return "unknown";
 }
 
-RuntimeCacheIdentity
-makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
-                         std::string_view targetManifestSha256,
-                         std::string_view buildId,
-                         kv::Layout targetKvLayout,
-                         model::RopeScaling ropeScaling) {
+RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
+                                              std::string_view targetManifestSha256, std::string_view buildId,
+                                              kv::Layout targetKvLayout, model::RopeScaling ropeScaling) {
   if (buildId.empty()) {
     throw std::invalid_argument("runtime build id is required");
   }
@@ -566,10 +607,13 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
             << "gdn " << gdn.layers << ' ' << gdn.convolutionHistory << ' '
             << gdn.convolutionChannels << ' ' << gdn.recurrentGroups << ' ' << gdn.recurrentRows
             << ' ' << gdn.recurrentColumns
-            // fp32 states keep the line they had before states had a format,
-            // so the caches they wrote stay valid; without GDN layers the
-            // format stores nothing.
-            << (gdn.layers && gdn.format == ops::GdnStateFormat::BFloat16 ? " bf16" : "");
+            // A cached state stores its recurrent layers as the codes of
+            // ops::StateCodec, whatever the running format, or as that
+            // format holds them (--cached-states exact), named apart from
+            // 1.6.x's line for it; without GDN layers there are none.
+            << (!gdn.layers        ? ""
+                : gdn.cachedCodes ? " codes int8 block " + std::to_string(SPLASH_STATE_CODEC_BLOCK) + " bf16"
+                                  : " exact " + std::string(ops::formatName(gdn.format)));
   // A family's state after the GDN layers' (Qwen3.8-Flash-Next's PLE history
   // and QSA pending keys, model::QwenHybridLayout::gdnStateLayout).
   if (gdn.auxiliaryBytes) canonical << " auxiliary " << gdn.auxiliaryBytes;
@@ -583,6 +627,8 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   if (const model::RopeScaling &rope = identity.ropeScaling; rope.yarn())
     canonical << "rope yarn " << std::setprecision(std::numeric_limits<double>::max_digits10) << rope.factor
               << ' ' << rope.originalContextTokens << '\n';
+  // So is auto's activations line: bf16 activations, asked for or a model's default, compute other pages and states.
+  if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
   // 128 bits name it.
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
@@ -615,7 +661,7 @@ RuntimeResources::RuntimeResources(
     std::unique_ptr<model::QwenStateStorage> stateStorage,
     std::unique_ptr<KvPageTier> kvTier, std::unique_ptr<DiskSpace> diskSpace,
     std::unique_ptr<KvPool> kvPool, std::unique_ptr<engine::Cache> cache,
-    std::unique_ptr<ops::AneFfn> aneFfn, AneFfnOutcome aneFfnOutcome,
+    AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
     std::unique_ptr<model::KvBlockCache> blockCache,
     std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
     model::VerifyRows verifyRows)
@@ -628,10 +674,33 @@ RuntimeResources::RuntimeResources(
       kvPages_(std::move(kvPages)),
       stateStorage_(std::move(stateStorage)), kvTier_(std::move(kvTier)),
       diskSpace_(std::move(diskSpace)), kvPool_(std::move(kvPool)),
-      cache_(std::move(cache)), aneFfn_(std::move(aneFfn)),
+      cache_(std::move(cache)), aneFfn_(std::move(aneFfn.split)),
       blockCache_(std::move(blockCache)), historyStream_(std::move(historyStream)),
-      releasableMemory_({model_.images.get(), model_.expertStore()}, idleSplit(aneFfn_.get())),
-      aneFfnOutcome_(std::move(aneFfnOutcome)), spillAlways_(spillAlways), verifyRows_(verifyRows) {}
+      // The split serves from the start or once set up (finishAneFfn), until
+      // the engine ends.
+      releasableMemory_({model_.images.get(), model_.expertStore()},
+                        ReleasableMemory::Split{[this] { return aneFfn_ && aneFfn_->release(); },
+                                                [this] {
+                                                  if (aneFfn_) aneFfn_->restore();
+                                                }}),
+      aneFfnOutcome_(aneFfn.outcome), kvFormat_(kvFormat), buildId_(std::move(buildId)),
+      cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows) {
+  if (aneFfn.outcome.kind == AneFfnOutcome::Kind::Pending) aneFfnPending_ = std::move(aneFfn);
+}
+
+void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime) {
+  if (!aneFfnPending_) throw std::logic_error("the Neural Engine split was not left to set up");
+  AneFfnTiming timing;
+  timing.cancelled = cancelled_;
+  timing.buffers = [&runtime](const AneFfnTiming::Use &use) { runtime.withPrefillFfn(use); };
+  AneFfnFinished finished =
+      engine::finishAneFfn(aneFfnModel(*backend_, model_, operators_, kvFormat_, buildId_, std::move(timing)),
+                           *aneFfnPending_, prefillMilliseconds, cancelled_);
+  aneFfnPending_.reset();
+  aneFfn_ = std::move(finished.split);
+  aneFfnOutcome_ = std::move(finished.outcome);
+  runtime.setAneFfn(aneFfn_.get());
+}
 
 std::unique_ptr<RuntimeResources>
 RuntimeResources::create(const RuntimeResourcesConfig &config,
@@ -648,6 +717,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         "host memory and volume probes, build id and a merge-aligned image "
         "patch limit no larger than the protocol's are required");
   }
+  // A KV format the model's family does not take stops the start before
+  // anything is planned of it.
+  if (const std::optional<std::string> refusal = model::kvFormatRefusal(config.model, config.kvFormat))
+    throw RuntimeResourcesError(RuntimeResourceStage::Configuration, *refusal);
   std::unique_ptr<metal::MetalBackend> backend;
   try {
     backend = std::make_unique<metal::MetalBackend>(config.metallibPath.string(),
@@ -702,6 +775,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // weights load and again once the files open.
   model::CompositeStateLayout stateLayout = config.model.stateLayout;
   stateLayout.target.format = config.stateFormat;
+  stateLayout.target.cachedCodes = !config.exactCachedStates;
   const uint64_t stateBytes = stateLayout.cachedBytes();
   const bool automaticDisk = config.cacheDisk.automatic;
   const uint64_t cacheDiskBytes = automaticDisk ? kAutomaticCacheDiskBytes : config.cacheDisk.bytes;
@@ -709,16 +783,17 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // size. It is the backend's like every other, so the governor charges it
   // beside the weights and the plan sets it aside before it sizes KV.
   uint64_t stateStagingBytes = 0;
+  // The tier turns off before the engine's plan is made with it, saying why.
+  std::string diskOffReason;
+  const auto diskOff = [&](std::string_view reason) {
+    logLine("SSD cache off: ", reason, "; no state staging is set aside.");
+    diskOffReason = reason;
+    stateStagingBytes = 0;
+  };
   if (cacheDiskBytes >= model::SlotFile::slotBytesFor(stateBytes))
     stateStagingBytes = stateBytes;
   else if (cacheDiskBytes)
-    logLine("SSD cache off: its quota holds no state of ", mebibytes(stateBytes),
-            " MiB; no state staging is set aside.");
-  // The automatic tier turns off before the engine's plan is made with it.
-  const auto diskOff = [&](std::string_view reason) {
-    logLine("SSD cache off: ", reason, "; no state staging is set aside.");
-    stateStagingBytes = 0;
-  };
+    diskOff("its quota holds no state of " + std::to_string(mebibytes(stateBytes)) + " MiB");
   // The one pool of SSD readers, which the model's streamed weights and the
   // reads of the KV the tier holds share. It goes after the model and the
   // tier, which read on it.
@@ -727,28 +802,36 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // One plan (planStreamedMemory) sizes the parts of the weights that may
   // stream from the SSD, a MoE target's routed experts and a GGUF's PLE
   // table: a part set to a size or off loads as set, and the plan sizes an
-  // automatic one. It rests on the weights' sizes, which their files give
-  // before they load; on the arenas, which only a loaded model gives, as they
-  // rest on its weights' formats, but which one load gives for whatever
-  // streams of it (model::StreamedParts); and on the SSD cache's room for
-  // active KV and whether its KV file opened.
+  // automatic one. It rests on the weights' sizes and on the arenas, which
+  // rest on the weights' formats and grow with what streams
+  // (model::StreamedParts): their files give both before they load
+  // (model::plannedTargetGeometry), so the weights load once, with the
+  // stores the plan gives. It rests too on the SSD cache's room for active KV
+  // and whether its KV file opened.
   kv::Layout kvLayout = config.model.targetKvLayout;
   kvLayout.format = config.kvFormat;
-  // How the KV tier lays a page out in its slot, and so the slots' size.
+  // How the KV tier lays a block out in its slots, a file for each of its
+  // components, and so the slots' size, the parts' together a block's.
   const kv::SlotFormat kvFormat(kvLayout);
-  const uint64_t kvSlotBytes = model::SlotFile::slotBytesFor(kvFormat.payloadBytes());
+  uint64_t kvSlotBytes = 0;
+  for (const kv::Component part : kv::kAllComponents)
+    if (kvLayout.components() & kv::componentBit(part))
+      kvSlotBytes += model::SlotFile::slotBytesFor(kvFormat.payloadBytes(part));
   const uint64_t hardBudgetBytes = EngineMemoryPolicy::hardBudgetBytes(
-      device.recommendedMaxWorkingSetBytes, config.maximumMemoryBytes);
+      device.recommendedMaxWorkingSetBytes, config.maximumMemoryBytes, device.physicalMemoryBytes);
   if (config.maximumMemoryBytes > hardBudgetBytes)
-    logLine("--max-memory ignored: its ", gibibytes(config.maximumMemoryBytes), " exceed this Mac's Metal budget of ",
-            gibibytes(hardBudgetBytes), ", which it can only lower.");
+    logLine("--max-memory capped: its ", gibibytes(config.maximumMemoryBytes), " exceed the most it can set on this Mac, ",
+            gibibytes(hardBudgetBytes), ", Metal's recommended working set less its margin.");
   model::StreamableWeights streamable;
-  // The arenas of the loaded model by what streams of it, and those of a
-  // runtime whose K/V spills, which only a block-sparse target with a
-  // spillable layout may have; none before it loads.
+  // The arenas of the model by what streams of it, and those of a runtime
+  // whose K/V spills, which only a block-sparse target with a spillable
+  // layout may have.
   const bool kvMaySpill = config.model.capabilities.sparseKv && kvLayout.spillable();
-  std::array<std::array<uint64_t, 2>, 2> arenaBytes{};
-  std::array<uint64_t, 2> spillArenaBytes{};
+  std::array<std::array<uint64_t, 2>, 2> arenaBytes{}, spillArenaBytes{};
+  // The arenas' lanes, the start's (the default's where a start compares what
+  // its lanes cost, below), and the target's geometry that plans them.
+  uint32_t lanes = config.lanes;
+  model::QwenTargetGeometry plannedTarget;
   // The room for active KV, which only a target whose KV may spill plans
   // with: until the tier's files open, what the volume they will take
   // leaves now, a persistent tier's root, whose caches nobody holds count as
@@ -799,19 +882,20 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
          .kvSlotBytes = kvSlotBytes,
          .stateSlotBytes = model::SlotFile::slotBytesFor(stateBytes),
          .activeLimitBytes = activeLimitBytes,
-         .groupPages = groupPages});
+         .cachedStateBytes = stateBytes,
+         .groupPages = groupPages,
+         .lanes = lanes});
   };
   // The plan of the parts as configured, which sizes their stores.
   const auto sizingPlan = [&](uint64_t stagingBytes) {
     return streamedPlan(config.expertMemory, config.pleMemory, stagingBytes, 0);
   };
   // The sizing plan with the staging the tier keeps. The automatic tier gives
-  // it up where the plan cannot hold the model beside it, and, once the
-  // model `loaded` gave the arenas, unless the plan spills, which the tier
-  // makes possible, where the staging would stream a part that loads whole
-  // without it: a tier that only caches costs the weights nothing, as it
-  // costs the context nothing (below).
-  const auto storesPlan = [&](bool loaded) {
+  // it up where the plan cannot hold the model beside it, and, unless the
+  // plan spills, which the tier makes possible, where the staging would
+  // stream a part that loads whole without it: a tier that only caches costs
+  // the weights nothing, as it costs the context nothing (below).
+  const auto storesPlan = [&] {
     StreamedMemoryResult planned = sizingPlan(stateStagingBytes);
     if (!stateStagingBytes || !automaticDisk || (planned.plan && planned.plan->spill.enabled))
       return planned;
@@ -822,7 +906,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (!planned.plan && planned.requiredBytes)
       reason = "the memory budget has no room for its " + std::to_string(mebibytes(stateBytes)) +
                " MiB of state staging beside the model";
-    else if (planned.plan && loaded)
+    else if (planned.plan)
       if (const std::string_view part = streamedOnlyIn(*planned.plan, *without.plan); !part.empty())
         reason = "its " + std::to_string(mebibytes(stateBytes)) + " MiB of state staging would stream the " +
                  std::string(part);
@@ -831,26 +915,55 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     diskOff(reason);
     return without;
   };
-  // The stores the plan gives the parts, the expert store at its floor,
-  // except that routed experts the plan streams load through a store of the
-  // least the floors charge them while `floors`, their smallest store or the
-  // store --expert-memory sizes: until the loaded model gives the arenas,
-  // which take from all that automatic experts stream through.
-  const auto storesOf = [&](const StreamedMemoryPlan &plan, bool floors) {
-    const uint64_t least = plan.expertFloorBytes ? plan.expertFloorBytes : streamable.expertMinimumBytes;
+  // One plan owner is used both before allocation and during encoding. The
+  // engine lends it to model execution without inspecting its plans.
+  ops::ExecutionPlans operators(device, config.int8Activations.value_or(config.model.activations()));
+  // The arenas by what streams of the model, from the geometry its target's
+  // files give: whatever streams, its projections are those of its formats.
+  const bool sharded = model::ModelMemoryPlan::plannedWithShardedSelection(requestedContextTokens);
+  const auto planArenas = [&](const model::QwenTargetGeometry &target) {
+    try {
+      const auto arenas = [&](model::StreamedParts parts) {
+        const model::ModelMemoryPlan streamed = model::plannedRuntimeMemory(
+            config.model, target, operators, config.kvFormat, config.stateFormat, parts, lanes, sharded);
+        return streamed.sharedPrefillPlannedAllocatedBytes + streamed.sharedDecodePlannedAllocatedBytes;
+      };
+      for (const bool table : {false, true}) {
+        const uint64_t tableRowBytes = table ? streamable.tableRowBytes : 0;
+        for (const bool experts : {false, true}) {
+          model::StreamedParts parts{.experts = experts && streamable.expertBytes, .tableRowBytes = tableRowBytes};
+          arenaBytes[experts][table] = arenas(parts);
+          parts.kv = true;
+          if (kvMaySpill) spillArenaBytes[experts][table] = arenas(parts);
+        }
+      }
+    } catch (const std::exception &error) {
+      throw RuntimeResourcesError(
+          RuntimeResourceStage::MemoryPlanning,
+          std::string("model allocated-size plan is invalid: ") + error.what());
+    }
+  };
+  // The stores the plan gives the parts: the routed experts' store at its
+  // cap, which starts at its floor.
+  const auto storesOf = [&](const StreamedMemoryPlan &plan) {
     return model::ModelLoadOptions{.streamedTableBytes = plan.tableBytes,
-                                   .expertMemoryBytes = floors && plan.expertBytes ? least : plan.expertBytes,
+                                   .tableFileCache = config.pleFileCache,
+                                   .expertMemoryBytes = plan.expertBytes,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
-                                   .readers = readers};
+                                   .readers = readers,
+                                   .weights = config.weights};
   };
   model::ModelLoadOptions loadOptions;
+  // The room the stores' plan leaves cached states beside the K/V.
+  uint64_t cachedStatesBytes = 0;
   try {
     // A table set off is among the images that load: its streaming is never
     // planned.
-    streamable = model::streamableWeights(
-        config.modelRoot, config.model,
-        {.streamExperts = true, .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off});
+    streamable = model::streamableWeights(config.modelRoot, config.model,
+                                          {.streamExperts = true,
+                                           .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
+                                           .weights = config.weights});
     if (!streamable.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -861,16 +974,22 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                          "loads with the weights");
     reportIgnoredSetting("--expert-memory", config.expertMemory, streamable.expertBytes, config.model.name,
                          "routed experts", "load with their layers");
+    // A table that may stream streams through its smallest row cache while
+    // the target's files give its geometry.
+    plannedTarget = model::plannedTargetGeometry(*backend, config.modelRoot, config.model,
+                                                 streamable.tableBytes ? streamable.tableMinimumBytes : 0, readers,
+                                                 config.weights);
+    planArenas(plannedTarget);
     // Refuse a model that cannot fit before loading its weights: beside them
-    // the plan needs at least the runtime reserves, one lane's state, the
-    // KV runway, the streamed stores at their smallest or at the size
-    // --expert-memory or --ple-memory sets, the floors of KV on the SSD
-    // cache and any SSD cache state staging; the plan after the load adds
-    // the arenas.
-    const StreamedMemoryResult planned = storesPlan(false);
+    // the plan needs at least their arenas, the runtime reserves, one lane's
+    // state, the KV runway, the streamed stores at their smallest or at the
+    // size --expert-memory or --ple-memory sets, the floors of KV on the SSD
+    // cache and any SSD cache state staging.
+    const StreamedMemoryResult planned = storesPlan();
     if (!planned.plan)
-      throw planRefusal(planned, config.maximumMemoryBytes, hardBudgetBytes, streamable, config.model);
-    loadOptions = storesOf(*planned.plan, true);
+      throw planRefusal(planned, config.maximumMemoryBytes, hardBudgetBytes, streamable, config.model, lanes);
+    loadOptions = storesOf(*planned.plan);
+    cachedStatesBytes = planned.plan->cachedStatesBytes;
     // Fail before loading the model when the machine has no headroom at
     // all; the guard installed above keeps checking as residency grows.
     admitMetalOperation();
@@ -880,28 +999,32 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading,
                                 error.what(), {},
                                 resourceAllocationFailure(error.failure()));
+  } catch (const model::WeightStoreError &error) {
+    throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, weightRefusal(config.model, error));
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading,
                                 error.what());
   }
 
-  // One plan owner is used both before allocation and during encoding. The
-  // engine lends it to model execution without inspecting its plans.
-  ops::ExecutionPlans operators(device, config.int8Activations);
   model::LoadedModel loaded;
   // The runtime's lane state and arenas as the model loaded, with its K/V in
   // memory and where it spills.
   model::ModelMemoryPlan modelMemoryPlan, spillModelMemoryPlan;
-  // Loads the model as loadOptions says, `again` once it loaded, and plans
-  // its arenas: as it loaded, and for whatever streams of it.
+  const auto planRuntime = [&] {
+    modelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
+                                                  model::StreamedParts::loaded(loaded), lanes, sharded);
+    if (kvMaySpill)
+      spillModelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
+                                                         model::StreamedParts::loaded(loaded, true), lanes, sharded);
+  };
+  // Loads the model as loadOptions says, `again` where a store the plan sized
+  // is laid out again (below), and plans its runtime memory as it loaded.
   const auto load = [&](bool again) {
     try {
       const auto started = AwakeClock::now();
       // The images of the last load go before the next allocates its own,
       // and the backend's peaks start again: the memory audit holds the load
-      // that serves to its plan, not one the plan with the arenas replaced,
-      // which may have held a PLE table whole that now streams through a
-      // row cache the audit's budget for Metal leaves out.
+      // that serves to its plan.
       loaded = {};
       backend->restartPeaks();
       loaded = model::loadModel(*backend, config.modelRoot, config.model, loadOptions);
@@ -916,34 +1039,37 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     } catch (const metal::MetalBackendError &error) {
       // A command of the load, the expert store's fill.
       throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error);
+    } catch (const model::WeightStoreError &error) {
+      throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, weightRefusal(config.model, error));
     } catch (const std::exception &error) {
       throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading,
                                   error.what());
     }
     try {
-      modelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
-                                                    model::StreamedParts::loaded(loaded));
-      if (kvMaySpill)
-        spillModelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
-                                                           model::StreamedParts::loaded(loaded, true));
-      const auto arenas = [&](model::StreamedParts parts) {
-        const model::ModelMemoryPlan streamed =
-            model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat, parts);
-        return streamed.sharedPrefillPlannedAllocatedBytes + streamed.sharedDecodePlannedAllocatedBytes;
-      };
-      for (const bool table : {false, true}) {
-        const uint64_t tableRowBytes = table ? streamable.tableRowBytes : 0;
-        for (const bool experts : {false, true})
-          arenaBytes[experts][table] =
-              arenas({.experts = experts && streamable.expertBytes, .tableRowBytes = tableRowBytes});
-        if (kvMaySpill)
-          spillArenaBytes[table] = arenas({.tableRowBytes = tableRowBytes, .kv = true});
-      }
+      planRuntime();
     } catch (const std::exception &error) {
       throw RuntimeResourcesError(
           RuntimeResourceStage::MemoryPlanning,
           std::string("model allocated-size plan is invalid: ") + error.what());
     }
+    // The stores were sized beside the arenas the model's files planned
+    // (planArenas), and the engine's plan holds those of the model as it
+    // loaded: one quantity from two sources, which a start requires equal,
+    // for the K/V in memory and where it spills, rather than serve stores
+    // sized for another model's arenas.
+    const auto requirePlanned = [&](uint64_t planned, const model::ModelMemoryPlan &as, const char *runtime) {
+      const uint64_t loadedBytes = as.sharedPrefillPlannedAllocatedBytes + as.sharedDecodePlannedAllocatedBytes;
+      if (planned != loadedBytes)
+        throw RuntimeResourcesError(RuntimeResourceStage::MemoryPlanning,
+                                    std::string("the arenas of ") + runtime + " that the model's files planned, " +
+                                        std::to_string(planned) + " bytes, are not those of the model as it loaded, " +
+                                        std::to_string(loadedBytes) + " bytes");
+    };
+    const bool expertsStream = loaded.expertStore() != nullptr, tableStreams = loaded.streamedTable() != nullptr;
+    requirePlanned(arenaBytes[expertsStream][tableStreams], modelMemoryPlan, "a runtime whose K/V is in memory");
+    if (kvMaySpill)
+      requirePlanned(spillArenaBytes[expertsStream][tableStreams], spillModelMemoryPlan,
+                     "a runtime whose K/V spills");
   };
   load(false);
 
@@ -953,6 +1079,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // plan beside them, with the arenas of a runtime whose K/V spills where it
   // spills. Floors that the spill plan refuses refuse it with the engine
   // plan's breakdown.
+  const uint32_t asked = config.relaunchContext ? config.relaunchContext : requestedContextTokens;
   const auto planWith = [&](uint64_t stagingBytes, uint64_t aneFfnBytes) -> EngineMemoryPlanResult {
     // The routed experts' store counts at its cap, as it loaded, and the PLE
     // row cache at the share the limit gives it: the context and the KV the
@@ -974,6 +1101,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         aneFfnBytes,
         loaded.streamedTable() ? loaded.streamedTable()->committedBytes() : 0,
         hostHeldBackBytes,
+        cachedStatesBytes,
     };
     // A lane's prefill command writes a group of chunks where the routed
     // experts stream (model::RuntimeGeometry::prefillChunks).
@@ -982,6 +1110,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         loaded.name(), loaded.maximumContextTokens(), loaded.targetKvLayout(config.kvFormat), footprint,
         config.stateFormat, streamed.plan ? streamed.plan->spill : KvSpillPlan{}, commandPages};
     EngineMemoryPlanResult result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
+    while (result.plan && modelProfile.footprint.runtime.holdShardedSelection(
+                              asked, result.plan->maximumContextTokens(), modelProfile.maximumContextTokens))
+      result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
     if (streamed.plan || !result.plan)
       return result;
     BudgetValidationStatus &status = result.status;
@@ -1012,30 +1143,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     }
     if (model::SparseRowStore *table = loaded.streamedTable())
       table->commit();
-    splitModel = aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, config.cancelled);
+    splitModel = aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
   };
 
-  // The plan with the loaded model's arenas sizes the stores, and the start
-  // loads again where it gives other stores than those loaded (holdsStores):
-  // it loads once where the plan without the arenas already loads each part
-  // so, as for a model with no part to stream or routed experts whose store
-  // --expert-memory sizes, and twice otherwise, as where automatic routed
-  // experts stream. Floors that the arenas take beyond the budget stop the
-  // start with the engine plan's breakdown (requirePlan, below). Nothing
-  // here samples the host: the store starts at its floor, and the ledger
-  // grows it by the host's rule before Ready (MemoryGovernor::growToTargets).
-  const StreamedMemoryResult planned = storesPlan(true);
-  if (!planned.plan && !planned.requiredBytes)
-    throw planRefusal(planned, config.maximumMemoryBytes, hardBudgetBytes, streamable, config.model);
-  if (planned.plan) {
-    const model::ModelLoadOptions next = storesOf(*planned.plan, false);
-    if (!holdsStores(loadOptions, next, streamable)) {
-      loadOptions = next;
-      load(true);
-    }
-  }
   ready();
-  reportVerifyRows(loaded, config.verifyRows);
+  reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr);
 
   // The automatic tier keeps its staging only where the plan holds the model
   // and the requested context beside it, the parts as they load, or where
@@ -1094,15 +1206,15 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   EngineMemoryPlan memoryPlan = requirePlan();
 
   RuntimeCacheIdentity cacheIdentity;
+  const model::CompositeStateLayout states = loaded.stateLayout(config.stateFormat, !config.exactCachedStates);
   try {
-    cacheIdentity = makeRuntimeCacheIdentity(
-        loaded.manifestFingerprintSha256,
-        loaded.targetManifestFingerprint(), config.buildId,
-        loaded.targetKvLayout(config.kvFormat), loaded.descriptor.ropeScaling);
+    cacheIdentity = makeRuntimeCacheIdentity(loaded.manifestFingerprintSha256, loaded.targetManifestFingerprint(),
+                                             config.buildId, loaded.targetKvLayout(config.kvFormat),
+                                             loaded.descriptor.ropeScaling);
+    cacheIdentity.cachedStates = !states.target.layers ? "none" : states.target.cachedCodes ? "int8" : "exact";
+    cacheIdentity.activations = operators.linear().int8Activations();
   } catch (const std::exception &error) {
-    throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading,
-                                error.what(),
-                                memoryPlan.breakdown().describe());
+    throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }
 
   try {
@@ -1113,19 +1225,21 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // opened: its floors can only shrink. A relaunch whose plan spills opens
     // them whatever room the volume has, as the first engine's context it
     // keeps may rest on them.
-    const std::string cacheNamespace =
-        persistentCacheNamespace(cacheIdentity, loaded.stateLayout(config.stateFormat));
-    // The KV file's slots hold a page as the tier lays it out, checksummed by
-    // segment when persistent, and the writes of both files hold back while
-    // a step waits for reads.
-    const model::SlotFile::Options kvFileOptions{.segments = kvFormat.segments(),
-                                                 .deferWrites = readers->criticalBusyProbe()};
+    const std::string cacheNamespace = persistentCacheNamespace(cacheIdentity, states);
+    // The KV files' slots hold a block's parts as the tier lays them out,
+    // checksummed by segment when persistent, and the writes of every file
+    // hold back while a step waits for reads.
+    std::vector<KvFile> kvFiles;
+    for (const kv::Component part : kv::kAllComponents)
+      if (kvLayout.components() & kv::componentBit(part))
+        kvFiles.push_back({model::SlotFile::slotBytesFor(kvFormat.payloadBytes(part)),
+                           {.segments = kvFormat.segments(part), .deferWrites = readers->criticalBusyProbe()}});
     const model::SlotFile::Options stateFileOptions{.deferWrites = readers->criticalBusyProbe()};
-    DiskTier disk = openDiskTier(config, cacheNamespace, stateStagingBytes ? cacheDiskBytes : 0, kvSlotBytes,
-                                 kvSlotLabelBytes(kvLayout.windowedLayers != 0), kvFileOptions, stateBytes,
+    DiskTier disk = openDiskTier(config, cacheNamespace, stateStagingBytes ? cacheDiskBytes : 0, kvFiles,
+                                 kvSlotLabelBytes(kvFiles.size() > 1), stateBytes,
                                  stateFileOptions, config.relaunchContext && memoryPlan.breakdown().kvSpill.enabled);
     if (memoryPlan.breakdown().kvSpill.enabled) {
-      kvFileOpen = disk.kv != nullptr;
+      kvFileOpen = !disk.kv.empty();
       if (disk.budget)
         activeLimitBytes = std::min(activeLimitBytes, disk.budget->activeLimitBytes());
       memoryPlan = requirePlan();
@@ -1134,13 +1248,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // automatic expert store laid out beside a spill the plan no longer
     // makes (the tier turned off or its KV file did not open) loads again
     // with the floor the plan's spill gives (expertFloorShare) where that
-    // floor is another (holdsStores). The plan holds the store at its cap
+    // floor is another (keepsFloor). The plan holds the store at its cap
     // whatever its floor, and is made again with it. The stores are final
     // now, and the start reports them.
-    model::ModelLoadOptions served = loadOptions;
-    served.expertFloorShare = expertFloorShare(memoryPlan.breakdown().kvSpill.enabled);
-    if (!holdsStores(loadOptions, served, streamable)) {
-      loadOptions = served;
+    const double servedShare = expertFloorShare(memoryPlan.breakdown().kvSpill.enabled);
+    if (!keepsFloor(loadOptions, servedShare, streamable)) {
+      loadOptions.expertFloorShare = servedShare;
       load(true);
       ready();
       memoryPlan = requirePlan();
@@ -1163,8 +1276,6 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // macOS's warning hold back only what serving adds.
     const ClaimId startClaim = memoryGovernor->ledger().open({.cls = ClaimClass::Floor});
     auto startScope = std::make_unique<MemoryGovernor::Scope>(*memoryGovernor, startClaim);
-    logLine("Kernel policy for GPU family ", device.appleGpuFamily,
-            " with ", device.gpuCoreCount, " cores.");
     if (const model::RopeScaling &rope = config.model.ropeScaling; rope.yarn())
       logLine("YaRN is on: the target's RoPE is scaled by ", rope.factor, " for ",
               config.model.capabilities.maximumContextTokens, " tokens of context, past the native window of ",
@@ -1178,6 +1289,44 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     AneFfnStart aneFfn = startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
     if (aneFfn.plan)
       memoryPlan = std::move(*aneFfn.plan);
+    // What this start serves (Bootstrap): a relaunch's or the asked
+    // context where the plan holds it, else the automatic context.
+    const uint32_t served = asked ? std::min(asked, memoryPlan.maximumContextTokens()) : aneFfn.outcome.context;
+    // What lanes past the default's cost against a start of the default's
+    // lanes with the same staging and split: the stores the parts stream
+    // through where those differ, else the context this start serves and the
+    // one a first start of four would, capped by --max-context.
+    if (lanes > model::ExecutionLimits::defaultLanes) {
+      const uint64_t staging = memoryPlan.breakdown().stateStagingBytes;
+      // The split the context served rests on: the one that runs where a
+      // context is asked for, else the automatic context's.
+      const uint64_t split =
+          requestedContextTokens ? memoryPlan.breakdown().aneFfnBytes : aneFfn.outcome.contextSplitBytes;
+      const auto planLanes = [&](uint32_t count) {
+        lanes = count;
+        planArenas(plannedTarget);
+        planRuntime();
+        return std::pair(sizingPlan(staging).plan, planWith(staging, split).plan);
+      };
+      const auto [fewerStores, fewer] = planLanes(model::ExecutionLimits::defaultLanes);
+      const std::optional<StreamedMemoryPlan> stores = planLanes(config.lanes).first;
+      const auto storeCosts = [&](const char *part, uint64_t StreamedMemoryPlan::*bytes) {
+        const uint64_t these = (*stores).*bytes, fewerBytes = (*fewerStores).*bytes;
+        if (these != fewerBytes)
+          logLine("A concurrency limit of ", config.lanes, " (--max-concurrent-requests) streams the ", part, " through ",
+                  gibibytes(these), "; ", model::ExecutionLimits::defaultLanes, " would ",
+                  fewerBytes ? "stream it through " + gibibytes(fewerBytes) : std::string("load it whole"), ".");
+        return these != fewerBytes;
+      };
+      const bool expertsCost = stores && fewerStores && storeCosts("routed experts", &StreamedMemoryPlan::expertBytes);
+      const bool tableCosts = stores && fewerStores && storeCosts("PLE table", &StreamedMemoryPlan::tableBytes);
+      if (!expertsCost && !tableCosts && fewer)
+        if (const uint32_t more = memoryPlan.compareDefaultLanes(*fewer, served, requestedContextTokens))
+          logLine("A concurrency limit of ", config.lanes, " (--max-concurrent-requests) leaves ", served,
+                  " tokens of context; ", model::ExecutionLimits::defaultLanes, " would leave ", more, ".");
+    }
+    memoryPlan.noteConcurrentRequests(served);
+    reportConcurrentRequests(memoryPlan.breakdown(), served, loaded.expertStore());
     const EngineMemoryBreakdown &budget = memoryPlan.breakdown();
     const KvSpillPlan &spill = budget.kvSpill;
     const std::string spillOff = spillOffReason(config.model, kvLayout, spill, stateStagingBytes && kvFileOpen);
@@ -1191,38 +1340,39 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
 
     // Page ids for every extent the hard budget could hold, of the smallest
     // pages the pool takes: Index pages where spilled pages hold only their
-    // index, Slim ones where pages every window has passed hold the layers
-    // no window bounds. The governor, never the id range, limits the pool.
+    // index. The governor, never the id range, limits the pool.
     const uint64_t idExtentBytes =
-        spill.enabled          ? uint64_t{budget.kvExtentPages} * budget.kvIndexPageBytes
-        : kvLayout.slimmable() ? uint64_t{budget.kvExtentPages} * kvLayout.bytesPerModelPage(kv::PageForm::Slim)
-                               : budget.kvExtentBytes;
+        spill.enabled ? uint64_t{budget.kvExtentPages} * budget.kvIndexPageBytes : budget.kvExtentBytes;
     const uint64_t poolExtents = std::min<uint64_t>(
         (budget.hardBudgetBytes + idExtentBytes - 1) / idExtentBytes,
         std::numeric_limits<uint32_t>::max() / budget.kvExtentPages);
     auto kvPages = std::make_unique<kv::PageStorage>(
         *backend, memoryGovernor->allocationAdmission(), kvLayout,
         static_cast<uint32_t>(poolExtents * budget.kvExtentPages), budget.kvExtentPages);
-    auto kvPool = std::make_unique<KvPool>(*kvPages, model::ExecutionLimits::warmupKvPages);
+    auto kvPool = std::make_unique<KvPool>(
+        *kvPages,
+        model::ExecutionLimits::runwayPages(budget.kvExtentPages, budget.maximumBatchWidth, kvLayout.blockPages()));
     auto stateStorage = std::make_unique<model::QwenStateStorage>(
-        *backend, memoryGovernor->allocationAdmission(), loaded.stateLayout(config.stateFormat),
-        disk.states);
+        *backend, memoryGovernor->allocationAdmission(),
+        loaded.stateLayout(config.stateFormat, !config.exactCachedStates), disk.states);
     std::unique_ptr<KvPageTier> kvTier;
-    if (disk.kv)
+    if (!disk.kv.empty())
       kvTier = std::make_unique<KvPageTier>(*kvPages, kvFormat, disk.kv, readers);
     std::optional<CacheSpillPolicy> spillPolicy;
     if (spill.enabled)
       spillPolicy = CacheSpillPolicy{
           .densePages = spill.densePages, .windowPages = spill.windowPages, .always = config.kvSpillAlways};
-    // A windowed layout's pages give up their windowed layers' K/V where
-    // they can (kv::Layout::slimmable), unless --kv-window-trim off.
+    // A windowed layout's cache counts its states' tails, and its blocks
+    // hold window units.
     std::optional<CacheWindowPolicy> windowPolicy;
     if (kvLayout.windowedLayers)
-      windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(),
-                                       .trim = kvLayout.slimmable() && config.kvWindowTrim};
+      windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
     auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), disk.budget, spillPolicy, windowPolicy);
+    cache->sparseHistory(config.cacheHistorySpacingTokens);
     if (disk.space)
       cache->setDiskMeasure([space = disk.space.get()] { space->measure(); });
+    if (!disk.budget && cacheDiskBytes)
+      cache->setDiskOff(disk.offReason.empty() ? diskOffReason : disk.offReason);
     // A target that can spill holds one empty Index extent from the start
     // (the plan's indexRunwayBytes, one extent): a lane's first conversion
     // lands its pages there at the memory wall, where no allocation is
@@ -1245,10 +1395,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (spill.enabled) {
       blockCache = std::make_unique<model::KvBlockCache>(
           *backend, memoryGovernor->allocationAdmission(), kvLayout, budget.kvExtentPages,
-          model::KvBlockCacheOptions{.laneSlots = static_cast<uint32_t>(spill.laneSlots),
+          model::KvBlockCacheOptions{.shape = *config.model.capabilities.sparseKv,
                                      .targetBytes = spill.hotTargetBytes,
                                      .readers = readers,
-                                     .format = kvFormat});
+                                     .format = kvFormat,
+                                     .lanes = budget.maximumBatchWidth});
       historyStream = std::make_unique<model::KvHistoryStream>(
           *backend, memoryGovernor->allocationAdmission(), kvLayout, budget.kvExtentPages, readers, kvFormat,
           spill.stagingBuffers);
@@ -1274,7 +1425,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(operators), std::move(memoryPlan), std::move(cacheIdentity),
         std::move(memoryGovernor), startClaim, std::move(startScope), std::move(kvPages), std::move(stateStorage),
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
-        std::move(aneFfn.split), std::move(aneFfn.outcome), std::move(blockCache),
+        std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
         std::move(historyStream), config.kvSpillAlways, config.verifyRows));
     result->adoptPersistentCache();
     return result;
@@ -1300,7 +1451,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
 RuntimeResources::~RuntimeResources() {
   stopProbation();
   if (persistentCache_.directory) {
-    persistentCache_.kv->seal();
+    for (const auto &file : persistentCache_.kv)
+      file->seal();
     persistentCache_.states->seal();
   }
 }
@@ -1312,20 +1464,44 @@ void RuntimeResources::adoptPersistentCache() {
   if (!directory.coldReason().empty())
     logLine("Persistent cache emptied: ", directory.coldReason(), ".");
   std::vector<PersistedKv> blocks;
-  for (const model::SlotRecord &record : persistentCache_.kv->records())
-    blocks.push_back({record.label, [this, record] { return kvTier_->adopt(record); }});
+  for (size_t index = 0; index < persistentCache_.kv.size(); ++index) {
+    const kv::Component part = kv::kAllComponents[index];
+    for (const model::SlotRecord &record : persistentCache_.kv[index]->records())
+      blocks.push_back({record.label,
+                        [this, record, part](std::shared_ptr<KvDiskSlot> into) {
+                          return kvTier_->adopt(record, part, std::move(into));
+                        },
+                        part});
+  }
+  // The restore points the state file's records describe, those past the
+  // end of a file cut short included, as it opened: finishAdoption() lets
+  // go of its records.
+  const std::optional<model::SlotFile::CutShort> &statesCut = persistentCache_.states->cutShort();
+  const size_t points = persistentCache_.states->records().size() + (statesCut ? statesCut->cut : 0);
   std::vector<PersistedState> states;
   for (const model::SlotRecord &record : persistentCache_.states->records())
     states.push_back({record.label, [this, record](uint32_t tokens) {
                         return stateStorage_->adopt(record, tokens);
                       }});
   const CacheAdoption adoption = cache_->adopt(std::move(blocks), std::move(states));
-  persistentCache_.kv->finishAdoption();
+  for (const auto &file : persistentCache_.kv)
+    file->finishAdoption();
   persistentCache_.states->finishAdoption();
   logLine("Persistent cache ", directory.path().string(), ": took back ", adoption.states,
           " restore points over ", adoption.blocks, " KV blocks (", adoption.bytes / kMiB,
           " MiB); left ", adoption.dropped, " copies behind.",
           directory.uncleanExit() ? " The last process did not stop cleanly." : "");
+  // A file cut short, one line each: what was wrong, and what the start
+  // took back of the restore points the state file's records describe.
+  std::vector<const model::SlotFile *> files{persistentCache_.states.get()};
+  for (const auto &file : persistentCache_.kv)
+    files.push_back(file.get());
+  for (const model::SlotFile *file : files)
+    if (const std::optional<model::SlotFile::CutShort> &cut = file->cutShort())
+      logLine("Persistent cache file ", cut->path, " is cut short: it ends at ", cut->fileBytes / kMiB,
+              " MiB, and its records reach ", cut->reachBytes / kMiB, " MiB; ", cut->cut, " of its ", cut->records,
+              " copies lay past its end and were left behind. The start took back ", adoption.states, " of the ",
+              points, " restore points the records describe; requests recompute what the others held.");
 }
 
 void RuntimeResources::beginServing() {
@@ -1381,12 +1557,19 @@ bool RuntimeResources::closePersistentCache() {
   if (!persistentCache_.directory)
     return true;
   stopProbation();
-  cache_->relabelStates();
-  // Each file runs its operations in order: the writes and labels submitted
-  // before land first.
-  const auto kv = persistentCache_.kv->synchronize({});
+  // Each file runs its operations in order, a freed slot's punch, which clears
+  // its record, first; no copy goes, and no punch starts, past kDrain.
+  const auto drainEnd = AwakeClock::now() + supervision::kDrain;
+  cache_->closePersistentTier(drainEnd);
+  std::vector<std::shared_ptr<model::SlotFile::Operation>> kv;
+  for (const auto &file : persistentCache_.kv) {
+    file->seal(drainEnd);
+    kv.push_back(file->synchronize({}));
+  }
   const auto states = persistentCache_.states->synchronize({});
-  const bool kvSynchronized = kv->wait();
+  bool kvSynchronized = true;
+  for (const auto &operation : kv)
+    kvSynchronized = operation->wait() && kvSynchronized;
   if (!states->wait() || !kvSynchronized)
     return false;
   try {
@@ -1397,18 +1580,15 @@ bool RuntimeResources::closePersistentCache() {
   return true;
 }
 
-model::RuntimeContext RuntimeResources::modelContext() noexcept {
-  return {
-      *backend_,
-      model_,
-      *kvPages_,
-      *stateStorage_,
-      operators_,
-      aneFfn_.get(),
-      blockCache_.get(),
-      historyStream_.get(),
-      verifyRows_,
-  };
+model::RuntimeContext RuntimeResources::modelContext() {
+  // A start's measured step costs stay beside the split's calibrations.
+  const std::string key =
+      model::stepCostsKey(model_, *kvPages_, *stateStorage_, operators_, *backend_, cacheIdentity_.buildId);
+  return {*backend_, model_, *kvPages_, *stateStorage_, operators_, aneFfn_.get(), blockCache_.get(),
+          historyStream_.get(), verifyRows_, [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
+          [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
+          [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
+          memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {
@@ -1452,7 +1632,7 @@ AneFfnSnapshot RuntimeResources::aneFfnSnapshot() const {
   const ops::AneFfn::Served &served = aneFfn_->served();
   return {stopped ? AneFfnSnapshot::State::Stopped : AneFfnSnapshot::State::Split,
           stopped ? aneFfn_->reason() : aneFfnOutcome_.reason,
-          aneFfn_->share(),
+          aneFfnShare(),
           aneFfn_->minimumRows(),
           served.commands,
           served.evaluations,
@@ -1499,7 +1679,7 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
 
 AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &loaded,
                         const ops::ExecutionPlans &operators, kv::Format format, std::string_view buildId,
-                        std::function<bool()> cancelled) {
+                        AneFfnTiming timing) {
   auto layers = std::make_shared<const std::vector<ops::SwiGluProjections>>(model::aneFfnLayers(loaded));
   AneFfnModel model;
   model.dense = !layers->empty();
@@ -1510,26 +1690,46 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   }
   model.unavailable = [] { return ane::unavailable(); };
   model.units = ops::AneFfn::units(*layers);
-  model.plannedBytes = [layers](uint32_t aneUnits) { return ops::AneFfn::plannedBytes(*layers, aneUnits); };
-  const auto onArena = [&backend, &loaded, &operators, format](const auto &use) {
-    model::withPrefillArena(backend, loaded, operators, format, use);
+  model.layers = static_cast<uint32_t>(layers->size());
+  model.plannedBytes = [layers](uint32_t aneUnits) {
+    return ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits});
+  };
+  const auto on = [&backend, &loaded, &operators, format, buffers = timing.buffers](const AneFfnTiming::Use &use) {
+    if (buffers)
+      buffers(use);
+    else
+      model::withPrefillArena(backend, loaded, operators, format, use);
   };
   const ops::Linear &linear = operators.linear();
-  model.time = [&backend, &linear, layers, cancelled, onArena] {
-    ops::ane_ffn::Timings timings;
-    onArena([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
-      timings = ops::ane_ffn::Measurement(backend, linear, *layers, ffn, hidden, cancelled).time();
+  const std::function<bool()> cancelled = timing.cancelled;
+  // A measurement of the split on the buffers `on` hands it.
+  const auto measured = [&backend, &linear, layers, cancelled, on](const auto &measure) {
+    on([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
+      ops::ane_ffn::Measurement measurement(backend, linear, *layers, ffn, hidden, cancelled);
+      measure(measurement);
     });
+  };
+  model.time = [measured] {
+    ops::ane_ffn::Timings timings;
+    measured([&](ops::ane_ffn::Measurement &measurement) { timings = measurement.time(); });
     return timings;
   };
-  model.prepare = [&backend, &linear, layers, cancelled, onArena](uint32_t aneUnits, bool timeChunks) {
+  model.timeAt = [measured](uint32_t aneUnits) {
+    ops::ane_ffn::Timing timing;
+    measured([&](ops::ane_ffn::Measurement &measurement) { timing = measurement.time(aneUnits); });
+    return timing;
+  };
+  model.prepare = [&backend, &linear, layers, cancelled, on](ops::AneFfn::Shares shares, ops::AneFfn::Rows rows,
+                                                             bool timeChunks) {
     AneFfnPrepared prepared;
-    onArena([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
-      prepared.split = std::make_unique<ops::AneFfn>(backend, linear, *layers, aneUnits, cancelled);
-      prepared.error = prepared.split->verify(*layers, ffn, hidden);
+    on([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
+      // The chunks are timed on a split of their own, of the same program,
+      // before this one is made, so that no two splits are held at once.
       if (timeChunks)
         prepared.chunks =
-            ops::ane_ffn::Measurement(backend, linear, *layers, ffn, hidden, cancelled).chunks(*prepared.split);
+            ops::ane_ffn::Measurement(backend, linear, *layers, ffn, hidden, cancelled).chunks(shares);
+      prepared.split = std::make_unique<ops::AneFfn>(backend, linear, *layers, shares, rows, cancelled);
+      prepared.error = prepared.split->verify(*layers, ffn, hidden);
     });
     return prepared;
   };
@@ -1542,9 +1742,8 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
     return line ? ops::ane_ffn::Calibration::parse(*line) : std::nullopt;
   };
   model.remember = [key](uint32_t maxAneUnits, const ops::ane_ffn::Calibration &calibration) {
-    ane::remember(key + std::to_string(maxAneUnits), calibration.text());
+    return ane::remember(key + std::to_string(maxAneUnits), calibration.text());
   };
-  model.forget = [key](uint32_t maxAneUnits) { ane::forget(key + std::to_string(maxAneUnits)); };
   model.healthy = [&backend] { return backend.healthy(); };
   return model;
 }

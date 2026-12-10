@@ -1,6 +1,6 @@
 #pragma once
 
-// What Qwen3.8-Flash-Next (model/Qwen4Exp.hpp) needs of a step beyond its
+// What the Qwen4 architecture (model/Qwen4Exp.hpp) needs of a step beyond its
 // weights and the buffers every Qwen target binds, which its target keeps
 // (model/Qwen4ExpTarget.hpp): the scratch of its hyper-connected streams, its
 // PLE layer and its QSA attention, and the inputs it makes of a step's tokens
@@ -33,7 +33,9 @@ class SparseRowStore;
 // keyLayerRows rows apart, which its commit reads), scores of scoreRows rows
 // of scoreStride each, block bitmaps of maskWords words per row, and the
 // block lists of the attention's tiles of rows (listStride entries each,
-// ops::AttentionBlocks) with their counts. A streamed PLE
+// ops::AttentionBlocks) with their counts; a decode step's also its rows'
+// block keys of every attention layer (as its raw keys) and row masks
+// (ops::BlockIndexer::addTreePool, addTreeSelect). A streamed PLE
 // table's step also stages each distinct row it gathers once (pleStaging)
 // and each row id's row there (pleSlots).
 struct Qwen4Scratch final {
@@ -59,6 +61,16 @@ struct Qwen4Scratch final {
   metal::MetalBuffer qsaMask;
   metal::MetalBuffer qsaLists;
   metal::MetalBuffer qsaListCounts;
+  metal::MetalBuffer qsaBlockKeys;
+  metal::MetalBuffer qsaRowMasks;
+  metal::MetalBuffer qsaSelectScratch;
+  // A looped layout's adapter steps' (Qwen4ExpTarget::addLoop): the streams
+  // entering the loop's first pass and the pass before's exit, each a row's
+  // through the loop, and the entry's projection input and a step's delta.
+  metal::MetalBuffer loopAnchor;
+  metal::MetalBuffer loopExit;
+  metal::MetalBuffer loopInput;
+  metal::MetalBuffer loopDelta;
   uint32_t scoreRows = 0;
   uint32_t scoreStride = 0;
   uint32_t maskWords = 0;
@@ -81,8 +93,9 @@ struct Qwen4Blocks final {
   uint32_t count = 0;
 };
 
-// The QSA blocks a verify step's lanes complete: lane l's counts[l] records
-// from record l * laneRecords of `records`.
+// The QSA blocks a verify step's lanes may complete: lane l's counts[l]
+// records from record l * laneRecords of `records`, those a path of a verify
+// block's most rows completes from the lane's position.
 struct Qwen4LaneBlocks final {
   metal::MetalBuffer records;
   std::array<uint32_t, ExecutionLimits::maximumBatchWidth> counts{};
@@ -95,9 +108,9 @@ public:
   Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
              uint32_t prefillChunks);
   // The scratch of a target whose streamed table's rows are `tableRowBytes`
-  // each (zero: the table loads).
+  // each (zero: the table loads), and with a loop adapter's when `looped`.
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,
-                                                           uint32_t prefillChunks);
+                                                           uint32_t prefillChunks, bool looped);
   // What the constructor allocated, scratchBytes' of its geometry.
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
 
@@ -117,12 +130,20 @@ public:
   // stage finishes them for all of its chunks.
   void readAhead(std::span<const QwenTargetPrefillChunk> chunks);
 
-  // The scratch of a decode step's first `rows` rows (the target's storage
-  // rows of the step, QwenTarget::decodeStorageLanes).
+  // The scratch of a decode step's first `rows` rows, which a step's forward
+  // takes at its most rows, a verify block's a lane (Qwen4ExpTarget).
   [[nodiscard]] Qwen4Scratch verifyScratch(uint32_t rows) const;
   // Writes batch lane `lane`'s inputs of its verify rows from `position` on:
-  // the tokens before them and the QSA blocks they complete.
-  void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request);
+  // the tokens before them and the records of the QSA blocks a path of a
+  // verify block's most rows from it may complete; when the table streams,
+  // the PLE rows of the rows of `path` (the lane's verify path from its
+  // first row that the CPU knows), which startVerifyReads reads.
+  void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
+                         std::span<const uint32_t> path);
+  // Starts reading the PLE rows the cycle's lanes prepared into the table's
+  // cache, on the readers the draft's GPU work leaves the SSD to before the
+  // step's stage (addVerifyInput).
+  void startVerifyReads();
   // The blocks prepareVerifyLane wrote for each lane of a step, whose rows
   // start at positions[lane].
   [[nodiscard]] Qwen4LaneBlocks verifyBlocks(std::span<const uint32_t> positions) const;
@@ -132,13 +153,13 @@ public:
   // state cell's auxiliary state.
   [[nodiscard]] metal::MetalBuffer qsaPending(const metal::MetalBuffer &auxiliary, uint32_t layer,
                                               uint32_t layers = 1) const;
-  // The GPU's PLE rows of `lanes` lanes' verify rows, from their tokens and
-  // the tokens before each lane's, and, when the table streams, the host step
-  // that stages them.
-  void addVerifyInput(metal::CommandGraph &graph, metal::MetalBuffer tokens, uint32_t lanes) const;
-  // The PLE rows of batch lane `lane`'s verify rows of the last step, each
-  // row's heads' in order.
-  [[nodiscard]] std::vector<uint32_t> verifyPleRows(uint32_t lane) const;
+  // The GPU's PLE rows of a verify step's rows, each from its token and the
+  // tokens before it on its path, and, when the table streams, the host step
+  // that stages them, beside the work after it up to their gather.
+  void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const;
+  // The PLE rows of a lane's rows of the last step (`rows`), each row's
+  // heads' in order.
+  [[nodiscard]] std::vector<uint32_t> verifyPleRows(const ops::LaneRows &rows) const;
 
 private:
   // A scratch tensor placed in its buffer (Qwen4Steps.cpp tensors()).
@@ -165,6 +186,7 @@ private:
   // The bytes of a row of a streamed PLE table, which a step stages; zero
   // for a table in memory.
   uint64_t pleRowBytes_ = 0;
+  bool looped_ = false;
   // The prefill scratch: its tensors, a carried one's per chunk, then each
   // chunk's QSA blocks from byte prefillBlocksOffset_. The decode scratch:
   // its tensors for a step's most rows, then each lane's QSA blocks from byte
@@ -181,6 +203,8 @@ private:
   std::array<uint64_t, ExecutionLimits::maximumBatchWidth> preparedPositions_{};
   // Row ids of a read-ahead, kept between commands for their allocation.
   std::vector<uint32_t> ahead_;
+  // The PLE rows of the cycle's lanes' known verify paths (prepareVerifyLane).
+  std::vector<uint32_t> pathRows_;
 };
 
 } // namespace splash::model

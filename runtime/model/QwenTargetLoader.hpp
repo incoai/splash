@@ -11,6 +11,7 @@
 #include "ops/Linear.hpp"
 #include "ops/Normalization.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
@@ -30,8 +31,10 @@ inline constexpr uint64_t kFloat32Bytes = 4;
 // columns in llama.cpp's tiled value-head order, so the GDN writes its output
 // in it (a rotated Prism ML GGUF keeps them grouped, and rotateInputs,
 // Qwen3_8.cpp, switches its GDN to that order); a safetensors target's
-// (model/SafetensorsImage.hpp) keep its grouped value heads and MLX's bf16
-// norms, or the F32 norms of a checkpoint of transformers names.
+// (model/SafetensorsImage.hpp) keep its grouped value heads, and its norms
+// bf16 as stored or F32 as safetensors::float32Norms says: the 1 + w of norms
+// stored 1 below their multipliers, or widened for a geometry whose kernels
+// read F32 norms alone.
 struct BlockTargetFormat final {
   bool float32Norms = true;
   ops::GdnHeadOrder gdnOutputOrder = ops::GdnHeadOrder::Tiled;
@@ -76,9 +79,11 @@ struct MoeExperts final {
                                         const QwenTargetDimensions &target);
 
 // A MoE block of `target`'s sections in image order: its router, its routed
-// experts' gate, up and down (none when they stream), its shared expert's
-// gate, up and down and, where the target's has one, its scalar gate. Block
-// `block` of the store when its experts stream.
+// experts' gate, up and down (none when they stream) and their scales
+// (ops::BlockMoeWeights::expertScales), its shared expert's gate, up and down
+// (none at zero slices) and, where the target's has one, its scalar gate,
+// then a biased selection's bias. Block `block` of the store when its experts
+// stream.
 [[nodiscard]] ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &target,
                                                 const MoeExperts &experts, uint32_t block);
 
@@ -137,9 +142,12 @@ readQwenTargetWeights(const Layout &layout, Files &&files, const BlockTargetForm
 // dimensions agree with each other: the GDN's where it has GDN layers (and
 // none without), the packed attention rows of every query head's queries and,
 // gated, gates (attentionGate), a MoE target's leading dense layers
-// (intermediateSize wide) before at least one MoE layer, and the sliding and
-// unrotated layers among the attention layers. The image planners hold each
-// tensor to whole plane tiles.
+// (intermediateSize wide) before at least one MoE layer, the sliding and
+// unrotated layers among the attention layers, and its drafts' subset of the
+// vocabulary (draftVocabulary) in it, whole QUANT_TILE_ROWS tiles of its
+// head's rows (DFlashDraft's view of them): a subset past the vocabulary
+// would wrap its logits width. The image planners hold each tensor to whole
+// plane tiles.
 template <class Layout> void requireQwenLayout(const Layout &layout) {
   const auto zero = [](auto... dimensions) { return ((dimensions == 0) || ...); };
   const auto nonzero = [](auto... dimensions) { return ((dimensions != 0) || ...); };
@@ -162,6 +170,14 @@ template <class Layout> void requireQwenLayout(const Layout &layout) {
   const auto attentionMask = [&](uint64_t mask) {
     return layout.attentionLayerCount() >= 64 || !(mask >> layout.attentionLayerCount());
   };
+  const auto invalidSubset = [&](const ops::DraftVocabulary &subset) {
+    return subset != ops::DraftVocabulary{} &&
+           (subset.leading > subset.trailing || subset.trailing > layout.vocabularySize ||
+            std::ranges::any_of(subset.rows(layout.vocabularySize), [](ops::Projection::RowRange range) {
+              return range.first % QUANT_TILE_ROWS || range.count % QUANT_TILE_ROWS;
+            }));
+  };
+  const bool draftRowsOutside = invalidSubset(layout.draftVocabulary) || invalidSubset(layout.narrowDraftVocabulary);
   if (routingInconsistent ||
       (gdn ? layout.gdnValueHeads % layout.gdnKeyHeads ||
                  layout.convolutionDimension !=
@@ -172,7 +188,8 @@ template <class Layout> void requireQwenLayout(const Layout &layout) {
                      layout.gdnHeadDimension)) ||
       layout.attentionWidth != layout.attentionQueryHeads * layout.attentionHeadDimension ||
       layout.packedFullWidth != (layout.attentionGate ? 2 : 1) * layout.attentionWidth + kvWidth ||
-      !attentionMask(layout.unrotatedLayers) || !layout.kvLayout().valid() || !layout.gdnStateLayout().valid())
+      !attentionMask(layout.unrotatedLayers) || !layout.kvLayout().valid() || !layout.gdnStateLayout().valid() ||
+      draftRowsOutside)
     throw WeightStoreError("Qwen target layout is inconsistent");
 }
 
@@ -181,8 +198,7 @@ template <class Layout> void requireQwenLayout(const Layout &layout) {
 // with the files' loader, their format and the experts (readQwenTargetWeights,
 // or a family's own order). The target's allocations are all that loading it
 // allocates, its expert store's among them, and its fingerprint is its
-// files'. A family whose weights load from a GGUF only (loadsSafetensors
-// false) reads a GGUF's loader alone.
+// files'.
 template <class Weights, class Layout, class Read>
 [[nodiscard]] Weights
 loadQwenTarget(metal::MetalBackend &backend, const Layout &layout, const QwenTargetFiles &files, Read read) {
@@ -193,12 +209,8 @@ loadQwenTarget(metal::MetalBackend &backend, const Layout &layout, const QwenTar
   Weights weights = [&] {
     if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files))
       return read(gguf->get(), BlockTargetFormat{}, experts);
-    if constexpr (Layout::loadsSafetensors) {
-      SafetensorsTargetLoader &safetensors = std::get<std::reference_wrapper<SafetensorsTargetLoader>>(files).get();
-      return read(safetensors, BlockTargetFormat{safetensors.float32Norms(), ops::GdnHeadOrder::Grouped}, experts);
-    } else {
-      throw WeightStoreError(std::string(layout.family) + " loads from a GGUF only");
-    }
+    SafetensorsTargetLoader &safetensors = std::get<std::reference_wrapper<SafetensorsTargetLoader>>(files).get();
+    return read(safetensors, BlockTargetFormat{safetensors.float32Norms(), ops::GdnHeadOrder::Grouped}, experts);
   }();
   weights.experts = experts.store;
   weights.manifestFingerprintSha256 = weightManifestFingerprint(weights.files);

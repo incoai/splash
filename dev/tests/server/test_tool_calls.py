@@ -564,8 +564,8 @@ class ToolCallTests(HarnessTestCase):
 
     def test_stop_cuts_output_beside_tools_as_the_token_limit_does(self):
         # A stop sequence ends the output wherever the model writes it. One
-        # inside a call cuts it as the token limit would: the call keeps the
-        # arguments it has, unfinished, and does not count as made. A
+        # inside a call cuts it as the token limit would: a call that did not
+        # close is not a call, and the finish reason is the stop. A
         # structured answer it cuts goes unvalidated.
         factory = FakeConstraintFactory()
         harness = self.harness(
@@ -587,8 +587,7 @@ class ToolCallTests(HarnessTestCase):
 
         choice = chat(tools=tools, stop=["ris"])
         self.assertEqual(choice["finish_reason"], "stop")
-        call = choice["message"]["tool_calls"][0]["function"]
-        self.assertEqual((call["name"], call["arguments"]), ("weather", '{"city":"Pa'))
+        self.assertNotIn("tool_calls", choice["message"])
         choice = chat(tools=tools, stop=["answer"])
         self.assertEqual(choice["finish_reason"], "tool_calls")
         call = choice["message"]["tool_calls"][0]["function"]
@@ -616,11 +615,8 @@ class ToolCallTests(HarnessTestCase):
         )
         self.assertEqual(status, 200, payload)
         response = json.loads(payload)
-        self.assertEqual(
-            (response["status"], response["output"][-1]["type"]),
-            ("completed", "function_call"),
-        )
-        self.assertEqual(response["output"][-1]["status"], "incomplete")
+        self.assertEqual(response["status"], "completed")
+        self.assertNotIn("function_call", [item["type"] for item in response["output"]])
         schema = {"type": "object", "required": ["x"]}
         choice = chat(
             response_format={"type": "json_schema", "json_schema": {"schema": schema}},
@@ -689,6 +685,8 @@ class ToolCallTests(HarnessTestCase):
     def test_a_stop_sequence_at_a_call_name_leaves_the_item_before_complete(self):
         # A call a stop sequence cuts at its name has no item: the whole call
         # or the text before it is the output's last item, and ends complete.
+        # The cut call keeps any call before it from counting as made, so the
+        # response ends the turn, as Chat's finish reason is then stop.
         tokenizer = FakeTokenizer()
         cut = "<tool_call>\n<function=time>\n</function>\n"
         tokenizer.fragments[92] = tokenizer.fragments[5] + cut
@@ -729,6 +727,7 @@ class ToolCallTests(HarnessTestCase):
                     else:
                         response = json.loads(payload)
                     self.assertEqual(response["status"], "completed")
+                    self.assertTrue(response["end_turn"])
                     self.assertEqual(
                         [(item["type"], item["status"]) for item in response["output"]],
                         [(kind, "completed")],

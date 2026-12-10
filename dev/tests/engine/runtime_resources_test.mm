@@ -60,23 +60,11 @@ using splash::test::reading;
 using splash::test::rejects;
 using splash::test::require;
 
-// The target and draft checkpoints of `model` under root, which weight
-// planning reads; its vision tower stays absent, so loading stops there.
-void writeCheckpoints(const std::filesystem::path &root, const model::ModelDescriptor &model) {
-  std::visit([&](const auto &target) { test::writeSyntheticCheckpoints(root, target, model.draft); },
+// The whole installed model of `model` under root, its vision tower with
+// its target and draft: weight planning reads every part before any loads.
+void writeModel(const std::filesystem::path &root, const model::ModelDescriptor &model) {
+  std::visit([&](const auto &target) { test::writeSyntheticModel(root, target, model.draft, model.vision); },
              model.target);
-}
-
-RuntimeResourcesConfig budgetConfig(const char *metallibPath, const std::filesystem::path &root) {
-  const PlannedModel planned = plannedModel();
-  RuntimeResourcesConfig config;
-  config.metallibPath = metallibPath;
-  config.modelRoot = root;
-  config.model = model::makeModelDescriptor("budget-test", planned.target, planned.draft, planned.vision,
-                                            model::TargetSource::Safetensors, model::VisionSource::Safetensors);
-  config.buildId = "budget-test";
-  writeCheckpoints(root, config.model);
-  return config;
 }
 
 // What a start sized: its context, the least memory its plan needs, its
@@ -130,10 +118,9 @@ StreamedStart startStreamed(const RuntimeResourcesConfig &config, uint32_t reque
 // before a streamable part loads whole: the first 64K tokens (the window
 // where that is less) and their speculative rows, in the fewest pages whose
 // extents hold them as one request's KV capacity rounds them
-// (kvCapacityPagesFor), less the runway among the floors. A part loads whole
-// only where the budget holds its floors, all of it and this allowance. It is
-// not the allowance a store's growth above its smallest is priced with, which
-// in a windowed layout also keeps a streamed command's pages Full.
+// (kvCapacityPagesFor), with their tokens' lookup index, less the runway
+// among the floors. A part loads whole only where the budget holds its
+// floors, all of it and this allowance.
 uint64_t residentAllowanceBytes(const RuntimeResourcesConfig &config) {
   kv::Layout layout = config.model.targetKvLayout;
   layout.format = config.kvFormat;
@@ -142,16 +129,65 @@ uint64_t residentAllowanceBytes(const RuntimeResourcesConfig &config) {
   const uint64_t pages = (tokens + kv::kPageTokens - 1) / kv::kPageTokens;
   uint64_t budget = pages;
   while (kvCapacityPagesFor(layout, budget) < pages) ++budget;
-  return kvPagesBytes(layout, budget, kvWindowFloorPages(layout, 0), layout.extentPagesFor(budget)) -
-         kvRunwayPages(layout.minimumExtentPages()) * layout.bytesPerModelPage();
+  const uint64_t index = kv::kPageTokens * model::kLookupIndexTokenBytes;
+  const uint64_t runway = model::ExecutionLimits::runwayPages(layout.minimumExtentPages(), config.lanes, layout.blockPages());
+  return kvPagesBytes(layout, budget, layout.extentPagesFor(budget)) + budget * index -
+         runway * (layout.bytesPerModelPage() + index);
+}
+
+// The runtime memory a start plans of a model of `config` before its weights
+// load, from the geometry its target's files give (model::plannedTargetGeometry,
+// with `table` the PLE row cache a table that may stream streams through
+// meanwhile), is that of the model as `loaded`, for whatever streams: the
+// routed experts, the table and the K/V of a target whose K/V spills. The
+// planning holds no memory once done, and at most a page meanwhile: the slot
+// table of routed experts read with their layers' reserved images, of 4
+// bytes an expert.
+void requireArenasPlannedFromTheFiles(metal::MetalBackend &backend, const RuntimeResourcesConfig &config,
+                                      std::span<const model::LoadedModel *const> loaded, uint64_t table) {
+  const ops::ExecutionPlans operators(backend.capabilities(),
+                                       config.int8Activations.value_or(config.model.activations()));
+  const metal::MetalMemoryStats before = backend.refreshMemoryStats();
+  backend.restartPeaks();
+  const model::QwenTargetGeometry planned =
+      model::plannedTargetGeometry(backend, config.modelRoot, config.model, table,
+                                   std::make_shared<model::SsdReaders>(model::kSsdReaders), config.weights);
+  const metal::MetalMemoryStats after = backend.refreshMemoryStats();
+  require(after.allocatedBytes == before.allocatedBytes &&
+              after.peakAllocatedBytes <= before.allocatedBytes + static_cast<uint64_t>(getpagesize()),
+          "planning the arenas from the files held memory: " +
+              std::to_string(after.peakAllocatedBytes - before.allocatedBytes) + " bytes at most");
+  const model::StreamableWeights weights =
+      model::streamableWeights(config.modelRoot, config.model, {.streamExperts = true, .streamTable = true});
+  kv::Layout layout = config.model.targetKvLayout;
+  layout.format = config.kvFormat;
+  const bool spills = config.model.capabilities.sparseKv && layout.spillable();
+  for (const bool experts : {false, true})
+    for (const bool streamedTable : {false, true})
+      for (const bool kv : {false, true}) {
+        if (kv && !spills) continue;
+        const model::StreamedParts parts{.experts = experts && weights.expertBytes,
+                                         .tableRowBytes = streamedTable ? weights.tableRowBytes : 0,
+                                         .kv = kv};
+        const model::ModelMemoryPlan plan = model::plannedRuntimeMemory(config.model, planned, operators,
+                                                                        config.kvFormat, config.stateFormat, parts);
+        for (const model::LoadedModel *load : loaded) {
+          const model::ModelMemoryPlan as =
+              model::plannedRuntimeMemory(*load, operators, config.kvFormat, config.stateFormat, parts);
+          require(plan.laneStatePlannedAllocatedBytes == as.laneStatePlannedAllocatedBytes &&
+                      plan.sharedPrefillPlannedAllocatedBytes == as.sharedPrefillPlannedAllocatedBytes &&
+                      plan.sharedDecodePlannedAllocatedBytes == as.sharedDecodePlannedAllocatedBytes,
+                  config.model.name + ": the runtime memory its files plan is not the loaded model's");
+        }
+      }
 }
 
 // The sizes a model's weights take, planned from its files before it loads,
 // are what it loads: the images without its routed experts and those with
 // all of them, and the smallest store, which holds a layer's experts and
-// refuses a byte less. One load plans the arenas of either: those of streamed
-// experts planned from a model that loads them whole are a streaming model's,
-// and the reverse.
+// refuses a byte less. So are the arenas its files plan, for whatever
+// streams, whether the experts load whole or stream
+// (requireArenasPlannedFromTheFiles), of which prefill groups take more.
 void testStreamableWeightsAreWhatLoads(const RuntimeResourcesConfig &config) {
   const std::filesystem::path &root = config.modelRoot;
   const model::StreamableWeights weights =
@@ -164,12 +200,6 @@ void testStreamableWeightsAreWhatLoads(const RuntimeResourcesConfig &config) {
            loaded.vision.actualAllocatedBytes;
   };
   metal::MetalBackend backend(config.metallibPath.string());
-  const ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::On);
-  const auto arenas = [&](const model::LoadedModel &loaded, model::StreamedParts parts) {
-    const model::ModelMemoryPlan plan =
-        model::plannedRuntimeMemory(loaded, operators, kv::Format::Int8, ops::GdnStateFormat::Float32, parts);
-    return plan.sharedPrefillPlannedAllocatedBytes + plan.sharedDecodePlannedAllocatedBytes;
-  };
   const model::LoadedModel whole = model::loadModel(backend, root, config.model);
   require(allocated(whole) == weights.loadedBytes + weights.expertBytes,
           "the experts loaded with their layers did not take what was planned");
@@ -180,15 +210,47 @@ void testStreamableWeightsAreWhatLoads(const RuntimeResourcesConfig &config) {
   require(streamed.expertStore() && streamed.expertStore()->stats().slots == kMoeExperts &&
               allocated(streamed) <= weights.loadedBytes + weights.expertMinimumBytes,
           "the smallest store did not hold a layer's experts within its bytes");
-  require(arenas(whole, {.experts = true}) == arenas(streamed, model::StreamedParts::loaded(streamed)) &&
-              arenas(streamed, {}) == arenas(whole, model::StreamedParts::loaded(whole)) &&
-              arenas(whole, {.experts = true}) > arenas(whole, {}),
-          "the arenas of what streams are not those of a model loaded so, or prefill groups took no more");
+  const std::array<const model::LoadedModel *, 2> loads{&whole, &streamed};
+  requireArenasPlannedFromTheFiles(backend, config, loads, 0);
+  const ops::ExecutionPlans operators(backend.capabilities(),
+                                       config.int8Activations.value_or(config.model.activations()));
+  const auto arenas = [&](model::StreamedParts parts) {
+    const model::ModelMemoryPlan plan =
+        model::plannedRuntimeMemory(whole, operators, config.kvFormat, config.stateFormat, parts);
+    return plan.sharedPrefillPlannedAllocatedBytes + plan.sharedDecodePlannedAllocatedBytes;
+  };
+  require(arenas({.experts = true}) > arenas({}), "the prefill groups of streamed experts took no more arenas");
   rejects([&] {
     static_cast<void>(
         model::loadModel(backend, root, config.model,
                          {.expertMemoryBytes = weights.expertMinimumBytes - 1, .readers = readers}));
   }, "holds fewer slots", "a store a byte below the smallest loaded");
+}
+
+// A dense target's files plan the runtime memory of the loaded model, and
+// Flash-Next's those of the model whether its PLE table loads whole or
+// streams, its spilled K/V's among them (requireArenasPlannedFromTheFiles).
+void testArenasArePlannedFromTheFiles(const char *metallibPath) {
+  metal::MetalBackend backend(metallibPath);
+  {
+    const test::TemporaryDirectory root("splash-planned-dense");
+    const RuntimeResourcesConfig dense = loadableConfig(metallibPath, root.path(), "planned-dense");
+    const model::LoadedModel loaded = model::loadModel(backend, dense.modelRoot, dense.model);
+    const std::array<const model::LoadedModel *, 1> loads{&loaded};
+    requireArenasPlannedFromTheFiles(backend, dense, loads, 0);
+  }
+  const test::TemporaryDirectory root("splash-planned-flash-next");
+  const RuntimeResourcesConfig flash = flashNextConfig(metallibPath, root.path());
+  const model::StreamableWeights weights =
+      model::streamableWeights(flash.modelRoot, flash.model, {.streamExperts = true, .streamTable = true});
+  const model::LoadedModel whole = model::loadModel(backend, flash.modelRoot, flash.model);
+  const model::LoadedModel streamed = model::loadModel(
+      backend, flash.modelRoot, flash.model,
+      {.streamedTableBytes = weights.tableMinimumBytes, .readers = std::make_shared<model::SsdReaders>(model::kSsdReaders)});
+  require(weights.tableRowBytes && !whole.streamedTable() && streamed.streamedTable(),
+          "Flash-Next's fixture did not load its table whole and through its smallest row cache");
+  const std::array<const model::LoadedModel *, 2> loads{&whole, &streamed};
+  requireArenasPlannedFromTheFiles(backend, flash, loads, weights.tableMinimumBytes);
 }
 
 // A tool's --expert-memory SIZE (tools::takeLoadOption) is the store, as
@@ -215,17 +277,16 @@ void testAToolsStoreIsItsSize(const RuntimeResourcesConfig &config) {
 }
 
 // --expert-memory auto loads a MoE target's routed experts where the plan
-// holds them, in one load as main does. Where it does not, they stream
-// through a store of all that the first 64K tokens of KV leave, in two
-// loads: the first plans the arenas of either, and the second loads that
-// store; the backend's peaks, which the memory audit holds to the plan,
-// count only the second. The automatic SSD cache gives its state staging up
-// where it alone would stream them. Off loads them whatever the budget, a
-// budget without room for their arenas stops the start with its breakdown,
-// a size streams them through a store of exactly that size in whole slots,
-// its floor and its cap, in one load, whether or not memory holds every
-// expert, and a size below the smallest store is refused by name before
-// anything loads.
+// holds them, and otherwise streams them through a store of all that the
+// first 64K tokens of KV leave: in one load either way, as the plan, its
+// arenas among its floors, is made before the weights load, and no load
+// holds every expert where they stream. The automatic SSD cache gives its
+// state staging up where it alone would stream them. Off loads them whatever
+// the budget, a budget without room for their arenas stops the start before
+// anything loads, with what its floors require, a size streams them through
+// a store of exactly that size in whole slots, its floor and its cap, in one
+// load, whether or not memory holds every expert, and a size below the
+// smallest store is refused by name before anything loads.
 void testAutomaticExpertMemory(RuntimeResourcesConfig config) {
   const model::StreamableWeights weights =
       model::streamableWeights(config.modelRoot, config.model, {.streamExperts = true});
@@ -235,34 +296,30 @@ void testAutomaticExpertMemory(RuntimeResourcesConfig config) {
           "routed experts memory holds did not load with their layers in one load");
   const auto streams = [&](const StreamedStart &start, const char *message) {
     require(start.experts && start.experts->slots > kMoeExperts &&
-                start.experts->slots < kMoeLayers * kMoeExperts && start.loads == 2 &&
+                start.experts->slots < kMoeLayers * kMoeExperts && start.loads == 1 &&
                 start.log.find("--expert-memory auto leaves it beside the floors") != std::string::npos &&
-                start.context >= 65'536,
+                start.context >= 65'536 && start.memory.peakAllocatedBytes < weights.loadedBytes + weights.expertBytes,
             message);
   };
   // The budget that holds every expert: the floors, all of the experts and
   // the KV kept resident (residentAllowanceBytes).
   const uint64_t holdsEvery = whole.minimumRequired + residentAllowanceBytes(config);
-  // A byte short of it, which the plan without the arenas holds: whole, then
-  // through the store. The first load's experts do not count toward the
-  // peaks.
+  // A byte short of it, which holds every expert beside all but the arenas.
   config.maximumMemoryBytes = holdsEvery - 1;
-  const StreamedStart reloaded = startStreamed(config);
-  streams(reloaded,
-          "experts that fit beside everything but the arenas did not stream through the store the plan sizes");
+  const StreamedStart beside = startStreamed(config);
+  streams(beside,
+          "experts that fit beside everything but the arenas did not stream through the store the plan sizes, "
+          "in one load");
   // The store starts at its floor, the chunks above it reserved and held in
   // the plan (testTwoLaunchesGetOneFloor).
-  require(reloaded.experts->chunks < reloaded.experts->capChunks &&
-              reloaded.experts->liveBytes == reloaded.experts->floorBytes &&
-              reloaded.heldBack == reloaded.experts->capBytes - reloaded.experts->liveBytes,
+  require(beside.experts->chunks < beside.experts->capChunks &&
+              beside.experts->liveBytes == beside.experts->floorBytes &&
+              beside.heldBack == beside.experts->capBytes - beside.experts->liveBytes,
           "a streamed store did not start at its floor, the chunks above it held in the plan");
-  const uint64_t firstLoad = weights.loadedBytes + weights.expertBytes;
-  require(reloaded.memory.peakAllocatedBytes < firstLoad && reloaded.memory.devicePeakAllocatedBytes < firstLoad,
-          "the backend's peaks counted the load the start discarded");
-  // Short of that too: at the floor, then through the store.
+  // Short of that by the arenas too.
   config.maximumMemoryBytes = holdsEvery - whole.arenaBytes - 1;
   streams(startStreamed(config),
-          "routed experts memory cannot hold did not stream through the store the plan sizes");
+          "routed experts memory cannot hold did not stream through the store the plan sizes, in one load");
 
   // A byte short of every expert beside the automatic SSD cache's staging:
   // the cache gives it up, and they load whole in one load.
@@ -283,18 +340,23 @@ void testAutomaticExpertMemory(RuntimeResourcesConfig config) {
   config.expertMemory = {StreamedSetting::Mode::Off, 0};
   config.maximumMemoryBytes = 0;
   require(!startStreamed(config).experts, "--expert-memory off streamed the experts");
-  // A budget that holds the weights but not their arenas: the start loads
-  // them, and stops with the engine plan's breakdown.
+  // A budget that holds the weights but not their arenas stops the start
+  // before anything loads, short by what the arenas lack.
   config.maximumMemoryBytes = whole.minimumRequired - whole.arenaBytes / 2;
-  try {
-    static_cast<void>(RuntimeResources::create(config, 0));
-    throw std::runtime_error("a plan without room for its arenas started");
-  } catch (const RuntimeResourcesError &error) {
-    require(error.stage() == RuntimeResourceStage::MemoryPlanning &&
-                error.budgetDescription().find("deficit: " + std::to_string(whole.arenaBytes / 2) + " bytes") !=
-                    std::string::npos,
-            "a start without room for its arenas was refused without its breakdown");
-  }
+  std::optional<protocol::StartShortfall> shortfall;
+  const std::string refused = test::capturedStderr([&] {
+    try {
+      static_cast<void>(RuntimeResources::create(config, 0));
+    } catch (const RuntimeResourcesError &error) {
+      if (error.stage() == RuntimeResourceStage::MemoryPlanning &&
+          error.failure() == RuntimeResourceFailure::EngineCapacity)
+        shortfall = error.shortfall();
+    }
+  });
+  require(shortfall && shortfall->requiredBytes == whole.minimumRequired &&
+              shortfall->requiredBytes - shortfall->budgetBytes == whole.arenaBytes / 2 &&
+              refused.find("Weights loaded") == std::string::npos,
+          "a start without room for its arenas loaded its weights, or was refused without what its floors require");
   config.maximumMemoryBytes = 0;
   const uint64_t size = (weights.expertMinimumBytes + weights.expertBytes) / 2;
   config.expertMemory = {StreamedSetting::Mode::Size, size};
@@ -323,11 +385,12 @@ void testAutomaticExpertMemory(RuntimeResourcesConfig config) {
   }
 }
 
-// --verify-rows: by default a MoE target's decode cycles verify the rows the
-// verify budget chooses, whether its routed experts load with their layers or
-// stream from the SSD, and a dense target's every row; `all` verifies every
-// row. The start says which, and the runtime built on what it assembled runs
-// it.
+// --verify-rows: by default a target's decode cycles verify the rows of the
+// step their measured costs choose, a MoE target's whose routed experts load
+// with their layers too, and those of a target whose experts stream from the
+// SSD the rows their cost line's floor passes (model::CostLine); `all`
+// verifies every row of a draft's block. The start says which in one line a
+// mode, and the runtime built on what it assembled runs it.
 void testVerifyRows(const char *metallibPath, RuntimeResourcesConfig moe) {
   struct Started final {
     std::string log;
@@ -352,48 +415,50 @@ void testVerifyRows(const char *metallibPath, RuntimeResourcesConfig moe) {
     const Started started = start(config);
     require(started.log.find(line) != std::string::npos && started.budget == budget, message);
   };
-  const std::string_view budgeted = "Decode cycles verify the rows the verify budget chooses (--verify-rows auto, as "
-                                    "moe-test is a MoE target): greedy and seeded outputs can differ from run to run.";
+  const std::string_view budgeted = "Decode cycles verify the rows of the step their measured costs choose "
+                                    "(--verify-rows auto): greedy and seeded outputs can differ from run to run.";
   requireStart(moe, budgeted, true, "a MoE target with resident experts did not budget its rows");
   // A budget a byte short of the whole model's minimum, below the one that
   // holds every expert and the KV allowance, streams them.
   moe.maximumMemoryBytes = startStreamed(moe).minimumRequired - 1;
-  requireStart(moe, budgeted, true, "a MoE target whose experts stream did not budget its rows");
+  requireStart(moe,
+               "Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and "
+               "seeded outputs can differ from run to run.",
+               true, "a MoE target whose experts stream did not follow its cost line's floor");
   moe.verifyRows = model::VerifyRows::All;
   requireStart(moe, "Decode cycles verify every row of the draft's block (--verify-rows all).", false,
                "--verify-rows all did not verify every row of a MoE target");
   const test::TemporaryDirectory root("splash-verify-rows");
-  requireStart(loadableConfig(metallibPath, root.path(), "verify-rows-test"),
-               "Decode cycles verify every row of the draft's block (--verify-rows auto, as verify-rows-test is "
-               "dense).",
-               false, "a dense target did not verify every row");
+  requireStart(loadableConfig(metallibPath, root.path(), "verify-rows-test"), budgeted, true,
+               "a dense target's steps did not follow the verify budget");
 }
 
-// Startup fails at the loader, whose vision weight files are deliberately
-// absent. Reaching it is the assertion: everything the engine checks before
-// loading the weights let this configuration through.
-void requireReachesModelLoader(RuntimeResourcesConfig config,
-                               const std::filesystem::path &root,
-                               const char *message) {
+// The start of config loads its weights and assembles its resources:
+// everything the engine checks before and after loading them let it through.
+void requireStarts(const RuntimeResourcesConfig &config, const std::string &message) {
   try {
-    auto resources = RuntimeResources::create(config, 0);
-    throw std::runtime_error("a model without weights unexpectedly loaded");
+    require(RuntimeResources::create(config, 0) != nullptr, message);
   } catch (const RuntimeResourcesError &error) {
-    const std::string_view text = error.what();
-    require(error.failure() == RuntimeResourceFailure::Other &&
-                error.stage() == RuntimeResourceStage::ModelLoading &&
-                text.find(root.string()) != std::string_view::npos,
-            message);
+    throw std::runtime_error(message + ": " + error.what());
   }
 }
 
-// Beside its weights a model needs at least the runtime reserves, one lane's
+// Beside its weights a model with nothing to stream needs at least their
+// arenas, which its target's files give, the runtime reserves, one lane's
 // state and the KV runway.
 uint64_t minimumBytes(const RuntimeResourcesConfig &config) {
+  metal::MetalBackend backend(config.metallibPath.string());
+  const ops::ExecutionPlans operators(backend.capabilities(),
+                                       config.int8Activations.value_or(config.model.activations()));
+  const model::ModelMemoryPlan arenas = model::plannedRuntimeMemory(
+      config.model, model::plannedTargetGeometry(backend, config.modelRoot, config.model, 0, nullptr, config.weights),
+      operators, config.kvFormat, config.stateFormat, {}, config.lanes);
   return minimumRequiredBytes(model::streamableWeights(config.modelRoot, config.model, {}).loadedBytes +
-                                  model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes,
+                                  arenas.sharedPrefillPlannedAllocatedBytes +
+                                  arenas.sharedDecodePlannedAllocatedBytes + model::kPipelineReserveBytes +
+                                  model::kRuntimeOverheadReserveBytes,
                               config.model.stateLayout.laneBytes(),
-                              config.model.targetKvLayout)
+                              config.model.targetKvLayout, config.lanes)
       .value();
 }
 
@@ -425,16 +490,27 @@ void testPersistentCacheNamespace() {
                   name &&
               persistentCacheNamespace(identity('a', "build", kv::Format::BFloat16),
                                        model.stateLayout) != name &&
-              persistentCacheNamespace(identity('a', "build", kv::Format::Int8), states) != name &&
-              persistentCacheNamespace(identity('a', "build", kv::Format::Int8), bfloatStates) != name,
-          "other models, layouts or state formats shared a cache namespace");
-  // A dense layout's namespace is the one main (be3b083c) names, with FP32
-  // and BF16 states: a change of its lines would leave every 27B's and 35B's
+              persistentCacheNamespace(identity('a', "build", kv::Format::Int8), states) != name,
+          "other models or layouts shared a cache namespace");
+  // A cached state holds the codes of its recurrent layers (ops::StateCodec)
+  // whatever the lanes' state format, so both formats read one namespace:
+  // the dense layout's, whose change would leave every 27B's and 35B's
   // persistent cache cold.
-  require(name == "6365d687c8be103a3bbcc6d2a83b1543" &&
-              persistentCacheNamespace(identity('a', "build", kv::Format::Int8), bfloatStates) ==
-                  "172879058b5e2bcc713e129a2b62393a",
-          "a dense layout's cache namespace is not the one main names");
+  // bf16 activations (--activations bf16) compute other pages and states
+  // than auto's, whatever the KV format: each mode has a namespace of its
+  // own, and auto's is the one 1.7.3 named (above).
+  for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+    RuntimeCacheIdentity automatic = identity('a', "build", format), bf16 = automatic;
+    bf16.activations = ops::Int8Activations::Off;
+    RuntimeCacheIdentity otherBuild = identity('a', "another build", format);
+    otherBuild.activations = ops::Int8Activations::Off;
+    require(persistentCacheNamespace(bf16, model.stateLayout) != persistentCacheNamespace(automatic, model.stateLayout) &&
+                persistentCacheNamespace(bf16, model.stateLayout) == persistentCacheNamespace(otherBuild, model.stateLayout),
+            "bf16 activations shared auto's cache namespace, or the build changed theirs");
+  }
+  require(name == "88a6a28cadb13dc02b99998aa48baa72" &&
+              persistentCacheNamespace(identity('a', "build", kv::Format::Int8), bfloatStates) == name,
+          "a dense layout's cache namespace is not the one its codes name");
   // A QSA layout's pages hold token-major values and the index's pooled
   // keys, and its states the PLE history and the index's pending keys.
   RuntimeCacheIdentity tokenMajor = identity('a', "build", kv::Format::Int8), indexed = tokenMajor;
@@ -479,9 +555,13 @@ void testPersistentCacheNamespace() {
           "a window, or another window or windowed layers, shared a cache namespace");
 }
 
+// A whole model under macOS's critical pressure is refused as host
+// capacity, which a client retries, before its weights load; under a
+// ceiling one byte short of all it needs it is refused by the engine's
+// budget; under any ceiling that holds that, it starts.
 void testWeightBudgetBeforeLoading(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-budget");
-  RuntimeResourcesConfig config = budgetConfig(metallibPath, root.path());
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "budget-test");
 
   {
     config.memoryPressure = [] { return MemoryPressure::Critical; };
@@ -499,50 +579,59 @@ void testWeightBudgetBeforeLoading(const char *metallibPath) {
   config.memoryPressure = [] { return MemoryPressure::Warning; };
 
   // The low ceiling is one byte short of the minimum, so admission must
-  // charge the weights and all a model needs beside them. The other ceilings
-  // must reach the real loader, whose expected weight files are deliberately
-  // absent.
+  // charge the weights and all a model needs beside them.
   const uint64_t minimum = minimumBytes(config);
-  for (uint64_t ceiling : {minimum - 1, minimum, uint64_t{0}}) {
-    config.maximumMemoryBytes = ceiling;
-    try {
-      auto resources = RuntimeResources::create(config, 0);
-      throw std::runtime_error("a model without weights unexpectedly loaded");
-    } catch (const RuntimeResourcesError &error) {
-      if (ceiling == minimum - 1) {
-        require(error.failure() == RuntimeResourceFailure::EngineCapacity,
-                "hard weight budget lost its engine-capacity classification");
-        const std::string_view text = error.what();
-        require(error.stage() == RuntimeResourceStage::MemoryPlanning &&
-                    text.find("require " + std::to_string(minimum) + " bytes") !=
-                        std::string_view::npos &&
-                    text.find("budget is " + std::to_string(minimum - 1) +
-                              " bytes") != std::string_view::npos,
-                "weight loading began before checking the memory ceiling");
-        // What the start reports in place of Ready (engine::startFailedEvent).
-        require(error.shortfall() ==
-                    protocol::StartShortfall{.bound = protocol::ShortfallBound::MaxMemory,
-                                             .requiredBytes = minimum,
-                                             .budgetBytes = minimum - 1},
-                "the refusal lost what the plan's floors require against the ceiling");
-      } else {
-        require(error.failure() == RuntimeResourceFailure::Other,
-                "missing model file was misclassified as allocation pressure");
-      }
-    }
+  config.maximumMemoryBytes = minimum - 1;
+  try {
+    auto resources = RuntimeResources::create(config, 0);
+    throw std::runtime_error("a model beyond its ceiling started");
+  } catch (const RuntimeResourcesError &error) {
+    require(error.failure() == RuntimeResourceFailure::EngineCapacity,
+            "hard weight budget lost its engine-capacity classification");
+    const std::string_view text = error.what();
+    require(error.stage() == RuntimeResourceStage::MemoryPlanning &&
+                text.find("require " + std::to_string(minimum) + " bytes") != std::string_view::npos &&
+                text.find("budget is " + std::to_string(minimum - 1) + " bytes") != std::string_view::npos,
+            "weight loading began before checking the memory ceiling");
+    // What the start reports in place of Ready (engine::startFailedEvent).
+    require(error.shortfall() == protocol::StartShortfall{.bound = protocol::ShortfallBound::MaxMemory,
+                                                          .requiredBytes = minimum,
+                                                          .budgetBytes = minimum - 1},
+            "the refusal lost what the plan's floors require against the ceiling");
   }
-  // Without a ceiling, or with one above this Mac's budget, which only a
-  // notice names, the start reaches the loader.
-  for (const uint64_t ceiling : {uint64_t{0}, 1024 * kGiB}) {
+  // At the minimum, without a ceiling, or with one above the most it can set
+  // on this Mac, which a notice names, the model starts.
+  for (const uint64_t ceiling : {minimum, uint64_t{0}, 1024 * kGiB}) {
     config.maximumMemoryBytes = ceiling;
     const std::string log = test::capturedStderr([&] {
-      requireReachesModelLoader(config, root.path(),
-                                "a sufficient weight budget did not reach the "
-                                "model loader");
+      requireStarts(config, "a sufficient weight budget did not start the model");
     });
-    require((log.find("--max-memory ignored: its 1024.0 GiB exceed this Mac's Metal budget of ") !=
-             std::string::npos) == (ceiling != 0),
-            "a ceiling above the budget was ignored without a notice, or no ceiling was named");
+    require((log.find("--max-memory capped: its 1024.0 GiB exceed the most it can set on this Mac, ") !=
+             std::string::npos) == (ceiling == 1024 * kGiB),
+            "a ceiling above the budget was capped without a notice, or no ceiling was named");
+  }
+}
+
+// A model whose vision tower is not installed is refused before its
+// weights load, under any pressure, as the model it is: an error that names
+// the model and the directory that is missing, which no retry changes.
+void testIncompleteModelIsNamed(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-incomplete");
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "incomplete-test");
+  std::filesystem::remove_all(root.path() / "vision");
+  for (const MemoryPressure pressure : {MemoryPressure::Normal, MemoryPressure::Critical}) {
+    config.memoryPressure = [pressure] { return pressure; };
+    try {
+      auto resources = RuntimeResources::create(config, 0);
+      throw std::runtime_error("a model without its vision tower started");
+    } catch (const RuntimeResourcesError &error) {
+      const std::string_view text = error.what();
+      require(error.failure() == RuntimeResourceFailure::Other && error.stage() == RuntimeResourceStage::ModelLoading &&
+                  text.find("incomplete-test") != std::string_view::npos &&
+                  text.find("no safetensors weights in " + (root.path() / "vision").string()) !=
+                      std::string_view::npos,
+              "a model without its vision tower was refused as \"" + std::string(text) + "\"");
+    }
   }
 }
 
@@ -553,14 +642,13 @@ void testWeightBudgetBeforeLoading(const char *metallibPath) {
 // notices and the refusal name the tier as users know it, the SSD cache.
 void testStateStagingNeedsAStartedTier(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-budget");
-  RuntimeResourcesConfig config = budgetConfig(metallibPath, root.path());
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "budget-test");
   const uint64_t minimum = minimumBytes(config);
   const uint64_t stateBytes = config.model.stateLayout.cachedBytes();
   config.maximumMemoryBytes = minimum;
   config.cacheDisk = {.bytes = stateBytes - 1};
   const std::string notice = test::capturedStderr([&] {
-    requireReachesModelLoader(config, root.path(),
-                              "a quota that holds no state set staging aside");
+    requireStarts(config, "a quota that holds no state set staging aside");
   });
   require(notice.find("SSD cache off: its quota holds no state of " +
                       std::to_string(stateBytes >> 20) + " MiB") != std::string::npos,
@@ -570,8 +658,7 @@ void testStateStagingNeedsAStartedTier(const char *metallibPath) {
   // and says why it is off.
   config.cacheDisk = {.automatic = true};
   const std::string automatic = test::capturedStderr([&] {
-    requireReachesModelLoader(config, root.path(),
-                              "the automatic tier's staging refused a start");
+    requireStarts(config, "the automatic tier's staging refused a start");
   });
   require(automatic.find("SSD cache off: the memory budget has no room for its " +
                          std::to_string(stateBytes >> 20) +
@@ -581,7 +668,7 @@ void testStateStagingNeedsAStartedTier(const char *metallibPath) {
   config.cacheDisk = {.bytes = stateBytes};
   try {
     auto resources = RuntimeResources::create(config, 0);
-    throw std::runtime_error("a model without weights unexpectedly loaded");
+    throw std::runtime_error("a model beyond its ceiling started");
   } catch (const RuntimeResourcesError &error) {
     require(error.failure() == RuntimeResourceFailure::EngineCapacity &&
                 error.stage() == RuntimeResourceStage::MemoryPlanning &&
@@ -592,9 +679,7 @@ void testStateStagingNeedsAStartedTier(const char *metallibPath) {
             "a started tier's staging was not counted by name before loading");
   }
   config.maximumMemoryBytes = minimum + stateBytes;
-  requireReachesModelLoader(config, root.path(),
-                            "a budget with room for the staging did not "
-                            "reach the model loader");
+  requireStarts(config, "a budget with room for the staging did not start the model");
 }
 
 // The image patch limit is a positive multiple of four up to the
@@ -602,7 +687,7 @@ void testStateStagingNeedsAStartedTier(const char *metallibPath) {
 // is created.
 void testImagePatchCapIsBounded(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-budget");
-  RuntimeResourcesConfig config = budgetConfig(metallibPath, root.path());
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "budget-test");
   for (const uint32_t patches : {ops::kMaximumImagePatches + 4, 6U}) {
     config.maximumImagePatches = patches;
     try {
@@ -614,8 +699,7 @@ void testImagePatchCapIsBounded(const char *metallibPath) {
     }
   }
   config.maximumImagePatches = 4096;
-  requireReachesModelLoader(config, root.path(),
-                            "a smaller image patch cap did not reach the model loader");
+  requireStarts(config, "a smaller image patch cap did not start the model");
 }
 
 // Startup and the governor sample host memory through the config's probe,
@@ -624,7 +708,7 @@ void testImagePatchCapIsBounded(const char *metallibPath) {
 void testHostMemoryProbeIsRequired(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-budget");
   for (const bool memory : {true, false}) {
-    RuntimeResourcesConfig config = budgetConfig(metallibPath, root.path());
+    RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "budget-test");
     if (memory)
       config.hostMemory = {};
     else
@@ -642,19 +726,20 @@ void testHostMemoryProbeIsRequired(const char *metallibPath) {
 
 // The 27B under a budget half a GiB above its weights: the weights alone fit,
 // but not with what the runtime needs beside them. Startup refuses it before
-// any weight is loaded, against the bound that binds: --max-memory, or this
-// Mac's Metal budget where that is lower (a 16 GB Mac's 10.8 GiB), which
-// --max-memory can only lower. There, a --max-memory half a GiB below the
-// Metal budget binds instead.
+// any weight is loaded, against the bound that binds: --max-memory, or the
+// most it can set on this Mac where that is lower, the recommended working
+// set less its margin (a 16 GB Mac's 10.8 GiB). There, a --max-memory half a
+// GiB below that binds instead.
 void testModelBeyondBudgetIsRefusedBeforeLoading(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-budget");
-  RuntimeResourcesConfig config = budgetConfig(metallibPath, root.path());
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "budget-test");
   config.model = model::makeModelDescriptor("budget-test", model::Qwen3_8Layout{}, test::qwen3_8Draft(),
                                             test::qwen3_8Vision(), model::TargetSource::Safetensors,
                                             model::VisionSource::Safetensors);
-  writeCheckpoints(root.path(), config.model);
-  const uint64_t device =
-      EngineMemoryPolicy::hardBudgetBytes(metal::probeDeviceCapabilities().recommendedMaxWorkingSetBytes, 0);
+  writeModel(root.path(), config.model);
+  const DeviceCapabilities capabilities = metal::probeDeviceCapabilities();
+  const uint64_t device = EngineMemoryPolicy::hardBudgetBytes(capabilities.recommendedMaxWorkingSetBytes,
+                                                              UINT64_MAX, capabilities.physicalMemoryBytes);
   const uint64_t above = model::streamableWeights(root.path(), config.model, {}).loadedBytes + kGiB / 2;
   std::vector<uint64_t> limits{above};
   if (above >= device)
@@ -688,20 +773,18 @@ void testModelBeyondBudgetIsRefusedBeforeLoading(const char *metallibPath) {
 // budget of a 24 GB Mac.
 void testStartupAdmissionIgnoresModelSize(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-budget");
-  RuntimeResourcesConfig config = budgetConfig(metallibPath, root.path());
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "budget-test");
   model::Qwen3_8Layout target;
   target.layers = 16;
   model::DFlashDraftLayout draft = test::qwen3_8Draft();
   draft.targetLayers = {1, 4, 7, 10, 13};
   config.model = model::makeModelDescriptor("budget-test", target, draft, test::qwen3_8Vision(),
                                             model::TargetSource::Safetensors, model::VisionSource::Safetensors);
-  writeCheckpoints(root.path(), config.model);
+  writeModel(root.path(), config.model);
   require(model::streamableWeights(root.path(), config.model, {}).loadedBytes > 3 * kGiB,
           "the model must exceed the sample");
   config.hostMemory = [] { return std::optional<HostMemory>(HostMemory{3 * kGiB, 3 * kGiB}); };
-  requireReachesModelLoader(config, root.path(),
-                            "a model larger than reclaimable host memory "
-                            "refused to start");
+  requireStarts(config, "a model larger than reclaimable host memory refused to start");
 
   // Below the reserve macOS is the one at risk, so startup waits instead.
   // Unmeasurable telemetry waits the same way.
@@ -829,7 +912,8 @@ void testACommandOutOfMemoryInAssemblyIsCommandMemory(const char *metallibPath) 
       const Kind kind = startFailedEvent(report).kind;
       require(report.resourceStage == RuntimeResourceStage::StorageAllocation &&
                   kind == (outOfMemory ? Kind::CommandMemory : Kind::Internal) &&
-                  report.message == "Metal command 2 failed: Insufficient Memory",
+                  report.message == (outOfMemory ? startMemoryRefusal("Metal command 2 failed: Insufficient Memory")
+                                                 : "Metal command 2 failed: Insufficient Memory"),
               "a start whose command failed " + what + " in resource assembly failed as kind " +
                   std::to_string(static_cast<int>(kind)));
       require(!StartupRetryWindow(30s).retryUntil(report, StartupRetryWindow::Clock::time_point{}),
@@ -916,12 +1000,22 @@ void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
   };
   std::unique_ptr<ServingRuntime> bootstrap;
   std::vector<uint8_t> output;
-  static_cast<void>(test::capturedStderr([&] {
+  const std::string started = test::capturedStderr([&] {
     bootstrap = ServingRuntime::start(
         config, [&](std::span<const uint8_t> bytes) { output.insert(output.end(), bytes.begin(), bytes.end()); },
         [] { return 0.0; });
     bootstrap->announceReady();
-  }));
+  });
+  // Once warmup has planned every class, the start names the precision it
+  // runs at, its 16-bit projections' --weights first (ExecutionPlans::
+  // activationsDescription checks the activations' clauses).
+  const size_t at = started.find("Runtime precision on GPU family ");
+  require(at != std::string::npos && started.find("Weights loaded") < at &&
+              started.find(" cores: weights original, as their files store them (--weights), KV cache int8 "
+                           "(--kv-format), cached states ",
+                           at) != std::string::npos &&
+              started.find(" (--activations)", at) != std::string::npos,
+          "a start did not name the precision it runs at after its warmup:\n" + started);
   require(refused == 2, "the start checked the host before it gave back its warmups' idle state");
   // The warmups leave three lanes' state idle beside the lane the engine
   // keeps. Under shader validation (MTL_SHADER_VALIDATION), less than a lane
@@ -999,7 +1093,7 @@ void testARestoreAfterTheOtherWarmupsCreatesNothing(const char *metallibPath) {
           "the runtime's arenas were refused");
   const KvPool::RunwayHold runway(resources->kvPool());
   static_cast<void>(runtime->warmupPrefill(model::ExecutionLimits::prefillTokenBudget));
-  for (const uint32_t rows : resources->modelContext().operators.prefillRowClasses())
+  for (const uint32_t rows : runtime->prefillRowClasses())
     static_cast<void>(runtime->warmupPrefill(rows));
   static_cast<void>(runtime->warmupDecodeBatch(1));
   metal::MetalBackend &backend = resources->backend();
@@ -1009,11 +1103,210 @@ void testARestoreAfterTheOtherWarmupsCreatesNothing(const char *metallibPath) {
           "a restore after the start's other warmups created pipelines: " + log);
 }
 
+// A start of any lanes the option offers is a runtime that warms as a start
+// does: its arenas, its sampling policies' pipelines, its prefill and every
+// decode width up to its lanes (a draft step of one lane may store two
+// lanes' rows, decodeArenaLanes) and the state restore, which moves a state
+// to another state lane where it has one. One, two, three and five lanes.
+void testRuntimesOfOtherLanesWarm(const char *metallibPath) {
+  for (const uint32_t lanes : {1U, 2U, 3U, 5U}) {
+    const test::TemporaryDirectory root("splash-lanes-" + std::to_string(lanes));
+    RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "lanes-test");
+    config.lanes = lanes;
+    std::unique_ptr<RuntimeResources> resources;
+    static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
+    const EngineMemoryBreakdown &budget = resources->memoryPlan().breakdown();
+    require(budget.maximumBatchWidth == lanes, "a start of " + std::to_string(lanes) + " lanes planned others");
+    std::unique_ptr<model::RuntimeModel> runtime;
+    require(static_cast<bool>(resources->memoryGovernor().allocationAdmission()(
+                budget.sharedPrefillBytes + budget.sharedDecodeBytes,
+                [&] { runtime = model::createRuntime(resources->modelContext()); })),
+            "the runtime's arenas were refused");
+    require(runtime->commandLimits().lanes == lanes, "a runtime of " + std::to_string(lanes) + " lanes runs others");
+    const KvPool::RunwayHold runway(resources->kvPool());
+    static_cast<void>(runtime->warmupPrefill(model::ExecutionLimits::prefillTokenBudget));
+    for (uint32_t width = 1; width <= lanes; ++width) static_cast<void>(runtime->warmupDecodeBatch(width));
+    static_cast<void>(test::capturedStderr([&] { static_cast<void>(runtime->warmupCompositeStateRestore()); }));
+    rejects([&] { static_cast<void>(runtime->warmupDecodeBatch(lanes + 1)); }, "invalid decode warmup width",
+            "a runtime of " + std::to_string(lanes) + " lanes warmed a wider batch");
+  }
+}
+
+// A width the start's memory does not afford to warm, which the engine still
+// admits (Bootstrap): with its pipelines created at the start without a step
+// run or a lane of its own (RuntimeModel::prepareDecodeBatch), its cycles
+// create none while serving; without, a cycle of it creates them, which the
+// check must see for it to test anything. Three lanes, width 1 warmed, 2 and
+// 3 prepared or not; then a cycle of two lanes and one of three, every lane
+// its whole verify block (--verify-rows all), the lanes' pages the runway's.
+void testAPreparedWidthCreatesNothingWhileServing(const char *metallibPath) {
+  for (const bool prepared : {false, true}) {
+    const test::TemporaryDirectory root(std::string("splash-prepared-width-") + (prepared ? "on" : "off"));
+    RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "prepared-width-test");
+    config.lanes = 3;
+    config.verifyRows = model::VerifyRows::All;
+    std::unique_ptr<RuntimeResources> resources;
+    static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
+    const EngineMemoryBreakdown &budget = resources->memoryPlan().breakdown();
+    std::unique_ptr<model::RuntimeModel> runtime;
+    require(static_cast<bool>(resources->memoryGovernor().allocationAdmission()(
+                budget.sharedPrefillBytes + budget.sharedDecodeBytes,
+                [&] { runtime = model::createRuntime(resources->modelContext()); })),
+            "the runtime's arenas were refused");
+    const KvPool::RunwayHold runway(resources->kvPool());
+    static_cast<void>(runtime->warmupPrefill(model::ExecutionLimits::prefillTokenBudget));
+    for (const uint32_t rows : runtime->prefillRowClasses()) static_cast<void>(runtime->warmupPrefill(rows));
+    static_cast<void>(runtime->warmupDecodeBatch(1));
+    static_cast<void>(test::capturedStderr([&] {
+      if (prepared)
+        for (uint32_t width = 2; width <= config.lanes; ++width) static_cast<void>(runtime->prepareDecodeBatch(width));
+      static_cast<void>(runtime->warmupCompositeStateRestore());
+    }));
+    metal::MetalBackend &backend = resources->backend();
+    backend.beginServing();
+    auto &executor = dynamic_cast<model::Runtime &>(*runtime);
+    const std::vector<uint32_t> prompt{11, 12, 13, 14, 15, 16, 17, 18};
+    const std::string log = test::capturedStderr([&] {
+      std::vector<ModelBatchItem> items;
+      for (uint32_t lane = 0; lane < config.lanes; ++lane) {
+        const uint64_t id = 900 + lane;
+        // Two pages a lane: its prompt and two verify blocks.
+        const std::vector<uint32_t> pages{2 * lane, 2 * lane + 1};
+        executor.beginColdRequest({.id = id, .prompt = prompt, .maxNewTokens = 64}, lane);
+        ModelBatchItem item{.requestId = id,
+                            .logicalPosition = 0,
+                            .tokenCount = static_cast<uint32_t>(prompt.size()),
+                            .pageTable = pages,
+                            .pageTableRevision = 1};
+        item.inputTokens = prompt;
+        const auto prefilled = executor.prefill(
+            {.kind = WorkKind::Prefill, .items = {{id, static_cast<uint32_t>(prompt.size())}}},
+            std::span<const ModelBatchItem>(&item, 1));
+        require(prefilled.size() == 1 && prefilled[0].failure.empty(), "a lane's prompt failed");
+        items.push_back({.requestId = id,
+                         .logicalPosition = prompt.size(),
+                         .pageTable = pages,
+                         .pageTableRevision = 1});
+      }
+      for (const uint32_t width : {2u, 3u}) {
+        BatchPlan plan{.kind = WorkKind::Decode};
+        for (uint32_t lane = 0; lane < width; ++lane) plan.items.push_back({items[lane].requestId, 0});
+        const auto decoded = executor.decode(plan, std::span(items).first(width));
+        require(decoded.size() == width, "a wider cycle failed");
+        for (uint32_t lane = 0; lane < width; ++lane) {
+          require(decoded[lane].failure.empty() && !decoded[lane].outputTokens.empty(), "a lane's cycle failed");
+          items[lane].logicalPosition += decoded[lane].outputTokens.size() - decoded[lane].outputTokensWithoutKv;
+        }
+      }
+      for (const ModelBatchItem &item : items) executor.end(item.requestId);
+    });
+    if (prepared)
+      require(backend.pipelinesCreatedWhileServing() == 0,
+              "a width prepared without its warmup created pipelines while serving: " + log);
+    else
+      require(backend.pipelinesCreatedWhileServing() > 0,
+              "a width neither warmed nor prepared created no pipeline serving: the check sees nothing");
+  }
+}
+
+// A model whose draft has 16 query heads over 2 KV heads and causal block
+// rows (RadixArk's Qwen4-35B-A3B draft's attention) serves through the one
+// draft path: its start warms every decode width up to its two lanes, and a
+// cycle of one lane and cycles of two, after each lane's prompt, run without
+// a failure or a pipeline created while serving, its draft's own kernels
+// among those the warmups made.
+void testANarrowCausalDraftServes(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-narrow-draft");
+  RuntimeResourcesConfig config =
+      loadableConfig(metallibPath, root.path(), "narrow-draft-test", {.query = 16, .kv = 2, .causal = true});
+  config.lanes = 2;
+  require(config.model.draft.attentionShape() == ops::DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, true},
+          "the narrow causal draft made another attention");
+  std::unique_ptr<RuntimeResources> resources;
+  static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
+  const EngineMemoryBreakdown &budget = resources->memoryPlan().breakdown();
+  std::unique_ptr<model::RuntimeModel> runtime;
+  require(static_cast<bool>(resources->memoryGovernor().allocationAdmission()(
+              budget.sharedPrefillBytes + budget.sharedDecodeBytes,
+              [&] { runtime = model::createRuntime(resources->modelContext()); })),
+          "the narrow draft runtime's arenas were refused");
+  const KvPool::RunwayHold runway(resources->kvPool());
+  static_cast<void>(runtime->warmupPrefill(model::ExecutionLimits::prefillTokenBudget));
+  for (const uint32_t rows : runtime->prefillRowClasses()) static_cast<void>(runtime->warmupPrefill(rows));
+  for (uint32_t width = 1; width <= config.lanes; ++width) static_cast<void>(runtime->warmupDecodeBatch(width));
+  static_cast<void>(test::capturedStderr([&] { static_cast<void>(runtime->warmupCompositeStateRestore()); }));
+  metal::MetalBackend &backend = resources->backend();
+  backend.beginServing();
+  auto &executor = dynamic_cast<model::Runtime &>(*runtime);
+  const std::vector<uint32_t> prompt{11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
+  const std::string log = test::capturedStderr([&] {
+    std::vector<ModelBatchItem> items;
+    for (uint32_t lane = 0; lane < config.lanes; ++lane) {
+      const uint64_t id = 700 + lane;
+      const std::vector<uint32_t> pages{2 * lane, 2 * lane + 1};
+      executor.beginColdRequest({.id = id, .prompt = prompt, .maxNewTokens = 64}, lane);
+      ModelBatchItem item{.requestId = id,
+                          .logicalPosition = 0,
+                          .tokenCount = static_cast<uint32_t>(prompt.size()),
+                          .pageTable = pages,
+                          .pageTableRevision = 1};
+      item.inputTokens = prompt;
+      const auto prefilled =
+          executor.prefill({.kind = WorkKind::Prefill, .items = {{id, static_cast<uint32_t>(prompt.size())}}},
+                           std::span<const ModelBatchItem>(&item, 1));
+      require(prefilled.size() == 1 && prefilled[0].failure.empty(), "a narrow draft lane's prompt failed");
+      items.push_back(
+          {.requestId = id, .logicalPosition = prompt.size(), .pageTable = pages, .pageTableRevision = 1});
+    }
+    for (const uint32_t width : {1u, 2u, 2u}) {
+      BatchPlan plan{.kind = WorkKind::Decode};
+      for (uint32_t lane = 0; lane < width; ++lane) plan.items.push_back({items[lane].requestId, 0});
+      const auto decoded = executor.decode(plan, std::span(items).first(width));
+      require(decoded.size() == width, "a narrow draft cycle failed");
+      for (uint32_t lane = 0; lane < width; ++lane) {
+        require(decoded[lane].failure.empty() && !decoded[lane].outputTokens.empty(),
+                "a narrow draft lane's cycle failed: " + decoded[lane].failure);
+        items[lane].logicalPosition += decoded[lane].outputTokens.size() - decoded[lane].outputTokensWithoutKv;
+      }
+    }
+    for (const ModelBatchItem &item : items) executor.end(item.requestId);
+  });
+  require(backend.pipelinesCreatedWhileServing() == 0,
+          "the narrow causal draft created pipelines while serving: " + log);
+}
+
+// Where eight lanes leave less context than four would, the start says so
+// (EngineMemoryBreakdown::defaultLanesContextTokens), and a relaunch, which
+// serves its first engine's context, says it again: four's context is capped
+// by --max-context alone, never by the relaunch's.
+void testARelaunchKeepsTheLanesNote(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-lanes-note");
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "lanes-note");
+  config.lanes = 8;
+  const auto start = [&] {
+    std::unique_ptr<RuntimeResources> resources;
+    static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
+    return std::pair(resources->aneFfnOutcome().context, resources->memoryPlan().breakdown());
+  };
+  // A budget whose memory, not the window, bounds the context.
+  config.maximumMemoryBytes = start().second.minimumRequiredBytes + 64 * kMiB;
+  const auto [served, first] = start();
+  require(first.defaultLanesContextTokens > served,
+          "eight lanes that leave less context than four did not carry four's");
+  config.relaunchContext = served;
+  require(start().second.defaultLanesContextTokens == first.defaultLanesContextTokens,
+          "a relaunch of eight lanes did not carry four lanes' context");
+}
+
 // A verify's kernels follow its lanes' history, which the decode warmups'
 // is short of: past 7.2K tokens Apple10's INT8 attention scores INT8 queries
-// (verify_attention_q8q_split; no Apple9 GPU does). After the start's
-// warmups, a request of 8K tokens creates no pipeline: each decode warmup
-// created its verify's after the longest history.
+// (attention_q8q_split; no Apple9 GPU does). They follow its step's lane cap
+// too: a lane of more than eight rows takes the 16-row GDN kernels. After
+// the start's warmups, a request of 8K tokens creates no pipeline in its
+// first cycle, which a thinking budget of no tokens fills with its end's 16
+// tokens, each certain, so that the cycle takes a verify block's rows: each
+// decode warmup created the steps' of each lane cap after the longest
+// history.
 void testALongRequestAfterTheWarmupsCreatesNothing(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-long-request-pipelines");
   RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "long-request-pipelines-test");
@@ -1027,7 +1320,7 @@ void testALongRequestAfterTheWarmupsCreatesNothing(const char *metallibPath) {
           "the runtime's arenas were refused");
   const KvPool::RunwayHold runway(resources->kvPool());
   static_cast<void>(runtime->warmupPrefill(model::ExecutionLimits::prefillTokenBudget));
-  for (const uint32_t rows : resources->modelContext().operators.prefillRowClasses())
+  for (const uint32_t rows : runtime->prefillRowClasses())
     static_cast<void>(runtime->warmupPrefill(rows));
   static_cast<void>(runtime->warmupDecodeBatch(1));
   metal::MetalBackend &backend = resources->backend();
@@ -1041,8 +1334,11 @@ void testALongRequestAfterTheWarmupsCreatesNothing(const char *metallibPath) {
   for (uint32_t page = 0; page < pages.size(); ++page) pages[page] = page % model::ExecutionLimits::warmupKvPages;
   auto &executor = dynamic_cast<model::Runtime &>(*runtime);
   constexpr uint64_t id = 736;
+  ThinkingBudget thinking{0, {}, 0};
+  for (uint32_t token = 100; token <= 116; ++token) thinking.end.push_back(token);
+  thinking.alsoEnds = thinking.end.back();
   const std::string log = test::capturedStderr([&] {
-    executor.beginColdRequest({.id = id, .prompt = prompt, .maxNewTokens = 16}, 0);
+    executor.beginColdRequest({.id = id, .prompt = prompt, .maxNewTokens = 32, .thinkingBudget = &thinking}, 0);
     for (uint32_t position = 0; position < history; position += chunk) {
       ModelBatchItem item{
           .requestId = id, .logicalPosition = position, .tokenCount = chunk, .pageTable = pages, .pageTableRevision = 1};
@@ -1058,10 +1354,124 @@ void testALongRequestAfterTheWarmupsCreatesNothing(const char *metallibPath) {
                                          std::span<const ModelBatchItem>(&item, 1));
     require(decoded.size() == 1 && decoded[0].failure.empty() && !decoded[0].outputTokens.empty(),
             "the long request's decode failed");
+    require(decoded[0].outputTokens.size() > model::ExecutionLimits::draftQueryRows,
+            "the long request's first cycle verified no more than eight rows");
     executor.end(id);
   });
   require(backend.pipelinesCreatedWhileServing() == 0,
           "a request of 8K tokens after the start's warmups created pipelines: " + log);
+}
+
+// A reply's state is captured in decode, at the page its cycle's retained
+// rows reach (Model::capturesInDecode), by a fold of the verify's tape that no
+// prompt runs. After the start's warmups, a cycle that captures a state at
+// its page creates no pipeline: each decode warmup created the capture's.
+void testAReplyCaptureAfterTheWarmupsCreatesNothing(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-reply-capture-pipelines");
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "reply-capture-pipelines-test");
+  std::unique_ptr<RuntimeResources> resources;
+  static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
+  const EngineMemoryBreakdown &budget = resources->memoryPlan().breakdown();
+  std::unique_ptr<model::RuntimeModel> runtime;
+  require(static_cast<bool>(resources->memoryGovernor().allocationAdmission()(
+              budget.sharedPrefillBytes + budget.sharedDecodeBytes,
+              [&] { runtime = model::createRuntime(resources->modelContext()); })),
+          "the runtime's arenas were refused");
+  require(runtime->capturesInDecode(), "the reply capture's model captures no state in decode");
+  const KvPool::RunwayHold runway(resources->kvPool());
+  static_cast<void>(runtime->warmupPrefill(model::ExecutionLimits::prefillTokenBudget));
+  for (const uint32_t rows : runtime->prefillRowClasses())
+    static_cast<void>(runtime->warmupPrefill(rows));
+  static_cast<void>(runtime->warmupDecodeBatch(1));
+  metal::MetalBackend &backend = resources->backend();
+  backend.beginServing();
+  // A prompt a row short of a page, whose first cycle's first retained row
+  // reaches the page, on the runway's pages.
+  constexpr uint32_t tokens = kv::kPageTokens - 1;
+  const std::vector<uint32_t> prompt(tokens, 7);
+  const std::vector<uint32_t> pages{0, 1};
+  auto &executor = dynamic_cast<model::Runtime &>(*runtime);
+  constexpr uint64_t id = 737;
+  bool captured = false;
+  const std::string log = test::capturedStderr([&] {
+    executor.beginColdRequest({.id = id, .prompt = prompt, .maxNewTokens = 16}, 0);
+    ModelBatchItem chunk{.requestId = id, .tokenCount = tokens, .pageTable = pages, .pageTableRevision = 1};
+    chunk.inputTokens = prompt;
+    const auto prefilled = executor.prefill({.kind = WorkKind::Prefill, .items = {{id, tokens}}},
+                                            std::span<const ModelBatchItem>(&chunk, 1));
+    require(prefilled.size() == 1 && prefilled[0].failure.empty() && prefilled[0].outputTokens.empty(),
+            "the reply's prompt failed or ended it");
+    ModelBatchItem item{.requestId = id, .logicalPosition = tokens, .pageTable = pages, .pageTableRevision = 1};
+    metal::AllocationFailure refusal;
+    item.stateCaptures.push_back({kv::kPageTokens, executor.reserveState(id, kv::kPageTokens, refusal)});
+    require(item.stateCaptures.back().reservation != nullptr, "the buffers of the reply's state were refused");
+    auto decoded = executor.decode({.kind = WorkKind::Decode, .items = {{id, 0}}},
+                                   std::span<const ModelBatchItem>(&item, 1));
+    require(decoded.size() == 1 && decoded[0].failure.empty() && !decoded[0].outputTokens.empty(),
+            "the reply's cycle failed");
+    captured = decoded[0].capturedStates.size() == 1;
+    decoded.clear();
+    item = {};
+    executor.end(id);
+  });
+  require(captured, "the reply's cycle captured no state at its page: " + log);
+  require(backend.pipelinesCreatedWhileServing() == 0,
+          "a cycle that captured a reply's state after the start's warmups created pipelines: " + log);
+}
+
+// The engine reserves a state to capture in decode at a page up to a verify
+// block's rows ahead (Engine::reserveReplyCapture), not knowing the rows the
+// runtime gives the lane in a cycle. A cycle of 8 rows a lane given a page 12
+// rows ahead captures nothing and fails nothing, as one whose acceptance
+// falls short does; the cycle whose retained rows reach the page seals the
+// state.
+void testADecodeCapturePastItsCycleWaits(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-decode-capture");
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "decode-capture-test");
+  std::unique_ptr<RuntimeResources> resources;
+  static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
+  const EngineMemoryBreakdown &budget = resources->memoryPlan().breakdown();
+  std::unique_ptr<model::RuntimeModel> runtime;
+  require(static_cast<bool>(resources->memoryGovernor().allocationAdmission()(
+              budget.sharedPrefillBytes + budget.sharedDecodeBytes,
+              [&] { runtime = model::createRuntime(resources->modelContext()); })),
+          "the runtime's arenas were refused");
+  const KvPool::RunwayHold runway(resources->kvPool());
+  auto &executor = dynamic_cast<model::Runtime &>(*runtime);
+  require(executor.capturesInDecode(), "the planned model captures no state in decode");
+  // The prompt ends 12 rows before the page; its pages repeat the runway's.
+  constexpr uint32_t page = kv::kPageTokens, promptTokens = page - 12;
+  static_assert(page - promptTokens > model::ExecutionLimits::draftQueryRows &&
+                    page - promptTokens <= model::ExecutionLimits::targetVerifyRows,
+                "the page lies past a cycle's lane rows and within a verify block's");
+  const std::vector<uint32_t> prompt(promptTokens, 7);
+  std::vector<uint32_t> pages(3);
+  for (uint32_t index = 0; index < pages.size(); ++index) pages[index] = index % model::ExecutionLimits::warmupKvPages;
+  constexpr uint64_t id = 738;
+  const test::ClaimScope claim(resources->memoryGovernor(), ClaimClass::Optional);
+  executor.beginColdRequest({.id = id, .prompt = prompt, .maxNewTokens = 64}, 0);
+  ModelBatchItem chunk{.requestId = id, .tokenCount = promptTokens, .pageTable = pages, .pageTableRevision = 1};
+  chunk.inputTokens = prompt;
+  const auto prefilled = executor.prefill({.kind = WorkKind::Prefill, .items = {{id, promptTokens}}},
+                                          std::span<const ModelBatchItem>(&chunk, 1));
+  require(prefilled.size() == 1 && prefilled[0].failure.empty() && prefilled[0].outputTokens.empty(),
+          "the prompt failed or ended the request");
+  uint64_t position = promptTokens;
+  for (uint32_t cycle = 0; position < page; ++cycle) {
+    require(cycle < page - promptTokens, "the lane's cycles never reached its page");
+    ModelBatchItem item{.requestId = id, .logicalPosition = position, .pageTable = pages, .pageTableRevision = 1};
+    metal::AllocationFailure refusal = metal::AllocationFailure::None;
+    item.stateCaptures.push_back({page, executor.reserveState(id, page, refusal)});
+    require(item.stateCaptures.back().reservation != nullptr, "the state to capture was refused");
+    const auto decoded =
+        executor.decode({.kind = WorkKind::Decode, .items = {{id, 0}}}, std::span<const ModelBatchItem>(&item, 1));
+    require(decoded.size() == 1 && decoded[0].failure.empty(), "a cycle given a page to capture failed");
+    position += decoded[0].outputTokens.size() - decoded[0].outputTokensWithoutKv;
+    require(decoded[0].capturedStates.size() == (position >= page ? 1U : 0U),
+            position >= page ? "the cycle that reached its page sealed no state"
+                             : "a cycle that fell short of its page sealed a state");
+  }
+  executor.end(id);
 }
 
 // The SSD cache holds no write back unless a write budget is set; one that
@@ -1110,6 +1520,35 @@ void testStaleCachesGoAtEveryStart(const char *metallibPath) {
           "a start without a persistent cache kept a stale cache under its root, or removed another");
 }
 
+// A start's persistent cache is its options' namespace: one with
+// --activations bf16 opens a directory of its own, which another bf16 start
+// takes again, and an auto start the namespace persistentCacheNamespace gives
+// without an activations line, 1.7.3's (testPersistentCacheNamespace pins it).
+void testActivationsKeepCachesApart(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-activations-model"), caches("splash-activations");
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "activations-test");
+  config.cacheDisk = {.bytes = kGiB};
+  config.persistentCache = true;
+  config.cacheRoot = caches.path() / "prefix-cache";
+  const auto start = [&](ops::Int8Activations activations) {
+    config.int8Activations = activations;
+    std::unique_ptr<RuntimeResources> resources;
+    static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
+    RuntimeCacheIdentity automatic = resources->cacheIdentity();
+    automatic.activations = ops::Int8Activations::On;
+    std::set<std::string> names;
+    for (const auto &entry : std::filesystem::directory_iterator(config.cacheRoot))
+      names.insert(entry.path().filename().string());
+    return std::pair{names, persistentCacheNamespace(automatic, config.model.stateLayout)};
+  };
+  const auto [first, automatic] = start(ops::Int8Activations::On);
+  const auto [second, unused] = start(ops::Int8Activations::Off);
+  const auto [third, again] = start(ops::Int8Activations::Off);
+  require(first == std::set<std::string>{automatic} && second.size() == 2 && second.contains(automatic) &&
+              third == second,
+          "an auto start did not open 1.7.3's namespace, or a bf16 start shared it or did not keep its own");
+}
+
 // A cache root the engine makes for a persistent cache stays out of Time
 // Machine backups; one that was there keeps its own setting.
 void testMadeCacheRootStaysOutOfBackups(const char *metallibPath) {
@@ -1143,6 +1582,8 @@ void testAutomaticTierYieldsToTheContext(const char *metallibPath) {
   RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "automatic-test");
   config.diskVolume = reading(localVolume(500 * kGiB));
   uint64_t minimumRequired = 0;
+  // The status's off_reason of the last start.
+  std::string offReason;
   const auto start = [&](uint32_t requestedContextTokens, uint32_t &contextTokens,
                          bool &tier) {
     return test::capturedStderr([&] {
@@ -1150,6 +1591,7 @@ void testAutomaticTierYieldsToTheContext(const char *metallibPath) {
       contextTokens = resources->memoryPlan().maximumContextTokens();
       minimumRequired = resources->memoryPlan().breakdown().minimumRequiredBytes;
       tier = resources->cache().snapshot().kvTier.capacityBytes != 0;
+      offReason = resources->cache().snapshot().kvTier.offReason;
     });
   };
   uint32_t without = 0, with = 0, yielded = 0;
@@ -1163,13 +1605,14 @@ void testAutomaticTierYieldsToTheContext(const char *metallibPath) {
   require(!tier && without, "a start without the SSD cache had one, or no context");
   config.cacheDisk = {.automatic = true};
   static_cast<void>(start(0, with, tier));
-  require(tier && with < without,
+  require(tier && with < without && offReason.empty(),
           "the automatic tier did not start, or its staging cost the plan no context");
   const std::string off = start(without, yielded, tier);
-  require(!tier && yielded == without &&
-              off.find("SSD cache off: the memory plan cannot hold a " + std::to_string(without) +
-                       "-token context beside its state staging") != std::string::npos,
-          "the automatic tier kept staging the requested context needs");
+  const std::string reason =
+      "the memory plan cannot hold a " + std::to_string(without) + "-token context beside its state staging";
+  require(!tier && yielded == without && off.find("SSD cache off: " + reason) != std::string::npos &&
+              offReason == reason,
+          "the automatic tier kept staging the requested context needs, or its status did not say why");
 }
 
 // The automatic tier's staging is decided by memory alone, so a start serves
@@ -1186,7 +1629,7 @@ void testAutomaticContextIgnoresTheVolume(const char *metallibPath) {
     uint32_t context = 0, planContext = 0;
     uint64_t staging = 0, minimumRequired = 0;
     bool tier = false, persistent = false;
-    std::string log;
+    std::string log, offReason;
   };
   const auto start = [&] {
     Started started;
@@ -1199,6 +1642,7 @@ void testAutomaticContextIgnoresTheVolume(const char *metallibPath) {
       const CacheSnapshot cache = resources->cache().snapshot();
       started.tier = cache.kvTier.capacityBytes != 0;
       started.persistent = cache.persistent;
+      started.offReason = cache.kvTier.offReason;
     });
     return started;
   };
@@ -1218,8 +1662,21 @@ void testAutomaticContextIgnoresTheVolume(const char *metallibPath) {
   config.diskVolume = reading(localVolume(500 * kGiB));
   const Started room = start();
   require(!off.tier && room.tier && room.staging == config.model.stateLayout.cachedBytes() &&
-              room.context == room.planContext && room.context < off.context,
+              room.context == room.planContext && room.context < off.context && room.offReason.empty(),
           "the automatic tier did not start beside its staging, or the staging cost no context");
+  // A cached state in the running format (--cached-states exact) stages and
+  // counts as a lane's cell and window, more than its codes.
+  model::CompositeStateLayout running = config.model.stateLayout;
+  running.target.format = config.stateFormat;
+  running.target.cachedCodes = false;
+  config.exactCachedStates = true;
+  config.maximumMemoryBytes += running.cachedBytes();
+  const Started exact = start();
+  require(exact.tier && exact.staging == running.cachedBytes() &&
+              running.cachedBytes() > config.model.stateLayout.cachedBytes(),
+          "an exact cached state did not stage as the running state holds it");
+  config.exactCachedStates = false;
+  config.maximumMemoryBytes -= running.cachedBytes();
   const std::array<std::pair<std::optional<DiskVolume>, std::string>, 3> refusals{{
       {localVolume(11 * kGiB), "11.0 GiB available on /Volumes/Test is too little beyond the 10.0 GiB"},
       {std::nullopt, "its volume cannot be measured"},
@@ -1229,9 +1686,10 @@ void testAutomaticContextIgnoresTheVolume(const char *metallibPath) {
     config.diskVolume = reading(volume);
     const Started refused = start();
     require(!refused.tier && refused.staging == room.staging && refused.context == room.context &&
-                refused.planContext == room.planContext && offOnce(refused, reason),
+                refused.planContext == room.planContext && offOnce(refused, reason) &&
+                refused.offReason.find(reason) == 0,
             "a volume without room changed the automatic context, or did not leave the tier off "
-            "once (" + reason + ")");
+            "once, saying why in its status (" + reason + ")");
   }
   // A persistent cache's root without room leaves the tier temporary files;
   // with no room for those either, it is off.
@@ -1331,13 +1789,13 @@ void testRelaunchKeepsTheSpilledContext(const char *metallibPath) {
 // spills, except at its smallest size, where every slot is its floor at any
 // share. A byte short of the least budget that loads every expert,
 // Flash-Next's experts stream through a store the plan sizes beside a spill,
-// all of it its floor. Where the SSD cache's files then cannot be made, the
-// run serves without spilling: the weights load once more, and the store
-// keeps kExpertFloorShare of its slots, as in a run that cannot spill. A
-// budget lower by the experts' bytes above their smallest store gives that
-// store, beside a spill too: without the SSD cache's files it is all its
-// floor still, and the weights load as often as where the run spills. Each
-// start reports the store once, as the run serves it.
+// all of it its floor, in one load. Where the SSD cache's files then cannot
+// be made, the run serves without spilling: the weights load once more, and
+// the store keeps kExpertFloorShare of its slots, as in a run that cannot
+// spill. A budget lower by the experts' bytes above their smallest store
+// gives that store, beside a spill too: without the SSD cache's files it is
+// all its floor still, and the weights load as often as where the run
+// spills. Each start reports the store once, as the run serves it.
 void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-store-floor");
   RuntimeResourcesConfig config = flashNextConfig(metallibPath, root.path());
@@ -1353,8 +1811,8 @@ void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
   config.maximumMemoryBytes = streams;
   const StreamedStart spilling = startStreamed(config);
   require(spilling.tier && spilling.experts && spilling.experts->floorBytes == spilling.experts->capBytes &&
-              spilling.loads == 2,
-          "a store sized beside a spill did not keep all of it as its floor");
+              spilling.loads == 1,
+          "a store sized beside a spill did not keep all of it as its floor, in one load");
   // A start of `at` with the temporary directory a regular file while the
   // runtime starts, where no file of the SSD cache can be made.
   const auto startClosed = [&](const RuntimeResourcesConfig &at) {
@@ -1379,7 +1837,7 @@ void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
   };
   const StreamedStart closed = startClosed(config);
   require(!closed.tier && closed.experts && closed.experts->capBytes == spilling.experts->capBytes &&
-              closed.experts->floorBytes < closed.experts->capBytes && closed.loads == 3 &&
+              closed.experts->floorBytes < closed.experts->capBytes && closed.loads == 2 &&
               occurrences(closed.log, "Routed experts stream") == 1 &&
               closed.log.find(std::to_string(static_cast<int>(model::kExpertFloorShare * 100)) +
                               "% of its slots") != std::string::npos,
@@ -1571,6 +2029,122 @@ void testThePlanCountsEveryBuffer(const char *metallibPath) {
   require(audit.valid && !audit.backendUnclassifiedBytes,
           "the backend holds " + std::to_string(audit.backendUnclassifiedBytes) +
               " bytes of buffers the memory plan does not count");
+}
+
+// A start's decode arena holds sharded selection's scratch, 131,104 B a row,
+// only where a lane's history may pass 128K tokens, where block selection
+// shards: Flash-Next's runtime at --max-context 128K allocates 8.4 MB less
+// than at 160K, as its plan holds, and an automatic context holds the
+// scratch past 128K and none where the budget leaves less. --max-context
+// 160K plans the arenas with it from the first, as the stores the plan sizes
+// for it leave the KV of that context alone, where an automatic context's
+// plan takes it in, and an automatic context that reaches 128K without the
+// scratch but not with it serves 128K without it.
+void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-sharded-selection");
+  RuntimeResourcesConfig config = flashNextConfig(metallibPath, root.path());
+  struct Started final {
+    uint64_t planned = 0, allocated = 0, taken = 0;
+    uint32_t context = 0;
+    bool sharded = false;
+  };
+  // A start asked for `maxContext` (zero: automatic), with its runtime
+  // where `runtime`.
+  const auto start = [&](uint32_t maxContext, bool runtime = true) {
+    std::unique_ptr<RuntimeResources> resources;
+    static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, maxContext); }));
+    const EngineMemoryPlan &plan = resources->memoryPlan();
+    const model::ModelMemoryPlan &arenas = plan.model().footprint.runtime;
+    Started started{plan.breakdown().sharedDecodeBytes, 0, arenas.shardedSelectionBytes, plan.maximumContextTokens(),
+                    arenas.shardedSelection};
+    if (!runtime)
+      return started;
+    std::unique_ptr<model::RuntimeModel> model;
+    require(static_cast<bool>(resources->memoryGovernor().allocationAdmission()(
+                plan.breakdown().sharedPrefillBytes + plan.breakdown().sharedDecodeBytes,
+                [&] { model = model::createRuntime(resources->modelContext()); })),
+            "the runtime's arenas were refused");
+    started.allocated = model->actualRuntimeMemory().sharedDecodeActualAllocatedBytes;
+    return started;
+  };
+  const Started below = start(131'072), past = start(163'840), automatic = start(0);
+  require(!below.sharded && past.sharded && past.planned - below.planned == 8'404'992 &&
+              past.allocated - below.allocated == 8'404'992,
+          "Flash-Next's decode arena did not hold sharded selection's scratch past --max-context 128K alone (" +
+              std::to_string(past.planned - below.planned) + " bytes planned, " +
+              std::to_string(past.allocated - below.allocated) + " allocated)");
+  require(automatic.context > 131'072 && automatic.sharded,
+          "an automatic context past 128K tokens did not hold sharded selection's scratch");
+  require(!past.taken && automatic.taken == 8'404'992,
+          "--max-context 160K did not plan the arenas with sharded selection's scratch from the first, or an "
+          "automatic context's plan did not take it in");
+  // The least budget a start needs, and a budget whose KV holds about 50K
+  // tokens beside the floors (4,416 B a token), its parts streaming.
+  const uint64_t least = startStreamed(config).minimumRequired;
+  config.maximumMemoryBytes = least + 256 * kMiB;
+  const Started tight = start(0, false);
+  require(tight.context <= 131'072 && !tight.sharded,
+          "an automatic context of " + std::to_string(tight.context) + " tokens held sharded selection's scratch");
+  // Halving, to a MiB, from it to 2 GiB above the least budget for the least
+  // budget whose automatic context holds the scratch: a MiB less, the plan
+  // without it reaches 128K and the one with it does not, and the start
+  // serves 128K without it.
+  uint64_t without = config.maximumMemoryBytes, with = least + 2 * kGiB;
+  config.maximumMemoryBytes = with;
+  require(start(0, false).sharded, "an automatic context 2 GiB above the least budget did not hold the scratch");
+  while (without + kMiB < with) {
+    config.maximumMemoryBytes = without + (with - without) / 2;
+    (start(0, false).sharded ? with : without) = config.maximumMemoryBytes;
+  }
+  config.maximumMemoryBytes = with - kMiB;
+  const Started capped = start(0, false);
+  require(!capped.sharded && capped.context == 131'072,
+          "an automatic context that reaches 128K tokens without sharded selection's scratch but not with it "
+          "served " + std::to_string(capped.context) + " tokens" + (capped.sharded ? " with it" : ""));
+}
+
+// The decode arena holds a step of four lanes of a verify block's 16 rows,
+// packed: a lane's rows of a row tensor, the step's own or its target's, are
+// those from its first row on, by the tensor's row (fp32 logits of the
+// vocabulary, a token, three rotary positions, a tree row, a hidden row), and
+// every row of a step fits; rows past the step's and a lane's own tensor are
+// refused.
+void testDecodeArenaHoldsAStepsPackedRows(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-decode-rows");
+  const RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "decode-rows");
+  metal::MetalBackend backend(metallibPath);
+  const model::LoadedModel loaded = model::loadModel(backend, config.modelRoot, config.model);
+  const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32);
+  const ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::On);
+  const model::DecodeArena arena(backend, geometry, operators);
+  constexpr uint32_t kStepRows = 64;
+  const auto at = [](const metal::MetalBuffer &buffer) { return static_cast<const std::byte *>(buffer.contents()); };
+  // A lane's rows after lanes of 16 and 5.
+  constexpr ops::LaneRows lane{21, 11};
+  const uint64_t hiddenRow = uint64_t{geometry.target.hiddenSize} * sizeof(uint16_t);
+  const std::pair<model::DecodeTensor, uint64_t> rowTensors[] = {
+      {model::DecodeTensor::Logits, uint64_t{geometry.target.vocabularySize} * sizeof(float)},
+      {model::DecodeTensor::InputTokens, sizeof(uint32_t)},
+      {model::DecodeTensor::OutputTokens, sizeof(uint32_t)},
+      {model::DecodeTensor::TreeRows, sizeof(ops::TreeRow)},
+      {model::DecodeTensor::FinalHidden, hiddenRow},
+      {model::DecodeTensor::CapturedTargetHidden, uint64_t{geometry.target.capturedHiddenSize()} * sizeof(uint16_t)}};
+  for (const auto &[tensor, row] : rowTensors) {
+    const metal::MetalBuffer step = arena.all(tensor);
+    const metal::MetalBuffer rows = arena.rows(tensor, lane);
+    require(step.sizeBytes() == kStepRows * row && arena.rows(tensor, {0, kStepRows}).sizeBytes() == step.sizeBytes() &&
+                at(rows) == at(step) + lane.first * row && rows.sizeBytes() == lane.rows * row,
+            "a lane's rows of a decode row tensor are not its packed rows");
+  }
+  const metal::MetalBuffer hidden = arena.target().get(model::TargetTensor::Hidden0);
+  const metal::MetalBuffer hiddenRows = arena.rows(model::TargetTensor::Hidden0, lane);
+  require(hidden.sizeBytes() == kStepRows * hiddenRow && at(hiddenRows) == at(hidden) + lane.first * hiddenRow &&
+              hiddenRows.sizeBytes() == lane.rows * hiddenRow,
+          "a lane's rows of a target row tensor are not its packed rows");
+  rejects([&] { static_cast<void>(arena.rows(model::DecodeTensor::Logits, {kStepRows - 1, 2})); },
+          "invalid decode step rows", "rows past a decode step's were viewed");
+  rejects([&] { static_cast<void>(arena.rows(model::DecodeTensor::SamplingUniforms, {0, 1})); },
+          "holds no step rows", "a lane's own decode tensor was viewed as a step's rows");
 }
 
 // The ledger's accounts sum to what the governor charges: at Ready a start of
@@ -1795,6 +2369,8 @@ void testDenseRuntimeBoundary(const char *metallibPath) {
                                                            .layers = layers,
                                                            .maximumPasses = layers,
                                                            .lanesPastChunk = 1,
+                                                           .lanes =
+                                                               resources->memoryPlan().breakdown().maximumBatchWidth,
                                                            .indexPageLanes = 0,
                                                            .attentionPairs = kLayerPairs},
           "a resident dense runtime's command limits are not a chunk in a pass a layer, with the per-layer bound");
@@ -1827,6 +2403,8 @@ void testStreamedRuntimeBoundary(RuntimeResourcesConfig moe) {
                                                            .layers = kMoeLayers,
                                                            .maximumPasses = kMoeLayers,
                                                            .lanesPastChunk = 1,
+                                                           .lanes =
+                                                               resources->memoryPlan().breakdown().maximumBatchWidth,
                                                            .indexPageLanes = 0,
                                                            .streamsWeights = true,
                                                            .attentionPairs = kLayerPairs},
@@ -1858,9 +2436,11 @@ void testStreamedRuntimeBoundary(RuntimeResourcesConfig moe) {
 
 // A Flash-Next start whose K/V spills: its commands hold a prefill group's
 // rows, stream one lane's history, and run a pass per layer. Its pools are
-// its store's where the plan streams its experts, its hot block cache's and
-// its history's staging; of them only the staging, which no lane in service
-// reads through, costs only its rebuild (model::PoolState::rebuildOnly), and
+// its SSD cache's state staging, which it holds while its tier takes cache
+// writes (a9b33e9e), its store's where the plan streams its experts, its hot
+// block cache's and its history's staging; of them only the stagings and the
+// hot blocks, which no lane in service reads through, cost only their rebuild
+// (model::PoolState::rebuildOnly), and
 // its value is its reservations and the time allocating it took, which the
 // next reservation pays once it went. A lane's decode reads and a prompt's staging lack
 // what a reservation of them then allocates, and nothing once they hold it;
@@ -1890,22 +2470,26 @@ void testSpilledRuntimeBoundary(const char *metallibPath) {
                                                            .layers = layers,
                                                            .maximumPasses = layers,
                                                            .lanesPastChunk = 1,
+                                                           .lanes =
+                                                               resources->memoryPlan().breakdown().maximumBatchWidth,
                                                            .indexPageLanes = 1,
                                                            .streamsWeights = streamsExperts,
                                                            .attentionPairs = kLayerPairs},
           "a spilling Flash-Next runtime's command limits do not stream one lane's history");
-  std::vector<std::string> pools{"hot_kv", "kv_staging"};
-  if (streamsExperts) pools.insert(pools.begin(), "experts");
-  require(poolNames(*runtime) == pools,
-          "a spilling Flash-Next runtime's pools are not its store's, hot block cache's and staging's");
+  std::vector<std::string> pools{"state_staging", "hot_kv", "kv_staging"};
+  if (streamsExperts) pools.insert(pools.begin() + 1, "experts");
+  require(poolNames(*runtime) == pools && runtime->pools()[0]->state().currentBytes &&
+              runtime->pools()[0]->state().rebuildOnly,
+          "a spilling Flash-Next runtime's pools are not its state staging's, store's, hot block cache's and "
+          "staging's, or its tier, which takes writes, holds no state staging");
   ModelRequest request;
   const std::vector<uint32_t> prompt(2 * kChunk, 7);
   request.id = 911;
   request.prompt = prompt;
   request.maxNewTokens = 4;
-  model::ElasticPool &hot = *runtime->pools()[streamsExperts], &staging = *runtime->pools()[streamsExperts + 1];
+  model::ElasticPool &hot = *runtime->pools()[1 + streamsExperts], &staging = *runtime->pools()[2 + streamsExperts];
   require(staging.state().rebuildOnly && hot.state().rebuildOnly &&
-              !(streamsExperts && runtime->pools()[0]->state().rebuildOnly),
+              !(streamsExperts && runtime->pools()[1]->state().rebuildOnly),
           "the staging or the hot block cache no lane reads is not a pool whose units cost only their rebuild, "
           "or the store, which the lanes in service read through, is");
   const struct {
@@ -1997,7 +2581,9 @@ int main(int argc, char **argv) {
       require(argc == 2, "expected metallib path");
       testLoadedVisionIsRequiredOnlyWithVision();
       testPersistentCacheNamespace();
+      testArenasArePlannedFromTheFiles(argv[1]);
       testWeightBudgetBeforeLoading(argv[1]);
+      testIncompleteModelIsNamed(argv[1]);
       testStateStagingNeedsAStartedTier(argv[1]);
       testImagePatchCapIsBounded(argv[1]);
       testHostMemoryProbeIsRequired(argv[1]);
@@ -2010,8 +2596,11 @@ int main(int argc, char **argv) {
       testYarnRuntime(argv[1]);
       testARestoreAfterTheOtherWarmupsCreatesNothing(argv[1]);
       testALongRequestAfterTheWarmupsCreatesNothing(argv[1]);
+      testAReplyCaptureAfterTheWarmupsCreatesNothing(argv[1]);
+      testADecodeCapturePastItsCycleWaits(argv[1]);
       testWriteBudgetOnlyWhenSet(argv[1]);
       testStaleCachesGoAtEveryStart(argv[1]);
+      testActivationsKeepCachesApart(argv[1]);
       testMadeCacheRootStaysOutOfBackups(argv[1]);
       testAutomaticTierYieldsToTheContext(argv[1]);
       testAutomaticContextIgnoresTheVolume(argv[1]);
@@ -2023,7 +2612,13 @@ int main(int argc, char **argv) {
       testTheTableIgnoresTheHostsSpareMemory(argv[1]);
       testEngineFollowsTheGovernor(argv[1]);
       testThePlanCountsEveryBuffer(argv[1]);
+      testDecodeArenaHoldsAStepsPackedRows(argv[1]);
+      testShardedSelectionOnlyWhereTheContextReachesIt(argv[1]);
       testDenseRuntimeBoundary(argv[1]);
+      testRuntimesOfOtherLanesWarm(argv[1]);
+      testAPreparedWidthCreatesNothingWhileServing(argv[1]);
+      testANarrowCausalDraftServes(argv[1]);
+      testARelaunchKeepsTheLanesNote(argv[1]);
       testSpilledRuntimeBoundary(argv[1]);
       testThePlanCountsTheSpilledKvReadersTables(argv[1]);
       {

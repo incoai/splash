@@ -35,9 +35,10 @@ public:
     draftedTokens += drafted;
     acceptedDraftTokens += accepted;
   }
-  void started(uint64_t requestId, uint32_t matched, uint32_t) override {
+  void started(uint64_t requestId, const engine::StartFound &found, uint32_t) override {
     startIds.push_back(requestId);
-    starts.push_back(matched);
+    starts.push_back(found.matchedPromptTokens);
+    startsFound.push_back(found);
   }
   void promptProgress(uint64_t id, uint32_t processed) override {
     progress[id].push_back(processed);
@@ -50,10 +51,8 @@ public:
     transcript.insert(transcript.end(), values.begin(), values.end());
   }
   void firstTokenParts(uint64_t id, const engine::TtftParts &parts) override { ttftParts[id] = parts; }
-  void maskRequested(uint64_t requestId,
-                     std::span<const uint32_t> simulation) override {
-    maskRequests.emplace_back(
-        requestId, std::vector<uint32_t>(simulation.begin(), simulation.end()));
+  void maskRequested(const ModelMaskRequest &request) override {
+    maskRequests.emplace_back(request.requestId, request.simulationTokens);
   }
   void completed(uint64_t id, engine::EngineFinishReason reason, bool bounded, uint32_t prompt,
                  uint32_t completion, uint32_t deduplicated,
@@ -67,7 +66,7 @@ public:
     speculativeCounts[id] = speculation;
   }
   void failed(uint64_t, engine::LaneOutcome outcome, std::string message,
-              uint32_t retryAfterSeconds) override {
+              uint32_t retryAfterSeconds, engine::CapacityShortfall capacity) override {
     ++failedCount;
     if (outcome == engine::LaneOutcome::CapacityExhausted)
       ++capacityExhaustedCount;
@@ -75,6 +74,7 @@ public:
     failures.emplace_back(wire.code);
     failureDetails.emplace_back(std::move(message), wire.retryable);
     retryAfters.push_back(retryAfterSeconds);
+    capacities.push_back(capacity);
   }
 
   // With a clock, the time of each request's token events.
@@ -85,6 +85,8 @@ public:
   std::unordered_map<uint64_t, std::vector<uint32_t>> progress;
   // The matched prompt tokens of each start, zero for a cold one.
   std::vector<uint32_t> starts;
+  // What each start found in the cache, in order.
+  std::vector<engine::StartFound> startsFound;
   std::vector<uint64_t> startIds;
   std::unordered_map<uint64_t, std::vector<uint32_t>> outputs;
   std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> usage;
@@ -97,6 +99,8 @@ public:
   std::vector<std::pair<std::string, bool>> failureDetails;
   // When each failure said a retry may succeed, in seconds.
   std::vector<uint32_t> retryAfters;
+  // What each failure that cannot fit even alone lacked, and what fits.
+  std::vector<engine::CapacityShortfall> capacities;
   uint32_t emitted = 0;
   uint32_t completedCount = 0;
   uint32_t failedCount = 0;
@@ -112,7 +116,7 @@ public:
 // Every submitted request has ended and no command is in flight.
 inline bool idle(const engine::Engine &engine) {
   const engine::EngineSnapshot counts = engine.snapshot();
-  return counts.submitted == counts.completed + counts.cancelled + counts.failed &&
+  return counts.submitted == counts.completed + counts.cancelled + counts.timedOut + counts.failed &&
          !engine.commandInFlight();
 }
 
@@ -142,6 +146,15 @@ inline std::vector<engine::CacheLookup> runUntilStatesHeld(engine::Engine &engin
   for (uint64_t id : ids)
     held.push_back(cache.lookup(std::vector<uint32_t>(65, static_cast<uint32_t>(id)), {}));
   return held;
+}
+
+// The block of the state `length` tokens into `tokens`, or 0: the state a
+// prompt that goes on past it resumes from, if one resumes there.
+inline uint64_t stateAt(engine::Cache &cache, const std::vector<uint32_t> &tokens, uint32_t length) {
+  std::vector<uint32_t> probe(tokens.begin(), tokens.begin() + length);
+  probe.push_back(9);
+  const engine::CacheLookup lookup = cache.lookup(probe, {});
+  return lookup.resumeBoundary() == length ? lookup.state->kvBlock() : 0;
 }
 
 inline void runUntilIdle(engine::Engine &engine) {
@@ -207,10 +220,15 @@ struct Spilling {
   struct Governed final {};
   using Pages = SpillPages;
   // `shape` sets what one of the model's prefill commands may hold
-  // (Executor::groupRows, passes), which the engine takes as it is built.
+  // (Executor::groupRows, passes), which the engine takes as it is built;
+  // `resourceWait` is the engine's resource wait limit, and
+  // `residentTokensBeside` the KV the memory plan holds a lone request beside
+  // its images (EngineConfig::residentTokensBeside), none checking none.
   explicit Spilling(uint32_t slots, bool always = true, uint64_t residentKvBytes = 100'000,
                     uint32_t residentTokens = 0, Extent extent = {4}, const std::function<void(Executor &)> &shape = {},
-                    const GovernorLimits &limits = {}, bool governed = false, Pages pages = {})
+                    const GovernorLimits &limits = {}, bool governed = false, Pages pages = {},
+                    double resourceWait = engine::kResourceWaitTimeoutMilliseconds,
+                    std::function<uint64_t(uint64_t)> residentTokensBeside = {})
       : storage(pages.count, pages.fullBytes, extent.pages, pages.indexBytes),
         budget(std::make_shared<model::DiskBudget>(uint64_t{slots} * 100, [this] { return now; })),
         cache(pool, &tier, budget, engine::CacheSpillPolicy{1, 1, always}),
@@ -219,7 +237,7 @@ struct Spilling {
                 config(always,
                        residentTokens ? residentTokens
                                       : static_cast<uint32_t>(residentKvBytes / 100 * engine::KvCache::pageTokens),
-                       host, pages)),
+                       host, pages, resourceWait, std::move(residentTokensBeside))),
                cache, model, events) {
     tier.budget = budget;
     tier.transferLimit = 1024;
@@ -243,12 +261,15 @@ struct Spilling {
       : Spilling(slots, always, 100'000, 0, extent, shape, {.limitBytes = kGovernedLimitBytes}, true) {}
   static constexpr uint64_t kGovernedLimitBytes = 1ULL << 20;
 
-  static engine::EngineConfig config(bool always, uint32_t residentTokens, GovernedHost &host, Pages pages = {}) {
-    engine::EngineConfig result = host.connect({});
+  static engine::EngineConfig config(bool always, uint32_t residentTokens, GovernedHost &host, Pages pages = {},
+                                     double resourceWait = engine::kResourceWaitTimeoutMilliseconds,
+                                     std::function<uint64_t(uint64_t)> residentTokensBeside = {}) {
+    engine::EngineConfig result = host.connect({.resourceWaitTimeoutMilliseconds = resourceWait});
     result.spill = {.capable = true,
                     .always = always,
                     .denseTokens = engine::KvCache::pageTokens,
                     .geometry = geometry(residentTokens, pages)};
+    result.residentTokensBeside = std::move(residentTokensBeside);
     return result;
   }
   static engine::SpillGeometry geometry(uint32_t residentTokens, Pages pages = {}) {

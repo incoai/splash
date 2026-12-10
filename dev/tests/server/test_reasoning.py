@@ -5,6 +5,7 @@ test_default_reasoning.py."""
 import json
 import unittest
 from contextlib import nullcontext
+from pathlib import Path
 from unittest import mock
 
 from dev.tests.server_fixtures import (
@@ -24,6 +25,7 @@ from dev.tests.server_fixtures import (
 from server import backend as backend_api
 from server import frontend as request_frontend
 from server import server as api
+from server.chat_format import INKLING2, QWEN
 
 
 class ReasoningTests(HarnessTestCase):
@@ -156,12 +158,14 @@ class ReasoningTests(HarnessTestCase):
                         chat_body(reasoning_effort=effort), deadline=FOREVER
                     )
                     self.assertTrue(job.thinking)
+                    # The startup probe met each rejection: a request renders
+                    # the alias at once.
                     self.assertEqual(
                         [
                             kwargs["reasoning_effort"]
                             for _, kwargs in tokenizer.templates
                         ],
-                        [effort, aliases[effort]] if effort in aliases else [effort],
+                        [aliases.get(effort, effort)],
                     )
 
     def test_reasoning_template_errors_do_not_silently_drop_effort(self):
@@ -186,7 +190,7 @@ class ReasoningTests(HarnessTestCase):
         tokenizer = FakeTokenizer()
         app = make_frontend(tokenizer, None, "test-model", 128, 1, 2, vision=True)
         tokenizer.templates.clear()
-        for effort in ("", "on", "off", "ultra", True, 1, [], {}):
+        for effort in ("", "on", "OFF", "ultra", True, 1, [], {}):
             with (
                 self.subTest(effort=effort),
                 self.assertRaisesRegex(api.APIError, "invalid reasoning_effort"),
@@ -196,6 +200,53 @@ class ReasoningTests(HarnessTestCase):
         job = app.prepare(chat_body(reasoning_effort=None), deadline=FOREVER)
         self.assertTrue(job.thinking)
         self.assertNotIn("enable_thinking", tokenizer.templates[-1][1])
+
+    def test_off_is_none_in_every_api(self):
+        # Qwen4's template names none "off", and SGLang takes it: a request
+        # that names it renders, counts and reports as one that names none.
+        # Qwen4 renders its off by enable_thinking alone; Qwen3.8 thinks not.
+        templates = Path(__file__).resolve().parents[1] / "fixtures/chat_templates"
+        for name in ("qwen4", "qwen4_gguf", "qwen38", "qwen38_gguf"):
+            tokenizer = TemplateTokenizer((templates / f"{name}.jinja").read_text())
+            harness = self.harness(tokenizer=tokenizer)
+            for path in (
+                "/v1/chat/completions",
+                "/v1/chat/completions/count_tokens",
+                "/apply-template",
+                "/v1/responses",
+            ):
+                rendered = []
+                for effort in ("none", "off"):
+                    with self.subTest(template=name, path=path, effort=effort):
+                        body = (
+                            responses_body(reasoning={"effort": effort})
+                            if path == "/v1/responses"
+                            else chat_body(reasoning_effort=effort)
+                        )
+                        status, _, payload = harness.request("POST", path, body)
+                        self.assertEqual(status, 200, payload)
+                        kwargs = tokenizer.templates[-1][1]
+                        self.assertIs(kwargs["enable_thinking"], False)
+                        self.assertEqual(
+                            kwargs.get("reasoning_effort"),
+                            None if name.startswith("qwen4") else "none",
+                        )
+                        # A generation's response has its own id and time.
+                        generation = path in ("/v1/chat/completions", "/v1/responses")
+                        rendered.append((kwargs, None if generation else payload))
+                self.assertEqual(rendered[0], rendered[1])
+            none, off = (
+                harness.app.prepare(
+                    chat_body(reasoning_effort=effort), deadline=FOREVER
+                )
+                for effort in ("none", "off")
+            )
+            self.assertEqual(
+                (off.prompt_tokens, off.thinking, off.reasoning),
+                (none.prompt_tokens, none.thinking, none.reasoning),
+            )
+            self.assertFalse(off.thinking)
+            self.assertEqual(off.reasoning.sent, "none")
 
     def test_a_template_gives_the_thinking_mode_it_can(self):
         # A template that always thinks, or never does, renders as it can,
@@ -231,7 +282,7 @@ class ReasoningTests(HarnessTestCase):
                 with self.subTest(suffix=suffix, tokens=tokens):
                     self.assertEqual(
                         request_frontend._generation_prompt(
-                            (text, (7, 8, 9)), history + text, tokens
+                            (text, (7, 8, 9)), history + text, tokens, QWEN
                         ),
                         (thinking, count),
                     )
@@ -243,7 +294,17 @@ class ReasoningTests(HarnessTestCase):
             (("", ()), history),
         ):
             with self.subTest(rendered=rendered), self.assertRaises(api.APIError):
-                request_frontend._generation_prompt(probed, rendered, [1, 2, 7, 8])
+                request_frontend._generation_prompt(
+                    probed, rendered, [1, 2, 7, 8], QWEN
+                )
+        # Where the model opens its own message, the prompt ends where its
+        # last message does.
+        self.assertEqual(
+            request_frontend._generation_prompt(
+                ("", ()), history, [1, 2, 7, 8], INKLING2
+            ),
+            (False, 0),
+        )
 
     def test_reasoning_effort_is_preserved_until_the_template_renders(self):
         harness = self.harness(FakeRuntime())

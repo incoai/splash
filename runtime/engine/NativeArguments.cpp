@@ -101,11 +101,13 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
   return root;
 }
 
-// The model `root` holds (model::inspectModelRoot), whose refusal is the
-// root's.
-model::ModelDescriptor inspectModel(const std::filesystem::path &root) {
+// The model `root` holds (model::inspectModelRoot), with its loop adapter
+// (model::withLoopAdapter), whose refusal is the root's.
+model::ModelDescriptor inspectModel(const std::filesystem::path &root,
+                                    const std::optional<std::filesystem::path> &loopAdapter) {
   try {
-    return model::inspectModelRoot(root);
+    model::ModelDescriptor model = model::inspectModelRoot(root);
+    return loopAdapter ? model::withLoopAdapter(std::move(model), *loopAdapter) : model;
   } catch (const std::exception &error) {
     throw ModelRootError(error.what());
   }
@@ -119,6 +121,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   NativeArguments result;
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
+  std::optional<std::filesystem::path> loopAdapter;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -131,14 +134,18 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     const std::string_view option(argv[next]);
     const std::string_view value(next + 1 < argc ? argv[next + 1] : "");
     if (option == "--kv-format") {
-      if (value != "int8" && value != "bf16")
-        throw UsageError("--kv-format requires int8 or bf16");
-      result.kvFormat = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+      const std::optional<kv::Format> format = kv::parseFormat(value);
+      if (!format) throw UsageError("--kv-format requires " + kv::formatChoices());
+      result.kvFormat = *format;
     } else if (option == "--state-format") {
       if (value != "fp32" && value != "bf16")
         throw UsageError("--state-format requires fp32 or bf16");
       result.stateFormat =
           value == "fp32" ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
+    } else if (option == "--cached-states") {
+      if (value != "int8" && value != "exact")
+        throw UsageError("--cached-states requires int8 or exact");
+      result.exactCachedStates = value == "exact";
     } else if (option == "--decode-share") {
       result.decodeShare = parseDecodeShare(value);
     } else if (option == "--max-image-patches") {
@@ -150,6 +157,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--max-cache-disk-writes") {
       if (value != "0" && !parsePositive(value, result.maxCacheDiskWritesBytes))
         throw UsageError("--max-cache-disk-writes requires a nonnegative integer byte count");
+    } else if (option == "--cache-history-spacing") {
+      if (!parsePositive(value, result.cacheHistorySpacingTokens) ||
+          result.cacheHistorySpacingTokens < Cache::kSparseHistoryFloorTokens)
+        throw UsageError("--cache-history-spacing requires a token count of at least " +
+                         std::to_string(Cache::kSparseHistoryFloorTokens));
     } else if (option == "--cache-dir") {
       if (value.empty())
         throw UsageError("--cache-dir requires a directory");
@@ -162,6 +174,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.preventIdleSleep = value == "prevent";
     } else if (option == "--ple-memory") {
       result.pleMemory = parseStreamedSetting(option, value);
+    } else if (option == "--ple-file-cache") {
+      if (value != "on" && value != "off")
+        throw UsageError("--ple-file-cache requires on or off");
+      result.pleFileCache = value == "on";
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--sparse-kv-memory") {
@@ -173,24 +189,34 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "always")
         throw UsageError("--kv-spill requires always");
       result.kvSpillAlways = true;
-    } else if (option == "--kv-window-trim") {
-      if (value != "on" && value != "off")
-        throw UsageError("--kv-window-trim requires on or off");
-      result.kvWindowTrim = value == "on";
     } else if (option == "--ane") {
       if (value != "on" && value != "off")
         throw UsageError("--ane requires on or off");
       result.neuralEngine = value == "on";
+    } else if (option == "--ane-calibration") {
+      if (value != "again")
+        throw UsageError("--ane-calibration requires again");
+      result.recalibrateAne = true;
     } else if (option == "--activations") {
       if (value != "auto" && value != "bf16")
         throw UsageError("--activations requires auto or bf16");
       result.int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
+    } else if (option == "--weights") {
+      if (value != "auto" && value != "original")
+        throw UsageError("--weights requires original or auto");
+      result.weights = value == "auto" ? model::gguf::Float16Weights::Q8_0 : model::gguf::Float16Weights::Published;
     } else if (option == "--verify-rows") {
       if (value != "auto" && value != "all")
         throw UsageError("--verify-rows requires auto or all");
       result.verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
+    } else if (option == "--max-concurrent-requests") {
+      if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
+        throw UsageError("--max-concurrent-requests requires an integer in [1, " +
+                         std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
     } else if (option == "--relaunch-context") {
       relaunchContext = value;
+    } else if (option == "--loop-adapter") {
+      loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }
@@ -199,10 +225,13 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (result.maxCacheDiskWritesBytes && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)
     throw UsageError("--max-cache-disk-writes requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
+  if (result.cacheHistorySpacingTokens != Cache::kSparseHistoryTokens && !result.maxCacheDisk.automatic &&
+      !result.maxCacheDisk.bytes)
+    throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
   result.modelRoot = requireModelRoot(argv[2]);
-  model::ModelDescriptor inspected = inspectModel(result.modelRoot);
+  model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter);
   result.maxContext = parseMaxContext(argv[3]);
   try {
     result.model = model::servedFor(std::move(inspected), result.maxContext);

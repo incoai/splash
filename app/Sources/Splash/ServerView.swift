@@ -56,8 +56,11 @@ private struct ServerSections: View {
             if state.server.phase == .ready {
                 ActivitySection(advanced: advanced)
             }
+            // A model its check for updates is giving its tower or draft says so in the download's row.
+            let awaitingVision = state.awaitingVision.filter { $0.id != state.installer.model }
+            let awaitingDraft = state.awaitingDraft.filter { $0.id != state.installer.model }
             if first || failed || warming || state.installer.failure != nil || state.installer.finished != nil
-                || state.installer.running || state.keyProblem != nil {
+                || state.installer.running || state.keyProblem != nil || !awaitingVision.isEmpty || !awaitingDraft.isEmpty {
                 GroupedSection {
                     if let problem = state.keyProblem {
                         NoticeRow(title: "Splash can’t use its API key",
@@ -91,6 +94,21 @@ private struct ServerSections: View {
                     }
                     if let finished = state.installer.finished {
                         FinishedRow(model: finished.model, result: finished.result)
+                    }
+                    ForEach(awaitingVision) { model in
+                        // One download at a time, and the model that runs is updated once stopped.
+                        let serving = state.serving(model.id)
+                        NoticeRow(quietSymbol: "photo", title: "\(state.displayName(of: model.id)) is installed text only",
+                                  message: "Splash serves its images now. \(serving ? "Stop it, then update" : "Update") it to add its vision tower.",
+                                  action: serving || !state.ready || state.installer.running
+                                      ? nil : ("Update", { state.checkForUpdates(model.id) }))
+                    }
+                    ForEach(awaitingDraft) { model in
+                        let serving = state.serving(model.id)
+                        NoticeRow(quietSymbol: "hare", title: "\(state.displayName(of: model.id)) uses an older draft",
+                                  message: "Splash has a new draft for it that accepts more tokens a step. \(serving ? "Stop it, then update" : "Update") it to download the draft.",
+                                  action: serving || !state.ready || state.installer.running
+                                      ? nil : ("Update", { state.checkForUpdates(model.id) }))
                     }
                     if state.installer.running { DownloadRow() }
                 } header: {
@@ -209,9 +227,10 @@ private struct ControlBar: View {
         HStack(spacing: 12) {
             StatusMark(look: look, since: server.since)
             VStack(alignment: .leading, spacing: 2) {
+                // At its end, as the Server button cuts the model's name.
                 Text(model.map(state.displayName(of:)) ?? "")
                     .font(.headline)
-                    .truncationMode(.middle)
+                    .truncationMode(.tail)
                 detail
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -408,8 +427,9 @@ struct RequestLog: View {
 
 /// A request as a line: when it came; while it runs, a spinner and how far it has got, reading
 /// its prompt or answering, or why it waits; once it ended, the tokens it wrote, how fast, how soon
-/// and from how much prompt, or that it was cancelled, or why it failed, the server's line a hover
-/// away, or that it ended, where that line never came.
+/// and from how much prompt, or that it was cancelled, or why it failed, or that it runs again on
+/// the restarted engine, in a row of its own, the server's line a hover away, or that it ended,
+/// where that line never came.
 private struct RequestRow: View {
     let request: ServedRequest
 
@@ -420,6 +440,8 @@ private struct RequestRow: View {
                 switch end.outcome {
                 case .cancelled:
                     Text("Cancelled").foregroundStyle(.secondary)
+                case .retried:
+                    Text("Run again after the engine restart").foregroundStyle(.secondary)
                 case .error:
                     Image(systemName: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor).font(.system(size: 11))
                     Text(end.message ?? "").foregroundStyle(.secondary)
@@ -591,6 +613,9 @@ private struct DownloadRow: View {
     private var caption: String {
         let installer = state.installer
         guard let progress = installer.progress else {
+            if let draft = installer.draftProgress {
+                return "Downloading its draft: \(Format.size(draft.done)) of \(Format.size(draft.total))"
+            }
             switch installer.work {
             case .download: return "Preparing download…"
             case .check: return "Asking Hugging Face…"

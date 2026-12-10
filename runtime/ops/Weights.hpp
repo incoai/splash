@@ -6,6 +6,9 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -55,23 +58,31 @@ struct ProjectionShape final {
   bool rotated = false;
   // The Apple9 register tile takes all its quantized segments
   // (quant_register_tensor); a projection with one it does not take stages
-  // whatever its rows (Linear::decodeStorageRows, decodeScratchSize).
+  // whatever its rows (Linear::storageRows, scratchSize).
   bool registerFormats = true;
   // The FormatClass of its quantized segments, whose RegisterBoundary row
-  // bounds the register tile (Linear::decodeStorageRows).
+  // bounds the register tile (Linear::storageRows).
   FormatClass formatClass = FormatClass::FourBitsOrMore;
   // The bits per weight its quantized segments store together, its float
   // ones aside, in sixteenths, rounded down; 0 where it has none or they are
   // unknown, which Apple10's staged split law takes for the most a format
   // stores as it weighs a split's partials against the weights. The bits,
-  // with the wave law from 4.5, decide whether one lane runs the 16-row tile,
-  // never at 0 (KernelSelection.cpp).
+  // with the wave law from 4.5, decide whether a plan of one table tile of
+  // rows runs the 16-row tile, never at 0 (KernelSelection.cpp).
   uint32_t weightBits16 = 0;
   // The int8 prefill tile takes all its quantized segments
   // (quant_prefill_int8_format), of which it has one at least; a shape that
   // names no formats bounds a projection the tile takes
-  // (Linear::prefillScratchSize).
+  // (Linear::scratchSize).
   bool prefillInt8Formats = true;
+  // The int8 decode tiles take all its quantized segments' formats
+  // (quant_decode_int8_format), of which it has one at least: rotated, a
+  // decode plan may run them (UnitFormats::decodeInt8Takes).
+  bool decodeInt8Formats = false;
+  // The output columns its plans are selected for, those of one of the
+  // tensors side by side it holds (Projection::sideBySide) or of the view it
+  // is planned as (Projection::plannedAs); 0 for its own.
+  uint32_t planOutputs = 0;
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
@@ -172,7 +183,7 @@ public:
 
   [[nodiscard]] const BlockWeights &blocks() const noexcept { return weights_; }
   [[nodiscard]] ProjectionShape shape() const noexcept {
-    bool registerFormats = true, prefillInt8Formats = true;
+    bool registerFormats = true, prefillInt8Formats = true, decodeInt8Formats = true;
     FormatClassifier classes;
     // The quantized segments' weights and the bytes of their native blocks.
     uint64_t weights = 0, bytes = 0;
@@ -180,23 +191,62 @@ public:
       registerFormats &= s.isFloat() || quant_register_tensor(s.formatId, s.inputSize);
       if (s.isFloat()) continue;
       prefillInt8Formats &= quant_prefill_int8_format(s.formatId);
+      decodeInt8Formats &= quant_decode_int8_format(s.formatId);
       classes.add(s.formatId);
       const uint64_t n = uint64_t{s.outputSize} * s.inputSize;
       weights += n;
       bytes += n * s.format().block_bytes / s.format().block_elements;
     }
-    return {outputSize, inputSize, static_cast<bool>(rotation), registerFormats, classes.formatClass(),
-            weights ? uint32_t(128 * bytes / weights) : 0, weights && prefillInt8Formats};
+    return {outputSize,
+            inputSize,
+            static_cast<bool>(rotation),
+            registerFormats,
+            classes.formatClass(),
+            weights ? uint32_t(128 * bytes / weights) : 0,
+            weights && prefillInt8Formats,
+            weights && decodeInt8Formats,
+            planOutputs_};
   }
 
-  // Views of a projection of one unrotated quantized tensor (Linear.cpp):
-  // over the leading `rows` rows of its planes, whole QUANT_TILE_ROWS tiles;
-  // or over the leading `inputs` inputs of each of its rows, whole quant
+  // Two or three projections of one input, each one unrotated tensor of one
+  // shape and format, as one projection of their outputs side by side in
+  // order, whose plans are those of one of them alone (planOutputs,
+  // Linear::plan): every tile runs a fused projection's segments at one
+  // configuration, each the bits of its own projection's on it
+  // (gguf-projection), so each segment computes the bits of its tensor's own
+  // plan, in one dispatch where the tiles fuse them. None for tensors of
+  // other shapes or formats. Inkling-2-Mini's key and value projections of
+  // one row run so (Inkling2LoopTarget).
+  [[nodiscard]] static std::optional<Projection> sideBySide(std::span<const Projection *const> projections);
+  // The output columns its plans are selected for: one tensor's of a
+  // projection side by side, a wider view's of one planned as it, 0 for its
+  // own.
+  [[nodiscard]] uint32_t planOutputs() const noexcept { return planOutputs_; }
+  // The projection planned as one of `columns` output columns (planOutputs):
+  // a view of fewer of a tensor's rows planned as a wider view of them takes
+  // that view's configuration and storage rows on every device, and so never
+  // more scratch than it (DFlashDraft's narrower subset).
+  [[nodiscard]] Projection plannedAs(uint32_t columns) const {
+    Projection result = *this;
+    result.planOutputs_ = columns;
+    return result;
+  }
+
+  // Rows [first, first + count) of a projection's weights.
+  struct RowRange final {
+    uint32_t first = 0;
+    uint32_t count = 0;
+  };
+  // Views of a projection of one tensor (Linear.cpp): over the rows of
+  // `ranges`, whole QUANT_TILE_ROWS tiles of them (an empty range holds
+  // none), which become its output columns in order and multiply its input,
+  // rotation and destination as it does; or, of an unrotated quantized
+  // tensor, over the leading `inputs` inputs of each of its rows, whole quant
   // groups and meta units, which reads its planes as they are (planeInputs()).
-  [[nodiscard]] Projection leadingRows(const metal::MetalBackend &backend, uint32_t rows) const;
+  [[nodiscard]] Projection rows(const metal::MetalBackend &backend, std::initializer_list<RowRange> ranges) const;
   [[nodiscard]] Projection leadingInputs(uint32_t inputs) const;
-  // Whether those views take it: its own planes, not a view, of one
-  // unrotated quantized tensor.
+  // Whether the view of leading inputs takes it: its own planes, not a view,
+  // of one unrotated quantized tensor.
   [[nodiscard]] bool takesPlaneViews() const noexcept;
   // The inputs each row of the weight planes holds when the projection reads
   // only their first inputSize, a view of leadingInputs(); zero for
@@ -214,6 +264,7 @@ public:
 private:
   BlockWeights weights_;
   uint32_t planeInputs_ = 0;
+  uint32_t planOutputs_ = 0;
 };
 
 // A token table's rows as stored, gathered, never multiplied (Embedding.cpp):

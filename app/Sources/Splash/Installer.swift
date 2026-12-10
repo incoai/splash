@@ -27,11 +27,17 @@ final class Installer {
     }
 
     /// A failure the installer reports as it ends: its class, which the app words, and its own
-    /// message for the rest; for a disk without room, that names the bytes needed and free.
+    /// message for the rest, which the log keeps.
     struct Failure: Decodable, Equatable {
-        /// "not_found", "offline" and "auth" are worded by the app; any other shows the message.
+        /// "not_found", "offline", "interrupted", "auth" and "disk" are worded by the app; any
+        /// other shows the message.
         let kind: String?
         let message: String
+        /// For a disk without room before the download, the bytes the model's download still
+        /// needs and those free on the Hugging Face cache's volume (install/hub.py _require_room);
+        /// none for one that filled during it.
+        var needed: Int64?
+        var available: Int64?
 
         /// The failure a line of the installer's output reports, if it is an error event.
         init?(line: String) {
@@ -97,14 +103,26 @@ final class Installer {
         }
     }
 
-    /// A failure installing `model`, in words a user can act on.
+    /// A failure installing `model`, in words a user can act on. A disk without room is worded for
+    /// the model asked for, whichever of its repositories was downloading, its draft's first: by its
+    /// figures, where the check before the download found it: what it needs and how much more than
+    /// is free, two figures that read apart however they round; without, where the disk filled
+    /// during it.
     nonisolated static func problem(_ failure: Failure, model: String) -> String {
         let name = model.split(separator: ":")[0]
         switch failure.kind {
+        case "disk":
+            if let needed = failure.needed, let available = failure.available {
+                return "It needs \(Format.size(needed)) of disk space, \(Format.size(needed - available)) more than is free. "
+                    + "Free some space, then try again."
+            }
+            return "The disk is full. Free some space, then try again."
         case "not_found":
             return "Hugging Face has no public model named \(name). Check the name, then try again."
         case "offline":
             return "Splash couldn’t reach Hugging Face. Check the internet connection, then try again."
+        case "interrupted":
+            return "The connection to Hugging Face dropped during the download. Check the internet connection, then try again."
         case "auth":
             return "Hugging Face refused access to \(name). Sign in with an account that can read it (hf auth login) and, "
                 + "if the model asks, accept its terms at huggingface.co/\(name), then try again."
@@ -118,6 +136,9 @@ final class Installer {
     /// The download of the model's own files. A model's draft downloads first; it is small, and
     /// a bar that filled for it and started over would mislead, so it shows as preparation.
     private(set) var progress: Progress?
+    /// The download of the model's draft, which the download's row counts in words while the
+    /// model's own has not begun: all a check for updates fetches where it replaces the draft.
+    private(set) var draftProgress: Progress?
     /// The last installation that failed: its model and why.
     private(set) var failure: (model: String, message: String)?
     /// What the installer does with a model: downloads it, checks an installed one for updates,
@@ -178,21 +199,22 @@ final class Installer {
     }
 
     /// Downloads `model`, or checks it for updates (`Work`).
-    func install(_ model: String, _ work: Work = .download) {
-        run(model, work)
+    func install(_ model: String, _ work: Work = .download, textOnly: Bool = false) {
+        run(model, work, textOnly: textOnly)
     }
 
     /// Removes `model`, an installed one, with the files of it that no other installation uses
     /// (`install/models.py remove`), which a server serving it refuses.
-    func remove(_ model: String) {
-        run(model, .removal)
+    func remove(_ model: String, textOnly: Bool = false) {
+        run(model, .removal, textOnly: textOnly)
     }
 
-    private func run(_ model: String, _ work: Work) {
+    private func run(_ model: String, _ work: Work, textOnly: Bool) {
         guard child == nil else { return }
         self.model = model
         self.work = work
         progress = nil
+        draftProgress = nil
         began = nil
         failure = nil
         finished = nil
@@ -203,7 +225,9 @@ final class Installer {
         resetLog(log)
         do {
             child = try record.start(
-                work == .removal ? runtime.removeCommand(model) : runtime.installCommand(model),
+                work == .removal
+                    ? runtime.removeCommand(model, textOnly: textOnly)
+                    : runtime.installCommand(model, textOnly: textOnly),
                 environment: runtime.environment,
                 log: log,
                 line: { [weak self] in self?.received($0) },
@@ -221,7 +245,8 @@ final class Installer {
     }
 
     /// Stops the download: SIGINT, as Ctrl+C sends, then SIGKILL if it is still running 5 s later.
-    /// The installer removes what a killed download left behind the next time it downloads.
+    /// The files it finished stay in the Hugging Face cache, for the model's next download to go on
+    /// from; its partial files go at the app's next launch (`install/cached.py`), or at that download.
     func cancel() {
         guard let child else { return }
         cancelled = true
@@ -259,8 +284,12 @@ final class Installer {
             self.freed = freed
             return
         }
-        guard let event = Progress(line: line) else { return }
-        guard let model, event.repo == model.split(separator: ":")[0] else { return }
+        guard let event = Progress(line: line), let model else { return }
+        // The installer downloads from two repositories: the draft's, then the model's own.
+        guard event.repo == model.split(separator: ":")[0] else {
+            draftProgress = event
+            return
+        }
         if began == nil { began = (.now, event.done) }
         progress = event
     }
@@ -272,6 +301,7 @@ final class Installer {
         guard let model else { return }
         self.model = nil
         progress = nil
+        draftProgress = nil
         // A removal that failed may have removed the model all the same: the list says.
         if work == .removal { changed() }
         if status == 0 {

@@ -5,30 +5,26 @@
 #include "metal/abi/QuantFormat.h"
 #include "metal/kernels/common/moe_expert_chunk.h"
 
-// A grouped expert tile of tile_rows rows (kernels/shared/moe.metal) holds
-// `rows` live rows first, then padding. An expert pass runs the matmul of the
-// smallest of 8, 16 and tile_rows rows that holds the live rows, whose padding
-// rows the grouping marks empty, but for the staged passes' column tiles
-// (moe_column_tile), which run over their live rows alone. The gather fills
-// exactly the rows its passes read: no kernel reads past them.
-inline uint moe_matmul_rows(uint rows, uint tile_rows) {
-  return min(tile_rows, rows <= 8 ? 8u : rows <= 16 ? 16u : tile_rows);
-}
+// A grouped expert tile of at most tile_rows rows (kernels/shared/moe.metal)
+// holds `rows` live rows from its first grouped row on (MoeTileDescriptor).
+// An expert pass runs the matmul of moe_matmul_rows(rows, tile_rows) rows
+// (metal/abi/MoE.h) and stores the live rows alone: the rows it reads past
+// them, the next tile's or rows of no tile, which the scratch holds up to
+// tile_rows - 1 past the routes' (ops::MoeScratch), give results it discards.
+// A narrow step's gate/up pass reads its input rows in place, all of them in
+// the matmul of moe_matmul_rows(its rows, MOE_NARROW_ROWS) rows. The staged
+// passes' column tiles (moe_column_tile) read their live rows alone.
 // The staged expert passes run an expert's only tile of at most
-// MOE_GGUF_COLUMN_ROWS live rows on the column tile (moe_column_tile in
+// GGUF_COLUMN_ROWS live rows on the column tile (moe_column_tile in
 // abi/MoE.h). The two tiles sum a row's products in different orders, so a
 // route's output depends on how many rows the step routes to its expert, up to
-// MOE_GGUF_COLUMN_ROWS on the column tile and more on the staged tile: decode
+// GGUF_COLUMN_ROWS on the column tile and more on the staged tile: decode
 // results of GGUF MoE models on the staged tile are not batch-invariant, since
 // a row's experts see the other rows of its step (its lane's draft rows and the
 // other lanes'). The grouping's atomics order an expert's routes over its
 // tiles, so the tiles of an expert run one tile kind, or a route's output would
 // also depend on that order (an expert of nine routes in an 8-row tile and a
 // 1-row tile).
-// The rows of tile t that the staged expert passes read.
-inline uint moe_staged_rows(device const MoeTileDescriptor *tiles, uint t, uint tile_rows) {
-  return moe_column_tile(tiles, t) ? tiles[t].rows : moe_matmul_rows(tiles[t].rows, tile_rows);
-}
 
 // Runs the pass `run` on the matmul rows of a Max-row tile:
 // run(integral_constant<ushort, R>{}) for R = moe_matmul_rows(rows, Max).
@@ -42,6 +38,10 @@ inline void moe_live_rows(uint rows, Run run) {
   if constexpr (16 < Max) {
     if (matmul == 16)
       return run(integral_constant<ushort, 16>{});
+  }
+  if constexpr (32 < Max) {
+    if (matmul == 32)
+      return run(integral_constant<ushort, 32>{});
   }
   run(integral_constant<ushort, Max>{});
 }
@@ -91,4 +91,11 @@ inline MoeGgufSegment moe_gguf_segment(uint expert, uint experts, uint input_siz
   constant QuantFormat &f = kQuantFormats[routed_format];
   const MoeExpertChunk c = moe_expert_chunk(chunks, floor_slots, chunk_slots, slots[expert], projection);
   return moe_gguf_planes(f, routed_format, c.w0, c.w1, c.meta, ulong(c.local) * output_size, input_size / 32);
+}
+
+// The scale an expert pass multiplies the fp32 sums of projection `projection` (0 gate, 1 up, 2 down) by, before it
+// rounds them: routed expert e's, at e of the projection's row of `scales` (ops::BlockMoeWeights::expertScales, F32
+// [3][experts]); 1 for a shared slice (ids `experts` on).
+inline float moe_expert_scale(device const float *scales, uint expert, uint experts, uint projection) {
+  return expert < experts ? scales[projection * experts + expert] : 1.0f;
 }

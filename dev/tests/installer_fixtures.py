@@ -22,24 +22,31 @@ from huggingface_hub.hf_api import RepoSibling
 from tokenizers import pre_tokenizers
 
 from dev.tests import fixture_files
-from install import families, hub, models
+from install import assembly, families, hub, models, upstream
 
 DENSE = families.named("Qwen3.8-27B")
 MOE = families.named("Qwen3.6-35B-A3B")
 FLASH_NEXT = families.named("Qwen3.8-Flash-Next")
+QWEN4 = families.named("Qwen4-35B-A3B")
 FLINT = families.named("Flint")
-# The families whose targets the engine loads from a GGUF only.
-GGUF_ONLY = (FLASH_NEXT, FLINT)
+INKLING = families.named("Inkling-2-Mini")
+# The families whose config.json fixture is the one the installer derives
+# from their GGUF, or the release's where it holds the keys of that one
+# (Inkling 2's); an MLX config.json of one is mlx-config.json.
+GGUF_CONFIGS = (FLASH_NEXT, QWEN4, FLINT, INKLING)
 MODEL = "mlx-community/Qwen3.8-27B-4bit"
-# An MLX config.json (of a GGUF_ONLY family, the one the installer derives
-# from its GGUF), a DFlash2 draft config and, of Qwen3.6-35B-A3B and the
-# GGUF_ONLY families, a GGUF header's architecture metadata built like the
+# An MLX config.json (of a GGUF_CONFIGS family, the one the installer derives
+# from its GGUF, beside its MLX mlx-config.json), a DFlash2 draft config and,
+# of Qwen3.6-35B-A3B and the GGUF_CONFIGS families, a GGUF header's
+# architecture metadata built like the
 # family's (gguf-metadata.json) and a real GGUF's tensor table
 # (gguf-tensors.json), in the family's lower-case name. The native
 # configuration test reads the configs too.
 CONFIGS = Path(__file__).resolve().parent / "fixtures" / "model-configs"
 # The commit the main branch of every family's draft repository names.
 DRAFT_COMMIT = "d" * 40
+# Qwen4-35B-A3B's draft before 1.8.0, which 1.7.8 installed.
+RADIXARK_DRAFT = "RadixArk/Qwen4-35B-A3B-Dflash2"
 # The image preprocessing Splash implements (server/images.py).
 PROCESSOR = {
     "patch_size": 16,
@@ -58,11 +65,13 @@ def family_config(family, name="config.json"):
 
 
 def mlx_target(root, family, *, changes=None):
-    """An MLX repository of family's target: its config.json, with changes
-    to its text_config, tokenizer files and weights."""
+    """An MLX repository of family's target: its MLX config.json, with
+    changes to its text model's keys (text_config, or a flat config's own),
+    tokenizer files and weights."""
     root.mkdir(parents=True, exist_ok=True)
-    target = family_config(family)
-    target["text_config"] |= changes or {}
+    mlx = CONFIGS / family.name.lower() / "mlx-config.json"
+    target = family_config(family, mlx.name if mlx.exists() else "config.json")
+    (target["text_config"] if "text_config" in target else target).update(changes or {})
     (root / "config.json").write_text(json.dumps(target))
     for name in ("tokenizer.json", "tokenizer_config.json", "model.safetensors"):
         (root / name).write_text("{}")
@@ -124,16 +133,19 @@ def write_gguf(path, values, tensors=()):
     return fixture_files.write_gguf(path, values, table)
 
 
-def tensor_table(family=MOE):
-    """The tensors of a real GGUF of family, in its order: name, extents
-    (innermost first) and GGML type. Qwen3.6-35B-A3B's are
-    unsloth/Qwen3.6-35B-A3B-GGUF's Qwen3.6-35B-A3B-UD-Q4_K_M.gguf (revision
-    a483e9e6cbd595906af30beda3187c2663a1118c), Qwen3.8-Flash-Next's the three
-    parts of unsloth/Qwen3.8-Flash-Next-GGUF's UD-IQ3_XXS (revision
-    766911a6b7369840a91dbcd95f9f997acaab6cd6), whose headers alone were read."""
+def tensor_table(family=MOE, tensors="gguf-tensors.json"):
+    """The tensors of a real GGUF of family (of the fixture `tensors`), in its
+    order: name, extents (innermost first) and GGML type. Qwen3.6-35B-A3B's
+    are unsloth/Qwen3.6-35B-A3B-GGUF's Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
+    (revision a483e9e6cbd595906af30beda3187c2663a1118c), Qwen3.8-Flash-Next's
+    the three parts of unsloth/Qwen3.8-Flash-Next-GGUF's UD-IQ3_XXS (revision
+    766911a6b7369840a91dbcd95f9f997acaab6cd6), Qwen4-35B-A3B's the two parts of
+    unsloth/Qwen4-35B-A3B-GGUF's UD-Q4_K_M (revision
+    a1d33fca9a3f7cab8a959f600ff3afb9a02d3aa3), its MTP layer in the first and
+    its n-gram table in the second, whose headers alone were read."""
     return [
         (name, extents, GGML[kind])
-        for name, (kind, extents) in family_config(family, "gguf-tensors.json").items()
+        for name, (kind, extents) in family_config(family, tensors).items()
     ]
 
 
@@ -144,10 +156,10 @@ def write_target(path, values, tensors):
     return fixture_files.write_gguf(path, values, table)
 
 
-def fixture(*, native=False, family=MOE):
+def fixture(*, native=False, family=MOE, metadata="gguf-metadata.json"):
     """A GGUF's metadata of family's (Qwen3.6-35B-A3B's by default): its
-    architecture's and a tokenizer's, native=True of Qwen's vocabulary
-    size."""
+    architecture's (of the fixture `metadata`) and a tokenizer's, native=True
+    of Qwen's vocabulary size."""
     tokens = sorted(pre_tokenizers.ByteLevel.alphabet())
     tokens += ["ab", "<|endoftext|>", "<|im_end|>", "<think>", "<|im_start|>"]
     types = [NORMAL] * 257 + [CONTROL, CONTROL, USER_DEFINED, CONTROL]
@@ -155,7 +167,7 @@ def fixture(*, native=False, family=MOE):
         padding = 248320 - len(tokens)
         tokens += [f"[unused{i}]" for i in range(padding)]
         types += [UNUSED] * padding
-    return family_config(family, "gguf-metadata.json") | {
+    return family_config(family, metadata) | {
         "tokenizer.ggml.model": "gpt2",
         "tokenizer.ggml.pre": "qwen35",
         "tokenizer.ggml.tokens": tokens,
@@ -187,6 +199,43 @@ def vision_fixture():
     }
 
 
+# ISTA-DASLab's Qwen4-35B-A3B GSQ-RCO repository: a build's first part at the
+# root, and its last part, the n-gram table every build shares, in ngram/ at
+# BF16 and Q8_0.
+ISTA = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+ISTA_FIRST = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+ISTA_TABLES = {t: f"ngram/Qwen4-35B-A3B-ngram-{t}.gguf" for t in ("BF16", "Q8_0")}
+
+
+def ista_qwen4(root):
+    """ISTA at root: the IQ3_XXS build's first part, of the Qwen4-35B-A3B
+    fixture's tensors but its n-gram table, and the table at each type."""
+    tensors = tensor_table(QWEN4)
+    [table] = [t for t in tensors if t[0] == "per_layer_token_embd.weight"]
+    split = {"split.count": 2, "split.tensors.count": len(tensors)}
+    (root / "ngram").mkdir(parents=True)
+    first = fixture(native=True, family=QWEN4) | split | {"split.no": 0}
+    write_target(root / ISTA_FIRST, first, [t for t in tensors if t != table])
+    for kind, name in ISTA_TABLES.items():
+        last = [(table[0], table[1], GGML[kind])]
+        write_target(root / name, split | {"split.no": 1}, last)
+
+
+def linked_table(link):
+    """The file an installation links as its ISTA build's last part."""
+    record = assembly.verify(link)
+    last = ISTA_FIRST.replace("00001-of", "00002-of")
+    return "ngram/" + Path(record["files"]["target/" + last]["path"]).name
+
+
+def prepared_towers(test):
+    """The engine's preparation of each tower the test installs (its
+    vision-check, upstream.check_vision), which the fixtures' towers, a few
+    tensors' headers, would fail: accepted until the test ends. A test of
+    the check patches upstream.check_vision again, or calls it."""
+    test.enterContext(mock.patch.object(upstream, "check_vision"))
+
+
 def selection(root, model=MODEL, **options):
     """model's selection under root/models, text only unless options say."""
     return models.Selection.of(
@@ -195,6 +244,7 @@ def selection(root, model=MODEL, **options):
         revision=options.get("revision"),
         language_only=options.get("language_only", True),
         draft_model=options.get("draft_model"),
+        draft_revision=options.get("draft_revision"),
     )
 
 
@@ -231,7 +281,8 @@ class FakeHub:
     whose branches name commits, and downloads that fill the test's Hub cache
     as huggingface_hub does, with snapshots of only the files requested, each
     a link to its blob (link_blob). It patches huggingface_hub for the test's
-    duration."""
+    duration, and keeps the records of whose each pin is beside the test's
+    Hub cache (pin_owners), not in the account's Application Support."""
 
     def __init__(self, test, cache):
         self.cache = cache
@@ -249,6 +300,7 @@ class FakeHub:
             ("huggingface_hub.hf_hub_download", self.hf_hub_download),
             ("huggingface_hub.HfFileSystem", lambda: self),
             ("huggingface_hub.try_to_load_from_cache", self.try_to_load_from_cache),
+            ("install.hub.PIN_OWNERS", pin_owners(cache)),
         ):
             patch = mock.patch(name, replacement)
             patch.start()
@@ -376,3 +428,9 @@ def blob_bytes(cache, repo_id=None):
 
 def pins(cache):
     return sorted(ref.name for ref in cache.glob("*/refs/splash/*/*"))
+
+
+def pin_owners(cache):
+    """Where a test whose Hub cache is cache keeps the records of whose each
+    pin is (hub.PIN_OWNERS)."""
+    return cache.parent / "pin-owners"

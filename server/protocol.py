@@ -16,7 +16,7 @@ from dataclasses import dataclass, fields
 from enum import IntEnum, IntFlag
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 13
+PROTOCOL_VERSION = 18
 # A frame is its header, the magic, the protocol version, the frame type and
 # the payload length, then the payload.
 FRAME_HEADER_BYTES = 16
@@ -26,8 +26,10 @@ STATUS_SCHEMA_VERSION = 8
 # final-position logit per requested token, in request order.
 MIN_SCORE_TOKENS = 2
 MAX_SCORE_TOKENS = 255
-# A thinking budget's end holds 1 to this many tokens.
+# A thinking budget's end holds 1 to this many tokens, and its start, where
+# the model opens the reasoning itself, at most this many.
 MAX_THINKING_END_TOKENS = 64
+MAX_THINKING_START_TOKENS = 8
 # Patches per image, the most the vision encoder takes; the server's pixel
 # cap may allow fewer.
 MAX_IMAGE_PATCHES = 16384
@@ -40,6 +42,11 @@ MAX_PROMPT_TOKENS = 1 << 20
 MAX_LOGICAL_OUTPUT_TOKENS = 1 << 20
 MAX_TOKEN_BATCH = 4096
 MAX_SIMULATION_TOKENS = 32
+# The parent of a mask request's first simulation token, its tree's root.
+NO_PARENT = 0xFFFFFFFF
+# The most words of a mask response's forced tokens: a row and a token for as
+# many tokens as a request simulates, after each of its rows.
+MAX_FORCED_WORDS = 2 * (MAX_SIMULATION_TOKENS + 1) * MAX_SIMULATION_TOKENS
 MAX_IMAGE_SPANS = 64
 MAX_MASK_WORDS = 1 << 20
 
@@ -47,21 +54,26 @@ _MAGIC = b"SPLH"
 _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIII")
-_IMAGE_SPAN = struct.Struct("<IIIIQQ")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIII")
+_IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
-_MASK_RESPONSE = struct.Struct("<QQI")
+# Request id, mask request id, mask words, forced token words.
+_MASK_RESPONSE = struct.Struct("<QQII")
 _STATUS_REQUEST = struct.Struct("<Q")
 _RELEASE_REQUEST = struct.Struct("<Q")
 # Concurrent requests, context, vision, vocabulary, mask rows, stop count.
 _READY = struct.Struct("<IIBIII")
-_START = struct.Struct("<QII")
+# Request, lane, matched prompt tokens, prefix tokens, state source, lost
+# state, reuse end, reuse end tokens.
+_START = struct.Struct("<QIIIBBBI")
 _PROMPT_PROGRESS = struct.Struct("<QIQ")
 _TOKENS = struct.Struct("<QII")
 _MASK_REQUEST = struct.Struct("<QQII")
 _DONE = struct.Struct("<QBBIIQQQIIIII")
-_ERROR = struct.Struct("<BBIQII")
+# Failure class, retryable, retry after, request, capacity limit, fits tokens,
+# code bytes, message bytes.
+_ERROR = struct.Struct("<BBIQBIII")
 _STATUS_JSON = struct.Struct("<Q")
 # Kind, bound, required bytes, budget bytes, plan context, message bytes.
 _START_FAILED = struct.Struct("<BBQQII")
@@ -74,12 +86,12 @@ assert (
     and sys.byteorder == "little"
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
-assert _REQUEST.size == 114
-assert _IMAGE_SPAN.size == 32
+assert _REQUEST.size == 122
+assert _IMAGE_SPAN.size == 40
 assert _READY.size == 21
-assert _START.size == 16
+assert _START.size == 27
 assert _DONE.size == 62
-assert _ERROR.size == 22
+assert _ERROR.size == 27
 assert _STATUS_JSON.size == 8
 assert _START_FAILED.size == 26
 assert _WARMING.size == 8
@@ -205,11 +217,24 @@ class RequestFlag(IntFlag):
     IGNORE_END_OF_SEQUENCE = 1 << 0
     # Report the prompt's progress while it prefills (PromptProgressEvent).
     RETURN_PROGRESS = 1 << 1
+    # While the thinking is open, never select the model's stop tokens: it
+    # ends only at the thinking budget's close or also_ends. Only
+    # unconstrained generation with a thinking budget can carry it.
+    STRICT_THINKING = 1 << 2
+    # The model opens its thinking again after text (ChatFormat's
+    # reasoning_returns): its thinking budget counts every block it opens
+    # with the budget's start. Without it, only the block the output begins
+    # in or with. Only a request whose thinking budget has a start can carry
+    # it.
+    THINKING_RETURNS = 1 << 3
 
 
 # A request with any other bit set is a request error.
 _REQUEST_FLAG_BITS = int(
-    RequestFlag.IGNORE_END_OF_SEQUENCE | RequestFlag.RETURN_PROGRESS
+    RequestFlag.IGNORE_END_OF_SEQUENCE
+    | RequestFlag.RETURN_PROGRESS
+    | RequestFlag.STRICT_THINKING
+    | RequestFlag.THINKING_RETURNS
 )
 
 
@@ -238,8 +263,11 @@ SAMPLING_FIELDS: tuple[str, ...] = tuple(
 @dataclass(slots=True, frozen=True)
 class ImageSpan:
     """One image in the prompt: its placeholder token run, the patch grid of
-    the resized pixels, and a 128-bit digest of that content. Placeholder
-    token ids are identical for every image, so cache identity keys on spans.
+    the prepared pixels, the image's own pixels at its top left before the
+    padding to that grid (zero: the whole grid), and a 128-bit digest of that
+    content. Placeholder token ids are identical for every image, so cache
+    identity keys on spans. patch, the side of a grid patch in pixels, is the
+    served tower's, which the engine knows: it is not part of the frame.
     """
 
     offset: int
@@ -248,23 +276,33 @@ class ImageSpan:
     grid_width: int
     digest_lo: int
     digest_hi: int
+    content_height: int = 0
+    content_width: int = 0
+    patch: int = 16
 
     @property
     def pixel_bytes(self) -> int:
-        return self.grid_height * 16 * self.grid_width * 16 * 3
+        return self.grid_height * self.patch * self.grid_width * self.patch * 3
 
 
 @dataclass(slots=True, frozen=True)
 class ThinkingBudget:
-    """A request that generates inside a thinking block may select at most
-    `tokens` thinking tokens; the engine then selects the `end` tokens in
-    order, the last of which closes the block. Thinking also ends where the
-    request selects that close or `also_ends` first, such as a tool call's
-    opening that follows thinking directly; no other end token is either."""
+    """A request whose thinking a budget caps may select at most `tokens`
+    thinking tokens; the engine then selects the `end` tokens in order, the
+    last of which closes the block. Thinking also ends where the request
+    selects that close or `also_ends` first, such as a tool call's opening
+    that follows thinking directly; no other end token is either. `start`,
+    where not empty, is the tokens the model opens its reasoning with itself:
+    the output thinks under the budget from the last of them, or from its
+    start where the prompt ends with that token, and the budget ends with the
+    block, as its output opens no other (RequestFlag.THINKING_RETURNS), or
+    counts the thinking of every block the output opens together; once it
+    has run out, the model opens no other block."""
 
     tokens: int
     end: tuple[int, ...]
     also_ends: int
+    start: tuple[int, ...] = ()
 
 
 # The request frame's thinking budget tokens without one.
@@ -288,7 +326,7 @@ class RequestFrame:
     image_pixels: bytes
     # Option token ids for score-only requests; empty means ordinary
     # generation. Score tokens serialize after the image pixel bytes, and a
-    # thinking budget's end tokens after them.
+    # thinking budget's end tokens and start tokens after them.
     score_tokens: tuple[int, ...]
     # Trailing prompt tokens of the chat template's generation prompt; zero
     # when unknown. It must leave at least one prompt token.
@@ -300,6 +338,9 @@ class RequestFrame:
     # Only a request that generates inside a thinking block has one; a score
     # request never does.
     thinking_budget: ThinkingBudget | None = None
+    # Where the prompt's head (its system prompt and tools) ends; zero
+    # without one. It must leave at least one prompt token.
+    head_tokens: int = 0
 
 
 @dataclass(slots=True, frozen=True)
@@ -322,6 +363,12 @@ class MaskResponseFrame:
     mask_request_id: int
     # Little-endian uint32 words, words_per_mask per mask row.
     mask_words: bytes
+    # Pairs of a mask row and a token the grammar forces after the row's
+    # path, the rows ascending and each row's tokens in order, at most as
+    # many a row as a request simulates (Ready's mask_rows less one), which
+    # keeps a response within the words the engine takes (Protocol.cpp's
+    # forcedWords).
+    forced_tokens: tuple[int, ...]
 
 
 @dataclass(slots=True, frozen=True)
@@ -358,19 +405,48 @@ class ReadyEvent:
     # Requests may carry image spans; false for a model serving without vision.
     vision: bool
     # The target's logit rows a token mask covers; the rows of one mask
-    # request, before the anchor and after each draft query row; and the
-    # tokens that end generation.
+    # request, before the anchor and after each of a verify block's rows; and
+    # the tokens that end generation.
     vocabulary_size: int
     mask_rows: int
     stop_token_ids: tuple[int, ...]
+
+
+# Where the state a request resumes from was: none for a cold start, a RAM
+# copy, or the SSD cache's copy alone; the values are runtime/engine/
+# Types.hpp's.
+class StateSource(IntEnum):
+    NONE = 0
+    MEMORY = 1
+    DISK = 2
+
+
+class ReuseEnd(IntEnum):
+    """Why a start's reuse stopped (engine::ReuseEnd): nothing matched; the
+    prompt parts from the cache where the matched KV ends; KV matched past the
+    state it resumed from; or a read from the SSD cache failed."""
+
+    NOTHING_MATCHED = 0
+    PREFIX_END = 1
+    KV_WITHOUT_STATE = 2
+    DISK_READ_FAILED = 3
 
 
 @dataclass(slots=True, frozen=True)
 class StartEvent:
     request_id: int
     lane: int
-    # The cached prefix the request starts from; zero for a cold start.
+    # What the request found in the cache: the tokens of the state it resumes
+    # from, zero for a cold start; the prompt's tokens whose KV the cache
+    # matched, the state's included; where that state was; and whether a
+    # matched block past the state once held a state that is gone from both
+    # tiers; why its reuse stopped, and that end's tokens (engine::StartFound).
     matched_prompt_tokens: int
+    prefix_tokens: int = 0
+    state_source: StateSource = StateSource.NONE
+    lost_state: bool = False
+    reuse_end: ReuseEnd = ReuseEnd.NOTHING_MATCHED
+    reuse_end_tokens: int = 0
 
 
 @dataclass(slots=True, frozen=True)
@@ -393,14 +469,19 @@ class MaskRequestEvent:
     mask_request_id: int
     words_per_mask: int
     simulation_tokens: tuple[int, ...]
+    # Each token's parent, the index of the token before it on its path;
+    # the first token's is NO_PARENT. A parent comes before its child.
+    parents: tuple[int, ...]
 
     @property
     def mask_rows(self) -> int:
-        """Rows before and after each simulated context token.
+        """Rows before the first simulated token and after each token's path.
 
         The initial request carries no tokens and therefore has one row. A
-        verify request carries ``(pending_anchor, *draft_proposals)``; its
-        target-logit rows consume masks beginning at row one.
+        verify request carries its verify block's tree: its rows' tokens in
+        preorder, the pending anchor first, each with its parent row; its
+        target-logit rows consume masks beginning at row one, a row's mask
+        the one after its own path.
         """
         return len(self.simulation_tokens) + 1
 
@@ -435,6 +516,19 @@ class DoneEvent:
     bounded: bool = False
 
 
+class CapacityLimit(IntEnum):
+    """What a request that cannot fit even alone lacked (engine::
+    CapacityLimit): memory, memory beside its images, an SSD cache that takes
+    no writes, or the SSD cache's quota of active KV; none for any other
+    failure."""
+
+    NONE = 0
+    MEMORY = 1
+    IMAGE_MEMORY = 2
+    CLOSED_DISK = 3
+    DISK_QUOTA = 4
+
+
 @dataclass(slots=True, frozen=True)
 class ErrorEvent:
     failure_class: FailureClass
@@ -445,6 +539,10 @@ class ErrorEvent:
     # For a retryable request error, the seconds after which a retry may
     # succeed, as when the SSD cache's write budget refills; 0 for at once.
     retry_after_seconds: int = 0
+    # For a request that cannot fit even alone, what it lacked and the most
+    # prompt tokens that holds it now, 0 where the engine cannot say.
+    capacity_limit: CapacityLimit = CapacityLimit.NONE
+    fits_tokens: int = 0
 
 
 # The JSON is opaque to the transport: the document carries its own
@@ -669,7 +767,10 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
         case FrameType.CANCEL | FrameType.STOP:
             bounds = (_REQUEST_END.size, _REQUEST_END.size)
         case FrameType.MASK_RESPONSE:
-            bounds = (_MASK_RESPONSE.size, _MASK_RESPONSE.size + MAX_MASK_WORDS * 4)
+            bounds = (
+                _MASK_RESPONSE.size,
+                _MASK_RESPONSE.size + (MAX_MASK_WORDS + MAX_FORCED_WORDS) * 4,
+            )
         case FrameType.STATUS_REQUEST:
             bounds = (_STATUS_REQUEST.size, _STATUS_REQUEST.size)
         case FrameType.RELEASE_REQUEST:
@@ -685,9 +786,10 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
         case FrameType.TOKENS:
             bounds = (_TOKENS.size, _TOKENS.size + MAX_TOKEN_BATCH * 4)
         case FrameType.MASK_REQUEST:
+            # A token and its parent each.
             bounds = (
                 _MASK_REQUEST.size,
-                _MASK_REQUEST.size + MAX_SIMULATION_TOKENS * 4,
+                _MASK_REQUEST.size + MAX_SIMULATION_TOKENS * 8,
             )
         case FrameType.DONE:
             bounds = (_DONE.size, _DONE.size + MAX_SCORE_TOKENS * 4)
@@ -733,6 +835,8 @@ def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
         grid_width = _u32(span.grid_width, "image grid width")
         _u64(span.digest_lo, "image digest")
         _u64(span.digest_hi, "image digest")
+        content_height = _u32(span.content_height, "image content height")
+        content_width = _u32(span.content_width, "image content width")
         if (
             grid_height < 2
             or grid_width < 2
@@ -743,6 +847,11 @@ def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
             raise ValueError("image grid must be even-sided and within the patch limit")
         if tokens != (grid_height // 2) * (grid_width // 2):
             raise ValueError("image span tokens must equal the merged grid size")
+        if (
+            content_height > grid_height * span.patch
+            or content_width > grid_width * span.patch
+        ):
+            raise ValueError("image content must lie inside its grid")
         if offset < previous_end or offset + tokens > prompt_tokens:
             raise ValueError(
                 "image spans must be sorted, non-overlapping runs inside the prompt"
@@ -809,6 +918,8 @@ def _validated_request(
         generation = _u32(request.generation_prompt_tokens, "generation prompt tokens")
         if generation >= len(prompt):
             raise ValueError("generation prompt must leave a prompt token")
+        if _u32(request.head_tokens, "head tokens") >= len(prompt):
+            raise ValueError("head must leave a prompt token")
         if scores and (request.image_spans or request.image_pixels):
             raise ValueError("score requests are text-only")
         if scores and (
@@ -851,16 +962,23 @@ def _validated_request(
         _fail_request(IssueCode.INVALID_SAMPLING, str(error), request_id)
     thinking = request.thinking_budget
     end = array.array("I")
+    start = array.array("I")
     if thinking is not None:
         try:
             if scores:
                 raise ValueError("score requests take no thinking budget")
             _integer(thinking.tokens, 0, _NO_THINKING_BUDGET - 1, "thinking budget")
             end = _words(thinking.end, "thinking end tokens")
+            start = _words(thinking.start, "thinking start tokens")
             also_ends = _u32(thinking.also_ends, "thinking end token")
             if not 1 <= len(end) <= MAX_THINKING_END_TOKENS:
                 raise ValueError(
                     f"thinking end token count must be in [1, {MAX_THINKING_END_TOKENS}]"
+                )
+            if len(start) > MAX_THINKING_START_TOKENS:
+                raise ValueError(
+                    "thinking start token count must be at most "
+                    f"{MAX_THINKING_START_TOKENS}"
                 )
             # Thinking ends where its end does, and nowhere inside it.
             if end[-1] in end[:-1] or also_ends in end[:-1]:
@@ -882,12 +1000,28 @@ def _validated_request(
             "only unconstrained generation can ignore end-of-sequence",
             request_id,
         )
+    # Strict thinking ends where the thinking budget's end does.
+    if flags & RequestFlag.STRICT_THINKING and (
+        scores or constraint is not ConstraintMode.NONE or thinking is None
+    ):
+        _fail_request(
+            IssueCode.INVALID_CONSTRAINT,
+            "only unconstrained generation with a thinking budget can think strictly",
+            request_id,
+        )
+    # Thinking opens again where the budget's start does.
+    if flags & RequestFlag.THINKING_RETURNS and not start:
+        _fail_request(
+            IssueCode.INVALID_COUNT,
+            "only a thinking budget with a start can open thinking again",
+            request_id,
+        )
     try:
         _u64(request.seed, "seed")
         _integer(request.cache_salt, 0, (1 << 128) - 1, "cache salt")
     except ValueError as error:
         _fail_request(IssueCode.INTEGER_OVERFLOW, str(error), request_id)
-    return prompt, scores, sampling, end
+    return prompt, scores, sampling, end, start
 
 
 def _mask_payload(values):
@@ -910,13 +1044,14 @@ def _frame(frame_type: FrameType, payload_bytes: int) -> bytearray:
 def _request_frame(request: RequestFrame) -> bytearray:
     """The whole request frame, header included, in one buffer that each part
     is copied into once: image pixels run to hundreds of MiB."""
-    prompt, scores, sampling, end = _validated_request(request)
+    prompt, scores, sampling, end, start = _validated_request(request)
     prompt_offset = FRAME_HEADER_BYTES + _REQUEST.size
     spans_offset = prompt_offset + 4 * len(prompt)
     pixels_offset = spans_offset + _IMAGE_SPAN.size * len(request.image_spans)
     scores_offset = pixels_offset + len(request.image_pixels)
     end_offset = scores_offset + 4 * len(scores)
-    payload_bytes = end_offset + 4 * len(end) - FRAME_HEADER_BYTES
+    start_offset = end_offset + 4 * len(end)
+    payload_bytes = start_offset + 4 * len(start) - FRAME_HEADER_BYTES
     if issue := _payload_length_issue(FrameType.REQUEST, payload_bytes):
         _fail_request(issue.code, issue.message, request.request_id)
     frame = _frame(FrameType.REQUEST, payload_bytes)
@@ -947,6 +1082,8 @@ def _request_frame(request: RequestFrame) -> bytearray:
                 request.thinking_budget.also_ends,
             )
         ),
+        request.head_tokens,
+        len(start),
     )
     for index, span in enumerate(request.image_spans):
         _IMAGE_SPAN.pack_into(
@@ -956,6 +1093,8 @@ def _request_frame(request: RequestFrame) -> bytearray:
             span.tokens,
             span.grid_height,
             span.grid_width,
+            span.content_height,
+            span.content_width,
             span.digest_lo,
             span.digest_hi,
         )
@@ -964,7 +1103,8 @@ def _request_frame(request: RequestFrame) -> bytearray:
         view[prompt_offset:spans_offset] = memoryview(prompt).cast("B")
         view[pixels_offset:scores_offset] = request.image_pixels
         view[scores_offset:end_offset] = memoryview(scores).cast("B")
-        view[end_offset:] = memoryview(end).cast("B")
+        view[end_offset:start_offset] = memoryview(end).cast("B")
+        view[start_offset:] = memoryview(start).cast("B")
     return frame
 
 
@@ -992,15 +1132,29 @@ def _mask_response_frame(response: MaskResponseFrame) -> bytearray:
         _fail_request(IssueCode.INVALID_REQUEST_ID, str(error), request_id)
     try:
         mask = _mask_payload(response.mask_words)
+        forced = _words(response.forced_tokens, "forced tokens").tobytes()
         if not mask or len(mask) // 4 > MAX_MASK_WORDS:
             raise ValueError("mask response word count exceeds its limit")
+        if len(forced) // 4 > MAX_FORCED_WORDS or len(forced) % 8:
+            raise ValueError(
+                "mask response forced tokens are not pairs within their limit"
+            )
     except ValueError as error:
         _fail_request(IssueCode.LIMIT_EXCEEDED, str(error), request_id)
-    frame = _frame(FrameType.MASK_RESPONSE, _MASK_RESPONSE.size + len(mask))
-    _MASK_RESPONSE.pack_into(
-        frame, FRAME_HEADER_BYTES, request_id, mask_request_id, len(mask) // 4
+    frame = _frame(
+        FrameType.MASK_RESPONSE, _MASK_RESPONSE.size + len(mask) + len(forced)
     )
-    frame[FRAME_HEADER_BYTES + _MASK_RESPONSE.size :] = mask
+    _MASK_RESPONSE.pack_into(
+        frame,
+        FRAME_HEADER_BYTES,
+        request_id,
+        mask_request_id,
+        len(mask) // 4,
+        len(forced) // 4,
+    )
+    start = FRAME_HEADER_BYTES + _MASK_RESPONSE.size
+    frame[start : start + len(mask)] = mask
+    frame[start + len(mask) :] = forced
     return frame
 
 
@@ -1204,12 +1358,29 @@ def _decode_event(frame: Frame) -> EngineEvent:
             kind, bound, required, budget, plan_context, payload[_START_FAILED.size :]
         )
     if frame_type is FrameType.START:
-        request_id, lane, matched = _START.unpack(payload)
+        request_id, lane, matched, prefix, source, lost, end, end_tokens = (
+            _START.unpack(payload)
+        )
         if not request_id:
             _fatal(
                 IssueCode.INVALID_REQUEST_ID, "start event request id must be non-zero"
             )
-        return StartEvent(request_id, lane, matched)
+        if source > max(StateSource) or lost > 1 or end > max(ReuseEnd):
+            _fatal(
+                IssueCode.INVALID_ENUM_VALUE,
+                "start state source, lost state or reuse end is invalid",
+                request_id,
+            )
+        return StartEvent(
+            request_id,
+            lane,
+            matched,
+            prefix,
+            StateSource(source),
+            bool(lost),
+            ReuseEnd(end),
+            end_tokens,
+        )
     if frame_type is FrameType.PROMPT_PROGRESS:
         request_id, processed, elapsed = _PROMPT_PROGRESS.unpack(payload)
         if not request_id or processed > MAX_PROMPT_TOKENS:
@@ -1241,13 +1412,25 @@ def _decode_event(frame: Frame) -> EngineEvent:
         request_id, mask_request_id, words_per_mask, count = _MASK_REQUEST.unpack_from(
             payload
         )
-        tokens = _tail(
-            payload, _MASK_REQUEST.size, count, "I", "simulation token", request_id
+        values = _tail(
+            payload, _MASK_REQUEST.size, 2 * count, "I", "simulation token", request_id
         )
+        tokens, parents = values[:count], values[count:]
         if not request_id or not mask_request_id:
             _fatal(
                 IssueCode.INVALID_REQUEST_ID,
                 "mask request ids must be non-zero",
+                request_id,
+            )
+        # The first token is the tree's root, and every other follows one
+        # before it.
+        if parents and (
+            parents[0] != NO_PARENT
+            or any(parent >= row for row, parent in enumerate(parents) if row)
+        ):
+            _fatal(
+                IssueCode.INVALID_CONSTRAINT,
+                "mask request tokens are not a tree whose parents come first",
                 request_id,
             )
         if not words_per_mask:
@@ -1262,7 +1445,9 @@ def _decode_event(frame: Frame) -> EngineEvent:
                 "mask request output would exceed the mask limit",
                 request_id,
             )
-        return MaskRequestEvent(request_id, mask_request_id, words_per_mask, tokens)
+        return MaskRequestEvent(
+            request_id, mask_request_id, words_per_mask, tokens, parents
+        )
     if frame_type is FrameType.DONE:
         (
             request_id,
@@ -1330,9 +1515,16 @@ def _decode_event(frame: Frame) -> EngineEvent:
             )
         return event
     if frame_type is FrameType.ERROR:
-        failure, retryable, retry_after, request_id, code_bytes, message_bytes = (
-            _ERROR.unpack_from(payload)
-        )
+        (
+            failure,
+            retryable,
+            retry_after,
+            request_id,
+            limit,
+            fits_tokens,
+            code_bytes,
+            message_bytes,
+        ) = _ERROR.unpack_from(payload)
         if retryable > 1 or code_bytes + message_bytes != len(payload) - _ERROR.size:
             _fatal(
                 IssueCode.INVALID_PAYLOAD_LENGTH,
@@ -1368,6 +1560,20 @@ def _decode_event(frame: Frame) -> EngineEvent:
                 "only a retryable error says when to retry",
                 request_id,
             )
+        if limit > max(CapacityLimit):
+            _fatal(
+                IssueCode.INVALID_ENUM_VALUE,
+                "error event capacity limit is invalid",
+                request_id,
+            )
+        if (limit and classification is not FailureClass.REQUEST_ERROR) or (
+            fits_tokens and not limit
+        ):
+            _fatal(
+                IssueCode.INVALID_ERROR_CLASSIFICATION,
+                "only a request's capacity failure says what fits",
+                request_id,
+            )
         message_start = _ERROR.size + code_bytes
         return ErrorEvent(
             classification,
@@ -1376,6 +1582,8 @@ def _decode_event(frame: Frame) -> EngineEvent:
             payload[_ERROR.size : message_start],
             payload[message_start:],
             retry_after,
+            CapacityLimit(limit),
+            fits_tokens,
         )
     if frame_type is FrameType.STATUS_JSON:
         (correlation_id,) = _STATUS_JSON.unpack_from(payload)

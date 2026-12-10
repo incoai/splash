@@ -69,6 +69,8 @@ class DownloadTest(unittest.TestCase):
         self.snapshot = repository / "snapshots" / COMMIT
         self.stdout = Stdout()
         self.downloads = []
+        # The max_workers of each snapshot_download.
+        self.workers = []
         # Called with the bytes downloaded so far after each chunk.
         self.after_chunk = lambda done: None
         # Whether files come as Xet brings them: chunks counted on the network
@@ -83,6 +85,8 @@ class DownloadTest(unittest.TestCase):
         self.addCleanup(enable_progress_bars)
         for name, replacement in (
             ("huggingface_hub.constants.HF_HUB_CACHE", str(self.cache)),
+            # Downloads use Xet, and one that fails turns it off.
+            ("huggingface_hub.constants.HF_HUB_DISABLE_XET", False),
             ("huggingface_hub.snapshot_download", self.snapshot_download),
             ("install.hub.PROGRESS_INTERVAL", 0.001),
         ):
@@ -100,6 +104,7 @@ class DownloadTest(unittest.TestCase):
         from huggingface_hub.utils.tqdm import _create_progress_bar
 
         self.downloads.append(sorted(allow_patterns))
+        self.workers.append(max_workers)
         # As huggingface_hub makes it, with the caller's class.
         network = _create_progress_bar(
             cls=tqdm_class or tqdm,
@@ -126,7 +131,8 @@ class DownloadTest(unittest.TestCase):
                         file.write(FILES[name])
                 partial.rename(target)
             self.snapshot.mkdir(parents=True, exist_ok=True)
-            (self.snapshot / name).symlink_to(target)
+            if not (self.snapshot / name).is_symlink():
+                (self.snapshot / name).symlink_to(target)
         return str(self.snapshot)
 
     @staticmethod
@@ -165,19 +171,19 @@ class DownloadTest(unittest.TestCase):
             time.sleep(0.001)
 
     def test_a_download_reports_the_bytes_of_the_blobs_it_fetches(self):
-        self.after_chunk = self.wait_for_report
+        # The blob the cache has, config.json's 2 bytes, counts as done.
+        self.after_chunk = lambda done: self.wait_for_report(2 + done)
         paths = self.download(WEIGHTS | {"config.json"})
         self.assertEqual(paths["config.json"], self.snapshot / "config.json")
         events = self.events()
-        # Only the blobs the cache lacked count: 300 + 200 bytes.
         self.assertEqual(
-            events[0], {"event": "download", "repo": REPO, "done": 0, "total": 500}
+            events[0], {"event": "download", "repo": REPO, "done": 2, "total": 502}
         )
-        self.assertEqual({event["total"] for event in events}, {500})
+        self.assertEqual({event["total"] for event in events}, {502})
         dones = [event["done"] for event in events]
         self.assertEqual(dones, sorted(dones))
-        self.assertEqual(set(dones), {0, 100, 200, 300, 400, 500})
-        self.assertEqual(dones[-1], 500)
+        self.assertEqual(set(dones), {2, 102, 202, 302, 402, 502})
+        self.assertEqual(dones[-1], 502)
         # Each event is one write of its whole line, flushed at once.
         for index, call in enumerate(self.stdout.calls):
             if call and call.startswith("{"):
@@ -189,6 +195,27 @@ class DownloadTest(unittest.TestCase):
             "cached files are reused.\n",
             self.stdout.getvalue(),
         )
+
+    def test_a_download_started_again_goes_on_from_the_files_finished(self):
+        """A download cancelled or cut off kept the files it finished, whose
+        bytes count as done from the first report on; a file it was writing
+        was left partial, which is removed and fetched from its start."""
+        self.blobs.joinpath(blob("model-1.safetensors")).write_bytes(
+            FILES["model-1.safetensors"]
+        )
+        partial = self.blobs / f"{blob('model-2.safetensors')}.dead1234.incomplete"
+        partial.write_bytes(FILES["model-2.safetensors"][:CHUNK])
+        self.after_chunk = lambda done: self.wait_for_report(300 + done)
+        self.download()
+        events = self.events()
+        self.assertEqual(
+            events[0], {"event": "download", "repo": REPO, "done": 300, "total": 500}
+        )
+        dones = [event["done"] for event in events]
+        self.assertEqual(dones, sorted(dones))
+        self.assertEqual(set(dones), {300, 400, 500})
+        self.assertFalse(partial.exists())
+        self.assertIn("Fetching 1 file(s)", self.stdout.getvalue())
 
     def test_a_xet_download_reports_the_bytes_the_network_brought(self):
         # The folder holds nothing of a file until all its chunks have come.
@@ -225,6 +252,70 @@ class DownloadTest(unittest.TestCase):
         self.download(json_progress=False)
         self.assertEqual(self.events(), [])
         self.assertIn("Fetching 2 file(s)", self.stdout.getvalue())
+
+    def test_the_console_counts_a_download_in_bytes(self):
+        """Not huggingface_hub's bar, which counts files (0/2 for a minute
+        of an 8 GB download): a log gets a line at each tenth of the bytes,
+        a terminal one line rewritten."""
+        listed = {name: 4 * 10**9 for name in WEIGHTS}
+        for terminal in (False, True):
+            self.stdout = Stdout()
+            self.stdout.isatty = lambda terminal=terminal: terminal
+            with self.subTest(terminal=terminal):
+                shutil.rmtree(self.snapshot, ignore_errors=True)
+                for name in WEIGHTS:
+                    self.blobs.joinpath(blob(name)).unlink(missing_ok=True)
+                self.download(json_progress=False, listed=listed)
+                written = self.stdout.getvalue().partition("reused.\n")[2]
+                self.assertTrue(
+                    written.endswith(
+                        f"Downloading {REPO}: 8.00 of 8.00 GB (100%)"
+                        + ("\x1b[K\n" if terminal else "\n")
+                    ),
+                    written,
+                )
+                if terminal:
+                    self.assertEqual(written.count("\n"), 1)
+                    self.assertTrue(written.startswith("\r"))
+                else:
+                    lines = written.splitlines()
+                    self.assertEqual(
+                        lines[0], f"Downloading {REPO}: 0.00 of 8.00 GB (0%)"
+                    )
+                    self.assertLessEqual(len(lines), 11)
+
+    def test_a_failed_download_ends_the_terminals_line(self):
+        self.stdout.isatty = lambda: True
+        self.after_chunk = lambda done: (_ for _ in ()).throw(OSError("cut"))
+        with self.assertRaises(OSError):
+            self.download(json_progress=False)
+        written = self.stdout.getvalue().partition("reused.\n")[2]
+        self.assertTrue(written.startswith("\r"), written)
+        self.assertTrue(written.endswith("\n"), written)
+        self.assertEqual(written.count("\n"), 1, written)
+
+    def test_a_log_gets_a_line_when_its_next_tenth_is_long_in_coming(self):
+        # 65 GB at 10 MB/s reaches a tenth every eleven minutes.
+        total = 65 * 10**9
+        progress = hub._ConsoleProgress()
+        with (
+            contextlib.redirect_stdout(self.stdout),
+            mock.patch.object(hub.time, "monotonic") as clock,
+        ):
+            for seconds in range(0, 121, 10):
+                clock.return_value = 1000 + seconds
+                progress(REPO, seconds * 10**7, total)
+        lines = self.stdout.getvalue().splitlines()
+        self.assertEqual(
+            [line.rpartition(": ")[2] for line in lines],
+            [
+                "0.00 of 65.00 GB (0%)",
+                "0.30 of 65.00 GB (0%)",
+                "0.60 of 65.00 GB (0%)",
+                "0.90 of 65.00 GB (1%)",
+                "1.20 of 65.00 GB (1%)",
+            ],
+        )
 
     def test_a_download_of_cached_blobs_reports_nothing(self):
         self.download({"config.json"})
@@ -290,6 +381,64 @@ class DownloadTest(unittest.TestCase):
             self.download(), {name: self.snapshot / name for name in WEIGHTS}
         )
         self.assertNotIn(threading.current_thread(), downloading)
+
+    def test_xet_downloads_one_file_at_a_time_and_https_four(self):
+        # hf_xet fetches each file over many connections of its own.
+        self.download()
+        from huggingface_hub import constants
+
+        (self.blobs / blob("model-1.safetensors")).unlink()
+        with mock.patch.object(constants, "HF_HUB_DISABLE_XET", True):
+            self.download()
+        self.assertEqual(self.workers, [1, 4])
+
+    def test_a_failed_xet_download_starts_again_over_https(self):
+        from huggingface_hub import constants
+
+        # hf_xet's partial file of the file it was fetching when refused.
+        left = self.blobs / f"{blob('model-2.safetensors')}.cafef00d.incomplete"
+        again = []
+
+        def refuse(done):
+            if len(self.downloads) == 2:
+                again.append(left.exists())
+            elif done > len(FILES["model-1.safetensors"]):
+                left.write_bytes(b"2" * CHUNK)
+                raise RuntimeError(
+                    "Task error: File reconstruction error: CAS Client Error: "
+                    "HTTP status client error (429 Too Many Requests)"
+                )
+
+        self.after_chunk = refuse
+        self.assertEqual(
+            self.download(), {name: self.snapshot / name for name in WEIGHTS}
+        )
+        # Over HTTPS, four files at a time, without the partial file: only
+        # model-2's two chunks, model-1 being finished under Xet.
+        self.assertEqual(self.workers, [1, 4])
+        self.assertEqual(again, [False, False])
+        self.assertTrue(constants.HF_HUB_DISABLE_XET)
+        self.assertIn(
+            f"Xet download from {REPO} failed (Task error: File reconstruction "
+            "error: CAS Client Error: HTTP status client error (429 Too Many "
+            "Requests)); downloading over HTTPS.",
+            self.stdout.getvalue(),
+        )
+        self.assertEqual(self.events()[-1]["done"], self.events()[-1]["total"])
+
+    def test_a_failed_https_download_is_not_started_again(self):
+        from huggingface_hub import constants
+
+        def refuse(done):
+            raise RuntimeError("refused")
+
+        self.after_chunk = refuse
+        with (
+            mock.patch.object(constants, "HF_HUB_DISABLE_XET", True),
+            self.assertRaisesRegex(RuntimeError, "refused"),
+        ):
+            self.download()
+        self.assertEqual(self.workers, [4])
 
     def test_ctrl_c_stops_the_wait_for_a_download_at_once(self):
         # Interrupted, huggingface_hub would first wait for each thread of its
@@ -397,10 +546,27 @@ class PinTest(unittest.TestCase):
         hub.retire_other_pins([new])
         self.assertEqual([os.path.lexists(dangling), new.exists()], [False, True])
 
+    def test_another_spelling_pins_as_its_link_does_while_its_folder_changes(self):
+        """A folder of the link's path can list a file another process
+        removes before it is looked at, as the temporary folder a test's
+        models root is made in does: the owner by another spelling of the
+        link is still the link's own."""
+        self.installation.parent.mkdir(parents=True)
+        self.installation.symlink_to(self.cache)
+        other = self.installation.with_name(self.installation.name.upper())
+        if not os.path.lexists(other):
+            self.skipTest("the file system tells these spellings apart")
+        owner = hub.pin_owner(self.installation)
+        listing = os.listdir
+        with mock.patch("os.listdir", lambda folder: ["gone", *listing(folder)]):
+            self.assertEqual(hub.pin_owner(other), owner)
+
 
 class FailureKindTest(unittest.TestCase):
     def test_hub_failures_carry_their_kind(self):
-        """A Hub or network failure says which, as the app words it. A gated
+        """A Hub, network or disk failure says which, as the app words it:
+        a connection that dropped during the download, and a disk that
+        filled after the room check, by the error, not its text. A gated
         repository exists, though huggingface_hub refuses it as a
         RepositoryNotFoundError, and a revision or file the Hub lacks is not
         a missing repository: the message names it."""
@@ -430,6 +596,10 @@ class FailureKindTest(unittest.TestCase):
             (refused(403), "auth"),
             (httpx.ConnectError("no route", request=request), "offline"),
             (httpx.ReadTimeout("slow", request=request), "offline"),
+            (httpx.ReadError("connection reset", request=request), "interrupted"),
+            (httpx.RemoteProtocolError("peer closed", request=request), "interrupted"),
+            (OSError(errno.ENOSPC, "No space left on device"), "disk"),
+            (OSError(errno.EDQUOT, "Disc quota exceeded"), "disk"),
             (OSError(errno.EACCES, "Permission denied"), None),
             (refused(500), None),
         ):
@@ -439,6 +609,46 @@ class FailureKindTest(unittest.TestCase):
                         raise error
                 self.assertEqual(caught.exception.kind, kind)
                 self.assertTrue(str(caught.exception).startswith("cannot install"))
+
+
+class SystemProxyTest(unittest.TestCase):
+    def test_the_hub_s_clients_take_the_system_proxy_where_the_environment_names_none(
+        self,
+    ):
+        system = {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"}
+        settings = {"exclude_simple": False, "exceptions": ["*.local", "169.254/16"]}
+        with (
+            mock.patch("urllib.request.getproxies_macosx_sysconf", return_value=system),
+            mock.patch("_scproxy._get_proxy_settings", return_value=settings),
+        ):
+            environment = {"PATH": "/bin"}
+            hub.take_system_proxy(environment)
+            self.assertEqual(
+                environment,
+                {
+                    "PATH": "/bin",
+                    "http_proxy": "http://127.0.0.1:7890",
+                    "https_proxy": "http://127.0.0.1:7890",
+                    "no_proxy": "127.0.0.1,localhost,::1,*.local,169.254/16",
+                },
+            )
+            # A NO_PROXY of the user's keeps its hosts, loopback added.
+            environment = {"NO_PROXY": ".corp,localhost"}
+            hub.take_system_proxy(environment)
+            self.assertEqual(
+                environment["no_proxy"],
+                ".corp,localhost,127.0.0.1,::1,*.local,169.254/16",
+            )
+            # An environment that names a proxy, in either case, stays as it is.
+            for name in ("https_proxy", "ALL_PROXY"):
+                environment = {name: "http://proxy.corp:3128"}
+                hub.take_system_proxy(environment)
+                self.assertEqual(environment, {name: "http://proxy.corp:3128"})
+        # A Mac without a system proxy changes nothing.
+        with mock.patch("urllib.request.getproxies_macosx_sysconf", return_value={}):
+            environment = {"PATH": "/bin"}
+            hub.take_system_proxy(environment)
+            self.assertEqual(environment, {"PATH": "/bin"})
 
 
 if __name__ == "__main__":

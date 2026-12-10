@@ -23,7 +23,7 @@ from dev.tests.server_fixtures import (
     server_arguments,
 )
 from install import launcher
-from server import serve_options
+from server import serve_options, serve_record
 from server import server as api
 
 MODEL_ID = "community/custom-splash"
@@ -64,6 +64,7 @@ class LauncherTests(unittest.TestCase):
         for name in (
             "SPLASH_PORT",
             "SPLASH_API_KEY",
+            "SPLASH_REASONING_EFFORT",
             "SPLASH_DEFAULT_REASONING_EFFORT",
         ):
             os.environ.pop(name, None)
@@ -200,6 +201,7 @@ class LauncherTests(unittest.TestCase):
                 "pid": os.getpid(),
                 "model": MODEL_ID,
                 "port": serve_options.DEFAULT_PORT,
+                "host": "127.0.0.1",
             }
 
             def check_install(chosen):
@@ -320,7 +322,11 @@ class LauncherTests(unittest.TestCase):
                 "pid": os.getpid(),
                 "model": "mlx-community/Qwen3.8-27B-4bit",
                 "port": 8000,
+                "host": "unix:/tmp/splash.sock",
             }
+            (runtime / "serve-8000.json").write_text(
+                json.dumps({"pid": os.getpid(), "phase": "loading"})
+            )
             with lock_path.open("w+") as held:
                 fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 json.dump(owner, held)
@@ -337,6 +343,8 @@ class LauncherTests(unittest.TestCase):
                 self.assertIn(f"PID {os.getpid()}", error.getvalue())
                 self.assertIn("model mlx-community/Qwen3.8-27B-4bit", error.getvalue())
                 self.assertIn("port 8000", error.getvalue())
+                self.assertIn("host unix:/tmp/splash.sock", error.getvalue())
+                self.assertIn("phase loading", error.getvalue())
                 self.assertEqual(json.loads(lock_path.read_text()), owner)
                 probe.assert_not_called()
                 install.assert_not_called()
@@ -375,7 +383,8 @@ class LauncherTests(unittest.TestCase):
                     console_written()
                     self.assertEqual(
                         error.getvalue(),
-                        "error: Splash is already serving; stop it with Ctrl+C first\n",
+                        "error: Splash is already serving; stop it with Ctrl+C "
+                        "first, or serve on another --port\n",
                     )
                     self.assertEqual(lock_path.read_bytes(), content)
                     install.assert_not_called()
@@ -449,6 +458,57 @@ class LauncherTests(unittest.TestCase):
                     self.assertEqual(result, 1)
                     install.assert_not_called()
                     execute.assert_not_called()
+
+    def test_a_unix_socket_is_bound_and_given_up_before_model_work(self):
+        """A --host of unix:PATH is tried as the server binds it: a free path
+        and one a killed server left its socket at go on, the path left clear
+        for the server, under the port's lock and record; a path a server
+        holds, one still loading too, fails the start before any model work,
+        named without the port it does not listen on, and stays that
+        server's."""
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            runtime = Path(temporary) / "runtime"
+            path = Path(temporary) / "splash.sock"
+            arguments = ["serve", "--model", MODEL_ID, "--port", "9123"]
+            arguments += ["--host", f"unix:{path}"]
+            for leftover in (False, True):
+                if leftover:
+                    with socket.socket(socket.AF_UNIX) as killed:
+                        killed.bind(str(path))
+                with (
+                    self.subTest(leftover=leftover),
+                    mock.patch.object(launcher, "RUNTIME_DIR", runtime),
+                    mock.patch.object(launcher, "_ensure_installed") as install,
+                    mock.patch.object(launcher.os, "execve") as execute,
+                ):
+                    self.assertIsNone(launcher.main(arguments))
+                    install.assert_called_once()
+                    served = api.parse_args(server_arguments(execute.call_args.args[1]))
+                    self.assertEqual(served.host, f"unix:{path}")
+                    self.assertEqual(served.serve_record, runtime / "serve-9123.json")
+                    self.assertFalse(path.exists())
+            holder = launcher.unix_socket.Claim(str(path))
+            self.addCleanup(holder.close)
+            with socket.socket(socket.AF_UNIX) as loading:
+                holder.bind(loading)
+                bound = path.lstat().st_ino
+                with (
+                    mock.patch.object(launcher, "RUNTIME_DIR", runtime),
+                    mock.patch.object(launcher, "_ensure_installed") as install,
+                    mock.patch.object(launcher.os, "execve") as execute,
+                    mock.patch("sys.stderr", io.StringIO()) as error,
+                ):
+                    self.assertEqual(launcher.main(arguments), 1)
+                console_written()
+                message = f"cannot bind unix:{path}: [Errno 48] Address already in use"
+                self.assertEqual(error.getvalue(), f"error: {message}\n")
+                install.assert_not_called()
+                execute.assert_not_called()
+                self.assertEqual(path.lstat().st_ino, bound)
+            self.assertEqual(
+                json.loads((runtime / "serve-9123.json").read_text())["failure"],
+                {"kind": "port", "message": message},
+            )
 
     def test_real_port_probe_rejects_a_listener_on_another_address_of_the_port(self):
         # SO_REUSEADDR lets 127.0.0.1 bind beside another process's wildcard
@@ -595,7 +655,9 @@ class LauncherTests(unittest.TestCase):
 
     def test_the_apps_launch_options_are_the_serve_options(self):
         # The desktop app offers every option of splash serve but those of one
-        # model and those it sets itself, from one table (LaunchOption.all,
+        # model, those it sets itself, the effort of every request and the
+        # PLE table's file cache, off until its memory gate is proven, which
+        # it leaves to the command line, from one table (LaunchOption.all,
         # docs/package.md): a flag it keeps that serve no longer takes would
         # fail every start, and a new option would never show.
         with (
@@ -610,7 +672,11 @@ class LauncherTests(unittest.TestCase):
             "--offline",
             "--revision",
             "--draft-model",
+            "--draft-revision",
             "--mmproj",
+            "--chat-template-file",
+            "--reasoning-effort",
+            "--ple-file-cache",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (
@@ -851,6 +917,188 @@ class LauncherTests(unittest.TestCase):
                         mentioned,
                     )
         execute.assert_not_called()
+
+    def test_an_agent_command_names_the_server_that_holds_its_port(self):
+        """An agent command that finds no ready server at 127.0.0.1:PORT,
+        where a server holds the port nonetheless, names it: its PID and
+        model, where it listens, a UNIX socket or another address, and its
+        phase as its serve record says, from the start on. Of one that
+        listens where the command asks and says it is ready, it says only
+        that it does not answer, as a server that is stopping does not (it
+        was told that agent commands need a ready server on loopback, which
+        that server said it was)."""
+        with (
+            tempfile.TemporaryDirectory(dir="/tmp") as temporary,
+            socket.socket() as unused,
+        ):
+            unused.bind(("127.0.0.1", 0))
+            port = unused.getsockname()[1]
+            unused.close()
+            os.environ["SPLASH_PORT"] = str(port)
+            record = launcher.RUNTIME_DIR / f"serve-{port}.json"
+            refusals = {}
+
+            def execute(binary, argv, environment):
+                # The record the server, keeping the launcher's pid, writes as
+                # its start goes on.
+                for phase, write in (
+                    ("starting", lambda: None),
+                    ("loading", lambda: serve_record.entered(record, "loading")),
+                    ("warming", lambda: serve_record.warming(record, 1, 4)),
+                    ("ready", lambda: serve_record.ready(record)),
+                ):
+                    write()
+                    with mock.patch("sys.stderr", io.StringIO()) as error:
+                        self.assertEqual(launcher.main(["claude"]), 1)
+                    console_written()
+                    refusals[phase] = error.getvalue()
+
+            for host in (
+                f"unix:{temporary}/splash.sock",
+                "192.0.2.1",
+                "127.0.0.1",
+                "0.0.0.0",
+            ):
+                refusals.clear()
+                with (
+                    self.subTest(host=host),
+                    # Whether the address can be bound is not this test's.
+                    mock.patch.object(launcher, "_check_port"),
+                    mock.patch.object(launcher, "_ensure_installed"),
+                    mock.patch.object(launcher.os, "execve", side_effect=execute),
+                    mock.patch.object(
+                        launcher.clients, "find_executable", return_value="/bin/echo"
+                    ),
+                    mock.patch.object(launcher.os, "execvpe") as agent,
+                ):
+                    self.assertIsNone(
+                        launcher.main(["serve", "--model", MODEL_ID, "--host", host])
+                    )
+                    agent.assert_not_called()
+                    self.assertEqual(
+                        list(refusals), ["starting", "loading", "warming", "ready"]
+                    )
+                    url = f"http://127.0.0.1:{port}"
+                    for phase, said in refusals.items():
+                        named = (
+                            f"(PID {os.getpid()}, model {MODEL_ID}, port {port}, "
+                            f"host {host}, phase {phase})"
+                        )
+                        asked = host in ("127.0.0.1", "0.0.0.0") and phase == "ready"
+                        self.assertEqual(
+                            said,
+                            f"error: Splash is serving {named} but does not "
+                            f"answer at {url}: it may be stopping.\n"
+                            if asked
+                            else f"error: No ready Splash server at {url}, but "
+                            f"Splash is serving {named}. Agent commands connect "
+                            "over TCP on loopback to a server that is ready.\n",
+                        )
+
+    def test_an_exited_servers_lock_names_no_server_nor_another_pids_record_a_phase(
+        self,
+    ):
+        """The lock and the record a server that exited leaves name no server
+        to an agent command, and a record of another process's says nothing
+        of the server holding the lock."""
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            port = unused.getsockname()[1]
+        os.environ["SPLASH_PORT"] = str(port)
+        lock = launcher.RUNTIME_DIR / f"serve-{port}.lock"
+        lock.write_text(
+            json.dumps(
+                {"pid": 4242, "model": MODEL_ID, "port": port, "host": "192.0.2.1"}
+            )
+        )
+        (launcher.RUNTIME_DIR / f"serve-{port}.json").write_text(
+            json.dumps({"pid": 123, "phase": "ready"})
+        )
+        with (
+            mock.patch.object(
+                launcher.clients, "find_executable", return_value="/bin/echo"
+            ),
+            mock.patch.object(launcher.os, "execvpe") as agent,
+        ):
+            for held in (False, True):
+                with (
+                    self.subTest(held=held),
+                    lock.open() as holder,
+                    mock.patch("sys.stderr", io.StringIO()) as error,
+                ):
+                    if held:
+                        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertEqual(launcher.main(["codex"]), 1)
+                    console_written()
+                    self.assertEqual(
+                        error.getvalue(),
+                        f"error: No ready Splash server at http://127.0.0.1:{port}"
+                        + (
+                            f", but Splash is serving (PID 4242, model {MODEL_ID}, "
+                            f"port {port}, host 192.0.2.1). Agent commands connect "
+                            "over TCP on loopback to a server that is ready.\n"
+                            if held
+                            else ". Run 'splash serve --model <HF_REPO_ID>' in "
+                            "another terminal first.\n"
+                        ),
+                    )
+        agent.assert_not_called()
+
+    def test_an_agent_command_says_what_is_known_of_a_ready_161_server(self):
+        """A 1.6.1 server's lock names no --host. Of one whose record says
+        ready and that does not answer at 127.0.0.1:PORT, an agent command
+        says that it does not answer, which it may not as it stops or where
+        it listens on another address (it said there was no ready server and
+        that agent commands need a ready one, beside `phase ready`)."""
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            port = unused.getsockname()[1]
+        os.environ["SPLASH_PORT"] = str(port)
+        lock = launcher.RUNTIME_DIR / f"serve-{port}.lock"
+        lock.write_text(json.dumps({"pid": 4242, "model": MODEL_ID, "port": port}))
+        (launcher.RUNTIME_DIR / f"serve-{port}.json").write_text(
+            json.dumps({"pid": 4242, "phase": "ready"})
+        )
+        with (
+            mock.patch.object(
+                launcher.clients, "find_executable", return_value="/bin/echo"
+            ),
+            mock.patch.object(launcher.os, "execvpe") as agent,
+            lock.open() as holder,
+            mock.patch("sys.stderr", io.StringIO()) as error,
+        ):
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(launcher.main(["codex"]), 1)
+            console_written()
+        self.assertEqual(
+            error.getvalue(),
+            f"error: Splash is serving (PID 4242, model {MODEL_ID}, port {port}, "
+            f"phase ready) but does not answer at http://127.0.0.1:{port}: it may "
+            "be stopping, or listen on another address.\n",
+        )
+        agent.assert_not_called()
+
+    def test_an_ipv6_host_is_refused_before_model_work(self):
+        """The server listens on IPv4 alone: a start with --host :: or ::1 is
+        refused as it checks the address, so a server that holds the port
+        under either is never ready, as an agent command that finds one
+        says it is not (a ready one on ::1 would be on loopback, where the
+        command does not reach it)."""
+        for host in ("::", "::1"):
+            with (
+                self.subTest(host=host),
+                tempfile.TemporaryDirectory() as temporary,
+                mock.patch.object(launcher, "RUNTIME_DIR", Path(temporary)),
+                mock.patch.object(launcher, "_ensure_installed") as install,
+                mock.patch.object(launcher.os, "execve") as execute,
+                mock.patch("sys.stderr", io.StringIO()) as error,
+            ):
+                result = launcher.main(["serve", "--model", MODEL_ID, "--host", host])
+                console_written()
+                self.assertEqual(result, 1)
+                self.assertIn(f"cannot bind {host}:", error.getvalue())
+                install.assert_not_called()
+                execute.assert_not_called()
 
     def test_client_setup_works_while_status_is_unavailable(self):
         class Handler(BaseHTTPRequestHandler):
@@ -1097,6 +1345,7 @@ class LauncherTests(unittest.TestCase):
                 "revision": "v2",
                 "language_only": True,
                 "draft_model": str(draft.resolve()),
+                "draft_revision": None,
             }
             with (
                 mock.patch.object(launcher, "RUNTIME_DIR", runtime),
@@ -1154,6 +1403,54 @@ class LauncherTests(unittest.TestCase):
                 ),
                 ("prepare", MODEL_ID, "v2", True, options["draft_model"]),
             )
+
+    def test_a_draft_revision_reaches_the_installer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Path(temporary)
+            with (
+                mock.patch.object(launcher, "RUNTIME_DIR", runtime),
+                mock.patch.object(launcher.socket, "socket"),
+                mock.patch.object(launcher, "_ensure_installed") as install,
+                mock.patch.object(launcher.os, "execve"),
+            ):
+                launcher.main(
+                    ["serve", "--model", MODEL_ID, "--draft-model", "owner/draft"]
+                    + ["--draft-revision", "e" * 40]
+                )
+            (chosen,) = install.call_args.args
+            self.assertEqual(
+                chosen.link,
+                launcher.model_artifacts.selection_link(
+                    chosen.models_root,
+                    MODEL_ID,
+                    draft_model="owner/draft",
+                    draft_revision="e" * 40,
+                ),
+            )
+            with (
+                mock.patch.object(launcher, "_ensure_runtime"),
+                mock.patch.object(launcher, "_run_held", return_value=0) as run,
+            ):
+                launcher._ensure_installed(chosen)
+            parsed = launcher.model_artifacts.parse_args(run.call_args.args[0][2:])
+            self.assertEqual(
+                (parsed.draft_model, parsed.draft_revision), ("owner/draft", "e" * 40)
+            )
+
+    def test_a_draft_revision_of_a_local_draft_directory_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with (
+                mock.patch("sys.stderr", io.StringIO()) as error,
+                self.assertRaises(SystemExit) as refused,
+            ):
+                launcher.parse_args(
+                    ["serve", "--model", MODEL_ID, "--draft-model", temporary]
+                    + ["--draft-revision", "main"]
+                )
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn(
+            launcher.model_artifacts.DRAFT_REVISION_OF_A_DIRECTORY, error.getvalue()
+        )
 
     def test_offline_serve_forbids_the_hub_to_installer_and_server(self):
         for offline in (False, True):
@@ -1235,7 +1532,10 @@ class LauncherTests(unittest.TestCase):
         ):
             launcher.main(["serve", "--model", MODEL_ID])
         self.assertEqual(
-            held["handlers"], dict.fromkeys(launcher.STOP_SIGNALS, launcher._interrupt)
+            held["handlers"],
+            dict.fromkeys(
+                launcher.STOP_SIGNALS, launcher.model_artifacts.raise_stopped
+            ),
         )
         self.assertLessEqual(set(launcher.STOP_SIGNALS), held["mask"])
 
@@ -1276,8 +1576,8 @@ class LauncherTests(unittest.TestCase):
             (
                 "import os, signal, subprocess, sys, threading, time",
                 "from unittest import mock",
-                "from install import launcher",
-                "signal.signal(signal.SIGINT, launcher._interrupt)",
+                "from install import launcher, models",
+                "models.take_stop_signals()",
                 "popen = subprocess.Popen",
                 "programs = []",
                 "stop = (os.getpid(), signal.SIGINT)",
@@ -1289,7 +1589,7 @@ class LauncherTests(unittest.TestCase):
                 "    else:",
                 "        threading.Timer(0.2, os.kill, stop).start()",
                 "    return programs[-1]",
-                "held = [sys.executable, '-c', 'import time; time.sleep(10)']",
+                "held = [sys.executable, '-c', sys.argv[2]]",
                 "with mock.patch.object(subprocess, 'Popen', side_effect=spawn):",
                 "    try:",
                 "        launcher._run_held(held)",
@@ -1302,16 +1602,31 @@ class LauncherTests(unittest.TestCase):
                 "    print('still running')",
             )
         )
+        # A program that takes the stop, as the installer does, ends by it,
+        # unwinding what it holds; one that leaves it blocked is killed.
+        taking = (
+            "import sys, time\n"
+            "from install import models\n"
+            "try:\n"
+            "    models.take_stop_signals()\n"
+            "    time.sleep(10)\n"
+            "except models.Stopped as stop:\n"
+            "    sys.exit(128 + stop.number)\n"
+        )
         for moment in ("spawn", "run"):
-            with self.subTest(moment=moment):
-                result = subprocess.run(
-                    [sys.executable, "-c", program, moment],
-                    cwd=launcher.ROOT,
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-                self.assertEqual(result.stdout, f"{-signal.SIGKILL}\n", result.stderr)
+            for held, status in (
+                ("import time; time.sleep(10)", -signal.SIGKILL),
+                (taking, 128 + signal.SIGTERM),
+            ):
+                with self.subTest(moment=moment, status=status):
+                    result = subprocess.run(
+                        [sys.executable, "-c", program, moment, held],
+                        cwd=launcher.ROOT,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    self.assertEqual(result.stdout, f"{status}\n", result.stderr)
 
     def test_programs_take_a_stop_held_from_their_start(self):
         home = self.enterContext(tempfile.TemporaryDirectory())
@@ -1439,6 +1754,40 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(seen, {"installer": expected})
                 self.assertEqual(environment.get("PYTHONDONTWRITEBYTECODE"), expected)
                 self.assertNotIn("-B", argv)
+
+    def test_a_packaged_runtimes_programs_read_no_user_site_packages(self):
+        # The bundled Python reads them ahead of the runtime's pinned
+        # packages; the installer and the server do not inherit the -s the
+        # commands run the launcher with. A checkout's .venv reads none.
+        for packaged in (False, True):
+            with self.subTest(packaged=packaged):
+                os.environ.pop("PYTHONNOUSERSITE", None)
+                # Parsed as a checkout: a packaged parser reads its version
+                # from release.json.
+                args = launcher.parse_args(["serve", "--model", MODEL_ID])
+                seen = {}
+
+                def install(selection):
+                    seen["installer"] = os.environ.get("PYTHONNOUSERSITE")
+
+                with (
+                    mock.patch.object(launcher.paths, "PACKAGED", packaged),
+                    mock.patch.object(launcher.socket, "socket"),
+                    mock.patch.object(
+                        launcher, "_ensure_installed", side_effect=install
+                    ),
+                    mock.patch.object(
+                        launcher.model_artifacts,
+                        "selection_link",
+                        return_value=launcher.RUNTIME_DIR / "selected",
+                    ),
+                    mock.patch.object(launcher.os, "execve") as execute,
+                ):
+                    launcher.serve(args)
+                environment = execute.call_args.args[2]
+                expected = "1" if packaged else None
+                self.assertEqual(seen, {"installer": expected})
+                self.assertEqual(environment.get("PYTHONNOUSERSITE"), expected)
 
     def test_unsupported_mac_is_refused_before_any_download(self):
         reason = (

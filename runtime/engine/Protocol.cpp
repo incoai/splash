@@ -26,18 +26,23 @@ std::string_view failureClassName(FailureClass failureClass);
 constexpr std::array<uint8_t, 4> kMagic{'S', 'P', 'L', 'H'};
 // Cancel and Stop: one u64 request id.
 constexpr uint64_t kRequestEndFixedBytes = 8;
-constexpr uint64_t kMaskResponseFixedBytes = 20;
+constexpr uint64_t kMaskResponseFixedBytes = 24;
 constexpr uint64_t kStatusRequestFixedBytes = 8;
 constexpr uint64_t kReleaseRequestFixedBytes = 8;
 constexpr uint64_t kReadyFixedBytes = 21;
-constexpr uint64_t kStartFixedBytes = 16;
+constexpr uint64_t kStartFixedBytes = 27;
 constexpr uint64_t kPromptProgressFixedBytes = 20;
 constexpr uint64_t kTokensFixedBytes = 16;
 constexpr uint64_t kMaskRequestFixedBytes = 24;
 constexpr uint64_t kDoneFixedBytes = 62;
-constexpr uint64_t kErrorFixedBytes = 22;
+constexpr uint64_t kErrorFixedBytes = 27;
 constexpr uint64_t kStatusJsonFixedBytes = 8;
 constexpr uint64_t kStartFailedFixedBytes = 26;
+// The most words of a mask response's forced tokens: a row and a token for
+// as many tokens as a request simulates, after each of its rows.
+uint64_t forcedWords(const ProtocolLimits &limits) {
+  return 2 * (uint64_t{limits.maxSimulationTokens} + 1) * limits.maxSimulationTokens;
+}
 constexpr uint64_t kWarmingFixedBytes = 8;
 
 struct PayloadBounds {
@@ -85,7 +90,7 @@ std::optional<PayloadBounds> payloadBounds(FrameType type,
   case FrameType::Stop:
     return bounded(kRequestEndFixedBytes, kRequestEndFixedBytes);
   case FrameType::MaskResponse:
-    if (!checkedMultiply(limits.maxMaskWords, sizeof(uint32_t), variable) ||
+    if (!checkedMultiply(limits.maxMaskWords + forcedWords(limits), sizeof(uint32_t), variable) ||
         !checkedAdd(kMaskResponseFixedBytes, variable, maximum)) {
       return std::nullopt;
     }
@@ -330,14 +335,16 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
     return invalid(IssueCode::LimitExceeded,
                    "image span count exceeds its limit");
   }
-  if (auto error = imageSpansValidationError(request.imageSpans,
-                                             request.promptTokens.size(),
-                                             request.imagePixels.size())) {
+  if (auto error = imageSpansValidationError(request.imageSpans, request.promptTokens.size(),
+                                             request.imagePixels.size(), limits.imagePatchPixels)) {
     return invalid(IssueCode::InvalidCount, std::string(*error));
   }
   if (request.generationPromptTokens >= request.promptTokens.size()) {
     return invalid(IssueCode::InvalidCount,
                    "generation prompt must leave a prompt token");
+  }
+  if (request.headTokens >= request.promptTokens.size()) {
+    return invalid(IssueCode::InvalidCount, "head must leave a prompt token");
   }
   if (scoring) {
     if (!request.imageSpans.empty()) {
@@ -382,6 +389,10 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
                      "thinking end token count must be in [1, " +
                          std::to_string(kMaximumThinkingEndTokens) + "]");
     }
+    if (request.thinkingBudget->start.size() > kMaximumThinkingStartTokens) {
+      return invalid(IssueCode::InvalidCount,
+                     "thinking start token count exceeds its limit");
+    }
     // Thinking ends where its end does, and nowhere inside it.
     if (const char *reason = request.thinkingBudget->unusable())
       return invalid(IssueCode::InvalidCount, reason);
@@ -391,6 +402,18 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
       (scoring || request.constraint != ConstraintMode::None)) {
     return invalid(IssueCode::InvalidConstraint,
                    "only unconstrained generation can ignore end-of-sequence");
+  }
+  // Strict thinking ends where the thinking budget's end does.
+  if ((request.flags & RequestStrictThinking) &&
+      (scoring || request.constraint != ConstraintMode::None || !request.thinkingBudget)) {
+    return invalid(IssueCode::InvalidConstraint,
+                   "only unconstrained generation with a thinking budget can think strictly");
+  }
+  // Thinking opens again where the budget's start does.
+  if ((request.flags & RequestThinkingReturns) &&
+      (!request.thinkingBudget || request.thinkingBudget->start.empty())) {
+    return invalid(IssueCode::InvalidCount,
+                   "only a thinking budget with a start can open thinking again");
   }
   return std::nullopt;
 }
@@ -444,6 +467,10 @@ std::optional<ProtocolIssue> validateStart(const StartEvent &event) {
     return invalidEvent(IssueCode::InvalidCount, event.requestId,
                         "start event lane is invalid");
   }
+  if (static_cast<size_t>(event.reuseEnd) >= engine::kReuseEnds) {
+    return invalidEvent(IssueCode::InvalidEnumValue, event.requestId,
+                        "start event reuse end is invalid");
+  }
   return std::nullopt;
 }
 
@@ -483,12 +510,19 @@ std::optional<ProtocolIssue> validateMaskRequest(const MaskRequestEvent &event,
   }
   // An empty simulation sequence is the initial-anchor request and
   // deliberately produces one mask row. During speculative verification
-  // the sequence is [pending_anchor, draft...], so len+1 rows represent
-  // before-anchor and after each simulated token.
+  // the sequence is the verify block's tree, the pending anchor first, so
+  // len+1 rows represent before-anchor and after each token's path.
   if (!event.wordsPerMask ||
-      event.simulationTokens.size() > limits.maxSimulationTokens) {
+      event.simulationTokens.size() > limits.maxSimulationTokens ||
+      event.parents.size() != event.simulationTokens.size()) {
     return invalidEvent(IssueCode::InvalidCount, event.requestId,
                         "mask request dimensions are invalid");
+  }
+  // The first token is the tree's root, and every other follows one before it.
+  for (size_t row = 0; row < event.parents.size(); ++row) {
+    if (row ? event.parents[row] >= row : event.parents[row] != kNoMaskParent)
+      return invalidEvent(IssueCode::InvalidConstraint, event.requestId,
+                          "mask request tokens are not a tree whose parents come first");
   }
   uint64_t maskRows = 0;
   uint64_t totalWords = 0;
@@ -569,6 +603,19 @@ std::optional<ProtocolIssue> validateError(const ErrorEvent &event,
     return invalidEvent(IssueCode::InvalidErrorClassification, event.requestId,
                         "only a retryable error says when to retry");
   }
+  using Limit = engine::CapacityLimit;
+  if (!validEnum(static_cast<uint8_t>(event.capacity.limit),
+                 {Limit::None, Limit::Memory, Limit::ImageMemory,
+                  Limit::ClosedDisk, Limit::DiskQuota})) {
+    return invalidEvent(IssueCode::InvalidEnumValue, event.requestId,
+                        "error event capacity limit is invalid");
+  }
+  if ((event.capacity.limit != Limit::None &&
+       event.failureClass != FailureClass::RequestError) ||
+      (event.capacity.fitsTokens && event.capacity.limit == Limit::None)) {
+    return invalidEvent(IssueCode::InvalidErrorClassification, event.requestId,
+                        "only a request's capacity failure says what fits");
+  }
   return std::nullopt;
 }
 
@@ -637,6 +684,11 @@ EncodedEvent encodeStart(const StartEvent &event) {
   writer.u64(event.requestId);
   writer.u32(event.lane);
   writer.u32(event.matchedPromptTokens);
+  writer.u32(event.prefixTokens);
+  writer.u8(static_cast<uint8_t>(event.stateSource));
+  writer.u8(event.lostState);
+  writer.u8(static_cast<uint8_t>(event.reuseEnd));
+  writer.u32(event.reuseEndTokens);
   return success(writer.take());
 }
 
@@ -674,13 +726,15 @@ EncodedEvent encodeMaskRequest(const MaskRequestEvent &event,
   Writer writer =
       frameWriter(FrameType::MaskRequest,
                   kMaskRequestFixedBytes +
-                      event.simulationTokens.size() * sizeof(uint32_t));
+                      event.simulationTokens.size() * 2 * sizeof(uint32_t));
   writer.u64(event.requestId);
   writer.u64(event.maskRequestId);
   writer.u32(event.wordsPerMask);
   writer.u32(static_cast<uint32_t>(event.simulationTokens.size()));
   for (uint32_t token : event.simulationTokens)
     writer.u32(token);
+  for (uint32_t parent : event.parents)
+    writer.u32(parent);
   return success(writer.take());
 }
 
@@ -719,6 +773,8 @@ EncodedEvent encodeError(const ErrorEvent &event,
   writer.u8(event.retryable ? 1 : 0);
   writer.u32(event.retryAfterSeconds);
   writer.u64(event.requestId);
+  writer.u8(static_cast<uint8_t>(event.capacity.limit));
+  writer.u32(event.capacity.fitsTokens);
   writer.u32(static_cast<uint32_t>(event.code.size()));
   writer.u32(static_cast<uint32_t>(event.message.size()));
   writer.text(event.code);
@@ -763,6 +819,7 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   uint32_t imageSpanCount = 0;
   uint32_t scoreCount = 0;
   uint32_t thinkingEndCount = 0;
+  uint32_t thinkingStartCount = 0;
   ThinkingBudget thinking;
   if (!reader.u64(request.requestId) || !reader.u8(priority) ||
       !reader.u8(constraint) ||
@@ -781,7 +838,9 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
       !reader.u32(request.generationPromptTokens) ||
       !reader.u32(request.flags) || !reader.u64(request.cacheSalt.lo) ||
       !reader.u64(request.cacheSalt.hi) || !reader.u32(thinking.tokens) ||
-      !reader.u32(thinkingEndCount) || !reader.u32(thinking.alsoEnds)) {
+      !reader.u32(thinkingEndCount) || !reader.u32(thinking.alsoEnds) ||
+      !reader.u32(request.headTokens) ||
+      !reader.u32(thinkingStartCount)) {
     return failure<ClientMessage>(
         makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
                   0, "request fixed payload is truncated"));
@@ -789,14 +848,19 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   request.priority = static_cast<RequestPriority>(priority);
   request.constraint = static_cast<ConstraintMode>(constraint);
   if (thinking.tokens == kNoThinkingBudget &&
-      (thinkingEndCount || thinking.alsoEnds))
+      (thinkingEndCount || thinking.alsoEnds || thinkingStartCount))
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidCount, request.requestId,
-                     "thinking end tokens need a thinking budget"));
+                     "thinking start and end tokens need a thinking budget"));
   if (thinkingEndCount > kMaximumThinkingEndTokens) {
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidCount, request.requestId,
                      "thinking end token count exceeds its limit"));
+  }
+  if (thinkingStartCount > kMaximumThinkingStartTokens) {
+    return failure<ClientMessage>(
+        requestIssue(IssueCode::InvalidCount, request.requestId,
+                     "thinking start token count exceeds its limit"));
   }
   if (scoreCount > ExecutionLimits::maximumScoreOptions) {
     return failure<ClientMessage>(
@@ -823,8 +887,9 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   for (ImageSpan &span : request.imageSpans) {
     if (!reader.u32(span.offset) || !reader.u32(span.tokens) ||
         !reader.u32(span.gridHeight) || !reader.u32(span.gridWidth) ||
+        !reader.u32(span.contentHeight) || !reader.u32(span.contentWidth) ||
         !reader.u64(span.digestLo) || !reader.u64(span.digestHi) ||
-        !checkedAdd(pixelBytes, span.pixelBytes(), pixelBytes)) {
+        !checkedAdd(pixelBytes, span.pixelBytes(limits.imagePatchPixels), pixelBytes)) {
       return failure<ClientMessage>(
           requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
                        "image span payload is malformed"));
@@ -832,14 +897,16 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   }
   const size_t pixelsOffset = payload.size() - reader.remaining();
   const uint64_t wordBytes =
-      (uint64_t{scoreCount} + thinkingEndCount) * sizeof(uint32_t);
+      (uint64_t{scoreCount} + thinkingEndCount + thinkingStartCount) *
+      sizeof(uint32_t);
   if (reader.remaining() != pixelBytes + wordBytes ||
       !reader.skip(pixelBytes) ||
       !reader.words(scoreCount, request.scoreTokens) ||
-      !reader.words(thinkingEndCount, thinking.end)) {
+      !reader.words(thinkingEndCount, thinking.end) ||
+      !reader.words(thinkingStartCount, thinking.start)) {
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
-                     "image pixel, score or thinking end payload does not "
+                     "image pixel, score or thinking token payload does not "
                      "match its counts"));
   }
   if (thinking.tokens != kNoThinkingBudget)
@@ -880,22 +947,22 @@ ProtocolResult<ClientMessage> decodeMaskResponse(const Frame &frame,
                                                  const ProtocolLimits &limits) {
   Reader reader(frame.payload);
   MaskResponseFrame response;
-  uint32_t wordCount = 0;
+  uint32_t wordCount = 0, forcedCount = 0;
   if (!reader.u64(response.requestId) || !reader.u64(response.maskRequestId) ||
-      !reader.u32(wordCount)) {
+      !reader.u32(wordCount) || !reader.u32(forcedCount)) {
     return failure<ClientMessage>(
         makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
                   0, "mask response fixed payload is truncated"));
   }
-  if (wordCount > limits.maxMaskWords) {
+  if (wordCount > limits.maxMaskWords || forcedCount > forcedWords(limits)) {
     return failure<ClientMessage>(
         requestIssue(IssueCode::LimitExceeded, response.requestId,
                      "mask response word count exceeds its limit"));
   }
   uint64_t expectedBytes = 0;
-  if (!checkedMultiply(wordCount, sizeof(uint32_t), expectedBytes) ||
+  if (!checkedMultiply(uint64_t{wordCount} + forcedCount, sizeof(uint32_t), expectedBytes) ||
       reader.remaining() != expectedBytes ||
-      !reader.words(wordCount, response.maskWords)) {
+      !reader.words(wordCount, response.maskWords) || !reader.words(forcedCount, response.forcedTokens)) {
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidPayloadLength, response.requestId,
                      "mask word count does not match the binary payload"));
@@ -999,7 +1066,7 @@ std::optional<ProtocolIssue> validateLimits(const ProtocolLimits &limits) {
   }
   if (!limits.maxPromptTokens || !limits.maxLogicalOutputTokens ||
       !limits.maxTokenBatch || !limits.maxSimulationTokens ||
-      !limits.maxMaskWords || !limits.maxImageSpans) {
+      !limits.maxMaskWords || !limits.maxImageSpans || !limits.imagePatchPixels) {
     return makeIssue(FailureClass::ProtocolFatal, IssueCode::LimitExceeded, 0,
                      "all configured token, mask, and image limits must be "
                      "non-zero");
