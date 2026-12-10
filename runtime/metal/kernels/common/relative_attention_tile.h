@@ -18,7 +18,7 @@
 // as the shared one is (the same order and names) with these terms added, so
 // that the two read side by side; every other helper is the shared one. A
 // rotated format (kv_paging.h SplashKvPlanes) is read as the paged attention
-// reads it: queries rotated as the store rotates the keys, 4- and 5-bit codes
+// reads it: queries rotated as the store rotates the keys, 4-bit codes
 // expanded to int8 levels in threadgroup memory, and each output row rotated
 // back from the values' rotation before it is rounded (kv_rotation.h).
 
@@ -88,7 +88,7 @@ inline void relative_attention_store_head(device const bfloat *keys, device cons
   const SplashKvPageTensors<CacheElement> slab = SplashKvAddressing<KHeads, HeadDim, CacheElement>(kv, head).page(page);
   if constexpr (SplashKvPlanes<CacheElement>::Rotated) {
     using Planes = SplashKvPlanes<CacheElement>;
-    // A plane of 4- or 5-bit codes holds two dimensions a byte.
+    // A plane of 4-bit codes holds two dimensions a byte.
     constexpr uint KeyValues = Planes::KeyBits < 8 ? 2 : 1, ValueValues = Planes::ValueBits < 8 ? 2 : 1;
     float rotated_key[Blocks], rotated_value[Blocks];
 #pragma unroll
@@ -606,7 +606,7 @@ inline RelativeAttentionPages relative_attention_pages(uint first_position, uint
 // `store` stores the running output of the tile's fused rows (an
 // M x HeadDim cooperative tensor, its argument, every element of which
 // running_full says is valid) and their statistics, which row_max and row_sum
-// hold. A plane of 4- or 5-bit codes is read from `key_tile` or `value_tile`
+// hold. A plane of 4-bit codes is read from `key_tile` or `value_tile`
 // (N x HeadDim int8 levels each, SPLASH_KV_TILES), expanded without a barrier
 // of its own: the first page's keys before the loop, and a page's values and
 // the next page's keys beside its softmax, after the barrier that ends the

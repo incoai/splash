@@ -44,7 +44,7 @@ bool holdsLayer(const Layout &layout, const SlotFormat::LayerSpans &layer) noexc
 // Visits block `place`'s pieces of a page's layer in record order. Each
 // tensor's slab holds every head's tokens of the page in turn ([head][token]
 // [...], values token-major as a spillable layout's are), so a head's block
-// is one run of 1/(heads x blocks) of the slab; a 4- or 5-bit tensor's head
+// is one run of 1/(heads x blocks) of the slab; a 4-bit tensor's head
 // holds its parts one after another, each [token][...] (Layout::tokenParts),
 // so its block is a run of each.
 template <class Visit>
@@ -53,8 +53,8 @@ void visitRecord(const Layout &layout, const SlotFormat::LayerSpans &layer, uint
     const std::span<std::byte> slab = layer[tensor];
     if (slab.empty()) continue;
     const uint64_t head = slab.size() / layout.kvHeads;
-    const std::array<uint64_t, 3> parts =
-        tensor % 2 ? std::array<uint64_t, 3>{head / kPageTokens, 0, 0} : layout.tokenParts(tensor == SPLASH_KV_VALUES);
+    const std::array<uint64_t, 2> parts =
+        tensor % 2 ? std::array<uint64_t, 2>{head / kPageTokens, 0} : layout.tokenParts(tensor == SPLASH_KV_VALUES);
     for (uint32_t index = 0; index < layout.kvHeads; ++index)
       for (uint64_t offset = index * head; const uint64_t part : parts) {
         const uint64_t run = part * kPageTokens / SlotFormat::kBlocksPerPage;

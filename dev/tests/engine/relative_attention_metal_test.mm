@@ -294,10 +294,6 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
               }
               *byte = uint8_t(dimension % 2 ? (*byte & 0x0f) | (uint32_t(code) & 0xf) << 4
                                             : (*byte & 0xf0) | (uint32_t(code) & 0xf));
-              if (test::tensorBits(format, tensor) == 5) {
-                uint8_t &fifth = slab[test::fifthByte(data.layout, tensor, head, place, dimension)];
-                fifth = uint8_t((fifth & ~(1u << dimension % 8)) | (uint32_t(code) >> 4 & 1u) << dimension % 8);
-              }
               if (dimension % test::kCodeGroup == 0)
                 slab[test::factorByte(data.layout, tensor, head, place, dimension)] = uint8_t(
                     int8_t(std::lround(127 * unit(seedOf(8 + tensor, lane, token, head * kHeadDimension + dimension)))));
@@ -1201,8 +1197,8 @@ void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, b
 void checkPlans() {
   const std::array sequence{ops::PagedAttention::chunkParams(5000, 300, 320, (5300 + 31) / 32)};
   const std::array lane{ops::PagedAttention::chunkParams(5000, kLaneRows, kPageTokens, (5008 + 31) / 32)};
-  for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16, kv::Format::Rotated8, kv::Format::RotatedK8V4,
-                                  kv::Format::RotatedK5V4, kv::Format::Rotated4}) {
+  for (const kv::Format format :
+       {kv::Format::Int8, kv::Format::BFloat16, kv::Format::Rotated8, kv::Format::RotatedK8V4, kv::Format::Rotated4}) {
     const kv::Layout layout = layoutOf(format);
     const std::string name(kv::formatFacts(format)->kernelPrefix);
     const std::string reduce = kv::rotated(format) ? "rotated_reduce" : "reduce";
@@ -1475,16 +1471,15 @@ int main(int argc, char **argv) {
     metal::MetalBackend backend(argv[1]);
     checkPlans();
     // INT8, with and without INT8 queries, and BF16; of the rotated formats
-    // rot8 and rot-k5v4, whose 5-bit keys and 4-bit values hold rot4's and
-    // rot-k8v4's code widths, through a sample of the cases
-    // (checkRotatedSample); every format through every case with
-    // --all-formats.
+    // rot8 and rot4, whose codes hold rot-k8v4's keys' and values' widths,
+    // through a sample of the cases (checkRotatedSample); every format
+    // through every case with --all-formats.
     std::vector<std::pair<kv::Format, bool>> formats{{kv::Format::Int8, false},
                                                      {kv::Format::Int8, true},
                                                      {kv::Format::BFloat16, false},
                                                      {kv::Format::Rotated8, false},
-                                                     {kv::Format::RotatedK5V4, false}};
-    if (allFormats) formats.insert(formats.end(), {{kv::Format::RotatedK8V4, false}, {kv::Format::Rotated4, false}});
+                                                     {kv::Format::Rotated4, false}};
+    if (allFormats) formats.insert(formats.end(), {kv::Format::RotatedK8V4, false});
     for (const auto &[format, int8Queries] : formats) {
       if (kv::rotated(format) && !allFormats) {
         checkRotatedSample(backend, format);

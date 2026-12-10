@@ -5,18 +5,16 @@
 
 using namespace metal;
 
-// The 4- and 5-bit codes of a rotated format's tensor (kv_paging.h
-// SplashKvPlanes: kv::Format::Rotated4's keys and values, RotatedK8V4's and
-// RotatedK5V4's values, 4-bit; RotatedK5V4's keys, 5-bit). A rotated
+// The 4-bit codes of a rotated format's tensor (kv_paging.h SplashKvPlanes:
+// kv::Format::Rotated4's keys and values, RotatedK8V4's values). A rotated
 // head's row (kv_rotation.h) takes INT8's scale, its largest magnitude over
 // 127, and each group of SplashKvCodeGroup dimensions an int8 factor of it,
 // f = -127 e / a rounded, e the group's value of largest magnitude (the
 // positive one of a tie) and a the row's. A value's code is its nearest of
 // -8 .. 7 steps of f x scale / 8, so the group's extreme takes -8 as in
 // llama.cpp's q4_0, and reads as the int8 level (code x f + 4) >> 3, within
-// +-127, at the row's scale. A 5-bit code is the nearest of -16 .. 15 steps
-// of f x scale / 16 and reads as (code x f + 8) >> 4. A group's own step keeps the tails one 4-bit
-// scale per row cuts. A 4-bit tensor's store searches the factor instead
+// +-127, at the row's scale. A group's own step keeps the tails one 4-bit
+// scale per row cuts. A tensor's store searches the factor
 // (splash_kv_packed_search): f or a shrink of it to 0.79 f, whichever leaves
 // the group the least squared error, each code its value's nearest level, and
 // stores as the row's scale the least-squares fit of its values to their
@@ -24,31 +22,20 @@ using namespace metal;
 // are the same; only the factors, codes and scale a row stores change. An attention's page loop expands a page's codes to
 // these levels in threadgroup memory (splash_kv_packed_expand_*) to run INT8's
 // matmuls on them. A kernel of its own attention stores codes with
-// splash_kv_packed_simd_factor and splash_kv_packed_code (5-bit) or
-// splash_kv_packed_search (4-bit) and reads them with these expansions or
+// splash_kv_packed_search and reads them with these expansions or
 // splash_kv_packed_level.
 //
-// A code is two's complement. Its low four bits are two a byte, dimensions 2j
-// and 2j + 1 of one token in the low and high nibble; a 5-bit code's fifth
-// bit is bit i of a word a group (token-major, keys only), dimension 32g + i.
-// A KV head's slab of such a tensor in a page holds the low bits, a 5-bit
-// tensor's words [token][group] next, then the factors a byte each in the
-// tensor's order (splash_kv_packed_factor_index): [token][group] beside
-// token-major codes, [group][token] beside dimension-major ones. A group is
-// SplashKvCodeGroup dimensions (kv_paging.h).
+// A code is two's complement, two a byte, dimensions 2j and 2j + 1 of one
+// token in the low and high nibble. A KV head's slab of such a tensor in a
+// page holds the codes, then the factors a byte each in the tensor's order
+// (splash_kv_packed_factor_index): [token][group] beside token-major codes,
+// [group][token] beside dimension-major ones. A group is SplashKvCodeGroup
+// dimensions (kv_paging.h).
 
-// A head slab's bytes a token of a tensor of `Bits` codes: low bits, a 5-bit
-// tensor's fifth bits, and factors.
+// A head slab's bytes a token of a tensor of `Bits` codes: codes and
+// factors.
 template <uint HeadDim, uint Bits> constexpr uint splash_kv_packed_token_bytes() {
-  return HeadDim / 2 + (Bits == 5 ? HeadDim / 8 : 0) + HeadDim / SplashKvCodeGroup;
-}
-
-// A 5-bit head slab's words of fifth bits, past its low bits.
-template <uint HeadDim> inline device uint *splash_kv_q5_highs(device uchar *slab) {
-  return reinterpret_cast<device uint *>(slab + SplashKvPageTokens * HeadDim / 2);
-}
-template <uint HeadDim> inline device const uint *splash_kv_q5_highs(device const uchar *slab) {
-  return reinterpret_cast<device const uint *>(slab + SplashKvPageTokens * HeadDim / 2);
+  return HeadDim / 2 + HeadDim / SplashKvCodeGroup;
 }
 
 // A head slab's factors, past its codes.
@@ -80,17 +67,9 @@ inline int splash_kv_packed_simd_factor(float value, float maximum) {
   return splash_kv_packed_factor(simd_max(abs(value) == magnitude ? value : -INFINITY), maximum);
 }
 
-// The code of `value` in a group of factor `factor`, at a row's scale: its
-// low `Bits` bits.
-template <uint Bits = 4> inline uint splash_kv_packed_code(float value, int factor, float scale) {
-  constexpr float Steps = float(1u << (Bits - 1));
-  const float step = float(factor) * scale / Steps;
-  return step == 0.0f ? 0u : uint(int(clamp(rint(value / step), -Steps, Steps - 1.0f))) & ((1u << Bits) - 1u);
-}
-
-// The int8 level of a code (its low `Bits` bits) in a group of factor `factor`.
-template <uint Bits = 4> inline char splash_kv_packed_level(uint code, int factor) {
-  return char(((int(code << (32 - Bits)) >> (32 - Bits)) * factor + (1 << (Bits - 2))) >> (Bits - 1));
+// The int8 level of a code (its low four bits) in a group of factor `factor`.
+inline char splash_kv_packed_level(uint code, int factor) {
+  return char(((int(code << 28) >> 28) * factor + 4) >> 3);
 }
 
 // A searched 4-bit code: its nibble, its group's factor and its int8 level.
@@ -166,35 +145,18 @@ inline void splash_kv_packed_expand_chunk(uint4 bytes, int factor, threadgroup c
   }
 }
 
-// 16 bytes of one token's low bits and their word of fifth bits, 32
-// dimensions of one group of factor `factor`, as 32 levels at `target`.
-inline void splash_kv_q5_expand_chunk(uint4 bytes, uint highs, int factor, threadgroup char4 *target) {
-#pragma unroll
-  for (uint i = 0; i < 8; ++i) {
-    // Dimensions 4i .. 4i + 3: nibbles of word i / 2 from nibble 4 (i % 2).
-    const uint lows = bytes[i / 2] >> (16 * (i % 2)), fifth = highs >> (4 * i);
-    target[i] = char4(splash_kv_packed_level<5>((lows & 0xfu) | (fifth & 1u) << 4, factor),
-                      splash_kv_packed_level<5>((lows >> 4 & 0xfu) | (fifth >> 1 & 1u) << 4, factor),
-                      splash_kv_packed_level<5>((lows >> 8 & 0xfu) | (fifth >> 2 & 1u) << 4, factor),
-                      splash_kv_packed_level<5>((lows >> 12 & 0xfu) | (fifth >> 3 & 1u) << 4, factor));
-  }
-}
-
 // One token's group of a tensor of `Bits` codes (token-major), chunk `chunk`
-// of its head slab `slab` in a page (`bytes` its 16 bytes of low bits), as
-// 32 levels at `target`.
+// of its head slab `slab` in a page (`bytes` its 16 bytes of codes), as 32
+// levels at `target`.
 template <uint HeadDim, uint Bits>
 inline void splash_kv_expand_token_chunk(device const uchar *slab, uint chunk, uint4 bytes,
                                          threadgroup char4 *target) {
   const int factor = splash_kv_factors<HeadDim, Bits>(slab)[chunk * 32 / SplashKvCodeGroup];
-  if constexpr (Bits == 5)
-    splash_kv_q5_expand_chunk(bytes, splash_kv_q5_highs<HeadDim>(slab)[chunk], factor, target);
-  else
-    splash_kv_packed_expand_chunk(bytes, factor, target);
+  splash_kv_packed_expand_chunk(bytes, factor, target);
 }
 
-// A KV head's slab of keys of `Bits` codes in a page, low bits [token]
-// [HeadDim / 2], a 5-bit slab's fifth bits and factors [token][group], as
+// A KV head's slab of keys of `Bits` codes in a page, codes [token]
+// [HeadDim / 2] and factors [token][group], as
 // int8 levels [token][HeadDim] in `tile`. Each of the first N x HeadDim / 32
 // threads expands 16 bytes, 32 dimensions of one token.
 template <uint HeadDim, uint Bits = 4>

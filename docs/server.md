@@ -207,7 +207,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--max-memory` | Auto | Set the ceiling on Metal allocations in place of the automatic one, e.g. `28G`, up to the GPU's recommended working set less a margin; not combined process RSS. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit; past the 256K native window a model with YaRN turns it on. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How a model's weights load: `original`, the default, every weight as the model's files store it; `auto` its BF16 and F16 projections, routed experts and output head in the form the engine picks, which is Q8_0, the reference GGUF quantization of their values, in about half the memory and of the bytes each decode step reads (Inkling-2-Mini's release: 0.98 GiB less weights, a one-lane decode cycle 45.1 ms against 52.6 on a 16-core M5 Pro). Against 1.7.3, the default newly keeps a checkpoint's 16-bit projections as stored, which 1.7.3 loaded as Q8_0, and loads a GGUF's as 1.7.3 did; `auto` loads a checkpoint's (MLX, Model Optimizer, compressed-tensors, Inkling 2's release) and Flash-Next's hyper-connection projections as 1.7.3 did, and a GGUF's other 16-bit projections and heads, which 1.7.3 kept as stored, as Q8_0 too (Unsloth's UD-Q8_K_XL attention projections and heads, a Flash-Next GGUF's BF16 PLE projections). Routed experts whose values MXFP8 holds exactly load as MXFP8, and every quantized weight, router, gate, norm and token table as stored, under either; a model without 16-bit projections, as most quants are, loads the same weights under both. The start's `Runtime precision` line names the mode (`--activations`, below), and the two modes of such a model keep apart [persistent caches](#persistent-cache). The desktop app shows the option only for an installed model that has such weights, as its installation recorded (`quantizable_weights` in its `model.json`: whether the engine plans any of its tensors, a GGUF's or a checkpoint's, in another form under `auto`); the app gives a model installed before 1.7.4 that record as it launches, and a start gives it to the model it starts. See [16-bit weights](models.md#16-bit-weights). |
-| `--kv-format` | `int8` | Target KV storage: `int8`, `bf16`, for Qwen4-35B-A3B `nvfp4`, or a rotated format, `rot8`, `rot-k8v4`, `rot-k5v4` or `rot4`. See [KV cache precision](#kv-cache-precision). |
+| `--kv-format` | `int8` | Target KV storage: `int8`, `bf16`, for Qwen4-35B-A3B `nvfp4`, or a rotated format, `rot8`, `rot-k8v4` or `rot4`. See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | Recurrent state storage: `fp32` or `bf16`. See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
@@ -826,22 +826,20 @@ start (`--kv-format nvfp4 is the KV format Qwen4-35B-A3B was trained with; …`)
 and a [persistent cache](#persistent-cache) of NVFP4 pages is kept apart from
 INT8's and BF16's.
 
-The rotated formats, `rot8`, `rot-k8v4`, `rot-k5v4` and `rot4`, hold more
-context in the same memory. On Qwen3.8-27B a token's KV takes 32.5 KB with
-`int8` and `rot8`, 25 KB with `rot-k8v4` (keys INT8, values 4-bit),
-19.5 KB with `rot-k5v4` (keys 5-bit, values 4-bit) and 17.5 KB with `rot4`
-(both 4-bit): a GB of KV holds about 32K, 42K, 54K and 60K tokens, 16K
+The rotated formats, `rot8`, `rot-k8v4` and `rot4`, hold more context in
+the same memory. On Qwen3.8-27B a token's KV takes 32.5 KB with `int8` and
+`rot8`, 25 KB with `rot-k8v4` (keys INT8, values 4-bit) and 17.5 KB with
+`rot4` (both 4-bit): a GB of KV holds about 32K, 42K and 60K tokens, 16K
 with `bf16`. Where KV memory binds the context, as at `--max-memory 24G`
 for Qwen3.8-27B, the automatic context grows by about a third with
-`rot-k8v4` (126,961 to 167,921 tokens), by 68% with `rot-k5v4` (212,977) and
-by 87% with `rot4` (237,553).
+`rot-k8v4` (126,961 to 167,921 tokens) and by 87% with `rot4` (237,553).
 
 Each turns every attention head by one fixed orthogonal rotation (a
 Walsh-Hadamard transform with fixed signs) before it stores it, turns the
 queries alike so that every score is unchanged, and turns the attention's
 output back. The rotation spreads a head's few large dimensions over all of
-them. INT8 codes take one scale per head and token, as `int8`; 4- and 5-bit
-codes take a step of their own per group of 32 dimensions, an int8 factor of
+them. INT8 codes take one scale per head and token, as `int8`; 4-bit codes
+take a step of their own per group of 32 dimensions, an int8 factor of
 that scale. Finer groups buy nothing at 8 bits: every 8-bit variant measured
 lies within the noise of BF16 storage of the rotated heads. Every family reads
 them: Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen3.6, Qwen3.5, Flint, Inkling-2,
@@ -850,21 +848,20 @@ Muse Glimmer and Qwen4-35B-A3B, beside its own `nvfp4`.
 The fewer bits cost quality, measured as next-token KL against BF16 KV at 8K
 and 32K tokens of context:
 
-| Model | `int8` | `rot8` | `rot-k8v4` | `rot-k5v4` | `rot4` |
-| --- | --- | --- | --- | --- | --- |
-| Qwen3.8-27B | 0.00047 / 0.00053 | 0.00039 / 0.00042 | 0.00205 / 0.00227 | 0.00316 / 0.00336 | 0.00537 / 0.00570 |
-| Inkling-2-Mini | 0.0069 / 0.0071 | 0.0061 / 0.0053 | 0.0127 / 0.0123 | 0.0154 / 0.0135 | 0.0180 / 0.0162 |
-| Qwen3.8-Flash-Next | 0.0122 / 0.0142 | 0.0118 / 0.0144 | 0.0250 / 0.0281 | 0.0266 / 0.0295 | 0.0343 / 0.0336 |
-| Qwen4-35B-A3B | 0.0146 / 0.0144 | 0.0145 / 0.0139 | 0.0239 / 0.0216 | 0.0248 / 0.0237 | 0.0310 / 0.0258 |
+| Model | `int8` | `rot8` | `rot-k8v4` | `rot4` |
+| --- | --- | --- | --- | --- |
+| Qwen3.8-27B | 0.00047 / 0.00053 | 0.00039 / 0.00042 | 0.00205 / 0.00227 | 0.00537 / 0.00570 |
+| Inkling-2-Mini | 0.0069 / 0.0071 | 0.0061 / 0.0053 | 0.0127 / 0.0123 | 0.0180 / 0.0162 |
+| Qwen3.8-Flash-Next | 0.0122 / 0.0142 | 0.0118 / 0.0144 | 0.0250 / 0.0281 | 0.0343 / 0.0336 |
+| Qwen4-35B-A3B | 0.0146 / 0.0144 | 0.0145 / 0.0139 | 0.0239 / 0.0216 | 0.0310 / 0.0258 |
 
 `rot8` stays within INT8's quality at its size. The 4-bit formats cost more
-as their bits fall; 5-bit keys cut `rot4`'s loss on Qwen3.8-27B by 40% for
-11% more memory. A 4-bit store picks each group's step by search and refits
+as their bits fall. A 4-bit store picks each group's step by search and refits
 the row's scale, which no reader sees. Qwen3.8-Flash-Next's and Qwen4-35B-A3B's
 larger figures are the models', not the formats': INT8 KV moves them nearly
 as far as `rot4` does. On an M5 Ultra (64-core GPU) the 4-bit
-formats take 2.5% to 8% more prefill time at 64K tokens on Qwen3.8-27B,
-about BF16's 8% at most, and 1% to 3% more a decode cycle; M3 and M4 GPUs
+formats take 2.5% to 7% more prefill time at 64K tokens on Qwen3.8-27B,
+below BF16's 8%, and 1% to 3% more a decode cycle; M3 and M4 GPUs
 were not measured. [dev/benchmarks/kv-formats.md](../dev/benchmarks/kv-formats.md) has
 the measurements and the codes the formats were chosen from. The SSD cache
 keeps each format's blocks apart.

@@ -233,7 +233,7 @@ SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
 SPARSE_SPLIT(attention_nvfp4_sparse_kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
 SPARSE_LOCATED_SPLIT(attention_nvfp4_sparse_located_kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
 // The rotated formats (kv_paging.h SPLASH_KV_ROTATED_FORMATS) of both
-// groups, which stage INT8 codes or expanded 4- and 5-bit levels as INT8
+// groups, which stage INT8 codes or expanded 4-bit levels as INT8
 // stages its codes.
 #define SPARSE_ROTATED_SPLITS(Format, CacheElement, Suffix, Heads, Group, HeadDim)               \
   SPARSE_SPLIT(attention_##Format##_sparse##Suffix, Heads, Group, HeadDim, CacheElement)         \

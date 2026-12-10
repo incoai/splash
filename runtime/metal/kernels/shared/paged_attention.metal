@@ -150,7 +150,7 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128_w512, 4, 8, 128, 512, bfl
 PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g16_d128, 2, 16, 128, 0, bfloat, false)
 PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g16_d128_w2047, 2, 16, 128, 2047, bfloat, false)
 // The rotated formats (kv_paging.h SPLASH_KV_ROTATED_FORMATS) share INT8's
-// page loop, reading INT8 codes in place and expanding 4- and 5-bit ones
+// page loop, reading INT8 codes in place and expanding 4-bit ones
 // (kv_packed.h), and add INT8 query codes against their keys as INT8 does.
 #define PAGED_ATTENTION_ROTATED_SPLITS(Format, CacheElement, Suffix, Heads, Group, HeadDim, Window)             \
   PAGED_ATTENTION_SPLIT(attention_##Format##_split##Suffix, Heads, Group, HeadDim, Window, CacheElement, false) \

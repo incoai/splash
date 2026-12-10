@@ -2,7 +2,7 @@
 // parity checks against another engine fed the same token ids.
 //
 //   teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS [--window END:ROWS...]
-//                  [--kv-format int8|bf16|nvfp4|rot8|rot-k8v4|rot-k5v4|rot4] [--state-format fp32|bf16] [--activations auto|bf16]
+//                  [--kv-format int8|bf16|nvfp4|rot8|rot-k8v4|rot4] [--state-format fp32|bf16] [--activations auto|bf16]
 //                  [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] [--captures yes]
 //                  [--draft yes] [--captured-rows FILE]
 //
@@ -268,7 +268,7 @@ int main(int argc, char **argv) {
     try {
       if (argc < 5) {
         std::cerr << "usage: teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS "
-                     "[--window END:ROWS...] [--kv-format int8|bf16|nvfp4|rot8|rot-k8v4|rot-k5v4|rot4] [--state-format fp32|bf16] "
+                     "[--window END:ROWS...] [--kv-format int8|bf16|nvfp4|rot8|rot-k8v4|rot4] [--state-format fp32|bf16] "
                      "[--activations auto|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
                      "[--captures yes] "
                      "[--draft yes] [--captured-rows FILE]\n";

@@ -413,8 +413,7 @@ void testCleanRuntimeStatus(const char *goldenPath) {
   // for INT8's.
   for (const auto &[format, quantization] :
        {std::pair{kv::Format::Rotated8, "rotated_symmetric_int8"}, std::pair{kv::Format::Rotated4, "rotated_symmetric_4bit_group32"},
-        std::pair{kv::Format::RotatedK8V4, "rotated_symmetric_int8_keys_4bit_group32_values"},
-        std::pair{kv::Format::RotatedK5V4, "rotated_symmetric_5bit_group32_keys_4bit_group32_values"}}) {
+        std::pair{kv::Format::RotatedK8V4, "rotated_symmetric_int8_keys_4bit_group32_values"}}) {
     StatusInputs rotated = status;
     rotated.identity.kvLayout = kv::Layout{16, 4, 256, format};
     const std::string rotatedStatus = rotated.json();

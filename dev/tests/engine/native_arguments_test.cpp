@@ -132,7 +132,6 @@ void testServerCommandLines(const char *path) {
       {"nvfp4", [](NativeArguments &read) { read.kvFormat = kv::Format::Nvfp4; }},
       {"rot8", [](NativeArguments &read) { read.kvFormat = kv::Format::Rotated8; }},
       {"rot_k8v4", [](NativeArguments &read) { read.kvFormat = kv::Format::RotatedK8V4; }},
-      {"rot_k5v4", [](NativeArguments &read) { read.kvFormat = kv::Format::RotatedK5V4; }},
       {"rot4", [](NativeArguments &read) { read.kvFormat = kv::Format::Rotated4; }},
       {"disk_bf16",
        [](NativeArguments &read) {
@@ -299,9 +298,9 @@ void testRefusals() {
             "the engine read a command line it must refuse");
   };
   refuses({"auto", "auto", "--kv-format", "fp16"},
-          "--kv-format requires int8, bf16, nvfp4, rot8, rot-k8v4, rot-k5v4 or rot4");
+          "--kv-format requires int8, bf16, nvfp4, rot8, rot-k8v4 or rot4");
   // An option's missing value fails its check.
-  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4, rot8, rot-k8v4, rot-k5v4 or rot4");
+  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4, rot8, rot-k8v4 or rot4");
   // Every family's attention reads the rotated KV formats: the dense page
   // loop, the block-selecting reader and relative attention.
   require(parse(model, {"auto", "auto", "--kv-format", "rot4"}).kvFormat == kv::Format::Rotated4,
@@ -312,8 +311,6 @@ void testRefusals() {
   const ModelDirectory relative("inkling-2-mini", "ddalcu/Inkling-2-Mini-MLX-8bit");
   require(parse(relative, {"auto", "auto", "--kv-format", "rot-k8v4"}).kvFormat == kv::Format::RotatedK8V4,
           "Inkling-2-Mini's attention did not take a rotated KV format");
-  require(parse(relative, {"auto", "auto", "--kv-format", "rot-k5v4"}).kvFormat == kv::Format::RotatedK5V4,
-          "Inkling-2-Mini's attention did not take 5-bit keys");
   refuses({"auto", "auto", "--state-format", "fp16"},
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");

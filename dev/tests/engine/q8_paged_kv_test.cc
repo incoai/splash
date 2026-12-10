@@ -58,20 +58,17 @@ void testByteAccounting() {
   static_assert(bf16.extentPagesFor(31) == 0 && bf16.extentPagesFor(448) == 64 &&
                 bf16.extentPagesFor(97) == 48);
   static_assert(!Layout{16, 4, 256, static_cast<Format>(0)}.valid());
-  // The rotated formats keep INT8's scales: Rotated8 is INT8's bytes, a
-  // 4-bit tensor half its data and a byte per 32 values, and a 5-bit one
-  // five eighths and a byte per 32, so a 27B page (16 layers of 4 heads of
-  // 256) holds 1,040 KiB in INT8 and Rotated8, 800 KiB in RotatedK8V4, 624 KiB
-  // in RotatedK5V4 and 560 KiB in Rotated4; their extents align as INT8's.
+  // The rotated formats keep INT8's scales: Rotated8 is INT8's bytes and a
+  // 4-bit tensor half its data and a byte per 32 values, so a 27B page (16
+  // layers of 4 heads of 256) holds 1,040 KiB in INT8 and Rotated8, 800 KiB in
+  // RotatedK8V4 and 560 KiB in Rotated4; their extents align as INT8's.
   constexpr Layout rotated8{16, 4, 256, Format::Rotated8}, rotatedK8V4{16, 4, 256, Format::RotatedK8V4},
-      rotated4{16, 4, 256, Format::Rotated4}, rotatedK5V4{16, 4, 256, Format::RotatedK5V4};
-  static_assert(rotated8.valid() && rotatedK8V4.valid() && rotated4.valid() && rotatedK5V4.valid());
+      rotated4{16, 4, 256, Format::Rotated4};
+  static_assert(rotated8.valid() && rotatedK8V4.valid() && rotated4.valid());
   // A rotated head is a width its transform takes (SPLASH_KV_ROTATION_FITS):
   // 128 is, 96 (three simdgroups) and 320 are not; INT8 takes all three.
   static_assert(Layout{1, 1, 128, Format::Rotated8}.valid() && !Layout{1, 1, 96, Format::Rotated8}.valid() &&
                 !Layout{1, 1, 320, Format::Rotated4}.valid() && Layout{1, 1, 96, Format::Int8}.valid());
-  static_assert(rotatedK5V4.dataBytesPerLayerPage() == 21'504 && rotatedK5V4.valueBytesPerLayerPage() == 17'408 &&
-                rotatedK5V4.bytesPerModelPage() == 638'976 && rotatedK5V4.extentAlignmentPages() == 128);
   static_assert(rotated8.bytesPerModelPage() == kOracleLayout.bytesPerModelPage());
   static_assert(rotatedK8V4.dataBytesPerLayerPage() == 32'768 && rotatedK8V4.valueBytesPerLayerPage() == 17'408 &&
                 rotatedK8V4.scaleBytesPerLayerPage() == 512);
@@ -284,11 +281,11 @@ void testZeroAndInvalidInputs() {
 }
 
 // The rotated formats' rotation is orthogonal, so it keeps every score
-// (R q . R k = q . k) and turns back exactly; their 4- and 5-bit codes give
-// a group's extreme the lowest code, -8 or -16 (where its factor is 16 or
-// more, so that the factor's rounding moves it by under a quarter step), and
-// every value of a group its nearest of the group's 16 or 32 steps, within
-// half a step and the level's rounding to int8, but past the top step.
+// (R q . R k = q . k) and turns back exactly; their 4-bit codes give a
+// group's extreme the lowest code, -8 (where its factor is 16 or more, so
+// that the factor's rounding moves it by under a quarter step), and every
+// value of a group its nearest of the group's 16 steps, within half a step
+// and the level's rounding to int8, but past the top step.
 void testRotationAndCodebook() {
   uint32_t state = 0x9e3779b9u;
   const auto uniform = [&] {
@@ -316,34 +313,33 @@ void testRotationAndCodebook() {
     // One outlier dimension of 40 spreads over every dimension.
     require(rotatedLargest < largest / 4, "the rotation leaves an outlier dimension");
   }
-  for (const uint32_t bits : {4u, 5u})
-    for (uint32_t row = 0; row < 64; ++row) {
-      std::vector<double> values(256);
-      double maximum = 0;
-      for (double &value : values) {
-        value = gaussian() * (row % 4 + 1);
-        maximum = std::max(maximum, std::fabs(value));
-      }
-      const double scale = maximum / 127;
-      const uint32_t lowest = 1u << bits >> 1;
-      for (uint32_t first = 0; first < 256; first += splash::test::kCodeGroup) {
-        const double extreme = splash::test::q4Extreme(values, first);
-        const int factor = splash::test::q4Factor(extreme, maximum);
-        require(std::abs(factor) <= 127 && factor != 0, "a group factor is not within int8's codes");
-        const double step = splash::test::q4Step(factor, scale, bits);
-        require(std::abs(factor) < int(2 * lowest) || splash::test::q4Code(extreme, factor, scale, bits) == lowest,
-                "a group's extreme is not its lowest code");
-        for (uint32_t d = first; d < first + splash::test::kCodeGroup; ++d) {
-          const uint32_t code = splash::test::q4Code(values[d], factor, scale, bits);
-          const double read = splash::test::q4Level(code, factor, bits) * scale;
-          // The level's rounding to int8 adds at most half the row's scale.
-          const double top = (lowest - 1) * step;
-          require(std::fabs(read - values[d]) <= 0.5 * std::fabs(step) + 0.5 * scale + 1e-12 ||
-                      (code == lowest - 1 && std::fabs(values[d]) >= std::fabs(top)),
-                  "a 4- or 5-bit code is not its value's nearest step");
-        }
+  for (uint32_t row = 0; row < 64; ++row) {
+    std::vector<double> values(256);
+    double maximum = 0;
+    for (double &value : values) {
+      value = gaussian() * (row % 4 + 1);
+      maximum = std::max(maximum, std::fabs(value));
+    }
+    const double scale = maximum / 127;
+    constexpr uint32_t lowest = 8;
+    for (uint32_t first = 0; first < 256; first += splash::test::kCodeGroup) {
+      const double extreme = splash::test::q4Extreme(values, first);
+      const int factor = splash::test::q4Factor(extreme, maximum);
+      require(std::abs(factor) <= 127 && factor != 0, "a group factor is not within int8's codes");
+      const double step = splash::test::q4Step(factor, scale);
+      require(std::abs(factor) < int(2 * lowest) || splash::test::q4Code(extreme, factor, scale) == lowest,
+              "a group's extreme is not its lowest code");
+      for (uint32_t d = first; d < first + splash::test::kCodeGroup; ++d) {
+        const uint32_t code = splash::test::q4Code(values[d], factor, scale);
+        const double read = splash::test::q4Level(code, factor) * scale;
+        // The level's rounding to int8 adds at most half the row's scale.
+        const double top = (lowest - 1) * step;
+        require(std::fabs(read - values[d]) <= 0.5 * std::fabs(step) + 0.5 * scale + 1e-12 ||
+                    (code == lowest - 1 && std::fabs(values[d]) >= std::fabs(top)),
+                "a 4-bit code is not its value's nearest step");
       }
     }
+  }
 }
 
 } // namespace
