@@ -407,7 +407,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
             with self.subTest(provider_first=provider_first):
                 admission = api.HttpAdmission(1 << 20)
                 reservation = api.RequestBodyReservation(admission, 4096)
-                job, conversation = responses_dialect.prepare(
+                job, conversation, _ = responses_dialect.prepare(
                     app,
                     {"input": [{"role": "user", "content": content}]},
                     reserve_input=reservation.grow,
@@ -522,7 +522,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
             {"id": "resp_previous"}, [{"role": "user", "content": "old history"}]
         )
         reservation = api.RequestBodyReservation(harness.server.request_bodies, 100)
-        job, _ = responses_dialect.prepare(
+        job, _, _ = responses_dialect.prepare(
             harness.app,
             {
                 "input": "continue",
