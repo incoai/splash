@@ -81,14 +81,21 @@ template <uint Latent, bool Inverse> inline void splash_kv_latent_rotate(thread 
     splash_kv_simd_rotate<Latent, true>(x, lane);
 }
 
+// A latent value's nearest 4-bit code of its group's factor: the plain
+// encoder, as Hy4-flash's latent rows store it (kv_packed.h reads it).
+inline uint splash_kv_latent_code(float value, int factor, float scale) {
+  const float step = float(factor) * scale / 8.0f;
+  return step == 0.0f ? 0u : uint(int(clamp(rint(value / step), -8.0f, 7.0f))) & 0xFu;
+}
+
 // A simdgroup stores a row's latent, lane l holding dimensions Values l to
 // Values l + Values - 1 in x (Values = Latent / 32), rotated first for a
 // rotated format (splash_kv_latent_rotate). A scale group's largest magnitude
 // reduces over its lanes; a code is the value times 127 over it for 8 bits,
 // rounded to even with an exact division (as the CPU's encoder divides), or
-// the value's 4-bit code at its group's factor (kv_packed.h), the group's extreme
-// the value of largest magnitude over its lanes, the positive one of a tie.
-// The first lane of a group writes its factor and scale.
+// the value's 4-bit code at its group's factor (splash_kv_latent_code), the
+// group's extreme the value of largest magnitude over its lanes, the positive
+// one of a tie. The first lane of a group writes its factor and scale.
 template <typename CacheElement, uint Latent>
 inline void splash_kv_latent_store(device uchar *row, thread float *x, uint lane) {
   using Row = SplashKvLatentRow<CacheElement, Latent>;
@@ -128,7 +135,7 @@ inline void splash_kv_latent_store(device uchar *row, thread float *x, uint lane
     if (lane % FactorLanes == 0)
       reinterpret_cast<device char *>(row + Row::Factors)[lane / FactorLanes] = char(factor);
     for (uint i = 0; i < Values; i += 2)
-      row[(Values * lane + i) / 2] = uchar(splash_kv_packed_code<4>(x[i], factor, scale) |
-                                           splash_kv_packed_code<4>(x[i + 1], factor, scale) << 4);
+      row[(Values * lane + i) / 2] = uchar(splash_kv_latent_code(x[i], factor, scale) |
+                                           splash_kv_latent_code(x[i + 1], factor, scale) << 4);
   }
 }
