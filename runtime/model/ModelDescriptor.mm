@@ -535,7 +535,9 @@ void validateTextConfig(const json::Value &text, const Inkling2LoopLayout &targe
     if (!text[key]) continue;
     const std::string label = std::string("text config ") + key;
     const double number = requireNumber(text[key], label);
-    if (number != expected)
+    // The runtime's constants are floats (the kernels' compiled values); a checkpoint that states
+    // their double-precision source is the same float the kernel runs.
+    if (static_cast<float>(number) != expected)
       throw std::invalid_argument(label + " mismatch: " + std::string(name) + " " + describe(number) +
                                   ", runtime " + describe(expected));
   }

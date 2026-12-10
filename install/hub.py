@@ -1025,9 +1025,12 @@ def _volume_property(path, key, read):
     None where it gives none."""
     import ctypes
 
-    cf = ctypes.CDLL(
-        "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
-    )
+    try:
+        cf = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+        )
+    except OSError:  # no Core Foundation off macOS
+        return None
     cf.CFURLCreateFromFileSystemRepresentation.restype = ctypes.c_void_p
     cf.CFURLCreateFromFileSystemRepresentation.argtypes = (
         ctypes.c_void_p,

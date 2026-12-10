@@ -311,12 +311,14 @@ VulkanImpl::VulkanImpl(std::string path, double keepAlive, double timeout)
   }
   capabilities.hasUnifiedMemory = unified;
   capabilities.hostVisibleBytes = hostVisibleBytes;
-  // A unified device's working set is its share of host memory (lavapipe's
-  // single heap reports a nominal gigabyte, not the host's RAM) or, when it is
+  // A unified device's working set is its share of host memory or, when it is
   // also device-local, its local heaps; a discrete card's is what its
-  // host-visible heaps hold, where the shared-path allocations land.
+  // host-visible heaps hold, where the shared-path allocations land. A CPU
+  // device's heaps are host memory however they are flagged: lavapipe's
+  // single heap reports a nominal gigabyte, not the host's RAM.
+  const bool software = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
   capabilities.recommendedMaxWorkingSetBytes =
-      unified ? (deviceLocalBytes ? deviceLocalBytes : capabilities.physicalMemoryBytes)
+      unified ? (software || !deviceLocalBytes ? capabilities.physicalMemoryBytes : deviceLocalBytes)
               : hostVisibleBytes;
 
   VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
