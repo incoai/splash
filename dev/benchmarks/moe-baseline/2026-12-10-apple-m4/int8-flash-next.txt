@@ -1,0 +1,18 @@
+$ ./build/engine-tests/gguf-moe-benchmark build/splash.metallib int8 flash-next 20
+Started UTC: 2026-12-10T18:03:27.603840+00:00
+DIAGNOSTIC ONLY: unsupported INT8 products on Apple9; excluded from the performance baseline.
+Apple M4, GPU family 9, 10 cores: MoE 2560x640, 512 experts, top 10, softmax router, 1 shared slice(s) gated, af4g64/af4g64/af4g64, median GPU ms per layer of 20 rounds
+  rows | routes per expert | rows per routed expert | staged ms | int8 ms | int8/staged | tile | plan
+    64 |  1.25 |   1.85 | 10.3522 | 62.6523 | 6.052 | M32 | staged
+    96 |  1.88 |   2.26 | 13.2798 | 72.2061 | 5.437 | M32 | staged
+   128 |  2.50 |   2.77 | 16.1763 | 78.6021 | 4.859 | M32 | staged
+   160 |  3.12 |   3.30 | 19.0664 | 84.4158 | 4.427 | M32 | staged
+   192 |  3.75 |   3.88 | 20.2771 | 85.2333 | 4.203 | M32 | staged
+   256 |  5.00 |   5.05 | 24.1956 | 88.3941 | 3.653 | M32 | staged
+   320 |  6.25 |   6.27 | 27.3255 | 85.7130 | 3.137 | M32 | staged
+   384 |  7.50 |   7.51 | 29.8614 | 88.6100 | 2.967 | M32 | staged
+   512 | 10.00 |  10.02 | 37.4775 | 85.2012 | 2.273 | M32 | staged
+   768 | 15.00 |  15.00 | 53.6603 | 92.0703 | 1.716 | M32 | staged
+  1024 | 20.00 |  20.00 | 69.5686 | 94.1948 | 1.354 | M32 | staged
+  2048 | 40.00 |  40.00 | 115.3199 | 182.1091 | 1.579 | M32 | staged
+Exit status: 0
