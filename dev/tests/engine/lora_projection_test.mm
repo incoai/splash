@@ -475,15 +475,21 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step) {
             residual, label);
     checkUpdate(y0, std::vector<uint16_t>(y.begin(), y.begin() + y0.size()),
                 corrections(down, downUpdate, intermediateValues, rows), residual, rows, hidden, label + " down");
-    for (uint64_t i = uint64_t{rows} * intermediate; i < h.size(); ++i)
+    // The bf16 prefill tile (gguf_prefill_tile) stores whole GGUF_PREFILL_SIMDGROUP_ROWS
+    // strips within storage, so check unwritten padding past the last strip that owns rows.
+    const uint32_t writtenRows =
+        (rows + GGUF_PREFILL_SIMDGROUP_ROWS - 1) / GGUF_PREFILL_SIMDGROUP_ROWS * GGUF_PREFILL_SIMDGROUP_ROWS;
+    for (uint64_t i = uint64_t{writtenRows} * intermediate; i < h.size(); ++i)
       if (h[i] != kUnwritten && step == StepKind::Prefill && rows > kMaximumDecodeTileRows) {
-        fail(label + ": writes intermediate rows past the chunk's");
+        fail(label + ": writes intermediate rows past the chunk's simdgroup strip");
         break;
       }
   }
   section(step == StepKind::Decode
               ? "SwiGLU: a gate, up and down with updates at a decode step's 80 and 128 rows, in two row groups"
-              : "SwiGLU: a gate, up and down with updates at a decode tile's rows and a chunk's");
+              : linear.int8Activations() == Int8Activations::Off
+                    ? "SwiGLU: a gate, up and down with updates at a decode tile's rows and a bf16 chunk's"
+                    : "SwiGLU: a gate, up and down with updates at a decode tile's rows and a chunk's");
 }
 
 // ---------------------------------------------------------------- the adapter
@@ -715,6 +721,7 @@ int main(int argc, char **argv) {
       updates(backend, linear);
       zeroUpdate(backend, linear);
       swiGlu(backend, linear, StepKind::Prefill);
+      swiGlu(backend, Linear(backend.capabilities(), Int8Activations::Off, StepKind::Prefill), StepKind::Prefill);
       swiGlu(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Decode), StepKind::Decode);
       adapter(backend);
     } catch (const std::exception &e) {
