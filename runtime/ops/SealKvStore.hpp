@@ -12,6 +12,25 @@
 
 namespace splash::ops {
 
+// NVFP4's read, mirroring kernels/common/kv_nvfp4.h on the host: a pool's
+// NVFP4 tensor stores, per block of 16 consecutive dimensions of a (KV head,
+// token), E2M1 codes two to a byte — dimension 2j in the low nibble, 2j + 1
+// in the high one — and one E4M3 scale byte, whose 0x7F makes every value of
+// the block NaN. The magnitudes and scales are exact in float, so the
+// kernel's BF16 rounding changes nothing a row sees.
+inline constexpr float kNvfp4Magnitudes[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+
+// The scale an E4M3 byte holds; 0x7F (and 0xFF) read NaN, as the kernel's
+// half route reads them through its infinity times zero.
+[[nodiscard]] inline float nvfp4ScaleOf(uint8_t byte) {
+  if ((byte & 0x7Fu) == 0x7Fu) return std::bit_cast<float>(0x7FC00000u);
+  const uint32_t exponent = (byte >> 3) & 0xFu;
+  const float magnitude = exponent
+      ? (1.0f + float(byte & 7u) * 0.125f) * std::bit_cast<float>((120u + exponent) << 23)
+      : float(byte & 7u) * 0.001953125f; // 2^-9, an E4M3 subnormal's unit
+  return (byte & 0x80u) ? -magnitude : magnitude;
+}
+
 // The pool side of a context's seal walk: it maps the context's logical
 // pages onto pool pages, reads each sealed block's K/V rows out of the
 // pool's tensors exactly as the kernels wrote them, and drives a
@@ -27,7 +46,8 @@ namespace splash::ops {
 //
 // Rows are read in the pool's own storage order: keys always token-major,
 // values token-major when the layout says so and dimension-major otherwise;
-// INT8 data dequantizes by its per-(head, token) scale, BF16 widens. The
+// INT8 data dequantizes by its per-(head, token) scale, NVFP4 decodes E2M1
+// codes at E4M3 scales, BF16 widens. The
 // sidecar layout must describe the pool's heads and a leading run of its
 // attention layers — the sealer walks layer 0 upward, and a layer of the
 // sidecar is the pool's same-numbered layer.
@@ -96,6 +116,17 @@ private:
           const float scale = reinterpret_cast<const float *>(scales.data())[
               splash_kv_scale_element(head, pageToken)];
           value = static_cast<float>(quantized) * scale;
+        } else if (pool_.format == kv::Format::Nvfp4) {
+          // kv_nvfp4.h's byte layout: one E4M3 scale byte per 16 dimensions
+          // of the (head, token), E2M1 codes two to a byte with dimension 2j
+          // in the low nibble. An NVFP4 pool holds token-major values
+          // (FormatFacts), so `element` already indexes 4-bit units.
+          const uint32_t groups = pool_.headDimension / 16u;
+          const float scale = nvfp4ScaleOf(reinterpret_cast<const uint8_t *>(scales.data())[
+              (size_t{head} * kv::kPageTokens + pageToken) * groups + dimension / 16u]);
+          const uint8_t codeByte = reinterpret_cast<const uint8_t *>(data.data())[element / 2u];
+          const uint32_t code = (element % 2u) ? (codeByte >> 4) : (codeByte & 0xFu);
+          value = kNvfp4Magnitudes[code & 7u] * scale * ((code & 8u) ? -1.0f : 1.0f);
         } else {
           // The pool's BF16 widens exactly as model::widenBfloat16 does;
           // ops may not include model, so the shift lives here.

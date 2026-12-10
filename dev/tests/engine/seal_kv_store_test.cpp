@@ -3,6 +3,7 @@
 #include "TestChecks.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,8 @@ using splash::kv::Layout;
 using splash::model::roundBfloat16;
 using splash::model::widenBfloat16;
 using splash::ops::SealKvCodec;
+using splash::ops::kNvfp4Magnitudes;
+using splash::ops::nvfp4ScaleOf;
 using splash::ops::SealKvPolicy;
 using splash::ops::SealKvStorageLayout;
 using splash::ops::SealKvStore;
@@ -54,6 +57,29 @@ float cell(uint32_t token, uint32_t layer, uint32_t head, bool key, uint32_t dim
          0.02f * float(token);
 }
 
+// kv_nvfp4.h's quantization, on the host: the E4M3 scale byte of a block's
+// largest magnitude, and a value's E2M1 code at that scale. The midpoints
+// between consecutive E2M1 magnitudes, in a scale's units.
+constexpr float kNvfp4Midpoints[7] = {0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.0f};
+
+uint8_t nvfp4ScaleByte(float amax) {
+  const float y = std::clamp(amax * (1.0f / 6.0f), 0x1p-9f, 448.0f);
+  const uint32_t fp32Exponent = std::bit_cast<uint32_t>(y) >> 23;
+  const uint32_t exponent = std::max(fp32Exponent, 127u - 6u) - 3u;
+  const float quantum = std::bit_cast<float>(exponent << 23);
+  const float scale = std::nearbyint(y / quantum) * quantum; // to nearest even
+  return static_cast<uint8_t>(std::bit_cast<uint16_t>(__fp16(scale * (1.0f / 256.0f))) >> 7);
+}
+
+uint32_t nvfp4Code(float value, float scale) {
+  const float magnitude = std::fabs(value);
+  uint32_t code = 0;
+  for (uint32_t m = 0; m < 7; ++m)
+    code += uint32_t(m % 2 ? magnitude >= kNvfp4Midpoints[m] * scale
+                           : magnitude > kNvfp4Midpoints[m] * scale);
+  return code && std::signbit(value) ? code | 8u : code;
+}
+
 // A synthetic pool: every page its own extent, filled through the same
 // element geometry PageStorage hands the kernels. INT8 pages hold symmetric
 // per-(head, token) quantized data; BF16 pages hold widened bf16. valueAt
@@ -86,6 +112,33 @@ struct FakePool final {
               maxAbs = std::max(maxAbs, std::fabs(group[dim]));
             }
             const float step = layout.format == Format::Int8 ? std::max(maxAbs / 127.0f, 1e-8f) : 0.0f;
+            if (layout.format == Format::Nvfp4) {
+              // kv_nvfp4.h's storage: per block of 16 dimensions, one E4M3
+              // scale byte and 8 code bytes, dimension 2j in byte j's low
+              // nibble; the scale plane holds one byte per (head, token)
+              // block, token-major within a head.
+              const uint32_t groups = kDim / 16;
+              const uint64_t tensor = key ? SPLASH_KV_KEYS : SPLASH_KV_VALUES;
+              auto *dataBase = reinterpret_cast<uint8_t *>(
+                  extent[page].data() + splash_kv_offset(1, data, scale, layer, tensor, 0));
+              auto *scaleBase = reinterpret_cast<uint8_t *>(
+                  extent[page].data() + splash_kv_offset(1, data, scale, layer, tensor + 1, 0));
+              for (uint32_t g = 0; g < groups; ++g) {
+                float groupAmax = 0.0f;
+                for (uint32_t d = g * 16; d < g * 16 + 16; ++d)
+                  groupAmax = std::max(groupAmax, std::fabs(group[d]));
+                const uint8_t scaleByte = nvfp4ScaleByte(groupAmax);
+                const float blockScale = nvfp4ScaleOf(scaleByte);
+                for (uint32_t j = 0; j < 8; ++j) {
+                  const uint32_t d = g * 16 + 2 * j;
+                  dataBase[(head * kPageTokens + tokenInPage) * (kDim / 2) + j] =
+                      static_cast<uint8_t>(nvfp4Code(group[d], blockScale) |
+                                           (nvfp4Code(group[d + 1], blockScale) << 4));
+                }
+                scaleBase[(head * kPageTokens + tokenInPage) * groups + g] = scaleByte;
+              }
+              continue;
+            }
             for (uint32_t dim = 0; dim < kDim; ++dim) {
               const uint64_t element =
                   key || layout.valuesTokenMajor
@@ -121,6 +174,18 @@ struct FakePool final {
     const uint32_t scale = static_cast<uint32_t>(layout.scaleBytesPerLayerPage());
     const uint64_t tensor = key ? SPLASH_KV_KEYS : SPLASH_KV_VALUES;
     const auto *contents = extent[page].data();
+    if (layout.format == Format::Nvfp4) {
+      const uint32_t groups = kDim / 16;
+      const auto *dataBase = reinterpret_cast<const uint8_t *>(
+          contents + splash_kv_offset(1, data, scale, layer, tensor, 0));
+      const auto *scaleBase = reinterpret_cast<const uint8_t *>(
+          contents + splash_kv_offset(1, data, scale, layer, tensor + 1, 0));
+      const float blockScale =
+          nvfp4ScaleOf(scaleBase[(head * kPageTokens + tokenInPage) * groups + dim / 16]);
+      const uint8_t codeByte = dataBase[(head * kPageTokens + tokenInPage) * (kDim / 2) + dim / 2];
+      const uint32_t code = (dim % 2) ? (codeByte >> 4) : (codeByte & 0xFu);
+      return kNvfp4Magnitudes[code & 7u] * blockScale * ((code & 8u) ? -1.0f : 1.0f);
+    }
     if (layout.format == Format::Int8) {
       const auto *base = reinterpret_cast<const int8_t *>(
           contents + splash_kv_offset(1, data, scale, layer, tensor, 0));
@@ -216,6 +281,26 @@ void testBfloat16TokenMajorValuesSeal() {
           "SealKV store read BF16 token-major values from the wrong place");
 }
 
+// An NVFP4 pool — Qwen4-35B's trained KV format: E2M1 codes at E4M3
+// scales, token-major values — seals exactly as INT8 and BF16 pools do, its
+// codes and scales read where kv_nvfp4.h writes them.
+void testNvfp4PoolSeals() {
+  auto pool = FakePool{poolLayout(Format::Nvfp4, true)};
+  const auto table = shuffledTable();
+  std::vector<std::byte> storage(kSidecar.totalBytes());
+  SealKvStore store{pool.layout, pool.spans(), table, kSidecar, storage};
+  const uint32_t sealed = store.advance(386);
+  require(sealed == sealedExpectation(), "SealKV store sealed the wrong number of NVFP4 pool blocks");
+  require(store.sealer().sidecar().sealedBlocks() == sealed, "SealKV store sidecar disagrees with its walk");
+  require(storage == expectedStorage(pool, table, sealed),
+          "SealKV store stored bytes the codec does not produce for those NVFP4 rows");
+  // The kernel's read corners on the host mirror: 0x7F reads NaN, 0x38
+  // reads 1.0, and a subnormal's unit is 2^-9.
+  require(std::isnan(nvfp4ScaleOf(0x7F)), "NVFP4's 0x7F scale does not read NaN");
+  require(nvfp4ScaleOf(0x38) == 1.0f, "NVFP4's 0x38 scale does not read 1.0");
+  require(nvfp4ScaleOf(0x01) == 0.001953125f, "NVFP4's subnormal scale unit is not 2^-9");
+}
+
 void testAbsentPageWaits() {
   auto pool = FakePool{poolLayout(Format::Int8, false)};
   auto table = shuffledTable();
@@ -301,6 +386,7 @@ void testValidation() {
 int main() {
   testInt8PoolSeals();
   testBfloat16TokenMajorValuesSeal();
+  testNvfp4PoolSeals();
   testAbsentPageWaits();
   testTableEndWaits();
   testIndexPageWaits();
