@@ -78,15 +78,16 @@ int main(int argc, char **argv) {
         weights.push_back({n, up(g.w0), up(g.meta), up(u.w0), up(u.meta),
                            up(d.w0), up(d.meta)});
       }
-      const Linear linear(backend.capabilities(), Int8Activations::On);
+      const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
       auto segment = [&](uint32_t n, uint32_t k, MetalBuffer w, MetalBuffer m) {
         return QuantizedSegment::planes(f, n, k, w, {}, m);
       };
       Projection gp(I, H, {{segment(I, H, weights[0].gw, weights[0].gm)}}),
           uproj(I, H, {{segment(I, H, weights[0].uw, weights[0].um)}}),
           dp(H, I, {{segment(H, I, weights[0].dw, weights[0].dm)}});
-      auto gplan = linear.decodePlan(uproj, R / 8, LinearEpilogue::GateUp, &gp),
-           dplan = linear.decodePlan(dp, R / 8, LinearEpilogue::Residual);
+      // Planning takes the live row count (8/16/32); the plan owns storage padding.
+      auto gplan = linear.plan(uproj, R, LinearEpilogue::GateUp, &gp),
+           dplan = linear.plan(dp, R, LinearEpilogue::Residual);
       const auto gc = gplan.configuration(), dc = dplan.configuration();
       const bool native = gc.tile == LinearTile::GgufStaged &&
                           gc.oneGateUpPass && gc.splits == 1 &&

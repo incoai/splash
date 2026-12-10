@@ -22,6 +22,10 @@ height and down split/height are observed from the production selection;
 matches that selection. Cases marked false are correctness fixtures, not
 production-selected performance comparisons.
 
+The native witness asks the decode planner for the live row count (8, 16 or 32),
+not a lane count. Its storage height remains the planner's decision; passing
+`rows / 8` would compare a different workload after the row-based planning API.
+
 Cross-group intermediates use device coherence and device-scope fences. MPP
 rejects coherent BF16 tensor operands directly. The default copies each input
 slice into a threadgroup tile; `--register-inputs` instead fills MPP cooperative
