@@ -28,7 +28,8 @@ void PrepOps::linear(Encoder &e, bool f32, View x, View w, View bias, View y, in
     return;
   }
   const PrepGemmParams p{M, N, K, K, K, N};
-  const char *name = f32 ? "prep_gemm_f32_bias" : (hasBias ? "prep_gemm_bf16_bias" : "prep_gemm_bf16");
+  const char *name = f32 ? profile_->prepGemmF32Bias
+                         : (hasBias ? profile_->prepGemmBf16Bias : profile_->prepGemmBf16);
   e.pipeline(name);
   e.bind(x, 0);
   e.bind(w, 1);
@@ -73,7 +74,7 @@ void PrepOps::attention(Encoder &e, View q, View k, View v, View o, int L, int h
   p.o_l = s.oL;
   p.align_q = L % bq == 0;
   p.align_k = L % bk == 0;
-  e.pipeline("prep_attention");
+  e.pipeline(profile_->prepAttention);
   e.bind(q, 0);
   e.bind(k, 1);
   e.bind(v, 2);

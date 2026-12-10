@@ -4,6 +4,7 @@
 // with MLX's routing for its shape (e.g. a bf16 linear with M <= 15 rows takes MLX's gemv_wide, otherwise the NAX
 // GEMM), so the results match the MLX port's prep bit for bit.
 
+#include "video/metal/DeviceProfile.hpp"
 #include "video/metal/Encoder.hpp"
 
 #include <string>
@@ -14,6 +15,7 @@ namespace splash::video::ops {
 class PrepOps {
 public:
   using View = BufferView;
+  explicit PrepOps(const device::Profile &profile = device::kM5) : profile_(&profile) {}
 
   // y[M][N] = x[M][K] W[N][K]^T (+ bias[N]) as nn.Linear / mx.addmm. bf16: gemv_wide for 2 <= M <= 15, else the
   // NAX GEMM; fp32 (TF32 NAX GEMM, MLX's default) always the GEMM.
@@ -34,6 +36,9 @@ public:
   // FL2VA keyframes: posterior sample -> normalised patchified rows; noise augmentation t x + (1 - t) noise
   void keyframeLatents(Encoder &e, View moments, View eps, View stats, View rows, int keyframes, int LH, int LW);
   void condNoise(Encoder &e, View x, View noise, View y, int n, float t, float omt);
+
+private:
+  const device::Profile *profile_;
 };
 
 } // namespace splash::video::ops

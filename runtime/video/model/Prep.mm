@@ -304,7 +304,7 @@ void Prep::tabulateAdaLn(metal::MetalBackend &b, const std::string &ditDir, cons
   const std::vector<float> b1 = readF32(dit, "time_embedder.proj_in.bias", {kTembHidden});
   const std::vector<float> w2 = readF32(dit, "time_embedder.proj_out.weight", {kTembDim, kTembHidden});
   const std::vector<float> b2 = readF32(dit, "time_embedder.proj_out.bias", {kTembDim});
-  ops::PrepOps op;
+  ops::PrepOps op(device::selectProfile(b.capabilities()));
   {  // timestep MLP and the final layer's adaLN base, of each schedule's distinct timesteps
     Encoder e(b);
     for (int k = 0; k < nSched; ++k) {
@@ -605,7 +605,7 @@ void Prep::run(metal::MetalBackend &b, const device::Profile &profile, const std
     p.encodeS = since(te);
   }
   const SafetensorsCheckpoint dit(ditDir);
-  ops::PrepOps op;
+  ops::PrepOps op(profile);
   const int32_t T = static_cast<int32_t>(p.table.size()), M = p.rows;
   Buffers buf{b, {}};
   // ---- one command: RoPE, text path, noise
@@ -903,7 +903,7 @@ void Prep::run(metal::MetalBackend &b, const device::Profile &profile, const std
 }
 
 void Prep::rope(metal::MetalBackend &b, Prepared &p) {
-  ops::PrepOps op;
+  ops::PrepOps op(device::selectProfile(b.capabilities()));
   const int32_t M = p.rows;
   Buffers buf{b, {}};
   buf.make("inv_freq", {16}, 4);

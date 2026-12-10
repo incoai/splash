@@ -100,7 +100,7 @@ constant constexpr int kSentinel = -(1 << 30);
 
 // Online softmax of one 16 x 32 int32 score tile with an element mask (valid bit i = slot i is an allowed key;
 // full = all valid, no masking work). P = exp2 in fp16 of the log2-domain score (clamped at -24).
-template <class ST, class PT, class OT>
+template <bool A9, class ST, class PT, class OT>
 inline void window_softmax(thread ST &sT, thread PT &pL, thread OT &oT, float aA, float aB, thread float &mA,
                            thread float &mB, thread float &lA, thread float &lB, uint valid, bool full) {
   if (!full) {
@@ -108,10 +108,10 @@ inline void window_softmax(thread ST &sT, thread PT &pL, thread OT &oT, float aA
     for (ushort i = 0; i < kScoreSlots; ++i)
       if (!((valid >> i) & 1u)) sT[i] = kSentinel;
   }
-  int xA = sT[0], xB = sT[4];
+  int xA = sT[0], xB = sT[A9 ? 8 : 4];
 #pragma unroll
   for (ushort i = 1; i < kScoreSlots; ++i) {
-    if (((i >> 2) & 1) == 0) xA = max(xA, int(sT[i]));
+    if (!slot_row_b<A9, kScoreSlots>(i)) xA = max(xA, int(sT[i]));
     else xB = max(xB, int(sT[i]));
   }
   xA = max(xA, simd_shuffle_xor(xA, ushort(1)));
@@ -127,13 +127,13 @@ inline void window_softmax(thread ST &sT, thread PT &pL, thread OT &oT, float aA
     lA *= cA;
     lB *= cB;
 #pragma unroll
-    for (ushort i = 0; i < kOutSlots; ++i) oT[i] *= ((i >> 2) & 1) ? cB : cA;
+    for (ushort i = 0; i < kOutSlots; ++i) oT[i] *= slot_row_b<A9, kOutSlots>(i) ? cB : cA;
   }
   const float bA = -mA, bB = -mB;
   half4 hA = 0.0h, hB = 0.0h;
 #pragma unroll
   for (ushort i = 0; i < kScoreSlots; i += 4) {
-    const bool b = (i >> 2) & 1;
+    const bool b = slot_row_b<A9, kScoreSlots>(i);
     float4 s4 = float4(float(sT[i]), float(sT[i + 1]), float(sT[i + 2]), float(sT[i + 3]));
     half4 ph = exp2(half4(max(fma(s4, float4(b ? aB : aA), float4(b ? bB : bA)), -24.0f)));
     if (!full) {
@@ -154,14 +154,15 @@ inline void window_softmax(thread ST &sT, thread PT &pL, thread OT &oT, float aA
 }
 
 // grid: nitems * hb threadgroups (head-major: all items of head0, then head0 + 1, ...), 128 threads.
-kernel void dit_window_attention(device uchar *Qb [[buffer(0)]], device uchar *Kb [[buffer(1)]],
-                                 device half *Vb [[buffer(2)]], device bfloat *O [[buffer(3)]],
-                                 device const float *sq [[buffer(4)]], device const float *sk [[buffer(5)]],
-                                 constant WindowParams &p [[buffer(6)]], device const WindowItem *items [[buffer(7)]],
-                                 device const int *tab [[buffer(8)]], device half *Op [[buffer(9)]],
-                                 device float2 *ML [[buffer(10)]], uint tgx [[threadgroup_position_in_grid]],
-                                 ushort sg [[simdgroup_index_in_threadgroup]],
-                                 ushort lane [[thread_index_in_simdgroup]]) {
+template <bool A9>
+kernel void dit_window_attention_impl(device uchar *Qb [[buffer(0)]], device uchar *Kb [[buffer(1)]],
+                                      device half *Vb [[buffer(2)]], device bfloat *O [[buffer(3)]],
+                                      device const float *sq [[buffer(4)]], device const float *sk [[buffer(5)]],
+                                      constant WindowParams &p [[buffer(6)]], device const WindowItem *items [[buffer(7)]],
+                                      device const int *tab [[buffer(8)]], device half *Op [[buffer(9)]],
+                                      device float2 *ML [[buffer(10)]], uint tgx [[threadgroup_position_in_grid]],
+                                      ushort sg [[simdgroup_index_in_threadgroup]],
+                                      ushort lane [[thread_index_in_simdgroup]]) {
   constexpr int D = kHeadDim, BQ = kRowsPerTile, BK = kKeysPerTile;
   const int lin = int(tgx), sgl = sg;
   const int ii = lin % p.nitems, hl = lin / p.nitems, h = p.head0 + hl;
@@ -173,7 +174,7 @@ kernel void dit_window_attention(device uchar *Qb [[buffer(0)]], device uchar *K
   device const int *rec = tab + (1 + b16) * H3_TABLE_RECORD;
   const int nU = rec[0];
   const bool mixed = rec[1] != 0;
-  const ushort r0 = lane_r0(lane), cb = lane_cb(lane);
+  const ushort r0 = lane_r0(lane), cb = lane_cb_t<A9>(lane);
   const int rowA = q0 + r0, rowB = rowA + 8;
   const int sA = rowA < rec[2] ? 0 : 1, sB = rowB < rec[2] ? 0 : 1;
   const int nA = rec[3 + sA], nB = rec[3 + sB];
@@ -215,21 +216,29 @@ kernel void dit_window_attention(device uchar *Qb [[buffer(0)]], device uchar *K
         valid = 0;
 #pragma unroll
         for (ushort i = 0; i < kScoreSlots; ++i) {
-          const int col = k0 + 16 * (i >> 3) + cb + (i & 3);
+          const int col = k0 + slot_col<A9, kScoreSlots>(i, cb);
           const bool inb = col >= it.kbeg && col < it.kend;
-          const bool v = ((i >> 2) & 1) ? in3(col, nB, c0, c1, c2) : in3(col, nA, a0, a1, a2);
+          const bool v = slot_row_b<A9, kScoreSlots>(i) ? in3(col, nB, c0, c1, c2) : in3(col, nA, a0, a1, a2);
           valid |= uint(inb && v) << i;
         }
       }
       const float ks = sk[ulong(h) * p.nkb + kt];
       opqk.run(qL0, mK, s0);
-      window_softmax(s0, pL0, oT0, qA0 * ks, qB0 * ks, mA0, mB0, lA0, lB0, valid, full);
+      window_softmax<A9>(s0, pL0, oT0, qA0 * ks, qB0 * ks, mA0, mB0, lA0, lB0, valid, full);
       oppv.run(pL0, mV, oT0);
     }
     prev = max(prev, t1);
   }
-  window_finish(oT0, mA0, mB0, lA0, lB0, h, hl, q0, it.slot, sgl * BQ, r0, cb, p, O, Op, ML);
+  window_finish<A9>(oT0, mA0, mB0, lA0, lB0, h, hl, q0, it.slot, sgl * BQ, r0, cb, p, O, Op, ML);
 }
+template [[host_name("dit_window_attention")]] [[kernel]] void dit_window_attention_impl<false>(
+    device uchar *, device uchar *, device half *, device bfloat *, device const float *, device const float *,
+    constant WindowParams &, device const WindowItem *, device const int *, device half *, device float2 *, uint,
+    ushort, ushort);
+template [[host_name("dit_window_attention_a9")]] [[kernel]] void dit_window_attention_impl<true>(
+    device uchar *, device uchar *, device half *, device bfloat *, device const float *, device const float *,
+    constant WindowParams &, device const WindowItem *, device const int *, device half *, device float2 *, uint,
+    ushort, ushort);
 
 // grid (ngroups * 8, hb), 256 threads (one row per simdgroup, lane = 4 columns). groups[g] = (qg, slot0, nch, 0).
 kernel void dit_window_combine(device const half *Op [[buffer(0)]], device const float2 *ML [[buffer(1)]],

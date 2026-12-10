@@ -90,6 +90,9 @@ struct Profile {
   Tile previewTile128;
   Tile previewTile64;
   Tile previewTileOut;
+
+  // ---- Prep (text refiner & adaLN) --------------------------------------------------------------------------------
+  const char *prepGemmF32Bias, *prepGemmBf16Bias, *prepGemmBf16, *prepAttention;
 };
 
 // M5 (Apple10): the values and kernels the video engine was tuned with. A kernel name and its Tile must change
@@ -144,7 +147,29 @@ inline constexpr Profile kM5{
     .previewTile128 = {64, 128, 4},
     .previewTile64 = {32, 64, 2},
     .previewTileOut = {32, 16, 1},
+    .prepGemmF32Bias = "prep_gemm_f32_bias",
+    .prepGemmBf16Bias = "prep_gemm_bf16_bias",
+    .prepGemmBf16 = "prep_gemm_bf16",
+    .prepAttention = "prep_attention",
 };
+// M4 (Apple9): kM5's row with Apple9 cooperative-tensor attention and prep kernels.
+inline constexpr Profile kM4 = [] {
+  Profile row = kM5;
+  row.name = "m4";
+  row.appleGpuFamily = 9;
+  row.windowAttention = "dit_window_attention_a9";
+  row.windowAttentionQkFix = "dit_qkfix_window_attention_a9";
+  row.vsaAttention = "dit_vsa_attention_a9";
+  row.vsaAttentionDense = "dit_vsa_attention_dense_a9";
+  row.vsaAttentionQkFix = "dit_vsa_attention_qkfix_a9";
+  row.vsaAttentionQkFixDense = "dit_vsa_attention_qkfix_dense_a9";
+  row.vaeAttention = "vae_attention_a9";
+  row.prepGemmF32Bias = "prep_gemm_f32_bias_a9";
+  row.prepGemmBf16Bias = "prep_gemm_bf16_bias_a9";
+  row.prepGemmBf16 = "prep_gemm_bf16_a9";
+  row.prepAttention = "prep_attention_a9";
+  return row;
+}();
 // M6 (Apple11): kM5's row but for fc1 + SwiGLU with a LoRA, at 32 x 128 x 4 without tile swizzle. Every other
 // kernel, tile and constant is kM5's.
 inline constexpr Profile kM6 = [] {
@@ -156,7 +181,7 @@ inline constexpr Profile kM6 = [] {
   return row;
 }();
 // Every row, by family ascending.
-inline constexpr const Profile *kProfiles[] = {&kM5, &kM6};
+inline constexpr const Profile *kProfiles[] = {&kM4, &kM5, &kM6};
 // fc1Lora's LoRA tile reads T rows [m0, m0 + tm) of T, whose rows are padded to 64 (ops::loraUp), and the _post
 // kernels compute H3_LINEAR_TN columns per tile.
 static_assert([] {

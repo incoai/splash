@@ -530,3 +530,177 @@ kernel void prep_cond_noise(device const float *x [[buffer(0)]], device const fl
   const float b = p.omt * noise[i];
   y[i] = a + b;
 }
+
+// ---- Apple9 (M4) prep GEMM & attention ----------------------------------------------------------------------------
+// Apple10 prep_gemm / prep_attention above keep MLX's exact fragment layout and reduction order untouched; these use
+// MPP multidimensional indices directly so Apple9 loads and stores exact coordinates.
+template <typename T, bool BIAS>
+kernel void prep_gemm_a9(device const T *A [[buffer(0)]], device const T *B [[buffer(1)]],
+                         device const T *bias [[buffer(2)]], device T *D [[buffer(3)]],
+                         constant PrepGemmParams &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+  (void)lane;
+  const int n0 = tg.x * 32, m0 = tg.y * 16;
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+  auto ca = op.template get_left_input_cooperative_tensor<T, T, float>();
+  auto cb = op.template get_right_input_cooperative_tensor<T, T, float>();
+  auto cc = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(ca)>,
+                                                            remove_addrspace_t<decltype(cb)>, float>();
+  for (ushort i = 0; i < cc.get_capacity(); ++i) cc[i] = 0.0f;
+  for (int k = 0; k < p.K; k += 16) {
+    for (ushort i = 0; i < ca.get_capacity(); ++i) {
+      const auto idx = ca.get_multidimensional_index(i);
+      const int r = m0 + idx[1];
+      ca[i] = r < p.M ? A[long(r) * p.lda + k + idx[0]] : T(0);
+    }
+    for (ushort i = 0; i < cb.get_capacity(); ++i) {
+      const auto idx = cb.get_multidimensional_index(i);
+      // transpose_right = true: cb has memory extent [K=16, N=32] (idx[0]=k in 0..15, idx[1]=n in 0..31)
+      cb[i] = B[long(n0 + idx[1]) * p.ldb + k + idx[0]];
+    }
+    op.run(ca, cb, cc);
+  }
+  for (ushort i = 0; i < cc.get_capacity(); ++i) {
+    const auto idx = cc.get_multidimensional_index(i);
+    const int r = m0 + idx[1], col = n0 + idx[0];
+    if (r >= p.M) continue;
+    float v = cc[i];
+    if (BIAS) v += static_cast<float>(bias[col]);
+    D[long(r) * p.ldd + col] = static_cast<T>(v);
+  }
+}
+
+#define GEMM_A9(T, BIAS, NAME)                                                                                       \
+  template [[host_name(NAME)]] [[kernel]] void prep_gemm_a9<T, BIAS>(device const T *, device const T *,             \
+                                                                     device const T *, device T *,                   \
+                                                                     constant PrepGemmParams &, uint2, ushort);
+GEMM_A9(float, true, "prep_gemm_f32_bias_a9")
+GEMM_A9(bfloat, true, "prep_gemm_bf16_bias_a9")
+GEMM_A9(bfloat, false, "prep_gemm_bf16_a9")
+
+kernel void prep_attention_a9(device const bfloat *Q [[buffer(0)]], device const bfloat *K [[buffer(1)]],
+                              device const bfloat *V [[buffer(2)]], device bfloat *O [[buffer(3)]],
+                              constant PrepAttnParams &p [[buffer(4)]], uint simd_lane_id [[thread_index_in_simdgroup]],
+                              uint simd_group_id [[simdgroup_index_in_threadgroup]],
+                              uint3 tid [[threadgroup_position_in_grid]]) {
+  (void)simd_lane_id;
+  constexpr int BQ = 64, BK = 32, kU = 16, TD = 8;
+  Q += long(tid.y) * p.q_h + long(tid.x) * BQ * p.q_l;
+  K += long(tid.y) * p.k_h;
+  V += long(tid.y) * p.v_h;
+  O += long(tid.y) * p.o_h + long(tid.x) * BQ * p.o_l;
+  const float scale2 = p.scale * 1.44269504089f;
+  const short tm = kU * simd_group_id;
+  Q += tm * p.q_l;
+  constexpr auto dqk = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<dqk, execution_simdgroup> opqk;
+  constexpr auto dpv = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 32, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<dpv, execution_simdgroup> oppv;
+  auto qa = opqk.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto kb_t = opqk.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto pa = oppv.template get_left_input_cooperative_tensor<float, bfloat, float>();
+  auto vb_t = oppv.template get_right_input_cooperative_tensor<float, bfloat, float>();
+  auto o0 = oppv.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(pa)>,
+                                                             remove_addrspace_t<decltype(vb_t)>, float>();
+  auto o1 = o0, o2 = o0, o3 = o0;
+  for (ushort i = 0; i < o0.get_capacity(); ++i) o0[i] = o1[i] = o2[i] = o3[i] = 0.0f;
+  float max_score[2], sum_score[2] = {0, 0};
+  for (short i = 0; i < 2; ++i) max_score[i] = -metal::numeric_limits<float>::max();
+  const bool is_last_q = int(tid.x) == p.NQ_aligned;
+  const short lim_rows_q = p.qL_rem - tm;
+  const short lim_rows_k = p.kL_rem;
+  for (int kb = 0; kb < p.NK; kb++) {
+    const bool is_last_k = kb == p.NK_aligned;
+    const bool lk = !p.align_k && is_last_k;
+    auto S = opqk.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(qa)>,
+                                                              remove_addrspace_t<decltype(kb_t)>, float>();
+    for (ushort i = 0; i < S.get_capacity(); ++i) S[i] = 0.0f;
+    for (short id = 0; id < TD; id++) {
+      for (ushort i = 0; i < qa.get_capacity(); ++i) {
+        const auto idx = qa.get_multidimensional_index(i);
+        const int r = idx[1], c = id * kU + idx[0];
+        qa[i] = (!(!p.align_q && is_last_q) || r < lim_rows_q) ? Q[long(r) * p.q_l + c] : bfloat(0);
+      }
+      for (ushort i = 0; i < kb_t.get_capacity(); ++i) {
+        const auto idx = kb_t.get_multidimensional_index(i);
+        const int rk = idx[1], ck = id * kU + idx[0];
+        kb_t[i] = (!lk || rk < lim_rows_k) ? K[long(rk) * p.k_l + ck] : bfloat(0);
+      }
+      opqk.run(qa, kb_t, S);
+    }
+    const float neg_inf = -metal::numeric_limits<float>::max();
+    float thrMax[2] = {neg_inf, neg_inf};
+    for (ushort i = 0; i < S.get_capacity(); ++i) {
+      const auto idx = S.get_multidimensional_index(i);
+      float v = (!lk || idx[0] < lim_rows_k) ? S[i] * scale2 : neg_inf;
+      S[i] = v;
+      const int ri = idx[1] >= 8 ? 1 : 0;
+      thrMax[ri] = metal::max(thrMax[ri], v);
+    }
+    float new_max[2], factor[2];
+    for (short i = 0; i < 2; ++i) {
+      float m = metal::max(thrMax[i], simd_shuffle_xor(thrMax[i], ushort(1)));
+      m = metal::max(m, simd_shuffle_xor(m, ushort(8)));
+      new_max[i] = metal::max(max_score[i], m);
+      factor[i] = fast::exp2(max_score[i] - new_max[i]);
+      max_score[i] = new_max[i];
+      sum_score[i] *= factor[i];
+    }
+    float thrSum[2] = {0.0f, 0.0f};
+    for (ushort i = 0; i < S.get_capacity(); ++i) {
+      const auto idx = S.get_multidimensional_index(i);
+      const int ri = idx[1] >= 8 ? 1 : 0;
+      float e = fast::exp2(S[i] - new_max[ri]);
+      pa[i] = e;
+      thrSum[ri] += e;
+    }
+    for (short i = 0; i < 2; ++i) {
+      float s = thrSum[i] + simd_shuffle_xor(thrSum[i], ushort(1));
+      s += simd_shuffle_xor(s, ushort(8));
+      sum_score[i] += s;
+    }
+    for (ushort i = 0; i < o0.get_capacity(); ++i) {
+      const float f = factor[o0.get_multidimensional_index(i)[1] >= 8 ? 1 : 0];
+      o0[i] *= f;
+      o1[i] *= f;
+      o2[i] *= f;
+      o3[i] *= f;
+    }
+    auto loadV = [&](int d0) {
+      for (ushort i = 0; i < vb_t.get_capacity(); ++i) {
+        const auto idx = vb_t.get_multidimensional_index(i);
+        const int rv = idx[1], cv = d0 + idx[0];
+        vb_t[i] = (!lk || rv < lim_rows_k) ? V[long(rv) * p.v_l + cv] : bfloat(0);
+      }
+    };
+    loadV(0);
+    oppv.run(pa, vb_t, o0);
+    loadV(32);
+    oppv.run(pa, vb_t, o1);
+    loadV(64);
+    oppv.run(pa, vb_t, o2);
+    loadV(96);
+    oppv.run(pa, vb_t, o3);
+    K += BK * long(p.k_l);
+    V += BK * long(p.v_l);
+  }
+  float rcp[2] = {1.f / sum_score[0], 1.f / sum_score[1]};
+  O += tm * long(p.o_l);
+  if (!p.align_q && is_last_q && lim_rows_q <= 0) return;
+  auto storeO = [&](thread auto &ot, int d0) {
+    for (ushort i = 0; i < ot.get_capacity(); ++i) {
+      const auto idx = ot.get_multidimensional_index(i);
+      const int r = idx[1], c = d0 + idx[0];
+      if (!p.align_q && is_last_q && r >= lim_rows_q) continue;
+      O[long(r) * p.o_l + c] = static_cast<bfloat>(ot[i] * rcp[r >= 8 ? 1 : 0]);
+    }
+  };
+  storeO(o0, 0);
+  storeO(o1, 32);
+  storeO(o2, 64);
+  storeO(o3, 96);
+}

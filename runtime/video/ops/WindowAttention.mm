@@ -47,7 +47,7 @@ void checkRegisterLayout(metal::MetalBackend &backend) {
   const metal::MetalBuffer result = allocate(backend, 32 * 3 * sizeof(int32_t), "layout check");
   std::memset(scratch.contents(), 0, scratch.sizeBytes());
   Encoder e(backend);
-  e.pipeline("layout_check");
+  e.pipeline(backend.capabilities().appleGpuFamily < 10 ? "layout_check_a9" : "layout_check");
   e.bind(scratch, 0);
   e.bind(result, 1);
   e.dispatch(size3(1), size3(32));

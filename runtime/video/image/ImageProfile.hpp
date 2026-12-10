@@ -37,7 +37,8 @@ struct ImageProfile {
   int32_t fc1LoopMaxRows = 0;
 };
 
-// M5 (Apple10): the shared row's values.
+// M4 (Apple9) and M5 (Apple10): the shared row's values.
+inline constexpr ImageProfile kM4{"m4", 9, std::nullopt};
 inline constexpr ImageProfile kM5{"m5", 10, std::nullopt};
 // M6 (Apple11): M5's, but each of these runs faster on an M6 with equal outputs: the QKV GEMMs' tile swizzle 4 (QKV
 // and QKFIX); the QKFIX blocks' fp16 QKV GEMM at 64 tile rows (image_dit_qkfix_qkv_tm64); fc2 in K blocks of 1792
@@ -56,7 +57,7 @@ inline constexpr ImageProfile kM6{.name = "m6",
                                   .fc1LoopMaxRows = 2560};
 
 // Every row, by family ascending.
-inline constexpr const ImageProfile *kImageProfiles[] = {&kM5, &kM6};
+inline constexpr const ImageProfile *kImageProfiles[] = {&kM4, &kM5, &kM6};
 
 // The row of a device. Throws std::invalid_argument for a family below every row's.
 [[nodiscard]] const ImageProfile &selectImageProfile(const DeviceCapabilities &caps);

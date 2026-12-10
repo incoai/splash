@@ -322,8 +322,8 @@ int serve(const std::filesystem::path &metallib, int argc, char **argv) {
   using Kind = protocol::StartFailureKind;
   Kind kind = Kind::Device;
   try {
-    if (metal::probeDeviceCapabilities().appleGpuFamily < 10)
-      throw std::runtime_error("the image engine runs on an Apple10 GPU (M5) or later");
+    if (metal::probeDeviceCapabilities().appleGpuFamily < 9)
+      throw std::runtime_error("the image engine runs on an Apple9 GPU (M3/M4) or later");
     kind = Kind::Internal;
     backend = std::make_unique<metal::MetalBackend>(metallib.string());
     ops::checkRegisterLayout(*backend);

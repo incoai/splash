@@ -255,7 +255,7 @@ kernel void dit_vsa_compress(device const float *S [[buffer(0)]], device const f
 constant constexpr int kVsaSentinel = -(1 << 30);
 
 // dit_window_attention's online softmax of one 16 x 32 int32 score tile (valid bit i = slot i is an allowed key)
-template <class ST, class PT, class OT>
+template <bool A9, class ST, class PT, class OT>
 inline void vsa_softmax(thread ST &sT, thread PT &pL, thread OT &oT, float aA, float aB, thread float &mA,
                         thread float &mB, thread float &lA, thread float &lB, uint valid, bool full) {
   if (!full) {
@@ -263,10 +263,10 @@ inline void vsa_softmax(thread ST &sT, thread PT &pL, thread OT &oT, float aA, f
     for (ushort i = 0; i < kScoreSlots; ++i)
       if (!((valid >> i) & 1u)) sT[i] = kVsaSentinel;
   }
-  int xA = sT[0], xB = sT[4];
+  int xA = sT[0], xB = sT[A9 ? 8 : 4];
 #pragma unroll
   for (ushort i = 1; i < kScoreSlots; ++i) {
-    if (((i >> 2) & 1) == 0) xA = max(xA, int(sT[i]));
+    if (!slot_row_b<A9, kScoreSlots>(i)) xA = max(xA, int(sT[i]));
     else xB = max(xB, int(sT[i]));
   }
   xA = max(xA, simd_shuffle_xor(xA, ushort(1)));
@@ -282,13 +282,13 @@ inline void vsa_softmax(thread ST &sT, thread PT &pL, thread OT &oT, float aA, f
     lA *= cA;
     lB *= cB;
 #pragma unroll
-    for (ushort i = 0; i < kOutSlots; ++i) oT[i] *= ((i >> 2) & 1) ? cB : cA;
+    for (ushort i = 0; i < kOutSlots; ++i) oT[i] *= slot_row_b<A9, kOutSlots>(i) ? cB : cA;
   }
   const float bA = -mA, bB = -mB;
   half4 hA = 0.0h, hB = 0.0h;
 #pragma unroll
   for (ushort i = 0; i < kScoreSlots; i += 4) {
-    const bool b = (i >> 2) & 1;
+    const bool b = slot_row_b<A9, kScoreSlots>(i);
     float4 s4 = float4(float(sT[i]), float(sT[i + 1]), float(sT[i + 2]), float(sT[i + 3]));
     half4 ph = exp2(half4(max(fma(s4, float4(b ? aB : aA), float4(b ? bB : bA)), -24.0f)));
     if (!full) {
@@ -309,11 +309,12 @@ inline void vsa_softmax(thread ST &sT, thread PT &pL, thread OT &oT, float aA, f
 }
 
 // element mask of the 32-key block at k0 for the key range [a, e) (row independent)
+template <bool A9>
 inline uint vsa_mask(int k0, int a, int e, ushort cb) {
   uint valid = 0;
 #pragma unroll
   for (ushort i = 0; i < kScoreSlots; ++i) {
-    const int col = k0 + 16 * (i >> 3) + cb + (i & 3);
+    const int col = k0 + slot_col<A9, kScoreSlots>(i, cb);
     valid |= uint(col >= a && col < e) << i;
   }
   return valid;
@@ -345,7 +346,7 @@ inline void vsa_ranges(constant VsaParams &p, device const int2 *tiles, device c
 }
 
 // normalized bf16 store of the rows < rowEnd of one 16-row block
-template <class OT>
+template <bool A9, class OT>
 inline void vsa_store(thread OT &oT, float lA, float lB, int h, int q0, int rowEnd, ushort r0, ushort cb,
                       device bfloat *O) {
   lA += simd_shuffle_xor(lA, ushort(1));
@@ -354,25 +355,39 @@ inline void vsa_store(thread OT &oT, float lA, float lB, int h, int q0, int rowE
   lB += simd_shuffle_xor(lB, ushort(8));
   const float iA = lA > 0.0f ? 1.0f / lA : 0.0f, iB = lB > 0.0f ? 1.0f / lB : 0.0f;
   device bfloat *Oh = O + h * kHeadDim;
+  if constexpr (A9) {
 #pragma unroll
-  for (ushort i = 0; i < kOutSlots; i += 4) {
-    const bool b = (i >> 2) & 1;
-    const int row = q0 + r0 + (b ? 8 : 0);
-    const int col = 16 * (i >> 3) + cb;
-    if (row >= rowEnd) continue;
-    float4 v = float4(oT[i], oT[i + 1], oT[i + 2], oT[i + 3]) * (b ? iB : iA);
-    *(device vec<bfloat, 4> *)(Oh + ulong(row) * H3_DIT_INNER + col) = vec<bfloat, 4>(v);
+    for (ushort i = 0; i < kOutSlots; i += 2) {
+      const bool b = slot_row_b<true, kOutSlots>(i);
+      const int row = q0 + r0 + (b ? 8 : 0);
+      const int col = slot_col<true, kOutSlots>(i, cb);
+      if (row >= rowEnd) continue;
+      float2 v = float2(oT[i], oT[i + 1]) * (b ? iB : iA);
+      *(device vec<bfloat, 2> *)(Oh + ulong(row) * H3_DIT_INNER + col) = vec<bfloat, 2>(v);
+    }
+  } else {
+#pragma unroll
+    for (ushort i = 0; i < kOutSlots; i += 4) {
+      const bool b = (i >> 2) & 1;
+      const int row = q0 + r0 + (b ? 8 : 0);
+      const int col = 16 * (i >> 3) + cb;
+      if (row >= rowEnd) continue;
+      float4 v = float4(oT[i], oT[i + 1], oT[i + 2], oT[i + 3]) * (b ? iB : iA);
+      *(device vec<bfloat, 4> *)(Oh + ulong(row) * H3_DIT_INNER + col) = vec<bfloat, 4>(v);
+    }
   }
 }
 
 // grid: nitems * hb threadgroups (all items of head0 first), 128 threads.
-kernel void dit_vsa_attention(device uchar *Qb [[buffer(0)]], device uchar *Kb [[buffer(1)]],
-                              device half *Vb [[buffer(2)]], device bfloat *O [[buffer(3)]],
-                              device const float *sq [[buffer(4)]], device const float *sk [[buffer(5)]],
-                              constant VsaParams &p [[buffer(6)]], device const int *items [[buffer(7)]],
-                              device const int2 *tiles [[buffer(8)]], device const int *SEL [[buffer(9)]],
-                              uint tgx [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
-                              ushort lane [[thread_index_in_simdgroup]]) {
+template <bool A9>
+kernel void dit_vsa_attention_impl(device uchar *Qb [[buffer(0)]], device uchar *Kb [[buffer(1)]],
+                                   device half *Vb [[buffer(2)]], device bfloat *O [[buffer(3)]],
+                                   device const float *sq [[buffer(4)]], device const float *sk [[buffer(5)]],
+                                   constant VsaParams &p [[buffer(6)]], device const int *items [[buffer(7)]],
+                                   device const int2 *tiles [[buffer(8)]], device const int *SEL [[buffer(9)]],
+                                   uint tgx [[threadgroup_position_in_grid]],
+                                   ushort sg [[simdgroup_index_in_threadgroup]],
+                                   ushort lane [[thread_index_in_simdgroup]]) {
   constexpr int D = kHeadDim, BQ = kRowsPerTile, BK = kKeysPerTile;
   const int ii = int(tgx) % p.nitems, hl = int(tgx) / p.nitems, h = p.head0 + hl;
   const int qt = items[ii];
@@ -380,7 +395,7 @@ kernel void dit_vsa_attention(device uchar *Qb [[buffer(0)]], device uchar *Kb [
   const int q0 = tq.x + sg * BQ;
   threadgroup_barrier(mem_flags::mem_threadgroup);  // simdgroups start the key loop together
   if (sg * BQ >= tq.y) return;
-  const ushort r0 = lane_r0(lane), cb = lane_cb(lane);
+  const ushort r0 = lane_r0(lane), cb = lane_cb_t<A9>(lane);
   const ulong hs = ulong(p.Spad) * D;
   auto Q = mk<int8_t>((device int8_t *)Qb + hs * h, D, p.Spad);
   auto K = mk<int8_t>((device int8_t *)Kb + hs * h, D, p.Spad);
@@ -407,26 +422,33 @@ kernel void dit_vsa_attention(device uchar *Qb [[buffer(0)]], device uchar *Kb [
       auto mV = Vt.template slice<D, BK>(0, k0);
       auto s0 = opqk.template get_destination_cooperative_tensor<decltype(mQ0), decltype(mK), int>();
       const bool full = a <= k0 && k0 + BK <= e;
-      const uint valid = full ? 0xFFFFu : vsa_mask(k0, a, e, cb);
+      const uint valid = full ? 0xFFFFu : vsa_mask<A9>(k0, a, e, cb);
       const float ks = sk[ulong(h) * p.nkb + kt];
       opqk.run(qL0, mK, s0);
-      vsa_softmax(s0, pL0, oT0, qA0 * ks, qB0 * ks, mA0, mB0, lA0, lB0, valid, full);
+      vsa_softmax<A9>(s0, pL0, oT0, qA0 * ks, qB0 * ks, mA0, mB0, lA0, lB0, valid, full);
       oppv.run(pL0, mV, oT0);
     }
   };
   vsa_ranges(p, tiles, SEL, h, qt, body);
-  vsa_store(oT0, lA0, lB0, h, q0, tq.x + tq.y, r0, cb, O);
+  vsa_store<A9>(oT0, lA0, lB0, h, q0, tq.x + tq.y, r0, cb, O);
 }
+template [[host_name("dit_vsa_attention")]] [[kernel]] void dit_vsa_attention_impl<false>(
+    device uchar *, device uchar *, device half *, device bfloat *, device const float *, device const float *,
+    constant VsaParams &, device const int *, device const int2 *, device const int *, uint, ushort, ushort);
+template [[host_name("dit_vsa_attention_a9")]] [[kernel]] void dit_vsa_attention_impl<true>(
+    device uchar *, device uchar *, device half *, device bfloat *, device const float *, device const float *,
+    constant VsaParams &, device const int *, device const int2 *, device const int *, uint, ushort, ushort);
 
 // QKFIX blocks: fp16 Q / K [H][Spad][128] (split dims zeroed) + QS / KS fp32 [H][Spad][4] (dit_qkfix_window_attention)
-kernel void dit_vsa_attention_qkfix(device half *Qb [[buffer(0)]], device half *Kb [[buffer(1)]],
-                                    device half *Vb [[buffer(2)]], device bfloat *O [[buffer(3)]],
-                                    device const float *QS [[buffer(4)]], device const float *KS [[buffer(5)]],
-                                    constant VsaParams &p [[buffer(6)]], device const int *items [[buffer(7)]],
-                                    device const int2 *tiles [[buffer(8)]], device const int *SEL [[buffer(9)]],
-                                    uint tgx [[threadgroup_position_in_grid]],
-                                    ushort sg [[simdgroup_index_in_threadgroup]],
-                                    ushort lane [[thread_index_in_simdgroup]]) {
+template <bool A9>
+kernel void dit_vsa_attention_qkfix_impl(device half *Qb [[buffer(0)]], device half *Kb [[buffer(1)]],
+                                         device half *Vb [[buffer(2)]], device bfloat *O [[buffer(3)]],
+                                         device const float *QS [[buffer(4)]], device const float *KS [[buffer(5)]],
+                                         constant VsaParams &p [[buffer(6)]], device const int *items [[buffer(7)]],
+                                         device const int2 *tiles [[buffer(8)]], device const int *SEL [[buffer(9)]],
+                                         uint tgx [[threadgroup_position_in_grid]],
+                                         ushort sg [[simdgroup_index_in_threadgroup]],
+                                         ushort lane [[thread_index_in_simdgroup]]) {
   constexpr int D = kHeadDim, BQ = kRowsPerTile, BK = kKeysPerTile, NS = H3_QKFIX_SPLIT;
   const int ii = int(tgx) % p.nitems, hl = int(tgx) / p.nitems, h = p.head0 + hl;
   const int qt = items[ii];
@@ -434,7 +456,7 @@ kernel void dit_vsa_attention_qkfix(device half *Qb [[buffer(0)]], device half *
   const int q0 = tq.x + sg * BQ;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg * BQ >= tq.y) return;
-  const ushort r0 = lane_r0(lane), cb = lane_cb(lane);
+  const ushort r0 = lane_r0(lane), cb = lane_cb_t<A9>(lane);
   const int rowA = q0 + r0, rowB = rowA + 8;
   const ulong hs = ulong(p.Spad) * D;
   auto Q = mk<half>(Qb + hs * h, D, p.Spad);
@@ -465,16 +487,16 @@ kernel void dit_vsa_attention_qkfix(device half *Qb [[buffer(0)]], device half *
       auto mV = Vt.template slice<D, BK>(0, k0);
       auto s0 = opqk.template get_destination_cooperative_tensor<decltype(mQ0), decltype(mK), float>();
       const bool full = ra <= k0 && k0 + BK <= re;
-      const uint valid = full ? 0xFFFFu : vsa_mask(k0, ra, re, cb);
+      const uint valid = full ? 0xFFFFu : vsa_mask<A9>(k0, ra, re, cb);
       opqk.run(qL0, mK, s0);
       if (split) {
         const float4 ksl = *(device const float4 *)(KS + (sbase + k0 + lane) * NS);
 #pragma unroll
         for (ushort u8 = 0; u8 < 8; ++u8) {
-          const float4 ks = simd_shuffle(ksl, ushort(16 * (u8 >> 2) + cb + (u8 & 3)));
-          const ushort iA = (u8 >> 2) * 8 + (u8 & 3);
+          const float4 ks = simd_shuffle(ksl, qkfix_col<A9>(u8, cb));
+          const ushort iA = qkfix_slot_a<A9>(u8), iB = qkfix_slot_b<A9>(u8);
           s0[iA] = fma(float(s0[iA]), a, dot(qsA, ks));
-          s0[iA + 4] = fma(float(s0[iA + 4]), a, dot(qsB, ks));
+          s0[iB] = fma(float(s0[iB]), a, dot(qsB, ks));
         }
       } else {
 #pragma unroll
@@ -485,10 +507,10 @@ kernel void dit_vsa_attention_qkfix(device half *Qb [[buffer(0)]], device half *
         for (ushort i = 0; i < kScoreSlots; ++i)
           if (!((valid >> i) & 1u)) s0[i] = -INFINITY;
       }
-      float xA = s0[0], xB = s0[4];
+      float xA = s0[0], xB = s0[A9 ? 8 : 4];
 #pragma unroll
       for (ushort i = 1; i < kScoreSlots; ++i) {
-        if (((i >> 2) & 1) == 0) xA = max(xA, float(s0[i]));
+        if (!slot_row_b<A9, kScoreSlots>(i)) xA = max(xA, float(s0[i]));
         else xB = max(xB, float(s0[i]));
       }
       xA = max(xA, simd_shuffle_xor(xA, ushort(1)));
@@ -503,12 +525,12 @@ kernel void dit_vsa_attention_qkfix(device half *Qb [[buffer(0)]], device half *
         lA0 *= cA;
         lB0 *= cB;
 #pragma unroll
-        for (ushort i = 0; i < kOutSlots; ++i) oT0[i] *= ((i >> 2) & 1) ? cB : cA;
+        for (ushort i = 0; i < kOutSlots; ++i) oT0[i] *= slot_row_b<A9, kOutSlots>(i) ? cB : cA;
       }
       half4 hA = 0.0h, hB = 0.0h;
 #pragma unroll
       for (ushort i = 0; i < kScoreSlots; i += 4) {
-        const bool b = (i >> 2) & 1;
+        const bool b = slot_row_b<A9, kScoreSlots>(i);
         const float m = b ? mB0 : mA0;
         float4 t4 = float4(s0[i], s0[i + 1], s0[i + 2], s0[i + 3]);
         half4 ph = exp2(half4(max(t4 - m, -24.0f)));
@@ -529,27 +551,34 @@ kernel void dit_vsa_attention_qkfix(device half *Qb [[buffer(0)]], device half *
     }
   };
   vsa_ranges(p, tiles, SEL, h, qt, body);
-  vsa_store(oT0, lA0, lB0, h, q0, tq.x + tq.y, r0, cb, O);
+  vsa_store<A9>(oT0, lA0, lB0, h, q0, tq.x + tq.y, r0, cb, O);
 }
+template [[host_name("dit_vsa_attention_qkfix")]] [[kernel]] void dit_vsa_attention_qkfix_impl<false>(
+    device half *, device half *, device half *, device bfloat *, device const float *, device const float *,
+    constant VsaParams &, device const int *, device const int2 *, device const int *, uint, ushort, ushort);
+template [[host_name("dit_vsa_attention_qkfix_a9")]] [[kernel]] void dit_vsa_attention_qkfix_impl<true>(
+    device half *, device half *, device half *, device bfloat *, device const float *, device const float *,
+    constant VsaParams &, device const int *, device const int2 *, device const int *, uint, ushort, ushort);
 
 // ---------------------------------------------------------------------------------------------------- dense
 // Dense attention (VsaTable::denseItems, flags bit1): dit_vsa_attention / dit_vsa_attention_qkfix with the key range a
 // constant [0, M). Grid and bindings as theirs (buffer 9, the selection, unread).
-kernel void dit_vsa_attention_dense(device uchar *Qb [[buffer(0)]], device uchar *Kb [[buffer(1)]],
-                                    device half *Vb [[buffer(2)]], device bfloat *O [[buffer(3)]],
-                                    device const float *sq [[buffer(4)]], device const float *sk [[buffer(5)]],
-                                    constant VsaParams &p [[buffer(6)]], device const int *items [[buffer(7)]],
-                                    device const int2 *tiles [[buffer(8)]],
-                                    uint tgx [[threadgroup_position_in_grid]],
-                                    ushort sg [[simdgroup_index_in_threadgroup]],
-                                    ushort lane [[thread_index_in_simdgroup]]) {
+template <bool A9>
+kernel void dit_vsa_attention_dense_impl(device uchar *Qb [[buffer(0)]], device uchar *Kb [[buffer(1)]],
+                                         device half *Vb [[buffer(2)]], device bfloat *O [[buffer(3)]],
+                                         device const float *sq [[buffer(4)]], device const float *sk [[buffer(5)]],
+                                         constant VsaParams &p [[buffer(6)]], device const int *items [[buffer(7)]],
+                                         device const int2 *tiles [[buffer(8)]],
+                                         uint tgx [[threadgroup_position_in_grid]],
+                                         ushort sg [[simdgroup_index_in_threadgroup]],
+                                         ushort lane [[thread_index_in_simdgroup]]) {
   constexpr int D = kHeadDim, BQ = kRowsPerTile, BK = kKeysPerTile;
   const int ii = int(tgx) % p.nitems, hl = int(tgx) / p.nitems, h = p.head0 + hl;
   const int2 tq = tiles[items[ii]];
   const int q0 = tq.x + sg * BQ;
   threadgroup_barrier(mem_flags::mem_threadgroup);  // simdgroups start the key loop together
   if (sg * BQ >= tq.y) return;
-  const ushort r0 = lane_r0(lane), cb = lane_cb(lane);
+  const ushort r0 = lane_r0(lane), cb = lane_cb_t<A9>(lane);
   const ulong hs = ulong(p.Spad) * D;
   auto Q = mk<int8_t>((device int8_t *)Qb + hs * h, D, p.Spad);
   auto K = mk<int8_t>((device int8_t *)Kb + hs * h, D, p.Spad);
@@ -574,33 +603,40 @@ kernel void dit_vsa_attention_dense(device uchar *Qb [[buffer(0)]], device uchar
   for (int kt = 0; kt < nk; ++kt) {
     const int k0 = kt * BK;
     const bool full = k0 + BK <= e;
-    const uint valid = full ? 0xFFFFu : vsa_mask(k0, 0, e, cb);
+    const uint valid = full ? 0xFFFFu : vsa_mask<A9>(k0, 0, e, cb);
     const float ks = skh[kt];
     auto mK = K.template slice<D, BK>(0, k0);
     auto mV = Vt.template slice<D, BK>(0, k0);
     auto s0 = opqk.template get_destination_cooperative_tensor<decltype(mQ0), decltype(mK), int>();
     opqk.run(qL0, mK, s0);
-    vsa_softmax(s0, pL0, oT0, qA0 * ks, qB0 * ks, mA0, mB0, lA0, lB0, valid, full);
+    vsa_softmax<A9>(s0, pL0, oT0, qA0 * ks, qB0 * ks, mA0, mB0, lA0, lB0, valid, full);
     oppv.run(pL0, mV, oT0);
   }
-  vsa_store(oT0, lA0, lB0, h, q0, tq.x + tq.y, r0, cb, O);
+  vsa_store<A9>(oT0, lA0, lB0, h, q0, tq.x + tq.y, r0, cb, O);
 }
+template [[host_name("dit_vsa_attention_dense")]] [[kernel]] void dit_vsa_attention_dense_impl<false>(
+    device uchar *, device uchar *, device half *, device bfloat *, device const float *, device const float *,
+    constant VsaParams &, device const int *, device const int2 *, uint, ushort, ushort);
+template [[host_name("dit_vsa_attention_dense_a9")]] [[kernel]] void dit_vsa_attention_dense_impl<true>(
+    device uchar *, device uchar *, device half *, device bfloat *, device const float *, device const float *,
+    constant VsaParams &, device const int *, device const int2 *, uint, ushort, ushort);
 
-kernel void dit_vsa_attention_qkfix_dense(device half *Qb [[buffer(0)]], device half *Kb [[buffer(1)]],
-                                          device half *Vb [[buffer(2)]], device bfloat *O [[buffer(3)]],
-                                          device const float *QS [[buffer(4)]], device const float *KS [[buffer(5)]],
-                                          constant VsaParams &p [[buffer(6)]], device const int *items [[buffer(7)]],
-                                          device const int2 *tiles [[buffer(8)]],
-                                          uint tgx [[threadgroup_position_in_grid]],
-                                          ushort sg [[simdgroup_index_in_threadgroup]],
-                                          ushort lane [[thread_index_in_simdgroup]]) {
+template <bool A9>
+kernel void dit_vsa_attention_qkfix_dense_impl(device half *Qb [[buffer(0)]], device half *Kb [[buffer(1)]],
+                                               device half *Vb [[buffer(2)]], device bfloat *O [[buffer(3)]],
+                                               device const float *QS [[buffer(4)]], device const float *KS [[buffer(5)]],
+                                               constant VsaParams &p [[buffer(6)]], device const int *items [[buffer(7)]],
+                                               device const int2 *tiles [[buffer(8)]],
+                                               uint tgx [[threadgroup_position_in_grid]],
+                                               ushort sg [[simdgroup_index_in_threadgroup]],
+                                               ushort lane [[thread_index_in_simdgroup]]) {
   constexpr int D = kHeadDim, BQ = kRowsPerTile, BK = kKeysPerTile, NS = H3_QKFIX_SPLIT;
   const int ii = int(tgx) % p.nitems, hl = int(tgx) / p.nitems, h = p.head0 + hl;
   const int2 tq = tiles[items[ii]];
   const int q0 = tq.x + sg * BQ;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg * BQ >= tq.y) return;
-  const ushort r0 = lane_r0(lane), cb = lane_cb(lane);
+  const ushort r0 = lane_r0(lane), cb = lane_cb_t<A9>(lane);
   const int rowA = q0 + r0, rowB = rowA + 8;
   const ulong hs = ulong(p.Spad) * D;
   auto Q = mk<half>(Qb + hs * h, D, p.Spad);
@@ -631,16 +667,16 @@ kernel void dit_vsa_attention_qkfix_dense(device half *Qb [[buffer(0)]], device 
     auto mV = Vt.template slice<D, BK>(0, k0);
     auto s0 = opqk.template get_destination_cooperative_tensor<decltype(mQ0), decltype(mK), float>();
     const bool full = k0 + BK <= re;
-    const uint valid = full ? 0xFFFFu : vsa_mask(k0, 0, re, cb);
+    const uint valid = full ? 0xFFFFu : vsa_mask<A9>(k0, 0, re, cb);
     opqk.run(qL0, mK, s0);
     if (split) {
       const float4 ksl = *(device const float4 *)(KS + (sbase + k0 + lane) * NS);
 #pragma unroll
       for (ushort u8 = 0; u8 < 8; ++u8) {
-        const float4 ks = simd_shuffle(ksl, ushort(16 * (u8 >> 2) + cb + (u8 & 3)));
-        const ushort iA = (u8 >> 2) * 8 + (u8 & 3);
+        const float4 ks = simd_shuffle(ksl, qkfix_col<A9>(u8, cb));
+        const ushort iA = qkfix_slot_a<A9>(u8), iB = qkfix_slot_b<A9>(u8);
         s0[iA] = fma(float(s0[iA]), a, dot(qsA, ks));
-        s0[iA + 4] = fma(float(s0[iA + 4]), a, dot(qsB, ks));
+        s0[iB] = fma(float(s0[iB]), a, dot(qsB, ks));
       }
     } else {
 #pragma unroll
@@ -651,10 +687,10 @@ kernel void dit_vsa_attention_qkfix_dense(device half *Qb [[buffer(0)]], device 
       for (ushort i = 0; i < kScoreSlots; ++i)
         if (!((valid >> i) & 1u)) s0[i] = -INFINITY;
     }
-    float xA = s0[0], xB = s0[4];
+    float xA = s0[0], xB = s0[A9 ? 8 : 4];
 #pragma unroll
     for (ushort i = 1; i < kScoreSlots; ++i) {
-      if (((i >> 2) & 1) == 0) xA = max(xA, float(s0[i]));
+      if (!slot_row_b<A9, kScoreSlots>(i)) xA = max(xA, float(s0[i]));
       else xB = max(xB, float(s0[i]));
     }
     xA = max(xA, simd_shuffle_xor(xA, ushort(1)));
@@ -669,12 +705,12 @@ kernel void dit_vsa_attention_qkfix_dense(device half *Qb [[buffer(0)]], device 
       lA0 *= cA;
       lB0 *= cB;
 #pragma unroll
-      for (ushort i = 0; i < kOutSlots; ++i) oT0[i] *= ((i >> 2) & 1) ? cB : cA;
+      for (ushort i = 0; i < kOutSlots; ++i) oT0[i] *= slot_row_b<A9, kOutSlots>(i) ? cB : cA;
     }
     half4 hA = 0.0h, hB = 0.0h;
 #pragma unroll
     for (ushort i = 0; i < kScoreSlots; i += 4) {
-      const bool b = (i >> 2) & 1;
+      const bool b = slot_row_b<A9, kScoreSlots>(i);
       const float m = b ? mB0 : mA0;
       float4 t4 = float4(s0[i], s0[i + 1], s0[i + 2], s0[i + 3]);
       half4 ph = exp2(half4(max(t4 - m, -24.0f)));
@@ -693,8 +729,14 @@ kernel void dit_vsa_attention_qkfix_dense(device half *Qb [[buffer(0)]], device 
     lB0 += float(hB.x) + float(hB.y) + float(hB.z) + float(hB.w);
     oppv.run(pL0, mV, oT0);
   }
-  vsa_store(oT0, lA0, lB0, h, q0, tq.x + tq.y, r0, cb, O);
+  vsa_store<A9>(oT0, lA0, lB0, h, q0, tq.x + tq.y, r0, cb, O);
 }
+template [[host_name("dit_vsa_attention_qkfix_dense")]] [[kernel]] void dit_vsa_attention_qkfix_dense_impl<false>(
+    device half *, device half *, device half *, device bfloat *, device const float *, device const float *,
+    constant VsaParams &, device const int *, device const int2 *, uint, ushort, ushort);
+template [[host_name("dit_vsa_attention_qkfix_dense_a9")]] [[kernel]] void dit_vsa_attention_qkfix_dense_impl<true>(
+    device half *, device half *, device half *, device bfloat *, device const float *, device const float *,
+    constant VsaParams &, device const int *, device const int2 *, uint, ushort, ushort);
 
 // ---------------------------------------------------------------------------------------------------- producer
 // One threadgroup per row (dit_producer_inner layout, K = 7168): x = O + out_c[head][tile(row)] (.) gate, then the

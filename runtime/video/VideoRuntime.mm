@@ -364,8 +364,8 @@ bool servesVideo(const std::filesystem::path &modelRoot) {
 }
 
 std::optional<std::string> deviceRefusal() {
-  if (metal::probeDeviceCapabilities().appleGpuFamily < 10)
-    return "the video engine runs on an Apple10 GPU (M5) or later";
+  if (metal::probeDeviceCapabilities().appleGpuFamily < 9)
+    return "the video engine runs on an Apple9 GPU (M3/M4) or later";
   return std::nullopt;
 }
 

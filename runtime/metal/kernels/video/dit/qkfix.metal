@@ -223,15 +223,16 @@ template [[host_name("dit_qkfix_qkv_lora")]] [[kernel]] void dit_qkfix_qkv_lora<
 // grid: nitems * hb threadgroups (head-major), 128 threads; Q / K fp16 [H][Spad][128], QS / KS fp32 [H][Spad][4].
 // The split term: lane j loads KS of key k0 + j; the lane's 8 key columns are fetched with simd_shuffle and key u8
 // feeds slots iA and iA + 4.
-kernel void dit_qkfix_window_attention(device half *Qb [[buffer(0)]], device half *Kb [[buffer(1)]],
-                                       device half *Vb [[buffer(2)]], device bfloat *O [[buffer(3)]],
-                                       device const float *QS [[buffer(4)]], device const float *KS [[buffer(5)]],
-                                       constant WindowParams &p [[buffer(6)]],
-                                       device const WindowItem *items [[buffer(7)]], device const int *tab [[buffer(8)]],
-                                       device half *Op [[buffer(9)]], device float2 *ML [[buffer(10)]],
-                                       uint tgx [[threadgroup_position_in_grid]],
-                                       ushort sg [[simdgroup_index_in_threadgroup]],
-                                       ushort lane [[thread_index_in_simdgroup]]) {
+template <bool A9>
+kernel void dit_qkfix_window_attention_impl(device half *Qb [[buffer(0)]], device half *Kb [[buffer(1)]],
+                                            device half *Vb [[buffer(2)]], device bfloat *O [[buffer(3)]],
+                                            device const float *QS [[buffer(4)]], device const float *KS [[buffer(5)]],
+                                            constant WindowParams &p [[buffer(6)]],
+                                            device const WindowItem *items [[buffer(7)]],
+                                            device const int *tab [[buffer(8)]], device half *Op [[buffer(9)]],
+                                            device float2 *ML [[buffer(10)]], uint tgx [[threadgroup_position_in_grid]],
+                                            ushort sg [[simdgroup_index_in_threadgroup]],
+                                            ushort lane [[thread_index_in_simdgroup]]) {
   constexpr int D = kHeadDim, BQ = kRowsPerTile, BK = kKeysPerTile, NS = H3_QKFIX_SPLIT;
   const int ii = int(tgx) % p.nitems, hl = int(tgx) / p.nitems, h = p.head0 + hl;
   const WindowItem it = items[ii];
@@ -242,7 +243,7 @@ kernel void dit_qkfix_window_attention(device half *Qb [[buffer(0)]], device hal
   device const int *rec = tab + (1 + b16) * H3_TABLE_RECORD;
   const int nU = rec[0];
   const bool mixed = rec[1] != 0;
-  const ushort r0 = lane_r0(lane), cb = lane_cb(lane);
+  const ushort r0 = lane_r0(lane), cb = lane_cb_t<A9>(lane);
   const int rowA = q0 + r0, rowB = rowA + 8;
   const int sA = rowA < rec[2] ? 0 : 1, sB = rowB < rec[2] ? 0 : 1;
   const int nA = rec[3 + sA], nB = rec[3 + sB];
@@ -287,9 +288,9 @@ kernel void dit_qkfix_window_attention(device half *Qb [[buffer(0)]], device hal
         valid = 0;
 #pragma unroll
         for (ushort i = 0; i < kScoreSlots; ++i) {
-          const int col = k0 + 16 * (i >> 3) + cb + (i & 3);
+          const int col = k0 + slot_col<A9, kScoreSlots>(i, cb);
           const bool inb = col >= it.kbeg && col < it.kend;
-          const bool v = ((i >> 2) & 1) ? in3(col, nB, c0, c1, c2) : in3(col, nA, a0, a1, a2);
+          const bool v = slot_row_b<A9, kScoreSlots>(i) ? in3(col, nB, c0, c1, c2) : in3(col, nA, a0, a1, a2);
           valid |= uint(inb && v) << i;
         }
       }
@@ -299,10 +300,10 @@ kernel void dit_qkfix_window_attention(device half *Qb [[buffer(0)]], device hal
         const float4 ksl = *(device const float4 *)(KS + (sbase + k0 + lane) * NS);
 #pragma unroll
         for (ushort u8 = 0; u8 < 8; ++u8) {
-          const float4 ks = simd_shuffle(ksl, ushort(16 * (u8 >> 2) + cb + (u8 & 3)));
-          const ushort iA = (u8 >> 2) * 8 + (u8 & 3);
+          const float4 ks = simd_shuffle(ksl, qkfix_col<A9>(u8, cb));
+          const ushort iA = qkfix_slot_a<A9>(u8), iB = qkfix_slot_b<A9>(u8);
           s0[iA] = fma(float(s0[iA]), a, dot(qsA, ks));
-          s0[iA + 4] = fma(float(s0[iA + 4]), a, dot(qsB, ks));
+          s0[iB] = fma(float(s0[iB]), a, dot(qsB, ks));
         }
       } else {
 #pragma unroll
@@ -313,10 +314,10 @@ kernel void dit_qkfix_window_attention(device half *Qb [[buffer(0)]], device hal
         for (ushort i = 0; i < kScoreSlots; ++i)
           if (!((valid >> i) & 1u)) s0[i] = -INFINITY;
       }
-      float xA = s0[0], xB = s0[4];
+      float xA = s0[0], xB = s0[A9 ? 8 : 4];
 #pragma unroll
       for (ushort i = 1; i < kScoreSlots; ++i) {
-        if (((i >> 2) & 1) == 0) xA = max(xA, float(s0[i]));
+        if (!slot_row_b<A9, kScoreSlots>(i)) xA = max(xA, float(s0[i]));
         else xB = max(xB, float(s0[i]));
       }
       xA = max(xA, simd_shuffle_xor(xA, ushort(1)));
@@ -331,12 +332,12 @@ kernel void dit_qkfix_window_attention(device half *Qb [[buffer(0)]], device hal
         lA0 *= cA;
         lB0 *= cB;
 #pragma unroll
-        for (ushort i = 0; i < kOutSlots; ++i) oT0[i] *= ((i >> 2) & 1) ? cB : cA;
+        for (ushort i = 0; i < kOutSlots; ++i) oT0[i] *= slot_row_b<A9, kOutSlots>(i) ? cB : cA;
       }
       half4 hA = 0.0h, hB = 0.0h;
 #pragma unroll
       for (ushort i = 0; i < kScoreSlots; i += 4) {
-        const bool b = (i >> 2) & 1;
+        const bool b = slot_row_b<A9, kScoreSlots>(i);
         const float m = b ? mB0 : mA0;
         float4 t4 = float4(s0[i], s0[i + 1], s0[i + 2], s0[i + 3]);
         half4 ph = exp2(half4(max(t4 - m, -24.0f)));
@@ -357,5 +358,13 @@ kernel void dit_qkfix_window_attention(device half *Qb [[buffer(0)]], device hal
     }
     prev = max(prev, t1);
   }
-  window_finish(oT0, mA0, mB0, lA0, lB0, h, hl, q0, it.slot, sg * BQ, r0, cb, p, O, Op, ML);
+  window_finish<A9>(oT0, mA0, mB0, lA0, lB0, h, hl, q0, it.slot, sg * BQ, r0, cb, p, O, Op, ML);
 }
+template [[host_name("dit_qkfix_window_attention")]] [[kernel]] void dit_qkfix_window_attention_impl<false>(
+    device half *, device half *, device half *, device bfloat *, device const float *, device const float *,
+    constant WindowParams &, device const WindowItem *, device const int *, device half *, device float2 *, uint,
+    ushort, ushort);
+template [[host_name("dit_qkfix_window_attention_a9")]] [[kernel]] void dit_qkfix_window_attention_impl<true>(
+    device half *, device half *, device half *, device bfloat *, device const float *, device const float *,
+    constant WindowParams &, device const WindowItem *, device const int *, device half *, device float2 *, uint,
+    ushort, ushort);

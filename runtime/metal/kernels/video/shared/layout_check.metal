@@ -5,9 +5,10 @@
 
 using namespace h3;
 
-template <class QT, class ACC, int D>
+template <bool A9, class QT, class ACC, int D>
 static inline int slot_mismatches(device QT *base, ushort lane) {
   constexpr int BK = 32;
+  constexpr ushort sCap = 16 * BK / 32, oCap = 16 * D / 32;
   auto Q = mk<QT>(base, D, 64);
   auto mQ = Q.template slice<D, 16>(0, 0);
   auto mK = Q.template slice<D, BK>(0, 0);
@@ -20,19 +21,19 @@ static inline int slot_mismatches(device QT *base, ushort lane) {
   auto V = mk<half>((device half *)base, D, 64);
   auto V0 = V.template slice<D, BK>(0, 0);
   auto oT = oppv.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(pL)>, decltype(V0), float>();
-  const int r0 = lane_r0(lane), cb = lane_cb(lane);
+  const int r0 = lane_r0(lane), cb = lane_cb_t<A9>(lane);
   int bad = 0;
-  if (sT.get_capacity() != 16 * BK / 32 || pL.get_capacity() != 16 * BK / 32 || oT.get_capacity() != 16 * D / 32)
-    bad += 1000;
+  if (sT.get_capacity() != sCap || pL.get_capacity() != sCap || oT.get_capacity() != oCap)
+    return 1000;
   for (ushort i = 0; i < sT.get_capacity(); ++i) {
-    int row = r0 + 8 * ((i >> 2) & 1), col = 16 * (i >> 3) + cb + (i & 3);
+    int row = r0 + (slot_row_b<A9, sCap>(i) ? 8 : 0), col = slot_col<A9, sCap>(i, cb);
     auto a = sT.get_multidimensional_index(i);
     auto b = pL.get_multidimensional_index(i);
     bad += (a[0] != col || a[1] != row || !sT.is_valid_element(i));
     bad += (b[0] != col || b[1] != row || !pL.is_valid_element(i));
   }
   for (ushort i = 0; i < oT.get_capacity(); ++i) {
-    int row = r0 + 8 * ((i >> 2) & 1), col = 16 * (i >> 3) + cb + (i & 3);
+    int row = r0 + (slot_row_b<A9, oCap>(i) ? 8 : 0), col = slot_col<A9, oCap>(i, cb);
     auto a = oT.get_multidimensional_index(i);
     bad += (a[0] != col || a[1] != row || !oT.is_valid_element(i));
   }
@@ -40,9 +41,13 @@ static inline int slot_mismatches(device QT *base, ushort lane) {
 }
 
 // One simdgroup; buf: 64 x 128 fp16 scratch (contents unused).
-kernel void layout_check(device uchar *buf [[buffer(0)]], device int *out [[buffer(1)]],
-                         ushort lane [[thread_index_in_simdgroup]]) {
-  out[lane * 3 + 0] = slot_mismatches<int8_t, int, 128>((device int8_t *)buf, lane);
-  out[lane * 3 + 1] = slot_mismatches<half, float, 128>((device half *)buf, lane);
-  out[lane * 3 + 2] = slot_mismatches<half, float, 64>((device half *)buf, lane);
+template <bool A9>
+kernel void layout_check_impl(device uchar *buf [[buffer(0)]], device int *out [[buffer(1)]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+  out[lane * 3 + 0] = slot_mismatches<A9, int8_t, int, 128>((device int8_t *)buf, lane);
+  out[lane * 3 + 1] = slot_mismatches<A9, half, float, 128>((device half *)buf, lane);
+  out[lane * 3 + 2] = slot_mismatches<A9, half, float, 64>((device half *)buf, lane);
 }
+
+template [[host_name("layout_check")]] [[kernel]] void layout_check_impl<false>(device uchar *, device int *, ushort);
+template [[host_name("layout_check_a9")]] [[kernel]] void layout_check_impl<true>(device uchar *, device int *, ushort);

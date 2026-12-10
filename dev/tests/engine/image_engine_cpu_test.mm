@@ -31,17 +31,18 @@ void checkProfiles() {
               m6.maxRowsPerDispatch == shared.maxRowsPerDispatch && std::string_view(m6.qkv) == shared.qkv,
           "the DiT's profile is not the shared row with the image's QKV swizzle");
   // selection: the family's own, the highest at or below, the highest above every row
-  require(&selectImageProfile(deviceOf(10)) == &kM5 && &selectImageProfile(deviceOf(11)) == &kM6 &&
-              &selectImageProfile(deviceOf(12)) == &kM6,
+  require(&selectImageProfile(deviceOf(9)) == &kM4 && &selectImageProfile(deviceOf(10)) == &kM5 &&
+              &selectImageProfile(deviceOf(11)) == &kM6 && &selectImageProfile(deviceOf(12)) == &kM6,
           "a family does not select its profile");
   bool below = false;
   try {
-    (void)selectImageProfile(deviceOf(9));
+    (void)selectImageProfile(deviceOf(8));
   } catch (const std::invalid_argument &) {
     below = true;
   }
   require(below, "a family below every profile selects one");
-  require(untunedFamily(deviceOf(12)) && !untunedFamily(deviceOf(11)) && !untunedFamily(deviceOf(10)),
+  require(untunedFamily(deviceOf(12)) && !untunedFamily(deviceOf(11)) && !untunedFamily(deviceOf(10)) &&
+              !untunedFamily(deviceOf(9)),
           "untuned families differ");
 }
 
