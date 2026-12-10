@@ -247,6 +247,10 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.weights = arguments.weights;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.decodeShare = arguments.decodeShare;
+  // A lone prefill command keeps to three seconds: macOS aborts one that holds
+  // the GPU past the display's window (ImpactingInteractivity) and the engine
+  // restarts; eight seconds aborted here, three has not.
+  config.nativeLoop.engine.isolatedPrefillMilliseconds = 3000.0;
   return config;
 }
 

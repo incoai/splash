@@ -53,10 +53,14 @@ struct HyperConnection final {
   // (hyper_connection_norm_compiled). With `branch`, the streams first take
   // the block output `branch` by the injection weights `weights` holds, as
   // addCombine adds it, in the same dispatch. A register-tile projection
-  // reading the output prepares its own table.
+  // reading the output prepares its own table. `quarterThreadgroups` picks the
+  // quarter kernel where the GPU's pipeline holds 1,024 threads; a caller on a
+  // narrower one passes false and every row runs the 256-thread kernel, which
+  // sums the same.
   static void addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                       metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
-                      HyperShape shape, uint32_t rows, metal::MetalBuffer branch = {});
+                      HyperShape shape, uint32_t rows, metal::MetalBuffer branch = {},
+                      bool quarterThreadgroups = true);
   // silu(low / streams) in place or, with a table layout, into the table
   // alone, leaving `low` as it was: a mix's low step, where its down
   // projection does not apply it (LinearEpilogue::HyperLow).

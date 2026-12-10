@@ -11,6 +11,10 @@ namespace splash::ops {
 
 class RoPE final {
 public:
+  [[nodiscard]] static const char *tablePipeline(uint32_t targetPairs, bool tree, bool precise);
+  [[nodiscard]] static constexpr const char *draftRangePipeline(bool precise) noexcept {
+    return precise ? "rope_build_draft_range_tables_precise" : "rope_build_draft_range_tables";
+  }
   // The cosine and sine tables of the target's and the draft's rows at their
   // positions; the target's scaled by rows.target_scale, of targetPairs pairs
   // a row: those its attention rotates, as many as its inverse frequencies
@@ -24,7 +28,7 @@ public:
       metal::MetalBuffer draftInverseFrequencies,
       metal::MetalBuffer targetCosine, metal::MetalBuffer targetSine,
       metal::MetalBuffer draftCosine, metal::MetalBuffer draftSine,
-      RopeTableParams rows, uint32_t maximumRows,
+      RopeTableParams rows, uint32_t maximumRows, bool precise,
       uint32_t targetPairs = SPLASH_TARGET_ROPE_PAIRS);
   // The target's table rows of a decode step's rows (`step`), which its
   // selector lays out on the device: lane l's rows (`layout`, a
@@ -35,14 +39,14 @@ public:
   static void addTreeTables(metal::CommandGraph &graph, metal::MetalBuffer layout, metal::MetalBuffer tree,
                             std::span<const uint32_t> anchors, metal::MetalBuffer targetInverseFrequencies,
                             metal::MetalBuffer targetCosine, metal::MetalBuffer targetSine, const StepRows &step,
-                            float scale, uint32_t targetPairs = SPLASH_TARGET_ROPE_PAIRS);
+                            float scale, bool precise, uint32_t targetPairs = SPLASH_TARGET_ROPE_PAIRS);
   // The draft tables addTables writes, for `rows` rows of the consecutive
   // positions from startPosition on.
   static void addDraftRangeTables(metal::CommandGraph &graph,
                                   metal::MetalBuffer draftInverseFrequencies,
                                   metal::MetalBuffer draftCosine,
                                   metal::MetalBuffer draftSine, uint32_t rows,
-                                  uint32_t startPosition, uint32_t maximumRows);
+                                  uint32_t startPosition, uint32_t maximumRows, bool precise);
 };
 
 } // namespace splash::ops

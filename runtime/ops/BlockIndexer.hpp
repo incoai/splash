@@ -112,6 +112,10 @@ struct IndexerCommit final {
 };
 
 struct BlockIndexer final {
+  [[nodiscard]] static constexpr const char *poolPipeline(bool tree, bool precise) noexcept {
+    return tree ? (precise ? "block_indexer_pool_tree_precise" : "block_indexer_pool_tree")
+                : (precise ? "block_indexer_pool_precise" : "block_indexer_pool");
+  }
   // The complete blocks of BLOCK_INDEXER_BLOCK tokens before the last of
   // `rows` rows from `firstPosition`, its own included.
   [[nodiscard]] static constexpr uint64_t completeBlocks(uint64_t firstPosition, uint32_t rows) noexcept {
@@ -140,7 +144,8 @@ struct BlockIndexer final {
   // ropeScale, as the queries' tables are: YaRN's attention factor, 1
   // without YaRN.
   static void addPool(metal::CommandGraph &graph, const IndexerSequenceBlocks &blocks, const NormWeights &keyNorm,
-                      metal::MetalBuffer inverseFrequencies, float ropeScale, const IndexerSequence &sequence);
+                      metal::MetalBuffer inverseFrequencies, float ropeScale, const IndexerSequence &sequence,
+                      bool precise);
   // A prompt sequence's rows' scores of their complete blocks' pooled keys
   // and, from them, their bitmaps, in batches of the score scratch's
   // scoreRows rows.
@@ -151,7 +156,7 @@ struct BlockIndexer final {
   // a row per row of the step); none goes into the index.
   static void addTreePool(metal::CommandGraph &graph, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
                           const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
-                          const IndexerTreeRows &rows);
+                          const IndexerTreeRows &rows, bool precise);
   // Tree selection shards its radix passes across GPU cores once the largest
   // lane's anchor has more than this many complete blocks (128K tokens), with
   // selectScratchRowBytes() of scratch a row of the step.

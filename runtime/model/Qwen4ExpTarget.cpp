@@ -170,8 +170,12 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   const ops::LinearScratch scratch = step.buffers.linearScratch;
   const ops::Linear &linear = this->linear(step);
   const ops::HyperShape hs = hyperShape(geometry_);
+  // Apple8's hyper-connection norm pipeline holds 896 threads, under the
+  // quarter kernel's 1,024: every row runs the 256-thread kernel there, which
+  // sums the same.
   ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
-                                step.rows, combines ? h.branch : metal::MetalBuffer{});
+                                step.rows, combines ? h.branch : metal::MetalBuffer{},
+                                backend_.capabilities().gpuClass() != GpuClass::Apple8);
   // The down projection's plan runs the low step as its epilogue where its
   // tile takes it and the up projection reads the low rows plain: the low
   // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
@@ -430,7 +434,7 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
     const ops::IndexerSequence rows = qsaRows(sequence);
     ops::BlockIndexer::addPool(step.graph, {step.blocks[index].records, step.blocks[index].count, keys, pending},
                                indexer.keyNorm, b.ropeInverseFrequencies, geometry_.ropeScaling.attentionFactor(),
-                               rows);
+                               rows, operators_.calibration().preciseRope);
     ops::BlockIndexer::addPending(step.graph, keys, pending, steps_.qsaPending(sequence.auxiliaryOut, layer),
                                   rows.firstPosition, sequence.rows);
     for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
@@ -526,7 +530,7 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
                                  {step.laneBlocks.records, std::span(step.laneBlocks.counts).first(lanes),
                                   step.laneBlocks.laneRecords, keys, std::span(pending).first(lanes)},
                                  blockKeys, indexer.keyNorm, b.ropeInverseFrequencies,
-                                 geometry_.ropeScaling.attentionFactor(), tree);
+                                 geometry_.ropeScaling.attentionFactor(), tree, operators_.calibration().preciseRope);
   if (!sparse) return std::vector<ops::AttentionBlocks>(lanes, {h.qsaLists, h.qsaListCounts, 0, 0});
   const metal::MetalBuffer rowMasks = rowsOf<uint32_t>(h.qsaRowMasks, 0, step.rows, 1);
   const ops::AttentionBlocks lists{h.qsaLists, h.qsaListCounts, h.listStride, 0, {}, {}, rowMasks};

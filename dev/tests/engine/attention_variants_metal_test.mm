@@ -1059,6 +1059,7 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
 // The tables of 64 pairs a row: each row's angle, its position times the
 // pair's inverse frequency of theta 1e4, NeoX's, to the KV ceiling.
 void checkRopeTables(metal::MetalBackend &backend) {
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).preciseRope;
   const std::vector<uint32_t> positions{0, 1, 511, 512, 4097, 262143, kv::kMaximumLogicalTokens - 1};
   const auto rows = uint32_t(positions.size());
   const metal::MetalBuffer targetPositions = zeroed(backend, rows * 3 * 4);
@@ -1070,12 +1071,14 @@ void checkRopeTables(metal::MetalBackend &backend) {
   const metal::MetalBuffer draft = zeroed(backend, SPLASH_DRAFT_ROPE_PAIRS * 4);
   metal::CommandGraph graph;
   ops::RoPE::addTables(graph, targetPositions, draft, inverse, draft, cosine, sine, draft, draft, {rows, 0, 1.0F},
-                       2048, kRotaryPairs);
-  require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == "rope_build_tables_p64",
+                       2048, precise, kRotaryPairs);
+  const char *pipeline = backend.capabilities().appleGpuFamily < 9 ? "rope_build_tables_p64_precise"
+                                                                  : "rope_build_tables_p64";
+  require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == pipeline,
           "tables of 64 pairs run another kernel");
   rejects([&] {
     ops::RoPE::addTables(graph, targetPositions, draft, inverse, draft, cosine, sine, draft, draft, {rows, 0, 1.0F},
-                         2048, 48);
+                         2048, precise, 48);
   }, "no RoPE table kernel for the target's rotary pairs", "tables of pairs no kernel builds were accepted");
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   double largest = 0;

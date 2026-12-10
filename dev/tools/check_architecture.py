@@ -456,7 +456,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # --ple-file-cache, off unless given, which lets a streamed MLX table read its
 # scales and biases through the file cache while the host has room for them
 # (RuntimeResourcesConfig::pleFileCache).
-ENGINE_LINE_BUDGET = 35_611
+# 35,633 adds 22 for Apple8: its attention row, the three-second bound on a
+# lone prefill command, the 128 rows its first command takes, and precise RoPE
+# tables.
+ENGINE_LINE_BUDGET = 35_633
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
