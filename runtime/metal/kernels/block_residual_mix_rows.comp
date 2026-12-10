@@ -1,0 +1,269 @@
+// block_residual_mix_rows / block_residual_mix_norm_rows (+ _f32): the
+// many-row block residual mixes (metal/abi/BlockResidualMix.h, the Metal
+// originals shared/block_residual_mix_rows.metal). A threadgroup of 256 a
+// row (and a mix, grid y, of block_residual_mix_rows): its row's states'
+// inverse RMS norms and its queries' softmax weights from one pass over the
+// row's states, then each query's outputs from them. block_residual_mix_norm
+// rows instead gives each query's output its own weighted RMS norm into bf16
+// rows. Current rows bf16 (a layer's input) or fp32 (-DCURRENT_F32, a
+// residual inside a layer). -DNORM selects the norm kernel.
+// The Metal kernel reduces each sum by simd_sum over the threadgroup's
+// simdgroups; this one reduces over fixed groups of 32 threads through
+// shared memory — one deterministic order, same parked values.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define kRowStates 5u
+#define kRowQueries 4u
+#define kRowNorms 3u
+#define kRowGroups 8u
+#define kSums 25u
+#define kRmsEpsilon 1e-6
+
+#ifdef NORM
+// block_residual_mix_norm_rows: {stack, current, queries, norm0..2,
+// output0..2, params}; grid rows.
+layout(set = 0, binding = 0, std430) readonly buffer Stack { uint16_t v[]; } stackBuf;
+#ifdef CURRENT_F32
+layout(set = 0, binding = 1, std430) readonly buffer Current { float v[]; } currentBuf;
+#else
+layout(set = 0, binding = 1, std430) readonly buffer Current { uint16_t v[]; } currentBuf;
+#endif
+layout(set = 0, binding = 2, std430) readonly buffer Queries { float v[]; } queriesBuf;
+layout(set = 0, binding = 3, std430) readonly buffer Norm0 { float v[]; } norm0;
+layout(set = 0, binding = 4, std430) readonly buffer Norm1 { float v[]; } norm1;
+layout(set = 0, binding = 5, std430) readonly buffer Norm2 { float v[]; } norm2;
+layout(set = 0, binding = 6, std430) writeonly buffer Out0 { uint16_t v[]; } output0;
+layout(set = 0, binding = 7, std430) writeonly buffer Out1 { uint16_t v[]; } output1;
+layout(set = 0, binding = 8, std430) writeonly buffer Out2 { uint16_t v[]; } output2;
+layout(set = 0, binding = 9, std140) uniform Params { uvec4 mix0; uvec4 mix1; uvec4 mixesTail; uvec4 tail; } params;
+#else
+// block_residual_mix_rows: {stack0, current0, queries0, output0,
+// normalized0, stack1, current1, queries1, output1, normalized1, params};
+// grid (rows, mixes).
+layout(set = 0, binding = 0, std430) readonly buffer Stack0 { uint16_t v[]; } stack0;
+#ifdef CURRENT_F32
+layout(set = 0, binding = 1, std430) readonly buffer Cur0 { float v[]; } cur0;
+#else
+layout(set = 0, binding = 1, std430) readonly buffer Cur0 { uint16_t v[]; } cur0;
+#endif
+layout(set = 0, binding = 2, std430) readonly buffer Queries0 { float v[]; } queries0;
+layout(set = 0, binding = 3, std430) buffer Output0 { float v[]; } output0Buf;
+layout(set = 0, binding = 4, std430) writeonly buffer Norm0Buf { uint16_t v[]; } normalized0;
+layout(set = 0, binding = 5, std430) readonly buffer Stack1 { uint16_t v[]; } stack1;
+#ifdef CURRENT_F32
+layout(set = 0, binding = 6, std430) readonly buffer Cur1 { float v[]; } cur1;
+#else
+layout(set = 0, binding = 6, std430) readonly buffer Cur1 { uint16_t v[]; } cur1;
+#endif
+layout(set = 0, binding = 7, std430) readonly buffer Queries1 { float v[]; } queries1;
+layout(set = 0, binding = 8, std430) buffer Output1 { float v[]; } output1Buf;
+layout(set = 0, binding = 9, std430) writeonly buffer Norm1Buf { uint16_t v[]; } normalized1;
+layout(set = 0, binding = 10, std140) uniform Params { uvec4 mix0; uvec4 mix1; uvec4 mixesTail; uvec4 tail; } params;
+#endif
+
+// BlockResidualMixesParams (56 bytes): two BlockResidualMixParams {rows,
+// hidden, stack, queries, stack_plane, scale} of six words each, then
+// `mixes` (word 12) and `normalized` (word 13). The uniform is indexed flat.
+#define MIXFIELD(m, f) paramWord(6u * (m) + (f))
+uint paramWord(uint i) {
+  const uint w = i / 4u, e = i % 4u;
+  uvec4 v = w == 0u ? params.mix0 : w == 1u ? params.mix1
+            : w == 2u ? params.mixesTail : params.tail;
+  return e == 0u ? v.x : e == 1u ? v.y : e == 2u ? v.z : v.w;
+}
+
+float bf16f(uint16_t v) { return uintBitsToFloat(uint(v) << 16u); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+
+shared float stage[256];
+shared float partials[kSums * kRowGroups];
+shared float inverse[kRowStates];
+shared float weights[kRowQueries * kRowStates];
+shared float output_inverse[kRowNorms];
+shared float total_of[kSums];
+
+// The row's state s at column d: the stack's planes first (bf16), then the
+// current row.
+#ifdef NORM
+float state(uint m, uint s, uint d) {
+  const uint hidden = MIXFIELD(m, 1u), stack = MIXFIELD(m, 2u), plane = MIXFIELD(m, 4u);
+  if (s < stack) return bf16f(stackBuf.v[s * plane + d]);
+#ifdef CURRENT_F32
+  return currentBuf.v[d];
+#else
+  return bf16f(currentBuf.v[d]);
+#endif
+}
+#else
+float state(uint m, uint s, uint d) {
+  const uint stack = MIXFIELD(m, 2u), plane = MIXFIELD(m, 4u);
+  if (s < stack) {
+    const uint v = m == 0u ? stack0.v[s * plane + d] : stack1.v[s * plane + d];
+    return bf16f(uint16_t(v));
+  }
+#ifdef CURRENT_F32
+  return m == 0u ? cur0.v[d] : cur1.v[d];
+#else
+  const uint v = m == 0u ? cur0.v[d] : cur1.v[d];
+  return bf16f(uint16_t(v));
+#endif
+}
+float queryAt(uint m, uint q, uint d) { return m == 0u ? queries0.v[q * MIXFIELD(m, 1u) + d] : queries1.v[q * MIXFIELD(m, 1u) + d]; }
+#endif
+
+// Phase one: each state's squares and each query's dot with it over the
+// thread's columns, reduced through shared memory in groups of 32 threads.
+void mix_weights(uint m, uint row, uint tid) {
+  const uint hidden = MIXFIELD(m, 1u), stack = MIXFIELD(m, 2u), queries = MIXFIELD(m, 3u);
+  const uint states = stack + 1u;
+  float sums[kSums];
+  for (uint i = 0u; i < kSums; ++i) sums[i] = 0.0f;
+  for (uint d = tid; d < hidden; d += 256u) {
+    float qv[kRowQueries];
+    for (uint q = 0u; q < kRowQueries; ++q)
+      qv[q] = q < queries ?
+#ifdef NORM
+              queriesBuf.v[q * hidden + d]
+#else
+              queryAt(m, q, d)
+#endif
+              : 0.0f;
+    for (uint s = 0u; s < kRowStates; ++s)
+      if (s < states) {
+        const float x = state(m, s, d);
+        sums[s] += x * x;
+        for (uint q = 0u; q < kRowQueries; ++q) sums[kRowStates + q * kRowStates + s] += qv[q] * x;
+      }
+  }
+  // Per-32-thread-group partial of each sum: a group-leader pass.
+  for (uint i = 0u; i < kSums; ++i) {
+    stage[tid] = sums[i];
+    barrier();
+    if (tid < kRowGroups) {
+      float t = 0.0f;
+      for (uint l = 0u; l < 32u; ++l) t += stage[tid * 32u + l];
+      partials[i * kRowGroups + tid] = t;
+    }
+    barrier();
+  }
+  if (tid < kSums) {
+    float t = 0.0f;
+    for (uint g = 0u; g < kRowGroups; ++g) t += partials[tid * kRowGroups + g];
+    total_of[tid] = t;
+  }
+  barrier();
+  if (tid < states) inverse[tid] = inversesqrt(total_of[tid] / float(hidden) + kRmsEpsilon);
+  barrier();
+  if (tid >= kRowStates && tid < kSums) {
+    const uint s = (tid - kRowStates) % kRowStates, q = (tid - kRowStates) / kRowStates;
+    if (q < queries && s < states) weights[tid - kRowStates] = total_of[tid] * inverse[s];
+  }
+  barrier();
+  // Thread 0's softmax of each query's scaled scores over the states.
+  if (tid == 0u) {
+    const float scale = uintBitsToFloat(paramWord(6u * m + 5u));
+    for (uint q = 0u; q < queries; ++q) {
+      float maximum = -3.402823466e38;
+      for (uint s = 0u; s < states; ++s) maximum = max(maximum, weights[q * kRowStates + s] * scale);
+      float total = 0.0f;
+      for (uint s = 0u; s < states; ++s) {
+        weights[q * kRowStates + s] = exp(weights[q * kRowStates + s] * scale - maximum);
+        total += weights[q * kRowStates + s];
+      }
+      for (uint s = 0u; s < states; ++s) weights[q * kRowStates + s] /= total;
+    }
+  }
+  barrier();
+}
+
+// Query q's output at column d from the parked norms and weights.
+float mix_output(uint m, uint q, uint d) {
+  const uint states = MIXFIELD(m, 2u) + 1u;
+  float sum = 0.0f;
+  for (uint s = 0u; s < states; ++s)
+    sum += weights[q * kRowStates + s] * (state(m, s, d) * inverse[s]);
+  return sum;
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationIndex;
+  const uint row = gl_WorkGroupID.x;
+#ifdef NORM
+  const uint m = 0u;
+  if (row >= MIXFIELD(0u, 0u)) return;
+  mix_weights(0u, row, tid);
+  const uint hidden = MIXFIELD(0u, 1u), queries = MIXFIELD(0u, 3u);
+  for (uint q = 0u; q < queries; ++q) {
+    stage[tid] = 0.0f;
+    float squares = 0.0f;
+    for (uint d = tid; d < hidden; d += 256u) {
+      const float o = mix_output(0u, q, d);
+      squares += o * o;
+    }
+    stage[tid] = squares;
+    barrier();
+    if (tid == 0u) {
+      float t = 0.0f;
+      for (uint l = 0u; l < 256u; ++l) t += stage[l];
+      output_inverse[q] = inversesqrt(t / float(hidden) + kRmsEpsilon);
+    }
+    barrier();
+    const float inv = output_inverse[q];
+    for (uint d = tid; d < hidden; d += 256u) {
+      const float norm = q == 0u ? norm0.v[d] : q == 1u ? norm1.v[d] : norm2.v[d];
+      const uint16_t v = bf16Of((mix_output(0u, q, d) * inv) * norm);
+      if (q == 0u) output0.v[row * hidden + d] = v;
+      else if (q == 1u) output1.v[row * hidden + d] = v;
+      else output2.v[row * hidden + d] = v;
+    }
+  }
+#else
+  const uint m = gl_WorkGroupID.y;
+  if (m >= paramWord(12u)) return;
+  if (row >= MIXFIELD(m, 0u)) return;
+  mix_weights(m, row, tid);
+  const uint hidden = MIXFIELD(m, 1u), queries = MIXFIELD(m, 3u);
+  for (uint q = 0u; q < queries; ++q)
+    for (uint d = tid; d < hidden; d += 256u) {
+      const uint64_t at = (uint64_t(row) * queries + q) * hidden + d;
+      if (m == 0u) output0Buf.v[uint(at)] = mix_output(m, q, d);
+      else output1Buf.v[uint(at)] = mix_output(m, q, d);
+    }
+  // mixes.normalized: each query's fp32 row through the message gates' input
+  // normalization into bf16 (kernels/common/message_gate_normalize.h).
+  if (paramWord(13u) != 0u) {
+    memoryBarrierBuffer();
+    barrier();
+    for (uint q = 0u; q < queries; ++q) {
+      float squares = 0.0f;
+      const uint64_t base = (uint64_t(row) * queries + q) * hidden;
+      for (uint d = tid; d < hidden; d += 256u) {
+        const float v = m == 0u ? output0Buf.v[uint(base + d)] : output1Buf.v[uint(base + d)];
+        squares += v * v;
+      }
+      stage[tid] = squares;
+      barrier();
+      if (tid == 0u) {
+        float t = 0.0f;
+        for (uint l = 0u; l < 256u; ++l) t += stage[l];
+        stage[0] = inversesqrt(t / float(hidden) + kRmsEpsilon);
+      }
+      barrier();
+      const float scale = stage[0];
+      barrier();
+      for (uint d = tid; d < hidden; d += 256u) {
+        const float v = m == 0u ? output0Buf.v[uint(base + d)] : output1Buf.v[uint(base + d)];
+        if (m == 0u) normalized0.v[uint(base + d)] = bf16Of(v * scale);
+        else normalized1.v[uint(base + d)] = bf16Of(v * scale);
+      }
+      barrier();
+    }
+  }
+#endif
+}

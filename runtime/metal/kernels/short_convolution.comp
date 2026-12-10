@@ -1,0 +1,184 @@
+// short_convolution / short_convolution_sum: the causal depthwise short
+// convolution (metal/abi/ShortConvolution.h, the Metal original
+// shared/short_convolution.metal). A threadgroup of 256 channels of one row,
+// grid (row, channel group, sequence): tap k of channel c reads the input k
+// rows back (before the sequence's first row from its state_in), each sum
+// plus the row's input over the divisor rounded to bf16, onto the residual
+// where p.residual. Rows past a sequence's write its states (write_state,
+// state_out) and each capture's. A verify block's rows (p.tree) follow their
+// paths and copy their input into the tape. -DSUM for the fp32 output over a
+// bf16 residual (SHORT_CONVOLUTION_OUTPUT_SUM); the plain entry takes bf16
+// output over an fp32 residual.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define kTaps 4u
+#define kStateRows 3
+#define kCaptures 4u
+#define kMaxLanes 8u
+
+layout(set = 0, binding = 0, std430) readonly buffer Input { uint16_t v[]; } inputBuf;
+layout(set = 0, binding = 1, std430) readonly buffer StateIn0 { uint16_t v[]; } stateIn0;
+layout(set = 0, binding = 2, std430) readonly buffer StateIn1 { uint16_t v[]; } stateIn1;
+layout(set = 0, binding = 3, std430) readonly buffer StateIn2 { uint16_t v[]; } stateIn2;
+layout(set = 0, binding = 4, std430) readonly buffer StateIn3 { uint16_t v[]; } stateIn3;
+layout(set = 0, binding = 5, std430) readonly buffer StateIn4 { uint16_t v[]; } stateIn4;
+layout(set = 0, binding = 6, std430) readonly buffer StateIn5 { uint16_t v[]; } stateIn5;
+layout(set = 0, binding = 7, std430) readonly buffer StateIn6 { uint16_t v[]; } stateIn6;
+layout(set = 0, binding = 8, std430) readonly buffer StateIn7 { uint16_t v[]; } stateIn7;
+layout(set = 0, binding = 9, std430) writeonly buffer StateOut0 { uint16_t v[]; } stateOut0;
+layout(set = 0, binding = 10, std430) writeonly buffer StateOut1 { uint16_t v[]; } stateOut1;
+layout(set = 0, binding = 11, std430) writeonly buffer StateOut2 { uint16_t v[]; } stateOut2;
+layout(set = 0, binding = 12, std430) writeonly buffer StateOut3 { uint16_t v[]; } stateOut3;
+layout(set = 0, binding = 13, std430) writeonly buffer StateOut4 { uint16_t v[]; } stateOut4;
+layout(set = 0, binding = 14, std430) writeonly buffer StateOut5 { uint16_t v[]; } stateOut5;
+layout(set = 0, binding = 15, std430) writeonly buffer StateOut6 { uint16_t v[]; } stateOut6;
+layout(set = 0, binding = 16, std430) writeonly buffer StateOut7 { uint16_t v[]; } stateOut7;
+layout(set = 0, binding = 17, std430) readonly buffer Taps { float v[]; } tapsBuf;
+layout(set = 0, binding = 18, std430) readonly buffer DynTaps { uint16_t v[]; } dynTaps;
+#ifdef SUM
+layout(set = 0, binding = 19, std430) readonly buffer Residual { uint16_t v[]; } residualBuf;
+layout(set = 0, binding = 20, std430) writeonly buffer Output { float v[]; } outputBuf;
+#else
+layout(set = 0, binding = 19, std430) readonly buffer Residual { float v[]; } residualBuf;
+layout(set = 0, binding = 20, std430) writeonly buffer Output { uint16_t v[]; } outputBuf;
+#endif
+layout(set = 0, binding = 21, std430) readonly buffer Layout { uvec2 v[]; } layoutBuf;
+layout(set = 0, binding = 22, std430) readonly buffer Tree { uvec2 v[]; } treeBuf;
+layout(set = 0, binding = 23, std430) writeonly buffer Tape { uint16_t v[]; } tapeBuf;
+layout(set = 0, binding = 24, std430) writeonly buffer Capture0 { uint16_t v[]; } capture0;
+layout(set = 0, binding = 25, std430) writeonly buffer Capture1 { uint16_t v[]; } capture1;
+layout(set = 0, binding = 26, std430) writeonly buffer Capture2 { uint16_t v[]; } capture2;
+layout(set = 0, binding = 27, std430) writeonly buffer Capture3 { uint16_t v[]; } capture3;
+layout(set = 0, binding = 28, std140) uniform Params {
+  uvec4 w0;
+  uvec4 w1;
+  uvec4 w2;
+  uvec4 w3;
+  uvec4 w4;
+  uvec4 w5;
+  uvec4 w6;
+} params;
+
+// ShortConvolutionParams (104 bytes = 26 words), flat: rows, channels,
+// heads, output, residual, write_state, tree, sequences, state_stride,
+// state_column, divisor, captures, captures_only, dynamic_stride,
+// capture_sequences[4], capture_rows[4], input_stride, input_column,
+// pair_input_column, pair_state_column.
+uint pword(uint i) {
+  const uint w = i / 4u, e = i % 4u;
+  const uvec4 v = w == 0u ? params.w0 : w == 1u ? params.w1 : w == 2u ? params.w2
+                  : w == 3u ? params.w3 : w == 4u ? params.w4 : w == 5u ? params.w5 : params.w6;
+  return e == 0u ? v.x : e == 1u ? v.y : e == 2u ? v.z : v.w;
+}
+
+float bf16f(uint16_t v) { return uintBitsToFloat(uint(v) << 16u); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+
+uint16_t state_in(uint lane, uint i) {
+  return lane == 0u ? stateIn0.v[i] : lane == 1u ? stateIn1.v[i] : lane == 2u ? stateIn2.v[i]
+         : lane == 3u ? stateIn3.v[i] : lane == 4u ? stateIn4.v[i] : lane == 5u ? stateIn5.v[i]
+         : lane == 6u ? stateIn6.v[i] : stateIn7.v[i];
+}
+void state_out(uint lane, uint i, uint16_t v) {
+  if (lane == 0u) stateOut0.v[i] = v;
+  else if (lane == 1u) stateOut1.v[i] = v;
+  else if (lane == 2u) stateOut2.v[i] = v;
+  else if (lane == 3u) stateOut3.v[i] = v;
+  else if (lane == 4u) stateOut4.v[i] = v;
+  else if (lane == 5u) stateOut5.v[i] = v;
+  else if (lane == 6u) stateOut6.v[i] = v;
+  else stateOut7.v[i] = v;
+}
+void capture_out(uint q, uint i, uint16_t v) {
+  if (q == 0u) capture0.v[i] = v;
+  else if (q == 1u) capture1.v[i] = v;
+  else if (q == 2u) capture2.v[i] = v;
+  else capture3.v[i] = v;
+}
+
+// Row `depth` of a path's row mask, lowest first.
+uint path_row(uint path, uint depth) {
+  for (uint i = 0u; i < depth; ++i) path &= path - 1u;
+  return findLSB(path);
+}
+
+void main() {
+  const uint c = gl_WorkGroupID.y * 256u + gl_LocalInvocationIndex;
+  const uint row = gl_WorkGroupID.x, s = gl_WorkGroupID.z;
+  const uint channels = pword(1u), sequences = pword(7u);
+  const uint state_stride = pword(8u), state_column = pword(9u);
+  const uint input_stride = pword(22u);
+  if (c >= channels || s >= min(sequences, kMaxLanes)) return;
+  const uvec2 lane = layoutBuf.v[s];
+  const uint total_rows = pword(0u);
+  if (uint64_t(lane.x) + lane.y > total_rows) return;
+  const uint64_t sequence0 = uint64_t(lane.x) * input_stride + pword(23u);
+  const uint64_t column = uint64_t(state_column) + c;
+  const bool has_tree = pword(6u) != 0u;
+
+  // The row `t` rows into the sequence's input, or its state before.
+  if (row < lane.y) {
+    if (pword(12u) != 0u) return; // captures_only
+    const uint packed_row = lane.x + row;
+    const uvec2 tr = has_tree ? treeBuf.v[packed_row] : uvec2(0u);
+    const uint path = has_tree ? tr.x : 0u;
+    const int depth = has_tree ? int(tr.y >> 16u) : int(row);
+    const float own = bf16f(inputBuf.v[uint(sequence0) + row * input_stride + c]);
+    const uint heads = pword(2u);
+    const uint dynamic0 = packed_row * pword(13u) +
+                          (heads != 0u ? c / (channels / heads) : 0u) * kTaps;
+    // The taps' products and the row's input, over the divisor, bf16-rounded.
+    float sum = 0.0f;
+    for (uint k = 0u; k < kTaps; ++k) {
+      const int back = depth - int(k);
+      const float weight = tapsBuf.v[c * kTaps + (kTaps - 1u - k)] +
+                           (heads != 0u ? bf16f(dynTaps.v[dynamic0 + k]) : 0.0f);
+      int t = back;
+      if (back >= 0 && has_tree) t = int(path_row(path, uint(back)));
+      const uint16_t x = t >= 0 ? inputBuf.v[uint(sequence0) + uint(t) * input_stride + c]
+                                : state_in(s, uint(uint64_t(kStateRows + t) * state_stride + column));
+      sum = fma(weight, bf16f(x), sum);
+    }
+    const float y = bf16f(bf16Of((sum + own) / uintBitsToFloat(pword(10u))));
+    const uint i = packed_row * channels + c;
+    const float base = pword(4u) != 0u ?
+#ifdef SUM
+                       bf16f(residualBuf.v[i])
+#else
+                       residualBuf.v[i]
+#endif
+                       : 0.0f;
+#ifdef SUM
+    outputBuf.v[i] = base + y;
+#else
+    outputBuf.v[i] = bf16Of(base + y);
+#endif
+    if (has_tree) tapeBuf.v[uint(uint64_t(packed_row) * state_stride + column)] = inputBuf.v[uint(sequence0) + row * input_stride + c];
+    return;
+  }
+  // Rows past the sequence's write its states: slot 0 the state after its
+  // rows, slot q+1 capture q's.
+  const uint past = row - lane.y, j = past % uint(kStateRows), slot = past / uint(kStateRows);
+  if (slot == 0u) {
+    if (pword(5u) != 0u && pword(12u) == 0u) {
+      const int t = int(lane.y) - kStateRows + int(j);
+      const uint16_t x = t >= 0 ? inputBuf.v[uint(sequence0) + uint(t) * input_stride + c]
+                                : state_in(s, uint(uint64_t(kStateRows + t) * state_stride + column));
+      state_out(s, uint(uint64_t(j) * state_stride + column), x);
+    }
+    return;
+  }
+  const uint q = slot - 1u;
+  if (q < pword(11u) && pword(14u + q) == s) {
+    const int t = int(pword(18u + q)) - kStateRows + int(j);
+    const uint16_t x = t >= 0 ? inputBuf.v[uint(sequence0) + uint(t) * input_stride + c]
+                              : state_in(s, uint(uint64_t(kStateRows + t) * state_stride + column));
+    capture_out(q, uint(uint64_t(j) * state_stride + column), x);
+  }
+}

@@ -89,6 +89,7 @@ PLANE_RD(umeta, umrd)
 #define q80_weight u_q80_weight
 #define q40_weight u_q40_weight
 #define q4k_weight u_q4k_weight
+#define q5k_weight u_q5k_weight
 #define q6k_weight u_q6k_weight
 #include "gguf_planes.glsl"
 #undef w0rd8
@@ -112,6 +113,7 @@ PLANE_RD(umeta, umrd)
 #undef q80_weight
 #undef q40_weight
 #undef q4k_weight
+#undef q5k_weight
 #undef q6k_weight
 #endif
 

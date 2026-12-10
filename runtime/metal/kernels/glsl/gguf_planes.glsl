@@ -110,6 +110,31 @@ float q4k_weight(uint column, uint k, uint K) {
   return fma(fp16f(mrd16(m)) * float(sc), float(code), -(fp16f(mrd16(m + 2u)) * float(mn)));
 }
 
+// A Q5_K row's element: low 4 bits in plane0 as Q4_K, the fifth bits in
+// plane1 (one byte per 8-element chunk, its bit j the fifth bit of code j —
+// FmtQ5K of common/quant_formats.h); meta as Q4_K: value = (d sc) q - dmin mn.
+float q5k_weight(uint column, uint k, uint K) {
+  const uint g = k / 32u, s = quant_slot(k % 32u);
+  const uint c = s / 8u, e8 = s % 8u;
+  const uint lo = (w0rd32(plane_byte(column, g, K, 16u, 4u * c)) >>
+                   (4u * (e8 / 2u) + 16u * (e8 % 2u))) & 15u;
+  const uint hi = (w1rd8(plane_byte(column, g, K, 4u, c)) >> e8) & 1u;
+  const uint64_t m = meta_byte(column, g, K, 8u, 16u);
+  const uint j = g % 8u;
+  uint sc, mn;
+  if (j < 4u) {
+    const uint sh = 8u * j;
+    sc = (mrd32(m + 4u) >> sh) & 63u;
+    mn = (mrd32(m + 8u) >> sh) & 63u;
+  } else {
+    const uint sh = 8u * (j - 4u), w = mrd32(m + 12u) >> sh;
+    sc = (w & 15u) | ((((mrd32(m + 4u) >> sh) >> 6u) & 3u) << 4u);
+    mn = ((w >> 4u) & 15u) | ((((mrd32(m + 8u) >> sh) >> 6u) & 3u) << 4u);
+  }
+  return fma(fp16f(mrd16(m)) * float(sc), float(lo | (hi << 4u)),
+             -(fp16f(mrd16(m + 2u)) * float(mn)));
+}
+
 // A Q6_K row's element: low 4 bits in plane0, high 2 in plane1 (a 16-byte
 // int8 scale field then half d in the meta unit — FmtQ6K of
 // common/quant_formats.h): value = d * sc * (q - 32), sc its 16-group's.

@@ -102,7 +102,10 @@ void main() {
   for (uint i = 0u; i < 32u; ++i) acc[i] = 0.0f;
   for (uint k = 0u; k < K; ++k) {
 #ifdef KFMT
-    const float w = KFMT == 0u ? q4k_weight(column, k, K) : q6k_weight(column, k, K);
+    const float w = KFMT == 0u  ? q4k_weight(column, k, K)
+                    : KFMT == 5u ? q5k_weight(column, k, K)
+                    : KFMT == 8u ? q80_weight(column, k, K)
+                                 : q6k_weight(column, k, K);
 #else
     const float w = affine_weight(column, k, K, AF_BITS, AF_MG);
 #endif

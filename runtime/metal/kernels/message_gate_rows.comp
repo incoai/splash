@@ -1,0 +1,193 @@
+// message_gate_rows_bf16 (+ _f32 with -DWEIGHT_F32): the many-row fused
+// message gate (metal/abi/MessageGate.h, the Metal original
+// shared/message_gate.metal's message_gate_rows). A threadgroup of 256 runs
+// a gate of a tile of 32 rows, grid (tiles, 1, gates): each row's and
+// message's inverse RMS; the rank values, the down projection of the
+// normalized concatenation (each normalized value and each rank value
+// rounded to bf16); forget, gain and the gated row in fp32 into the scratch;
+// then the weighted RMS norm into the bf16 output. The Metal kernel runs its
+// products on simdgroup 8x8 MMA; this port sums serially — the values differ
+// only by fp32 sum order.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define kTileRows 32u
+#define kGates 3u
+#define kRmsEpsilon 1e-6
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuf { float v[]; } xBuf;
+layout(set = 0, binding = 1, std430) readonly buffer MsgBuf { float v[]; } msgBuf;
+#ifdef WEIGHT_F32
+layout(set = 0, binding = 2, std430) readonly buffer Down0 { float v[]; } down0;
+layout(set = 0, binding = 3, std430) readonly buffer Down1 { float v[]; } down1;
+layout(set = 0, binding = 4, std430) readonly buffer Down2 { float v[]; } down2;
+layout(set = 0, binding = 5, std430) readonly buffer Forget0 { float v[]; } forget0;
+layout(set = 0, binding = 6, std430) readonly buffer Forget1 { float v[]; } forget1;
+layout(set = 0, binding = 7, std430) readonly buffer Forget2 { float v[]; } forget2;
+layout(set = 0, binding = 8, std430) readonly buffer Gain0 { float v[]; } gain0;
+layout(set = 0, binding = 9, std430) readonly buffer Gain1 { float v[]; } gain1;
+layout(set = 0, binding = 10, std430) readonly buffer Gain2 { float v[]; } gain2;
+#else
+layout(set = 0, binding = 2, std430) readonly buffer Down0 { uint16_t v[]; } down0;
+layout(set = 0, binding = 3, std430) readonly buffer Down1 { uint16_t v[]; } down1;
+layout(set = 0, binding = 4, std430) readonly buffer Down2 { uint16_t v[]; } down2;
+layout(set = 0, binding = 5, std430) readonly buffer Forget0 { uint16_t v[]; } forget0;
+layout(set = 0, binding = 6, std430) readonly buffer Forget1 { uint16_t v[]; } forget1;
+layout(set = 0, binding = 7, std430) readonly buffer Forget2 { uint16_t v[]; } forget2;
+layout(set = 0, binding = 8, std430) readonly buffer Gain0 { uint16_t v[]; } gain0;
+layout(set = 0, binding = 9, std430) readonly buffer Gain1 { uint16_t v[]; } gain1;
+layout(set = 0, binding = 10, std430) readonly buffer Gain2 { uint16_t v[]; } gain2;
+#endif
+layout(set = 0, binding = 11, std430) readonly buffer Norm0 { float v[]; } norm0;
+layout(set = 0, binding = 12, std430) readonly buffer Norm1 { float v[]; } norm1;
+layout(set = 0, binding = 13, std430) readonly buffer Norm2 { float v[]; } norm2;
+layout(set = 0, binding = 14, std430) buffer Gated0 { float v[]; } gated0;
+layout(set = 0, binding = 15, std430) buffer Gated1 { float v[]; } gated1;
+layout(set = 0, binding = 16, std430) buffer Gated2 { float v[]; } gated2;
+layout(set = 0, binding = 17, std430) writeonly buffer Out0 { uint16_t v[]; } out0;
+layout(set = 0, binding = 18, std430) writeonly buffer Out1 { uint16_t v[]; } out1;
+layout(set = 0, binding = 19, std430) writeonly buffer Out2 { uint16_t v[]; } out2;
+layout(set = 0, binding = 20, std140) uniform Params { uvec4 w0; uvec4 w1; uvec4 w2; } params;
+
+// MessageGateFusedParams (48 bytes = 12 words): rows, hidden, x_stride,
+// message_stride, rank, gates, x_columns[3], message_columns[3].
+uint pword(uint i) {
+  const uint w = i / 4u, e = i % 4u;
+  const uvec4 v = w == 0u ? params.w0 : w == 1u ? params.w1 : params.w2;
+  return e == 0u ? v.x : e == 1u ? v.y : e == 2u ? v.z : v.w;
+}
+
+float bf16f(uint16_t v) { return uintBitsToFloat(uint(v) << 16u); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
+float weightOf(uint16_t v) { return bf16f(v); }
+
+// Gate g's x or message row `r` of the tile (rows past the count read the
+// last): x_columns[g] / message_columns[g] into rows of the strides.
+float row_value(bool is_x, uint g, uint first, uint count, uint r, uint d) {
+  const uint rr = first + min(r, count - 1u);
+  if (is_x)
+    return xBuf.v[uint(uint64_t(rr) * pword(2u) + pword(6u + g) + d)];
+  return msgBuf.v[uint(uint64_t(rr) * pword(3u) + pword(9u + g) + d)];
+}
+
+float down_at(uint g, uint column, uint k, uint twice) {
+#ifdef WEIGHT_F32
+  const uint i = column * twice + k;
+  return g == 0u ? down0.v[i] : g == 1u ? down1.v[i] : down2.v[i];
+#else
+  const uint i = column * twice + k;
+  return weightOf(g == 0u ? down0.v[i] : g == 1u ? down1.v[i] : down2.v[i]);
+#endif
+}
+float forget_at(uint g, uint column, uint i, uint rank) {
+#ifdef WEIGHT_F32
+  const uint a = column * rank + i;
+  return g == 0u ? forget0.v[a] : g == 1u ? forget1.v[a] : forget2.v[a];
+#else
+  const uint a = column * rank + i;
+  return weightOf(g == 0u ? forget0.v[a] : g == 1u ? forget1.v[a] : forget2.v[a]);
+#endif
+}
+float gain_at(uint g, uint column, uint i, uint rank) {
+#ifdef WEIGHT_F32
+  const uint a = column * rank + i;
+  return g == 0u ? gain0.v[a] : g == 1u ? gain1.v[a] : gain2.v[a];
+#else
+  const uint a = column * rank + i;
+  return weightOf(g == 0u ? gain0.v[a] : g == 1u ? gain1.v[a] : gain2.v[a]);
+#endif
+}
+float norm_at(uint g, uint d) {
+  return g == 0u ? norm0.v[d] : g == 1u ? norm1.v[d] : norm2.v[d];
+}
+
+shared float scales[2 * kTileRows];
+shared float lows[kTileRows * 64];
+shared float inverses[kTileRows];
+
+void main() {
+  const uint tid = gl_LocalInvocationIndex;
+  const uint first = gl_WorkGroupID.x * kTileRows, g = gl_WorkGroupID.z;
+  const uint rows = pword(0u), hidden = pword(1u), rank = pword(4u);
+  if (first >= rows || g >= pword(5u)) return;
+  const uint count = min(kTileRows, rows - first);
+  const uint twice = 2u * hidden;
+
+  // Phase one: vector i's inverse RMS (row i/2's x, i even, or message).
+  if (tid < 2u * kTileRows) {
+    const uint r = tid / 2u;
+    float squares = 0.0f;
+    if (r < count) {
+      const bool is_x = (tid & 1u) == 0u;
+      for (uint d = 0u; d < hidden; ++d) {
+        const float v = row_value(is_x, g, first, count, r, d);
+        squares += v * v;
+      }
+    }
+    scales[tid] = r < count ? inversesqrt(squares / float(hidden) + kRmsEpsilon) : 0.0f;
+  }
+  barrier();
+
+  // Phase two: the rank values, bf16 products of the normalized concat rows.
+  for (uint o = tid; o < kTileRows * 64u; o += 256u) {
+    const uint r = o / 64u, i = o % 64u;
+    float sum = 0.0f;
+    if (r < count && i < rank)
+      for (uint k = 0u; k < twice; ++k) {
+        const bool is_x = k < hidden;
+        const uint d = is_x ? k : k - hidden;
+        const float v = bf16f(bf16Of(row_value(is_x, g, first, count, r, d) * scales[2u * r + (is_x ? 0u : 1u)]));
+        sum = fma(v, down_at(g, i, k, twice), sum);
+      }
+    lows[o] = bf16f(bf16Of(sum));
+  }
+  barrier();
+
+  // Phase three: forget, gain and the gated rows into the fp32 scratch.
+  for (uint o = tid; o < kTileRows * hidden; o += 256u) {
+    const uint r = o / hidden, column = o % hidden;
+    if (r >= count) continue;
+    float fsum = 0.0f, esum = 0.0f;
+    for (uint i = 0u; i < rank; ++i) {
+      const float low = lows[r * 64u + i];
+      fsum = fma(low, forget_at(g, column, i, rank), fsum);
+      esum = fma(low, gain_at(g, column, i, rank), esum);
+    }
+    const float xv = row_value(true, g, first, count, r, column);
+    const float mv = row_value(false, g, first, count, r, column);
+    const float v = (1.0f - tanh(fsum)) * xv + tanh(esum) * mv;
+    const uint a = (first + r) * hidden + column;
+    if (g == 0u) gated0.v[a] = v;
+    else if (g == 1u) gated1.v[a] = v;
+    else gated2.v[a] = v;
+  }
+  memoryBarrierBuffer();
+  barrier();
+
+  // Phase four: each row's squares by a thread a row, then the weighted RMS
+  // norm into bf16.
+  if (tid < count) {
+    float squares = 0.0f;
+    const uint base = (first + tid) * hidden;
+    for (uint d = 0u; d < hidden; ++d) {
+      const float v = g == 0u ? gated0.v[base + d] : g == 1u ? gated1.v[base + d] : gated2.v[base + d];
+      squares += v * v;
+    }
+    inverses[tid] = inversesqrt(squares / float(hidden) + kRmsEpsilon);
+  }
+  barrier();
+  for (uint o = tid; o < count * hidden; o += 256u) {
+    const uint r = o / hidden, d = o % hidden;
+    const uint a = (first + r) * hidden + d;
+    const float v = g == 0u ? gated0.v[a] : g == 1u ? gated1.v[a] : gated2.v[a];
+    const uint16_t out_v = bf16Of((v * inverses[r]) * norm_at(g, d));
+    if (g == 0u) out0.v[a] = out_v;
+    else if (g == 1u) out1.v[a] = out_v;
+    else out2.v[a] = out_v;
+  }
+}

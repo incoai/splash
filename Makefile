@@ -566,6 +566,10 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	moe_expert_gguf_m8_gate_up moe_expert_gguf_m8_down \
 	moe_expert_gguf_m32_down_s0 moe_expert_gguf_m32_gate_up_s0_softcap4_25 \
 	moe_group_routes moe_group_routes_verified moe_group_routes_s0 \
+	block_residual_mix_rows block_residual_mix_rows_f32 \
+	block_residual_mix_norm_rows block_residual_mix_norm_rows_f32 \
+	short_convolution short_convolution_sum \
+	message_gate_rows_bf16 message_gate_rows_f32 \
 	ngram_embedding_gate ngram_embedding_conv ngram_embedding_history \
 	ngram_embedding_commit ngram_embedding_hash prefill_draft_context_kv_kv2 \
 	block_indexer_project block_indexer_pool block_indexer_pending \
@@ -677,7 +681,7 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_decode_sg_af6g64_l3_r gguf_decode_sg_af6g64_l4_r \
 	gguf_decode_sg_af6g64_l1_g gguf_decode_sg_af6g64_l2_g \
 	gguf_decode_sg_af6g64_l3_g gguf_decode_sg_af6g64_l4_g \
-	gguf_prefill_q4k_a gguf_prefill_q6k_a \
+	gguf_prefill_q4k_a gguf_prefill_q6k_a gguf_prefill_q5k_a gguf_prefill_q80_a \
 	gguf_prefill_q4k_r gguf_prefill_q6k_r \
 	gguf_prefill_q4k_g gguf_prefill_q6k_g \
 	verify_gdn_fused_vh32_f32 verify_gdn_fused_vh32_f32_r16 \
@@ -852,6 +856,10 @@ gguf_prefill_q4k_a_SRC := gguf_prefill
 gguf_prefill_q4k_a_DEFS := -DKFMT=0
 gguf_prefill_q6k_a_SRC := gguf_prefill
 gguf_prefill_q6k_a_DEFS := -DKFMT=4
+gguf_prefill_q5k_a_SRC := gguf_prefill
+gguf_prefill_q5k_a_DEFS := -DKFMT=5
+gguf_prefill_q80_a_SRC := gguf_prefill
+gguf_prefill_q80_a_DEFS := -DKFMT=8
 gguf_prefill_q4k_r_SRC := gguf_prefill
 gguf_prefill_q4k_r_DEFS := -DKFMT=0 -DEP_R
 gguf_prefill_q6k_r_SRC := gguf_prefill
@@ -1176,6 +1184,17 @@ moe_route_select_f32_sigmoid_biased_s0_SRC := moe_route_select_sigmoid_biased
 moe_expert_gguf_m32_down_s0_SRC := moe_expert_gguf_down
 moe_expert_gguf_m32_gate_up_s0_softcap4_25_SRC := moe_expert_gguf_gate_up
 moe_expert_gguf_m32_gate_up_s0_softcap4_25_DEFS := -DSOFTCAP -DGATE_CAP=4.0f -DUP_CAP=25.0f
+block_residual_mix_rows_f32_SRC := block_residual_mix_rows
+block_residual_mix_rows_f32_DEFS := -DCURRENT_F32
+block_residual_mix_norm_rows_SRC := block_residual_mix_rows
+block_residual_mix_norm_rows_DEFS := -DNORM
+block_residual_mix_norm_rows_f32_SRC := block_residual_mix_rows
+block_residual_mix_norm_rows_f32_DEFS := -DNORM -DCURRENT_F32
+short_convolution_sum_SRC := short_convolution
+short_convolution_sum_DEFS := -DSUM
+message_gate_rows_bf16_SRC := message_gate_rows
+message_gate_rows_f32_SRC := message_gate_rows
+message_gate_rows_f32_DEFS := -DWEIGHT_F32
 attention_reduce_table16_SRC := attention_reduce
 attention_reduce_table16_DEFS := -DTABLE
 gguf_decode_af4g64_m8_gate_up_SRC := gguf_decode_gate_up
