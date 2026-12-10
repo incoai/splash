@@ -35,7 +35,9 @@ public:
     std::byte *at = bytes_.data() + page * layout_.bytesPerModelPage() + slot * layout_.bytesPerLayerPage();
     kv::SlotFormat::LayerSpans result;
     for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
-      const uint64_t bytes = tensor % 2 ? layout_.scaleBytesPerLayerPage() : layout_.dataBytesPerLayerPage();
+      const uint64_t bytes = splash_kv_page_bytes(static_cast<uint32_t>(layout_.dataBytesPerLayerPage()),
+                                                  static_cast<uint32_t>(layout_.valueBytesPerLayerPage()),
+                                                  static_cast<uint32_t>(layout_.scaleBytesPerLayerPage()), tensor);
       result[tensor] = {at, bytes};
       at += bytes;
     }

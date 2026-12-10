@@ -35,6 +35,10 @@ typedef uint64_t SplashKvPage;
 // (kernels/common/kv_paging.h).
 #define SPLASH_KV_HEAD_DIMENSION 256u
 
+// Whether a head this wide takes a rotated format (kv::rotated): its
+// transform (splash_kv_hadamard) runs whole simdgroups of a power of two.
+#define SPLASH_KV_ROTATION_FITS(dimension) ((dimension) % 32u == 0u && ((dimension) & ((dimension) - 1u)) == 0u)
+
 // The tensors of a layer, in the order they sit in its region of an extent.
 // BF16 has no scales: their bytes are zero.
 #define SPLASH_KV_KEYS 0u
@@ -47,6 +51,14 @@ typedef uint64_t SplashKvPage;
 inline uint32_t splash_kv_page_bytes(uint32_t data_bytes, uint32_t scale_bytes,
                                      uint32_t tensor) {
   return tensor % 2 ? scale_bytes : data_bytes;
+}
+
+// The same of a format that stores keys and values at widths of their own
+// (a rotated format's, kv::Layout::valueBytesPerLayerPage): key_bytes and
+// value_bytes for each. With value_bytes data_bytes it is the above.
+inline uint32_t splash_kv_page_bytes(uint32_t key_bytes, uint32_t value_bytes, uint32_t scale_bytes,
+                                     uint32_t tensor) {
+  return tensor % 2 ? scale_bytes : tensor ? value_bytes : key_bytes;
 }
 
 // Where one element of one KV head sits in a page's slab of a tensor, in
@@ -88,6 +100,17 @@ inline uint64_t splash_kv_offset(uint32_t extent_pages, uint32_t data_bytes,
          uint64_t(index) * splash_kv_page_bytes(data_bytes, scale_bytes, tensor);
 }
 
+// The same with keys and values of their own widths.
+inline uint64_t splash_kv_offset(uint32_t extent_pages, uint32_t key_bytes, uint32_t value_bytes,
+                                 uint32_t scale_bytes, uint32_t layer, uint32_t tensor, uint32_t index) {
+  const uint64_t region =
+      uint64_t(layer) * extent_pages * (uint64_t(key_bytes) + value_bytes + 2 * uint64_t(scale_bytes));
+  const uint64_t before = (tensor > 0 ? uint64_t(key_bytes) : 0) + (tensor > 2 ? uint64_t(value_bytes) : 0) +
+                          tensor / 2 * uint64_t(scale_bytes);
+  return region + extent_pages * before +
+         uint64_t(index) * splash_kv_page_bytes(key_bytes, value_bytes, scale_bytes, tensor);
+}
+
 // Where one attention layer sits in every extent of a pool: its region
 // begins `offset` bytes into each extent.
 struct SplashKvLayer {
@@ -102,6 +125,12 @@ inline SplashKvLayer splash_kv_layer(uint32_t extent_pages, uint32_t data_bytes,
                                      uint32_t scale_bytes, uint32_t layer) {
   return {extent_pages, uint32_t(splash_kv_offset(extent_pages, data_bytes, scale_bytes,
                                                   layer, SPLASH_KV_KEYS, 0))};
+}
+
+inline SplashKvLayer splash_kv_layer(uint32_t extent_pages, uint32_t key_bytes, uint32_t value_bytes,
+                                     uint32_t scale_bytes, uint32_t layer) {
+  return {extent_pages, uint32_t(splash_kv_offset(extent_pages, key_bytes, value_bytes, scale_bytes, layer,
+                                                  SPLASH_KV_KEYS, 0))};
 }
 
 // The entry of the page at `index` of the extent whose GPU address is

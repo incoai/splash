@@ -728,12 +728,14 @@ SERVE_OPTIONS = (
         "--kv-format",
         "memory",
         dict(
-            choices=("int8", "bf16", "nvfp4"),
+            choices=("int8", "bf16", "nvfp4", "rot8", "rot-k8v4", "rot4"),
             default="int8",
             help="target KV cache storage (default: int8); bf16 uses about "
             "twice the memory; nvfp4, for Qwen4-35B-A3B alone, stores the "
             "4-bit KV the model was trained with, in about 0.58 times int8's "
-            "memory",
+            "memory; rot8, rot-k8v4 and rot4, for every family, rotate each "
+            "head and store keys and values in 8 bits, keys in 8 and values "
+            "in 4, or both in 4",
         ),
         engine=EngineArgument("--kv-format"),
     ),

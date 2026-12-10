@@ -131,7 +131,7 @@ public:
   [[nodiscard]] SplashKvLayer layer(uint32_t index) const {
     if (index >= layout_.attentionLayers)
       throw std::out_of_range("host KV layer is outside the layout");
-    return splash_kv_layer(extentPages_, dataBytes(), scaleBytes(), layout_.slot(index));
+    return splash_kv_layer(extentPages_, keyBytes(), valueBytes(), scaleBytes(), layout_.slot(index));
   }
   // Writes the entries of `pages` to the start of a CPU-visible table, as
   // kv::PageStorage::writeEntries: SPLASH_KV_PAGE_ABSENT for an Index page.
@@ -189,7 +189,7 @@ public:
       throw std::out_of_range("host KV layer is outside the layout");
     std::array<std::span<std::byte>, 4> result;
     for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor)
-      result[tensor] = {slab<std::byte>(layer, tensor, page), splash_kv_page_bytes(dataBytes(), scaleBytes(), tensor)};
+      result[tensor] = {slab<std::byte>(layer, tensor, page), splash_kv_page_bytes(keyBytes(), valueBytes(), scaleBytes(), tensor)};
     return result;
   }
   [[nodiscard]] std::vector<std::span<std::byte>> indexSpans(uint32_t page) const {
@@ -219,22 +219,40 @@ public:
   }
   // A KV head's token's row of a page's keys, token-major values or scales in
   // one layer, as T: the format's bytes a (KV head, token) (kv::Layout::
-  // dataBytesPerTokenHead, scaleBytesPerTokenHead), where the kernels'
-  // SplashKvAddressing places them.
+  // dataBytesPerTokenHead, valueBytesPerTokenHead, scaleBytesPerTokenHead),
+  // where the kernels' SplashKvAddressing places them. A grouped plane's
+  // token holds its parts apart (kv::Layout::tokenParts), and no one row.
   template <typename T>
   [[nodiscard]] T *row(uint32_t layer, uint32_t tensor, uint32_t page, uint32_t head, uint32_t token) const {
     if (tensor == SPLASH_KV_VALUES && !layout_.valuesTokenMajor)
       throw std::logic_error("dimension-major values hold no token's row");
+    if (!(tensor % 2) && layout_.tokenParts(tensor == SPLASH_KV_VALUES)[1])
+      throw std::logic_error("a grouped plane's token holds no one row");
     const uint64_t width = tensor % 2 ? layout_.scaleBytesPerTokenHead() : layout_.dataBytesPerTokenHead();
     return reinterpret_cast<T *>(slab<std::byte>(layer, tensor, page) +
                                  (uint64_t{head} * kv::kPageTokens + token) * width);
   }
   // Every byte a KV head's token holds of a tensor of a page in one layer, in
   // order: its row (row()), or of dimension-major values each dimension's
-  // element; none of a format's scales it has none of.
+  // element; none of a format's scales it has none of. A grouped plane's
+  // token holds bytes of each of its parts (kv::Layout::tokenParts), which a
+  // head's slab holds one after another, [token][byte] or, of
+  // dimension-major values, [byte][token].
   [[nodiscard]] std::vector<std::byte *> tokenBytes(uint32_t layer, uint32_t tensor, uint32_t page, uint32_t head,
                                                     uint32_t token) const {
     std::vector<std::byte *> bytes;
+    if (const std::array<uint64_t, 2> parts = layout_.tokenParts(tensor == SPLASH_KV_VALUES);
+        !(tensor % 2) && parts[1]) {
+      const bool tokenMajor = tensor == SPLASH_KV_KEYS || layout_.valuesTokenMajor;
+      std::byte *first = slab<std::byte>(layer, tensor, page);
+      uint64_t offset = head * (parts[0] + parts[1]) * kv::kPageTokens;
+      for (const uint64_t part : parts) {
+        for (uint64_t byte = 0; byte < part; ++byte)
+          bytes.push_back(first + offset + (tokenMajor ? token * part + byte : byte * kv::kPageTokens + token));
+        offset += part * kv::kPageTokens;
+      }
+      return bytes;
+    }
     if (tensor == SPLASH_KV_VALUES && !layout_.valuesTokenMajor) {
       const uint32_t element = layout_.dataBytesPerTokenHead() / layout_.headDimension;
       std::byte *values = slab<std::byte>(layer, tensor, page);
@@ -291,17 +309,19 @@ private:
   [[nodiscard]] uint64_t indexPlaneOffset(kv::PageForm form) const noexcept {
     return uint64_t{extentPages_} * layout_.regions(form) * layout_.bytesPerLayerPage();
   }
-  [[nodiscard]] uint32_t dataBytes() const noexcept {
-    return static_cast<uint32_t>(layout_.dataBytesPerLayerPage());
-  }
-  [[nodiscard]] uint32_t scaleBytes() const noexcept {
-    return static_cast<uint32_t>(layout_.scaleBytesPerLayerPage());
-  }
+  [[nodiscard]] uint32_t keyBytes() const noexcept { return keyBytes_; }
+  [[nodiscard]] uint32_t valueBytes() const noexcept { return valueBytes_; }
+  [[nodiscard]] uint32_t scaleBytes() const noexcept { return scaleBytes_; }
   [[nodiscard]] uint64_t offset(uint32_t layer, uint32_t tensor, uint32_t index) const {
-    return splash_kv_offset(extentPages_, dataBytes(), scaleBytes(), layout_.slot(layer), tensor, index);
+    return splash_kv_offset(extentPages_, keyBytes(), valueBytes(), scaleBytes(), layout_.slot(layer), tensor, index);
   }
 
   kv::Layout layout_;
+  // The layout's bytes a layer's page, which every slab a reference reads
+  // element by element places.
+  uint32_t keyBytes_ = static_cast<uint32_t>(layout_.dataBytesPerLayerPage());
+  uint32_t valueBytes_ = static_cast<uint32_t>(layout_.valueBytesPerLayerPage());
+  uint32_t scaleBytes_ = static_cast<uint32_t>(layout_.scaleBytesPerLayerPage());
   uint32_t extentPages_ = 0;
   // The backend of the extents' memory, and the buffers that hold it: null
   // and none for extents the caller allocated.

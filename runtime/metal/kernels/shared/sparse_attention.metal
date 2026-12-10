@@ -1,4 +1,5 @@
 #include "metal/kernels/common/attention_gate.h"
+#include "metal/kernels/common/kv_rotation.h"
 #include "metal/kernels/common/lane_bindings.h"
 #include "metal/kernels/common/sparse_attention_tile.h"
 
@@ -6,7 +7,8 @@
 // block masks make, and the split and reduce entries that attend through
 // them, for the GQA groups of twelve and eight over two KV heads on a KV
 // layout that keeps values token-major (Qwen3.8-Flash-Next's and
-// Qwen4-35B-A3B's), in INT8 and BF16, and Qwen4-35B-A3B's in NVFP4 too.
+// Qwen4-35B-A3B's), in INT8, BF16 and the rotated formats, and
+// Qwen4-35B-A3B's in NVFP4 too.
 
 // Threadgroup per tile, group.x the tile and group.y the sequence
 // (SplashAttentionBlockListParams), whose rows are its entry of the
@@ -230,6 +232,15 @@ SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
 // alone.
 SPARSE_SPLIT(attention_nvfp4_sparse_kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
 SPARSE_LOCATED_SPLIT(attention_nvfp4_sparse_located_kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
+// The rotated formats (kv_paging.h SPLASH_KV_ROTATED_FORMATS) of both
+// groups, which stage INT8 codes or expanded 4-bit levels as INT8
+// stages its codes.
+#define SPARSE_ROTATED_SPLITS(Format, CacheElement, Suffix, Heads, Group, HeadDim)               \
+  SPARSE_SPLIT(attention_##Format##_sparse##Suffix, Heads, Group, HeadDim, CacheElement)         \
+  SPARSE_LOCATED_SPLIT(attention_##Format##_sparse_located##Suffix, Heads, Group, HeadDim, CacheElement)
+SPLASH_KV_ROTATED_FORMATS(SPARSE_ROTATED_SPLITS, _kv2_g12_vt, 2, 12, 256)
+SPLASH_KV_ROTATED_FORMATS(SPARSE_ROTATED_SPLITS, _kv2_g8_vt, 2, 8, 256)
+#undef SPARSE_ROTATED_SPLITS
 #undef SPARSE_LOCATED_SPLIT
 #undef SPARSE_SPLIT
 #undef SPARSE_SPLIT_BODY
@@ -240,8 +251,10 @@ SPARSE_LOCATED_SPLIT(attention_nvfp4_sparse_located_kv2_g8_vt, 2, 8, 256, Splash
 // input too. Bindings: the partials and statistics, the packed rows, the
 // out-projection's input rows, its table and the table's sums (other buffers
 // of the dispatch without a table), the command's layout, the lists' counts,
-// then the parameters.
-#define SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Table)                 \
+// then the parameters. A rotated format's reduce (Rotated,
+// attention_sparse_rotated_reduce...) turns each row back from its values'
+// rotation (kv_rotation.h) before it rounds it.
+#define SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Table, Rotated)        \
   kernel void Name(                                                            \
       device const float *partials [[buffer(0)]],                              \
       device const float *statistics [[buffer(1)]],                            \
@@ -258,6 +271,7 @@ SPARSE_LOCATED_SPLIT(attention_nvfp4_sparse_located_kv2_g8_vt, 2, 8, 256, Splash
     threadgroup float weights[SplashAttentionMaximumSplits];                   \
     threadgroup float group_values[HeadDim / 32];                              \
     threadgroup bfloat pairs[HeadDim];                                         \
+    threadgroup float rotation[Rotated ? HeadDim : 1];                         \
     const uint s = splash_attention_sequence_of_tile(params, group.z);         \
     constant SplashAttentionSequence &sequence = params.sequence[s];           \
     const uint fused_row = group.y, tile_index = group.z - sequence.first_tile; \
@@ -269,10 +283,13 @@ SPARSE_LOCATED_SPLIT(attention_nvfp4_sparse_located_kv2_g8_vt, 2, 8, 256, Splash
     const uint count = splash_sparse_list_count(                               \
         counts, sequence.block_stride, sequence.block_list + tile_index,       \
         tile.first_position, tile.active_rows);                                \
-    const bfloat value = splash_attention_combine_splits<Group, Rows, HeadDim>( \
+    using Value = conditional_t<Rotated, float, bfloat>;                       \
+    Value combined = splash_attention_combine_splits<Group, Rows, HeadDim, Value>( \
         partials, statistics, tile.active_rows,                                \
         splash_sparse_written_splits(count, tile.splits), tile.first_slot,     \
         fused_row, thread_index, weights, group_values);                       \
+    const bfloat value =                                                       \
+        splash_kv_output_value<Rotated, HeadDim>(combined, rotation, thread_index); \
     const SplashAttentionOutput place = splash_attention_output(               \
         params, s, rows,                                                       \
         tile.first_position - sequence.committed_tokens + fused_row / Group);  \
@@ -281,10 +298,14 @@ SPARSE_LOCATED_SPLIT(attention_nvfp4_sparse_located_kv2_g8_vt, 2, 8, 256, Splash
         group.x * Group + fused_row % Group, thread_index, place.writes,       \
         pairs);                                                                \
   }
-#define SPARSE_REDUCE(Name, Heads, Group, HeadDim)                             \
-  SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, false)                     \
-  SPARSE_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, true)
+#define SPARSE_REDUCES(Name, Heads, Group, HeadDim, Rotated)                   \
+  SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, false, Rotated)            \
+  SPARSE_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, true, Rotated)
+#define SPARSE_REDUCE(Name, Heads, Group, HeadDim) SPARSE_REDUCES(Name, Heads, Group, HeadDim, false)
 SPARSE_REDUCE(attention_sparse_reduce_kv2_g12_vt, 2, 12, 256)
 SPARSE_REDUCE(attention_sparse_reduce_kv2_g8_vt, 2, 8, 256)
+SPARSE_REDUCES(attention_sparse_rotated_reduce_kv2_g12_vt, 2, 12, 256, true)
+SPARSE_REDUCES(attention_sparse_rotated_reduce_kv2_g8_vt, 2, 8, 256, true)
+#undef SPARSE_REDUCES
 #undef SPARSE_REDUCE
 #undef SPARSE_REDUCE_KERNEL

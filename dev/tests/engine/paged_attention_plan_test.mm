@@ -12,6 +12,7 @@
 #include "LinearNumerics.hpp"
 #include "NormReference.hpp"
 #include "Nvfp4PageFormatReference.hpp"
+#include "RotatedKv.hpp"
 #include "StagedKvStore.hpp"
 #include "TestFamilies.hpp"
 #include "ops/KernelCalibration.hpp"
@@ -64,6 +65,35 @@ using splash::test::require;
 using Geometry = splash::test::AttentionGeometry;
 const std::vector<Geometry> kGeometries = splash::test::familyAttentionGeometries();
 
+// The formats the attention runs a geometry in, of those its families take
+// (test::familyKvFormats): INT8, BF16 and NVFP4 where they take it through
+// every case, and the rotated formats' two code widths, rot8 and rot4
+// (rot-k8v4's keys are rot8's, its values rot4's), on the first geometry of
+// each reader, through a sample of the cases (sampled): rot4 two chunks,
+// lanes, mixed sequences and last tiles, rot8, whose codes are INT8's, one
+// chunk, lanes and last tiles. Every rotated format runs on every geometry
+// through every case with --all-formats, which takes about four times as
+// long. The rotated readers are INT8's page loop over expanded
+// codes, so the sample checks the codes and the turn back, and INT8's full
+// set the loop.
+bool allFormats = false;
+bool sampled(kv::Format format) { return kv::rotated(format) && !allFormats; }
+bool briefly(kv::Format format) {
+  return sampled(format) && test::keyBits(format) == 8 && test::valueBits(format) == 8;
+}
+std::vector<kv::Format> formatsOf(const Geometry &geometry) {
+  std::vector<kv::Format> formats = splash::test::familyKvFormats(geometry);
+  if (allFormats) return formats;
+  const auto reads = [](const Geometry &each) { return each.layout(kv::Format::Int8).reads; };
+  const auto first = std::find_if(kGeometries.begin(), kGeometries.end(),
+                                  [&](const Geometry &each) { return reads(each) == reads(geometry); });
+  std::erase_if(formats, [&](kv::Format format) {
+    return kv::rotated(format) &&
+           !(*first == geometry && (format == kv::Format::Rotated8 || format == kv::Format::Rotated4));
+  });
+  return formats;
+}
+
 // A lane of the narrow cap's rows (a decode lane of up to eight), one tile.
 constexpr uint32_t kLaneRows = ops::kNarrowLaneRows;
 static_assert(kLaneRows == kv::kAttentionTileRows);
@@ -108,8 +138,9 @@ std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
                                                             std::to_string(queryHeads / layout.kvHeads) +
                                                             (sparse ? "_vt" : "");
   const std::string format = kernelPrefix(layout) + "_";
-  return "attention_" + (split ? format + (sparse ? "sparse" : "split") : std::string(sparse ? "sparse_reduce" : "reduce")) +
-         suffix;
+  const std::string reduce =
+      std::string(sparse ? "sparse_" : "") + (kv::rotated(layout.format) ? "rotated_reduce" : "reduce");
+  return "attention_" + (split ? format + (sparse ? "sparse" : "split") : reduce) + suffix;
 }
 
 // The split that reads a sparse layout's listed blocks where their locations
@@ -281,7 +312,10 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
 void checkInt8Queries(uint32_t queryHeads, kv::Layout layout) {
   const std::string split = pipelineName(true, queryHeads, layout);
   std::string int8Split = split;
-  if (layout.format == kv::Format::Int8 && !selectsBlocks(layout)) int8Split.replace(int8Split.find("q8_"), 3, "q8q_");
+  if ((layout.format == kv::Format::Int8 || kv::rotated(layout.format)) && !selectsBlocks(layout)) {
+    const std::string format = kernelPrefix(layout) + "_";
+    int8Split.replace(int8Split.find(format), format.size(), kernelPrefix(layout) + "q_");
+  }
   constexpr ops::AttentionCalibration fromEight = attentionRow(8);
   const auto after = [&](std::vector<kv::ChunkedPrefillParams> sequences, ops::Int8Activations int8) {
     return planOf(sequences, queryHeads, layout, int8, 4 * ops::kAttentionSequenceSplits, fromEight).splitPipeline();
@@ -386,6 +420,9 @@ struct Case final {
 
   uint32_t page(uint32_t lane, uint32_t token) const { return pages[lane][token / 32]; }
 
+  // A stored key's or value's value: a rotated format's in its rotated head
+  // (test::storedValue); INT8's and BF16's read directly, as the reference
+  // reads every stored element.
   float key(uint32_t lane, uint32_t head, uint32_t token, uint32_t dimension) const {
     return stored(SPLASH_KV_KEYS, lane, head, token, dimension);
   }
@@ -406,6 +443,11 @@ struct Case final {
     case kv::Format::Nvfp4:
       return float(test::nvfp4::loadValue(pool.row<uint8_t>(kLayer, tensor, id, head, place),
                                           pool.row<uint8_t>(kLayer, tensor + 1, id, head, place), dimension));
+    case kv::Format::Rotated8:
+    case kv::Format::RotatedK8V4:
+    case kv::Format::Rotated4:
+      return float(test::storedValue(layout, tensor, pool.slab<std::byte>(kLayer, tensor, id),
+                                     pool.slab<float>(kLayer, tensor + 1, id), head, place, dimension));
     }
     throw std::logic_error("a page of no format");
   }
@@ -489,7 +531,7 @@ Case makeCase(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layout layo
         const uint64_t slot = splash_kv_scale_element(head, token % 32);
         // INT8 scales differ from token to token, so that a scale read at
         // another token's place shows.
-        if (layout.format == kv::Format::Int8) {
+        if (test::quantized(layout.format)) {
           data.pool.slab<float>(kLayer, SPLASH_KV_KEY_SCALES, id)[slot] = 0.006f * (1 + float((token + head) % 9) / 16);
           data.pool.slab<float>(kLayer, SPLASH_KV_VALUE_SCALES, id)[slot] =
               0.007f * (1 + float((token * 5 + head) % 11) / 16);
@@ -505,7 +547,24 @@ Case makeCase(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layout layo
           valueRow[dimension] = bf16ToFloat(floatToBf16(value * 0.007f));
           const uint64_t keyIndex = splash_kv_key_element(head, token % 32, dimension);
           const uint64_t valueIndex = data.pool.valueElement(head, token % 32, dimension);
-          if (layout.format == kv::Format::Int8) {
+          if (kv::rotated(layout.format)) {
+            // INT8 codes, or a 4-bit tensor's codes of the same pattern, a
+            // dimension's nibble of its pair's byte, and group factors that
+            // differ from group to group and token to token.
+            for (const auto [tensor, code] : {std::pair{SPLASH_KV_KEYS, key}, std::pair{SPLASH_KV_VALUES, value}}) {
+              auto *slab = data.pool.slab<uint8_t>(kLayer, tensor, id);
+              auto *bytes = slab + test::elementByte(layout, tensor, head, token % 32, dimension);
+              if (test::tensorBits(layout.format, tensor) == 8) {
+                *bytes = uint8_t(int8_t(code));
+                continue;
+              }
+              *bytes = uint8_t(dimension % 2 ? (*bytes & 0x0f) | (uint32_t(code) & 0xf) << 4
+                                             : (*bytes & 0xf0) | (uint32_t(code) & 0xf));
+              if (dimension % test::kCodeGroup == 0)
+                slab[test::factorByte(layout, tensor, head, token % 32, dimension)] =
+                    uint8_t(int8_t(int((token * 13 + head * 7 + dimension * 3 + seed + tensor) % 255) - 127));
+            }
+          } else if (layout.format == kv::Format::Int8) {
             data.pool.slab<int8_t>(kLayer, SPLASH_KV_KEYS, id)[keyIndex] = key;
             data.pool.slab<int8_t>(kLayer, SPLASH_KV_VALUES, id)[valueIndex] = value;
           }
@@ -637,11 +696,18 @@ void checkReference(const Case &data, const std::vector<uint16_t> &actual) {
           score = std::exp(score - maximum);
           denominator += score;
         }
+        // The rows' values combined, turned back from a rotated format's
+        // rotation.
+        std::vector<double> combined(256);
         for (uint32_t dimension = 0; dimension < 256; ++dimension) {
           float expected = 0;
           for (uint32_t token = 0; token < tokens; ++token)
             expected += scores[token] * data.value(lane, kvHead, token, dimension);
-          expected /= denominator;
+          combined[dimension] = expected / denominator;
+        }
+        if (kv::rotated(data.layout.format)) combined = test::unrotate(combined);
+        for (uint32_t dimension = 0; dimension < 256; ++dimension) {
+          const float expected = float(combined[dimension]);
           const float value = bf16ToFloat(actual[data.outputIndex(lane, head, row, dimension)]);
           require(std::isfinite(value), "attention output is nonfinite");
           maximumError = std::max(maximumError, std::abs(value - expected));
@@ -1285,7 +1351,8 @@ void checkPackedGate(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layo
 // the largest magnitude over 127 (that of the bf16 keys or values, within an
 // ulp of the division) and codes of the values over it rounded to nearest
 // (within one of the reference's, for a rounding of the quotient), so a key
-// dequantizes within half a scale of the bound above. No slot past a
+// dequantizes within half a scale of the bound above; a rotated format's
+// rows are test::checkRotatedRow's (RotatedKv.hpp). No slot past a
 // sequence's rows, nor its staged queries, is written.
 void checkProjection(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layout layout, bool float32,
                      std::span<const kv::ChunkedPrefillParams> sequences, std::span<const uint32_t> laneRows = {}) {
@@ -1362,8 +1429,7 @@ void checkProjection(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layo
     const auto *page = pool.slab<std::byte>(0, tensor, id);
     if (tensor == SPLASH_KV_KEY_SCALES || tensor == SPLASH_KV_VALUE_SCALES)
       return page + splash_kv_scale_element(head, slot) * sizeof(float);
-    const uint64_t index = tensor == SPLASH_KV_KEYS ? splash_kv_key_element(head, slot, d) : pool.valueElement(head, slot, d);
-    return page + index * (int8 ? 1 : 2);
+    return page + test::elementByte(layout, tensor, head, slot, d);
   };
   // A token's row of a tensor of NVFP4 pages: its codes or scales.
   const auto nvfp4Row = [&](size_t s, uint32_t token, uint32_t tensor, uint32_t head) {
@@ -1426,6 +1492,13 @@ void checkProjection(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layo
           const double larger = ulpBf16(float(std::max(std::fabs(first), std::fabs(second))));
           bound[d] = ulpBf16(float(reference[d])) + larger;
           bound[d + kPairs] = ulpBf16(float(reference[d + kPairs])) + larger;
+        }
+        if (kv::rotated(layout.format)) {
+          test::checkRotatedRow(
+              layout, query, h, token, reference, bound, source + kvHeads * kDim,
+              queryData + (((stageRow + uint64_t{h / group} * stride + row) * group + h % group) * kDim),
+              [&](uint32_t tensor) { return pool.slab<std::byte>(0, tensor, pageIds[index][token / 32]); });
+          continue;
         }
         if (query) {
           const uint16_t *out =
@@ -1674,19 +1747,34 @@ void stageEncoding(metal::MetalBackend &backend) {
     ops::PagedAttention::addStageLayer(graph, pool, poolTable, staged, stagedTable, firstPage, pages, layout);
     require(graph.dispatches().size() == 1, "a stage encoded other than one dispatch");
     const metal::ComputeDispatch &stage = graph.dispatches()[0];
-    require(stage.pipelineName == "paged_kv_stage_layer" && stage.threadgroups.x == pages &&
-                stage.threadgroups.y == 1 && stage.threadgroups.z == 1 && stage.buffers.size() == 2 &&
-                stage.buffers[0].buffer.sameView(poolTable) && stage.buffers[1].buffer.sameView(stagedTable) &&
-                stage.bytes.size() == 1 && stage.bytes[0].index == 2 &&
-                stage.bytes[0].sizeBytes == sizeof(SplashKvStageParams),
+    // A format that stores values at a width of their own stages through
+    // paged_kv_stage_layer_planes, whose parameters hold both widths.
+    const bool planes = layout.valueBytesPerLayerPage() != layout.dataBytesPerLayerPage();
+    require(stage.pipelineName == (planes ? "paged_kv_stage_layer_planes" : "paged_kv_stage_layer") &&
+                stage.threadgroups.x == pages && stage.threadgroups.y == 1 && stage.threadgroups.z == 1 &&
+                stage.buffers.size() == 2 && stage.buffers[0].buffer.sameView(poolTable) &&
+                stage.buffers[1].buffer.sameView(stagedTable) && stage.bytes.size() == 1 &&
+                stage.bytes[0].index == 2 &&
+                stage.bytes[0].sizeBytes == (planes ? sizeof(SplashKvPlanesStageParams) : sizeof(SplashKvStageParams)),
             "a stage's dispatch does not take a threadgroup a page and both tables before its parameters");
-    SplashKvStageParams params;
-    std::memcpy(&params, stage.bytes[0].data, sizeof(params));
-    require(params.pool.extent_pages == pool.extent_pages && params.pool.offset == pool.offset &&
-                params.staged.extent_pages == staged.extent_pages && params.staged.offset == staged.offset &&
-                params.first_page == firstPage && params.data_bytes == layout.dataBytesPerLayerPage() &&
-                params.scale_bytes == layout.scaleBytesPerLayerPage(),
-            "a stage's parameters do not place its layers, its first page and its tensors' bytes");
+    if (planes) {
+      SplashKvPlanesStageParams params;
+      std::memcpy(&params, stage.bytes[0].data, sizeof(params));
+      require(params.pool.extent_pages == pool.extent_pages && params.pool.offset == pool.offset &&
+                  params.staged.extent_pages == staged.extent_pages && params.staged.offset == staged.offset &&
+                  params.first_page == firstPage && params.key_bytes == layout.dataBytesPerLayerPage() &&
+                  params.value_bytes == layout.valueBytesPerLayerPage() &&
+                  params.scale_bytes == layout.scaleBytesPerLayerPage(),
+              "a stage's parameters do not place its layers, its first page and its tensors' bytes");
+    } else {
+      SplashKvStageParams params;
+      std::memcpy(&params, stage.bytes[0].data, sizeof(params));
+      require(params.pool.extent_pages == pool.extent_pages && params.pool.offset == pool.offset &&
+                  params.staged.extent_pages == staged.extent_pages && params.staged.offset == staged.offset &&
+                  params.first_page == firstPage && params.data_bytes == layout.dataBytesPerLayerPage() &&
+                  params.scale_bytes == layout.scaleBytesPerLayerPage(),
+              "a stage's parameters do not place its layers, its first page and its tensors' bytes");
+    }
     const uint64_t tableBytes = (firstPage + pages) * sizeof(SplashKvPage);
     test::requireExtents(backend,
                          std::initializer_list<test::BufferExtent>{
@@ -2480,7 +2568,16 @@ void checkNvfp4MatchesBf16(metal::MetalBackend &backend, uint32_t heads, kv::Lay
 
 int main(int argc, char **argv) {
   try {
-    require(argc >= 1 && argc <= 3, "usage: paged-attention-plan [METALLIB [--long]]");
+    std::vector<std::string_view> options(argv + std::min(argc, 2), argv + argc);
+    const auto option = [&](std::string_view name) {
+      const auto at = std::find(options.begin(), options.end(), name);
+      if (at == options.end()) return false;
+      options.erase(at);
+      return true;
+    };
+    const bool long_ = option("--long");
+    allFormats = option("--all-formats");
+    require(options.empty(), "usage: paged-attention-plan [METALLIB [--long] [--all-formats]]");
     for (const Geometry geometry : kGeometries)
       for (const kv::Format format : test::familyKvFormats(geometry)) {
         checkSplitRule(geometry.queryHeads, geometry.layout(format));
@@ -2538,19 +2635,21 @@ int main(int argc, char **argv) {
         ops::PagedAttention::chunkParams(500, 16, 32, 17), ops::PagedAttention::chunkParams(1023, 16, 32, 33)};
     constexpr std::array<uint32_t, capped.size()> cappedRows{1, 16, 9, 3, 12, 2, 16, 7};
     for (const Geometry geometry : kGeometries)
-      for (const kv::Format format : test::familyKvFormats(geometry))
+      for (const kv::Format format : formatsOf(geometry))
         for (bool float32 : splash::test::familyNorms(geometry)) {
+          if (!geometry.layout(format).valid()) continue;
           for (const std::span<const kv::ChunkedPrefillParams> sequences :
                {std::span<const kv::ChunkedPrefillParams>(lanes), std::span<const kv::ChunkedPrefillParams>(chunk),
                 std::span<const kv::ChunkedPrefillParams>(mixed)})
             checkProjection(backend, geometry.queryHeads, geometry.layout(format), float32, sequences);
           checkProjection(backend, geometry.queryHeads, geometry.layout(format), float32, capped, cappedRows);
         }
-    if (argc == 3 && std::string_view(argv[2]) == "--long") {
+    if (long_) {
       for (const Geometry geometry : kGeometries)
-        for (const kv::Format format : test::familyKvFormats(geometry))
+        for (const kv::Format format : formatsOf(geometry))
           for (uint32_t history : {131072U, 260096U}) {
             const kv::Layout layout = geometry.layout(format);
+            if (!layout.valid()) continue;
             const std::array lane{Lane{2048, history, 0}};
             auto chunkCase = makeCase(backend, geometry.queryHeads, layout, lane);
             checkReference(chunkCase, run(backend, chunkCase, {.testBounds = true}));
@@ -2563,28 +2662,33 @@ int main(int argc, char **argv) {
       std::cout << "long paged attention plans: PASS\n";
       return 0;
     }
-    require(argc == 2, "usage: paged-attention-plan [METALLIB [--long]]");
     for (const Geometry geometry : kGeometries)
-      for (const kv::Format format : test::familyKvFormats(geometry)) {
+      for (const kv::Format format : formatsOf(geometry)) {
         const uint32_t heads = geometry.queryHeads;
         const kv::Layout layout = geometry.layout(format);
+        if (!layout.valid()) continue;
         for (const auto [history, rows] : std::array<std::array<uint32_t, 2>, 10>{
                  {{0, 1}, {33, 7}, {255, 17}, {1023, 8}, {0, 2048}, {4093, 1057}, {16383, 257}, {100, 77}, {8064, 130},
                   {6145, 2048}}})
-          checkPrefill(backend, heads, layout, history, rows);
+          if (!sampled(format) || history == 4093 || (history == 1023 && !briefly(format)))
+            checkPrefill(backend, heads, layout, history, rows);
         for (const std::vector<Lane> &lanesOfTails :
              {std::vector<Lane>{{1, 0, 0}}, std::vector<Lane>{{17, 255, 0}}, std::vector<Lane>{{1057, 4093, 0}},
               std::vector<Lane>{{256, 16383, 0}}, std::vector<Lane>{{2048, 6145, 0}},
               std::vector<Lane>{{13, 4093, 0}, {1, 0, 1}, {40, 1023, 2}, {77, 6145, 3}, {5, 300, 4}, {32, 31, 5},
                                 {2, 2047, 6}, {9, 64, 7}}})
-          checkLastTiles(backend, heads, layout, lanesOfTails);
+          if (!sampled(format) || lanesOfTails.size() > 1)
+            checkLastTiles(backend, heads, layout, lanesOfTails);
         for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
-          checkLanes(backend, heads, layout, 0, lanes);
+          if (sampled(format) && lanes != SPLASH_MAXIMUM_BATCH_WIDTH) continue;
+          if (!sampled(format)) checkLanes(backend, heads, layout, 0, lanes);
           checkLanes(backend, heads, layout, 1023, lanes);
         }
-        checkLanes(backend, heads, layout, 16384, 2);
-        checkMixed(backend, heads, layout);
-        checkPackedLanes(backend, heads, layout);
+        if (!briefly(format)) {
+          checkLanes(backend, heads, layout, 16384, 2);
+          checkMixed(backend, heads, layout);
+        }
+        if (!sampled(format)) checkPackedLanes(backend, heads, layout);
         if (format == kv::Format::Int8) checkPackedGate(backend, heads, layout);
         if (selectsBlocks(layout)) {
           // The sparse kernels through the block lists of QSA masks: a chunk
@@ -2602,6 +2706,7 @@ int main(int argc, char **argv) {
           checkLocations(backend, heads, layout);
         }
         for (const auto [history, rows] : std::array<std::array<uint32_t, 2>, 2>{{{6145, 77}, {4096, 130}}}) {
+          if (sampled(format) && history != 6145) continue;
           checkStagedPrefill(backend, heads, layout, history, rows, false);
           if (selectsBlocks(layout)) checkStagedPrefill(backend, heads, layout, history, rows, true);
         }

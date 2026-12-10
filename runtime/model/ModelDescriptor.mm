@@ -1199,6 +1199,12 @@ std::vector<FamilyFacts> familyFacts() {
 
 std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format) {
   if (model.kvFormats() & kv::formatBit(format)) return std::nullopt;
+  // A rotated format turns each head by a Hadamard rotation of its width
+  // (SPLASH_KV_ROTATION_FITS), which a family takes where its heads fit it.
+  if (kv::rotated(format))
+    return "--kv-format " + std::string(kv::formatName(format)) +
+           " takes KV heads a power of two of at least 32 dimensions wide; " + std::string(model.family()) +
+           " takes " + kv::formatChoices(model.kvFormats());
   // The families trained with it, beside the formats every family takes.
   std::string trained;
   forEachFamily([&](const auto &family) {

@@ -1012,9 +1012,15 @@ bool bf16Twin(const LinearConfig &int8, const LinearConfig &plan) {
 }
 
 // An attention plan's line with bf16 queries: its INT8-query entries (q8q) as
-// the INT8 pages' bf16-query ones (q8).
+// the INT8 pages' bf16-query ones (q8), and a rotated format's alike (r8q as
+// r8).
 std::string bf16Queries(std::string line) {
   for (size_t at = line.find("q8q_"); at != std::string::npos; at = line.find("q8q_", at)) line.replace(at, 4, "q8_");
+  for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+    if (!facts.rotated) continue;
+    const std::string int8 = "_" + std::string(facts.kernelPrefix) + "q_", bf16 = "_" + std::string(facts.kernelPrefix) + "_";
+    for (size_t at = line.find(int8); at != std::string::npos; at = line.find(int8, at)) line.replace(at, int8.size(), bf16);
+  }
   return line;
 }
 

@@ -290,6 +290,12 @@ public:
             nvfp4::storeRow(values, row(SPLASH_KV_VALUES), row(SPLASH_KV_VALUE_SCALES));
             break;
           }
+          // The rotated formats' pages are the attention tests' own
+          // (RotatedKv.hpp).
+          case kv::Format::Rotated8:
+          case kv::Format::RotatedK8V4:
+          case kv::Format::Rotated4:
+            throw std::invalid_argument("the attention fixture fills no rotated format's pages");
           }
         }
       }
@@ -414,14 +420,24 @@ inline void moveBlock(kv::Layout layout, uint32_t layer, const HostKvExtents &fr
     throw std::invalid_argument("a block of values in dimension order is not one run");
   constexpr uint32_t tokens = SPLASH_ATTENTION_BLOCK_TOKENS;
   // A block's tokens are a run of their rows in every tensor
-  // (HostKvExtents::row).
+  // (HostKvExtents::row); a grouped plane's, a run of each of its parts
+  // (kv::Layout::tokenParts), which a head's slab holds one after another.
   for (uint32_t head = 0; head < layout.kvHeads; ++head)
     for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
-      const uint64_t bytes = uint64_t{tokens} * (tensor % 2 ? layout.scaleBytesPerTokenHead() : layout.dataBytesPerTokenHead());
-      if (!bytes) continue;
-      std::byte *moved = from.row<std::byte>(layer, tensor, fromPage, head, fromPlace * tokens);
-      std::copy_n(moved, bytes, to.row<std::byte>(layer, tensor, toPage, head, toPlace * tokens));
-      std::for_each_n(moved, bytes, [](std::byte &byte) { byte = ~byte; });
+      const std::array<uint64_t, 2> parts = tensor % 2
+                                                ? std::array<uint64_t, 2>{layout.scaleBytesPerTokenHead(), 0}
+                                                : layout.tokenParts(tensor == SPLASH_KV_VALUES);
+      uint64_t headBytes = 0;
+      for (const uint64_t part : parts) headBytes += part * kv::kPageTokens;
+      for (uint64_t offset = head * headBytes; const uint64_t part : parts) {
+        const uint64_t bytes = uint64_t{tokens} * part;
+        if (bytes) {
+          std::byte *moved = from.slab<std::byte>(layer, tensor, fromPage) + offset + fromPlace * bytes;
+          std::copy_n(moved, bytes, to.slab<std::byte>(layer, tensor, toPage) + offset + toPlace * bytes);
+          std::for_each_n(moved, bytes, [](std::byte &byte) { byte = ~byte; });
+        }
+        offset += part * kv::kPageTokens;
+      }
     }
 }
 

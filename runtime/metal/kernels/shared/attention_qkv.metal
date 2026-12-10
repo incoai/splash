@@ -9,7 +9,8 @@
 
 // W: the q/k norm weights' stored type (float: a GGUF's F32 norms, _f32);
 // CacheElement and ValuesTokenMajor: the layer's pages' (int8_t for q8_,
-// SplashKvNvfp4 for nvfp4_, and
+// SplashKvNvfp4 for nvfp4_, a rotated format's for r8_, rk8v4_ and r4_,
+// kv_paging.h SPLASH_KV_ROTATED_FORMATS, and
 // token-major values for the selected blocks' readers); HeadDim, RotaryPairs
 // and Gated: full_qkv_storage_phase's. A sequence's page table is its binding
 // among the eight (SPLASH_LANE_BINDING).
@@ -69,12 +70,19 @@
 // families load: bf16 (an MLX target's) and F32, or F32 alone for the Qwen4
 // families' (_kv2_g12_vt and _kv2_g8_vt, whose pages hold token-major values) and
 // Flint's (_kv4_g8_d128), whose MLX images widen their norms to the F32 their
-// GGUFs hold (model/SafetensorsImage.hpp float32Norms).
+// GGUFs hold (model/SafetensorsImage.hpp float32Norms); each in INT8, BF16
+// and the rotated formats.
+#define ATTENTION_QKV_ROTATED(Format, CacheElement, Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, VTM) \
+  ATTENTION_QKV(attention_##Format##_qkv##Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement, VTM)
 #define ATTENTION_QKV_FORMATS(Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, ValuesTokenMajor)         \
   ATTENTION_QKV(attention_q8_qkv##Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, int8_t,               \
                 ValuesTokenMajor)                                                                            \
   ATTENTION_QKV(attention_bf16_qkv##Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, bfloat,             \
-                ValuesTokenMajor)
+                ValuesTokenMajor)                                                                            \
+  SPLASH_KV_ROTATED_FORMATS(ATTENTION_QKV_ROTATED, Suffix, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W,      \
+                            ValuesTokenMajor)
+#define ATTENTION_QKV_NOPE_ROTATED(Format, CacheElement, Suffix, QHeads, KHeads, HeadDim, Gated, W)             \
+  ATTENTION_QKV_NOPE(attention_##Format##_qkv##Suffix, QHeads, KHeads, HeadDim, Gated, W, CacheElement, false)
 ATTENTION_QKV_FORMATS(, 24, 4, 256, 32, true, bfloat, false)
 ATTENTION_QKV_FORMATS(_kv2_g8, 16, 2, 256, 32, true, bfloat, false)
 ATTENTION_QKV_FORMATS(_f32, 24, 4, 256, 32, true, float, false)
@@ -90,6 +98,9 @@ ATTENTION_QKV_FORMATS(_kv2_g16_f32, 32, 2, 256, 32, true, float, false)
 ATTENTION_QKV_FORMATS(_kv4_g8_d128_f32, 32, 4, 128, 64, false, float, false)
 ATTENTION_QKV_NOPE(attention_q8_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, float, int8_t, false)
 ATTENTION_QKV_NOPE(attention_bf16_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, float, bfloat, false)
+SPLASH_KV_ROTATED_FORMATS(ATTENTION_QKV_NOPE_ROTATED, _kv4_g8_d128_nope_f32, 32, 4, 128, false, float)
+#undef ATTENTION_QKV_NOPE_ROTATED
 #undef ATTENTION_QKV_FORMATS
+#undef ATTENTION_QKV_ROTATED
 #undef ATTENTION_QKV_NOPE
 #undef ATTENTION_QKV
