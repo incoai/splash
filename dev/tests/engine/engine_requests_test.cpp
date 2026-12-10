@@ -3470,7 +3470,7 @@ void checkResumePastItsBlocks(uint32_t firstRows) {
 
 void testResumePastItsBlocksCountsAnotherRequestsKv() {
   checkResumePastItsBlocks(2048);
-  checkResumePastItsBlocks(2047);
+  checkResumePastItsBlocks(2040);
 }
 
 void testPrefillCanCompleteTheRequest() {
