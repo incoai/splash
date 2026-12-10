@@ -44,11 +44,14 @@
 #define BLOCK_INDEXER_HEADS 4u
 #define BLOCK_INDEXER_BLOCK SPLASH_ATTENTION_BLOCK_TOKENS
 #define BLOCK_INDEXER_PENDING (BLOCK_INDEXER_BLOCK - 1u)
-// The score kernel's tiles: BLOCK_INDEXER_SCORE_ROWS rows by
-// BLOCK_INDEXER_SCORE_BLOCKS blocks, a threadgroup of
-// BLOCK_INDEXER_SCORE_THREADS threads each.
+// The score kernel's tiles: BLOCK_INDEXER_SCORE_ROWS rows (a scratch-batch
+// alignment unit), BLOCK_INDEXER_PREFILL_ROWS rows per prefill threadgroup
+// (two 32-row matmuls sharing each staged key tile), BLOCK_INDEXER_SCORE_BLOCKS
+// blocks per step, up to BLOCK_INDEXER_SCORE_STEPS steps per threadgroup.
 #define BLOCK_INDEXER_SCORE_ROWS 8u
+#define BLOCK_INDEXER_PREFILL_ROWS 64u
 #define BLOCK_INDEXER_SCORE_BLOCKS 32u
+#define BLOCK_INDEXER_SCORE_STEPS 8u
 #define BLOCK_INDEXER_SCORE_THREADS 256u
 // The select kernel's threads, a threadgroup per row, and its sharded long-
 // context scratch layout per row: up to BLOCK_INDEXER_SELECT_MAX_SHARDS

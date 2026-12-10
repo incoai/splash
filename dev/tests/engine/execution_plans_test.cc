@@ -636,7 +636,7 @@ void precisionLineNamesWhatThePlansSelect() {
           std::cerr << where << facts.name << " pages: " << error.what() << '\n';
           continue;
         }
-        require(!queries || (family >= 10 && format == kv::Format::Int8 && model.kvLayout().reads != kv::Reads::SelectedBlocks),
+        require(!queries || (family >= 10 && format == kv::Format::Int8),
                 where + "a plan scored INT8 queries where none may");
         const std::string before = plans.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative);
         require(!names(before, "prefill chunks") && !names(before, "PQ2_0") &&

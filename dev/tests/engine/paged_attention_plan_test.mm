@@ -276,15 +276,19 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
 // entries) where some tile's splits read at least the threshold's pages
 // each, a command's sequences sharing the choice: at 8, a lane's 32 splits
 // read 7 pages after 7160 tokens and 8 after 7161, a 64-row chunk's 4 splits
-// 7 after 832 tokens and 8 after 833. BF16 pages, selected blocks and int8
-// activations off never do.
+// 7 after 832 tokens and 8 after 833. BF16/NVFP4 pages and int8 activations
+// off never do.
 void checkInt8Queries(uint32_t queryHeads, kv::Layout layout) {
+  const bool sparse = selectsBlocks(layout);
   const std::string split = pipelineName(true, queryHeads, layout);
   std::string int8Split = split;
-  if (layout.format == kv::Format::Int8 && !selectsBlocks(layout)) int8Split.replace(int8Split.find("q8_"), 3, "q8q_");
+  if (layout.format == kv::Format::Int8) int8Split.replace(int8Split.find("q8_"), 3, "q8q_");
   constexpr ops::AttentionCalibration fromEight = attentionRow(8);
+  const auto plan = [&](std::vector<kv::ChunkedPrefillParams> sequences, ops::Int8Activations int8) {
+    return planOf(sequences, queryHeads, layout, int8, 4 * ops::kAttentionSequenceSplits, fromEight);
+  };
   const auto after = [&](std::vector<kv::ChunkedPrefillParams> sequences, ops::Int8Activations int8) {
-    return planOf(sequences, queryHeads, layout, int8, 4 * ops::kAttentionSequenceSplits, fromEight).splitPipeline();
+    return plan(std::move(sequences), int8).splitPipeline();
   };
   require(after({sequenceOf(7160, 8)}, kInt8) == split &&
               after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kInt8) == int8Split &&
@@ -293,6 +297,15 @@ void checkInt8Queries(uint32_t queryHeads, kv::Layout layout) {
           "INT8 queries do not follow the pages the longest split reads");
   require(after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kBf16) == split && after({sequenceOf(833, 64)}, kBf16) == split,
           "INT8 queries ran with int8 activations off");
+  if (sparse) {
+    const std::string located = locatedSplitName(queryHeads, layout);
+    std::string int8Located = located;
+    if (layout.format == kv::Format::Int8) int8Located.replace(int8Located.find("q8_"), 3, "q8q_");
+    require(plan({sequenceOf(7160, 8)}, kInt8).splitPipeline(true) == located &&
+                plan({sequenceOf(7161, 8)}, kInt8).splitPipeline(true) == int8Located &&
+                plan({sequenceOf(7161, 8)}, kBf16).splitPipeline(true) == located,
+            "located sparse INT8 queries do not follow the split threshold");
+  }
 }
 
 // The attention layer under test is the second of a pool's two, so its region
@@ -1058,9 +1071,9 @@ void checkStagedPrefill(metal::MetalBackend &backend, uint32_t heads, kv::Layout
 // every third entry and the blocks the step writes left to the page table
 // (SPLASH_ATTENTION_PAGED), attend as the lists alone did before the move,
 // bit for bit. Locations past a list's count name no page of the cache.
-void checkLocations(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout) {
+void checkLocations(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout, uint32_t history = 1023) {
   constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS, kPageBlocks = kv::kPageTokens / kBlockTokens;
-  auto data = makeCase(backend, heads, layout, lanesOf(3, kLaneRows, 1023));
+  auto data = makeCase(backend, heads, layout, lanesOf(3, kLaneRows, history));
   setQsaMasks(data);
   const std::vector<uint16_t> baseline = run(backend, data);
   std::optional<HostKvExtents> cache;
@@ -2600,6 +2613,7 @@ int main(int argc, char **argv) {
           checkReference(lanesCase, run(backend, lanesCase));
           std::cout << "paged sparse attention: format=" << kv::formatName(format) << " PASS\n";
           checkLocations(backend, heads, layout);
+          if (format == kv::Format::Int8) checkLocations(backend, heads, layout, 8192);
         }
         for (const auto [history, rows] : std::array<std::array<uint32_t, 2>, 2>{{{6145, 77}, {4096, 130}}}) {
           checkStagedPrefill(backend, heads, layout, history, rows, false);

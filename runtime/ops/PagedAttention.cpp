@@ -271,7 +271,8 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     // selected-block budget when known (otherwise its history, which caps how
     // far a long list spreads).
     const uint64_t visible = uint64_t{chunk.committed_tokens} + chunk.chunk_tokens;
-    const uint64_t pages = sparse && tiles > 1 ? 0 : readPages(visible, variant.windowTokens);
+    const uint64_t historyPages = readPages(visible, variant.windowTokens);
+    const uint64_t pages = sparse && tiles > 1 ? 0 : historyPages;
     uint32_t splits = attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
     if (sparse && tiles == 1 && variant.selectedBlocks) {
       const uint64_t historyBlocks =
@@ -284,15 +285,17 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
           std::min<uint64_t>(SPLASH_SPARSE_MINIMUM_SPLITS, units));
       splits = std::min(splits, static_cast<uint32_t>(std::clamp<uint64_t>(want, 1, kv::kAttentionMaximumSplits)));
     }
-    splitReads = std::max(splitReads, (pages + splits - 1) / splits);
+    splitReads = std::max(splitReads, (historyPages + splits - 1) / splits);
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
   }
   const std::string suffix = splitSuffix(kernel, variant);
-  const bool int8Queries = !sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
+  const bool int8Queries = int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
                            splitReads >= calibration.int8QueriesFromPages;
   plan.splitPipeline_ =
       kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"), suffix);
-  if (sparse) plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
+  if (sparse)
+    plan.locatedSplitPipeline_ =
+        kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + "_sparse_located", kernel.suffix);
   plan.reducePipeline_ =
       kernelName(sparse ? "sparse_reduce" : "reduce", suffix + (kernel.sinks ? "_sinks" : ""));
   group(plan);
