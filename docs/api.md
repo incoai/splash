@@ -22,7 +22,8 @@ Messages requires it.
 | `POST /v1/messages` | Anthropic Messages |
 | `POST /v1/messages/count_tokens` | A Messages request's prompt tokens, images included, as `{"input_tokens": N}`, without inference |
 | `POST /v1/chat/completions/count_tokens` | A Chat request's prompt tokens, images included, as `{"input_tokens": N}`, without inference |
-| `GET /v1/models`, `/v1/models/{id}` | The served model and its aliases, with the context limit, the input it takes (`input_modalities`), what a request may carry (`limits`: `request_bytes`, `images`, `image_bytes`, `image_aspect`, `pdf_bytes`, `pdf_pages`, as [images and PDFs](#images-and-pdfs) has them) and what reasoning efforts do ([default reasoning effort](server.md#default-reasoning-effort)) |
+| `GET /v1/models`, `/v1/models/{id}` | The served model and its aliases, with the context limit, the input it takes (`input_modalities`), what a request may carry (`limits`: `request_bytes`, `images`, `image_bytes`, `image_aspect`, `pdf_bytes`, `pdf_pages`, as [images and PDFs](#images-and-pdfs) has them), what reasoning efforts do ([default reasoning effort](server.md#default-reasoning-effort)) and whether Chat requests run the built-in web search (`web_search`) |
+| `GET /v1/web_search/engines` | Which search engines answer from this server's network, for the built-in [web search](server.md#web-search): `{"engines": [{id, name, available, checked_at, error}]}`. A cold sweep probes in parallel and takes seconds; its answer caches for a few minutes, and `?refresh=true` probes again |
 | `POST /tokenize`, `/apply-template` | A text's tokens, or a conversation's rendered prompt, without inference |
 | `POST /v1/judgments`, `/v1/systemone` | Scores over fixed answers ([judgment contracts](#judgment-contracts)) |
 | `POST /v1/memory/release` | Gives the weights back now, as the idle release does, when no request is in service, and the prefix cache's memory as it writes the cache to the SSD cache (dropped where that cache takes no writes); the next request restores the weights and reads back, or prefills again, what it reuses ([explicit release](internals.md#explicit-weights-release)). It takes no body (or `{}`); `200` with `{"released": true, "weights": …}`, `409 engine_busy` while the engine serves a request or restores its weights, `503 engine_busy` when the engine does not answer within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, and `500 engine_failed` once the engine has stopped for good, before the server exits |
@@ -89,7 +90,8 @@ Completions, text completions, Responses and Messages share these fields:
 
 Chat Completions also takes `messages`, whose system and developer messages may
 carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`
-([tool calls](#tool-calls)), `response_format`
+([tool calls](#tool-calls)), `web_search` and `web_search_engine`
+([web search](server.md#web-search)), `response_format`
 ([structured output](#structured-output)), `reasoning_effort` (`none`,
 `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; `off` is the same as
 `none`, as Qwen4's template and SGLang name it) and `chat_template_kwargs`
@@ -143,8 +145,10 @@ comes back as `reasoning` output items. `conversation`, `background: true` and
 `truncation` other than `disabled` return 400; Splash compacts nothing, so
 `context_management` leaves the input as sent. A tool that OpenAI's servers run
 (`web_search`, `file_search`, `code_interpreter`, `image_generation` or a remote
-`mcp` server) returns 400 saying so: Splash runs no tool itself, so offer it as
-a function tool your client runs, or leave it out.
+`mcp` server) returns 400 saying so: Chat can run its own built-in `web_search`
+where it is enabled ([web search](server.md#web-search)), but Responses takes
+function and custom tools only, so offer a hosted tool as a function tool your
+client runs, or leave it out.
 
 A custom tool, such as Codex's `apply_patch`, reaches the model as a function
 of one string parameter, `input`, whose description carries the tool's
@@ -419,6 +423,16 @@ recovery; they are not a time estimate. Chat uses empty-delta chunks, text
 completions empty-text chunks, Responses `response.in_progress`, and Messages
 `ping`. Queueing and prompt preparation do not advance this counter.
 Non-streaming requests cannot enable it.
+
+A Chat stream of a request that runs the built-in [web
+search](server.md#web-search) reports its searches the same way, as a
+`web_search` field on empty-delta chunks: `{"phase": "searching", "query",
+"round", "max_rounds", "engines"}` before each search,
+`{"phase": "failed", "engine", "error"}` for each engine that could not answer,
+and `{"phase": "results", "engine", "query", "results"}` with what a search
+found, its results' `title`, `url` and `snippet`. The built-in tool's own call
+deltas stay with the server, which runs them, where the request declares no
+tools of its own.
 
 Usage counts cached prompt tokens and the output tokens spent reasoning in each
 API's own fields: Chat `prompt_tokens_details.cached_tokens` and

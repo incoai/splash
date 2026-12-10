@@ -30,6 +30,7 @@ class Element {
     this.handlers = {};
     this.value = '';
     this.style = {};
+    this.dataset = {};
     this.children = [];
     this.queries = {};
     this.scrollHeight = 40;
@@ -73,12 +74,17 @@ function createChat(storage = new Map(), writable = true, models = null,
   for (const id of ['chat', 'form', 'input', 'attachments', 'file-input',
                    'attach', 'effort', 'api-key', 'send', 'recents', 'new-chat',
                    'mobile-new', 'menu', 'scrim', 'scroll-bottom', 'sidebar',
-                   'sidebar-close', 'sidebar-open', 'credentials', 'thinking']) elements[id] = new Element();
+                   'sidebar-close', 'sidebar-open', 'credentials', 'thinking',
+                   'search', 'web-search', 'search-engine', 'web-search-engine',
+                   'search-refresh', 'search-warning']) elements[id] = new Element();
   // Elements the markup hides start hidden, as in a browser.
   for (const [, id] of html.matchAll(/<\w+ id="([^"]+)"[^>]* hidden[ >]/g)) elements[id].hidden = true;
-  // The menu's options are the markup's.
-  elements.effort.children = [...html.matchAll(/<option value="([^"]*)">([^<]*)<\/option>/g)]
-    .map(([, value, textContent]) => Object.assign(new Element('option'), {value, textContent}));
+  // Each menu's options are the markup's.
+  for (const [, id, inner] of html.matchAll(/<select id="([^"]+)"[^>]*>([\s\S]*?)<\/select>/g)) {
+    if (!elements[id]) continue;
+    elements[id].children = [...inner.matchAll(/<option value="([^"]*)">([^<]*)<\/option>/g)]
+      .map(([, value, textContent]) => Object.assign(new Element('option'), {value, textContent}));
+  }
   class FileReader {
     readAsDataURL(file) {
       this.result = `data:${file.type};base64,${file.data ?? file.name}`;
@@ -124,8 +130,8 @@ function createChat(storage = new Map(), writable = true, models = null,
           : Promise.reject(new Error('offline'));
       }
       return new Promise((resolve, reject) => {
-        requests.push({url, headers: options.headers, body: JSON.parse(options.body), resolve, reject});
-        options.signal.addEventListener('abort', () => {
+        requests.push({url, headers: options.headers, body: options.body ? JSON.parse(options.body) : null, resolve, reject});
+        options.signal?.addEventListener('abort', () => {
           reject(Object.assign(new Error('Stopped'), {name: 'AbortError'}));
         });
       });
@@ -149,8 +155,8 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 const QWEN36 = {thinks: true, efforts: [], default: null};
 const QWEN38 = {thinks: true, efforts: ['low', 'medium', 'xhigh'], default: 'xhigh'};
 const FLINT = {thinks: null, efforts: [], default: null};
-const served = (modalities = ['text', 'image', 'pdf'], reasoning = QWEN36, limits = undefined) =>
-  ({ok: true, json: async () => ({data: [{input_modalities: modalities, reasoning, limits}]})});
+const served = (modalities = ['text', 'image', 'pdf'], reasoning = QWEN36, limits = undefined, webSearch = false) =>
+  ({ok: true, json: async () => ({data: [{input_modalities: modalities, reasoning, limits, ...(webSearch ? {web_search: true} : {})}]})});
 const effortMenu = chat => chat.elements.effort.options.map(option => [option.value, option.textContent]);
 const submit = chat => chat.elements.form.handlers.submit({preventDefault() {}});
 const enter = chat => chat.elements.input.handlers.keydown({
@@ -517,6 +523,173 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
   setText(flint, 'hello');
   submit(flint);
   assert.ok(!('reasoning_effort' in flint.requests[0].body));
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_search_controls_follow_the_model_and_warn_on_a_dead_engine(self):
+        self.run_chat(r"""
+(async () => {
+  // A server that reports web_search shows the controls and asks what its
+  // network can reach.
+  const chat = createChat(new Map(), true, () => served(undefined, QWEN36, undefined, true));
+  await flush();
+  assert.equal(chat.elements.search.hidden, false);
+  assert.equal(chat.elements['search-engine'].hidden, false);
+  assert.equal(chat.elements['search-refresh'].hidden, false);
+  const enginesRequest = chat.requests.find(request => request.url === 'v1/web_search/engines');
+  assert.ok(enginesRequest, 'the engine menu asks what answers from this server');
+  enginesRequest.resolve({ok: true, json: async () => ({engines: [
+    {id: 'bing', name: 'Bing', available: true, checked_at: 1, error: null},
+    {id: 'duckduckgo', name: 'DuckDuckGo', available: false, checked_at: 1, error: 'refused'},
+  ]})});
+  await flush();
+  await flush();
+  const menu = chat.elements['web-search-engine'];
+  assert.deepEqual(
+    menu.options.map(option => [option.value, option.textContent]),
+    [['', 'Auto'], ['bing', 'Bing'], ['duckduckgo', '✗ DuckDuckGo']]);
+
+  // Choosing an engine that cannot answer warns beside the menu; a live one
+  // does not, and neither does Off.
+  menu.value = 'duckduckgo';
+  menu.handlers.change();
+  assert.equal(chat.elements['search-warning'].hidden, false);
+  assert.match(chat.elements['search-warning'].textContent, /DuckDuckGo looks unreachable/);
+  menu.value = 'bing';
+  menu.handlers.change();
+  assert.equal(chat.elements['search-warning'].hidden, true);
+  menu.value = 'duckduckgo';
+  menu.handlers.change();
+  const search = chat.elements['web-search'];
+  search.value = 'false';
+  search.handlers.change();
+  assert.equal(chat.elements['search-warning'].hidden, true, 'Off needs no warning');
+  search.value = '';
+  search.handlers.change();
+  assert.equal(chat.elements['search-warning'].hidden, false);
+
+  // A refresh re-asks; a server that reports no web_search hides the controls.
+  const refresh = chat.elements['search-refresh'].handlers.click;
+  refresh();
+  await flush();
+  assert.equal(chat.requests.filter(request => request.url.startsWith('v1/web_search/engines')).length, 2);
+  const quiet = createChat(new Map(), true, () => served());
+  await flush();
+  assert.equal(quiet.elements.search.hidden, true);
+  assert.equal(quiet.elements['search-engine'].hidden, true);
+  assert.equal(quiet.elements['search-warning'].hidden, true);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_search_choice_rides_the_request_and_persists(self):
+        self.run_chat(r"""
+(async () => {
+  const storage = new Map([['splash-web-search', 'true'], ['splash-web-search-engine', 'bing']]);
+  const chat = createChat(storage, true, () => served(undefined, QWEN36, undefined, true));
+  await flush();
+  const search = chat.elements['web-search'];
+  const menu = chat.elements['web-search-engine'];
+  assert.equal(search.value, 'true', 'the last search choice returns');
+  const enginesRequest = chat.requests.find(request => request.url === 'v1/web_search/engines');
+  enginesRequest.resolve({ok: true, json: async () => ({engines: [
+    {id: 'bing', name: 'Bing', available: true, checked_at: 1, error: null},
+  ]})});
+  await flush();
+  await flush();
+  assert.equal(menu.value, 'bing', 'the last engine returns once the menu offers it');
+
+  // Auto sends neither field and the server's default decides; a picked
+  // engine rides with any choice but Off; Off names no engine.
+  for (const [value, engine, expected] of [
+    ['true', 'bing', {web_search: true, web_search_engine: 'bing'}],
+    ['', 'bing', {web_search_engine: 'bing'}],
+    ['false', 'bing', {web_search: false}],
+    ['true', '', {web_search: true}],
+  ]) {
+    search.value = value;
+    search.handlers.change();
+    menu.value = engine;
+    menu.handlers.change();
+    setText(chat, 'hello');
+    submit(chat);
+    const request = chat.requests.at(-1);
+    assert.equal(request.url, 'v1/chat/completions');
+    for (const [key, expected_value] of Object.entries(expected)) {
+      assert.equal(request.body[key], expected_value, key);
+    }
+    for (const key of ['web_search', 'web_search_engine']) {
+      if (!(key in expected)) assert.equal(request.body[key], undefined, key);
+    }
+    assert.equal(storage.get('splash-web-search'), value);
+    assert.equal(storage.get('splash-web-search-engine'), engine);
+    request.reject(new Error('end'));
+    await flush();
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_search_status_and_sources_render_in_the_reply(self):
+        self.run_chat(r"""
+(async () => {
+  const chat = createChat(new Map(), true, () => served(undefined, QWEN36, undefined, true));
+  await flush();
+  const box = () => chat.elements.chat.children.at(-1);
+  const note = () => box().querySelector('.search-note');
+
+  setText(chat, 'weather?');
+  submit(chat);
+  let deliver;
+  chat.requests.at(-1).resolve({ok: true, body: {getReader: () => ({
+    read: () => new Promise(resolve => { deliver = resolve; }),
+  })}});
+  await flush();
+  const send = async payload => {
+    const data = typeof payload === 'string' ? payload : 'data: ' + JSON.stringify(payload) + '\n\n';
+    deliver({done: false, value: Buffer.from(data)});
+    await flush();
+  };
+  const finish = async () => { deliver({done: true}); await flush(); };
+
+  await send({choices: [{delta: {reasoning_content: 'looking it up'}}]});
+  await send({web_search: {phase: 'searching', query: 'weather in Paris', round: 1, max_rounds: 3, engines: ['bing']}});
+  assert.equal(note().hidden, false);
+  assert.match(note().textContent, /Searching the web: weather in Paris/);
+  await send({web_search: {phase: 'results', engine: 'bing', query: 'weather in Paris',
+    results: [{title: 'Wetter', url: 'https://example.com/w', snippet: 's'}]}});
+  assert.equal(note().hidden, true, 'a successful search clears its note');
+  const sources = box().querySelector('.sources');
+  assert.ok(sources, 'the results collect into sources');
+  assert.match(sources.querySelector('summary').textContent, /Sources · bing/);
+  const link = sources.querySelector('.source-list').children[0].querySelector('a');
+  assert.equal(link.textContent, 'Wetter');
+  assert.equal(link.href, 'https://example.com/w');
+  assert.equal(link.target, '_blank');
+  await send({choices: [{delta: {content: 'Sunny.'}}]});
+  await send({choices: [{delta: {}, finish_reason: 'stop'}]});
+  await send('data: [DONE]\n\n');
+  await finish();
+
+  // A search that fails says so beside the answer, and its note stays: it
+  // tells the reader why the answer has less to cite.
+  setText(chat, 'news?');
+  submit(chat);
+  chat.requests.at(-1).resolve({ok: true, body: {getReader: () => ({
+    read: () => new Promise(resolve => { deliver = resolve; }),
+  })}});
+  await flush();
+  await send({web_search: {phase: 'searching', query: 'news', round: 1, max_rounds: 3, engines: ['duckduckgo']}});
+  await send({web_search: {phase: 'failed', engine: 'duckduckgo', error: 'refused (HTTP 403)'}});
+  assert.match(note().textContent, /Web search failed \(duckduckgo\): refused \(HTTP 403\)/);
+  assert.ok(note().classList.contains('error'));
+  await send({web_search: {phase: 'results', engine: 'bing', query: 'news',
+    results: [{title: 'News', url: 'https://example.com/n', snippet: 's'}]}});
+  assert.equal(note().hidden, false, 'the failure stays beside the sources it could not get');
+  assert.match(box().querySelector('.sources').querySelector('summary').textContent, /Sources · bing/);
+  await send({choices: [{delta: {content: 'I could not search.'}}]});
+  await send({choices: [{delta: {}, finish_reason: 'stop'}]});
+  await send('data: [DONE]\n\n');
+  await finish();
+  assert.equal(note().hidden, false);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 

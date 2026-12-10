@@ -22,7 +22,7 @@ from dev.tests.server_fixtures import (
     response_events,
     serve_context,
 )
-from server import documents
+from server import documents, web_search
 from server import frontend as request_frontend
 from server.chat_messages import normalize_messages
 from server.dialects import anthropic as anthropic_dialect
@@ -1404,7 +1404,6 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         for tool_type in (
-            "web_search_20250305",
             "web_fetch_20250910",
             "code_execution_20250825",
             "computer_20250124",
@@ -1421,6 +1420,18 @@ class AnthropicHTTPContractTest(HarnessTestCase):
                     self.assertEqual(status, 400, payload)
                     self.assertIn(b"only custom function tools", payload)
         self.assertEqual(runtime.requests, [])
+        # The web_search server tool is the built-in's, never a typed tool
+        # the request fails on: with the server's switch off it stands
+        # aside and the model answers without it.
+        status, _, payload = harness.request(
+            "POST",
+            "/v1/messages",
+            request_body(
+                tools=[{"type": "web_search_20250305", "name": "web_search"}]
+            ),
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(len(runtime.requests), 1)
         for extra in ({}, {"type": "custom"}, {"type": None}):
             status, _, payload = harness.request(
                 "POST",
@@ -1436,7 +1447,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
                 ),
             )
             self.assertEqual(status, 200, payload)
-        self.assertEqual(len(runtime.requests), 3)
+        self.assertEqual(len(runtime.requests), 4)
 
     def test_unsupported_thinking_display_rejects_without_reasoning_leak(self):
         runtime = FakeRuntime()
@@ -1909,6 +1920,84 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         )
         # message_start reports no output yet, and no breakdown of it.
         self.assertNotIn("output_tokens_details", events[0]["message"]["usage"])
+
+
+class AnthropicWebSearchTests(HarnessTestCase):
+    """The web_search server tool: the search Splash runs itself, mapped onto
+    the built-in loop, and dropped rather than refused where the server's
+    switch is off."""
+
+    def engine(self, searches):
+        def search(query, limit, deadline=None):
+            searches.append(query)
+            return [{"title": "T", "url": "https://example.com/1", "snippet": "s"}]
+
+        return web_search.Engine("bing", "Bing", search)
+
+    def body(self, **extra):
+        return anthropic_body(
+            tools=[
+                {
+                    "type": "web_search_20250305",
+                    "name": "web_search",
+                    "max_uses": 5,
+                }
+            ],
+            max_tokens=64,
+            **extra,
+        )
+
+    def test_the_server_tool_runs_the_builtin_search(self):
+        searches = []
+        runtime = FakeRuntime(Plan([[29]]), Plan([[4]]))
+        tokenizer = FakeTokenizer()
+        harness = self.harness(runtime, tokenizer=tokenizer, web_search=True)
+        with mock.patch.object(web_search, "ENGINES", (self.engine(searches),)):
+            status, _, payload = harness.request("POST", "/v1/messages", self.body())
+        self.assertEqual(status, 200, payload)
+        message = json.loads(payload)
+        answer = "".join(
+            block["text"]
+            for block in message["content"]
+            if block.get("type") == "text"
+        )
+        self.assertIn("plain answer", answer)
+        self.assertFalse(
+            any(block.get("type") == "tool_use" for block in message["content"]),
+            "the server ran the call itself; it is not the client's",
+        )
+        self.assertEqual(len(runtime.calls), 2)
+        self.assertEqual(searches, ["weather in Paris"])
+        # The built-in joined the prompt; the server tool itself never
+        # reached the model as a function of it.
+        tools = tokenizer.templates[-1][1].get("tools") or []
+        self.assertEqual([tool["function"]["name"] for tool in tools], ["web_search"])
+
+    def test_the_server_tool_streams(self):
+        searches = []
+        runtime = FakeRuntime(Plan([[29]]), Plan([[4]]))
+        tokenizer = FakeTokenizer()
+        harness = self.harness(runtime, tokenizer=tokenizer, web_search=True)
+        with mock.patch.object(web_search, "ENGINES", (self.engine(searches),)):
+            status, _, payload = harness.request(
+                "POST", "/v1/messages", self.body(stream=True)
+            )
+        self.assertEqual(status, 200, payload)
+        text = payload.decode()
+        self.assertIn("plain answer", text)
+        self.assertIn("message_stop", text)
+        self.assertEqual(len(runtime.calls), 2)
+        self.assertEqual(searches, ["weather in Paris"])
+
+    def test_the_server_tool_is_dropped_when_search_is_off(self):
+        runtime = FakeRuntime(Plan([[4]]))
+        tokenizer = FakeTokenizer()
+        harness = self.harness(runtime, tokenizer=tokenizer)
+        status, _, payload = harness.request("POST", "/v1/messages", self.body())
+        self.assertEqual(status, 200, payload)
+        tools = tokenizer.templates[-1][1].get("tools") or []
+        self.assertEqual(tools, [])
+        self.assertEqual(len(runtime.calls), 1)
 
 
 if __name__ == "__main__":

@@ -259,7 +259,7 @@ class DefaultReasoningTests(unittest.TestCase):
             harness = self.harness(tokenizer=tokenizer)
             job = harness.app.prepare(fixtures.chat_body(), deadline=fixtures.FOREVER)
             self.assertEqual(job.thinking, default)
-            job, _ = responses_dialect.prepare(
+            job, _, _ = responses_dialect.prepare(
                 harness.app,
                 fixtures.responses_body(),
                 deadline=fixtures.FOREVER,

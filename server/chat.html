@@ -104,6 +104,12 @@
   .copy-markdown[hidden] { display: none }
   .waiting { width: 18px; height: 18px; border: 2px solid var(--border); border-top-color: var(--text); border-radius: 50%; animation: spin .8s linear infinite }
   @keyframes spin { to { transform: rotate(360deg) } }
+  .search-note { margin-bottom: 10px; color: var(--muted); font-size: 13px }
+  .search-note.error { color: #d33 }
+  .search-note[hidden] { display: none }
+  .sources .source-list { display: grid; gap: 5px; margin-top: 8px; padding-left: 12px; border-left: 2px solid var(--border) }
+  .source { font-size: 13px }
+  .source a { color: var(--link); text-underline-offset: 2px }
   details { margin-bottom: 12px; color: var(--muted); font-size: 14px }
   summary { width: fit-content; cursor: pointer; user-select: none; font-weight: 500 }
   .reasoning { max-height: 300px; overflow-y: auto; margin-top: 8px; padding-left: 12px; border-left: 2px solid var(--border); white-space: pre-wrap }
@@ -120,7 +126,10 @@
   #scroll-bottom[hidden] { display: none }
   #scroll-bottom:hover { background: var(--hover) }
   body.empty form { top: 50%; bottom: auto }
-  .composer { min-width: 0; flex: 1 }
+  /* The composer is a column: the textarea on top, its control row below.
+     The controls live inside the input's own width, so nothing they add can
+     squeeze the textarea — the old layout let a wide toolbar starve it. */
+  .composer { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px }
   #attachments { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 8px }
   #attachments:empty { display: none }
   .attachment { position: relative; width: 58px; height: 58px; flex: none }
@@ -131,17 +140,28 @@
   .remove-attachment { position: absolute; top: -5px; right: -5px; display: grid; width: 20px; height: 20px; place-items: center; border-radius: 50%; color: #fff; background: #333; font-size: 15px; line-height: 1 }
   textarea { display: block; width: 100%; max-height: 180px; padding: 6px 0; resize: none; border: 0; outline: 0; background: transparent }
   textarea::placeholder { color: var(--muted) }
-  .toolbar { display: flex; flex: none; align-items: center; gap: 5px }
+  /* The composer's control row: attach at the left, the mode menus between,
+     send at the right; it wraps to a second line only where the bar is too
+     narrow for them, and the warning with it. */
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 0 2px }
   #attach[hidden] { display: none }
   #attach { display: grid; width: 34px; height: 34px; place-items: center; border-radius: 50%; color: var(--muted) }
   #attach:hover { color: var(--text); background: var(--hover) }
   #thinking[hidden] { display: none }
+  #search[hidden], #search-engine[hidden], #search-refresh[hidden], #search-warning[hidden] { display: none }
   .effort { position: relative; display: flex; align-items: center; gap: 5px; padding: 5px 8px; border-radius: 10px; color: var(--muted); font-size: 13px; line-height: 24px }
   .effort:hover, .effort:focus-within { color: var(--text); background: var(--hover) }
   .effort-chevron { position: absolute; right: 10px; top: 50%; width: 12px; height: 12px; transform: translateY(-50%); pointer-events: none }
   select { appearance: none; padding: 0; border: 0; outline: 0; background: transparent; cursor: pointer }
-  #effort { padding-right: 18px }
-  #send { width: 34px; height: 34px; flex: none; border-radius: 50%; color: var(--bg); background: var(--text); font-size: 17px }
+  #effort, #web-search, #web-search-engine { padding-right: 18px }
+  /* Capped, so a closed menu is as wide as its values, not its longest
+     option's: the chevron stays beside the text it belongs to. */
+  #web-search { max-width: 78px }
+  #web-search-engine { max-width: 118px }
+  #search-refresh { width: 28px; height: 28px; flex: none; border-radius: 8px; color: var(--muted); font-size: 15px; line-height: 1 }
+  #search-refresh:hover { color: var(--text); background: var(--hover) }
+  #search-warning { max-width: 220px; overflow: hidden; color: #d33; font-size: 11px; line-height: 24px; text-overflow: ellipsis; white-space: nowrap; cursor: help }
+  #send { width: 34px; height: 34px; flex: none; margin-left: auto; border-radius: 50%; color: var(--bg); background: var(--text); font-size: 17px }
   #send:disabled { color: var(--muted); background: var(--hover) }
   #mobile-header, #scrim { display: none }
 
@@ -206,15 +226,14 @@
 <main><div id="chat"></div></main>
 <form id="form">
   <button id="scroll-bottom" type="button" hidden aria-label="Jump to latest message">&#8595; Jump to latest</button>
-  <button id="attach" type="button" aria-label="Add images or PDFs" title="Add images or PDFs">
-    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-  </button>
   <input id="file-input" type="file" accept="image/*,application/pdf" multiple hidden>
   <div class="composer">
     <div id="attachments" aria-label="Attachments"></div>
     <textarea id="input" rows="1" placeholder="Message Splash" autofocus></textarea>
-  </div>
-  <div class="toolbar">
+    <div class="toolbar">
+      <button id="attach" type="button" aria-label="Add images or PDFs" title="Add images or PDFs">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
     <label class="effort" id="thinking"><span>Thinking</span>
       <select id="effort" aria-label="Thinking effort">
         <option value="">Auto</option>
@@ -222,7 +241,24 @@
       </select>
       <svg class="effort-chevron" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 4.5 3 3 3-3"/></svg>
     </label>
+    <label class="effort" id="search" hidden><span>Search</span>
+      <select id="web-search" aria-label="Web search">
+        <option value="">Auto</option>
+        <option value="true">On</option>
+        <option value="false">Off</option>
+      </select>
+      <svg class="effort-chevron" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 4.5 3 3 3-3"/></svg>
+    </label>
+    <label class="effort" id="search-engine" hidden><span>Engine</span>
+      <select id="web-search-engine" aria-label="Search engine">
+        <option value="">Auto</option>
+      </select>
+      <svg class="effort-chevron" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 4.5 3 3 3-3"/></svg>
+    </label>
+    <button id="search-refresh" type="button" hidden title="Re-check which engines answer from this server" aria-label="Refresh engine status">&#8635;</button>
+    <span id="search-warning" hidden></span>
     <button id="send" aria-label="Send">&#8593;</button>
+    </div>
   </div>
 </form>
 
@@ -239,6 +275,12 @@
   const attach = $('#attach');
   const thinking = $('#thinking');
   const effort = $('#effort');
+  const searchLabel = $('#search');
+  const searchSelect = $('#web-search');
+  const engineLabel = $('#search-engine');
+  const engineSelect = $('#web-search-engine');
+  const searchRefresh = $('#search-refresh');
+  const searchWarning = $('#search-warning');
   const apiKey = $('#api-key');
   const credentials = $('#credentials');
   const send = $('#send');
@@ -297,6 +339,11 @@
   const effortKey = 'splash-thinking-effort';
   // The effort picked last, which the menu shows wherever it offers it.
   let chosenEffort = storageGet(effortKey) || '';
+  const searchKey = 'splash-web-search';
+  const engineKey = 'splash-web-search-engine';
+  // The search and engine picked last, wherever the menus offer them.
+  let chosenSearch = storageGet(searchKey) || '';
+  let chosenEngine = storageGet(engineKey) || '';
   let conversations = load();
   let activeId = null;
   let messages = [];
@@ -310,6 +357,7 @@
   let limits = null;
 
   selectEffort();
+  selectSearch();
 
   function authorization() {
     return apiKey.value ? {Authorization: `Bearer ${apiKey.value}`} : {};
@@ -337,6 +385,7 @@
       attachments = attachments.filter(attachment => takes(attachment.type));
       renderAttachments();
       showEfforts(model.reasoning);
+      showSearchControls('web_search' in (model || {}));
     } catch { /* The server still rejects input the model cannot take. */ }
   }
 
@@ -369,6 +418,72 @@
   // The effort picked last where the menu offers it, else Auto.
   function selectEffort() {
     effort.value = [...effort.options].some(option => option.value === chosenEffort) ? chosenEffort : '';
+  }
+
+  // The search controls, which /v1/models' web_search reveals: Search — Auto
+  // sends nothing and the server's default decides, On and Off are the
+  // request's own — and the engine menu, whose options carry what the
+  // server's network reports of each engine, with a warning on one that
+  // cannot answer from here.
+  let webSearchSupported = false;
+  let enginesReported = [];
+
+  function selectSearch() {
+    searchSelect.value = ['', 'true', 'false'].includes(chosenSearch) ? chosenSearch : '';
+  }
+
+  function showSearchControls(supported) {
+    webSearchSupported = supported;
+    searchLabel.hidden = !supported;
+    engineLabel.hidden = !supported;
+    searchRefresh.hidden = !supported;
+    if (supported) loadEngines(false);
+    else updateSearchWarning();
+  }
+
+  async function loadEngines(refresh) {
+    try {
+      const response = await fetch('v1/web_search/engines' + (refresh ? '?refresh=true' : ''), {headers: authorization()});
+      if (!response.ok) return;
+      enginesReported = (await response.json()).engines || [];
+      renderEngines();
+    } catch { /* The menu keeps the engines it has. */ }
+  }
+
+  function renderEngines() {
+    const options = [['', 'Auto']];
+    for (const engine of enginesReported) {
+      options.push([engine.id, engine.available ? engine.name : `✗ ${engine.name}`]);
+    }
+    const chosen = engineSelect.value || chosenEngine || '';
+    engineSelect.replaceChildren(...options.map(([value, title]) => {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = title;
+      return option;
+    }));
+    engineSelect.value = options.some(([value]) => value === chosen) ? chosen : '';
+    updateSearchWarning();
+  }
+
+  function updateSearchWarning() {
+    const engine = enginesReported.find(item => item.id === engineSelect.value);
+    const warns = Boolean(engine && !engine.available) && searchSelect.value !== 'false';
+    searchWarning.hidden = !warns;
+    if (warns) {
+      searchWarning.textContent = `${engine.name} looks unreachable from this server — searches will likely fail. Auto falls back.`;
+      searchWarning.title = searchWarning.textContent;
+    }
+  }
+
+  // The search choice as request fields: Auto sends neither and the server's
+  // default decides; a picked engine rides with any choice but Off.
+  function searchFields() {
+    if (!webSearchSupported) return {};
+    const fields = {};
+    if (searchSelect.value) fields.web_search = searchSelect.value === 'true';
+    if (searchSelect.value !== 'false' && engineSelect.value) fields.web_search_engine = engineSelect.value;
+    return fields;
   }
 
   function storageGet(key) {
@@ -635,6 +750,9 @@
       const button = event.target.closest('.copy-code');
       if (button) copyText(button, button.closest('.code-block').querySelector('code').textContent, 'Copy code');
     });
+    const note = document.createElement('div');
+    note.className = 'search-note';
+    note.hidden = true;
     const waiting = document.createElement('div');
     waiting.className = 'waiting';
     waiting.hidden = !live || Boolean(message.content || message.reasoning_content);
@@ -656,7 +774,7 @@
     footer.className = 'message-footer';
     footer.hidden = stats.hidden && copy.hidden;
     footer.append(copy, stats);
-    box.append(details, content, waiting, footer);
+    box.append(details, note, content, waiting, footer);
     return box;
   }
 
@@ -894,6 +1012,8 @@
     send.textContent = running ? '\u25a0' : '\u2191';
     send.setAttribute('aria-label', running ? 'Stop' : 'Send');
     effort.disabled = running;
+    searchSelect.disabled = running;
+    engineSelect.disabled = running;
     attach.disabled = running;
     $('#new-chat').disabled = running;
     $('#mobile-new').disabled = running;
@@ -901,11 +1021,67 @@
     updateComposer();
   }
 
+  // The results of a search, as a collapsible list of links under the answer:
+  // what it can cite, with the engines that answered.
+  function addSources(box, status) {
+    let sources = box.querySelector('.sources');
+    if (!sources) {
+      sources = document.createElement('details');
+      sources.className = 'sources';
+      const summary = document.createElement('summary');
+      const list = document.createElement('div');
+      list.className = 'source-list';
+      sources.append(summary, list);
+      box.append(sources);
+    }
+    const engines = new Set((sources.dataset.engines || '').split(',').filter(Boolean));
+    engines.add(status.engine);
+    sources.dataset.engines = [...engines].join(',');
+    sources.querySelector('summary').textContent = `Sources · ${[...engines].join(', ')}`;
+    const list = sources.querySelector('.source-list');
+    for (const result of status.results || []) {
+      if ([...list.children].some(item => item.dataset.url === result.url)) continue;
+      const item = document.createElement('div');
+      item.className = 'source';
+      item.dataset.url = result.url;
+      const link = document.createElement('a');
+      link.href = result.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = result.title;
+      item.append(link);
+      list.append(item);
+    }
+  }
+
   function consume(event, assistant, box) {
     const data = event.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n');
     if (!data || data === '[DONE]') return data === '[DONE]';
     const chunk = JSON.parse(data);
     if (chunk.error) throw new Error(chunk.error.message);
+    const search = chunk.web_search;
+    if (search) {
+      // A search speaks between the rounds: what it is doing, what failed,
+      // and what it found.
+      const note = box.querySelector('.search-note');
+      if (note) {
+        if (search.phase === 'searching') {
+          note.hidden = false;
+          note.classList.remove('error');
+          note.textContent = `Searching the web: ${search.query}…`;
+        } else if (search.phase === 'failed') {
+          note.hidden = false;
+          note.classList.add('error');
+          note.textContent = `Web search failed (${search.engine}): ${search.error}`;
+        } else if (search.phase === 'results') {
+          // A failed engine's note stays: it says why the answer has less to cite.
+          if (!note.classList.contains('error')) note.hidden = true;
+          addSources(box, search);
+        }
+      }
+      updateResponseScroll();
+      return false;
+    }
     const speed = Number(chunk.metrics?.request_latency?.stream_tokens_per_second);
     if (Number.isFinite(speed) && speed > 0) {
       assistant.tps = speed;
@@ -967,7 +1143,7 @@
       const response = await fetch('v1/chat/completions', {
         method: 'POST',
         headers: {'Content-Type': 'application/json', ...authorization()},
-        body: JSON.stringify({messages: requestMessages(), stream: true, stream_options: {include_usage: true}, ...(effort.value ? {reasoning_effort: effort.value} : {})}),
+        body: JSON.stringify({messages: requestMessages(), stream: true, stream_options: {include_usage: true}, ...(effort.value ? {reasoning_effort: effort.value} : {}), ...searchFields()}),
         signal: controller.signal
       });
       askForKeyIfUnauthorized(response);
@@ -1020,6 +1196,17 @@
     chosenEffort = effort.value;
     storageSet(effortKey, effort.value);
   });
+  searchSelect.addEventListener('change', () => {
+    chosenSearch = searchSelect.value;
+    storageSet(searchKey, searchSelect.value);
+    updateSearchWarning();
+  });
+  engineSelect.addEventListener('change', () => {
+    chosenEngine = engineSelect.value;
+    storageSet(engineKey, engineSelect.value);
+    updateSearchWarning();
+  });
+  searchRefresh.addEventListener('click', () => loadEngines(true));
   attach.addEventListener('click', () => fileInput.click());
   fileInput.addEventListener('change', () => {
     addFiles(fileInput.files).catch(console.error);

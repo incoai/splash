@@ -1,10 +1,11 @@
 """Anthropic's Messages API: its routes, how its requests convert to Chat,
 its answers, a message or its server-sent events, and its error shape."""
 
+import re
 from contextlib import contextmanager
 from functools import partial
 
-from .. import json_codec, request_fields
+from .. import json_codec, request_fields, web_search
 from ..chat_messages import field_value, image_part, media_content
 from ..documents import document_parts
 from ..errors import APIError, ContextLengthError, ErrorDialect, FrameSizeError
@@ -17,7 +18,14 @@ from ..tool_schema import TAG_NAME_RULE, is_tag_name
 def post_messages(exchange, body, deadline):
     app = exchange.app
     streamed, flags = request_fields.generation(body)
-    chat, omitted = to_chat_body(body, thinking_resolver=app.thinking_codec.decode)
+    # The request asks for the search Splash runs when it declares the
+    # web_search server tool and the server's switch is on; the tool itself
+    # is the built-in's and never reaches the model as a function of it.
+    search = app.web_search and _declares_web_search(body.get("tools"))
+    chat, omitted = to_chat_body(
+        body, thinking_resolver=app.thinking_codec.decode, web_search=search
+    )
+    engines = web_search.resolve_engines(app.web_search_engine) if search else ()
     with _oldest_image_named(body["messages"]):
         job = app.prepare(
             chat,
@@ -27,12 +35,25 @@ def post_messages(exchange, body, deadline):
             stop_field="stop_sequences",
         )
     respond = stream if streamed else complete
-    return job, partial(respond, exchange, omitted=omitted)
+    return job, partial(
+        respond,
+        exchange,
+        omitted=omitted,
+        search=search,
+        body=chat,
+        deadline=deadline,
+        flags=flags,
+        engines=engines,
+    )
 
 
 def post_count_tokens(exchange, body, deadline):
     app = exchange.app
-    prompt = to_chat_prompt(body, thinking_resolver=app.thinking_codec.decode)
+    prompt = to_chat_prompt(
+        body,
+        thinking_resolver=app.thinking_codec.decode,
+        web_search=app.web_search and _declares_web_search(body.get("tools")),
+    )
     with _oldest_image_named(body["messages"]):
         tokens = app.count_tokens(prompt, deadline=deadline)
     exchange.send_json(200, {"input_tokens": tokens})
@@ -110,7 +131,7 @@ def _content(value, label):
     return media_content(parts, apart=True)
 
 
-def to_chat_body(body, *, thinking_resolver):
+def to_chat_body(body, *, thinking_resolver, web_search=False):
     """A Messages generation request as a Chat body, and whether its
     response omits reasoning text. count_tokens converts only the prompt, so
     it still counts a final assistant message."""
@@ -121,7 +142,7 @@ def to_chat_body(body, *, thinking_resolver):
         or max_tokens <= 0
     ):
         raise APIError(400, "max_tokens must be a positive integer")
-    chat, omitted = _chat(body, thinking_resolver)
+    chat, omitted = _chat(body, thinking_resolver, web_search=web_search)
     # Anthropic continues a final assistant message (a prefill); Splash would
     # close that turn and start another, so it refuses it.
     if chat["messages"] and chat["messages"][-1]["role"] == "assistant":
@@ -218,16 +239,16 @@ def _thinking_budget(thinking):
     return budget
 
 
-def to_chat_prompt(body, *, thinking_resolver):
+def to_chat_prompt(body, *, thinking_resolver, web_search=False):
     """The prompt of a Messages request as a Chat body, as count_tokens
     counts it, with the cache_salt its tokens are cached under."""
-    chat = _chat(body, thinking_resolver)[0]
+    chat = _chat(body, thinking_resolver, web_search=web_search)[0]
     if "cache_salt" in body:
         chat["cache_salt"] = body["cache_salt"]
     return chat
 
 
-def _chat(body, thinking_resolver):
+def _chat(body, thinking_resolver, web_search=False):
     """A Messages request's prompt as a Chat body, and whether its response
     omits reasoning text."""
     if not isinstance(body.get("model"), str) or not body["model"]:
@@ -268,16 +289,26 @@ def _chat(body, thinking_resolver):
     if system_content:
         translated.insert(0, {"role": "system", "content": system_content})
     reasoning_effort, omitted = _thinking(body.get("thinking"), effort)
+    # The web_search server tool is the search Splash runs itself, never a
+    # function the model sees: it leaves the request's tools here, and the
+    # built-in joins them through the Chat body's own flag when it runs.
+    tools = body.get("tools")
+    if _declares_web_search(tools):
+        tools = _without_web_search_tools(tools)
     chat = {
         "model": body["model"],
         "messages": translated,
-        "tools": _offered_tools(body.get("tools"), messages),
+        "tools": _offered_tools(tools, messages),
         "response_format": response_format,
         "preserve_thinking": preserve_thinking,
         "reasoning_effort": reasoning_effort,
         "chat_template_kwargs": body.get("chat_template_kwargs"),
         "thinking_token_budget": _thinking_budget(body.get("thinking")),
     }
+    if web_search and _declares_web_search(body.get("tools")):
+        # _prepare_prompt injects the built-in tool against this flag; the
+        # loop in the responders runs its searches between rounds.
+        chat["web_search"] = True
     if body.get("tool_choice") is not None:
         chat.update(_tool_choice(body["tool_choice"]))
     chat = {key: value for key, value in chat.items() if value is not None}
@@ -498,6 +529,42 @@ def _tools(tools):
     return functions
 
 
+# Anthropic names its web search server tool `web_search`, its dated versions
+# a contiguous _YYYYMMDD suffix; a request carrying one asks for the search
+# Splash runs itself, the way Chat's web_search field does.
+_WEB_SEARCH_TOOL = re.compile(r"web_search(_\d{8})?")
+
+
+def _declares_web_search(tools):
+    """Whether a Messages request's tools carry the web_search server tool."""
+    if not isinstance(tools, list):
+        return False
+    return any(
+        isinstance(tool, dict)
+        and isinstance(tool.get("type"), str)
+        and _WEB_SEARCH_TOOL.fullmatch(tool["type"])
+        for tool in tools
+    )
+
+
+def _without_web_search_tools(tools):
+    """The request's tools without its web_search server tools: the built-in
+    search stands in where the server runs it, and where the server's switch
+    is off they are dropped rather than refused, so the model answers without
+    searching instead of the request failing."""
+    if not isinstance(tools, list):
+        return tools
+    return [
+        tool
+        for tool in tools
+        if not (
+            isinstance(tool, dict)
+            and isinstance(tool.get("type"), str)
+            and _WEB_SEARCH_TOOL.fullmatch(tool["type"])
+        )
+    ]
+
+
 _TOOL_CHANGES = ("tool_addition", "tool_removal")
 
 
@@ -585,14 +652,39 @@ def _tool_choice(choice):
     return {"parallel_tool_calls": not disable_parallel, "tool_choice": tool_choice}
 
 
-def complete(exchange, job, *, omitted):
+def complete(exchange, job, *, omitted, search=False, body=None, deadline=None,
+             flags=None, engines=()):
     app = exchange.app
     sequencer = BlockSequencer()
-    collected = exchange.collect(
-        job,
-        on_text=sequencer.text,
-        on_tool_delta=sequencer.tool,
-    )
+    # The built-in call is the server's: where the request declares no tools
+    # of its own, its deltas never reach the message.
+    suppress = search and not (body or {}).get("tools")
+
+    def on_tool(delta):
+        if not suppress:
+            sequencer.tool(delta)
+
+    def collect_round(round_job, *, first):
+        return exchange.collect(
+            round_job,
+            on_text=sequencer.text,
+            on_tool_delta=on_tool,
+        )
+
+    if search:
+        # The built-in search's rounds run here; the message is the last
+        # round's, with the turns the searches added behind it.
+        collected, _ = web_search.run_rounds(
+            exchange,
+            body,
+            deadline=deadline,
+            flags=flags,
+            job=job,
+            engines=engines,
+            collect=collect_round,
+        )
+    else:
+        collected = collect_round(job, first=True)
     result = collected.result
     blocks = sequencer.finish(collected.cut, collected.reasoning_open)
     exchange.send_json(
@@ -609,7 +701,8 @@ def complete(exchange, job, *, omitted):
     )
 
 
-def stream(exchange, job, *, omitted):
+def stream(exchange, job, *, omitted, search=False, body=None, deadline=None,
+           flags=None, engines=()):
     app = exchange.app
 
     def send(event, payload):
@@ -677,17 +770,38 @@ def stream(exchange, job, *, omitted):
         send("content_block_stop", {"index": index})
 
     sequencer = BlockSequencer(open_block, block_delta, close_block)
+    # The built-in call is the server's: where the request declares no tools
+    # of its own, its deltas never reach the stream.
+    suppress = search and not (body or {}).get("tools")
 
-    def run():
-        collected = exchange.collect(
-            job,
-            on_start=start,
+    def on_tool(delta):
+        if not suppress:
+            sequencer.tool(delta)
+
+    def collect_round(round_job, *, first):
+        return exchange.collect(
+            round_job,
+            on_start=start if first else None,
             streaming=True,
             on_text=sequencer.text,
-            on_tool_delta=sequencer.tool,
+            on_tool_delta=on_tool,
             on_idle=keepalive,
             on_progress=lambda progress: send("ping", {"prompt_progress": progress}),
         )
+
+    def run():
+        if search:
+            collected, _ = web_search.run_rounds(
+                exchange,
+                body,
+                deadline=deadline,
+                flags=flags,
+                job=job,
+                engines=engines,
+                collect=collect_round,
+            )
+        else:
+            collected = collect_round(job, first=True)
         result = collected.result
         sequencer.finish(collected.cut, collected.reasoning_open)
         send(

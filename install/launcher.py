@@ -598,8 +598,10 @@ def coding_client(args):
         or models[0]["context_length"] <= 0
     ):
         raise LauncherError("Could not identify the local Splash server")
-    # The first entry is the name responses report.
+    # The first entry is the name responses report, and whether the server
+    # runs the built-in search that Claude Code's WebSearch asks of.
     model, context = models[0].get("id"), models[0]["context_length"]
+    web_search = bool(models[0].get("web_search"))
     # Only opencode needs its major version: the launch defaults changed
     # between its first and second major releases. A failed probe adds nothing.
     client_version = (
@@ -612,6 +614,7 @@ def coding_client(args):
         model,
         context,
         input_modalities=models[0].get("input_modalities"),
+        web_search=web_search,
         client_args=args.client_args,
         client_version=client_version,
         later_system=args.command == "pi" and _renders_later_system(args.port),
@@ -621,12 +624,16 @@ def coding_client(args):
     )
     if args.command == "claude":
         diagnostics.print_line(
-            "Claude hosted WebSearch is unavailable. "
+            "Claude's WebSearch runs through Splash's built-in web search."
+            if web_search
+            else "Claude hosted WebSearch is unavailable. "
             "WebFetch, local tools and MCP are unchanged."
         )
     elif args.command == "codex":
         diagnostics.print_line(
-            "Codex hosted WebSearch is disabled: Splash does not provide "
+            "Codex's WebSearch runs through Splash's built-in web search."
+            if web_search
+            else "Codex hosted WebSearch is disabled: Splash does not provide "
             "OpenAI's search service. Local tools and MCP are unchanged."
         )
     _flush_console()

@@ -612,6 +612,17 @@ extension LaunchOption {
             help: "The model can’t end a reply while it is still thinking. Some models stop mid-thought, which leaves a coding agent a reply of reasoning alone.",
             section: .api, kind: .toggle(on: true)),
         LaunchOption(
+            flag: "--web-search", title: "Web search",
+            help: "Lets the model search the web itself: it calls a built-in tool, the server searches without a key, and the answer is built from the results with their links cited. Requests can still ask for a search or leave it out per call, and the chat page offers the choice.",
+            section: .api, kind: .toggle(on: true)),
+        LaunchOption(
+            flag: "--web-search-engine", title: "Search engine",
+            help: "The engine the built-in search uses; Auto tries the engines in order until one answers. Which engines answer varies by network — the chat page shows the ones this server can reach.",
+            section: .api,
+            kind: .choice(standard: "Auto",
+                          choices: [("bing", "Bing"), ("duckduckgo", "DuckDuckGo"), ("google", "Google"), ("baidu", "Baidu")],
+                          custom: nil)),
+        LaunchOption(
             flag: "--served-model-name", title: "Served model names",
             help: "More names requests may give the model, such as gpt-4o for an app that asks for it.",
             section: .api,

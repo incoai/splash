@@ -78,7 +78,7 @@ class ResponseLifecycleTests(unittest.TestCase):
         harness.app.response_store.put(
             {"id": "resp_previous"}, [{"role": "user", "content": "old history"}]
         )
-        job, conversation = responses_dialect.prepare(
+        job, conversation, _ = responses_dialect.prepare(
             harness.app,
             {
                 "input": "continue",
@@ -102,7 +102,7 @@ class ResponseLifecycleTests(unittest.TestCase):
             "content": [{"type": "output_text", "text": "answer"}],
         }
         body = {"input": [dict(question)]}
-        _, conversation = responses_dialect.prepare(
+        _, conversation, _ = responses_dialect.prepare(
             harness.app,
             body,
             deadline=fixtures.FOREVER,

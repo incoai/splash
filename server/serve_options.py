@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
-from . import images, origins, request_fields, unix_socket
+from . import images, origins, request_fields, unix_socket, web_search
 from .chat_format import REASONING_EFFORTS, named_effort
 from .http_security import validate_api_key
 from .protocol import MAX_THINKING_END_TOKENS, SAMPLING_FIELDS
@@ -939,6 +939,36 @@ SERVE_OPTIONS = (
         needs="prompt_switches_reasoning",
     ),
     ServeOption(
+        "--web-search",
+        "api",
+        dict(
+            action="store_true",
+            default=False,
+            help="let Chat requests search the web with a built-in web_search "
+            "tool the server runs itself: the model calls it, the server "
+            "searches (no key), appends the results and generates again, up "
+            f"to {web_search.MAX_ROUNDS} searches of "
+            f"{web_search.RESULTS_PER_QUERY} results each per request "
+            "(default: SPLASH_WEB_SEARCH, else off); a request's own "
+            "web_search boolean overrides it",
+        ),
+        environment="SPLASH_WEB_SEARCH",
+    ),
+    ServeOption(
+        "--web-search-engine",
+        "api",
+        dict(
+            default="auto",
+            metavar="ENGINE",
+            choices=web_search.ENGINE_CHOICES,
+            help="search engine of the built-in web_search where a request "
+            "names none, one of " + ", ".join(web_search.ENGINE_CHOICES) +
+            "; auto tries the engines in priority order until one answers "
+            "(default: SPLASH_WEB_SEARCH_ENGINE, else auto)",
+        ),
+        environment="SPLASH_WEB_SEARCH_ENGINE",
+    ),
+    ServeOption(
         "--thinking-end-text",
         "api",
         dict(
@@ -1198,6 +1228,17 @@ def check_serve_arguments(parser, args):
             "--default-reasoning-effort (SPLASH_DEFAULT_REASONING_EFFORT) sets "
             "the effort of requests that set none, and --reasoning-effort "
             "(SPLASH_REASONING_EFFORT) leaves none: it sets every request's"
+        )
+    if (
+        args.web_search_engine is not None
+        and args.web_search_engine not in web_search.ENGINE_CHOICES
+    ):
+        # argparse checks what the command line spells; the environment's
+        # default reaches the option without passing through its choices,
+        # and an unset environment leaves it None, which means "auto".
+        parser.error(
+            "--web-search-engine (SPLASH_WEB_SEARCH_ENGINE) must be one of: "
+            + ", ".join(web_search.ENGINE_CHOICES)
         )
 
 

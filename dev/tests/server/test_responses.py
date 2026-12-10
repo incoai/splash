@@ -1,6 +1,7 @@
 import json
 import time
 import unittest
+from unittest import mock
 
 from dev.tests.server_fixtures import (
     FakeConstraintFactory,
@@ -14,6 +15,7 @@ from dev.tests.server_fixtures import (
     rich_weather_tool,
 )
 from server import protocol as native_wire
+from server import web_search
 from server.dialects import responses as responses_dialect
 
 
@@ -746,15 +748,11 @@ class ResponsesTests(HarnessTestCase):
 
     def test_responses_rejects_hosted_tools_without_native_work(self):
         # A tool OpenAI's servers run is refused, saying so and what to do
-        # instead: ChatGPT's app offers web_search.
-        runtime = FakeRuntime()
+        # instead — except web_search, which the built-in search answers
+        # where the server runs it and stands aside where it does not.
+        runtime = FakeRuntime(Plan([[4]]))
         harness = self.harness(runtime)
         for tool in (
-            {"type": "web_search"},
-            {"type": "web_search", "external_web_access": False},
-            {"type": "web_search", "external_web_access": True},
-            {"type": "web_search_preview"},
-            {"type": "web_search_preview_2025_03_11"},
             {"type": "file_search", "vector_store_ids": ["vs_1"]},
             {"type": "code_interpreter", "container": {"type": "auto"}},
             {"type": "image_generation"},
@@ -774,9 +772,26 @@ class ResponsesTests(HarnessTestCase):
                         error["message"],
                         "only function and custom tools are supported, not "
                         f"{tool['type']!r}: OpenAI's servers run {tool['type']!r} "
-                        "tools, and Splash runs no tool itself; offer it as a "
-                        "function tool your client runs, or leave it out",
+                        "tools; offer it as a function tool your client runs, "
+                        "or leave it out",
                     )
+        # Refusals end before inference, as every 400 here does.
+        self.assertEqual(runtime.requests, [])
+        self.assertEqual(harness.tokenizer.templates, [])
+        # The hosted web search is no longer refused: with the server's
+        # switch off it stands aside and the model answers without it.
+        for tool in (
+            {"type": "web_search"},
+            {"type": "web_search", "external_web_access": False},
+            {"type": "web_search", "external_web_access": True},
+            {"type": "web_search_preview"},
+            {"type": "web_search_preview_2025_03_11"},
+        ):
+            with self.subTest(tool=tool):
+                status, _, payload = harness.request(
+                    "POST", "/v1/responses", responses_body(tools=[tool])
+                )
+                self.assertEqual(status, 200, payload)
         # A type that is no hosted tool is refused without that reason.
         for tool in ({"type": "local_shell"}, {"type": "mcp_server"}, "web_search"):
             with self.subTest(tool=tool):
@@ -787,8 +802,6 @@ class ResponsesTests(HarnessTestCase):
                 self.assertNotIn(
                     "OpenAI's servers", json.loads(payload)["error"]["message"]
                 )
-        self.assertEqual(runtime.requests, [])
-        self.assertEqual(harness.tokenizer.templates, [])
 
     def test_responses_take_the_chat_extensions(self):
         runtime = FakeRuntime(Plan([[4]]))
@@ -1199,7 +1212,6 @@ class ResponsesTests(HarnessTestCase):
                 {"text": {"format": {"type": "json_schema"}}},
                 "response_format.json_schema.schema is required",
             ),
-            ({"tools": [{"type": "web_search"}]}, "only function and custom tools"),
             (
                 {
                     "input": [
@@ -1456,6 +1468,81 @@ class ResponsesTests(HarnessTestCase):
             rendered[-1],
             {"role": "tool", "tool_call_id": call["call_id"], "content": "sunny"},
         )
+
+
+class ResponsesWebSearchTests(HarnessTestCase):
+    """The hosted web_search tool: the search Splash runs itself, mapped onto
+    the built-in loop, and stood aside rather than refused where the server's
+    switch is off."""
+
+    def engine(self, searches):
+        def search(query, limit, deadline=None):
+            searches.append(query)
+            return [{"title": "T", "url": "https://example.com/1", "snippet": "s"}]
+
+        return web_search.Engine("bing", "Bing", search)
+
+    def body(self, **extra):
+        # Thinking off, so the fake answer arrives as the message's text
+        # rather than an open reasoning block.
+        base = {
+            "tools": [{"type": "web_search"}],
+            "stream": False,
+            "reasoning": {"effort": "none"},
+        }
+        base.update(extra)
+        return responses_body(**base)
+
+    def test_the_hosted_tool_runs_the_builtin_search(self):
+        searches = []
+        runtime = FakeRuntime(Plan([[29]]), Plan([[4]]))
+        tokenizer = FakeTokenizer()
+        harness = self.harness(runtime, tokenizer=tokenizer, web_search=True)
+        with mock.patch.object(web_search, "ENGINES", (self.engine(searches),)):
+            status, _, payload = harness.request("POST", "/v1/responses", self.body())
+        self.assertEqual(status, 200, payload)
+        response = json.loads(payload)
+        texts = [
+            part.get("text", "")
+            for item in response["output"]
+            if item.get("type") == "message"
+            for part in item.get("content", [])
+        ]
+        self.assertIn("plain answer", "".join(texts))
+        self.assertFalse(
+            any(item.get("type") == "function_call" for item in response["output"]),
+            "the server ran the call itself; it is not the client's",
+        )
+        self.assertEqual(len(runtime.calls), 2)
+        self.assertEqual(searches, ["weather in Paris"])
+        tools = tokenizer.templates[-1][1].get("tools") or []
+        self.assertEqual([tool["function"]["name"] for tool in tools], ["web_search"])
+
+    def test_the_hosted_tool_streams(self):
+        searches = []
+        runtime = FakeRuntime(Plan([[29]]), Plan([[4]]))
+        tokenizer = FakeTokenizer()
+        harness = self.harness(runtime, tokenizer=tokenizer, web_search=True)
+        with mock.patch.object(web_search, "ENGINES", (self.engine(searches),)):
+            status, _, payload = harness.request(
+                "POST", "/v1/responses", self.body(stream=True)
+            )
+        self.assertEqual(status, 200, payload)
+        text = payload.decode()
+        self.assertIn("plain answer", text)
+        self.assertIn("response.completed", text)
+        self.assertEqual(len(runtime.calls), 2)
+        self.assertEqual(searches, ["weather in Paris"])
+
+    def test_the_hosted_tool_stands_aside_when_search_is_off(self):
+        runtime = FakeRuntime(Plan([[4]]))
+        tokenizer = FakeTokenizer()
+        harness = self.harness(runtime, tokenizer=tokenizer)
+        status, _, payload = harness.request("POST", "/v1/responses", self.body())
+        self.assertEqual(status, 200, payload)
+        tools = tokenizer.templates[-1][1].get("tools") or []
+        self.assertEqual(tools, [])
+        self.assertEqual(len(runtime.calls), 1)
 
 
 if __name__ == "__main__":

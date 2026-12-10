@@ -22,12 +22,12 @@ from dataclasses import asdict, dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from install import assembly
 from install.models import ModelError
 
-from . import dialects, json_codec, serve_options, serve_record, unix_socket
+from . import dialects, json_codec, serve_options, serve_record, unix_socket, web_search
 from . import runtime as engine_runtime
 from .backend import (
     NativeBackend,
@@ -568,6 +568,16 @@ class FrontendHandler(BaseHTTPRequestHandler):
             "text/plain; version=0.0.4; charset=utf-8",
         )
 
+    def _get_web_search_engines(self):
+        """The reachability of every search engine from this server's
+        network, which a client shows beside its engine choice. A cold sweep
+        probes in parallel and takes seconds; its connection's worker holds
+        it, and the answer caches for a while after. self.route carries no
+        query string, so the raw request target does."""
+        query = parse_qs(urlsplit(self.path).query)
+        refresh = query.get("refresh", [""])[0].lower() in ("1", "true", "yes", "on")
+        self.send_json(200, {"engines": web_search.engine_status(refresh=refresh)})
+
     def _models(self):
         return [
             {
@@ -581,6 +591,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 "input_modalities": self.app.input_modalities,
                 "limits": self._limits(),
                 "reasoning": self.app.reasoning,
+                # Where a Chat request may opt into the built-in web search
+                # with its own web_search boolean, whatever the default is.
+                "web_search": self.app.web_search,
                 **(
                     {"root": self.app.response_model}
                     if name != self.app.response_model
@@ -1014,6 +1027,9 @@ ROUTES = {
     ("GET", "/ready"): Route(FrontendHandler._get_ready, public=True),
     ("GET", "/status"): Route(FrontendHandler._get_status),
     ("GET", "/metrics"): Route(FrontendHandler._get_metrics),
+    ("GET", "/v1/web_search/engines"): Route(
+        FrontendHandler._get_web_search_engines
+    ),
     ("GET", dialects.responses.RESPONSE_PATH): Route(dialects.responses.get),
     ("DELETE", dialects.responses.RESPONSE_PATH): Route(dialects.responses.delete),
     ("GET", "/v1/models"): Route(
@@ -1631,6 +1647,8 @@ def main():
             default_reasoning_effort=args.default_reasoning_effort,
             default_thinking_token_budget=args.thinking_token_budget,
             strict_thinking=args.strict_thinking,
+            web_search=args.web_search,
+            web_search_engine=args.web_search_engine,
         )
         server.app = app
         server.server_activate()

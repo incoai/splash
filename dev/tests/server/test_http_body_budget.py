@@ -431,7 +431,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
             {"id": "resp_previous"}, [{"role": "user", "content": "old history"}]
         )
         reservation = api.RequestBodyReservation(harness.server.request_bodies, 100)
-        job, _ = responses_dialect.prepare(
+        job, _, _ = responses_dialect.prepare(
             harness.app,
             {
                 "input": "continue",

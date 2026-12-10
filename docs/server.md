@@ -228,6 +228,8 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--thinking-token-budget` | `SPLASH_THINKING_TOKEN_BUDGET` or none | Thinking tokens of a request that sets no budget. See [thinking token budget](#thinking-token-budget). |
 | `--thinking-end-text` | `SPLASH_THINKING_END_TEXT` or the template's close | Text that ends thinking where a budget runs out, `</think>` its last token, which stands for Inkling 2's `<|end_message|>`; unset, the close the chat template writes after a reasoning. See [thinking token budget](#thinking-token-budget). |
 | `--strict-thinking` | `SPLASH_STRICT_THINKING` or off | While a request's thinking is open, never end its output on a stop token. See [strict thinking](#strict-thinking). |
+| `--web-search` | `SPLASH_WEB_SEARCH` or off | Let Chat requests run a built-in `web_search` tool the server searches with itself. A request's own `web_search` boolean outranks it. See [web search](#web-search). |
+| `--web-search-engine` | `SPLASH_WEB_SEARCH_ENGINE` or `auto` | The engine the built-in search tries: `auto`, `bing`, `duckduckgo`, `google` or `baidu`; `auto` tries them in order until one answers. See [web search](#web-search). |
 | `--chat-template-file` | The model's own | A Jinja chat template to render every request with, in place of the model's. See [custom chat templates](models.md#custom-chat-templates). |
 | `--max-request-size` | `128M` | Largest HTTP request body. See [request limits](api.md#request-limits-and-timeouts). |
 | `--max-image-pixels` | `4194304` | Maximum resized pixels per image. An image's vision scratch grows with its patches (pixels / 256), to about 600 MiB at the default for Qwen's tower and about 500 MiB for Inkling 2's. For Inkling 2, which pads an image rather than resize it, pixels / 256 is the most 20-pixel patches an image keeps its size within: 16,384 at the default, which is 4,096 tokens or about 6.5 megapixels ([Vision](models.md#vision)). |
@@ -1688,6 +1690,49 @@ selects as without it. A step of speculative decoding keeps no token past the
 close, whose next tokens are selected again with the stop tokens. Pair it with
 an output limit or a [thinking budget](#thinking-token-budget): thinking that
 would have stopped goes on until it closes.
+
+## Web search
+
+Splash serves the model, and serves it alone: a request runs one generation,
+and its tool calls belong to the client. The built-in web search is the
+exception it makes for itself. With `--web-search` (or `SPLASH_WEB_SEARCH`),
+off by default, a Chat Completions request carries a `web_search` tool the
+server offers the model and runs itself: the model calls it with a query, the
+server searches, appends the results as the tool's answer and generates again,
+and the one request answers from what it found, citing the results' links. A
+request's own `"web_search": true` or `false` outranks the server's default
+for that call; the chat page offers the choice, the desktop app switches the
+server's default under its Advanced launch options, and
+`GET /v1/web_search/engines` tells a client which engines answer from this
+server's network.
+
+One request searches at most three times, however many calls the model
+makes: a call past the limit is told to answer from the results it has.
+Where the searches are spent and the model would call again, the server
+forces the answer — the last round offers no callable tool — so a client
+always gets an answer, never a loop. A round that calls the built-in
+beside one of the client's own tools goes back to the client unrun, its
+results the client's to produce. A search that fails reaches the model as the
+tool's answer ("web search failed: …"), which works around it or says so, and
+a stream reports each step as a `web_search` field on empty-delta chunks
+([output limits and streaming](api.md#output-limits-and-streaming)).
+
+The engines are Bing, DuckDuckGo, Google and Baidu, their public results
+pages scraped without a key: not official APIs, so they can change or refuse,
+and which answer varies by network. `auto` (`--web-search-engine`, or
+`SPLASH_WEB_SEARCH_ENGINE`) tries them in that order until one answers; a
+named engine's failure reaches the user instead of falling back. The engines
+endpoint reports each one's reachability, probed in parallel with a short
+timeout and cached for a few minutes, `?refresh=true` probing again. The
+first search is the server's first outbound connection, which a Mac's
+firewall may ask about.
+
+Searches run inside the request: they count against `--request-timeout` when
+one is set, and an output limit applies to every round, so a request that
+searches three times may spend four rounds' worth of tokens. Results grow the
+prompt, and `ignore_eos` meets the built-in tool's grammar as it meets any
+strict tool's (400). Responses and Messages keep refusing hosted tool types:
+the built-in search belongs to Chat.
 
 ## Agent launchers
 

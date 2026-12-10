@@ -14,6 +14,7 @@ from jinja2 import TemplateError
 from . import images as image_input
 from . import protocol as wire
 from . import request_fields
+from . import web_search as built_in_search
 from .backend import Job, ReasoningRequest
 from .chat_format import REASONING_EFFORTS, named_effort
 from .chat_messages import normalize_messages, template_messages
@@ -206,6 +207,8 @@ class Frontend:
         default_thinking_token_budget=None,
         sampling_defaults=None,
         strict_thinking=False,
+        web_search=False,
+        web_search_engine="auto",
     ):
         # What the engine serves, from its Ready (backend.runtime.capabilities):
         # the context follows the latest engine (max_context); its lanes are
@@ -264,6 +267,31 @@ class Frontend:
         # Whether a thinking request's thinking ends only at its close, never
         # at a stop token (--strict-thinking).
         self.strict_thinking = strict_thinking
+        # Whether a Chat request gets the built-in web search by default
+        # (--web-search), which a request's own web_search boolean outranks.
+        # The environment's default reaches here as a raw string, where "0"
+        # would spell truthy.
+        if isinstance(web_search, str):
+            text = web_search.strip().lower()
+            web_search = (
+                True
+                if text in ("1", "true", "yes", "on")
+                else False
+                if text in ("", "0", "false", "no", "off")
+                else None
+            )
+            if web_search is None:
+                raise ValueError("invalid web_search")
+        self.web_search = bool(web_search)
+        # The engine a search tries where a request names none: one of the
+        # registry's, or auto for all of them in priority order. An unset
+        # environment default reaches here as None, as it does for every
+        # option with one, and means auto.
+        if web_search_engine is None:
+            web_search_engine = "auto"
+        if web_search_engine not in built_in_search.ENGINE_CHOICES:
+            raise ValueError("invalid web_search_engine")
+        self.web_search_engine = web_search_engine
         # The served family's published sampling, by field: what a request
         # gets for each of these it leaves out. Each is a value a request may
         # send, so a request that leaves it out is never refused for it.
@@ -365,6 +393,12 @@ class Frontend:
         status["grammar_cache"] = self.constraint_factory.stats()
         status["response_store"] = self.response_store.stats()
         status["tool_calls"] = {"rejected": self.rejected_calls.stats()}
+        status["web_search"] = {
+            "enabled": self.web_search,
+            "engine": self.web_search_engine,
+            "max_rounds": built_in_search.MAX_ROUNDS,
+            "results_per_query": built_in_search.RESULTS_PER_QUERY,
+        }
         status["structured_output"] = {
             "keywords_not_enforced": self.unenforced_keywords.stats()
         }
@@ -738,9 +772,16 @@ class Frontend:
             )
         )
         # Every declaration's tools share one name space, tool_choice and
-        # grammar with the top-level ones.
+        # grammar with the top-level ones. The built-in web search joins a
+        # request's own tools where it opted in (dialects/openai.py merges
+        # the field with the server's default, and a request declaring the
+        # tool itself runs its own), so every round of the search loop
+        # renders the same prompt head for the prefix cache.
+        request_tools = body.get("tools")
+        if body.get("web_search"):
+            request_tools = [*(request_tools or ()), built_in_search.tool_definition()]
         tools, tool_policy = normalize_tools(
-            body.get("tools"),
+            request_tools,
             body.get("tool_choice"),
             body.get("parallel_tool_calls", True),
             tool_namespaces,
