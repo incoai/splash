@@ -7,9 +7,11 @@
 // stream. The loaders differ in their source, their planner and how a
 // streamed table's rows are read.
 
+#include "StderrLine.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufImage.hpp"
 #include "model/GgufPreparation.hpp"
+#include "model/LoraAdapter.hpp"
 #include "model/QwenHybridLayout.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/WeightImages.hpp"
@@ -61,6 +63,7 @@ public:
     return {gguf::streamedExperts(layers.subspan(firstMoeLayer_)), images_, {checkUnchanged_}};
   }
 
+  [[nodiscard]] const LoraAdapter *loraAdapter() const noexcept { return lora_.get(); }
 protected:
   // The images `images` points to, which the loader plans once constructed,
   // owned with the sources they read; `checkUnchanged` finds those sources
@@ -72,16 +75,18 @@ protected:
   // `firstMoeLayer`.
   TargetImages(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<std::vector<gguf::Image>> planned,
                std::function<void()> checkUnchanged, uint32_t layerImages, uint32_t firstMoeLayer,
-               SparseRowStoreOptions table, ExpertStoreOptions experts, gguf::Float16Weights weights)
+               SparseRowStoreOptions table, ExpertStoreOptions experts, gguf::Float16Weights weights,
+               std::shared_ptr<const LoraAdapter> lora = {})
       : backend_(backend), weightImages_(images), images_(std::move(planned)),
         checkUnchanged_(std::move(checkUnchanged)), layers_(layerImages), firstMoeLayer_(firstMoeLayer),
-        table_(std::move(table)), experts_(experts), weights_(weights) {}
+        table_(std::move(table)), experts_(experts), weights_(weights), lora_(std::move(lora)) {}
   ~TargetImages() = default;
 
   // What the planner takes: whether experts and a table stream, and how
   // 16-bit projections load.
   [[nodiscard]] gguf::PlanOptions planOptions() const noexcept {
-    return {.streamExperts = experts_.memoryBytes != 0, .streamTable = table_.cacheBytes != 0, .weights = weights_};
+    return {.streamExperts = experts_.memoryBytes != 0, .streamTable = table_.cacheBytes != 0,
+            .lora = lora_.get(), .weights = weights_};
   }
   // The plan of the table's image, or null for a family without one.
   [[nodiscard]] const gguf::Image *tablePlan() const noexcept {
@@ -95,8 +100,15 @@ protected:
   }
 
 private:
+  // Reports merged/skipped LoRA pairs once before the first resident image writes.
+  void reportLora() {
+    if (!lora_ || loraReported_ || weightImages_.released()) return;
+    loraReported_ = true;
+    logLine(gguf::formatLoraReport(*lora_, *images_));
+  }
   [[nodiscard]] WeightFile open(size_t index) {
-    return loadImage(backend_, weightImages_, "target/", {images_, &(*images_)[index]}, checkUnchanged_);
+    reportLora();
+    return loadImage(backend_, weightImages_, "target/", {images_, &(*images_)[index]}, checkUnchanged_, lora_);
   }
 
   metal::MetalBackend &backend_;
@@ -107,6 +119,8 @@ private:
   SparseRowStoreOptions table_;
   ExpertStoreOptions experts_;
   gguf::Float16Weights weights_;
+  std::shared_ptr<const LoraAdapter> lora_;
+  bool loraReported_ = false;
 };
 
 } // namespace splash::model

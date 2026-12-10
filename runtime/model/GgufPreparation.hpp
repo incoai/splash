@@ -2,6 +2,7 @@
 
 #include "metal/MetalBackend.hpp"
 #include "model/GgufImage.hpp"
+#include "model/LoraAdapter.hpp"
 #include "model/WeightImages.hpp"
 #include "model/WeightSource.hpp"
 
@@ -49,7 +50,8 @@ void pipelineChunks(size_t count, Stage &&stage, Submit &&submit) {
 // descriptors, the copied rows and the planes the GPU repacks into it, each
 // read from the source its rows name (a GGUF's, or an MLX checkpoint's
 // tensors).
-void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &image, const gguf::Image &plan);
+void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &image, const gguf::Image &plan,
+                    const LoraAdapter *lora = nullptr);
 
 // Loads planned image `plan` into `images` as component `prefix` + its name:
 // writeGgufImage writes it, then `checkUnchanged` finds the sources it was
@@ -57,7 +59,8 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
 // restore. Its record declares the image's resident bytes
 // (gguf::Image::residentBytes) and its formats (gguf::imageFormats).
 [[nodiscard]] WeightFile loadImage(metal::MetalBackend &backend, WeightImages &images, std::string_view prefix,
-                                   std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged);
+                                   std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged,
+                                   std::shared_ptr<const LoraAdapter> lora = nullptr);
 // The record loadImage gives `plan`, for an image whose rows stream instead.
 [[nodiscard]] WeightFileRecord imageRecord(const WeightImages &images, std::string_view prefix,
                                            const gguf::Image &plan);

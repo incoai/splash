@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "model/GgufFile.hpp"
+#include "model/LoraAdapter.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/QwenHybridLayout.hpp"
 
@@ -203,6 +204,21 @@ struct Image {
   // image does not load, and stands in the weights' records as when it does,
   // as the rows read are its rows.
   std::optional<StreamedRows> streamedRows;
+  // A load-time LoRA-merged section: either BF16/BF1664 planes (`format != GGUF_FMT_COUNT`)
+  // or flat BF16/F32 rows (`plane0`). Trailing rows past `sources` stay zero.
+  struct LoraSource final {
+    TensorRows source;
+    std::optional<std::size_t> pair;
+    uint32_t bRow = 0;
+    uint32_t aColumn = 0;
+  };
+  struct LoraMerge final {
+    std::vector<LoraSource> sources;
+    uint32_t format = GGUF_FMT_COUNT;
+    uint32_t destinationType = ggml::kBF16;
+    uint64_t rows = 0, columns = 0, plane0 = 0, meta = 0;
+  };
+  std::vector<LoraMerge> loraMerges;
 };
 
 // How the BF16 and F16 matrices the projection kernels read load (splash
@@ -230,6 +246,7 @@ enum class Float16Weights : uint8_t { Q8_0, Published };
 struct PlanOptions {
   bool streamExperts = false;
   bool streamTable = false;
+  const LoraAdapter *lora = nullptr; // optional LoRA adapter merged at load
   Float16Weights weights = Float16Weights::Published;
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values, uint32_t type)> exactlyMxfp8{};
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values)> exactlyBfloat16{};
@@ -309,6 +326,8 @@ enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16 };
 // source in other formats never shares another's persistent cache, while
 // --expert-memory and a streamed table change nothing.
 [[nodiscard]] std::string imageFormats(const Image &image);
+// One-line summary of merged pairs and skipped/unclaimed adapter tensors.
+[[nodiscard]] std::string formatLoraReport(const LoraAdapter &adapter, std::span<const Image> images);
 
 // The destination bytes of `sourceBytes` bytes of rows copied with
 // `conversion`: halved when narrowed, doubled when widened (and for the decay

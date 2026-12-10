@@ -56,7 +56,9 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
   for (const gguf::Image &image : streamed)
     if (image.streamedRows) {
       result.tableBytes =
-          loadedBytes(plan({.streamExperts = streams.streamExperts, .weights = streams.weights})) - result.loadedBytes;
+          loadedBytes(plan({.streamExperts = streams.streamExperts, .lora = streams.lora,
+                            .weights = streams.weights})) -
+          result.loadedBytes;
       const SparseRowStoreOptions rows = streamedTableRows(layout);
       result.tableRowBytes = image.streamedRows->rowBytes;
       const uint64_t working =
@@ -70,8 +72,8 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
     }
   if (streams.streamExperts) {
     result.expertBytes =
-        loadedBytes(plan({.streamTable = result.tableBytes != 0, .weights = streams.weights})) - result.loadedBytes +
-        residentExpertSlotsBytes(layout.experts);
+        loadedBytes(plan({.streamTable = result.tableBytes != 0, .lora = streams.lora, .weights = streams.weights})) -
+        result.loadedBytes + residentExpertSlotsBytes(layout.experts);
     StreamedBlocks blocks;
     blocks.blocks = gguf::streamedExperts(
         std::span(streamed).subspan(firstMoeLayer, layerImages - firstMoeLayer));
@@ -95,6 +97,7 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
               [&](gguf::PlanOptions options) { return plan.images(target.file(), readingValues(options)); },
               streams, plan.layerImages, plan.firstMoeLayer);
         }
+        if (streams.lora) throw std::invalid_argument("a LoRA adapter merges into a GGUF target only");
         const SafetensorsCheckpoint checkpoint(directory);
         const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout);
         return targetWeights(

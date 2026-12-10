@@ -148,10 +148,12 @@ inline engine::RuntimeResourcesConfig moeConfig(const char *metallibPath, const 
 // a PLE table of `pleRows` rows, and a draft of one layer that reads four of
 // them; no vision tower.
 inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, const std::filesystem::path &root,
-                                                      uint64_t pleRows = gguf_fixtures::kPleTableRows) {
+                                                      uint64_t pleRows = gguf_fixtures::kPleTableRows,
+                                                      uint32_t hiddenSize = 256, uint32_t layers = 8,
+                                                      uint32_t experts = 4, bool mixedQuant = false) {
   model::Qwen4ExpLayout target;
-  target.layers = 8;
-  target.hiddenSize = 256;
+  target.layers = layers;
+  target.hiddenSize = hiddenSize;
   target.vocabularySize = 256;
   target.fullAttentionPeriod = 2;
   target.maskToken = 252;
@@ -161,7 +163,7 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
   target.narrowDraftVocabulary = {};
   target.pleEosToken = 250;
   target.pleImageToken = 253;
-  target.experts = 4;
+  target.experts = experts;
   target.expertsPerToken = 2;
   target.expertIntermediateSize = 256;
   target.pleLayer = 0;
@@ -171,6 +173,10 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
                            "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_shexp.weight",
                            "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
     types[name] = gguf_fixtures::kQ8_0;
+  if (mixedQuant)
+    for (auto &[name, type] : types)
+      if (name.starts_with("attn_") || name.starts_with("ssm_") || name.starts_with("ffn_"))
+        type = name.ends_with("ssm_out.weight") ? gguf_fixtures::kQ6_K : gguf_fixtures::kQ4_K;
   // The PLE hash, its heads an equal share of the table's rows each.
   std::vector<test::gguf::Key> keys = gguf_fixtures::metadata(target);
   const std::string ple = std::string(model::Qwen4ExpLayout::ggufArchitecture) + ".ple.";
@@ -185,7 +191,9 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
   std::filesystem::create_directories(root / "target");
   test::writeFile(root / "target" / "model.gguf",
                   test::gguf::file(keys, gguf_fixtures::targetTensors(target, types, pleRows)));
-  constexpr std::array<uint32_t, 4> draftReads{1, 3, 5, 7};
+  std::vector<uint32_t> draftReads;
+  for (const uint32_t read : {1u, 3u, 5u, 7u})
+    if (read < target.layers) draftReads.push_back(read);
   const model::DFlashDraftLayout draft =
       model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 512, 1'000'000.0F, draftReads);
   test::writeSyntheticShard(root / "draft" / "model.safetensors", test::draftTensors(draft));

@@ -113,13 +113,14 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         table.fileCache = options.tableFileCache;
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
+          if (options.lora) throw std::invalid_argument("a LoRA adapter merges into a GGUF target only");
           SafetensorsTargetLoader loader(backend, images, directory, safetensorsTargetPlan(layout), table, experts,
                                          options.weights);
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
-                                  experts, options.weights);
+                                  experts, options.weights, options.lora);
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         }
@@ -132,14 +133,16 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
 
 QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std::filesystem::path &root,
                                          const ModelDescriptor &descriptor, uint64_t streamedTableBytes,
-                                         std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights) {
+                                         std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights,
+                                         std::shared_ptr<const LoraAdapter> lora) {
   if (!descriptor.valid()) throw std::invalid_argument("model descriptor is invalid");
   // Released before the first image, the images load reserved.
   WeightImages images(backend, descriptor.sourceIdentity);
   images.release();
   const TargetWeights target =
       loadTarget(backend, images, root, descriptor,
-                 {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights});
+                 {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights,
+                  .lora = std::move(lora)});
   return std::visit(
       [&](const auto &weights) { return qwenTargetGeometry(weights, descriptor.draft.targetLayerIds()); }, target);
 }
@@ -168,7 +171,8 @@ LoadedModel loadModel(metal::MetalBackend &backend,
                  result.draft.files.end());
   records.insert(records.end(), result.vision.files.begin(),
                  result.vision.files.end());
-  result.manifestFingerprintSha256 = weightManifestFingerprint(records);
+  result.manifestFingerprintSha256 =
+      weightManifestFingerprint(records, options.lora ? options.lora->fingerprint() : std::string());
   requireCompatibleModel(result);
   return result;
 }

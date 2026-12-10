@@ -326,6 +326,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/SparseRowStore.cpp \
 	runtime/model/WeightImages.cpp \
 	runtime/model/GgufPreparation.cpp \
+	runtime/model/LoraAdapter.cpp \
 	runtime/model/SlotRecycler.cpp \
 	runtime/model/ExpertStore.cpp \
 	runtime/model/StepCosts.cpp \

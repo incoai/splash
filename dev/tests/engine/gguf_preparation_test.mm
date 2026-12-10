@@ -12,9 +12,11 @@
 // how to update it. MLX_FIXTURE is
 // dev/tests/fixtures/mlx-quantization/fixture.json.
 #include "GgufFixtures.hpp"
+#include "LoraGguf.hpp"
 #include "Inkling2Fixtures.hpp"
 #include "TestAdmission.hpp"
 #include "TestCheckpoint.hpp"
+#include "TestChecks.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/GgufTarget.hpp"
@@ -50,6 +52,8 @@ using splash::metal::MetalBackend;
 
 // The source row image row n reads: order's grouped value heads read
 // llama.cpp's tiled ones.
+namespace lora = splash::test::lora;
+
 uint64_t sourceRow(uint64_t n, const model::gguf::RowOrder &order) {
   if (n < order.from) return n;
   const uint64_t head = (n - order.from) / order.headRows;
@@ -82,12 +86,14 @@ std::vector<uint8_t> slice(const std::vector<uint8_t> &bytes, uint64_t offset, u
 // and the embedding's, its 16-bit projections as `weights` says.
 void loadImages(MetalBackend &backend, model::WeightImages &images, const std::filesystem::path &path,
                 const model::QwenTargetDimensions &geometry,
-                model::gguf::Float16Weights weights = model::gguf::Float16Weights::Q8_0) {
+                model::gguf::Float16Weights weights = model::gguf::Float16Weights::Q8_0,
+                const model::LoraAdapter *lora = nullptr) {
   const model::GgufTargetPlan plan{geometry.layers, geometry.leadingDenseLayers,
                                    [&](const model::GgufFile &file, model::gguf::PlanOptions options) {
                                      return model::gguf::planImages(file, architecture(geometry), geometry, options);
                                    }};
-  model::GgufTargetLoader loader(backend, images, {path}, plan, {}, {}, weights);
+  const std::shared_ptr<const model::LoraAdapter> borrowed(lora, [](const model::LoraAdapter *) {});
+  model::GgufTargetLoader loader(backend, images, {path}, plan, {}, {}, weights, borrowed);
   for (uint32_t layer = 0; layer < geometry.layers; ++layer) static_cast<void>(loader.layer(layer));
   static_cast<void>(loader.head());
   static_cast<void>(loader.embedding());
@@ -407,6 +413,381 @@ void checkFusedTensors(MetalBackend &backend, const std::filesystem::path &direc
       }
     check(exact, "prepared injection rows are GGML's F32 values of them (" + c.name + ")");
   }
+}
+
+using NativeOverrides = std::map<std::string, std::pair<Fmt, std::vector<uint8_t>>>;
+
+lora::Pair pairOf(const Tensor &t, uint32_t rank, uint32_t seed) {
+  return lora::makePair(t.name, t.dims.size() > 1 ? t.dims[1] : 1, t.dims[0], rank, seed);
+}
+
+std::vector<lora::Pair> pairsFor(std::vector<Tensor> &tensors, std::initializer_list<std::pair<std::string, uint32_t>> spec,
+                                 uint32_t seed = 1) {
+  std::vector<lora::Pair> out;
+  for (const auto &[name, rank] : spec) out.push_back(pairOf(tensorNamed(tensors, name), rank, seed++));
+  return out;
+}
+
+// Verifies every Image::LoraMerge in `plans` bit-for-bit against gguf_reference
+// (BF16/BF1664 planes + meta g=1, or flat BF16/F32 rows).
+uint64_t verifyLoraMerges(const std::vector<model::gguf::Image> &plans,
+                          const std::vector<std::vector<uint8_t>> &prepared, const std::vector<Tensor> &tensors,
+                          const model::LoraAdapter &adapter, const std::string &label,
+                          const NativeOverrides *nativeOverrides = nullptr) {
+  uint64_t count = 0;
+  for (size_t idx = 0; idx < plans.size(); ++idx) {
+    for (const model::gguf::Image::LoraMerge &merge : plans[idx].loraMerges) {
+      const bool planes = merge.format != GGUF_FMT_COUNT, outF32 = !planes && merge.destinationType == model::ggml::kF32;
+      const uint64_t cols = merge.columns;
+      std::vector<uint8_t> expectedFlat(merge.rows * cols * (outF32 ? 4 : 2), 0);
+      uint64_t dstRow = 0;
+      for (const model::gguf::Image::LoraSource &src : merge.sources) {
+        const auto it = std::find_if(tensors.begin(), tensors.end(),
+                                     [&](const Tensor &t) { return t.name == src.source.name; });
+        if (it == tensors.end()) throw std::runtime_error("missing test tensor: " + src.source.name);
+        const Tensor &tensor = *it;
+        const auto ov = nativeOverrides ? nativeOverrides->find(src.source.name) : nativeOverrides->end();
+        const bool hasOv = nativeOverrides && ov != nativeOverrides->end(), baseF32 = !hasOv && tensor.type == model::ggml::kF32;
+        const Fmt fmt = hasOv ? ov->second.first : baseF32 ? Fmt(0) : Fmt(gguf_format_of(src.source.type));
+        const uint8_t *raw = hasOv ? ov->second.second.data() : tensor.data.data();
+        const uint64_t totalCols = tensor.dims[0],
+                       fullStride = baseF32 ? totalCols * 4 : ::rowBytes(fmt, uint32_t(totalCols)),
+                       winStride = baseF32 ? cols * 4 : ::rowBytes(fmt, uint32_t(cols));
+        std::vector<float> base(cols);
+        for (uint64_t n = 0; n < src.source.rows; ++n) {
+          const uint64_t mapped = lora::sourceRow(n, src.source.rows, src.source.order);
+          const uint8_t *rowPtr = raw + (src.source.first + mapped) * fullStride + src.source.window * winStride;
+          if (baseF32) std::memcpy(base.data(), rowPtr, cols * 4);
+          else rowValues(fmt, rowPtr, uint32_t(cols), base.data());
+          for (uint64_t k = 0; k < cols; ++k) {
+            float value = base[k];
+            if (src.pair) {
+              const model::LoraPair &p = adapter.pairs()[*src.pair];
+              float sum = 0.0F;
+              for (uint32_t r = 0; r < p.rank; ++r)
+                sum = std::fmaf(model::widenBfloat16(p.a[uint64_t{r} * p.inputs + src.aColumn + k]),
+                                model::widenBfloat16(p.b[(src.bRow + mapped) * p.rank + r]), sum);
+              value = std::fmaf(p.scale, sum, value);
+            }
+            const uint64_t outIdx = (dstRow + n) * cols + k;
+            if (outF32) std::memcpy(expectedFlat.data() + outIdx * 4, &value, 4);
+            else {
+              const uint16_t bf16 = model::roundBfloat16(value);
+              std::memcpy(expectedFlat.data() + outIdx * 2, &bf16, 2);
+            }
+          }
+        }
+        dstRow += src.source.rows;
+      }
+      if (planes) {
+        const Packed exp = repack(Fmt(merge.format), expectedFlat, uint32_t(merge.rows), uint32_t(cols), nullptr);
+        check(slice(prepared[idx], merge.plane0, exp.w0.size()) == exp.w0 &&
+                  slice(prepared[idx], merge.meta, exp.meta.size()) == exp.meta,
+              label + ": " + merge.sources.front().source.name + " (" + kQuantFormats[merge.format].name + ")");
+      } else {
+        check(slice(prepared[idx], merge.plane0, expectedFlat.size()) == expectedFlat,
+              label + ": " + merge.sources.front().source.name + (outF32 ? " (F32)" : " (BF16)"));
+      }
+      ++count;
+    }
+  }
+  return count;
+}
+
+std::pair<uint64_t, std::vector<model::gguf::Image>> prepareAndVerifyLora(
+    MetalBackend &backend, const std::filesystem::path &ggufPath, const std::filesystem::path &adapterPath,
+    const model::QwenTargetDimensions &g, const std::vector<Tensor> &tensors, const std::vector<lora::Pair> &pairs,
+    const std::string &label, model::gguf::Float16Weights weights = model::gguf::Float16Weights::Q8_0,
+    const NativeOverrides *nativeOverrides = nullptr) {
+  lora::write(adapterPath, pairs);
+  const model::LoraAdapter adapter = model::LoraAdapter::load(adapterPath);
+  model::WeightImages images(backend, "fixture");
+  loadImages(backend, images, ggufPath, g, weights, &adapter);
+  model::WeightSource src(ggufPath);
+  auto plans = model::gguf::planImages(model::GgufFile(src), architecture(g), g,
+                                       model::readingValues({.lora = &adapter, .weights = weights}));
+  return {verifyLoraMerges(plans, bytesOf(images), tensors, adapter, label, nativeOverrides), std::move(plans)};
+}
+
+TensorTypes qwen4ExpQ8Types(bool moe = false) {
+  TensorTypes types = qwen4ExpTypes();
+  for (const char *n : {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight",
+                        "output_hc_down.weight", "hc_attn_up.weight", "hc_ffn_up.weight", "output_hc_up.weight"})
+    types[n] = kQ8_0;
+  if (moe)
+    for (const char *n : {"ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight",
+                          "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
+      types[n] = kQ8_0;
+  return types;
+}
+
+// Qwen4Exp LoRA coverage: all 2-D projections, fused/unfused cross-matching,
+// start report, zero permanent adapter GPU buffers, idle-release restore,
+// manifest/cache isolation, and refusals (ambiguous, bad shape, rotated GGUF).
+void checkLoraQwen4Exp(MetalBackend &backend, const std::filesystem::path &directory) {
+  SmallTarget target;
+  const model::QwenTargetDimensions &g = target.geometry = qwen4ExpGeometry();
+  target.tensors = targetTensors(g, qwen4ExpQ8Types());
+  randomize(target.tensors, 1710);
+  std::vector<Tensor> fused = withFusedLayers(target.tensors, g);
+  const auto fusedGguf = directory / "lora-qwen4-fused.gguf", separateGguf = directory / "lora-qwen4-separate.gguf";
+  writeGguf(fusedGguf, fused, g);
+  writeGguf(separateGguf, target.tensors, g);
+
+  std::vector<lora::Pair> fusedPairs;
+  uint32_t seed = 1;
+  for (const char *name : {"blk.0.hc_attn_down_inject.weight", "blk.0.hc_attn_up.weight", "blk.0.attn_qkv_gate.weight",
+                           "blk.0.ssm_beta_alpha.weight", "blk.0.ssm_out.weight", "blk.0.ffn_gate.weight",
+                           "blk.0.ffn_up.weight", "blk.0.ffn_down.weight", "blk.0.ple_key.weight",
+                           "blk.0.ple_value.weight", "blk.1.attn_q.weight", "blk.1.attn_k.weight",
+                           "blk.1.attn_v.weight", "blk.1.attn_output.weight", "blk.1.indexer.q_proj.weight",
+                           "blk.1.indexer.k_proj.weight", "output_hc_down.weight", "output_hc_up.weight",
+                           "output.weight"})
+    fusedPairs.push_back(pairOf(tensorNamed(fused, name), (seed % 2) ? 4u : 2u, seed)), ++seed;
+  fusedPairs.push_back(pairOf(tensorNamed(fused, "token_embd.weight"), 2u, seed++));
+  lora::Pair stray = pairOf(tensorNamed(fused, "blk.1.attn_q.weight"), 2u, seed++);
+  stray.tensor = "blk.99.attn_q.weight";
+  fusedPairs.push_back(std::move(stray));
+  lora::WriteOptions skippedOpts;
+  skippedOpts.extra = {
+      {"blk.0.hc_attn_norm.weight", {g.streamWidth()}, model::ggml::kF32, lora::Bytes(g.streamWidth() * 4, 0)},
+      {"blk.0.ffn_gate_exps.weight.lora_a", {256, 2, 4}, model::ggml::kF16, lora::Bytes(4096, 0)},
+      {"blk.0.ffn_gate_exps.weight.lora_b", {2, 256, 4}, model::ggml::kF16, lora::Bytes(4096, 0)},
+  };
+  const auto fusedAdapterPath = directory / "lora-qwen4-fused-adapter.gguf";
+  lora::write(fusedAdapterPath, fusedPairs, skippedOpts);
+  auto adapter = std::make_shared<const model::LoraAdapter>(model::LoraAdapter::load(fusedAdapterPath));
+
+  const uint64_t allocatedBefore = backend.memoryStats().allocatedBytes;
+  model::WeightImages images(backend, "fixture");
+  const model::GgufTargetPlan plan{g.layers, g.leadingDenseLayers,
+                                   [&](const model::GgufFile &f, model::gguf::PlanOptions o) {
+                                     return model::gguf::planImages(f, architecture(g), g, o);
+                                   }};
+  std::vector<model::WeightFileRecord> recordsA;
+  {
+    model::GgufTargetLoader loader(backend, images, {fusedGguf}, plan, {}, {}, model::gguf::Float16Weights::Q8_0,
+                                   adapter);
+    for (uint32_t layer = 0; layer < g.layers; ++layer) recordsA.push_back(loader.layer(layer).record());
+    recordsA.push_back(loader.head().record());
+    recordsA.push_back(loader.embedding().record());
+  }
+  const auto prepared = bytesOf(images);
+  uint64_t expectedBytes = 0;
+  for (const auto &buf : prepared) expectedBytes += buf.size();
+  check(backend.memoryStats().allocatedBytes == allocatedBefore + expectedBytes,
+        "LoRA load holds zero permanent adapter GPU buffers");
+
+  model::WeightSource fusedSource(fusedGguf);
+  const model::GgufFile fusedFile(fusedSource);
+  const auto plans = model::gguf::planImages(fusedFile, architecture(g), g, model::readingValues({.lora = adapter.get()}));
+  check(verifyLoraMerges(plans, prepared, fused, *adapter, "qwen4exp fused") == 21,
+        "qwen4exp fused: 19 matched pairs produce 21 merged sections");
+  const std::string report = model::gguf::formatLoraReport(*adapter, plans);
+  check(report.find("LoRA: merged 19 of 21 pairs") != std::string::npos &&
+            report.find("hc_attn_norm.weight (1-D tensor)") != std::string::npos &&
+            report.find("ffn_gate_exps.weight (3-D routed-expert tensor)") != std::string::npos &&
+            report.find("token_embd.weight (embedding/table)") != std::string::npos &&
+            report.find("attn_q.weight (no matching projection)") != std::string::npos,
+        "LoRA start report names merged count and skipped/unclaimed tensors: " + report);
+  const std::string adapterFpA = adapter->fingerprint();
+
+  // Idle-release restore after dropping caller's adapter pointer must match bit-for-bit.
+  adapter.reset();
+  images.release();
+  splash::test::restoreWeights(images);
+  check(bytesOf(images) == prepared, "LoRA idle-release restore reproduces merged planes after dropping adapter");
+
+  std::vector<lora::Pair> tweaked = fusedPairs;
+  tweaked[0].a[0] += 0.25F;
+  const auto adapterBPath = directory / "lora-qwen4-adapter-b.gguf";
+  lora::write(adapterBPath, tweaked);
+  const std::string fpBase = model::weightManifestFingerprint(recordsA),
+                    fpA = model::weightManifestFingerprint(recordsA, adapterFpA),
+                    fpB = model::weightManifestFingerprint(recordsA, model::LoraAdapter::load(adapterBPath).fingerprint());
+  check(fpBase != fpA && fpA != fpB && fpBase != fpB && recordsA[0].formats.find("lora:bf16") != std::string::npos &&
+            recordsA[0].formats.find("lora:bf1664") != std::string::npos,
+        "manifest fingerprint and imageFormats isolate base, adapter A, and adapter B");
+
+  // Cross-fusion: unfused adapter (including partial ssm_alpha) -> fused base, and fused adapter -> unfused base.
+  check(prepareAndVerifyLora(backend, fusedGguf, directory / "lora-qwen4-unfused.gguf", g, fused,
+                             pairsFor(target.tensors, {{"blk.0.attn_qkv.weight", 2}, {"blk.0.ssm_alpha.weight", 2},
+                                                       {"blk.0.hc_attn_down.weight", 2}, {"blk.0.hc_attn_inject.weight", 2}},
+                                      11),
+                             "unfused->fused")
+                .first == 4,
+        "unfused adapter merges into fused base (incl. partial ssm_alpha)");
+  check(prepareAndVerifyLora(backend, separateGguf, directory / "lora-qwen4-fused-only.gguf", g, target.tensors,
+                             pairsFor(fused, {{"blk.0.attn_qkv_gate.weight", 2}, {"blk.0.ssm_beta_alpha.weight", 2},
+                                              {"blk.0.hc_attn_down_inject.weight", 2}},
+                                      21),
+                             "fused->unfused")
+                .first == 5,
+        "fused adapter merges into unfused base");
+
+  // Refusals: ambiguous fused+unfused, mismatched shape, rotated Prism GGUF.
+  const auto checkRefusal = [&](const model::GgufFile &file, const std::filesystem::path &ap,
+                                const std::vector<lora::Pair> &ps, std::string_view expected, const std::string &msg) {
+    lora::write(ap, ps);
+    const model::LoraAdapter bad = model::LoraAdapter::load(ap);
+    splash::test::rejects([&] { static_cast<void>(model::gguf::planImages(file, architecture(g), g, {.lora = &bad})); },
+                          expected, msg);
+    check(true, msg);
+  };
+  checkRefusal(fusedFile, directory / "lora-ambiguous.gguf",
+               {pairOf(tensorNamed(fused, "blk.0.attn_qkv_gate.weight"), 2u, 31),
+                pairOf(tensorNamed(target.tensors, "blk.0.attn_qkv.weight"), 2u, 32)},
+               "names both", "planner refuses ambiguous fused+unfused adapter");
+  lora::Pair badShape = pairOf(tensorNamed(fused, "blk.1.attn_k.weight"), 2u, 33);
+  badShape.tensor = "blk.1.attn_q.weight";
+  checkRefusal(fusedFile, directory / "lora-bad-shape.gguf", {badShape}, "expected [",
+               "planner refuses shape-mismatched LoRA pair");
+
+  std::vector<test_gguf::Key> rotMeta = metadata(g);
+  const auto rkey = [](const char *n) { return std::string("prism.hadamard.") + n; };
+  for (const auto &k : {test_gguf::uint32Key(rkey("version"), 1), test_gguf::uint32Key(rkey("block_size"), 1024),
+                        test_gguf::stringKey(rkey("transform"), "normalized-sylvester-walsh-hadamard"),
+                        test_gguf::stringKey(rkey("axis"), "input-last-dimension"),
+                        test_gguf::stringKey(rkey("sign_mode"), "explicit"), test_gguf::boolKey(rkey("gdn_v_grouped"), true),
+                        test_gguf::int32ArrayKey(rkey("sign_widths"), {1024}),
+                        test_gguf::int32ArrayKey(rkey("sign_values"), std::vector<int32_t>(1024, 1)),
+                        test_gguf::stringArrayKey(rkey("weight_names"), {"rot.weight"})})
+    rotMeta.push_back(k);
+  std::vector<Tensor> rotTensors = fused;
+  rotTensors.push_back({"rot.weight", {1024, 64}, kQ8_0, std::vector<uint8_t>(64 * 32 * 34, 0)});
+  const auto rotPath = directory / "lora-rotated.gguf";
+  splash::test::writeFile(rotPath, test_gguf::file(rotMeta, rotTensors));
+  model::WeightSource rotSrc(rotPath);
+  checkRefusal(model::GgufFile(rotSrc), directory / "lora-rot-adapter.gguf", {fusedPairs.front()}, "rotated GGUF",
+               "planner refuses LoRA on rotated GGUF");
+}
+
+// Dense FFN (qwen35 BF16/F16 under --weights auto + partial gate), MoE shared
+// experts (1 & 2 slices, 320-col BF1664, F16 base), and Flint.
+void checkLoraDenseAndSharedExperts(MetalBackend &backend, const std::filesystem::path &directory) {
+  {
+    SmallTarget dense = smallTarget(false);
+    for (const auto &[name, type] :
+         {std::pair{"blk.0.ffn_gate.weight", model::ggml::kBF16}, std::pair{"blk.0.ffn_up.weight", model::ggml::kF16}}) {
+      Tensor &t = tensorNamed(dense.tensors, name);
+      t.type = type;
+      t.data = fixture(type == model::ggml::kBF16 ? BF16 : F16, uint32_t(t.dims[1]), uint32_t(t.dims[0]), 2101);
+    }
+    const auto path = directory / "lora-qwen35-dense.gguf";
+    writeGguf(path, dense.tensors, dense.geometry);
+    check(prepareAndVerifyLora(backend, path, directory / "lora-qwen35-a.gguf", dense.geometry, dense.tensors,
+                               pairsFor(dense.tensors, {{"blk.0.ffn_gate.weight", 4}, {"blk.0.ffn_up.weight", 4},
+                                                        {"blk.0.ffn_down.weight", 2}, {"blk.1.ffn_gate.weight", 2}}),
+                               "qwen35 dense")
+                  .first == 4,
+          "qwen35 dense: BF16/F16 under --weights auto and partial gate match reference");
+  }
+  for (const uint32_t slices : {1u, 2u}) {
+    SmallTarget target;
+    model::QwenTargetDimensions &g = target.geometry = qwen4ExpGeometry();
+    g.ffnKind = model::QwenFfnKind::SparseMoe;
+    g.experts = 4; g.expertsPerToken = 2; g.expertIntermediateSize = 320;
+    g.sharedExpertSlices = slices; g.sharedExpertGate = true;
+    target.tensors = targetTensors(g, qwen4ExpQ8Types(true));
+    randomize(target.tensors, 1810 + slices);
+    if (slices == 2) {
+      Tensor &gateSh = tensorNamed(target.tensors, "blk.0.ffn_gate_shexp.weight");
+      gateSh.type = model::ggml::kF16;
+      gateSh.data = fixture(F16, uint32_t(gateSh.dims[1]), uint32_t(gateSh.dims[0]), 2202);
+    }
+    const auto gguf = directory / ("lora-shexp-" + std::to_string(slices) + ".gguf");
+    writeGguf(gguf, target.tensors, g);
+    const auto [count, plans] = prepareAndVerifyLora(
+        backend, gguf, directory / ("lora-shexp-a-" + std::to_string(slices) + ".gguf"), g, target.tensors,
+        pairsFor(target.tensors, {{"blk.0.ffn_gate_shexp.weight", 4}, {"blk.0.ffn_up_shexp.weight", 4},
+                                  {"blk.0.ffn_down_shexp.weight", 2}, {"blk.0.ffn_gate_inp.weight", 2},
+                                  {"blk.0.ffn_gate_inp_shexp.weight", 2}}),
+        "shexp-" + std::to_string(slices));
+    const bool bf1664 = std::any_of(plans[0].loraMerges.begin(), plans[0].loraMerges.end(), [&](const auto &m) {
+      return !m.sources.empty() && m.sources.front().source.name == "blk.0.ffn_down_shexp.weight" &&
+             m.format == GGUF_FMT_BF1664 && m.sources.size() == slices;
+    });
+    check(count == 5 && bf1664, "shared experts (slices=" + std::to_string(slices) + ", 320-col BF1664) match");
+  }
+  {
+    model::QwenTargetDimensions g;
+    g.layers = 2; g.hiddenSize = 256; g.vocabularySize = 256; g.fullAttentionPeriod = 1; g.attentionWidth = 256;
+    g.attentionQueryHeads = 2; g.attentionKvHeads = 1; g.attentionHeadDimension = 128; g.rotaryPairs = 64;
+    g.rotaryTheta = 1e6F; g.attentionGate = false; g.slidingWindow = 128; g.slidingLayers = 1; g.leadingDenseLayers = 1;
+    g.intermediateSize = 256; g.ffnKind = model::QwenFfnKind::SparseMoe; g.experts = 4; g.expertsPerToken = 2;
+    g.expertIntermediateSize = 256; g.sharedExpertSlices = 2; g.sharedExpertGate = false;
+    g.moeRouter = ops::MoeRouter::SigmoidNormalized;
+    TensorTypes types;
+    for (const char *n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "ffn_gate.weight",
+                          "ffn_up.weight", "ffn_down.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight",
+                          "ffn_down_exps.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
+                          "ffn_down_shexp.weight", "output.weight", "token_embd.weight"})
+      types[n] = kQ8_0;
+    std::vector<Tensor> tensors = targetTensors(g, types);
+    randomize(tensors, 1920);
+    const auto gguf = directory / "lora-flint.gguf";
+    writeGguf(gguf, tensors, g);
+    check(prepareAndVerifyLora(backend, gguf, directory / "lora-flint-a.gguf", g, tensors,
+                               pairsFor(tensors, {{"blk.0.attn_q.weight", 2}, {"blk.0.ffn_gate.weight", 2},
+                                                  {"blk.1.ffn_gate_inp.weight", 2}, {"blk.1.ffn_down_shexp.weight", 2}}),
+                               "flint")
+                  .first == 4,
+          "flint: dense layer + 2-slice MoE shared expert + router merge accurately");
+  }
+}
+
+// Inkling2Loop: Quantized, SmallProjection, FloatTensor, Router, output.weight,
+// manifest isolation, and mixedCall widened-format uniformity.
+void checkLoraInkling2(MetalBackend &backend, const std::filesystem::path &directory) {
+  const model::Inkling2LoopLayout g = inkling2EngineLayout();
+  std::vector<Tensor> tensors = inkling2Tensors(g, 2026);
+  const auto ggufPath = directory / "lora-inkling2.gguf";
+  splash::test::writeFile(ggufPath, test_gguf::file(inkling2Metadata(g), tensors));
+  const std::string loopLayer = "blk." + std::to_string(g.loopFirstLayer) + ".";
+  uint32_t fullLayer = 0;
+  while (fullLayer < g.weightLayers && g.slides(fullLayer)) ++fullLayer;
+  const std::string fp = "blk." + std::to_string(fullLayer) + ".";
+  auto pairs = pairsFor(tensors, {{fp + "attn_k_conv_proj.weight", 2}, {fp + "attn_q.weight", 2},
+                                  {fp + "attn_sink_proj.weight", 2}, {fp + "ffn_gate_inp.weight", 2},
+                                  {loopLayer + "loop_q_ctrl_down.weight", 2}, {"output.weight", 2}});
+  const auto pathA = directory / "lora-ink-a.gguf", pathB = directory / "lora-ink-b.gguf";
+  lora::write(pathA, pairs);
+  pairs[0].a[0] += 0.5F;
+  lora::write(pathB, pairs);
+  const auto aA = std::make_shared<const model::LoraAdapter>(model::LoraAdapter::load(pathA)),
+             aB = std::make_shared<const model::LoraAdapter>(model::LoraAdapter::load(pathB));
+  const model::GgufTargetPlan plan = model::ggufTargetPlan(g);
+  const auto loadInk = [&](const std::filesystem::path &p, const std::shared_ptr<const model::LoraAdapter> &a,
+                           model::WeightImages &imgs) {
+    model::GgufTargetLoader loader(backend, imgs, {p}, plan, {}, {}, model::gguf::Float16Weights::Published, a);
+    return model::loadInkling2LoopWeights(backend, g, std::ref(loader)).manifestFingerprintSha256;
+  };
+  model::WeightImages baseImg(backend, "f"), imgA(backend, "f"), imgB(backend, "f");
+  const std::string fp0 = loadInk(ggufPath, nullptr, baseImg), fp1 = loadInk(ggufPath, aA, imgA),
+                    fp2 = loadInk(ggufPath, aB, imgB);
+  check(fp0 != fp1 && fp1 != fp2, "Inkling2Loop manifest isolates base, adapter A, and adapter B");
+  model::WeightSource src(ggufPath);
+  const auto plans = plan.images(model::GgufFile(src), model::readingValues({.lora = aA.get()}));
+  check(verifyLoraMerges(plans, bytesOf(imgA), tensors, *aA, "inkling2") == 6,
+        "inkling2: Quantized, SmallProjection, FloatTensor, Router, and output merge accurately");
+
+  // Mixed-call uniformity: non-BF16 sibling forces widened=true -> adapted gate merges as F32.
+  std::vector<Tensor> mixed = tensors;
+  const float nonBf16 = 1.0f + 0x1p-10f;
+  std::memcpy(tensorNamed(mixed, loopLayer + "loop_v_ctrl_gain.weight").data.data(), &nonBf16, 4);
+  const auto mixedPath = directory / "lora-ink-mixed.gguf";
+  splash::test::writeFile(mixedPath, test_gguf::file(inkling2Metadata(g), mixed));
+  model::WeightImages mixedImg(backend, "f");
+  static_cast<void>(loadInk(mixedPath, aA, mixedImg));
+  model::WeightSource mixedSrc(mixedPath);
+  const auto mixedPlans = plan.images(model::GgufFile(mixedSrc), model::readingValues({.lora = aA.get()}));
+  bool asF32 = false;
+  for (const auto &img : mixedPlans)
+    for (const auto &m : img.loraMerges)
+      if (!m.sources.empty() && m.sources.front().source.name == loopLayer + "loop_q_ctrl_down.weight")
+        asF32 = (m.format == GGUF_FMT_COUNT && m.destinationType == model::ggml::kF32);
+  check(asF32 && verifyLoraMerges(mixedPlans, bytesOf(mixedImg), mixed, *aA, "inkling2 mixed") == 6,
+        "inkling2 mixedCall: adapted BF16 gate stays F32 when call is widened");
 }
 
 // The MoE layer with its router, shared-expert scalar gate and norms in 16-bit
@@ -1530,6 +1911,70 @@ void checkGgufNvfp4(MetalBackend &backend, const std::filesystem::path &director
   }
 }
 
+// NVFP4 (256-col + 64-col with .scale/.input_scale) and multi-chunk (>32 MiB
+// F32 across grouped RowOrder) LoRA merges against gguf_reference::repack.
+void checkLoraNvfp4AndMultiChunk(MetalBackend &backend, const std::filesystem::path &directory) {
+  {
+    SmallTarget target;
+    const model::QwenTargetDimensions &g = target.geometry = qwen4ExpGeometry();
+    target.tensors = targetTensors(g, qwen4ExpQ8Types());
+    randomize(target.tensors, 2110);
+    std::mt19937 rng(2111);
+    NativeOverrides nvNative;
+    std::vector<lora::Pair> nvPairs;
+    uint32_t seed = 1;
+    for (const auto &[name, fmt, rows, cols, scale] :
+         {std::tuple{std::string("blk.0.ffn_up.weight"), NVFP4, g.intermediateSize, g.hiddenSize, 1.375f},
+          std::tuple{std::string("blk.0.hc_attn_up.weight"), NVFP464, g.streamWidth(), g.hyperRank, 0.625f}}) {
+      std::vector<uint8_t> native = makeNative(fmt, rows, cols, rng);
+      setTensorScales(native, fmt, cols, [scale](uint32_t) { return scale; });
+      Tensor &t = tensorNamed(target.tensors, name);
+      t.type = model::ggml::kNVFP4;
+      t.data = blockNvfp4Rows(native, fmt);
+      const auto f32Bytes = [](float v) {
+        std::vector<uint8_t> b(4);
+        std::memcpy(b.data(), &v, 4);
+        return b;
+      };
+      const std::string stem = name.substr(0, name.size() - 7);
+      target.tensors.push_back({stem + ".scale", {1}, model::ggml::kF32, f32Bytes(scale)});
+      target.tensors.push_back({stem + ".input_scale", {1}, model::ggml::kF32, f32Bytes(0.5f)});
+      nvNative.emplace(name, std::pair{fmt, std::move(native)});
+      nvPairs.push_back(pairOf(t, 2u, seed++));
+    }
+    const auto nvGguf = directory / "lora-nvfp4.gguf";
+    writeGguf(nvGguf, target.tensors, g);
+    check(prepareAndVerifyLora(backend, nvGguf, directory / "lora-nvfp4-a.gguf", g, target.tensors, nvPairs,
+                               "NVFP4 LoRA", model::gguf::Float16Weights::Published, &nvNative)
+                  .first == 2,
+          "NVFP4 + NVFP464 with .scale/.input_scale LoRA merges match reference");
+  }
+  {
+    const uint32_t rows = 4224, cols = 2048;
+    const Tensor base{"chunk.weight", {cols, rows}, kQ8_0, fixture(Q80, rows, cols, 2220)};
+    const auto basePath = directory / "lora-chunk-base.gguf", adapterPath = directory / "lora-chunk-a.gguf";
+    splash::test::writeFile(basePath, test_gguf::file({}, {base}));
+    lora::write(adapterPath, {pairOf(base, 2u, 77)});
+    const model::LoraAdapter adapter = model::LoraAdapter::load(adapterPath);
+    model::WeightSource src(basePath);
+    const model::GgufFile file(src);
+    const model::GgufTensor &t = file.require("chunk.weight");
+    model::gguf::ImageBuilder builder("multichunk.bin", 0, 0);
+    const model::gguf::Repack planes = builder.planes(GGUF_FMT_BF16, rows, cols, "chunk.weight");
+    model::gguf::Image plan = builder.finish();
+    plan.loraMerges.push_back(
+        {{{{t.name, t.type, t.offset, rows, t.bytes / rows, {256, 64, 2, 31, false}, &file.source(t.file)},
+           std::size_t{0}, 0u, 0u}},
+         GGUF_FMT_BF16, model::ggml::kBF16, rows, cols, planes.plane0, planes.meta});
+    const splash::metal::MetalBuffer img =
+        backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "test/lora-multichunk");
+    model::writeGgufImage(backend, img, plan, &adapter);
+    const auto *raw = static_cast<const uint8_t *>(img.contents());
+    check(verifyLoraMerges({plan}, {std::vector<uint8_t>(raw, raw + plan.bytes)}, {base}, adapter, "multi-chunk") == 1,
+          "multi-chunk writeLoraMerges (4224x2048 >32 MiB F32 across grouped RowOrder) matches reference");
+  }
+}
+
 // Inkling-2-Mini's checkpoints (model/Inkling2LoopSafetensors.cpp) of one
 // model, in its release's names and layouts and in its MLX converters'
 // (oMLX's, mlx-vlm's and mlx-lm's), of seeded values in the engine test's
@@ -2145,6 +2590,11 @@ int main(int argc, char **argv) {
     guarded("preparation of the MoE target", [&] { checkMoe(backend, directory.path(), hashes); });
     guarded("preparation of BF16 and F16 alpha/beta", [&] { checkFloatAlphaBeta(backend, directory.path()); });
     guarded("preparation of llama.cpp's fused tensors", [&] { checkFusedTensors(backend, directory.path()); });
+    guarded("preparation of LoRA-merged qwen4exp projections", [&] { checkLoraQwen4Exp(backend, directory.path()); });
+    guarded("preparation of LoRA-merged dense FFN, Flint, and MoE shared experts",
+            [&] { checkLoraDenseAndSharedExperts(backend, directory.path()); });
+    guarded("preparation of LoRA-merged Inkling-2-Mini sections",
+            [&] { checkLoraInkling2(backend, directory.path()); });
     guarded("preparation of 16-bit float routers, gates and norms",
             [&] {
               for (const Fmt gate : {BF16, Q80}) checkSixteenBitFloats(backend, directory.path(), gate);
@@ -2154,6 +2604,7 @@ int main(int argc, char **argv) {
     guarded("preparation of BF16 experts", [&] { checkFloatExperts(backend, directory.path()); });
     guarded("preparation of quantized alpha/beta", [&] { checkQuantizedAlphaBeta(backend, directory.path()); });
     guarded("llama.cpp NVFP4", [&] { checkGgufNvfp4(backend, directory.path()); });
+    guarded("LoRA NVFP4 + multi-chunk merge", [&] { checkLoraNvfp4AndMultiChunk(backend, directory.path()); });
     guarded("the target loader", [&] { checkDenseTarget(backend, directory.path()); });
     guarded("MLX sources", [&] { checkMlxSources(backend, directory.path(), argv[3]); });
     guarded("NVFP4 and FP8 sources", [&] { checkFloatSources(backend, directory.path()); });

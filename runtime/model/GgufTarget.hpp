@@ -53,7 +53,8 @@ public:
   GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                    const std::vector<std::filesystem::path> &paths, const GgufTargetPlan &plan,
                    SparseRowStoreOptions table = {}, ExpertStoreOptions experts = {},
-                   gguf::Float16Weights weights = gguf::Float16Weights::Published);
+                   gguf::Float16Weights weights = gguf::Float16Weights::Published,
+                   std::shared_ptr<const LoraAdapter> lora = {});
 
   // The streamed table, its store reading the open file the metadata was
   // parsed from; none when the table loads.
@@ -74,7 +75,7 @@ private:
   };
   GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<Planned> planned,
                    const GgufTargetPlan &plan, SparseRowStoreOptions table, ExpertStoreOptions experts,
-                   gguf::Float16Weights weights);
+                   gguf::Float16Weights weights, std::shared_ptr<const LoraAdapter> lora);
 
   std::shared_ptr<Planned> planned_;
 };

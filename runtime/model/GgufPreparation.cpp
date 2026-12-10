@@ -2,6 +2,7 @@
 
 #include "metal/abi/Gguf.h"
 #include "metal/abi/GgufRepack.h"
+#include "metal/abi/Lora.h"
 #include "model/Bfloat16.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/WeightImages.hpp"
@@ -749,6 +750,238 @@ void addDecodedChunks(metal::MetalBackend &backend, const metal::MetalBuffer &im
   }
 }
 
+void requireLoraMerge(const gguf::Image::LoraMerge &merge, uint64_t imageBytes,
+                      std::vector<std::pair<uint64_t, uint64_t>> &extents) {
+  if (!merge.rows || !merge.columns || merge.sources.empty() ||
+      merge.rows > std::numeric_limits<uint32_t>::max() || merge.columns > std::numeric_limits<uint32_t>::max())
+    throw GgufError("invalid LoRA merge section");
+  if (merge.format != GGUF_FMT_COUNT) {
+    if (merge.format != GGUF_FMT_BF16 && merge.format != GGUF_FMT_BF1664)
+      throw GgufError("invalid LoRA merged plane format");
+    const QuantFormat &format = kQuantFormats[merge.format];
+    if (merge.rows % QUANT_TILE_ROWS || merge.columns % ggufColumnUnit(format))
+      throw GgufError("LoRA merged plane section is not tile aligned");
+    const auto sizes = planeBytes(format, merge.rows, merge.columns);
+    requireRange(merge.plane0, sizes[0], imageBytes);
+    requireRange(merge.meta, sizes[2], imageBytes);
+    extents.emplace_back(merge.plane0, sizes[0]);
+    extents.emplace_back(merge.meta, sizes[2]);
+  } else {
+    if (merge.destinationType != ggml::kBF16 && merge.destinationType != ggml::kF32)
+      throw GgufError("invalid LoRA merged row destination type");
+    const uint64_t elemBytes = merge.destinationType == ggml::kF32 ? sizeof(float) : sizeof(uint16_t);
+    if (merge.columns > std::numeric_limits<uint64_t>::max() / elemBytes / merge.rows)
+      throw GgufError("LoRA merged section overflows size");
+    const uint64_t bytes = merge.rows * merge.columns * elemBytes;
+    requireRange(merge.plane0, bytes, imageBytes);
+    extents.emplace_back(merge.plane0, bytes);
+  }
+  uint64_t sourceRows = 0;
+  for (const gguf::Image::LoraSource &src : merge.sources) {
+    if (!src.source.rows || src.source.rows > std::numeric_limits<uint32_t>::max() || !src.source.rowBytes ||
+        !validWindow(src.source))
+      throw GgufError("invalid LoRA merge source");
+    const gguf::RowOrder &o = src.source.order;
+    if (!o.reversed && o.from < src.source.rows &&
+        (!o.headRows || !o.keyHeads || !o.valueHeadsPerKey ||
+         o.from + uint64_t{o.keyHeads} * o.valueHeadsPerKey * o.headRows != src.source.rows))
+      throw GgufError("invalid LoRA merge row order");
+    if (src.source.type == ggml::kF32) {
+      if (src.source.imageRowBytes() != merge.columns * sizeof(float))
+        throw GgufError("invalid LoRA F32 source row width: " + src.source.name);
+    } else {
+      gguf::TensorRows window = src.source;
+      window.rowBytes = src.source.imageRowBytes();
+      window.windows = 1;
+      window.window = 0;
+      if (gguf::decodedColumns(window) != merge.columns)
+        throw GgufError("invalid LoRA quantized source width: " + src.source.name);
+    }
+    sourceRows += src.source.rows;
+  }
+  if (sourceRows > merge.rows) throw GgufError("LoRA merge sources exceed section rows");
+}
+
+uint64_t loraMergeChunkRows(const gguf::Image::LoraMerge &merge) {
+  const uint64_t gridCap = std::numeric_limits<uint32_t>::max() / merge.columns;
+  if (!gridCap) throw GgufError("LoRA merged section exceeds dispatch grid");
+  const uint64_t cap = std::min(kGgufRepackStagingBytes / (merge.columns * sizeof(float)), gridCap);
+  if (merge.format == GGUF_FMT_COUNT) return std::min(merge.rows, std::max<uint64_t>(1, cap));
+  const uint64_t tiles = std::max<uint64_t>(QUANT_TILE_ROWS, cap / QUANT_TILE_ROWS * QUANT_TILE_ROWS);
+  if (tiles > gridCap) throw GgufError("LoRA merged plane tile exceeds dispatch grid");
+  return std::min(merge.rows, tiles);
+}
+
+// Writes every LoRA-merged section in kGgufRepackStagingBytes row chunks using
+// transient GPU scratch and adapter buffers (zero permanent adapter allocations).
+void writeLoraMerges(metal::MetalBackend &backend, const metal::MetalBuffer &image, const gguf::Image &plan,
+                     const LoraAdapter *lora) {
+  if (plan.loraMerges.empty()) return;
+  if (!lora) throw GgufError("a weight image merges a LoRA adapter that is not loaded");
+  uint64_t maxDequantRun = 0, maxDequantStaging = 0, maxF32Scratch = 0, maxFlatOut = 0;
+  for (const gguf::Image::LoraMerge &merge : plan.loraMerges) {
+    const uint64_t chunkRows = loraMergeChunkRows(merge);
+    maxF32Scratch = std::max(maxF32Scratch, chunkRows * merge.columns * sizeof(float));
+    if (merge.format != GGUF_FMT_COUNT)
+      maxFlatOut = std::max(maxFlatOut, chunkRows * merge.columns * sizeof(uint16_t));
+    for (const gguf::Image::LoraSource &src : merge.sources) {
+      if (src.pair) {
+        if (*src.pair >= lora->size()) throw GgufError("a weight image names no LoRA pair it merges");
+        const LoraPair &pair = lora->pairs()[*src.pair];
+        if (uint64_t{src.aColumn} + merge.columns > pair.inputs || uint64_t{src.bRow} + src.source.rows > pair.outputs)
+          throw GgufError("a weight image's LoRA pair does not cover its slice");
+      }
+      if (src.source.type != ggml::kF32) {
+        const uint64_t span = src.source.imageRowBytes();
+        const uint64_t run = std::min(std::min(src.source.rows, chunkRows), kGgufRepackStagingBytes / span);
+        if (!run) throw GgufError("weight row exceeds the repack staging: " + src.source.name);
+        maxDequantRun = std::max(maxDequantRun, run);
+        maxDequantStaging = std::max(maxDequantStaging, run * span);
+      }
+    }
+  }
+  const metal::MetalBuffer f32Scratch =
+      backend.allocateBuffer(maxF32Scratch, metal::BufferStorage::Shared, "load/lora-scratch");
+  metal::MetalBuffer flatOut, rowIds;
+  std::array<metal::MetalBuffer, 2> staging;
+  if (maxFlatOut) flatOut = backend.allocateBuffer(maxFlatOut, metal::BufferStorage::Shared, "load/lora-flat");
+  if (maxDequantRun) {
+    rowIds = backend.allocateBuffer(maxDequantRun * sizeof(uint32_t), metal::BufferStorage::Shared, "load/lora-ids");
+    auto *id = static_cast<uint32_t *>(rowIds.contents());
+    for (uint32_t row = 0; row < maxDequantRun; ++row) id[row] = row;
+    staging[0] = backend.allocateBuffer(maxDequantStaging, metal::BufferStorage::Shared, "load/lora-rows");
+  }
+  std::map<std::size_t, std::pair<metal::MetalBuffer, metal::MetalBuffer>> uploadedPairs;
+  const auto uploadPair = [&](std::size_t idx) -> const auto & {
+    if (const auto it = uploadedPairs.find(idx); it != uploadedPairs.end()) return it->second;
+    const LoraPair &pair = lora->pairs()[idx];
+    const uint64_t aBytes = uint64_t{pair.inputs} * pair.rank * sizeof(uint16_t);
+    const uint64_t bBytes = uint64_t{pair.outputs} * pair.rank * sizeof(uint16_t);
+    std::pair<metal::MetalBuffer, metal::MetalBuffer> up{
+        backend.allocateBuffer(aBytes, metal::BufferStorage::Shared, "load/lora-a"),
+        backend.allocateBuffer(bBytes, metal::BufferStorage::Shared, "load/lora-b")};
+    auto *a = static_cast<uint16_t *>(up.first.contents());
+    for (uint32_t k = 0; k < pair.inputs; ++k)
+      for (uint32_t r = 0; r < pair.rank; ++r) a[uint64_t{k} * pair.rank + r] = pair.a[uint64_t{r} * pair.inputs + k];
+    std::memcpy(up.second.contents(), pair.b.data(), bBytes);
+    return uploadedPairs.emplace(idx, std::move(up)).first->second;
+  };
+  const auto readParallel = [](const gguf::TensorRows &rows, uint64_t first, uint64_t count, uint8_t *dst) {
+    const uint64_t span = rows.imageRowBytes(), batch = std::max<uint64_t>(1, kChunkReadBytes / span);
+    parallelFor((count + batch - 1) / batch, [&](size_t index, unsigned) {
+      const uint64_t row = index * batch;
+      readRows(rows, first + row, std::min(batch, count - row), 0, span, dst + row * span);
+    });
+  };
+  constexpr uint32_t kLoraThreads = 128;
+  for (const gguf::Image::LoraMerge &merge : plan.loraMerges) {
+    const uint64_t chunkRows = loraMergeChunkRows(merge);
+    const bool planes = merge.format != GGUF_FMT_COUNT;
+    const bool outF32 = !planes && merge.destinationType == ggml::kF32;
+    const uint64_t outElemBytes = outF32 ? sizeof(float) : sizeof(uint16_t);
+    for (uint64_t firstRow = 0; firstRow < merge.rows; firstRow += chunkRows) {
+      const uint64_t rows = std::min(chunkRows, merge.rows - firstRow);
+      const metal::MetalBuffer chunkOut =
+          planes ? backend.view(flatOut, 0, rows * merge.columns * sizeof(uint16_t))
+                 : backend.view(image, merge.plane0 + firstRow * merge.columns * outElemBytes,
+                                rows * merge.columns * outElemBytes);
+      std::vector<metal::ComputeDispatch> dispatches;
+      std::vector<LoraMergeParams> mergeParams;
+      mergeParams.reserve(merge.sources.size());
+      GgufRepackParams repackParams{};
+      uint64_t sourceStart = 0;
+      for (const gguf::Image::LoraSource &src : merge.sources) {
+        const uint64_t begin = std::max(firstRow, sourceStart), end = std::min(firstRow + rows, sourceStart + src.source.rows);
+        const uint64_t srcOrigin = sourceStart;
+        sourceStart += src.source.rows;
+        if (begin >= end) continue;
+        const uint64_t localRow = begin - firstRow, sliceRow = begin - srcOrigin, count = end - begin;
+        const metal::MetalBuffer f32Slice =
+            backend.view(f32Scratch, localRow * merge.columns * sizeof(float), count * merge.columns * sizeof(float));
+        const metal::MetalBuffer outSlice =
+            backend.view(chunkOut, localRow * merge.columns * outElemBytes, count * merge.columns * outElemBytes);
+        if (src.source.type == ggml::kF32) {
+          readParallel(src.source, sliceRow, count, static_cast<uint8_t *>(f32Slice.contents()));
+        } else {
+          const uint64_t span = src.source.imageRowBytes(), run = std::min(count, kGgufRepackStagingBytes / span);
+          const size_t subChunks = (count + run - 1) / run;
+          if (subChunks > 1 && !staging[1])
+            staging[1] = backend.allocateBuffer(maxDequantStaging, metal::BufferStorage::Shared, "load/lora-rows");
+          const std::string kernel = std::string("gguf_embed_f32_") + kQuantFormats[gguf_format_of(src.source.type)].name;
+          pipelineChunks(
+              subChunks,
+              [&](size_t idx, unsigned buf) {
+                const uint64_t subFirst = idx * run;
+                readParallel(src.source, sliceRow + subFirst, std::min(run, count - subFirst),
+                             static_cast<uint8_t *>(staging[buf].contents()));
+              },
+              [&](size_t idx, unsigned buf) {
+                const uint64_t subFirst = idx * run, subCount = std::min(run, count - subFirst);
+                const GgufEmbedParams params{static_cast<uint32_t>(subCount), static_cast<uint32_t>(subCount),
+                                             static_cast<uint32_t>(merge.columns)};
+                const metal::MetalBuffer subOut = backend.view(f32Slice, subFirst * merge.columns * sizeof(float),
+                                                               subCount * merge.columns * sizeof(float));
+                const metal::ComputeDispatch d{kernel, {{0, rowIds}, {1, staging[buf]}, {2, subOut}},
+                                               {{3, &params, sizeof params}},
+                                               {(subCount * merge.columns + 255) / 256, 1, 1}, {256, 1, 1}};
+                return backend.submitCommandAsync(std::span<const metal::ComputeDispatch>(&d, 1));
+              });
+        }
+        if (src.pair) {
+          const auto &[aTransposed, bBuf] = uploadPair(*src.pair);
+          const LoraPair &pair = lora->pairs()[*src.pair];
+          const metal::MetalBuffer aView =
+              src.aColumn || pair.inputs != merge.columns
+                  ? backend.view(aTransposed, uint64_t{src.aColumn} * pair.rank * sizeof(uint16_t),
+                                 merge.columns * pair.rank * sizeof(uint16_t))
+                  : aTransposed;
+          const uint32_t from = static_cast<uint32_t>(
+              std::min<uint64_t>(src.source.order.from, std::numeric_limits<uint32_t>::max()));
+          const uint64_t elements = count * merge.columns;
+          mergeParams.push_back(LoraMergeParams{static_cast<uint32_t>(merge.columns), static_cast<uint32_t>(count),
+                                                static_cast<uint32_t>(src.source.rows), static_cast<uint32_t>(sliceRow),
+                                                pair.rank, src.bRow, from, src.source.order.headRows,
+                                                src.source.order.keyHeads, src.source.order.valueHeadsPerKey,
+                                                src.source.order.reversed ? 1U : 0U, pair.scale});
+          dispatches.push_back({outF32 ? "lora_merge_f32" : "lora_merge_bf16",
+                                {{0, f32Slice}, {1, outSlice}, {2, aView}, {3, bBuf}},
+                                {{4, &mergeParams.back(), sizeof(LoraMergeParams)}},
+                                {static_cast<uint32_t>((elements + kLoraThreads - 1) / kLoraThreads), 1, 1},
+                                {kLoraThreads, 1, 1}});
+        } else if (outF32) {
+          std::memcpy(outSlice.contents(), f32Slice.contents(), count * merge.columns * sizeof(float));
+        } else {
+          const auto *in = static_cast<const float *>(f32Slice.contents());
+          auto *out = static_cast<uint16_t *>(outSlice.contents());
+          for (uint64_t i = 0; i < count * merge.columns; ++i) out[i] = roundBfloat16(in[i]);
+        }
+      }
+      if (sourceStart < firstRow + rows) {
+        const uint64_t zeroFrom = std::max(sourceStart, firstRow) - firstRow;
+        std::memset(static_cast<uint8_t *>(chunkOut.contents()) + zeroFrom * merge.columns * outElemBytes, 0,
+                    (rows - zeroFrom) * merge.columns * outElemBytes);
+      }
+      if (planes) {
+        const QuantFormat &format = kQuantFormats[merge.format];
+        const auto lengths = planeBytes(format, rows, merge.columns), above = planeBytes(format, firstRow, merge.columns);
+        const uint64_t at0 = merge.plane0 + above[0], atMeta = merge.meta + above[2], extent = atMeta + lengths[2] - at0;
+        if (atMeta < at0 || extent > std::numeric_limits<uint32_t>::max())
+          throw GgufError("a merged plane section's planes do not follow its plane0 within 4 GiB");
+        const uint64_t groups = rows * (merge.columns / 32);
+        repackParams = {static_cast<uint32_t>(rows), static_cast<uint32_t>(merge.columns), merge.format,
+                        static_cast<uint32_t>(merge.columns * sizeof(uint16_t)), 0,
+                        static_cast<uint32_t>(atMeta - at0)};
+        dispatches.push_back({"gguf_repack",
+                              {{0, chunkOut}, {1, backend.view(image, at0, extent)}},
+                              {{2, &repackParams, sizeof repackParams}},
+                              {static_cast<uint32_t>((groups + 255) / 256), 1, 1},
+                              {256, 1, 1}});
+      }
+      if (!dispatches.empty()) static_cast<void>(backend.submitCommandAsync(dispatches).wait());
+    }
+  }
+}
+
 } // namespace
 
 namespace {
@@ -870,7 +1103,8 @@ std::optional<std::array<PlaneRows, 3>> storedPlanes(const gguf::Repack &repack)
                     plane(source.biases, quant_affine_format(id) ? block.scales : 0)};
 }
 
-void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &image, const gguf::Image &plan) {
+void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &image, const gguf::Image &plan,
+                    const LoraAdapter *lora) {
   const std::span<uint8_t> destination = contentsOf(image);
   if (destination.size() != plan.bytes) throw GgufError("GGUF image size differs from its plan");
   std::vector<std::pair<uint64_t, uint64_t>> extents;
@@ -901,6 +1135,7 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
     chunks.push_back(repackChunk(repack));
     staging = std::max(staging, chunks.back().inputBytes);
   }
+  for (const gguf::Image::LoraMerge &merge : plan.loraMerges) requireLoraMerge(merge, plan.bytes, extents);
   zeroUnwritten(destination, std::move(extents));
   for (const gguf::Fill &fill : plan.fills)
     std::memcpy(destination.data() + fill.offset, fill.bytes.data(), fill.bytes.size());
@@ -910,6 +1145,7 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
   for (const gguf::Copy &copy : plan.copies)
     if (copy.conversion != gguf::Conversion::DequantizeToFloat32) addCopyTasks(destination.data(), copy, tasks);
   parallelFor(tasks.size(), [&](size_t index, unsigned) { tasks[index](); });
+  writeLoraMerges(backend, image, plan, lora);
   if (plan.repacks.empty() && decoded.empty()) return;
   metal::MetalBuffer rowIds;
   if (!decoded.empty()) {
@@ -946,11 +1182,12 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
 }
 
 WeightFile loadImage(metal::MetalBackend &backend, WeightImages &images, std::string_view prefix,
-                     std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged) {
+                     std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged,
+                     std::shared_ptr<const LoraAdapter> lora) {
   ImagePlan image{std::string(prefix) + plan->name, plan->magic, plan->layer, plan->type, plan->bytes,
-                  [&backend, plan, checkUnchanged = std::move(checkUnchanged)](std::span<uint8_t>,
-                                                                               const metal::MetalBuffer &buffer) {
-                    writeGgufImage(backend, buffer, *plan);
+                  [&backend, plan, lora = std::move(lora), checkUnchanged = std::move(checkUnchanged)](
+                      std::span<uint8_t>, const metal::MetalBuffer &buffer) {
+                    writeGgufImage(backend, buffer, *plan, lora.get());
                     checkUnchanged();
                   },
                   plan->residentBytes, std::shared_ptr<const std::vector<gguf::Fill>>(plan, &plan->fills),

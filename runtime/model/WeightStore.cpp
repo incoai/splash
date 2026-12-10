@@ -209,7 +209,7 @@ ops::EmbeddingWeights readBlockEmbedding(WeightFile &file, uint32_t outputSize, 
 }
 
 std::string weightManifestFingerprint(
-    std::span<const WeightFileRecord> records) {
+    std::span<const WeightFileRecord> records, std::string_view adapterFingerprint) {
     std::vector<WeightFileRecord> sorted(records.begin(), records.end());
     std::sort(sorted.begin(), sorted.end(),
               [](const WeightFileRecord &left,
@@ -220,6 +220,7 @@ std::string weightManifestFingerprint(
     // v2 names each image's loaded formats, so a build that loads a source in
     // other formats than another never shares its persistent cache.
     canonical << "splash-packed-manifest-v2\n";
+    if (!adapterFingerprint.empty()) canonical << "lora\t" << adapterFingerprint << '\n';
     for (const WeightFileRecord &record : sorted) {
         canonical << record.relativePath << '\t' << record.declaredBytes
                   << '\t' << record.magic << '\t' << record.layer << '\t'

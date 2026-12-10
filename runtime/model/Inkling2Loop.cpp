@@ -185,7 +185,8 @@ Inkling2LoopWeights loadInkling2LoopWeights(metal::MetalBackend &backend, Inklin
     result.files.push_back(file.record());
   }
   result.experts = experts.store;
-  result.manifestFingerprintSha256 = weightManifestFingerprint(result.files);
+  result.manifestFingerprintSha256 =
+      weightManifestFingerprint(result.files, loader.loraAdapter() ? loader.loraAdapter()->fingerprint() : std::string());
   result.actualAllocatedBytes = metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
   return result;
 }

@@ -48,11 +48,11 @@ uint32_t imageFormat(uint32_t type) { return type == ggml::kNVFP4 ? GGUF_FMT_NVF
 // tensor whose rows are not whole 256-element ones (llama.cpp's NVFP4 blocks
 // are 64 elements). A projection's 16-bit planes take theirs by the planes'
 // width (float16Planes).
-uint32_t imageFormat(const GgufTensor &tensor) {
+uint32_t imageFormat(const GgufTensor &tensor, uint64_t columns = 0) {
+  const uint64_t width = columns ? columns : tensor.columns();
   const uint32_t format = imageFormat(tensor.type);
-  if (format == GGUF_FMT_BF16 || format == GGUF_FMT_F16) return quant_float16_form(format, tensor.columns());
-  return format == GGUF_FMT_NVFP4 && tensor.columns() % kQuantFormats[format].block_elements ? GGUF_FMT_NVFP464
-                                                                                             : format;
+  if (format == GGUF_FMT_BF16 || format == GGUF_FMT_F16) return quant_float16_form(format, width);
+  return format == GGUF_FMT_NVFP4 && width % kQuantFormats[format].block_elements ? GGUF_FMT_NVFP464 : format;
 }
 
 // A type of a format, BF16 and F16 among them: repacked into the planes
@@ -77,10 +77,10 @@ bool floatProjectionType(uint32_t type) { return floatType(type) || type == ggml
 // The bytes of a row of a tensor as the image copies it: F32's values, or
 // its format's rows as stored (quant_stored_row_bytes), NVFP4's native rows
 // for llama.cpp's NVFP4 (Builder::tensorRows); 0 for a width that holds none.
-uint64_t storedRowBytes(const GgufTensor &tensor) {
+uint64_t storedRowBytes(const GgufTensor &tensor, uint64_t columns = 0) {
   return floatType(tensor.type)    ? tensor.columns() * sizeof(float)
          : float16Type(tensor.type) ? tensor.columns() * 2
-                                    : quant_stored_row_bytes(imageFormat(tensor), tensor.columns());
+                                    : quant_stored_row_bytes(imageFormat(tensor, columns), tensor.columns());
 }
 
 // A MoE router, which the float projection runs in fp32 as stored (router):
@@ -205,14 +205,19 @@ public:
   // whole, or, where tensorRows is set, rows [first, first + its rows) of a
   // tensor of tensorRows rows that holds several projections back to back
   // (llama.cpp's fused attn_qkv_gate and ssm_beta_alpha; sources), which
-  // load as the projection's own tensor would.
+  // load as the projection's own tensor would. `alias` names the fused/unfused
+  // counterpart for LoRA matching.
   struct Source {
-    Source(std::string tensor, uint64_t firstRow = 0, uint64_t allRows = 0)
-        : name(std::move(tensor)), first(firstRow), tensorRows(allRows) {}
+    Source(std::string tensor, uint64_t firstRow = 0, uint64_t allRows = 0, std::string aliasTensor = {},
+           uint64_t aliasFirstRow = 0, uint64_t aliasTotalRows = 0)
+        : name(std::move(tensor)), first(firstRow), tensorRows(allRows), alias(std::move(aliasTensor)),
+          aliasFirst(aliasFirstRow), aliasRows(aliasTotalRows) {}
     Source(const char *tensor) : Source(std::string(tensor)) {}
     std::string name;
     uint64_t first = 0;
     uint64_t tensorRows = 0;
+    std::string alias;
+    uint64_t aliasFirst = 0, aliasRows = 0;
   };
 
   // The sources of two projections a GGUF stores as the tensors `first` and
@@ -222,9 +227,10 @@ public:
   // the plan refuses it as unused.
   std::pair<Source, Source> sources(const std::string &fused, const std::string &first, uint64_t firstRows,
                                     const std::string &second, uint64_t secondRows) const {
-    if (file_.find(first) || file_.find(second) || !file_.find(fused)) return {Source(first), Source(second)};
     const uint64_t rows = firstRows + secondRows;
-    return {Source(fused, 0, rows), Source(fused, firstRows, rows)};
+    if (file_.find(first) || file_.find(second) || !file_.find(fused))
+      return {Source(first, 0, 0, fused, 0, rows), Source(second, 0, 0, fused, firstRows, rows)};
+    return {Source(fused, 0, rows, first, 0, firstRows), Source(fused, firstRows, rows, second, 0, secondRows)};
   }
 
   // Quantized rows [N, windows * K] of `source` repacked into planes
@@ -236,6 +242,19 @@ public:
     if (!tensor) return;
     if (!holds(*tensor, source, rows) || tensor->columns() != windows * columns)
       throw GgufError("unexpected shape for " + source.name);
+    if (const auto matched = matchLora(source, rows, uint64_t{windows} * columns)) {
+      if (windows > 1 && !float16Type(tensor->type) && !quant_stored_row_bytes(imageFormat(*tensor, columns), columns))
+        throw GgufError("tensor window is not whole blocks: " + source.name);
+      const TensorRows all = sliced(rawTensorRows(*tensor, columns, order), source, rows);
+      std::vector<Image::LoraSource> sources;
+      for (uint32_t w = 0; w < windows; ++w) {
+        TensorRows part = all;
+        part.windows = windows;
+        part.window = w;
+        sources.push_back({std::move(part), matched->index, matched->bRow, static_cast<uint32_t>(w * columns)});
+      }
+      return planesLoraMerge(std::move(sources), windows * rows, columns, source.name);
+    }
     const TensorRows sourceRows = sliced(planeRows(*tensor, tensor->rows(), columns, order), source, rows);
     Repack repack = image_.planes(gguf_format_of(sourceRows.type), windows * rows, columns, source.name);
     for (uint32_t window = 0; window < windows; ++window) {
@@ -346,6 +365,20 @@ public:
     for (const auto &[t, source] : pair)
       if (!holds(*t, *source, heads) || t->columns() != hidden)
         throw GgufError("alpha/beta must be [" + std::to_string(heads) + ", hidden] rows: " + t->name);
+    const auto betaLora = matchLora(betaSource, heads, hidden), alphaLora = matchLora(alphaSource, heads, hidden);
+    if (betaLora || alphaLora) {
+      const uint32_t destType = beta->type == ggml::kF16 || alpha->type == ggml::kF16 ||
+                                        loraFloatType(*beta) == ggml::kF32 || loraFloatType(*alpha) == ggml::kF32
+                                    ? ggml::kF32
+                                    : ggml::kBF16;
+      const std::array<std::optional<MatchedLora>, 2> matched{betaLora, alphaLora};
+      std::vector<Image::LoraSource> sources;
+      for (size_t i = 0; i < 2; ++i)
+        sources.push_back({sliced(rawTensorRows(*pair[i].first, hidden, grouped(0, 1)), *pair[i].second, heads),
+                           matched[i] ? std::optional(matched[i]->index) : std::nullopt,
+                           matched[i] ? matched[i]->bRow : 0u, 0u});
+      return flatLoraMerge(std::move(sources), 2ull * heads, hidden, destType, betaSource.name);
+    }
     // A source's heads rows of rowBytes each in grouped head order.
     const auto rowsOf = [&](const GgufTensor &t, const Source &source, uint64_t rowBytes) {
       return sliced(tensorRows(t, t.rows(), rowBytes, grouped(0, 1)), source, heads);
@@ -437,6 +470,12 @@ public:
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != columns)
       throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] tensor: " + name);
+    if (const auto matched = matchLora(name, rows, columns))
+      return flatLoraMerge({{rawTensorRows(*tensor, columns), matched->index, matched->bRow, 0u}}, rows, columns,
+                           !widened && floatProjectionType(tensor->type) && floatRowsType(*tensor) == ggml::kBF16
+                               ? ggml::kBF16
+                               : ggml::kF32,
+                           name);
     const bool widen = widened && tensor->type == ggml::kBF16;
     if (floatProjectionType(tensor->type) && !widen) return floatKernelRows(*tensor, !widened);
     image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, name);
@@ -453,6 +492,11 @@ public:
     const GgufTensor *tensor = find(name, smallProjectionType);
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != columns) throw GgufError("unexpected shape for " + name);
+    if (const auto matched = matchLora(name, rows, columns)) {
+      std::vector<Image::LoraSource> src{{rawTensorRows(*tensor, columns), matched->index, matched->bRow, 0u}};
+      if (columns % 64 == 0) return planesLoraMerge(std::move(src), tiledRows(rows), columns, name);
+      return flatLoraMerge(std::move(src), rows, columns, loraFloatType(*tensor), name);
+    }
     if (floatProjectionType(tensor->type)) return floatKernelRows(*tensor);
     const uint32_t format = imageFormat(*tensor);
     Repack repack = image_.planes(format, tiledRows(rows), columns, name);
@@ -470,6 +514,9 @@ public:
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != columns)
       throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] router: " + name);
+    if (const auto matched = matchLora(name, rows, columns))
+      return flatLoraMerge({{rawTensorRows(*tensor, columns), matched->index, matched->bRow, 0u}}, rows, columns,
+                           loraFloatType(*tensor), name);
     if (floatProjectionType(tensor->type)) return floatKernelRows(*tensor);
     copiedRows(*tensor, storedRowBytes(*tensor));
   }
@@ -487,6 +534,9 @@ public:
     if (!holds(*tensor, source, rows) || tensor->columns() != columns)
       throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] tensor: " +
                       source.name);
+    if (const auto matched = matchLora(source, rows, columns))
+      return flatLoraMerge({{sliced(rawTensorRows(*tensor, columns), source, rows), matched->index, matched->bRow, 0u}},
+                           rows, columns, ggml::kF32, source.name, withDescriptor);
     if (withDescriptor)
       image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, source.name);
     image_.copy(sliced(tensorRows(*tensor, tensor->rows(), storedRowBytes(*tensor)), source, rows),
@@ -511,9 +561,52 @@ public:
     return {from, headRows, geometry_.gdnKeyHeads, geometry_.gdnValueHeads / geometry_.gdnKeyHeads};
   }
 
-  Image finish() { return image_.finish(); }
+  Image finish() {
+    Image image = image_.finish();
+    image.loraMerges = std::move(loraMerges_);
+    return image;
+  }
 
 private:
+  struct MatchedLora final {
+    std::size_t index = 0;
+    uint32_t bRow = 0;
+  };
+
+  std::optional<MatchedLora> matchLora(const Source &source, uint64_t rows, uint64_t expectedInputs) const {
+    const LoraAdapter *lora = options_.lora;
+    if (!lora) return std::nullopt;
+    const LoraPair *direct = lora->find(source.name);
+    const LoraPair *aliased = source.alias.empty() ? nullptr : lora->find(source.alias);
+    if (direct && aliased)
+      throw GgufError("a LoRA adapter names both " + source.name + " and " + source.alias);
+    const LoraPair *pair = direct ? direct : aliased;
+    if (!pair) return std::nullopt;
+    const uint64_t bRow = direct ? source.first : source.aliasFirst;
+    const uint64_t expectedOutputs =
+        direct ? (source.tensorRows ? source.tensorRows : rows) : (source.aliasRows ? source.aliasRows : rows);
+    if (pair->inputs != expectedInputs || pair->outputs != expectedOutputs || bRow + rows > pair->outputs)
+      throw GgufError("LoRA pair " + pair->tensor + " has shape [" + std::to_string(pair->outputs) + ", " +
+                      std::to_string(pair->inputs) + "], expected [" + std::to_string(expectedOutputs) + ", " +
+                      std::to_string(expectedInputs) + "]");
+    return MatchedLora{static_cast<std::size_t>(pair - lora->pairs().data()), static_cast<uint32_t>(bRow)};
+  }
+  uint32_t loraFloatType(const GgufTensor &tensor) const {
+    return floatType(tensor.type) && floatRowsType(tensor) == ggml::kF32 ? ggml::kF32 : ggml::kBF16;
+  }
+  void planesLoraMerge(std::vector<Image::LoraSource> sources, uint64_t rows, uint64_t columns,
+                       const std::string &name) {
+    const uint32_t format = quant_float16_form(GGUF_FMT_BF16, columns);
+    const Repack planes = image_.planes(format, rows, columns, name);
+    loraMerges_.push_back({std::move(sources), format, ggml::kBF16, rows, columns, planes.plane0, planes.meta});
+  }
+  void flatLoraMerge(std::vector<Image::LoraSource> sources, uint64_t rows, uint64_t columns, uint32_t destType,
+                     const std::string &name, bool withDescriptor = true) {
+    const uint64_t bytes = rows * columns * (destType == ggml::kF32 ? sizeof(float) : sizeof(uint16_t));
+    if (withDescriptor) image_.descriptor(destType, rows, columns, {}, {bytes, 0, 0}, name);
+    loraMerges_.push_back({std::move(sources), GGUF_FMT_COUNT, destType, rows, columns, image_.section(bytes)});
+  }
+
   void reject(const std::string &name, const GgufTensor *tensor) {
     problems_.add(name, tensor ? ggmlTypeName(tensor->type) : "missing");
   }
@@ -559,12 +652,13 @@ private:
   // scale of NVIDIA's W4A4: a weights-only decode (ours, as llama.cpp's)
   // never reads it, so it is held to that count and recorded as read,
   // unused; beside any other tensor, or alone, it is refused as unused too.
-  TensorRows tensorRows(const GgufTensor &tensor, uint64_t count, uint64_t rowBytes, RowOrder order = {}) const {
+  TensorRows tensorRows(const GgufTensor &tensor, uint64_t count, uint64_t rowBytes, RowOrder order = {},
+                        uint64_t windowColumns = 0) const {
     if (tensor.type != ggml::kNVFP4) {
       if (!count || count * rowBytes != tensor.bytes) throw GgufError("unexpected size for " + tensor.name);
       return {tensor.name, tensor.type, tensor.offset, count, rowBytes, order, &file_.source(tensor.file)};
     }
-    const QuantFormat &format = kQuantFormats[imageFormat(tensor)];
+    const QuantFormat &format = kQuantFormats[imageFormat(tensor, windowColumns ? windowColumns : tensor.columns())];
     const GgmlTypeTraits &blocks = *ggmlTypeTraits(ggml::kNVFP4);
     const uint64_t sourceRowBytes =
         rowBytes / format.block_bytes * (format.block_elements / blocks.blockElements) * blocks.blockBytes;
@@ -593,6 +687,10 @@ private:
     return rows;
   }
 
+  TensorRows rawTensorRows(const GgufTensor &tensor, uint64_t windowColumns, RowOrder order = {}) const {
+    return tensorRows(tensor, tensor.rows(), storedRowBytes(tensor, windowColumns), order, windowColumns);
+  }
+
   // The rows [0, count) of `tensor` the planes of a projection take, planes
   // of `columns` inputs (a column window's), rows in `order`: a format's
   // native rows as stored (tensorRows), or those float16Planes takes of BF16
@@ -600,7 +698,8 @@ private:
   TensorRows planeRows(const GgufTensor &tensor, uint64_t count, uint64_t columns, RowOrder order = {},
                        bool experts = false) const {
     if (!float16Type(tensor.type))
-      return tensorRows(tensor, count, ggufRowBytes(kQuantFormats[imageFormat(tensor)], tensor.columns()), order);
+      return tensorRows(tensor, count, ggufRowBytes(kQuantFormats[imageFormat(tensor, columns)], tensor.columns()),
+                        order, columns);
     return float16Planes(tensorRows(tensor, count, tensor.bytes / count, order), columns, experts, options_);
   }
 
@@ -638,6 +737,7 @@ private:
   Problems &problems_;
   PlanOptions options_;
   ImageBuilder image_;
+  std::vector<Image::LoraMerge> loraMerges_;
 };
 
 std::string prefix(uint32_t layer) { return "blk." + std::to_string(layer) + "."; }
@@ -702,8 +802,10 @@ void hyperImage(Builder &b, const QwenTargetDimensions &g, const std::string &st
   // The down projection and injection weights as two tensors, or as
   // llama.cpp's fused one (HC_ATTN_DOWN_INJECT, HC_FFN_DOWN_INJECT: down's
   // rows, then the injection's).
-  const auto [down, injection] = b.sources(stem + "_down_inject.weight", stem + "_down.weight", g.hyperRank,
-                                           stem + "_inject.weight", g.hyperConnections);
+  const auto [down, injection] =
+      inject ? b.sources(stem + "_down_inject.weight", stem + "_down.weight", g.hyperRank, stem + "_inject.weight",
+                         g.hyperConnections)
+             : std::pair{Builder::Source(stem + "_down.weight"), Builder::Source("")};
   b.floatNorm(stem + "_norm.weight", streams);
   b.quantized(down, g.hyperRank, streams);
   b.quantized(stem + "_up.weight", streams, g.hyperRank);
@@ -875,6 +977,8 @@ template <class Use> decltype(auto) withFamily(std::string_view architecture, Us
 template <class Layer, class Head, class Tables>
 std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions &g, uint32_t layerImages,
                                 PlanOptions options, const Layer &layer, const Head &head, const Tables &tables) {
+  if (file.rotation() && options.lora)
+    throw GgufError("a LoRA adapter cannot merge into a rotated GGUF");
   Problems problems;
   std::vector<Image> images;
   for (uint32_t index = 0; index < layerImages; ++index) {
@@ -1015,10 +1119,49 @@ std::string imageFormats(const Image &image) {
     lines.push_back(copy.source.name + " " + std::to_string(copy.source.first) + "+" +
                     std::to_string(copy.source.rows) + " " + written);
   }
+  for (const Image::LoraMerge &merge : image.loraMerges) {
+    std::string names;
+    for (const Image::LoraSource &source : merge.sources)
+      names += (names.empty() ? "" : "+") + source.source.name;
+    const std::string format =
+        merge.format != GGUF_FMT_COUNT ? std::string(kQuantFormats[merge.format].name)
+                                       : typeName(merge.destinationType);
+    lines.push_back(names + " lora:" + format + " " + std::to_string(merge.rows) + "x" +
+                    std::to_string(merge.columns));
+  }
   std::sort(lines.begin(), lines.end());
   std::string result;
   for (const std::string &line : lines) result += line + "\n";
   return result;
+}
+
+std::string formatLoraReport(const LoraAdapter &adapter, std::span<const Image> images) {
+  std::vector<bool> merged(adapter.size(), false);
+  for (const Image &image : images)
+    for (const Image::LoraMerge &merge : image.loraMerges)
+      for (const Image::LoraSource &source : merge.sources)
+        if (source.pair && *source.pair < merged.size()) merged[*source.pair] = true;
+  const auto mergedCount = std::count(merged.begin(), merged.end(), true);
+  Problems skipped;
+  for (const LoraSkipped &entry : adapter.skipped()) skipped.add(entry.tensor, entry.reason);
+  for (std::size_t i = 0; i < adapter.size(); ++i) {
+    if (merged[i]) continue;
+    const std::string &name = adapter.pairs()[i].tensor;
+    std::string reason = "no matching projection";
+    if (name == "token_embd.weight" || name == "per_layer_token_embd.weight" || name.ends_with("_embd.weight"))
+      reason = "embedding/table";
+    else if (name.ends_with("_norm.weight") || name.find("_norm_") != std::string::npos)
+      reason = "norm";
+    else if (name.ends_with("_exps.weight"))
+      reason = "routed experts";
+    else if (name.ends_with("_conv.weight") || name.ends_with("_conv1d.weight"))
+      reason = "convolution";
+    skipped.add(name, std::move(reason));
+  }
+  std::string report =
+      "LoRA: merged " + std::to_string(mergedCount) + " of " + std::to_string(adapter.size()) + " pairs";
+  if (!skipped.empty()) report += "; skipped: " + skipped.text();
+  return report;
 }
 
 bool mxfp8Block(std::span<const float, 32> values, std::span<uint8_t, 33> block) noexcept {

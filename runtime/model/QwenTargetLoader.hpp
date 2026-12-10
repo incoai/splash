@@ -213,7 +213,8 @@ loadQwenTarget(metal::MetalBackend &backend, const Layout &layout, const QwenTar
     return read(safetensors, BlockTargetFormat{safetensors.float32Norms(), ops::GdnHeadOrder::Grouped}, experts);
   }();
   weights.experts = experts.store;
-  weights.manifestFingerprintSha256 = weightManifestFingerprint(weights.files);
+  const LoraAdapter *lora = std::visit([](auto &loader) { return loader.get().loraAdapter(); }, files);
+  weights.manifestFingerprintSha256 = weightManifestFingerprint(weights.files, lora ? lora->fingerprint() : std::string());
   weights.actualAllocatedBytes = metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
   return weights;
 }

@@ -112,6 +112,7 @@ private:
                                                        uint32_t inputSize, std::string_view label);
 
 [[nodiscard]] std::string
-weightManifestFingerprint(std::span<const WeightFileRecord> records);
+weightManifestFingerprint(std::span<const WeightFileRecord> records,
+                          std::string_view adapterFingerprint = {});
 
 } // namespace splash::model
