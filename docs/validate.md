@@ -16,9 +16,11 @@ check-native-cpu` builds production and runs native CPU tests without a GPU;
 tests under shader validation, and the Linear pipeline resource check without
 it, then `test-sanitizers-metal`. They include loading small synthetic MLX,
 GGUF and vision sources and the GGUF kernels on synthetic tensors. On macOS
-27.2.1 run `gguf-projection` under shader validation alone, or with
-`MTL_SHADER_VALIDATION_GLOBAL_MEMORY=0`: validation with several GPU processes
-at once corrupts the int8 prefill tile's registers there. `make
+27.2.1 run `gguf-projection` under shader validation alone: validation with
+several GPU processes at once corrupts the int8 prefill tile's registers there,
+and `MTL_SHADER_VALIDATION_GLOBAL_MEMORY=0` hides the K partitions' stores from
+the split column and staged spread gate/up tiles' reduction (1,241 failures on a
+16-core M5 Pro, none under full validation). `make
 check-native-build` builds every native test, benchmark and tool and runs
 none. Hosted CI runs the CPU checks and `check-native-build` in one job,
 `check-app` in another and `test-sanitizers` in four beside them, a part
