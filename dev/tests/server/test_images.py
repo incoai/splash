@@ -84,6 +84,70 @@ class SmartResizeTest(unittest.TestCase):
                     self.assertLessEqual(height * width, cap)
 
 
+class Hy4ImagesTest(unittest.TestCase):
+    """Hy4-flash's images, prepared as llama.cpp's hy_v4_flash preprocessing
+    resizes them (calc_size_preserved_ratio: sides rounded half up to whole
+    32-pixel blocks, at least one; scaled into 4,096 to 4,194,304 pixels)."""
+
+    def test_sides_round_as_llama_cpp_does(self):
+        floor, rounding = images.HY4_MIN_PIXELS, images.round_half_up
+        for shape, grid in (
+            # Odd multiples of 16 sit on a half: Python's round would go to
+            # even, as Qwen's does (192 x 384).
+            ((208, 400), (224, 416)),
+            ((48, 80), (64, 96)),
+            # A side under half a block rounds up to one block.
+            ((10, 1000), (32, 992)),
+            ((333, 500), (320, 512)),
+            # Upscaled to 4,096 pixels, not Qwen's 65,536.
+            ((8, 8), (64, 64)),
+            # Scaled down into 4,194,304 pixels.
+            ((3000, 4000), (1760, 2336)),
+        ):
+            with self.subTest(shape=shape):
+                self.assertEqual(
+                    images.smart_resize(*shape, images.MAX_PIXELS, floor, rounding),
+                    grid,
+                )
+        self.assertEqual(images.smart_resize(208, 400, images.MAX_PIXELS), (192, 384))
+        # A cap down to Hy4's floor is a budget its resize takes.
+        self.assertEqual(
+            images.smart_resize(64, 64, floor, floor, rounding),
+            (64, 64),
+        )
+
+    def test_rows_end_with_a_newline_token(self):
+        prepared = images.HY4_IMAGES.prepare(png_bytes(500, 333), images.MAX_PIXELS)
+        # 333 x 500 rounds to 320 x 512: a 20 x 32 patch grid, 10 merged rows
+        # of 16 tokens and their newline.
+        self.assertEqual((prepared.grid_height, prepared.grid_width), (20, 32))
+        self.assertEqual(prepared.tokens, 10 * 17)
+        qwen = images.prepare(png_bytes(500, 333), images.MAX_PIXELS)
+        self.assertEqual(qwen.tokens, qwen.grid_height // 2 * (qwen.grid_width // 2))
+        # A small image is upscaled to Hy4's 4,096 pixels, not Qwen's 65,536.
+        small = images.HY4_IMAGES.prepare(png_bytes(40, 40), images.MAX_PIXELS)
+        self.assertEqual((small.grid_height, small.grid_width), (4, 4))
+        self.assertEqual(small.tokens, 2 * 3)
+
+    def test_lanczos_resampling_and_a_cache_of_hy4_images(self):
+        from PIL import Image
+
+        buffer = io.BytesIO()
+        noise = random.Random(3).randbytes(37 * 53 * 3)
+        Image.frombytes("RGB", (53, 37), noise).save(buffer, format="PNG")
+        payload = buffer.getvalue()
+        prepared = images.HY4_IMAGES.prepare(payload, images.MAX_PIXELS)
+        size = (prepared.grid_width * 16, prepared.grid_height * 16)
+        expected = Image.frombytes("RGB", (53, 37), noise).resize(
+            size, Image.Resampling.LANCZOS
+        )
+        self.assertEqual(prepared.pixels, expected.tobytes())
+        cache = images.ImageCache(images.HY4_IMAGES.prepare)
+        hy4 = cache.prepare(payload, images.MAX_PIXELS)
+        self.assertEqual(hy4.pixels, prepared.pixels)
+        self.assertIs(cache.prepare(payload, images.MAX_PIXELS), hy4)
+
+
 class PrepareTest(unittest.TestCase):
     def test_prepare_returns_grid_pixels_and_content_digest(self):
         prepared = images.prepare(png_bytes(64, 64), images.MAX_PIXELS)
@@ -451,6 +515,31 @@ class ImageRequestTest(HarnessTestCase):
         )
         self.assertEqual(harness.app.images.stats()["entries"], 1)
         self.assertEqual(runtime.requests[1].frame.image_spans, request.image_spans)
+
+    def test_a_tower_with_newline_tokens_carries_them_in_its_span(self):
+        # Hy4's format (PreparedImage.newline): the span holds a newline token
+        # after each merged row, which the request frame's check takes from
+        # the span's flag; Qwen's spans hold the merged grid alone (above).
+        runtime = FakeRuntime(Plan([[4]]))
+        harness = self.harness(
+            runtime,
+            tokenizer=ImagePadTokenizer(),
+            image_format=images.HY4_IMAGES,
+        )
+        status, _, _ = harness.request(
+            "POST", "/v1/chat/completions", chat_body(messages=[image_message()])
+        )
+        self.assertEqual(status, 200)
+        request = runtime.requests[0].frame
+        # 64x64 stays 64x64 (at least 4,096 pixels): a 4x4 patch grid, two
+        # merged rows of two tokens and their newline.
+        (span,) = request.image_spans
+        self.assertEqual(
+            (span.offset, span.tokens, span.grid_height, span.grid_width),
+            (1, 6, 4, 4),
+        )
+        self.assertTrue(span.newline)
+        self.assertEqual(request.prompt_tokens, (101, *([50] * 6), 102))
 
     def test_image_size_is_checked_before_pixel_concatenation(self):
         app = self.harness(FakeRuntime(), tokenizer=ImagePadTokenizer()).app

@@ -245,6 +245,33 @@ struct ServeSettingsTests {
         #expect(ContextLength.parse("5M") == nil && ContextLength.parse("1048577") == nil)
     }
 
+    /// The KV cache's default is the format the family's models keep without one (16-bit for
+    /// Hy4-flash), which its menu names, and the other format its one choice; a family not known
+    /// names the server's 8-bit.
+    @Test func theKVCacheMenuNamesTheFamilysOwnDefault() throws {
+        let kv = try #require(LaunchOption.all.first { $0.flag == "--kv-format" })
+        let hy4 = ModelFamily(kvFormat: "bf16")
+        // The rotated formats follow either default (#924).
+        let rotated = ["rot8", "rot-k8v4", "rot4"]
+        #expect(kv.standard(for: hy4) == "16-bit" && kv.choices(for: hy4).map { $0.value } == ["int8"] + rotated)
+        for family in [ModelFamily(kvFormat: "int8"), Self.moe, .unknown] {
+            #expect(kv.standard(for: family) == "8-bit" && kv.choices(for: family).map { $0.value } == ["bf16"] + rotated)
+        }
+        #expect(kv.accepts("int8") && kv.accepts("bf16"))
+        let reported = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "kv_format": "bf16"}"#.utf8))
+        #expect(reported == hy4)
+        // Hy4-flash's report names the rotated formats of one width alone, rot8 and rot4.
+        var takesItsOwn = hy4
+        takesItsOwn.kvFormats = ["int8", "bf16", "rot8", "rot4"]
+        #expect(kv.choices(for: takesItsOwn).map { $0.value } == ["int8", "rot8", "rot4"])
+        #expect(takesItsOwn.refusal("--kv-format", "rot-k8v4") == "The model picked does not take this KV cache; it starts on 16-bit.")
+        #expect(takesItsOwn.refusal("--kv-format", "nvfp4") == "The model picked was not trained with this KV cache; it starts on 16-bit.")
+        // No other option names another default.
+        #expect(LaunchOption.all.filter { $0.flag != "--kv-format" }.allSatisfy {
+            $0.standard(for: hy4) == $0.standard(for: .unknown) && $0.choices(for: hy4).count == $0.choices(for: .unknown).count
+        })
+    }
+
     /// The 4-bit KV cache goes only to a model of a family trained with it, as its report's
     /// `kv_formats` names: any other model, or one whose family is not known yet, starts on 8-bit,
     /// and its menu leaves the choice out.
@@ -262,6 +289,24 @@ struct ServeSettingsTests {
         let option = LaunchOption.all.first { $0.flag == "--kv-format" }
         #expect(option?.choices(for: qwen4).map(\.value) == ["bf16", "nvfp4"])
         #expect(option?.choices(for: flashNext).map(\.value) == ["bf16"])
+    }
+
+    /// The rotated KV caches go to every family that takes them, as its report's `kv_formats`
+    /// names, and to a model whose family is not known yet: every family takes them.
+    @Test func rotatedKvGoesToEveryFamilyThatTakesIt() {
+        var qwen4 = Self.moe, flashNext = Self.moe
+        qwen4.kvFormats = ["int8", "bf16", "nvfp4", "rot8", "rot-k8v4", "rot4"]
+        flashNext.kvFormats = ["int8", "bf16", "rot8", "rot-k8v4", "rot4"]
+        let rotated = ServeSettings(values: ["--kv-format": "rot-k8v4"])
+        let plain = ["serve", "--model", "a/b", "--port", "8000", "--offline"]
+        #expect(rotated.usable(by: flashNext).serveArguments(model: "a/b") == plain + ["--kv-format", "rot-k8v4"])
+        #expect(rotated.usable(by: .unknown).serveArguments(model: "a/b") == plain + ["--kv-format", "rot-k8v4"])
+        let option = LaunchOption.all.first { $0.flag == "--kv-format" }
+        #expect(option?.choices(for: qwen4).map(\.value) == ["bf16", "nvfp4", "rot8", "rot-k8v4", "rot4"])
+        #expect(option?.choices(for: flashNext).map(\.value) == ["bf16", "rot8", "rot-k8v4", "rot4"])
+        var older = Self.moe
+        older.kvFormats = ["int8", "bf16"]
+        #expect(older.refusal("--kv-format", "rot4") == "The model picked does not take this KV cache; it starts on 8-bit.")
     }
 
     /// The app takes the context lengths `splash serve` takes: its ceiling is the server's

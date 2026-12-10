@@ -48,8 +48,8 @@ uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
 // F32 and bf16, or F32 alone for the geometries of families whose norms load
 // as F32 from GGUFs and MLX images alike (Qwen3.8-Flash-Next's, Flint's:
 // model/SafetensorsImage.hpp float32Norms). Its kernels are compiled for the
-// page formats `formats` holds: INT8 and BF16 for every geometry, and NVFP4
-// for Qwen4-35B-A3B's alone, the family trained with it.
+// page formats `formats` holds: INT8, BF16 and the rotated formats for every
+// geometry, and NVFP4 for Qwen4-35B-A3B's alone, the family trained with it.
 struct CompiledAttention final {
   uint32_t queryHeads;
   uint32_t kvHeads;
@@ -62,7 +62,7 @@ struct CompiledAttention final {
   uint32_t windowTokens;
   std::string_view suffix;
   std::string_view commitSuffix;
-  kv::Formats formats = kv::kElementFormats;
+  kv::Formats formats = kv::kElementFormats | kv::kRotatedFormats;
 };
 constexpr std::array kCompiledAttention{
     CompiledAttention{24, 4, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "", ""},
@@ -70,7 +70,7 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{32, 2, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "_kv2_g16", "_kv2_g8"},
     CompiledAttention{24, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g12_vt", "_kv2_vt"},
     CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt",
-                      kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
+                      kv::kElementFormats | kv::kRotatedFormats | kv::formatBit(kv::Format::Nvfp4)},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
 };
 
@@ -288,13 +288,18 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
   }
   const std::string suffix = splitSuffix(kernel, variant);
-  const bool int8Queries = !sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
+  // A rotated format's keys reach the scores as INT8's codes (4-bit ones
+  // expanded to their levels), which INT8 query codes score against.
+  const bool int8Queries = !sparse && int8Activations == Int8Activations::On &&
+                           (layout.format == kv::Format::Int8 || kv::rotated(layout.format)) &&
                            splitReads >= calibration.int8QueriesFromPages;
   plan.splitPipeline_ =
-      kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"), suffix);
+      kernelName(kernelFormat(layout) + (int8Queries ? "q" : "") + (sparse ? "_sparse" : "_split"), suffix);
   if (sparse) plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
-  plan.reducePipeline_ =
-      kernelName(sparse ? "sparse_reduce" : "reduce", suffix + (kernel.sinks ? "_sinks" : ""));
+  // A rotated format's reduce turns its rows back from the values' rotation.
+  plan.reducePipeline_ = kernelName(std::string(sparse ? "sparse_" : "") +
+                                        (kv::rotated(layout.format) ? "rotated_reduce" : "reduce"),
+                                    suffix + (kernel.sinks ? "_sinks" : ""));
   group(plan);
   return plan;
 }
@@ -555,6 +560,16 @@ void PagedAttention::addStageLayer(metal::CommandGraph &graph, SplashKvLayer poo
   const uint64_t tableBytes = (uint64_t{firstPage} + pages) * sizeof(SplashKvPage);
   requireBytes(poolTable, tableBytes, "KV stage pool table");
   requireBytes(stagedTable, tableBytes, "KV stage staged table");
+  // A format that stores values at a width of their own stages through a
+  // kernel of its own (paged_kv_stage_layer_planes).
+  if (layout.valueBytesPerLayerPage() != layout.dataBytesPerLayerPage()) {
+    const SplashKvPlanesStageParams params{poolLayer, stagedLayer, firstPage,
+                                           static_cast<uint32_t>(layout.dataBytesPerLayerPage()),
+                                           static_cast<uint32_t>(layout.valueBytesPerLayerPage()),
+                                           static_cast<uint32_t>(layout.scaleBytesPerLayerPage())};
+    graph.add("paged_kv_stage_layer_planes", {std::move(poolTable), std::move(stagedTable)}, params, {pages, 1, 1});
+    return;
+  }
   const SplashKvStageParams params{poolLayer, stagedLayer, firstPage,
                                    static_cast<uint32_t>(layout.dataBytesPerLayerPage()),
                                    static_cast<uint32_t>(layout.scaleBytesPerLayerPage())};

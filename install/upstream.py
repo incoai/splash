@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import io
 import json
 import os
@@ -482,6 +483,36 @@ def split_order(names, split):
     return [parts[number][1] for number in sorted(parts)]
 
 
+def split_parts(target):
+    """The files of the local GGUF target, in split order: every part of the
+    split GGUF it is one part of, the root target of the files beside it that
+    holds it (root_targets), as its directory names them; else target alone.
+    target is its directory entry (_entry), whatever spelling of the entry's
+    name it is given in. A whole file of the same model beside split parts,
+    such as their merge, is a target of its own; a vision projector's part
+    (named mmproj) is no target's and passes on alone."""
+    beside = [path.name for path in target.parent.iterdir() if path.is_file()]
+    entry = _entry(target, beside)
+    for found in root_targets(beside):
+        if found.split and entry in found.files:
+            return split_order(
+                found.files, f"the split GGUF {found.name} in {target.parent}"
+            )
+    return [target.name]
+
+
+def _entry(target, names):
+    """The name of target among names, its directory's files: its own, or,
+    as a case- or normalization-insensitive file system (APFS) finds a file
+    by another spelling of its name, the name of the same file."""
+    if target.name in names:
+        return target.name
+    return next(
+        (name for name in names if (target.parent / name).samefile(target)),
+        target.name,
+    )
+
+
 def select_vision(repo, family):
     """The name and header of the GGUF repository's vision projector for
     family's tower, chosen by content among its root GGUF files named
@@ -877,7 +908,8 @@ def _safetensors_tensors(repo, name):
 def _validate_processor(config, family):
     """Splash prepares images one way for each family's tower
     (server/images.py, ModelFamily.image_format): patches of its side (Qwen's
-    16 pixels in two temporal slices, Inkling's 20 in one), merged 2x2 and
+    16 pixels in two temporal slices, Inkling's 20 in one, Hy4-flash's 16 in
+    one, of at least 4,096 and at most 4,194,304 pixels), merged 2x2 and
     normalized to [-1, 1]. A processor configuration asking for another is
     rejected before any download; it is not installed, since nothing reads
     it. Inkling's processor (transformers' Inkling2ImageProcessor) states a
@@ -908,10 +940,9 @@ def _validate_processor(config, family):
         "merge_size": 2,
         "image_mean": [0.5, 0.5, 0.5],
         "image_std": [0.5, 0.5, 0.5],
+        **family.image_format.processor,
     }
-    if family.image_format.name == "qwen":
-        expected["temporal_patch_size"] = 2
-    elif "temporal_patch_size" in config:
+    if "temporal_patch_size" in config and "temporal_patch_size" not in expected:
         raise models.ModelError("unsupported vision preprocessing configuration")
     if any(config.get(key) != value for key, value in expected.items()):
         raise models.ModelError("unsupported vision preprocessing configuration")
@@ -1099,7 +1130,13 @@ def _start_installed(selection, target, installed):
             flush=True,
         )
     family = families.named(installed["family"])
+    if family:
+        refuse_context(family, selection.max_context)
     draft = family and _resolve_draft(family, selection, installed, target)
+    if family and uses_hy4_mtp(
+        family, selection.link / "config.json", selection.draft_model
+    ):
+        draft = HY4_MTP
     if draft and draft.unreachable_reason:
         print(
             f"Could not reach the Hub ({draft.unreachable_reason}); "
@@ -1286,14 +1323,22 @@ def _install(
         if language_only is None:
             language_only = selection.language_only
         target = inspect_target(repo, selection.variant, language_only, Path(scratch))
+        refuse_context(target.family, selection.max_context)
         if draft is None:
             draft = _resolve_draft(target.family, selection, installed, repo)
+        if uses_hy4_mtp(target.family, target.config, selection.draft_model):
+            draft = HY4_MTP
+        elif draft is HY4_MTP:
+            draft = NO_DRAFT
+        # Local files, refused before any download.
+        mtp = mtp_files(target, selection.draft_model, Path(scratch))
         # The target's files download after the draft's, which makes room for
         # both first. A file the assembly links at two paths, such as a shard
         # holding the tower and text tensors, downloads once.
         names = set(target.files.values())
         following = sum(size for size, _ in repo.missing(names))
         draft, files = _draft(target, installed, draft, following)
+        files |= mtp
         vision = "disabled" if target.vision_format == "none" else "enabled"
         if target.vision_note:
             vision += f" ({target.vision_note})"
@@ -1302,6 +1347,9 @@ def _install(
             f"draft {draft.name}; vision {vision}.",
             flush=True,
         )
+        if mtp:
+            # Its first file, or a split's first part.
+            print(f"Borrowing the MTP block of {min(mtp.values())}.", flush=True)
         downloaded = repo.download(names)
         try:
             checked = prepared_tower(
@@ -1581,17 +1629,229 @@ def _changes(installed, family, draft):
     return changes
 
 
+class NoDraft:
+    """The draft source of an installation that downloads no draft, recorded
+    as the draft repository `name`: NO_DRAFT, without a draft (--draft-model
+    none, or a family no draft is released for), whose cycles verify the
+    host's chains alone; and HY4_MTP, the next-token prediction block a Hy4
+    target drafts with alone, the one embedded in its file or another
+    Hy4-flash GGUF's, whose files its assembly links in mtp/
+    (hy4_mtp_files)."""
+
+    revision = None
+    unreachable_reason = None
+    files = frozenset()
+
+    def __init__(self, name):
+        self.name = name
+
+    def identity(self):
+        return {"repo": self.name, "revision": None}
+
+
+NO_DRAFT = NoDraft(models.NO_DRAFT)
+HY4_MTP = NoDraft("hy4-mtp")
+# Where an assembly links the files of the Hy4-flash GGUF its target borrows
+# an MTP block from, which the engine finds by the record's paths there
+# (runtime/model/Hy4.hpp Hy4MtpSource, ModelDescriptor.mm inspectModelRoot).
+HY4_MTP_DIRECTORY = "mtp/"
+
+
+def holds_hy4_mtp(config):
+    """Whether the Hy4-flash target config describes holds one embedded MTP
+    (nextn) block."""
+    config = models.read_json(config)
+    return config.get("text_config", config).get("nextn_predict_layers") == 1
+
+
+def uses_hy4_mtp(family, config, requested_draft):
+    """Whether a Hy4-flash model of these --draft-model values (a
+    selection's, models.draft_selection) drafts with an MTP block alone,
+    which its record names as its draft (HY4_MTP): without a draft of its
+    own, the block its target holds (config), or the one it borrows from
+    another GGUF."""
+    if not family.gguf_drafts:
+        return False
+    draft, donor = split_draft_models(family, requested_draft)
+    return draft is None and (donor is not None or holds_hy4_mtp(config))
+
+
+def split_draft_models(family, requested):
+    """A selection's --draft-model values (models.draft_selection) for a
+    model of family: the draft named, a repository, a local path or
+    models.NO_DRAFT, as given, or None; and the Hy4-flash GGUF whose MTP
+    block the model borrows, a path, or None. A value is the block's when
+    family is Hy4-flash and it names a GGUF target's file (is_gguf_target),
+    which hy4_mtp_files holds to the target; any other is the draft, which
+    the draft's rules take (draft_files). A ModelError refuses two values
+    that are not one of each, and models.NO_DRAFT or a GGUF file for a family
+    that cannot use one (refuse_draft_selection)."""
+    values = models.draft_models(requested)
+    refuse_draft_selection(family, values)
+    blocks = [v for v in values if family.gguf_drafts and is_gguf_target(v)]
+    drafts = [v for v in values if v not in blocks]
+    if len(blocks) > 1:
+        raise models.ModelError(
+            f"{blocks[0]} and {blocks[1]} are both Hy4-flash GGUFs to borrow an "
+            "MTP block from: a model borrows one, beside its DFly2 draft"
+        )
+    if len(drafts) > 1:
+        raise models.ModelError(
+            f"neither {drafts[0]} nor {drafts[1]} is a Hy4-flash GGUF to borrow "
+            "an MTP block from: a model takes one DFly2 draft, and a second "
+            "file only for that block"
+        )
+    return (drafts[0] if drafts else None), (Path(blocks[0]) if blocks else None)
+
+
+@functools.cache
+def _family_facts():
+    """Each family's facts, by name, as the engine's families command gives
+    them, asked once a process."""
+    return json.loads(models.run_engine(["families"], "family report"))
+
+
+def refuse_context(family, max_context):
+    """A ModelError, raised before any download, for a --max-context
+    (max_context, None for auto) past the most a model of family serves (its
+    max_context_tokens): --max-context takes the most of any family's
+    (serve_options.MAX_CONTEXT_TOKENS), and the engine refuses more than its
+    model's own only once it is installed. An engine whose report lacks the
+    family or its most refuses every --max-context of it."""
+    if max_context is None:
+        return
+    most = _family_facts().get(family.name, {}).get("max_context_tokens")
+    if most is None:
+        raise models.ModelError(
+            f"--max-context {max_context}: the engine reports no most context "
+            f"for {family.name}"
+        )
+    if max_context > most:
+        raise models.ModelError(
+            f"--max-context {max_context}: a {family.name} model serves at most "
+            f"{most} tokens"
+        )
+
+
+def refuse_draft_selection(family, values):
+    """A ModelError, raised before any download, for --draft-model values
+    (models.draft_models) that a model of family cannot start with:
+    models.NO_DRAFT, and a family no draft is released for without a draft
+    named; a second value or a GGUF file. A family that drafts from GGUFs
+    (gguf_drafts, Hy4-flash) is refused none of them."""
+    if family.gguf_drafts:
+        return
+    if len(values) > 1:
+        raise models.ModelError(
+            f"a {family.name} model takes one draft: --draft-model is repeatable "
+            "for Hy4-flash alone"
+        )
+    if models.NO_DRAFT in values or (not values and family.draft_repo is None):
+        raise models.ModelError(
+            f"a {family.name} model starts only with a DFlash2 draft: --draft-model "
+            f"{models.NO_DRAFT} is for Hy4-flash, which drafts with its own MTP block"
+        )
+    for value in values:
+        if value != models.NO_DRAFT and models.is_gguf_file(value):
+            raise models.ModelError(
+                f"draft {value} is not a directory: a {family.name} model's "
+                "DFlash2 draft is the directory of its config.json and "
+                "safetensors weights (a GGUF draft is Hy4-flash's DFly2)"
+            )
+
+
+def is_gguf_target(value):
+    """Whether a --draft-model value names a local GGUF target's file: one
+    whose header, or as a split GGUF's part its first part's (split_parts),
+    which describes the model, names a text architecture Splash serves
+    (gguf.ARCHITECTURES). A DFly2 draft's GGUF names its own (hy4-dfly), and
+    a file that is no GGUF none."""
+    path = Path(value)
+    if value == models.NO_DRAFT or not models.is_gguf_file(path):
+        return False
+    try:
+        first = path.with_name(split_parts(path)[0])
+    except models.ModelError:
+        # A part of an incomplete split GGUF, which hy4_mtp_files refuses.
+        first = path
+    try:
+        architecture = gguf.Metadata(str(first)).values.get("general.architecture")
+    except (models.ModelError, OSError):
+        return False
+    return architecture in gguf.ARCHITECTURES
+
+
+def mtp_files(target, requested, scratch):
+    """The files of the MTP block that a selection's --draft-model values
+    borrow for target, by assembly path (hy4_mtp_files); none where they
+    name no GGUF to borrow one from (split_draft_models)."""
+    _, donor = split_draft_models(target.family, requested)
+    return hy4_mtp_files(donor, target, scratch) if donor else {}
+
+
+def hy4_mtp_files(donor, target, scratch):
+    """The files of the local Hy4-flash GGUF donor, by assembly path in mtp/,
+    whose MTP block target, a Hy4-flash GGUF without one, drafts with: its
+    one file, or every part of the split GGUF it is one part of, which lie
+    beside it (split_parts), named as they are, as the engine finds a split
+    GGUF's parts (findTargetGgufs). The engine reads the block's tensors
+    alone, in donor's quantization (runtime/model/Hy4.hpp Hy4MtpSource), and
+    checks them against the target when the model loads
+    (runtime/model/GgufImage.cpp planHy4MtpImages). The block is a layer of
+    the trunk, so donor is held here to the rules of a target of the family,
+    which fix the trunk's sizes (gguf_target, its headers written into
+    scratch's mtp/), and to holding the block. A ModelError refuses a target
+    that holds a block of its own, which it drafts with."""
+    if holds_hy4_mtp(target.config):
+        raise models.ModelError(
+            f"the target holds an MTP block of its own, which it drafts with: "
+            f"{donor} lends its block only to a Hy4-flash GGUF without one"
+        )
+    try:
+        names = split_parts(donor)
+        repo = hub.Repository.local_files(
+            str(donor), {name: donor.parent / name for name in names}
+        )
+        scratch = scratch / HY4_MTP_DIRECTORY
+        scratch.mkdir()
+        held = gguf_target(repo, names, scratch)
+    except models.ModelError as error:
+        raise models.ModelError(
+            f"cannot borrow an MTP block from {donor}: {error}"
+        ) from None
+    if held.family is not target.family:
+        raise models.ModelError(
+            f"{donor} is a {held.family.name} model: a {target.family.name} "
+            "target borrows the MTP block of another GGUF of its own model"
+        )
+    if not holds_hy4_mtp(held.config):
+        raise models.ModelError(
+            f"{donor} holds no MTP block (nextn) to borrow: name a Hy4-flash "
+            "GGUF that holds one"
+        )
+    return {HY4_MTP_DIRECTORY + name: repo.paths[name] for name in names}
+
+
 def _resolve_draft(family, selection, installed, target):
-    """The draft's repository, --draft-model or else the family's DFlash2
-    release, at the commit of --draft-revision or else of its default
-    branch: one Hub request, made only when the Hub answered for the target,
-    and none for a commit an installation of it records (Repository.resolve).
-    Otherwise, or when it cannot be resolved, the installed draft stands in;
-    without one, a commit the Hub cache holds, else it fails with the
-    target's reason and class. A new installation of the family's own takes
-    a draft the family named before where the cache lacks its own
-    (family_draft), and a --draft-revision commit may be one of such a
-    draft's (_draft_names)."""
+    """The draft's repository, --draft-model (but a value naming the GGUF a
+    Hy4-flash target borrows its MTP block from, split_draft_models) or else
+    the family's DFlash2 release, at the commit of --draft-revision or else
+    of its default branch: one Hub request, made only when the Hub answered
+    for the target, and none for a commit an installation of it records
+    (Repository.resolve). Otherwise, or when it cannot be resolved, the
+    installed draft stands in; without one, a commit the Hub cache holds,
+    else it fails with the target's reason and class. A new installation of
+    the family's own takes a draft the family named before where the cache
+    lacks its own (family_draft), and a --draft-revision commit may be one
+    of such a draft's (_draft_names). --draft-model none, and a family no
+    draft is released for without --draft-model, install none (NO_DRAFT),
+    for a family that starts without one; any other refuses them
+    (refuse_draft_selection)."""
+    draft_model, _ = split_draft_models(family, selection.draft_model)
+    if draft_model == models.NO_DRAFT or (
+        draft_model is None and family.draft_repo is None
+    ):
+        return NO_DRAFT
     recorded = installed and installed["sources"]["draft"]
     asked = target.listed
     if recorded and not asked:
@@ -1611,7 +1871,7 @@ def _resolve_draft(family, selection, installed, target):
             unreachable_kind=target.unreachable_kind,
         )
 
-    if not (recorded or selection.draft_model or selection.draft_revision):
+    if not (recorded or draft_model or selection.draft_revision):
         # A start at a target commit (--revision) never asks for its draft
         # again, so no later start installs the family's own.
         pinned = models.is_hex_digest(selection.revision, 40)
@@ -1622,8 +1882,8 @@ def _resolve_draft(family, selection, installed, target):
             selection.link,
         )
     names = (
-        [selection.draft_model]
-        if selection.draft_model
+        [draft_model]
+        if draft_model
         else _draft_names(family, selection.draft_revision, recorded)
     )
     refusal = None
@@ -1718,7 +1978,11 @@ def _draft(target, installed, draft, following=0):
     as this start resolved it, when it is not the installed draft, or else
     the installed one, which is kept too when draft cannot be fetched
     (downloaded and checked for the target). following is the bytes of the
-    downloads after it (Repository.download's reserve)."""
+    downloads after it (Repository.download's reserve). An installation
+    without a draft, or whose draft is the target's own MTP block, has no
+    files of one."""
+    if isinstance(draft, NoDraft):
+        return draft, {}
     family = target.family
     recorded = installed and installed["sources"]["draft"]
     if draft.identity() != recorded:
@@ -1741,14 +2005,59 @@ def _at(repo):
     return f"{repo.name}@{repo.revision[:12]}" if repo.revision else repo.name
 
 
+# The general.architecture of a DFly2 draft's GGUF (dev/tools/hy4_dfly_gguf.py,
+# runtime/model/Hy4.hpp Hy4DflyLayout::ggufArchitecture).
+HY4_DFLY_ARCHITECTURE = "hy4-dfly"
+
+
+def hy4_dfly_files(repo, target, following=0):
+    """Hy4-flash's DFly2 draft in repo, downloaded, by assembly path: the one
+    GGUF at the root of the repository, or the --draft-model GGUF itself,
+    whose header names the DFly2 architecture (HY4_DFLY_ARCHITECTURE),
+    whatever the file is called, as select_vision chooses a projector; each
+    header costs a few range requests. dev/tools/hy4_dfly_gguf.py writes one
+    from the last shard of tencent/Hy4-flash. It drafts beside the target's
+    embedded MTP block, or alone on a GGUF without one. The engine checks it
+    against the target when the model loads (runtime/model/GgufImage.cpp
+    planHy4DflyImages). following is the bytes of the downloads after it
+    (Repository.download's reserve)."""
+    held = {name: _header_architecture(repo, name) for name in root_ggufs(repo.files)}
+    found = [name for name, kind in held.items() if kind == HY4_DFLY_ARCHITECTURE]
+    if len(found) != 1:
+        listed = ", ".join(
+            f"{name} ({kind or 'no GGUF header'})" for name, kind in held.items()
+        )
+        raise models.ModelError(
+            f"{repo.name} does not hold one DFly2 GGUF for {target.family.name}"
+            f" (general.architecture {HY4_DFLY_ARCHITECTURE} at its root"
+            f"{': ' + listed if listed else ''}); a Hy4-flash GGUF to borrow an "
+            "MTP block from is named by its file on this Mac"
+        )
+    downloaded = repo.download(set(found), reserve=following)
+    return {"draft/hy4-dfly.gguf": downloaded[found[0]]}
+
+
+def _header_architecture(repo, name):
+    """The general.architecture the header of the GGUF name in repo names,
+    or None for a file whose header cannot be read or names none."""
+    try:
+        with repo.open(name) as stream:
+            return gguf.Metadata(stream).values.get("general.architecture")
+    except (models.ModelError, OSError):
+        return None
+
+
 def draft_files(repo, target, following=0):
     """The DFlash2 draft in repo for target's family, downloaded, by assembly
     path: config.json, the safetensors weights and the mask embedding when
     shipped (DRAFT_MASK_EMBEDDING), at the repository's root. The weights
     download only once the engine accepts its configuration with the
     target's (check_model); following is the bytes of the downloads after
-    them (Repository.download's reserve)."""
+    them (Repository.download's reserve). A family whose drafts are DFly2
+    GGUFs takes its one GGUF (hy4_dfly_files)."""
     family = target.family
+    if family.gguf_drafts:
+        return hy4_dfly_files(repo, target, following)
     try:
         if "config.json" not in repo.files:
             raise models.ModelError("no config.json")

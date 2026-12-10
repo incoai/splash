@@ -44,7 +44,13 @@ __all__ = ["ModelError", "prepare_local_model"]
 
 
 def prepare_local_model(
-    target, draft=None, *, mmproj=None, language_only=False, models_dir=paths.MODELS
+    target,
+    draft=None,
+    *,
+    mmproj=None,
+    language_only=False,
+    models_dir=paths.MODELS,
+    max_context=None,
 ):
     """Prepare the target and its DFlash2 draft for the server, and return
     the directory the server loads, an absolute pathlib.Path.
@@ -55,11 +61,17 @@ def prepare_local_model(
     one name, the name's whole file before its split parts, beside any
     vision projector named mmproj.
     draft: the directory of a DFlash2 draft (config.json and safetensors
-    weights) trained for the target's family. Without one, the draft
-    released for the family is taken from the Hugging Face cache
-    (HF_HUB_CACHE), at the commit last recorded there for its default
-    branch, as `hf download REPO` and `splash serve` record it; where the
-    cache lacks it, a draft the family named before that the cache holds
+    weights) trained for the target's family; Hy4-flash's DFly2 GGUF file
+    (dev/tools/hy4_dfly_gguf.py); for a Hy4-flash GGUF without an MTP block,
+    another Hy4-flash GGUF that holds one, a file or any part of a split
+    GGUF, whose block the target then drafts with, or a pair of the two;
+    or, for Hy4-flash, "none" (models.NO_DRAFT) to decode without one, as
+    it does without a draft named; any other family refuses "none"
+    (upstream.refuse_draft_selection).
+    Without one, the draft released for the family is taken from the Hugging
+    Face cache (HF_HUB_CACHE), at the commit last recorded there for its
+    default branch, as `hf download REPO` and `splash serve` record it; where
+    the cache lacks it, a draft the family named before that the cache holds
     (Qwen4-35B-A3B's RadixArk/Qwen4-35B-A3B-Dflash2), which a printed line
     names.
     mmproj: a GGUF target's vision projector, a GGUF file, with which it
@@ -93,32 +105,37 @@ def prepare_local_model(
     """
     target = _path(target)
     try:
-        return _prepare_paths(target, draft, mmproj, language_only, models_dir)
+        return _prepare_paths(
+            target, draft, mmproj, language_only, models_dir, max_context
+        )
     except ModelError as error:
         raise type(error)(f"cannot prepare {target}: {error}") from None
 
 
-def _prepare_paths(target, draft, mmproj, language_only, models_dir):
+def _prepare_paths(target, draft, mmproj, language_only, models_dir, max_context=None):
     """prepare_local_model of an absolute target, whose ModelError gives the
     reason alone."""
-    draft = None if draft is None else _path(draft)
+    draft = models.draft_selection(
+        [
+            named if named == models.NO_DRAFT else _path(named)
+            for named in models.draft_models(draft)
+        ]
+    )
     mmproj = None if mmproj is None else _path(mmproj)
     models_root = Path(models_dir).expanduser().resolve()
-    return _prepare(target, draft, mmproj, language_only, models_root)
+    return _prepare(target, draft, mmproj, language_only, models_root, max_context)
 
 
-def _prepare(target, draft, mmproj, language_only, models_root):
+def _prepare(target, draft, mmproj, language_only, models_root, max_context=None):
     """prepare_local_model, of its paths made absolute."""
     if mmproj and language_only:
         raise ModelError(
             f"{mmproj} is a vision projector, which a model that serves text "
             "only (language_only) does not load"
         )
-    if draft and not draft.is_dir():
-        raise ModelError(
-            f"draft {draft} is not a directory: a DFlash2 draft is the "
-            "directory of its config.json and safetensors weights"
-        )
+    for named in models.draft_models(draft):
+        if named != models.NO_DRAFT and not named.is_dir() and not named.is_file():
+            raise _not_a_draft_directory(named)
     if mmproj and not mmproj.is_file():
         raise ModelError(
             f"mmproj {mmproj} is not a file: a vision projector is a GGUF file"
@@ -129,8 +146,30 @@ def _prepare(target, draft, mmproj, language_only, models_root):
     with tempfile.TemporaryDirectory(prefix="splash-target-") as scratch:
         source, inspected = _inspect(target, mmproj, language_only, Path(scratch))
         inspected = _prepared_tower(target, mmproj, source, inspected, Path(scratch))
-        repo = _draft(inspected.family, draft)
-        files = upstream.draft_files(repo, inspected)
+        upstream.refuse_context(inspected.family, max_context)
+        # The draft, apart from the GGUF a Hy4-flash target borrows its MTP
+        # block from.
+        selected = draft
+        draft, _ = upstream.split_draft_models(inspected.family, selected)
+        # A GGUF file is a draft only of a family whose drafts are GGUFs
+        # (split_draft_models refuses one for any other).
+        if (
+            draft
+            and draft != models.NO_DRAFT
+            and draft.is_file()
+            and not (inspected.family.gguf_drafts and models.is_gguf_file(draft))
+        ):
+            raise _not_a_draft_directory(draft)
+        if upstream.uses_hy4_mtp(inspected.family, inspected.config, selected):
+            repo = upstream.HY4_MTP
+        else:
+            repo = _draft(inspected.family, draft)
+        files = (
+            {}
+            if isinstance(repo, upstream.NoDraft)
+            else upstream.draft_files(repo, inspected)
+        )
+        files |= upstream.mtp_files(inspected, selected, Path(scratch))
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
     record = upstream.assembly_record(str(target), inspected, source, repo)
     return upstream.publish(models_root, link, record, files)
@@ -157,6 +196,14 @@ def _prepared_tower(target, mmproj, source, inspected, scratch):
     if checked is not inspected:
         print(f"{target} serves text only: {checked.vision_note}.", flush=True)
     return checked
+
+
+def _not_a_draft_directory(draft):
+    return ModelError(
+        f"draft {draft} is not a directory: a DFlash2 draft is the directory "
+        "of its config.json and safetensors weights (Hy4-flash's DFly2, a "
+        "GGUF file)"
+    )
 
 
 def _path(value) -> Path:
@@ -199,7 +246,7 @@ def _inspect(target, mmproj, language_only, scratch):
             raise ModelError(
                 "it is not a GGUF file; a target is a GGUF file or a model directory"
             )
-        directory, names = target.parent, _split_parts(target)
+        directory, names = target.parent, upstream.split_parts(target)
     else:
         raise ModelError("it does not exist")
     files = {name: directory / name for name in names}
@@ -241,37 +288,6 @@ def _gguf_in(files):
     return upstream.target_files(target)
 
 
-def _split_parts(target):
-    """The files of the GGUF target, in split order: every part of the split
-    GGUF it is one part of, the root target of the files beside it that
-    holds it (upstream.root_targets), as its directory names them; else
-    target alone. target is its directory entry (_entry), whatever spelling
-    of the entry's name it is given in. A whole file of the same model
-    beside split parts, such as their merge, is a target of its own; a
-    vision projector's part (named mmproj) is no target's and passes on
-    alone."""
-    beside = [path.name for path in target.parent.iterdir() if path.is_file()]
-    entry = _entry(target, beside)
-    for found in upstream.root_targets(beside):
-        if found.split and entry in found.files:
-            return upstream.split_order(
-                found.files, f"the split GGUF {found.name} in {target.parent}"
-            )
-    return [target.name]
-
-
-def _entry(target, names):
-    """The name of target among names, its directory's files: its own, or,
-    as a case- or normalization-insensitive file system (APFS) finds a file
-    by another spelling of its name, the name of the same file."""
-    if target.name in names:
-        return target.name
-    return next(
-        (name for name in names if (target.parent / name).samefile(target)),
-        target.name,
-    )
-
-
 def _projector(mmproj, repo, family):
     """mmproj's name and header in repo, if it is a vision projector Splash
     loads for family's tower (upstream.read_projector,
@@ -294,9 +310,15 @@ def _draft(family, draft):
     draft released for family at the commit the Hugging Face cache records
     for its default branch, or where the cache lacks it or holds it in part
     a draft the family named before that it holds (upstream.family_draft),
-    with no request to the Hub (hub.Repository.resolve)."""
+    with no request to the Hub (hub.Repository.resolve). "none", and a
+    family no draft is released for without one, install none
+    (upstream.NO_DRAFT), for a family that starts without one
+    (upstream.split_draft_models refuses them first for any other); a DFly2
+    GGUF file is the draft's one file (hub.Repository.local_draft)."""
+    if draft == models.NO_DRAFT or (not draft and family.draft_repo is None):
+        return upstream.NO_DRAFT
     if draft:
-        return hub.Repository.local_directory(draft)
+        return hub.Repository.local_draft(draft)
     try:
         return upstream.family_draft(
             family,
@@ -321,24 +343,26 @@ def _main(argv=None):
     the target the launcher was given. Preparation messages use stderr."""
     import argparse
 
-    from server import serve_record
+    from server import serve_options, serve_record
 
     parser = argparse.ArgumentParser(description="Prepare local Splash model files")
     parser.add_argument("target")
     parser.add_argument("--models", type=Path, default=paths.MODELS)
-    parser.add_argument("--draft-model")
+    parser.add_argument("--draft-model", action="append")
     parser.add_argument("--mmproj")
     parser.add_argument("--language-only", action="store_true")
+    parser.add_argument("--max-context", type=serve_options.parse_max_context)
     args = parser.parse_args(argv)
     try:
         models.take_stop_signals()
         with redirect_stdout(sys.stderr):
             prepared = _prepare_paths(
                 _path(args.target),
-                args.draft_model,
+                models.draft_selection(args.draft_model),
                 args.mmproj,
                 args.language_only,
                 args.models,
+                args.max_context,
             )
         print(prepared)
     except ModelError as error:

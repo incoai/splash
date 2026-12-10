@@ -116,6 +116,9 @@ struct ProtocolLimits {
   uint32_t maxMaskWords = 1U << 20;
   uint32_t maxImageSpans = 64;
   uint32_t imagePatchPixels = ops::kImagePatchPixels; // the side of a grid's patch (ImageSpan)
+  // Whether a span counts a newline token after each merged row (Hy4's
+  // tower: model::ModelCapabilities::imageRowNewlines).
+  bool imageRowNewlines = false;
 };
 
 [[nodiscard]] std::optional<ProtocolIssue>

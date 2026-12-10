@@ -2,7 +2,10 @@
 // position and rope preparation, and 2D-rope QKV preparation into the
 // per-head layout the dense attention reads (shared/dense_attention.metal);
 // the tower's projections, LayerNorms and attention are the shared dense
-// operators. 256 threads (8 simdgroups) per threadgroup. Attention runs on
+// operators. Hy4's tower (ops::VisionTower::Hy4) has its own patchify and
+// position kernels, the RMSNorm before its merger and a newline kernel after
+// it; it shares the rest, its QKV preparation with an identity rope (cos 1,
+// sin 0). 256 threads (8 simdgroups) per threadgroup. Attention runs on
 // the native head dimension (72); token counts are padded to the 128-key
 // tile so K/V tiles read in full, with padded keys zeroed and masked by the
 // softmax.
@@ -12,6 +15,7 @@
 // rows and the merged token index is row-major over the merged grid.
 
 #include "metal/abi/DenseAttention.h"
+#include "metal/abi/Normalization.h"
 #include "metal/abi/Vision.h"
 #include <metal_stdlib>
 
@@ -123,6 +127,142 @@ kernel void vision_prepare_positions(
     }
 }
 
+// Hy4's patchify: uint8 RGB pixels (H, W, 3) -> bf16 patch rows (tokens, 768)
+// in block-major token order with per-patch feature order (channel, row,
+// col), the patch embedding conv's [output][channel][row][col] weight.
+// Normalization is mean 0.5 / std 0.5.
+
+constant ushort kHy4VisionPatchDim = 768;  // 3 channels x 16 x 16
+constant ushort kHy4VisionGridSide = 128;  // learned position table is 128 x 128
+
+kernel void hy4_vision_patchify(
+    device const uchar *pixels [[buffer(0)]],
+    device bfloat *patches [[buffer(1)]],
+    constant VisionGridParams &params [[buffer(2)]],
+    uint token [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]])
+{
+    uint2 position = vision_patch_position(token, params.grid_width);
+    uint image_width = params.grid_width * kVisionPatch;
+    device bfloat *row = patches + ulong(token) * kHy4VisionPatchDim;
+    for (uint feature = thread_index; feature < kHy4VisionPatchDim;
+         feature += 256) {
+        uint channel = feature / (kVisionPatch * kVisionPatch);
+        uint within = feature % (kVisionPatch * kVisionPatch);
+        uint patch_row = within / kVisionPatch;
+        uint patch_col = within % kVisionPatch;
+        ulong pixel = (ulong(position.x * kVisionPatch + patch_row) *
+                           image_width +
+                       position.y * kVisionPatch + patch_col) * 3 + channel;
+        row[feature] = bfloat(float(pixels[pixel]) * (1.0f / 127.5f) - 1.0f);
+    }
+}
+
+// Hy4's positions: the bilinear resample of its learned 128 x 128 table onto
+// the patch grid as llama.cpp's hunyuanvl computes it (the reference's
+// interpolate with scale factor (side + 0.1) / 128, half-pixel centres,
+// edges clamped), into the fp32 residual rows the patch embedding adds to;
+// and identity rope tables, as the tower has no RoPE.
+
+inline void hy4_vision_taps(uint index, uint size, thread uint *tap,
+                            thread float *weight) {
+    const float scale = (float(size) + 0.1f) / float(kHy4VisionGridSide);
+    const float source = (float(index) + 0.5f) / scale - 0.5f;
+    const int lower = int(floor(source));
+    tap[0] = uint(clamp(lower, 0, int(kHy4VisionGridSide) - 1));
+    tap[1] = uint(clamp(lower + 1, 0, int(kHy4VisionGridSide) - 1));
+    weight[1] = clamp(source - float(tap[0]), 0.0f, 1.0f);
+    weight[0] = 1.0f - weight[1];
+}
+
+kernel void hy4_vision_prepare_positions(
+    device const bfloat *table [[buffer(0)]],
+    device float *hidden [[buffer(1)]],
+    device float *rope_cos [[buffer(2)]],
+    device float *rope_sin [[buffer(3)]],
+    constant VisionGridParams &params [[buffer(4)]],
+    uint token [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]])
+{
+    device float *out = hidden + ulong(token) * kVisionHidden;
+    uint2 position = vision_patch_position(token, params.grid_width);
+    uint row_taps[2], col_taps[2];
+    float row_weights[2], col_weights[2];
+    hy4_vision_taps(position.x, params.grid_height, row_taps, row_weights);
+    hy4_vision_taps(position.y, params.grid_width, col_taps, col_weights);
+    for (uint dim = thread_index; dim < kVisionHidden; dim += 256) {
+        float blended = 0.0f;
+        for (uint h = 0; h < 2; ++h) {
+            for (uint w = 0; w < 2; ++w) {
+                blended += row_weights[h] * col_weights[w] *
+                    float(table[(ulong(row_taps[h]) * kHy4VisionGridSide +
+                                 col_taps[w]) * kVisionHidden + dim]);
+            }
+        }
+        out[dim] = blended;
+    }
+    if (thread_index < kVisionHeadDim) {
+        rope_cos[ulong(token) * kVisionHeadDim + thread_index] = 1.0f;
+        rope_sin[ulong(token) * kVisionHeadDim + thread_index] = 0.0f;
+    }
+}
+
+// Hy4's language rows: each row of merged tokens, then the newline
+// embedding. Grid: one threadgroup per output row.
+
+kernel void hy4_vision_newlines(
+    device const bfloat *merged [[buffer(0)]],
+    device const bfloat *newline [[buffer(1)]],
+    device bfloat *output [[buffer(2)]],
+    constant VisionNewlineParams &params [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]])
+{
+    const uint stride = params.merged_width + 1;
+    const uint y = row / stride, x = row % stride;
+    device const bfloat *source = x == params.merged_width
+        ? newline
+        : merged + ulong(y * params.merged_width + x) * params.width;
+    device bfloat *out = output + ulong(row) * params.width;
+    for (uint dim = thread_index; dim < params.width; dim += 256)
+        out[dim] = source[dim];
+}
+
+// Hy4's merger norm: the RMSNorm of an fp32 residual row (fp32 statistics)
+// into bf16 rows, scaled by its bf16 weight, one threadgroup per row, as
+// shared/normalization.metal's norm_layer without centering or bias.
+
+kernel void hy4_vision_rms_norm(
+    device const float *input [[buffer(0)]],
+    device const bfloat *weight [[buffer(1)]],
+    device bfloat *output [[buffer(2)]],
+    constant LayerNormParams &params [[buffer(3)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float reductions[8];
+    device const float *row = input + ulong(group) * params.width;
+    device bfloat *out = output + ulong(group) * params.width;
+
+    float squares = 0.0f;
+    for (uint column = thread_index; column < params.width; column += 256) {
+        squares += row[column] * row[column];
+    }
+    squares = simd_sum(squares);
+    if (simd_lane == 0) reductions[simd_group] = squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float variance = 0.0f;
+    #pragma unroll
+    for (ushort i = 0; i < 8; ++i) variance += reductions[i];
+    variance /= float(params.width);
+    float inverse = rsqrt(variance + params.epsilon);
+
+    for (uint column = thread_index; column < params.width; column += 256) {
+        out[column] = bfloat(row[column] * inverse * float(weight[column]));
+    }
+}
 // QKV preparation: apply 2D rope to Q and K, scatter into per-head layouts.
 // Q, K: (heads, padded_tokens, 80); V: (heads, key_tile, 128, 72). Padded
 // tokens are written as zeros so full 128-key tiles are always readable and

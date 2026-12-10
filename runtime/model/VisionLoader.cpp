@@ -1,6 +1,7 @@
 #include "model/VisionLoader.hpp"
 #include "metal/abi/Vision.h"
 #include "model/GgufFile.hpp"
+#include "model/Hy4Vision.hpp"
 #include "model/InklingVision.hpp"
 #include "model/QwenVision.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
@@ -183,7 +184,9 @@ void bindMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Plan &pla
 
 // The sections of the layout's tower's image.
 Plan plan(const ops::VisionLayout &layout) {
-  return layout.tower == ops::VisionTower::Inkling ? inklingVisionPlan(layout) : qwenPlan(layout);
+  return layout.tower == ops::VisionTower::Inkling ? inklingVisionPlan(layout)
+         : layout.tower == ops::VisionTower::Hy4   ? hy4VisionPlan(layout)
+                                                   : qwenPlan(layout);
 }
 
 } // namespace
@@ -206,7 +209,8 @@ VisionLoader::VisionLoader(const std::filesystem::path &directory, VisionSource 
   auto planned = std::make_shared<Planned>();
   planned->layout = layout;
   planned->plan = plan(layout);
-  const bool inkling = layout.tower == ops::VisionTower::Inkling;
+  const bool inkling = layout.tower == ops::VisionTower::Inkling, hy4 = layout.tower == ops::VisionTower::Hy4;
+  if (hy4 && source != VisionSource::Gguf) throw WeightStoreError("Hy4's vision tower loads from a GGUF mmproj only");
   if (source == VisionSource::Safetensors) {
     planned->checkpoint = std::make_unique<SafetensorsCheckpoint>(directory);
     if (inkling) bindInklingCheckpoint(*planned->checkpoint, layout, planned->plan);
@@ -215,6 +219,7 @@ VisionLoader::VisionLoader(const std::filesystem::path &directory, VisionSource 
     planned->mmproj = std::make_unique<WeightSource>(directory / "mmproj.gguf");
     const GgufFile mmproj(*planned->mmproj);
     if (inkling) bindInklingMmproj(mmproj, layout, planned->plan);
+    else if (hy4) bindHy4Mmproj(mmproj, layout, planned->plan);
     else bindMmproj(mmproj, layout, planned->plan);
   } else {
     throw WeightStoreError("only MLX and GGUF vision sources are written into images");
@@ -254,6 +259,7 @@ VisionTowerWeights loadVisionTowerWeights(metal::MetalBackend &backend, WeightIm
   VisionTowerWeights result;
   WeightFile file = images.load(source.image());
   result.tensors = layout.tower == ops::VisionTower::Inkling ? readInklingVision(file, layout, source.imagePlan())
+                   : layout.tower == ops::VisionTower::Hy4   ? readHy4Vision(file, layout)
                                                              : readQwenVision(file, layout);
   file.finish();
   result.files.push_back(file.record());
@@ -263,10 +269,10 @@ VisionTowerWeights loadVisionTowerWeights(metal::MetalBackend &backend, WeightIm
 }
 
 // The writer relies on the patch embedding's width, two frames of RGB
-// patches for a Qwen tower and one of Inkling's, whose stored width only
-// adds zero columns, and on padding that only adds rows or columns.
+// patches for a Qwen tower and one of Inkling's or Hy4's, whose stored width
+// only adds zero columns, and on padding that only adds rows or columns.
 void requireVisionLayout(const ops::VisionLayout &layout) {
-  const uint32_t frames = layout.tower == ops::VisionTower::Inkling ? 1 : 2;
+  const uint32_t frames = layout.tower == ops::VisionTower::Qwen ? 2 : 1;
   if (!layout.depth || !layout.hiddenSize || !layout.patchDimension || !layout.intermediateSize ||
       !layout.paddedIntermediateSize || !layout.mergedHiddenSize || !layout.outputHiddenSize || !layout.heads ||
       !layout.headDimension || !layout.positionGridSide || !layout.patchSize || !layout.spatialMerge ||
@@ -275,7 +281,7 @@ void requireVisionLayout(const ops::VisionLayout &layout) {
       layout.mergedHiddenSize != layout.hiddenSize * layout.spatialMerge * layout.spatialMerge ||
       layout.patchDimension != 3 * frames * layout.patchSize * layout.patchSize ||
       layout.paddedPatchDimension < layout.patchDimension ||
-      (layout.tower == ops::VisionTower::Qwen && layout.paddedPatchDimension != layout.patchDimension))
+      (layout.tower != ops::VisionTower::Inkling && layout.paddedPatchDimension != layout.patchDimension))
     throw WeightStoreError("vision layout is inconsistent");
 }
 

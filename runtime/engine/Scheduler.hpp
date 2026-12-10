@@ -343,7 +343,7 @@ private:
   [[nodiscard]] uint32_t passesFor(std::span<const model::PrefillLane> lanes, bool group) const;
   // The fewest passes of `layers` layers whose every pass holds no more
   // layers than fit in G at `layerMilliseconds` a layer, at least one.
-  [[nodiscard]] uint32_t passesOver(uint32_t layers, double layerMilliseconds) const;
+  [[nodiscard]] uint32_t passesOver(uint32_t layers, double layerMilliseconds, uint32_t rows) const;
   // The rows of a contended unit the leader leads, which no joiner takes it
   // past: those the last command ran in G (measured_), fewer where the
   // leader's layers reach more attention pairs, from the floor,

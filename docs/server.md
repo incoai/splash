@@ -194,7 +194,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--model-dir` | None | Prepare a local GGUF file or GGUF/MLX model directory without the Hub. See [local model files](models.md#local-model-files). |
 | `--mmproj` | None | A local GGUF target's vision projector; requires `--model-dir`. |
 | `--revision` | Default branch | Select an upstream target branch, tag, or commit. See [revisions](#revisions). |
-| `--draft-model` | The family's released DFlash2 draft | A compatible repository or local directory containing the draft's BF16 weights, even for a quantized target. Splash quantizes the draft projections at load time. See [drafts](models.md#drafts). |
+| `--draft-model` | The family's released DFlash2 draft; for Hy4-flash, its target's embedded MTP block | A compatible repository or local directory containing the draft's BF16 weights, even for a quantized target. Splash quantizes the draft projections at load time. For Hy4-flash alone: its DFly2 GGUF (a repository holding one root GGUF whose header names the `hy4-dfly` architecture, or a local file), a local Hy4-flash GGUF whose MTP block a target without one borrows (the option is repeatable for Hy4-flash, to name both), or `none` to decode without a draft; other families refuse `none`, a GGUF draft and a second value before any download. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft repository's default branch | A draft branch, tag or commit; a 40-hex commit pins the draft ([Revisions](#revisions)). |
 | `--language-only` | Off | Skip vision loading; image and PDF input is rejected. See [vision](models.md#vision). |
 | `--offline` | Off | Start the installed model without asking the Hub, as `HF_HUB_OFFLINE=1` does. See [revisions](#revisions). |
@@ -205,9 +205,9 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--api-key` | `SPLASH_API_KEY` or none | Require this key, as a bearer token or `x-api-key`, on every route but the chat page, `/health` and `/ready`. |
 | `--no-webui` | Off | Disable the chat page. |
 | `--max-memory` | Auto | Set the ceiling on Metal allocations in place of the automatic one, e.g. `28G`, up to the GPU's recommended working set less a margin; not combined process RSS. See [memory and context](#memory-and-context). |
-| `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit; past the 256K native window a model with YaRN turns it on. See [memory and context](#memory-and-context). |
+| `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit, at most 1,048,576 (Hy4-flash's); more than the model's family serves is refused before any download; past the 256K native window a model with YaRN turns it on. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How a model's weights load: `original`, the default, every weight as the model's files store it; `auto` its BF16 and F16 projections, routed experts and output head in the form the engine picks, which is Q8_0, the reference GGUF quantization of their values, in about half the memory and of the bytes each decode step reads (Inkling-2-Mini's release: 0.98 GiB less weights, a one-lane decode cycle 45.1 ms against 52.6 on a 16-core M5 Pro). Against 1.7.3, the default newly keeps a checkpoint's 16-bit projections as stored, which 1.7.3 loaded as Q8_0, and loads a GGUF's as 1.7.3 did; `auto` loads a checkpoint's (MLX, Model Optimizer, compressed-tensors, Inkling 2's release) and Flash-Next's hyper-connection projections as 1.7.3 did, and a GGUF's other 16-bit projections and heads, which 1.7.3 kept as stored, as Q8_0 too (Unsloth's UD-Q8_K_XL attention projections and heads, a Flash-Next GGUF's BF16 PLE projections). Routed experts whose values MXFP8 holds exactly load as MXFP8, and every quantized weight, router, gate, norm and token table as stored, under either; a model without 16-bit projections, as most quants are, loads the same weights under both. The start's `Runtime precision` line names the mode (`--activations`, below), and the two modes of such a model keep apart [persistent caches](#persistent-cache). The desktop app shows the option only for an installed model that has such weights, as its installation recorded (`quantizable_weights` in its `model.json`: whether the engine plans any of its tensors, a GGUF's or a checkpoint's, in another form under `auto`); the app gives a model installed before 1.7.4 that record as it launches, and a start gives it to the model it starts. See [16-bit weights](models.md#16-bit-weights). |
-| `--kv-format` | `int8` | Target KV storage: `int8`, `bf16`, or for Qwen4-35B-A3B `nvfp4`. See [KV cache precision](#kv-cache-precision). |
+| `--kv-format` | `int8`, or the family's | Target KV storage: `int8`, `bf16`, for Qwen4-35B-A3B `nvfp4`, or a rotated format, `rot8`, `rot-k8v4` or `rot4` (Hy4-flash: `rot8` or `rot4`). See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | Recurrent state storage: `fp32` or `bf16`. See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
@@ -459,8 +459,9 @@ so that the stretched window is the context asked for, such as 2 for
 `--max-context 512K` and about 3.81 for `1M`. Flint's full layers have no RoPE
 to stretch, so its native window is its most, and a longer `--max-context`
 stops its startup. Inkling 2 has no RoPE either; its own window is 1,048,576
-tokens, and it is served up to 1,010,000. Qwen4-35B-A3B's native window is
-1,048,576 tokens, the most Splash serves, so YaRN never applies to it. Without
+tokens, and it is served up to 1,010,000. Qwen4-35B-A3B and Hy4-flash serve
+their native window, 1,048,576 tokens, the most Splash serves, so YaRN never
+applies to them. Without
 `--max-context`, or at 256K or less, YaRN stays off, so
 answers and the persistent cache are the native window's. The budget must
 hold the context: about a million tokens of the 27B's int8 KV on a 64 GB Mac,
@@ -810,6 +811,15 @@ splash serve --model mlx-community/Qwen3.8-27B-4bit --kv-format bf16
 BF16 avoids target KV quantization, uses approximately twice the target KV
 memory, and can be slower at long contexts. Model weights are unchanged. Restart
 to switch formats. Omit `--kv-format` or use `--kv-format int8` for the default.
+Hy4-flash defaults to BF16: its INT8 pages, 57% of the BF16 bytes of its paged
+keys, cost a little quality on long texts, so `--kv-format int8` asks for them.
+Its paged latent row is its key and its value at once, so of the rotated
+formats it takes `rot8` and `rot4`, one width for both, and refuses
+`rot-k8v4` by name. A GB of its paged KV holds about 74K
+tokens with `bf16`, 124K with `int8` or `rot8` and 186K with `rot4`. Next-token
+KL against BF16 KV at 3.5K tokens of context, on an M5 Ultra, for the Q3_K_M
+and IQ2_AH GGUFs: `int8` 8.5e-3 and 1.21e-2, `rot8` 9.1e-3 and 1.07e-2,
+`rot4` 1.20e-2 and 2.09e-2.
 The [SSD cache](#ssd-cache) supports every format, preserving their stored
 bytes without further quantization.
 
@@ -825,12 +835,54 @@ start (`--kv-format nvfp4 is the KV format Qwen4-35B-A3B was trained with; …`)
 and a [persistent cache](#persistent-cache) of NVFP4 pages is kept apart from
 INT8's and BF16's.
 
+The rotated formats, `rot8`, `rot-k8v4` and `rot4`, hold more context in
+the same memory. On Qwen3.8-27B a token's KV takes 32.5 KB with `int8` and
+`rot8`, 25 KB with `rot-k8v4` (keys INT8, values 4-bit) and 17.5 KB with
+`rot4` (both 4-bit): a GB of KV holds about 32K, 42K and 60K tokens, 16K
+with `bf16`. Where KV memory binds the context, as at `--max-memory 24G`
+for Qwen3.8-27B, the automatic context grows by about a third with
+`rot-k8v4` (126,961 to 167,921 tokens) and by 87% with `rot4` (237,553).
+
+Each turns every attention head by one fixed orthogonal rotation (a
+Walsh-Hadamard transform with fixed signs) before it stores it, turns the
+queries alike so that every score is unchanged, and turns the attention's
+output back. The rotation spreads a head's few large dimensions over all of
+them. INT8 codes take one scale per head and token, as `int8`; 4-bit codes
+take a step of their own per group of 32 dimensions, an int8 factor of
+that scale. Finer groups buy nothing at 8 bits: every 8-bit variant measured
+lies within the noise of BF16 storage of the rotated heads. Every family reads
+them: Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen3.6, Qwen3.5, Flint, Inkling-2 and
+Qwen4-35B-A3B, beside its own `nvfp4`.
+
+The fewer bits cost quality, measured as next-token KL against BF16 KV at 8K
+and 32K tokens of context:
+
+| Model | `int8` | `rot8` | `rot-k8v4` | `rot4` |
+| --- | --- | --- | --- | --- |
+| Qwen3.8-27B | 0.00047 / 0.00053 | 0.00039 / 0.00042 | 0.00205 / 0.00227 | 0.00537 / 0.00570 |
+| Inkling-2-Mini | 0.0069 / 0.0071 | 0.0061 / 0.0053 | 0.0127 / 0.0123 | 0.0180 / 0.0162 |
+| Qwen3.8-Flash-Next | 0.0122 / 0.0142 | 0.0118 / 0.0144 | 0.0250 / 0.0281 | 0.0343 / 0.0336 |
+| Qwen4-35B-A3B | 0.0146 / 0.0144 | 0.0145 / 0.0139 | 0.0239 / 0.0216 | 0.0310 / 0.0258 |
+
+`rot8` stays within INT8's quality at its size. The 4-bit formats cost more
+as their bits fall. A 4-bit store picks each group's step by search and refits
+the row's scale, which no reader sees. Qwen3.8-Flash-Next's and Qwen4-35B-A3B's
+larger figures are the models', not the formats': INT8 KV moves them nearly
+as far as `rot4` does. On an M5 Ultra (64-core GPU) the 4-bit
+formats take 2.5% to 7% more prefill time at 64K tokens on Qwen3.8-27B,
+below BF16's 8%, and 0.3% to 1.2% more a decode cycle; M3 and M4 GPUs
+were not measured here. [dev/benchmarks/kv-formats.md](../dev/benchmarks/kv-formats.md) has
+the measurements and the codes the formats were chosen from. The SSD cache
+keeps each format's blocks apart.
+
 On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, INT8 KV
 also quantizes the attention queries to INT8 where each split of dense attention
 reads at least 8 pages of 32 tokens. Prefill chunks of about 225 tokens or more
 take INT8 queries even with no history, and verify takes them from about 7K
-tokens of history. `--activations bf16` keeps the queries bf16 with either
-KV format.
+tokens of history. In the dense and selected-block attention the rotated formats
+take INT8 queries where INT8 does, their 4-bit codes expanded to INT8 levels;
+Inkling-2's relative attention takes INT8 queries with `int8` alone. `--activations bf16` keeps the queries
+bf16 with every KV format.
 
 ### State precision
 

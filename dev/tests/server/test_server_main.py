@@ -1302,13 +1302,19 @@ class CustomTemplateStartupTests(unittest.TestCase):
         path = self.template("custom template.jinja", data)
         templates, tokenizer, _, status = self.start(main_args(chat_template_file=path))
         templates.assert_called_once_with(
-            tokenizer.return_value, override=data.decode(), opens_own_message=False
+            tokenizer.return_value,
+            override=data.decode(),
+            opens_own_message=False,
+            chat_format=DENSE.chat_format,
         )
         self.assertEqual(self.file_lines(status), [f"Chat template file · {path}"])
         # Without one, the tokenizer's templates, and no line.
         templates, tokenizer, _, status = self.start(main_args())
         templates.assert_called_once_with(
-            tokenizer.return_value, override=None, opens_own_message=False
+            tokenizer.return_value,
+            override=None,
+            opens_own_message=False,
+            chat_format=DENSE.chat_format,
         )
         self.assertEqual(self.file_lines(status), [])
 

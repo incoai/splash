@@ -75,10 +75,12 @@ void requireClasses(std::span<const std::vector<uint32_t>, SPLASH_MAXIMUM_BATCH_
 
 } // namespace
 
-StepCosts::StepCosts(std::span<const uint32_t> classes, uint32_t mostRows, bool rising)
-    : StepCosts(everyLane(classes), mostRows, rising) {}
+StepCosts::StepCosts(std::span<const uint32_t> classes, uint32_t mostRows, bool rising, bool padded)
+    : StepCosts(everyLane(classes), mostRows, rising, padded) {}
 
-StepCosts::StepCosts(std::span<const std::vector<uint32_t>, kLanes> classesOf, uint32_t mostRows, bool rising) {
+StepCosts::StepCosts(std::span<const std::vector<uint32_t>, kLanes> classesOf, uint32_t mostRows, bool rising,
+                     bool padded)
+    : padded_(padded) {
   requireClasses(classesOf);
   if (!mostRows)
     throw std::invalid_argument("invalid step classes");
@@ -102,8 +104,13 @@ StepCosts::StepCosts(std::span<const std::vector<uint32_t>, kLanes> classesOf, u
       const uint32_t first = std::max(starts[i], lanes);
       const uint32_t lastRow = std::min(i + 1 < starts.size() ? starts[i + 1] - 1 : most, most);
       // A class of the anchors alone yields a token a lane: the next class
-      // beats it wherever a lane's best row has a chance of a few percent.
-      if (first > lastRow || lastRow == lanes)
+      // beats it wherever a lane's best row has a chance of a few percent,
+      // so it takes no point and costs the next class's (price). A padded
+      // table's, a Hy4 target's, is measured: a Hy4 lane's first draft costs
+      // its drafter's block and a head pass beside its row (two rows of one
+      // lane 35% over one's), so at a chance of a half the anchors alone can
+      // be the step.
+      if (first > lastRow || (lastRow == lanes && !padded))
         continue;
       const uint32_t cap = lastRow <= narrow ? kNarrowCap : kWideCap;
       if (rising && first < lastRow) {
@@ -295,7 +302,7 @@ void StepCosts::observeContext(const ops::StepRows &step, std::span<const uint32
 }
 
 StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chances,
-                                    std::span<const uint64_t> contexts) const {
+                                    std::span<const uint64_t> contexts, double drafted) const {
   const auto lanes = static_cast<uint32_t>(chances.size());
   const std::vector<Point> &points = table(lanes);
   if (!measured(lanes)) {
@@ -303,7 +310,9 @@ StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chan
     // far as the lanes' chances fill it.
     const Pool block = poolOf(chances, kNarrowCap);
     const uint32_t rows = std::min(lanes - 1 + uint32_t(block.expected.size()), points.back().last);
-    return {.step = {lanes, rows, kNarrowCap}, .expected = block.expected[rows - lanes]};
+    return {.step = {lanes, rows, kNarrowCap},
+            .expected = block.expected[rows - lanes],
+            .widest = block.widest[rows - lanes]};
   }
   const Pool pool = poolOf(chances, kWideCap, contexts);
   // The most rows the lanes' chances fill.
@@ -314,12 +323,29 @@ StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chan
   // Every step the chances fill, at its price and its passes over history.
   Choice best{.step = {lanes, lanes, kNarrowCap},
               .expected = double(lanes),
-              .milliseconds = price(lanes, lanes, kNarrowCap) + perPass_ * pool.passes[0]};
+              .milliseconds = price(lanes, lanes, kNarrowCap) + perPass_ * pool.passes[0] + drafted,
+              .widest = 1};
   for (uint32_t rows = lanes + 1; rows <= std::min(bound, points.back().last); ++rows) {
     const uint32_t cap = capOf(rows);
     const double milliseconds = price(lanes, rows, cap) + perPass_ * pool.passes[rows - lanes];
     if (pool.expected[rows - lanes] / milliseconds > best.expected / best.milliseconds)
-      best = {.step = {lanes, rows, cap}, .expected = pool.expected[rows - lanes], .milliseconds = milliseconds};
+      best = {.step = {lanes, rows, cap},
+              .expected = pool.expected[rows - lanes],
+              .milliseconds = milliseconds,
+              .widest = pool.widest[rows - lanes]};
+  }
+  // A padded table's steps past the chances, each verifying all of them.
+  for (uint32_t rows = bound + 1; padded_ && bound > lanes && rows <= points.back().last; ++rows) {
+    const uint32_t cap = std::max(capOf(bound), ops::verifyLaneCap(rows, lanes));
+    double passes = 0.0;
+    for (size_t lane = 0; lane < lanes; ++lane)
+      passes += passesOf(std::min(cap, rows - lanes + 1)) * (lane < contexts.size() ? contexts[lane] / 1000.0 : 0.0);
+    const double milliseconds = price(lanes, rows, cap) + perPass_ * passes;
+    if (pool.expected.back() / milliseconds > best.expected / best.milliseconds)
+      best = {.step = {lanes, rows, cap},
+              .expected = pool.expected.back(),
+              .milliseconds = milliseconds,
+              .widest = pool.widest.back()};
   }
   return best;
 }

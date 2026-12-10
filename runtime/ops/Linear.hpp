@@ -459,6 +459,9 @@ public:
   void addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffer input, const Projection &projection,
                              metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows,
                              LinearScratch scratch, uint32_t chunkRows = 0) const;
+  // Writes silu(gate x) * up x to the FFN's intermediate buffer.
+  void addSwiGluProduct(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &buffers,
+                         uint32_t rows, uint32_t chunkRows, PreparedInput normalized = {}) const;
   // output = residual + down(silu(gate x) * up x) of `rows` normalized rows:
   // one gate/up plan where the chunk's rows run the decode tiles, otherwise a
   // gate plan and an up plan that takes what gate's plan leaves of x in the

@@ -570,7 +570,8 @@ class ProtocolPythonTests(unittest.TestCase):
                 len(request.thinking_budget.start),
             )
             + struct.pack(f"<{len(request.prompt_tokens)}I", *request.prompt_tokens)
-            # The span's wire fields, in their order; its patch side is not one.
+            # The span's wire fields, in their order; its patch side and
+            # newline flag are not ones.
             + struct.pack(
                 p._IMAGE_SPAN.format,
                 span.offset,
@@ -594,6 +595,37 @@ class ProtocolPythonTests(unittest.TestCase):
             len(payload),
         )
         self.assertEqual(frame, header + payload)
+
+    def test_image_spans_take_their_towers_row_count(self):
+        # A 4 x 6 patch grid: Qwen's six merged tokens, or, for a tower with
+        # newline tokens (Hy4's), the six and one after each of its two
+        # merged rows; a span without the flag takes the merged grid alone.
+        grid = (4, 6)
+
+        def request(tokens, newline):
+            span = p.ImageSpan(1, tokens, *grid, 1, 2, newline=newline)
+            return replace(
+                example_request(),
+                prompt_tokens=tuple(range(tokens + 3)),
+                image_spans=(span,),
+                image_pixels=bytes(span.pixel_bytes),
+            )
+
+        for tokens, newline in ((6, False), (8, True)):
+            with self.subTest(tokens=tokens, newline=newline):
+                p.serialize_message(request(tokens, newline))
+        for tokens, newline in (
+            (8, False),
+            (6, True),
+            (5, False),
+            (7, True),
+            (9, True),
+        ):
+            with (
+                self.subTest(tokens=tokens, newline=newline),
+                self.assertRaisesRegex(Exception, "merged grid size"),
+            ):
+                p.serialize_message(request(tokens, newline))
 
     def test_request_validation_runs_once(self):
         labels = []

@@ -77,6 +77,9 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
                                   uint32_t block) {
   ops::BlockMoeWeights ffn;
   ffn.router = readFloatSegment(file, "router");
+  // Hy4's selection bias follows its router.
+  if (target.hy4.present())
+    ffn.selectionBias = file.section(uint64_t{target.experts} * kFloat32Bytes, "router-bias");
   if (!experts.store) {
     ffn.gate.routed = readQuantizedSegment(file, "experts-gate");
     ffn.up.routed = readQuantizedSegment(file, "experts-up");
@@ -87,13 +90,13 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
   }
   ffn.expertScales = file.section(
       checkedMultiply<WeightStoreError>(3 * target.experts, kFloat32Bytes, "expert scale bytes"), "expert-scales");
-  if (target.sharedExpertSlices) {
+  if (target.moeBlockShape().sharedSlices) {
     ffn.gate.shared = readQuantizedSegment(file, "shared-expert-gate");
     ffn.up.shared = readQuantizedSegment(file, "shared-expert-up");
     ffn.down.shared = readQuantizedSegment(file, "shared-expert-down");
   }
   if (target.sharedExpertGate) ffn.sharedScalarGate = readQuantizedSegment(file, "shared-expert-scalar-gate");
-  if (target.expertSelectionBias)
+  if (target.expertSelectionBias && !target.hy4.present())
     ffn.selectionBias = file.section(
         checkedMultiply<WeightStoreError>(target.experts, kFloat32Bytes, "selection bias bytes"), "selection-bias");
   // The store keeps the block's router, scalar gate and selection bias, which

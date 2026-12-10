@@ -258,12 +258,27 @@ public:
     return {format, std::move(source)};
   }
 
+  // A BF16 or F16 routed experts' tensor's rows as weightForm's Q8_0 form
+  // makes them whatever --weights says (MXFP8 where its values are exactly
+  // MXFP8's), as a draft's weights load whatever the mode: Hy4-flash's MTP
+  // block, whose experts take 3.59 GB so, against 6.75 stored.
+  std::pair<uint32_t, TensorRows> q8_0ExpertRows(const GgufTensor &tensor, uint64_t rows, uint64_t columns) const {
+    PlanOptions options = options_;
+    options.weights = Float16Weights::Q8_0;
+    TensorRows source = float16Planes(tensorRows(tensor, rows, tensor.bytes / rows), columns, true, options);
+    const uint32_t format = gguf_format_of(source.type);
+    requireTiles(format, rows, columns, tensor.name);
+    return {format, std::move(source)};
+  }
+
   // One routed experts' tensor [experts * N, K] (routedExperts).
-  void expertTensor(const std::string &name, uint64_t rows, uint64_t columns) {
+  // With orQ8_0, a BF16 or F16 one as Q8_0 rows (q8_0ExpertRows).
+  void expertTensor(const std::string &name, uint64_t rows, uint64_t columns, bool orQ8_0 = false) {
     const GgufTensor *tensor = find(name, quantizedType);
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != columns) throw GgufError("unexpected shape for " + name);
-    auto [format, source] = expertRows(*tensor, rows, columns);
+    auto [format, source] = orQ8_0 && float16Type(tensor->type) ? q8_0ExpertRows(*tensor, rows, columns)
+                                                                 : expertRows(*tensor, rows, columns);
     Repack repack = image_.expertPlanes(format, rows, columns, name);
     repack.sources.push_back(std::move(source));
     image_.expertRepack(std::move(repack));
@@ -275,14 +290,16 @@ public:
   // expert's gate rows then its up rows, which the two take expert by expert;
   // then down, of `experts` * hidden rows, from ffn_down_exps; then their
   // scales (ImageBuilder::expertScales), each experts tensor's .scale (the
-  // fused tensor's for both gate and up).
-  void routedExperts(const std::string &prefix, uint64_t experts, uint64_t width, uint64_t hidden) {
+  // fused tensor's for both gate and up). With orQ8_0, unfused BF16 or F16
+  // experts load as Q8_0 rows (expertTensor).
+  void routedExperts(const std::string &prefix, uint64_t experts, uint64_t width, uint64_t hidden,
+                     bool orQ8_0 = false) {
     const std::string fusedName = prefix + "ffn_gate_up_exps.weight", gateName = prefix + "ffn_gate_exps.weight",
                       upName = prefix + "ffn_up_exps.weight", downName = prefix + "ffn_down_exps.weight";
     const bool unfused = !file_.find(fusedName);
     if (unfused) {
-      expertTensor(gateName, experts * width, hidden);
-      expertTensor(upName, experts * width, hidden);
+      expertTensor(gateName, experts * width, hidden, orQ8_0);
+      expertTensor(upName, experts * width, hidden, orQ8_0);
     } else if (const GgufTensor *fused = find(fusedName, quantizedType)) {
       if (fused->rows() != 2 * experts * width || fused->columns() != hidden)
         throw GgufError("unexpected shape for " + fusedName);
@@ -299,7 +316,7 @@ public:
         image_.expertRepack(std::move(repack));
       }
     }
-    expertTensor(downName, experts * hidden, width);
+    expertTensor(downName, experts * hidden, width, orQ8_0);
     image_.expertScales(experts, {expertScale(unfused ? gateName : fusedName, experts),
                                   expertScale(unfused ? upName : fusedName, experts), expertScale(downName, experts)});
   }
@@ -458,6 +475,19 @@ public:
     Repack repack = image_.planes(format, tiledRows(rows), columns, name);
     repack.sources.push_back(tensorRows(*tensor, rows, ggufRowBytes(kQuantFormats[format], columns)));
     image_.repack(std::move(repack));
+  }
+
+  // A tensor [rows, columns] as BF16 rows (Hy4-flash's absorbed MLA's
+  // per-head k and v matrices): BF16 as stored, F32 rounded to the nearest
+  // BF16, another type's decoded to BF16, as its gather decodes them.
+  void bfloat16Rows(const std::string &name, uint64_t rows, uint64_t columns) {
+    const GgufTensor *tensor = find(name, alphaBetaType);
+    if (!tensor) return;
+    if (tensor->rows() != rows || tensor->columns() != columns) throw GgufError("unexpected shape for " + name);
+    if (tensor->type == ggml::kBF16) return copiedRows(*tensor, storedRowBytes(*tensor));
+    image_.descriptor(ggml::kBF16, rows, columns, {}, {rows * columns * sizeof(uint16_t), 0, 0}, name);
+    image_.copy(tensorRows(*tensor, rows, storedRowBytes(*tensor)),
+                tensor->type == ggml::kF32 ? Conversion::RoundToBfloat16 : Conversion::DequantizeToBfloat16);
   }
 
   // The MoE router [rows, columns], which the float projection runs in fp32
@@ -918,7 +948,13 @@ void addSection(Builder &b, const QwenTargetDimensions &g, const Section &sectio
   case Section::Kind::FloatTensor: return b.floatTensor(section.name, section.rows, section.columns, section.widened);
   case Section::Kind::SmallProjection: return b.smallProjection(section.name, section.rows, section.columns);
   case Section::Kind::Router: return b.router(section.name, section.rows, section.columns);
-  case Section::Kind::RoutedExperts: return b.routedExperts(section.name, section.rows, section.columns, g.hiddenSize);
+  case Section::Kind::RoutedExperts:
+  case Section::Kind::DraftExperts:
+    return b.routedExperts(section.name, section.rows, section.columns, section.inputs ? section.inputs : g.hiddenSize,
+                           section.kind == Section::Kind::DraftExperts);
+  case Section::Kind::FloatRows: return b.floatRows(section.name, section.rows, section.columns, false);
+  case Section::Kind::Bfloat16Rows: return b.bfloat16Rows(section.name, section.rows, section.columns);
+  case Section::Kind::Embedding: return b.embeddingRows(section.name);
   }
 }
 
@@ -1063,14 +1099,17 @@ bool mxfp8Block(std::span<const float, 32> values, std::span<uint8_t, 33> block)
 
 uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_t sourceBytes) {
   switch (conversion) {
+  case Conversion::RoundToBfloat16:
   case Conversion::NarrowToBfloat16: return sourceBytes / 2;
   case Conversion::WidenToFloat32: return sourceBytes * 2;
   case Conversion::CenteredNorm: case Conversion::TransposeToFloat32: case Conversion::Decay:
     return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
+  case Conversion::DequantizeToBfloat16:
   case Conversion::DequantizeToFloat32: {
     const uint64_t columns = decodedColumns(source);
     if (sourceBytes % source.rowBytes) throw GgufError("decoded bytes are not whole rows: " + source.name);
-    return sourceBytes / source.rowBytes * columns * sizeof(float);
+    return sourceBytes / source.rowBytes * columns *
+           (conversion == Conversion::DequantizeToBfloat16 ? sizeof(uint16_t) : sizeof(float));
   }
   case Conversion::None: break;
   }
@@ -1303,13 +1342,29 @@ std::vector<Image> planImages(const GgufFile &file, std::string_view architectur
 
 std::vector<Image> planTargetImages(const GgufFile &file, const QwenTargetDimensions &geometry, uint32_t layerImages,
                                     PlanOptions options, const std::function<std::vector<Section>(uint32_t)> &layer,
-                                    const std::vector<Section> &head) {
+                                    const std::vector<Section> &head, const std::vector<std::string> &readApart) {
   const auto add = [&](Builder &b, const std::vector<Section> &sections) {
     for (const Section &section : sections) addSection(b, geometry, section);
   };
   return targetImages(
       file, geometry, layerImages, options, [&](Builder &b, uint32_t index) { add(b, layer(index)); },
-      [&](Builder &b) { add(b, head); }, [](Problems &, std::vector<Image> &) {});
+      [&](Builder &b) { add(b, head); },
+      [&](Problems &problems, std::vector<Image> &) {
+        for (const std::string &name : readApart) problems.read(file.require(name));
+      });
+}
+
+std::vector<Image> planSectionImages(const GgufFile &file, const QwenTargetDimensions &geometry, PlanOptions options,
+                                     std::string_view what, const std::vector<SectionImage> &images) {
+  Problems problems;
+  std::vector<Image> planned;
+  for (const SectionImage &image : images) {
+    Builder b(file, geometry, problems, image.name, image.layer, image.type, options);
+    for (const Section &section : image.sections) addSection(b, geometry, section);
+    planned.push_back(b.finish());
+  }
+  if (!problems.empty()) throw GgufError("GGUF tensors required for " + std::string(what) + ": " + problems.text());
+  return planned;
 }
 
 StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t columns) {

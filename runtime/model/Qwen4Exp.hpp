@@ -220,7 +220,7 @@ inline constexpr Qwen4ExpLayout kQwen4_35BLayout{
                       // as vLLM's and SGLang's recipes for it store it), which
                       // Flash-Next's was not; its looped layout's attention is its
                       // own (withLoop).
-                      .kvFormats = kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
+                      .kvFormats = kv::kElementFormats | kv::kRotatedFormats | kv::formatBit(kv::Format::Nvfp4)},
                      "Qwen4-35B-A3B"}};
 
 // The families' kernels are compiled for their shapes: the hyper-connection

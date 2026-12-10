@@ -333,15 +333,23 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// The sampling a request of its models gets where it names none, by setting (`temperature`,
     /// `top_p`, `top_k`): its publisher's; nil for a family not known.
     var sampling: [String: Double]?
-    /// The `--kv-format` values its models take: int8 and bf16, and a format the family was trained
-    /// with; nil for a family not known, whose models take int8 and bf16.
+    /// Its models' default `--kv-format`, as the engine gives its family; nil for a family not
+    /// known, whose is the engine's, 8-bit.
+    var kvFormat: String?
+    /// The `--kv-format` values its models take: int8, bf16 and the rotated formats it holds, and a
+    /// format the family was trained with; nil for a family not known, whose models take those
+    /// every Qwen family takes (`everyFamilyKvFormats`).
     var kvFormats: [String]?
+    /// The `--kv-format` values every Qwen family takes (Hy4-flash takes the rotated formats of
+    /// one width only, rot8 and rot4).
+    static let everyFamilyKvFormats = ["int8", "bf16", "rot8", "rot-k8v4", "rot4"]
 
     static let unknown = ModelFamily()
 
     enum CodingKeys: String, CodingKey {
         case formerDrafts = "former_drafts"
         case unusable, contextTokens = "context_tokens", maxContextTokens = "max_context_tokens", activations, sampling
+        case kvFormat = "kv_format"
         case kvFormats = "kv_formats"
     }
 
@@ -361,11 +369,12 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     }
 
     /// The value its models start with where the option `flag` is not set, for an option whose
-    /// default is the family's or the model's: `--activations`, and Thinking where the model's
-    /// template renders a request that sends no effort like one of its efforts, or doesn't think.
-    /// nil for any other.
+    /// default is the family's or the model's: `--activations`, `--kv-format`, and Thinking where
+    /// the model's template renders a request that sends no effort like one of its efforts, or
+    /// doesn't think. nil for any other.
     func standard(_ flag: String) -> String? {
         if flag == "--activations" { return activations ?? "auto" }
+        if flag == "--kv-format" { return kvFormat ?? "int8" }
         guard flag == Self.effort, let reasoning else { return nil }
         return reasoning.standard ?? (reasoning.thinks == false ? "none" : nil)
     }
@@ -411,11 +420,16 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     }
 
     /// Why its models don't take `value` for the option `flag`: a context length past the most
-    /// they serve, or a KV format their family was not trained with; nil for any other.
+    /// they serve, or a KV format their family was not trained with or does not take; nil for any
+    /// other.
     func refusal(_ flag: String, _ value: String) -> String? {
         if flag == "--kv-format" {
-            guard !(kvFormats ?? ["int8", "bf16"]).contains(value) else { return nil }
-            return "The model picked was not trained with this KV cache; it starts on 8-bit."
+            guard !(kvFormats ?? Self.everyFamilyKvFormats).contains(value) else { return nil }
+            let start = standard(flag) == "bf16" ? "16-bit" : "8-bit"
+            if Self.everyFamilyKvFormats.contains(value) {
+                return "The model picked does not take this KV cache; it starts on \(start)."
+            }
+            return "The model picked was not trained with this KV cache; it starts on \(start)."
         }
         guard flag == "--max-context", let tokens = Int(value), let most = maxContextTokens, tokens > most else { return nil }
         return "The model picked serves at most \(ContextLength.title(most)); it starts on Auto."
@@ -487,9 +501,12 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Original", choices: [("auto", "Auto")], custom: nil)),
         LaunchOption(
             flag: "--kv-format", title: "KV cache",
-            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. 4-bit is for Qwen4-35B-A3B, which was trained with it, and takes a little over half.",
+            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. 4-bit is for Qwen4-35B-A3B, which was trained with it, and takes a little over half. The rotated forms turn each head before they store it: rotated 8/4-bit takes three quarters of 8-bit's memory and rotated 4-bit about half, at more loss than 8-bit. Hy4-flash takes rotated 8-bit or 4-bit.",
             section: .memory,
-            kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit"), ("nvfp4", "4-bit")], custom: nil)),
+            kind: .choice(standard: "8-bit",
+                          choices: [("int8", "8-bit"), ("bf16", "16-bit"), ("nvfp4", "4-bit"), ("rot8", "Rotated 8-bit"),
+                                    ("rot-k8v4", "Rotated 8/4-bit"), ("rot4", "Rotated 4-bit")],
+                          custom: nil)),
         LaunchOption(
             flag: "--state-format", title: "Recurrent state",
             help: "How a hybrid model such as Qwen3.6 keeps the state of the requests it is running. 16-bit takes half the memory. Cached conversations keep the form Cached state sets.",

@@ -67,6 +67,13 @@ namespace {
 using namespace splash;
 using namespace splash::ops;
 
+// Hy4 Phase 1 loads weights before dispatching its forward pass.
+template <class Use> void forEachKernelFamily(Use use) {
+  model::forEachFamily([&](const auto &family) {
+    if (!family.hy4.present()) use(family);
+  });
+}
+
 // The devices: each class at the core counts the plans tell apart and the CI
 // runners' Apple9 sizes. Zero cores is a device that reports none, planned at
 // kAssumedGpuCores (32) on every family, so Apple9's alone.
@@ -288,7 +295,7 @@ std::vector<ProjectionCase> projectionCases() {
       {"narrow-1024x5120", 1024, 5120, 1},   {"narrow-512x5120", 512, 5120, 1},
       {"narrow-1024x1024", 1024, 1024, 1},   {"flash-next-hyper-down", 320, 10240, 1},
   };
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     const std::string f(family.family);
     const uint32_t h = family.hiddenSize;
     const auto add = [&](const char *name, uint32_t n, uint32_t k, uint32_t segments) {
@@ -656,7 +663,8 @@ std::pair<uint32_t, bool> routerFormatOf(const MoeShape &shape, const std::vecto
 // moeInt8Experts takes the routings the int8 passes compile alone: a block
 // whose six expert tensors, its shared slots' too, are af4g64 takes them
 // under every MoE family's routing but Inkling-2-Mini's (no shared expert, a
-// softcapped SwiGLU), and a block of Q8_0 under none.
+// softcapped SwiGLU) and Hy4-flash's (no shared expert among its routed
+// ones, a clamped SwiGLU), and a block of Q8_0 under none.
 void int8ExpertRoutings() {
   model::forEachFamily([&](const auto &family) {
     if (family.ffnKind != model::QwenFfnKind::SparseMoe) return;
@@ -669,7 +677,7 @@ void int8ExpertRoutings() {
       block.up = {segment(format, slots * n, h), segment(format, n, h)};
       block.down = {segment(format, slots * h, n), segment(format, h, n)};
       const BlockMoeWeights *blocks[] = {&block};
-      const bool takes = format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini";
+      const bool takes = format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini" && name != "Hy4-flash";
       test::require(moeInt8Experts(shape, blocks) == takes, name + "'s " + formatName(format) + " experts " +
                                                                (takes ? "miss" : "take") + " the int8 passes");
     }
@@ -722,7 +730,7 @@ std::string describe(const MoeWorkspace &workspace) {
 
 void moePlans(Golden &golden, const std::string &name, const ExecutionPlans &plans) {
   const std::vector<MoeFormatSet> sets = moeFormatSets();
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     if (family.ffnKind != model::QwenFfnKind::SparseMoe) return;
     const std::string f(family.family);
     for (const MoeFormatSet &set : sets) {
@@ -864,7 +872,7 @@ std::vector<uint32_t> verifyHistories(uint32_t lanes, uint32_t history) {
 }
 
 void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlans &plans, Pipelines *library) {
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     if (!family.relativeAttention().empty()) return;
     const std::string f(family.family);
     const std::vector<AttentionVariant> variants = attentionVariants(family);
@@ -1012,9 +1020,15 @@ bool bf16Twin(const LinearConfig &int8, const LinearConfig &plan) {
 }
 
 // An attention plan's line with bf16 queries: its INT8-query entries (q8q) as
-// the INT8 pages' bf16-query ones (q8).
+// the INT8 pages' bf16-query ones (q8), and a rotated format's alike (r8q as
+// r8).
 std::string bf16Queries(std::string line) {
   for (size_t at = line.find("q8q_"); at != std::string::npos; at = line.find("q8q_", at)) line.replace(at, 4, "q8_");
+  for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+    if (!facts.rotated) continue;
+    const std::string int8 = "_" + std::string(facts.kernelPrefix) + "q_", bf16 = "_" + std::string(facts.kernelPrefix) + "_";
+    for (size_t at = line.find(int8); at != std::string::npos; at = line.find(int8, at)) line.replace(at, int8.size(), bf16);
+  }
   return line;
 }
 
@@ -1112,7 +1126,7 @@ Int8Paths int8ActivationsOff(const std::string &name, const ExecutionPlans &on, 
              label + "'s prefill bound " + bound + " is not its bound with them on less the int8 codes and scales");
     }
   }
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     const std::string f(family.family);
     const uint32_t heads = family.attentionQueryHeads;
     // On's plan line, counting its INT8 queries, against off's.
@@ -1265,7 +1279,7 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
     for (const uint32_t columns : kFloatColumns)
       check("float tile " + formatName(format) + " columns " + std::to_string(columns), noHistory,
             [&](uint32_t rows, uint32_t) { return linear.ggufFloatTile(rows, columns, format); });
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     const std::string f(family.family);
     if (family.ffnKind == model::QwenFfnKind::SparseMoe) {
       for (const MoeFormatSet &set : moeFormatSets()) {
@@ -1289,8 +1303,13 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
         check("attention " + f + " " + std::string(facts.name) + " window " +
                   std::to_string(v.windowTokens) + (v.rotated ? " rope" : " nope"),
               kAttentionHistories, [&](uint32_t rows, uint32_t history) {
-                const AttentionPlan plan = chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
-                return plan.splitPipeline() + " " + plan.reducePipeline();
+                // A layout of no paged attention (Hy4's latent
+                // attention, whose prefill runs its own kernels) is refused
+                // alike at every chunk, as the golden records it.
+                return attempt([&] {
+                  const AttentionPlan plan = chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
+                  return plan.splitPipeline() + " " + plan.reducePipeline();
+                });
               });
     }
     // Relative attention's kernels as a chunk runs them, a dispatch's direct
@@ -1425,7 +1444,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
     attentionTilesHold(" B" + std::to_string(lanes),
                        plans.decodeRowClasses(most, std::nullopt, {.relativeAttention = true}, lanes), lanes);
-  model::forEachFamily([&](const auto &family) {
+  forEachKernelFamily([&](const auto &family) {
     if (family.ffnKind != model::QwenFfnKind::SparseMoe) return;
     const std::string f(family.family);
     for (const MoeFormatSet &set : moeFormatSets()) {

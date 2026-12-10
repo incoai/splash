@@ -54,7 +54,7 @@ struct NativeArguments final {
   // --cache-dir: where persistent caches live; empty for the default,
   // ~/Library/Caches/Splash/prefix-cache.
   std::filesystem::path cacheRoot;
-  kv::Format kvFormat = kv::Format::Int8;
+  std::optional<kv::Format> kvFormat;  // --kv-format; none: the model's (ModelDescriptor::defaultKvFormat)
   ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
   // --cached-states exact: cached states keep stateFormat, not codes.
   bool exactCachedStates = false;

@@ -77,6 +77,9 @@ automatically:
 | Flint | [`unsloth/flint-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/flint-GGUF/tree/main) | [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit/tree/main) |
 | Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
 
+It also serves [Hy4-flash](docs/models.md#hy4-flash) from its GGUFs, which
+have no DFlash2 draft: one drafts with its MTP block where it holds one.
+
 MLX checkpoints support 2-, 3-, 4-, 5-, 6- and 8-bit affine quantization,
 MXFP4, MXFP8 and NVFP4, including mixed precision across layers.
 
@@ -114,7 +117,7 @@ tokens when memory permits. To override a setting, pass it to `splash serve`.
 | `--idle-release off` | Keep the model loaded while idle (default timeout: 10m). |
 | `--max-context 100K` | Set the context limit. |
 | `--language-only` | Skip vision and serve text only. |
-| `--kv-format bf16` | Use BF16 KV cache (Qwen4: also `nvfp4`). Default: INT8. |
+| `--kv-format bf16` | Use BF16 KV cache (Qwen4: also `nvfp4`, the 4-bit format it was trained with). Default: INT8. `rot8` rotates each head at INT8's size; `rot-k8v4` and `rot4` store it in 77% or 54% of INT8's memory, at more loss. |
 | `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
 | `--cached-states exact` | Cache recurrent states unquantized. Default: INT8. |
 | `--activations bf16` | Use BF16 activations. |

@@ -138,7 +138,8 @@ struct Fill {
 // |w| < 2^-16 or |w| >= 2^24, which it may round once), or as the F32 values of BF16 or F32
 // rows transposed, the source's rows the columns written (a checkpoint's
 // matrix stored transposed of the one its image holds, as Inkling 2's
-// relative bias is), every row in one step.
+// relative bias is), every row in one step; or as BF16 rows, a quantized
+// tensor's decoded and F32 rows rounded to the nearest BF16.
 enum class Conversion : uint8_t {
   None,
   NarrowToBfloat16,
@@ -146,7 +147,9 @@ enum class Conversion : uint8_t {
   Decay,
   DequantizeToFloat32,
   CenteredNorm,
-  TransposeToFloat32
+  TransposeToFloat32,
+  DequantizeToBfloat16,
+  RoundToBfloat16
 };
 // Rows written back to back, each value converted as `conversion` says.
 struct Copy {
@@ -424,13 +427,30 @@ private:
 // plane tile, its F32 or BF16 rows as stored or a quantized tensor repacked
 // with zero rows to a whole tile; Router, a MoE router [rows, columns] as
 // stored; RoutedExperts, the routed experts of the layer whose tensors' names
-// begin with `name`, `rows` experts `columns` wide over the geometry's
-// hiddenSize, and their scales (ImageBuilder::expertScales). A Values section
-// may instead gather its values from rows of other tensors (`gathered`, each
-// rows [first, first + count) of an F32 tensor, one after another), as a GGUF
-// may keep a layer's vectors in rows of tensors that every layer's share.
+// begin with `name`, `rows` experts `columns` wide over `inputs` (the
+// geometry's hiddenSize where 0), and their scales
+// (ImageBuilder::expertScales); DraftExperts, the same with BF16 or F16
+// experts as Q8_0 rows whatever --weights says, as a draft's weights load;
+// FloatRows, a tensor [rows, columns] as F32 rows of any type; Bfloat16Rows,
+// a tensor [rows, columns] as BF16 rows of any type; Embedding, the token
+// table [vocabularySize, hiddenSize] as stored. A Values section may instead
+// gather its values from rows of other tensors (`gathered`, each rows
+// [first, first + count) of an F32 tensor, one after another), as a GGUF may
+// keep a layer's vectors in rows of tensors that every layer's share.
 struct Section final {
-  enum class Kind : uint8_t { Norm, Values, Quantized, FloatTensor, SmallProjection, Router, RoutedExperts };
+  enum class Kind : uint8_t {
+    Norm,
+    Values,
+    Quantized,
+    FloatTensor,
+    SmallProjection,
+    Router,
+    RoutedExperts,
+    DraftExperts,
+    FloatRows,
+    Bfloat16Rows,
+    Embedding
+  };
   struct Rows final {
     std::string tensor;
     uint64_t first = 0;
@@ -444,6 +464,7 @@ struct Section final {
   // A FloatTensor whose BF16 rows widen to F32: a message gate whose call
   // mixes BF16 and other formats, which the fused kernels take in one.
   bool widened = false;
+  uint64_t inputs = 0;
 };
 
 // The images of a target whose family lists its images' tensors: its
@@ -452,11 +473,30 @@ struct Section final {
 // (token_embd.weight), laid out as planImages lays out its families' (the
 // metadata is the family's to check: MetadataCheck). Throws GgufError naming
 // every missing tensor, every tensor of a type this build cannot load and
-// every tensor no section reads.
+// every tensor no section reads but those of `readApart`, which the family
+// reads apart from its images (a table that only streams).
 [[nodiscard]] std::vector<Image> planTargetImages(const GgufFile &file, const QwenTargetDimensions &geometry,
                                                   uint32_t layerImages, PlanOptions options,
                                                   const std::function<std::vector<Section>(uint32_t)> &layer,
-                                                  const std::vector<Section> &head);
+                                                  const std::vector<Section> &head,
+                                                  const std::vector<std::string> &readApart = {});
+
+// An image of a family's sections apart from its target's (a draft's): its
+// name, and the layer and type its record states.
+struct SectionImage final {
+  std::string name;
+  uint32_t layer = 0;
+  uint32_t type = 0;
+  std::vector<Section> sections;
+};
+
+// The images `images` list, in order, from a GGUF that may hold tensors they
+// do not read (a draft block beside its target's layers). Throws GgufError
+// naming, after `what`, every missing tensor and every tensor of a type this
+// build cannot load.
+[[nodiscard]] std::vector<Image> planSectionImages(const GgufFile &file, const QwenTargetDimensions &geometry,
+                                                   PlanOptions options, std::string_view what,
+                                                   const std::vector<SectionImage> &images);
 
 // Where the GGUF holds the rows of the tensor `name`, a table of `columns`
 // values a row whose image copies its rows as stored (a family's

@@ -20,6 +20,9 @@ persistent | --max-cache-disk 5G --persistent-cache | auto auto 5368709120 --per
 persistent_dir | --max-cache-disk 5G --persistent-cache --cache-dir /srv/cache | auto auto 5368709120 --persistent-cache on --cache-dir /srv/cache
 bf16 | --kv-format bf16 | auto auto --kv-format bf16
 nvfp4 | --kv-format nvfp4 | auto auto --kv-format nvfp4
+rot8 | --kv-format rot8 | auto auto --kv-format rot8
+rot_k8v4 | --kv-format rot-k8v4 | auto auto --kv-format rot-k8v4
+rot4 | --kv-format rot4 | auto auto --kv-format rot4
 disk_bf16 | --max-cache-disk 5G --kv-format bf16 | auto auto 5368709120 --kv-format bf16
 state_bf16 | --state-format bf16 | auto auto --state-format bf16
 idle_release | --idle-release 30m | auto auto --idle-release 1800.0
@@ -37,7 +40,7 @@ verify_rows_all | --verify-rows all | auto auto --verify-rows all
 verify_rows_auto | --verify-rows auto | auto auto
 max_concurrent_requests | --max-concurrent-requests 8 | auto auto --max-concurrent-requests 8
 max_concurrent_requests_default | --max-concurrent-requests 4 | auto auto
-kv_format_default | --kv-format int8 | auto auto
+kv_format_int8 | --kv-format int8 | auto auto --kv-format int8
 state_format_default | --state-format fp32 | auto auto
 cached_states_exact | --cached-states exact | auto auto --cached-states exact
 cached_states_default | --cached-states int8 | auto auto

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""fp32 reference for the vision tower of an installed model: Qwen3.5's or
-Inkling 2's.
+"""fp32 reference for the vision tower of an installed model: Qwen3.5's,
+Inkling 2's or Hy4-flash's.
 
 This is the executable specification the native Metal encoder is graded
 against. It reads the vision weights of an installed model from the source the
@@ -22,13 +22,22 @@ token in front, a LayerNorm, 23 pre-norm blocks with LayerScale and 2D rotary
 attention over interleaved pairs, and the 2x2 merge into its two-layer
 projector (encode_inkling).
 
+Hy4-flash's tower (a clip hy_v4_flash projector) encodes resized uint8 RGB
+pixels of 16-pixel patches, row-major: patch embedding with its bias plus the
+learned 128x128 position table resampled bilinearly onto the patch grid with
+the scale factor (side + 0.1) / 128, half-pixel centres and clamped edges; 27
+pre-norm blocks of LayerNorm (epsilon 1e-5) and full attention without RoPE,
+an MLP with tanh GELU; then RMSNorm, the 2x2 stride-2 conv with erf GELU, the
+1x1 conv, and its newline embedding after each row of merged tokens
+(encode_hy4).
+
     python dev/tools/vision_reference.py MODEL_ROOT OUT_DIR
 
 writes a small deterministic parity fixture (pixels, grid, fp32 embeddings)
 consumed by ``dev/tests/engine/vision_encoder_test.mm``. The fixtures in
 ``dev/tests/fixtures/vision-parity/`` are the default image, 96x128 for a
-Qwen tower and 120x160 for Inkling's, but the 35B's, which is ``--height 192
---width 192``.
+Qwen or Hy4 tower and 120x160 for Inkling's, but the 35B's, which is
+``--height 192 --width 192``.
 """
 
 import argparse
@@ -54,6 +63,9 @@ ROPE_THETA = 10000.0
 INKLING_PATCH = 20
 INKLING_NORM_EPS = 1e-5
 INKLING_PAD = -1.0
+# Hy4-flash's tower: its position table's side over which (side + 0.1) / 128
+# scales the patch grid.
+HY4_POSITION_SIDE = 128
 
 
 @dataclass(frozen=True)
@@ -235,6 +247,8 @@ def load_model(root: Path) -> tuple[VisionLayout, dict]:
     config = json.loads((root / "config.json").read_text())
     if config.get("vision_config", {}).get("model_type") == "inkling2_vision":
         return INKLING_LAYOUT, inkling_weights(root / "vision" / "mmproj.gguf")
+    if config.get("model_type") == "hy_v4_flash":
+        return HY4_LAYOUT, hy4_weights(root / "vision" / "mmproj.gguf")
     layout = VisionLayout(out_hidden=config["text_config"]["hidden_size"])
     mmproj = root / "vision" / "mmproj.gguf"
     if mmproj.exists():
@@ -572,6 +586,127 @@ def encode_inkling(weights: dict, pixels: np.ndarray, content=None) -> np.ndarra
     return merged @ weights["mm.2.weight"].T
 
 
+HY4_LAYOUT = VisionLayout(
+    depth=27,
+    hidden=1152,
+    patch_dim=3 * PATCH * PATCH,
+    intermediate=4304,
+    merged_hidden=4608,
+    out_hidden=3072,
+    heads=16,
+    position_grid_side=HY4_POSITION_SIDE,
+)
+
+
+def hy4_weights(mmproj: Path) -> dict:
+    """The fp32 weights of a clip hy_v4_flash projector by its tensor names.
+    The patch embedding is [hidden, channel, patch-row, patch-col], which
+    encode_hy4 orders a patch's values by."""
+    names = list(gguf.Metadata(mmproj, tensors=True).tensors)
+    weights = read_gguf_tensors(mmproj, names, "hy_v4_flash")
+    weights["v.patch_embd.weight"] = weights["v.patch_embd.weight"].reshape(
+        HY4_LAYOUT.hidden, HY4_LAYOUT.patch_dim
+    )
+    return weights
+
+
+def hy4_positions(table: np.ndarray, grid_h: int, grid_w: int) -> np.ndarray:
+    """The learned position table resampled onto the patch grid, row-major,
+    in float32 as llama.cpp's hunyuanvl resample computes it: source index
+    (i + 0.5) / ((size + 0.1) / side) - 0.5, edges clamped."""
+    side = HY4_POSITION_SIDE
+    grid = table.reshape(side, side, -1)
+
+    def taps(size):
+        scale = np.float32(size + np.float32(0.1)) / np.float32(side)
+        source = (
+            np.arange(size, dtype=np.float32) + np.float32(0.5)
+        ) / scale - np.float32(0.5)
+        lower = np.floor(source).astype(np.int64)
+        first = np.clip(lower, 0, side - 1)
+        second = np.clip(lower + 1, 0, side - 1)
+        upper = np.clip(source - first.astype(np.float32), 0, 1).astype(np.float32)
+        return first, second, np.float32(1) - upper, upper
+
+    y0, y1, wy0, wy1 = taps(grid_h)
+    x0, x1, wx0, wx1 = taps(grid_w)
+    out = (
+        (wy0[:, None] * wx0[None, :])[..., None] * grid[y0][:, x0]
+        + (wy0[:, None] * wx1[None, :])[..., None] * grid[y0][:, x1]
+        + (wy1[:, None] * wx0[None, :])[..., None] * grid[y1][:, x0]
+        + (wy1[:, None] * wx1[None, :])[..., None] * grid[y1][:, x1]
+    )
+    return out.reshape(grid_h * grid_w, -1).astype(np.float32)
+
+
+def encode_hy4(weights: dict, pixels: np.ndarray) -> np.ndarray:
+    """pixels: uint8 (H, W, 3), sides divisible by 32 -> fp32
+    ((H / 32) * (W / 32 + 1), 3072) language-space embeddings: each row of
+    merged tokens, row-major, then the newline embedding."""
+    layout = HY4_LAYOUT
+    grid_h, grid_w = pixels.shape[0] // PATCH, pixels.shape[1] // PATCH
+    x = pixels.astype(np.float32) / np.float32(127.5) - np.float32(1)
+    # (h, 16, w, 16, 3) -> (h * w, 768) in (channel, row, col) order.
+    patches = x.reshape(grid_h, PATCH, grid_w, PATCH, 3).transpose(0, 2, 4, 1, 3)
+    patches = patches.reshape(grid_h * grid_w, layout.patch_dim)
+    hidden = linear(
+        patches, weights["v.patch_embd.weight"], weights["v.patch_embd.bias"]
+    )
+    hidden = hidden + hy4_positions(weights["v.position_embd.weight"], grid_h, grid_w)
+    tokens = hidden.shape[0]
+    head_dim = layout.hidden // layout.heads
+    for block in range(layout.depth):
+        p = f"v.blk.{block}."
+
+        def project(values, name):
+            return linear(
+                values, weights[p + name + ".weight"], weights[p + name + ".bias"]
+            )
+
+        normalized = inkling_layer_norm(
+            hidden, weights[p + "ln1.weight"], weights[p + "ln1.bias"]
+        )
+        heads = (tokens, layout.heads, head_dim)
+        queries = project(normalized, "attn_q").reshape(heads)
+        keys = project(normalized, "attn_k").reshape(heads)
+        values = project(normalized, "attn_v").reshape(heads)
+        context = np.empty_like(queries)
+        for head in range(layout.heads):
+            scores = (queries[:, head] @ keys[:, head].T) / np.sqrt(
+                np.float32(head_dim)
+            )
+            scores -= scores.max(axis=-1, keepdims=True)
+            probabilities = np.exp(scores)
+            probabilities /= probabilities.sum(axis=-1, keepdims=True)
+            context[:, head] = probabilities @ values[:, head]
+        hidden = hidden + project(context.reshape(tokens, -1), "attn_out")
+        normalized = inkling_layer_norm(
+            hidden, weights[p + "ln2.weight"], weights[p + "ln2.bias"]
+        )
+        hidden = hidden + project(gelu_tanh(project(normalized, "ffn_up")), "ffn_down")
+    normalized = (
+        hidden
+        / np.sqrt((hidden * hidden).mean(axis=-1, keepdims=True) + INKLING_NORM_EPS)
+        * weights["mm.pre_norm.weight"]
+    )
+    # The 2x2 stride-2 conv over (h, w, C): each merged token's patches in
+    # (row, col) order, against the kernel [out][C][row][col].
+    merged = normalized.reshape(grid_h // MERGE, MERGE, grid_w // MERGE, MERGE, -1)
+    merged = merged.transpose(0, 2, 4, 1, 3).reshape(
+        (grid_h // MERGE) * (grid_w // MERGE), -1
+    )
+    kernel = weights["mm.0.weight"].reshape(layout.merged_hidden, -1)
+    up = gelu_erf(linear(merged, kernel, weights["mm.0.bias"])).astype(np.float32)
+    down = linear(
+        up, weights["mm.2.weight"].reshape(layout.out_hidden, -1), weights["mm.2.bias"]
+    )
+    rows = down.reshape(grid_h // MERGE, grid_w // MERGE, layout.out_hidden)
+    newline = np.broadcast_to(
+        weights["v.image_newline"], (grid_h // MERGE, 1, layout.out_hidden)
+    )
+    return np.concatenate([rows, newline], axis=1).reshape(-1, layout.out_hidden)
+
+
 def fixture_image(height: int = 96, width: int = 128) -> np.ndarray:
     """A deterministic image with structure along both axes and all channels."""
     rows = np.arange(height, dtype=np.float32)[:, None]
@@ -597,6 +732,8 @@ def write_fixture(root: Path, out: Path, height=None, width=None, content=None) 
         pixels[:, content[1] :] = 0
     if inkling:
         expected = encode_inkling(weights, pixels, content).astype(np.float32)
+    elif layout == HY4_LAYOUT:
+        expected = encode_hy4(weights, pixels).astype(np.float32)
     else:
         expected = encode(layout, weights, pixels).astype(np.float32)
     out.mkdir(parents=True, exist_ok=True)

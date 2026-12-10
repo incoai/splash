@@ -42,7 +42,7 @@ void requireSegment(const QuantizedSegment &segment, uint32_t output, uint32_t i
 // block's slots and routed formats and sizes.
 void validate(const BlockMoeWeights &weights, MoeShape shape) {
   const uint32_t hidden = shape.hiddenSize, intermediate = shape.expertIntermediateSize;
-  requireSegment(weights.router, shape.experts, hidden, true, "MoE router");
+  requireSegment(weights.router, shape.experts, shape.routerInputWidth(), true, "MoE router");
   if (shape.sharedGate) {
     requireSegment(weights.sharedScalarGate, 1, hidden, true, "MoE shared scalar gate");
     // The select kernel reads the scalar gate's fp32 weights.
@@ -341,7 +341,26 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
   group.lanes = lanes;
-  MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
+  const metal::MetalBuffer &routerInput = buffers.routerInput ? buffers.routerInput : buffers.input;
+  if (shape.routerInputWidth() != shape.hiddenSize && !buffers.routerInput)
+    throw std::invalid_argument("MoE requires its separate router input");
+  // Hy4's one-row step (MoeShape::flooredRouting): its selection and
+  // grouping in one threadgroup (moe_route_group_f32_e512_sigmoid_biased_s0,
+  // whose 512-slot instance alone exists), bit for bit the two kernels.
+  if (rows == 1 && !lanes && shape.flooredRouting && shape.routerWidth() == SPLASH_MOE_WIDE_EXPERT_SLOTS) {
+    addGgufFloat(graph, routerInput, weights.router, scratch.groupedInput, rows, shape.routerWidth(), 0,
+                 FloatOutput::Float32, plan.configuration().ggufRouterTile);
+    const MoeRouteGroupParams both{
+        {{rows, shape.routerInputWidth(), shape.experts, shape.expertsPerToken}, shape.routedScale}, group};
+    std::vector<metal::MetalBuffer> bindings{scratch.groupedInput, weights.selectionBias, scratch.selectedExperts,
+                                             scratch.routingWeights, scratch.tileDescriptors, scratch.tileCount,
+                                             scratch.groupedRoutes, scratch.routeRows, weights.slotTable,
+                                             scratch.expertSlots};
+    graph.add(routingKernel("moe_route_group_f32", shape, &CompiledMoeRouting::selectSuffix), std::move(bindings),
+              both, {1, 1, 1}, {shape.routerWidth(), 1, 1});
+    return;
+  }
+  MoE::addRoutes(graph, routerInput, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
                  plan.configuration().ggufRouterTile);
   // The expert passes launch the live tiles alone, on grids the grouping
@@ -421,8 +440,9 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
   // kernel of that width reads, which weights gated shared slices by the
   // sigmoid of the input's product with the scalar gate.
   const uint32_t width = shape.routerWidth();
+  if (router.inputSize != shape.routerInputWidth()) throw std::invalid_argument("invalid MoE router width");
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerTile);
-  const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken};
+  const MoeRouteParams route{rows, shape.routerInputWidth(), shape.experts, shape.expertsPerToken};
   const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
   if (shape.selectionBias) {
     graph.add(select, {scores, selectionBias, selected, routingWeights}, MoeBiasedRouteParams{route, shape.routedScale},

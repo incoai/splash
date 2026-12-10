@@ -17,7 +17,8 @@ constant uint SplashKvPageTokens = SPLASH_TARGET_KV_BLOCK_TOKENS;
 
 // A page format as the kernels take it (kv::Format, kv::FormatFacts on the
 // host), named by the CacheElement its kernels are compiled for: int8_t
-// (INT8), bfloat (BF16) or SplashKvNvfp4 (NVFP4). Its trait states the
+// (INT8), bfloat (BF16), SplashKvNvfp4 (NVFP4) or a rotated format's
+// SplashKvRotated (below). Its trait states the
 // element its keys' and values' planes store (Stored) and the one an
 // attention stages them as (Staged), the bits a dimension takes (DataBits),
 // and its scales: one fp32 per (KV head, token) of each tensor that the
@@ -55,23 +56,89 @@ template <> struct SplashKvFormat<SplashKvNvfp4> {
   static constexpr constant uint ScaleBlock = 16;
 };
 
+// The rotated formats (kv::FormatFacts::rotated), SplashKvRotated<KeyBits,
+// ValueBits>: each head turned by one fixed rotation (kv_rotation.h), whose
+// keys and values a plane each stores as INT8 codes (8 bits) or as 4-bit
+// codes with an int8 factor of the row's scale per SplashKvCodeGroup
+// dimensions (kv_packed.h), each with INT8's fp32 scale per (KV head, token),
+// and staged as INT8's codes, so that an attention runs INT8's arithmetic.
+// Its trait's Stored and DataBits are its keys'; SplashKvPlanes states each
+// plane's.
+template <uint KeyBits, uint ValueBits> struct SplashKvRotated {};
+using SplashKvR8 = SplashKvRotated<8, 8>;
+using SplashKvRK8V4 = SplashKvRotated<8, 4>;
+using SplashKvR4 = SplashKvRotated<4, 4>;
+template <uint K, uint V> struct SplashKvFormat<SplashKvRotated<K, V>> {
+  static_assert((K == 8 || K == 4) && (V == 8 || V == 4), "INT8 or 4-bit codes");
+  using Stored = conditional_t<K == 8, int8_t, uchar>;
+  using Staged = int8_t;
+  using Scale = float;
+  static constexpr constant uint DataBits = K;
+  static constexpr constant bool TokenScales = true;
+  static constexpr constant uint ScaleBlock = 0;
+};
+
+// The dimensions of a group whose factor a rotated plane of 4-bit codes
+// holds (kv::FormatFacts::codeGroup, kv_packed.h).
+constant uint SplashKvCodeGroup = 32;
+
+// A format's two planes: the element each stores and the bits a dimension
+// takes there, the trait's Stored and DataBits for keys and values alike but
+// in a rotated format, which stores each at its own width (Rotated). A plane
+// of fewer than 8 bits of a rotated format (Grouped) holds two codes' low
+// four bits a byte, and its group factors past them.
+template <typename CacheElement> struct SplashKvPlanes {
+  using Key = typename SplashKvFormat<CacheElement>::Stored;
+  using Value = typename SplashKvFormat<CacheElement>::Stored;
+  static constexpr constant uint KeyBits = SplashKvFormat<CacheElement>::DataBits;
+  static constexpr constant uint ValueBits = SplashKvFormat<CacheElement>::DataBits;
+  static constexpr constant bool Rotated = false;
+};
+template <uint K, uint V> struct SplashKvPlanes<SplashKvRotated<K, V>> {
+  using Key = conditional_t<K == 8, int8_t, uchar>;
+  using Value = conditional_t<V == 8, int8_t, uchar>;
+  static constexpr constant uint KeyBits = K;
+  static constexpr constant uint ValueBits = V;
+  static constexpr constant bool Rotated = true;
+};
+template <typename CacheElement, bool Values> constexpr bool splash_kv_grouped() {
+  using Planes = SplashKvPlanes<CacheElement>;
+  return Planes::Rotated && (Values ? Planes::ValueBits : Planes::KeyBits) < 8;
+}
+
 // Whether a format stores each dimension as one element of its own.
 template <typename CacheElement>
 constexpr bool splash_kv_element_per_dimension() {
-  return SplashKvFormat<CacheElement>::DataBits == 8 * sizeof(typename SplashKvFormat<CacheElement>::Stored);
+  using Planes = SplashKvPlanes<CacheElement>;
+  return Planes::KeyBits == 8 * sizeof(typename Planes::Key) && Planes::ValueBits == 8 * sizeof(typename Planes::Value);
 }
 
-// The bytes one (KV head, token) takes of keys (or values), and of their
-// scales.
-template <typename CacheElement, uint HeadDim> constexpr uint splash_kv_data_bytes() {
-  static_assert(HeadDim * SplashKvFormat<CacheElement>::DataBits % 8 == 0, "a token's row is whole bytes");
-  return HeadDim * SplashKvFormat<CacheElement>::DataBits / 8;
+// The bytes one (KV head, token) takes of keys (or Values, values), and of
+// their scales.
+template <typename CacheElement, uint HeadDim, bool Values = false> constexpr uint splash_kv_data_bytes() {
+  constexpr uint Bits = Values ? SplashKvPlanes<CacheElement>::ValueBits : SplashKvPlanes<CacheElement>::KeyBits;
+  static_assert(HeadDim * Bits % 8 == 0, "a token's row is whole bytes");
+  return HeadDim * Bits / 8 + (splash_kv_grouped<CacheElement, Values>() ? HeadDim / SplashKvCodeGroup : 0);
 }
 template <typename CacheElement, uint HeadDim> constexpr uint splash_kv_scale_bytes() {
   using Format = SplashKvFormat<CacheElement>;
   static_assert(!Format::ScaleBlock || HeadDim % Format::ScaleBlock == 0, "a head holds whole scale blocks");
-  return Format::TokenScales ? sizeof(float) : Format::ScaleBlock ? HeadDim / Format::ScaleBlock : 0;
+  if constexpr (Format::TokenScales)
+    return sizeof(float);
+  else if constexpr (Format::ScaleBlock != 0)
+    return HeadDim / Format::ScaleBlock;
+  else
+    return 0;
 }
+
+// The rotated formats' kernels of an attention geometry, as X(name,
+// CacheElement, ...): each kernel list instantiates every geometry for them
+// beside its INT8 and BF16 lines (ops::CompiledAttention::formats), the name
+// the planner selects (kv::FormatFacts::kernelPrefix) and its trait above.
+#define SPLASH_KV_ROTATED_FORMATS(X, ...)                                                                   \
+  X(r8, SplashKvR8, __VA_ARGS__)                                                                            \
+  X(rk8v4, SplashKvRK8V4, __VA_ARGS__)                                                                      \
+  X(r4, SplashKvR4, __VA_ARGS__)
 
 // An element's index in a layer's region of one tensor of a format of one
 // element a dimension: its page's slab, then its place in the slab

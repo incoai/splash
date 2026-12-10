@@ -231,6 +231,7 @@ def encode_prompt(
                 add_generation_prompt=True,
             ),
         },
+        chat_format=chat_format,
     )
     if chat_format.think_start_ids:
         rendered += chat_format.think_open + chat_format.think_close

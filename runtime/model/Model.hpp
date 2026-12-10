@@ -196,7 +196,8 @@ struct ModelRequest final {
 };
 
 // One image in the prompt: the run of placeholder tokens it occupies (one per
-// merged 2x2 patch group, row-major over the merged grid), the patch grid of
+// merged 2x2 patch group, row-major over the merged grid, and in Hy4's tower
+// one more after each merged row: ops::ImageGrid::tokens), the patch grid of
 // the image's prepared pixels, in patches of the model's tower's side
 // (ModelCapabilities::imagePatchPixels), the image's own pixels at its top
 // left, before the padding to that grid (zero: the whole grid), and a 128-bit
@@ -222,21 +223,42 @@ struct ImageSpan final {
   bool operator==(const ImageSpan &) const = default;
 };
 
+// The rows of an image among positions [first, first + rows): the first
+// image row they take (`source`), the destination row of the first one (row
+// `row` holding position `first`) and how many; none when the image has no
+// row there. Its rows are copied wherever a pass reads a position's input
+// embedding: the trunk's, and Hy4's MTP block's.
+struct ImageRowRun final {
+  uint32_t source = 0, destination = 0, count = 0;
+};
+
+[[nodiscard]] inline std::optional<ImageRowRun> imageRowRun(const ImageSpan &span, uint64_t first, uint32_t rows,
+                                                            uint32_t row) noexcept {
+  const uint64_t begin = std::max<uint64_t>(first, span.offset);
+  const uint64_t end = std::min<uint64_t>(first + rows, span.end());
+  if (begin >= end) return std::nullopt;
+  return ImageRowRun{static_cast<uint32_t>(begin - span.offset), row + static_cast<uint32_t>(begin - first),
+                     static_cast<uint32_t>(end - begin)};
+}
+
 // The first rule a request's image spans break, or none: each covers a valid
-// grid within the patch limit with one token per merged patch group, the
-// runs are sorted, disjoint and inside the prompt, and the pixels are the
-// grids' own, in patches of `patchPixels` a side.
+// grid within the patch limit with one token per merged patch group (and
+// where the tower ends each merged row with a newline, `rowNewlines`, one more
+// a merged row: ops::ImageGrid::tokens), the runs are sorted, disjoint and
+// inside the prompt, and the pixels are the grids' own, in patches of
+// `patchPixels` a side.
 [[nodiscard]] inline std::optional<std::string_view>
 imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
-                          uint64_t pixelBytes, uint32_t patchPixels) noexcept {
+                          uint64_t pixelBytes, uint32_t patchPixels, bool rowNewlines = false) noexcept {
   uint64_t previousEnd = 0;
   uint64_t gridPixelBytes = 0;
   for (const ImageSpan &span : spans) {
     const ops::ImageGrid grid = span.grid();
     if (!grid.valid() || grid.patches() > ops::kMaximumImagePatches)
       return "image grid must be even-sided and within the patch limit";
-    if (span.tokens != grid.mergedTokens())
-      return "image span tokens must equal the merged grid size";
+    if (span.tokens != grid.tokens(rowNewlines))
+      return rowNewlines ? "image span tokens must equal the merged grid size and its rows"
+                         : "image span tokens must equal the merged grid size";
     if (uint64_t{span.contentHeight} > uint64_t{span.gridHeight} * patchPixels ||
         uint64_t{span.contentWidth} > uint64_t{span.gridWidth} * patchPixels)
       return "image content must lie inside its grid";
@@ -583,6 +605,9 @@ struct ModelCapabilities final {
   // The side of the square pixel patches of an image's grid (ImageSpan): its
   // vision tower's (ops::VisionLayout::patchSize).
   uint32_t imagePatchPixels = ops::kImagePatchPixels;
+  // Whether its tower ends each row of an image's merged tokens with a
+  // newline token (Hy4's), which an image span counts (ImageSpan).
+  bool imageRowNewlines = false;
 };
 
 // A tier copy of one block's page, as reads of spilled K/V reach it on any
@@ -795,6 +820,9 @@ commandViolation(const CommandLimits &limits, const BatchPlan &plan,
   }
   if (rows > limits.commandRows)
     return "a prefill command's rows exceed its chunks";
+  const LayerRange pass = passLayers(plan.layer, plan.passes - plan.pass, limits.layers);
+  if (pass.end - pass.first > limits.layersPerPass(static_cast<uint32_t>(rows)))
+    return "a prefill pass exceeds its operator tile budget";
   if (pastChunk > limits.lanesPastChunk)
     return "several lanes' rows run past a prefill chunk";
   if (indexed > limits.indexPageLanes)

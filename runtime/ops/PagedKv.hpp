@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/KvExtent.h"
 #include "metal/abi/PagedAttention.h"
 #include "metal/Allocation.hpp"
 
@@ -20,7 +21,14 @@ namespace splash::kv {
 // Selected once for a runtime and its entire page pool. Weight storage is
 // independent of the KV format; requests never change it while serving. Its
 // numeric value is never stored: caches, status and logs name it (FormatFacts).
-enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3 };
+enum class Format : uint32_t {
+  Int8 = 1,
+  BFloat16 = 2,
+  Nvfp4 = 3,
+  Rotated8 = 4,
+  RotatedK8V4 = 5,
+  Rotated4 = 6,
+};
 
 // What a format is, its row of kFormatFacts: the name its options, status
 // and caches give it; its kernels' name prefix (ops::kernelFormat); the bits
@@ -39,6 +47,20 @@ enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3 };
 // Any change to the bytes it stores renames it, so that a persistent cache
 // of the old bytes is never read as the new (engine::persistentCacheNamespace
 // names the format).
+//
+// The rotated formats store each head turned by one fixed orthogonal
+// rotation of its dimensions, the queries turned alike so that every score
+// is the unturned head's, and the attention's output turned back
+// (kernels/common/kv_rotation.h): a rotation spreads a head's outlier
+// dimensions over all of them, so that one fp32 scale per (KV head, token),
+// INT8's, fits every value. Rotated8 stores keys and values as INT8 codes,
+// Rotated4 as 4-bit codes, RotatedK8V4 keys as INT8 codes and values as 4-bit
+// codes: keys reach every score through the softmax, so their errors cost
+// more than the values'. A plane of fewer than
+// 8 bits holds, beside its codes, an int8 factor of the row's scale per
+// codeGroup dimensions (kernels/common/kv_packed.h). Their rows' last fields:
+// the values' bits where they differ from the keys' (dataBits), whether the
+// format rotates its heads, and the group of a factor.
 struct FormatFacts final {
   Format format;
   std::string_view name;
@@ -51,6 +73,9 @@ struct FormatFacts final {
   std::string_view scaleType;
   std::string_view storageTokenMajor;
   std::string_view storageDimensionMajor;
+  uint32_t valueBits = 0;
+  bool rotated = false;
+  uint32_t codeGroup = 0;
 };
 inline constexpr std::array kFormatFacts{
     FormatFacts{Format::Int8, "int8", "q8", 8, sizeof(float), 0, false, "symmetric_int8", "float32",
@@ -60,6 +85,17 @@ inline constexpr std::array kFormatFacts{
                 "bf16_k_token_major_v_dimension_major"},
     FormatFacts{Format::Nvfp4, "nvfp4", "nvfp4", 4, 0, 16, true, "e2m1_block16", "float8_e4m3",
                 "e2m1_e4m3_scale_per_16_k_token_major_v_token_major", ""},
+    FormatFacts{Format::Rotated8, "rot8", "r8", 8, sizeof(float), 0, false, "rotated_symmetric_int8", "float32",
+                "rotated_q8s8_f32_scale_per_token_head_k_token_major_v_token_major",
+                "rotated_q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major", 0, true, 0},
+    FormatFacts{Format::RotatedK8V4, "rot-k8v4", "rk8v4", 8, sizeof(float), 0, false,
+                "rotated_symmetric_int8_keys_4bit_group32_values", "float32",
+                "rotated_k_q8s8_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_token_major",
+                "rotated_k_q8s8_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_dimension_major", 4,
+                true, 32},
+    FormatFacts{Format::Rotated4, "rot4", "r4", 4, sizeof(float), 0, false, "rotated_symmetric_4bit_group32", "float32",
+                "rotated_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_token_major",
+                "rotated_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_dimension_major", 0, true, 32},
 };
 
 // A format's facts; nullptr for a value that names none.
@@ -92,6 +128,15 @@ using Formats = uint32_t;
 // INT8 and BF16, the formats every family takes and every attention geometry
 // is compiled for.
 inline constexpr Formats kElementFormats = formatBit(Format::Int8) | formatBit(Format::BFloat16);
+// The rotated formats, which every attention geometry is compiled for too,
+// and a family takes where its heads' width takes the rotation
+// (SPLASH_KV_ROTATION_FITS).
+inline constexpr Formats kRotatedFormats = [] {
+  Formats rotated = 0;
+  for (const FormatFacts &facts : kFormatFacts)
+    if (facts.rotated) rotated |= formatBit(facts.format);
+  return rotated;
+}();
 inline constexpr Formats kAllFormats = [] {
   Formats all = 0;
   for (const FormatFacts &facts : kFormatFacts) all |= formatBit(facts.format);
@@ -110,10 +155,32 @@ inline constexpr Formats kAllFormats = [] {
   return choices;
 }
 
+// The storage of a layout whose row a token is both its key and its value
+// (Layout::sharedKeyValue): BF16 keys, or a format's rows of the latent
+// (Layout::latentRows): INT8's, Rotated8's or Rotated4's.
+[[nodiscard]] constexpr std::string_view sharedStorageFormatName(Format format) noexcept {
+  switch (format) {
+  case Format::Int8: return "q8s8_f32_scale_per_token_128_bf16_rope_k_token_major";
+  case Format::BFloat16: return "bf16_k_token_major";
+  case Format::Rotated8: return "rotated_q8s8_f32_scale_per_token_128_bf16_rope_k_token_major";
+  case Format::Rotated4: return "rotated_q4_i8_factor_per_32_f32_scale_per_token_128_bf16_rope_k_token_major";
+  case Format::Nvfp4:
+  case Format::RotatedK8V4: break;
+  }
+  return "invalid";
+}
+
 [[nodiscard]] constexpr std::string_view storageFormatName(Format format, bool valuesTokenMajor) noexcept {
   const FormatFacts *facts = formatFacts(format);
   if (!facts || (!valuesTokenMajor && facts->tokenMajorValuesOnly)) return "invalid";
   return valuesTokenMajor ? facts->storageTokenMajor : facts->storageDimensionMajor;
+}
+
+// Whether a format stores its heads rotated (FormatFacts::rotated): its
+// queries turn as its keys do, and its attention turns each output row back.
+[[nodiscard]] constexpr bool rotated(Format format) noexcept {
+  const FormatFacts *facts = formatFacts(format);
+  return facts && facts->rotated;
 }
 
 // What a pool page holds. A Full page holds K/V in its slots
@@ -240,8 +307,9 @@ enum class Reads : uint8_t { EveryPage, SelectedBlocks };
 // dimension-major values.
 [[nodiscard]] constexpr bool valuesTokenMajorFor(Reads reads) noexcept { return reads == Reads::SelectedBlocks; }
 
-// Physical KV geometry: Page32, in one of the formats (FormatFacts). Layer and
-// head counts vary by target.
+// Physical KV geometry: Page32, in one of the formats (FormatFacts); a shared
+// key-value layout's quantized formats are latent rows (latentRows). Layer
+// and head counts vary by target.
 struct Layout final {
   uint32_t attentionLayers = 0;
   uint32_t kvHeads = 0;
@@ -265,20 +333,36 @@ struct Layout final {
   uint64_t windowedLayers = 0;
   // How an attention reads the pages.
   Reads reads = Reads::EveryPage;
+  // Whether one stored row a token is both its key and its value (absorbed
+  // latent attention, whose values are its keys' latent): such a layout
+  // holds BF16 keys, or quantized rows of the latent with its RoPE part in
+  // BF16 (latentRows), and no values.
+  bool sharedKeyValue = false;
 
-  // A block-selecting reader gathers token-major values, and only it reads
-  // a block index.
+  [[nodiscard]] constexpr std::string_view storageName() const noexcept {
+    return sharedKeyValue ? sharedStorageFormatName(format) : storageFormatName(format, valuesTokenMajor);
+  }
+  [[nodiscard]] constexpr std::string_view valueLayoutName() const noexcept {
+    return sharedKeyValue ? "key_prefix" : valuesTokenMajor ? "token_major" : "dimension_major";
+  }
+
+  // A block-selecting reader gathers token-major values, and only it, or
+  // keys-only MLA's own reader of every page, reads a block index.
   // A window bounds some layers but not all, and a block index lives in a
-  // block's one page, so a windowed layout has none.
+  // block's one page, so a windowed layout has none. A shared key-value
+  // layout's rows are read on every page, with no window: no reader selects
+  // their blocks, so they never spill a block alone (spillable).
   [[nodiscard]] constexpr bool valid() const noexcept {
     return attentionLayers && kvHeads && headDimension && validFormat(format) &&
+           (!sharedKeyValue || format == Format::BFloat16 || latentRows()) && !windowTokens == !windowedLayers &&
+           (!sharedKeyValue || (reads == Reads::EveryPage && !windowedLayers)) &&
            (!formatFacts(format)->tokenMajorValuesOnly || valuesTokenMajor) &&
            (!formatFacts(format)->scaleBlock || headDimension % formatFacts(format)->scaleBlock == 0) &&
-           !windowTokens == !windowedLayers &&
+           (!rotated(format) || (sharedKeyValue ? latentRows() : SPLASH_KV_ROTATION_FITS(headDimension))) &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
            (!windowedLayers || !indexDimension) && (reads != Reads::SelectedBlocks || valuesTokenMajor) &&
-           (!indexDimension || reads == Reads::SelectedBlocks);
+           (!indexDimension || reads == Reads::SelectedBlocks || sharedKeyValue);
   }
   [[nodiscard]] constexpr bool windowed(uint32_t layer) const noexcept {
     return layer < 64 && (windowedLayers >> layer & 1);
@@ -331,39 +415,94 @@ struct Layout final {
   [[nodiscard]] constexpr uint32_t windowPages() const noexcept {
     return (windowTokens + kPageTokens - 1) / kPageTokens;
   }
+  // Whether a page holds rows of a shared key-value latent
+  // (SPLASH_KV_LATENT_ROW_BYTES, kernels/common/kv_latent.h): the head's
+  // first headDimension - SPLASH_KV_LATENT_ROPE values in a width its store
+  // takes (SPLASH_KV_LATENT_FITS, a power of two a rotation turns), in a
+  // format of an fp32 scale a (KV head, token) and one width for keys and
+  // values, 8 bits or 4 with group factors (FormatFacts: INT8, Rotated8,
+  // Rotated4), since a row is its key and its value at once.
+  [[nodiscard]] constexpr uint32_t latentBits() const noexcept {
+    const FormatFacts *facts = formatFacts(format);
+    if (!sharedKeyValue || !facts || !facts->tokenScaleBytes || (facts->valueBits && facts->valueBits != facts->dataBits))
+      return 0;
+    return facts->dataBits == 8 || (facts->dataBits == 4 && facts->codeGroup == 32) ? facts->dataBits : 0;
+  }
+  [[nodiscard]] constexpr bool latentRows() const noexcept {
+    const uint32_t latent = headDimension > SPLASH_KV_LATENT_ROPE ? headDimension - SPLASH_KV_LATENT_ROPE : 0;
+    return latentBits() && SPLASH_KV_LATENT_FITS(latent, latentBits());
+  }
   // The values of a (KV head, token) each scale covers: a head's for INT8,
-  // a block's for NVFP4, none for BF16.
+  // a block's for NVFP4, none for BF16; a latent row's group of
+  // SPLASH_KV_LATENT_GROUP for a shared key-value layout's latent rows.
   [[nodiscard]] constexpr uint32_t elementsPerScale() const noexcept {
+    if (sharedKeyValue) return latentRows() ? SPLASH_KV_LATENT_GROUP : 0;
     const FormatFacts *facts = formatFacts(format);
     return !facts ? 0 : facts->tokenScaleBytes ? headDimension : facts->scaleBlock;
   }
   [[nodiscard]] constexpr uint64_t elementsPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} * kvHeads * headDimension;
   }
+  // A latent row holds its scales (none apart).
   [[nodiscard]] constexpr uint64_t scalesPerTensorLayerPage() const noexcept {
-    return elementsPerScale() ? elementsPerLayerPage() / elementsPerScale() : 0;
+    return elementsPerScale() && !sharedKeyValue ? elementsPerLayerPage() / elementsPerScale() : 0;
   }
-  // A (KV head, token)'s bytes of keys or values, and of their scales.
+  // A (KV head, token)'s bytes of keys, and of values in a format that
+  // stores them at the keys' width (all but a rotated format with a
+  // valueBits of its own, valueBytesPerTokenHead), and of their scales. A
+  // plane of fewer than 8 bits with group factors holds a factor byte per
+  // codeGroup dimensions beside its codes. A shared key-value layout's
+  // latent row holds its scales (none apart), and it has no values.
   [[nodiscard]] constexpr uint32_t dataBytesPerTokenHead() const noexcept {
+    if (latentRows()) return static_cast<uint32_t>(SPLASH_KV_LATENT_ROW_BYTES(uint64_t{headDimension}, latentBits()));
     const FormatFacts *facts = formatFacts(format);
-    return facts ? headDimension * facts->dataBits / 8 : 0;
+    return facts ? planeBytesPerTokenHead(facts->dataBits) : 0;
+  }
+  [[nodiscard]] constexpr uint32_t valueBytesPerTokenHead() const noexcept {
+    const FormatFacts *facts = formatFacts(format);
+    if (sharedKeyValue) return 0;
+    return facts && facts->valueBits ? planeBytesPerTokenHead(facts->valueBits) : dataBytesPerTokenHead();
+  }
+  [[nodiscard]] constexpr uint32_t planeBytesPerTokenHead(uint32_t bits) const noexcept {
+    const FormatFacts *facts = formatFacts(format);
+    return headDimension * bits / 8 + (facts && facts->codeGroup && bits < 8 ? headDimension / facts->codeGroup : 0);
+  }
+  // The parts of a KV head's slab of keys (or `values`) in a page, in order,
+  // each [token][...], as bytes a token: a grouped plane's 4-bit codes and
+  // its group factors (kernels/common/kv_packed.h); any other plane's row
+  // alone, a shared key-value layout's latent row among them.
+  [[nodiscard]] constexpr std::array<uint64_t, 2> tokenParts(bool values) const noexcept {
+    if (sharedKeyValue) return {values ? 0u : dataBytesPerTokenHead(), 0};
+    const FormatFacts *facts = formatFacts(format);
+    const uint32_t bits = !facts ? 0 : values && facts->valueBits ? facts->valueBits : facts->dataBits;
+    if (facts && facts->codeGroup && bits < 8) return {headDimension / 2u, headDimension / facts->codeGroup};
+    return {values ? valueBytesPerTokenHead() : dataBytesPerTokenHead(), 0};
   }
   [[nodiscard]] constexpr uint32_t scaleBytesPerTokenHead() const noexcept {
     const FormatFacts *facts = formatFacts(format);
-    return !facts ? 0 : facts->tokenScaleBytes ? facts->tokenScaleBytes
-                    : facts->scaleBlock        ? headDimension / facts->scaleBlock
-                                               : 0;
+    return !facts || sharedKeyValue ? 0
+           : facts->tokenScaleBytes ? facts->tokenScaleBytes
+           : facts->scaleBlock      ? headDimension / facts->scaleBlock
+                                    : 0;
   }
-  // Keys and values share one data and one scale geometry per layer page.
+  // Keys and values share one scale geometry per layer page, and one data
+  // geometry but in a format that stores values at a width of their own:
+  // dataBytesPerLayerPage is the keys', valueBytesPerLayerPage the values'.
+  // A shared key-value layout's data are its keys alone, latent rows with
+  // their scales in a quantized format, and it has no values or scales apart.
   [[nodiscard]] constexpr uint64_t dataBytesPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} * kvHeads * dataBytesPerTokenHead();
+  }
+  [[nodiscard]] constexpr uint64_t valueBytesPerLayerPage() const noexcept {
+    return uint64_t{kPageTokens} * kvHeads * valueBytesPerTokenHead();
   }
   [[nodiscard]] constexpr uint64_t scaleBytesPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} * kvHeads * scaleBytesPerTokenHead();
   }
-  // The K/V bytes of one layer's page; the index bytes are apart.
+  // The K/V bytes of one layer's page (a shared key-value layout's keys
+  // alone); the index bytes are apart.
   [[nodiscard]] constexpr uint64_t bytesPerLayerPage() const noexcept {
-    return 2 * (dataBytesPerLayerPage() + scaleBytesPerLayerPage());
+    return dataBytesPerLayerPage() + valueBytesPerLayerPage() + 2 * scaleBytesPerLayerPage();
   }
   [[nodiscard]] constexpr uint64_t indexBytesPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} / SPLASH_ATTENTION_BLOCK_TOKENS * indexDimension * 2;
@@ -396,12 +535,15 @@ struct Layout final {
   // constraint: 4 heads require 128 pages and 2 heads require 256. BF16
   // needs only 1 or 2 pages, or 32 with a 128-wide index; NVFP4's scales of 2
   // heads of 256, 64. This is allocation geometry only; prefix matching
-  // remains Page32 in every format.
+  // remains Page32 in every format. A shared key-value layout's keys are its
+  // one region of bytes.
   [[nodiscard]] constexpr uint32_t extentAlignmentPages() const noexcept {
     uint64_t pages = scaleBytesPerLayerPage()
                          ? detail::lcm(detail::pagesForAlignedRegion(dataBytesPerLayerPage()),
                                        detail::pagesForAlignedRegion(scaleBytesPerLayerPage()))
                          : detail::pagesForAlignedRegion(dataBytesPerLayerPage());
+    if (valueBytesPerLayerPage() && valueBytesPerLayerPage() != dataBytesPerLayerPage())
+      pages = detail::lcm(pages, detail::pagesForAlignedRegion(valueBytesPerLayerPage()));
     if (indexDimension)
       pages = detail::lcm(pages, detail::pagesForAlignedRegion(indexBytesPerLayerPage()));
     return static_cast<uint32_t>(pages);
