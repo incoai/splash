@@ -96,6 +96,10 @@ template <typename CacheElement, uint M, uint HeadDim> struct SplashSparseScratc
   float row_max[M];
   float row_sum[M];
   float previous_scale[M];
+  // Two uints per fused row cache the step-invariant mask and causal bound:
+  // 8 * M bytes (768 at M = 96), shared by every softmax lane and step.
+  uint ancestors[M];
+  uint causal_end[M];
   atomic_uint rescale;
 };
 
@@ -176,8 +180,9 @@ inline void splash_sparse_softmax_lane(
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
     threadgroup const float *key_scales, threadgroup const float *value_scales,
-    threadgroup const uint *entries, uint first_position, uint active_rows,
-    SplashAttentionTree tree, device const uint *attended, uint lane_index) {
+    threadgroup const uint *entries, threadgroup const uint *row_ancestors,
+    threadgroup const uint *row_causal_end, uint first_position,
+    SplashAttentionTree tree, uint lane_index) {
   constexpr uint TokensPerLane = 8;
   constexpr uint LanesPerRow = Tokens / TokensPerLane;
   constexpr float Scale = splash_attention_scale<HeadDim>();
@@ -185,12 +190,14 @@ inline void splash_sparse_softmax_lane(
   static_assert(LanesPerRow == 2 || LanesPerRow == 4, "a row's lanes shuffle as a pair or a quad");
   const uint fused_row = lane_index / LanesPerRow;
   const uint column = lane_index % LanesPerRow * TokensPerLane;
-  const uint row = min(fused_row / QueryHeadsPerKVHead, active_rows - 1);
-  const uint causal_end = first_position + row + 1;
+  // Invert tile init's causal bound to recover the same mirrored query row
+  // for all of its lanes, without another divide by QueryHeadsPerKVHead.
+  const uint causal_end = row_causal_end[fused_row];
+  const uint row = causal_end - first_position - 1;
   // Of a tree's block, the row's path, through a list only its rows in
   // blocks the row attends: every other token sees all of it.
   const uint anchor = tree.rows ? tree.anchor : causal_end;
-  const uint ancestors = tree.rows ? tree.rows[row].ancestors & (attended ? attended[row] : ~0u) : 0u;
+  const uint ancestors = row_ancestors[fused_row];
   uint allowed = 0;
 #pragma unroll
   for (uint slot = 0; slot < 2; ++slot) {
@@ -263,7 +270,7 @@ inline void splash_sparse_softmax_lane(
 // place in its page in `places`, threadgroup memory for a step's blocks;
 // another tile takes no locations or places. An entry past the tile's
 // history counts as none, so no list makes the tile read past its page table.
-// One initial barrier publishes the first step's metadata. Each step then
+// One initial barrier publishes the cached row masks and first step's metadata. Each step then
 // publishes keys and scales before QK, scores before the values replace the
 // keys, and values, probabilities and row statistics before PV. With another
 // step to run, its metadata loads alongside PV; a fourth barrier publishes
@@ -295,6 +302,12 @@ inline void splash_sparse_attention_tile(
   if (thread_index < M) {
     scratch.row_max[thread_index] = -INFINITY;
     scratch.row_sum[thread_index] = 0.0f;
+    // Padded fused rows mirror the last active query, including its tree
+    // mask; the initial metadata barrier publishes all M cached rows.
+    const uint row = min(thread_index / QueryHeadsPerKVHead, active_rows - 1);
+    scratch.causal_end[thread_index] = first_position + row + 1;
+    scratch.ancestors[thread_index] =
+        tree.rows ? tree.rows[row].ancestors & (attended ? attended[row] : ~0u) : 0u;
   }
 
   auto qt = tensor(tile_queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
@@ -393,7 +406,8 @@ inline void splash_sparse_attention_tile(
       splash_sparse_softmax_lane<QueryHeadsPerKVHead, N, HeadDim, Quantized>(
           scratch.scores, scratch.probabilities, scratch.row_max, scratch.row_sum,
           scratch.previous_scale, &scratch.rescale, scratch.key_scales,
-          scratch.value_scales, scratch.entries, first_position, active_rows, tree, attended, lane);
+          scratch.value_scales, scratch.entries, scratch.ancestors, scratch.causal_end, first_position,
+          tree, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool has_next = step + Blocks < end;
     if (has_next)
