@@ -37,7 +37,8 @@ struct Profile {
   // ---- DiT --------------------------------------------------------------------------------------------------------
   // Rows per GEMM / producer dispatch: larger M is split so every in-kernel element offset stays below 2^31.
   int32_t maxRowsPerDispatch;
-  Tile linearTile;          // the int8 GEMMs' (qkv, out, to_out_linear, fc1, fc2) and the LoRA down-projections'
+  Tile linearTile;          // the int8 GEMMs' (qkv, out, to_out_linear, fc2) and the LoRA down-projections'
+  Tile fc1Tile;             // ops::fc1SwiGlu (two live destination accumulators: narrower TN avoids Apple9 spills)
   int32_t qkvSwizzle;       // QKV GEMM tile-order swizzle (M-blocks per group), int8 and QKFIX
   int32_t residualSwizzle;  // out / to_out_linear / fc2
   int32_t qkFixTileRows;    // fp16 QKV GEMM of the QKFIX blocks
@@ -102,6 +103,7 @@ inline constexpr Profile kM5{
     .appleGpuFamily = 10,
     .maxRowsPerDispatch = 32768,
     .linearTile = {H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG},
+    .fc1Tile = {H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG},
     .qkvSwizzle = 8,
     .residualSwizzle = 0,
     .qkFixTileRows = H3_QKFIX_TM,
@@ -152,17 +154,28 @@ inline constexpr Profile kM5{
     .prepGemmBf16 = "prep_gemm_bf16",
     .prepAttention = "prep_attention",
 };
-// M4 (Apple9): kM5's row with Apple9 cooperative-tensor attention and prep kernels.
+// M4 (Apple9): Apple9 attention, prep, and tuned fc1/VAE tiles & batching.
 inline constexpr Profile kM4 = [] {
   Profile row = kM5;
   row.name = "m4";
   row.appleGpuFamily = 9;
+  row.fc1Tile = {64, 64, 4};
+  row.fc1 = "dit_fc1_swiglu_a9";
+  row.fc1Lora = "dit_fc1_swiglu_lora_post_a9";
+  row.fc1LoraTile = {64, 64, 4};
   row.windowAttention = "dit_window_attention_a9";
   row.windowAttentionQkFix = "dit_qkfix_window_attention_a9";
   row.vsaAttention = "dit_vsa_attention_a9";
   row.vsaAttentionDense = "dit_vsa_attention_dense_a9";
   row.vsaAttentionQkFix = "dit_vsa_attention_qkfix_a9";
   row.vsaAttentionQkFixDense = "dit_vsa_attention_qkfix_dense_a9";
+  row.vaeBatch = 6;
+  row.vaeQkvTile = {32, 128, 2};
+  row.vaeTile = {64, 64, 4};
+  row.vaeQkv = "vae_qkv_i8_a9";
+  row.vaeGemm = "vae_residual_i8_a9";
+  row.vaeGlu = "vae_glu_i8_a9";
+  row.vaeProj = "vae_proj_f16_a9";
   row.vaeAttention = "vae_attention_a9";
   row.prepGemmF32Bias = "prep_gemm_f32_bias_a9";
   row.prepGemmBf16Bias = "prep_gemm_bf16_bias_a9";
@@ -182,11 +195,12 @@ inline constexpr Profile kM6 = [] {
 }();
 // Every row, by family ascending.
 inline constexpr const Profile *kProfiles[] = {&kM4, &kM5, &kM6};
-// fc1Lora's LoRA tile reads T rows [m0, m0 + tm) of T, whose rows are padded to 64 (ops::loraUp), and the _post
-// kernels compute H3_LINEAR_TN columns per tile.
+// fc1Lora's LoRA tile reads T rows [m0, m0 + tm) of T, whose rows are padded to 64 (ops::loraUp), and fc1 / fc1Lora
+// tile columns divide H3_DIT_FFN.
 static_assert([] {
   for (const Profile *p : kProfiles)
-    if (64 % p->fc1LoraTile.tm != 0 || p->fc1LoraTile.tn != H3_LINEAR_TN) return false;
+    if (64 % p->fc1LoraTile.tm != 0 || H3_DIT_FFN % p->fc1LoraTile.tn != 0 || H3_DIT_FFN % p->fc1Tile.tn != 0)
+      return false;
   return true;
 }());
 

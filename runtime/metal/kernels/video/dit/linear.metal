@@ -407,11 +407,10 @@ inline void swiglu_tile(thread Op &op, thread TA &a, thread TB &bg, thread TB &b
 
 // POST: after the K loops, the gate half's LoRA tile, g = dequant + LoRA kept in cg's registers (bit-cast), then the
 // value half's, so at most one LoRA tile is live with the two int32 accumulators.
-template <int TM, int NSG, class Op, class TA, class TB>
+template <int TM, int TNH, int NSG, class Op, class TA, class TB>
 inline void swiglu_tile_post(thread Op &op, thread TA &a, thread TB &bg, thread TB &bv, int m0, int n0,
                              device const float *sa, device const float *sw, device bfloat *Hb,
                              constant SwiGluParams &p, LoraArgs la) {
-  constexpr int TNH = H3_LINEAR_TN;
   auto cg = op.template get_destination_cooperative_tensor<TA, TB, int>();
   auto cv = op.template get_destination_cooperative_tensor<TA, TB, int>();
 #pragma unroll
@@ -444,10 +443,9 @@ inline void swiglu_tile_post(thread Op &op, thread TA &a, thread TB &bg, thread 
   }
 }
 
-template <int TM, int NSG>
+template <int TM, int TNH, int NSG>
 inline void fc1_swiglu_kernel_post(device int8_t *A, device int8_t *W, device const float *sa, device const float *sw,
                                    device bfloat *Hb, constant SwiGluParams &p, uint2 tg, LoraArgs la) {
-  constexpr int TNH = H3_LINEAR_TN;
   auto tA = mk<int8_t>(A, p.K, p.M);
   auto tW = mk<int8_t>(W, p.K, 2 * p.F);
   constexpr auto desc = matmul2d_descriptor(TM, TNH, static_cast<int>(dynamic_extent), false, true, false);
@@ -457,10 +455,10 @@ inline void fc1_swiglu_kernel_post(device int8_t *A, device int8_t *W, device co
   auto bv = tW.template slice<dynamic_extent, TNH>(0, p.F + n0);
   if (m0 + TM <= p.M) {
     auto a = tA.template slice<dynamic_extent, TM>(0, m0);
-    swiglu_tile_post<TM, NSG>(op, a, bg, bv, m0, n0, sa, sw, Hb, p, la);
+    swiglu_tile_post<TM, TNH, NSG>(op, a, bg, bv, m0, n0, sa, sw, Hb, p, la);
   } else {
     auto a = tA.slice(0, m0);
-    swiglu_tile_post<TM, NSG>(op, a, bg, bv, m0, n0, sa, sw, Hb, p, la);
+    swiglu_tile_post<TM, TNH, NSG>(op, a, bg, bv, m0, n0, sa, sw, Hb, p, la);
   }
 }
 
@@ -498,6 +496,9 @@ template [[host_name("dit_fc1_swiglu")]] [[kernel]] void
 dit_fc1_swiglu<H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG, 4>(device int8_t *, device int8_t *, device const float *,
                                                             device const float *, device bfloat *,
                                                             constant SwiGluParams &, uint2, uint2);
+template [[host_name("dit_fc1_swiglu_a9")]] [[kernel]] void
+dit_fc1_swiglu<64, 64, 4, 4>(device int8_t *, device int8_t *, device const float *, device const float *,
+                             device bfloat *, constant SwiGluParams &, uint2, uint2);
 
 // LT fp16 [Mpad][ldt] (T = scale A x), LB bf16 [2F][128] rows [gate | value]: both halves add T LB^T before SwiGLU.
 template <int TM, int TNH, int NSG, int GM>
@@ -509,7 +510,7 @@ kernel void dit_fc1_swiglu_lora_post(device int8_t *A [[buffer(0)]], device int8
                                      uint2 tg0 [[threadgroup_position_in_grid]], uint2 ng [[threadgroups_per_grid]]) {
   threadgroup_barrier(mem_flags::mem_threadgroup);  // simdgroups start the K loop together
   const uint2 tg = swz(tg0, ng, GM);
-  fc1_swiglu_kernel_post<TM, NSG>(A, W, sa, sw, Hb, p, tg, LoraArgs{LT, LB, lp, 0, 0});
+  fc1_swiglu_kernel_post<TM, TNH, NSG>(A, W, sa, sw, Hb, p, tg, LoraArgs{LT, LB, lp, 0, 0});
 }
 template [[host_name("dit_fc1_swiglu_lora_post")]] [[kernel]] void
 dit_fc1_swiglu_lora_post<H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG, 4>(device int8_t *, device int8_t *,
@@ -524,6 +525,10 @@ template [[host_name("dit_fc1_swiglu_lora_post_32x128x4_gm0")]] [[kernel]] void
 dit_fc1_swiglu_lora_post<H3_FC1_LORA32_TM, H3_LINEAR_TN, H3_FC1_LORA32_NSG, 0>(
     device int8_t *, device int8_t *, device const float *, device const float *, device bfloat *,
     constant SwiGluParams &, device const half *, device const bfloat *, constant LoraUpParams &, uint2, uint2);
+template [[host_name("dit_fc1_swiglu_lora_post_a9")]] [[kernel]] void
+dit_fc1_swiglu_lora_post<64, 64, 4, 4>(device int8_t *, device int8_t *, device const float *, device const float *,
+                                       device bfloat *, constant SwiGluParams &, device const half *,
+                                       device const bfloat *, constant LoraUpParams &, uint2, uint2);
 
 // ---------------------------------------------------------------------------------------------------- image DiT
 // The image DiT's own instances (metal/abi/video/ImageDitABI.h), dispatched only by the image DiT when its profile row

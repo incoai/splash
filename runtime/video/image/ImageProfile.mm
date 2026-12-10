@@ -47,7 +47,7 @@ device::Profile fc1Profile(const ImageProfile &profile, const device::Profile &s
   device::Profile p = ditProfile(profile, shared);
   if (profile.fc1Loop && rows <= profile.fc1LoopMaxRows) {
     p.fc1 = profile.fc1Loop;
-    p.linearTile = profile.fc1LoopTile;
+    p.fc1Tile = profile.fc1LoopTile;
   }
   return p;
 }

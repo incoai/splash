@@ -173,7 +173,7 @@ void fc1SwiGlu(Encoder &e, const device::Profile &profile, ProducerOut in, int32
                BufferView weightScale, BufferView hidden, const LoraBinding &lora) {
   if (lora) loraDown(e, profile, in, rows, D, lora);
   e.pipeline(lora ? profile.fc1Lora : profile.fc1);
-  const device::Tile tile = lora ? profile.fc1LoraTile : profile.linearTile;  // the pipeline's
+  const device::Tile tile = lora ? profile.fc1LoraTile : profile.fc1Tile;  // the pipeline's
   rowChunks(profile, rows, [&](int32_t r0, int32_t m) {
     const SwiGluParams p{m, D, F};
     e.bind(in.q + size_t(r0) * D, 0);
