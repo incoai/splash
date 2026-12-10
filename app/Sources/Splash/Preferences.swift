@@ -168,6 +168,7 @@ struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"
         case network = "Network and Access", api = "API", requests = "Requests"
+        case debug = "Debug"
     }
 
     enum Kind {
@@ -431,7 +432,7 @@ struct ModelFamily: Decodable, Equatable, Sendable {
 }
 
 extension LaunchOption {
-    static let all: [LaunchOption] = main + memory + cache + network + api + requests
+    static let all: [LaunchOption] = main + memory + cache + network + api + requests + debug
 
     private static let main: [LaunchOption] = [
         LaunchOption(
@@ -690,6 +691,33 @@ extension LaunchOption {
             flag: "--allow-idle-sleep", title: "Keep Mac awake while answering",
             help: "The Mac doesn’t sleep in the middle of an answer; the display still may.",
             section: .requests, kind: .toggle(on: false)),
+    ]
+
+    /// Knobs the Server screen doesn’t offer: they steer the same engine the options above do,
+    /// for testing a build.
+    private static let debug: [LaunchOption] = [
+        LaunchOption(
+            flag: "--ple-file-cache", title: "PLE file cache",
+            help: "Reads the scales and biases of an MLX checkpoint’s streamed PLE table through the macOS file cache "
+                + "while the Mac has room for their pages (1.28 GB of Qwen4-35B-A3B’s), so a row the row cache lacks "
+                + "is one SSD read instead of three. The pages sit outside Memory limit and are dropped under memory "
+                + "pressure. Off by default; a GGUF’s rows read uncached either way.",
+            section: .debug, kind: .choice(standard: "Off", choices: [("on", "On")], custom: nil)),
+        LaunchOption(
+            flag: "--reasoning-effort", title: "Thinking for every request",
+            help: "The effort of every Chat, Responses and Messages request, whatever the request asks; none turns "
+                + "thinking off. Left alone, each request’s own stands.",
+            section: .debug,
+            kind: .choice(standard: "Each Request’s Own",
+                          choices: [("none", "No Thinking"), ("minimal", "Minimal"), ("low", "Low"), ("medium", "Medium"),
+                                    ("high", "High"), ("xhigh", "Extra High"), ("max", "Max")], custom: nil)),
+        LaunchOption(
+            flag: "--chat-template-file", title: "Chat template file",
+            help: "A Jinja chat template to render every request with, in place of the model’s own; read once "
+                + "at startup.",
+            section: .debug,
+            kind: .text(Value(prompt: "The model’s", message: "The path of a Jinja chat template file.",
+                              parse: { $0.isEmpty ? nil : $0 }), list: false)),
     ]
 
     /// What the options of the SSD cache need: the cache itself.
