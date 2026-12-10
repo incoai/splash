@@ -89,10 +89,15 @@ void attachLoraAdapter(metal::MetalBackend &backend, Weights &weights, const std
                        const LoraAdapterLayout &layout) {
   std::vector<LoraLayerTargets> layers;
   for (auto &layer : weights.layers) layers.push_back(loraLayerTargets(layer));
-  // A looped target runs its shared expert inside the loop steps, which do
-  // not take a runtime adapter's external shared FFN.
-  bool sharedExternal = true;
-  if constexpr (requires { weights.loop; }) sharedExternal = !weights.loop.has_value();
+  // Only a target whose prefill runs the shared expert as a dense FFN outside
+  // the MoE passes takes a runtime adapter's external shared FFN (the
+  // non-looped Qwen4Exp family, of one shared slice): a looped target runs
+  // its shared expert inside the loop steps, and the other MoE targets run
+  // none outside their passes, so an adapter naming the shared expert there
+  // is refused rather than silently dropped.
+  bool sharedExternal = false;
+  if constexpr (requires { weights.loop; weights.layout.sharedExpertSlices; })
+    sharedExternal = !weights.loop.has_value() && weights.layout.sharedExpertSlices == 1;
   attachLoraAdapter(backend, layers, directory, layout, weights, sharedExternal);
 }
 
