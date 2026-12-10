@@ -1,10 +1,12 @@
 // moe_group_routes / moe_group_routes_verified: sorts the step's routes by
 // expert into tiles of at most tile_rows routes (MoeTileDescriptor), writes
 // the passes' MoeTileCount and a streamed block's slot table. Slots = 256
-// experts, Shared = 1 slice. Thread 0 runs the whole sort serially: the
-// Metal kernel's grouped-row order is the arbitrary order of its atomic
-// cursor claims, so ascending route order is a valid deterministic order.
-// -DVERIFIED for the lane-row variant (routes of no lane's rows get ~0).
+// experts, Shared = 1 slice by default (-DSHARED=0 for a block without a
+// shared expert, whose rows carry top_k routes alone). Thread 0 runs the
+// whole sort serially: the Metal kernel's grouped-row order is the arbitrary
+// order of its atomic cursor claims, so ascending route order is a valid
+// deterministic order. -DVERIFIED for the lane-row variant (routes of no
+// lane's rows get ~0).
 #version 450
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer Selected { uint v[]; } selected;
@@ -34,6 +36,10 @@ layout(set = 0, binding =
   uint lanes;
 } params;
 
+#ifndef SHARED
+#define SHARED 1u
+#endif
+
 bool unverified(uint route, uint routes_per_row) {
 #ifdef VERIFIED
   const uint row = route / routes_per_row;
@@ -47,9 +53,10 @@ bool unverified(uint route, uint routes_per_row) {
 
 void main() {
   if (gl_LocalInvocationIndex != 0u) return;
-  const uint routes_per_row = params.top_k + 1u;
+  const uint routes_per_row = params.top_k + SHARED;
   const uint routes = params.rows * routes_per_row;
-  const uint shared_tiles = (params.rows + params.tile_rows - 1u) / params.tile_rows;
+  const uint shared_tiles =
+      SHARED != 0u ? (params.rows + params.tile_rows - 1u) / params.tile_rows : 0u;
   uint counts[256], cursors[256], first_rows[256];
   bool absent[256];
   for (uint e = 0u; e < 256u; ++e) {
@@ -107,7 +114,7 @@ void main() {
     grouped_routes.v[row] = route;
     route_rows.v[route] = row;
   }
-  for (uint row = 0u; row < params.rows; ++row) {
+  for (uint row = 0u; row < params.rows && SHARED != 0u; ++row) {
     const uint route = row * routes_per_row + params.top_k;
     const uint grouped = resident_rows + row;
     grouped_routes.v[grouped] = route;

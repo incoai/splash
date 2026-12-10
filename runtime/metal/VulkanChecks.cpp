@@ -1517,8 +1517,9 @@ int checkVulkanSparseQ8(int argc, char **argv) {
 
 // A submit-rate check: the production module's attention_block_lists, one
 // group, submitted and waited for COUNT times in a row (SPLASH_VULKAN_STEP
-// runs a warmup as thousands of such one-dispatch commands; jw16's Borealis
-// raised a GPU timeout after 4533 and 6075 of them on 2026-12-06).
+// runs a warmup as thousands of such one-dispatch commands; a 16-inch
+// M1 Max's Borealis raised a GPU timeout after 4533 and 6075 of them on
+// 2026-12-06).
 // The draft tree pair of a decode cycle (decode/sampling.metal's
 // draft_select_tree, then draft_verify_rows), one greedy lane over a
 // synthetic lattice: candidate i of every position scores -i/2 with no edges,

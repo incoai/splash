@@ -1,0 +1,56 @@
+// moe_route_select_f32_sigmoid_biased_s0: one threadgroup per row of
+// Slots=256 expert slots. Sigmoid router over fp32 logits plus a per-expert
+// bias, no shared slice: the bias only ranks the selection; each winner's
+// routing weight is its sigmoid normalized over the row's, times scale.
+// Thread t0 orders the experts (descending biased score, ascending id on
+// ties — the routing's contract) serially, matching the Metal simdgroup's
+// per-rank picks.
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Scores { float v[]; } scores;
+layout(set = 0, binding = 1, std430) readonly buffer Bias { float v[]; } bias;
+layout(set = 0, binding = 2, std430) writeonly buffer Selected { uint v[]; } selected;
+layout(set = 0, binding = 3, std430) writeonly buffer Routing { float v[]; } routing_weights;
+layout(set = 0, binding = 4, std140) uniform Params {
+  uint rows;
+  uint input_size;
+  uint experts;
+  uint top_k;
+  float scale;
+} params;
+
+shared float row_scores[256];
+
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+  const uint tid = gl_LocalInvocationIndex;
+  const uint row = gl_WorkGroupID.x;
+  if (row >= params.rows) return;
+  const float logit = scores.v[row * 256u + tid];
+  row_scores[tid] = tid < params.experts ? sigmoid(logit) + bias.v[tid] : uintBitsToFloat(0xFF800000u);
+  barrier();
+  if (tid != 0) return;
+  const uint row_routes = row * params.top_k;
+  float lane_scores[256];
+  for (uint i = 0; i < 256; ++i) lane_scores[i] = row_scores[i];
+  float ordered[32];
+  for (uint rank = 0; rank < params.top_k; ++rank) {
+    float best = uintBitsToFloat(0xFF800000u);
+    uint winner = 0xffffffffu;
+    for (uint e = 0; e < 256u; ++e) {
+      if (lane_scores[e] > best || (lane_scores[e] == best && e < winner)) {
+        best = lane_scores[e];
+        winner = e;
+      }
+    }
+    lane_scores[winner] = uintBitsToFloat(0xFF800000u);
+    // The winner's unbiased sigmoid weighs it; its bias only ranked it.
+    ordered[rank] = sigmoid(scores.v[row * 256u + winner]);
+    selected.v[row_routes + rank] = winner;
+  }
+  float denominator = 0.0;
+  for (uint o = 0; o < params.top_k; ++o) denominator += ordered[o];
+  for (uint rank = 0; rank < params.top_k; ++rank)
+    routing_weights.v[row_routes + rank] = ordered[rank] / (denominator + 1e-20) * params.scale;
+}

@@ -546,7 +546,7 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	decode_sample_first_rows \
 	hyper_connection_init hyper_connection_low hyper_connection_mix \
 	hyper_connection_combine hyper_connection_norm_loaded_2048 \
-	gguf_float_bf16_f32 gguf_float_af8g64_f32 \
+	gguf_float_bf16_f32 gguf_float_bf16_bf16 gguf_float_af8g64_f32 \
 	decode_sample_penalize decode_sample_argmax_sharded \
 	decode_sample_argmax_reduce decode_sample_mass_sharded \
 	decode_sample_vocabulary_search decode_sample_vocabulary_draw \
@@ -554,7 +554,7 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	gguf_prefill_af8g64_a gguf_prefill_af4g64_a \
 	gguf_prefill_af8g64_r gguf_prefill_af4g64_r \
 	gguf_prefill_af8g64_g gguf_prefill_af4g64_g \
-	moe_route_select_f32 moe_gather_rows moe_combine \
+	moe_route_select_f32 moe_route_select_f32_sigmoid_biased_s0 moe_gather_rows moe_combine \
 	state_quantize state_dequantize state_copy logit_finish paged_kv_stage_layer \
 	gguf_column_a gguf_column_a_f32 gguf_column_r gguf_column_l \
 	gguf_column_gate_up gguf_column_fused \
@@ -564,7 +564,8 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	prefill_gdn_prepare prefill_gdn_scan prefill_gdn_gate_f32 verify_gdn_fold verify_gdn_fold_exact \
 	moe_expert_gguf_m32_gate_up moe_expert_gguf_m32_down \
 	moe_expert_gguf_m8_gate_up moe_expert_gguf_m8_down \
-	moe_group_routes moe_group_routes_verified \
+	moe_expert_gguf_m32_down_s0 moe_expert_gguf_m32_gate_up_s0_softcap4_25 \
+	moe_group_routes moe_group_routes_verified moe_group_routes_s0 \
 	ngram_embedding_gate ngram_embedding_conv ngram_embedding_history \
 	ngram_embedding_commit ngram_embedding_hash prefill_draft_context_kv_kv2 \
 	block_indexer_project block_indexer_pool block_indexer_pending \
@@ -1101,6 +1102,8 @@ $(STALE_CONFIG_TARGETS): force-build-config
 endif
 gguf_float_bf16_f32_SRC := gguf_float
 gguf_float_bf16_f32_DEFS := -DGGUF_WEIGHT=1
+gguf_float_bf16_bf16_SRC := gguf_float
+gguf_float_bf16_bf16_DEFS := -DGGUF_WEIGHT=1 -DOUT_BF16
 gguf_float_af8g64_f32_SRC := gguf_float
 gguf_float_af8g64_f32_DEFS := -DGGUF_WEIGHT=2
 gguf_prefill_af8g64_a_SRC := gguf_prefill
@@ -1167,6 +1170,12 @@ attention_q8_qkv_f32_SRC := attention_q8_qkv
 attention_q8_qkv_f32_DEFS := -DQHEADS=24u -DKHEADS=4u
 moe_group_routes_verified_SRC := moe_group_routes
 moe_group_routes_verified_DEFS := -DVERIFIED
+moe_group_routes_s0_SRC := moe_group_routes
+moe_group_routes_s0_DEFS := -DSHARED=0u
+moe_route_select_f32_sigmoid_biased_s0_SRC := moe_route_select_sigmoid_biased
+moe_expert_gguf_m32_down_s0_SRC := moe_expert_gguf_down
+moe_expert_gguf_m32_gate_up_s0_softcap4_25_SRC := moe_expert_gguf_gate_up
+moe_expert_gguf_m32_gate_up_s0_softcap4_25_DEFS := -DSOFTCAP -DGATE_CAP=4.0f -DUP_CAP=25.0f
 attention_reduce_table16_SRC := attention_reduce
 attention_reduce_table16_DEFS := -DTABLE
 gguf_decode_af4g64_m8_gate_up_SRC := gguf_decode_gate_up

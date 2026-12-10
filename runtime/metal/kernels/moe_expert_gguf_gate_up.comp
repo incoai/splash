@@ -127,6 +127,18 @@ uint16_t bf16Of(float f) {
   return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
 }
 float splash_silu(float x) { return x / (1.0f + exp2(-1.44269504089f * x)); }
+
+// A compiled routing's softcapped activation (ops::kCompiledMoeRoutings,
+// kernels/common/softcapped_swiglu.h): GateCap*tanh(g/GateCap)*sigmoid(g) *
+// UpCap*tanh(u/UpCap). -DSOFTCAP -DGATE_CAP/-DUP_CAP name the caps (4/25).
+float activation(float up_v, float gate_v) {
+#ifdef SOFTCAP
+  return GATE_CAP * tanh(gate_v / GATE_CAP) * (1.0f / (1.0f + exp(-gate_v))) *
+         (UP_CAP * tanh(up_v / UP_CAP));
+#else
+  return up_v * splash_silu(gate_v);
+#endif
+}
 uint64_t chunk_addr(uint i) {
   const uvec4 w = chunks.v[i >> 1u];
   return (i & 1u) == 0u ? (uint64_t(w.x) | (uint64_t(w.y) << 32u))
@@ -252,6 +264,6 @@ void main() {
     const uint slot = (p.input_rows != 0u ? in_row : r) * 32u + lane;
     const float up_v = bf16val(bf16Of(sums[r] * scale));
     const float gate_v = bf16val(uint16_t(gstage[slot]));
-    outputBuf.v[uint(out0 + r * N)] = bf16Of(up_v * splash_silu(gate_v));
+    outputBuf.v[uint(out0 + r * N)] = bf16Of(activation(up_v, gate_v));
   }
 }

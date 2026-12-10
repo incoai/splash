@@ -11,9 +11,17 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer InBuf { uint16_t v[]; } inputBuf;
 layout(set = 0, binding = 1, std430) readonly buffer W0 { uint words[]; } w0Buf;
+#ifdef OUT_BF16
+layout(set = 0, binding = 2, std430) writeonly buffer Out0 { uint16_t v[]; } out0Buf;
+#else
 layout(set = 0, binding = 2, std430) writeonly buffer Out0 { float v[]; } out0Buf;
+#endif
 layout(set = 0, binding = 3, std430) readonly buffer W1 { uint words[]; } w1Buf;
+#ifdef OUT_BF16
+layout(set = 0, binding = 4, std430) writeonly buffer Out1 { uint16_t v[]; } out1Buf;
+#else
 layout(set = 0, binding = 4, std430) writeonly buffer Out1 { float v[]; } out1Buf;
+#endif
 layout(set = 0, binding = 5, std140) uniform Params {
   uint rows;
   uint input_size;
@@ -30,6 +38,10 @@ layout(set = 0, binding = 5, std140) uniform Params {
 #endif
 
 float bf16f(uint16_t v) { return uintBitsToFloat(uint(v) << 16u); }
+uint16_t bf16Of(float f) {
+  const uint u = floatBitsToUint(f);
+  return uint16_t((u + 0x8000u + ((u >> 16u) & 1u)) >> 16u);
+}
 
 uint rd8(uint64_t a, bool w1sel) {
   const uint w = uint(a >> 2u), s = 8u * (uint(a) & 3u);
@@ -64,6 +76,11 @@ void main() {
   float acc = 0.0f;
   for (uint k = 0u; k < K; ++k)
     acc += bf16f(inputBuf.v[uint(x0 + k)]) * weightAt(w1sel, column, k, K);
+#ifdef OUT_BF16
+  if (w1sel) out1Buf.v[uint(uint64_t(row) * out_stride + out_offset + column)] = bf16Of(acc);
+  else out0Buf.v[uint(uint64_t(row) * out_stride + out_offset + column)] = bf16Of(acc);
+#else
   if (w1sel) out1Buf.v[uint(uint64_t(row) * out_stride + out_offset + column)] = acc;
   else out0Buf.v[uint(uint64_t(row) * out_stride + out_offset + column)] = acc;
+#endif
 }
